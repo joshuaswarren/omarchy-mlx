@@ -1,0 +1,16 @@
+A r1a RESULT tok/s=41.97 n=96 wall_s=2.287 ids_sha256=3aa12221a7f107e7 loadavg1=2.84->2.85
+B r1a RESULT tok/s=42.08 n=96 wall_s=2.281 ids_sha256=3aa12221a7f107e7 loadavg1=3.18->3.33
+B r1b RESULT tok/s=42.06 n=96 wall_s=2.283 ids_sha256=3aa12221a7f107e7 loadavg1=3.30->3.52
+A r1b RESULT tok/s=41.47 n=96 wall_s=2.315 ids_sha256=3aa12221a7f107e7 loadavg1=3.88->3.88
+A r2a RESULT tok/s=42.26 n=96 wall_s=2.272 ids_sha256=3aa12221a7f107e7 loadavg1=3.74->3.74
+B r2a RESULT tok/s=42.26 n=96 wall_s=2.272 ids_sha256=3aa12221a7f107e7 loadavg1=3.63->3.63
+B r2b RESULT tok/s=42.10 n=96 wall_s=2.280 ids_sha256=3aa12221a7f107e7 loadavg1=3.58->3.53
+A r2b RESULT tok/s=42.26 n=96 wall_s=2.272 ids_sha256=3aa12221a7f107e7 loadavg1=3.57->3.52
+A r3a RESULT tok/s=42.13 n=96 wall_s=2.279 ids_sha256=3aa12221a7f107e7 loadavg1=4.04->3.96
+B r3a RESULT tok/s=42.14 n=96 wall_s=2.278 ids_sha256=3aa12221a7f107e7 loadavg1=4.20->4.11
+B r3b RESULT tok/s=41.78 n=96 wall_s=2.298 ids_sha256=3aa12221a7f107e7 loadavg1=4.34->4.34
+A r3b RESULT tok/s=41.99 n=96 wall_s=2.286 ids_sha256=3aa12221a7f107e7 loadavg1=4.13->4.13
+A r4a RESULT tok/s=40.90 n=96 wall_s=2.347 ids_sha256=3aa12221a7f107e7 loadavg1=3.96->3.96
+B r4a RESULT tok/s=41.05 n=96 wall_s=2.338 ids_sha256=3aa12221a7f107e7 loadavg1=4.04->4.04
+B r4b RESULT tok/s=40.90 n=96 wall_s=2.347 ids_sha256=3aa12221a7f107e7 loadavg1=4.35->4.25
+A r4b RESULT tok/s=41.21 n=96 wall_s=2.329 ids_sha256=3aa12221a7f107e7 loadavg1=4.47->4.51

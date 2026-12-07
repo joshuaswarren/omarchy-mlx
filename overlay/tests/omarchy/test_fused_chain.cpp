@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <typeinfo>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
@@ -34,6 +35,7 @@
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/compile.h"
 #include "mlx/fast.h"
+#include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
 #include "mlx/random.h"
 #include "mlx/stream.h"
@@ -774,6 +776,328 @@ TEST_CASE("eager fusion materializes retained intermediate arrays") {
     sync_stream(stream);
     for (size_t i = 0; i < baseline32.size(); ++i) {
       CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+    }
+  }
+}
+
+TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (gate, bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array x = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array g = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  x.eval();
+  g.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array baseline = x * sigmoid(g);
+  baseline.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = x * sigmoid(g);
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("bf16 mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+
+TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (silu, bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array x = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array baseline = x * sigmoid(x);
+  baseline.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = x * sigmoid(x);
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("bf16 mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+
+TEST_CASE("eager bf16 sigmoid-mul-mul chain folds to one dispatch (bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array x = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array y = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  y.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array baseline = sigmoid(g) * x * y;
+  baseline.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = sigmoid(g) * x * y;
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("bf16 mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+
+TEST_CASE("eager sigmoid-mul-mul chain keeps a retained interior multiply materialized") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array x = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array y = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  y.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  array inner = sigmoid(g) * x;
+  array out = inner * y;
+  eval({inner, out});
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+
+  // The retained multiply is an outside reference, so the tail stays the
+  // chain output (sigma -> output_mul) and materializes; the residual
+  // multiply dispatches alone. Both must hold bit-exact values.
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array ref_inner = sigmoid(g) * x;
+  array ref_out = ref_inner * y;
+  eval({ref_inner, ref_out});
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{ref_inner, inner}, std::pair{ref_out, out}}) {
+    array ref32 = astype(pair.first, float32, stream);
+    array got32 = astype(pair.second, float32, stream);
+    ref32.eval();
+    got32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < ref32.size(); ++i) {
+      INFO("bf16 mismatch at ", i);
+      CHECK_EQ(ref32.data<float>()[i], got32.data<float>()[i]);
+    }
+  }
+}
+
+// mul(sigma(a), sigma(b)): both sigmoid operands are interior members —
+// the second joins as a fork branch head and the join reads both
+// registers, so the whole expression is one FusedChain dispatch.
+TEST_CASE("eager bf16 sigmoid-sigmoid mul folds to one dispatch (fork, bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array a = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  array b = astype(random::normal(Shape{32, 32}), bfloat16, stream);
+  a.eval();
+  b.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "0", 1);
+  array baseline = sigmoid(a) * sigmoid(b);
+  baseline.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = sigmoid(a) * sigmoid(b);
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("bf16 mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+
+// A retained fork sigmoid is an outside reference: the chain falls
+// back to a single-sigmoid fold on the other operand, the retained
+// array materializes through its own dispatch, and values stay
+// bit-exact.
+TEST_CASE("eager sigmoid-sigmoid mul keeps a retained fork sigmoid materialized") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array a = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  array b = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  a.eval();
+  b.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  array s = sigmoid(b);
+  array out = sigmoid(a) * s;
+  eval({s, out});
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+
+  array ref_s = sigmoid(b);
+  array ref_out = sigmoid(a) * ref_s;
+  eval({ref_s, ref_out});
+  sync_stream(stream);
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{s, ref_s}, std::pair{out, ref_out}}) {
+    array a32 = astype(pair.first, float32, stream);
+    array b32 = astype(pair.second, float32, stream);
+    a32.eval();
+    b32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < a32.size(); ++i) {
+      CHECK_EQ(a32.data<float>()[i], b32.data<float>()[i]);
+    }
+  }
+}
+
+TEST_CASE("eager sigmoid-mul fold keeps a retained sigmoid materialized") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array x = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  array g = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  x.eval();
+  g.eval();
+  sync_stream(stream);
+
+  array s = sigmoid(g);
+  array out = x * s;
+  out.eval();
+  sync_stream(stream);
+
+  array ref_s = sigmoid(g);
+  array ref_out = x * ref_s;
+  ref_s.eval();
+  ref_out.eval();
+  sync_stream(stream);
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{s, ref_s}, std::pair{out, ref_out}}) {
+    array a32 = astype(pair.first, float32, stream);
+    array b32 = astype(pair.second, float32, stream);
+    a32.eval();
+    b32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < a32.size(); ++i) {
+      CHECK_EQ(a32.data<float>()[i], b32.data<float>()[i]);
+    }
+  }
+}
+
+// Cached lazy plans skip materializing interior members because the
+// scan proved them tape-private. The plan key does not see descriptor
+// use counts, so a replayed tape whose interior is retained must fail
+// revalidation and replan — otherwise the retained array is marked
+// evaluated without ever receiving a buffer.
+TEST_CASE("eager sigmoid-mul lazy plan revalidates a retained interior on replay") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array g = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  array x = astype(random::normal(Shape{16, 64}), bfloat16, stream);
+  g.eval();
+  x.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_EAGER_SIGMUL", "1", 1);
+  // Warm the plan cache with a tape-private sigmoid.
+  array warm = x * sigmoid(g);
+  warm.eval();
+  sync_stream(stream);
+
+  const auto before = omarchy::fold_plan_cache_stats();
+  // Identical tape, but the sigmoid is now retained: the cached lazy
+  // plan must revalidate privacy, refuse, and replan unfused.
+  array s = sigmoid(g);
+  array out = x * s;
+  out.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_EAGER_SIGMUL");
+  const auto after = omarchy::fold_plan_cache_stats();
+  CHECK_EQ(
+      after.revalidation_fallbacks, before.revalidation_fallbacks + 1);
+
+  array ref_s = sigmoid(g);
+  array ref_out = x * ref_s;
+  eval({ref_s, ref_out});
+  sync_stream(stream);
+
+  for (auto pair : std::array<std::pair<array, array>, 2>{
+           std::pair{s, ref_s}, std::pair{out, ref_out}}) {
+    array a32 = astype(pair.first, float32, stream);
+    array b32 = astype(pair.second, float32, stream);
+    a32.eval();
+    b32.eval();
+    sync_stream(stream);
+    for (size_t i = 0; i < a32.size(); ++i) {
+      CHECK_EQ(a32.data<float>()[i], b32.data<float>()[i]);
     }
   }
 }
@@ -2284,6 +2608,84 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   omarchy::env_note_eval();
 }
 
+TEST_CASE("f16 resnorm epilogue pins 32-lane subgroups on non-32-native drivers") {
+  using mlx::core::omarchy::ComputeKernel;
+  using mlx::core::omarchy::kernel_subgroup32_workgroup;
+  // The epilogue stages 256 threads as 8 x 32-lane slots; without the
+  // table entry create_pipeline keeps the device default on drivers
+  // whose native subgroup size is not 32.
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmVecQ4ResNormF16R2S8) == 256u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmVecQ4ResNormBF16R2S8W2) == 256u);
+}
+
+TEST_CASE("eager q4 decode gemv residual+norm fold f16 at width 3072") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // f16 tape at Llama-3.2-3B hidden width: the fold rides
+  // QmmVecQ4ResNormF16R2S8 and its epilogue mirrors the FastTrioNormF16 /
+  // FastRmsNormF16 256-thread shared tree (params bit 26). Fold on vs off
+  // must stay bit-exact and collapse qmm + residual-add + norm into one
+  // dispatch.
+  const int k = 3072;
+  const int n = 3072;
+  auto down = make_linear(n, k, float16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      float16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), float16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-5f, stream)};
+  };
+  const bool fold_admits = omarchy::qmm_residual_norm_enabled(
+      omarchy::device().capabilities(), n, false);
+
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+
+  if (fold_admits) {
+    CHECK_EQ(per_node, 2);
+    CHECK_EQ(fused, 1);
+  } else {
+    CHECK_EQ(fused, per_node);
+  }
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold at width 1024") {
   if (!compute_available()) {
     return;
@@ -2335,8 +2737,10 @@ TEST_CASE("eager q4 decode gemv residual+norm fold at width 1024") {
   sync_stream(stream);
   uint64_t fused = counters().vk_compute_dispatches.load() - before;
 
+  // Composed is 2 dispatches: the residual add already rides the
+  // group's add epilogue, so the baseline is group + standalone norm.
   if (fold_admits) {
-    CHECK_EQ(per_node, 3);
+    CHECK_EQ(per_node, 2);
     CHECK_EQ(fused, 1);
   } else {
     CHECK_EQ(fused, per_node);
@@ -3896,6 +4300,39 @@ TEST_CASE("sdpa online rope ignores disabled split overrides with SDPA_ONLINE un
     }
   }
   omarchy::env_note_eval();
+}
+
+// Inkling-2 decode: the relative-attention logits node [1, H, 1, keys]
+// grows its key axis by one each token. The plan key masks that axis
+// (as it does for the KV slice) so steady-state decode hits the cached
+// fold plan instead of replanning every step; every other axis still
+// changes the key.
+TEST_CASE("fold plan key masks the inkling rel-logits key axis") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto logits = [&](int heads, int num_keys) {
+    array rel = zeros({1, heads, 16}, bfloat16, stream);
+    array proj = zeros({16, 1024}, bfloat16, stream);
+    return fast::inkling_rel_logits_mask(
+        rel, proj, num_keys - 1, num_keys, 0, num_keys, 0, false, stream);
+  };
+  array a = logits(24, 7);
+  if (!a.has_primitive() ||
+      typeid(a.primitive()) != typeid(fast::InklingRelLogitsMask)) {
+    return; // fallback graph on this device; nothing to mask
+  }
+  array b = logits(24, 8);
+  array c = logits(16, 7);
+  CHECK_EQ(a.shape(3), 7);
+  CHECK_EQ(b.shape(3), 8);
+  CHECK_EQ(
+      omarchy::compute_fold_plan_key({a}),
+      omarchy::compute_fold_plan_key({b}));
+  CHECK_NE(
+      omarchy::compute_fold_plan_key({a}),
+      omarchy::compute_fold_plan_key({c}));
 }
 
 TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches") {

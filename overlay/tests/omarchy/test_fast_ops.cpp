@@ -3267,6 +3267,47 @@ TEST_CASE("fused rope vector offsets match per-row scalar calls") {
   }
 }
 
+// mlx_lm batched decode updates each cache offset as `offset += n`,
+// which keeps a live primitive on the vector passed to rope at every
+// layer. The trig gate still has to bound max(|offset|); it now settles
+// the offset and reduces it on the host behind the same synchronize, so
+// a lazy offset adds only its own materialization dispatch instead of
+// the abs+max+astype bound chain it used to pay per call.
+TEST_CASE("fused rope lazy vector offsets bound on the host") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  unsetenv("MLX_OMARCHY_ROPE_VECTOR_OFFSET");
+  const std::vector<int32_t> offsets{3, 9, 0, 250};
+  const array offset_vec = array(offsets.begin(), Shape{4}, int32);
+  auto dispatches = [&](const std::function<array()>& fn) {
+    omarchy::get_command_encoder(stream).synchronize();
+    uint64_t before = omarchy::trace::counters().vk_compute_dispatches.load();
+    array out = fn();
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    return omarchy::trace::counters().vk_compute_dispatches.load() - before;
+  };
+  array x = astype(rope_input(Shape{4, 2, 3, 16}, 41), bfloat16, stream);
+  x.eval();
+  auto lazy_offset = [&] { return add(offset_vec, array(0, int32), stream); };
+  auto rope = [&](const array& off) {
+    return fast::rope(
+        x, 16, false, 10000.0f, 1.0f, off, std::nullopt, stream);
+  };
+  require_bit_equal(
+      rope(lazy_offset()),
+      rope(offset_vec),
+      stream,
+      "lazy vector offset rope output");
+  const uint64_t materialized = dispatches([&] { return rope(offset_vec); });
+  const uint64_t lazy = dispatches([&] { return rope(lazy_offset()); });
+  // Lazy pays only its own materialization: the bound is computed on the
+  // host, so no abs/max/astype chain shows up on the device.
+  CHECK_EQ(lazy, materialized + 1);
+}
+
 // The inverse/VJP path is FENCED to the composition (it failed
 // equivalence on 2026-09-03), so this asserts the fence routes
 // correctly: the gradient must equal the composed inverse rope of the

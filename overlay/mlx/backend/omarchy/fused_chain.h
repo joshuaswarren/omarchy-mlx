@@ -42,7 +42,7 @@ class FusedChain {
  public:
   // gate_enabled carries the fused-chain decision, read once per tape
   // evaluation; false makes every try_add refuse and preserves the per-node path.
-  explicit FusedChain(bool gate_enabled);
+  explicit FusedChain(bool gate_enabled, bool materialize_intermediates = true);
   ~FusedChain();
 
   FusedChain(const FusedChain&) = delete;
@@ -71,7 +71,8 @@ class FusedChain {
   bool try_add(
       const array& node,
       const std::vector<array>& inputs,
-      bool is_tape_output);
+      bool is_tape_output,
+      bool allow_sibling = false);
 
   // Dispatches the accumulated chain (1 or more nodes) as one fused
   // kernel. Returns the fused output as an evaluated, graph-free array

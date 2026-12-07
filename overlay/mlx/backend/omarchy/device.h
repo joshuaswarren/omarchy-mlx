@@ -148,6 +148,11 @@ struct CapabilityReport {
   // route requires both the supported bit and the device enable.
   bool vulkan_memory_model{false};
   bool shader_float16{false};
+  // VkPhysicalDeviceVulkan12Features::shaderSubgroupExtendedTypes:
+  // subgroup ops on float16_t need it. The FastAddRmsNormF16Sg kernel
+  // self-shuffles the rounded residual to defeat the backend's
+  // f2f32(f2f16(x)) -> x fold.
+  bool shader_subgroup_extended_types{false};
   bool shader_int8{false};
   bool shader_int16{false};
   bool shader_int64{false};
@@ -929,11 +934,13 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // 5/5 wins) and +11.38% at ctx=2048 stacked (144.17 -> 160.57 tok/s, 5/5 wins).
 // Measured on Apple M1 (G13G B1) Qwen3.8-2B (DEFER_TOKENS=0, bit-exact IDs
 // 4784df039da0): +3.31% solo at ctx=512 (42.13 -> 43.52 tok/s, 3/3 rounds).
-// Default on G14C, G13G, and G16G equal-head (hk == hv); MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13G, G13C, and G16G equal-head (hk == hv); MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
           device_name.find("G13G") != std::string::npos ||
+          (device_name.find("G13C") != std::string::npos ||
+           device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos) &&
       hk == hv;
 }
@@ -942,9 +949,10 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
+// Default on G14C, G13G, G13C, G16G, and G16S; MLX_OMARCHY_GDN_COALESCED=0 disables.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
+      device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos;
@@ -985,11 +993,19 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1) Qwen3.5-9B-MLX-4bit ctx=512 (3-pair ABBA,
 // DEFER_TOKENS=0, identical greedy token IDs): +5.12% (53.71 -> 56.50 tok/s,
 // -0.919 ms/tok, 3/3 wins).
-// Default on G14C, G13C, G16G, and G16S for f32-A_log native GQA decode (hk != hv);
-// MLX_OMARCHY_GDN_DECODE_COALESCED=0 disables.
+// Measured on Apple M1 (G13G B1) Qwen3.5-9B-MLX-4bit ctx=512 (3-pair mirrored
+// ABBA): neutral on its own (~+0.7%, within pair noise); Sg32 vs Pf state
+// differs <=3e-8 f32 but greedy token IDs are identical over 65-token runs.
+// Enabling here is the prerequisite for gdn_conv_coalesced_f32a_default: the
+// fused conv+delta+norm Sg32 kernel is bit-exact against this Sg32 delta, not
+// against PfComposedGqa. G13G admission is f32-A_log only: the bf16 A_log
+// raw-gates route keeps its measured kernel until separately validated.
+// Default on G14C, G13G (f32 A_log), G13C, G13D, G16G, and G16S for native GQA
+// decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0 disables.
 inline bool gdn_decode_coalesced_default(
-    const std::string& device_name, int hk, int hv) {
+    const std::string& device_name, int hk, int hv, bool a_log_f32 = true) {
   return (device_name.find("G14C") != std::string::npos ||
+          (a_log_f32 && device_name.find("G13G") != std::string::npos) ||
           (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16S") != std::string::npos) &&
@@ -1689,26 +1705,52 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
   return 8;
 }
 
-// gather_qmm_sub.comp subgroup routes — affine (bits 4/2, group 64/128),
-// 3-bit (group 64), and mxfp4 (-DFP_MODE, group 32) — share one kernel
-// template: a 256-lane workgroup whose subgroup-uniform SSBO reads
-// (SCALE_WORD/BIAS_WORD) return 0 from lanes 128-255 on G18G (Apple M6;
-// mesa#737). The fp route's wrong output is measured (omarchy-mlx#655:
-// every output ~2^-125 low); the affine/q3 routes ride the same mechanism
-// and stay off with it. Measured wrong on m6, correct on M1 (jwm1) with
-// the same kernel dispatched. MLX_OMARCHY_GATHER_QMM_SUB=1 forces the
-// route on for bisection; =0 forces it off everywhere, as before. Pure.
-inline bool gather_qmm_sub_default_part(const std::string& device_name) {
+// gather_qmm_sub.comp subgroup routes — affine (bits 4/2, group 64/128)
+// and 3-bit (group 64) — share one kernel template: a 256-lane workgroup
+// whose subgroup-uniform SSBO reads (SCALE_WORD/BIAS_WORD) returned 0
+// from lanes 128-255 under the mesa#737 uniform-load defect. The defect
+// is gone on Borealis 26.3.0-devel git-6f9c4c547a (aurora post-#1688):
+// measured end-to-end on the M6, Qwen1.5-MoE-A2.7B 4-bit decode —
+// ~82 reps x 16 tokens, greedy ids identical to the scalar route
+// (tokhash c7861c6921639a4d), tg 1.4 -> ~20 tok/s; elementwise diff vs
+// the scalar kernel is reassociation-level (max rel ~6e-2 on |a|~1e2,
+// 0.2% of elements >1e-3, no zeros).
+// Borealis builds whose subgroup-uniform SSBO read is verified correct
+// on G18G (mesa#737 dead): measured on the post-#1688 aurora-wip build
+// only. Each new driver build re-verifies before its sha joins the set —
+// an unlisted or sha-less build keeps the scalar kernel (fails closed to
+// correct output, slower). driverInfo truncates the commit id to ten hex
+// chars (git-6f9c4c547a), so the match is a prefix on the reported sha.
+inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
+  return driver_sha.rfind("6f9c4c547a", 0) == 0;
+}
+// MLX_OMARCHY_GATHER_QMM_SUB=1 forces the route on for bisection;
+// =0 forces it off everywhere, as before. Pure.
+inline bool gather_qmm_sub_default_part(
+    const std::string& device_name,
+    const std::string& driver_sha) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (device_name.find("G18G") == std::string::npos) {
+    return true;
+  }
+  return gather_qmm_sub_driver_fixed(driver_sha);
+}
+// mxfp4/nvfp4/mxfp8 fp-mode subgroup gather decode (gather_qmm_sub.comp
+// -DFP_MODE): the fp route is the layout mesa#737 measured wrong
+// (omarchy-mlx#655: every output ~2^-125 low). The affine evidence does
+// not cover the fp window/scale read, so G18G keeps the scalar fp
+// kernels until an fp-layout measurement lands;
+// MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in. Pure.
+inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G18G") == std::string::npos;
-}
-// mxfp4 fp-mode subgroup gather decode (gather_qmm_sub.comp -DFP_MODE):
-// the route measured wrong in omarchy-mlx#655. Named alias of the shared
-// gate, kept for readability at the fp call site. Pure.
-inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
-  return gather_qmm_sub_default_part(device_name);
 }
 // Direct tiled sorted-expert FP prefill route (gather_qmm_tile_fp.comp):
 // measured +45.8% on Apple M5 Max (G17C, long512 prefill, index_count=6216)

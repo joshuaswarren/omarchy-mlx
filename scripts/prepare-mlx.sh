@@ -368,6 +368,18 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # sockets get keepalive plus larger kernel buffers for high-latency links.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-ring-peer-loss.patch"
+# Fused non-greedy categorical sampling (fast::CategoricalGumbelArgmax;
+# gumbel draw + add + argmax in one chunk kernel + ArgReduceCombine).
+# Last: its fast.* context lines span edits from the earlier fast.* patches.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-categorical.patch"
+
+# Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix). Last in the
+# series: written against the fully patched fast.h / fast.cpp /
+# fast_primitives.h / python/src/fast.cpp. The omarchy eval and the two
+# fused kernels live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-hc-residual-mix.patch"
 
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"

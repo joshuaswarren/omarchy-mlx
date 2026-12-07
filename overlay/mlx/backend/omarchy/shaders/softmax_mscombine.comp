@@ -1,0 +1,93 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Chunked long-row softmax, phase 2 of 3: one workgroup per row merges the
+// (chunk max, chunk sum-of-exp) pairs that logsumexp_chunk.comp wrote
+// (`matrix_n` pairs per row, at most 256) into the row's (max, sum) pair,
+// written as a float32 vec2. Softmax needs the two parts separately —
+// softmax_normalize.comp computes exp(x - m) / s — because folding them
+// into lse = m + log s first loses the sum entirely to float32 rounding
+// when m is large (a row of 1e9 constants gives lse == 1e9, so
+// exp(x - lse) would store 1 instead of 1/s).
+//
+// The merge matches logsumexp_combine.comp: m is the largest chunk
+// maximum over the nan-aware pairwise tree, s = sum(s_i * exp(m_i - m)).
+// A NaN chunk maximum gives NaN; a non-finite row maximum writes its
+// pair as-is and the normalize pass propagates NaN the way
+// softmax_suffix.comp does.
+//
+// Variants: float32 only — the buffer is an internal intermediate, never
+// a public output.
+#version 460
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Partials {
+  vec2 values[];
+} partial_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  vec2 values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float block_values[256];
+
+float nan_max(float a, float b) {
+  return isnan(a) ? a : (isnan(b) ? b : (b > a ? b : a));
+}
+
+void main() {
+  uint thread = gl_LocalInvocationID.x;
+  uint chunks = params.matrix_n;
+  uint row = gl_WorkGroupID.x;
+  vec2 pair = vec2(NEG_INF, 0.0);
+  if (thread < chunks) {
+    pair = partial_data.values[row * chunks + thread];
+  }
+  block_values[thread] = pair.x;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      block_values[thread] =
+          nan_max(block_values[thread], block_values[thread + stride]);
+    }
+    barrier();
+  }
+  float row_max = block_values[0];
+  barrier();
+  bool finite_max = !isinf(row_max) && !isnan(row_max);
+  float term = 0.0;
+  if (finite_max && !isinf(pair.x)) {
+    term = pair.y * exp(pair.x - row_max);
+  }
+  block_values[thread] = term;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      block_values[thread] += block_values[thread + stride];
+    }
+    barrier();
+  }
+  if (thread == 0u) {
+    output_data.values[row] = vec2(row_max, block_values[0]);
+  }
+}

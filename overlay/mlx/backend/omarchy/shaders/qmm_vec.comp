@@ -54,6 +54,9 @@
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef QMM_BATCH_F16XS
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 #define STORAGE_TYPE uint16_t
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
 uint16_t bf16_store(float value) {
@@ -139,13 +142,14 @@ uint16_t bf16_store(float value) {
 #error "QMM_VEC_OUTGATE builds on the bf16 subgroup multi or resnorm column"
 #endif
 #if defined(QMM_VEC_RESNORM) && !defined(QMM_VEC_TOKENS) && \
-    (!defined(USE_BF16) || !defined(USE_SUBGROUP) || \
+    ((!defined(USE_BF16) && !defined(USE_FP16)) || \
+     !defined(USE_SUBGROUP) || \
      !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI) || \
      defined(QMM_VEC_SWIGLU) || \
      defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS) || \
      defined(QMM_VEC_GREEDY) || \
      ROWS_PER_SLOT != 2 || SLOTS_PER_GROUP < 8)
-#error "QMM_VEC_RESNORM builds on bf16 subgroup Q4 word 2-row >=8-slot single weight"
+#error "QMM_VEC_RESNORM builds on bf16/f16 subgroup Q4 word 2-row >=8-slot single weight"
 #endif
 #if defined(QMM_VEC_SWIGLU) && \
     (!defined(USE_BF16) || !defined(USE_SUBGROUP) || \
@@ -189,7 +193,8 @@ uint16_t bf16_store(float value) {
 #define SLOTS_PER_GROUP 8
 #endif
 #if ROWS_PER_SLOT != 1 && !defined(QMM_VEC_TOKENS) && \
-    (!defined(USE_SUBGROUP) || !(defined(USE_FP16) || defined(USE_BF16)))
+    (!defined(USE_SUBGROUP) || \
+     !(defined(USE_FP16) || defined(USE_BF16) || defined(QMM_BATCH_F32)))
 #error "ROWS_PER_SLOT > 1 needs USE_SUBGROUP and a packed x view"
 #endif
 #if defined(QMM_VEC_TOKENS) && \
@@ -197,9 +202,10 @@ uint16_t bf16_store(float value) {
 #error "QMM_VEC_TOKENS builds on the bf16 packed-x multi column"
 #endif
 #if defined(QMM_VEC_BATCH) && \
-    (ROWS_PER_SLOT != 2 || !defined(USE_BF16) || !defined(QMM_VEC_Q4_WORD) || \
-     defined(QMM_VEC_MULTI))
-#error "QMM_VEC_BATCH builds on the bf16 packed-x single-weight column"
+    (ROWS_PER_SLOT != 2 || \
+     !(defined(USE_BF16) || defined(QMM_BATCH_F32)) || \
+     !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI))
+#error "QMM_VEC_BATCH builds on the bf16 packed-x or f32 scalar-x single-weight column"
 #endif
 #if defined(QMM_VEC_ROWS) && \
     (ROWS_PER_SLOT != 2 || !defined(USE_BF16) || !defined(QMM_VEC_Q4_WORD) || \
@@ -519,6 +525,13 @@ layout(set = 0, binding = 8, std430) writeonly buffer NormOutput {
 layout(set = 0, binding = 9, std430) coherent buffer Ticket {
   uint done;
 } ticket;
+#if (defined(QMM_RESNORM_VEC4) || defined(QMM_RESNORM_VEC) || \
+     defined(QMM_RESNORM_PACK32) || defined(QMM_RESNORM_D2048) || \
+     defined(QMM_RESNORM_D4096) || defined(QMM_RESNORM_D4096_512T) || \
+     defined(QMM_RESNORM_D2560_S10) || defined(QMM_RESNORM_VEC_REG_V4)) && \
+    defined(USE_FP16)
+#error "packed/vec resnorm epilogue paths are bf16-only (f16 uses the generic path)"
+#endif
 #if defined(QMM_RESNORM_VEC4) && !defined(QMM_VEC_OUTGATE)
 // 128-bit uvec4 aliases (8 bf16 elements/lane) for coalesced RMSNorm epilogue
 // on row_length == 2048 or 4096. Host binds the exact same backing buffers as
@@ -2735,7 +2748,11 @@ void main() {
 }
 #endif
 #elif defined(QMM_VEC_RESNORM)
+#if defined(USE_FP16)
+#define ROUND_STORAGE(f) omarchy_round_f16(f)
+#else
 #define ROUND_STORAGE(f) LOAD_VALUE(bf16_store(f))
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
@@ -2820,7 +2837,8 @@ void main() {
   precise float reg_sq = 0.0;
   uint n_reads = row_length / 256u;
   bool reg_path =
-      (row_length == 2048u || row_length == 2560u || row_length == 4096u);
+      (row_length == 2048u || row_length == 2560u || row_length == 4096u) &&
+      (params.flags & 0x4000000u) == 0u;
 #if defined(QMM_RESNORM_D2048) && defined(QMM_RESNORM_D4096)
 #error "QMM_RESNORM_D2048 and QMM_RESNORM_D4096 are mutually exclusive"
 #endif
@@ -4316,6 +4334,7 @@ if (stage == 10u) {
 // (verify-time slices), and 0 falls back to the packed row width.
 #define X_ROW_STRIDE \
     (params.in_strides[0] == 0u ? params.matrix_k : params.in_strides[0])
+#if defined(USE_FP16) || defined(USE_BF16)
 #define Q4_B2_ROW_2W(BT, A0, A1) { \
   uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
   precise float dot0 = 0.0; \
@@ -4345,7 +4364,45 @@ if (stage == 10u) {
   (A0) += fma(scale0, dot0, bias_term0); \
   (A1) += fma(scale1, dot1, bias_term1); \
 }
+#else
+// f32 x has no packed view: input_x.values is a float array and
+// Q4_QUAD_LOAD(base, unused) reads four scalars at an element base, so the
+// quad calls carry the element bases the packed build's xa.x..xw cover. Same
+// values, same order - each row stays bit-identical to the f32 single-row
+// chain.
+#define Q4_B2_ROW_2W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uint xb_ = x_row + w * 8u; \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xb_, 0u) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xb_ + 4u, 0u) \
+  Q4_B2_QUAD_NIB4(nb0_lo, nb1_lo, xb_ + 8u, 0u) \
+  Q4_B2_QUAD_NIB4(nb0_hi, nb1_hi, xb_ + 12u, 0u) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_ROW_1W(BT, A0, A1) { \
+  uint x_row = params.lhs_offset + (BT) * X_ROW_STRIDE; \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uint xb_ = x_row + w * 8u; \
+  Q4_B2_QUAD_NIB4(na0_lo, na1_lo, xb_, 0u) \
+  Q4_B2_QUAD_NIB4(na0_hi, na1_hi, xb_ + 4u, 0u) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#endif
 #ifdef QMM_BATCH_XSTAGE
+#if !defined(USE_BF16)
+#error "QMM_BATCH_XSTAGE stages packed-bf16 x quads; bf16 builds only"
+#endif
 // Shared-staged x window (MLX_OMARCHY_QMV_B8_XSTAGE): every slot in the
 // 256-lane workgroup walks the same 64-weight-word window of the same
 // QMM_VEC_BATCH x rows, so the plain loop reads each x quad
@@ -4383,6 +4440,77 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
     if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
       s_xstage[xb][sx_t][sx_j] = OUTGATE_XWORDS( \
           params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
+    } \
+  } \
+}
+#endif
+#ifdef QMM_BATCH_F16XS
+#if !defined(USE_BF16)
+#error "QMM_BATCH_F16XS converts packed-bf16 x quads to f16 in shared; bf16 builds only"
+#endif
+// f16x2 staged-convert variant (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where
+// caps.shader_float16, =0 kills): same double-buffered shared staging as
+// QMM_BATCH_XSTAGE, but the stage converts each bf16 pair to f16x2 in flight
+// (amortized over all SLOTS_PER_GROUP slots) and each row's quad runs f16x2
+// fma chains - 2 MACs per scalar instr on AGX - with the nibble operands
+// packed once per iteration, shared by all QMM_VEC_BATCH rows. Per-iteration
+// row work drops ~600 -> ~340 scalar ops; ~16% off Batch8R2S8BF16 at K=2560
+// N=9728 (168us vs 202us chained-eval). NOT bit-identical to the serial
+// chain: f16 rounds x products and the input_sum halves; the f32 widen per
+// row-window and the f32 scale/bias epilogue keep the drift inside bf16-out
+// rounding for typical decode magnitudes (accuracy pinned vs the serial
+// per-row chain in omarchy_qmv_batch_tests).
+shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
+#define Q4_B2_NPACK(NV, V) \
+  f16vec2 NV ## 01 = f16vec2(float16_t((V).x), float16_t((V).y)); \
+  f16vec2 NV ## 23 = f16vec2(float16_t((V).z), float16_t((V).w));
+#define Q4_B2_QUAD_F16X(N0A, N0B, N1A, N1B, A, B) { \
+  f16vec2 x01 = unpackFloat2x16(A); \
+  f16vec2 x23 = unpackFloat2x16(B); \
+  input_sum += (float(x01.x) + float(x01.y)) + (float(x23.x) + float(x23.y)); \
+  f16vec2 d0 = fma(x23, (N0B), x01 * (N0A)); \
+  f16vec2 d1 = fma(x23, (N1B), x01 * (N1A)); \
+  dot0 += float(d0.x) + float(d0.y); \
+  dot1 += float(d1.x) + float(d1.y); \
+}
+#define Q4_B2_ROW_2W_XS(BT, A0, A1) { \
+  precise float dot0 = 0.0; \
+  precise float dot1 = 0.0; \
+  precise float input_sum = 0.0; \
+  uvec4 xa = s_xstage[xs_buf][BT][lane_in_slot * 2u]; \
+  uvec4 xb = s_xstage[xs_buf][BT][lane_in_slot * 2u + 1u]; \
+  Q4_B2_QUAD_F16X(na0lo_01, na0lo_23, na1lo_01, na1lo_23, xa.x, xa.y) \
+  Q4_B2_QUAD_F16X(na0hi_01, na0hi_23, na1hi_01, na1hi_23, xa.z, xa.w) \
+  Q4_B2_QUAD_F16X(nb0lo_01, nb0lo_23, nb1lo_01, nb1lo_23, xb.x, xb.y) \
+  Q4_B2_QUAD_F16X(nb0hi_01, nb0hi_23, nb1hi_01, nb1hi_23, xb.z, xb.w) \
+  precise float bias_term0 = input_sum * bias0; \
+  precise float bias_term1 = input_sum * bias1; \
+  (A0) += fma(scale0, dot0, bias_term0); \
+  (A1) += fma(scale1, dot1, bias_term1); \
+}
+#define Q4_B2_STAGE_X(w0, xb) { \
+  for (uint sx_e = 0u; sx_e < 2u; ++sx_e) { \
+    uint sx_idx = lane * 2u + sx_e; \
+    uint sx_t = sx_idx / 64u; \
+    uint sx_j = sx_idx - sx_t * 64u; \
+    uint sx_w = (w0) + sx_j; \
+    if (sx_t < uint(QMM_VEC_BATCH) && sx_w < words_per_row) { \
+      uvec4 xs4 = OUTGATE_XWORDS( \
+          params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
+      uvec4 xh; \
+      xh.x = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.x & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.x & 0xFFFF0000u))); \
+      xh.y = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.y & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.y & 0xFFFF0000u))); \
+      xh.z = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.z & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.z & 0xFFFF0000u))); \
+      xh.w = packHalf2x16(vec2( \
+          uintBitsToFloat((xs4.w & 0xFFFFu) << 16u), \
+          uintBitsToFloat(xs4.w & 0xFFFF0000u))); \
+      s_xstage[xb][sx_t][sx_j] = xh; \
     } \
   } \
 }
@@ -4433,7 +4561,7 @@ void main() {
 #if QMM_VEC_BATCH >= 8
   precise float a7_0 = 0.0, a7_1 = 0.0;
 #endif
-#if defined(QMM_BATCH_XSTAGE)
+#if defined(QMM_BATCH_XSTAGE) || defined(QMM_BATCH_F16XS)
   {
     // Offsets are pure arithmetic (loads stay guarded), so they can live
     // outside column_active. The stage and its barriers MUST be outside
@@ -4472,6 +4600,12 @@ void main() {
           vec4 na1_hi = Q4_NIB4(wa1 >> 16u);
           vec4 nb1_lo = Q4_NIB4(wb1);
           vec4 nb1_hi = Q4_NIB4(wb1 >> 16u);
+#ifdef QMM_BATCH_F16XS
+          Q4_B2_NPACK(na0lo_, na0_lo) Q4_B2_NPACK(na0hi_, na0_hi)
+          Q4_B2_NPACK(nb0lo_, nb0_lo) Q4_B2_NPACK(nb0hi_, nb0_hi)
+          Q4_B2_NPACK(na1lo_, na1_lo) Q4_B2_NPACK(na1hi_, na1_hi)
+          Q4_B2_NPACK(nb1lo_, nb1_lo) Q4_B2_NPACK(nb1hi_, nb1_hi)
+#endif
           uint g = w / 8u;
           float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
           float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);

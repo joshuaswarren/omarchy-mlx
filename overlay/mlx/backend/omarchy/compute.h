@@ -192,6 +192,7 @@ enum class ComputeKernel : uint16_t {
   SearchSortedBF16,
   SearchSortedI32,
   SearchSortedU32,
+  SearchSortedI64,
   ReduceGeneralF32,
   ReduceGeneralF16,
   ReduceGeneralBF16,
@@ -1544,6 +1545,7 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmat16BF16M128,
   QmmPrefillCoopmat16BF16M128K32,
   QmmPrefillCoopmat16BF16M128K64,
+  QmmPrefillCoopmat16BF16M128K32N64,
   // Coherent-KV reads twins of the online-rope decode kernels
   // (-DSDPA_COHERENT_KV): the ValueCache binding compiles
   // `coherent readonly`, healing the G13G writeonly-store -> readonly-load
@@ -2096,6 +2098,26 @@ enum class ComputeKernel : uint16_t {
   // memory, one barrier per window; bit-identical output). Env-gated
   // (MLX_OMARCHY_QMV_B8_XSTAGE). Appended before Count.
   QmmVecQ4WordSubgroupBatch8R2S8XsBF16,
+  // f16x2 staged-convert twin of the batch-8 R2S8 2W decode GEMV
+  // (MLX_OMARCHY_QMV_B8_F16XS, opt-in via =1 where caps.shader_float16):
+  // bf16 x quads convert to f16x2 in the shared stage; row dots run
+  // f16x2 fma chains. Accuracy-verified vs the serial chain, not bit-
+  // identical. Appended before Count.
+  QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16,
+  // f32 twins of the bf16 batch-shared GEMV family (QMM_BATCH_F32 builds):
+  // scalar f32 x reads, each row bit-identical to QmmVecQ4WordSubgroupF32.
+  QmmVecQ4WordSubgroupBatch4F32,
+  QmmVecQ4WordSubgroupBatch4W1F32,
+  QmmVecQ4WordSubgroupBatch8F32,
+  QmmVecQ4WordSubgroupBatch8W1F32,
+  QmmVecQ4WordSubgroupBatch5R2S8F32,
+  QmmVecQ4WordSubgroupBatch5R2S8W1F32,
+  QmmVecQ4WordSubgroupBatch6R2S8F32,
+  QmmVecQ4WordSubgroupBatch6R2S8W1F32,
+  QmmVecQ4WordSubgroupBatch7R2S8F32,
+  QmmVecQ4WordSubgroupBatch7R2S8W1F32,
+  QmmVecQ4WordSubgroupBatch8R2S8F32,
+  QmmVecQ4WordSubgroupBatch8R2S8W1F32,
   // Shared-KV 256-thread (64 Q rows, 24-key tiles) causal flash prefill with
   // register-resident Q/softmax and bf16 P*V (handles aligned and ragged k_len).
   SdpaCausalFlashCoopmatBF16Steel,
@@ -2139,12 +2161,43 @@ enum class ComputeKernel : uint16_t {
   // Bit-identical to ArgSortMergeU32/I32; appended before Count.
   ArgSortRadixU32,
   ArgSortRadixI32,
+  // Same kernel on float keys (order-preserving map, -0->+0, NaN last):
+  // extends the radix route to vocab-wide float rows. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  ArgSortRadixF32,
+  ArgSortRadixF16,
+  ArgSortRadixBF16,
+  ArgSortRadixWideF32,
+  ArgSortRadixWideF16,
+  ArgSortRadixWideBF16,
 
 
   QmmPrefillCoopmatBF16Xbf16FullN,
   QmmPrefillCoopmatM16BF16Xbf16FullN,
   QmmPrefillCoopmatBF16Xbf16FullNQ4G32,
   QmmPrefillCoopmatM16BF16Xbf16FullNQ4G32,
+  // Staged-x twins of the 64/128-row LdsPad FullN G4 family (the
+  // CastBF16F32-eliminating route for large-M prefill): exact
+  // bf16->f32 widen into x_s, bit-identical k chain. SG8 ships K32
+  // only (a 128x64 x_s alone would fill the 32 KiB shared budget).
+  QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPad,
+  QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK32,
+  QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK64,
+  QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad,
+  QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32,
+  QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32,
+  QmmPrefillCoopmatBF16Xbf16FullNQ8G64,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ8G64,
+  QmmPrefillCoopmatBF16Xbf16FullNQ8G32,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ8G32,
+  QmmPrefillCoopmatBF16Xbf16FullNQ8G128,
+  QmmPrefillCoopmatM16BF16Xbf16FullNQ8G128,
+  QmmPrefillCoopmatBF16Xbf16Q8G64,
+  QmmPrefillCoopmatM16BF16Xbf16Q8G64,
+  QmmPrefillCoopmatBF16Xbf16Q8G32,
+  QmmPrefillCoopmatM16BF16Xbf16Q8G32,
+  QmmPrefillCoopmatBF16Xbf16Q8G128,
+  QmmPrefillCoopmatM16BF16Xbf16Q8G128,
   // MXFP4 (group-32 e8m0) port of the 1-row/lane NVFP4 gather GEMV lanes
   // kernels (shaders/gather_qmm_mxfp4_lanes.comp): 8 or 16 lanes per output
   // row, zero shared memory, zero barriers, loop-invariant scale byte select.
@@ -2266,6 +2319,111 @@ enum class ComputeKernel : uint16_t {
   FastSoftmaxF32Sg,
   FastSoftmaxF16Sg,
   FastSoftmaxBF16Sg,
+  // Fused categorical sampler phase 1
+  // (shaders/categorical_gumbel_chunk.comp): per-chunk argmax partials
+  // over gumbel(key) + logits, merged by the ArgReduceCombine kernel.
+  // Appended before Count.
+  CategoricalGumbelChunkF32,
+  CategoricalGumbelChunkF16,
+  CategoricalGumbelChunkBF16,
+  // Elementwise exp(x - m) / s normalize pass for the chunked long-row
+  // softmax (softmax_normalize.comp): reuses LogSumExpChunk* for phase 1
+  // and SoftmaxMsCombineF32 (softmax_mscombine.comp, a vec2 (max, sum)
+  // merge) for phase 2, so only the grid-parallel tail is per-dtype.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  SoftmaxNormalizeF32,
+  SoftmaxNormalizeF16,
+  SoftmaxNormalizeBF16,
+  SoftmaxMsCombineF32,
+  // SdpaOutgate epilogue twins of the one-pass bf16 native decode arm
+  // (sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_OUTGATE): the kernel
+  // writes x*sigmoid(gate) straight into the claimed Multiply tail,
+  // deleting the CopyGeneral+Sigmoid+Multiply tail dispatches on
+  // devices the online-rope/split arms exclude (G13G, omarchy-mlx#1365)
+  // and on any native-arm call a fused arm declined.
+  SdpaDecodeNativeOutgateBF16,
+  SdpaDecodeNativeOutgateBF16Hd32,
+  SdpaDecodeNativeOutgateBF16Hd96,
+  SdpaDecodeNativeOutgateBF16Hd128,
+  SdpaDecodeNativeOutgateBF16Hd160,
+  SdpaDecodeNativeOutgateBF16Hd192,
+  SdpaDecodeNativeOutgateBF16Hd224,
+  SdpaDecodeNativeOutgateBF16Hd256,
+  // Index-tracking row Min/Max (reduce_row_extreme.comp): the
+  // (value, index) pair reproduces the serial latest-index tie rule.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  ReduceRowExtremeF32,
+  ReduceRowExtremeF16,
+  ReduceRowExtremeBF16,
+  // Zero-barrier subgroup-32 LayerNorm over the last axis
+  // (shaders/fast_layer_norm_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): mirrors fast_norm.comp's 256-thread sum/sumsq trees with
+  // 8 virtual lanes per physical lane, fused into one input pass.
+  // Appended before Count.
+  FastLayerNormF32Sg,
+  FastLayerNormF16Sg,
+  FastLayerNormBF16Sg,
+
+  // Zero-barrier f16 RMSNorm for any row_length
+  // (shaders/fast_rms_norm_f16_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): mirrors the FastRmsNormF16 / FastTrioNormF16 256-thread
+  // shared-memory tree with 8 virtual lanes per physical lane. Appended
+  // before Count.
+  FastRmsNormF16Sg,
+
+  // Zero-barrier subgroup-32 float32 RMSNorm over the last axis
+  // (shaders/fast_rms_norm_f32_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): mirrors fast_norm.comp's 256-thread sumsq tree with
+  // 8 virtual lanes per physical lane. Appended before Count.
+  FastRmsNormF32Sg,
+
+  // Fused residual Add + RMSNorm (float32), zero-barrier subgroup-32
+  // (shaders/fast_add_rms_norm_f32_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): h = x + r stored to res_out, norm computed on h with
+  // the FastRmsNormF32Sg tree — bit-identical to the composed
+  // BinaryVec(Add) -> FastRmsNormF32 sequence. Appended before Count.
+  FastAddRmsNormF32Sg,
+
+  // Zero-barrier fused residual Add + f16 RMSNorm
+  // (shaders/fast_add_rms_norm_f16_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): the BinaryVecF16 residual add folded into the
+  // FastRmsNormF16Sg pass, one dispatch replacing the composed pair.
+  // Bit-identical to the pair it replaces. Appended before Count.
+  FastAddRmsNormF16Sg,
+
+  // Zero-barrier fused residual Add + bf16 RMSNorm
+  // (shaders/fast_add_rms_norm_bf16_sg.comp, 4x subgroup-32, 4 rows per
+  // workgroup): the BinaryVecBF16 residual add folded into the
+  // FastRmsNormBF16Sg pass, one dispatch replacing the composed pair.
+  // Bit-identical to the pair it replaces. Appended before Count.
+  FastAddRmsNormBF16Sg,
+
+  // Fused residual Add + LayerNorm (float32), zero-barrier subgroup-32
+  // (shaders/fast_add_layer_norm_f32_sg.comp, 4x subgroup-32, 4 rows
+  // per workgroup): h = x + r stored to res_out, LayerNorm computed on
+  // h with the FastLayerNormF32Sg sum/sumsq trees — bit-identical to
+  // the composed BinaryVec(Add) -> FastLayerNormF32 sequence. Appended
+  // before Count.
+  FastAddLayerNormF32Sg,
+
+  // Fused Qwen4 hyper-connection mixer pair (HcResidualMix):
+  // HcMixDownGateBF16 (shaders/hc_mix_down_gate.comp, 256 lanes) folds the
+  // group RMSNorm + Q8-g64 affine GEMV + silu/sigmoid gate epilogue into
+  // one dispatch writing normed/u/inject; HcMixUpCombineBF16
+  // (shaders/hc_mix_up_combine.comp, 256 lanes) folds the second Q8-g64
+  // GEMV + sigmoid*normed mean combine into one dispatch writing mixed.
+  // Appended before Count.
+  HcMixDownGateBF16,
+  HcMixUpCombineBF16,
+  // F16 residual+norm epilogue (shaders/qmm_vec.comp -DUSE_FP16
+  // -DQMM_VEC_RESNORM, 8-slot 256-thread single-weight column, W1 loads):
+  // single-weight Q4 word GEMV + residual Add epilogue + last-workgroup
+  // RMSNorm over Sum0. W1 keeps the strided per-lane word chain the f16
+  // word/multi kernels use (W2's adjacent-pair assignment would change
+  // lane partials); the norm mirrors fast_norm.comp's 256-thread shared
+  // tree (FastRmsNormF16 / FastTrioNormF16) under flag bit 26. Packed
+  // vec/vec4 epilogue paths stay bf16-only. Appended before Count.
+  QmmVecQ4ResNormF16R2S8,
   Count,
 };
 
@@ -2440,5 +2598,12 @@ class ComputeRuntime {
   std::unordered_map<VkPipeline, BindingAccess> access_;
   std::mutex mutex_;
 };
+
+
+// Required requiredSubgroupSize pin (workgroup lanes) a kernel was built
+// for, or 0 when the kernel is subgroup-width agnostic. The CMAT16 tile
+// builds assume 32-lane subgroups; every tile twin must appear here so
+// pipeline creation pins the width on native-wave64 drivers.
+uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel);
 
 } // namespace mlx::core::omarchy

@@ -446,6 +446,18 @@ python3 "$ROOT/scripts/patch-mlx-lm-gdn-raw-repeat.py" "$VENV"
 # or the C ABI symbol composes the old path, so applying it everywhere is safe. Apply it
 # after the conv, norm and raw-gates patches above. MLX_OMARCHY_GDN_CONV_DELTA=0 turns it off.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen35-gdn-conv-delta.py" "$VENV"
+# Qwen4-35B hyper-connection mixers (qwen4_exp/layers.py): the GatedResidual
+# chain (group RMSNorm + two Q8-g64 mixer GEMVs + silu/sigmoid combine) runs as
+# two fused dispatches through mx.fast.hc_residual_mix. Decode geometry only;
+# every other shape/dtype keeps the composed ops, and a wheel without the op
+# or an mlx-lm without qwen4_exp is a no-op. Kill switch MLX_OMARCHY_HC_MIX=0.
+python3 "$ROOT/scripts/patch-mlx-lm-qwen4-hc-mix.py" "$VENV"
+# Qwen4-35B MoE expert combine (qwen4_exp/layers.py): the per-layer
+# (experts * weights).sum(-2).astype chain runs as one fused dispatch
+# through mx.fast.inkling_moe_combine, bit-identical to the composed ops.
+# Wheels without the op or mlx-lm without qwen4_exp are a no-op. Kill
+# switch MLX_OMARCHY_MOE_COMBINE=0.
+python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
 # Qwen3-Next dense MLP, single-token rows: write silu(gate) * up as raw ops so
 # the backend's GEMV store-epilogue fold fires (32 fewer dispatches per
 # Qwen3.5-9B decode token). Same operands and bf16 rounding as the compiled

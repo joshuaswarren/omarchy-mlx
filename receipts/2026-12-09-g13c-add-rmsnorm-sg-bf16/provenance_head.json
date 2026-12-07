@@ -1,0 +1,9 @@
+{
+  "dist": "mlx-omarchy",
+  "verified": "no-metadata",
+  "mismatch": "no mlx-omarchy distribution metadata: mlx appears to be a source install, so installed-binary provenance cannot be checked here. Record the source commit instead.",
+  "files": [],
+  "dist_version": null,
+  "mx_version": "0.32.4.dev202612061027+0c84ae703",
+  "version_match": null
+}

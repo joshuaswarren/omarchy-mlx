@@ -1,0 +1,15 @@
+=== DEFER_COMMIT=0 (baseline) ===
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.1
+PASS1 TTFT_s=106.23 prompt_tps=4.8 gen_tps=7.5 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=4.32 prompt_tps=118.4 gen_tps=6.1 gen_tokens=64 peak_mem_GB=17.68
+=== DEFER_COMMIT=1 ===
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.3
+PASS1 TTFT_s=110.07 prompt_tps=4.7 gen_tps=7.4 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=3.97 prompt_tps=129.1 gen_tps=6.9 gen_tokens=64 peak_mem_GB=17.68
+=== DEFER_COMMIT=1 + BATCH_WORK=4096 ===
+[omarchy] warning: the GPU heap is 50217172992 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+LOADED bound_global_scale=40 load_s=0.2
+PASS1 TTFT_s=87.63 prompt_tps=5.8 gen_tps=9.0 gen_tokens=16 peak_mem_GB=17.38
+PASS2 TTFT_s=3.51 prompt_tps=145.9 gen_tps=8.6 gen_tokens=64 peak_mem_GB=17.68

@@ -172,6 +172,9 @@ omarchy_shader(argreduce_chunk_f32 shaders/argreduce_chunk.comp)
 omarchy_shader(argreduce_chunk_f16 shaders/argreduce_chunk.comp -DUSE_FP16=1)
 omarchy_shader(argreduce_chunk_bf16 shaders/argreduce_chunk.comp -DUSE_BF16=1)
 omarchy_shader(argreduce_combine shaders/argreduce_combine.comp)
+omarchy_shader(categorical_gumbel_chunk_f32 shaders/categorical_gumbel_chunk.comp)
+omarchy_shader(categorical_gumbel_chunk_f16 shaders/categorical_gumbel_chunk.comp -DUSE_FP16=1)
+omarchy_shader(categorical_gumbel_chunk_bf16 shaders/categorical_gumbel_chunk.comp -DUSE_BF16=1)
 omarchy_shader(logsumexp_chunk_f32 shaders/logsumexp_chunk.comp)
 omarchy_shader(logsumexp_chunk_f16 shaders/logsumexp_chunk.comp -DUSE_FP16=1)
 omarchy_shader(logsumexp_chunk_bf16 shaders/logsumexp_chunk.comp -DUSE_BF16=1)
@@ -202,6 +205,10 @@ omarchy_shader(fill_bf16 shaders/fill.comp -DUSE_BF16=1)
 omarchy_shader(softmax_f32 shaders/softmax_suffix.comp)
 omarchy_shader(softmax_f16 shaders/softmax_suffix.comp -DUSE_FP16=1)
 omarchy_shader(softmax_bf16 shaders/softmax_suffix.comp -DUSE_BF16=1)
+omarchy_shader(softmax_normalize_f32 shaders/softmax_normalize.comp)
+omarchy_shader(softmax_normalize_f16 shaders/softmax_normalize.comp -DUSE_FP16=1)
+omarchy_shader(softmax_normalize_bf16 shaders/softmax_normalize.comp -DUSE_BF16=1)
+omarchy_shader(softmax_mscombine_f32 shaders/softmax_mscombine.comp)
 omarchy_shader(fast_softmax_f32_sg shaders/fast_softmax_sg.comp)
 omarchy_shader(fast_softmax_f16_sg shaders/fast_softmax_sg.comp -DUSE_FP16=1)
 omarchy_shader(fast_softmax_bf16_sg shaders/fast_softmax_sg.comp -DUSE_BF16=1)
@@ -330,6 +337,13 @@ omarchy_shader(argsort_merge_i32 shaders/sort_merge.comp -DUSE_I32=1 -DARGSORT=1
 omarchy_shader(argsort_merge_u32 shaders/sort_merge.comp -DUSE_U32=1 -DARGSORT=1)
 omarchy_shader(argsort_radix_i32 shaders/argsort_radix.comp -DUSE_I32=1)
 omarchy_shader(argsort_radix_u32 shaders/argsort_radix.comp -DUSE_U32=1)
+omarchy_shader(argsort_radix_f32 shaders/argsort_radix.comp -DUSE_F32=1)
+omarchy_shader(argsort_radix_f16 shaders/argsort_radix.comp -DUSE_FP16=1)
+omarchy_shader(argsort_radix_bf16 shaders/argsort_radix.comp -DUSE_BF16=1)
+omarchy_shader(argsort_radix_wide_f32 shaders/argsort_radix_wide.comp -DUSE_F32=1)
+omarchy_shader(argsort_radix_wide_f16 shaders/argsort_radix_wide.comp -DUSE_FP16=1)
+omarchy_shader(argsort_radix_wide_bf16 shaders/argsort_radix_wide.comp -DUSE_BF16=1)
+omarchy_shader(searchsorted_i64 shaders/searchsorted_suffix.comp -DUSE_I64=1)
 omarchy_shader(elementwise_i32 shaders/int_elementwise.comp)
 omarchy_shader(elementwise_u32 shaders/int_elementwise.comp -DUSE_U32=1)
 omarchy_shader(elementwise_i8 shaders/int_elementwise.comp -DUSE_I8=1)
@@ -419,6 +433,22 @@ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1 shaders/qmm_vec.com
 # against one 2D weight, weight words read once per block.
 omarchy_shader(qmm_vec_q4_word_subgroup_batch4_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch4_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_1W_ONLY=1)
+# f32 batch-shared GEMV builds (QMM_BATCH_F32: scalar f32 x loads, same
+# per-row chain bit for bit as QmmVecQ4WordSubgroupF32). Mirror of the bf16
+# batch family minus the separate-file W2S4/LowReg/xstage variants, which
+# stay bf16-only.
+omarchy_shader(qmm_vec_q4_word_subgroup_batch4_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch4_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=4 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_BATCH=8 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_w1_f32 shaders/qmm_vec.comp -DQMM_BATCH_F32=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 omarchy_shader(qmm_vec_q4_batch2_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=2 -DSLOTS_PER_GROUP=4u)
 omarchy_shader(qmm_vec_q4_batch3_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=3 -DSLOTS_PER_GROUP=4u)
 omarchy_shader(qmm_vec_q4_batch4_w2_s4_bf16 shaders/qmm_vec_q4_batch_w2.comp -DBATCH_ROWS=4 -DSLOTS_PER_GROUP=4u)
@@ -449,6 +479,7 @@ omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_bf16 shaders/qmm_vec.comp -D
 omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_xs_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_XSTAGE=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_F16XS=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
 # Multi-row word decode kernel for 4-bit group 32, 8-bit group 64 and
 # 8-bit group 32 affine weights (QBITS/QGROUP in qmm_vec.comp); the
@@ -511,6 +542,7 @@ omarchy_shader(qmm_vec_q4_swiglu_bf16_r1s4w2_fast shaders/qmm_vec.comp -DUSE_BF1
 omarchy_shader(qmm_vec_q4_multi_outgate_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DQMM_VEC_MULTI=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQMM_VEC_OUTGATE=1)
 omarchy_shader(qmm_vec_q4_resnorm_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQMM_VEC_RESNORM=1)
 omarchy_shader(qmm_vec_q4_resnorm_bf16_r2s8w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_RESNORM=1 -DQMM_W2=1)
+omarchy_shader(qmm_vec_q4_resnorm_f16_r2s8 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_RESNORM=1)
 omarchy_shader(qmm_vec_q4_resnorm_vec4_bf16_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQMM_VEC_RESNORM=1 -DQMM_RESNORM_VEC4=1 -DQMM_W2=1)
 omarchy_shader(qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQMM_VEC_RESNORM=1 -DQMM_RESNORM_VEC4=1 -DQMM_W2=1 -DQMM_W2_UPFRONT=1 -DQMM_FAST_ONLY=1 -DQMM_RESNORM_EPI_HOIST=1 -DQMM_RESNORM_PACK32=1)
 omarchy_shader(qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast_d2048 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQMM_VEC_RESNORM=1 -DQMM_RESNORM_VEC4=1 -DQMM_W2=1 -DQMM_W2_UPFRONT=1 -DQMM_FAST_ONLY=1 -DQMM_RESNORM_EPI_HOIST=1 -DQMM_RESNORM_PACK32=1 -DQMM_RESNORM_D2048=1)
@@ -613,6 +645,14 @@ omarchy_shader(sdpa_prefill_flash_bf16_hd128 shaders/sdpa_prefill_flash.comp -DS
 omarchy_shader(sdpa_decode_native_bf16_hd160 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=160)
 omarchy_shader(sdpa_decode_native_bf16_hd192 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=192)
 omarchy_shader(sdpa_decode_native_bf16_hd224 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=224)
+omarchy_shader(sdpa_decode_native_outgate_bf16 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd32 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=32 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd96 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=96 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd128 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=128 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd160 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=160 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd192 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=192 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd224 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=224 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_outgate_bf16_hd256 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=256 -DSDPA_OUTGATE=1)
 omarchy_shader(sdpa_decode_native_f16_hd128 shaders/sdpa_decode_native.comp -DSDPA_DIM=128)
 omarchy_shader(sdpa_decode_native_p1_f16 shaders/sdpa_decode_native_p1.comp)
 omarchy_shader(sdpa_decode_native_p2_f16 shaders/sdpa_decode_native_p2.comp)
@@ -715,6 +755,8 @@ omarchy_shader(gated_delta_decode_conv_norm_bf16_sg32 shaders/gated_delta_decode
 omarchy_shader(gated_delta_decode_conv_norm_bf16_sg32_fast shaders/gated_delta_decode_conv_coalesced.comp -DGDN_SG32_FAST=1 -DGDN_POW2_TRIM=1)
 omarchy_shader(gated_delta_decode_conv_norm_split4_bf16_sg32_fast shaders/gated_delta_decode_conv_coalesced.comp -DGDN_SG32_FAST=1 -DGDN_POW2_TRIM=1 -DGDN_DVSPLIT4=1)
 omarchy_shader(gdn_norm_apply_bf16_sg32 shaders/gdn_norm_apply_bf16_sg32.comp)
+omarchy_shader(hc_mix_down_gate shaders/hc_mix_down_gate.comp)
+omarchy_shader(hc_mix_up_combine shaders/hc_mix_up_combine.comp)
 omarchy_shader(gated_delta_decode_conv_norm_ba_bf16_sg32 shaders/gated_delta_decode_conv_coalesced.comp -DGDN_INPROJ_BA_FUSED=1)
 # Coalesced-state standalone GDN decode (Dk == Dv == 128, f32 state, bf16/f32 A_log, native GQA; 1024 threads, 32 SGs).
 omarchy_shader(gated_delta_decode_bf16_sg32 shaders/gated_delta_decode_coalesced.comp)
@@ -821,6 +863,7 @@ omarchy_shader(qmm_coopmat_c16_bf16_m64_k64 shaders/qmm_coopmat.comp -DX_BF16=1 
 omarchy_shader(qmm_coopmat_c16_bf16_m128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1)
 omarchy_shader(qmm_coopmat_c16_bf16_m128_k32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=32)
 omarchy_shader(qmm_coopmat_c16_bf16_m128_k64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64)
+omarchy_shader(qmm_coopmat_c16_bf16_m128_k32_n64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DCMAT16=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=32 -DTILE_N_VAL=64)
 # Direct-global-load A twins: the host widens bf16 x to f32 once (exact),
 # so the shader coopMatLoads A tiles straight from the f32 buffer and the
 # x_s staging disappears; same fp32 coopmat k chain, RNE bfloat16 drain.
@@ -836,12 +879,42 @@ omarchy_shader(qmm_coopmat_m16_x32_fn_chunk_pad shaders/qmm_coopmat.comp -DX_F32
 # Staged-x FullN twins (MLX_OMARCHY_QMM_XBF16): bf16 x stages into x_s as
 # f32 (the bf16->f32 widening is exact), so the k chain and drain are
 # bit-identical to the X_F32 direct-load builds while the host's
-# CastBF16F32 pass never runs. 32-row and M16 builds only: the 64/128-row
-# twins keep the direct load because their x_s tile would not fit shared.
+# CastBF16F32 pass never runs. The LdsPad 64/128-row staged twins are
+# just below (x_s is TILE_M x STEP_K f32; SG4 fits at every STEP_K and
+# SG8 at K32, while an SG8 K64 x_s alone would fill 32 KiB shared).
 omarchy_shader(qmm_coopmat_xbf16_fn shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1)
 omarchy_shader(qmm_coopmat_m16_xbf16_fn shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1)
 omarchy_shader(qmm_coopmat_xbf16_fn_q4g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQGROUP=32)
 omarchy_shader(qmm_coopmat_m16_xbf16_fn_q4g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQGROUP=32)
+# Staged-x twins of the 64/128-row LdsPad FullN G4 family: bf16 x binds
+# directly and the kernel widens into the x_s tile (exact widen, same
+# bit-identical k chain as the X_F32 builds), so the CastBF16F32
+# dispatch and its f32 buffer never happen. LDS_PAD pads only the w_s
+# stride and composes unchanged. SG8 ships K32 only - x_s is
+# TILE_M x STEP_K f32 and a 128x64 tile already fills a 32 KiB shared
+# budget by itself; the 64/128-row staged picks are q4g64-only, so no
+# Q4G32 twins exist here.
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSG4=1)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k32_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=32)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1)
+omarchy_shader(qmm_coopmat_m64_x32_fn_g4_pad_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64)
+omarchy_shader(qmm_coopmat_m64_x32_fn_g4_pad_k32_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=64 -DSTEP_K_VAL=32)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k32_xbf16 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DLDS_PAD=1 -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=32)
+# 8-bit staged-x twins (DEC-34): same X_BF16 contract as the 4-bit builds -
+# bf16 x binds directly, widens into x_s, k chain bit-identical to the
+# widened direct-load route, and no CastBF16F32 dispatch or f32 buffer.
+omarchy_shader(qmm_coopmat_xbf16_fn_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8)
+omarchy_shader(qmm_coopmat_m16_xbf16_fn_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8)
+omarchy_shader(qmm_coopmat_xbf16_fn_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_m16_xbf16_fn_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_xbf16_fn_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DFULL_N=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_xbf16_fn_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DFULL_N=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_xbf16_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DQBITS=8)
+omarchy_shader(qmm_coopmat_m16_xbf16_q8g64 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8)
+omarchy_shader(qmm_coopmat_xbf16_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_m16_xbf16_q8g32 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_coopmat_xbf16_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DQBITS=8 -DQGROUP=128)
+omarchy_shader(qmm_coopmat_m16_xbf16_q8g128 shaders/qmm_coopmat.comp -DX_BF16=1 -DOUT_BF16=1 -DTILE_ROWS=16 -DQBITS=8 -DQGROUP=128)
 # Prefill-axes twins of the x32 FullN route (receipts/2026-10-03-prefill-axes):
 # rasterization-order and issue-quality variants; same per-output ascending-k
 # chain, so all are digest-identical to the shipped kernels by construction.
@@ -1327,6 +1400,9 @@ omarchy_shader(sdpa_decode_split_q8_ms_p1_r3_bf16_hd128 shaders/sdpa_decode_spli
 omarchy_shader(sdpa_decode_split_q8_ms_p1_r4_bf16_hd128 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=4)
 omarchy_shader(sdpa_decode_split_q8_ms_p1_r8_bf16_hd128 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=8)
 omarchy_shader(inkling_moe_router_topk_f32 shaders/inkling_moe_router_topk.comp)
+omarchy_shader(reduce_row_extreme_f32 shaders/reduce_row_extreme.comp)
+omarchy_shader(reduce_row_extreme_f16 shaders/reduce_row_extreme.comp -DUSE_FP16=1)
+omarchy_shader(reduce_row_extreme_bf16 shaders/reduce_row_extreme.comp -DUSE_BF16=1)
 omarchy_shader(reduce_row_chunk_f32 shaders/reduce_row_chunk.comp)
 omarchy_shader(reduce_row_chunk_f16 shaders/reduce_row_chunk.comp -DUSE_FP16=1)
 omarchy_shader(reduce_row_chunk_bf16 shaders/reduce_row_chunk.comp -DUSE_BF16=1)
@@ -1410,6 +1486,9 @@ omarchy_shader(linalg_inverse_f32_g18 shaders/linalg_inverse.comp -DLINALG_WG=12
 omarchy_shader(linalg_qr_f32_g18 shaders/linalg_qr.comp -DLINALG_WG=128)
 omarchy_shader(linalg_eig_f32_g18 shaders/linalg_eig.comp -DLINALG_WG=128)
 omarchy_shader(fast_rms_norm_f32 shaders/fast_norm.comp)
+omarchy_shader(fast_rms_norm_f32_sg shaders/fast_rms_norm_f32_sg.comp)
+omarchy_shader(fast_add_rms_norm_f32_sg shaders/fast_add_rms_norm_f32_sg.comp)
+omarchy_shader(fast_add_layer_norm_f32_sg shaders/fast_add_layer_norm_f32_sg.comp)
 omarchy_shader(fast_rms_norm_f32_vec4 shaders/fast_rms_norm_f32_vec4.comp)
 omarchy_shader(fast_rms_norm_f32_sg128 shaders/fast_rms_norm_f32_vec4.comp -DROW128_SG=1)
 omarchy_shader(fast_add_rms_norm_bf16_vec4 shaders/fast_add_rms_norm_bf16_vec4.comp)
@@ -1417,6 +1496,9 @@ omarchy_shader(fast_rms_norm_bf16_vec4 shaders/fast_rms_norm_bf16_vec4.comp)
 omarchy_shader(fast_rms_norm_f16 shaders/fast_norm.comp -DUSE_FP16=1)
 omarchy_shader(fast_rms_norm_bf16 shaders/fast_norm.comp -DUSE_BF16=1)
 omarchy_shader(fast_rms_norm_bf16_sg shaders/fast_rms_norm_bf16_sg.comp)
+omarchy_shader(fast_rms_norm_f16_sg shaders/fast_rms_norm_f16_sg.comp)
+omarchy_shader(fast_add_rms_norm_f16_sg shaders/fast_add_rms_norm_f16_sg.comp)
+omarchy_shader(fast_add_rms_norm_bf16_sg shaders/fast_add_rms_norm_bf16_sg.comp)
 omarchy_shader(fast_rms_norm_apple_bf16 shaders/fast_norm_apple.comp -DUSE_BF16=1)
 omarchy_shader(fast_rms_norm_pair128_bf16 shaders/fast_rms_norm_pair128.comp)
 omarchy_shader(fast_rms_norm_apple_bf16_wg128 shaders/fast_norm_apple.comp -DUSE_BF16=1 -DNORM_WG=128)
@@ -1432,6 +1514,9 @@ omarchy_shader(gdn_conv_decode_apple_bf16 shaders/gdn_conv_decode.comp -DUSE_BF1
 omarchy_shader(fast_layer_norm_f32 shaders/fast_norm.comp -DLAYER_NORM=1)
 omarchy_shader(fast_layer_norm_f16 shaders/fast_norm.comp -DUSE_FP16=1 -DLAYER_NORM=1)
 omarchy_shader(fast_layer_norm_bf16 shaders/fast_norm.comp -DUSE_BF16=1 -DLAYER_NORM=1)
+omarchy_shader(fast_layer_norm_f32_sg shaders/fast_layer_norm_sg.comp)
+omarchy_shader(fast_layer_norm_f16_sg shaders/fast_layer_norm_sg.comp -DUSE_FP16=1 -DLAYER_NORM=1)
+omarchy_shader(fast_layer_norm_bf16_sg shaders/fast_layer_norm_sg.comp -DUSE_BF16=1 -DLAYER_NORM=1)
 omarchy_shader(fast_rms_norm_vjp_dx_f32 shaders/fast_norm_vjp_dx.comp)
 omarchy_shader(fast_rms_norm_vjp_dx_f16 shaders/fast_norm_vjp_dx.comp -DUSE_FP16=1)
 omarchy_shader(fast_rms_norm_vjp_dx_bf16 shaders/fast_norm_vjp_dx.comp -DUSE_BF16=1)

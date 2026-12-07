@@ -65,6 +65,17 @@ Weight make_weight(int n, int k, Stream s) {
   return q;
 }
 
+// f32 scales/biases -> f32 out: exercises the QMM_BATCH_F32 twins of the
+// batch-shared kernels (scalar x loads, same per-row chain).
+Weight make_weight_f32(int n, int k, Stream s) {
+  array w = multiply(
+      random::normal(Shape{n, k}, float32, std::nullopt, s), array(0.05f), s);
+  auto parts = quantize(w, 64, 4, "affine", std::nullopt, s);
+  Weight q{parts[0], parts[1], parts[2]};
+  eval({q.w, q.scales, q.biases});
+  return q;
+}
+
 array gemv(const array& x, const Weight& q, bool batched, Stream s) {
   setenv("MLX_OMARCHY_QMV_BATCH", batched ? "1" : "0", 1);
   array out = quantized_matmul(
@@ -497,8 +508,15 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
     return;
   }
-  Weight q_1w = make_weight(1024, 2304, s);
+  // These kernel-name and 0-ULP expectations pin the stock bf16 twins on the
+  // default path; the f16x2 staged-convert variant is opt-in and stays off
+  // here unless the environment already enabled it.
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
+  // N%8==0 makes K=2304 a 2W shape since the K%64 unlock (#1696), so the
+  // W1 weight uses a non-%8 N; q_2w64 pins the aligned-K=2304 -> 2W route.
+  Weight q_1w = make_weight(1030, 2304, s);
   Weight q_2w = make_weight(2304, 3072, s);
+  Weight q_2w64 = make_weight(1024, 2304, s);
   auto mk_x = [&](int t, int k) {
     array x = astype(
         random::normal(Shape{1, t, k}, float32, std::nullopt, s), bfloat16, s);
@@ -534,6 +552,9 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     auto k2w = traced_kernels([&] { short_pass(x2w, q_2w, "8", s); });
     CHECK(ran(k2w, want_2w[i]));
     CHECK(array_equal(short_pass(x2w, q_2w, "", s), rows_one_by_one(x2w, q_2w, s), s).item<bool>());
+    array x64 = mk_x(t, 2304);
+    auto k64 = traced_kernels([&] { short_pass(x64, q_2w64, "", s); });
+    CHECK(ran(k64, want_2w[i]));
   }
   // Tail shapes (non-multiple of 16 N, odd N, non-512 K) stay bit-exact across M=5..8.
   struct ShapeCell { int n; int k; };
@@ -577,6 +598,9 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     auto bk2w = traced_kernels([&] { run_default_qmm(bx2w, q_2w); });
     CHECK(ran(bk2w, want_2w[i]));
     CHECK(array_equal(run_default_qmm(bx2w, q_2w), gemv(bx2w, q_2w, false, s), s).item<bool>());
+    array bx64 = mk_b(b, 2304);
+    auto bk64 = traced_kernels([&] { run_default_qmm(bx64, q_2w64); });
+    CHECK(ran(bk64, want_2w[i]));
   }
   for (ShapeCell cell : {ShapeCell{24, 2304}, ShapeCell{130, 448}, ShapeCell{131, 448}}) {
     Weight q = make_weight(cell.n, cell.k, s);
@@ -620,4 +644,201 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     CHECK_FALSE(ran(bk6_off, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16));
   }
   unsetenv("MLX_OMARCHY_QMV_BATCH8");
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
 }
+
+TEST_CASE("f16x2 staged-convert batch-8 GEMV is opt-in under shader_float16, honors its switch, and stays within bf16-out accuracy") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  const bool sg32_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!sg32_ok || caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u) {
+    std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
+    return;
+  }
+  if (!caps.shader_float16) {
+    std::cout << "Skipping: device lacks shader_float16 for the f16x2 variant\n";
+    return;
+  }
+  Weight q = make_weight(9728, 2560, s);
+  array x8 = astype(
+      random::normal(Shape{8, 1, 2560}, float32, std::nullopt, s), bfloat16, s);
+  array x1t8 = astype(
+      random::normal(Shape{1, 8, 2560}, float32, std::nullopt, s), bfloat16, s);
+  eval({x8, x1t8});
+  const omarchy::ComputeKernel f16xs =
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16;
+  auto qmm = [&](const array& x) {
+    array out = quantized_matmul(x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+    out.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    return out;
+  };
+  // Opt-in: unset keeps the stock kernel on both [8,1,K] and [1,8,K].
+  CHECK(ran(traced_kernels([&] { qmm(x8); }),
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16));
+  CHECK_FALSE(ran(traced_kernels([&] { short_pass(x1t8, q, "8", s); }), f16xs));
+  array ref_b = qmm(x8);
+  array ref_t = short_pass(x1t8, q, "8", s);
+  // =1 enables the f16x2 variant on both shapes.
+  setenv("MLX_OMARCHY_QMV_B8_F16XS", "1", 1);
+  CHECK(ran(traced_kernels([&] { qmm(x8); }), f16xs));
+  CHECK(ran(traced_kernels([&] { short_pass(x1t8, q, "8", s); }), f16xs));
+  array out_b = qmm(x8);
+  array out_t = short_pass(x1t8, q, "8", s);
+  // An explicit =0 also keeps the stock kernel.
+  setenv("MLX_OMARCHY_QMV_B8_F16XS", "0", 1);
+  CHECK(ran(traced_kernels([&] { qmm(x8); }),
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8BF16));
+  unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
+  // Accuracy vs the stock chain (bit-identical to serial GEMV): f16 rounding
+  // stays well inside bf16-out tolerance at decode magnitudes.
+  for (auto& pair : {std::pair<array, array>{out_b, ref_b},
+                     std::pair<array, array>{out_t, ref_t}}) {
+    array d = abs(subtract(pair.first, pair.second, s));
+    float denom = max(abs(pair.second), s).item<float>();
+    float rel = max(d, s).item<float>() / denom;
+    CHECK(rel < 0.05f);
+  }
+}
+
+TEST_CASE("batch-shared f32 GEMV rows match the per-row kernel bit for bit") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  const bool sg32_ok =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!sg32_ok) {
+    std::cout << "Skipping: device lacks subgroup-32 arithmetic\n";
+    return;
+  }
+  const bool wg256_ok = caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  // f32 scales/biases -> f32 out: takes the QMM_BATCH_F32 twins of the batch
+  // kernels. q_2w is a fast_2w shape (K%64==0 && N%8==0); q_1w is not (N%8!=0).
+  Weight q_2w = make_weight_f32(2304, 3072, s);
+  Weight q_1w = make_weight_f32(1030, 2304, s);
+  auto mk_x = [&](int t, int k) {
+    array x = random::normal(Shape{1, t, k}, float32, std::nullopt, s);
+    x.eval();
+    return x;
+  };
+  auto mk_b = [&](int b, int k) {
+    array x = random::normal(Shape{b, 1, k}, float32, std::nullopt, s);
+    x.eval();
+    return x;
+  };
+  const omarchy::ComputeKernel want_1w[4] = {
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1F32,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8W1F32,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1F32,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1F32,
+  };
+  const omarchy::ComputeKernel want_2w[4] = {
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8F32,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8F32,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8F32,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F32,
+  };
+  // [1, T, K] short-pass: T<=4 rides the Batch4 f32 build, T=5..8 the exact-row
+  // R2S8 f32 builds when the device admits 256-lane workgroups.
+  for (int t : {2, 3, 4}) {
+    CAPTURE(t);
+    array x2w = mk_x(t, 3072);
+    auto k2w = traced_kernels([&] { short_pass(x2w, q_2w, "", s); });
+    CHECK(ran(k2w, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4F32));
+    CHECK(array_equal(short_pass(x2w, q_2w, "", s), rows_one_by_one(x2w, q_2w, s), s).item<bool>());
+    array x1w = mk_x(t, 2304);
+    auto k1w = traced_kernels([&] { short_pass(x1w, q_1w, "", s); });
+    CHECK(ran(k1w, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1F32));
+    CHECK(array_equal(short_pass(x1w, q_1w, "", s), rows_one_by_one(x1w, q_1w, s), s).item<bool>());
+  }
+  if (wg256_ok) {
+    for (int i = 0; i < 4; ++i) {
+      int t = 5 + i;
+      CAPTURE(t);
+      array x1w = mk_x(t, 2304);
+      auto k1w = traced_kernels([&] { short_pass(x1w, q_1w, "", s); });
+      CHECK(ran(k1w, want_1w[i]));
+      CHECK(array_equal(short_pass(x1w, q_1w, "", s), rows_one_by_one(x1w, q_1w, s), s).item<bool>());
+      array x2w = mk_x(t, 3072);
+      auto k2w = traced_kernels([&] { short_pass(x2w, q_2w, "", s); });
+      CHECK(ran(k2w, want_2w[i]));
+      CHECK(array_equal(short_pass(x2w, q_2w, "", s), rows_one_by_one(x2w, q_2w, s), s).item<bool>());
+    }
+  }
+  // Multi-stream decode [B, 1, K]: B<=4 rides Batch4 f32, B=5..8 the R2S8 f32
+  // twins, both bit-exact against the unbatched per-row chain.
+  for (int b : {2, 3, 4}) {
+    CAPTURE(b);
+    array bx2w = mk_b(b, 3072);
+    auto bk2w = traced_kernels([&] { gemv(bx2w, q_2w, true, s); });
+    CHECK(ran(bk2w, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4F32));
+    CHECK(array_equal(gemv(bx2w, q_2w, true, s), gemv(bx2w, q_2w, false, s), s).item<bool>());
+    array bx1w = mk_b(b, 2304);
+    auto bk1w = traced_kernels([&] { gemv(bx1w, q_1w, true, s); });
+    CHECK(ran(bk1w, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4W1F32));
+    CHECK(array_equal(gemv(bx1w, q_1w, true, s), gemv(bx1w, q_1w, false, s), s).item<bool>());
+  }
+  if (wg256_ok) {
+    for (int i = 0; i < 4; ++i) {
+      int b = 5 + i;
+      CAPTURE(b);
+      array bx1w = mk_b(b, 2304);
+      auto bk1w = traced_kernels([&] { gemv(bx1w, q_1w, true, s); });
+      CHECK(ran(bk1w, want_1w[i]));
+      CHECK(array_equal(gemv(bx1w, q_1w, true, s), gemv(bx1w, q_1w, false, s), s).item<bool>());
+      array bx2w = mk_b(b, 3072);
+      auto bk2w = traced_kernels([&] { gemv(bx2w, q_2w, true, s); });
+      CHECK(ran(bk2w, want_2w[i]));
+      CHECK(array_equal(gemv(bx2w, q_2w, true, s), gemv(bx2w, q_2w, false, s), s).item<bool>());
+    }
+  }
+  // Tail shapes (non-multiple-of-16 N, non-%64-pair K coverage) stay bit-exact.
+  struct ShapeCell { int n; int k; };
+  for (ShapeCell cell : {ShapeCell{24, 2304}, ShapeCell{384, 2304}, ShapeCell{130, 448}, ShapeCell{131, 448}}) {
+    Weight q = make_weight_f32(cell.n, cell.k, s);
+    for (int t : {2, 5, 8}) {
+      CAPTURE(cell.n);
+      CAPTURE(t);
+      array x = mk_x(t, cell.k);
+      CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+    }
+    for (int b : {2, 5, 8}) {
+      CAPTURE(cell.n);
+      CAPTURE(b);
+      array bx = mk_b(b, cell.k);
+      CHECK(array_equal(gemv(bx, q, true, s), gemv(bx, q, false, s), s).item<bool>());
+    }
+  }
+  // Kill switches: MLX_OMARCHY_QMV_BATCH=0 keeps the per-row kernel for both
+  // layouts; MLX_OMARCHY_QMV_BATCH8_WIDE=0 restores legacy 128-lane Batch8 f32.
+  {
+    auto bk_off = traced_kernels([&] { gemv(mk_b(5, 3072), q_2w, false, s); });
+    CHECK_FALSE(ran(bk_off, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8F32));
+    CHECK_FALSE(ran(bk_off, omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4F32));
+  }
+  setenv("MLX_OMARCHY_QMV_BATCH8_WIDE", "0", 1);
+  if (wg256_ok) {
+    CHECK(ran(
+        traced_kernels([&] { short_pass(mk_x(5, 3072), q_2w, "", s); }),
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8F32));
+    CHECK(ran(
+        traced_kernels([&] { short_pass(mk_x(5, 2304), q_1w, "", s); }),
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1F32));
+    CHECK(ran(
+        traced_kernels([&] { gemv(mk_b(6, 3072), q_2w, true, s); }),
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8F32));
+    CHECK(ran(
+        traced_kernels([&] { gemv(mk_b(6, 2304), q_1w, true, s); }),
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8W1F32));
+  }
+  unsetenv("MLX_OMARCHY_QMV_BATCH8_WIDE");
+}
+

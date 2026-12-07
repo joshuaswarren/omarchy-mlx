@@ -875,7 +875,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // knee sits at 15000 (Qwen3-4B-4bit prefill512 +3.7% / prefill2048 +1.9%
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
-  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 200000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
   // receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p (tail/ rework): the
@@ -933,6 +933,15 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 40000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
 
+  // The B60 row (Intel Arc Pro B60, xe, headless 24 GB compute card)
+  // takes 120000: the 5000 fallback split one Inkling-2-Mini decode
+  // token across ~58 submissions; 120000 folds the step into ~2, +48%
+  // decode at identical greedy ids (receipts/2026-12-06-b60-batch-work).
+  CHECK(omarchy::calibrated_batch_work(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)") == 120000);
+  CHECK(omarchy::calibrated_batch_work(
+            "Intel(R) Arc(tm) B580 Graphics") == 0);
+
   // Nothing calibrated matches an unknown device.
   CHECK(omarchy::calibrated_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
@@ -950,7 +959,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
   // 100000 placeholder pending M5 calibration; G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
-  // its ceiling here also repairs the stale bound the row introduced.
+  // its ceiling here also repairs the stale bound the row introduced;
+  // B60 sits at 120000 (headless 24 GB xe card, +48% Inkling decode at
+  // identical ids, receipts/2026-12-06-b60-batch-work).
   for (const auto& row : omarchy::kBatchWorkCalibration) {
     if (row.budget > 0) {
       CHECK(row.budget <= ((row.board == "G13C" || row.board == "G13D") ? 80000
@@ -958,6 +969,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
                            : row.board == "G16G" ? 60000
                            : row.board == "G17C" ? 100000
                            : row.board == "G18G" ? UINT64_MAX
+                           : row.board == "B60" ? 120000
                                                  : 40000));
     }
     if (row.prefill_budget > 0) {
@@ -970,6 +982,9 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
     // (G13C 60000 < 80000, receipts/2026-12-05-g13c-moe-decode-budget-60000).
     if (row.moe_decode_budget > 0) {
       CHECK(row.moe_decode_budget >= 5000);
+    }
+    if (row.moe_q4_decode_budget > 0) {
+      CHECK(row.moe_q4_decode_budget >= 5000);
     }
   }
 }
@@ -1040,6 +1055,19 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, false) == 80000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 15000);
+  // G13C splits MoE decode budget by gather family: affine-4-bit
+  // GatherQmmQ4* batches narrow to 20000 (Qwen4-35B-A3B) while nvfp4
+  // gather batches keep 60000 (Inkling-2-Mini). A board without the
+  // q4 field falls back to its moe_decode budget, and the flag name
+  // predicate keeps nvfp4/tile families out.
+  CHECK(omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmQ4W2R4S8BF16"));
+  CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmNbFpBF16"));
+  CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmTileBF16"));
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, true) == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
@@ -1077,6 +1105,31 @@ TEST_CASE("work budget resolves per device name, not per process") {
 
   // An unknown board keeps the conservative fallback, again per call.
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)") == 5000);
+}
+
+TEST_CASE("dispatch work flush bounds a submission to budget plus one dispatch") {
+  // batch_work_would_exceed is the dispatch-granularity flush predicate in
+  // dispatch_compute_pipeline (encoder.h): the node-level check sees a
+  // batch only after a node appended all of its dispatches, so one node
+  // could carry a submission far past the budget (observed: 148817
+  // work-groups against the 120000 B60 row,
+  // receipts/2026-12-06-b60-batch-work).
+  // A dispatch that fits appends; one that would push the open batch over
+  // flushes first.
+  CHECK_FALSE(omarchy::batch_work_would_exceed(100000, 20000, 120000));
+  CHECK(omarchy::batch_work_would_exceed(100000, 20001, 120000));
+  CHECK(omarchy::batch_work_would_exceed(110000, 50000, 120000));
+  // A batch already at or over budget flushes before any further
+  // dispatch, however small.
+  CHECK(omarchy::batch_work_would_exceed(120000, 1, 120000));
+  CHECK(omarchy::batch_work_would_exceed(148817, 100, 120000));
+  // An empty batch never flushes: a lone oversized dispatch cannot be
+  // split and must record somewhere.
+  CHECK_FALSE(omarchy::batch_work_would_exceed(0, 200000, 120000));
+  // Budget 0 is the uncapped opt-out (MLX_OMARCHY_BATCH_WORK=0): it must
+  // not flush on every dispatch.
+  CHECK_FALSE(omarchy::batch_work_would_exceed(50000, 50000, 0));
+  CHECK_FALSE(omarchy::batch_work_would_exceed(UINT64_MAX - 1000, 2000, 0));
 }
 
 TEST_CASE("a variable subgroup size is pinned to the reported size") {
@@ -1402,6 +1455,30 @@ TEST_CASE(
   alloc.free(allocator::Buffer{buf});
   alloc.clear_cache();
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
+}
+
+TEST_CASE("the OOM fallback re-routes to host-visible sysmem and allocates") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  // Simulated OOM on the DEVICE_LOCAL routed request: the allocator must
+  // re-select a non-device-local host-visible type (heap[1] sysmem on UMA),
+  // clear buf->device_local, and actually re-invoke AllocateMemory.
+  setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
+  auto* fallback =
+      static_cast<omarchy::VulkanBuffer*>(alloc.malloc(2u << 20).ptr());
+  REQUIRE(fallback != nullptr);
+  CHECK(fallback->memory != VK_NULL_HANDLE);
+  CHECK(fallback->device_local == false);
+  CHECK(alloc.get_active_memory() >= (2u << 20));
+  alloc.free(allocator::Buffer{fallback});
+  alloc.clear_cache();
+  unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
 }
 
 TEST_CASE(
@@ -1421,10 +1498,99 @@ TEST_CASE(
   auto* buf =
       static_cast<omarchy::VulkanBuffer*>(alloc.malloc(4u << 20).ptr());
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
   REQUIRE(buf != nullptr);
   CHECK(buf->memory != VK_NULL_HANDLE);
   CHECK(alloc.get_active_memory() == before_active + (4u << 20));
   alloc.free(allocator::Buffer{buf});
+  alloc.clear_cache();
+}
+
+TEST_CASE(
+    "a driver refusal teaches malloc the ceiling; later requests trim the cache first") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  alloc.set_admission_ceiling(0);
+  alloc.free(alloc.malloc(4u << 20));
+  const size_t cache_at_refusal = alloc.get_cache_memory();
+  REQUIRE(cache_at_refusal >= (4u << 20));
+
+  setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
+  auto buf = alloc.malloc(8u << 20);
+  unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  REQUIRE(buf.ptr() != nullptr);
+  // The refusal recorded what was held, cache included, before dropping
+  // it (on whichever route this device sends small activations down).
+  CHECK(std::max(alloc.get_admission_ceiling(false),
+                 alloc.get_admission_ceiling(true)) >= cache_at_refusal);
+
+  // Pin the ceiling just above the live bytes so the check below does not
+  // depend on when the drain thread releases other tests' quarantine.
+  alloc.free(buf);
+  REQUIRE(alloc.get_cache_memory() >= (8u << 20));
+  alloc.set_admission_ceiling(alloc.get_active_memory() + (4u << 20));
+  auto fresh = alloc.malloc(16u << 20);
+  REQUIRE(fresh.ptr() != nullptr);
+  // Over the learned ceiling: the cache went before the driver was asked.
+  CHECK(alloc.get_cache_memory() == 0);
+
+  // Forgotten: the heap-sized gc ceiling keeps the cache.
+  alloc.free(fresh);
+  alloc.set_admission_ceiling(0);
+  if (alloc.get_gc_limit() > alloc.get_active_memory() + (1u << 30)) {
+    auto again = alloc.malloc(32u << 20);
+    CHECK(alloc.get_cache_memory() >= (16u << 20));
+    alloc.free(again);
+  }
+
+  // A stale low ceiling follows the driver up on the next admitted request.
+  alloc.clear_cache();
+  alloc.set_admission_ceiling(1);
+  auto admitted = alloc.malloc(4u << 20);
+  CHECK(std::max(alloc.get_admission_ceiling(false),
+                 alloc.get_admission_ceiling(true)) >= (4u << 20));
+  alloc.free(admitted);
+  alloc.set_admission_ceiling(0);
+  alloc.clear_cache();
+}
+
+TEST_CASE("inference weights count toward the working-set ceiling") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  if (omarchy::device().physical_type() ==
+      VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+    skip("weights live in VRAM here; the host route does not count them.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  alloc.clear_cache();
+  alloc.free(alloc.malloc(4u << 20));
+  REQUIRE(alloc.get_cache_memory() >= (4u << 20));
+  // A ceiling the live bytes fit under with 8 MiB to spare (pinned on
+  // both routes): only the 16 MiB weight below can push the next request
+  // over it.
+  alloc.set_admission_ceiling(
+      alloc.get_active_memory() + alloc.get_cache_memory() + (8u << 20));
+  allocator::Buffer weight(nullptr);
+  try {
+    weight = alloc.malloc_weight(16u << 20);
+  } catch (const std::runtime_error&) {
+    alloc.set_admission_ceiling(0);
+    alloc.clear_cache();
+    skip("no inference-weight placement on this device.");
+    return;
+  }
+  auto fresh = alloc.malloc(1u << 20);
+  CHECK(alloc.get_cache_memory() == 0);
+  alloc.set_admission_ceiling(0);
+  alloc.free(fresh);
+  alloc.free(weight);
   alloc.clear_cache();
 }
 
@@ -1507,6 +1673,7 @@ TEST_CASE(
   setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
   auto* buf = static_cast<omarchy::VulkanBuffer*>(alloc.malloc(4u << 20).ptr());
   unsetenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  alloc.set_admission_ceiling(0);
   REQUIRE(buf != nullptr);
   CHECK_FALSE(alloc.has_quarantined());
 
@@ -1878,6 +2045,7 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
   alloc.clear_cache();
   setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
   auto retry = alloc.malloc(kBytes + 16);
+  alloc.set_admission_ceiling(0);
   // The retry must release the final generation under the dispatcher's
   // own settle rule instead of leaving it parked for the idle tick.
   CHECK(!alloc.has_quarantined());
@@ -1942,6 +2110,7 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
   setenv("MLX_OMARCHY_TEST_OOM_REMAINING", "1", 1);
   const auto t0 = std::chrono::steady_clock::now();
   auto retry = alloc.malloc(kBytes + 16);
+  alloc.set_admission_ceiling(0);
   const auto elapsed = std::chrono::steady_clock::now() - t0;
   stop.store(true);
   noise.join();

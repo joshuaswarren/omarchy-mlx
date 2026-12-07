@@ -729,6 +729,76 @@ TEST_CASE("masked batch-2 BF16 decode keeps the composed score semantics") {
   require_hd_bit_identical(fused_strided, composed_strided, stream);
 }
 
+TEST_CASE("masked batch-8 BF16 decode keeps the composed score semantics") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  if (!hd_route_ready(stream) ||
+      omarchy::get_command_encoder(stream).device().compute().binding_limit() < 5) {
+    printf("Skipping: masked batch-8 BF16 decode route refuses on this device\n");
+    return;
+  }
+  constexpr int keys = 263;
+  auto in = make_hd_cache(bfloat16, keys, 320, stream);
+  auto eight_rows = [&](const array& a) {
+    return concatenate({a, a, a, a, a, a, a, a}, 0, stream);
+  };
+  auto q = eight_rows(in.q);
+  auto k = eight_rows(in.k);
+  auto v = eight_rows(in.v);
+  // mlx_lm's batched left-padding mask: per-row cut points, broadcast over
+  // heads and the query axis -> [8, 1, 1, keys] bool.
+  auto r = broadcast_to(
+      reshape(arange(keys, stream), {1, 1, 1, keys}, stream),
+      {8, 1, 1, keys}, stream);
+  auto cut = broadcast_to(
+      reshape(
+          array({0, 7, 17, 31, 63, 100, 128, 200}, int32),
+          {8, 1, 1, 1}, stream),
+      {8, 1, 1, keys}, stream);
+  auto mask = greater_equal(r, cut, stream);
+  auto additive = where(
+      mask, array(0.0f, bfloat16), array(-0x1.fep127f, bfloat16), stream);
+  q.eval();
+  k.eval();
+  v.eval();
+  mask.eval();
+  additive.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  auto sdpa = [&](const array& m) {
+    return fast::scaled_dot_product_attention(
+        q, k, v, 1.0f / std::sqrt(128.0f), "", m, std::nullopt, false, stream);
+  };
+  setenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK", "0", 1);
+  const auto composed_dispatches = dispatches_for([&] { return sdpa(mask); }, stream);
+  auto composed = sdpa(mask);
+  composed.eval();
+  auto composed_add = sdpa(additive);
+  composed_add.eval();
+  setenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK", "1", 1);
+  const auto dispatches = dispatches_for([&] { return sdpa(additive); }, stream);
+  const auto bool_dispatches = dispatches_for([&] { return sdpa(mask); }, stream);
+  auto fused = sdpa(mask);
+  fused.eval();
+  auto fused_add = sdpa(additive);
+  fused_add.eval();
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK");
+  CHECK_EQ(dispatches, 1);
+  CHECK_LT(bool_dispatches, composed_dispatches);
+  require_hd_bit_identical(fused, composed, stream);
+  require_hd_bit_identical(fused_add, composed_add, stream);
+  // The cross-eval additive-mask memo lets a second sdpa call on the same
+  // bool-mask buffer (mlx_lm batched decode hands one mask to every layer)
+  // skip the conversion dispatches entirely: only the fused kernel runs.
+  const auto memo_dispatches =
+      dispatches_for([&] { return sdpa(mask); }, stream);
+  CHECK_EQ(memo_dispatches, 1);
+  auto memo = sdpa(mask);
+  memo.eval();
+  require_hd_bit_identical(memo, composed, stream);
+}
+
 TEST_CASE("fused hd128 f16 decode is one dispatch and matches the composition") {
   if (!compute_available()) {
     return;

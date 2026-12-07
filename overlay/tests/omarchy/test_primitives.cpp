@@ -5174,6 +5174,31 @@ TEST_CASE("searchsorted matches the upstream binary search on both sides") {
       stream);
 }
 
+TEST_CASE("searchsorted int64 rides the two-word biased compare") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // The i64 kernel packs each element as little-endian uint pairs and
+  // orders them by XOR-ing the high word with 0x80000000. The sign
+  // boundary (+/-2^62) plus the -1/0 pair pin that bias: their high words
+  // straddle 0x80000000 and would misorder under a plain unsigned
+  // compare. Duplicates make left and right differ; the below-min and
+  // above-max queries pin the clamped ends.
+  constexpr int64_t p62 = 1LL << 62;
+  std::vector<int64_t> sv = {-p62, -1, 0, 1, p62};
+  array sorted(sv.begin(), Shape{5}, int64);
+
+  std::vector<int64_t> vv = {-p62 - 1, -2, -1, 1, p62, p62 + 1};
+  array values(vv.begin(), Shape{6}, int64);
+
+  array left = searchsorted(sorted, values, "left", stream);
+  check_indices(left, {0, 1, 1, 3, 4, 5}, stream);
+  array right = searchsorted(sorted, values, "right", stream);
+  check_indices(right, {0, 1, 2, 4, 5, 5}, stream);
+}
+
 TEST_CASE("categorical samples in range with a pinned key over 32 classes") {
   if (!compute_available()) {
     return;
@@ -5285,6 +5310,187 @@ TEST_CASE("temp sampling chain runs the vocab-wide categorical on device") {
   other.eval();
   omarchy::get_command_encoder(stream).synchronize();
   CHECK(other.data<uint32_t>()[0] < static_cast<uint32_t>(vocab));
+}
+
+
+TEST_CASE("fused categorical matches composed sampling bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  array key = random::key(0x5eedu);
+  // Single chunk, the 4096 boundary, multi-chunk, and a decode-scale
+  // vocab. Sizes below 256 still fill the kernel's 256-thread block.
+  // rows == 0 asks for a true 1-D {n} logits array; rows >= 1 builds
+  // [rows, n] batched logits. A {1, n} array is deliberately absent:
+  // upstream routes it through categorical_inverse_cdf before the
+  // gumbel+argmax branch this op fuses.
+  const std::vector<std::pair<int, int>> cases{
+      {0, 1}, {0, 7}, {0, 255}, {0, 256}, {0, 4096},
+      {0, 4097}, {0, 8192}, {0, 32000},
+      {4, 32000}, {3, 4097}, {2, 255}, {7, 61}};
+  for (auto [rows, n] : cases) {
+    const int row_count = rows == 0 ? 1 : rows;
+    // Repeating pattern: negatives, exact duplicate values (tie order),
+    // a -inf, and two NaNs at different challenge positions.
+    std::vector<float> lv(static_cast<size_t>(row_count) * n);
+    for (size_t index = 0; index < lv.size(); ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37) % 97) - 48.0f) * 0.25f;
+    }
+    if (n > 5) {
+      for (int r = 0; r < row_count; ++r) {
+        lv[r * n + 3] = -std::numeric_limits<float>::infinity();
+        lv[r * n + 4] = std::numeric_limits<float>::quiet_NaN();
+        lv[r * n + n / 2] = std::numeric_limits<float>::quiet_NaN();
+      }
+    }
+    const Shape logits_shape =
+        rows == 0 ? Shape{n} : Shape{rows, n};
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array logits = astype(
+          array(lv.begin(), logits_shape, float32), dt, stream);
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "0", 1);
+      auto composed_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array composed = random::categorical(logits, -1, key, stream);
+      composed.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t composed_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          composed_dispatches;
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "1", 1);
+      auto fused_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array fused = random::categorical(logits, -1, key, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t fused_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          fused_dispatches;
+
+      REQUIRE_EQ(fused.size(), composed.size());
+      REQUIRE_EQ(fused.dtype(), uint32);
+      // The fused arm is the chunk kernel plus ArgReduceCombine: it
+      // must actually dispatch. For tiny rows the lazy astype/fill can
+      // add one materialization dispatch, and the composed chain can
+      // collapse below the compute-dispatch counter's view, so the
+      // strict composed-arm comparison only holds at real sizes.
+      CHECK(fused_count >= 2u);
+      CHECK(fused_count <= 3u);
+      if (n >= 256) {
+        CHECK_EQ(fused_count, 2u);
+        CHECK(fused_count < composed_count);
+      }
+      for (size_t r = 0; r < composed.size(); ++r) {
+        CHECK_EQ(fused.data<uint32_t>()[r], composed.data<uint32_t>()[r]);
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
+}
+
+TEST_CASE("fused categorical covers the single-row inverse-cdf branch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  array key = random::key(0xfeedu);
+  // {1, V} logits take upstream's categorical_inverse_cdf branch. The
+  // fused route replaces it with the gumbel-max draw on row-max-
+  // centered logits — softmax subtracts the row max upstream, so this
+  // mirrors its arithmetic: argmax(g + l - max), the same flat
+  // threefry schedule, bit-identical to the composed centered chain
+  // on the equivalent {V} logits. env=0 must restore the literal
+  // upstream inverse-CDF chain (a valid draw that need not match the
+  // gumbel draw).
+  for (int n : {255, 4097, 32000}) {
+    std::vector<float> lv(n);
+    for (int index = 0; index < n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37) % 97) - 48.0f) * 0.25f;
+    }
+    lv[3] = -std::numeric_limits<float>::infinity();
+    lv[4] = std::numeric_limits<float>::quiet_NaN();
+    lv[n / 2] = std::numeric_limits<float>::quiet_NaN();
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array logits2d = astype(
+          array(lv.begin(), Shape{1, n}, float32), dt, stream);
+      array logits1d = astype(
+          array(lv.begin(), Shape{n}, float32), dt, stream);
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "0", 1);
+      auto cdf_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array up2d = random::categorical(logits2d, -1, key, stream);
+      up2d.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t cdf_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          cdf_dispatches;
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "1", 1);
+      // The composed reference for the fused {1, V} contract:
+      // argmax(gumbel + (logits - max)) on the equivalent 1-D row.
+      array ref = argmax(
+          add(random::gumbel(Shape{n}, float32, key, stream),
+              subtract(logits1d, max(logits1d, false, stream), stream),
+              stream),
+          -1, false, stream);
+      ref.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      auto fused_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array fused = random::categorical(logits2d, -1, key, stream);
+      fused.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t fused_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          fused_dispatches;
+
+      REQUIRE_EQ(fused.size(), 1);
+      REQUIRE_EQ(fused.dtype(), uint32);
+      // Fused arm: row-max reduce (chunk + combine), the centering
+      // subtract, then the chunk kernel plus ArgReduceCombine. env=0
+      // runs the much longer inverse-CDF chain upstream emits for
+      // {1, V} rows.
+      CHECK(fused_count >= 2u);
+      CHECK(fused_count <= 6u);
+      CHECK(cdf_count > fused_count);
+      CHECK_EQ(fused.data<uint32_t>()[0], ref.data<uint32_t>()[0]);
+      CHECK(up2d.data<uint32_t>()[0] < static_cast<uint32_t>(n));
+    }
+  }
+  // Regression: a huge common logit offset must not collapse the draw
+  // — upstream softmax subtracts the row max, so [1e20, ...] samples
+  // ~uniformly; the fused path centers identically. Four identical
+  // logits give each index 1/4; twelve distinct seeds make an
+  // all-equal outcome ~4^-11 likely.
+  {
+    array big = astype(
+        array(std::vector<float>{1e20f, 1e20f, 1e20f, 1e20f}.begin(),
+              Shape{1, 4}, float32),
+        float32, stream);
+    setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "1", 1);
+    int matches_first = 0;
+    uint32_t first = 0;
+    for (uint64_t seed = 0; seed < 12; ++seed) {
+      array d = random::categorical(big, -1, random::key(seed), stream);
+      d.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      REQUIRE_EQ(d.size(), 1);
+      REQUIRE(d.data<uint32_t>()[0] < 4u);
+      if (seed == 0) {
+        first = d.data<uint32_t>()[0];
+      } else if (d.data<uint32_t>()[0] == first) {
+        ++matches_first;
+      }
+    }
+    CHECK(matches_first < 11);
+  }
+  unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
 }
 
 
@@ -8783,3 +8989,200 @@ TEST_CASE("FastSoftmaxSg is bit-identical to softmax_suffix across dtypes") {
     }
   }
 }
+
+TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Min/Max over a row-contiguous float suffix >= 256 elements routes to
+  // reduce_row_extreme.comp, which keeps (value, index) partials so the
+  // latest-index extreme wins — the serial kernels' exact tie rule.
+  // env=0 restores the serial route; every case compares raw bits.
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  const int64_t fused_dispatches_offset = 0;
+  (void)fused_dispatches_offset;
+  for (auto shape : {Shape{1, 257}, Shape{4, 4097}, Shape{2, 32000},
+                     Shape{1, 151936}, Shape{3, 2, 517}}) {
+    const int64_t n = shape.back();
+    int64_t rows = 1;
+    for (size_t index = 0; index + 1 < shape.size(); ++index) {
+      rows *= shape[index];
+    }
+    std::vector<float> lv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37 + 11) % 97) - 48.0f) * 0.25f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* lr = lv.data() + row * n;
+      // Adversarial ties: +0 earlier than -0 for Max, -0 earlier than
+      // +0 for Min, at quarter-row offsets so every shape exercises the
+      // tie inside its allocated row. All remaining entries sit below 0.
+      for (int64_t index = 0; index < n; ++index) {
+        lr[index] = -1.0f - static_cast<float>(index % 7) * 0.125f;
+      }
+      lr[n / 4] = 0.0f;
+      lr[3 * n / 4] = -0.0f;
+      if (n > 5000) {
+        lr[5000] = 0.0f;   // extra +0 candidate
+        lr[150] = -0.0f;   // -0 earlier than every +0
+      }
+    }
+    // A mirrored all-positive pattern: the +0/-0 pair becomes the
+    // minimum, so Min faces the same tie that Max did above.
+    std::vector<float> pv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      pv[index] = 1.0f + static_cast<float>(index % 7) * 0.125f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* pr = pv.data() + row * n;
+      pr[n / 4] = -0.0f;
+      pr[3 * n / 4] = 0.0f;
+      if (n > 5000) {
+        pr[5000] = -0.0f;
+        pr[150] = 0.0f;
+      }
+    }
+    // A second pattern with a shared maximum at scattered indices and a
+    // NaN in row 0 plus a later NaN — earliest NaN must poison.
+    std::vector<float> nv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      nv[index] = static_cast<float>(index % 89) * 0.1f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* nr = nv.data() + row * n;
+      nr[5] = 42.5f;
+      nr[n / 3] = 42.5f;
+      nr[n - 7] = 42.5f;
+      if (row == 0 && n > 400) {
+        nr[97] = kNaN;
+        nr[301] = kNaN;
+      }
+      nr[17] = -kInf;
+      nr[211] = kInf;
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array za = astype(array(lv.begin(), shape, float32), dt, stream);
+      array pa = astype(array(pv.begin(), shape, float32), dt, stream);
+      array na = astype(array(nv.begin(), shape, float32), dt, stream);
+      za.eval();
+      pa.eval();
+      na.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      for (bool use_max : {true, false}) {
+        for (const array& src : {za, pa, na}) {
+          setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "1", 1);
+          auto fast_dispatches =
+              omarchy::trace::counters().vk_compute_dispatches.load();
+          array fast_out = use_max ? max(src, -1, false, stream)
+                                   : min(src, -1, false, stream);
+          fast_out.eval();
+          omarchy::get_command_encoder(stream).synchronize();
+          const uint64_t fast_count =
+              omarchy::trace::counters().vk_compute_dispatches.load() -
+              fast_dispatches;
+          setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "0", 1);
+          auto serial_dispatches =
+              omarchy::trace::counters().vk_compute_dispatches.load();
+          array serial_out = use_max ? max(src, -1, false, stream)
+                                     : min(src, -1, false, stream);
+          serial_out.eval();
+          omarchy::get_command_encoder(stream).synchronize();
+          const uint64_t serial_count =
+              omarchy::trace::counters().vk_compute_dispatches.load() -
+              serial_dispatches;
+          REQUIRE_EQ(fast_out.size(), serial_out.size());
+          REQUIRE_EQ(fast_out.nbytes(), serial_out.nbytes());
+          CHECK_EQ(
+              std::memcmp(
+                  fast_out.data<void>(),
+                  serial_out.data<void>(),
+                  fast_out.nbytes()),
+              0);
+          CHECK(fast_count >= 1u);
+          CHECK(fast_count <= serial_count);
+        }
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_EXTREME_ROW_REDUCE");
+}
+
+TEST_CASE("float radix argsort matches the bitonic merge bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // argsort over a row-contiguous float suffix > 1024 elements routes to
+  // argsort_radix.comp — a single 256-thread workgroup per row running a
+  // 4-pass 8-bit LSD stable radix sort on order-preserving float keys
+  // (-0 -> +0, every NaN above +inf). MLX_OMARCHY_RADIX_ARGSORT=0 restores
+  // the multi-dispatch bitonic merge; every case compares raw index bits.
+  const float kNaN = std::numeric_limits<float>::quiet_NaN();
+  const float kInf = std::numeric_limits<float>::infinity();
+  for (auto shape : {Shape{1, 1030}, Shape{4, 4097}, Shape{2, 12000},
+                     Shape{2, 32000},
+                     Shape{1, 151936}, Shape{1, 248320},
+                     Shape{3, 2, 1100}}) {
+    const int64_t n = shape.back();
+    int64_t rows = 1;
+    for (size_t index = 0; index + 1 < shape.size(); ++index) {
+      rows *= shape[index];
+    }
+    std::vector<float> lv(rows * n);
+    for (int64_t index = 0; index < rows * n; ++index) {
+      lv[index] =
+          (static_cast<float>((index * 37 + 11) % 997) - 498.0f) * 0.01f;
+    }
+    for (int64_t row = 0; row < rows; ++row) {
+      float* lr = lv.data() + row * n;
+      lr[n / 4] = 0.0f;
+      lr[3 * n / 4] = -0.0f;  // +0/-0 compare equal: index order
+      lr[97] = kNaN;
+      lr[n - 7] = -kNaN;      // -NaN: bitonic still orders it last
+      if (n > 5000) {
+        lr[5000] = -kInf;
+        lr[5001] = kInf;
+        lr[150] = lr[151] = lr[152] = 7.25f;   // duplicate values
+        lr[n - 11] = kNaN;                     // third NaN, latest index
+      }
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array in = astype(array(lv.begin(), shape, float32), dt, stream);
+      in.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      setenv("MLX_OMARCHY_RADIX_ARGSORT", "1", 1);
+      auto radix_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array radix_out = argsort(in, -1, stream);
+      radix_out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t radix_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          radix_dispatches;
+      setenv("MLX_OMARCHY_RADIX_ARGSORT", "0", 1);
+      auto merge_dispatches =
+          omarchy::trace::counters().vk_compute_dispatches.load();
+      array merge_out = argsort(in, -1, stream);
+      merge_out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t merge_count =
+          omarchy::trace::counters().vk_compute_dispatches.load() -
+          merge_dispatches;
+      REQUIRE_EQ(radix_out.size(), merge_out.size());
+      REQUIRE_EQ(radix_out.nbytes(), merge_out.nbytes());
+      CHECK_EQ(
+          std::memcmp(
+              radix_out.data<void>(),
+              merge_out.data<void>(),
+              radix_out.nbytes()),
+          0);
+      CHECK(radix_count >= 1u);
+      CHECK(radix_count <= merge_count);
+    }
+  }
+  unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
+}
+

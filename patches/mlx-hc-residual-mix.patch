@@ -1,0 +1,248 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -257,6 +257,25 @@
+     float norm_eps = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual, decode
++// geometry): group RMSNorm -> Q8-g64 affine GEMV -> silu gate -> second
++// Q8-g64 GEMV -> sigmoid*normed mean combine as two dispatches.
++// Equivalent, op for op, to the composed fallback. Returns
++// {mixed [*, d], inject [*, hc]} where d = hyper.shape(-1) / hc.
++MLX_API std::vector<array> hc_residual_mix(
++    const array& hyper,
++    const array& norm_weight,
++    const array& w_down,
++    const array& s_down,
++    const array& b_down,
++    const array& w_up,
++    const array& s_up,
++    const array& b_up,
++    int lowrank,
++    int hc,
++    float eps,
++    StreamOrDevice s = {});
++
+ // Decode attention of each query over a selected list of K/V cache rows:
+ // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
+ // (Qwen4 sparse attention). Equivalent to gather + masked
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2464,6 +2464,81 @@
+       /* inputs */ inputs);
+ }
+ 
++std::vector<array> hc_residual_mix(
++    const array& hyper,
++    const array& norm_weight,
++    const array& w_down,
++    const array& s_down,
++    const array& b_down,
++    const array& w_up,
++    const array& s_up,
++    const array& b_up,
++    int lowrank,
++    int hc,
++    float eps,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  // The composition the model runs today: group RMSNorm, the lowrank
++  // affine GEMV, the silu gate, the second affine GEMV and the
++  // sigmoid*normed mean combine. inject = 2*sigmoid(tail/hc).
++  auto fallback = [s, lowrank, hc, eps](std::vector<array> in) {
++    const int64_t hd = in[0].shape(-1);
++    const int64_t d = hd / hc;
++    Shape hshape = in[0].shape();
++    Shape gshape = hshape;
++    gshape.pop_back();
++    gshape.push_back(hc);
++    gshape.push_back(d);
++    auto normed = multiply(
++        reshape(
++            rms_norm(reshape(in[0], gshape, s), std::nullopt, eps, s),
++            hshape,
++            s),
++        in[1],
++        s);
++    auto down = quantized_matmul(
++        normed, in[2], in[3], in[4], true, 64, 8, "affine", s);
++    auto parts = split(down, {lowrank}, -1, s);
++    // Python `down / hc` and `2 * sigmoid` use int scalars that keep
++    // bf16; an explicit f32 scalar would promote the chain to f32.
++    const array hc_bf16(static_cast<float>(hc), bfloat16);
++    auto u = divide(parts[0], hc_bf16, s);
++    u = multiply(u, sigmoid(u, s), s);
++    auto inject = multiply(
++        array(2.0f, bfloat16),
++        sigmoid(divide(parts[1], hc_bf16, s), s),
++        s);
++    auto up =
++        quantized_matmul(u, in[5], in[6], in[7], true, 64, 8, "affine", s);
++    Shape up3 = hshape;
++    up3.pop_back();
++    up3.push_back(hc);
++    up3.push_back(d);
++    auto mixed = mean(
++        multiply(
++            sigmoid(reshape(up, up3, s), s), reshape(normed, up3, s), s),
++        std::vector<int>{-2},
++        false,
++        s);
++    return std::vector<array>{mixed, inject};
++  };
++  std::vector<array> inputs{
++      hyper, norm_weight, w_down, s_down, b_down, w_up, s_up, b_up};
++  if (HcResidualMix::use_fallback(inputs, lowrank, hc, s)) {
++    return fallback(inputs);
++  }
++  Shape mshape = hyper.shape();
++  Shape ishape = hyper.shape();
++  mshape.back() = mshape.back() / hc;
++  ishape.back() = hc;
++  return array::make_arrays(
++      /* output shapes */ {mshape, ishape},
++      /* dtypes */ {bfloat16, bfloat16},
++      /* primitive */
++      std::make_shared<HcResidualMix>(s, fallback, lowrank, hc, eps),
++      /* inputs */ inputs);
++}
++
+ array indexed_attention(
+     const array& q,
+     const array& keys,
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -913,6 +913,102 @@
+   float norm_eps_;
+ };
+ 
++// Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual decode).
++// Inputs: hyper [*, hc*d] bf16, norm_weight [hc*d] bf16, w_down uint32
++// [lowrank+hc, hc*d/4], s_down/b_down bf16 [lowrank+hc, hc*d/64], w_up
++// uint32 [hc*d, lowrank/4], s_up/b_up bf16 [hc*d, lowrank/64].
++// Outputs: mixed [*, d] bf16, inject [*, hc] bf16.
++class HcResidualMix : public Custom {
++ public:
++  HcResidualMix(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int lowrank,
++      int hc,
++      float eps)
++      : Custom(stream, std::move(fallback)),
++        lowrank_{lowrank},
++        hc_{hc},
++        eps_{eps} {}
++  static bool use_fallback(
++      const std::vector<array>& in,
++      int lowrank,
++      int hc,
++      Stream s) {
++    if (s.device == Device::cpu || in.size() != 8 || hc <= 0 ||
++        lowrank <= 0) {
++      return true;
++    }
++    if (in[0].dtype() != bfloat16 || in[1].dtype() != bfloat16) {
++      return true;
++    }
++    const int64_t hd = in[0].shape(-1);
++    if (hd <= 0 || in[0].size() != hd || hd % hc != 0) {
++      return true;
++    }
++    const int64_t d = hd / hc;
++    // Kernel geometry: the norm stage replays the 256-virtual-thread
++    // Apple tree (d % 256 == 0, hc | 256, hc <= 8 so one subgroup can
++    // fold a group's eight partials), normed lives in 16 KiB of shared
++    // (hd <= 8192), and K2's i-stripe needs (256/hc) | d with
++    // lowrank % 64 == 0 for the Q8-g64 weight layout.
++    if (hd % 256 != 0 || hd > 8192 || d % 256 != 0) {
++      return true;
++    }
++    if (256 % hc != 0 || hc > 8 || d % (256 / hc) != 0 ||
++        lowrank % 64 != 0) {
++      return true;
++    }
++    for (size_t i = 0; i < in.size(); ++i) {
++      if (!in[i].flags().row_contiguous) {
++        return true;
++      }
++      // Weight/norm inputs are bound whole-buffer; only hyper (in[0])
++      // carries an element offset into the kernel.
++      if (i > 0 && in[i].offset() != 0) {
++        return true;
++      }
++    }
++    if (in[2].dtype() != uint32 || in[5].dtype() != uint32 ||
++        in[3].dtype() != bfloat16 || in[4].dtype() != bfloat16 ||
++        in[6].dtype() != bfloat16 || in[7].dtype() != bfloat16) {
++      return true;
++    }
++    return in[2].ndim() != 2 || in[2].shape(0) != lowrank + hc ||
++        in[2].shape(1) != hd / 4 || in[3].ndim() != 2 ||
++        in[3].shape(0) != lowrank + hc || in[3].shape(1) != hd / 64 ||
++        in[4].ndim() != 2 || in[4].shape(0) != lowrank + hc ||
++        in[4].shape(1) != hd / 64 || in[5].ndim() != 2 ||
++        in[5].shape(0) != hd || in[5].shape(1) != lowrank / 4 ||
++        in[6].ndim() != 2 || in[6].shape(0) != hd ||
++        in[6].shape(1) != lowrank / 64 || in[7].ndim() != 2 ||
++        in[7].shape(0) != hd || in[7].shape(1) != lowrank / 64 ||
++        in[1].ndim() != 1 || in[1].shape(0) != hd;
++  }
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++  int lowrank() const {
++    return lowrank_;
++  }
++  int hc() const {
++    return hc_;
++  }
++  float eps() const {
++    return eps_;
++  }
++  DEFINE_NAME(HcResidualMix)
++  DEFINE_INPUT_OUTPUT_SHAPE()
++
++ private:
++  int lowrank_;
++  int hc_;
++  float eps_;
++};
++
+ // Decode attention over a selected K/V row list (Qwen4 sparse attention).
+ // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
+ // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -850,6 +850,28 @@
+             state [B, Hv, Dv, Dk], conv carry-out state [B, K-1, C]).
+         )");
+   m.def(
++      "hc_residual_mix",
++      &mlx::core::fast::hc_residual_mix,
++      "hyper"_a,
++      "norm_weight"_a,
++      "w_down"_a,
++      "s_down"_a,
++      "b_down"_a,
++      "w_up"_a,
++      "s_up"_a,
++      "b_up"_a,
++      "lowrank"_a,
++      "hc"_a,
++      "eps"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual,
++            decode geometry): group RMSNorm -> Q8-g64 affine GEMV -> silu
++            gate -> Q8-g64 GEMV -> sigmoid*normed mean combine. Returns
++            (mixed [*, d], inject [*, hc]); d = hyper.shape(-1) / hc.
++            Everything it cannot fuse composes exactly those ops.
++        )");
++  m.def(
+       "indexed_attention",
+       &mlx::core::fast::indexed_attention,
+       "q"_a,

@@ -59,11 +59,18 @@ def _default_on(name: str, device: str) -> bool:
 
 
 class CorrectnessExclusionsHold(unittest.TestCase):
-    """mesa#737 miscompute family stays off on G18G."""
+    """mesa#737 miscompute family stays off on G18G, except the
+    gather_qmm affine/q3 route which is driver-sha gated."""
 
-    def test_gather_qmm_sub_still_off(self):
+    def test_gather_qmm_sub_g18g_sha_gated(self):
         body = _gate_body("gather_qmm_sub_default_part")
+        # Non-G18G devices still default on.
         self.assertIn('find("G18G") == std::string::npos', body)
+        self.assertIn("return true", body.split('find("G18G") == std::string::npos')[1])
+        # G18G defaults on only for a verified-fixed driver sha (mesa#737).
+        self.assertIn("gather_qmm_sub_driver_fixed", body)
+        fixed = _gate_body("gather_qmm_sub_driver_fixed")
+        self.assertIn('"6f9c4c547a"', fixed)
 
     def test_gdn_conv_delta_norm_still_off(self):
         body = _gate_body("gdn_conv_delta_norm_default_part")

@@ -415,6 +415,35 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
                : K::QmmPrefillCoopmatBF16X32FullNLdsPad;
 }
 
+// Staged-x (Xbf16) twin of the 64/128-row picks above: the staged
+// x_s tile zero-fills rows past matrix_m, so the FULL_M/SHIFT_M tail
+// variants and the CHEAP/N1 twins collapse into one canonical staged
+// build per (sg4, step_k) pick. rows128 maps to the SG8 STEP_K=32
+// build - a 128x64 f32 x_s alone would fill the 32 KiB shared budget,
+// so no K64 staged twin exists (the host keeps the X_F32 K64 route
+// there by default; the pick only fires under an explicit
+// MLX_OMARCHY_QMM_XBF16 until the shape measures out). Bit-identical
+// per-output ascending-k chain to the X_F32 twins by construction.
+inline omarchy::ComputeKernel qmm_g4_pad_staged_kernel(
+    uint32_t rows,
+    bool sg4,
+    uint32_t step_k) {
+  using K = omarchy::ComputeKernel;
+  if (rows == 128u) {
+    return K::QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32;
+  }
+  if (sg4) {
+    return step_k == 64u
+        ? K::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK64
+        : step_k == 32u
+        ? K::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPadK32
+        : K::QmmPrefillCoopmatSG4BF16Xbf16FullNLdsPad;
+  }
+  return step_k == 32u
+      ? K::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPadK32
+      : K::QmmPrefillCoopmatM64BF16Xbf16FullNLdsPad;
+}
+
 // Prefer-64 threshold on the Max parts (BEY-06): below this matrix_m the
 // 64-row SG4 K=64 tile beats the 128-row SG8 grid even when the 128-row
 // launch still clears the fill floor — halved per-step work pays while
@@ -520,25 +549,85 @@ inline constexpr uint32_t qmm_cmat16_stepk_default() {
   return 32u;
 }
 
+// Per-device STEP_K override for the fp16-x CMAT16 arm:
+// MLX_OMARCHY_QMM_CMAT16_STEPK=16|32|64 forces the staged-K step the
+// K64-vs-K32 experiment needs; anything else keeps the default.
+inline uint32_t qmm_cmat16_stepk_requested() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_STEPK");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string v(env);
+    if (v == "64") {
+      return 64u;
+    }
+    if (v == "32") {
+      return 32u;
+    }
+    if (v == "16") {
+      return 16u;
+    }
+  }
+  return qmm_cmat16_stepk_default();
+}
+
+// Column-tile default for the fp16-x CMAT16 arm. RDNA4 RADV
+// (GFX1200/1201 — Navi 44/48) measured the 64-wide strip at 1.187x
+// pp2048 on RX 9070 (receipt 2026-12-06-w92-cmat16-tilen64-abba), so
+// it defaults on there; RDNA3 and the NVIDIA-class parts keep the
+// tuned 32 until they are measured.
+inline uint32_t qmm_cmat16_tilen_default(const std::string& device_name) {
+  return device_name.find("GFX120") != std::string::npos ? 64u : 32u;
+}
+
+// Per-device TILE_N override for the fp16-x CMAT16 arm:
+// MLX_OMARCHY_QMM_CMAT16_TILEN=32|64 forces the column tile the
+// N64-vs-N32 experiment needs; anything else keeps the device's
+// default. The wider column strip amortizes each staged x pass and
+// halves the n-group dispatch count; the k chain is unchanged, so
+// output is bit-identical.
+inline uint32_t qmm_cmat16_tilen_requested(const std::string& device_name) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_TILEN");
+  if (env != nullptr && env[0] != '\0') {
+    const std::string v(env);
+    if (v == "64") {
+      return 64u;
+    }
+    if (v == "32") {
+      return 32u;
+    }
+  }
+  return qmm_cmat16_tilen_default(device_name);
+}
+
 // Workgroup lanes the CMAT16 row tile needs (SG4 = 128, SG8 = 256).
 inline uint32_t qmm_cmat16_lanes(uint32_t rows) {
   return rows == 128u ? 256u : rows == 64u ? 128u : 64u;
 }
 
 // Shared-memory bytes a CMAT16 build stages: x_s rows*step_k fp16, w_s
-// step_k*32 fp16, and the 2 x 16 x 16 fp32 drain tile. The shipped
-// 32-row K16 build is 4096 bytes (kQmmCoopmat16SharedBytes).
-inline uint32_t qmm_cmat16_shared_bytes(uint32_t rows, uint32_t step_k) {
-  return (rows * step_k + step_k * 32u) * 2u + 2u * 16u * 16u * 4u;
+// step_k*tile_n fp16, and the tile_n/16 x 16 x 16 fp32 drain tile. The
+// shipped 32-row K16 build is 4096 bytes (kQmmCoopmat16SharedBytes);
+// the 128-row K32 N32 default is 12288, N64 16384.
+inline uint32_t qmm_cmat16_shared_bytes(
+    uint32_t rows,
+    uint32_t step_k,
+    uint32_t tile_n = 32u) {
+  return (rows * step_k + step_k * tile_n) * 2u +
+      (tile_n / 16u) * 16u * 16u * 4u;
 }
 
-// The CMAT16 build a (rows, step_k) request maps to; the shader guards
-// 64 rows to SG4 and 128 to SG8, so the lane count is implied.
+// The CMAT16 build a (rows, step_k, tile_n) request maps to; the shader
+// guards 64 rows to SG4 and 128 to SG8, so the lane count is implied.
+// TILE_N=64 is compiled only for the M128K32 SG8 arm; any other
+// combination falls back to the N32 twin of that (rows, step_k).
 inline omarchy::ComputeKernel qmm_cmat16_kernel(
     uint32_t rows,
-    uint32_t step_k) {
+    uint32_t step_k,
+    uint32_t tile_n = 32u) {
   using K = omarchy::ComputeKernel;
   if (rows == 128u) {
+    if (tile_n == 64u && step_k == 32u) {
+      return K::QmmPrefillCoopmat16BF16M128K32N64;
+    }
     return step_k == 64u ? K::QmmPrefillCoopmat16BF16M128K64
         : step_k == 32u  ? K::QmmPrefillCoopmat16BF16M128K32
                          : K::QmmPrefillCoopmat16BF16M128;

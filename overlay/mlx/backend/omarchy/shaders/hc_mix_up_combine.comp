@@ -1,0 +1,169 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused hyper-connection mixer back half (HcResidualMix, qwen4_exp
+// GatedResidual): Q8-g64 affine GEMV of the lowrank gate + the combine
+// epilogue, one dispatch.
+//
+//   up[o]     = sum_i u[i] * (q8[o,i]*scale[o,i/64] + bias[o,i/64])
+//   mixed[i]  = (1/hc) * sum_c bf16( bf16(sigmoid(up[c*d+i])) * normed[c*d+i] )
+//
+// The GEMV replays qmm_vec.comp's Q8 word kernel: a lane owns one
+// eight-element step (two weight words), input_sum in load order, the
+// x7..x0 fma ladder, per-step fma(scale, dot, sum*bias), subgroupAdd.
+//
+// Grid: d/isw workgroups x 256 lanes, isw = 256/hc i-elements per WG.
+// Each WG covers the hc*isw = 256 rows {c*d + wg*isw + i}, subgroup s
+// owns rows 32s..32s+31 of that set and stages the bf16 outputs in
+// shared; lanes < isw then fold the hc products per output element.
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer UIn {
+  uint16_t v[];
+} u_in;
+layout(set = 0, binding = 1, std430) readonly buffer Normed {
+  uint16_t v[];
+} normed;
+layout(set = 0, binding = 2, std430) readonly buffer WU {
+  uint v[];
+} w_u;
+layout(set = 0, binding = 3, std430) readonly buffer SU {
+  uint16_t v[];
+} s_u;
+layout(set = 0, binding = 4, std430) readonly buffer BU {
+  uint16_t v[];
+} b_u;
+layout(set = 0, binding = 5, std430) writeonly buffer Mixed {
+  uint16_t v[];
+} mixed;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;       // hc*d output rows of w_u
+  uint matrix_n;       // lowrank (K dim)
+  uint matrix_k;       // groups per row = lowrank/64
+  uint flags;
+  float alpha;
+  float beta_f;
+  uint dims;
+  uint shape[4];       // d, hc, isw, unused
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float q8_byte(uint p, uint shift) {
+  uint lshift = shift >= 16u ? shift - 16u : shift;
+  uint lp = shift >= 16u ? p >> 16u : p;
+  return uintBitsToFloat((lp & (0xffu << lshift)) + ((150u - lshift) << 23u)) -
+      uintBitsToFloat((150u - lshift) << 23u);
+}
+
+shared uint16_t up_sh[256];
+
+void main() {
+  const uint d = params.shape[0];
+  const uint hc = params.shape[1];
+  const uint isw = params.shape[2];      // i-stripe = 256/hc
+  const uint lowrank = params.matrix_n;
+  const uint row_words = lowrank >> 2u;
+  const uint groups_per_row = params.matrix_k;
+  const uint wg = gl_WorkGroupID.x;
+  const uint lane = gl_LocalInvocationID.x;
+  const uint sg = gl_SubgroupID;
+  const uint sgl = gl_SubgroupInvocationID;
+
+  // GEMV: rows {c*d + wg*isw + i_local}, subgroup s owns j in [32s, 32s+32)
+  // with c = j/isw, i_local = j%isw.
+  for (uint j = sg * 32u; j < sg * 32u + 32u; ++j) {
+    const uint o = (j / isw) * d + wg * isw + (j % isw);
+    precise float acc = 0.0;
+    for (uint w = sgl; w < (lowrank >> 3u); w += 32u) {
+      const uint xb = w << 3u;
+      const float x0 = bf16_load(u_in.v[xb + 0u]);
+      const float x1 = bf16_load(u_in.v[xb + 1u]);
+      const float x2 = bf16_load(u_in.v[xb + 2u]);
+      const float x3 = bf16_load(u_in.v[xb + 3u]);
+      const float x4 = bf16_load(u_in.v[xb + 4u]);
+      const float x5 = bf16_load(u_in.v[xb + 5u]);
+      const float x6 = bf16_load(u_in.v[xb + 6u]);
+      const float x7 = bf16_load(u_in.v[xb + 7u]);
+      precise float input_sum = 0.0;
+      input_sum += x0;
+      input_sum += x1;
+      input_sum += x2;
+      input_sum += x3;
+      input_sum += x4;
+      input_sum += x5;
+      input_sum += x6;
+      input_sum += x7;
+      const uint lo = w_u.v[o * row_words + 2u * w];
+      const uint hi = w_u.v[o * row_words + 2u * w + 1u];
+      precise float dot =
+          fma(x7, q8_byte(hi, 24u), fma(x6, q8_byte(hi, 16u),
+          fma(x5, q8_byte(hi, 8u), fma(x4, q8_byte(hi, 0u),
+          fma(x3, q8_byte(lo, 24u), fma(x2, q8_byte(lo, 16u),
+          fma(x1, q8_byte(lo, 8u), x0 * q8_byte(lo, 0u))))))));
+      const uint grp = w >> 3u;
+      const float scale = bf16_load(s_u.v[o * groups_per_row + grp]);
+      const float bias = bf16_load(b_u.v[o * groups_per_row + grp]);
+      precise float bias_term = input_sum * bias;
+      acc += fma(scale, dot, bias_term);
+    }
+    const float total = subgroupAdd(acc);
+    if (sgl == 0u) {
+      // The unfused GEMV rounds its output to bf16 before sigmoid reads it.
+      up_sh[j] = bf16_store(total);
+    }
+  }
+  barrier();
+  // Combine: mean(axis=-2) of sigmoid(up)*normed = f32 sum in c order,
+  // scaled by 1/hc. Each product rounds to bf16 first.
+  if (lane < isw) {
+    const uint i_local = lane;
+    precise float mix = 0.0;
+    for (uint c = 0u; c < hc; ++c) {
+      const float upv = bf16_load(up_sh[c * isw + i_local]);
+      const float sgv =
+          bf16_load(bf16_store(1.0 / (1.0 + exp(-upv))));
+      const float nv =
+          bf16_load(normed.v[c * d + wg * isw + i_local]);
+      mix += bf16_load(bf16_store(sgv * nv));
+    }
+    // mean = multiply(sum, normalizer): the sum output rounds to bf16
+    // before the bf16 normalizer multiply.
+    const float sumv = bf16_load(bf16_store(mix));
+    mixed.v[wg * isw + i_local] =
+        bf16_store(sumv * bf16_load(bf16_store(1.0 / float(hc))));
+  }
+}

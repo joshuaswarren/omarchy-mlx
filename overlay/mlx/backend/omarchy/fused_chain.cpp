@@ -198,12 +198,18 @@ struct FusedChainImpl {
   Dtype dtype = float32;
   std::optional<array> tail_array;
   bool gate_enabled = false;
+  // Eager scans that admit only tape-private interior members (no
+  // outside references) skip intermediate materialization: their
+  // buffers are never read, and on a three-leaf program the generic
+  // kernel has no free binding for them (slot 2 is leaf_c).
+  bool materialize_intermediates = true;
   bool open = false;
   bool saw_tape_output = false;
 };
 
-FusedChain::FusedChain(bool gate_enabled)
+FusedChain::FusedChain(bool gate_enabled, bool materialize_intermediates)
     : impl_(std::make_unique<FusedChainImpl>()) {
+  impl_->materialize_intermediates = materialize_intermediates;
   // The gate is read ONCE per tape evaluation by the owner
   // (eval_compiled_tape) and handed in, so the off path costs no env
   // lookups at all.
@@ -257,7 +263,8 @@ bool FusedChain::carries(std::uintptr_t id) const {
 bool FusedChain::try_add(
     const array& node,
     const std::vector<array>& node_inputs,
-    bool is_tape_output) {
+    bool is_tape_output,
+    bool allow_sibling) {
   if (impl_->saw_tape_output) {
     return false;
   }
@@ -400,41 +407,49 @@ bool FusedChain::try_add(
     return kChainLeafBase + static_cast<uint32_t>(impl_->leaves.size() - 1);
   };
 
-  // Operand resolution: one operand may be the previous member's output
-  // (its register); everything else must be an addressable leaf.
+  // Operand resolution: a member input resolves to that member's
+  // register — usually the previous member (a linear extension), but a
+  // fork join may read any earlier member. Everything else must be an
+  // addressable leaf.
   const uint32_t dst = static_cast<uint32_t>(impl_->node_ids.size());
-  const uint32_t prev_reg = dst > 0 ? dst - 1 : std::numeric_limits<uint32_t>::max();
+  auto member_reg = [&](const array& in) -> std::optional<uint32_t> {
+    for (uint32_t i = 0; i < impl_->node_ids.size(); ++i) {
+      if (impl_->node_ids[i] == in.id()) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  };
   std::optional<uint32_t> a;
   std::optional<uint32_t> b;
-  if (impl_->open && !is_prev(node_inputs[0]) &&
-      (node_inputs.size() < 2 || !is_prev(node_inputs[1]))) {
-    // EXTENSIONS must consume the tail's register. A same-shape node
-    // sharing no data with the tail would ride the chain as a NON-tail
+  if (impl_->open && !member_reg(node_inputs[0]) &&
+      (node_inputs.size() < 2 || !member_reg(node_inputs[1])) &&
+      !allow_sibling) {
+    // EXTENSIONS must consume a member register. A same-shape node
+    // sharing no data with the chain would ride it as a NON-tail
     // interior member; closing the chain materializes the tail only,
     // so a consumer of that member outside the chain would resolve
     // nothing. Refusing here makes the interpreter close the chain
-    // first; the sibling then opens a fresh chain of its own.
+    // first; the sibling then opens a fresh chain of its own. Only a
+    // fork member (a second branch head the scan placed deliberately)
+    // may join with no chain input at all.
     return false;
   }
   // Leaves pushed for a REJECTED member are rolled back below, so the
   // chain never carries orphan slots.
   const size_t leaf_base = impl_->leaves.size();
+  auto resolve = [&](const array& in) -> std::optional<uint32_t> {
+    if (const auto reg = member_reg(in)) {
+      return reg;
+    }
+    return encode_leaf(in);
+  };
   if (node_inputs.size() == 1) {
-    a = is_prev(node_inputs[0]) ? prev_reg : encode_leaf(node_inputs[0]);
+    a = resolve(node_inputs[0]);
     b = a;
   } else if (node_inputs.size() == 2) {
-    if (is_prev(node_inputs[0])) {
-      a = prev_reg;
-      b = encode_leaf(node_inputs[1]);
-    } else if (is_prev(node_inputs[1])) {
-      b = prev_reg;
-      a = encode_leaf(node_inputs[0]);
-    } else {
-      // Chain head only (extensions were refused above): both
-      // operands are addressable leaves.
-      a = encode_leaf(node_inputs[0]);
-      b = encode_leaf(node_inputs[1]);
-    }
+    a = resolve(node_inputs[0]);
+    b = resolve(node_inputs[1]);
   } else {
     return false;
   }
@@ -708,16 +723,23 @@ void FusedChain::evaluate_tail(const Stream& stream) {
   if (impl_->node_ids.empty() || !impl_->tail_array) {
     return;
   }
-  dispatch_chain(*impl_, *impl_->tail_array, stream, true);
+  dispatch_chain(
+      *impl_, *impl_->tail_array, stream, impl_->materialize_intermediates);
 }
 
 namespace {
 
-enum class EagerStep : uint8_t { skip, sigmoid, gate_mul, output_mul };
+// fork: a sibling interior member that consumes no chain input (a second
+// branch head — e.g. the second sigmoid of mul(sigma(a), sigma(b))). It
+// joins the open chain without consuming the tail's register.
+enum class EagerStep : uint8_t { skip, sigmoid, gate_mul, output_mul, fork };
 
 struct EagerRole {
   std::uintptr_t group;
   EagerStep step;
+  // The planning scan proved every interior member tape-private, so
+  // the dispatch may skip materializing their buffers.
+  bool lazy_interior = false;
 };
 
 // A planned decode RoPE pair (query, key): pending until the first
@@ -1966,6 +1988,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GDN_EAGER_CONV_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -2035,11 +2058,21 @@ FoldPlanKey compute_fold_plan_key_impl(
           masked_kv_axis = 1;
         }
       }
+    } else if (
+        ti != nullptr && *ti == typeid(fast::InklingRelLogitsMask) &&
+        node.ndim() == 4) {
+      // Inkling relative-attention logits [B, H, q, keys]: the key axis
+      // grows by +1 per decode token like the KV slice above, and no
+      // planner pass reads this node, so the key would otherwise miss on
+      // every decode step past the longest earlier generation.
+      masked_kv_axis = 3;
     }
     h.mix(
         masked_kv_axis == 2
             ? 0x511ce001ull
-            : (masked_kv_axis == 1 ? 0x511ce002ull : 0x511ce000ull));
+            : (masked_kv_axis == 1
+                   ? 0x511ce002ull
+                   : (masked_kv_axis == 3 ? 0x511ce003ull : 0x511ce000ull)));
     for (int ax = 0; ax < node.ndim(); ++ax) {
       if (ax == masked_kv_axis) {
         h.mix(node.shape(ax) > 0 ? 1ull : 0ull);
@@ -2206,6 +2239,7 @@ struct RoleTmpl {
   uint32_t node_idx{0};
   uint32_t group_ref{0};
   EagerStep step{EagerStep::skip};
+  bool lazy_interior{false};
 };
 
 struct GemvMemberTmpl {
@@ -2661,7 +2695,8 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       }
       group_ref = *tail_idx;
     }
-    tmpl.roles.push_back(RoleTmpl{*node_idx, group_ref, role.step});
+    tmpl.roles.push_back(
+        RoleTmpl{*node_idx, group_ref, role.step, role.lazy_interior});
   }
 
   // 2. Quantized GEMV groups.
@@ -3864,10 +3899,22 @@ bool instantiate_fold_plan(
 
   // 4. Roles (SwiGLU chain roles + Outgate/RopeEpi skip roles).
   for (const auto& rt : tmpl.roles) {
+    // A lazy-interior role skipped materializing this member because the
+    // scan proved it tape-private. The plan key does not see descriptor
+    // use counts, so a replayed tape may hold a member that has since
+    // gained an outside reference — recheck, else the outside reader
+    // gets a buffer-less array. Interior members always have exactly
+    // one tape consumer (the next chain step).
+    if (rt.lazy_interior &&
+        !rope_norm_fold_node_private(tape[rt.node_idx], 1)) {
+      return false;
+    }
     const std::uintptr_t group_val = (rt.step == EagerStep::skip)
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
-    state.roles.emplace(tape[rt.node_idx].id(), EagerRole{group_val, rt.step});
+    state.roles.emplace(
+        tape[rt.node_idx].id(),
+        EagerRole{group_val, rt.step, rt.lazy_interior});
   }
 
   // 5. SDPA out-gate folds.
@@ -4666,7 +4713,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // (QuantizedMatmul or Matmul for GEMV groups, SliceUpdate for cache
   // pairs, Sigmoid for swiglu/out-gate plans, fast::RoPE for trio
   // plans, fast::Quantize for embedding prologue folds, fast::RMSNorm for
-  // norm-norm pairs). Tapes with none
+  // norm-norm pairs, fast::LayerNorm for the add-norm fold). Tapes with none
   // of these can fire no plan, so skip the node/use maps and all pattern
   // passes. Set MLX_OMARCHY_NO_FUSION_GATE to restore the unconditional scan.
   if (omarchy::env_str("MLX_OMARCHY_NO_FUSION_GATE") == nullptr) {
@@ -4679,6 +4726,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(fast::RoPE)) ||
           is_op(&node, typeid(fast::Quantize)) ||
           is_op(&node, typeid(fast::RMSNorm)) ||
+          is_op(&node, typeid(fast::LayerNorm)) ||
           is_op(&node, typeid(fast::ScaledDotProductAttention)) ||
           is_op(&node, typeid(Reduce)) ||
           is_op(&node, typeid(Softmax)) ||
@@ -6485,7 +6533,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         auto& mut_dev = device(plan.out.primitive().stream().device.index);
         const auto& caps = dev->capabilities();
-        if (!omarchy::gather_qmm_sub_default_part(caps.device_name) ||
+        if (!omarchy::gather_qmm_sub_default_part(caps.device_name, caps.driver_sha) ||
             !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
             (caps.subgroup_size != 32u &&
              caps.subgroup_size_32_admitted_max_wg < 256u) ||
@@ -6975,14 +7023,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   }
   // Backward epilogue fold (MLX_OMARCHY_QMM_RESIDUAL_NORM=1): a single-member
   // decode Qmm + ResidualAdd group whose materialized sum feeds a single-row
-  // bf16 fast::RMSNorm runs that norm in the last finishing workgroup without
-  // an inter-dispatch barrier. Keeps Sum0 materialized so other consumers of
+  // bf16/f16 fast::RMSNorm runs that norm in the last finishing workgroup
+  // without an inter-dispatch barrier. Keeps Sum0 materialized so other consumers of
   // the residual sum (e.g., skip connections) read the identical bits.
   if (!state->gemv_groups.empty()) {
     std::unordered_map<std::uintptr_t, const array*> res_norms_by_in;
     for (const auto& node : tape) {
       if (!is_op(&node, typeid(fast::RMSNorm)) || node.inputs().size() != 2 ||
-          claimed.count(node.id()) || node.dtype() != bfloat16 ||
+          claimed.count(node.id()) ||
+          (node.dtype() != bfloat16 && node.dtype() != float16) ||
           lookup(node.inputs()[1]) != nullptr) {
         continue;
       }
@@ -7001,8 +7050,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         // Rows 1 folds on the single-row resnorm kernel; rows 2..4 on
         // the token4+resnorm variant (dispatch re-verifies the full
         // contract and falls back eager when it cannot run).
-        if (qmm.dtype() != bfloat16 || qmm.inputs()[0].ndim() < 2 ||
-            qmm.inputs()[0].shape(-2) > 4) {
+        if ((qmm.dtype() != bfloat16 && qmm.dtype() != float16) ||
+            qmm.inputs()[0].ndim() < 2 ||
+            qmm.inputs()[0].shape(-2) > (qmm.dtype() == float16 ? 1 : 4)) {
           continue;
         }
         auto it = res_norms_by_in.find(add.id());
@@ -7016,9 +7066,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             norm.primitive().stream() != qmm.primitive().stream() ||
             norm.ndim() < 1 || norm.size() != add.size() ||
             norm.shape(-1) != qmm.inputs()[1].shape(0) ||
+            (qmm.dtype() == float16 &&
+             (norm.shape(-1) != 3072 || group.outgate.has_value())) ||
             d == nullptr || !qmm_residual_norm_enabled(
                 d->hardware_capabilities(), norm.shape(-1), group.outgate.has_value()) ||
-            nw.dtype() != bfloat16 ||
+            nw.dtype() != qmm.dtype() ||
             (nw.size() != 1 &&
              nw.size() != static_cast<size_t>(norm.shape(-1)))) {
           continue;
@@ -7915,12 +7967,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
   }
 
-  // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16 same-shape
-  // BinaryVecBF16(Add) whose reader is an unclaimed fast::RMSNorm on
-  // the same stream folds into ONE FastAddRmsNormAppleBF16 dispatch at
-  // the add's tape position. The add's rounded residual stays
+  // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16, f32, or f16
+  // same-shape elementwise Add whose reader is an unclaimed
+  // fast::RMSNorm on the same stream folds into ONE fused add+norm
+  // dispatch at the add's tape position (bf16: the apple/vec4 kernels;
+  // f32: FastAddRmsNormF32Sg; f16: FastAddRmsNormF16Sg). F32
+  // fast::LayerNorm readers fold the same way
+  // (FastAddLayerNormF32Sg). The add's rounded residual stays
   // multi-reader safe: the fused kernel writes the residual buffer the
-  // composed add would have written. The apple device gate lives at
+  // composed add would have written. The per-dtype device gate lives at
   // fire time (TU-local to primitives.cpp); a refused device un-plans
   // on the first fire and every node keeps today's route.
   // MLX_OMARCHY_ADD_NORM_FUSE=0 plans nothing (the off arm for the
@@ -7929,15 +7984,21 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       omarchy::env_flag("MLX_OMARCHY_ADD_NORM_FUSE")) {
     std::unordered_map<std::uintptr_t, const array*> norm_by_in;
     for (const auto& node : tape) {
-      if (!is_op(&node, typeid(fast::RMSNorm)) || node.dtype() != bfloat16 ||
-          node.inputs().size() != 2 || claimed.count(node.id())) {
+      const bool is_rms_norm = is_op(&node, typeid(fast::RMSNorm));
+      const bool is_layer_norm = is_op(&node, typeid(fast::LayerNorm));
+      if ((!is_rms_norm && !is_layer_norm) ||
+          (is_rms_norm && node.dtype() != bfloat16 &&
+           node.dtype() != float16 && node.dtype() != float32) ||
+          (is_layer_norm && node.dtype() != float32) ||
+          node.inputs().size() != (is_layer_norm ? 3 : 2) ||
+          claimed.count(node.id())) {
         continue;
       }
       const array& in = node.inputs()[0];
-      if (in.dtype() != bfloat16 || in.shape() != node.shape() ||
+      if (in.dtype() != node.dtype() || in.shape() != node.shape() ||
           !is_op(&in, typeid(Add)) || in.inputs().size() != 2 ||
-          in.inputs()[0].dtype() != bfloat16 ||
-          in.inputs()[1].dtype() != bfloat16 ||
+          in.inputs()[0].dtype() != node.dtype() ||
+          in.inputs()[1].dtype() != node.dtype() ||
           in.inputs()[0].shape() != in.shape() ||
           in.inputs()[1].shape() != in.shape() ||
           claimed.count(in.id())) {
@@ -7960,11 +8021,18 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       size_t rows = norm->size() / row_length;
       const array& w = norm->inputs()[1];
-      if (rows == 0 || w.dtype() != bfloat16 ||
+      if (rows == 0 || w.dtype() != norm->dtype() ||
           (w.size() != 1 && w.size() != row_length) ||
           norm->primitive().stream() != node.primitive().stream() ||
           norm->inputs()[0].primitive().stream() != node.primitive().stream()) {
         continue;
+      }
+      if (is_op(norm, typeid(fast::LayerNorm))) {
+        const array& b = norm->inputs()[2];
+        if (b.dtype() != norm->dtype() ||
+            (b.size() != 1 && b.size() != row_length)) {
+          continue;
+        }
       }
       // Layout and readiness gate entirely at fire time (#944 review):
       // plan-time nodes are unscheduled, so their flags are meaningless.
@@ -10540,6 +10608,88 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Generic Sigmoid -> Multiply pair fold (MLX_OMARCHY_EAGER_SIGMUL=0
+  // disables; default ON). tail = Multiply(x, Sigmoid(g)) whose sigmoid
+  // operand has one consumer and no outside reference folds into one
+  // fused elementwise chain dispatch (r0 = sigmoid(g); out = x * r0),
+  // deleting the standalone Sigmoid dispatch. Runs last among the
+  // planning passes so the swiglu/out-gate/GDN/grouped-norm folds claim
+  // their members first; only unclaimed leftovers pair here.
+  {
+    const char* sigmul_env = omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL");
+    const bool sigmul_enabled =
+        (sigmul_env == nullptr || sigmul_env[0] == '\0' ||
+         std::strcmp(sigmul_env, "0") != 0);
+    if (sigmul_enabled) {
+      for (const auto& tail : tape) {
+        if (!is_op(&tail, typeid(Multiply)) || tail.inputs().size() != 2 ||
+            claimed.count(tail.id())) {
+          continue;
+        }
+        const array* left = lookup(tail.inputs()[0]);
+        const array* right = lookup(tail.inputs()[1]);
+        auto foldable_sigmoid = [&](const array* s) {
+          return s != nullptr && is_op(s, typeid(Sigmoid)) &&
+              s->inputs().size() == 1 && uses[s->id()] == 1 &&
+              !claimed.count(s->id()) &&
+              rope_norm_fold_node_private(*s, 1) &&
+              s->dtype() == tail.dtype() &&
+              s->primitive().stream() == tail.primitive().stream();
+        };
+        const bool la = foldable_sigmoid(left);
+        const bool lb = foldable_sigmoid(right);
+        if (!la && !lb) {
+          continue;
+        }
+        const array* sigmoid = la ? left : right;
+        // mul(sigma(a), sigma(b)): a second foldable sigmoid operand
+        // joins as a fork member — registers resolve positionally, so
+        // the join reads both as registers and the pair fuses into the
+        // chain's single dispatch. Evaluation order between sibling
+        // sigmoids is not tape order, so either σ opens the chain and
+        // the other joins as a sibling (fold_eager_member handles both).
+        const array* fork = (la && lb && left != right) ? right : nullptr;
+        // Chain a lone Multiply consumer of the tail: mul(sigma(a),b)*c
+        // folds as sigmoid -> gate_mul -> output_mul (the swiglu 3-node
+        // shape), so the residual multiply does not dispatch alone. The
+        // tail must be tape-private (uses==1 and no external output ref)
+        // since as a gate_mul member its buffer never materializes.
+        const array* second = nullptr;
+        if (uses[tail.id()] == 1 && rope_norm_fold_node_private(tail, 1)) {
+          const array* cons = consumer_of[tail.id()];
+          if (cons != nullptr && is_op(cons, typeid(Multiply)) &&
+              cons->inputs().size() == 2 && !claimed.count(cons->id()) &&
+              cons->dtype() == tail.dtype() &&
+              cons->primitive().stream() == tail.primitive().stream()) {
+            second = cons;
+          }
+        }
+        const std::uintptr_t gid = second ? second->id() : tail.id();
+        state->roles.emplace(
+            sigmoid->id(),
+            EagerRole{gid, EagerStep::sigmoid, /*lazy_interior=*/true});
+        if (fork != nullptr) {
+          state->roles.emplace(
+              fork->id(),
+              EagerRole{gid, EagerStep::fork, /*lazy_interior=*/true});
+          claimed.put_if_absent(fork->id(), 1);
+        }
+        if (second != nullptr) {
+          state->roles.emplace(
+              tail.id(),
+              EagerRole{gid, EagerStep::gate_mul, /*lazy_interior=*/true});
+          state->roles.emplace(
+              second->id(), EagerRole{gid, EagerStep::output_mul});
+          claimed.put_if_absent(second->id(), 1);
+        } else {
+          state->roles.emplace(
+              tail.id(), EagerRole{tail.id(), EagerStep::output_mul});
+        }
+        claimed.put_if_absent(sigmoid->id(), 1);
+        claimed.put_if_absent(tail.id(), 1);
+      }
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -10623,10 +10773,14 @@ bool qmm_residual_norm_enabled(
       caps.max_compute_work_group_size[0] < threads) {
     return false;
   }
-  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM");
-  if (env != nullptr && env[0] != '\0') {
-    return std::strcmp(env, "0") != 0;
-  }
+  // Width+device admission is the correctness domain, checked before the
+  // env knob: MLX_OMARCHY_QMM_RESIDUAL_NORM=1 must not admit a width the
+  // epilogue was never validated on — on G13G an env-forced 3072 fold
+  // produced output that was not bit-exact vs the composed fallback
+  // (wEM instrumented repro, 2026-12-06). env=0 still disables
+  // everywhere; env=1 equals the allowlist, so probing a new width or
+  // part means widening this block, not overriding it.
+  bool admitted;
   // Width allowlist: {256, 2048, 4096} on every part that passed the
   // subgroup-32 probe above. 2560 stays a measured exception: G13C,
   // G14C, plus non-unified-memory devices. G13G re-measured under the
@@ -10636,20 +10790,31 @@ bool qmm_residual_norm_enabled(
   // median (24.62 vs 24.33 tok/s, 8/10 pairs), superseding the DEC-31
   // -1.3% exclusion that predated UpfrontFast.
   if (norm_cols == 2560) {
-    return caps.device_name.find("G13C") != std::string::npos ||
+    admitted = caps.device_name.find("G13C") != std::string::npos ||
         caps.device_name.find("G13D") != std::string::npos ||
         caps.device_name.find("G13G") != std::string::npos ||
         caps.device_name.find("G14C") != std::string::npos ||
         caps.device_name.find("G16S") != std::string::npos ||
         !caps.unified_memory;
+  } else if (norm_cols == 1024) {
+    // 1024 is not an Apple-admitted width on G13C: the epilogue takes
+    // the fast_norm.comp halving-tree path (flag bit 26), which keeps
+    // the fold bit-identical to the composed fallback. Measured on
+    // G13C only.
+    admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else if (norm_cols == 3072) {
+    // 3072 (Llama-3.2-3B hidden) is admitted where measured: G13C
+    // first. NOTE: the 3072 epilogue is NOT bit-exact on G13G (wEM
+    // instrumented repro, 2026-12-06) — root-cause before widening.
+    admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else {
+    admitted = norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
   }
-  // 1024 is not an Apple-admitted width on G13C: the epilogue takes the
-  // fast_norm.comp halving-tree path (flag bit 26), which keeps the fold
-  // bit-identical to the composed fallback. Measured on G13C only.
-  if (norm_cols == 1024) {
-    return caps.device_name.find("G13C") != std::string::npos;
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  if (env != nullptr && env[0] != '\0') {
+    return admitted && std::strcmp(env, "0") != 0;
   }
-  return norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
+  return admitted;
 }
 
 bool fused_route_enabled(const char* variable, const std::string& device_name) {
@@ -13554,16 +13719,28 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return eager_state->gemv_groups[role.group].state !=
         GemvGroup::State::failed;
   }
-  if (role.step == EagerStep::sigmoid) {
+  if (role.step == EagerStep::sigmoid || role.step == EagerStep::fork) {
     // The chain interpreter binds up to kMaxChainLeaves + 3 buffers.
     if (device().compute().binding_limit() < kMaxChainLeaves + 3) {
       return false;
     }
-    auto [chain_it, inserted] =
-        eager_state->chains.try_emplace(role.group, true);
-    if (!inserted ||
-        !chain_it->second.try_add(node, node.inputs(), false)) {
-      eager_state->chains.erase(role.group);
+    auto [chain_it, inserted] = eager_state->chains.try_emplace(
+        role.group, true, !role.lazy_interior);
+    if (!inserted) {
+      // A sibling branch head (a second sigmoid of a fork) evaluated
+      // first and already opened the chain: join it. Evaluation order
+      // between sibling sigmoids is not tape order, so either one can
+      // arrive at an open chain holding its group key.
+      if (chain_it->second.try_add(
+              node, node.inputs(), false, /*allow_sibling=*/true)) {
+        return true;
+      }
+      chain_it->second.evaluate_tail(stream);
+      eager_state->chains.erase(chain_it);
+      return false;
+    }
+    if (!chain_it->second.try_add(node, node.inputs(), false)) {
+      eager_state->chains.erase(chain_it);
       return false;
     }
     return true;

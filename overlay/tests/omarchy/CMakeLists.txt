@@ -1,9 +1,14 @@
 add_executable(omarchy_exl3_slc_route_order_tests test_exl3_slc_route_order.cpp)
+target_link_libraries(omarchy_exl3_slc_route_order_tests PRIVATE mlx doctest)
 target_include_directories(omarchy_exl3_slc_route_order_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 add_test(NAME omarchy_exl3_slc_route_order_tests COMMAND omarchy_exl3_slc_route_order_tests)
 
 add_executable(omarchy_exl3_slc_deq_lavapipe_tests test_exl3_slc_deq_lavapipe.cpp)
+target_link_libraries(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE Vulkan::Vulkan)
+endif()
 target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 target_include_directories(omarchy_exl3_slc_deq_lavapipe_tests PRIVATE
@@ -504,6 +509,19 @@ target_link_options(omarchy_gdn_conv_delta_tests
 doctest_discover_tests(omarchy_gdn_conv_delta_tests)
 add_test(NAME omarchy_gdn_conv_delta_tests
          COMMAND omarchy_gdn_conv_delta_tests)
+
+# Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix): the composed
+# GatedResidual chain's bytes from two dispatches.
+add_executable(omarchy_hc_residual_mix_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_hc_residual_mix.cpp)
+target_link_libraries(omarchy_hc_residual_mix_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_hc_residual_mix_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_hc_residual_mix_tests
+                     PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_hc_residual_mix_tests)
+add_test(NAME omarchy_hc_residual_mix_tests
+         COMMAND omarchy_hc_residual_mix_tests)
 
 # Indexed decode attention (fast::indexed_attention): the gathered masked
 # SDPA's values from one dispatch over the index list.

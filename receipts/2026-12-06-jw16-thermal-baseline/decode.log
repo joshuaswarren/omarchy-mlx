@@ -1,0 +1,213 @@
+13:51:39 leg1 decode 32.77 tok/s
+13:51:42 leg2 
+13:51:46 leg3 decode 31.36 tok/s
+13:51:52 leg4 
+13:51:52 leg5 
+13:51:52 leg6 
+13:51:53 leg7 
+13:52:00 leg8 decode 32.86 tok/s
+13:52:01 leg9 
+13:52:06 leg10 decode 31.02 tok/s
+13:52:10 leg11 decode 32.62 tok/s
+13:52:11 leg12 
+13:52:11 leg13 
+13:52:11 leg14 
+13:52:12 leg15 
+13:52:21 leg16 decode 29.47 tok/s
+13:52:26 leg17 decode 30.56 tok/s
+13:52:30 leg18 decode 33.26 tok/s
+13:52:32 leg19 
+13:52:36 leg20 decode 32.73 tok/s
+13:52:40 leg21 decode 32.05 tok/s
+13:52:42 leg22 
+13:52:46 leg23 decode 33.28 tok/s
+13:52:50 leg24 decode 33.72 tok/s
+13:52:53 leg25 
+13:52:57 leg26 decode 31.96 tok/s
+13:53:01 leg27 decode 31.00 tok/s
+13:53:05 leg28 decode 31.81 tok/s
+13:53:09 leg29 decode 31.98 tok/s
+13:53:11 leg30 
+13:53:15 leg31 decode 31.89 tok/s
+13:53:20 leg32 decode 33.36 tok/s
+13:53:21 leg33 
+13:53:26 leg34 decode 32.19 tok/s
+13:53:30 leg35 decode 32.74 tok/s
+13:53:32 leg36 
+13:53:36 leg37 decode 31.66 tok/s
+13:53:41 leg38 decode 20.72 tok/s
+13:53:42 leg39 
+13:53:50 leg40 decode 16.90 tok/s
+13:53:53 leg41 
+13:54:01 leg42 decode 17.38 tok/s
+13:54:02 leg43 
+13:54:09 leg44 decode 18.78 tok/s
+13:54:13 leg45 
+13:54:21 leg46 decode 17.29 tok/s
+13:54:25 leg47 
+13:54:33 leg48 decode 19.04 tok/s
+13:54:38 leg49 
+13:54:48 leg50 decode 17.55 tok/s
+13:54:53 leg51 
+13:55:02 leg52 decode 18.99 tok/s
+13:55:07 leg53 
+13:55:15 leg54 decode 14.61 tok/s
+13:55:19 leg55 
+13:55:25 leg56 decode 26.87 tok/s
+13:55:29 leg57 
+13:55:34 leg58 decode 25.51 tok/s
+13:55:39 leg59 
+13:55:44 leg60 decode 27.20 tok/s
+13:55:49 leg61 decode 29.00 tok/s
+13:55:56 leg62 decode 16.54 tok/s
+13:56:00 leg63 
+13:56:07 leg64 decode 18.91 tok/s
+13:56:09 leg65 
+13:56:16 leg66 decode 17.96 tok/s
+13:56:19 leg67 
+13:56:26 leg68 decode 19.30 tok/s
+13:56:30 leg69 
+13:56:38 leg70 decode 18.50 tok/s
+13:56:42 leg71 
+13:56:49 leg72 decode 18.72 tok/s
+13:56:56 leg73 
+13:57:07 leg74 decode 17.47 tok/s
+13:57:17 leg75 decode 17.86 tok/s
+13:57:24 leg76 
+13:57:32 leg77 decode 19.44 tok/s
+13:57:36 leg78 
+13:57:43 leg79 decode 19.15 tok/s
+13:57:46 leg80 
+13:57:53 leg81 decode 20.34 tok/s
+13:57:57 leg82 
+13:58:02 leg83 decode 23.17 tok/s
+13:58:08 leg84 decode 23.40 tok/s
+13:58:13 leg85 
+13:58:18 leg86 decode 25.97 tok/s
+13:58:23 leg87 decode 26.06 tok/s
+13:58:23 leg88 
+13:58:28 leg89 decode 27.72 tok/s
+13:58:33 leg90 
+13:58:33 leg91 
+13:58:34 leg92 
+13:58:34 leg93 
+13:58:42 leg94 decode 26.78 tok/s
+13:58:44 leg95 
+13:58:48 leg96 decode 26.90 tok/s
+13:58:53 leg97 decode 26.57 tok/s
+13:58:55 leg98 
+13:59:00 leg99 decode 28.23 tok/s
+13:59:02 leg100 
+13:59:06 leg101 decode 31.04 tok/s
+13:59:10 leg102 decode 29.95 tok/s
+13:59:12 leg103 
+13:59:16 leg104 decode 29.00 tok/s
+13:59:21 leg105 decode 29.52 tok/s
+13:59:22 leg106 
+13:59:26 leg107 decode 29.31 tok/s
+13:59:31 leg108 decode 29.14 tok/s
+13:59:32 leg109 
+13:59:37 leg110 decode 29.79 tok/s
+13:59:41 leg111 decode 28.93 tok/s
+13:59:42 leg112 
+13:59:48 leg113 decode 20.95 tok/s
+13:59:53 leg114 
+14:00:01 leg115 decode 17.20 tok/s
+14:00:04 leg116 
+14:00:12 leg117 decode 18.66 tok/s
+14:00:14 leg118 
+14:00:21 leg119 decode 19.56 tok/s
+14:00:24 leg120 
+14:00:29 leg121 decode 28.15 tok/s
+14:00:34 leg122 decode 28.48 tok/s
+14:00:35 leg123 
+14:00:39 leg124 decode 27.99 tok/s
+14:00:44 leg125 decode 27.92 tok/s
+14:00:45 leg126 
+14:00:50 leg127 decode 20.23 tok/s
+14:00:55 leg128 decode 28.14 tok/s
+14:01:00 leg129 decode 27.37 tok/s
+14:01:02 leg130 
+14:01:06 leg131 decode 29.10 tok/s
+14:01:10 leg132 decode 30.20 tok/s
+14:01:12 leg133 
+14:01:16 leg134 decode 28.66 tok/s
+14:01:21 leg135 decode 29.61 tok/s
+14:01:22 leg136 
+14:01:27 leg137 decode 30.02 tok/s
+14:01:31 leg138 decode 28.55 tok/s
+14:01:33 leg139 
+14:01:37 leg140 decode 27.86 tok/s
+14:01:42 leg141 decode 29.11 tok/s
+14:01:44 leg142 
+14:01:48 leg143 decode 27.81 tok/s
+14:01:54 leg144 
+14:01:54 leg145 
+14:01:55 leg146 
+14:01:55 leg147 
+14:02:00 leg148 decode 28.87 tok/s
+14:02:02 leg149 
+14:02:06 leg150 decode 30.19 tok/s
+14:02:10 leg151 decode 29.23 tok/s
+14:02:12 leg152 
+14:02:16 leg153 decode 29.35 tok/s
+14:02:20 leg154 decode 31.70 tok/s
+14:02:23 leg155 
+14:02:28 leg156 decode 25.87 tok/s
+14:02:34 leg157 
+14:02:41 leg158 decode 19.02 tok/s
+14:02:45 leg159 
+14:02:53 leg160 decode 18.15 tok/s
+14:02:57 leg161 
+14:03:03 leg162 decode 20.63 tok/s
+14:03:06 leg163 
+14:03:10 leg164 decode 31.62 tok/s
+14:03:14 leg165 decode 31.91 tok/s
+14:03:16 leg166 
+14:03:20 leg167 decode 36.71 tok/s
+14:03:24 leg168 decode 28.50 tok/s
+14:03:26 leg169 
+14:03:31 leg170 decode 26.95 tok/s
+14:03:35 leg171 decode 33.40 tok/s
+14:03:39 leg172 decode 33.96 tok/s
+14:03:43 leg173 decode 30.44 tok/s
+14:03:46 leg174 
+14:03:50 leg175 decode 30.79 tok/s
+14:03:54 leg176 decode 32.32 tok/s
+14:03:56 leg177 
+14:04:00 leg178 decode 33.22 tok/s
+14:04:04 leg179 decode 32.05 tok/s
+14:04:08 leg180 decode 30.76 tok/s
+14:04:13 leg181 decode 30.09 tok/s
+14:04:17 leg182 decode 33.28 tok/s
+14:04:18 leg183 
+14:04:22 leg184 decode 29.67 tok/s
+14:04:26 leg185 decode 32.84 tok/s
+14:04:27 leg186 
+14:04:27 leg187 
+14:04:27 leg188 
+14:04:28 leg189 
+14:04:38 leg190 
+14:04:42 leg191 decode 32.26 tok/s
+14:04:46 leg192 decode 34.07 tok/s
+14:04:48 leg193 
+14:04:52 leg194 decode 33.35 tok/s
+14:04:56 leg195 decode 29.61 tok/s
+14:04:59 leg196 
+14:05:03 leg197 decode 31.03 tok/s
+14:05:06 leg198 
+14:05:10 leg199 decode 27.03 tok/s
+14:05:15 leg200 decode 27.73 tok/s
+14:05:16 leg201 
+14:05:21 leg202 decode 27.60 tok/s
+14:05:26 leg203 decode 25.48 tok/s
+14:05:31 leg204 decode 27.29 tok/s
+14:05:36 leg205 decode 25.05 tok/s
+14:05:36 leg206 
+14:05:42 leg207 decode 22.85 tok/s
+14:05:47 leg208 decode 27.85 tok/s
+14:05:48 leg209 
+14:05:55 leg210 decode 18.13 tok/s
+14:05:57 leg211 
+14:06:06 leg212 decode 16.25 tok/s
+14:06:14 leg213 decode 16.73 tok/s

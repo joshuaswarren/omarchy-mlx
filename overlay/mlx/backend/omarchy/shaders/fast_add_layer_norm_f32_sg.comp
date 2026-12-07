@@ -1,0 +1,260 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused residual Add + LayerNorm kernel (float32), zero-barrier
+// 128-thread (4x subgroup-32, 4 rows per workgroup). One dispatch
+// replaces the composed BinaryVec(Add) -> FastLayerNormF32 sequence:
+//   h        = x + r                       (f32, single rounding —
+//                                           exactly BinaryVec add)
+//   res_out  = h
+//   norm_out = (h - mean(h)) * rsqrt(var(h) + eps) * w + b
+//   where var(h) = mean(h^2) - mean(h)^2 — the scalar kernel's
+//   mean-of-squares form, not the centered two-pass form.
+//
+// Bit-identical to the composed scalar path by construction: the add
+// stores the same correctly-rounded h the norm kernel would re-read,
+// and the norm reuses the proven FastLayerNormF32Sg recipe — the
+// scalar kernel's 256 virtual threads mapped onto 32 physical lanes
+// (8 virtual lanes each, vt = lane + 32*k), its shared-memory sum and
+// sum-of-squares trees folded in registers with the same operand
+// pairing, and its mean/variance/inversesqrt/apply forms written
+// explicitly so `precise` upstream cannot decontract them.
+//
+// Rows up to 512 elements cache h in registers so the x and r loads
+// feed stats, residual store, and apply in one pass; wider rows
+// recompute h from x and r for the apply pass. A scalar weight or
+// bias (element count 1) broadcasts; flags bit 4 applies the +1.0
+// unit offset to the weight in registers (the composed path
+// materializes w+1 with a single f32 rounding, so the result is
+// identical).
+//
+// Bindings: 0 = x (add lhs), 1 = w (norm weight), 2 = b (norm bias),
+// 3 = r (addend), 4 = res_out (h), 5 = norm_out. Offsets:
+// lhs_offset = x, rhs_offset = w, aux_offset = b, matrix_n = r,
+// matrix_m = res_out, output_offset = norm_out, eps in params.alpha,
+// row count in params.output_size.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) readonly buffer Weight {
+  STORAGE_TYPE values[];
+} weight_data;
+layout(set = 0, binding = 2, std430) readonly buffer Bias {
+  STORAGE_TYPE values[];
+} bias_data;
+layout(set = 0, binding = 3, std430) readonly buffer Residual {
+  STORAGE_TYPE values[];
+} residual_data;
+layout(set = 0, binding = 4, std430) writeonly buffer ResOut {
+  STORAGE_TYPE values[];
+} res_out_data;
+layout(set = 0, binding = 5, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint sg = gl_SubgroupID;
+  const uint row_length = params.reduce_size;
+  const float eps = params.alpha;
+  const bool scalar_w = params.lhs_size == 1u;
+  const bool scalar_b = params.aux_size == 1u;
+  const bool unit_off = (params.flags & 16u) != 0u;
+
+  for (uint row = gl_WorkGroupID.x * 4u + sg;
+       row < params.output_size;
+       row += gl_NumWorkGroups.x * 4u) {
+    const uint x_start = params.lhs_offset + row * row_length;
+    const uint r_start = params.matrix_n + row * row_length;
+    const uint res_start = params.matrix_m + row * row_length;
+
+    // cache[k][j] holds h[lane + 32*k + 256*j] for rows <= 512.
+    const bool cached = row_length <= 512u;
+    float cache[8][2];
+
+    // Per virtual lane vt = lane + 32*k: the scalar kernel's strided
+    // sum and sum-of-squares scans, block_values[vt] =
+    // sum_j h[vt + 256*j] and sum_j h[vt + 256*j]^2. The two scans run
+    // sequentially over the cached row (or one fused load pass when
+    // uncached); per-virtual-lane accumulation order matches the
+    // scalar kernel's two passes.
+    float acc[8];
+    float acc2[8];
+    float sum;
+    float sq;
+    if (cached) {
+      for (uint k = 0u; k < 8u; ++k) {
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          float h = 0.0;
+          if (index < row_length) {
+            h = LOAD_VALUE(input_data.values[x_start + index]) +
+                LOAD_VALUE(residual_data.values[r_start + index]);
+            res_out_data.values[res_start + index] = STORE_VALUE(h);
+          }
+          cache[k][j] = h;
+        }
+      }
+      for (uint k = 0u; k < 8u; ++k) {
+        precise float local_sum = 0.0;
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          if (index < row_length) {
+            local_sum += cache[k][j];
+          }
+        }
+        acc[k] = local_sum;
+      }
+    } else {
+      // Uncached rows fuse the two scans into one load pass (3 input
+      // reads -> 2); the per-virtual-lane orders are unchanged.
+      for (uint k = 0u; k < 8u; ++k) {
+        precise float local_sum = 0.0;
+        precise float local_sq = 0.0;
+        for (uint index = lane + 32u * k; index < row_length;
+             index += 256u) {
+          float h = LOAD_VALUE(input_data.values[x_start + index]) +
+                    LOAD_VALUE(residual_data.values[r_start + index]);
+          res_out_data.values[res_start + index] = STORE_VALUE(h);
+          local_sum += h;
+          local_sq = fma(h, h, local_sq);
+        }
+        acc[k] = local_sum;
+        acc2[k] = local_sq;
+      }
+    }
+    // Scalar shared-memory tree kept lane-local, same operand pairing:
+    //   stride 128: acc[k] += acc[k+4]   stride 64: acc[k] += acc[k+2]
+    //   stride  32: acc[0] += acc[1]
+    {
+      precise float t0 = acc[0] + acc[4];
+      precise float t1 = acc[1] + acc[5];
+      precise float t2 = acc[2] + acc[6];
+      precise float t3 = acc[3] + acc[7];
+      precise float u0 = t0 + t2;
+      precise float u1 = t1 + t3;
+      sum = u0 + u1;
+    }
+    // Strides 16..1 across the 32 lanes; every lane ends with the total.
+    sum += subgroupShuffleXor(sum, 16u);
+    sum += subgroupShuffleXor(sum, 8u);
+    sum += subgroupShuffleXor(sum, 4u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 1u);
+
+    if (cached) {
+      for (uint k = 0u; k < 8u; ++k) {
+        precise float local_sq = 0.0;
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          if (index < row_length) {
+            local_sq = fma(cache[k][j], cache[k][j], local_sq);
+          }
+        }
+        acc[k] = local_sq;
+      }
+    } else {
+      for (uint k = 0u; k < 8u; ++k) {
+        acc[k] = acc2[k];
+      }
+    }
+    {
+      precise float t0 = acc[0] + acc[4];
+      precise float t1 = acc[1] + acc[5];
+      precise float t2 = acc[2] + acc[6];
+      precise float t3 = acc[3] + acc[7];
+      precise float u0 = t0 + t2;
+      precise float u1 = t1 + t3;
+      sq = u0 + u1;
+    }
+    sq += subgroupShuffleXor(sq, 16u);
+    sq += subgroupShuffleXor(sq, 8u);
+    sq += subgroupShuffleXor(sq, 4u);
+    sq += subgroupShuffleXor(sq, 2u);
+    sq += subgroupShuffleXor(sq, 1u);
+
+    // The scalar kernel's `x / float(row_length)` codegen is reciprocal-
+    // multiply on this driver; write the same form explicitly.
+    const float inv_len = 1.0f / float(row_length);
+    const float mu = subgroupShuffle(sum, 0u) * inv_len;
+    const float mean_square = subgroupShuffle(sq, 0u) * inv_len;
+    const float variance = mean_square - mu * mu;
+    const float norm = inversesqrt(variance + eps);
+
+    for (uint k = 0u; k < 8u; ++k) {
+      if (cached) {
+        for (uint j = 0u; j < 2u; ++j) {
+          uint index = lane + 32u * k + 256u * j;
+          if (index >= row_length) {
+            continue;
+          }
+          float weight = scalar_w
+              ? LOAD_VALUE(weight_data.values[params.rhs_offset])
+              : LOAD_VALUE(weight_data.values[params.rhs_offset + index]);
+          if (unit_off) {
+            weight = weight + 1.0;
+          }
+          float bias = scalar_b
+              ? LOAD_VALUE(bias_data.values[params.aux_offset])
+              : LOAD_VALUE(bias_data.values[params.aux_offset + index]);
+          precise float centered = cache[k][j] - mu;
+          float result = fma(centered * norm, weight, bias);
+          output_data
+              .values[params.output_offset + row * row_length + index] =
+              STORE_VALUE(result);
+        }
+      } else {
+        for (uint index = lane + 32u * k; index < row_length;
+             index += 256u) {
+          float h = LOAD_VALUE(input_data.values[x_start + index]) +
+                    LOAD_VALUE(residual_data.values[r_start + index]);
+          float weight = scalar_w
+              ? LOAD_VALUE(weight_data.values[params.rhs_offset])
+              : LOAD_VALUE(weight_data.values[params.rhs_offset + index]);
+          if (unit_off) {
+            weight = weight + 1.0;
+          }
+          float bias = scalar_b
+              ? LOAD_VALUE(bias_data.values[params.aux_offset])
+              : LOAD_VALUE(bias_data.values[params.aux_offset + index]);
+          precise float centered = h - mu;
+          float result = fma(centered * norm, weight, bias);
+          output_data
+              .values[params.output_offset + row * row_length + index] =
+              STORE_VALUE(result);
+        }
+      }
+    }
+  }
+}

@@ -582,6 +582,8 @@ CapabilityReport collect_capabilities(
   caps.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
   caps.vulkan_memory_model = f12.vulkanMemoryModel == VK_TRUE;
   caps.shader_float16 = f12.shaderFloat16 == VK_TRUE;
+  caps.shader_subgroup_extended_types =
+      f12.shaderSubgroupExtendedTypes == VK_TRUE;
   caps.shader_int8 = f12.shaderInt8 == VK_TRUE;
   caps.shader_int16 = feats2.features.shaderInt16 == VK_TRUE;
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
@@ -1739,6 +1741,10 @@ Device::Device(uint32_t physical_device_index) {
   // module and the device feature chain agree.
   enabled12.vulkanMemoryModel = hw.vulkan_memory_model ? VK_TRUE : VK_FALSE;
   enabled12.shaderFloat16 = hw.shader_float16 ? VK_TRUE : VK_FALSE;
+  // subgroupShuffle on float16_t (FastAddRmsNormF16Sg's fold-defeat)
+  // requires the extended-types feature; enable where advertised.
+  enabled12.shaderSubgroupExtendedTypes =
+      hw.shader_subgroup_extended_types ? VK_TRUE : VK_FALSE;
   // Int8 shader capability is only consumed by the 16x16x16 s8->s32
   // cooperative-matrix shaders; request it only when that shape is present.
   enabled12.shaderInt8 = hw.cooperative_matrix_s8_16 ? VK_TRUE : VK_FALSE;

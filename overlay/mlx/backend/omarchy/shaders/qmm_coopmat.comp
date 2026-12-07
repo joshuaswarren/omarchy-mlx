@@ -70,9 +70,11 @@
 #if defined(CHUNK_DEQ) && (!defined(FULL_N) || !defined(X_F32))
 #error "CHUNK_DEQ twins the X_F32 FullN route only"
 #endif
-#if defined(LDS_PAD) && defined(X_BF16)
-#error "LDS_PAD is an X_F32-route experiment; X_BF16 staging is out of scope"
-#endif
+// LDS_PAD pads the w_s B-tile row stride only (QMM_W_STRIDE); the
+// X_BF16 x_s stage tile and its per-lane staging indexing are
+// QMM_W_STRIDE-independent, so the staged-x route composes with the
+// padded stride unchanged. The staged twins keep the same bit-exact
+// contract as the X_F32 pad builds.
 #if (defined(CHUNK_DEQ) || defined(LDS_PAD)) && defined(TWO_N)
 #error "TWO_N keeps its own second tile; chunk/pad combos are out of scope"
 #endif
@@ -193,16 +195,30 @@
 #define COL_BLOCKS (TILE_N / MAT)
 
 const uint TILE_M = TILE_ROWS;
-const uint TILE_N = 32u;
+// TILE_N_VAL widens the column tile (32 or 64) so one staged x pass
+// amortizes over twice the weight columns; the per-output ascending-k
+// chain is unchanged, so all builds are bit-identical. CMAT16 SG8 only:
+// the lane->column staging split derives from WG_LANES/TILE_N.
+#ifdef TILE_N_VAL
+#if !defined(CMAT16) || !defined(SG8) || defined(COALESCED_W)
+#error "TILE_N_VAL is the CMAT16 SG8 staged-x experiment only"
+#endif
+#if TILE_N_VAL != 32 && TILE_N_VAL != 64
+#error "TILE_N_VAL must be 32 or 64"
+#endif
+#define TILE_N TILE_N_VAL
+#else
+#define TILE_N 32
+#endif
 const uint CHUNK_K = 64u;
 // STEP_K_VAL widens the k step (32 or 64) so one dequant + barrier
 // feeds more MAT-wide matmads. The per-output k chain is unchanged
 // (same MAT-wide mma order). Direct-load q4g64 FullN twins and the
 // CMAT16 staged-x builds only.
 #ifdef STEP_K_VAL
-#if (defined(X_BF16) && !defined(CMAT16)) || defined(CHUNK_DEQ) || \
-    defined(TWO_N)
-#error "STEP_K_VAL applies to the direct-load q4g64 FullN and CMAT16 routes only"
+#if defined(CHUNK_DEQ) || defined(TWO_N)
+#error "STEP_K_VAL applies to the direct-load q4g64 FullN, the staged-x \
+    X_BF16 LdsPad twins, and the CMAT16 routes only"
 #endif
 #if QBITS != 4 || QGROUP != 64
 #error "STEP_K_VAL is a 4-bit group-64 experiment"
@@ -644,11 +660,14 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
       // STEP_K/16 packed words per lane cover the STEP_K x 32 weight
       // tile (one word at the shipped STEP_K=16: word == g_wpart).
 #ifdef SG8
-#if STEP_K == 64
-      // 256 lanes, 8 parts per column: one packed word per lane covers
-      // the full 64-K group.
-      {
-        uint word = g_wpart;
+      // 256 lanes split WG_LANES/TILE_N ways per weight column; a
+      // column's STEP_K/8 packed words split whole when the count
+      // divides the lane parts, nibble-wise otherwise (shipped
+      // TILE_N=32: 8 parts, K64 one word per lane, K32/K16 a shared
+      // word; TILE_N=64: 4 parts, K32 one word per lane, K64 two).
+#if (STEP_K / 8) % (256 / TILE_N) == 0
+      for (uint wi = 0u; wi < (STEP_K / 8u) / (256u / TILE_N); ++wi) {
+        uint word = g_wpart + (256u / TILE_N) * wi;
         uint packed = column_ok
             ? input_w.values[w_row + k_base / 8u + word] : 0u;
         uint w_base = 8u * word * QMM_W_STRIDE + g_wcol;
@@ -669,16 +688,18 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
             W_STORE(scale * NIB_F32(packed >> 28u) + bias);
       }
 #else
-      // STEP_K < 64: the column's STEP_K / 8 packed words are fewer than
-      // its 8 lane parts, so lanes split one word's nibbles (K32: two
-      // lanes per word, four nibbles each; K16: four lanes, two each).
+      // The column's STEP_K / 8 packed words are fewer than its lane
+      // parts, so parts share one word's nibbles (N32 K32: two lanes
+      // per word, four nibbles each; K16: four lanes, two each).
       {
-        const uint lanes_per_word = 64u / STEP_K;
+        const uint lanes_per_word =
+            (256u / TILE_N) / (STEP_K / 8u);
         uint word = g_wpart / lanes_per_word;
-        uint nib_base = (STEP_K / 8u) * (g_wpart % lanes_per_word);
+        uint nib_base =
+            (STEP_K * TILE_N / 256u) * (g_wpart % lanes_per_word);
         uint packed = column_ok
             ? input_w.values[w_row + k_base / 8u + word] : 0u;
-        for (uint n = 0u; n < STEP_K / 8u; ++n) {
+        for (uint n = 0u; n < STEP_K * TILE_N / 256u; ++n) {
           uint nib = nib_base + n;
           w_s[(8u * word + nib) * QMM_W_STRIDE + g_wcol] =
               W_STORE(scale * NIB_F32((packed >> (4u * nib)) & 0xFu) + bias);
@@ -1254,8 +1275,8 @@ void main() {
   g_wcol = g_lid / w_parts_per_col;
   g_wpart = g_lid - g_wcol * w_parts_per_col;
 #else
-  g_wcol = g_lid % 32u;
-  g_wpart = g_lid / 32u;
+  g_wcol = g_lid % TILE_N;
+  g_wpart = g_lid / TILE_N;
 #endif
   g_k_chunks = params.matrix_k / CHUNK_K;
   g_words_per_row = params.matrix_k / (32u / QBITS);
