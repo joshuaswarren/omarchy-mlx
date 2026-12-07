@@ -8351,7 +8351,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const Device* sdpa_dev = stream_device(sdpa);
       const bool has_outgate = state->sdpa_outgate_plans.count(sdpa.id()) != 0;
-      if (sdpa_dev == nullptr) {
+      if (sdpa_dev == nullptr ||
+          (has_outgate && sdpa.shape(0) != 1)) {
+        // eval_gpu resolves the outgate plan only on the batch-1 dispatch;
+        // a batched fold would silently drop the gate, so stay unfused.
+        // (Outgate formation is itself batch-1 gated, so this is belt and
+        // suspenders for any plan that slips through.)
         continue;
       }
       const bool q_fold_only = !sdpa_online_rope_enabled(
@@ -11414,7 +11419,9 @@ static bool resolve_sdpa_rope_head_stride(
   }
   if (shape.size() != 4 || shape[0] != expected_batch ||
       shape[1] != expected_heads || shape[2] != 1 ||
-      shape[3] != expected_head_dim || strides[3] != 1 || strides[1] < 0) {
+      shape[3] != expected_head_dim || strides[3] != 1 ||
+      strides[0] < 0 || strides[1] < 0 ||
+      strides[0] > UINT32_MAX || strides[1] > UINT32_MAX) {
     return false;
   }
   head_stride_out = static_cast<uint32_t>(strides[1]);
