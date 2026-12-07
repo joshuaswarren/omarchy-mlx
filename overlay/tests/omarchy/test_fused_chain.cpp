@@ -4176,7 +4176,8 @@ TEST_CASE("sdpa online rope defers to explicit split overrides with SDPA_ONLINE 
       "MLX_OMARCHY_SDPA_SPLIT_BK64",
       "MLX_OMARCHY_SDPA_SPLIT_MERGE",
       "MLX_OMARCHY_SDPA_SPLIT_P1KV",
-      "MLX_OMARCHY_SDPA_SPLIT_QROPE"};
+      "MLX_OMARCHY_SDPA_SPLIT_QROPE",
+      "MLX_OMARCHY_SDPA_ONEDISP"};
   std::vector<std::optional<std::string>> saved;
   for (const char* n : names) {
     const char* v = std::getenv(n);
@@ -4216,12 +4217,22 @@ TEST_CASE("sdpa online rope defers to explicit split overrides with SDPA_ONLINE 
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
   omarchy::env_note_eval();
 
+  // An explicit one-dispatch request defers too: without it the fold
+  // claims the node before eval_gpu checks its onedisp gate, so the
+  // opt-in never fires on real decode (omarchy-mlx#985).
+  setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+  unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+  omarchy::env_note_eval();
+  CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+
   // The fold-plan cache key tracks the same plan-time env state: a split
   // override set between dispatches must miss the cached fold plan, and
   // the other plan-time inputs (the qrope fold gate and the max-keys
   // ceiling) mix in too.
   auto k_unset = omarchy::compute_fold_plan_key({});
-  for (int i = 0; i < 9; ++i) {
+  for (int i = 0; i < 10; ++i) {
     setenv(names[i], "1", 1);
     omarchy::env_note_eval();
     CHECK_NE(k_unset, omarchy::compute_fold_plan_key({}));
