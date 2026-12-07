@@ -29,7 +29,7 @@
  // (Qwen4 sparse attention). Equivalent to gather + masked
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2464,6 +2464,84 @@
+@@ -2464,6 +2464,86 @@
        /* inputs */ inputs);
  }
  
@@ -65,11 +65,13 @@
 +            s),
 +        in[1],
 +        s);
-+    // The packed row width names the weight format: hd/8 u32 for 4-bit,
-+    // hd/4 for 8-bit.
-+    const int wbits = in[2].shape(1) * 8 == hd ? 4 : 8;
++    // Each projection names its own format. Down's packed row is hd wide;
++    // up's packed row is lowrank wide. Reusing down's width mis-reads a
++    // mixed Q4/Q8 pair.
++    const int wbits_down = in[2].shape(1) * 8 == hd ? 4 : 8;
++    const int wbits_up = in[5].shape(1) * 8 == lowrank ? 4 : 8;
 +    auto down = quantized_matmul(
-+        normed, in[2], in[3], in[4], true, 64, wbits, "affine", s);
++        normed, in[2], in[3], in[4], true, 64, wbits_down, "affine", s);
 +    auto parts = split(down, Shape{lowrank}, -1, s);
 +    // Python `down / hc` and `2 * sigmoid` use int scalars that keep
 +    // bf16; an explicit f32 scalar would promote the chain to f32.
@@ -81,7 +83,7 @@
 +        sigmoid(divide(parts[1], hc_bf16, s), s),
 +        s);
 +    auto up = quantized_matmul(
-+        u, in[5], in[6], in[7], true, 64, wbits, "affine", s);
++        u, in[5], in[6], in[7], true, 64, wbits_up, "affine", s);
 +    Shape up3 = hshape;
 +    up3.pop_back();
 +    up3.push_back(hc);
