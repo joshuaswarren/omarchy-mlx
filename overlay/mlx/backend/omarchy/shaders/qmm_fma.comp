@@ -162,14 +162,19 @@ void main() {
             for (uint c = 0u; c < COLS_U; ++c) {
               uint packed =
                   input_w.values[w_slice + col_c[c] * words_per_row + kw];
-              wv[c][0] = scale[c] * float(packed & 0xFu) + bias[c];
-              wv[c][1] = scale[c] * float((packed >> 4u) & 0xFu) + bias[c];
-              wv[c][2] = scale[c] * float((packed >> 8u) & 0xFu) + bias[c];
-              wv[c][3] = scale[c] * float((packed >> 12u) & 0xFu) + bias[c];
-              wv[c][4] = scale[c] * float((packed >> 16u) & 0xFu) + bias[c];
-              wv[c][5] = scale[c] * float((packed >> 20u) & 0xFu) + bias[c];
-              wv[c][6] = scale[c] * float((packed >> 24u) & 0xFu) + bias[c];
-              wv[c][7] = scale[c] * float(packed >> 28u) + bias[c];
+              // float(nibble) without an int-to-float convert: OR the
+              // nibble into the mantissa of 2^23 and subtract 2^23. Exact
+              // for 0..15, so scale * nib + bias is unchanged bit for bit.
+#define NIB(sh) (uintBitsToFloat(((packed >> (sh)) & 0xFu) | 0x4B000000u) - 8388608.0)
+              wv[c][0] = scale[c] * NIB(0u) + bias[c];
+              wv[c][1] = scale[c] * NIB(4u) + bias[c];
+              wv[c][2] = scale[c] * NIB(8u) + bias[c];
+              wv[c][3] = scale[c] * NIB(12u) + bias[c];
+              wv[c][4] = scale[c] * NIB(16u) + bias[c];
+              wv[c][5] = scale[c] * NIB(20u) + bias[c];
+              wv[c][6] = scale[c] * NIB(24u) + bias[c];
+              wv[c][7] = scale[c] * NIB(28u) + bias[c];
+#undef NIB
             }
             for (uint r = 0u; r < ROWS_U; ++r) {
               uint row = min(row0 + r, m - 1u);
