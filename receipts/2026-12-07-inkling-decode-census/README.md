@@ -68,5 +68,8 @@ gates (3.8) and the depth attention pair (2.5).
   `[rtmod] DISPATCH kernel=N` lines to dispatches per decode token (4 tokens).
 - `kernel_names.py`: `ComputeKernel` ordinals to names from `compute.h` at the
   wheel's commit (the census prints the name next to the ordinal).
+- `kernel-names.txt`: that table at `2f08f3866`
+  (`python3 kernel_names.py compute.h > kernel-names.txt`), which `census.py`
+  reads from its own directory; regenerate it for another wheel's commit.
 - `run.sh`: the ticket payload; `meta.txt`: start, arms, exit codes.
 - `g17c-sim.txt`, `g13c.txt`: the two censuses as printed.
