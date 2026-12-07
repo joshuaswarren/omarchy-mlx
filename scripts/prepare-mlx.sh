@@ -381,6 +381,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-hc-residual-mix.patch"
 
+# Composed GDN loops: order each token's output before the next update so
+# one [B,H,Dv,Dk] state is live instead of T (G18G composes every GDN call;
+# Qwen3.5 batch8 prefill held ~8 GiB per layer and failed GEM_CREATE).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gated-delta-fallback-order.patch"
+
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

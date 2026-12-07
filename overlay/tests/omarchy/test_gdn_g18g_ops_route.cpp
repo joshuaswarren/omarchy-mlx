@@ -31,6 +31,7 @@
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
+#include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
 #include "mlx/transforms.h"
@@ -218,6 +219,55 @@ TEST_CASE("G18G: GatedDeltaUpdateVJP::use_fallback composes") {
   if (!simulated_g18g()) return;
   Stream s = gpu_stream();
   CHECK(fast::GatedDeltaUpdateVJP::use_fallback(16, 128, 16, 128, s));
+}
+
+// Composed B = 8 prefill (Qwen3.5 batch8 on G18G): each token's output must
+// run before the next update, so one [B,H,Dv,Dk] f32 state is live at a
+// time. Without that order the tape kept all T states (16 MiB each here),
+// and a 4B model reached the kernel's per-client cap at about 15 GB.
+TEST_CASE("G18G: composed B=8 prefill keeps a bounded number of states") {
+  if (!simulated_g18g()) return;
+  Stream s = gpu_stream();
+  const int B = 8, T = 64, H = 32, D = 128;
+  const size_t state_bytes = size_t{B} * H * D * D * sizeof(float);
+  array q = bf16({B, T, H, D}, 21, 0.1f, s);
+  array k = bf16({B, T, H, D}, 22, 0.1f, s);
+  array v = bf16({B, T, H, D}, 23, 1.0f, s);
+  array g = astype(add(bf16({B, T, H}, 24, 0.05f, s), array(0.9f), s),
+                   bfloat16, s);
+  array beta = astype(add(bf16({B, T, H}, 25, 0.25f, s), array(0.5f), s),
+                      bfloat16, s);
+  array h0 = zeros({B, H, D, D}, float32, s);
+  eval({q, k, v, g, beta, h0});
+  synchronize(s);
+
+  const size_t base = get_active_memory();
+  reset_peak_memory();
+  auto outs = fast::gated_delta_update(q, k, v, g, beta, h0);
+  eval(outs);
+  synchronize(s);
+  const size_t peak = get_peak_memory() - base;
+  std::cout << "[gdn_g18g_ops_route] B=8 T=64 composed prefill peak "
+            << peak << " bytes = " << double(peak) / double(state_bytes)
+            << " states\n";
+  CHECK_MESSAGE(peak < 16 * state_bytes,
+                "composed B=8 T=64 prefill peaked at ", peak, " bytes (",
+                double(peak) / double(state_bytes), " states of ",
+                state_bytes, " bytes); the token order should keep it "
+                "under 16 states");
+
+  // The order edge changes nothing numerically: a batch row equals the
+  // same row run alone.
+  auto row = [&](const array& a) {
+    Shape start(a.ndim(), 0), stop = a.shape();
+    start[0] = 3;
+    stop[0] = 4;
+    return slice(a, start, stop, s);
+  };
+  auto one = fast::gated_delta_update(
+      row(q), row(k), row(v), row(g), row(beta), row(h0));
+  CHECK(array_equal(row(outs[0]), one[0], s).item<bool>());
+  CHECK(array_equal(row(outs[1]), one[1], s).item<bool>());
 }
 
 int main(int argc, char** argv) {
