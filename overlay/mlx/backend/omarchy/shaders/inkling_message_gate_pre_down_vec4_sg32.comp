@@ -11,8 +11,9 @@
 //   -DBATCH_MODE=0 (-DROWS_PER_WG=1|2): N == 1, D <= 3072, register-caches
 //                   <= 3 vec4s of h & msg per thread (single DRAM pass over
 //                   h & msg), 96 B (R1) / 128 B (R2) shmem, 2 barriers.
-//   -DBATCH_MODE=1 (-DROWS_PER_WG=1|2): 2 <= N <= 4, any D % 4 == 0, streams
-//                   down_w ONCE across all N tokens with 16-byte vec4 h/msg
+//   -DBATCH_MODE=1 (-DROWS_PER_WG=1|2): 2 <= N <= 8, any D % 4 == 0, streams
+//                   down_w ONCE across up to 4 tokens per workgroup (grid y =
+//                   ceil(N / 4) groups of 4 tokens) with 16-byte vec4 h/msg
 //                   loads and 8-byte uvec2 down_w loads, 384 B (R1) / 512 B (R2)
 //                   shmem (vs 8256 B), 2 barriers total.
 //   ROWS_PER_WG=2 computes 2 output rows per WG (grid = ceil(R / 2)), halving
@@ -21,11 +22,12 @@
 //
 // Preconditions (enforced by host dispatch):
 //   D > 0, D % 4 == 0, (lhs_offset | rhs_offset | aux_offset | h_stride | m_stride) % 4 == 0,
-//   BATCH_MODE==0: N == 1 && D <= 3072; BATCH_MODE==1: 2 <= N <= 4.
+//   BATCH_MODE==0: N == 1 && D <= 3072; BATCH_MODE==1: 2 <= N <= 4 * grid y.
 //   subgroup_size == 32 (or pinned 32 at wg >= 256) with
 //   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 384 B (R1) / 512 B (R2).
 //
-// Grid = (R, 1, 1) for R1 or (ceil(R / 2), 1, 1) for R2, local_size_x = 256 (8 subgroups of 32 lanes).
+// Grid = (R, ceil(N / 4), 1) for R1 or (ceil(R / 2), ceil(N / 4), 1) for R2
+// (y is 1 when BATCH_MODE == 0), local_size_x = 256 (8 subgroups of 32 lanes).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -286,13 +288,17 @@ void main() {
   }
 #endif
 #else
-  if (N > 4u) {
+  // Each y group runs the same per-token code on its 4 tokens, so every token
+  // keeps the bits it gets from the N == 1 kernel.
+  uint row0 = gl_WorkGroupID.y * 4u;
+  if (row0 >= N) {
     return;
   }
+  N = min(N - row0, 4u);
   uint h_stride4 = (params.in_strides[0] != 0u ? params.in_strides[0] : D) >> 2u;
   uint m_stride4 = (params.in_strides[1] != 0u ? params.in_strides[1] : D) >> 2u;
-  uint hb0 = params.lhs_offset >> 2u;
-  uint mb0 = params.rhs_offset >> 2u;
+  uint hb0 = (params.lhs_offset >> 2u) + row0 * h_stride4;
+  uint mb0 = (params.rhs_offset >> 2u) + row0 * m_stride4;
   uint hb1 = hb0 + h_stride4;
   uint mb1 = mb0 + m_stride4;
   uint hb2 = hb0 + 2u * h_stride4;
@@ -480,7 +486,7 @@ void main() {
     float tot = sum8_row(
         s_out[tid][0], s_out[tid][1], s_out[tid][2], s_out[tid][3],
         s_out[tid][4], s_out[tid][5], s_out[tid][6], s_out[tid][7]);
-    out_data.values[params.output_offset + tid * R + r] = bf16_store(tot);
+    out_data.values[params.output_offset + (row0 + tid) * R + r] = bf16_store(tot);
   }
 #if ROWS_PER_WG == 2
   else if (has_r1 && tid >= N && tid < 2u * N) {
@@ -488,7 +494,7 @@ void main() {
     float tot1 = sum8_row(
         s_out[4u + t][0], s_out[4u + t][1], s_out[4u + t][2], s_out[4u + t][3],
         s_out[4u + t][4], s_out[4u + t][5], s_out[4u + t][6], s_out[4u + t][7]);
-    out_data.values[params.output_offset + t * R + r + 1u] = bf16_store(tot1);
+    out_data.values[params.output_offset + (row0 + t) * R + r + 1u] = bf16_store(tot1);
   }
 #endif
 #endif

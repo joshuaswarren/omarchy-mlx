@@ -31089,6 +31089,14 @@ bool depth_vec4_q_major(size_t N, int Q) {
   return N > 1u && Q > 1 && N * static_cast<size_t>(Q) <= 65535u;
 }
 
+// The batch vec4 pre-down and R64 vec2 post kernels take up to 8 tokens as
+// ceil(N / 4) workgroup groups along y, each running the per-token code the
+// N == 1 kernels run. "0" keeps N > 4 on the generic batch kernels.
+uint32_t inkling_mg_batch_max() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_MG_BATCH8");
+  return env != nullptr && std::strcmp(env, "0") == 0 ? 4u : 8u;
+}
+
 } // namespace
 
 bool DepthAttention::use_fallback(Stream s) {
@@ -31517,7 +31525,7 @@ void InklingMessageGatePost::eval_gpu(
       (params.rhs_offset & 1u) == 0u &&
       (params.aux_offset & 1u) == 0u;
   const bool use_post_r64_vec2 = post_vec2_on && post_vec2_aligned &&
-      N >= 1u && N <= 4u &&
+      N >= 1u && N <= inkling_mg_batch_max() &&
       (post_caps.subgroup_size == 32u ||
        post_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (post_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
@@ -31548,7 +31556,7 @@ void InklingMessageGatePost::eval_gpu(
         bindings,
         params,
         checked_u32((D + 7u) / 8u, tag, out),
-        1u,
+        checked_u32((N + 3u) / 4u, tag, out),
         1u);
     return;
   }
@@ -33320,8 +33328,8 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_work_group_size[0] >= 256u &&
       mg_caps.max_compute_shared_memory_size >= kMgPreDownVec4SharedBytes;
   const bool can_vec4 = (N == 1u) && D <= 3072u && vec4_aligned && vec4_caps_ok;
-  const bool can_batch4_vec4 =
-      (N >= 2u && N <= 4u) && vec4_aligned && vec4_caps_ok;
+  const bool can_batch4_vec4 = (N >= 2u && N <= inkling_mg_batch_max()) &&
+      vec4_aligned && vec4_caps_ok;
   const bool can_vec4_r2 = can_vec4 && R >= 2u &&
       mg_caps.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
   const bool can_batch4_vec4_r2 = can_batch4_vec4 && R >= 2u &&
@@ -33387,7 +33395,7 @@ void InklingMessageGatePreDown::eval_gpu(
         bindings,
         params,
         checked_u32((R + 1u) / 2u, tag, out),
-        1u,
+        checked_u32((N + 3u) / 4u, tag, out),
         1u);
   } else if (batch4_vec4_ok || vec4_ok) {
     const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
@@ -33414,7 +33422,7 @@ void InklingMessageGatePreDown::eval_gpu(
         bindings,
         params,
         checked_u32(R, tag, out),
-        1u,
+        checked_u32((N + 3u) / 4u, tag, out),
         1u);
   } else if (batch_sg32_ok) {
     const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
