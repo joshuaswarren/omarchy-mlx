@@ -372,3 +372,17 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
             s)
             .item<bool>());
 }
+
+TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {
+  Stream s = gpu_stream();
+  auto hyper = bf16({HD}, 7, 0.5f, s);
+  auto x = bf16({D}, 11, 0.25f, s);
+  auto inject = bf16({HC}, 13, 0.25f, s);
+  CHECK_THROWS_AS(
+      fast::hc_inject(hyper, x, inject, 0, s), std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::hc_inject(hyper, x, inject, -3, s), std::invalid_argument);
+  auto scalar = bf16({}, 7, 0.5f, s);
+  CHECK_THROWS_AS(
+      fast::hc_inject(scalar, x, inject, HC, s), std::invalid_argument);
+}

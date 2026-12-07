@@ -20,7 +20,7 @@
  // (Qwen4 sparse attention). Equivalent to gather + masked
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2542,6 +2542,40 @@
+@@ -2542,6 +2542,49 @@
        /* inputs */ inputs);
  }
  
@@ -31,6 +31,18 @@
 +    int hc,
 +    StreamOrDevice s_) {
 +  auto s = to_stream(s_);
++  // Validate at the boundary: the composition divides the last hyper
++  // dimension by hc, so a nonpositive stream count or a scalar hyper must
++  // be rejected before any backend selection. A valid shape that does not
++  // qualify for fusion still uses the composition below.
++  if (hc <= 0) {
++    throw std::invalid_argument(
++        "[fast::hc_inject] hc must be positive; got " + std::to_string(hc));
++  }
++  if (hyper.ndim() == 0) {
++    throw std::invalid_argument(
++        "[fast::hc_inject] hyper must have at least one dimension");
++  }
 +  // The composition the model runs today: hyper + x[..., None, :] *
 +  // inject[..., None] — a broadcast Multiply then an Add.
 +  auto fallback = [s, hc](std::vector<array> in) {
