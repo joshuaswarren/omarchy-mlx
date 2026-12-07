@@ -168,6 +168,12 @@ void main() {
             for (uint c = 0u; c < COLS_U; ++c) {
               uint packed =
                   input_w.values[w_slice + col_c[c] * words_per_row + kw];
+#ifdef DIAG_NO_DEQUANT
+              // Diagnostic build (wrong numerics): raw word bits as weights.
+              float pw = uintBitsToFloat(packed);
+              wv[c][0] = pw; wv[c][1] = pw; wv[c][2] = pw; wv[c][3] = pw;
+              wv[c][4] = pw; wv[c][5] = pw; wv[c][6] = pw; wv[c][7] = pw;
+#else
               wv[c][0] = scale[c] * float(packed & 0xFu) + bias[c];
               wv[c][1] = scale[c] * float((packed >> 4u) & 0xFu) + bias[c];
               wv[c][2] = scale[c] * float((packed >> 8u) & 0xFu) + bias[c];
@@ -176,6 +182,7 @@ void main() {
               wv[c][5] = scale[c] * float((packed >> 20u) & 0xFu) + bias[c];
               wv[c][6] = scale[c] * float((packed >> 24u) & 0xFu) + bias[c];
               wv[c][7] = scale[c] * float(packed >> 28u) + bias[c];
+#endif
             }
             for (uint r = 0u; r < ROWS_U; ++r) {
               uint row = min(row0 + r, m - 1u);
