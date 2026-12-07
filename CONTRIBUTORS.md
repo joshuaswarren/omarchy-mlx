@@ -2,13 +2,17 @@
 
 <!-- BEGIN GENERATED CONTRIBUTORS (contributors.yml; do not hand-edit) -->
 
+- [@allanclempe](https://github.com/allanclempe)
 - [@ddalcu](https://github.com/ddalcu)
 - [@fbalazsy](https://github.com/fbalazsy)
 - [@fgilio](https://github.com/fgilio)
 - [@harg74](https://github.com/harg74)
+- [@hci-kitten](https://github.com/hci-kitten)
 - [@invaliddayta](https://github.com/invaliddayta)
 - [@IronsideXXVI](https://github.com/IronsideXXVI)
 - [@khasinski](https://github.com/khasinski)
+- [@Knight-XMUM](https://github.com/Knight-XMUM)
+- [@mijuny](https://github.com/mijuny)
 - [@only21mil](https://github.com/only21mil)
 - [@ram2600](https://github.com/ram2600)
 - [@RyanTheTide](https://github.com/RyanTheTide)
