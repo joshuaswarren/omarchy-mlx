@@ -14,11 +14,14 @@ in a child process). Numbers are printed only after scripts/mlx_provenance.py
 verifies the loaded binaries.
 
 Usage: qmm_batch_bench.py [--rounds R] [--ms 1,2,3,4,6,8] [--env NAME=VALUE ...]
-                          [--ab NAME=VALUE]
+                          [--ab NAME=VALUE ...]
 
---env sets a variable for the whole run. --ab adds arm B, which sets NAME=VALUE,
-against arm A, which clears it; route variables are read on every eval, so both
-arms run interleaved in each round and are reported side by side.
+--env sets a variable for the whole run. Each --ab adds an arm (B1, B2, ...)
+that sets NAME=VALUE, against arm A, which clears every --ab variable; route
+variables are read on every eval, so all arms run back to back in each cell and
+are reported side by side. The arm order rotates every round (use a round count
+that is a multiple of the arm count): each arm after the first starts with part
+of the shared weight bank still in the system cache.
 """
 import argparse
 import glob
@@ -116,27 +119,26 @@ def main():
     ap.add_argument("--rounds", type=int, default=9)
     ap.add_argument("--ms", default="1,2,3,4,6,8")
     ap.add_argument("--env", action="append", default=[])
-    ap.add_argument("--ab", default=None)
+    ap.add_argument("--ab", action="append", default=[])
     ap.add_argument("--no-trace", action="store_true")
     args = ap.parse_args()
     for kv in args.env:
         name, value = kv.split("=", 1)
         os.environ[name] = value
-    ab = dict([args.ab.split("=", 1)]) if args.ab else {}
-    variants = ["A", "B"] if ab else ["A"]
+    arms = {"A": None} | {f"B{i + 1}": kv.split("=", 1) for i, kv in enumerate(args.ab)}
+    variants = list(arms)
 
     def use(v):
-        for name, value in ab.items():
-            if v == "B":
-                os.environ[name] = value
-            else:
-                os.environ.pop(name, None)
+        for kv in args.ab:
+            os.environ.pop(kv.split("=", 1)[0], None)
+        if arms[v] is not None:
+            os.environ[arms[v][0]] = arms[v][1]
     prov = installed_provenance()
     print(provenance_line(prov), flush=True)
     if prov["verified"] != "match":
         sys.exit(f"provenance refusal: {prov.get('mismatch')}")
     ms = [int(v) for v in args.ms.split(",")]
-    print(f"env {args.env or 'default'} ab {args.ab} rounds {args.rounds} ms {ms}", flush=True)
+    print(f"env {args.env or 'default'} arms {arms} rounds {args.rounds} ms {ms}", flush=True)
     print(f"thermal before: {thermal()}", flush=True)
 
     banks = {s: weights(*s, seed=5000 + s[0] % 997) for s in SHAPES}
@@ -159,21 +161,23 @@ def main():
                 print(f"rowinv {v} {s[0]}x{s[1]} M={m}: {'ok' if not bad else f'DIFF rows {bad}'}",
                       flush=True)
 
-    arms = [(s, m, v) for s in SHAPES for m in ms for v in variants]
-    times = {a: [] for a in arms}
-    for a in arms:  # warmup
-        use(a[2])
-        mx.eval([call(xs[a[:2]], q) for q in banks[a[0]]])
+    cells = [(s, m) for s in SHAPES for m in ms]
+    times = {(s, m, v): [] for s, m in cells for v in variants}
+    for s, m in cells:  # warmup
+        for v in variants:
+            use(v)
+            mx.eval([call(xs[(s, m)], q) for q in banks[s]])
     for r in range(args.rounds):
-        order = arms[r % len(arms):] + arms[: r % len(arms)]
-        for a in order:
-            use(a[2])
-            outs = [call(xs[a[:2]], q) for q in banks[a[0]]]
-            mx.synchronize()
-            t0 = time.perf_counter()
-            mx.eval(outs)
-            mx.synchronize()
-            times[a].append((time.perf_counter() - t0) / len(outs) * 1e6)
+        order = cells[r % len(cells):] + cells[: r % len(cells)]
+        for s, m in order:
+            for v in variants[r % len(variants):] + variants[: r % len(variants)]:
+                use(v)
+                outs = [call(xs[(s, m)], q) for q in banks[s]]
+                mx.synchronize()
+                t0 = time.perf_counter()
+                mx.eval(outs)
+                mx.synchronize()
+                times[(s, m, v)].append((time.perf_counter() - t0) / len(outs) * 1e6)
     print(f"thermal after: {thermal()}", flush=True)
 
     names = {} if args.no_trace else kernel_names()
@@ -185,7 +189,7 @@ def main():
                 row = {"shape": f"{s[0]}x{s[1]}", "M": m, "arm": v, "us_per_call": round(med, 2),
                        "ratio_vs_M1": round(med / statistics.median(times[(s, ms[0], v)]), 3),
                        "GBps": round(nbytes / (med * 1e-6) / 1e9, 1)}
-                if v == "B":
+                if v != "A":
                     row["B_over_A"] = round(med / statistics.median(times[(s, m, "A")]), 3)
                 if not args.no_trace:
                     use(v)

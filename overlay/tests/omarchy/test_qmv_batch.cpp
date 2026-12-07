@@ -647,7 +647,7 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
   unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
 }
 
-TEST_CASE("quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1) dispatches for 2..8 rows and every row matches the single-row kernel bit for bit") {
+TEST_CASE("quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1|r4s4|r4s8) dispatches for 2..8 rows and every row matches the single-row kernel bit for bit") {
   if (!have_gpu()) return;
   Stream s = gpu_stream();
   const auto& caps = omarchy::device(s.device.index).capabilities();
@@ -660,14 +660,27 @@ TEST_CASE("quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1) dispatches f
     std::cout << "Skipping: device cannot launch 256-lane subgroup-32 R2S8 workgroups\n";
     return;
   }
-  const omarchy::ComputeKernel want[7] = {
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R2S8QoBF16,
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R2S8QoBF16,
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4R2S8QoBF16,
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8QoBF16,
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8QoBF16,
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8QoBF16,
-      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8QoBF16,
+  using K = omarchy::ComputeKernel;
+  struct Mode {
+    const char* env;
+    K want[7];
+  };
+  const Mode modes[3] = {
+      {"1",
+       {K::QmmVecQ4WordSubgroupBatch2R2S8QoBF16, K::QmmVecQ4WordSubgroupBatch3R2S8QoBF16,
+        K::QmmVecQ4WordSubgroupBatch4R2S8QoBF16, K::QmmVecQ4WordSubgroupBatch5R2S8QoBF16,
+        K::QmmVecQ4WordSubgroupBatch6R2S8QoBF16, K::QmmVecQ4WordSubgroupBatch7R2S8QoBF16,
+        K::QmmVecQ4WordSubgroupBatch8R2S8QoBF16}},
+      {"r4s4",
+       {K::QmmVecQ4WordSubgroupBatch2R4S4QoBF16, K::QmmVecQ4WordSubgroupBatch3R4S4QoBF16,
+        K::QmmVecQ4WordSubgroupBatch4R4S4QoBF16, K::QmmVecQ4WordSubgroupBatch5R4S4QoBF16,
+        K::QmmVecQ4WordSubgroupBatch6R4S4QoBF16, K::QmmVecQ4WordSubgroupBatch7R4S4QoBF16,
+        K::QmmVecQ4WordSubgroupBatch8R4S4QoBF16}},
+      {"r4s8",
+       {K::QmmVecQ4WordSubgroupBatch2R4S8QoBF16, K::QmmVecQ4WordSubgroupBatch3R4S8QoBF16,
+        K::QmmVecQ4WordSubgroupBatch4R4S8QoBF16, K::QmmVecQ4WordSubgroupBatch5R4S8QoBF16,
+        K::QmmVecQ4WordSubgroupBatch6R4S8QoBF16, K::QmmVecQ4WordSubgroupBatch7R4S8QoBF16,
+        K::QmmVecQ4WordSubgroupBatch8R4S8QoBF16}},
   };
   auto mk = [&](Shape shape) {
     array x = astype(random::normal(shape, float32, std::nullopt, s), bfloat16, s);
@@ -675,9 +688,11 @@ TEST_CASE("quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1) dispatches f
     return x;
   };
   auto ran_none = [&](const std::vector<int>& kernels) {
-    for (omarchy::ComputeKernel kernel : want) {
-      if (ran(kernels, kernel)) {
-        return false;
+    for (const Mode& mode : modes) {
+      for (K kernel : mode.want) {
+        if (ran(kernels, kernel)) {
+          return false;
+        }
       }
     }
     return true;
@@ -689,42 +704,48 @@ TEST_CASE("quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1) dispatches f
     CHECK(ran_none(traced_kernels([&] { short_pass(mk(Shape{1, 4, 2304}), q, "", s); })));
     CHECK(ran_none(traced_kernels([&] { gemv(mk(Shape{6, 1, 2304}), q, true, s); })));
   }
-  setenv("MLX_OMARCHY_QMV_BATCH_QO", "1", 1);
-  // 2W shapes: two Inkling-2-Mini projections, an N % 16 == 8 tail workgroup,
-  // and a short K. Random datasets per cell, as above.
+  // 2W shapes: two Inkling-2-Mini projections, N = 24 and 136 (tail workgroups
+  // with idle slots for every build), and a short K. Random datasets per cell,
+  // as above.
   struct ShapeCell { int n; int k; };
-  for (ShapeCell cell : {ShapeCell{2304, 3072}, ShapeCell{1024, 2304}, ShapeCell{24, 2304}, ShapeCell{136, 448}}) {
-    Weight q = make_weight(cell.n, cell.k, s);
-    for (int t = 2; t <= 8; ++t) {
-      CAPTURE(cell.n);
-      CAPTURE(cell.k);
-      CAPTURE(t);
-      CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, t, cell.k}), q, "", s); }), want[t - 2]));
-      for (int d = 0; d < 4; ++d) {
-        array x = mk(Shape{1, t, cell.k});
+  const ShapeCell cells[] = {
+      ShapeCell{2304, 3072}, ShapeCell{1024, 2304}, ShapeCell{24, 2304}, ShapeCell{136, 448}};
+  for (const Mode& mode : modes) {
+    CAPTURE(mode.env);
+    setenv("MLX_OMARCHY_QMV_BATCH_QO", mode.env, 1);
+    for (ShapeCell cell : cells) {
+      Weight q = make_weight(cell.n, cell.k, s);
+      for (int t = 2; t <= 8; ++t) {
+        CAPTURE(cell.n);
+        CAPTURE(cell.k);
+        CAPTURE(t);
+        CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, t, cell.k}), q, "", s); }), mode.want[t - 2]));
+        for (int d = 0; d < 4; ++d) {
+          array x = mk(Shape{1, t, cell.k});
+          CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+        }
+        array bx = mk(Shape{t, 1, cell.k});
+        CHECK(ran(traced_kernels([&] { gemv(bx, q, true, s); }), mode.want[t - 2]));
+        CHECK(array_equal(gemv(bx, q, true, s), gemv(bx, q, false, s), s).item<bool>());
+      }
+    }
+    // A strided [1, T, K] view (verify-time slices) keeps every row exact.
+    {
+      Weight q = make_weight(1024, 2304, s);
+      for (int t : {3, 6}) {
+        CAPTURE(t);
+        array x = slice(mk(Shape{1, t, 2304 + 64}), {0, 0, 0}, {1, t, 2304}, s);
+        CHECK(ran(traced_kernels([&] { short_pass(x, q, "", s); }), mode.want[t - 2]));
         CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
       }
-      array bx = mk(Shape{t, 1, cell.k});
-      CHECK(ran(traced_kernels([&] { gemv(bx, q, true, s); }), want[t - 2]));
-      CHECK(array_equal(gemv(bx, q, true, s), gemv(bx, q, false, s), s).item<bool>());
     }
-  }
-  // A strided [1, T, K] view (verify-time slices) keeps every row exact.
-  {
-    Weight q = make_weight(1024, 2304, s);
-    for (int t : {3, 6}) {
-      CAPTURE(t);
-      array x = slice(mk(Shape{1, t, 2304 + 64}), {0, 0, 0}, {1, t, 2304}, s);
-      CHECK(ran(traced_kernels([&] { short_pass(x, q, "", s); }), want[t - 2]));
+    // 1W shapes (N % 8 != 0) keep the shipped kernels under the gate.
+    {
+      Weight q = make_weight(1030, 2304, s);
+      array x = mk(Shape{1, 4, 2304});
+      CHECK(ran_none(traced_kernels([&] { short_pass(x, q, "", s); })));
       CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
     }
-  }
-  // 1W shapes (N % 8 != 0) keep the shipped kernels under the gate.
-  {
-    Weight q = make_weight(1030, 2304, s);
-    array x = mk(Shape{1, 4, 2304});
-    CHECK(ran_none(traced_kernels([&] { short_pass(x, q, "", s); })));
-    CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
   }
   unsetenv("MLX_OMARCHY_QMV_BATCH_QO");
 }
