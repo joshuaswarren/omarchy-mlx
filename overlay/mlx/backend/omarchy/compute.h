@@ -2433,6 +2433,8 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillFmaDiagNoUnpackF16,
   QmmPrefillFmaDiagPureF16,
   QmmPrefillFmaDeqMagicF16,
+  QmmPrefillFmaR16C4MagicF16,
+  QmmPrefillFmaR32C2MagicF16,
   Count,
 };
 

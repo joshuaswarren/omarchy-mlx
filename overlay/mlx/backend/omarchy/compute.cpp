@@ -698,6 +698,8 @@
 #include "qmm_fma_f16_diag_nounpack.h"
 #include "qmm_fma_f16_diag_pure.h"
 #include "qmm_fma_f16_deq_magic.h"
+#include "qmm_fma_f16_r16c4_magic.h"
+#include "qmm_fma_f16_r32c2_magic.h"
 #include "qmm_fma_precise_bf16.h"
 #include "matmul_bm32_bf16.h"
 #include "binary_vec_f16.h"
@@ -3168,6 +3170,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_fma_f16_diag_pure, qmm_fma_f16_diag_pure_size};
     case ComputeKernel::QmmPrefillFmaDeqMagicF16:
       return {qmm_fma_f16_deq_magic, qmm_fma_f16_deq_magic_size};
+    case ComputeKernel::QmmPrefillFmaR16C4MagicF16:
+      return {qmm_fma_f16_r16c4_magic, qmm_fma_f16_r16c4_magic_size};
+    case ComputeKernel::QmmPrefillFmaR32C2MagicF16:
+      return {qmm_fma_f16_r32c2_magic, qmm_fma_f16_r32c2_magic_size};
     case ComputeKernel::MatmulBf16Fma:
       return {matmul_fma_bf16, matmul_fma_bf16_size};
     case ComputeKernel::MatmulBf16Bm32:
