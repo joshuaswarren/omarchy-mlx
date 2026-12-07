@@ -8348,12 +8348,29 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // replayed from the captured pieces.
   // MLX_OMARCHY_DEPTH_PROLOG_NORM=0 plans nothing.
   if (depth_prolog_norm_enabled()) {
+    const bool dp_trace_f32 =
+        omarchy::env_str("MLX_OMARCHY_DEPTH_PROLOG_TRACE") != nullptr;
+    unsigned f32_probe_count = 0;
     for (const auto& node : tape) {
       if (!is_op(&node, typeid(fast::DepthAttention)) ||
           node.inputs().size() != 3 || claimed.count(node.id())) {
         continue;
       }
       const array& partial = node.inputs()[1];
+      if (dp_trace_f32 && f32_probe_count < 8u) {
+        ++f32_probe_count;
+        const bool is_rms = is_op(&partial, typeid(fast::RMSNorm));
+        std::fprintf(
+            stderr,
+            "[dp-trace] f32 probe partial=%s inputs=%zu w1=%d claimed=%d\n",
+            is_rms ? "rmsnorm" : "other",
+            partial.inputs().size(),
+            (partial.inputs().size() == 2 &&
+             partial.inputs()[1].size() == 1)
+                ? 1
+                : 0,
+            claimed.count(partial.id()));
+      }
       if (!is_op(&partial, typeid(fast::RMSNorm)) ||
           partial.dtype() != float32 || partial.inputs().size() != 2 ||
           partial.inputs()[1].size() != 1 ||
