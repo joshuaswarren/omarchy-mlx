@@ -18673,7 +18673,7 @@ bool dispatch_gather_qmm_fp_combine(
     }
   }
   if (fp4_lanes_mode != 8 && fp4_lanes_mode != 16) {
-    return false;
+    return false; // Combine shader only has L8S8/L16S8 variants; no 32-lane path
   }
   const ComputeKernel kernel = (fp4_lanes_mode == 8)
       ? ComputeKernel::GatherQmmNvfp4L8S8CmbBF16
