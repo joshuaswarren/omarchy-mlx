@@ -219,8 +219,10 @@ inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
 // probe gates every part; the Apple list stays as the measured exception
 // table for integrated parts (any other integrated part waits for its own
 // A/B). Discrete GPUs qualify by capability: VRAM activations plus the
-// 256-thread 32-wide-subgroup probe. BMG keeps its measured bit-identical
-// 2x16w2 route in the next check instead.
+// 256-thread 32-wide-subgroup probe. BMG joins the discrete route: on the
+// Arc Pro B60 (BMG G21, ANV/xe) 2x8w2 measured faster than the 2x16w2
+// carve-out it used to hold, bit-identical
+// (receipts/2026-12-07-b60-qmm-geom-2x8w2).
 inline bool select_qmm_2x8w2(
     std::string_view device_name,
     VkPhysicalDeviceType physical_type,
@@ -231,9 +233,6 @@ inline bool select_qmm_2x8w2(
   }
   if (select_qmm_apple_2x8w2(device_name)) {
     return true;
-  }
-  if (device_name.find("BMG") != std::string_view::npos) {
-    return false;
   }
   return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
       vram_activations_enabled;
@@ -256,6 +255,7 @@ inline const char* select_default_qmm_geometry_name(
   if (select_qmm_wide_2x16(
           device_name, physical_type, caps, vram_activations_enabled)) {
     if (device_name.find("BMG") != std::string_view::npos) {
+      // Fallback for BMG parts that fail the 2x8w2 probe.
       return "2x16w2";
     }
     return "2x16";

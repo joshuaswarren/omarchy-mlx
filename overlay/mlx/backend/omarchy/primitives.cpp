@@ -177,8 +177,9 @@ bool apple_norm_shape_selected(size_t row_length, size_t rows) {
 // slot and <slots> 32-lane slots per workgroup. Every default-eligible
 // geometry (2x4, 2x4w2, 2x8w2, 2x16, 2x16w2) keeps the same strided per-lane
 // chain, so outputs are bit-identical to 2x4; only the columns and threads per
-// workgroup change. Unset: 2x8w2 on G13G, G13C and G14C and on non-BMG
-// discrete GPUs that meet the capability probe (DEC-18), 2x16w2 on BMG, 2x16
+// workgroup change. Unset: 2x8w2 on G13G, G13C and G14C and on discrete
+// GPUs that meet the capability probe (DEC-18, including BMG since the
+// 2026-12-07 B60 A/B), 2x16w2 on BMG parts that fail that probe, 2x16
 // on other parts that pass the 512-thread probe, and 2x4 elsewhere.
 // Experimental overrides 2x16kcont and 2x16kcs16 are NOT bit-identical to 2x4
 // at K >= 1024 (per-lane FP32 reassociation -> +/-1 bf16 ULP) and are excluded
