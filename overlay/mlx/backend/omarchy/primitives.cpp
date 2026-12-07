@@ -25509,9 +25509,13 @@ void HcResidualMix::eval_gpu(
   const int lowrank = lowrank_;
   const uint32_t hd = static_cast<uint32_t>(inputs.at(0).shape(-1));
   const uint32_t d = hd / static_cast<uint32_t>(hc);
+  const uint32_t rows = static_cast<uint32_t>(
+      inputs.at(0).size() / static_cast<size_t>(hd));
   // Stage buffers between the two fused dispatches.
-  array normed(Shape{static_cast<int>(hd)}, bfloat16, nullptr, {});
-  array u(Shape{lowrank}, bfloat16, nullptr, {});
+  array normed(
+      Shape{static_cast<int>(rows * hd)}, bfloat16, nullptr, {});
+  array u(
+      Shape{static_cast<int>(rows) * lowrank}, bfloat16, nullptr, {});
   normed.set_data(allocate_omarchy(normed.nbytes()));
   u.set_data(allocate_omarchy(u.nbytes()));
   encoder.add_temporary(normed);
@@ -25553,7 +25557,7 @@ void HcResidualMix::eval_gpu(
       down_bindings,
       p,
       32u,
-      1,
+      rows,
       1);
   omarchy::ComputeParams p2{};
   const uint32_t isw = 256u / static_cast<uint32_t>(hc);
@@ -25576,6 +25580,81 @@ void HcResidualMix::eval_gpu(
       up_bindings,
       p2,
       d / isw,
+      rows,
+      1);
+}
+
+// Fused hyper-connection inject (fast::hc_inject, qwen4_exp _inject4
+// decode): out = hyper + x[..., None, :] * inject[..., None] in one
+// dispatch. Bit-exact to the composed Multiply -> Add: the shader rounds
+// the product to bf16 and reloads it before the add, the same double
+// rounding the two BinarySimple stores apply.
+void HcInject::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  const array& hyper = inputs.at(0);
+  const array& x = inputs.at(1);
+  const array& inject = inputs.at(2);
+  const uint32_t hd = checked_u32(hyper.size(), tag, out);
+  const uint32_t hc = static_cast<uint32_t>(hc_);
+  const uint32_t d = hd / hc;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  omarchy::ComputeParams p{};
+  p.count = hd;
+  p.shape[0] = hc;
+  p.shape[1] = d;
+  p.lhs_offset = checked_item_offset(hyper, hyper.size(), tag, out);
+  p.rhs_offset = checked_item_offset(x, x.size(), tag, out);
+  p.aux_offset = checked_item_offset(inject, inject.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(hyper), binding(x), binding(inject), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::HcInjectBF16,
+      bindings,
+      p,
+      omarchy::compute_dispatch_group_count(hd),
+      1,
+      1);
+}
+
+// Fused shared-expert gated residual (fast::moe_shared_residual, Qwen4
+// MoE decode): out = residual + expert * sigmoid(gate) in one dispatch.
+// Bit-exact to the composed Sigmoid -> Multiply -> Add: the shader
+// rounds the sigmoid's store and the product's store to bf16 before the
+// add, the same double rounding the ElementwiseLite and BinarySimple
+// kernels apply.
+void MoeSharedResidual::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  const array& residual = inputs.at(0);
+  const array& expert = inputs.at(1);
+  const array& gate = inputs.at(2);
+  const uint32_t n = checked_u32(residual.size(), tag, out);
+  const uint32_t d = checked_u32(residual.shape(-1), tag, out);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  omarchy::ComputeParams p{};
+  p.count = n;
+  p.shape[0] = d;
+  p.lhs_offset = checked_item_offset(residual, residual.size(), tag, out);
+  p.rhs_offset = checked_item_offset(expert, expert.size(), tag, out);
+  p.aux_offset = checked_item_offset(gate, gate.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(residual), binding(expert), binding(gate), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::MoeSharedResidualBF16,
+      bindings,
+      p,
+      omarchy::compute_dispatch_group_count(n),
       1,
       1);
 }
