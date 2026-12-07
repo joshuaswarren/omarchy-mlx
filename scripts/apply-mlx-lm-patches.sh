@@ -102,6 +102,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-q8kv-multitoken.patch
   mlx-lm-inkling2-relattn.patch
   mlx-lm-inkling2-qkvrg-tau.patch
+  mlx-lm-inkling2-conv-4dim.patch
 )
 series_already_applied() {
   local name="$1"
@@ -588,6 +589,12 @@ apply mlx-lm-inkling2-relattn.patch
 # layers, 4->1 on split-input layers; opt out MLX_OMARCHY_INKLING_FUSED_QKV=0)
 # plus FullAttention tau=1.0 scalar fast path whenever offset + L <= n_floor.
 apply mlx-lm-inkling2-qkvrg-tau.patch
+# Inkling-2 conv dims fix (follows the inkling2 series): block_states is
+# 4-dim [blocks, B, L, D] and reaches k_sconv/v_sconv, but _conv_input /
+# _conv_state / ShortConvolution hardcoded 3-dim and axis=1, crashing
+# prefill with "concatenate: arrays 3 vs 4 dims". Generalize to arbitrary
+# leading dims (axis -2, leading-dims conv_state, flatten around conv1d).
+apply mlx-lm-inkling2-conv-4dim.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
