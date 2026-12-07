@@ -12942,6 +12942,20 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (!eager_state) {
     return false;
   }
+  // Replay one fold step whose node the skip path already detached:
+  // eval into a fresh output carrying the primitive, then share the
+  // buffer back so the tape node feeds its consumers.
+  auto replay_step = [](omarchy::CommandEncoder& encoder, auto& step) {
+    for (const auto& input : step.inputs) {
+      encoder.add_temporary(input);
+    }
+    array tmp(
+        step.node.shape(), step.node.dtype(), step.prim, {});
+    std::vector<array> outs{tmp};
+    step.prim->eval_gpu(step.inputs, outs);
+    step.node.copy_shared_buffer(tmp);
+    encoder.add_temporary(step.node);
+  };
   if (auto skip = eager_state->res_norm_skip_roles.find(node.id());
       skip != nullptr) {
     return eager_state->gemv_groups[*skip].res_norm_done;
@@ -12972,11 +12986,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = MoeWeightedSumFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13002,11 +13012,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = GatherQmmSwigluFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13032,11 +13038,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = MoeRouterFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.pre_replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.pre_replay.clear();
     fold.post_skips.clear();
@@ -13061,11 +13063,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = GegluFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13097,11 +13095,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       fold.state = Bf16RouterMatmulFold::State::failed;
       auto& encoder = get_command_encoder(stream);
       for (auto& step : fold.replay) {
-        for (const auto& input : step.inputs) {
-          encoder.add_temporary(input);
-        }
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       }
       fold.replay.clear();
       return false;
@@ -13138,8 +13132,18 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     for (const auto& input : fold.gather_inputs) {
       encoder.add_temporary(input);
     }
-    std::vector<array> g_outs{fold.gather_node};
+    // The skip path already detached gather_node; eval the replay into
+    // a fresh output and share the buffer back (same contract as the
+    // gather_wsum replay below).
+    array tmp(
+        fold.gather_node.shape(),
+        fold.gather_node.dtype(),
+        fold.gather_prim,
+        {});
+    std::vector<array> g_outs{tmp};
     fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
+    fold.gather_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.gather_node);
     return false;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {
@@ -13199,11 +13203,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       fold.state = EagerFusionState::GroupedRmsNormFold::State::failed;
       auto& encoder = get_command_encoder(stream);
       for (auto& step : fold.replay) {
-        for (const auto& input : step.inputs) {
-          encoder.add_temporary(input);
-        }
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       }
       fold.replay.clear();
       return false;
@@ -13242,11 +13242,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = NormGatedFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13272,19 +13268,22 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = GdnEagerConvFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.pre_replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
       if (step.node.siblings().empty()) {
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       } else {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        array tmp(
+            step.node.shape(), step.node.dtype(), step.prim, {});
         std::vector<array> outs(1 + step.node.siblings().size(), array(false));
-        outs[step.node.sibling_position()] = step.node;
+        outs[step.node.sibling_position()] = tmp;
         for (const auto& sib : step.node.siblings()) {
           outs[sib.sibling_position()] = sib;
         }
         step.prim->eval_gpu(step.inputs, outs);
+        step.node.copy_shared_buffer(tmp);
+        encoder.add_temporary(step.node);
       }
     }
     fold.pre_replay.clear();
@@ -13353,11 +13352,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       // the ordinary dequantize path below reads settled inputs.
       auto& encoder = get_command_encoder(stream);
       for (auto& step : fold.replay) {
-        for (const auto& input : step.inputs) {
-          encoder.add_temporary(input);
-        }
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       }
       return false;
     }
