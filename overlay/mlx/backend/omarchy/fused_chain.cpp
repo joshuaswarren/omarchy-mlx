@@ -10622,11 +10622,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // Fused FP GatherQMM (nvfp4 lanes, m == 1) + InklingMoeCombine: skips the
   // private GatherQMM node feeding InklingMoeCombine directly and computes
   // the router-weighted expert sum inside the gather store epilogue.
-  // Default ON; MLX_OMARCHY_GATHER_FP_COMBINE=0 disables.
+  // Default OFF pending the real-model divergence fix;
+  // MLX_OMARCHY_GATHER_FP_COMBINE=1 opts in.
   {
     const char* gfc_env = omarchy::env_str("MLX_OMARCHY_GATHER_FP_COMBINE");
+    // Default OFF: on G17C the fold fires and changes decode output
+    // (deterministic token divergence) while the A/B on clean inputs is
+    // bit-identical — the trigger is in the model-graph context and is
+    // still being isolated. Opt back in with =1 for debugging.
     const bool gfc_enabled =
-        (gfc_env == nullptr || gfc_env[0] == '\0' ||
+        (gfc_env != nullptr && gfc_env[0] != '\0' &&
          std::strcmp(gfc_env, "0") != 0);
     if (gfc_enabled) {
       for (const auto& combine_node : tape) {
