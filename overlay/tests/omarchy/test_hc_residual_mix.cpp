@@ -355,25 +355,37 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   CHECK_NE(
       got.data_shared_ptr().get(), hyper.data_shared_ptr().get());
 
-  // Batched hyper {2, HD} with per-row x/inject: still one dispatch.
-  // Inputs are materialized first so the window counts only the
-  // inject kernel, not lazy concatenation/broadcast copies.
+  // Batched hyper {2, HD} with dense per-row x/inject: still one
+  // dispatch. Zero-stride broadcast views lack row_contiguous, so the
+  // rows come from concatenate. Inputs are materialized first so the
+  // window counts only the inject kernel, not lazy copies.
+  auto hyper_b = bf16({HD}, 17, 0.5f, s);
+  auto x_b = bf16({D}, 19, 0.25f, s);
+  auto inj_b = bf16({HC}, 23, 0.25f, s);
   auto hyper2 = concatenate(
-      {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)}, 0, s);
-  auto x2 = broadcast_to(reshape(x, {1, D}, s), {2, D}, s);
-  auto inj2 = broadcast_to(reshape(inject, {1, HC}, s), {2, HC}, s);
+      {expand_dims(hyper, 0, s), expand_dims(hyper_b, 0, s)}, 0, s);
+  auto x2 = concatenate(
+      {reshape(x, {1, D}, s), reshape(x_b, {1, D}, s)}, 0, s);
+  auto inj2 = concatenate(
+      {reshape(inject, {1, HC}, s), reshape(inj_b, {1, HC}, s)}, 0, s);
   eval(hyper2);
   eval(x2);
   eval(inj2);
+  auto ref2 = reshape(
+      add(reshape(hyper2, {2, HC, D}, s),
+          multiply(
+              expand_dims(x2, -2, s), expand_dims(inj2, -1, s), s),
+          s),
+      {2, HD},
+      s);
+  eval(ref2);
   const uint64_t before2 = compute_dispatches();
   auto got2 = fast::hc_inject(hyper2, x2, inj2, HC, s);
   eval(got2);
   CHECK_EQ(compute_dispatches() - before2, 1u);
-  CHECK(array_equal(
-            slice(got2, {0, 0}, {1, HD}, s),
-            reshape(ref, {1, HD}, s),
-            s)
-            .item<bool>());
+  CHECK_MESSAGE(
+      array_equal(got2, ref2, s).item<bool>(),
+      "batched per-row inject drifted");
 
   // The model's decode geometry: hyper {B*hc, HD} with shared
   // x {1, D} and inject {1, HC} broadcast across the stream rows —
@@ -420,9 +432,8 @@ TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {
 
   // Same element total as x but wrong layout ([2, D/2] not [1, D] or
   // [rows, D]): must compose, never silently fuse. The composed chain
-  // then throws on the broadcast mismatch.
+  // throws on the broadcast mismatch when fast::hc_inject builds it.
   auto xbad = reshape(x, {2, D / 2}, s);
   eval(xbad);
-  auto bad = fast::hc_inject(hyper, xbad, inject, HC, s);
-  CHECK_THROWS(eval(bad));
+  CHECK_THROWS(fast::hc_inject(hyper, xbad, inject, HC, s));
 }
