@@ -9,210 +9,210 @@
    "want": "zero",
    "got": "",
    "ok": false,
-   "ms": 29924.6
+   "ms": 2594.3
   },
   {
    "clip": "0_jackson_0.wav",
    "want": "zero",
    "got": "zero",
    "ok": true,
-   "ms": 529.9
+   "ms": 498.0
   },
   {
    "clip": "0_nicolas_0.wav",
    "want": "zero",
    "got": "vie",
    "ok": false,
-   "ms": 976.1
+   "ms": 1005.3
   },
   {
    "clip": "1_george_0.wav",
    "want": "one",
    "got": "one",
    "ok": true,
-   "ms": 500.8
+   "ms": 502.3
   },
   {
    "clip": "1_jackson_0.wav",
    "want": "one",
    "got": "one",
    "ok": true,
-   "ms": 974.5
+   "ms": 1007.5
   },
   {
    "clip": "1_nicolas_0.wav",
    "want": "one",
    "got": "one",
    "ok": true,
-   "ms": 466.0
+   "ms": 498.7
   },
   {
    "clip": "2_george_0.wav",
    "want": "two",
    "got": "two",
    "ok": true,
-   "ms": 502.6
+   "ms": 470.9
   },
   {
    "clip": "2_jackson_0.wav",
    "want": "two",
    "got": "two",
    "ok": true,
-   "ms": 472.1
+   "ms": 471.2
   },
   {
    "clip": "2_nicolas_0.wav",
    "want": "two",
    "got": "two",
    "ok": true,
-   "ms": 468.5
+   "ms": 501.5
   },
   {
    "clip": "3_george_0.wav",
    "want": "three",
    "got": "three",
    "ok": true,
-   "ms": 504.5
+   "ms": 505.6
   },
   {
    "clip": "3_jackson_0.wav",
    "want": "three",
    "got": "three",
    "ok": true,
-   "ms": 502.7
+   "ms": 470.4
   },
   {
    "clip": "3_nicolas_0.wav",
    "want": "three",
    "got": "yeah",
    "ok": false,
-   "ms": 1008.2
+   "ms": 1008.7
   },
   {
    "clip": "4_george_0.wav",
    "want": "four",
    "got": "four",
    "ok": true,
-   "ms": 968.9
+   "ms": 968.7
   },
   {
    "clip": "4_jackson_0.wav",
    "want": "four",
    "got": "four",
    "ok": true,
-   "ms": 470.6
+   "ms": 503.1
   },
   {
    "clip": "4_nicolas_0.wav",
    "want": "four",
    "got": "yeah",
    "ok": false,
-   "ms": 1009.7
+   "ms": 978.0
   },
   {
    "clip": "5_george_0.wav",
    "want": "five",
    "got": "five",
    "ok": true,
-   "ms": 497.3
+   "ms": 498.5
   },
   {
    "clip": "5_jackson_0.wav",
    "want": "five",
    "got": "five",
    "ok": true,
-   "ms": 502.7
+   "ms": 535.3
   },
   {
    "clip": "5_nicolas_0.wav",
    "want": "five",
    "got": "i",
    "ok": false,
-   "ms": 1008.7
+   "ms": 942.4
   },
   {
    "clip": "6_george_0.wav",
    "want": "six",
    "got": "six",
    "ok": true,
-   "ms": 498.9
+   "ms": 468.8
   },
   {
    "clip": "6_jackson_0.wav",
    "want": "six",
    "got": "six",
    "ok": true,
-   "ms": 503.3
+   "ms": 470.3
   },
   {
    "clip": "6_nicolas_0.wav",
    "want": "six",
    "got": "see",
    "ok": false,
-   "ms": 944.8
+   "ms": 978.0
   },
   {
    "clip": "7_george_0.wav",
    "want": "seven",
    "got": "seven",
    "ok": true,
-   "ms": 498.3
+   "ms": 497.2
   },
   {
    "clip": "7_jackson_0.wav",
    "want": "seven",
    "got": "seven",
    "ok": true,
-   "ms": 946.1
+   "ms": 1009.7
   },
   {
    "clip": "7_nicolas_0.wav",
    "want": "seven",
    "got": "seven",
    "ok": true,
-   "ms": 496.9
+   "ms": 498.4
   },
   {
    "clip": "8_george_0.wav",
    "want": "eight",
    "got": "eight",
    "ok": true,
-   "ms": 471.4
+   "ms": 472.4
   },
   {
    "clip": "8_jackson_0.wav",
    "want": "eight",
    "got": "eight",
    "ok": true,
-   "ms": 976.7
+   "ms": 1006.5
   },
   {
    "clip": "8_nicolas_0.wav",
    "want": "eight",
    "got": "hey",
    "ok": false,
-   "ms": 971.5
+   "ms": 1005.5
   },
   {
    "clip": "9_george_0.wav",
    "want": "nine",
    "got": "nine",
    "ok": true,
-   "ms": 499.6
+   "ms": 468.9
   },
   {
    "clip": "9_jackson_0.wav",
    "want": "nine",
    "got": "nine",
    "ok": true,
-   "ms": 503.9
+   "ms": 536.4
   },
   {
    "clip": "9_nicolas_0.wav",
    "want": "nine",
    "got": "nine",
    "ok": true,
-   "ms": 470.3
+   "ms": 471.2
   }
  ]
 }
