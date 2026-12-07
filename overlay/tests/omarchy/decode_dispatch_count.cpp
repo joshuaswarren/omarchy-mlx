@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/compile.h"
@@ -420,4 +421,113 @@ TEST_CASE("nvfp4 gather + moe combine fold is bit-identical to the pair") {
   // combine-epilogue kernel (G17C lanes) the fold replaces it with one
   // dispatch, elsewhere the same pair runs.
   CHECK_LE(fused, unfused);
+}
+
+// InklingRmsNormCast feeding dense affine Q4 g64 decode matvecs (the
+// Inkling-2-Mini attention input): the ink-norm fold rebuilds the normed row
+// inside each matvec, so the norm dispatch disappears and the outputs keep
+// their bits. One norm, `consumers` projections of n columns each, and an
+// optional reader that is not a matvec, which must keep the norm.
+namespace {
+struct InkNormRun {
+  std::vector<array> outs;
+  uint64_t dispatches;
+};
+
+InkNormRun ink_norm_run(
+    int d,
+    int n,
+    int consumers,
+    bool extra_reader,
+    const char* fused_chain,
+    Stream s) {
+  setenv("MLX_OMARCHY_FUSED_CHAIN", fused_chain, 1);
+  random::seed(7);
+  array x = multiply(random::normal({1, 1, d}, float32), array(3.0f));
+  array gamma = astype(random::uniform(0.5, 1.5, {d}), bfloat16);
+  std::vector<std::vector<array>> qws;
+  for (int c = 0; c < consumers; ++c) {
+    array w = astype(multiply(random::normal({n, d}), array(0.05f)), bfloat16);
+    qws.push_back(quantize(w, 64, 4, "affine"));
+  }
+  eval({x, gamma});
+  for (auto& q : qws) {
+    eval(q);
+  }
+  const uint64_t c0 = counters().vk_compute_dispatches.load();
+  array normed = fast::inkling_rms_norm_cast(x, gamma, 1e-6f, s);
+  std::vector<array> outs;
+  for (auto& q : qws) {
+    outs.push_back(quantized_matmul(
+        normed, q[0], q[1], q[2], true, 64, 4, "affine", s));
+  }
+  if (extra_reader) {
+    outs.push_back(astype(normed, float32, s));
+  }
+  eval(outs);
+  const uint64_t used = counters().vk_compute_dispatches.load() - c0;
+  unsetenv("MLX_OMARCHY_FUSED_CHAIN");
+  return {outs, used};
+}
+
+bool ink_bits_equal(const array& a, const array& b, Stream s) {
+  return all(equal(view(a, uint16), view(b, uint16), s), s).item<bool>();
+}
+} // namespace
+
+TEST_CASE("ink-norm fold keeps the bits and drops the norm dispatch") {
+  if (!gpu::is_available()) {
+    printf("Skipping: no Vulkan device\n");
+    return;
+  }
+  // InklingRmsNormCast itself runs only on 32-lane subgroups (it refuses
+  // elsewhere), so there is no unfused pair to compare against on other
+  // devices.
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!(caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+        caps.subgroup_size_32_admitted_max_wg >= 256u)) {
+    printf("Skipping: InklingRmsNormCast needs 32-lane subgroups\n");
+    return;
+  }
+  set_default_device(Device::gpu);
+  Stream s = new_stream(Device::gpu);
+  // The Inkling-2-Mini shapes (hidden 2304; 2048, 1024 and 16 columns) and a
+  // small row.
+  struct Case {
+    int d, n, consumers;
+  };
+  for (const Case c : {Case{2304, 2048, 1}, Case{2304, 1024, 3},
+                       Case{2304, 16, 2}, Case{512, 64, 1}}) {
+    CAPTURE(c.d);
+    CAPTURE(c.n);
+    CAPTURE(c.consumers);
+    const InkNormRun ref = ink_norm_run(c.d, c.n, c.consumers, false, "0", s);
+    const InkNormRun fold = ink_norm_run(c.d, c.n, c.consumers, false, "1", s);
+    for (size_t i = 0; i < ref.outs.size(); ++i) {
+      CHECK(ink_bits_equal(fold.outs[i], ref.outs[i], s));
+    }
+    // One norm and `consumers` matvecs unfused; where the device admits the
+    // fold (subgroup 32 with arithmetic) the matvecs run alone.
+    CHECK_EQ(ref.dispatches, static_cast<uint64_t>(c.consumers + 1));
+    CHECK_LE(fold.dispatches, ref.dispatches);
+    // On hardware that admits the fold the run asserts it fired.
+    if (std::getenv("MLX_OMARCHY_EXPECT_INK_NORM_FOLD") != nullptr) {
+      CHECK_EQ(fold.dispatches, static_cast<uint64_t>(c.consumers));
+    }
+    printf(
+        "ink-norm d=%d n=%d consumers=%d: unfused %llu, fused %llu dispatches\n",
+        c.d,
+        c.n,
+        c.consumers,
+        static_cast<unsigned long long>(ref.dispatches),
+        static_cast<unsigned long long>(fold.dispatches));
+  }
+  // A reader of the normed row that is not a matvec keeps the norm: no fold,
+  // same bits.
+  const InkNormRun ref = ink_norm_run(2304, 1024, 2, true, "0", s);
+  const InkNormRun kept = ink_norm_run(2304, 1024, 2, true, "1", s);
+  for (size_t i = 0; i < ref.outs.size(); ++i) {
+    CHECK(all(equal(kept.outs[i], ref.outs[i], s), s).item<bool>());
+  }
+  CHECK_EQ(kept.dispatches, ref.dispatches);
 }

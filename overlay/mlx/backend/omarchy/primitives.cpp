@@ -137,11 +137,15 @@ static bool dispatch_softmax_chunked(
     const omarchy::ComputeParams& params,
     uint32_t output_size);
 
+namespace omarchy {
 namespace {
-
-// Defined near the dispatchers below; used by the ink-norm prologue splice
-// in QuantizedMatmul::eval_gpu.
+// Defined with the dispatchers in omarchy:: below; used by the ink-norm
+// prologue splice in QuantizedMatmul::eval_gpu.
 bool input_ready(const array& value, const Stream& stream);
+} // namespace
+} // namespace omarchy
+
+namespace {
 
 // Width/rows dispatch guard for the Apple row reduction, measured on a 16-inch M1 Max
 // (G13C, paired interleaved same-binary A/B, notebook lane NormApple3):
@@ -13529,8 +13533,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           ink_fold->weight.data_shared_ptr() != nullptr &&
           ink_fold->weight.flags().row_contiguous &&
           ink_fold->weight.offset() == 0u &&
-          input_ready(ink_fold->x_f32, stream()) &&
-          input_ready(ink_fold->weight, stream());
+          omarchy::input_ready(ink_fold->x_f32, stream()) &&
+          omarchy::input_ready(ink_fold->weight, stream());
       if (ink_ok) {
         if (ink_fold->norm.data_shared_ptr() == nullptr) {
           ink_fold->norm.set_data(
