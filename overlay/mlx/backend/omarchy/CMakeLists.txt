@@ -481,6 +481,15 @@ omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_bf16 shaders/qmm_vec.comp -D
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_xs_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_XSTAGE=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_F16XS=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_1W_ONLY=1)
+# Quad-outer exact batch (MLX_OMARCHY_QMV_BATCH_QO): same per-row chain as the
+# R2S8 builds above with one nibble quad live across the rows, 2..8 rows.
+omarchy_shader(qmm_vec_q4_word_subgroup_batch2_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=2 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch3_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=3 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch4_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=4 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch5_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=5 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch6_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=6 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch7_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=7 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_batch8_r2s8_qo_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_VEC_BATCH=8 -DQMM_BATCH_EXACT=1 -DQMM_BATCH_2W_ONLY=1 -DQMM_BATCH_QOUTER=1)
 # Multi-row word decode kernel for 4-bit group 32, 8-bit group 64 and
 # 8-bit group 32 affine weights (QBITS/QGROUP in qmm_vec.comp); the
 # 4-bit group-64 builds above are unchanged.

@@ -6972,6 +6972,30 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   }
 }
 
+// Quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO=1, read live; off by
+// default): the R2S8 2W batch chain with one nibble quad live across the rows,
+// so the batch keeps more threads resident. Each row stays bit-identical to the
+// single-row kernel. Callers admit it only for bf16 out, 2W shapes, 256-lane
+// workgroups, and x rows aligned to 8 elements (the kernel reads uvec2 quads).
+static omarchy::ComputeKernel select_qmv_batch_qo_kernel(uint32_t rows) {
+  switch (rows) {
+    case 2u:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R2S8QoBF16;
+    case 3u:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R2S8QoBF16;
+    case 4u:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch4R2S8QoBF16;
+    case 5u:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8QoBF16;
+    case 6u:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8QoBF16;
+    case 7u:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8QoBF16;
+    default:
+      return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8QoBF16;
+  }
+}
+
 static bool g13_legacy_part(omarchy::CommandEncoder& encoder) {
   const std::string& name = encoder.device().capabilities().device_name;
   return name.find("G13") != std::string::npos &&
@@ -13184,7 +13208,26 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         scales.ndim() == 2 && biases.ndim() == 2) {
       const bool fast_2w =
           (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
-      if (batch <= 4u) {
+      const uint32_t qo_groups = (params.matrix_n + 15u) / 16u;
+      const bool qo_ok = !vec_f32_batch && fast_2w &&
+          (params.lhs_offset & 7u) == 0u && (params.in_strides[0] & 7u) == 0u &&
+          caps.max_compute_work_group_invocations >= 256u &&
+          caps.max_compute_work_group_size[0] >= 256u &&
+          qo_groups <= omarchy::kMaxComputeGroupCountX &&
+          decode_path_override("MLX_OMARCHY_QMV_BATCH_QO") > 0;
+      if (qo_ok) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            caps,
+            true,
+            "QmmVecQ4WordSubgroupBatch{2..8}R2S8QoBF16",
+            "max_compute_work_group_invocations>=256+work_group_size_x>=256",
+            hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u);
+        vec_kernel = select_qmv_batch_qo_kernel(batch);
+        qmm_groups = qo_groups;
+      } else if (batch <= 4u) {
         if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           if (vec_f32_batch) {
             vec_kernel = fast_2w
@@ -13624,6 +13667,21 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
            caps.subgroup_size_32_admitted_max_wg >= 256u) &&
           wg256_capable && n_groups_r2s8 <= omarchy::kMaxComputeGroupCountX &&
           decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
+      const bool qo_block_ok = !f32_batch && fast_2w &&
+          (params.lhs_offset & 7u) == 0u && (params.in_strides[0] & 7u) == 0u &&
+          wg256_capable && n_groups_r2s8 <= omarchy::kMaxComputeGroupCountX &&
+          decode_path_override("MLX_OMARCHY_QMV_BATCH_QO") > 0;
+      if (qo_block_ok) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            caps,
+            true,
+            "QmmVecQ4WordSubgroupBatch{2..8}R2S8QoBF16",
+            "max_compute_work_group_invocations>=256+work_group_size_x>=256",
+            hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u);
+      }
       const char* small_t_lanes_str =
           omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
       // Same G17C-only default as the batched path above: measured slower
@@ -13658,7 +13716,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
-        if (rows >= 2u && rows <= 4u && w2_s4_ok && !f32_batch) {
+        if (qo_block_ok && rows >= 2u) {
+          block_kernel = select_qmv_batch_qo_kernel(rows);
+          group_x = n_groups_r2s8;
+        } else if (rows >= 2u && rows <= 4u && w2_s4_ok && !f32_batch) {
           if (small_t_wg256_ok && (small_t_lanes == 8 || small_t_lanes == 16) &&
               small_t_shuffle_ok) {
             const auto& hw = encoder.device().hardware_capabilities();

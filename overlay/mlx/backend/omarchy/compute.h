@@ -2434,6 +2434,16 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   GatherQmmNvfp4L8S8CmbBF16,
   GatherQmmNvfp4L16S8CmbBF16,
+  // Quad-outer exact R2S8 2W batch GEMV, 2..8 rows (QMM_BATCH_QOUTER,
+  // MLX_OMARCHY_QMV_BATCH_QO): the Batch{5..8}R2S8BF16 per-row chain with
+  // one nibble quad live across the rows. Appended before Count.
+  QmmVecQ4WordSubgroupBatch2R2S8QoBF16,
+  QmmVecQ4WordSubgroupBatch3R2S8QoBF16,
+  QmmVecQ4WordSubgroupBatch4R2S8QoBF16,
+  QmmVecQ4WordSubgroupBatch5R2S8QoBF16,
+  QmmVecQ4WordSubgroupBatch6R2S8QoBF16,
+  QmmVecQ4WordSubgroupBatch7R2S8QoBF16,
+  QmmVecQ4WordSubgroupBatch8R2S8QoBF16,
   Count,
 };
 
