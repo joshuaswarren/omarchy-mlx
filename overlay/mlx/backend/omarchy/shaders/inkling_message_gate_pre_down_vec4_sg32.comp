@@ -8,9 +8,13 @@
 //   out:    (N, R)   bf16    (binding 3, output_offset)
 //
 // Compiled for:
-//   -DBATCH_MODE=0 (-DROWS_PER_WG=1|2): N == 1, D <= 3072, register-caches
-//                   <= 3 vec4s of h & msg per thread (single DRAM pass over
-//                   h & msg), 96 B (R1) / 128 B (R2) shmem, 2 barriers.
+//   -DBATCH_MODE=0 (-DROWS_PER_WG=1|2): N >= 1, D <= 3072, one token per
+//                   workgroup (token = workgroup x % N, so the N workgroups
+//                   of one down_w row launch together and share it through
+//                   the cache), register-caches <= 3 vec4s of h & msg per
+//                   thread (single DRAM pass over h & msg), 96 B (R1) /
+//                   128 B (R2) shmem, 2 barriers. Every token runs the same
+//                   code, so a token's bits do not depend on N.
 //   -DBATCH_MODE=1 (-DROWS_PER_WG=1|2): 2 <= N <= 4, any D % 4 == 0, streams
 //                   down_w ONCE across all N tokens with 16-byte vec4 h/msg
 //                   loads and 8-byte uvec2 down_w loads, 384 B (R1) / 512 B (R2)
@@ -21,11 +25,13 @@
 //
 // Preconditions (enforced by host dispatch):
 //   D > 0, D % 4 == 0, (lhs_offset | rhs_offset | aux_offset | h_stride | m_stride) % 4 == 0,
-//   BATCH_MODE==0: N == 1 && D <= 3072; BATCH_MODE==1: 2 <= N <= 4.
+//   BATCH_MODE==0: D <= 3072; BATCH_MODE==1: 2 <= N <= 4.
 //   subgroup_size == 32 (or pinned 32 at wg >= 256) with
 //   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 384 B (R1) / 512 B (R2).
 //
-// Grid = (R, 1, 1) for R1 or (ceil(R / 2), 1, 1) for R2, local_size_x = 256 (8 subgroups of 32 lanes).
+// Grid = (R * N, 1, 1) for R1 or (ceil(R / 2) * N, 1, 1) for R2 when
+// BATCH_MODE == 0, and (R, 1, 1) or (ceil(R / 2), 1, 1) when BATCH_MODE == 1;
+// local_size_x = 256 (8 subgroups of 32 lanes).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -138,10 +144,16 @@ float sum8_row(float a0, float a1, float a2, float a3,
 }
 
 void main() {
-#if ROWS_PER_WG == 2
-  uint r = gl_WorkGroupID.x * 2u;
+#if BATCH_MODE == 0
+  uint tok = gl_WorkGroupID.x % max(params.count, 1u);
+  uint wg = gl_WorkGroupID.x / max(params.count, 1u);
 #else
-  uint r = gl_WorkGroupID.x;
+  uint wg = gl_WorkGroupID.x;
+#endif
+#if ROWS_PER_WG == 2
+  uint r = wg * 2u;
+#else
+  uint r = wg;
 #endif
   uint tid = gl_LocalInvocationID.x;
   uint sg = tid >> 5u;
@@ -164,11 +176,14 @@ void main() {
   float fD = float(D);
 
 #if BATCH_MODE == 0
-  if (N != 1u || D > 3072u) {
+  if (D > 3072u) {
     return;
   }
-  uint h4_base = params.lhs_offset >> 2u;
-  uint m4_base = params.rhs_offset >> 2u;
+  uint h_stride4 = (params.in_strides[0] != 0u ? params.in_strides[0] : D) >> 2u;
+  uint m_stride4 = (params.in_strides[1] != 0u ? params.in_strides[1] : D) >> 2u;
+  uint h4_base = (params.lhs_offset >> 2u) + tok * h_stride4;
+  uint m4_base = (params.rhs_offset >> 2u) + tok * m_stride4;
+  uint o_base = params.output_offset + tok * R;
 
   uint i0 = tid;
   uint i1 = tid + 256u;
@@ -265,12 +280,12 @@ void main() {
     float tot = sum8_row(
         s_out[0][0], s_out[0][1], s_out[0][2], s_out[0][3],
         s_out[0][4], s_out[0][5], s_out[0][6], s_out[0][7]);
-    out_data.values[params.output_offset + r] = bf16_store(tot);
+    out_data.values[o_base + r] = bf16_store(tot);
   } else if (tid == 1u && has_r1) {
     float tot1 = sum8_row(
         s_out[1][0], s_out[1][1], s_out[1][2], s_out[1][3],
         s_out[1][4], s_out[1][5], s_out[1][6], s_out[1][7]);
-    out_data.values[params.output_offset + r + 1u] = bf16_store(tot1);
+    out_data.values[o_base + r + 1u] = bf16_store(tot1);
   }
 #else
   if (lane == 0u) {
@@ -282,7 +297,7 @@ void main() {
     float tot = sum8_row(
         s_out[0], s_out[1], s_out[2], s_out[3],
         s_out[4], s_out[5], s_out[6], s_out[7]);
-    out_data.values[params.output_offset + r] = bf16_store(tot);
+    out_data.values[o_base + r] = bf16_store(tot);
   }
 #endif
 #else
