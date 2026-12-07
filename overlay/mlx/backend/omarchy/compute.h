@@ -2434,6 +2434,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   GatherQmmNvfp4L8S8CmbBF16,
   GatherQmmNvfp4L16S8CmbBF16,
+  // Fused hyper-connection inject (shaders/hc_inject.comp, 256 lanes):
+  // out = hyper + x*inject with the row/stream/channel broadcast and the
+  // composed Multiply -> Add double rounding, one dispatch. Appended
+  // before Count.
+  HcInjectBF16,
   Count,
 };
 

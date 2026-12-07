@@ -321,3 +321,68 @@ TEST_CASE("hc_residual_mix matches the composed chain for mixed Q4 down and Q8 u
   CHECK_MESSAGE(array_equal(got[0], mixed, s).item<bool>(), "mixed drifted");
   CHECK_MESSAGE(array_equal(got[1], inject, s).item<bool>(), "inject drifted");
 }
+
+// fast::hc_inject (qwen4_exp _inject4): one dispatch must replace the
+// composed Multiply -> Add pair, byte-exact — the kernel rounds the
+// product to bf16 and reloads it before the add, the same double
+// rounding the two BinarySimple stores apply.
+TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
+  Stream s = gpu_stream();
+  auto hyper = bf16({HD}, 7, 0.5f, s);
+  auto x = bf16({D}, 11, 0.25f, s);
+  auto inject = bf16({HC}, 13, 0.25f, s);
+
+  auto composed = [&] {
+    auto prod = multiply(
+        expand_dims(x, -2, s), expand_dims(inject, -1, s), s);
+    return add(reshape(hyper, {HC, D}, s), prod, s);
+  };
+  const uint64_t before_ref = compute_dispatches();
+  auto ref = reshape(composed(), {HD}, s);
+  eval(ref);
+  CHECK_GT(compute_dispatches() - before_ref, 1u);
+
+  const uint64_t before = compute_dispatches();
+  auto got = fast::hc_inject(hyper, x, inject, HC, s);
+  eval(got);
+  CHECK_EQ(compute_dispatches() - before, 1u);
+  REQUIRE_EQ(got.shape(), ref.shape());
+  REQUIRE_EQ(got.dtype(), ref.dtype());
+  REQUIRE_MESSAGE(
+      array_equal(got, ref, s).item<bool>(), "hyper_next drifted");
+
+  // A held (non-donatable) input still writes a fresh buffer.
+  CHECK_NE(
+      got.data_shared_ptr().get(), hyper.data_shared_ptr().get());
+
+  // Batched hyper {2, HD} composes exactly the broadcast chain.
+  const uint64_t before2 = compute_dispatches();
+  auto got2 = fast::hc_inject(
+      concatenate(
+          {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)}, 0, s),
+      broadcast_to(reshape(x, {1, D}, s), {2, D}, s),
+      broadcast_to(reshape(inject, {1, HC}, s), {2, HC}, s),
+      HC,
+      s);
+  eval(got2);
+  CHECK_GT(compute_dispatches() - before2, 1u);
+  CHECK(array_equal(
+            slice(got2, {0, 0}, {1, HD}, s),
+            reshape(ref, {1, HD}, s),
+            s)
+            .item<bool>());
+}
+
+TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {
+  Stream s = gpu_stream();
+  auto hyper = bf16({HD}, 7, 0.5f, s);
+  auto x = bf16({D}, 11, 0.25f, s);
+  auto inject = bf16({HC}, 13, 0.25f, s);
+  CHECK_THROWS_AS(
+      fast::hc_inject(hyper, x, inject, 0, s), std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::hc_inject(hyper, x, inject, -3, s), std::invalid_argument);
+  auto scalar = bf16({}, 7, 0.5f, s);
+  CHECK_THROWS_AS(
+      fast::hc_inject(scalar, x, inject, HC, s), std::invalid_argument);
+}

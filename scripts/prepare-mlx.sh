@@ -381,6 +381,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-hc-residual-mix.patch"
 
+# Fused hyper-connection inject (fast::hc_inject). Also last-in-series:
+# written against the hc_residual_mix additions above; the omarchy eval
+# and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-hc-inject.patch"
+
 # Composed GDN loops: order each token's output before the next update so
 # one [B,H,Dv,Dk] state is live instead of T (G18G composes every GDN call;
 # Qwen3.5 batch8 prefill held ~8 GiB per layer and failed GEM_CREATE).
