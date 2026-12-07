@@ -14817,6 +14817,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           } else if (std::strcmp(geom, "r32c2") == 0) {
             fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaR32C2F16;
             wg_rows = 128u;
+          } else if (std::strcmp(geom, "diag_nounpack") == 0) {
+            fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaDiagNoUnpackF16;
           }
         }
         dispatch_qmm_out_rows(

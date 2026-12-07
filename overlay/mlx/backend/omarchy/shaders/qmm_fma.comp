@@ -23,8 +23,14 @@ uint bf16_bits(float value) {
 #else
 #define AFFINE_TYPE float16_t
 #define AFFINE_LOAD(v) float(v)
+#ifdef DIAG_NO_UNPACK
+// Diagnostic build (wrong numerics): x words as raw f32 bits, no unpack.
+#define X_LO(word) uintBitsToFloat(word)
+#define X_HI(word) uintBitsToFloat(word)
+#else
 #define X_LO(word) unpackHalf2x16(word).x
 #define X_HI(word) unpackHalf2x16(word).y
+#endif
 #define PACK_OUT(a, b) omarchy_pack_f16x2_rne((a), (b))
 #endif
 #include "omarchy_half.h"
