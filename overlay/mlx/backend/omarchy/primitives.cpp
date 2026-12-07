@@ -12380,9 +12380,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           coopmat_caps.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat_shape_f16x16());
   bool coopmat16_reachable =
-      x.shape(-2) >= static_cast<int>(cmat16_min_m) &&
+      x.ndim() >= 2 && x.shape(-2) >= static_cast<int>(cmat16_min_m) &&
       !coopmat_reachable && tile_path && rb_enabled && q4_g64_transpose &&
-      out.dtype() == bfloat16 && x.ndim() >= 2 && x.shape(-2) > 1 &&
+      out.dtype() == bfloat16 && x.shape(-2) > 1 &&
       coopmat_caps.cooperative_matrix_bf16 && coopmat16_shape_advertised &&
       (coopmat_caps.subgroup_size == 32u ||
        coopmat_caps.subgroup_size_32_admitted_max_wg >= 64u) &&
@@ -25304,8 +25304,15 @@ void HcResidualMix::eval_gpu(
       binding(normed),
       binding(u),
       binding(inject)};
+  // Q4 packs eight weights per u32 (row width hd/8), Q8 four (hd/4);
+  // each dispatch picks its variant off its own weight shape.
+  const bool q4_down =
+      inputs.at(2).shape(1) == static_cast<int>(hd / 8);
+  const bool q4_up =
+      inputs.at(5).shape(1) == static_cast<int>(lowrank / 8);
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::HcMixDownGateBF16,
+      q4_down ? omarchy::ComputeKernel::HcMixDownGateQ4BF16
+              : omarchy::ComputeKernel::HcMixDownGateBF16,
       down_bindings,
       p,
       32u,
@@ -25327,7 +25334,8 @@ void HcResidualMix::eval_gpu(
       binding(inputs.at(7)),
       binding(mixed)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::HcMixUpCombineBF16,
+      q4_up ? omarchy::ComputeKernel::HcMixUpCombineQ4BF16
+            : omarchy::ComputeKernel::HcMixUpCombineBF16,
       up_bindings,
       p2,
       d / isw,

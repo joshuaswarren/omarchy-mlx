@@ -2411,9 +2411,13 @@ enum class ComputeKernel : uint16_t {
   // one dispatch writing normed/u/inject; HcMixUpCombineBF16
   // (shaders/hc_mix_up_combine.comp, 256 lanes) folds the second Q8-g64
   // GEMV + sigmoid*normed mean combine into one dispatch writing mixed.
+  // The Q4 pair (hc_mix_down_gate_q4.comp, hc_mix_up_combine_q4.comp)
+  // runs the same chain on 4-bit/g64 weights.
   // Appended before Count.
   HcMixDownGateBF16,
   HcMixUpCombineBF16,
+  HcMixDownGateQ4BF16,
+  HcMixUpCombineQ4BF16,
   // F16 residual+norm epilogue (shaders/qmm_vec.comp -DUSE_FP16
   // -DQMM_VEC_RESNORM, 8-slot 256-thread single-weight column, W1 loads):
   // single-weight Q4 word GEMV + residual Add epilogue + last-workgroup

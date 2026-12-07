@@ -1,8 +1,8 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 // Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix). Two dispatches
-// must replace the composed GatedResidual chain — group RMSNorm, the Q8-g64
-// affine down GEMV, the silu/hc gate, the Q8-g64 up GEMV and the
+// must replace the composed GatedResidual chain — group RMSNorm, the g64
+// affine down GEMV, the silu/hc gate, the g64 up GEMV and the
 // sigmoid*normed mean combine — and must return the same bytes for mixed and
 // inject. The reference side is the composed chain itself, not a
 // re-derivation, so the test fails if either fused kernel's arithmetic drifts
@@ -82,12 +82,119 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
         s);
     auto down = quantized_matmul(
         normed, qd[0], qd[1], qd[2], true, 64, 8, "affine", s);
-    auto parts = split(down, {LOWRANK}, -1, s);
+    auto parts = split(down, Shape{LOWRANK}, -1, s);
     auto u =
         divide(parts[0], array(static_cast<float>(HC), bfloat16), s);
     u = multiply(u, sigmoid(u, s), s);
     auto up =
         quantized_matmul(u, qu[0], qu[1], qu[2], true, 64, 8, "affine", s);
+    auto mixed = mean(
+        multiply(
+            sigmoid(reshape(up, {HC, D}, s), s),
+            reshape(normed, {HC, D}, s),
+            s),
+        std::vector<int>{-2},
+        false,
+        s);
+    auto inject = multiply(
+        array(2.0f, bfloat16),
+        sigmoid(
+            divide(parts[1], array(static_cast<float>(HC), bfloat16), s),
+            s),
+        s);
+    eval(std::vector<array>{mixed, inject});
+    return {mixed, inject};
+  };
+
+  auto fused = [&]() -> std::pair<std::vector<array>, uint64_t> {
+    const uint64_t before = compute_dispatches();
+    auto out = fast::hc_residual_mix(
+        hyper,
+        norm_w,
+        qd[0],
+        qd[1],
+        qd[2],
+        qu[0],
+        qu[1],
+        qu[2],
+        LOWRANK,
+        HC,
+        EPS,
+        s);
+    eval(out);
+    return {out, compute_dispatches() - before};
+  };
+
+  std::vector<array> ref;
+  {
+    const uint64_t before = compute_dispatches();
+    ref = composed();
+    CHECK_GT(compute_dispatches() - before, 2u);
+  }
+
+  auto [got, dispatches] = fused();
+  REQUIRE(got.size() == 2u);
+  CHECK_EQ(got[0].shape(), ref[0].shape());
+  CHECK_EQ(got[1].shape(), ref[1].shape());
+  CHECK_EQ(got[0].dtype(), ref[0].dtype());
+  CHECK_EQ(got[1].dtype(), ref[1].dtype());
+  CHECK_MESSAGE(
+      array_equal(got[0], ref[0], s).item<bool>(), "mixed drifted");
+  CHECK_MESSAGE(
+      array_equal(got[1], ref[1], s).item<bool>(), "inject drifted");
+  CHECK_EQ(dispatches, 2u);
+
+  // A second row (prefill shape) keeps the composed path.
+  const uint64_t before2 = compute_dispatches();
+  auto out2 = fast::hc_residual_mix(
+      reshape(concatenate({hyper, hyper}, 0, s), {2, HD}, s),
+      norm_w,
+      qd[0],
+      qd[1],
+      qd[2],
+      qu[0],
+      qu[1],
+      qu[2],
+      LOWRANK,
+      HC,
+      EPS,
+      s);
+  eval(out2);
+  CHECK_GT(compute_dispatches() - before2, 2u);
+  CHECK(array_equal(
+            slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
+            .item<bool>());
+}
+
+TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  array hyper = bf16({HD}, 21u, 1.0f, s);
+  array norm_w = bf16({HD}, 22u, 0.25f, s, 1.0f);
+  auto qd = quantize(
+      bf16({LOWRANK + HC, HD}, 23u, 0.05f, s), 64, 4, "affine", std::nullopt, s);
+  auto qu = quantize(
+      bf16({HD, LOWRANK}, 24u, 0.05f, s), 64, 4, "affine", std::nullopt, s);
+  eval(std::vector<array>{hyper, norm_w, qd[0], qd[1], qd[2], qu[0], qu[1], qu[2]});
+
+  auto composed = [&]() -> std::vector<array> {
+    auto normed = multiply(
+        reshape(
+            fast::rms_norm(reshape(hyper, {1, HC, D}, s), std::nullopt, EPS, s),
+            {HD},
+            s),
+        norm_w,
+        s);
+    auto down = quantized_matmul(
+        normed, qd[0], qd[1], qd[2], true, 64, 4, "affine", s);
+    auto parts = split(down, Shape{LOWRANK}, -1, s);
+    auto u =
+        divide(parts[0], array(static_cast<float>(HC), bfloat16), s);
+    u = multiply(u, sigmoid(u, s), s);
+    auto up =
+        quantized_matmul(u, qu[0], qu[1], qu[2], true, 64, 4, "affine", s);
     auto mixed = mean(
         multiply(
             sigmoid(reshape(up, {HC, D}, s), s),
