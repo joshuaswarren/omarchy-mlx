@@ -636,6 +636,20 @@ bool dispatch_gather_qmm_fp_swiglu(
     float gate_cap,
     float up_cap,
     const Stream& stream);
+// Fused FP GatherQMM (nvfp4 lanes variants, m == 1) + InklingMoeCombine
+// epilogue fold: each combine workgroup loops all top-k experts for its
+// column chunk and accumulates wt[e] * acc_e in registers, writing
+// `combine_out` (width N) directly. Bit-identical to the unfused
+// GatherQMM + InklingMoeCombine pair and eliminates both the [K, N]
+// expert buffer and the separate combine dispatch. Returns false having
+// allocated nothing if any precondition fails.
+bool dispatch_gather_qmm_fp_combine(
+    const Primitive& gather_prim,
+    const std::vector<array>& inputs,
+    Dtype gather_dtype,
+    array& combine_out,
+    const array& wt,
+    const Stream& stream);
 bool dispatch_norm_gated_bf16(
     const array& x,
     const array& w,

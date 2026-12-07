@@ -328,3 +328,96 @@ TEST_CASE("pure memo does not retain oversized outputs") {
     CHECK_EQ(all(equal(x, expected, stream), stream).item<bool>(), true);
   }
 }
+
+TEST_CASE("nvfp4 gather + moe combine fold is bit-identical to the pair") {
+  if (!gpu::is_available()) {
+    printf("Skipping: no Vulkan device\n");
+    return;
+  }
+  set_default_device(Device::gpu);
+  Stream stream = new_stream(Device::gpu);
+
+  // Single decode token (m=1), top_k=4 experts, n=8 output columns,
+  // k=64 (exactly one 64-element lanes iteration).
+  std::vector<float> xv(64);
+  for (int i = 0; i < 64; ++i) {
+    xv[i] = 0.01f * static_cast<float>((i * 13) % 17) - 0.07f;
+  }
+  std::vector<uint32_t> wv(4 * 8 * 8);
+  for (size_t i = 0; i < wv.size(); ++i) {
+    wv[i] = static_cast<uint32_t>(0x1234567u + i * 2654435761u);
+  }
+  std::vector<uint8_t> sv(4 * 8 * 4);
+  for (size_t i = 0; i < sv.size(); ++i) {
+    sv[i] = static_cast<uint8_t>(120u + (i * 7u) % 16u);
+  }
+  float gsv[4] = {1.0f, 0.5f, 2.0f, 0.25f};
+  uint32_t lv[4] = {0u, 0u, 0u, 0u};
+  uint32_t rv[4] = {0u, 1u, 2u, 3u};
+  float wtv[4] = {0.5f, 0.25f, 0.125f, 0.125f};
+
+  auto gather_only = [&](Stream s) {
+    array x(xv.begin(), Shape{1, 64}, bfloat16);
+    array w(wv.begin(), Shape{4, 8, 8}, uint32);
+    array scales(sv.begin(), Shape{4, 8, 4}, uint8);
+    array gs(gsv, Shape{4}, float32);
+    array lhs(lv, Shape{4}, uint32);
+    array rhs(rv, Shape{4}, uint32);
+    return gather_qmm(
+        x,
+        w,
+        scales,
+        std::nullopt,
+        lhs,
+        rhs,
+        true,
+        16,
+        4,
+        "nvfp4",
+        gs,
+        false,
+        s);
+  };
+  auto build = [&](Stream s) {
+    array wt(wtv, Shape{4}, float32);
+    // Inkling's experts call squeezes the m == 1 dim before the combine:
+    // [K,1,D] -> [K,D]. Without it inkling_moe_combine takes the composed
+    // fallback (weights.ndim() != experts.ndim() - 1) and this test would
+    // compare fallback against itself.
+    return fast::inkling_moe_combine(
+        reshape(gather_only(s), {4, 8}, s), wt, s);
+  };
+
+  // A real InklingMoeCombine prim is one dispatch on a capable device;
+  // the composed fallback is a ~5-op astype/multiply/sum chain. Pin the
+  // count so the fold below can never compare two fallback graphs.
+  {
+    array exp_probe = reshape(gather_only(stream), {4, 8}, stream);
+    exp_probe.eval();
+    array wt_probe(wtv, Shape{4}, float32);
+    wt_probe.eval();
+    const uint64_t c0 = counters().vk_compute_dispatches.load();
+    array c = fast::inkling_moe_combine(exp_probe, wt_probe, stream);
+    c.eval();
+    CHECK_EQ(counters().vk_compute_dispatches.load() - c0, 1);
+  }
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  const uint64_t u0 = counters().vk_compute_dispatches.load();
+  array ref = build(stream);
+  ref.eval();
+  const uint64_t unfused =
+      counters().vk_compute_dispatches.load() - u0;
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "1", 1);
+  const uint64_t f0 = counters().vk_compute_dispatches.load();
+  array folded = build(stream);
+  folded.eval();
+  const uint64_t fused = counters().vk_compute_dispatches.load() - f0;
+  unsetenv("MLX_OMARCHY_FUSED_CHAIN");
+
+  CHECK_EQ(all(equal(folded, ref, stream), stream).item<bool>(), true);
+  // The unfused pair is gather + combine; where the device admits the
+  // combine-epilogue kernel (G17C lanes) the fold replaces it with one
+  // dispatch, elsewhere the same pair runs.
+  CHECK_LE(fused, unfused);
+}
