@@ -1,0 +1,86 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused hyper-connection inject (qwen4_exp _inject4, decode geometry):
+//   out[r*hc*d + s*d + c] = hyper[r*hc*d + s*d + c] + x[r*d + c] * inject[r*hc + s]
+// as one dispatch, replacing the composed Multiply + Add pair. Bit-exact
+// to the composed chain: the product is rounded to bf16 and reloaded
+// before the add, the same double rounding BinarySimpleBF16 applies to
+// the mul's store and the add's load.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Hyper {
+  uint16_t v[];
+} hyper;
+layout(set = 0, binding = 1, std430) readonly buffer XIn {
+  uint16_t v[];
+} x_in;
+layout(set = 0, binding = 2, std430) readonly buffer Inject {
+  uint16_t v[];
+} inject;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t v[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // element offset of hyper
+  uint rhs_offset;     // element offset of x
+  uint output_offset;  // element offset of out
+  uint aux_size;
+  uint aux_offset;     // element offset of inject
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // hc, d
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t v) {
+  return uintBitsToFloat(uint(v) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16u) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  uint index = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  uint hc = params.shape[0];
+  uint d = params.shape[1];
+  uint row_elems = hc * d;
+  while (index < params.count) {
+    uint row = index / row_elems;
+    uint j = index % row_elems;
+    uint s = j / d;
+    uint c = j % d;
+    float prod = bf16_load(x_in.v[params.rhs_offset + row * d + c]) *
+        bf16_load(inject.v[params.aux_offset + row * hc + s]);
+    // Double rounding, matching Multiply -> Add stores.
+    float prod_rounded = bf16_load(bf16_store(prod));
+    float value = bf16_load(hyper.v[params.lhs_offset + index]) + prod_rounded;
+    output_data.v[params.output_offset + index] = bf16_store(value);
+    index += stride;
+  }
+}

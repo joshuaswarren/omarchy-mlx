@@ -381,6 +381,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-hc-residual-mix.patch"
 
+# Fused hyper-connection inject (fast::hc_inject). Also last-in-series:
+# written against the hc_residual_mix additions above; the omarchy eval
+# and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-hc-inject.patch"
+
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

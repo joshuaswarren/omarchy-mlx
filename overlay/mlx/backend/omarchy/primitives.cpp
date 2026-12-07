@@ -25580,6 +25580,44 @@ void HcResidualMix::eval_gpu(
       1);
 }
 
+// Fused hyper-connection inject (fast::hc_inject, qwen4_exp _inject4
+// decode): out = hyper + x[..., None, :] * inject[..., None] in one
+// dispatch. Bit-exact to the composed Multiply -> Add: the shader rounds
+// the product to bf16 and reloads it before the add, the same double
+// rounding the two BinarySimple stores apply.
+void HcInject::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  const array& hyper = inputs.at(0);
+  const array& x = inputs.at(1);
+  const array& inject = inputs.at(2);
+  const uint32_t hd = checked_u32(hyper.size(), tag, out);
+  const uint32_t hc = static_cast<uint32_t>(hc_);
+  const uint32_t d = hd / hc;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  omarchy::ComputeParams p{};
+  p.count = hd;
+  p.shape[0] = hc;
+  p.shape[1] = d;
+  p.lhs_offset = checked_item_offset(hyper, hyper.size(), tag, out);
+  p.rhs_offset = checked_item_offset(x, x.size(), tag, out);
+  p.aux_offset = checked_item_offset(inject, inject.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(hyper), binding(x), binding(inject), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::HcInjectBF16,
+      bindings,
+      p,
+      omarchy::compute_dispatch_group_count(hd),
+      1,
+      1);
+}
+
 bool LayerNorm::use_fallback(Stream s) {
   // Issue 1023: the fused Vulkan kernel is unreachable on a CPU stream,
   // so the old unconditional false left mlx core's bare NYI as the only
