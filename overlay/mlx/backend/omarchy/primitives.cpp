@@ -12250,6 +12250,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& w = inputs[1];
   const array& scales = inputs[2];
   const array& biases = inputs[3];
+  // A planned ink-norm fold skipped x's own dispatch, so x has no buffer
+  // yet, and the dense copy and bindings below name it: give it one before
+  // they do. The fold's kernel never reads it; a replay writes it.
+  if (auto* ink_fold = omarchy::peek_ink_norm_fold(x);
+      ink_fold != nullptr && ink_fold->norm.data_shared_ptr() == nullptr) {
+    ink_fold->norm.set_data(
+        omarchy::allocator().malloc(ink_fold->norm.nbytes()));
+  }
   // Both affine layouts are first-class: transpose=true reads the
   // packed w rows [batch, N, K * bits / 32] and computes x @ w.T;
   // transpose=false reads w columns [batch, K * bits / 32, N] and
@@ -13557,7 +13565,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         ink_norm_active = true;
         omarchy::commit_ink_norm_consumer(ink_fold);
       } else {
+        // The replay writes the norm into a fresh buffer: rebind x to it.
         omarchy::replay_ink_norm_fold(ink_fold, stream());
+        bindings[0] = binding(x_d);
       }
     }
     encoder.dispatch_compute(
