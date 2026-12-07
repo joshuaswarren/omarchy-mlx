@@ -14800,6 +14800,25 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             params.matrix_m >= 1024u
                 ? omarchy::ComputeKernel::QmmPrefillFmaPreciseF16
                 : omarchy::ComputeKernel::QmmPrefillFmaF16;
+        // MLX_OMARCHY_QMM_FMA_GEOM (screen): r16c4 / r8c4 / r32c2 pick a
+        // geometry arm of the fused build; rows per workgroup = 4 x ROWS,
+        // columns per workgroup = 32 x COLS.
+        uint32_t wg_rows = 64u;
+        uint32_t wg_cols = 64u;
+        if (const char* geom = omarchy::env_str("MLX_OMARCHY_QMM_FMA_GEOM");
+            geom != nullptr && params.matrix_m < 1024u) {
+          if (std::strcmp(geom, "r16c4") == 0) {
+            fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaR16C4F16;
+            wg_cols = 128u;
+          } else if (std::strcmp(geom, "r8c4") == 0) {
+            fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaR8C4F16;
+            wg_rows = 32u;
+            wg_cols = 128u;
+          } else if (std::strcmp(geom, "r32c2") == 0) {
+            fma_kernel = omarchy::ComputeKernel::QmmPrefillFmaR32C2F16;
+            wg_rows = 128u;
+          }
+        }
         dispatch_qmm_out_rows(
             encoder,
             out,
@@ -14811,9 +14830,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   fma_kernel,
                   cb,
                   cp,
-                  std::min((cp.matrix_n + 63u) / 64u,
+                  std::min((cp.matrix_n + wg_cols - 1u) / wg_cols,
                            omarchy::kMaxComputeGroupCountX),
-                  std::min((cp.matrix_m + 63u) / 64u,
+                  std::min((cp.matrix_m + wg_rows - 1u) / wg_rows,
                            omarchy::kMaxComputeGroupCountX),
                   1u);
             });

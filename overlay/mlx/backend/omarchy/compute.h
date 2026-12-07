@@ -2423,6 +2423,13 @@ enum class ComputeKernel : uint16_t {
   // tree (FastRmsNormF16 / FastTrioNormF16) under flag bit 26. Packed
   // vec/vec4 epilogue paths stay bf16-only. Appended before Count.
   QmmVecQ4ResNormF16R2S8,
+  // Geometry arms of the scalar-FMA f16 prefill kernel (shaders/qmm_fma.comp
+  // -DROWS=.. -DCOLS=..), selected by MLX_OMARCHY_QMM_FMA_GEOM for the
+  // AGX3D (G18G) screen. Per-output arithmetic identical to QmmPrefillFmaF16.
+  // Appended before Count so earlier ids stay stable.
+  QmmPrefillFmaR16C4F16,
+  QmmPrefillFmaR8C4F16,
+  QmmPrefillFmaR32C2F16,
   Count,
 };
 
