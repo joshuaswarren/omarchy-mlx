@@ -501,6 +501,34 @@ TEST_CASE("producer-direct KV write is bit-exact against the merged pair") {
   REQUIRE_EQ(bit_pattern(fkeys), bit_pattern(hkeys));
   REQUIRE_EQ(bit_pattern(fvalues), bit_pattern(hvalues));
   unsetenv("MLX_OMARCHY_KV_INPLACE");
+
+  // The merged pair dispatch (no direct window: the batch >= 2 decode
+  // shape, where no single-row GEMV group exists) follows the same
+  // donation rule: an exclusive cache takes the rows in its own buffer
+  // with no copy, a held cache keeps the copy, bits identical either way.
+  setenv("MLX_OMARCHY_KV_DIRECT", "0", 1);
+  auto [mkeys, mvalues, mdispatches] = build_and_eval(0);
+  CHECK_FALSE(run.keys_in_place);
+  CHECK_FALSE(run.values_in_place);
+  const uint64_t merged_held_copies = run.buffer_copies;
+  auto [pkeys, pvalues, pdispatches] =
+      build_and_eval(0, fresh_cache(), fresh_cache());
+  CHECK(run.keys_in_place);
+  CHECK(run.values_in_place);
+  CHECK_EQ(merged_held_copies - run.buffer_copies, 2);
+  CHECK_EQ(mdispatches, pdispatches);
+  REQUIRE_EQ(bit_pattern(pkeys), bit_pattern(mkeys));
+  REQUIRE_EQ(bit_pattern(pvalues), bit_pattern(mvalues));
+  REQUIRE_EQ(bit_pattern(pkeys), bit_pattern(hkeys));
+  check_isolation(pkeys, pvalues);
+  setenv("MLX_OMARCHY_KV_INPLACE", "0", 1);
+  auto [qkeys, qvalues, qdispatches] =
+      build_and_eval(0, fresh_cache(), fresh_cache());
+  CHECK_FALSE(run.keys_in_place);
+  CHECK_FALSE(run.values_in_place);
+  CHECK_EQ(run.buffer_copies, merged_held_copies);
+  REQUIRE_EQ(bit_pattern(qkeys), bit_pattern(mkeys));
+  unsetenv("MLX_OMARCHY_KV_INPLACE");
   unsetenv("MLX_OMARCHY_KV_DIRECT");
 }
 
