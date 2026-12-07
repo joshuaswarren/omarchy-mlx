@@ -20,7 +20,7 @@
  // (Qwen4 sparse attention). Equivalent to gather + masked
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2542,6 +2542,49 @@
+@@ -2542,6 +2542,52 @@
        /* inputs */ inputs);
  }
  
