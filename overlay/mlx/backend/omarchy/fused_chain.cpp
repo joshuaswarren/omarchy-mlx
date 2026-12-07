@@ -11361,6 +11361,7 @@ static bool resolve_sdpa_rope_head_stride(
     const array& raw,
     const std::optional<array>& view,
     const std::shared_ptr<Primitive>& view_prim,
+    int expected_batch,
     int expected_heads,
     int expected_head_dim,
     uint32_t& head_stride_out) {
@@ -11410,9 +11411,9 @@ static bool resolve_sdpa_rope_head_stride(
     shape = raw.shape();
     strides = raw.strides();
   }
-  if (shape.size() != 4 || shape[0] != 1 || shape[1] != expected_heads ||
-      shape[2] != 1 || shape[3] != expected_head_dim || strides[3] != 1 ||
-      strides[1] < 0) {
+  if (shape.size() != 4 || shape[0] != expected_batch ||
+      shape[1] != expected_heads || shape[2] != 1 ||
+      shape[3] != expected_head_dim || strides[3] != 1 || strides[1] < 0) {
     return false;
   }
   head_stride_out = static_cast<uint32_t>(strides[1]);
@@ -11486,6 +11487,7 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
           plan.q_raw,
           plan.q_view,
           plan.q_view_prim,
+          plan.sdpa.shape(0),
           plan.sdpa.shape(1),
           expected_hd,
           q_hs) ||
@@ -11493,6 +11495,7 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
           plan.k_raw,
           plan.k_view,
           plan.k_view_prim,
+          plan.sdpa.shape(0),
           plan.k_rope.shape(1),
           expected_hd,
           k_hs)) {
@@ -11544,6 +11547,7 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
           plan.q_raw,
           plan.q_view,
           plan.q_view_prim,
+          plan.sdpa.shape(0),
           plan.sdpa.shape(1),
           plan.sdpa.shape(3),
           q_hs)) {
