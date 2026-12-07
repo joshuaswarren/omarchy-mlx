@@ -760,6 +760,7 @@ omarchy_shader(hc_mix_down_gate_q4 shaders/hc_mix_down_gate_q4.comp)
 omarchy_shader(hc_mix_up_combine shaders/hc_mix_up_combine.comp)
 omarchy_shader(hc_mix_up_combine_q4 shaders/hc_mix_up_combine_q4.comp)
 omarchy_shader(hc_inject shaders/hc_inject.comp)
+omarchy_shader(moe_shared_residual shaders/moe_shared_residual.comp)
 omarchy_shader(gated_delta_decode_conv_norm_ba_bf16_sg32 shaders/gated_delta_decode_conv_coalesced.comp -DGDN_INPROJ_BA_FUSED=1)
 # Coalesced-state standalone GDN decode (Dk == Dv == 128, f32 state, bf16/f32 A_log, native GQA; 1024 threads, 32 SGs).
 omarchy_shader(gated_delta_decode_bf16_sg32 shaders/gated_delta_decode_coalesced.comp)

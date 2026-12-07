@@ -549,6 +549,7 @@
 #include "hc_mix_up_combine.h"
 #include "hc_mix_up_combine_q4.h"
 #include "hc_inject.h"
+#include "moe_shared_residual.h"
 #include "gated_delta_decode_conv_norm_ba_bf16_sg32.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -4702,6 +4703,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {hc_mix_up_combine_q4, hc_mix_up_combine_q4_size};
     case ComputeKernel::HcInjectBF16:
       return {hc_inject, hc_inject_size};
+    case ComputeKernel::MoeSharedResidualBF16:
+      return {moe_shared_residual, moe_shared_residual_size};
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
       return {
           gated_delta_decode_bf16_sg32,
