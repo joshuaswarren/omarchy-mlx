@@ -300,3 +300,31 @@ TEST_CASE("pure memo aliases identical pure ops instead of dispatching") {
                .item<bool>(),
            true);
 }
+
+TEST_CASE("pure memo does not retain oversized outputs") {
+  if (!gpu::is_available()) {
+    printf("Skipping: no Vulkan device\n");
+    return;
+  }
+  set_default_device(Device::gpu);
+  Stream stream = new_stream(Device::gpu);
+
+  // 2048 float32 elements = 8 KiB, above the 4 KiB per-entry byte cap:
+  // every identical node must dispatch, nothing is pinned by the memo.
+  std::vector<array> xs;
+  for (int i = 0; i < 3; ++i) {
+    xs.push_back(arange(0.0, 2048.0, 1.0, float32, stream));
+  }
+  const uint64_t before = counters().vk_compute_dispatches.load();
+  for (auto& x : xs) {
+    x.eval();
+  }
+  const uint64_t after = counters().vk_compute_dispatches.load();
+  CHECK_EQ(after - before, 3);
+
+  array expected = arange(0.0, 2048.0, 1.0, float32, stream);
+  expected.eval();
+  for (auto& x : xs) {
+    CHECK_EQ(all(equal(x, expected, stream), stream).item<bool>(), true);
+  }
+}
