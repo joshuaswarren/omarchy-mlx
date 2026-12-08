@@ -4,7 +4,6 @@
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",
-      "tier": "pr",
       "kernels": [
         "SwigluBF16"
       ]
@@ -12,7 +11,6 @@
     "chain-swiglu-f16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "fused swiglu-shaped chain matches eager (f16, bit-exact)",
-      "tier": "pr",
       "kernels": [
         "FastTrioSwigluF16"
       ]
@@ -20,7 +18,6 @@
     "chain-special-values": {
       "binary": "omarchy_fused_chain_tests",
       "case": "special values carry through the chain bit-exactly",
-      "tier": "pr",
       "kernels": [
         "FusedChainF32"
       ]
@@ -28,7 +25,6 @@
     "rope-norm-pair-kv-window": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope norm pair covers unequal heads and the kv window",
-      "tier": "pr",
       "kernels": [
         "FastRopeNormPairBF16W64"
       ]
@@ -36,7 +32,6 @@
     "rope-norm-rows": {
       "binary": "omarchy_fast_ops_tests",
       "case": "fused rope_rms_norm writes every row past the one-dispatch clamp",
-      "tier": "pr",
       "kernels": [
         "FastRopeNormBF16W128"
       ]
@@ -44,7 +39,6 @@
     "gemv-rope-epi": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope-epi member tail is bit-exact across rows and heads",
-      "tier": "pr",
       "kernels": [
         "QmmVecQ4WordSubgroupRows8RopeEpiBF16"
       ]
@@ -52,7 +46,6 @@
     "gemv-group-split-pairs": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv split pairs: width-ordered interleaved window",
-      "tier": "pr",
       "kernels": [
         "QmmVecQ4MultiSubgroupBF16R2S16"
       ]
@@ -60,7 +53,6 @@
     "moe-router-topk": {
       "binary": "omarchy_sdpa_split_tests",
       "case": "InklingMoeRouterTopK handles top_k > E without OOB access",
-      "tier": "pr",
       "kernels": [
         "InklingMoeRouterTopKF32"
       ]
@@ -68,7 +60,6 @@
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",
-      "tier": "pr",
       "kernels": [
         "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
       ]
@@ -76,7 +67,6 @@
     "gemv-rope-epi-token4": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope-epi token4 tail is bit-exact across rows and heads",
-      "tier": "nightly",
       "kernels": [
         "QmmVecQ4MultiToken4RopeEpiSubgroupBF16"
       ]

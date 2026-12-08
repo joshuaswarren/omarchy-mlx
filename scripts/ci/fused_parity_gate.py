@@ -12,18 +12,17 @@ section 8 has the rules.
   check  static, no GPU, about a second: every fused kernel is gated or in
          the shrinking unverified list, every gate case exists, every
          tolerance carries its bound, reason and receipt.
-  run    runs one tier's cases on software Vulkan (pr: every PR, under a 60 s
-         budget; nightly: the slower cases). Lavapipe runs with 1024-bit
-         vectors so it exposes the 32-lane subgroups the Apple kernels need;
-         at its default 8 lanes those kernels decline and a fused-vs-unfused
-         case passes by comparing the unfused path with itself. A case passes
-         only when it ran exactly one test case with assertions, skipped
-         nothing, and its step timeline shows every kernel the table credits
-         it with.
+  run    runs every gate case on software Vulkan, on each backend PR, under
+         a 60 s budget. Lavapipe runs with 1024-bit vectors so it exposes
+         the 32-lane subgroups the Apple kernels need; at its default 8 lanes
+         those kernels decline and a fused-vs-unfused case passes by comparing
+         the unfused path with itself. A case passes only when it ran exactly
+         one test case with assertions, skipped nothing, and its step timeline
+         shows every kernel the table credits it with.
 
 Usage:
   fused_parity_gate.py check
-  fused_parity_gate.py run --tier pr --build .work/build [--budget 60]
+  fused_parity_gate.py run --build .work/build [--budget 60]
 Exit: 0 pass, 1 gate failure, 2 usage error.
 """
 import argparse
@@ -40,7 +39,6 @@ ROOT = Path(__file__).resolve().parents[2]
 TABLE = ROOT / "overlay/tests/omarchy/fused_parity.json"
 ENUM_SOURCE = ROOT / "overlay/mlx/backend/omarchy/compute.h"
 TEST_SOURCES = ROOT / "overlay/tests/omarchy"
-TIERS = ("pr", "nightly")
 LAVAPIPE_VECTOR_BITS = "1024"  # llvmpipe subgroup size = vector bits / 32
 CASE_RE = re.compile(r'TEST_CASE\("((?:[^"\\]|\\.)*)"')
 SUMMARY_RE = re.compile(r"test cases:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
@@ -74,11 +72,9 @@ def check(table, kernels, cases, root):
     gates = table["gates"]
     covered = {}
     for gid, gate in gates.items():
-        for key in ("binary", "case", "tier", "kernels"):
+        for key in ("binary", "case", "kernels"):
             if not gate.get(key):
                 errors.append("gate %s: missing %s" % (gid, key))
-        if gate.get("tier") not in TIERS:
-            errors.append("gate %s: tier must be one of %s" % (gid, ", ".join(TIERS)))
         if gate.get("case") and gate["case"] not in cases:
             errors.append("gate %s: no TEST_CASE named %r in overlay/tests/omarchy" % (gid, gate["case"]))
         for k in gate.get("kernels", []):
@@ -171,13 +167,11 @@ def judge(gid, gate, output, returncode, seen):
     return errors
 
 
-def run(table, kernels, tier, build, budget):
+def run(table, kernels, build, budget):
     env = dict(os.environ, MLX_OMARCHY_ALLOW_NON_APPLE="1")
     env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
     errors, start = [], time.monotonic()
     for gid, gate in table["gates"].items():
-        if gate["tier"] != tier:
-            continue
         binary = Path(build) / "tests/omarchy" / gate["binary"]
         t = time.monotonic()
         output, rc, timeline = run_case(binary, gate["case"], env)
@@ -192,9 +186,10 @@ def run(table, kernels, tier, build, budget):
             print(output[-3000:], file=sys.stderr)
         errors += found
     wall = time.monotonic() - start
-    print("tier %s: %.1f s wall" % (tier, wall))
+    print("fused-parity: %d cases, %.1f s wall" % (len(table["gates"]), wall))
     if budget and wall > budget:
-        errors.append("tier %s took %.1f s, over its %.0f s budget: move a slow case to nightly" % (tier, wall, budget))
+        errors.append("the cases took %.1f s, over the %.0f s budget: speed up or drop the slowest case" % (
+            wall, budget))
     return errors
 
 
@@ -203,7 +198,6 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check")
     r = sub.add_parser("run")
-    r.add_argument("--tier", choices=TIERS, required=True)
     r.add_argument("--build", required=True)
     r.add_argument("--budget", type=float, default=0.0, help="seconds; 0 means no limit")
     args = parser.parse_args(argv)
@@ -211,7 +205,7 @@ def main(argv=None):
     kernels = kernel_names(ENUM_SOURCE.read_text())
     errors = check(table, kernels, test_cases(TEST_SOURCES), ROOT)
     if not errors and args.cmd == "run":
-        errors = run(table, kernels, args.tier, args.build, args.budget)
+        errors = run(table, kernels, args.build, args.budget)
     for e in errors:
         print("fused-parity: " + e, file=sys.stderr)
     if args.cmd == "check" and not errors:

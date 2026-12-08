@@ -17,8 +17,8 @@ def table():
     return {
         "fused_kernel_pattern": "Swiglu|Online|Chain",
         "gates": {
-            "swiglu": {"binary": "b", "case": "swiglu is bit-exact", "tier": "pr", "kernels": ["SwigluBF16"]},
-            "online": {"binary": "b", "case": "online sdpa within the f64 bound", "tier": "nightly",
+            "swiglu": {"binary": "b", "case": "swiglu is bit-exact", "kernels": ["SwigluBF16"]},
+            "online": {"binary": "b", "case": "online sdpa within the f64 bound",
                        "kernels": ["SdpaDecodeOnlineSg32BF16Hd128"]},
         },
         "tolerances": {"SdpaDecodeOnlineSg32BF16Hd128": {
