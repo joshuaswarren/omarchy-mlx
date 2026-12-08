@@ -7879,16 +7879,17 @@ TEST_CASE("G13C/G13G n-fastest RASTER_GM=1 twin default and env overrides") {
 
   // The GM=4 raster keeps four row bands of A live per wave
   // (4 * 128 * K * 4B); at K >= 8192 that live set thrashes the f32 A
-  // panel on G13C, so deep-K 128-row SG8 K64 GEMMs take the n-fastest
-  // GM=1 twin. G13G (13-inch M1) takes it at every K. Below 8192 on G13C
-  // and on unmeasured parts the shipped GM=4 pick stands.
+  // panel on G13C and G13G, so deep-K 128-row SG8 K64 GEMMs take the
+  // n-fastest GM=1 twin. Below 8192 and on unmeasured parts the shipped
+  // GM=4 pick stands.
   const std::string g13c = "Apple M1 Max (G13C)";
   const std::string g13g = "Apple M1 (G13G B1)";
   CHECK(qmm_k64_n1_requested(g13c, 8192u));
   CHECK(qmm_k64_n1_requested(g13c, 9728u));
   CHECK_FALSE(qmm_k64_n1_requested(g13c, 4096u));
   CHECK(qmm_k64_n1_requested(g13g, 9728u));
-  CHECK(qmm_k64_n1_requested(g13g, 2048u));
+  CHECK(qmm_k64_n1_requested(g13g, 8192u));
+  CHECK_FALSE(qmm_k64_n1_requested(g13g, 6144u));
   CHECK_FALSE(qmm_k64_n1_requested("Apple M2 Max (G14C)", 9728u));
   CHECK_FALSE(qmm_k64_n1_requested("Apple M1 Pro (G13S)", 9728u));
 
