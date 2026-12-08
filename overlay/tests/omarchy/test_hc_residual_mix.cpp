@@ -184,13 +184,15 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
 
-  // A weight input carrying an element offset keeps the composed path.
+  // A non-contiguous hyper (last-dim stride 2, both rows = hyper) keeps
+  // the composed path.
   const uint64_t before3 = compute_dispatches();
-  auto norm_w_off = slice(
-      concatenate({zeros({1}, bfloat16, s), norm_w}, 0, s), {1}, {1 + HD}, s);
   auto out3 = fast::hc_residual_mix(
-      hyper,
-      norm_w_off,
+      transpose(
+          concatenate(
+              {reshape(hyper, {HD, 1}, s), reshape(hyper, {HD, 1}, s)}, 1, s),
+          s),
+      norm_w,
       qd[0],
       qd[1],
       qd[2],
@@ -206,7 +208,9 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
   CHECK_NE(
       omarchy::trace::counters().last_dispatched_kernel.load(),
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
-  CHECK(array_equal(out3[0], ref[0], s).item<bool>());
+  CHECK(array_equal(
+            slice(out3[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
+            .item<bool>());
 }
 
 TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
@@ -328,13 +332,15 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
 
-  // A weight input carrying an element offset keeps the composed path.
+  // A non-contiguous hyper (last-dim stride 2, both rows = hyper) keeps
+  // the composed path.
   const uint64_t before3 = compute_dispatches();
-  auto norm_w_off = slice(
-      concatenate({zeros({1}, bfloat16, s), norm_w}, 0, s), {1}, {1 + HD}, s);
   auto out3 = fast::hc_residual_mix(
-      hyper,
-      norm_w_off,
+      transpose(
+          concatenate(
+              {reshape(hyper, {HD, 1}, s), reshape(hyper, {HD, 1}, s)}, 1, s),
+          s),
+      norm_w,
       qd[0],
       qd[1],
       qd[2],
@@ -350,7 +356,9 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
   CHECK_NE(
       omarchy::trace::counters().last_dispatched_kernel.load(),
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
-  CHECK(array_equal(out3[0], ref[0], s).item<bool>());
+  CHECK(array_equal(
+            slice(out3[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
+            .item<bool>());
 }
 
 TEST_CASE("hc_residual_mix matches the composed chain for mixed Q4 down and Q8 up") {
