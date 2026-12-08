@@ -159,7 +159,7 @@ class ConvTranspose1dGemmOlaTests(unittest.TestCase):
             import mlx.core as mx
         except ImportError as exc:
             self.skipTest(f"mlx.core unavailable: {exc}")
-        if not mx.metal.is_available() and mx.default_device().type != mx.DeviceType.gpu:
+        if not mx.is_available(mx.gpu):
             self.skipTest("no GPU device available")
 
         cases = [
