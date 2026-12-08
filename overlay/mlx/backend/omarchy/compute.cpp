@@ -369,27 +369,8 @@
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_xs_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch2_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch3_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch4_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch5_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch6_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch7_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch8_r2s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch2_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch3_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch4_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch5_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch6_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch7_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch8_r4s4_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch2_r4s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch3_r4s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch4_r4s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch5_r4s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch6_r4s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch7_r4s8_qo_bf16.h"
-#include "qmm_vec_q4_word_subgroup_batch8_r4s8_qo_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch2_r4s4_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch3_r4s4_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch4_f32.h"
 #include "qmm_vec_q4_word_subgroup_batch4_w1_f32.h"
 #include "qmm_vec_q4_word_subgroup_batch8_f32.h"
@@ -1315,13 +1296,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16:
     case ComputeKernel::QmmVecQ4Batch2W2S4BF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch4R4S4QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R4S4QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R4S4QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R4S4QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R4S4QoBF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16:
     case ComputeKernel::QmmVecQ4Batch3W2S4BF16:
     case ComputeKernel::QmmVecQ4Batch4W2S4BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16:
@@ -1542,20 +1518,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch4R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch4R4S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R4S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R4S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R4S8QoBF16:
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R4S8QoBF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4F32:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4W1F32:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8F32:
@@ -3917,90 +3879,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16,
           qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R2S8QoBF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16:
       return {
-          qmm_vec_q4_word_subgroup_batch2_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch2_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R2S8QoBF16:
+          qmm_vec_q4_word_subgroup_batch2_r4s4_bf16,
+          qmm_vec_q4_word_subgroup_batch2_r4s4_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16:
       return {
-          qmm_vec_q4_word_subgroup_batch3_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch3_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch4R2S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch4_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch4_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch5_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch5_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch6_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch6_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch7_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch7_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch8_r2s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch8_r2s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch2_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch2_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch3_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch3_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch4R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch4_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch4_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch5_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch5_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch6_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch6_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch7_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch7_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R4S4QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch8_r4s4_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch8_r4s4_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch2_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch2_r4s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch3_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch3_r4s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch4R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch4_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch4_r4s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch5R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch5_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch5_r4s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch6R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch6_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch6_r4s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch7R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch7_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch7_r4s8_qo_bf16_size};
-    case ComputeKernel::QmmVecQ4WordSubgroupBatch8R4S8QoBF16:
-      return {
-          qmm_vec_q4_word_subgroup_batch8_r4s8_qo_bf16,
-          qmm_vec_q4_word_subgroup_batch8_r4s8_qo_bf16_size};
+          qmm_vec_q4_word_subgroup_batch3_r4s4_bf16,
+          qmm_vec_q4_word_subgroup_batch3_r4s4_bf16_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4F32:
       return {
           qmm_vec_q4_word_subgroup_batch4_f32,

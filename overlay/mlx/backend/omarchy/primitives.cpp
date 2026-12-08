@@ -6972,76 +6972,48 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   }
 }
 
-// Quad-outer exact batch GEMV (MLX_OMARCHY_QMV_BATCH_QO, read live; off by
-// default). Every build keeps each row bit-identical to the single-row kernel.
-// "r4s4" / "r4s8": four columns per 32-lane slot, 4 or 8 slots per workgroup,
-// uvec2 weight pairs. Any other non-empty value except "0": the R2S8 build with
-// one nibble quad live across the rows. Callers admit it only for bf16 out,
-// 2W shapes, and x rows aligned to 8 elements.
-enum class QmvBatchQo { Off, R2S8, R4S4, R4S8 };
-
-static QmvBatchQo qmv_batch_qo_mode() {
-  const char* v = omarchy::env_str("MLX_OMARCHY_QMV_BATCH_QO");
-  if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0) {
-    return QmvBatchQo::Off;
-  }
-  if (std::strcmp(v, "r4s4") == 0) {
-    return QmvBatchQo::R4S4;
-  }
-  if (std::strcmp(v, "r4s8") == 0) {
-    return QmvBatchQo::R4S8;
-  }
-  return QmvBatchQo::R2S8;
-}
-
-static uint32_t qmv_batch_qo_columns(QmvBatchQo mode) {
-  return mode == QmvBatchQo::R4S8 ? 32u : 16u;
-}
-
-static uint32_t qmv_batch_qo_lanes(QmvBatchQo mode) {
-  return mode == QmvBatchQo::R4S4 ? 128u : 256u;
-}
-
-// The R4 builds read weights as uvec2 pairs: the weight view must start on
-// an even word.
-static bool qmv_batch_qo_admits(
-    QmvBatchQo mode,
-    const omarchy::ComputeParams& params,
-    const omarchy::CapabilityReport& caps) {
-  const uint32_t lanes = qmv_batch_qo_lanes(mode);
-  return mode != QmvBatchQo::Off && (params.lhs_offset & 7u) == 0u &&
-      (params.in_strides[0] & 7u) == 0u &&
-      (mode == QmvBatchQo::R2S8 || (params.rhs_offset & 1u) == 0u) &&
-      (caps.subgroup_size == 32u ||
-       caps.subgroup_size_32_admitted_max_wg >= lanes) &&
-      caps.max_compute_work_group_invocations >= lanes &&
-      caps.max_compute_work_group_size[0] >= lanes &&
-      (params.matrix_n + qmv_batch_qo_columns(mode) - 1u) /
-              qmv_batch_qo_columns(mode) <=
-          omarchy::kMaxComputeGroupCountX;
-}
-
-static omarchy::ComputeKernel select_qmv_batch_qo_kernel(
+// Four-column exact batch GEMV for 2-3 rows (QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16):
+// each 32-lane slot owns four output columns, so one x load and bf16 unpack
+// serve four columns, and every row stays bit-identical to the single-row
+// kernel. On the 16-inch M1 Max (G13C) it runs 4-18% faster than the W2S4
+// kernels at 2-3 rows on Inkling-2-Mini's projection shapes; from four rows its
+// per-row registers cost more than the shared x saves
+// (receipts/2026-12-07-qmm-batch-g13c). Default on G13C only;
+// MLX_OMARCHY_QMV_BATCH_R4 (read live) =0 turns it off, =1 on for any part.
+// The kernel reads x rows as uvec4 words and weights as uvec2 pairs.
+static std::optional<omarchy::ComputeKernel> qmv_batch_r4_kernel(
+    omarchy::CommandEncoder& encoder,
     uint32_t rows,
-    QmvBatchQo mode) {
-  using K = omarchy::ComputeKernel;
-  static constexpr K r2s8[7] = {
-      K::QmmVecQ4WordSubgroupBatch2R2S8QoBF16, K::QmmVecQ4WordSubgroupBatch3R2S8QoBF16,
-      K::QmmVecQ4WordSubgroupBatch4R2S8QoBF16, K::QmmVecQ4WordSubgroupBatch5R2S8QoBF16,
-      K::QmmVecQ4WordSubgroupBatch6R2S8QoBF16, K::QmmVecQ4WordSubgroupBatch7R2S8QoBF16,
-      K::QmmVecQ4WordSubgroupBatch8R2S8QoBF16};
-  static constexpr K r4s4[7] = {
-      K::QmmVecQ4WordSubgroupBatch2R4S4QoBF16, K::QmmVecQ4WordSubgroupBatch3R4S4QoBF16,
-      K::QmmVecQ4WordSubgroupBatch4R4S4QoBF16, K::QmmVecQ4WordSubgroupBatch5R4S4QoBF16,
-      K::QmmVecQ4WordSubgroupBatch6R4S4QoBF16, K::QmmVecQ4WordSubgroupBatch7R4S4QoBF16,
-      K::QmmVecQ4WordSubgroupBatch8R4S4QoBF16};
-  static constexpr K r4s8[7] = {
-      K::QmmVecQ4WordSubgroupBatch2R4S8QoBF16, K::QmmVecQ4WordSubgroupBatch3R4S8QoBF16,
-      K::QmmVecQ4WordSubgroupBatch4R4S8QoBF16, K::QmmVecQ4WordSubgroupBatch5R4S8QoBF16,
-      K::QmmVecQ4WordSubgroupBatch6R4S8QoBF16, K::QmmVecQ4WordSubgroupBatch7R4S8QoBF16,
-      K::QmmVecQ4WordSubgroupBatch8R4S8QoBF16};
-  const K* table = mode == QmvBatchQo::R4S4 ? r4s4 : mode == QmvBatchQo::R4S8 ? r4s8 : r2s8;
-  return table[std::min(std::max(rows, 2u), 8u) - 2u];
+    bool bf16_out,
+    const omarchy::ComputeParams& params) {
+  const auto& caps = encoder.device().capabilities();
+  const int forced = decode_path_override("MLX_OMARCHY_QMV_BATCH_R4");
+  const bool enabled = forced >= 0
+      ? forced != 0
+      : caps.device_name.find("G13C") != std::string::npos;
+  if (!enabled || !bf16_out || rows < 2u || rows > 3u ||
+      params.matrix_k % 64u != 0u || params.matrix_n % 8u != 0u ||
+      (params.lhs_offset & 7u) != 0u || (params.in_strides[0] & 7u) != 0u ||
+      (params.rhs_offset & 1u) != 0u ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      (params.matrix_n + 15u) / 16u > omarchy::kMaxComputeGroupCountX) {
+    return std::nullopt;
+  }
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16",
+      "subgroup_size==32||pin32_wg>=128+max_wg>=128",
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+          hw.max_compute_work_group_invocations >= 128u &&
+          hw.max_compute_work_group_size[0] >= 128u);
+  return rows == 2u ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16;
 }
 
 static bool g13_legacy_part(omarchy::CommandEncoder& encoder) {
@@ -12618,16 +12590,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x_dense = true;
     }
   }
-  // Batch-2..4 qmm_vec_q4_batch_w2.comp kernels (W2S4, W2S8, InlineS8)
-  // address x rows through params.in_strides[0] the same way the batch-8
-  // wide builds do, so a strided x view can ride them without a dense
-  // repack. Two layouts qualify:
+  // Batch-2..4 qmm_vec_q4_batch_w2.comp kernels (W2S4, W2S8, InlineS8) and
+  // the 2-3 row R4S4 build address x rows through params.in_strides[0] the
+  // same way the batch-8 wide builds do, so a strided x view can ride them
+  // without a dense repack. Two layouts qualify:
   //  [T, 1, K] - m == 1, batch == 2..4, vec-path batch branch
   //  [1, T, K] - 2 <= T <= 4, batch == 1, small_t block path
   // The predicate mirrors the resolved-kernel test at both dispatch
   // sites: a strided x skips the repack only when a batch_w2.comp build
   // is what actually dispatches, never a LowReg L{8,16,32}S8 or
-  // WordSubgroupBatch{4,W1} fallback.
+  // WordSubgroupBatch{4,W1} fallback. Where the R4S4 build takes 2-3 rows
+  // it dispatches instead of the batch_w2.comp build the predicate expects;
+  // both read the same row gap.
   const bool b24_shape_rows = x.ndim() == 3 && x.shape(0) == 1 &&
       x.shape(-2) >= 2 && x.shape(-2) <= 4;
   const bool b24_shape_batch = x.ndim() == 3 && x.shape(0) >= 2 &&
@@ -13256,25 +13230,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         scales.ndim() == 2 && biases.ndim() == 2) {
       const bool fast_2w =
           (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
-      const QmvBatchQo qo_mode = qmv_batch_qo_mode();
-      const bool qo_ok = !vec_f32_batch && fast_2w &&
-          qmv_batch_qo_admits(qo_mode, params, caps);
-      if (qo_ok) {
-        const auto& hw = encoder.device().hardware_capabilities();
-        const uint32_t qo_lanes = qmv_batch_qo_lanes(qo_mode);
-        omarchy::capsim::require_backed(
-            encoder.device(),
-            caps,
-            true,
-            "QmmVecQ4WordSubgroupBatch{2..8}{R2S8,R4S4,R4S8}QoBF16",
-            "subgroup_size==32||pin32_wg>=lanes+max_wg>=lanes",
-            (hw.subgroup_size == 32u ||
-             hw.subgroup_size_32_admitted_max_wg >= qo_lanes) &&
-                hw.max_compute_work_group_invocations >= qo_lanes &&
-                hw.max_compute_work_group_size[0] >= qo_lanes);
-        vec_kernel = select_qmv_batch_qo_kernel(batch, qo_mode);
-        qmm_groups = (params.matrix_n + qmv_batch_qo_columns(qo_mode) - 1u) /
-            qmv_batch_qo_columns(qo_mode);
+      const auto r4_kernel =
+          qmv_batch_r4_kernel(encoder, batch, !vec_f32_batch, params);
+      if (r4_kernel) {
+        vec_kernel = *r4_kernel;
+        qmm_groups = (params.matrix_n + 15u) / 16u;
       } else if (batch <= 4u) {
         if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           if (vec_f32_batch) {
@@ -13715,23 +13675,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
            caps.subgroup_size_32_admitted_max_wg >= 256u) &&
           wg256_capable && n_groups_r2s8 <= omarchy::kMaxComputeGroupCountX &&
           decode_path_override("MLX_OMARCHY_QMV_BATCH_S8") != 0;
-      const QmvBatchQo qo_mode = qmv_batch_qo_mode();
-      const bool qo_block_ok =
-          !f32_batch && fast_2w && qmv_batch_qo_admits(qo_mode, params, caps);
-      if (qo_block_ok) {
-        const auto& hw = encoder.device().hardware_capabilities();
-        const uint32_t qo_lanes = qmv_batch_qo_lanes(qo_mode);
-        omarchy::capsim::require_backed(
-            encoder.device(),
-            caps,
-            true,
-            "QmmVecQ4WordSubgroupBatch{2..8}{R2S8,R4S4,R4S8}QoBF16",
-            "subgroup_size==32||pin32_wg>=lanes+max_wg>=lanes",
-            (hw.subgroup_size == 32u ||
-             hw.subgroup_size_32_admitted_max_wg >= qo_lanes) &&
-                hw.max_compute_work_group_invocations >= qo_lanes &&
-                hw.max_compute_work_group_size[0] >= qo_lanes);
-      }
       const char* small_t_lanes_str =
           omarchy::env_str("MLX_OMARCHY_QMV_B4_LANES");
       // Same G17C-only default as the batched path above: measured slower
@@ -13766,10 +13709,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
-        if (qo_block_ok && rows >= 2u) {
-          block_kernel = select_qmv_batch_qo_kernel(rows, qo_mode);
-          group_x = (params.matrix_n + qmv_batch_qo_columns(qo_mode) - 1u) /
-              qmv_batch_qo_columns(qo_mode);
+        if (const auto r4_kernel =
+                qmv_batch_r4_kernel(encoder, rows, !f32_batch, block)) {
+          block_kernel = *r4_kernel;
+          group_x = (params.matrix_n + 15u) / 16u;
         } else if (rows >= 2u && rows <= 4u && w2_s4_ok && !f32_batch) {
           if (small_t_wg256_ok && (small_t_lanes == 8 || small_t_lanes == 16) &&
               small_t_shuffle_ok) {

@@ -120,3 +120,61 @@ holds 768 threads against 640 and is still 3-18% slower; it issues twice
 the x load instructions. More resident threads do not buy speed here. What
 each extra row costs is per-slot work: every 32-lane slot reads and unpacks
 the whole x row for only two output columns.
+
+## Four columns per slot wins at M = 2-3
+
+Commit 2c6e6bb gives each 32-lane slot four output columns (`QMM_BATCH_QR4`):
+every x load, bf16 unpack and input_sum serves four columns, a row's x word
+loads once as a `uvec4`, and weights load as `uvec2` pairs. R4S4 runs 128-lane
+workgroups (16 columns, the single-row grid); R4S8 runs 256 lanes (32 columns).
+Wheel +2c6e6bb6, harness 2c6e6bb, 73-77 C, 12 rounds with the arm order rotating
+every round, `r4-ab.sh` as one guard ticket. All 84 row checks (3 arms, 4
+shapes, M = 2..8) are bit-identical to the row run alone.
+
+| M | R4S4 GPRs / threads | R4S8 GPRs / threads |
+|---|---|---|
+| 2 | 133 / 768 | 133 / 768 |
+| 3 | 159 / 640 | 159 / 640 |
+| 4 | 183 / 576 | 183 / 576 |
+| 5 | 207 / 512 | 207 / 512 |
+| 6 | 231 / 448 | 231 / 448 |
+| 7-8 | 255 / 384 | 255 / 384 |
+
+Time over the shipped routes (B/A). At M = 1 all arms run the same kernel, so
+that column is the noise floor:
+
+| Shape | Arm | M=1 | M=2 | M=3 | M=4 | M=5 | M=6 | M=7 | M=8 |
+|---|---|---|---|---|---|---|---|---|---|
+| 3072 x 2304 | R4S4 | 1.017 | 0.910 | 0.905 | 0.927 | 0.937 | 0.912 | 1.105 | 1.212 |
+| 3072 x 2304 | R4S8 | 1.030 | 0.903 | 0.924 | 0.922 | 0.953 | 0.987 | 1.029 | 1.396 |
+| 1024 x 2304 | R4S4 | 1.033 | 0.878 | 0.910 | 1.063 | 1.011 | 0.818 | 1.138 | 1.273 |
+| 1024 x 2304 | R4S8 | 0.974 | 0.870 | 0.900 | 0.942 | 0.965 | 0.915 | 0.952 | 1.194 |
+| 2304 x 3072 | R4S4 | 1.054 | 0.886 | 0.822 | 1.069 | 0.783 | 1.108 | 1.143 | 1.240 |
+| 2304 x 3072 | R4S8 | 1.051 | 0.908 | 0.964 | 1.021 | 0.917 | 0.998 | 1.160 | 1.252 |
+| 384 x 2304 | R4S4 | 0.946 | 0.964 | 0.913 | 1.011 | 1.019 | 0.936 | 1.063 | 1.222 |
+| 384 x 2304 | R4S8 | 0.945 | 0.941 | 0.895 | 0.993 | 1.055 | 0.975 | 1.026 | 1.264 |
+
+Shipped routes in this run, us per call (ratio to M = 1):
+
+| Shape | M=1 | M=2 | M=3 | M=4 |
+|---|---|---|---|---|
+| 3072 x 2304 | 31.26 | 41.20 (1.318) | 49.41 (1.581) | 56.79 (1.817) |
+| 1024 x 2304 | 10.69 | 14.32 (1.339) | 17.73 (1.658) | 17.58 (1.645) |
+| 2304 x 3072 | 24.66 | 37.43 (1.518) | 42.70 (1.731) | 45.10 (1.829) |
+| 384 x 2304 | 5.96 | 7.16 (1.202) | 8.09 (1.359) | 8.62 (1.446) |
+
+R4S4 is 4-18% faster at M = 2-3 on every shape, past the M = 1 noise floor
+(0.95-1.05). From M = 4 its per-row state (four dot sums, input_sum, four
+accumulators and the waiting x half per row) pushes occupancy down and the
+shipped kernels hold even; at M = 7-8 R4 loses 3-40%.
+
+## The floor for exact rows
+
+A bit-identical row runs the single-row chain for every column: per four
+elements one multiply, three fmas and one add (1.25 operations per element and
+column), plus the bf16 unpack and input_sum shared by the slot's columns. With
+four columns that is about 1.9 operations per element and column, or 13.3 M
+operations per extra row at 3072 x 2304: 2.6 us at the M1 Max's peak ALU rate.
+R4 spends about 6-7 us per extra row, about 40% of peak. At 70% of peak the
+ratios would be about 1.1 (M = 2), 1.2 (M = 3), 1.35 (M = 4) and 1.8 (M = 8).
+With exact rows, M = 3 and up cannot run close to M = 1 on this GPU.

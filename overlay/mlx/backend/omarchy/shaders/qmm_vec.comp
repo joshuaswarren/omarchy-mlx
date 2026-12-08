@@ -202,7 +202,7 @@ uint16_t bf16_store(float value) {
 #error "QMM_VEC_TOKENS builds on the bf16 packed-x multi column"
 #endif
 #if defined(QMM_VEC_BATCH) && \
-    ((ROWS_PER_SLOT != 2 && !(ROWS_PER_SLOT == 4 && defined(QMM_BATCH_QR4))) || \
+    ((ROWS_PER_SLOT != 2 && !(ROWS_PER_SLOT == 4 && defined(QMM_BATCH_R4))) || \
      !(defined(USE_BF16) || defined(QMM_BATCH_F32)) || \
      !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI))
 #error "QMM_VEC_BATCH builds on the bf16 packed-x or f32 scalar-x single-weight column"
@@ -4515,70 +4515,8 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
   } \
 }
 #endif
-#if defined(QMM_BATCH_EXACT) && QMM_VEC_BATCH < 4 && !defined(QMM_BATCH_QOUTER) && \
-    !defined(QMM_BATCH_QR4)
-#error "exact batch builds below 4 rows need QMM_BATCH_QOUTER or QMM_BATCH_QR4: the plain loop runs rows 0..3"
-#endif
-#ifdef QMM_BATCH_QOUTER
-#if !defined(USE_BF16) || !defined(QMM_BATCH_2W_ONLY) || !defined(QMM_BATCH_EXACT) || \
-    defined(QMM_VEC_OUTGATE) || defined(QMM_BATCH_XSTAGE) || defined(QMM_BATCH_F16XS)
-#error "QMM_BATCH_QOUTER is the exact bf16 2W batch over plain packed x"
-#endif
-// Quad-outer exact batch (MLX_OMARCHY_QMV_BATCH_QO): the row loop runs inside
-// each of the iteration's four nibble quads, so one quad's eight nibble floats
-// stay live across the rows instead of all thirty-two, and each row carries its
-// dot pair and input_sum from quad to quad. On AGX the register file sets
-// occupancy, and the plain loop's live nibbles hold the batch-8 build to 576
-// threads per core against the single-row kernel's 1024. Per (row, column) the
-// quads still enter dot in the order na lo, na hi, nb lo, nb hi, input_sum takes
-// the same sums, and the epilogue fma is the same, so every row keeps the
-// Q4_B2_ROW_2W chain bit for bit. x is read through a uvec2 view of the same
-// binding, one quad per load.
-layout(set = 0, binding = 0, std430) readonly buffer InputXQ {
-  uvec2 values[];
-} input_xq;
-#if QMM_VEC_BATCH == 2
-#define QO_EACH(F, A) F(0, A) F(1, A)
-#elif QMM_VEC_BATCH == 3
-#define QO_EACH(F, A) F(0, A) F(1, A) F(2, A)
-#elif QMM_VEC_BATCH == 4
-#define QO_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A)
-#elif QMM_VEC_BATCH == 5
-#define QO_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A)
-#elif QMM_VEC_BATCH == 6
-#define QO_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A) F(5, A)
-#elif QMM_VEC_BATCH == 7
-#define QO_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A) F(5, A) F(6, A)
-#elif QMM_VEC_BATCH == 8
-#define QO_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A) F(5, A) F(6, A) F(7, A)
-#else
-#error "QMM_BATCH_QOUTER covers 2..8 rows"
-#endif
-#define QO_DECL(BT, U) \
-  precise float qd##BT##_0 = 0.0; \
-  precise float qd##BT##_1 = 0.0; \
-  precise float qs##BT = 0.0;
-#define QO_ROW(BT, QI) { \
-  uvec2 xq = input_xq.values[xq_base + uint(BT) * xq_row + (QI)]; \
-  float x0 = uintBitsToFloat((xq.x & 0xFFFFu) << 16u); \
-  float x1 = uintBitsToFloat(xq.x & 0xFFFF0000u); \
-  float x2 = uintBitsToFloat((xq.y & 0xFFFFu) << 16u); \
-  float x3 = uintBitsToFloat(xq.y & 0xFFFF0000u); \
-  qs##BT += ((x0 + x1) + x2) + x3; \
-  qd##BT##_0 += fma(x3, qn0.w, fma(x2, qn0.z, fma(x1, qn0.y, x0 * qn0.x))); \
-  qd##BT##_1 += fma(x3, qn1.w, fma(x2, qn1.z, fma(x1, qn1.y, x0 * qn1.x))); \
-}
-#define QO_QUAD(P0, P1, QI) { \
-  vec4 qn0 = Q4_NIB4(P0); \
-  vec4 qn1 = Q4_NIB4(P1); \
-  QO_EACH(QO_ROW, QI) \
-}
-#define QO_EPI(BT, U) { \
-  precise float bias_term0 = qs##BT * bias0; \
-  precise float bias_term1 = qs##BT * bias1; \
-  a##BT##_0 += fma(scale0, qd##BT##_0, bias_term0); \
-  a##BT##_1 += fma(scale1, qd##BT##_1, bias_term1); \
-}
+#if defined(QMM_BATCH_EXACT) && QMM_VEC_BATCH < 4 && !defined(QMM_BATCH_R4)
+#error "exact batch builds below 4 rows need QMM_BATCH_R4: the plain loop runs rows 0..3"
 #endif
 #define Q4_B2_STORE(BT, A0, A1) { \
   float t0_ = subgroupAdd(A0); \
@@ -4597,38 +4535,30 @@ layout(set = 0, binding = 0, std430) readonly buffer InputXQ {
 #else
 #define Q4_B2_IF(BT, BODY) if (batch > (BT)) { BODY }
 #endif
-#if defined(QMM_BATCH_QR4)
+#if defined(QMM_BATCH_R4)
 #if !defined(USE_BF16) || !defined(QMM_BATCH_2W_ONLY) || !defined(QMM_BATCH_EXACT) || \
     !defined(QMM_W2) || ROWS_PER_SLOT != 4 || defined(QMM_VEC_OUTGATE) || \
-    defined(QMM_BATCH_XSTAGE) || defined(QMM_BATCH_F16XS) || defined(QMM_BATCH_QOUTER)
-#error "QMM_BATCH_QR4 is the exact bf16 2W batch with uvec2 weight pairs, four columns per slot"
+    defined(QMM_BATCH_XSTAGE) || defined(QMM_BATCH_F16XS)
+#error "QMM_BATCH_R4 is the exact bf16 2W batch with uvec2 weight pairs, four columns per slot"
 #endif
-// Four-column quad-phase exact batch (MLX_OMARCHY_QMV_BATCH_QO=r4s4|r4s8): each
-// 32-lane slot owns four consecutive output columns, so every x load, bf16
-// unpack and input_sum serves four columns instead of two. The iteration runs
-// in four quad phases (word a low and high, word b low and high); each phase
-// unpacks one nibble quad per column and walks the rows. A row's x word loads
-// once (uvec4) in the low phase and its high half waits in two registers for
-// the high phase. Per (row, column) the quads enter dot in the order a lo,
-// a hi, b lo, b hi, input_sum takes the same sums, the epilogue fma is the same
-// and the lane walk over k is the single-row walk, so every row keeps the
-// single-row chain bit for bit.
+// Four-column exact batch for 2-3 rows (MLX_OMARCHY_QMV_BATCH_R4): each 32-lane
+// slot owns four consecutive output columns, so every x load, bf16 unpack and
+// input_sum serves four columns instead of two. The iteration runs in four quad
+// phases (word a low and high, word b low and high); each phase unpacks one
+// nibble quad per column and walks the rows. A row's x word loads once (uvec4)
+// in the low phase and its high half waits in two registers for the high phase.
+// Per (row, column) the quads enter dot in the order a lo, a hi, b lo, b hi,
+// input_sum takes the same sums, the epilogue fma is the same and the lane walk
+// over k is the single-row walk, so every row keeps the single-row chain bit for
+// bit. Each row adds four dot sums, input_sum, four accumulators and the waiting
+// x half to every lane's registers, so past three rows the Batch4/R2S8 builds,
+// with fewer registers per row, run faster.
 #if QMM_VEC_BATCH == 2
 #define QR_EACH(F, A) F(0, A) F(1, A)
 #elif QMM_VEC_BATCH == 3
 #define QR_EACH(F, A) F(0, A) F(1, A) F(2, A)
-#elif QMM_VEC_BATCH == 4
-#define QR_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A)
-#elif QMM_VEC_BATCH == 5
-#define QR_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A)
-#elif QMM_VEC_BATCH == 6
-#define QR_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A) F(5, A)
-#elif QMM_VEC_BATCH == 7
-#define QR_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A) F(5, A) F(6, A)
-#elif QMM_VEC_BATCH == 8
-#define QR_EACH(F, A) F(0, A) F(1, A) F(2, A) F(3, A) F(4, A) F(5, A) F(6, A) F(7, A)
 #else
-#error "QMM_BATCH_QR4 covers 2..8 rows"
+#error "QMM_BATCH_R4 covers 2 and 3 rows"
 #endif
 #define QR_ACC(BT, U) \
   precise float qa##BT##_0 = 0.0, qa##BT##_1 = 0.0, qa##BT##_2 = 0.0, qa##BT##_3 = 0.0;
@@ -4833,26 +4763,7 @@ void main() {
     uint s_off1 = params.aux_offset + r1 * groups_per_row;
     uint b_off0 = params.aux_size + r0 * groups_per_row;
     uint b_off1 = params.aux_size + r1 * groups_per_row;
-#if defined(QMM_BATCH_QOUTER)
-    uint xq_row = X_ROW_STRIDE / 4u;
-    for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
-      uint wa0, wb0, wa1, wb1;
-      WLOAD_PAIR(input_w, w_off0 + w, wa0, wb0)
-      WLOAD_PAIR(input_w, w_off1 + w, wa1, wb1)
-      uint g = w / 8u;
-      float scale0 = LOAD_VALUE(scales.values[s_off0 + g]);
-      float bias0 = LOAD_VALUE(biases.values[b_off0 + g]);
-      float scale1 = LOAD_VALUE(scales.values[s_off1 + g]);
-      float bias1 = LOAD_VALUE(biases.values[b_off1 + g]);
-      uint xq_base = (params.lhs_offset + w * 8u) / 4u;
-      QO_EACH(QO_DECL, _)
-      QO_QUAD(wa0, wa1, 0u)
-      QO_QUAD(wa0 >> 16u, wa1 >> 16u, 1u)
-      QO_QUAD(wb0, wb1, 2u)
-      QO_QUAD(wb0 >> 16u, wb1 >> 16u, 3u)
-      QO_EACH(QO_EPI, _)
-    }
-#elif defined(QMM_BATCH_2W_ONLY)
+#if defined(QMM_BATCH_2W_ONLY)
     for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
       uint wa0, wb0, wa1, wb1;
       WLOAD_PAIR(input_w, w_off0 + w, wa0, wb0)
@@ -4989,12 +4900,8 @@ void main() {
 #endif
   Q4_B2_IF(0u, Q4_B2_STORE(0u, a0_0, a0_1))
   Q4_B2_IF(1u, Q4_B2_STORE(1u, a1_0, a1_1))
-#if QMM_VEC_BATCH >= 3
   Q4_B2_IF(2u, Q4_B2_STORE(2u, a2_0, a2_1))
-#endif
-#if QMM_VEC_BATCH >= 4
   Q4_B2_IF(3u, Q4_B2_STORE(3u, a3_0, a3_1))
-#endif
 #if QMM_VEC_BATCH >= 5
   Q4_B2_IF(4u, Q4_B2_STORE(4u, a4_0, a4_1))
 #endif
