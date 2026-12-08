@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <vector>
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
@@ -423,7 +424,10 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   const uint64_t before0 = compute_dispatches();
   auto got0 = fast::hc_inject(hyper0, x, inject, HC, s);
   eval(got0);
-  CHECK_GT(compute_dispatches() - before0, 1u);
+  CHECK_EQ(compute_dispatches() - before0, 1u);
+  CHECK_NE(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcInjectBF16));
   CHECK_EQ(got0.size(), 0u);
 }
 
