@@ -6,13 +6,17 @@
 //
 // Replaces the 2-dispatch SdpaDecodeSplitMsP1 + scratch + barrier + P2 path
 // for short-context and 256-token sliding-window layers:
-// - Grid = (heads, q_len, 1), local_size_x = 128 (4 subgroups): 3x more WGs
-//   than SPLIT_R=3 at L=1 (24 WGs vs 8 on Inkling-2) while keeping K/V L2-hot.
+// - Grid = (heads, q_len, 1), local_size_x = 128 (4 warps of 32 lanes): 3x
+//   more WGs than SPLIT_R=3 at L=1 (24 WGs vs 8 on Inkling-2) while keeping
+//   K/V L2-hot.
 // - Eliminates per-layer scratch allocation, P1->P2 pipeline barrier, and P2
 //   dispatch (48 dispatches + 48 barriers removed per Inkling-2 forward pass).
 // - For k_len <= 128 (1 block): 0-ULP bit-exact to SdpaDecodeSplitMsP1 + P2.
 // - For 129 <= k_len <= 256 (2 blocks): online-softmax merge in float32 with
 //   exact sink folding and all-masked (-inf / sum==0) NaN protection.
+// - Warps are slices of the invocation index, not subgroups: the block max
+//   and sum fold gl_NumSubgroups partials, because llvmpipe runs this
+//   workgroup as eight 16-lane subgroups while it reports 32-lane ones.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -74,13 +78,14 @@ layout(push_constant) uniform Params {
 
 const uint D = 128u;
 const uint BK = 128u;
-const uint SUBGROUPS = 4u;
+const uint WARPS = 4u;
+const uint MAX_SUBGROUPS = 8u;  // 128-wide at 16 lanes
 
 shared float s_q[D];
 shared float s_p[BK];
-shared float s_max[SUBGROUPS];
-shared float s_sum[SUBGROUPS];
-shared float s_vred[SUBGROUPS * D];
+shared float s_max[MAX_SUBGROUPS];
+shared float s_sum[MAX_SUBGROUPS];
+shared float s_vred[WARPS * D];
 
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
@@ -120,6 +125,8 @@ void main() {
   uint nblocks = (k_len + BK - 1u) / BK;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
+  uint warp = t >> 5u;
+  uint wlane = t & 31u;
   const float NEGINF = uintBitsToFloat(0xff800000u);
   const float POSINF = uintBitsToFloat(0x7f800000u);
 
@@ -177,7 +184,10 @@ void main() {
     }
     barrier();
 
-    float b_max = max(max(s_max[0u], s_max[1u]), max(s_max[2u], s_max[3u]));
+    float b_max = s_max[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      b_max = max(b_max, s_max[s]);
+    }
     float p = (valid && b_max > NEGINF && score > NEGINF) ? exp(score - b_max) : 0.0;
     s_p[t] = p;
     float sg_s = subgroupAdd(p);
@@ -186,13 +196,16 @@ void main() {
     }
     barrier();
 
-    float b_sum = s_sum[0u] + s_sum[1u] + s_sum[2u] + s_sum[3u];
+    float b_sum = s_sum[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      b_sum += s_sum[s];
+    }
 
-    // 4. Value phase: 4 subgroups x 32 keys; each lane owns 4 contiguous dims.
+    // 4. Value phase: 4 warps x 32 keys; each lane owns 4 contiguous dims.
     uint nk = min(BK, k_len - block * BK);
-    uint k_start = sg * 32u;
+    uint k_start = warp * 32u;
     uint k_end = min(nk, k_start + 32u);
-    uint v_base4 = ((v_head_off + block * BK * params.in_strides[2]) >> 2u) + lane;
+    uint v_base4 = ((v_head_off + block * BK * params.in_strides[2]) >> 2u) + wlane;
     vec4 o_blk = vec4(0.0);
     for (uint kk = k_start; kk < k_end; ++kk) {
       uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
@@ -220,8 +233,8 @@ void main() {
     }
   }
 
-  // 5. Fold 4 subgroup partials, apply optional sink, normalize, and store bf16.
-  uint dst = sg * D + lane * 4u;
+  // 5. Fold 4 warp partials, apply optional sink, normalize, and store bf16.
+  uint dst = warp * D + wlane * 4u;
   s_vred[dst + 0u] = g_o.x;
   s_vred[dst + 1u] = g_o.y;
   s_vred[dst + 2u] = g_o.z;
