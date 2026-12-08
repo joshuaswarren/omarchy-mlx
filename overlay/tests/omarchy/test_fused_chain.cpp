@@ -6590,3 +6590,103 @@ TEST_CASE("inkling layer epilogue folds da, gates and norms bit-exact") {
   }
   unsetenv("MLX_OMARCHY_INKLING_EPILOGUE");
 }
+
+TEST_CASE("inkling layer epilogue folds fused PostNorm gates bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // Same visit tail as the split-path test, but each gate ends in the
+  // fused InklingMessageGatePostNorm the live model emits when the
+  // layernorm weight is bf16: the post intermediate stays scratch and
+  // the node's output is the norm stage's write.
+  const int D = 128;
+  const int R = 64;
+  const int K = 3;
+  const int Q = 4;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  array blocks =
+      random::normal(Shape{K, 1, 1, D}, float32, std::nullopt, stream);
+  array partial =
+      random::normal(Shape{1, 1, D}, float32, std::nullopt, stream);
+  array queries =
+      random::normal(Shape{Q, D}, float32, std::nullopt, stream);
+  std::vector<array> h, w, wf, wm, wn;
+  for (int i = 0; i < Q; ++i) {
+    h.push_back(add(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
+        full(Shape{1}, 1.0f, float32, stream),
+        stream));
+    w.push_back(astype(
+        random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
+        bfloat16,
+        stream));
+    wf.push_back(
+        random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wm.push_back(
+        random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wn.push_back(astype(
+        random::normal(Shape{D}, float32, std::nullopt, stream),
+        bfloat16,
+        stream));
+  }
+  blocks.eval();
+  partial.eval();
+  queries.eval();
+  for (int i = 0; i < Q; ++i) {
+    w[i].eval();
+    wf[i].eval();
+    wm[i].eval();
+    wn[i].eval();
+  }
+  sync_stream(stream);
+
+  auto forward = [&] {
+    array messages =
+        fast::depth_attention(blocks, partial, queries, scale, stream);
+    std::vector<array> outs;
+    for (int i = 0; i < Q; ++i) {
+      array msg = squeeze(
+          slice(
+              messages,
+              Shape{0, 0, i, 0},
+              Shape{1, 1, i + 1, D},
+              stream),
+          {2},
+          stream);
+      array st = fast::inkling_message_gate_pre_down(
+          h[i], msg, w[i], 1e-6f, stream);
+      outs.push_back(fast::inkling_message_gate_post_norm(
+          st, wf[i], wm[i], h[i], msg, wn[i], 1e-6f, stream));
+    }
+    return outs;
+  };
+
+  setenv("MLX_OMARCHY_INKLING_EPILOGUE", "0", 1);
+  omarchy::clear_fold_plan_cache();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2], baseline[3]});
+  sync_stream(stream);
+  const uint64_t solo = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_INKLING_EPILOGUE", "1", 1);
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2], candidate[3]});
+  sync_stream(stream);
+  const uint64_t folded =
+      counters().vk_compute_dispatches.load() - before;
+  // Solo runs DepthAttention + 4x(PreDown+PostNorm) plus the four
+  // hidden-row adds; the fold answers the whole visit tail in one
+  // dispatch on top of those adds.
+  CHECK_EQ(folded, solo - 8);
+  for (size_t i = 0; i < 4; ++i) {
+    INFO("gate ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_INKLING_EPILOGUE");
+}
