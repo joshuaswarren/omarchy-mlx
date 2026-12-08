@@ -96,15 +96,19 @@ one full-sequence forward per prompt on `mx.cpu`, stats in numpy fp64.
 GPU legs: teacher-forced decode under each route on the same wheel
 (`+diag.06a23b8`), same prompts, same 256 teacher tokens/prompt.
 4 prompts (real ctx 242/979/1300/2600) x 256 forced steps = 1024
-positions. Harness validated: identical teacher token sets across all
-three runs; no negative top-2 gaps in reference stats.
+positions. Harness validated per docs/numerics-gate.md: identical
+teacher token sets across all three runs; no negative top-2 gaps in
+reference stats; teacher-forced decode PPL of the legacy route matches
+its prefill PPL on the same text (p0 1.0832/1.0832, p1 1.3331/1.3343,
+p2 1.2257/1.2288, p3 1.3573/1.3555; max dev 0.25%).
 
 | metric | legacy route | online route |
 |---|---|---|
 | top-1 agreement vs fp32 ref | 1013/1024 = 98.93% | 1017/1024 = 99.32% |
 | argmax flips vs ref | 11 | 7 |
-| largest flip margin | 9 bf16 ULPs | 10 bf16 ULPs |
-| flip margins <=1 ULP (exact bf16 tie) | 9/11 | 5/7 |
+| flips at <=2 bf16 ULP margin (near ties, do not count) | 10/11 | 6/7 |
+| counted flips | 1 (p1:187, 9 ULP) | 1 (p1:187, 10 ULP) |
+| mean |dlogprob| vs ref | 0.0140 | 0.0090 |
 | S=1 PPL deviation vs ref | -0.019% to -1.955% | +0.026% to +0.154% |
 | max |chosen-token logprob gpu-ref| | 5.02 (flip site p2:101) | 0.289 |
 
@@ -120,10 +124,15 @@ three runs; no negative top-2 gaps in reference stats.
   flip there.
 - GPU top-2 gaps carry sign ordering noise (backend `topk` does not
   order the k=2 pair); magnitudes are the margins used above.
-- Interpretation: on every metric the online route tracks the
-  independent fp32 reference as well as or better than the legacy
-  route it replaces. The residual flips are bf16 near-tie decisions,
-  not systematic drift.
+- The single counted flip (top-2 margin > 2 bf16 ULP) is the same
+  site for both routes: p1 step187, margin 9-10 ULPs -- both GPU
+  routes disagree with the fp32 reference there by the same class of
+  borderline decision; the new kernel does not add failures.
+- Gate verdict (docs/numerics-gate.md): the online route's error
+  against the independent reference is equal to or better than the
+  legacy route's on every check -- per-op error identical (3.6e-4),
+  top-1 agreement higher (99.32% vs 98.93%), counted flips equal (1),
+  PPL deviation tighter. PASS.
 
 Raw data: `~/scratch/w80-b60-runs/{teacher,tf-off,tf-onl,tf-ref}.json`,
 `ng_{teacher,tf,ref,analyze,sdpa_capture,sdpa_replay,sdpa_compare}.py`
