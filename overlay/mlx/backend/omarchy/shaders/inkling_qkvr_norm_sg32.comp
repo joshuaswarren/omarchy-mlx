@@ -38,6 +38,23 @@ layout(set = 0, binding = 7, std430) writeonly buffer KOBuf { uvec2 values[]; } 
 layout(set = 0, binding = 8, std430) writeonly buffer VOBuf { uvec2 values[]; } vo_data;
 layout(set = 0, binding = 9, std430) writeonly buffer ROBuf { uint16_t values[]; } ro_data;
 
+#if defined(QKVR_KV_CONV)
+// Decode K/V short convolutions folded in (one token, kernel size 4). The K and V
+// heads read their raw projection rows, run the 4-tap conv of each channel with the
+// InklingShortConv arithmetic (same fma order, same bf16 roundings), write the new
+// conv-state rows, and normalize the conv outputs.
+//   k_state, v_state:         (1, 3, Hkv*Dq) bf16  (bindings 10, 11; lhs_size, rhs_size)
+//   k_weight, v_weight:       (Hkv*Dq, 4, 1) bf16  (bindings 12, 13; reduce_size, output_size)
+//   k_new_state, v_new_state: (1, 3, Hkv*Dq) bf16  (bindings 14, 15; matrix_k, dims)
+//   conv inv_scale: out_strides[2] (float bits). All offsets are 4-element aligned.
+layout(set = 0, binding = 10, std430) readonly buffer KStBuf { uvec2 values[]; } kst_data;
+layout(set = 0, binding = 11, std430) readonly buffer VStBuf { uvec2 values[]; } vst_data;
+layout(set = 0, binding = 12, std430) readonly buffer KWBuf { uvec2 values[]; } kw_data;
+layout(set = 0, binding = 13, std430) readonly buffer VWBuf { uvec2 values[]; } vw_data;
+layout(set = 0, binding = 14, std430) writeonly buffer KNBuf { uvec2 values[]; } knst_data;
+layout(set = 0, binding = 15, std430) writeonly buffer VNBuf { uvec2 values[]; } vnst_data;
+#endif
+
 layout(push_constant) uniform Params {
   uint count;        // N
   uint operation;
@@ -128,6 +145,45 @@ uvec2 pack_bf16_vec4(vec4 v) {
   return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
 }
 
+#if defined(QKVR_KV_CONV)
+// Channels 4*c4 .. 4*c4+3 of the K (is_v false) or V conv over C4*4 channels: the
+// bf16 values InklingShortConvBF16 stores, plus the new state rows it stores
+// (state rows 1 and 2, then the raw input).
+vec4 kv_conv4(bool is_v, uint c4, uint C4, uvec2 xraw) {
+  uint sb = (is_v ? params.rhs_size : params.lhs_size) >> 2u;
+  uint wb = (is_v ? params.output_size : params.reduce_size) >> 2u;
+  uint nb = (is_v ? params.dims : params.matrix_k) >> 2u;
+  uvec2 r0 = is_v ? vst_data.values[sb + c4] : kst_data.values[sb + c4];
+  uvec2 r1 = is_v ? vst_data.values[sb + C4 + c4] : kst_data.values[sb + C4 + c4];
+  uvec2 r2 = is_v ? vst_data.values[sb + 2u * C4 + c4] : kst_data.values[sb + 2u * C4 + c4];
+  vec4 s0 = unpack_bf16_vec4(r0);
+  vec4 s1 = unpack_bf16_vec4(r1);
+  vec4 s2 = unpack_bf16_vec4(r2);
+  vec4 x = unpack_bf16_vec4(xraw);
+  float alpha = uintBitsToFloat(params.out_strides[2]);
+  vec4 conv_out;
+  for (uint i = 0u; i < 4u; ++i) {
+    vec4 w = unpack_bf16_vec4(
+        is_v ? vw_data.values[wb + 4u * c4 + i] : kw_data.values[wb + 4u * c4 + i]);
+    float conv = fma(s0[i], w.x, 0.0);
+    conv = fma(s1[i], w.y, conv);
+    conv = fma(s2[i], w.z, conv);
+    conv = fma(x[i], w.w, conv);
+    conv_out[i] = bf16_round_f32((bf16_round_f32(conv) + x[i]) * alpha);
+  }
+  if (is_v) {
+    vnst_data.values[nb + c4] = r1;
+    vnst_data.values[nb + C4 + c4] = r2;
+    vnst_data.values[nb + 2u * C4 + c4] = xraw;
+  } else {
+    knst_data.values[nb + c4] = r1;
+    knst_data.values[nb + C4 + c4] = r2;
+    knst_data.values[nb + 2u * C4 + c4] = xraw;
+  }
+  return conv_out;
+}
+#endif
+
 void main() {
   uint t = gl_WorkGroupID.x;
   uint g = gl_WorkGroupID.y;
@@ -180,8 +236,15 @@ void main() {
     uint x4_base = (params.aux_offset >> 2u) + t * (params.k_rowstride >> 2u) + h * (params.k_headstride >> 2u);
     uint o4_base = (params.shape[2] >> 2u) +
         (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+#if defined(QKVR_KV_CONV)
+    uint C4 = (Hkv * Dq) >> 2u;
+    vec4 v0 = a0 ? kv_conv4(false, h * Dq4 + tid, C4, k_data.values[x4_base + tid]) : vec4(0.0);
+    vec4 v1 = a1 ? kv_conv4(false, h * Dq4 + tid + 32u, C4, k_data.values[x4_base + tid + 32u])
+                 : vec4(0.0);
+#else
     vec4 v0 = a0 ? unpack_bf16_vec4(k_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(k_data.values[x4_base + tid + 32u]) : vec4(0.0);
+#endif
     float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
     float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
     if (a0) ko_data.values[o4_base + tid] = pack_bf16_vec4(v0 * factor);
@@ -193,8 +256,15 @@ void main() {
     uint o4_base = (params.shape[3] >> 2u) +
         (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
     float eps = uintBitsToFloat(params.out_strides[1]);
+#if defined(QKVR_KV_CONV)
+    uint C4 = (Hkv * Dq) >> 2u;
+    vec4 v0 = a0 ? kv_conv4(true, h * Dq4 + tid, C4, v_data.values[x4_base + tid]) : vec4(0.0);
+    vec4 v1 = a1 ? kv_conv4(true, h * Dq4 + tid + 32u, C4, v_data.values[x4_base + tid + 32u])
+                 : vec4(0.0);
+#else
     vec4 v0 = a0 ? unpack_bf16_vec4(v_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(v_data.values[x4_base + tid + 32u]) : vec4(0.0);
+#endif
     float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
     float inv_rms = inversesqrt(tot / float(Dq) + eps);
     if (a0) vo_data.values[o4_base + tid] = pack_bf16_vec4(v0 * inv_rms);

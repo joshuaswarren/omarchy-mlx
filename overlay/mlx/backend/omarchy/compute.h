@@ -2457,6 +2457,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
   QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
   QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
+  // InklingQkvrNormSg32BF16 with the decode K and V short convolutions folded
+  // in (shaders/inkling_qkvr_norm_sg32.comp -DQKVR_KV_CONV=1, 32 lanes): one
+  // dispatch instead of two InklingShortConvBF16 and the norm, same roundings.
+  // Appended before Count.
+  InklingQkvrNormSg32KvConvBF16,
   Count,
 };
 

@@ -32868,11 +32868,35 @@ bool InklingQkvrNorm::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 10u, 128u, 512u);
 }
 
-void InklingQkvrNorm::eval_gpu(
+namespace {
+
+// The decode K and V short-convolution operands of InklingQkvrConvNorm:
+// [1, 3, C] states and new states and [C, 4, 1] weights, C = Hkv * Dq, all
+// row-contiguous at 4-element aligned offsets.
+struct QkvrKvConv {
+  const array& k_state;
+  const array& k_weight;
+  const array& v_state;
+  const array& v_weight;
+  array& k_new;
+  array& v_new;
+  float inv_scale;
+};
+
+// One Q/K/V/Rel head-norm dispatch. With conv set, the sg32 kernel also runs
+// the K and V convolutions; it has no scalar twin, so a q/qs/k/v operand its
+// vec4 loads cannot read in place is copied first.
+void dispatch_qkvr_norm(
+    const std::string& tag,
+    Stream s,
     const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  const std::string tag = name();
-  auto s = stream();
+    std::vector<array>& outputs,
+    float qk_threshold,
+    float rel_threshold,
+    float tau,
+    float eps,
+    bool transpose_qkv,
+    const QkvrKvConv* conv) {
   auto& encoder = omarchy::get_command_encoder(s);
   const array& q_in = inputs.at(0);
   const array& qs_in = inputs.at(1);
@@ -32903,20 +32927,36 @@ void InklingQkvrNorm::eval_gpu(
   }
   std::optional<array> q_m, qs_m, k_m, v_m, r_m, rs_m;
   const bool strided = inkling_strided_ok();
-  const auto q_s = strided ? strided_nh(q_in) : std::nullopt;
+  auto q_s = strided ? strided_nh(q_in) : std::nullopt;
   // qs/rs are [H, D] head scales - the shader scale bases carry no batch
   // term, so anything past rank 2 keeps the materialize path.
-  const auto qs_s =
+  auto qs_s =
       strided && qs_in.ndim() <= 2 ? strided_nh(qs_in) : std::nullopt;
-  const auto k_s = strided ? strided_nh(k_in) : std::nullopt;
-  const auto v_s = strided ? strided_nh(v_in) : std::nullopt;
+  auto k_s = strided ? strided_nh(k_in) : std::nullopt;
+  auto v_s = strided ? strided_nh(v_in) : std::nullopt;
   const auto r_s = strided ? strided_nh(r_in) : std::nullopt;
   const auto rs_s =
       strided && rs_in.ndim() <= 2 ? strided_nh(rs_in) : std::nullopt;
-  if (!q_in.flags().row_contiguous && !q_s) q_m = materialize_batched_matrix(q_in, tag, qo, s);
-  if (!qs_in.flags().row_contiguous && !qs_s) qs_m = materialize_batched_matrix(qs_in, tag, qo, s);
-  if (!k_in.flags().row_contiguous && !k_s) k_m = materialize_batched_matrix(k_in, tag, qo, s);
-  if (!v_in.flags().row_contiguous && !v_s) v_m = materialize_batched_matrix(v_in, tag, qo, s);
+  if (conv != nullptr) {
+    auto copy_unaligned = [&](const array& a, std::optional<NhStrides>& st,
+                              std::optional<array>& m) {
+      const bool in_place = (st || a.flags().row_contiguous) &&
+          (checked_item_offset(a, a.size(), tag, qo) & 3u) == 0u &&
+          (!st || ((st->n | st->h) & 3u) == 0u);
+      if (!in_place) {
+        m = materialize_batched_matrix(a, tag, qo, s);
+        st.reset();
+      }
+    };
+    copy_unaligned(q_in, q_s, q_m);
+    copy_unaligned(qs_in, qs_s, qs_m);
+    copy_unaligned(k_in, k_s, k_m);
+    copy_unaligned(v_in, v_s, v_m);
+  }
+  if (!q_m && !q_in.flags().row_contiguous && !q_s) q_m = materialize_batched_matrix(q_in, tag, qo, s);
+  if (!qs_m && !qs_in.flags().row_contiguous && !qs_s) qs_m = materialize_batched_matrix(qs_in, tag, qo, s);
+  if (!k_m && !k_in.flags().row_contiguous && !k_s) k_m = materialize_batched_matrix(k_in, tag, qo, s);
+  if (!v_m && !v_in.flags().row_contiguous && !v_s) v_m = materialize_batched_matrix(v_in, tag, qo, s);
   if (!r_in.flags().row_contiguous && !r_s) r_m = materialize_batched_matrix(r_in, tag, qo, s);
   if (!rs_in.flags().row_contiguous && !rs_s) rs_m = materialize_batched_matrix(rs_in, tag, qo, s);
   const array& qv = q_m ? *q_m : q_in;
@@ -32928,16 +32968,16 @@ void InklingQkvrNorm::eval_gpu(
 
   const uint32_t total_heads = checked_u32(2u * Hq + 2u * Hkv, tag, qo);
   uint32_t rel_thresh_bits = 0u, eps_bits = 0u;
-  std::memcpy(&rel_thresh_bits, &rel_threshold_, sizeof(uint32_t));
-  std::memcpy(&eps_bits, &eps_, sizeof(uint32_t));
+  std::memcpy(&rel_thresh_bits, &rel_threshold, sizeof(uint32_t));
+  std::memcpy(&eps_bits, &eps, sizeof(uint32_t));
 
   omarchy::ComputeParams params;
   params.count = checked_u32(N, tag, qo);
   params.matrix_m = total_heads;
   params.matrix_n = checked_u32(Dq, tag, qo);
-  params.flags = ((tau_ != 1.0f) ? 1u : 0u) | (transpose_qkv_ ? 2u : 0u);
-  params.alpha = qk_threshold_;
-  params.beta = tau_;
+  params.flags = ((tau != 1.0f) ? 1u : 0u) | (transpose_qkv ? 2u : 0u);
+  params.alpha = qk_threshold;
+  params.beta = tau;
   params.lhs_offset = checked_item_offset(qv, qv.size(), tag, qo);
   params.rhs_offset = checked_item_offset(qsv, qsv.size(), tag, qo);
   params.aux_offset = checked_item_offset(kv, kv.size(), tag, qo);
@@ -32992,14 +33032,13 @@ void InklingQkvrNorm::eval_gpu(
       (params.shape[3] & 3u) == 0u &&
       inkling_sg32_ok(encoder.device(), 32u) &&
       decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
-  if (use_qkvr_sg32) {
-    const auto& qk_caps = encoder.device().capabilities();
+  auto require_sg32_backed = [&](const char* kernel) {
     const auto& qk_hw = encoder.device().hardware_capabilities();
     omarchy::capsim::require_backed(
         encoder.device(),
-        qk_caps,
+        encoder.device().capabilities(),
         true,
-        "InklingQkvrNormSg32BF16",
+        kernel,
         "subgroup_size==32||pin32_wg>=32+subgroup_ops_mask[ARITHMETIC]+max_wg>=32",
         (qk_hw.subgroup_size == 32u ||
          qk_hw.subgroup_size_32_admitted_max_wg >= 32u) &&
@@ -33007,6 +33046,39 @@ void InklingQkvrNorm::eval_gpu(
              VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
             qk_hw.max_compute_work_group_invocations >= 32u &&
             qk_hw.max_compute_work_group_size[0] >= 32u);
+  };
+  if (conv != nullptr) {
+    if (!use_qkvr_sg32 || N != 1u || transpose_qkv) {
+      omarchy::unsupported(tag + " sg32 single-token kernel", qo);
+    }
+    require_sg32_backed("InklingQkvrNormSg32KvConvBF16");
+    uint32_t conv_bits = 0u;
+    std::memcpy(&conv_bits, &conv->inv_scale, sizeof(uint32_t));
+    params.lhs_size = checked_item_offset(conv->k_state, conv->k_state.size(), tag, qo);
+    params.rhs_size = checked_item_offset(conv->v_state, conv->v_state.size(), tag, qo);
+    params.reduce_size = checked_item_offset(conv->k_weight, conv->k_weight.size(), tag, qo);
+    params.output_size = checked_item_offset(conv->v_weight, conv->v_weight.size(), tag, qo);
+    params.matrix_k = checked_item_offset(conv->k_new, conv->k_new.size(), tag, qo);
+    params.dims = checked_item_offset(conv->v_new, conv->v_new.size(), tag, qo);
+    params.out_strides[2] = conv_bits;
+    std::array<omarchy::ComputeBinding, 16> conv_bindings{
+        binding(qv), binding(qsv), binding(kv), binding(vv),
+        binding(rv), binding(rsv), binding(qo), binding(ko),
+        binding(vo), binding(ro), binding(conv->k_state),
+        binding(conv->v_state), binding(conv->k_weight),
+        binding(conv->v_weight), binding(conv->k_new),
+        binding(conv->v_new)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingQkvrNormSg32KvConvBF16,
+        conv_bindings,
+        params,
+        1u,
+        total_heads,
+        1u);
+    return;
+  }
+  if (use_qkvr_sg32) {
+    require_sg32_backed("InklingQkvrNormSg32BF16");
     encoder.dispatch_compute(
         omarchy::ComputeKernel::InklingQkvrNormSg32BF16,
         bindings,
@@ -33023,6 +33095,50 @@ void InklingQkvrNorm::eval_gpu(
       checked_u32(N, tag, qo),
       total_heads,
       1u);
+}
+
+} // namespace
+
+void InklingQkvrNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  dispatch_qkvr_norm(
+      name(), stream(), inputs, outputs, qk_threshold_, rel_threshold_,
+      tau_, eps_, transpose_qkv_, nullptr);
+}
+
+bool InklingQkvrConvNorm::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 16u, 32u, 0u) ||
+      decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") == 0 ||
+      !inkling_sg32_ok(omarchy::device(s.device.index), 32u);
+}
+
+void InklingQkvrConvNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  array& k_new = outputs.at(4);
+  array& v_new = outputs.at(5);
+  k_new.set_data(allocate_omarchy(k_new.nbytes()));
+  v_new.set_data(allocate_omarchy(v_new.nbytes()));
+  // The kernel reads states and weights as dense rows of 4-element words.
+  std::optional<array> ks_m, kw_m, vs_m, vw_m;
+  auto dense = [&](const array& a, std::optional<array>& m) -> const array& {
+    if (a.flags().row_contiguous &&
+        (checked_item_offset(a, a.size(), tag, k_new) & 3u) == 0u) {
+      return a;
+    }
+    m = materialize_batched_matrix(a, tag, k_new, s);
+    return *m;
+  };
+  const QkvrKvConv conv{
+      dense(inputs.at(6), ks_m), dense(inputs.at(7), kw_m),
+      dense(inputs.at(8), vs_m), dense(inputs.at(9), vw_m),
+      k_new, v_new, conv_inv_scale_};
+  dispatch_qkvr_norm(
+      tag, s, inputs, outputs, qk_threshold_, rel_threshold_, tau_, eps_,
+      false, &conv);
 }
 
 bool InklingPostAttnConvNorm::use_fallback(Stream s) {

@@ -999,6 +999,7 @@
 #include "inkling_moe_router_scores_batch8_vec4_sg32_f32.h"
 #include "inkling_norm_apply_vec4_f32.h"
 #include "inkling_qkvr_norm_sg32_bf16.h"
+#include "inkling_qkvr_norm_sg32_kvconv_bf16.h"
 #include "inkling_rel_logits_mask_2d_bf16.h"
 #include "sdpa_decode_single_ms_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_bf16_hd128.h"
@@ -1278,6 +1279,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::InklingQkvrNormSg32BF16:
+    case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
@@ -4741,6 +4743,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {hc_inject, hc_inject_size};
     case ComputeKernel::MoeSharedResidualBF16:
       return {moe_shared_residual, moe_shared_residual_size};
+    case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
+      return {
+          inkling_qkvr_norm_sg32_kvconv_bf16,
+          inkling_qkvr_norm_sg32_kvconv_bf16_size};
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
       return {
           gated_delta_decode_bf16_sg32,

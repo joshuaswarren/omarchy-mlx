@@ -105,6 +105,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-qkvrg-tau.patch
   mlx-lm-inkling2-conv-4dim.patch
   mlx-lm-inkling2-loopahead.patch
+  mlx-lm-inkling2-kv-conv-norm.patch
 )
 series_already_applied() {
   local name="$1"
@@ -608,6 +609,12 @@ apply mlx-lm-inkling2-conv-4dim.patch
 # (_run_layers, _loop_bank, _final_states, _logits) that the full forward and
 # LoopAhead share. Optional at runtime; plain generate paths are unchanged.
 apply mlx-lm-inkling2-loopahead.patch
+# Inkling2 decode K/V short convs folded into the head norm: SlidingAttention
+# calls mx.fast.inkling_qkvr_conv_norm for one bf16 token (one dispatch where
+# the K conv, the V conv and the Q/K/V/Rel norm took three). The three
+# projection branches share _conv_attend. Opt out:
+# MLX_OMARCHY_INKLING_KV_CONV_NORM=0.
+apply mlx-lm-inkling2-kv-conv-norm.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

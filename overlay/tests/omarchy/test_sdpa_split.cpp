@@ -30,6 +30,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
+#include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 #include "mlx/stream.h"
@@ -2079,6 +2080,75 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
 
     CHECK(max_diff(fused, ref) < 8e-2);
     if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 18. inkling_qkvr_conv_norm: bit-exact against the unfused K and V
+  //     short convs + qkvr_norm. A raw K/V row at an unaligned offset is
+  //     copied first, so that case costs one copy dispatch per operand.
+  for (int raw_off : {0, 1}) {
+    const int Hq = 24, Hkv = 8, D = 128, Dr = 16, K = 4, C = Hkv * D;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array q = make_arr({1, 1, Hq, D}, bfloat16, 2.0f);
+    array qs = make_arr({Hq, D}, bfloat16, 1.5f);
+    array kbuf = make_arr({1, 1, C + raw_off}, bfloat16, 2.0f);
+    array vbuf = make_arr({1, 1, C + raw_off}, bfloat16, 1.5f);
+    array kx = reshape(slice(kbuf, {0, 0, raw_off}, {1, 1, C + raw_off}, stream), {1, 1, Hkv, D}, stream);
+    array vx = reshape(slice(vbuf, {0, 0, raw_off}, {1, 1, C + raw_off}, stream), {1, 1, Hkv, D}, stream);
+    array r = make_arr({1, 1, Hq, Dr}, bfloat16, 2.0f);
+    array rs = make_arr({Hq, Dr}, bfloat16, 1.5f);
+    array kst = make_arr({1, K - 1, C}, bfloat16);
+    array vst = make_arr({1, K - 1, C}, bfloat16);
+    array kw = make_arr({C, K, 1}, bfloat16, 0.5f);
+    array vw = make_arr({C, K, 1}, bfloat16, 0.5f);
+    auto kc = fast::inkling_short_conv(kst, reshape(kx, {1, 1, C}, stream), kw, inv_scale, stream);
+    auto vc = fast::inkling_short_conv(vst, reshape(vx, {1, 1, C}, stream), vw, inv_scale, stream);
+    auto ref = fast::inkling_qkvr_norm(
+        q, qs, reshape(kc[0], {1, 1, Hkv, D}, stream), reshape(vc[0], {1, 1, Hkv, D}, stream),
+        r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, false, stream);
+    eval(ref);
+    eval(kc);
+    eval(vc);
+
+    const uint64_t d0 = dispatches();
+    auto fused = fast::inkling_qkvr_conv_norm(
+        q, qs, kx, vx, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale, 1.0f, 1e-6f, stream);
+    eval(fused);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    REQUIRE(fused.size() == 6u);
+    for (size_t j = 0; j < 4; ++j) {
+      CHECK(array_equal(fused[j], ref[j], stream).item<bool>());
+    }
+    CHECK(array_equal(fused[4], kc[1], stream).item<bool>());
+    CHECK(array_equal(fused[5], vc[1], stream).item<bool>());
+    if (!fast::InklingQkvrConvNorm::use_fallback(stream)) {
+      CHECK(dc == (raw_off == 0 ? 1u : 3u));
+    }
+  }
+
+  // 19. inkling_qkvr_conv_norm refuses an empty head count or head width,
+  //     which the fused kernel would leave unwritten (K/V and conv states).
+  {
+    const int Hq = 24, Hkv = 8, D = 128, Dr = 16, C = Hkv * D;
+    array kst = make_arr({1, 3, C}, bfloat16);
+    array kw = make_arr({C, 4, 1}, bfloat16, 0.5f);
+    auto z = [&](const Shape& shape) { return zeros(shape, bfloat16, stream); };
+    auto refuses = [&](int hq, int hkv, int d, int dr) {
+      CAPTURE(hq);
+      CAPTURE(hkv);
+      CAPTURE(d);
+      CAPTURE(dr);
+      CHECK_THROWS_AS(
+          fast::inkling_qkvr_conv_norm(
+              z({1, 1, hq, d}), z({hq, d}), z({1, 1, hkv, d}), z({1, 1, hkv, d}), z({1, 1, hq, dr}),
+              z({hq, dr}), kst, kw, kst, kw, 10.0f, 8.0f, 0.5f, 1.0f, 1e-6f, stream),
+          std::invalid_argument);
+    };
+    refuses(0, Hkv, D, Dr);
+    refuses(Hq, 0, D, Dr);
+    refuses(Hq, Hkv, 0, Dr);
+    refuses(Hq, Hkv, D, 0);
   }
 }
 
