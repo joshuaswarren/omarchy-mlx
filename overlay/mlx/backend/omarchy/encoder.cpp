@@ -1718,11 +1718,20 @@ void CommandEncoder::emit_pending() {
             0,
             sizeof(node.params),
             &node.params);
-        dt.CmdDispatch(
-            cmd_,
-            node.group_count_x,
-            node.group_count_y,
-            node.group_count_z);
+        {
+          // Same kernel-tagged event as the direct path records, so a
+          // timeline names every kernel recorded into a command buffer.
+          timeline::ScopedEvent tl_dispatch(
+              timeline::Kind::CmdRecord,
+              timeline::SubKind::Dispatch,
+              encoder_id_,
+              static_cast<uint64_t>(node.profile_kernel));
+          dt.CmdDispatch(
+              cmd_,
+              node.group_count_x,
+              node.group_count_y,
+              node.group_count_z);
+        }
         trace::current_prim() = node.prim;
         prof::get().after_dispatch(
             this,

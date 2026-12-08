@@ -41,6 +41,7 @@ TABLE = ROOT / "overlay/tests/omarchy/fused_parity.json"
 ENUM_SOURCE = ROOT / "overlay/mlx/backend/omarchy/compute.h"
 TEST_SOURCES = ROOT / "overlay/tests/omarchy"
 LAVAPIPE_VECTOR_BITS = "1024"  # llvmpipe subgroup size = vector bits / 32
+CASE_TIMEOUT_S = 120.0  # per case when run has no budget
 CASE_RE = re.compile(r'TEST_CASE\("((?:[^"\\]|\\.)*)"')
 SUMMARY_RE = re.compile(r"test cases:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
 ASSERT_RE = re.compile(r"assertions:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
@@ -117,9 +118,9 @@ def doctest_filter(name):
 
 
 def timeline_kernels(path, kernels):
-    """Kernel names whose pipelines the run looked up, from an MLX_OMARCHY_STEP_TIMELINE file; None when events
-    were dropped. Static pipelines carry the ComputeKernel index in d; dynamic (custom-kernel) pipelines carry their
-    SPIR-V size, which the fused cases do not create."""
+    """Kernel names the run recorded into a command buffer, from an MLX_OMARCHY_STEP_TIMELINE file; None when
+    events were dropped. A cmd_record/dispatch event carries the ComputeKernel index in d. Pipeline lookups do not
+    count: a creation probe looks a pipeline up and can still fall back without dispatching it."""
     seen = set()
     with open(path) as f:
         meta = json.loads(f.readline())
@@ -127,21 +128,25 @@ def timeline_kernels(path, kernels):
             return None
         for line in f:
             event = json.loads(line)
-            if event.get("kind") == "pipeline_lookup" and event.get("sub") in ("pipeline_hit", "pipeline_miss"):
+            if event.get("kind") == "cmd_record" and event.get("sub") == "dispatch":
                 d = event.get("d", -1)
                 if 0 <= d < len(kernels):
                     seen.add(kernels[d])
     return seen
 
 
-def run_case(binary, case, env):
-    """One doctest case in its own process: (stdout+stderr, step-timeline path)."""
+def run_case(binary, case, env, timeout):
+    """One doctest case in its own process: (output, exit status, step-timeline path); a case still running after
+    `timeout` seconds is killed and reported with exit status -9."""
     fd, timeline = tempfile.mkstemp(suffix=".ndjson", prefix="fused-parity-")
     os.close(fd)
     os.unlink(timeline)
     env = dict(env, MLX_OMARCHY_STEP_TIMELINE=timeline)
-    proc = subprocess.run([str(binary), "-tc=" + doctest_filter(case)], env=env, capture_output=True, text=True,
-                          timeout=120)
+    try:
+        proc = subprocess.run([str(binary), "-tc=" + doctest_filter(case)], env=env, capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return "[killed after %.0f s]" % timeout, -9, timeline
     return proc.stdout + proc.stderr, proc.returncode, timeline
 
 
@@ -213,7 +218,8 @@ def run(table, kernels, build, budget):
     for gid, gate in table["gates"].items():
         binary = Path(build) / "tests/omarchy" / gate["binary"]
         t = time.monotonic()
-        output, rc, timeline = run_case(binary, gate["case"], env)
+        left = budget - (time.monotonic() - start) if budget else CASE_TIMEOUT_S
+        output, rc, timeline = run_case(binary, gate["case"], env, max(left, 1.0))
         try:
             seen = timeline_kernels(timeline, kernels) if os.path.exists(timeline) else set()
         finally:

@@ -100,14 +100,26 @@ class FusedParityRunTests(unittest.TestCase):
                 f.write(json.dumps(e) + "\n")
         return f.name
 
-    def test_the_timeline_names_looked_up_kernels(self):
+    def test_the_timeline_names_dispatched_kernels(self):
         path = self.write_timeline({"k": "meta", "dropped": 0, "busy_dropped": 0}, [
-            {"kind": "pipeline_lookup", "sub": "pipeline_miss", "d": 1},
-            {"kind": "pipeline_lookup", "sub": "pipeline_hit", "d": 5000},
-            {"kind": "pipeline_lookup", "sub": "binding_access", "d": 2},
+            {"kind": "cmd_record", "sub": "dispatch", "d": 1},
+            {"kind": "cmd_record", "sub": "dispatch", "d": 5000},
+            {"kind": "cmd_record", "sub": "wave_emit", "d": 2},
             {"kind": "queue_submit", "sub": "x", "d": 3},
         ])
         self.assertEqual(gate.timeline_kernels(path, KERNELS), {"SwigluBF16"})
+
+    def test_a_pipeline_lookup_without_a_dispatch_proves_nothing(self):
+        """A creation probe looks the fused pipeline up and then falls back: the gate must not credit it."""
+        path = self.write_timeline({"k": "meta", "dropped": 0, "busy_dropped": 0}, [
+            {"kind": "pipeline_lookup", "sub": "pipeline_miss", "d": 1},
+            {"kind": "pipeline_lookup", "sub": "pipeline_hit", "d": 1},
+            {"kind": "cmd_record", "sub": "dispatch", "d": 0},
+        ])
+        seen = gate.timeline_kernels(path, KERNELS)
+        self.assertEqual(seen, {"ElementwiseF32"})
+        errs = gate.judge("swiglu", table()["gates"]["swiglu"], PASSED, 0, seen)
+        self.assertEqual(errs, ["swiglu: the case never dispatched SwigluBF16"])
 
     def test_a_timeline_that_dropped_events_proves_nothing(self):
         path = self.write_timeline({"k": "meta", "dropped": 3}, [])
