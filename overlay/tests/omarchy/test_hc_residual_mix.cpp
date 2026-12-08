@@ -158,7 +158,7 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
       last_fused,
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
 
-  // A second row (prefill shape) keeps the composed path.
+  // A second row (prefill shape) rides the fused kernels per row.
   const uint64_t before2 = compute_dispatches();
   auto out2 = fast::hc_residual_mix(
       reshape(concatenate({hyper, hyper}, 0, s), {2, HD}, s),
@@ -174,9 +174,11 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
       EPS,
       s);
   eval(out2);
-  CHECK_GE(compute_dispatches() - before2, 1u);
-  CHECK_NE(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
+  const auto last_batched =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+  CHECK_GE(compute_dispatches() - before2, 2u);
+  CHECK_EQ(
+      last_batched,
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
@@ -276,7 +278,7 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
       last_fused,
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
 
-  // A second row (prefill shape) keeps the composed path.
+  // A second row (prefill shape) rides the fused kernels per row.
   const uint64_t before2 = compute_dispatches();
   auto out2 = fast::hc_residual_mix(
       reshape(concatenate({hyper, hyper}, 0, s), {2, HD}, s),
@@ -292,9 +294,11 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
       EPS,
       s);
   eval(out2);
-  CHECK_GE(compute_dispatches() - before2, 1u);
-  CHECK_NE(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
+  const auto last_batched =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+  CHECK_GE(compute_dispatches() - before2, 2u);
+  CHECK_EQ(
+      last_batched,
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
