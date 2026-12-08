@@ -142,7 +142,7 @@ Verified on Ubuntu 24.04, RTX 5090 (sm_120, driver 580, CUDA 13.2):
 wheel `0.32.4.dev<timestamp>+49409e40b`, `torch.compile`
 `backend="mlx_vulkan"` runs a quantized GEMV correctly
 (`max_abs_err 5.04e-4` against eager). Full receipt:
-[`receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md`](receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md).
+[`receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md`](../receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md).
 
 ## Run the test suite
 
