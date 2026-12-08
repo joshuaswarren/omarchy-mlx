@@ -1906,6 +1906,30 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       }
       if (fused_ready && dev.compute().binding_limit() >= 10u) CHECK(dc == 1u);
     }
+
+    // A zero head count runs the same composed ops as MLX_OMARCHY_INKLING_FUSE=0:
+    // the guard's size checks divide by the head count (SIGFPE on x86).
+    auto z = [&](const Shape& shape) { return zeros(shape, bfloat16, stream); };
+    for (bool no_q : {true, false}) {
+      CAPTURE(no_q);
+      const std::vector<array> in = no_q
+          ? std::vector<array>{z({1, 1, 0, 128}), z({0, 128}), k, v, z({1, 1, 0, 16}), z({0, 16})}
+          : std::vector<array>{q, qs, z({1, 1, 0, 128}), z({1, 1, 0, 128}), r, rs};
+      auto run = [&]() {
+        return fast::inkling_qkvr_norm(
+            in[0], in[1], in[2], in[3], in[4], in[5], 10.0f, 10.0f, 1.0f, 1e-6f, false, stream);
+      };
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = run();
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      auto out = run();
+      eval(out);
+      for (size_t j = 0; j < 4; ++j) {
+        CHECK(out[j].shape() == ref[j].shape());
+        CHECK(array_equal(out[j], ref[j], stream).item<bool>());
+      }
+    }
   }
 
   // 14. inkling_post_attn_conv_norm
