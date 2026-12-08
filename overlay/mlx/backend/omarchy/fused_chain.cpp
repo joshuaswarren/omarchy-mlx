@@ -8638,6 +8638,24 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const auto& [id, ref] : ep_refs) {
         if (ep_use_count(*ref.first) != ref.second) {
           ep_ok = false;
+          if (ep_scan_trace) {
+            const array* cons = nullptr;
+            if (auto* ci = consumer_of.find(id)) {
+              cons = *ci;
+            }
+            fprintf(
+                stderr,
+                "EPILOGUE-SCAN privacy-miss id=%llu expected=%zu actual=%zu"
+                " is_da=%d ndim=%d consumer=%s\n",
+                static_cast<unsigned long long>(id),
+                ref.second,
+                ep_use_count(*ref.first),
+                static_cast<int>(ep_is_da(ref.first)),
+                ref.first->ndim(),
+                cons != nullptr && cons->primitive_ptr() != nullptr
+                    ? typeid(*cons->primitive_ptr()).name()
+                    : "?");
+          }
           break;
         }
       }
