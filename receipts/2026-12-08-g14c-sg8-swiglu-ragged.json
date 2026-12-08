@@ -1,5 +1,5 @@
 {
-  "claim": "Qwen3-4B prefill TTFT improves ~4.9% at 1023 rows and ~2.7% at 2047 rows when the SG8 fused SwiGLU route is default-on for ragged rows >= 1023 (excluding 4095) on Apple M2 Max (G14C B1)",
+  "claim": "Qwen3-4B prefill TTFT improves ~4.9% at 1023 rows and ~3.6% at 2047 rows when the SG8 fused SwiGLU route is default-on for ragged rows >= 1023 (excluding 4095) on Apple M2 Max (G14C B1)",
   "date": "2026-12-08",
   "chip": "Apple M2 Max (G14C B1)",
   "os": "Linux aarch64",
@@ -25,8 +25,14 @@
       "prompt_tokens": 1024,
       "off_median_s": 1.2877,
       "on_median_s": 1.2223,
-      "paired_gains_pct": [4.75, 5.51, 5.65, 4.52, 4.90],
-      "median_paired_pct": 4.90,
+      "paired_gains_pct": [
+        4.75,
+        5.51,
+        5.65,
+        4.52,
+        4.9
+      ],
+      "median_paired_pct": 4.9,
       "wins": 5,
       "of": 5,
       "greedy_ids": "identical 16/16 across arms",
@@ -37,15 +43,22 @@
     {
       "rows": 2047,
       "prompt_tokens": 2048,
-      "off_median_s": 2.836,
-      "on_median_s": 2.761,
-      "median_paired_pct": 2.65,
+      "off_median_s": 2.9022,
+      "on_median_s": 2.7181,
+      "median_paired_pct": 3.56,
       "wins": 5,
       "of": 5,
       "greedy_ids": "identical 16/16 across arms",
       "gpu_timeouts_delta": 0,
       "foreign_gpu_used": 0,
-      "note": "no-regression cell inside the already-default band"
+      "note": "no-regression cell inside the already-default band; independent repeat on the earlier rows>=1024 wheel pair measured +2.65% (5/5)",
+      "paired_gains_pct": [
+        2.51,
+        6.09,
+        3.31,
+        3.56,
+        7.11
+      ]
     }
   ],
   "screening": {
