@@ -427,7 +427,11 @@ else:
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.generate import stream_generate
+from mlx_provenance import native_provenance, provenance_line
 
+prov = native_provenance(upstream_cpu=True)
+print(provenance_line(prov), flush=True)
+assert prov["verified"] == "match", prov
 mx.set_default_device(mx.cpu)
 STEP_S = 0.02
 
@@ -464,7 +468,7 @@ for last in stream_generate(Fake(), Tok(), [1] * 8, max_tokens=16):
     pass
 rate = last.generation_tps
 assert last.generation_tokens == 16, last.generation_tokens
-assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, rate
+assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, f"{rate} tok/s; {provenance_line(prov)}"
 """
     monkeypatch.setenv("DEFER_UNDER_TEST", defer)
     _run_patched(code, mlx_lm_dir)
