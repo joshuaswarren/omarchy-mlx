@@ -1,0 +1,43 @@
+{
+  "score": "23/30",
+  "first_untraced_score": "23/30",
+  "source_commit": "a87af56e5",
+  "package": "mlx 0.32.4.dev202612010628+a87af56e5",
+  "dictation_sha256": "1c9fee32f233cd6223e41e7bade785eb8dd1516c092ae660c19242ddfbd35bca",
+  "libmlx_sha256": "0ac9b8e9fd56cc40599fe4191be55ab72fe8bc8bebfaa2122e356c673b43bf16",
+  "kernel": "7.3.0-2-20261110.1-lab-ARCH",
+  "boot_id": "ed6fa379-b992-4417-8b16-7549015fd413",
+  "mesa_git_sha": "a47a8a6766",
+  "vulkan_device": "apple,agx-g13c Honeykrisp, ICD api 1.4.363",
+  "ane_driver": "0.5.7-main.1",
+  "ane_srcversion": "1BE1B4BCF1D016C1528A131",
+  "ane_compiler": "hwxv2-to-anec 6a963f975ae191b1b303ddf3cb5234c9e49ad837",
+  "encoder_anec_sha256": "13c744231524d440b0a774155343df9ade0bbcbc37edc4b1ccf9698e580d5453",
+  "encoder_graph_hash": "020428fca545648f5991155e9790238a5a2043a5100e4086afde2f10f51a18ef",
+  "model": "mweinbach1/parakeet-tdt-0.6b-v3-coreml",
+  "model_snapshot": "b650695c2322ee5281dff48d7345b2f3a58ff018",
+  "command": "MLX_OMARCHY_TRACE_DISPATCH=1 /usr/lib/omarchy-mlx/venv/bin/python3 /home/joshuawarren/scratch/w7b-v08-score.py",
+  "recovery": "no RECOVER-ENTER; wrapper exit 0; GPU-TIMEOUTS delta 0",
+  "dispatch_count": 14949,
+  "kernel_counts": {
+    "442": 12596,
+    "231": 1018,
+    "229": 524,
+    "103": 240,
+    "726": 150,
+    "0": 61,
+    "78": 60,
+    "192": 60,
+    "55": 30,
+    "20": 30,
+    "75": 30,
+    "46": 30
+  },
+  "trace_head": [
+    "[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1",
+    "[rtmod] SUBMIT t=54191692294596 tid=2808144 cv=1 waits=0 sigs=1 cmds=1 reason=float power startup probe",
+    "[rtmod] JOIN tid=2808144 reason=float power startup probe last=1",
+    "[rtmod] DISPATCH kernel=78 count=4768 gx=19 gy=1 gz=1",
+    "[rtmod] DISPATCH kernel=103 count=4768 gx=19 gy=1 gz=1"
+  ]
+}

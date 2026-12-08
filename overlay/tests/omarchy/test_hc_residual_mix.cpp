@@ -1,8 +1,8 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 // Fused Qwen4 hyper-connection mixer (fast::hc_residual_mix). Two dispatches
-// must replace the composed GatedResidual chain — group RMSNorm, the Q8-g64
-// affine down GEMV, the silu/hc gate, the Q8-g64 up GEMV and the
+// must replace the composed GatedResidual chain — group RMSNorm, the g64
+// affine down GEMV, the silu/hc gate, the g64 up GEMV and the
 // sigmoid*normed mean combine — and must return the same bytes for mixed and
 // inject. The reference side is the composed chain itself, not a
 // re-derivation, so the test fails if either fused kernel's arithmetic drifts
@@ -82,7 +82,7 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
         s);
     auto down = quantized_matmul(
         normed, qd[0], qd[1], qd[2], true, 64, 8, "affine", s);
-    auto parts = split(down, {LOWRANK}, -1, s);
+    auto parts = split(down, Shape{LOWRANK}, -1, s);
     auto u =
         divide(parts[0], array(static_cast<float>(HC), bfloat16), s);
     u = multiply(u, sigmoid(u, s), s);
@@ -164,4 +164,225 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
+}
+
+TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  array hyper = bf16({HD}, 21u, 1.0f, s);
+  array norm_w = bf16({HD}, 22u, 0.25f, s, 1.0f);
+  auto qd = quantize(
+      bf16({LOWRANK + HC, HD}, 23u, 0.05f, s), 64, 4, "affine", std::nullopt, s);
+  auto qu = quantize(
+      bf16({HD, LOWRANK}, 24u, 0.05f, s), 64, 4, "affine", std::nullopt, s);
+  eval(std::vector<array>{hyper, norm_w, qd[0], qd[1], qd[2], qu[0], qu[1], qu[2]});
+
+  auto composed = [&]() -> std::vector<array> {
+    auto normed = multiply(
+        reshape(
+            fast::rms_norm(reshape(hyper, {1, HC, D}, s), std::nullopt, EPS, s),
+            {HD},
+            s),
+        norm_w,
+        s);
+    auto down = quantized_matmul(
+        normed, qd[0], qd[1], qd[2], true, 64, 4, "affine", s);
+    auto parts = split(down, Shape{LOWRANK}, -1, s);
+    auto u =
+        divide(parts[0], array(static_cast<float>(HC), bfloat16), s);
+    u = multiply(u, sigmoid(u, s), s);
+    auto up =
+        quantized_matmul(u, qu[0], qu[1], qu[2], true, 64, 4, "affine", s);
+    auto mixed = mean(
+        multiply(
+            sigmoid(reshape(up, {HC, D}, s), s),
+            reshape(normed, {HC, D}, s),
+            s),
+        std::vector<int>{-2},
+        false,
+        s);
+    auto inject = multiply(
+        array(2.0f, bfloat16),
+        sigmoid(
+            divide(parts[1], array(static_cast<float>(HC), bfloat16), s),
+            s),
+        s);
+    eval(std::vector<array>{mixed, inject});
+    return {mixed, inject};
+  };
+
+  auto fused = [&]() -> std::pair<std::vector<array>, uint64_t> {
+    const uint64_t before = compute_dispatches();
+    auto out = fast::hc_residual_mix(
+        hyper,
+        norm_w,
+        qd[0],
+        qd[1],
+        qd[2],
+        qu[0],
+        qu[1],
+        qu[2],
+        LOWRANK,
+        HC,
+        EPS,
+        s);
+    eval(out);
+    return {out, compute_dispatches() - before};
+  };
+
+  std::vector<array> ref;
+  {
+    const uint64_t before = compute_dispatches();
+    ref = composed();
+    CHECK_GT(compute_dispatches() - before, 2u);
+  }
+
+  auto [got, dispatches] = fused();
+  REQUIRE(got.size() == 2u);
+  CHECK_EQ(got[0].shape(), ref[0].shape());
+  CHECK_EQ(got[1].shape(), ref[1].shape());
+  CHECK_EQ(got[0].dtype(), ref[0].dtype());
+  CHECK_EQ(got[1].dtype(), ref[1].dtype());
+  CHECK_MESSAGE(
+      array_equal(got[0], ref[0], s).item<bool>(), "mixed drifted");
+  CHECK_MESSAGE(
+      array_equal(got[1], ref[1], s).item<bool>(), "inject drifted");
+  CHECK_EQ(dispatches, 2u);
+
+  // A second row (prefill shape) keeps the composed path.
+  const uint64_t before2 = compute_dispatches();
+  auto out2 = fast::hc_residual_mix(
+      reshape(concatenate({hyper, hyper}, 0, s), {2, HD}, s),
+      norm_w,
+      qd[0],
+      qd[1],
+      qd[2],
+      qu[0],
+      qu[1],
+      qu[2],
+      LOWRANK,
+      HC,
+      EPS,
+      s);
+  eval(out2);
+  CHECK_GT(compute_dispatches() - before2, 2u);
+  CHECK(array_equal(
+            slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
+            .item<bool>());
+}
+
+TEST_CASE("hc_residual_mix matches the composed chain for mixed Q4 down and Q8 up") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  array hyper = bf16({HD}, 31u, 1.0f, s);
+  array norm_w = bf16({HD}, 32u, 0.25f, s, 1.0f);
+  auto qd = quantize(
+      bf16({LOWRANK + HC, HD}, 33u, 0.05f, s), 64, 4, "affine", std::nullopt, s);
+  auto qu = quantize(
+      bf16({HD, LOWRANK}, 34u, 0.05f, s), 64, 8, "affine", std::nullopt, s);
+  eval(std::vector<array>{hyper, norm_w, qd[0], qd[1], qd[2], qu[0], qu[1], qu[2]});
+
+  auto normed = multiply(
+      reshape(
+          fast::rms_norm(reshape(hyper, {1, HC, D}, s), std::nullopt, EPS, s),
+          {HD},
+          s),
+      norm_w,
+      s);
+  auto down = quantized_matmul(
+      normed, qd[0], qd[1], qd[2], true, 64, 4, "affine", s);
+  auto parts = split(down, Shape{LOWRANK}, -1, s);
+  auto u = divide(parts[0], array(static_cast<float>(HC), bfloat16), s);
+  u = multiply(u, sigmoid(u, s), s);
+  auto up = quantized_matmul(
+      u, qu[0], qu[1], qu[2], true, 64, 8, "affine", s);
+  auto mixed = mean(
+      multiply(
+          sigmoid(reshape(up, {HC, D}, s), s),
+          reshape(normed, {HC, D}, s),
+          s),
+      std::vector<int>{-2},
+      false,
+      s);
+  auto inject = multiply(
+      array(2.0f, bfloat16),
+      sigmoid(divide(parts[1], array(static_cast<float>(HC), bfloat16), s), s),
+      s);
+  eval(std::vector<array>{mixed, inject});
+
+  auto got = fast::hc_residual_mix(
+      hyper, norm_w, qd[0], qd[1], qd[2], qu[0], qu[1], qu[2],
+      LOWRANK, HC, EPS, s);
+  eval(got);
+  CHECK_MESSAGE(array_equal(got[0], mixed, s).item<bool>(), "mixed drifted");
+  CHECK_MESSAGE(array_equal(got[1], inject, s).item<bool>(), "inject drifted");
+}
+
+// fast::hc_inject (qwen4_exp _inject4): one dispatch must replace the
+// composed Multiply -> Add pair, byte-exact — the kernel rounds the
+// product to bf16 and reloads it before the add, the same double
+// rounding the two BinarySimple stores apply.
+TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
+  Stream s = gpu_stream();
+  auto hyper = bf16({HD}, 7, 0.5f, s);
+  auto x = bf16({D}, 11, 0.25f, s);
+  auto inject = bf16({HC}, 13, 0.25f, s);
+
+  auto composed = [&] {
+    auto prod = multiply(
+        expand_dims(x, -2, s), expand_dims(inject, -1, s), s);
+    return add(reshape(hyper, {HC, D}, s), prod, s);
+  };
+  const uint64_t before_ref = compute_dispatches();
+  auto ref = reshape(composed(), {HD}, s);
+  eval(ref);
+  CHECK_GT(compute_dispatches() - before_ref, 1u);
+
+  const uint64_t before = compute_dispatches();
+  auto got = fast::hc_inject(hyper, x, inject, HC, s);
+  eval(got);
+  CHECK_EQ(compute_dispatches() - before, 1u);
+  REQUIRE_EQ(got.shape(), ref.shape());
+  REQUIRE_EQ(got.dtype(), ref.dtype());
+  REQUIRE_MESSAGE(
+      array_equal(got, ref, s).item<bool>(), "hyper_next drifted");
+
+  // A held (non-donatable) input still writes a fresh buffer.
+  CHECK_NE(
+      got.data_shared_ptr().get(), hyper.data_shared_ptr().get());
+
+  // Batched hyper {2, HD} composes exactly the broadcast chain.
+  const uint64_t before2 = compute_dispatches();
+  auto got2 = fast::hc_inject(
+      concatenate(
+          {expand_dims(hyper, 0, s), expand_dims(hyper, 0, s)}, 0, s),
+      broadcast_to(reshape(x, {1, D}, s), {2, D}, s),
+      broadcast_to(reshape(inject, {1, HC}, s), {2, HC}, s),
+      HC,
+      s);
+  eval(got2);
+  CHECK_GT(compute_dispatches() - before2, 1u);
+  CHECK(array_equal(
+            slice(got2, {0, 0}, {1, HD}, s),
+            reshape(ref, {1, HD}, s),
+            s)
+            .item<bool>());
+}
+
+TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {
+  Stream s = gpu_stream();
+  auto hyper = bf16({HD}, 7, 0.5f, s);
+  auto x = bf16({D}, 11, 0.25f, s);
+  auto inject = bf16({HC}, 13, 0.25f, s);
+  CHECK_THROWS_AS(
+      fast::hc_inject(hyper, x, inject, 0, s), std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::hc_inject(hyper, x, inject, -3, s), std::invalid_argument);
+  auto scalar = bf16({}, 7, 0.5f, s);
+  CHECK_THROWS_AS(
+      fast::hc_inject(scalar, x, inject, HC, s), std::invalid_argument);
 }

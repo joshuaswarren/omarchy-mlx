@@ -381,6 +381,33 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-hc-residual-mix.patch"
 
+# Fused hyper-connection inject (fast::hc_inject). Also last-in-series:
+# written against the hc_residual_mix additions above; the omarchy eval
+# and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-hc-inject.patch"
+
+# Composed GDN loops: order each token's output before the next update so
+# one [B,H,Dv,Dk] state is live instead of T (G18G composes every GDN call;
+# Qwen3.5 batch8 prefill held ~8 GiB per layer and failed GEM_CREATE).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gated-delta-fallback-order.patch"
+
+# Fused shared-expert gated residual (fast::moe_shared_residual). Same
+# last-in-series position: written against the hc_inject additions above;
+# the omarchy eval and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-moe-shared-residual.patch"
+
+# Source stamp for test provenance lines: the staged tree is not a git
+# checkout, so a direct CMake test build cannot name the commit it tests.
+source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+if [[ "$source_commit" != unknown ]] && ! git -C "$ROOT" diff --quiet HEAD -- 2>/dev/null; then
+  source_commit+="-dirty"
+fi
+printf '#pragma once\n#define MLX_OMARCHY_SOURCE_COMMIT "%s"\n' "$source_commit" \
+  > "$STAGING_DIR/tests/omarchy/source_commit.h"
+
 rm -rf "$SOURCE_DIR"
 mv "$STAGING_DIR" "$SOURCE_DIR"
 trap - EXIT

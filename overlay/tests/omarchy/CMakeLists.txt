@@ -1086,3 +1086,15 @@ set_tests_properties(omarchy_feature_chain_tests
                      PROPERTIES
                      ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
                      TIMEOUT 120)
+
+# Fused shared-expert gated residual (fast::moe_shared_residual): one
+# dispatch must carry the composed Sigmoid -> Multiply -> Add chain's
+# bytes.
+add_executable(omarchy_moe_shared_residual_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_moe_shared_residual.cpp)
+target_link_libraries(omarchy_moe_shared_residual_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_moe_shared_residual_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_moe_shared_residual_tests
+                     PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_moe_shared_residual_tests)

@@ -96,12 +96,15 @@ SERIES_PATCHES=(
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
   mlx-lm-inkling2-loop.patch
+  mlx-lm-load-global-scale.patch
   mlx-lm-inkling2-mtp.patch
   mlx-lm-inkling2-q8kv.patch
   mlx-lm-inkling2-q8kv-routing.patch
   mlx-lm-inkling2-q8kv-multitoken.patch
   mlx-lm-inkling2-relattn.patch
   mlx-lm-inkling2-qkvrg-tau.patch
+  mlx-lm-inkling2-conv-4dim.patch
+  mlx-lm-inkling2-loopahead.patch
 )
 series_already_applied() {
   local name="$1"
@@ -560,6 +563,11 @@ apply mlx-lm-server-alias-key.patch
 # (mlx_lm/{kernels,layers}/), which neither pinned tree carries.
 # shard_experts_inplace is inlined in model.py so muse_spark is not needed.
 apply mlx-lm-inkling2-loop.patch
+# Load NVFP4 weights that carry a global scale (Inkling-2-Mini-4bit's experts).
+# load_model infers each quantized layer's group size, bits and mode from the
+# saved tensors and builds a layer with a global scale when the checkpoint has
+# one, as upstream mlx-lm does. The 0.31.3 series gains infer_quant_config.
+apply mlx-lm-load-global-scale.patch
 # DSpark MTP draft head for the vendored inkling2: mtp.py plus the
 # residual-tap capture hooks in model.py and the conv-window stash in
 # layers.py. Optional at runtime; plain generate paths are unchanged.
@@ -588,6 +596,18 @@ apply mlx-lm-inkling2-relattn.patch
 # layers, 4->1 on split-input layers; opt out MLX_OMARCHY_INKLING_FUSED_QKV=0)
 # plus FullAttention tau=1.0 scalar fast path whenever offset + L <= n_floor.
 apply mlx-lm-inkling2-qkvrg-tau.patch
+# Inkling-2 conv dims fix (follows the inkling2 series): block_states is
+# 4-dim [blocks, B, L, D] and reaches k_sconv/v_sconv, but _conv_input /
+# _conv_state / ShortConvolution hardcoded 3-dim and axis=1, crashing
+# prefill with "concatenate: arrays 3 vs 4 dims". Generalize to arbitrary
+# leading dims (axis -2, leading-dims conv_state, flatten around conv1d).
+apply mlx-lm-inkling2-conv-4dim.patch
+# LoopAhead decoding for the looped inkling2 (loopahead.py): a token starts
+# its next loop passes from an early-exit draft and is rolled back when the
+# full model disagrees. model.py exposes the stage pieces of the loop
+# (_run_layers, _loop_bank, _final_states, _logits) that the full forward and
+# LoopAhead share. Optional at runtime; plain generate paths are unchanged.
+apply mlx-lm-inkling2-loopahead.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

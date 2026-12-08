@@ -647,6 +647,83 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
   unsetenv("MLX_OMARCHY_QMV_B8_F16XS");
 }
 
+TEST_CASE("four-column batch GEMV takes 2-3 rows (default on G13C, MLX_OMARCHY_QMV_BATCH_R4) and every row matches the single-row kernel bit for bit") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::device(s.device.index).capabilities();
+  // The same subgroup_ready gate both dispatch routes take before the R4 selector.
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!subgroup_ready) {
+    std::cout << "Skipping: device does not run the 32-lane subgroup GEMV kernels\n";
+    return;
+  }
+  const omarchy::ComputeKernel want[2] = {
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16,
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16,
+  };
+  auto mk = [&](Shape shape) {
+    array x = astype(random::normal(shape, float32, std::nullopt, s), bfloat16, s);
+    x.eval();
+    return x;
+  };
+  auto ran_none = [&](const std::vector<int>& kernels) {
+    return !ran(kernels, want[0]) && !ran(kernels, want[1]);
+  };
+  Weight q64 = make_weight(1024, 2304, s);
+  // Unset: on for G13C only. =0: off everywhere.
+  unsetenv("MLX_OMARCHY_QMV_BATCH_R4");
+  const bool g13c = caps.device_name.find("G13C") != std::string::npos;
+  CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, 2, 2304}), q64, "", s); }), want[0]) == g13c);
+  CHECK(ran(traced_kernels([&] { gemv(mk(Shape{3, 1, 2304}), q64, true, s); }), want[1]) == g13c);
+  setenv("MLX_OMARCHY_QMV_BATCH_R4", "0", 1);
+  CHECK(ran_none(traced_kernels([&] { short_pass(mk(Shape{1, 3, 2304}), q64, "", s); })));
+  CHECK(ran_none(traced_kernels([&] { gemv(mk(Shape{2, 1, 2304}), q64, true, s); })));
+  // =1: on for any part, still never past three rows.
+  setenv("MLX_OMARCHY_QMV_BATCH_R4", "1", 1);
+  for (int t : {4, 8}) {
+    CAPTURE(t);
+    CHECK(ran_none(traced_kernels([&] { short_pass(mk(Shape{1, t, 2304}), q64, "", s); })));
+    CHECK(ran_none(traced_kernels([&] { gemv(mk(Shape{t, 1, 2304}), q64, true, s); })));
+  }
+  // 2W shapes: two Inkling-2-Mini projections, N = 24 and 136 (tail workgroups
+  // with idle slots), and a short K. Random datasets per cell, as above.
+  struct ShapeCell { int n; int k; };
+  for (ShapeCell cell : {ShapeCell{2304, 3072}, ShapeCell{1024, 2304}, ShapeCell{24, 2304}, ShapeCell{136, 448}}) {
+    Weight q = make_weight(cell.n, cell.k, s);
+    for (int t : {2, 3}) {
+      CAPTURE(cell.n);
+      CAPTURE(cell.k);
+      CAPTURE(t);
+      CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, t, cell.k}), q, "", s); }), want[t - 2]));
+      for (int d = 0; d < 4; ++d) {
+        array x = mk(Shape{1, t, cell.k});
+        CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+      }
+      array bx = mk(Shape{t, 1, cell.k});
+      CHECK(ran(traced_kernels([&] { gemv(bx, q, true, s); }), want[t - 2]));
+      CHECK(array_equal(gemv(bx, q, true, s), gemv(bx, q, false, s), s).item<bool>());
+    }
+  }
+  // A strided [1, T, K] view (verify-time slices) keeps every row exact.
+  for (int t : {2, 3}) {
+    CAPTURE(t);
+    array x = slice(mk(Shape{1, t, 2304 + 64}), {0, 0, 0}, {1, t, 2304}, s);
+    CHECK(ran(traced_kernels([&] { short_pass(x, q64, "", s); }), want[t - 2]));
+    CHECK(array_equal(short_pass(x, q64, "", s), rows_one_by_one(x, q64, s), s).item<bool>());
+  }
+  // 1W shapes (N % 8 != 0) keep the shipped kernels.
+  {
+    Weight q = make_weight(1030, 2304, s);
+    array x = mk(Shape{1, 3, 2304});
+    CHECK(ran_none(traced_kernels([&] { short_pass(x, q, "", s); })));
+    CHECK(array_equal(short_pass(x, q, "", s), rows_one_by_one(x, q, s), s).item<bool>());
+  }
+  unsetenv("MLX_OMARCHY_QMV_BATCH_R4");
+}
+
 TEST_CASE("f16x2 staged-convert batch-8 GEMV is opt-in under shader_float16, honors its switch, and stays within bf16-out accuracy") {
   if (!have_gpu()) return;
   Stream s = gpu_stream();

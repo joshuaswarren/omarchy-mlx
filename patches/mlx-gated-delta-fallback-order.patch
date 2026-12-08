@@ -1,0 +1,28 @@
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2148,6 +2148,14 @@
+         o_t = where(out_mask, o_t, zero, s);
+       }
+       outputs.push_back(astype(o_t, out_dtype, s));
++      // Run this token's output before the next token's update. The tape
++      // is built breadth-first from stack(outputs) and run in reverse, so
++      // without this edge every o_t ran after the whole state chain and
++      // each [B,H,Dv,Dk] f32 state stayed live until then: T states per
++      // call (8 GiB at B=8, T=512, H=32, D=128). Values are unchanged.
++      if (t + 1 < T) {
++        state = depends({state}, {outputs.back()})[0];
++      }
+     }
+     auto out = stack(outputs, 1, s);
+     return std::vector<array>{out, state};
+@@ -2291,6 +2299,10 @@
+         o_t = where(out_mask, o_t, zero, s);
+       }
+       outputs.push_back(astype(o_t, out_dtype, s));
++      // Same ordering edge as gated_delta_update: one live state, not T.
++      if (t + 1 < T) {
++        state = depends({state}, {outputs.back()})[0];
++      }
+     }
+     auto out = stack(outputs, 1, s);
+     return std::vector<array>{out, astype(state, inputs[7].dtype(), s)};

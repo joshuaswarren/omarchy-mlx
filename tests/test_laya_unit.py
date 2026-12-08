@@ -1575,21 +1575,48 @@ class _RecordFile(str):
 def _fake_omarchy_dist(root, recorded, version):
     """An installed mlx-omarchy under root whose mlx/lib/libmlx.so holds
     b"libmlx" and whose RECORD pins sha256(recorded); recorded=None leaves
-    the binary without a RECORD entry (a source build)."""
+    the binary without a RECORD entry (a source build). The mlx.core
+    extension beside it matches its own RECORD entry; .loaded names both."""
     import base64
     import hashlib
     import types
 
-    lib = Path(root) / "mlx" / "lib" / "libmlx.so"
+    root = Path(root)
+    core = root / "mlx" / "core.cpython-311-x86_64-linux-gnu.so"
+    lib = root / "mlx" / "lib" / "libmlx.so"
     lib.parent.mkdir(parents=True, exist_ok=True)
+    core.write_bytes(b"core")
     lib.write_bytes(b"libmlx")
     files = []
-    if recorded is not None:
-        entry = _RecordFile("mlx/lib/libmlx.so")
+    for rel, payload in (("mlx/" + core.name, b"core"), ("mlx/lib/libmlx.so", recorded)):
+        if payload is None:
+            continue
+        entry = _RecordFile(rel)
         entry.hash = types.SimpleNamespace(mode="sha256", value=base64.urlsafe_b64encode(
-            hashlib.sha256(recorded).digest()).decode().rstrip("="))
+            hashlib.sha256(payload).digest()).decode().rstrip("="))
         files.append(entry)
-    return types.SimpleNamespace(version=version, files=files, locate_file=lambda rel: Path(root) / rel)
+    return types.SimpleNamespace(version=version, files=files, locate_file=lambda rel: root / rel,
+                                 loaded=(core, lib))
+
+
+@contextlib.contextmanager
+def _loaded_mlx(core_module, dist):
+    """Make dist's binaries the ones this process loaded, as scripts/mlx_provenance.py
+    reads them on Linux: mlx.core's import origin and the /proc/self/maps entries."""
+    import types
+    import unittest.mock as mock
+
+    core, lib = dist.loaded
+    core_module.__spec__ = types.SimpleNamespace(origin=str(core))
+    maps = "".join(f"7f0000000000-7f0000001000 r-xp 00000000 00:00 1 {p.resolve()}\n" for p in (core, lib))
+    real_read_text = Path.read_text
+
+    def read_text(path, *a, **kw):
+        return maps if str(path) == "/proc/self/maps" else real_read_text(path, *a, **kw)
+
+    with mock.patch("platform.system", return_value="Linux"), \
+            mock.patch.object(Path, "read_text", autospec=True, side_effect=read_text):
+        yield
 
 
 class _QualifyHarness:
@@ -1669,7 +1696,8 @@ class _QualifyHarness:
         else:
             installed = mock.patch("importlib.metadata.distribution", return_value=dist)
         self.out, self.err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(sys.modules, {"mlx": pkg, "mlx.core": core}), installed, \
+        loaded = contextlib.nullcontext() if dist is None else _loaded_mlx(core, dist)
+        with mock.patch.dict(sys.modules, {"mlx": pkg, "mlx.core": core}), installed, loaded, \
                 contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
             rc = qualify.main(["--model", str(model or REPO / "no-such-checkpoint"), *argv])
         return rc, self.out.getvalue()
@@ -1786,25 +1814,26 @@ class QualifyProvenanceTests(unittest.TestCase):
         loaded = " libmlx.so=sha256:" + hashlib.sha256(b"libmlx").hexdigest()[:16]
         for recorded, verdict in ((b"libmlx", "match"), (b"stale", "mismatch")):
             err = io.StringIO()
-            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch.dict(sys.modules, {"mlx": pkg, "mlx.core": core}), \
-                    mock.patch("importlib.metadata.distribution",
-                               return_value=_fake_omarchy_dist(tmp, recorded, "1.0")), \
-                    contextlib.redirect_stderr(err):
-                prefix = "provenance: mlx-omarchy 1.0 mx=1.0 verified=%s harness=" % verdict
-                if verdict == "match":
-                    line = qualify._provenance(REPO)
-                    self.assertTrue(line.startswith(prefix), line)
-                    self.assertTrue(line.endswith(loaded), line)
-                    self.assertEqual(err.getvalue(), "")
-                else:
-                    with self.assertRaises(SystemExit) as cm:
-                        qualify._provenance(REPO)
-                    self.assertEqual(cm.exception.code, 3)
-                    line, refusal = err.getvalue().splitlines()
-                    self.assertTrue(line.startswith(prefix), line)
-                    self.assertTrue(line.endswith(loaded), line)
-                    self.assertTrue(refusal.startswith("REFUSING TO EMIT NUMBERS: mlx/lib/libmlx.so at "), refusal)
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as tmp:
+                dist = _fake_omarchy_dist(tmp, recorded, "1.0")
+                with mock.patch.dict(sys.modules, {"mlx": pkg, "mlx.core": core}), \
+                        mock.patch("importlib.metadata.distribution", return_value=dist), \
+                        _loaded_mlx(core, dist), contextlib.redirect_stderr(err):
+                    prefix = "provenance: mlx-omarchy 1.0 mx=1.0 verified=%s harness=" % verdict
+                    if verdict == "match":
+                        line = qualify._provenance(REPO)
+                        self.assertTrue(line.startswith(prefix), line)
+                        self.assertTrue(line.endswith(loaded), line)
+                        self.assertEqual(err.getvalue(), "")
+                    else:
+                        with self.assertRaises(SystemExit) as cm:
+                            qualify._provenance(REPO)
+                        self.assertEqual(cm.exception.code, 3)
+                        line, refusal = err.getvalue().splitlines()
+                        self.assertTrue(line.startswith(prefix), line)
+                        self.assertTrue(line.endswith(loaded), line)
+                        self.assertTrue(refusal.startswith("REFUSING TO EMIT NUMBERS: mlx/lib/libmlx.so at "),
+                                        refusal)
 
     def test_mismatch_refuses_when_the_line_cannot_be_formatted(self):
         # provenance_line() runs git with a 5 s timeout; a slow tree must not
@@ -1828,13 +1857,15 @@ class QualifyProvenanceTests(unittest.TestCase):
         pkg = types.ModuleType("mlx")
         pkg.core = core
         err = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.dict(sys.modules, {"mlx": pkg, "mlx.core": core}), \
-                mock.patch("importlib.metadata.distribution", return_value=_fake_omarchy_dist(tmp, b"stale", "1.0")), \
-                mock.patch("subprocess.run", side_effect=slow_git), \
-                contextlib.redirect_stderr(err):
-            with self.assertRaises(SystemExit) as cm:
-                qualify._provenance(REPO)
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = _fake_omarchy_dist(tmp, b"stale", "1.0")
+            with mock.patch.dict(sys.modules, {"mlx": pkg, "mlx.core": core}), \
+                    mock.patch("importlib.metadata.distribution", return_value=dist), \
+                    _loaded_mlx(core, dist), \
+                    mock.patch("subprocess.run", side_effect=slow_git), \
+                    contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as cm:
+                    qualify._provenance(REPO)
         self.assertEqual(cm.exception.code, 3)
         line, refusal = err.getvalue().splitlines()
         self.assertTrue(line.startswith("provenance: unavailable: TimeoutExpired: "), line)
