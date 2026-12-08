@@ -12,13 +12,11 @@ section 8 has the rules.
   check  static, no GPU, about a second: every fused kernel is gated or in
          the shrinking unverified list, every gate case exists, every
          tolerance carries its bound, reason and receipt.
-  run    runs every gate case on software Vulkan, on each backend PR, under
-         a 60 s budget. Lavapipe runs with 1024-bit vectors so it exposes
-         the 32-lane subgroups the Apple kernels need; at its default 8 lanes
-         those kernels decline and a fused-vs-unfused case passes by comparing
-         the unfused path with itself. A case passes only when it ran exactly
-         one test case with assertions, skipped nothing, and its step timeline
-         shows every kernel the table credits it with.
+  run    runs the lavapipe cases within a 60 s CI budget. Lavapipe uses
+         1024-bit vectors for 32-lane subgroups. FP32 cooperative matrix
+         cases run separately on physical G14C and require a pinned receipt.
+         Every case must pass assertions without skipping, and its timeline
+         must show every kernel named by the gate.
 
 Usage:
   fused_parity_gate.py check
@@ -45,6 +43,9 @@ CASE_TIMEOUT_S = 120.0  # per case when run has no budget
 CASE_RE = re.compile(r'TEST_CASE\("((?:[^"\\]|\\.)*)"')
 SUMMARY_RE = re.compile(r"test cases:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
 ASSERT_RE = re.compile(r"assertions:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
+LAVAPIPE_RUNNER = "lavapipe"
+G14C_RUNNER = "g14c-fp32-coopmat"
+G14C_DEVICE = "Apple M2 Max (G14C B1)"
 
 
 def kernel_names(source):
@@ -67,7 +68,43 @@ def test_cases(test_dir):
     return cases
 
 
-def check(table, kernels, cases, root):
+def runner_gates(table, runner):
+    return {gid: gate for gid, gate in table["gates"].items()
+            if gate.get("runner", LAVAPIPE_RUNNER) == runner}
+
+
+def g14c_receipt_error(gate, root):
+    path = gate.get("receipt")
+    sources = gate.get("sources")
+    if not isinstance(path, str) or not Path(path).parts or Path(path).parts[0] != "receipts":
+        return "a G14C receipt under receipts/ is required"
+    if not isinstance(sources, list) or not sources or not all(isinstance(p, str) for p in sources):
+        return "G14C source files are required"
+    root = Path(root).resolve()
+    try:
+        receipt = (root / path).resolve()
+        paths = {p: (root / p).resolve() for p in sources}
+        if not receipt.is_relative_to(root / "receipts") or not all(p.is_relative_to(root) for p in paths.values()):
+            return "G14C receipt and sources must be inside the repository"
+        proof = json.loads(receipt.read_text())
+        digests = {key: hashlib.sha256(file.read_bytes()).hexdigest() for key, file in paths.items()}
+    except (OSError, ValueError) as err:
+        return f"G14C receipt {path}: {err}"
+    if not isinstance(proof, dict) or proof.get("device") != G14C_DEVICE or proof.get("case") != gate.get("case"):
+        return f"G14C receipt {path}: wrong device or test case"
+    assertions = proof.get("assertions_passed")
+    if proof.get("exit_status") != 0 or proof.get("test_cases_passed") != 1 or type(assertions) is not int or assertions < 1:
+        return f"G14C receipt {path}: expected one passing case with assertions and exit status 0"
+    dispatched = proof.get("dispatched_kernels")
+    if not isinstance(dispatched, list) or not all(isinstance(k, str) for k in dispatched) or not set(
+            gate.get("kernels", [])).issubset(dispatched):
+        return f"G14C receipt {path}: dispatched kernels do not cover the gate"
+    if proof.get("source_sha256") != digests:
+        return f"G14C receipt {path}: source digest mismatch"
+    return None
+
+
+def check(table, kernels, cases, root, *, verify_g14c=True):
     """Every rule the table must satisfy; returns the error messages."""
     errors = []
     fused = {k for k in kernels if re.search(table["fused_kernel_pattern"], k)}
@@ -79,6 +116,11 @@ def check(table, kernels, cases, root):
                 errors.append("gate %s: missing %s" % (gid, key))
         if gate.get("case") and gate["case"] not in cases:
             errors.append("gate %s: no TEST_CASE named %r in overlay/tests/omarchy" % (gid, gate["case"]))
+        runner = gate.get("runner", LAVAPIPE_RUNNER)
+        if runner not in (LAVAPIPE_RUNNER, G14C_RUNNER):
+            errors.append(f"gate {gid}: unknown runner {runner!r}")
+        elif runner == G14C_RUNNER and verify_g14c and (error := g14c_receipt_error(gate, root)):
+            errors.append(f"gate {gid}: {error}")
         for k in gate.get("kernels", []):
             covered.setdefault(k, []).append(gid)
     for k in sorted(set(covered) - set(kernels)):
@@ -157,6 +199,8 @@ def judge(gid, gate, output, returncode, seen):
     asserts = ASSERT_RE.search(output)
     if "Skipping:" in output:
         errors.append("%s: the case skipped on this device" % gid)
+    if gate.get("runner") == G14C_RUNNER and f"Hardware device: {G14C_DEVICE}" not in output.splitlines():
+        errors.append(f"{gid}: physical {G14C_DEVICE} device not verified")
     if summary is None or summary.groups() != ("1", "1", "0"):
         errors.append("%s: expected exactly one passing test case, got %r" % (
             gid, summary.group(0) if summary else "no doctest summary"))
@@ -206,16 +250,21 @@ def provenance(build, binaries, root=ROOT):
     return lines, errors
 
 
-def run(table, kernels, build, budget):
-    lines, errors = provenance(build, [g["binary"] for g in table["gates"].values()])
+def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
+    selected = runner_gates(table, runner)
+    if not selected:
+        return [f"no parity cases for runner {runner}"]
+    lines, errors = provenance(build, [g["binary"] for g in selected.values()])
     for line in lines:
         print("fused-parity: " + line)
     if errors:
         return errors
-    env = dict(os.environ, MLX_OMARCHY_ALLOW_NON_APPLE="1")
-    env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
+    env = dict(os.environ)
+    if runner == LAVAPIPE_RUNNER:
+        env["MLX_OMARCHY_ALLOW_NON_APPLE"] = "1"
+        env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
     start = time.monotonic()
-    gates = list(table["gates"].items())
+    gates = list(selected.items())
     for n, (gid, gate) in enumerate(gates):
         binary = Path(build) / "tests/omarchy" / gate["binary"]
         t = time.monotonic()
@@ -233,9 +282,12 @@ def run(table, kernels, build, budget):
         print("%-34s %5.1f s  %s" % (gid, time.monotonic() - t, "FAIL" if found else "ok"), flush=True)
         if found:
             print(output[-3000:], file=sys.stderr)
+        elif runner == G14C_RUNNER:
+            print(output, end="")
+            print(f"{gid}: dispatched {', '.join(sorted(seen & set(gate['kernels'])))}")
         errors += found
     wall = time.monotonic() - start
-    print("fused-parity: %d cases, %.1f s wall" % (len(table["gates"]), wall))
+    print(f"fused-parity: {len(gates)} {runner} cases, {wall:.1f} s wall")
     if budget and wall > budget:
         errors.append("the cases took %.1f s, over the %.0f s budget: speed up or drop the slowest case" % (
             wall, budget))
@@ -249,12 +301,14 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("--build", required=True)
     r.add_argument("--budget", type=float, default=0.0, help="seconds; 0 means no limit")
+    r.add_argument("--runner", choices=(LAVAPIPE_RUNNER, G14C_RUNNER), default=LAVAPIPE_RUNNER)
     args = parser.parse_args(argv)
     table = json.loads(TABLE.read_text())
     kernels = kernel_names(ENUM_SOURCE.read_text())
-    errors = check(table, kernels, test_cases(TEST_SOURCES), ROOT)
+    runner = getattr(args, "runner", LAVAPIPE_RUNNER)
+    errors = check(table, kernels, test_cases(TEST_SOURCES), ROOT, verify_g14c=runner != G14C_RUNNER)
     if not errors and args.cmd == "run":
-        errors = run(table, kernels, args.build, args.budget)
+        errors = run(table, kernels, args.build, args.budget, runner)
     for e in errors:
         print("fused-parity: " + e, file=sys.stderr)
     if args.cmd == "check" and not errors:

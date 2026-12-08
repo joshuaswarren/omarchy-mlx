@@ -9,11 +9,20 @@
   "timed_source_patch_sha256": "825071914aa4b1a3ab71ca7a162506cb7048a1204c9761fa54b3e01a1a7284cb",
   "timed_wheel_libmlx_sha256": "f11cb2895bff47e1b679de7f9159c602eaa137d33ca8b47a679b0f9d7fb80074",
   "default_source_patch_sha256": "a7a69d9bf5b1044be7c3ccd0434cc70e61cdb9aceada4ba8578c0ea37f818e44",
+  "physical_parity_and_device_reopen": "receipts/2026-12-08-g14c-sg8-prefill-parity.json",
   "measurement": {
     "input_unit": "rows passed to a single model forward, not token count passed to mlx_lm.generate",
     "prompt_seed": "The history of France begins in antiquity.",
     "prompt_construction": "Repeat encoded prompt IDs to the target row count.",
     "procedure": "One warmup, then three forwards per leg with fresh KV caches. Time model(prompt, cache=cache) through mx.eval(logits) and mx.synchronize(). Check 16 greedy IDs per leg. Use the same release wheel and toggle only MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU.",
+    "reproduction_command": "for rows in 2048 4096; do for mode in 0 1 1 0 0 1 1 0 0 1; do timeout --signal=INT --kill-after=5s 140s env -i HOME=\"$HOME\" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 VK_DRIVER_FILES=\"$APPLE_ICD\" VK_ICD_FILENAMES=\"$APPLE_ICD\" PYTHONPATH=\"$WHEEL_SITE:$PATCHED_LM_SITE\" MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=\"$mode\" \"$PYTHON314\" -u scripts/sg8_prefill_ab_bench.py \"$rows\" \"$MODEL_SNAPSHOT\" || exit; done; done",
+    "reproduction_setup": "Use the pinned wheel, mlx-lm version and local model snapshot named below. Set APPLE_ICD to the Apple Vulkan ICD. Set WHEEL_SITE to the wheel site-packages path. Set PYTHON314 to the pinned Python 3.14 environment. Copy mlx_lm to a private environment, apply scripts/patch-mlx-lm-qwen3-eager-swiglu.py to it, and set PATCHED_LM_SITE to its site-packages path. Run one shell loop per settled host window. Save each leg and compare its input hash and 16 output IDs before aggregating elapsed_ns.",
+    "thermal_procedure": {
+      "method": "Use the guard's whole-host and quiet-ANE locks. Yield the idle serve and wait its 60 s settle interval if active. Wait for adjusted runnable load below 0.5 before each length. Warm the model with one full forward before timing each leg. Reject external GPU activity, new kernel GPU timeouts, or a failed host settle.",
+      "adjusted_runnable_load_2048": 0.4992,
+      "adjusted_runnable_load_4096": 0.0000,
+      "sensor_samples_during_timing": false
+    },
     "order": [
       "off",
       "on",

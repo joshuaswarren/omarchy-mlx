@@ -172,7 +172,10 @@ class PatchQwen3SourceTests(unittest.TestCase):
             "_EAGER_SWIGLU_ROWS": 1,
         }
         compiled_call = compile(ast.Module(body=[call], type_ignores=[]), "qwen3.py", "exec")
-        call_code = next(constant for constant in compiled_call.co_consts if isinstance(constant, CodeType))
+        call_code = next(
+            constant for constant in compiled_call.co_consts
+            if isinstance(constant, CodeType) and constant.co_name == "__call__"
+        )
         call_route = FunctionType(call_code, namespace)
         model = SimpleNamespace(
             gate_proj=mock.Mock(return_value=2, weight=SimpleNamespace(shape=(9728, 320))),

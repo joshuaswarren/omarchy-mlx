@@ -70,6 +70,22 @@
       "kernels": [
         "QmmVecQ4MultiToken4RopeEpiSubgroupBF16"
       ]
+    },
+    "sg8-prefill-q4-swiglu": {
+      "binary": "omarchy_sg8_prefill_swiglu_tests",
+      "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
+      "kernels": [
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM",
+        "SwigluBF16"
+      ],
+      "runner": "g14c-fp32-coopmat",
+      "sources": [
+        "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp",
+        "overlay/mlx/backend/omarchy/shaders/swiglu.comp",
+        "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp"
+      ],
+      "receipt": "receipts/2026-12-08-g14c-sg8-prefill-parity.json"
     }
   },
   "tolerances": {

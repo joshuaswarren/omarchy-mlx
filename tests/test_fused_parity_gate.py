@@ -79,6 +79,49 @@ class FusedParityCheckTests(unittest.TestCase):
         self.assertTrue(any("no TEST_CASE named 'renamed case'" in e for e in errs), errs)
         self.assertTrue(any("GoneKernel: gated but not a ComputeKernel" in e for e in errs), errs)
 
+    def test_hardware_gate_requires_a_matching_physical_receipt(self):
+        t = table()
+        g = t["gates"]["swiglu"]
+        source = "kernel.comp"
+        (self.root / source).write_text("matrix kernel")
+        g.update(runner="g14c-fp32-coopmat", receipt="receipts/hardware.json", sources=[source])
+        self.assertTrue(any("hardware.json" in error for error in self.errors(t)))
+        receipt = self.root / g["receipt"]
+        proof = {
+            "device": "Apple M2 Max (G14C B1)",
+            "case": g["case"],
+            "exit_status": 0,
+            "test_cases_passed": 1,
+            "assertions_passed": 2,
+            "dispatched_kernels": g["kernels"],
+            "source_sha256": {source: gate.hashlib.sha256(b"matrix kernel").hexdigest()},
+        }
+        receipt.write_text(json.dumps(proof))
+        self.assertEqual(self.errors(t), [])
+        receipt.write_text(json.dumps({**proof, "dispatched_kernels": []}))
+        self.assertTrue(any("dispatched kernels" in error for error in self.errors(t)))
+        receipt.write_text(json.dumps(proof))
+        (self.root / source).write_text("changed kernel")
+        self.assertTrue(any("source digest" in error for error in self.errors(t)))
+
+    def test_unknown_runner_cannot_exclude_a_case_from_ci(self):
+        t = table()
+        t["gates"]["swiglu"]["runner"] = "typo"
+        self.assertTrue(any("unknown runner" in error for error in self.errors(t)))
+
+    def test_runner_selects_only_its_cases(self):
+        t = table()
+        t["gates"]["online"]["runner"] = "g14c-fp32-coopmat"
+        self.assertEqual(list(gate.runner_gates(t, "lavapipe")), ["swiglu"])
+        self.assertEqual(list(gate.runner_gates(t, "g14c-fp32-coopmat")), ["online"])
+
+    def test_hardware_case_requires_the_physical_device(self):
+        g = {**table()["gates"]["swiglu"], "runner": "g14c-fp32-coopmat"}
+        seen = {"SwigluBF16"}
+        self.assertTrue(any("physical" in error for error in gate.judge("swiglu", g, PASSED, 0, seen)))
+        physical = f"Hardware device: {gate.G14C_DEVICE}\n{PASSED}"
+        self.assertEqual(gate.judge("swiglu", g, physical, 0, seen), [])
+
     def test_the_repository_table_passes(self):
         self.assertEqual(gate.main(["check"]), 0)
 
