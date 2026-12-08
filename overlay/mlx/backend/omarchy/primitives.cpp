@@ -19740,6 +19740,104 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (output_size > omarchy::kMaxComputeGroupCountX) {
     omarchy::unsupported("Scan row count", out);
   }
+
+  // Long-axis workgroup-per-row fast path for non-last/strided float Sum,
+  // float Min/Max, int32/uint32 Sum/Min/Max, and bool->int32 Sum. All
+  // covered ops are associative (float Min/Max keep exact earlier-NaN-wins
+  // ordering; integer/bool Sum use exact modular arithmetic), avoiding the
+  // 1-thread serial scan_general.comp cliff at large axis lengths.
+  std::optional<omarchy::ComputeKernel> rows_kernel;
+  if (axis_length >= 1024) {
+    if (scan_float && reduce_type == Scan::Sum) {
+      rows_kernel = select_float_kernel(
+          out.dtype(),
+          omarchy::ComputeKernel::ScanRowsF32,
+          omarchy::ComputeKernel::ScanRowsF16,
+          omarchy::ComputeKernel::ScanRowsBF16);
+    } else if (
+        scan_float &&
+        (reduce_type == Scan::Min || reduce_type == Scan::Max)) {
+      rows_kernel = select_float_kernel(
+          out.dtype(),
+          omarchy::ComputeKernel::ScanRowsMinMaxF32,
+          omarchy::ComputeKernel::ScanRowsMinMaxF16,
+          omarchy::ComputeKernel::ScanRowsMinMaxBF16);
+    } else if (
+        (input.dtype() == int32 || input.dtype() == uint32) &&
+        (reduce_type == Scan::Sum || reduce_type == Scan::Min ||
+         reduce_type == Scan::Max)) {
+      rows_kernel = input.dtype() == int32
+          ? omarchy::ComputeKernel::ScanRowsI32
+          : omarchy::ComputeKernel::ScanRowsU32;
+    } else if (
+        input.dtype() == bool_ && reduce_type == Scan::Sum &&
+        out.dtype() == int32) {
+      rows_kernel = omarchy::ComputeKernel::ScanRowsBoolSum;
+    }
+  }
+  if (rows_kernel.has_value()) {
+    auto& s = out.primitive().stream();
+    bool axis_effective_last = true;
+    for (int dim = axis + 1; dim < input.ndim(); ++dim) {
+      if (input.shape(dim) != 1) {
+        axis_effective_last = false;
+        break;
+      }
+    }
+    omarchy::ComputeParams params;
+    params.count = checked_u32(out.size(), "Scan", out);
+    params.operation = inclusive ? 0u : 1u;
+    params.reduce_size = checked_u32(axis_length, "Scan", out);
+    params.output_size = output_size;
+    params.aux_size = operation_selector;
+    params.flags = reverse ? 1u : 0u;
+    if (axis_effective_last && out.flags().row_contiguous) {
+      std::optional<array> dense_temp;
+      const array& src = ensure_dense(
+          input, input.flags().row_contiguous, dense_temp, encoder, s);
+      params.lhs_offset = checked_item_offset(src, src.size(), "Scan", out);
+      params.output_offset = checked_item_offset(out, out.size(), "Scan", out);
+      std::array<omarchy::ComputeBinding, 3> bindings{
+          binding(src), binding(src), binding(out)};
+      encoder.dispatch_compute(*rows_kernel, bindings, params, output_size);
+      return;
+    }
+    AxisMoveTables tables = axis_move_tables(input, axis);
+    array moved(tables.shape, input.dtype(), nullptr, {});
+    moved.set_data(allocate_omarchy(moved.nbytes()));
+    array scanned(tables.shape, out.dtype(), nullptr, {});
+    scanned.set_data(allocate_omarchy(scanned.nbytes()));
+    copy_gpu_inplace(
+        input,
+        moved,
+        tables.shape,
+        tables.in_strides,
+        tables.moved_strides,
+        /* i_offset = */ 0,
+        /* o_offset = */ 0,
+        CopyType::GeneralGeneral,
+        s);
+    params.lhs_offset = checked_item_offset(moved, moved.size(), "Scan", out);
+    params.output_offset =
+        checked_item_offset(scanned, scanned.size(), "Scan", out);
+    std::array<omarchy::ComputeBinding, 3> bindings{
+        binding(moved), binding(moved), binding(scanned)};
+    encoder.dispatch_compute(*rows_kernel, bindings, params, output_size);
+    copy_gpu_inplace(
+        scanned,
+        out,
+        tables.shape,
+        tables.moved_strides,
+        permuted_out_strides(out, axis),
+        /* i_offset = */ 0,
+        /* o_offset = */ 0,
+        CopyType::GeneralGeneral,
+        s);
+    encoder.add_temporary(moved);
+    encoder.add_temporary(scanned);
+    return;
+  }
+
   omarchy::ComputeParams params;
   params.count = checked_u32(out.size(), "Scan", out);
   params.operation = inclusive ? 0u : 1u;

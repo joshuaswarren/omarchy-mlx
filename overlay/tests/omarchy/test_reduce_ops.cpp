@@ -1990,3 +1990,197 @@ TEST_CASE("reductions over flip views materialize negative strides") {
   check_values(max(flipped, 0, false, stream), {4.0f}, stream);
   check_values(min(flipped, 0, false, stream), {1.0f}, stream);
 }
+
+TEST_CASE("long-axis workgroup scans cover int32, uint32, and bool cumsum") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr int n = 1025;
+
+  // int32 Sum/Min/Max across wrapping values and sentinels.
+  std::vector<int32_t> i32_in(n);
+  for (int i = 0; i < n; ++i) {
+    i32_in[i] = (i % 7) - 3;
+  }
+  i32_in[0] = std::numeric_limits<int32_t>::min();
+  i32_in[513] = std::numeric_limits<int32_t>::max();
+  array ai32(i32_in.data(), {n}, int32);
+  for (bool reverse : {false, true}) {
+    for (bool inclusive : {true, false}) {
+      std::vector<int32_t> exp_sum(n), exp_min(n), exp_max(n);
+      uint32_t acc_s = 0;
+      int32_t acc_min = std::numeric_limits<int32_t>::max();
+      int32_t acc_max = std::numeric_limits<int32_t>::min();
+      for (int step = 0; step < n; ++step) {
+        int idx = reverse ? (n - 1 - step) : step;
+        int32_t v = i32_in[idx];
+        if (inclusive) {
+          acc_s += static_cast<uint32_t>(v);
+          acc_min = std::min(acc_min, v);
+          acc_max = std::max(acc_max, v);
+          exp_sum[idx] = static_cast<int32_t>(acc_s);
+          exp_min[idx] = acc_min;
+          exp_max[idx] = acc_max;
+        } else {
+          exp_sum[idx] = static_cast<int32_t>(acc_s);
+          exp_min[idx] = acc_min;
+          exp_max[idx] = acc_max;
+          acc_s += static_cast<uint32_t>(v);
+          acc_min = std::min(acc_min, v);
+          acc_max = std::max(acc_max, v);
+        }
+      }
+      check_int32_values(
+          cumsum(ai32, 0, reverse, inclusive, stream), exp_sum, stream);
+      check_int32_values(
+          cummin(ai32, 0, reverse, inclusive, stream), exp_min, stream);
+      check_int32_values(
+          cummax(ai32, 0, reverse, inclusive, stream), exp_max, stream);
+    }
+  }
+
+  // uint32 Sum/Min/Max across wrapping values and sentinels.
+  std::vector<uint32_t> u32_in(n);
+  for (int i = 0; i < n; ++i) {
+    u32_in[i] = static_cast<uint32_t>((i * 13) % 29);
+  }
+  u32_in[0] = 0u;
+  u32_in[513] = 0xffffffffu;
+  array au32(u32_in.data(), {n}, uint32);
+  for (bool reverse : {false, true}) {
+    for (bool inclusive : {true, false}) {
+      std::vector<uint32_t> exp_sum(n), exp_min(n), exp_max(n);
+      uint32_t acc_s = 0u;
+      uint32_t acc_min = 0xffffffffu;
+      uint32_t acc_max = 0u;
+      for (int step = 0; step < n; ++step) {
+        int idx = reverse ? (n - 1 - step) : step;
+        uint32_t v = u32_in[idx];
+        if (inclusive) {
+          acc_s += v;
+          acc_min = std::min(acc_min, v);
+          acc_max = std::max(acc_max, v);
+          exp_sum[idx] = acc_s;
+          exp_min[idx] = acc_min;
+          exp_max[idx] = acc_max;
+        } else {
+          exp_sum[idx] = acc_s;
+          exp_min[idx] = acc_min;
+          exp_max[idx] = acc_max;
+          acc_s += v;
+          acc_min = std::min(acc_min, v);
+          acc_max = std::max(acc_max, v);
+        }
+      }
+      check_uint32_values(
+          cumsum(au32, 0, reverse, inclusive, stream), exp_sum, stream);
+      check_uint32_values(
+          cummin(au32, 0, reverse, inclusive, stream), exp_min, stream);
+      check_uint32_values(
+          cummax(au32, 0, reverse, inclusive, stream), exp_max, stream);
+    }
+  }
+
+  // bool->int32 cumsum: non-zero byte-offset slice + non-last axis.
+  std::vector<bool> bool_buf(n + 5, false);
+  for (int i = 0; i < n + 5; ++i) {
+    bool_buf[i] = ((i * 5 + 1) % 3) != 0;
+  }
+  array abool_full(bool_buf.begin(), {n + 5}, bool_);
+  array abool_slice = slice(abool_full, {3}, {3 + n}, stream);
+  std::vector<int32_t> exp_bool(n);
+  int32_t acc_b = 0;
+  for (int i = 0; i < n; ++i) {
+    acc_b += bool_buf[3 + i] ? 1 : 0;
+    exp_bool[i] = acc_b;
+  }
+  check_int32_values(
+      cumsum(abool_slice, 0, false, true, stream), exp_bool, stream);
+
+  constexpr int cols = 3;
+  std::vector<bool> bool_2d(n * cols, false);
+  std::vector<int32_t> exp_bool_2d(n * cols, 0);
+  for (int c = 0; c < cols; ++c) {
+    int32_t acc = 0;
+    for (int r = 0; r < n; ++r) {
+      bool v = ((r + c * 2) % 4) != 0;
+      bool_2d[r * cols + c] = v;
+      acc += v ? 1 : 0;
+      exp_bool_2d[r * cols + c] = acc;
+    }
+  }
+  array abool_2d(bool_2d.begin(), {n, cols}, bool_);
+  check_int32_values(
+      cumsum(abool_2d, 0, false, true, stream), exp_bool_2d, stream);
+}
+
+TEST_CASE("long-axis workgroup scans cover float cummin, cummax, and non-last axes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr int n = 1025;
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+
+  std::vector<float> vals(n);
+  for (int i = 0; i < n; ++i) {
+    vals[i] = static_cast<float>((i % 31) - 15) * 0.25f;
+  }
+  vals[17] = kInf;
+  vals[300] = -kInf;
+  vals[612] = kNaN;
+  array af32(vals.data(), {n}, float32);
+
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    array x = astype(af32, dt, stream);
+    for (bool reverse : {false, true}) {
+      for (bool inclusive : {true, false}) {
+        array gmax = astype(cummax(x, 0, reverse, inclusive, stream), float32, stream);
+        array gmin = astype(cummin(x, 0, reverse, inclusive, stream), float32, stream);
+        array cmax = cummax(af32, 0, reverse, inclusive, Device::cpu);
+        array cmin = cummin(af32, 0, reverse, inclusive, Device::cpu);
+        eval({gmax, gmin, cmax, cmin});
+        const float* gmax_p = gmax.data<float>();
+        const float* cmax_p = cmax.data<float>();
+        const float* gmin_p = gmin.data<float>();
+        const float* cmin_p = cmin.data<float>();
+        for (int i = 0; i < n; ++i) {
+          CHECK(std::isnan(gmax_p[i]) == std::isnan(cmax_p[i]));
+          if (!std::isnan(cmax_p[i])) {
+            CHECK(gmax_p[i] == cmax_p[i]);
+          }
+          CHECK(std::isnan(gmin_p[i]) == std::isnan(cmin_p[i]));
+          if (!std::isnan(cmin_p[i])) {
+            CHECK(gmin_p[i] == cmin_p[i]);
+          }
+        }
+      }
+    }
+  }
+
+  // Non-last axis (axis=0 on (1025, 3)) and strided/flipped last-axis views.
+  constexpr int cols = 3;
+  std::vector<float> col_vals(n * cols);
+  std::vector<float> exp_col_sum(n * cols);
+  for (int c = 0; c < cols; ++c) {
+    float acc = 0.0f;
+    for (int r = 0; r < n; ++r) {
+      float v = static_cast<float>(((r + c) % 9) - 4) * 0.125f;
+      col_vals[r * cols + c] = v;
+      acc += v;
+      exp_col_sum[r * cols + c] = acc;
+    }
+  }
+  array acol(col_vals.data(), {n, cols}, float32);
+  check_values(cumsum(acol, 0, false, true, stream), exp_col_sum, stream, 1e-4f);
+
+  array flipped = flip(acol, 0, stream);
+  array g_flip = cumsum(flipped, 0, false, true, stream);
+  array c_flip = cumsum(flipped, 0, false, true, Device::cpu);
+  eval({g_flip, c_flip});
+  std::vector<float> exp_flip(
+      c_flip.data<float>(), c_flip.data<float>() + c_flip.size());
+  check_values(g_flip, exp_flip, stream, 1e-4f);
+}
