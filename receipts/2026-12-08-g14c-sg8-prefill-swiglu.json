@@ -1,0 +1,142 @@
+{
+  "date": "2026-12-08",
+  "device": "Apple M2 Max (G14C B1)",
+  "kernel": "7.3.0-6-1-egpu-ARCH",
+  "vulkan_driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
+  "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+  "quantization": "affine Q4 group 64, BF16 activations",
+  "source_base": "c4f67c06fe02221136a0e9ab15ef20e836236b75",
+  "timed_source_patch_sha256": "825071914aa4b1a3ab71ca7a162506cb7048a1204c9761fa54b3e01a1a7284cb",
+  "timed_wheel_libmlx_sha256": "f11cb2895bff47e1b679de7f9159c602eaa137d33ca8b47a679b0f9d7fb80074",
+  "default_source_patch_sha256": "a7a69d9bf5b1044be7c3ccd0434cc70e61cdb9aceada4ba8578c0ea37f818e44",
+  "physical_parity_and_device_reopen": "receipts/2026-12-08-g14c-sg8-prefill-parity.json",
+  "measurement": {
+    "input_unit": "rows passed to a single model forward, not token count passed to mlx_lm.generate",
+    "prompt_seed": "The history of France begins in antiquity.",
+    "prompt_construction": "Repeat encoded prompt IDs to the target row count.",
+    "procedure": "One warmup, then three forwards per leg with fresh KV caches. Time model(prompt, cache=cache) through mx.eval(logits) and mx.synchronize(). Check 16 greedy IDs per leg. Use the same release wheel and toggle only MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU.",
+    "reproduction_command": "for rows in 2048 4096; do for mode in 0 1 1 0 0 1 1 0 0 1; do timeout --signal=INT --kill-after=5s 140s env -i HOME=\"$HOME\" PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 VK_DRIVER_FILES=\"$APPLE_ICD\" VK_ICD_FILENAMES=\"$APPLE_ICD\" PYTHONPATH=\"$WHEEL_SITE:$PATCHED_LM_SITE\" MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=\"$mode\" \"$PYTHON314\" -u scripts/sg8_prefill_ab_bench.py \"$rows\" \"$MODEL_SNAPSHOT\" || exit; done; done",
+    "reproduction_setup": "Use the pinned wheel, mlx-lm version and local model snapshot named below. Set APPLE_ICD to the Apple Vulkan ICD. Set WHEEL_SITE to the wheel site-packages path. Set PYTHON314 to the pinned Python 3.14 environment. Copy mlx_lm to a private environment, apply scripts/patch-mlx-lm-qwen3-eager-swiglu.py to it, and set PATCHED_LM_SITE to its site-packages path. Run one shell loop per settled host window. Save each leg and compare its input hash and 16 output IDs before aggregating elapsed_ns.",
+    "thermal_procedure": {
+      "method": "Use the guard's whole-host and quiet-ANE locks. Yield the idle serve and wait its 60 s settle interval if active. Wait for adjusted runnable load below 0.5 before each length. Warm the model with one full forward before timing each leg. Reject external GPU activity, new kernel GPU timeouts, or a failed host settle.",
+      "adjusted_runnable_load_2048": 0.4992,
+      "adjusted_runnable_load_4096": 0.0000,
+      "sensor_samples_during_timing": false
+    },
+    "order": [
+      "off",
+      "on",
+      "on",
+      "off",
+      "off",
+      "on",
+      "on",
+      "off",
+      "off",
+      "on"
+    ],
+    "policy": "Require host settle, zero external GPU use, no new GPU timeouts, and identical 16-token output. Promote only above 5% paired median throughput at both lengths.",
+    "source_build_profiling": false
+  },
+  "operator_dispatch": {
+    "baseline_2048": [
+      9,
+      733,
+      733,
+      421
+    ],
+    "fused_2048": [
+      9,
+      1244
+    ],
+    "baseline_4096": [
+      9,
+      733,
+      9,
+      733,
+      421
+    ],
+    "fused_4096": [
+      9,
+      1244
+    ],
+    "bf16_bits_equal": true
+  },
+  "default_verification": {
+    "wheel": "0.32.4.dev202612081308+diag.a7a69d9b",
+    "libmlx_sha256": "a7a482296fab7c28ae353d38efebe9686f67a12f4c0d8d2f9a0d67eb20bf81b1",
+    "dispatch_kernel_id": 1244,
+    "contexts": [
+      {
+        "rows": 2048,
+        "guard_nonce": "2cf9f23671bea4f9856e45ed0a1856ed",
+        "unset_dispatches": 144,
+        "disabled_dispatches": 0,
+        "equal_greedy_ids": 16,
+        "foreign_gpu_used": 0,
+        "new_gpu_timeouts": 0
+      },
+      {
+        "rows": 4096,
+        "guard_nonce": "7fc6441333a3cfd5f175a0c39babb810",
+        "unset_dispatches": 144,
+        "disabled_dispatches": 0,
+        "equal_greedy_ids": 16,
+        "foreign_gpu_used": 0,
+        "new_gpu_timeouts": 0
+      }
+    ]
+  },
+  "timings": [
+    {
+      "ctx": 2048,
+      "wheel": "0.32.4.dev202612081226+82507191",
+      "mlx_lm": "0.31.3",
+      "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+      "prompt_sha256": "b8588098db390ef6ddd3e97072ac87c6345982f000cffd9a73c1769b794a1b52",
+      "greedy_sha256": "d873abda5dc3c97132f73e7b9afa90f03d1abed265bd51c966e5de710ec2be1d",
+      "pairs": 5,
+      "baseline_tps": 880.2301898221561,
+      "fused_tps": 931.357953794788,
+      "paired_percent": [
+        3.6780238246444164,
+        6.939803337878558,
+        3.1235388967689737,
+        5.196757706586563,
+        7.00905001887997
+      ],
+      "median_paired_percent": 5.196757706586563,
+      "wins": 5,
+      "promote": true,
+      "guard_nonce": "ead5f97ce8bff2a2153f363dc5159839",
+      "foreign_gpu_start": 0,
+      "foreign_gpu_end": 0,
+      "new_gpu_timeouts": 0
+    },
+    {
+      "ctx": 4096,
+      "wheel": "0.32.4.dev202612081226+82507191",
+      "mlx_lm": "0.31.3",
+      "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+      "prompt_sha256": "5318d142e964d33b935cdbb34c5019b9491c08f6c2e056e709afc817009ec932",
+      "greedy_sha256": "3f265494aec8759ab15782e22ec8c2f5e99405d613b68fb534ca84c89f5d8ca6",
+      "pairs": 5,
+      "baseline_tps": 769.9499313571308,
+      "fused_tps": 809.063536160076,
+      "paired_percent": [
+        3.559808254980279,
+        6.808871205052358,
+        5.193205371912923,
+        5.287737093431399,
+        4.438989921485148
+      ],
+      "median_paired_percent": 5.193205371912923,
+      "wins": 5,
+      "promote": true,
+      "guard_nonce": "9a37e1df502bff3175d4d9ba7e8f5173",
+      "foreign_gpu_start": 0,
+      "foreign_gpu_end": 0,
+      "new_gpu_timeouts": 0
+    }
+  ]
+}

@@ -39,6 +39,7 @@ on:
       - 'tests/test_omarchy_syntax_check.py'
       - 'scripts/ci/fused_parity_gate.py'
       - 'tests/test_fused_parity_gate.py'
+      - 'receipts/*-g14c-*-parity.json'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -149,11 +150,11 @@ jobs:
             omarchy_step_timeline_tests omarchy_step_timeline_eval_tests \
             omarchy_vram_activations_tests omarchy_runtime_tests \
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
-            omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests
+            omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
+            omarchy_sg8_prefill_swiglu_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
-        # Each fused kernel against its unfused or composed reference, bitwise
-        # unless fused_parity.json declares a tolerance. The script runs
-        # lavapipe with 32-lane subgroups so the Apple kernels engage.
+        # The static check validates G14C-only records. This step runs every
+        # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]

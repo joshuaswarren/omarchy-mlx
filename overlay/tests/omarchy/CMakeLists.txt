@@ -934,6 +934,10 @@ target_link_options(omarchy_fused_chain_tests
 doctest_discover_tests(omarchy_fused_chain_tests)
 add_test(NAME omarchy_fused_chain_tests COMMAND omarchy_fused_chain_tests)
 
+# The physical parity runner selects this test; the lavapipe CTest suite cannot run it.
+add_executable(omarchy_sg8_prefill_swiglu_tests test_sg8_prefill_swiglu.cpp)
+target_link_libraries(omarchy_sg8_prefill_swiglu_tests PRIVATE mlx doctest)
+
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode
 # convolve / padded pool keep exact boundary bytes under allocator
