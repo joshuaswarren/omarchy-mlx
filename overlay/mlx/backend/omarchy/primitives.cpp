@@ -80,6 +80,7 @@
 #include "elementwise_u64_g18_op18.h"
 
 #include "mlx/backend/omarchy/fused_chain.h"
+#include "mlx/backend/omarchy/conv_im2col_plan.h"
 #include "mlx/backend/omarchy/matmul_direct_select.h"
 #include "mlx/backend/omarchy/qmm_out_rows.h"
 #include "mlx/backend/omarchy/sdpa_decode_mask_layout.h"
@@ -1312,7 +1313,7 @@ void dispatch_matmul(
   bool bf16_fma = !matmul_fma_disabled &&
       kernel == omarchy::ComputeKernel::MatmulBF16 && alpha == 1.0f &&
       b_transposed && !a_transposed && !use_c &&
-      params.matrix_m >= 32u && (params.matrix_k % 8u) == 0u &&
+      params.matrix_m >= 2u && (params.matrix_k % 8u) == 0u &&
       (params.matrix_n & 1u) == 0u && bf16_fma_aligned;
   // The staged bf16 tile shares qmm_coopmat's 4 KiB staging footprint
   // (a 32x16 A patch and a 16x32 B patch); gate on the device limit the
@@ -8435,7 +8436,8 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     encoder.add_temporary(scratch);
     encoder.fill_buffer(binding(scratch).buffer, 0u, scratch.nbytes(), 0);
 
-    auto matmul_kernel = omarchy::ComputeKernel::MatmulF32;
+    static const bool conv_rb_f32_disabled =
+        omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32");
     for (int j = 0; j < k; ++j) {
       int rows;
       int x_lo;    // input row start for the tap's lhs slice
@@ -8499,12 +8501,18 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
       mm.rhs_size = checked_u32(w.size(), "Convolution", out);
       std::array<omarchy::ComputeBinding, 4> bindings{
           binding(x), binding(w), binding(tmp), binding(tmp)};
+      const bool use_rb_f32 =
+          !conv_rb_f32_disabled && mm.matrix_m >= 32u && mm.matrix_n >= 16u;
+      const auto tap_kernel = use_rb_f32
+          ? omarchy::ComputeKernel::MatmulRbF32
+          : omarchy::ComputeKernel::MatmulF32;
+      const uint32_t tap_tile = use_rb_f32 ? 64u : 16u;
       encoder.dispatch_compute(
-          matmul_kernel,
+          tap_kernel,
           bindings,
           mm,
-          matrix_group_count(mm.matrix_n),
-          matrix_group_count(mm.matrix_m),
+          matrix_group_count(mm.matrix_n, tap_tile),
+          matrix_group_count(mm.matrix_m, tap_tile),
           1u);
       // Move the compact result into its plane rows. Transposed convs
       // scatter at row stride s (contiguous dst otherwise).
@@ -8624,21 +8632,60 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES (default 1 GiB; a value that
   // is not a positive integer is ignored). Grouped convolutions keep the
   // direct kernel, including its chunked partial-reduction path.
-  if (groups_ == 1 && kernel_products > 0) {
-    int64_t cap = 1ll << 30;
-    if (const char* v = omarchy::env_str("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES")) {
-      char* end = nullptr;
-      const long long parsed = std::strtoll(v, &end, 10);
-      if (end != v && *end == '\0' && parsed > 0) {
-        cap = parsed;
-      }
+  int64_t cap = 1ll << 30;
+  if (const char* v = omarchy::env_str("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES")) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end != v && *end == '\0' && parsed > 0) {
+      cap = parsed;
     }
-    const uint32_t out_cols = checked_u32(out_channels, "Convolution", out);
-    const uint32_t rows = total / out_cols;
-    const int64_t row_bytes =
-        static_cast<int64_t>(kernel_products) * static_cast<int64_t>(out.itemsize());
-    const uint32_t block_rows = static_cast<uint32_t>(
-        std::min<int64_t>(rows, std::max<int64_t>(1, cap / row_bytes)));
+  }
+  const uint32_t out_cols = checked_u32(out_channels, "Convolution", out);
+  const uint32_t rows = total / out_cols;
+  const auto& caps = encoder.device().capabilities();
+  static const bool coopmat_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+  const Dtype im2col_dtype = out.dtype() == float16
+      ? float16
+      : out.dtype() == bfloat16 ? bfloat16 : float32;
+  static const bool matmul_fma_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_FMA");
+  static const bool rb_f32_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32");
+  const bool im2col_direct =
+      caps.cooperative_matrix_f32_8 &&
+      caps.subgroup_size == 32u && !coopmat_disabled &&
+      out_cols >= 32u && (out_cols & 1u) == 0u &&
+      (im2col_dtype == float32 ||
+       (im2col_dtype == float16 && caps.cooperative_matrix_f16_8) ||
+       (im2col_dtype == bfloat16 && caps.cooperative_matrix_bf16_8));
+  const uint32_t k_eff = (kernel_products + 7u) / 8u * 8u;
+  const bool im2col_bf16_fma = !im2col_direct && !matmul_fma_disabled &&
+      im2col_dtype == bfloat16 && (out_cols & 1u) == 0u &&
+      ((params.rhs_offset | params.output_offset) % 8u) == 0u &&
+      (k_eff == kernel_products || params.rhs_offset == 0u);
+  // The padded route keeps three scratch blocks live together: the
+  // compact [block, K] gather buffer, its padded [block, k_eff] copy,
+  // and the padded [O, k_eff] weights. Pricing the row block on the
+  // compact row alone let the live set exceed the cap by roughly the
+  // padded share (wB4 review on PR #1939), so the plan sizes it against
+  // all three and drops the padded route when even one row cannot fit.
+  // The plan runs ahead of the groups check because block_rows 0 — even
+  // one compact row over the cap — must skip the scratch route entirely
+  // and keep the conv on the direct kernel path below.
+  const omarchy::ConvIm2colPlan im2col_plan =
+      kernel_products == 0
+          ? omarchy::ConvIm2colPlan{0u, false}
+          : omarchy::conv_im2col_row_plan(
+                rows,
+                kernel_products,
+                k_eff,
+                out_cols,
+                static_cast<int64_t>(out.itemsize()),
+                (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
+                cap);
+  if (groups_ == 1 && kernel_products > 0 && im2col_plan.block_rows != 0u) {
+    const uint32_t block_rows = im2col_plan.block_rows;
     array patches(
         Shape{static_cast<int>(
             checked_u32(static_cast<size_t>(block_rows) * kernel_products, "Convolution", out))},
@@ -8662,20 +8709,6 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     // accumulator bits are unchanged except the one corner named for the
     // padded dw1d route above: an accumulation at exactly -0.0 flips to
     // +0.0 when a padded tap contributes +0.0.
-    const auto& caps = encoder.device().capabilities();
-    static const bool coopmat_disabled =
-        omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
-    const Dtype im2col_dtype = out.dtype() == float16
-        ? float16
-        : out.dtype() == bfloat16 ? bfloat16 : float32;
-    const bool im2col_direct =
-        caps.cooperative_matrix_f32_8 &&
-        caps.subgroup_size == 32u && !coopmat_disabled &&
-        out_cols >= 32u && (out_cols & 1u) == 0u &&
-        (im2col_dtype == float32 ||
-         (im2col_dtype == float16 && caps.cooperative_matrix_f16_8) ||
-         (im2col_dtype == bfloat16 && caps.cooperative_matrix_bf16_8));
-    const uint32_t k_eff = (kernel_products + 7u) / 8u * 8u;
     auto run_rows = [&](array* lhs_p, array* rhs_p, bool use_direct) {
       const auto base_params = params;
       for (uint32_t row_base = 0; row_base < rows; row_base += block_rows) {
@@ -8718,26 +8751,37 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
             : ((gemm.lhs_offset | gemm.rhs_offset | gemm.output_offset |
                 gemm.lhs_gap | gemm.rhs_gap) &
                1u) == 0u;
-        if (use_direct && block >= 32u && direct_aligned) {
-          const omarchy::ComputeKernel direct_pick =
-              im2col_dtype == float16
-              ? omarchy::ComputeKernel::MatmulDirectF16Nt
-              : im2col_dtype == bfloat16
-                  ? omarchy::ComputeKernel::MatmulDirectBF16Nt
-                  : omarchy::ComputeKernel::MatmulDirectF32Nt;
-          const omarchy::DirectMatmulRoute route =
-              omarchy::select_direct_matmul_route(
-                  omarchy::kDirectMatmulRows,
-                  caps.device_name,
-                  im2col_dtype,
-                  false,
-                  true,
-                  block,
-                  out_cols,
-                  {direct_pick, 64u});
-          pick_kernel = route.kernel;
-          pick_tile_n = route.tile_n;
-          pick_tile_m = 64u;
+        const bool block_direct = use_direct && block >= 32u && direct_aligned;
+        const bool block_bf16_fma = !block_direct && im2col_bf16_fma &&
+            (gemm.output_offset % 8u) == 0u &&
+            (rhs_p != nullptr ||
+             ((gemm.rhs_offset | kernel_products) % 8u) == 0u);
+        if (block_direct || block_bf16_fma) {
+          if (block_direct) {
+            const omarchy::ComputeKernel direct_pick =
+                im2col_dtype == float16
+                ? omarchy::ComputeKernel::MatmulDirectF16Nt
+                : im2col_dtype == bfloat16
+                    ? omarchy::ComputeKernel::MatmulDirectBF16Nt
+                    : omarchy::ComputeKernel::MatmulDirectF32Nt;
+            const omarchy::DirectMatmulRoute route =
+                omarchy::select_direct_matmul_route(
+                    omarchy::kDirectMatmulRows,
+                    caps.device_name,
+                    im2col_dtype,
+                    false,
+                    true,
+                    block,
+                    out_cols,
+                    {direct_pick, 64u});
+            pick_kernel = route.kernel;
+            pick_tile_n = route.tile_n;
+            pick_tile_m = 64u;
+          } else {
+            pick_kernel = omarchy::ComputeKernel::MatmulBf16Fma;
+            pick_tile_n = 128u;
+            pick_tile_m = 32u;
+          }
           if (rhs_p != nullptr) {
             encoder.fill_buffer(
                 binding(*lhs_p).buffer,
@@ -8770,6 +8814,16 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
                 binding(out),
                 binding(out)};
           }
+        } else if (
+            block >= 32u &&
+            (im2col_dtype == float16 ||
+             (im2col_dtype == float32 && !rb_f32_disabled &&
+              out_cols >= 16u))) {
+          pick_kernel = im2col_dtype == float16
+              ? omarchy::ComputeKernel::MatmulRbF16
+              : omarchy::ComputeKernel::MatmulRbF32;
+          pick_tile_n = 64u;
+          pick_tile_m = 64u;
         }
         encoder.dispatch_compute(
             pick_kernel,
@@ -8780,7 +8834,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
             1u);
       }
     };
-    if (im2col_direct && k_eff != kernel_products) {
+    if (im2col_plan.padded) {
       array apad(
           Shape{static_cast<int>(block_rows), static_cast<int>(k_eff)},
           out.dtype(),
@@ -8807,7 +8861,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
           0,
           CopyType::General,
           out.primitive().stream());
-      run_rows(&apad, &wpad, true);
+      run_rows(&apad, &wpad, im2col_direct);
     } else {
       run_rows(nullptr, nullptr, im2col_direct);
     }

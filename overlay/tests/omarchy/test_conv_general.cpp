@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/conv_im2col_plan.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/ops.h"
@@ -30,6 +31,20 @@ namespace {
 void skip(const char* reason) {
   std::cout << "Skipping: " << reason << "\n";
 }
+
+// setenv override that restores on scope exit: the conv op is lazy, so
+// the cap is read during check_close's eval — after the setting site —
+// and a REQUIRE abort between them would otherwise leak the override
+// into later cases.
+struct ScopedEnv {
+  const char* name;
+  ScopedEnv(const char* key, const char* value) : name(key) {
+    setenv(key, value, 1);
+  }
+  ~ScopedEnv() {
+    unsetenv(name);
+  }
+};
 
 Stream gpu_stream() {
   set_default_device(Device::gpu);
@@ -353,7 +368,7 @@ TEST_CASE("[conv-im2col] row blocks match the host reference") {
   auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
   REQUIRE_EQ(expected.size() % 5, 0u);
   REQUIRE_EQ(expected.size() / 5, 35u);
-  setenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "300", 1);
+  ScopedEnv cap_override("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "300");
   auto actual = conv2d(
       array(in.begin(), in_shape, float32),
       array(wt.begin(), wt_shape, float32),
@@ -363,7 +378,115 @@ TEST_CASE("[conv-im2col] row blocks match the host reference") {
       1,
       stream);
   check_close(actual, expected, stream, 1e-5);
-  unsetenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES");
+}
+
+// The padded GEMM route (kernel_products not a multiple of 8) holds
+// three scratch blocks live: the compact gather matrix, its padded copy
+// and the padded weights. The row block must be priced on all of them —
+// the compact-only sizing that shipped let the live set exceed the cap
+// by the padded share (wB4 finding on PR #1939). The plan uses the
+// report's own numbers: BF16 [1,512,512,1] with [16,3,3,1] stride-2
+// weights gives K=9, k_eff=16, O=16 and a 1 MiB cap.
+TEST_CASE("[conv-im2col] padded route stays inside the scratch cap") {
+  const auto plan = omarchy::conv_im2col_row_plan(
+      65536, 9, 16, 16, 2, true, 1048576);
+  CHECK(plan.padded);
+  const int64_t live =
+      static_cast<int64_t>(plan.block_rows) * (9 + 16) * 2 + 16 * 16 * 2;
+  CHECK(live <= 1048576);
+  // Compact-only sizing picked 58254 rows here: 1,048,572 B gather plus
+  // 1,864,128 B padded plus 512 B weights = 2,913,212 B over a 1 MiB cap.
+  CHECK_LT(plan.block_rows, 58254u);
+  CHECK_GT(plan.block_rows, 0u);
+}
+
+TEST_CASE("[conv-im2col] padded route falls back when one row cannot fit") {
+  // 512 B of padded weights plus one 50 B padded+compact row needs 562 B;
+  // a 400 B cap must not still emit the padded route.
+  const auto plan = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, true, 400);
+  CHECK_FALSE(plan.padded);
+  CHECK_GT(plan.block_rows, 0u);
+  // A 19 B cap with the compact route leaves room for exactly one 18 B
+  // row: one row per block.
+  const auto snug = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, false, 19);
+  CHECK_EQ(snug.block_rows, 1u);
+  // A 17 B cap cannot hold even one 18 B compact row: block_rows 0 keeps
+  // the conv on the direct kernel path instead of breaching the cap.
+  const auto over = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, false, 17);
+  CHECK_EQ(over.block_rows, 0u);
+  CHECK_FALSE(over.padded);
+  // Same floor under a padded request: the padded weights alone do not
+  // fit either, and the compact fallback is still over budget.
+  const auto over_padded = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, true, 17);
+  CHECK_EQ(over_padded.block_rows, 0u);
+  CHECK_FALSE(over_padded.padded);
+}
+
+TEST_CASE("[conv-im2col] zero-extent filter takes the direct route") {
+  // kernel_products == 0 (a zero-extent weight dimension) has no gather
+  // work — and without the guard the row-block division is undefined.
+  const auto plan = omarchy::conv_im2col_row_plan(
+      64, 0, 0, 16, 2, true, 1048576);
+  CHECK_EQ(plan.block_rows, 0u);
+  CHECK_FALSE(plan.padded);
+  const auto compact = omarchy::conv_im2col_row_plan(
+      64, 0, 0, 16, 2, false, 1048576);
+  CHECK_EQ(compact.block_rows, 0u);
+}
+
+// Non-aligned K (3x3x1 = 9 products) on BF16 takes the padded im2col
+// GEMM. A 1 KiB cap forces many row blocks through the strided padded
+// copy, so a wrong block bound or a stale padding column shows up as
+// shifted or wrong rows.
+TEST_CASE("[conv-im2col] BF16 non-aligned K under a tight cap matches host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.storage_buffer_16bit_access ||
+      !capabilities.shader_int16) {
+    skip("Vulkan device lacks required BF16 storage and shader features.");
+    return;
+  }
+  std::mt19937 rng(83);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  Shape in_shape{1, 16, 16, 1};
+  Shape wt_shape{8, 3, 3, 1};
+  std::vector<float> in(1 * 16 * 16);
+  std::vector<float> wt(8 * 3 * 3);
+  for (auto& v : in) {
+    v = dist(rng);
+  }
+  for (auto& v : wt) {
+    v = dist(rng);
+  }
+  Conv2DSpec spec;
+  spec.pad_lo_h = 1;
+  spec.pad_lo_w = 1;
+  spec.pad_hi_h = 1;
+  spec.pad_hi_w = 1;
+  auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+  // The override must live past check_close: the cap is read when the
+  // lazy conv evaluates, not when conv2d returns.
+  ScopedEnv cap_override("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "1024");
+  auto actual = astype(
+      conv2d(
+          astype(array(in.begin(), in_shape, float32), bfloat16, stream),
+          astype(array(wt.begin(), wt_shape, float32), bfloat16, stream),
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          1,
+          stream),
+      float32,
+      stream);
+  // Same absolute epsilon the suite's other bf16 conv case uses.
+  check_close(actual, expected, stream, 1e-1);
 }
 
 // Grouped convolutions keep the direct kernel. With more than 4096 kernel
