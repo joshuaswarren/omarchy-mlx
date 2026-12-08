@@ -1,0 +1,175 @@
+{
+  "date": "2026-12-08",
+  "device": "Apple M1 (G13G B1)",
+  "kernel": "7.3.0-6-1-ARCH",
+  "vulkan_driver": "Mesa 26.3.0-devel (git-ea19aab59d), omarchy-pkgs #24 ICD",
+  "vulkan_driver_sha256": "1dcaa932da6faa09678e15ef1d2d539b97d5180fa8e935562aaea4108cb15103",
+  "quantization": "affine Q4 group 64, BF16 activations",
+  "source": {
+    "timed_commit": "585fecab9e86cdc3aacc91aad56179815fd9d8c5",
+    "timed_commit_note": "the same change before the rebase onto main 98412270; the rebase brought in only main's collect_deep and contributors-workflow changes",
+    "wheel": "0.32.4.dev202612081528+585feca",
+    "libmlx_sha256": "490dd5bc3e92da5eaf0e18a6c1e9c0fc604ac5bffe94ee2370bd2f406beefefa",
+    "mlx_lm": "0.31.3 copy patched with scripts/patch-mlx-lm-qwen3-eager-swiglu.py and scripts/patch-mlx-lm-qwen3-next-eager-swiglu.py from the timed commit"
+  },
+  "measurement": {
+    "arms": {
+      "base": "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=0",
+      "cand": "no env (the M1 default)"
+    },
+    "input_unit": "prompt token ids; mlx_lm prefills prompt_tokens - 1 rows (prefill_step_size 2048)",
+    "procedure": "one wheel, one patched mlx_lm copy; one warmup per arm, then 3 ABBA pairs; prompt_tps from stream_generate",
+    "token_yield": "MLX_OMARCHY_DEFER_TOKENS=0",
+    "sampler": "greedy, seed 292",
+    "isolation": "GPU lease and the jwm1 GPU flock held; camera service paused for the run"
+  },
+  "models": [
+    {
+      "model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit",
+      "snapshot": "0867d98bfb174b042d88461c0e7c97b86b34b381",
+      "mlp": "Qwen3NextMLP, K 2048, N 6144 (no fold before this change: the planner took only K 2560, N 9728)",
+      "dispatch_512_prompt": {
+        "base": {
+          "SwigluBF16 (421)": 23
+        },
+        "cand": {
+          "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM (1245)": 23,
+          "SwigluBF16 (421)": 0
+        }
+      },
+      "timings_16_tokens": [
+        {
+          "prompt_tokens": 512,
+          "prefill_rows": 511,
+          "pairs": 3,
+          "base_prompt_tps_median": 517.613,
+          "fused_prompt_tps_median": 531.329,
+          "paired_prefill_percent": [
+            3.52,
+            3.02,
+            2.25
+          ],
+          "median_paired_prefill_percent": 3.02,
+          "paired_decode_percent": [
+            0.07,
+            0.82,
+            -1.45
+          ],
+          "token_ids_identical": true
+        },
+        {
+          "prompt_tokens": 1024,
+          "prefill_rows": 1023,
+          "pairs": 3,
+          "base_prompt_tps_median": 521.859,
+          "fused_prompt_tps_median": 535.538,
+          "paired_prefill_percent": [
+            2.62,
+            1.56,
+            3.37
+          ],
+          "median_paired_prefill_percent": 2.62,
+          "paired_decode_percent": [
+            -2.37,
+            0.8,
+            -1.12
+          ],
+          "token_ids_identical": true
+        },
+        {
+          "prompt_tokens": 2048,
+          "prefill_rows": 2047,
+          "pairs": 3,
+          "base_prompt_tps_median": 506.228,
+          "fused_prompt_tps_median": 521.552,
+          "paired_prefill_percent": [
+            3.03,
+            3.0,
+            3.7
+          ],
+          "median_paired_prefill_percent": 3.03,
+          "paired_decode_percent": [
+            5.61,
+            16.58,
+            -0.17
+          ],
+          "token_ids_identical": true
+        }
+      ]
+    },
+    {
+      "model": "mlx-community/Qwen3.5-4B-MLX-4bit",
+      "snapshot": "32f3e8ecf65426fc3306969496342d504bfa13f3",
+      "mlp": "Qwen3NextMLP, K 2560, N 9216",
+      "dispatch_512_prompt": {
+        "base": {
+          "SwigluBF16 (421)": 31
+        },
+        "cand": {
+          "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM (1245)": 31,
+          "SwigluBF16 (421)": 0
+        }
+      },
+      "timings_16_tokens": [
+        {
+          "prompt_tokens": 512,
+          "prefill_rows": 511,
+          "pairs": 3,
+          "base_prompt_tps_median": 200.033,
+          "fused_prompt_tps_median": 206.151,
+          "paired_prefill_percent": [
+            2.75,
+            3.35,
+            3.19
+          ],
+          "median_paired_prefill_percent": 3.19,
+          "paired_decode_percent": [
+            0.0,
+            2.74,
+            3.31
+          ],
+          "token_ids_identical": true
+        },
+        {
+          "prompt_tokens": 1024,
+          "prefill_rows": 1023,
+          "pairs": 3,
+          "base_prompt_tps_median": 194.131,
+          "fused_prompt_tps_median": 202.399,
+          "paired_prefill_percent": [
+            3.95,
+            2.95,
+            6.04
+          ],
+          "median_paired_prefill_percent": 3.95,
+          "paired_decode_percent": [
+            -5.06,
+            11.47,
+            1.81
+          ],
+          "token_ids_identical": true
+        },
+        {
+          "prompt_tokens": 2048,
+          "prefill_rows": 2047,
+          "pairs": 3,
+          "base_prompt_tps_median": 190.641,
+          "fused_prompt_tps_median": 195.304,
+          "paired_prefill_percent": [
+            2.15,
+            1.86,
+            2.52
+          ],
+          "median_paired_prefill_percent": 2.15,
+          "paired_decode_percent": [
+            -1.88,
+            -0.85,
+            9.63
+          ],
+          "token_ids_identical": true
+        }
+      ]
+    }
+  ],
+  "operator_parity": "receipts/2026-12-08-g13g-sg8-swiglu-ragged-m.json (bf16 bits equal at 129-4095 rows on this device); the tile kernel is unchanged here, only the planner and patchers widen"
+}
