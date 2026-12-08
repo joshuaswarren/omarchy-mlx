@@ -8273,17 +8273,32 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       float eps{0.f};
       int D{0};
     };
+    const bool ep_scan_trace =
+        std::getenv("MLX_OMARCHY_EPILOGUE_SCAN") != nullptr;
+    auto ep_reject = [&](const array& pre, const char* why) {
+      if (ep_scan_trace) {
+        fprintf(
+            stderr,
+            "EPILOGUE-SCAN reject pre=%llu why=%s\n",
+            static_cast<unsigned long long>(pre.id()),
+            why);
+      }
+    };
     std::vector<EpCand> ep_cands;
     for (size_t pi = 0; pi < tape.size(); ++pi) {
       const array& pre = tape[pi];
-      if (!is_op(&pre, typeid(fast::InklingMessageGatePreDown)) ||
-          pre.inputs().size() != 3 || claimed.count(pre.id()) ||
+      if (!is_op(&pre, typeid(fast::InklingMessageGatePreDown))) {
+        continue;
+      }
+      if (pre.inputs().size() != 3 || claimed.count(pre.id()) ||
           pre.dtype() != bfloat16) {
+        ep_reject(pre, "pre-shape-or-claimed-or-dtype");
         continue;
       }
       const Device* ep_dev = stream_device(pre);
       if (ep_dev == nullptr ||
           !inkling_epilogue_enabled(ep_dev->capabilities())) {
+        ep_reject(pre, "disabled");
         continue;
       }
       const array& h0 = pre.inputs()[0];
@@ -8300,6 +8315,23 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           !pre.inputs()[1].flags().row_contiguous ||
           !pre.inputs()[2].flags().row_contiguous ||
           ep_use_count(pre) != 1) {
+        if (ep_scan_trace) {
+          fprintf(
+              stderr,
+              "EPILOGUE-SCAN reject pre=%llu why=io-contract h_dt=%d m_dt=%d w_dt=%d"
+              " h_sz=%zu m_sz=%zu w_shape=%dx%d pre_sz=%zu uses=%d D=%d\n",
+              static_cast<unsigned long long>(pre.id()),
+              static_cast<int>(h0.dtype()),
+              static_cast<int>(pre.inputs()[1].dtype()),
+              static_cast<int>(pre.inputs()[2].dtype()),
+              h0.size(),
+              pre.inputs()[1].size(),
+              pre.inputs()[2].ndim() > 1 ? pre.inputs()[2].shape(0) : -1,
+              pre.inputs()[2].ndim() > 1 ? pre.inputs()[2].shape(1) : -1,
+              pre.size(),
+              ep_use_count(pre),
+              ep_D);
+        }
         continue;
       }
       const float ep_eps =
@@ -8325,6 +8357,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           post->inputs()[3].id() != pre.inputs()[0].id() ||
           post->inputs()[4].id() != pre.inputs()[1].id() ||
           post->primitive().stream() != pre.primitive().stream()) {
+        ep_reject(pre, post == nullptr ? "post-missing" : "post-contract");
         continue;
       }
       if (norm_fused) {
@@ -8340,11 +8373,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<const fast::InklingMessageGatePostNorm&>(
                 post->primitive())
                     .eps() != ep_eps) {
+          ep_reject(pre, "postnorm-contract");
           continue;
         }
       } else if (
           post->dtype() != float32 ||
           post->inputs()[1].dtype() != float32) {
+        ep_reject(pre, "post-dtype");
         continue;
       }
       EpCand cand;
@@ -8360,6 +8395,22 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           cand.m.leaf->dtype() != float32 ||
           !cand.h.leaf->flags().row_contiguous ||
           !cand.m.leaf->flags().row_contiguous) {
+        if (ep_scan_trace) {
+          fprintf(
+              stderr,
+              "EPILOGUE-SCAN reject pre=%llu why=row-trace h_ok=%d m_ok=%d"
+              " h_leaf_dt=%d m_leaf_dt=%d h_leaf_rc=%d m_leaf_rc=%d"
+              " h_chain=%zu m_chain=%zu\n",
+              static_cast<unsigned long long>(pre.id()),
+              static_cast<int>(cand.h.ok),
+              static_cast<int>(cand.m.ok),
+              cand.h.leaf ? static_cast<int>(cand.h.leaf->dtype()) : -1,
+              cand.m.leaf ? static_cast<int>(cand.m.leaf->dtype()) : -1,
+              cand.h.leaf ? static_cast<int>(cand.h.leaf->flags().row_contiguous) : -1,
+              cand.m.leaf ? static_cast<int>(cand.m.leaf->flags().row_contiguous) : -1,
+              cand.h.chain.size(),
+              cand.m.chain.size());
+        }
         continue;
       }
       // A norm on this post joins only when it shares the gate's eps:
@@ -8462,7 +8513,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           }
         }
       }
-      if (!ep_ok || ep_das.size() > 8) {
+      if (!ep_ok || ep_das.empty() || ep_das.size() > 8) {
+        if (ep_scan_trace) {
+          fprintf(
+              stderr,
+              "EPILOGUE-SCAN group gates=%zu reject why=group-contract ok=%d das=%zu\n",
+              gc.size(),
+              static_cast<int>(ep_ok),
+              ep_das.size());
+        }
         continue;
       }
       // DA stages in tape order; each stage's rows feed gate h/msg.
@@ -8613,7 +8672,27 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         ++ep_writes;
       }
       if (!ep_ok || ep_reads.size() > 22 || ep_writes > 4) {
+        if (ep_scan_trace) {
+          fprintf(
+              stderr,
+              "EPILOGUE-SCAN group gates=%zu reject why=%s reads=%zu writes=%d das=%zu\n",
+              gc.size(),
+              ep_ok ? "binding-budget" : "privacy",
+              ep_reads.size(),
+              ep_writes,
+              ep_das.size());
+        }
         continue;
+      }
+      if (ep_scan_trace) {
+        fprintf(
+            stderr,
+            "EPILOGUE-SCAN plan gates=%zu das=%zu norms=%zu skips reads=%zu writes=%d\n",
+            plan.gates.size(),
+            plan.das.size(),
+            plan.norms.size(),
+            ep_reads.size(),
+            ep_writes);
       }
       const size_t ep_idx = state->inkling_epilogue_folds.size();
       for (int ci : gc) {
