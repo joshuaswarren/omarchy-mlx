@@ -13974,36 +13974,17 @@ bool dispatch_inkling_epilogue(
     }
     norm_w_rows[ni] = ExtRow{&*n.w, *off};
   }
-  // Materialize every output that must carry a real buffer: posts with
-  // readers outside the fold and all norm outputs.
-  std::vector<uint32_t> post_out_off(plan.gates.size(), 0u);
-  std::vector<uint32_t> norm_out_off(plan.norms.size(), 0u);
-  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
-    auto& g = plan.gates[gi];
-    if (!g.post_ext) {
-      continue;
-    }
-    g.post.set_data(allocator().malloc(g.post.nbytes()));
-    auto off = u32(g.post);
-    if (!off) {
-      return false;
-    }
-    post_out_off[gi] = *off;
-  }
-  for (size_t ni = 0; ni < plan.norms.size(); ++ni) {
-    auto& n = plan.norms[ni];
-    n.node.set_data(allocator().malloc(n.node.nbytes()));
-    auto off = u32(n.node);
-    if (!off || (*off & 1u) != 0u) {
-      return false;
-    }
-    norm_out_off[ni] = *off;
-  }
   // Binding pools: one read slot per distinct buffer (2..23), one write
   // slot per distinct output buffer (24..27). Rows on the same
-  // allocation share the slot and ride different elem offsets.
+  // allocation share the slot and ride different elem offsets. Read
+  // slots dedupe by VkBuffer (settled inputs already own buffers);
+  // write slots ride plan order in fill order — every output is a
+  // fresh allocation bound at offset 0, so slots need no buffer yet.
+  // Nothing may set_data an output until every check that can fail has
+  // run: a late bail would leave a member marked materialized with an
+  // unwritten buffer and the fallback path would read garbage.
   std::unordered_map<VkBuffer, uint32_t> read_slot;
-  std::unordered_map<VkBuffer, uint32_t> write_slot;
+  std::unordered_map<const array*, uint32_t> out_slot;
   auto read_binding = [&](const array& a) -> uint32_t {
     auto b = binding(a);
     VkBuffer h = b.buffer;
@@ -14015,17 +13996,20 @@ bool dispatch_inkling_epilogue(
     read_slot.emplace(h, slot);
     return slot;
   };
-  auto write_binding = [&](const array& a) -> uint32_t {
-    auto b = binding(a);
-    VkBuffer h = b.buffer;
-    auto it = write_slot.find(h);
-    if (it != write_slot.end()) {
-      return it->second;
+  {
+    uint32_t next_write = 24u;
+    for (auto& g : plan.gates) {
+      if (g.post_ext) {
+        out_slot.emplace(&g.post, next_write++);
+      }
     }
-    const uint32_t slot = 24u + static_cast<uint32_t>(write_slot.size());
-    write_slot.emplace(h, slot);
-    return slot;
-  };
+    for (auto& n : plan.norms) {
+      out_slot.emplace(&n.node, next_write++);
+    }
+    if (next_write > 28u) {
+      return false;
+    }
+  }
   // Scratch layout (u32 words): packed bf16 states G*R first, then the
   // per-stage DA outs, then post outs consumed only inside the fold.
   const uint32_t st_words = G * R / 2u;
@@ -14108,10 +14092,10 @@ bool dispatch_inkling_epilogue(
     }
     const uint32_t out_row = g.norm >= 0
         ? add_row(1u, post_base[gi])
-        : add_row(write_binding(g.post), post_out_off[gi]);
+        : add_row(out_slot[&g.post], 0u);
     const uint32_t out_row2 =
         (g.norm >= 0 && g.post_ext)
-        ? add_row(write_binding(g.post), post_out_off[gi])
+        ? add_row(out_slot[&g.post], 0u)
         : 0xFFFFFFFFu;
     gate_rows[gi] = {h_row, m_row, w_rows[0], w_rows[1], w_rows[2],
                      out_row, out_row2};
@@ -14124,8 +14108,8 @@ bool dispatch_inkling_epilogue(
         n.has_w ? add_row(read_binding(*n.w), norm_w_rows[ni].off)
                 : 0xFFFFFFFFu;
     const uint32_t o_row =
-        add_row(write_binding(n.node), norm_out_off[ni]);
-    if (read_slot.size() > 22 || write_slot.size() > 4) {
+        add_row(out_slot[&n.node], 0u);
+    if (read_slot.size() > 22) {
       ep_fail = true;
       break;
     }
@@ -14136,7 +14120,7 @@ bool dispatch_inkling_epilogue(
       ep_fail = true;
     }
   }
-  if (ep_fail || read_slot.size() > 22 || write_slot.size() > 4) {
+  if (ep_fail || read_slot.size() > 22) {
     return false;
   }
   // DA stage rows: blocks/partial/queries ride read bindings.
@@ -14153,8 +14137,22 @@ bool dispatch_inkling_epilogue(
                   static_cast<uint32_t>(d.q),
                   static_cast<uint32_t>(d.k), 0u, 0u};
   }
-  if (read_slot.size() > 22 || write_slot.size() > 4) {
+  if (read_slot.size() > 22) {
     return false;
+  }
+  // Every check that can fail has run: materialize the outputs that
+  // carry real buffers — posts with readers outside the fold and all
+  // norm outputs. Fresh allocations bind at element offset 0, matching
+  // the out_slot rows above.
+  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
+    auto& g = plan.gates[gi];
+    if (g.post_ext) {
+      g.post.set_data(allocator().malloc(g.post.nbytes()));
+    }
+  }
+  for (size_t ni = 0; ni < plan.norms.size(); ++ni) {
+    auto& n = plan.norms[ni];
+    n.node.set_data(allocator().malloc(n.node.nbytes()));
   }
   // Descriptor blob.
   const uint32_t NR = static_cast<uint32_t>(rows.size());
@@ -14249,14 +14247,16 @@ bool dispatch_inkling_epilogue(
       fill_slot(read_slot, *g.m_ext);
     }
     if (g.post_ext) {
-      fill_slot(write_slot, g.post);
+      bindings[out_slot[&g.post]] = binding(g.post);
+      encoder.add_temporary(g.post);
     }
   }
   for (const auto& n : plan.norms) {
     if (n.has_w) {
       fill_slot(read_slot, *n.w);
     }
-    fill_slot(write_slot, n.node);
+    bindings[out_slot[&n.node]] = binding(n.node);
+    encoder.add_temporary(n.node);
   }
   omarchy::ComputeParams params;
   params.count = 1u;
