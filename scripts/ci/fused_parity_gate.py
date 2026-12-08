@@ -26,6 +26,7 @@ Usage:
 Exit: 0 pass, 1 gate failure, 2 usage error.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -167,10 +168,48 @@ def judge(gid, gate, output, returncode, seen):
     return errors
 
 
+def provenance(build, binaries, root=ROOT):
+    """(lines to print, errors) for the build the gate is about to run. The timeline names kernels by this checkout's
+    ComputeKernel order, so the build must have compiled the same compute.h, and every binary must postdate it."""
+    lines, errors = [], []
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                           capture_output=True, text=True, check=False)
+    lines.append("harness %s%s" % (head.stdout.strip() or "unknown", " (dirty)" if dirty.stdout.strip() else ""))
+    cache = Path(build) / "CMakeCache.txt"
+    source = None
+    if cache.is_file():
+        m = re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", cache.read_text(errors="replace"), re.M)
+        source = Path(m.group(1)) if m else None
+    built_enum = source / "mlx/backend/omarchy/compute.h" if source else None
+    if built_enum is None or not built_enum.is_file():
+        return lines, ["build %s: no CMakeCache source tree with mlx/backend/omarchy/compute.h" % build]
+    want = hashlib.sha256(ENUM_SOURCE.read_bytes()).hexdigest()
+    got = hashlib.sha256(built_enum.read_bytes()).hexdigest()
+    lines.append("build %s from %s, compute.h %s" % (build, source, got[:12]))
+    if want != got:
+        errors.append("the build compiled compute.h %s, this checkout has %s: rerun scripts/prepare-mlx.sh and rebuild"
+                      % (got[:12], want[:12]))
+    for b in sorted(set(binaries)):
+        path = Path(build) / "tests/omarchy" / b
+        if not path.is_file():
+            errors.append("%s: not built in %s" % (b, build))
+            continue
+        lines.append("%s sha256 %s" % (b, hashlib.sha256(path.read_bytes()).hexdigest()[:12]))
+        if path.stat().st_mtime < built_enum.stat().st_mtime:
+            errors.append("%s is older than the compute.h it must index: rebuild it" % b)
+    return lines, errors
+
+
 def run(table, kernels, build, budget):
+    lines, errors = provenance(build, [g["binary"] for g in table["gates"].values()])
+    for line in lines:
+        print("fused-parity: " + line)
+    if errors:
+        return errors
     env = dict(os.environ, MLX_OMARCHY_ALLOW_NON_APPLE="1")
     env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
-    errors, start = [], time.monotonic()
+    start = time.monotonic()
     for gid, gate in table["gates"].items():
         binary = Path(build) / "tests/omarchy" / gate["binary"]
         t = time.monotonic()

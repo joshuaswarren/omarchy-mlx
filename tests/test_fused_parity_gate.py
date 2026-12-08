@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -129,6 +130,26 @@ class FusedParityRunTests(unittest.TestCase):
         self.assertTrue(any("skipped" in e for e in gate.judge("swiglu", g, skipped, 0, {"SwigluBF16"})))
         none = PASSED.replace("test cases: 1 | 1 passed", "test cases: 0 | 0 passed")
         self.assertTrue(any("exactly one passing" in e for e in gate.judge("swiglu", g, none, 0, {"SwigluBF16"})))
+
+    def test_a_build_of_another_compute_h_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, build = Path(tmp) / "src", Path(tmp) / "build"
+            enum = src / "mlx/backend/omarchy/compute.h"
+            enum.parent.mkdir(parents=True)
+            (build / "tests/omarchy").mkdir(parents=True)
+            (build / "CMakeCache.txt").write_text("CMAKE_HOME_DIRECTORY:INTERNAL=%s\n" % src)
+            enum.write_bytes(gate.ENUM_SOURCE.read_bytes())
+            (build / "tests/omarchy/b").write_bytes(b"binary")
+            lines, errors = gate.provenance(build, ["b"])
+            self.assertEqual(errors, [])
+            self.assertTrue(any(line.startswith("b sha256 ") for line in lines), lines)
+            self.assertTrue(lines[0].startswith("harness "), lines)
+            enum.write_text("enum class ComputeKernel : uint16_t {\n  Other,\n};\n")
+            os.utime(build / "tests/omarchy/b", (1, 1))
+            _, errors = gate.provenance(build, ["b", "missing"])
+            self.assertTrue(any("rerun scripts/prepare-mlx.sh and rebuild" in e for e in errors), errors)
+            self.assertTrue(any("missing: not built" in e for e in errors), errors)
+            self.assertTrue(any("b is older than the compute.h" in e for e in errors), errors)
 
 
 if __name__ == "__main__":
