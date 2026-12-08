@@ -2,44 +2,56 @@
   "date": "2026-12-08",
   "device": "Apple M2 Max (G14C B1)",
   "kernel": "7.3.0-6-1-egpu-ARCH",
-  "driver": "Mesa 26.3.0-devel, Borealis",
-  "production_source_commit": "841be36d5d4eed09dc7bce7621124c6668752392",
-  "libmlx_sha256": "a7a482296fab7c28ae353d38efebe9686f67a12f4c0d8d2f9a0d67eb20bf81b1",
+  "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+  "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
+  "production_source_commit": "fd4ecf31fede90b0887f2e8444e30ae3eb2ea63b",
+  "wheel": "mlx_omarchy-0.32.4.dev202612081453+diag.fd4ecf31fede-cp314-cp314-linux_aarch64.whl",
+  "wheel_sha256": "576fea36a6ca0d77ec89331a27203b9863d1f75e0342ab680a4235e26f76e694",
+  "libmlx_sha256": "c4de7c6adca3913e186ff099042cd96aa34cf25156f0d238555b5a4bc7a1a1d0",
   "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
-  "shape_m_n_k": [256, 64, 128],
+  "shapes_m_n_k": [
+    [
+      256,
+      64,
+      128
+    ],
+    [
+      200,
+      64,
+      128
+    ]
+  ],
   "exit_status": 0,
   "test_cases_passed": 1,
-  "assertions_passed": 6,
+  "assertions_passed": 8,
   "dispatched_kernels": [
     "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+    "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM",
     "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM",
+    "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM",
     "SwigluBF16"
   ],
-  "dispatch_counts": {"1244": 1, "733": 2, "421": 1},
-  "timeline_sha256": "0a997f1a17d02aa00bf0b8b194c82012b1085ed28fbe272755511e8d80db02a8",
-  "timeline_events_dropped": 0,
-  "source_sha256": {
-    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "4bd5c388fc85f862f8631b5c3cbfbdbbdc62b61c81c11332f935cbc27484baa5",
-    "overlay/mlx/backend/omarchy/shaders/swiglu.comp": "c5b46c78c02c30ae7a3bf5128866f486545fa11672b373896593abb8aefed374",
-    "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp": "fb29e6cd06638b1ebc91284ec083d410c7419457f46fe2e25865abf40f72f6c3"
+  "dispatch_counts": {
+    "1244": 1,
+    "1245": 1,
+    "733": 2,
+    "842": 2,
+    "421": 2
   },
-  "guard_nonce": "077dc186919564c9f5b7cd45732d5d92",
+  "timeline_sha256": "91e3083dc377e69eb6afd29a20a27a73210a707791340cc11228ddb94c5408c5",
+  "timeline_events_dropped": 0,
+  "timeline_busy_events_dropped": 0,
+  "source_sha256": {
+    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",
+    "overlay/mlx/backend/omarchy/shaders/swiglu.comp": "c5b46c78c02c30ae7a3bf5128866f486545fa11672b373896593abb8aefed374",
+    "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp": "f88c40d28c880041626ac1f03361056be41e388634473573355c42238b75efb8"
+  },
+  "guard_nonce": "62e8230e6df1dd6d6382ce1009efbfc0",
   "foreign_gpu_used": 0,
   "new_gpu_timeouts": 0,
   "fresh_process_device_reopen": {
     "exit_status": 0,
-    "operation": "Reduce int32 arange(1024) on the Apple Vulkan device and synchronize.",
     "expected_sum": 523776,
     "actual_sum": 523776
-  },
-  "validation_temperature_mC": {"peak_cpu_before": 70003, "peak_cpu_after": 82471},
-  "benchmark_reproduction": {
-    "rows": 2048,
-    "mode": "off",
-    "wheel": "0.32.4.dev202612081308+diag.a7a69d9b",
-    "elapsed_ns": [2092962767, 2090026574, 2094029394],
-    "input_sha256": "b8588098db390ef6ddd3e97072ac87c6345982f000cffd9a73c1769b794a1b52",
-    "matches_timing_input_and_16_greedy_ids": true,
-    "used_for_throughput_claim": false
   }
 }
