@@ -1,8 +1,9 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Fused single-pass online block-Hadamard (with optional deterministic
-// Rademacher sign flips) + symmetric-int8 activation quantization
+// Fused single-pass online block-Hadamard (with optional Rademacher sign
+// flips: the built-in deterministic SplitMix32 stream or an explicit sign
+// vector from binding 3) + symmetric-int8 activation quantization
 // (fast::QuantizeInt8Act when hadamard_block > 0).
 //
 // Reads x [rows, K] (bf16, f16, or f32) once into fp32 shared memory, applies
@@ -43,6 +44,12 @@ layout(set = 0, binding = 1, std430) writeonly buffer OutQ {
 layout(set = 0, binding = 2, std430) writeonly buffer OutScale {
   float values[];
 } out_scale;
+// Explicit Rademacher signs (params.flags bit 1): float32, one entry per
+// channel, read at rhs_offset + k. Unused paths still need a valid binding,
+// so the primitive binds a placeholder when no explicit signs are given.
+layout(set = 0, binding = 3, std430) readonly buffer SignsIn {
+  float values[];
+} signs_in;
 
 layout(push_constant) uniform Params {
   uint count;          // total_blocks = rows * (K / B)
@@ -59,7 +66,7 @@ layout(push_constant) uniform Params {
   uint matrix_m;       // rows
   uint matrix_n;       // blocks_per_row = K / B
   uint matrix_k;       // K
-  uint flags;          // bit 0: apply deterministic Rademacher sign flips
+  uint flags;          // bit 0: built-in Rademacher signs; bit 1: explicit signs from binding 3
   float alpha;         // 1.0 / sqrt(float(B))
   float beta;
   uint dims;
@@ -91,6 +98,7 @@ void main() {
   const uint total_blocks = params.count;
   const uint q_word_base = params.output_offset >> 2u;
   const bool use_signs = (params.flags & 1u) != 0u;
+  const bool use_explicit = (params.flags & 2u) != 0u;
   const float inv_sqrt_b = params.alpha;
 
   for (uint bid = gl_WorkGroupID.x; bid < total_blocks; bid += gl_NumWorkGroups.x) {
@@ -101,7 +109,11 @@ void main() {
     // 1. Coalesced single load into fp32 shared memory + optional Rademacher signs.
     for (uint i = tid; i < B; i += 256u) {
       float v = LOAD_IN(in_x.values[elem_base + i]);
-      if (use_signs && rademacher_bit(col_base + i) != 0u) {
+      if (use_explicit) {
+        if (signs_in.values[params.rhs_offset + col_base + i] < 0.0f) {
+          v = -v;
+        }
+      } else if (use_signs && rademacher_bit(col_base + i) != 0u) {
         v = -v;
       }
       s_buf[i] = v;

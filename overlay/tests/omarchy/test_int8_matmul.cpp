@@ -987,3 +987,163 @@ TEST_CASE("quantize_int8_act fused RHT crushes extreme activation outliers in W8
   CHECK(rel_rht < 0.02);
   CHECK(rel_rht * 5.0 < rel_plain);
 }
+
+TEST_CASE("quantize_int8_act explicit signs reproduce built-in signs bit for bit") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  std::mt19937 rng(20261208);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+  struct Case {
+    int rows;
+    int k;
+    int block;
+    int group;
+  };
+  for (const auto& tc : std::vector<Case>{
+           {3, 256, 64, 64},
+           {2, 4096, 4096, 128},
+       }) {
+    std::vector<float> host(static_cast<size_t>(tc.rows) * tc.k);
+    for (auto& v : host) {
+      v = dist(rng);
+    }
+    std::vector<float> signs(tc.k);
+    for (int i = 0; i < tc.k; ++i) {
+      signs[i] = cpu_rademacher_sign(static_cast<uint32_t>(i));
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      auto s = new_stream(Device::gpu);
+      auto x_f32 = array(host.data(), {1, tc.rows, tc.k}, float32);
+      auto x = astype(x_f32, dt, s);
+      auto mx_signs = array(signs.data(), {tc.k}, float32);
+
+      auto built_in = fast::quantize_int8_act(x, tc.group, tc.block, true, s);
+      auto explicit_ = fast::quantize_int8_act(x, tc.group, tc.block, mx_signs, s);
+      built_in[0].eval();
+      built_in[1].eval();
+      explicit_[0].eval();
+      explicit_[1].eval();
+
+      const int8_t* q_ref = built_in[0].data<int8_t>();
+      const float* s_ref = built_in[1].data<float>();
+      const int8_t* q_got = explicit_[0].data<int8_t>();
+      const float* s_got = explicit_[1].data<float>();
+      CHECK(std::memcmp(
+                q_got,
+                q_ref,
+                static_cast<size_t>(tc.rows) * tc.k * sizeof(int8_t)) == 0);
+      CHECK(std::memcmp(
+                s_got,
+                s_ref,
+                static_cast<size_t>(tc.rows) * (tc.k / tc.group) *
+                    sizeof(float)) == 0);
+    }
+  }
+}
+
+TEST_CASE("quantize_int8_act explicit signs match float64 reference") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  std::mt19937 rng(20261209);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  std::uniform_int_distribution<int> sign_flip(0, 1);
+
+  struct Case {
+    int rows;
+    int k;
+    int block;
+    int group;
+  };
+  for (const auto& tc : std::vector<Case>{
+           {4, 256, 64, 64},
+           {2, 4096, 4096, 128},
+           {2, 4096, 4096, 4096},
+       }) {
+    std::vector<float> host(static_cast<size_t>(tc.rows) * tc.k);
+    for (int r = 0; r < tc.rows; ++r) {
+      for (int c = 0; c < tc.k; ++c) {
+        // Row 1 all-zero edge case.
+        host[r * tc.k + c] = (r == 1) ? 0.0f : dist(rng);
+      }
+    }
+    std::vector<float> signs(tc.k);
+    for (int i = 0; i < tc.k; ++i) {
+      signs[i] = sign_flip(rng) == 0 ? -1.0f : 1.0f;
+    }
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      auto s = new_stream(Device::gpu);
+      auto x_f32 = array(host.data(), {1, tc.rows, tc.k}, float32);
+      auto x = astype(x_f32, dt, s);
+      auto x_round = astype(x, float32, s);
+      x_round.eval();
+      const float* xr = x_round.data<float>();
+
+      auto outs = fast::quantize_int8_act(
+          x, tc.group, tc.block, array(signs.data(), {tc.k}, float32), s);
+      REQUIRE(outs.size() == 2);
+      outs[0].eval();
+      outs[1].eval();
+
+      const int8_t* q_got = outs[0].data<int8_t>();
+      const float* s_got = outs[1].data<float>();
+      const int gpr = tc.k / tc.group;
+
+      for (int r = 0; r < tc.rows; ++r) {
+        std::vector<double> ref_row(tc.k);
+        for (int c = 0; c < tc.k; ++c) {
+          ref_row[c] =
+              static_cast<double>(xr[r * tc.k + c]) * double(signs[c]);
+        }
+        for (int b = 0; b < tc.k; b += tc.block) {
+          cpu_wht_inplace(ref_row, b, tc.block);
+        }
+        for (int g = 0; g < gpr; ++g) {
+          double amax = 0.0;
+          for (int i = 0; i < tc.group; ++i) {
+            amax = std::max(amax, std::fabs(ref_row[g * tc.group + i]));
+          }
+          double eff = std::max(amax, 1e-12);
+          double expected_scale = eff / 127.0;
+          double inv_scale = 127.0 / eff;
+          CHECK(
+              std::fabs(static_cast<double>(s_got[r * gpr + g]) - expected_scale) <=
+              1e-4 * std::max(1.0, expected_scale));
+          for (int i = 0; i < tc.group; ++i) {
+            double v = ref_row[g * tc.group + i] * inv_scale;
+            int expected_q = static_cast<int>(
+                std::clamp(std::nearbyint(v), -127.0, 127.0));
+            int got_q = static_cast<int>(q_got[r * tc.k + g * tc.group + i]);
+            CHECK(std::abs(got_q - expected_q) <= 1);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("quantize_int8_act explicit signs reject bad shapes and dtypes") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  auto s = new_stream(Device::gpu);
+  auto x = array(std::vector<float>(256, 1.0f).data(), {256}, float32);
+  auto signs_ok = array(std::vector<float>(256, 1.0f).data(), {256}, float32);
+
+  // Wrong length.
+  auto short_signs = slice(signs_ok, {0}, {128}, s);
+  CHECK_THROWS_AS(fast::quantize_int8_act(x, 64, 64, short_signs, s), std::invalid_argument);
+  // 2D signs.
+  auto wide = reshape(signs_ok, {2, 128}, s);
+  CHECK_THROWS_AS(fast::quantize_int8_act(x, 64, 64, wide, s), std::invalid_argument);
+  // Bad dtype.
+  auto int32_signs = astype(signs_ok, int32, s);
+  CHECK_THROWS_AS(fast::quantize_int8_act(x, 64, 64, int32_signs, s), std::invalid_argument);
+  // Explicit signs require hadamard_block > 0.
+  CHECK_THROWS_AS(fast::quantize_int8_act(x, 64, 0, signs_ok, s), std::invalid_argument);
+  // int8 signs are accepted.
+  auto int8_signs = astype(array(std::vector<float>(256, -1.0f).data(), {256}, float32), int8, s);
+  CHECK_NOTHROW(fast::quantize_int8_act(x, 64, 64, int8_signs, s));
+}

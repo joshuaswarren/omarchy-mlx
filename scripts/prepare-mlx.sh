@@ -176,6 +176,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # fast::GatherInt8Matmul) paired with Int8MatmulF32CoopDirectOp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-w8a8-prefill.patch"
+# Explicit Rademacher sign vector for fast::QuantizeInt8Act (match any
+# published random-Hadamard rotation exactly; new RHT shader binding 3).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-int8-rht-explicit-signs.patch"
 # Bonsai 1-bit / 2-bit affine decode kernels
 # (fast::BonsaiQ1AffineQmv, fast::BonsaiQmvWide, fast::BonsaiQ1Dequantize):
 # omarchy-native Vulkan equivalents of oMLX custom_kernels/bonsai. The
