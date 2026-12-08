@@ -9027,12 +9027,14 @@ def mlx_vulkan_backend(gm: torch.fx.GraphModule, example_inputs):
 # node maps to mx.fast.scaled_dot_product_attention; GEMM/sdpa inputs run bf16
 # while the residual/elementwise spine stays fp32 -> ids match CPU fp32.
 #
-# bf16 is the right default on Apple/Honeykrisp (measured ~2x decode on
-# Qwen3-0.6B) but not on Intel ANV: there fp32 GEMM is faster (7.5 vs 6.9
-# tok/s, B60) AND bf16 activation casts flip ids - a 0.024-margin top-2 tie
-# at decode step 5 resolved to the wrong index (PT-D5 bisect, greedy ids vs
-# CPU diverge at token 5 under bf16, 32/32 match under fp32). Default fp32 on
-# Intel parts; MV_DT=bf16|fp32 forces either arm.
+# fp32 is the safe default on every vendor except Apple/Honeykrisp, where
+# bf16 decode measured ~2x on Qwen3-0.6B. Everywhere else the bf16
+# activation casts measurably lose correctness: PT-D5 bisect on B60
+# (Intel ANV) - a 0.024-margin top-2 tie at decode step 5 resolved to the
+# wrong index under bf16, 32/32 greedy ids match under fp32 - and
+# CloudRift Wave-1 on RTX 5090, where the bf16 default produced
+# max_abs_err 1.42 vs the fp64 oracle on an fp32 gemv (err 0.0005 under
+# MV_DT=fp32). MV_DT=bf16|fp32 forces either arm.
 
 def _default_dt():
     v = os.environ.get("MV_DT")
@@ -9040,11 +9042,12 @@ def _default_dt():
         return {"bf16": mx.bfloat16, "fp32": mx.float32}[v]
     try:
         info = mx.device_info()
-        if info.get("vendor_id") == 0x8086 or "intel" in str(info.get("driver", "")).lower():
-            return mx.float32
+        drv = str(info.get("driver", "")).lower()
+        if "honeykrisp" in drv or "borealis" in drv or info.get("vendor_id") == 0x106B:
+            return mx.bfloat16
     except Exception:
         pass
-    return mx.bfloat16
+    return mx.float32
 
 _DT = _default_dt()
 
