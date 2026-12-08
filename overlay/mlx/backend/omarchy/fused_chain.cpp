@@ -992,6 +992,19 @@ struct SdpaOnlineRopePlan {
       State::pending};
 };
 
+// fast::InklingRelLogitsMask folded into the one-token single-ms decode SDPA
+// (MLX_OMARCHY_SDPA_REL_MASK). The mask node skips while the plan is pending;
+// the SDPA computes the bias in-kernel, or replays the mask from the
+// primitive and inputs captured at plan time before any other route reads it.
+struct SdpaRelMaskPlan {
+  array mask;
+  std::shared_ptr<Primitive> mask_prim;
+  std::vector<array> mask_inputs;
+  SdpaRelMask ctx;
+  bool skipped{false};
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 struct GdnInProjBaFold {
   enum class State : uint8_t { pending, done, failed };
   GdnInProjBaPlan plan;
@@ -1311,6 +1324,10 @@ struct EagerFusionState {
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_skip_roles;
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_su_roles;
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_roles;
+  std::vector<SdpaRelMaskPlan> sdpa_rel_mask_plans;
+  // sdpa out id -> plan; mask id -> plan
+  std::unordered_map<std::uintptr_t, size_t> sdpa_rel_mask_roles;
+  std::unordered_map<std::uintptr_t, size_t> sdpa_rel_mask_skip_roles;
   TapeIndex<size_t> dense_gemv_roles;
   std::vector<DenseGemvGroup> dense_gemv_groups;
   TapeIndex<size_t> slice_update_roles;
@@ -1472,8 +1489,22 @@ struct EagerFusionState {
     sdpa_online_rope_skip_roles.clear();
     sdpa_online_rope_su_roles.clear();
     sdpa_online_rope_roles.clear();
+    sdpa_rel_mask_plans.clear();
+    sdpa_rel_mask_roles.clear();
+    sdpa_rel_mask_skip_roles.clear();
   }
 };
+
+static void add_sdpa_rel_mask_plan(
+    EagerFusionState& state,
+    const array& sdpa,
+    const array& mask) {
+  const size_t idx = state.sdpa_rel_mask_plans.size();
+  state.sdpa_rel_mask_plans.push_back(
+      SdpaRelMaskPlan{mask, mask.primitive_ptr(), mask.inputs()});
+  state.sdpa_rel_mask_roles.emplace(sdpa.id(), idx);
+  state.sdpa_rel_mask_skip_roles.emplace(mask.id(), idx);
+}
 
 thread_local EagerFusionState* eager_state = nullptr;
 thread_local double eager_dispatch_us = 0.0;
@@ -2068,6 +2099,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM"));
   mix_env(std::getenv("MLX_OMARCHY_ROPE_EPI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_REL_MASK"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ADD_NORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_FOLD"));
@@ -2175,9 +2207,10 @@ FoldPlanKey compute_fold_plan_key_impl(
         ti != nullptr && *ti == typeid(fast::InklingRelLogitsMask) &&
         node.ndim() == 4) {
       // Inkling relative-attention logits [B, H, q, keys]: the key axis
-      // grows by +1 per decode token like the KV slice above, and no
-      // planner pass reads this node, so the key would otherwise miss on
-      // every decode step past the longest earlier generation.
+      // grows by +1 per decode token like the KV slice above. The one pass
+      // that reads this node (the SDPA rel-mask fold) plans it at every key
+      // count, so the key would otherwise miss on every decode step past the
+      // longest earlier generation for no gain.
       masked_kv_axis = 3;
     }
     h.mix(
@@ -2696,6 +2729,8 @@ struct FoldPlanTemplate {
   std::vector<NormGatedTmpl> norm_gated_folds;
   std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
   std::vector<GdnEagerConvTmpl> gdn_conv_folds;
+  // (sdpa, mask) tape positions of each SDPA rel-mask fold.
+  std::vector<std::array<uint32_t, 2>> sdpa_rel_mask_folds;
 };
 
 struct FoldPlanCacheEntry {
@@ -3840,6 +3875,17 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         std::move(post_indices)});
   }
 
+  // SDPA rel-mask folds.
+  tmpl.sdpa_rel_mask_folds.reserve(state.sdpa_rel_mask_plans.size());
+  for (const auto& [sdpa_id, pi] : state.sdpa_rel_mask_roles) {
+    auto s_idx = find_tape_pos(sdpa_id, id_map);
+    auto m_idx = find_tape_pos(state.sdpa_rel_mask_plans[pi].mask.id(), id_map);
+    if (!s_idx || !m_idx) {
+      return std::nullopt;
+    }
+    tmpl.sdpa_rel_mask_folds.push_back({*s_idx, *m_idx});
+  }
+
 
   return tmpl;
 }
@@ -4851,6 +4897,15 @@ bool instantiate_fold_plan(
         std::move(pre_replay),
         std::move(post_skips),
         GdnEagerConvFold::State::pending});
+  }
+
+  // SDPA rel-mask folds (revalidate that the mask is still private).
+  for (const auto& f : tmpl.sdpa_rel_mask_folds) {
+    const array& mask = tape[f[1]];
+    if (!rope_norm_fold_node_private(mask, 1)) {
+      return false;
+    }
+    add_sdpa_rel_mask_plan(state, tape[f[0]], mask);
   }
 
 
@@ -11118,6 +11173,43 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // fast::InklingRelLogitsMask -> one-token single-ms SDPA fold
+  // (MLX_OMARCHY_SDPA_REL_MASK=0 disables). Planned for every key count: the
+  // plan cache key ignores the mask's key axis, and the SDPA replays the mask
+  // on every route but single-ms. Runs last, so the plan's handles cannot
+  // fail another pass's privacy check.
+  if (sdpa_rel_mask_enabled()) {
+    for (const array& sdpa : tape) {
+      if (!is_op(&sdpa, typeid(fast::ScaledDotProductAttention)) ||
+          !sdpa.siblings().empty() || sdpa.dtype() != bfloat16 ||
+          sdpa.ndim() != 4 || sdpa.shape(0) != 1 || sdpa.shape(2) != 1 ||
+          sdpa.shape(3) != 128 || sdpa.inputs().size() < 4) {
+        continue;
+      }
+      const array* mask = lookup(sdpa.inputs()[3]);
+      if (mask == nullptr || !is_op(mask, typeid(fast::InklingRelLogitsMask)) ||
+          uses[mask->id()] != 1 || claimed.count(mask->id()) ||
+          !rope_norm_fold_node_private(*mask, 1) ||
+          mask->primitive().stream() != sdpa.primitive().stream() ||
+          mask->dtype() != bfloat16 || mask->ndim() != 4 ||
+          mask->shape(1) != sdpa.shape(1) || mask->shape(2) != 1 ||
+          mask->inputs().size() != 2) {
+        continue;
+      }
+      // The kernel keeps one head's relative states (Dr <= 32) in shared
+      // memory.
+      const array& rel = mask->inputs()[0];
+      const array& proj = mask->inputs()[1];
+      if (rel.dtype() != bfloat16 || rel.ndim() != 3 || rel.shape(0) != 1 ||
+          rel.shape(1) != sdpa.shape(1) || rel.shape(2) < 1 ||
+          rel.shape(2) > 32 || proj.dtype() != bfloat16 || proj.ndim() != 2 ||
+          proj.shape(0) != rel.shape(2)) {
+        continue;
+      }
+      add_sdpa_rel_mask_plan(*state, sdpa, *mask);
+      claimed.put_if_absent(mask->id(), 1);
+    }
+  }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
@@ -11839,6 +11931,76 @@ void abort_sdpa_online_rope(const array& out, const Stream& stream) {
     eager_state->slice_update_pairs[plan.pair_index].state =
         SliceUpdatePair::State::done;
   }
+}
+
+bool sdpa_rel_mask_enabled() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_REL_MASK");
+  if (v != nullptr && *v != '\0') {
+    return !(v[0] == '0' && v[1] == '\0');
+  }
+  return true;
+}
+
+const SdpaRelMask* find_sdpa_rel_mask(const array& out) {
+  if (!eager_state) {
+    return nullptr;
+  }
+  auto it = eager_state->sdpa_rel_mask_roles.find(out.id());
+  if (it == eager_state->sdpa_rel_mask_roles.end()) {
+    return nullptr;
+  }
+  auto& plan = eager_state->sdpa_rel_mask_plans[it->second];
+  if (plan.state != SdpaRelMaskPlan::State::pending || !plan.skipped ||
+      plan.mask.data_shared_ptr() != nullptr) {
+    return nullptr;
+  }
+  const auto& p =
+      static_cast<const fast::InklingRelLogitsMask&>(*plan.mask_prim);
+  plan.ctx = SdpaRelMask{
+      &plan.mask_inputs[0],
+      &plan.mask_inputs[1],
+      p.q_start(),
+      p.key_end(),
+      p.rot_idx(),
+      p.num_keys(),
+      p.sliding_window(),
+      p.is_rotating()};
+  return &plan.ctx;
+}
+
+void commit_sdpa_rel_mask(const array& out) {
+  if (!eager_state) {
+    return;
+  }
+  auto it = eager_state->sdpa_rel_mask_roles.find(out.id());
+  if (it != eager_state->sdpa_rel_mask_roles.end()) {
+    eager_state->sdpa_rel_mask_plans[it->second].state =
+        SdpaRelMaskPlan::State::done;
+  }
+}
+
+void replay_sdpa_rel_mask(const array& out, const Stream& stream) {
+  if (!eager_state) {
+    return;
+  }
+  auto it = eager_state->sdpa_rel_mask_roles.find(out.id());
+  if (it == eager_state->sdpa_rel_mask_roles.end()) {
+    return;
+  }
+  auto& plan = eager_state->sdpa_rel_mask_plans[it->second];
+  if (plan.state != SdpaRelMaskPlan::State::pending) {
+    return;
+  }
+  plan.state = SdpaRelMaskPlan::State::failed;
+  if (!plan.skipped || plan.mask.data_shared_ptr() != nullptr) {
+    return;
+  }
+  auto& encoder = get_command_encoder(stream);
+  for (const auto& in : plan.mask_inputs) {
+    encoder.add_temporary(in);
+  }
+  std::vector<array> outs{plan.mask};
+  plan.mask_prim->eval_gpu(plan.mask_inputs, outs);
 }
 
 KvDirectWindow* find_rope_kv_redirect(const array& out) {
@@ -14027,6 +14189,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     // can still fire.
     return eager_state->rope_norms[*skip].state !=
         RopeNormFold::State::failed;
+  }
+  if (auto rm = eager_state->sdpa_rel_mask_skip_roles.find(node.id());
+      rm != eager_state->sdpa_rel_mask_skip_roles.end()) {
+    // The SDPA computes this mask in-kernel or replays it before any route
+    // reads it, so the node does not dispatch while the fold is pending.
+    auto& plan = eager_state->sdpa_rel_mask_plans[rm->second];
+    if (plan.state == SdpaRelMaskPlan::State::pending) {
+      plan.skipped = true;
+      return true;
+    }
   }
   if (auto sr_skip = eager_state->sdpa_online_rope_skip_roles.find(node.id());
       sr_skip != eager_state->sdpa_online_rope_skip_roles.end()) {

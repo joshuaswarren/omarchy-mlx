@@ -5444,6 +5444,143 @@ TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and r
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+// Inkling decode: the relative-logit mask that feeds a one-token SDPA is
+// computed inside the single-ms kernel (MLX_OMARCHY_SDPA_REL_MASK), so the
+// mask dispatch goes away. Covers the plain and out-gated kernels, a rotated
+// cache, a sliding window, a query start before the last key, two key blocks
+// and a Dr the 2D mask kernel declines. Past 256 keys, with single-ms off and
+// with a second handle on the mask, the mask dispatches as before.
+TEST_CASE("sdpa rel-mask fold is bit-exact and drops the mask dispatch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kFeatures = VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool ms_ready = caps.subgroup_size == 32u &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 16640u &&
+      (caps.subgroup_operations & kFeatures) == kFeatures &&
+      omarchy::device(0).compute().binding_limit() >= 8u;
+  const int H = 6;
+  const int KVH = 2;
+  const int D = 128;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  auto normal_bf16 = [&](const Shape& shape) {
+    return astype(
+        random::normal(shape, float32, std::nullopt, stream), bfloat16, stream);
+  };
+  array sinks = normal_bf16({H});
+  array gate = normal_bf16({1, 1, H, D});
+  struct Case {
+    int k_len;
+    int dr;
+    int r;
+    int q_back; // q_start = key_end - q_back
+    int key_end;
+    int rot_idx;
+    int window;
+    bool rotating;
+    bool outgate;
+    bool folds;
+  };
+  const Case cases[] = {
+      {40, 16, 24, 1, 40, 0, 0, false, false, true},
+      {40, 16, 24, 1, 40, 0, 0, false, true, true},
+      {64, 16, 48, 1, 150, 23, 64, true, false, true},
+      {200, 8, 200, 1, 200, 0, 150, false, true, true},
+      {33, 6, 40, 4, 33, 0, 0, false, false, true},
+      {300, 16, 64, 1, 300, 0, 0, false, false, false},
+  };
+  struct Inputs {
+    array q, k, v, rel, proj;
+  };
+  // hold_mask keeps a second handle on the mask, which makes it non-private.
+  auto run = [&](const Case& c, const Inputs& in, bool hold_mask) {
+    std::optional<array> held;
+    array attn = [&] {
+      array mask = fast::inkling_rel_logits_mask(
+          in.rel, in.proj, c.key_end - c.q_back, c.key_end, c.rot_idx, c.k_len,
+          c.window, c.rotating, stream);
+      if (hold_mask) {
+        held = mask;
+      }
+      return fast::scaled_dot_product_attention(
+          in.q, in.k, in.v, scale, "", mask, sinks, false, stream);
+    }();
+    array result = c.outgate
+        ? fast::inkling_gated_mul(transpose(attn, {0, 2, 1, 3}, stream), gate, stream)
+        : attn;
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({result});
+    sync_stream(stream);
+    uint64_t launched = counters().vk_compute_dispatches.load() - before;
+    int64_t last_k = counters().last_dispatched_kernel.load();
+    return std::make_tuple(result, launched, last_k);
+  };
+  auto make_inputs = [&](const Case& c) {
+    Inputs in{
+        normal_bf16({1, H, 1, D}),
+        normal_bf16({1, KVH, c.k_len, D}),
+        normal_bf16({1, KVH, c.k_len, D}),
+        normal_bf16({1, H, c.dr}),
+        normal_bf16({c.dr, c.r})};
+    eval({in.q, in.k, in.v, in.rel, in.proj, sinks, gate});
+    return in;
+  };
+  for (const Case& c : cases) {
+    INFO("k_len=" << c.k_len << " dr=" << c.dr << " outgate=" << c.outgate);
+    const Inputs in = make_inputs(c);
+    setenv("MLX_OMARCHY_SDPA_OUTGATE", c.outgate ? "1" : "0", 1);
+    setenv("MLX_OMARCHY_SDPA_REL_MASK", "0", 1);
+    auto [base, n_base, lk_base] = run(c, in, false);
+    setenv("MLX_OMARCHY_SDPA_REL_MASK", "1", 1);
+    auto [fold, n_fold, lk_fold] = run(c, in, false);
+    expect_bit_exact(base, fold, stream);
+    if (ms_ready) {
+      CHECK_EQ(n_fold + (c.folds ? 1u : 0u), n_base);
+      if (c.folds) {
+        CHECK_EQ(
+            lk_fold,
+            static_cast<int64_t>(
+                c.outgate
+                    ? omarchy::ComputeKernel::SdpaDecodeSingleMsOutgateRelFoldBF16Hd128
+                    : omarchy::ComputeKernel::SdpaDecodeSingleMsRelFoldBF16Hd128));
+      }
+    }
+    (void)lk_base;
+  }
+  // The planned mask replays when single-ms is off, and a second handle on
+  // the mask keeps it out of the plan.
+  const Case& c0 = cases[0];
+  const Inputs in0 = make_inputs(c0);
+  setenv("MLX_OMARCHY_SDPA_OUTGATE", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_REL_MASK", "0", 1);
+  auto [ref, n_ref, lk_ref] = run(c0, in0, false);
+  setenv("MLX_OMARCHY_SDPA_REL_MASK", "1", 1);
+  auto [kept, n_kept, lk_kept] = run(c0, in0, true);
+  expect_bit_exact(ref, kept, stream);
+  CHECK_EQ(n_kept, n_ref);
+  setenv("MLX_OMARCHY_SDPA_SINGLE_MS", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_REL_MASK", "0", 1);
+  auto [ref_ms, n_ref_ms, lk_ref_ms] = run(c0, in0, false);
+  setenv("MLX_OMARCHY_SDPA_REL_MASK", "1", 1);
+  auto [replayed, n_replayed, lk_replayed] = run(c0, in0, false);
+  expect_bit_exact(ref_ms, replayed, stream);
+  CHECK_EQ(n_replayed, n_ref_ms);
+  (void)lk_ref;
+  (void)lk_kept;
+  (void)lk_ref_ms;
+  (void)lk_replayed;
+  unsetenv("MLX_OMARCHY_SDPA_SINGLE_MS");
+  unsetenv("MLX_OMARCHY_SDPA_REL_MASK");
+  unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+}
+
 TEST_CASE("prologue fold accepts uint32 token ids bit-exact and collapses 4 dispatches to 1") {
   if (!compute_available()) {
     return;

@@ -64,6 +64,14 @@
         "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
       ]
     },
+    "sdpa-rel-mask-fold": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "sdpa rel-mask fold is bit-exact and drops the mask dispatch",
+      "kernels": [
+        "SdpaDecodeSingleMsRelFoldBF16Hd128",
+        "SdpaDecodeSingleMsOutgateRelFoldBF16Hd128"
+      ]
+    },
     "gemv-rope-epi-token4": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope-epi token4 tail is bit-exact across rows and heads",

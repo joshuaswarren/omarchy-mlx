@@ -27104,6 +27104,16 @@ void ScaledDotProductAttention::eval_gpu(
     out.set_data(allocate_omarchy(out.nbytes()));
     return;
   }
+  // A planned Inkling rel-mask fold skipped the mask node on the tape. Only
+  // the one-token single-ms route computes the mask in-kernel; every other
+  // route replays the mask first, before it reads inputs[3].
+  const omarchy::SdpaRelMask* rel_mask = omarchy::find_sdpa_rel_mask(out);
+  auto settle_rel_mask = [&]() {
+    if (rel_mask != nullptr) {
+      omarchy::replay_sdpa_rel_mask(out, s);
+      rel_mask = nullptr;
+    }
+  };
 
   // Lazy bool -> additive mask converter used only when a call with a boolean
   // mask falls through to routes that consume floating-point additive masks.
@@ -28191,6 +28201,34 @@ void ScaledDotProductAttention::eval_gpu(
             decode_caps.max_compute_work_group_invocations >= 128u &&
             decode_caps.max_compute_work_group_size[0] >= 128u &&
             encoder.device().compute().binding_limit() >= 6;
+        // Inkling rel-mask fold: the kernel reads the relative states and the
+        // projection instead of a mask buffer; Dr and rot_idx ride the flag
+        // bits, q_start rides beta.
+        const bool rel_fold = rel_mask != nullptr && single_ms_wanted &&
+            q_len == 1 && mask_arr == &inputs.at(3) &&
+            encoder.device().compute().binding_limit() >= 8u &&
+            rel_mask->num_keys == k_len && rel_mask->rot_idx >= 0 &&
+            rel_mask->rot_idx < 65536 && rel_mask->rel->shape(1) == heads &&
+            rel_mask->rel->data_shared_ptr() != nullptr &&
+            rel_mask->proj->data_shared_ptr() != nullptr &&
+            rel_mask->rel->flags().row_contiguous &&
+            rel_mask->proj->flags().row_contiguous;
+        if (!rel_fold) {
+          settle_rel_mask();
+        }
+        auto set_rel_mask_params = [&](omarchy::ComputeParams& p) {
+          const array& rs = *rel_mask->rel;
+          const array& pr = *rel_mask->proj;
+          p.aux_size = checked_item_offset(rs, rs.size(), tag, out);
+          p.shape[3] = checked_item_offset(pr, pr.size(), tag, out);
+          p.in_strides[0] = checked_u32(pr.shape(1), tag, out);
+          p.out_strides[1] = static_cast<uint32_t>(rel_mask->window);
+          p.operation = static_cast<uint32_t>(rel_mask->key_end);
+          p.beta = std::bit_cast<float>(rel_mask->q_start);
+          p.flags |= (rel_mask->rotating ? 8u : 0u) |
+              (static_cast<uint32_t>(rs.shape(2)) << 8u) |
+              (static_cast<uint32_t>(rel_mask->rot_idx) << 16u);
+        };
         if (single_ms_wanted) {
           const auto& decode_hw = encoder.device().hardware_capabilities();
           omarchy::capsim::require_backed(
@@ -28239,7 +28277,9 @@ void ScaledDotProductAttention::eval_gpu(
               sp.flags = (mask_arr != nullptr ? 1u : 0u) |
                   (sinks_arr != nullptr ? 2u : 0u) |
                   (og->gatedmul_tail ? 4u : 0u);
-              if (mask_arr != nullptr) {
+              if (rel_fold) {
+                set_rel_mask_params(sp);
+              } else if (mask_arr != nullptr) {
                 sp.aux_size = checked_u32(mask_arr->offset() / 2, tag, out);
                 sp.shape[3] = mask_arr->shape(1) == 1
                     ? 0u
@@ -28259,6 +28299,30 @@ void ScaledDotProductAttention::eval_gpu(
                 sp.reduce_size = sinks_2d
                     ? checked_u32(sinks_arr->strides()[0], tag, out)
                     : 0u;
+              }
+              if (rel_fold) {
+                encoder.add_temporary(*rel_mask->rel);
+                encoder.add_temporary(*rel_mask->proj);
+                std::array<omarchy::ComputeBinding, 8> rb{
+                    binding(q),
+                    binding(k),
+                    binding(v),
+                    binding(tail_out),
+                    binding(*rel_mask->rel),
+                    sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
+                    binding(*og->gate),
+                    binding(*rel_mask->proj)};
+                encoder.dispatch_compute(
+                    omarchy::ComputeKernel::
+                        SdpaDecodeSingleMsOutgateRelFoldBF16Hd128,
+                    rb,
+                    sp,
+                    checked_u32(heads, tag, out),
+                    checked_u32(q_len, tag, out),
+                    1u);
+                omarchy::commit_sdpa_rel_mask(out);
+                omarchy::commit_sdpa_outgate(out);
+                return;
               }
               std::array<omarchy::ComputeBinding, 7> sb{
                   binding(q),
@@ -28302,7 +28366,9 @@ void ScaledDotProductAttention::eval_gpu(
           sp.out_strides[3] = checked_u32(heads / kv_heads, tag, out);
           sp.flags = (mask_arr != nullptr ? 1u : 0u) |
               (sinks_arr != nullptr ? 2u : 0u);
-          if (mask_arr != nullptr) {
+          if (rel_fold) {
+            set_rel_mask_params(sp);
+          } else if (mask_arr != nullptr) {
             sp.aux_size = checked_u32(mask_arr->offset() / 2, tag, out);
             sp.shape[3] = mask_arr->shape(1) == 1
                 ? 0u
@@ -28320,6 +28386,27 @@ void ScaledDotProductAttention::eval_gpu(
             sp.reduce_size = sinks_2d
                 ? checked_u32(sinks_arr->strides()[0], tag, out)
                 : 0u;
+          }
+          if (rel_fold) {
+            encoder.add_temporary(*rel_mask->rel);
+            encoder.add_temporary(*rel_mask->proj);
+            std::array<omarchy::ComputeBinding, 7> rb{
+                binding(q),
+                binding(k),
+                binding(v),
+                binding(out),
+                binding(*rel_mask->rel),
+                sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
+                binding(*rel_mask->proj)};
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::SdpaDecodeSingleMsRelFoldBF16Hd128,
+                rb,
+                sp,
+                checked_u32(heads, tag, out),
+                checked_u32(q_len, tag, out),
+                1u);
+            omarchy::commit_sdpa_rel_mask(out);
+            return;
           }
           std::array<omarchy::ComputeBinding, 6> sb{
               binding(q),
@@ -28525,6 +28612,7 @@ void ScaledDotProductAttention::eval_gpu(
       }
     }
   }
+  settle_rel_mask();
   // Split-K decode route (bf16, head width 128 or 256, one query token, batch 1): pass 1 per (key-value head, block of 128 keys) for the
   // query heads that share the key-value head, pass 2 per query head (sdpa_decode_split_p1.comp, sdpa_decode_split_p2.comp). The
   // fused kernel above is one 256-thread workgroup per query head, a serial chain at decode lengths; this route spreads the keys over
