@@ -25,7 +25,7 @@ diff -r a/mlx/fast.cpp b/mlx/fast.cpp
 +  if (hadamard_block == 0 && (hadamard_signs || signs != nullptr)) {
      throw std::invalid_argument(
 -        "[quantize_int8_act] hadamard_signs requires hadamard_block > 0.");
-+        "[quantize_int8_act] explicit signs require hadamard_block > 0.");
++        "[quantize_int8_act] hadamard_signs or signs require hadamard_block > 0.");
    }
    if (hadamard_block > 0) {
      bool is_pow2 = (hadamard_block & (hadamard_block - 1)) == 0;
@@ -33,7 +33,7 @@ diff -r a/mlx/fast.cpp b/mlx/fast.cpp
            "dividing K and divisible by group.");
      }
    }
-+  array signs_f32;
++  std::optional<array> signs_f32;
 +  if (signs != nullptr) {
 +    if (signs->ndim() != 1 || signs->size() != static_cast<size_t>(k)) {
 +      throw std::invalid_argument(
@@ -65,7 +65,7 @@ diff -r a/mlx/fast.cpp b/mlx/fast.cpp
    bool routed = !QuantizeInt8Act::use_fallback(s);
    std::vector<array> inputs{x};
 +  if (signs != nullptr) {
-+    inputs.push_back(std::move(signs_f32));
++    inputs.push_back(std::move(*signs_f32));
 +  }
    if (!routed) {
      return fallback(inputs);
