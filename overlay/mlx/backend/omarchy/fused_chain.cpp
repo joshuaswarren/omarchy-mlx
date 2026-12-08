@@ -4217,9 +4217,13 @@ bool instantiate_fold_plan(
     for (size_t gi = 0; gi < ft.pre_idx.size() && ok; ++gi) {
       const array& pre = tape[ft.pre_idx[gi]];
       const array& post = tape[ft.post_idx[gi]];
+      const bool post_norm =
+          is_op(&post, typeid(fast::InklingMessageGatePostNorm));
       if (!is_op(&pre, typeid(fast::InklingMessageGatePreDown)) ||
-          !is_op(&post, typeid(fast::InklingMessageGatePost)) ||
-          pre.inputs().size() != 3 || post.inputs().size() != 5 ||
+          (!is_op(&post, typeid(fast::InklingMessageGatePost)) &&
+           !post_norm) ||
+          pre.inputs().size() != 3 ||
+          post.inputs().size() != (post_norm ? 6 : 5) ||
           static_cast<const fast::InklingMessageGatePreDown&>(
               pre.primitive())
                   .eps() != ft.eps ||
@@ -4316,30 +4320,43 @@ bool instantiate_fold_plan(
     if (!ok) {
       continue;
     }
-    // Norms: RmsNormCast nodes with the shared eps, bound back to
-    // their serialized post gate.
+    // Norms: RmsNormCast nodes (split path) or the gate's own
+    // InklingMessageGatePostNorm (fused path), bound back to their
+    // serialized post gate.
     for (size_t ni = 0; ni < ft.norm_idx.size() && ok; ++ni) {
       const array& node = tape[ft.norm_idx[ni]];
-      if (!is_op(&node, typeid(fast::InklingRmsNormCast)) ||
-          node.inputs().empty() ||
-          static_cast<const fast::InklingRmsNormCast&>(
-              node.primitive())
-                  .eps() != ft.eps) {
-        ok = false;
-        break;
-      }
       const int post = ft.norm_post[ni];
-      if (post < 0 ||
-          post >= static_cast<int>(plan.gates.size()) ||
-          node.inputs()[0].id() != plan.gates[post].post.id() ||
+      if (post < 0 || post >= static_cast<int>(plan.gates.size()) ||
           plan.gates[post].norm != static_cast<int>(ni)) {
         ok = false;
         break;
       }
       InklingEpiloguePlan::Norm n(node, post);
-      n.has_w = node.inputs().size() == 2;
-      if (n.has_w) {
-        n.w = node.inputs()[1];
+      if (is_op(&node, typeid(fast::InklingMessageGatePostNorm))) {
+        if (node.inputs().size() != 6 ||
+            static_cast<const fast::InklingMessageGatePostNorm&>(
+                node.primitive())
+                    .eps() != ft.eps ||
+            node.id() != plan.gates[post].post.id()) {
+          ok = false;
+          break;
+        }
+        n.has_w = true;
+        n.w = node.inputs()[5];
+      } else {
+        if (!is_op(&node, typeid(fast::InklingRmsNormCast)) ||
+            node.inputs().empty() ||
+            static_cast<const fast::InklingRmsNormCast&>(
+                node.primitive())
+                    .eps() != ft.eps ||
+            node.inputs()[0].id() != plan.gates[post].post.id()) {
+          ok = false;
+          break;
+        }
+        n.has_w = node.inputs().size() == 2;
+        if (n.has_w) {
+          n.w = node.inputs()[1];
+        }
       }
       n.eps = ft.eps;
       plan.norms.push_back(std::move(n));
@@ -8178,6 +8195,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (is_op(&n, typeid(fast::InklingMessageGatePost)) &&
           n.inputs().size() == 5) {
         ep_post_by_states.emplace(n.inputs()[0].id(), &n);
+      } else if (is_op(&n, typeid(fast::InklingMessageGatePostNorm)) &&
+                 n.inputs().size() == 6) {
+        // The fused post+norm form the model emits when the layernorm
+        // weight is bf16: post intermediate stays scratch, the node's
+        // real output is the norm stage's write.
+        ep_post_by_states.emplace(n.inputs()[0].id(), &n);
       } else if (is_op(&n, typeid(fast::InklingRmsNormCast)) &&
                  !n.inputs().empty()) {
         ep_norm_by_src.emplace(n.inputs()[0].id(), &n);
@@ -8245,6 +8268,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       const array* pre{nullptr};
       const array* post{nullptr};
       const array* norm{nullptr};
+      bool norm_fused{false};
       EpRow h, m;
       float eps{0.f};
       int D{0};
@@ -8286,8 +8310,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       const array* post = post_it == ep_post_by_states.end()
           ? nullptr
           : post_it->second;
+      const bool norm_fused = post != nullptr &&
+          is_op(post, typeid(fast::InklingMessageGatePostNorm));
       if (post == nullptr || claimed.count(post->id()) ||
-          post->dtype() != float32 ||
           post->size() != static_cast<size_t>(ep_D) ||
           post->inputs()[1].dtype() != float32 ||
           post->inputs()[1].ndim() != 2 ||
@@ -8302,9 +8327,30 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           post->primitive().stream() != pre.primitive().stream()) {
         continue;
       }
+      if (norm_fused) {
+        // states, wf, wm, h, msg, ln_w -> normed bf16 [D]: the
+        // layernorm weight is the sixth input and the node carries the
+        // norm's eps, which the single-eps shader requires to equal the
+        // gate's.
+        if (post->dtype() != bfloat16 ||
+            post->inputs()[5].dtype() != bfloat16 ||
+            post->inputs()[5].ndim() != 1 ||
+            post->inputs()[5].shape(0) != ep_D ||
+            !post->inputs()[5].flags().row_contiguous ||
+            static_cast<const fast::InklingMessageGatePostNorm&>(
+                post->primitive())
+                    .eps() != ep_eps) {
+          continue;
+        }
+      } else if (
+          post->dtype() != float32 ||
+          post->inputs()[1].dtype() != float32) {
+        continue;
+      }
       EpCand cand;
       cand.pre = &pre;
       cand.post = post;
+      cand.norm_fused = norm_fused;
       cand.eps = ep_eps;
       cand.D = ep_D;
       cand.h = ep_trace(pre.inputs()[0]);
@@ -8318,23 +8364,27 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       // A norm on this post joins only when it shares the gate's eps:
       // the shader applies one eps across the PreDown dual-norm and
-      // every RmsNormCast stage.
-      auto norm_it = ep_norm_by_src.find(post->id());
-      if (norm_it != ep_norm_by_src.end()) {
-        const array* norm = norm_it->second;
-        const auto& np =
-            static_cast<const fast::InklingRmsNormCast&>(
-                norm->primitive());
-        if (!claimed.count(norm->id()) && norm->dtype() == bfloat16 &&
-            norm->size() == static_cast<size_t>(ep_D) &&
-            np.eps() == cand.eps &&
-            np.has_weight() == (norm->inputs().size() == 2) &&
-            (norm->inputs().size() == 1 ||
-             (norm->inputs()[1].dtype() == bfloat16 &&
-              norm->inputs()[1].size() == static_cast<size_t>(ep_D) &&
-              norm->inputs()[1].flags().row_contiguous)) &&
-            norm->primitive().stream() == pre.primitive().stream()) {
-          cand.norm = norm;
+      // every RmsNormCast stage. PostNorm carries its norm in-node.
+      if (norm_fused) {
+        cand.norm = post;
+      } else {
+        auto norm_it = ep_norm_by_src.find(post->id());
+        if (norm_it != ep_norm_by_src.end()) {
+          const array* norm = norm_it->second;
+          const auto& np =
+              static_cast<const fast::InklingRmsNormCast&>(
+                  norm->primitive());
+          if (!claimed.count(norm->id()) && norm->dtype() == bfloat16 &&
+              norm->size() == static_cast<size_t>(ep_D) &&
+              np.eps() == cand.eps &&
+              np.has_weight() == (norm->inputs().size() == 2) &&
+              (norm->inputs().size() == 1 ||
+               (norm->inputs()[1].dtype() == bfloat16 &&
+                norm->inputs()[1].size() == static_cast<size_t>(ep_D) &&
+                norm->inputs()[1].flags().row_contiguous)) &&
+              norm->primitive().stream() == pre.primitive().stream()) {
+            cand.norm = norm;
+          }
         }
       }
       ep_cands.push_back(std::move(cand));
@@ -8502,16 +8552,26 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           g.norm = static_cast<int>(plan.norms.size());
           InklingEpiloguePlan::Norm n(
               *c.norm, static_cast<int>(plan.gates.size()));
-          n.has_w = c.norm->inputs().size() == 2;
-          if (n.has_w) {
-            n.w = c.norm->inputs()[1];
+          if (c.norm_fused) {
+            // PostNorm: ln_w is input 5; the node's real output is the
+            // norm stage's write.
+            n.has_w = true;
+            n.w = c.norm->inputs()[5];
+          } else {
+            n.has_w = c.norm->inputs().size() == 2;
+            if (n.has_w) {
+              n.w = c.norm->inputs()[1];
+            }
           }
           n.eps = plan.eps;
           plan.norms.push_back(std::move(n));
         }
         // The post buffer is real when its norm is external or when
-        // anything but the in-fold norm reads it.
-        g.post_ext = c.norm == nullptr || ep_use_count(*c.post) != 1;
+        // anything but the in-fold norm reads it. A fused PostNorm
+        // never materializes its post intermediate — the node output
+        // is the norm stage's write.
+        g.post_ext = !c.norm_fused &&
+            (c.norm == nullptr || ep_use_count(*c.post) != 1);
         plan.gates.push_back(std::move(g));
       }
       // Dead views and DA outs must have no readers outside the fold;
