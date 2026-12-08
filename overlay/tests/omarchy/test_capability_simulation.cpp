@@ -3172,3 +3172,28 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
 }
+
+// BEY-05 wire: the lm_head R2S32W2 arm won the matched jw16 ABBA against
+// R2S16W2FastMidsbB1, so G13C/G13D move to the R2S32 default list and the
+// midsb part keeps no device default (env force-on only).
+TEST_CASE("BEY-05 G13C lm_head R2S32 default") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g13d = "Apple M1 Max (G13D C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+
+  EnvScope midsb("MLX_OMARCHY_LM_R2S16_MIDSB");
+
+  unsetenv("MLX_OMARCHY_LM_R2S16_MIDSB");
+  CHECK(qmm_lm_r2s32_default(g13c));
+  CHECK(qmm_lm_r2s32_default(g13d));
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g13d));
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g14c));
+
+  setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "1", 1);
+  CHECK(qmm_lm_r2s16_midsb_default_part(g13c));
+  CHECK(qmm_lm_r2s16_midsb_default_part(g14c));
+  setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "0", 1);
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
+}

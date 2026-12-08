@@ -13531,8 +13531,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
         }
         // Large-vocab non-greedy lm_head (batch==1, N>=65536): mirror
-        // GreedyQuantizedArgmax's R2S16W2FastMidsbB1 (G13C / MLX_OMARCHY_LM_R2S16)
-        // and 1024-thread R2S32W2FastB1 (G14C/G13G/G16G/G17C / MLX_OMARCHY_LM_R2S32)
+        // GreedyQuantizedArgmax's R2S16W2FastMidsbB1 (env-only after BEY-05 /
+        // MLX_OMARCHY_LM_R2S16) and 1024-thread R2S32W2 (G13C/G13D/G14C/G13G/
+        // G16G/G17C, FastB1 on the fast-only parts / MLX_OMARCHY_LM_R2S32)
         // selection so sampling, logprobs, and direct lm_head dispatches use the
         // same 0-ULP wide GEMV instead of falling back to 128t R2S4W2 or 256t R2S8W2.
         if (batch == 1u && params.matrix_n >= 65536u &&
@@ -24348,10 +24349,10 @@ void GreedyQuantizedArgmax::eval_gpu(
           gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
         }
         const auto& caps = encoder.device().capabilities();
-        // BEY-05: the 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build is the
-        // default logits GEMV on G13C (batch-1, K % 512 == 0, N % 8 == 0;
-        // measured on jw16 with the BLK=8 SDPA arm); elsewhere keeps the
-        // R2S32/default pick. MLX_OMARCHY_LM_R2S16=0/1 overrides.
+        // BEY-05: plain R2S32W2 won the matched jw16 ABBA on G13C, so the
+        // 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build is env-only now
+        // (batch-1, K % 512 == 0, N % 8 == 0) and G13C joins the R2S32
+        // default pick below. MLX_OMARCHY_LM_R2S16=0/1 overrides.
         const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
         const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
         const bool lm_r2s32_forced = lm_r2s32_env != nullptr &&
@@ -24360,7 +24361,7 @@ void GreedyQuantizedArgmax::eval_gpu(
             (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0')
                 ? (std::strcmp(lm_r2s16_env, "0") != 0)
                 : !lm_r2s32_forced &&
-                      (caps.device_name.find("G13C") != std::string::npos || caps.device_name.find("G13D") != std::string::npos);
+                      omarchy::qmm_lm_r2s16_midsb_default_part(caps.device_name);
         if (lm_r2s16_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
             (params.matrix_k % 512u == 0u) && (n % 8u == 0u) &&
             x.size() == static_cast<size_t>(params.matrix_k) &&

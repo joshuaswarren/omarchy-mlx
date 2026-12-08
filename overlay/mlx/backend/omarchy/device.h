@@ -1338,26 +1338,33 @@ inline bool qmm_swiglu_r2s19_default_part(
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1216u) == 0u;
 }
 
-// G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
+// 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
 // (QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1: QMM_Q4_MIDSB + QMM_WORD_BATCH1,
-// dispatched for batch==1, N>=65536, K>=4096 such as Qwen3.5-9B 248320x4096).
-// 0-ULP bit-identical. Default on G13C; MLX_OMARCHY_LM_R2S16_MIDSB=0/1
-// overrides. Pure.
-inline bool qmm_lm_r2s16_midsb_default_part(const std::string& device_name) {
+// dispatched for batch==1, N>=65536, K%512==0 such as Qwen3-4B 151936x2560 and
+// Qwen3.5-9B 248320x4096). 0-ULP bit-identical. Was the G13C default until
+// BEY-05: R2S32W2 won the matched jw16 ABBA at both widths, so no part
+// defaults to it now. MLX_OMARCHY_LM_R2S16_MIDSB=1 force-enables on any
+// part, =0 keeps it off; MLX_OMARCHY_LM_R2S16=0/1 overrides at the dispatch
+// sites. Pure.
+inline bool qmm_lm_r2s16_midsb_default_part(const std::string&) {
   if (const char* env = std::getenv("MLX_OMARCHY_LM_R2S16_MIDSB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
+  return false;
 }
 
 // 1024-thread (32 subgroups, 64 cols/WG) Q4 word decode GEMV for large
 // vocabulary lm_head (n >= 65536) in GreedyQuantizedArgmax. Cuts 248320-vocab
 // workgroup count from 15520 (R2S8W2) to 3880 for 4x better x L1 reuse and
-// lower workgroup dispatch overhead. Default on G14C, G13G and G16G (+0.56% on 4B
-// ctx512 and stacks to +8.19%/+8.23% 5/5 ABBA on 2B); MLX_OMARCHY_LM_R2S32=0
-// restores geometry.word. Pure.
+// lower workgroup dispatch overhead. Default on G14C, G13G, G16G and G17C
+// (+0.56% on 4B ctx512 and stacks to +8.19%/+8.23% 5/5 ABBA on 2B). BEY-05
+// added G13C/G13D after the plain R2S32W2 build won the matched jw16 ABBA
+// against R2S16W2FastMidsbB1 on Qwen3-4B decode; the Fast variants stay
+// fast-only parts. MLX_OMARCHY_LM_R2S32=0 restores geometry.word. Pure.
 inline bool qmm_lm_r2s32_default(const std::string& device_name) {
-  return device_name.find("G14C") != std::string::npos ||
+  return device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13D") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G17C") != std::string::npos;
