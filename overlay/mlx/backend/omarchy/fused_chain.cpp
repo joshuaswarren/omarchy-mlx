@@ -8766,6 +8766,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (int ci : gc) {
         const EpCand& c = ep_cands[ci];
         for (const EpRow& r : {c.h, c.m}) {
+          // Only a private chain's views are dead views: a demoted
+          // leaf's views feed out-of-fold gates, so claiming them would
+          // leave those consumers reading a never-evaluated node once
+          // the fold fires.
+          if (!ep_priv_da(r.leaf)) {
+            continue;
+          }
           for (const array* cn : r.chain) {
             plan.skips.push_back(*cn);
           }
