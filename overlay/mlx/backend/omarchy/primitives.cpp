@@ -29260,6 +29260,26 @@ void ScaledDotProductAttention::eval_gpu(
   const uint64_t score_item_bytes = bf16_fast ? 2u : 4u;
   const bool score_binding_too_large = flash_caps.max_storage_buffer_range > 0 &&
       flash_score_elements * score_item_bytes > flash_caps.max_storage_buffer_range;
+  // A composed score buffer that cannot fit one storage-buffer binding
+  // can never dispatch: the encoder refuses any binding past
+  // maxStorageBufferRange, and requesting the multi-GiB vkAllocateMemory
+  // for a shape that can never run crashes some drivers outright
+  // (CloudRift wave-3 RTX 5090: SIGSEGV at seq>=64k where 16k refused
+  // cleanly). Refuse before allocating, with the same error class the
+  // encoder produces for an out-of-range binding.
+  auto refuse_unbindable_scores = [&](uint64_t score_bytes) {
+    const VkDeviceSize range_limit = sdpa_caps.max_storage_buffer_range;
+    if (range_limit > 0 && score_bytes > range_limit) {
+      throw std::invalid_argument(
+          "[omarchy] " + tag + " materializes a " +
+          std::to_string(score_bytes) +
+          "-byte score matrix; this device's maxStorageBufferRange is " +
+          std::to_string(range_limit) +
+          " bytes, so the composed score buffer can never bind. Split "
+          "the call or move it to a route that does not materialize "
+          "scores.");
+    }
+  };
   const bool flash_wants =
       flash_score_elements > (1ull << 30) || score_binding_too_large ||
       score_exceeds_heap_budget ||
@@ -30341,6 +30361,7 @@ void ScaledDotProductAttention::eval_gpu(
     // fill and one full read-modify-write of the scores per call.
     const uint32_t causal_offset =
         do_causal_ ? static_cast<uint32_t>(k_len - q_len) : 0u;
+    refuse_unbindable_scores(flash_score_elements * size_of(storage_dtype));
     array scores(score_shape, storage_dtype, nullptr, {});
     dispatch_matmul(
         tag,
@@ -30498,9 +30519,39 @@ void ScaledDotProductAttention::eval_gpu(
           chunk_engaged = true;
         }
       }
+      // A chunk's score/probs planes each bind as one storage-buffer
+      // range, so the cap can never exceed the device's binding limit —
+      // a tile past maxStorageBufferRange can no more dispatch than the
+      // whole score matrix can.
+      const uint64_t chunk_range_limit =
+          static_cast<uint64_t>(sdpa_caps.max_storage_buffer_range);
+      if (chunk_range_limit > 0 && chunk_range_limit < chunk_bytes_cap) {
+        chunk_bytes_cap = chunk_range_limit;
+      }
       chunk_engaged = chunk_engaged ||
           chunk_denom * static_cast<uint64_t>(q_len) > chunk_bytes_cap;
       if (chunk_engaged) {
+        // Chunk starts are multiples of 64 rows, so the smallest tile a
+        // chunk can bind is chunk_denom * 64 — or chunk_denom * q_len
+        // when the whole query is shorter than one tile. When even that
+        // exceeds the effective cap no chunk can bind: refuse before
+        // allocating, the same contract the whole-score guard produces.
+        const uint64_t min_tile_bytes = chunk_denom *
+            std::min<uint64_t>(64ull, static_cast<uint64_t>(q_len));
+        if (min_tile_bytes > chunk_bytes_cap) {
+          const bool device_bound =
+              chunk_range_limit > 0 && chunk_range_limit <= chunk_bytes_cap;
+          throw std::invalid_argument(
+              "[omarchy] " + tag +
+              " chunked route's smallest score tile is " +
+              std::to_string(min_tile_bytes) +
+              " bytes, past the " +
+              (device_bound ? "device's maxStorageBufferRange of "
+                            : "chunk byte cap of ") +
+              std::to_string(chunk_bytes_cap) +
+              " bytes, so no chunk can ever bind. Split the call or move "
+              "it to a route that does not materialize scores.");
+        }
         auto row_chunk_view = [&](const array& base, uint32_t row0,
                                   uint32_t rows) {
           const int row_axis = base.ndim() - 2;
@@ -30670,6 +30721,7 @@ void ScaledDotProductAttention::eval_gpu(
 
   Shape score_shape = qs.shape();
   score_shape.back() = k_len;
+  refuse_unbindable_scores(flash_score_elements * sizeof(float));
   array scores(score_shape, float32, nullptr, {});
   array keys_t = swapaxes_in_eval(k32, -1, -2);
   encoder.add_temporary(keys_t);
@@ -30910,6 +30962,24 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   array S(score_shape, float32, nullptr, {});
   array dP(score_shape, float32, nullptr, {});
   array P(score_shape, float32, nullptr, {});
+  // Same refusal the forward's composed path takes: a score plane that
+  // cannot fit one storage-buffer binding can never dispatch, and the
+  // oversized vkAllocateMemory for it crashes some drivers outright
+  // (wave-3 RTX 5090 SIGSEGV at seq>=64k). Refuse before allocating
+  // three copies of it.
+  {
+    const VkDeviceSize range_limit =
+        encoder.device().capabilities().max_storage_buffer_range;
+    if (range_limit > 0 &&
+        static_cast<uint64_t>(S.nbytes()) > range_limit) {
+      throw std::invalid_argument(
+          "[omarchy] " + tag + " materializes a " +
+          std::to_string(S.nbytes()) +
+          "-byte score matrix; this device's maxStorageBufferRange is " +
+          std::to_string(range_limit) +
+          " bytes, so the composed score buffer can never bind.");
+    }
+  }
   S.set_data(allocate_omarchy(S.nbytes()));
   dP.set_data(allocate_omarchy(dP.nbytes()));
   P.set_data(allocate_omarchy(P.nbytes()));
