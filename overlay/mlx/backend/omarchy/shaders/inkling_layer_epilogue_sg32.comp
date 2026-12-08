@@ -1,0 +1,611 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-workgroup Inkling-2 layer epilogue: folds the contiguous decode tail
+//   [DepthAttention xP] -> [MessageGatePreDown xG] -> [MessageGatePost xG]
+//   -> [RmsNormCast xH]
+// into ONE dispatch of ONE 256-thread workgroup (8 subgroups). Each phase
+// replicates the bit-exact reduction order of the kernel it replaces:
+//   - DepthAttentionVec4Sg32F32                 (scores -> f32 softmax -> mix)
+//   - InklingMessageGatePreDownVec4Sg32BF16 R1  (dual rmsnorm + dot -> bf16)
+//   - InklingMessageGatePostR64Vec2Sg32F32      (vec2 lane loads + tanh mix)
+//   - InklingRmsNormCastVec4Sg32BF16            (vec4 rmsnorm + opt. bf16 mul)
+//
+// All operand addressing is descriptor-driven: binding 0 holds a u32
+// descriptor; every row operand is a (binding, elem_offset) pair so one
+// shader covers sliding/full/boundary visit shapes. Bindings 2..23 are
+// read-only inputs, 24..27 write-only outputs, 1 is scratch; unused slots
+// bind a dummy. Element offsets are always in the row element type
+// (f32 rows: f32s; bf16 rows: bf16s).
+//
+// Preconditions (enforced by host dispatch):
+//   N == 1, D % 4 == 0, D <= 3072, R == 64, K <= 31 per DA stage, Q <= 8,
+//   G <= 4, H <= 4, subgroup_size == 32, workgroup == 256.
+//   Folded rows that are f32 stay f32; states round-trip through bf16 so the
+//   Post dots see the same values the unfused chain produces.
+//
+// Grid = (1, 1, 1), local_size_x = 256.
+//
+// Descriptor (u32 array, binding 0):
+//   [0]  magic 0x494C4550
+//   [1]  D      [2]  R      [3]  G      [4]  H      [5]  n_da    [6]  n_rows
+//   [7]  scale f32 bits   [8]  eps f32 bits   [9]  flags
+//   [16 .. 16+2*NR)         row table: {binding, elem_offset}
+//   [10] states_row         (scratch row of packed bf16 states, G*R u16)
+//   [16 .. 16+2*NR)         row table: {binding, elem_offset}
+//   [16+2*NR .. +8*n_da)    da stages: {blocks_row, partial_row, queries_row,
+//                           out_row0, Q, K, unused0, unused1}
+//   [.. +7*G)               gates: {h_row, msg_row, down_row, wf_row, wm_row,
+//                           out_row, out_row2}   (out_row2 = 0xFFFFFFFF when
+//                           the gate output has no second destination)
+//   [.. +3*H)               norms: {src_row, w_row, out_row}
+//   Rows index the row table; weight tensors are rows too. A row whose
+//   binding == 1 lives in scratch. Rows consumed inside the dispatch must
+//   point at readable bindings or scratch; rows consumed after the dispatch
+//   may point at write-only bindings 24..27. States are written into the
+//   states scratch row as packed bf16 (one u16 per element) between
+//   PreDown and Post.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Desc {
+  uint values[];
+} desc;
+
+layout(set = 0, binding = 1, std430) buffer Scratch {
+  uint values[];
+} scratch;
+
+layout(set = 0, binding = 2, std430) readonly buffer B2 { uint values[]; } b2;
+layout(set = 0, binding = 3, std430) readonly buffer B3 { uint values[]; } b3;
+layout(set = 0, binding = 4, std430) readonly buffer B4 { uint values[]; } b4;
+layout(set = 0, binding = 5, std430) readonly buffer B5 { uint values[]; } b5;
+layout(set = 0, binding = 6, std430) readonly buffer B6 { uint values[]; } b6;
+layout(set = 0, binding = 7, std430) readonly buffer B7 { uint values[]; } b7;
+layout(set = 0, binding = 8, std430) readonly buffer B8 { uint values[]; } b8;
+layout(set = 0, binding = 9, std430) readonly buffer B9 { uint values[]; } b9;
+layout(set = 0, binding = 10, std430) readonly buffer B10 { uint values[]; } b10;
+layout(set = 0, binding = 11, std430) readonly buffer B11 { uint values[]; } b11;
+layout(set = 0, binding = 12, std430) readonly buffer B12 { uint values[]; } b12;
+layout(set = 0, binding = 13, std430) readonly buffer B13 { uint values[]; } b13;
+layout(set = 0, binding = 14, std430) readonly buffer B14 { uint values[]; } b14;
+layout(set = 0, binding = 15, std430) readonly buffer B15 { uint values[]; } b15;
+layout(set = 0, binding = 16, std430) readonly buffer B16 { uint values[]; } b16;
+layout(set = 0, binding = 17, std430) readonly buffer B17 { uint values[]; } b17;
+layout(set = 0, binding = 18, std430) readonly buffer B18 { uint values[]; } b18;
+layout(set = 0, binding = 19, std430) readonly buffer B19 { uint values[]; } b19;
+layout(set = 0, binding = 20, std430) readonly buffer B20 { uint values[]; } b20;
+layout(set = 0, binding = 21, std430) readonly buffer B21 { uint values[]; } b21;
+layout(set = 0, binding = 22, std430) readonly buffer B22 { uint values[]; } b22;
+layout(set = 0, binding = 23, std430) readonly buffer B23 { uint values[]; } b23;
+layout(set = 0, binding = 24, std430) writeonly buffer B24 { uint values[]; } b24;
+layout(set = 0, binding = 25, std430) writeonly buffer B25 { uint values[]; } b25;
+layout(set = 0, binding = 26, std430) writeonly buffer B26 { uint values[]; } b26;
+layout(set = 0, binding = 27, std430) writeonly buffer B27 { uint values[]; } b27;
+
+shared float s_sg[32][8];
+shared float s_w[32];
+shared float s_red[2][8];
+shared float s_out[8];
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+vec4 unpack_bf16_vec4(uvec2 w) {
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+
+vec2 unpack_bf16_vec2(uint p) {
+  return vec2(
+      uintBitsToFloat((p & 0xffffu) << 16u),
+      uintBitsToFloat(p & 0xffff0000u));
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  return uvec2(
+      bf16_bits(v.x) | (bf16_bits(v.y) << 16u),
+      bf16_bits(v.z) | (bf16_bits(v.w) << 16u));
+}
+
+vec4 bf16_round_vec4(vec4 v) {
+  return vec4(
+      uintBitsToFloat(bf16_bits(v.x) << 16u),
+      uintBitsToFloat(bf16_bits(v.y) << 16u),
+      uintBitsToFloat(bf16_bits(v.z) << 16u),
+      uintBitsToFloat(bf16_bits(v.w) << 16u));
+}
+
+float sum8_row(float a0, float a1, float a2, float a3,
+               float a4, float a5, float a6, float a7) {
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+// ---------------------------------------------------------------------------
+// Row accessors; binding indices are runtime values dispatched over the
+// fixed pool of declared bindings. All indexes are u32 word indexes into the
+// bound buffer.
+// ---------------------------------------------------------------------------
+#define RD_U32(KIND, WIDX) \
+  ((KIND) == 1u ? scratch.values[WIDX] : \
+   (KIND) == 2u ? b2.values[WIDX] : (KIND) == 3u ? b3.values[WIDX] : \
+   (KIND) == 4u ? b4.values[WIDX] : (KIND) == 5u ? b5.values[WIDX] : \
+   (KIND) == 6u ? b6.values[WIDX] : (KIND) == 7u ? b7.values[WIDX] : \
+   (KIND) == 8u ? b8.values[WIDX] : (KIND) == 9u ? b9.values[WIDX] : \
+   (KIND) == 10u ? b10.values[WIDX] : (KIND) == 11u ? b11.values[WIDX] : \
+   (KIND) == 12u ? b12.values[WIDX] : (KIND) == 13u ? b13.values[WIDX] : \
+   (KIND) == 14u ? b14.values[WIDX] : (KIND) == 15u ? b15.values[WIDX] : \
+   (KIND) == 16u ? b16.values[WIDX] : (KIND) == 17u ? b17.values[WIDX] : \
+   (KIND) == 18u ? b18.values[WIDX] : (KIND) == 19u ? b19.values[WIDX] : \
+   (KIND) == 20u ? b20.values[WIDX] : (KIND) == 21u ? b21.values[WIDX] : \
+   (KIND) == 22u ? b22.values[WIDX] : b23.values[WIDX])
+
+// f32 row, vec4 slot i4 -> elements elem_off + 4*i4 .. +3
+vec4 rd_f32v4(uint binding, uint elem_off, uint i4) {
+  uint w = elem_off + i4 * 4u;
+  return vec4(
+      uintBitsToFloat(RD_U32(binding, w)),
+      uintBitsToFloat(RD_U32(binding, w + 1u)),
+      uintBitsToFloat(RD_U32(binding, w + 2u)),
+      uintBitsToFloat(RD_U32(binding, w + 3u)));
+}
+
+// bf16 row, vec4 slot i4 -> elements elem_off + 4*i4 .. +3
+vec4 rd_bf16v4(uint binding, uint elem_off, uint i4) {
+  uint w = (elem_off >> 1u) + i4 * 2u;
+  return unpack_bf16_vec4(uvec2(RD_U32(binding, w), RD_U32(binding, w + 1u)));
+}
+
+// f32 row, vec2 at element index (element units)
+vec2 rd_f32v2(uint binding, uint elem) {
+  return vec2(
+      uintBitsToFloat(RD_U32(binding, elem)),
+      uintBitsToFloat(RD_U32(binding, elem + 1u)));
+}
+
+float rd_f32(uint binding, uint elem) {
+  return uintBitsToFloat(RD_U32(binding, elem));
+}
+
+uint rd_u32(uint binding, uint elem) {
+  return RD_U32(binding, elem);
+}
+
+#define WR_U32(KIND, WIDX, VAL) \
+  { if ((KIND) == 1u) scratch.values[WIDX] = (VAL); \
+    else if ((KIND) == 24u) b24.values[WIDX] = (VAL); \
+    else if ((KIND) == 25u) b25.values[WIDX] = (VAL); \
+    else if ((KIND) == 26u) b26.values[WIDX] = (VAL); \
+    else b27.values[WIDX] = (VAL); }
+
+void wr_f32v4(uint binding, uint elem_off, uint i4, vec4 v) {
+  uint w = elem_off + i4 * 4u;
+  WR_U32(binding, w, floatBitsToUint(v.x));
+  WR_U32(binding, w + 1u, floatBitsToUint(v.y));
+  WR_U32(binding, w + 2u, floatBitsToUint(v.z));
+  WR_U32(binding, w + 3u, floatBitsToUint(v.w));
+}
+
+void wr_f32(uint binding, uint elem, float v) {
+  WR_U32(binding, elem, floatBitsToUint(v));
+}
+
+void wr_bf16v4(uint binding, uint elem_off, uint i4, vec4 v) {
+  uvec2 p = pack_bf16_vec4(v);
+  uint w = (elem_off >> 1u) + i4 * 2u;
+  WR_U32(binding, w, p.x);
+  WR_U32(binding, w + 1u, p.y);
+}
+
+void wr_bf16(uint binding, uint elem, float v) {
+  uint w = elem >> 1u;
+  uint sel = elem & 1u;
+  uint nb = bf16_bits(v);
+  uint old = RD_U32(binding, w);
+  uint nv = (sel == 0u)
+      ? ((old & 0xffff0000u) | nb)
+      : ((old & 0xffffu) | (nb << 16u));
+  WR_U32(binding, w, nv);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+
+  if (desc.values[0] != 0x494C4550u) {
+    return;
+  }
+
+  uint D = desc.values[1];
+  uint R = desc.values[2];
+  uint G = desc.values[3];
+  uint H = desc.values[4];
+  uint n_da = desc.values[5];
+  uint NR = desc.values[6];
+  float scale = uintBitsToFloat(desc.values[7]);
+  float eps = uintBitsToFloat(desc.values[8]);
+
+  uint D4 = D >> 2u;
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+  float fD = float(D);
+
+  uint rbase = 16u;
+  uint dbase = rbase + 2u * NR;
+  uint gbase = dbase + 8u * n_da;
+  uint nbase = gbase + 7u * G;
+  uint st_row = desc.values[10];
+  uint st_off = desc.values[rbase + 2u * st_row + 1u];
+
+  // ---------------------------------------------------------------------
+  // DepthAttention stages (depth_attention_vec4.comp, N == 1, q looped).
+  // ---------------------------------------------------------------------
+  for (uint s = 0u; s < n_da; ++s) {
+    uint blocks_row = desc.values[dbase + s * 8u + 0u];
+    uint partial_row = desc.values[dbase + s * 8u + 1u];
+    uint queries_row = desc.values[dbase + s * 8u + 2u];
+    uint out_row0 = desc.values[dbase + s * 8u + 3u];
+    uint Q = desc.values[dbase + s * 8u + 4u];
+    uint K = desc.values[dbase + s * 8u + 5u];
+    uint M = K + 1u;
+
+    uint blocks_b = desc.values[rbase + 2u * blocks_row + 0u];
+    uint blocks_o = desc.values[rbase + 2u * blocks_row + 1u];
+    uint partial_b = desc.values[rbase + 2u * partial_row + 0u];
+    uint partial_o = desc.values[rbase + 2u * partial_row + 1u];
+    uint queries_b = desc.values[rbase + 2u * queries_row + 0u];
+    uint queries_o = desc.values[rbase + 2u * queries_row + 1u];
+
+    for (uint q = 0u; q < Q; ++q) {
+      uint q4 = queries_o + q * D;
+      vec4 q0 = a0 ? rd_f32v4(queries_b, q4, i0) : vec4(0.0);
+      vec4 q1 = a1 ? rd_f32v4(queries_b, q4, i1) : vec4(0.0);
+      vec4 q2 = a2 ? rd_f32v4(queries_b, q4, i2) : vec4(0.0);
+
+      uint m = 0u;
+      for (; m + 3u < K; m += 4u) {
+        uint bm0 = blocks_o + m * D;
+        uint bm1 = bm0 + D;
+        uint bm2 = bm1 + D;
+        uint bm3 = bm2 + D;
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        if (a0) {
+          d0 = dot(rd_f32v4(blocks_b, bm0, i0), q0);
+          d1 = dot(rd_f32v4(blocks_b, bm1, i0), q0);
+          d2 = dot(rd_f32v4(blocks_b, bm2, i0), q0);
+          d3 = dot(rd_f32v4(blocks_b, bm3, i0), q0);
+        }
+        if (a1) {
+          d0 += dot(rd_f32v4(blocks_b, bm0, i1), q1);
+          d1 += dot(rd_f32v4(blocks_b, bm1, i1), q1);
+          d2 += dot(rd_f32v4(blocks_b, bm2, i1), q1);
+          d3 += dot(rd_f32v4(blocks_b, bm3, i1), q1);
+        }
+        if (a2) {
+          d0 += dot(rd_f32v4(blocks_b, bm0, i2), q2);
+          d1 += dot(rd_f32v4(blocks_b, bm1, i2), q2);
+          d2 += dot(rd_f32v4(blocks_b, bm2, i2), q2);
+          d3 += dot(rd_f32v4(blocks_b, bm3, i2), q2);
+        }
+        float s0 = subgroupAdd(d0);
+        float s1 = subgroupAdd(d1);
+        float s2 = subgroupAdd(d2);
+        float s3 = subgroupAdd(d3);
+        if (lane == 0u) {
+          s_sg[m][sg] = s0;
+          s_sg[m + 1u][sg] = s1;
+          s_sg[m + 2u][sg] = s2;
+          s_sg[m + 3u][sg] = s3;
+        }
+      }
+      for (; m < K; ++m) {
+        uint bm = blocks_o + m * D;
+        vec4 s0 = a0 ? rd_f32v4(blocks_b, bm, i0) : vec4(0.0);
+        vec4 s1 = a1 ? rd_f32v4(blocks_b, bm, i1) : vec4(0.0);
+        vec4 s2 = a2 ? rd_f32v4(blocks_b, bm, i2) : vec4(0.0);
+        float sg_sum = subgroupAdd(dot(s0, q0) + dot(s1, q1) + dot(s2, q2));
+        if (lane == 0u) {
+          s_sg[m][sg] = sg_sum;
+        }
+      }
+      {
+        vec4 p0 = a0 ? rd_f32v4(partial_b, partial_o, i0) : vec4(0.0);
+        vec4 p1 = a1 ? rd_f32v4(partial_b, partial_o, i1) : vec4(0.0);
+        vec4 p2 = a2 ? rd_f32v4(partial_b, partial_o, i2) : vec4(0.0);
+        float sg_sum = subgroupAdd(dot(p0, q0) + dot(p1, q1) + dot(p2, q2));
+        if (lane == 0u) {
+          s_sg[K][sg] = sg_sum;
+        }
+      }
+      barrier();
+
+      if (tid < 32u) {
+        uint mi = min(tid, M - 1u);
+        float sc =
+            (s_sg[mi][0] + s_sg[mi][1] + s_sg[mi][2] + s_sg[mi][3] +
+             s_sg[mi][4] + s_sg[mi][5] + s_sg[mi][6] + s_sg[mi][7]) *
+            scale;
+        float max_v = subgroupMax(sc);
+        float e = (tid < M) ? exp(sc - max_v) : 0.0;
+        float sum_exp = subgroupAdd(e);
+        if (tid < M) {
+          s_w[tid] = e / sum_exp;
+        }
+      }
+      barrier();
+
+      uint out_row = out_row0 + q;
+      uint orow_b = desc.values[rbase + 2u * out_row + 0u];
+      uint orow_o = desc.values[rbase + 2u * out_row + 1u];
+
+      vec4 wp = vec4(s_w[K]);
+      vec4 acc0 = a0 ? wp * rd_f32v4(partial_b, partial_o, i0) : vec4(0.0);
+      vec4 acc1 = a1 ? wp * rd_f32v4(partial_b, partial_o, i1) : vec4(0.0);
+      vec4 acc2 = a2 ? wp * rd_f32v4(partial_b, partial_o, i2) : vec4(0.0);
+
+      m = 0u;
+      for (; m + 3u < K; m += 4u) {
+        vec4 w0 = vec4(s_w[m]);
+        vec4 w1 = vec4(s_w[m + 1u]);
+        vec4 w2 = vec4(s_w[m + 2u]);
+        vec4 w3 = vec4(s_w[m + 3u]);
+        uint bm0 = blocks_o + m * D;
+        uint bm1 = bm0 + D;
+        uint bm2 = bm1 + D;
+        uint bm3 = bm2 + D;
+        if (a0) {
+          acc0 = fma(w3, rd_f32v4(blocks_b, bm3, i0),
+                 fma(w2, rd_f32v4(blocks_b, bm2, i0),
+                 fma(w1, rd_f32v4(blocks_b, bm1, i0),
+                 fma(w0, rd_f32v4(blocks_b, bm0, i0), acc0))));
+        }
+        if (a1) {
+          acc1 = fma(w3, rd_f32v4(blocks_b, bm3, i1),
+                 fma(w2, rd_f32v4(blocks_b, bm2, i1),
+                 fma(w1, rd_f32v4(blocks_b, bm1, i1),
+                 fma(w0, rd_f32v4(blocks_b, bm0, i1), acc1))));
+        }
+        if (a2) {
+          acc2 = fma(w3, rd_f32v4(blocks_b, bm3, i2),
+                 fma(w2, rd_f32v4(blocks_b, bm2, i2),
+                 fma(w1, rd_f32v4(blocks_b, bm1, i2),
+                 fma(w0, rd_f32v4(blocks_b, bm0, i2), acc2))));
+        }
+      }
+      for (; m < K; ++m) {
+        vec4 wm = vec4(s_w[m]);
+        uint bm = blocks_o + m * D;
+        if (a0) {
+          acc0 = fma(wm, rd_f32v4(blocks_b, bm, i0), acc0);
+        }
+        if (a1) {
+          acc1 = fma(wm, rd_f32v4(blocks_b, bm, i1), acc1);
+        }
+        if (a2) {
+          acc2 = fma(wm, rd_f32v4(blocks_b, bm, i2), acc2);
+        }
+      }
+
+      if (a0) {
+        wr_f32v4(orow_b, orow_o, i0, acc0);
+      }
+      if (a1) {
+        wr_f32v4(orow_b, orow_o, i1, acc1);
+      }
+      if (a2) {
+        wr_f32v4(orow_b, orow_o, i2, acc2);
+      }
+      barrier();
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // MessageGate PreDown + Post per gate.
+  // ---------------------------------------------------------------------
+  for (uint g = 0u; g < G; ++g) {
+    uint h_row = desc.values[gbase + g * 7u + 0u];
+    uint m_row = desc.values[gbase + g * 7u + 1u];
+    uint dw_row = desc.values[gbase + g * 7u + 2u];
+    uint wf_row = desc.values[gbase + g * 7u + 3u];
+    uint wm_row = desc.values[gbase + g * 7u + 4u];
+    uint gout_row = desc.values[gbase + g * 7u + 5u];
+    uint gout_row2 = desc.values[gbase + g * 7u + 6u];
+
+    uint h_b = desc.values[rbase + 2u * h_row + 0u];
+    uint h_o = desc.values[rbase + 2u * h_row + 1u];
+    uint m_b = desc.values[rbase + 2u * m_row + 0u];
+    uint m_o = desc.values[rbase + 2u * m_row + 1u];
+    uint dw_b = desc.values[rbase + 2u * dw_row + 0u];
+    uint dw_o = desc.values[rbase + 2u * dw_row + 1u];
+    uint wf_b = desc.values[rbase + 2u * wf_row + 0u];
+    uint wf_o = desc.values[rbase + 2u * wf_row + 1u];
+    uint wm_b = desc.values[rbase + 2u * wm_row + 0u];
+    uint wm_o = desc.values[rbase + 2u * wm_row + 1u];
+    // -- PreDown: dual rmsnorm then R serial dot rows
+    //    (inkling_message_gate_pre_down_vec4_sg32.comp, ROWS_PER_WG=1).
+    vec4 hv0 = a0 ? rd_f32v4(h_b, h_o, i0) : vec4(0.0);
+    vec4 mv0 = a0 ? rd_f32v4(m_b, m_o, i0) : vec4(0.0);
+    vec4 hv1 = a1 ? rd_f32v4(h_b, h_o, i1) : vec4(0.0);
+    vec4 mv1 = a1 ? rd_f32v4(m_b, m_o, i1) : vec4(0.0);
+    vec4 hv2 = a2 ? rd_f32v4(h_b, h_o, i2) : vec4(0.0);
+    vec4 mv2 = a2 ? rd_f32v4(m_b, m_o, i2) : vec4(0.0);
+
+    float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
+    float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
+    float sg_h = subgroupAdd(sq_h);
+    float sg_m = subgroupAdd(sq_m);
+    if (lane == 0u) {
+      s_red[0][sg] = sg_h;
+      s_red[1][sg] = sg_m;
+    }
+    barrier();
+
+    float tot_h = sum8_row(
+        s_red[0][0], s_red[0][1], s_red[0][2], s_red[0][3],
+        s_red[0][4], s_red[0][5], s_red[0][6], s_red[0][7]);
+    float tot_m = sum8_row(
+        s_red[1][0], s_red[1][1], s_red[1][2], s_red[1][3],
+        s_red[1][4], s_red[1][5], s_red[1][6], s_red[1][7]);
+    float inv_h = inversesqrt(tot_h / fD + eps);
+    float inv_m = inversesqrt(tot_m / fD + eps);
+
+    vec4 rh0 = bf16_round_vec4(hv0 * inv_h);
+    vec4 rm0 = bf16_round_vec4(mv0 * inv_m);
+    vec4 rh1 = bf16_round_vec4(hv1 * inv_h);
+    vec4 rm1 = bf16_round_vec4(mv1 * inv_m);
+    vec4 rh2 = bf16_round_vec4(hv2 * inv_h);
+    vec4 rm2 = bf16_round_vec4(mv2 * inv_m);
+
+    for (uint r = 0u; r < R; ++r) {
+      // down_w row r: 2*D bf16 elems (h half then m half).
+      uint wh_elem = dw_o + r * (2u * D);
+      uint wm_elem = wh_elem + D;
+      float acc = 0.0;
+      if (a0) {
+        acc += dot(rh0, unpack_bf16_vec4(uvec2(
+            rd_u32(dw_b, (wh_elem >> 1u) + i0 * 2u),
+            rd_u32(dw_b, (wh_elem >> 1u) + i0 * 2u + 1u))));
+        acc += dot(rm0, unpack_bf16_vec4(uvec2(
+            rd_u32(dw_b, (wm_elem >> 1u) + i0 * 2u),
+            rd_u32(dw_b, (wm_elem >> 1u) + i0 * 2u + 1u))));
+      }
+      if (a1) {
+        acc += dot(rh1, unpack_bf16_vec4(uvec2(
+            rd_u32(dw_b, (wh_elem >> 1u) + i1 * 2u),
+            rd_u32(dw_b, (wh_elem >> 1u) + i1 * 2u + 1u))));
+        acc += dot(rm1, unpack_bf16_vec4(uvec2(
+            rd_u32(dw_b, (wm_elem >> 1u) + i1 * 2u),
+            rd_u32(dw_b, (wm_elem >> 1u) + i1 * 2u + 1u))));
+      }
+      if (a2) {
+        acc += dot(rh2, unpack_bf16_vec4(uvec2(
+            rd_u32(dw_b, (wh_elem >> 1u) + i2 * 2u),
+            rd_u32(dw_b, (wh_elem >> 1u) + i2 * 2u + 1u))));
+        acc += dot(rm2, unpack_bf16_vec4(uvec2(
+            rd_u32(dw_b, (wm_elem >> 1u) + i2 * 2u),
+            rd_u32(dw_b, (wm_elem >> 1u) + i2 * 2u + 1u))));
+      }
+      float sg_a = subgroupAdd(acc);
+      if (lane == 0u) {
+        s_out[sg] = sg_a;
+      }
+      barrier();
+
+      if (tid == 0u) {
+        float tot = sum8_row(
+            s_out[0], s_out[1], s_out[2], s_out[3],
+            s_out[4], s_out[5], s_out[6], s_out[7]);
+        wr_bf16(1u, st_off + g * R + r, tot);
+      }
+      barrier();
+    }
+
+    // -- Post: rows d = row_block * 8 + sg
+    //    (inkling_message_gate_post_r64_vec2_sg32.comp semantics: lane loads
+    //    a vec2 of wf at d*R + lane*2 elements, one packed u16x2 states
+    //    word, vec2 of wm, then two subgroupAdd dots).
+    uint go_b = desc.values[rbase + 2u * gout_row + 0u];
+    uint go_o = desc.values[rbase + 2u * gout_row + 1u];
+    bool has_out2 = gout_row2 != 0xFFFFFFFFu;
+    uint go2_b = has_out2 ? desc.values[rbase + 2u * gout_row2 + 0u] : 0u;
+    uint go2_o = has_out2 ? desc.values[rbase + 2u * gout_row2 + 1u] : 0u;
+    uint st_wbase = (st_off + g * R) >> 1u;
+    for (uint rb = 0u; rb * 8u < D; ++rb) {
+      uint d = rb * 8u + sg;
+      if (d >= D) {
+        break;
+      }
+      vec2 sv = unpack_bf16_vec2(rd_u32(1u, st_wbase + lane));
+      vec2 wf_v = rd_f32v2(wf_b, wf_o + d * R + lane * 2u);
+      vec2 wm_v = rd_f32v2(wm_b, wm_o + d * R + lane * 2u);
+      float df = subgroupAdd(fma(sv.x, wf_v.x, sv.y * wf_v.y));
+      float dm = subgroupAdd(fma(sv.x, wm_v.x, sv.y * wm_v.y));
+      if (lane == 0u) {
+        float outv = (1.0 - tanh(df)) * rd_f32(h_b, h_o + d) +
+                     tanh(dm) * rd_f32(m_b, m_o + d);
+        wr_f32(go_b, go_o + d, outv);
+        if (has_out2) {
+          wr_f32(go2_b, go2_o + d, outv);
+        }
+      }
+    }
+    barrier();
+  }
+
+  // ---------------------------------------------------------------------
+  // RmsNormCast stages (inkling_rms_norm_cast_vec4.comp semantics).
+  // ---------------------------------------------------------------------
+  for (uint h = 0u; h < H; ++h) {
+    uint src_row = desc.values[nbase + h * 3u + 0u];
+    uint w_row = desc.values[nbase + h * 3u + 1u];
+    uint out_row = desc.values[nbase + h * 3u + 2u];
+
+    uint x_b = desc.values[rbase + 2u * src_row + 0u];
+    uint x_o = desc.values[rbase + 2u * src_row + 1u];
+    uint o_b = desc.values[rbase + 2u * out_row + 0u];
+    uint o_o = desc.values[rbase + 2u * out_row + 1u];
+    bool has_w = w_row != 0xFFFFFFFFu;
+    uint w_b = has_w ? desc.values[rbase + 2u * w_row + 0u] : 0u;
+    uint w_o = has_w ? desc.values[rbase + 2u * w_row + 1u] : 0u;
+
+    vec4 x0 = a0 ? rd_f32v4(x_b, x_o, i0) : vec4(0.0);
+    vec4 x1 = a1 ? rd_f32v4(x_b, x_o, i1) : vec4(0.0);
+    vec4 x2 = a2 ? rd_f32v4(x_b, x_o, i2) : vec4(0.0);
+
+    float sum_sq = dot(x0, x0) + dot(x1, x1) + dot(x2, x2);
+    float sg_s = subgroupAdd(sum_sq);
+    if (lane == 0u) {
+      s_sg[0][sg] = sg_s;
+    }
+    barrier();
+
+    float total_sq =
+        s_sg[0][0] + s_sg[0][1] + s_sg[0][2] + s_sg[0][3] +
+        s_sg[0][4] + s_sg[0][5] + s_sg[0][6] + s_sg[0][7];
+    float inv_rms = inversesqrt(total_sq / fD + eps);
+
+    if (has_w) {
+      if (a0) {
+        wr_bf16v4(o_b, o_o, i0,
+                  (x0 * inv_rms) * rd_bf16v4(w_b, w_o, i0));
+      }
+      if (a1) {
+        wr_bf16v4(o_b, o_o, i1,
+                  (x1 * inv_rms) * rd_bf16v4(w_b, w_o, i1));
+      }
+      if (a2) {
+        wr_bf16v4(o_b, o_o, i2,
+                  (x2 * inv_rms) * rd_bf16v4(w_b, w_o, i2));
+      }
+    } else {
+      if (a0) {
+        wr_bf16v4(o_b, o_o, i0, x0 * inv_rms);
+      }
+      if (a1) {
+        wr_bf16v4(o_b, o_o, i1, x1 * inv_rms);
+      }
+      if (a2) {
+        wr_bf16v4(o_b, o_o, i2, x2 * inv_rms);
+      }
+    }
+    barrier();
+  }
+}

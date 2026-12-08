@@ -1034,6 +1034,7 @@
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
 #include "depth_attention_norm_apply_sg32_bf16.h"
+#include "inkling_layer_epilogue_sg32.h"
 #include "inkling_rms_norm_cast_sg32_bf16.h"
 #include "gather_qmm_tile_fp_f16.h"
 #include "gather_qmm_tile_fp_bf16.h"
@@ -4427,6 +4428,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_post_batch4_r64_vec2_sg32_f32,
           inkling_message_gate_post_batch4_r64_vec2_sg32_f32_size};
+    case ComputeKernel::InklingLayerEpilogueSg32:
+      return {inkling_layer_epilogue_sg32, inkling_layer_epilogue_sg32_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:

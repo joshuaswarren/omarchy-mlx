@@ -2053,6 +2053,12 @@ enum class ComputeKernel : uint16_t {
   Exl3SlcCold2d,
   Exl3SlcColdDown,
   Exl3SlcCombine,
+  // w8Z: single-workgroup Inkling layer epilogue
+  // (shaders/inkling_layer_epilogue_sg32.comp): folds the decode tail
+  // [DepthAttention -> MessageGatePreDown -> MessageGatePost ->
+  // RmsNormCast] into one 256-thread dispatch. Appended before Count
+  // so earlier ComputeKernel ids stay stable.
+  InklingLayerEpilogueSg32,
   // Register-resident softmax twins of the Q_CHUNK=8 causal flash kernels
   // (-DREGSM=1): scores, max, sum and P stay in the cooperative-matrix
   // registers and P feeds the PV product as an f32 A operand. Default on
