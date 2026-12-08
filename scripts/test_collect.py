@@ -2836,6 +2836,88 @@ class OmarchyAneBlockTests(unittest.TestCase):
         self.assertEqual(out["module"]["name"], "ane_t6021")
         self.assertEqual(out["modules"], ["ane", "ane_t6021"])
 
+    def test_module_name_survives_helper_modules_past_old_cap(self):
+        sys_mods = [
+            "ane_fw_pages", "ane_h16_a", "ane_h16_b", "ane_h16_fw",
+            "ane_t6021", "ane_v3", "drm",
+        ]
+        files = {
+            "/sys/module/ane_t6021/version": "0.5.14\n",
+            "/sys/module/ane_fw_pages/version": "0.1.0\n",
+            "/proc/modules": (
+                "ane_fw_pages 16384 1 ane_t6021, Live 0x0\n"
+                "ane_t6021 147456 2 - Live 0x0\n"
+            ),
+        }
+
+        def fake_open(path, *_args, **_kwargs):
+            if path in files:
+                return io.StringIO(files[path])
+            raise OSError(path)
+
+        with patch.object(cd, "_linux_ane_soc", return_value="t8112"), \
+                patch.object(cd.os, "listdir", side_effect=lambda path:
+                    sys_mods if path == "/sys/module" else []), \
+                patch("builtins.open", side_effect=fake_open):
+            out = cd._omarchy_ane_module(cc.Redactor())
+        self.assertEqual(out["module"]["name"], "ane_t6021")
+        self.assertEqual(out["module"]["version"], "0.5.14")
+        self.assertIn("ane_t6021", out["modules"])
+        self.assertEqual(out["loaded_line"], "ane_t6021 147456 2 - Live 0x0")
+
+    def test_module_name_selects_expected_driver_beyond_max_reads_cap(self):
+        helpers = [f"ane_helper_{i:02d}" for i in range(cd.ANE_MODULE_MAX_READS + 6)]
+        sys_mods = helpers + ["ane_t6021"]
+        read_targets = []
+
+        def fake_open(path, *_args, **_kwargs):
+            read_targets.append(path)
+            if path == "/sys/module/ane_t6021/version":
+                return io.StringIO("0.5.15\n")
+            raise OSError(path)
+
+        with patch.object(cd, "_linux_ane_soc", return_value="t6022"), \
+                patch.object(cd.os, "listdir", side_effect=lambda path:
+                    sys_mods if path == "/sys/module" else []), \
+                patch("builtins.open", side_effect=fake_open):
+            out = cd._omarchy_ane_module(cc.Redactor())
+        self.assertEqual(out["module"]["name"], "ane_t6021")
+        self.assertEqual(out["module"]["version"], "0.5.15")
+        self.assertEqual(len(out["modules"]), cd.ANE_MODULE_MAX_READS)
+        self.assertIn("ane_t6021", out["modules"])
+
+    def test_module_name_prefers_bound_driver_over_helper_on_unknown_soc(self):
+        sys_mods = ["ane_fw_pages", "ane_helper", "ane_t6050"]
+
+        def fake_listdir(path):
+            if path == "/sys/module":
+                return sys_mods
+            if path == "/sys/module/ane_t6050/drivers":
+                return ["platform:ane_t6050"]
+            return []
+
+        with patch.object(cd, "_linux_ane_soc", return_value="t6050"), \
+                patch.object(cd.os, "listdir", side_effect=fake_listdir), \
+                patch("builtins.open", side_effect=OSError):
+            out = cd._omarchy_ane_module(cc.Redactor())
+        self.assertEqual(out["module"]["name"], "ane_t6050")
+
+    def test_module_name_fallback_when_expected_absent_or_empty(self):
+        with patch.object(cd, "_linux_ane_soc", return_value="t8112"), \
+                patch.object(cd.os, "listdir", side_effect=lambda path:
+                    ["ane_fw_pages", "ane_v3"] if path == "/sys/module" else []), \
+                patch("builtins.open", side_effect=OSError):
+            out = cd._omarchy_ane_module(cc.Redactor())
+        self.assertEqual(out["module"]["name"], "ane_fw_pages")
+        self.assertEqual(out["modules"], ["ane_fw_pages", "ane_v3"])
+
+        with patch.object(cd, "_linux_ane_soc", return_value="t8112"), \
+                patch.object(cd.os, "listdir", side_effect=OSError), \
+                patch("builtins.open", side_effect=OSError):
+            empty = cd._omarchy_ane_module(cc.Redactor())
+        self.assertIs(empty["module"]["available"], False)
+        self.assertEqual(empty["modules"], [])
+
     def test_port_runtime_reads_the_m2_ane_t6021_module(self):
         files = {"/sys/module/ane_t6021/version": "8b01093\n",
                  "/proc/modules": "drm 1 0 - Live 0x0\nane_t6021 98304 0 - Live 0x0\n"}
