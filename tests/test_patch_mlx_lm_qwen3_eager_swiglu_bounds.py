@@ -186,8 +186,14 @@ class PatchQwen3SourceTests(unittest.TestCase):
             (None, "G14C", (1, 2048, 2560), "eager"),
             (None, "G14C", (1, 4096, 2560), "eager"),
             (None, "G14C", (1, 1024, 2560), "compiled"),
-            (None, "G13G", (1, 2048, 2560), "compiled"),
-            ("1", "G13G", (1, 2048, 2560), "compiled"),
+            (None, "G13G", (1, 2048, 2560), "eager"),
+            (None, "G13G", (1, 1023, 2560), "eager"),
+            (None, "G13G", (1, 128, 2560), "eager"),
+            (None, "G13G", (1, 127, 2560), "compiled"),
+            ("1", "G13G", (1, 2048, 2560), "eager"),
+            ("0", "G13G", (1, 2048, 2560), "compiled"),
+            (None, "G13C", (1, 2048, 2560), "compiled"),
+            ("1", "G13C", (1, 2048, 2560), "compiled"),
             ("1", "G14C", (1, 1024, 2560), "eager"),
             ("0", "G14C", (1, 2048, 2560), "compiled"),
             ("1", "G14C", (1, 2049, 2560), "eager"),
@@ -208,14 +214,16 @@ class PatchQwen3SourceTests(unittest.TestCase):
                 else:
                     os.environ[flag_name] = flag
                 namespace["mx"].device_info.return_value = {
-                    "device_name": "Apple M2 Max (G14C B1)" if gpu == "G14C" else "Apple M1 (G13G B1)"
+                    "device_name": {"G14C": "Apple M2 Max (G14C B1)", "G13G": "Apple M1 (G13G B1)",
+                                    "G13C": "Apple M1 Max (G13C C0)"}[gpu]
                 }
                 routes.clear()
                 call_route(model, SimpleNamespace(shape=shape, ndim=len(shape)))
                 self.assertEqual(routes, [route])
 
     def test_repatch_from_previous_routes(self):
-        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW, MOD.PREV_PREFILL512_NEW):
+        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW, MOD.PREV_PREFILL512_NEW,
+                          MOD.PREV_M2MAX_NEW):
             name = prev_body.splitlines()[1]
             for has_rows in (False, True):
                 with self.subTest(prev=name, has_rows=has_rows):

@@ -48,12 +48,21 @@ constexpr uint32_t kSg8SwigluTileRows = 128;
 constexpr uint32_t kSg8SwigluTileCols = 32;
 constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
 constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
-constexpr char kSg8SwigluDevice[] = "Apple M2 Max (G14C B1)";
+constexpr char kSg8SwigluM2Max[] = "Apple M2 Max (G14C B1)";
+constexpr char kSg8SwigluM1[] = "Apple M1 (G13G B1)";
 
-bool sg8_swiglu_enabled(int rows) {
+// Devices with a measured default: the M2 Max at 2048 and 4096 rows, the M1 at every eligible row
+// count. "=1" admits any eligible row count on them, "=0" (or any other value) turns the fold off.
+bool sg8_swiglu_enabled(const std::string& device_name, int rows) {
+  const bool m2_max = device_name == kSg8SwigluM2Max;
+  if (!m2_max && device_name != kSg8SwigluM1) {
+    return false;
+  }
   const char* flag = omarchy::env_str(kSg8SwigluFlag);
-  return flag == nullptr ? rows == 2048 || rows == 4096
-                         : std::strcmp(flag, "1") == 0;
+  if (flag != nullptr) {
+    return std::strcmp(flag, "1") == 0;
+  }
+  return m2_max ? rows == 2048 || rows == 4096 : rows >= static_cast<int>(kSg8SwigluTileRows);
 }
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
@@ -5965,8 +5974,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         (fused_gemv_swiglu_enabled(*dev) ||
          (tail.dtype() == bfloat16 && tail.ndim() >= 2 &&
           tail.shape(-1) == kSg8SwigluN &&
-          dev->hardware_capabilities().device_name == kSg8SwigluDevice &&
-          sg8_swiglu_enabled(tail.shape(-2)) &&
+          sg8_swiglu_enabled(dev->hardware_capabilities().device_name, tail.shape(-2)) &&
           is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul))))) {
       swiglu_plans.push_back(SwigluPlan{
           gate.id(), up->id(), sigmoid->id(), inner->id(), tail});
@@ -6581,8 +6589,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const auto& plan : swiglu_plans) {
         const Device* dev = stream_device(plan.out);
         if (plan.out.dtype() != bfloat16 || plan.out.ndim() < 2 || dev == nullptr ||
-            dev->hardware_capabilities().device_name != kSg8SwigluDevice ||
-            !sg8_swiglu_enabled(plan.out.shape(-2)) ||
+            !sg8_swiglu_enabled(dev->hardware_capabilities().device_name, plan.out.shape(-2)) ||
             state->gemv_roles.find(plan.out.id()) != nullptr) {
           continue;
         }
