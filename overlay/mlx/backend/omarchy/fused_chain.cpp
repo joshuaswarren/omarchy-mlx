@@ -8446,6 +8446,30 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       return leaf != nullptr &&
           is_op(leaf, typeid(fast::DepthAttention));
     };
+    // A DA out whose tape consumers are not all in-fold chains (e.g.
+    // a slice feeding the hidden-state conv path) materializes like
+    // any other leaf: the fold's gate rows point at its real buffer
+    // and outside consumers read it normally. Only a DA private to
+    // the fold becomes a scratch stage.
+    std::unordered_map<std::uintptr_t, const array*> ep_da_leaves;
+    std::unordered_map<std::uintptr_t, size_t> ep_da_chain_refs;
+    for (const EpCand& c : ep_cands) {
+      for (const EpRow& r : {c.h, c.m}) {
+        if (ep_is_da(r.leaf)) {
+          ep_da_leaves[r.leaf->id()] = r.leaf;
+          ++ep_da_chain_refs[r.leaf->id()];
+        }
+      }
+    }
+    std::unordered_set<std::uintptr_t> ep_da_private;
+    for (const auto& [id, leaf] : ep_da_leaves) {
+      if (ep_use_count(*leaf) == ep_da_chain_refs[id]) {
+        ep_da_private.insert(id);
+      }
+    }
+    auto ep_priv_da = [&](const array* leaf) -> bool {
+      return ep_is_da(leaf) && ep_da_private.count(leaf->id()) != 0;
+    };
     std::vector<int> ep_parent(ep_cands.size());
     for (size_t i = 0; i < ep_cands.size(); ++i) {
       ep_parent[i] = static_cast<int>(i);
@@ -8456,7 +8480,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     std::unordered_map<std::uintptr_t, int> ep_da_owner;
     for (size_t ci = 0; ci < ep_cands.size(); ++ci) {
       for (const array* leaf : {ep_cands[ci].h.leaf, ep_cands[ci].m.leaf}) {
-        if (!ep_is_da(leaf)) {
+        if (!ep_priv_da(leaf)) {
           continue;
         }
         auto [it, inserted] =
@@ -8502,10 +8526,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           break;
         }
         for (const EpRow& r : {c.h, c.m}) {
-          for (const array* cn : r.chain) {
-            ep_add_ref(cn);
-          }
-          if (ep_is_da(r.leaf)) {
+          if (ep_priv_da(r.leaf)) {
+            for (const array* cn : r.chain) {
+              ep_add_ref(cn);
+            }
             ep_add_ref(r.leaf);
             if (ep_da_map.emplace(r.leaf->id(), r.leaf).second) {
               ep_das.push_back(r.leaf);
@@ -8597,7 +8621,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         for (int side = 0; side < 2; ++side) {
           const EpRow& r = side == 0 ? c.h : c.m;
           const array* leaf = r.leaf;
-          if (ep_is_da(leaf)) {
+          if (ep_priv_da(leaf)) {
             (side == 0 ? g.h_da : g.m_da) = ep_da_index[leaf->id()];
             (side == 0 ? g.h_off : g.m_off) =
                 static_cast<uint32_t>(r.off);
