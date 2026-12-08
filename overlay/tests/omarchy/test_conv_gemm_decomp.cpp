@@ -299,3 +299,92 @@ TEST_CASE("conv_transpose1d gemm decomposition matches cpu reference") {
         c.pad);
   }
 }
+
+TEST_CASE("conv_transpose1d single-gemm ola covers f16 bf16 batch and edge cases") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  struct Case {
+    int B, L, ci, co, k, stride, pad, out_pad;
+  };
+  std::vector<Case> cases{
+      {2, 24, 32, 16, 16, 8, 4, 0},   // TTS upsampler, batch > 1
+      {3, 18, 17, 13, 7, 3, 2, 0},    // odd dims, batch = 3
+      {2, 11, 9, 7, 4, 8, 0, 0},      // stride > k (zero holes)
+      {2, 13, 16, 12, 3, 3, 4, 0},    // pad > k
+      {2, 13, 16, 12, 6, 4, 1, 3},    // non-zero output_padding
+      {2, 15, 1, 11, 5, 3, 2, 0},     // ci == 1
+      {2, 15, 11, 1, 5, 3, 2, 0},     // co == 1
+      {2, 1, 8, 4, 4, 2, 1, 0},       // L == 1
+  };
+  struct DtypeSpec {
+    Dtype dtype;
+    double tol;
+    const char* label;
+  };
+  std::vector<DtypeSpec> dtypes{
+      {float32, 1e-3, "f32"},
+      {float16, 2e-2, "f16"},
+      {bfloat16, 6e-2, "bf16"},
+  };
+  std::mt19937 rng(20261208);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (const auto& ds : dtypes) {
+    for (const auto& c : cases) {
+      std::vector<float> xd(c.B * c.L * c.ci);
+      std::vector<float> wd(c.co * c.k * c.ci);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(c.ci));
+      for (auto& v : xd) v = scale * dist(rng);
+      for (auto& v : wd) v = scale * dist(rng);
+      array x = astype(array(xd.begin(), Shape{c.B, c.L, c.ci}, float32), ds.dtype, cpu);
+      array w = astype(array(wd.begin(), Shape{c.co, c.k, c.ci}, float32), ds.dtype, cpu);
+      x.eval();
+      w.eval();
+      array got = conv_transpose1d(
+          x, w, c.stride, c.pad, /*dilation=*/1, c.out_pad, /*groups=*/1, gpu);
+      array want = conv_transpose1d(
+          x, w, c.stride, c.pad, /*dilation=*/1, c.out_pad, /*groups=*/1, cpu);
+      auto got_v = flat(got, gpu);
+      auto want_v = flat(want, cpu);
+      CHECK_EQ(got_v.size(), want_v.size());
+      double max_err = 0.0;
+      for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+        max_err = std::max(
+            max_err,
+            static_cast<double>(std::abs(got_v[i] - want_v[i])));
+      }
+      CHECK_MESSAGE(
+          max_err < ds.tol,
+          "conv_transpose1d ", ds.label, " max_err ", max_err,
+          " for B=", c.B, " L=", c.L, " ci=", c.ci, " co=", c.co,
+          " k=", c.k, " stride=", c.stride, " pad=", c.pad,
+          " out_pad=", c.out_pad);
+    }
+
+    // Contiguous sliced inputs with non-zero byte offsets.
+    std::vector<float> xb(4 * 16 * 16);
+    std::vector<float> wb(12 * 6 * 16);
+    for (auto& v : xb) v = 0.2f * dist(rng);
+    for (auto& v : wb) v = 0.2f * dist(rng);
+    array x_full = astype(array(xb.begin(), Shape{4, 16, 16}, float32), ds.dtype, cpu);
+    array w_full = astype(array(wb.begin(), Shape{12, 6, 16}, float32), ds.dtype, cpu);
+    x_full.eval();
+    w_full.eval();
+    array x_sl = slice(x_full, {1, 0, 0}, {3, 16, 16}, cpu);
+    array w_sl = slice(w_full, {2, 0, 0}, {10, 6, 16}, cpu);
+    array got = conv_transpose1d(x_sl, w_sl, 3, 2, 1, 0, 1, gpu);
+    array want = conv_transpose1d(x_sl, w_sl, 3, 2, 1, 0, 1, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+      max_err = std::max(
+          max_err,
+          static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(max_err < ds.tol, "sliced conv_transpose1d ", ds.label, " max_err ", max_err);
+  }
+}

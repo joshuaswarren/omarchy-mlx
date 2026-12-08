@@ -2466,6 +2466,13 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
   // The fused SwiGLU tile with a shifted last row tile for M % 128 != 0 (-DSHIFT_M).
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+  // 1-D transposed convolution overlap-add gather
+  // (shaders/conv_transpose1d_ola.comp): follows a single
+  // [B * L_in, C_in] @ [C_in, C_out * K] GEMM across f32/f16/bf16 and
+  // any batch size. Appended before Count so earlier profile ids do not move.
+  ConvTranspose1dOlaF32,
+  ConvTranspose1dOlaF16,
+  ConvTranspose1dOlaBF16,
   Count,
 };
 
