@@ -2462,6 +2462,7 @@ enum class ComputeKernel : uint16_t {
   // dispatch instead of two InklingShortConvBF16 and the norm, same roundings.
   // Appended before Count.
   InklingQkvrNormSg32KvConvBF16,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
   Count,
 };
 

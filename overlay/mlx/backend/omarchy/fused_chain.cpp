@@ -29,6 +29,7 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
@@ -40,6 +41,20 @@ bool fused_chain_enabled() {
       env_flag("MLX_OMARCHY_FUSED_CHAIN");
 }
 namespace {
+
+constexpr int kSg8SwigluK = 2560;
+constexpr int kSg8SwigluN = 9728;
+constexpr uint32_t kSg8SwigluTileRows = 128;
+constexpr uint32_t kSg8SwigluTileCols = 32;
+constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
+constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
+constexpr char kSg8SwigluDevice[] = "Apple M2 Max (G14C B1)";
+
+bool sg8_swiglu_enabled(int rows) {
+  const char* flag = omarchy::env_str(kSg8SwigluFlag);
+  return flag == nullptr ? rows == 2048 || rows == 4096
+                         : std::strcmp(flag, "1") == 0;
+}
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
 // is the chain's own packed-program space, mapped from primitives by
@@ -1093,7 +1108,7 @@ struct GatherQmmSwigluFold {
   array up_s;
   array up_b;
   std::optional<array> lhs;
-  array rhs;
+  std::optional<array> rhs;
   uint32_t index_count{0};
   uint32_t n_dim{0};
   uint32_t k_dim{0};
@@ -1976,6 +1991,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_EPILOGUE_GEMV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEMV_BALANCED_QKV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_GEMV_SWIGLU"));
+  mix_env(omarchy::env_str(kSg8SwigluFlag));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_MULTI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_Q4_WORD"));
@@ -2484,7 +2500,7 @@ struct GatherQmmSwigluTmpl {
   NodeRef up_s;
   NodeRef up_b;
   std::optional<NodeRef> lhs;
-  NodeRef rhs;
+  std::optional<NodeRef> rhs;
   uint32_t index_count{0};
   uint32_t n_dim{0};
   uint32_t k_dim{0};
@@ -3430,7 +3446,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         return std::nullopt;
       }
       replay_indices.push_back(*s_idx);
-      if (is_op(&tape[*s_idx], typeid(GatherQMM))) {
+      if (is_op(&tape[*s_idx], f.rhs ? typeid(GatherQMM) : typeid(QuantizedMatmul))) {
         gqmm_indices.push_back(*s_idx);
       }
     }
@@ -3450,10 +3466,15 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     auto uw_ref = find_node_ref(f.up_w, up_idx, tape, id_map);
     auto us_ref = find_node_ref(f.up_s, up_idx, tape, id_map);
     auto ub_ref = find_node_ref(f.up_b, up_idx, tape, id_map);
-    auto rhs_ref = find_node_ref(f.rhs, gate_idx, tape, id_map);
-    if (!x_ref || !gw_ref || !gs_ref || !gb_ref || !uw_ref || !us_ref ||
-        !ub_ref || !rhs_ref) {
+    if (!x_ref || !gw_ref || !gs_ref || !gb_ref || !uw_ref || !us_ref || !ub_ref) {
       return std::nullopt;
+    }
+    std::optional<NodeRef> rhs_ref;
+    if (f.rhs) {
+      rhs_ref = find_node_ref(*f.rhs, gate_idx, tape, id_map);
+      if (!rhs_ref) {
+        return std::nullopt;
+      }
     }
     std::optional<NodeRef> lhs_ref;
     if (f.lhs) {
@@ -3472,7 +3493,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         *us_ref,
         *ub_ref,
         std::move(lhs_ref),
-        *rhs_ref,
+        std::move(rhs_ref),
         f.index_count,
         f.n_dim,
         f.k_dim,
@@ -4440,6 +4461,15 @@ bool instantiate_fold_plan(
   for (size_t fi = 0; fi < tmpl.gather_swiglu_folds.size(); ++fi) {
     const auto& gt = tmpl.gather_swiglu_folds[fi];
     const array& out_node = tape[gt.out_idx];
+    if (!gt.rhs) {
+      for (uint32_t ri : gt.replay_indices) {
+        const array& step_node = tape[ri];
+        const size_t edges = ri == gt.replay_indices.front() ? 2 : 1;
+        if (!rope_norm_fold_node_private(step_node, edges)) {
+          return false;
+        }
+      }
+    }
     std::vector<GatherQmmSwigluFold::ReplayStep> replay;
     replay.reserve(gt.replay_indices.size());
     for (uint32_t ri : gt.replay_indices) {
@@ -4463,7 +4493,7 @@ bool instantiate_fold_plan(
         gt.up_s.resolve(tape),
         gt.up_b.resolve(tape),
         std::move(lhs),
-        gt.rhs.resolve(tape),
+        gt.rhs ? std::optional<array>(gt.rhs->resolve(tape)) : std::nullopt,
         gt.index_count,
         gt.n_dim,
         gt.k_dim,
@@ -5859,9 +5889,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         claimed.count(inner->id()) || claimed.count(sigmoid->id())) {
       continue;
     }
-    if (up != nullptr && stream_device(tail) != nullptr &&
-        fused_gemv_swiglu_enabled(*stream_device(tail)) &&
-        tail.dtype() != float32) {
+    const Device* dev = stream_device(tail);
+    if (up != nullptr && dev != nullptr && tail.dtype() != float32 &&
+        (fused_gemv_swiglu_enabled(*dev) ||
+         (tail.dtype() == bfloat16 && tail.ndim() >= 2 &&
+          tail.shape(-1) == kSg8SwigluN &&
+          dev->hardware_capabilities().device_name == kSg8SwigluDevice &&
+          sg8_swiglu_enabled(tail.shape(-2)) &&
+          is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul))))) {
       swiglu_plans.push_back(SwigluPlan{
           gate.id(), up->id(), sigmoid->id(), inner->id(), tail});
     }
@@ -6467,6 +6502,72 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           const std::uintptr_t r1 = (*readers)[1];
           return (r0 == w0 && r1 == w1) || (r0 == w1 && r1 == w0);
         };
+    {
+      auto lookup_id = [&](std::uintptr_t id) -> const array* {
+        auto* entry = nodes.find(id);
+        return entry == nullptr ? nullptr : *entry;
+      };
+      for (const auto& plan : swiglu_plans) {
+        const Device* dev = stream_device(plan.out);
+        if (plan.out.dtype() != bfloat16 || plan.out.ndim() < 2 || dev == nullptr ||
+            dev->hardware_capabilities().device_name != kSg8SwigluDevice ||
+            !sg8_swiglu_enabled(plan.out.shape(-2)) ||
+            state->gemv_roles.find(plan.out.id()) != nullptr) {
+          continue;
+        }
+        const Stream stream = plan.out.primitive().stream();
+        auto eligible_projection = [&](const array* node) {
+          if (!is_op(node, typeid(QuantizedMatmul)) ||
+              node->primitive().stream() != stream || node->inputs().size() != 4 ||
+              node->shape() != plan.out.shape() || node->dtype() != bfloat16 ||
+              claimed.count(node->id()) || state->gemv_roles.find(node->id()) != nullptr) {
+            return false;
+          }
+          const auto [group, bits, mode, transpose] =
+              static_cast<const QuantizedMatmul&>(node->primitive()).state();
+          const auto& in = node->inputs();
+          return group == 64 && bits == 4 && mode == QuantizationMode::Affine && transpose &&
+              in[1].dtype() == uint32 && in[1].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 8} &&
+              in[2].dtype() == bfloat16 && in[2].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 64} &&
+              in[3].dtype() == bfloat16 && in[3].shape() == in[2].shape() &&
+              !lookup(in[1]) && !lookup(in[2]) && !lookup(in[3]);
+        };
+        const array* gate = lookup_id(plan.gate_id);
+        const array* up = lookup_id(plan.up_id);
+        const array* sig = lookup_id(plan.sigmoid_id);
+        const array* inner = lookup_id(plan.inner_id);
+        if (!eligible_projection(gate) || !eligible_projection(up) || !sig || !inner ||
+            !only_two_readers(plan.gate_id, plan.sigmoid_id, plan.inner_id) ||
+            !only_one_reader(plan.up_id, plan.out.id()) ||
+            !rope_norm_fold_node_private(*gate, 2) || !rope_norm_fold_node_private(*up, 1) ||
+            !rope_norm_fold_node_private(*sig, 1) || !rope_norm_fold_node_private(*inner, 1)) {
+          continue;
+        }
+        const array& x = gate->inputs()[0];
+        if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
+            !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) ||
+            x.shape(-1) != kSg8SwigluK || x.shape(-2) < 1024 ||
+            x.shape(-2) % (4 * kSg8SwigluTileRows) != 0 ||
+            plan.out.size() > std::numeric_limits<uint32_t>::max()) {
+          continue;
+        }
+        const size_t fi = state->gather_swiglu_folds.size();
+        std::vector<GatherQmmSwigluFold::ReplayStep> replay;
+        replay.reserve(4);
+        for (const array* step : {gate, up, sig, inner}) {
+          replay.push_back({*step, step->primitive_ptr(), step->inputs()});
+          state->roles.erase(step->id());
+          state->gather_swiglu_skip_roles.put_if_absent(step->id(), fi);
+          claimed.put_if_absent(step->id(), 1);
+        }
+        state->roles.erase(plan.out.id());
+        state->gather_swiglu_roles.put_if_absent(plan.out.id(), fi);
+        state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
+            plan.out, x, gate->inputs()[1], gate->inputs()[2], gate->inputs()[3],
+            up->inputs()[1], up->inputs()[2], up->inputs()[3], std::nullopt, std::nullopt,
+            0, kSg8SwigluN, kSg8SwigluK, false, std::move(replay)});
+      }
+    }
     const bool swiglu_trace =
         std::getenv("MLX_OMARCHY_SWIGLU_TRACE") != nullptr;
     for (size_t gi = 0; gi < state->gemv_groups.size(); ++gi) {
@@ -12301,10 +12402,72 @@ bool dispatch_geglu_fold(
   return true;
 }
 
+bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().hardware_capabilities();
+  if (!qmm_coopmat_tile_family_capable(caps) || !caps.storage_buffer_16bit_access ||
+      !caps.shader_int16 || caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      caps.max_compute_shared_memory_size < kSg8SwigluSharedBytes ||
+      encoder.device().compute().binding_limit() < 8u) {
+    return false;
+  }
+  for (const char* knob : {"MLX_OMARCHY_NO_COOPMAT", "MLX_OMARCHY_QMM_NO_FULLN",
+                           "MLX_OMARCHY_QMM_RASTER", "MLX_OMARCHY_QMM_NO_RASTER",
+                           "MLX_OMARCHY_QMM_TWON", "MLX_OMARCHY_QMM_LDSPAD",
+                           "MLX_OMARCHY_QMM_CHUNK", "MLX_OMARCHY_QMM_COOPMAT_ROWS",
+                           "MLX_OMARCHY_QMM_COOPMAT_STEPK", "MLX_OMARCHY_QMM_XBF16"}) {
+    if (omarchy::env_str(knob) != nullptr) {
+      return false;
+    }
+  }
+  const auto& x = fold.x;
+  const std::array<const array*, 7> inputs{
+      &x, &fold.gate_w, &fold.gate_s, &fold.gate_b, &fold.up_w, &fold.up_s, &fold.up_b};
+  for (const array* input : inputs) {
+    if (input->data_shared_ptr() == nullptr || input->offset() != 0 ||
+        !input->flags().row_contiguous || input->size() != input->data_size() ||
+        (input->event().valid() && !input->event().is_signaled() &&
+         input->event().stream() != stream)) {
+      return false;
+    }
+  }
+  array x_f32(x.shape(), float32, nullptr, {});
+  x_f32.set_data(allocator().malloc(x_f32.nbytes()));
+  node.set_data(allocator().malloc(node.nbytes()));
+  for (const array* input : inputs) {
+    encoder.add_temporary(*input);
+  }
+  encoder.add_temporary(x_f32);
+  ComputeParams widen{};
+  widen.count = static_cast<uint32_t>(x.size());
+  const std::array<ComputeBinding, 3> cast{binding(x), binding(x), binding(x_f32)};
+  encoder.dispatch_compute(
+      ComputeKernel::CastBF16F32, cast, widen, compute_dispatch_group_count(widen.count));
+  ComputeParams params{};
+  params.count = static_cast<uint32_t>(node.size());
+  params.matrix_m = static_cast<uint32_t>(x.shape(-2));
+  params.matrix_n = kSg8SwigluN;
+  params.matrix_k = kSg8SwigluK;
+  params.shape[0] = 1u;
+  const std::array<ComputeBinding, 8> buffers{
+      binding(x_f32), binding(fold.gate_w), binding(fold.gate_s), binding(fold.gate_b),
+      binding(node), binding(fold.up_w), binding(fold.up_s), binding(fold.up_b)};
+  const uint32_t groups =
+      (params.matrix_m / kSg8SwigluTileRows) * (params.matrix_n / kSg8SwigluTileCols);
+  encoder.dispatch_compute(
+      ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu, buffers, params,
+      std::min(groups, kMaxComputeGroupCountX));
+  return true;
+}
+
 bool dispatch_gather_qmm_swiglu_fold(
     array& node,
     GatherQmmSwigluFold& fold,
     const Stream& stream) {
+  if (!fold.rhs) {
+    return dispatch_sg8_swiglu(node, fold, stream);
+  }
   const array& x = fold.x;
   const array& gw = fold.gate_w;
   const array& gs = fold.gate_s;
@@ -12312,7 +12475,7 @@ bool dispatch_gather_qmm_swiglu_fold(
   const array& uw = fold.up_w;
   const array& us = fold.up_s;
   const array& ub = fold.up_b;
-  const array& rhs = fold.rhs;
+  const array& rhs = *fold.rhs;
   if (x.data_shared_ptr() == nullptr || gw.data_shared_ptr() == nullptr ||
       gs.data_shared_ptr() == nullptr || gb.data_shared_ptr() == nullptr ||
       uw.data_shared_ptr() == nullptr || us.data_shared_ptr() == nullptr ||
@@ -12427,17 +12590,6 @@ bool dispatch_gather_qmm_swiglu_fold(
       std::min(wgs, kMaxComputeGroupCountX),
       1u,
       (wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
-  fold.out = array(0.0f);
-  fold.x = array(0.0f);
-  fold.gate_w = array(0.0f);
-  fold.gate_s = array(0.0f);
-  fold.gate_b = array(0.0f);
-  fold.up_w = array(0.0f);
-  fold.up_s = array(0.0f);
-  fold.up_b = array(0.0f);
-  fold.lhs.reset();
-  fold.rhs = array(0.0f);
-  fold.replay.clear();
   return true;
 }
 
@@ -13300,6 +13452,18 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     if (dispatch_gather_qmm_swiglu_fold(node, fold, stream)) {
       fold.state = GatherQmmSwigluFold::State::done;
+      const array released(0.0f);
+      fold.out = released;
+      fold.x = released;
+      fold.gate_w = released;
+      fold.gate_s = released;
+      fold.gate_b = released;
+      fold.up_w = released;
+      fold.up_s = released;
+      fold.up_b = released;
+      fold.lhs.reset();
+      fold.rhs.reset();
+      fold.replay.clear();
       return true;
     }
     fold.state = GatherQmmSwigluFold::State::failed;

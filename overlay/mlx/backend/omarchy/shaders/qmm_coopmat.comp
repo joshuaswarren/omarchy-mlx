@@ -308,6 +308,18 @@ layout(set = 0, binding = 4, std430) writeonly buffer Output {
 } output_data;
 #endif
 
+#ifdef FUSED_SWIGLU
+layout(set = 0, binding = 5, std430) readonly buffer InputUp {
+  uint values[];
+} input_up;
+layout(set = 0, binding = 6, std430) readonly buffer UpScales {
+  uint16_t values[];
+} up_scales;
+layout(set = 0, binding = 7, std430) readonly buffer UpBiases {
+  uint16_t values[];
+} up_biases;
+#endif
+
 #ifdef X_BF16
 #ifdef CMAT16
 // x_s stores fp16 in the CMAT16 build: widen bf16 to f32 then convert
@@ -413,6 +425,9 @@ shared float a_tail[MAT * MAT];
 shared float a_s[ROW_BLOCKS * MAT * MAT];
 #endif
 shared W_T w_s[QMM_W_ROWS * QMM_W_STRIDE];
+#ifdef FUSED_SWIGLU
+shared W_T up_s[QMM_W_ROWS * QMM_W_STRIDE];
+#endif
 #ifdef CMAT16
 // fp32 drain scratch: the f16 stage tiles above cannot take the fp32
 // accumulator store, so the CMAT16 build keeps a dedicated drain tile.
@@ -449,6 +464,91 @@ void a_stage_tail(uint row_base, uint x_slice, uint k_col) {
 }
 #endif
 
+#ifdef FUSED_SWIGLU
+float swiglu_round(float value) {
+  return SCALE_LOAD(OUT_STORE(value));
+}
+
+void qmm_tile(uint tile_row, uint tile_col, uint b) {
+  const uint row_base = tile_row * TILE_M;
+  const uint col_base = tile_col * TILE_N;
+  const uint weight_row = col_base + g_wcol;
+  const uint x_slice = b * params.shape[2];
+  const uint out_slice = b * params.shape[3];
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>
+      gate_acc[SUBGROUP_ROW_BLOCKS][COL_BLOCKS], up_acc[SUBGROUP_ROW_BLOCKS][COL_BLOCKS];
+  for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+    for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+      gate_acc[rb][cb] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
+      up_acc[rb][cb] = gate_acc[rb][cb];
+    }
+  }
+  for (uint chunk = 0u; chunk < g_k_chunks; ++chunk) {
+    const uint word = weight_row * g_words_per_row + chunk * (STEP_K / 8u) + g_wpart;
+    const uint group_index = weight_row * g_groups_per_row + chunk;
+    const uint gate_word = input_w.values[word];
+    const uint up_word = input_up.values[word];
+    const float gate_scale = SCALE_LOAD(scales.values[group_index]);
+    const float gate_bias = SCALE_LOAD(biases.values[group_index]);
+    const float up_scale = SCALE_LOAD(up_scales.values[group_index]);
+    const float up_bias = SCALE_LOAD(up_biases.values[group_index]);
+    for (uint lane_nib = 0u; lane_nib < 8u; ++lane_nib) {
+      const uint idx = (8u * g_wpart + lane_nib) * QMM_W_STRIDE + g_wcol;
+      const uint shift = lane_nib * 4u;
+      w_s[idx] = W_STORE(gate_scale * NIB_F32((gate_word >> shift) & 0xfu) + gate_bias);
+      up_s[idx] = W_STORE(up_scale * NIB_F32((up_word >> shift) & 0xfu) + up_bias);
+    }
+    barrier();
+    for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a[SUBGROUP_ROW_BLOCKS];
+      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+        const uint row = row_base + (g_sub_rb + rb) * MAT;
+        coopMatLoad(mat_a[rb], input_x.values,
+                    x_slice + row * params.matrix_k + chunk * STEP_K + ks * MAT,
+                    params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+      }
+      for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+        coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gate_b, up_b;
+        const uint offset = ks * MAT * QMM_W_STRIDE + cb * MAT;
+        coopMatLoad(gate_b, w_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(up_b, up_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+          gate_acc[rb][cb] = coopMatMulAdd(mat_a[rb], gate_b, gate_acc[rb][cb]);
+          up_acc[rb][cb] = coopMatMulAdd(mat_a[rb], up_b, up_acc[rb][cb]);
+        }
+      }
+    }
+    barrier();
+  }
+  const uint sg_base = gl_SubgroupID * (COL_BLOCKS * MAT * MAT);
+  const uint lane = gl_SubgroupInvocationID;
+  const uint col = col_base + lane;
+  const uint blk_off = sg_base + (lane / MAT) * (MAT * MAT) + lane % MAT;
+  for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+    for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+      const uint offset = sg_base + cb * MAT * MAT;
+      coopMatStore(gate_acc[rb][cb], w_s, offset, MAT, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(up_acc[rb][cb], up_s, offset, MAT, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    for (uint r = 0u; r < MAT; ++r) {
+      const uint offset = blk_off + r * MAT;
+      const float gate = swiglu_round(w_s[offset]);
+      const float up = swiglu_round(up_s[offset]);
+      const float sig = swiglu_round(1.0f / (1.0f + exp(-gate)));
+      const float silu = swiglu_round(gate * sig);
+      const uint row = row_base + (g_sub_rb + rb) * MAT + r;
+      output_data.values[out_slice + row * params.matrix_n + col] = OUT_STORE(silu * up);
+    }
+    if (rb + 1u < SUBGROUP_ROW_BLOCKS) {
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+    }
+  }
+  barrier();
+}
+#else
 // One (row tile, column tile) output block: the shipped kernel's body
 // unchanged. Raster and persistent mappings only choose which tiles a
 // workgroup runs, so every output keeps the shipped ascending-k f32
@@ -1078,6 +1178,7 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
   }
 #endif
 }
+#endif
 
 #if defined(TWO_N) && !defined(FULL_N)
 #error "TWO_N requires FULL_N (matrix_n % 64 == 0 makes column tiles full)"
