@@ -873,7 +873,7 @@ new file mode 100644
 index 00000000..c73b8e2
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/checkpoint.py
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,295 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import re
@@ -940,7 +940,184 @@ index 00000000..c73b8e2
 +    return key
 +
 +
++_RUNTIME_VISION_RENAMES = (
++    (r"^vision_tower\.proj_in\.", "model.vision_tower.merger.linear_1."),
++    (r"^vision_tower\.proj_out\.", "model.vision_tower.merger.linear_2."),
++    (r"^vision_tower\.backbone\.ln_pre\.", "model.vision_tower.pre_layernorm."),
++    (
++        r"^vision_tower\.backbone\.embeddings\.position_embedding$",
++        "model.vision_tower.embeddings.position_embedding.weight",
++    ),
++    (r"^vision_tower\.backbone\.", "model.vision_tower."),
++    (r"(vision_tower\.layers\.\d+)\.ln_1\.", r"\1.layernorm_before."),
++    (r"(vision_tower\.layers\.\d+)\.ln_2\.", r"\1.layernorm_after."),
++    (r"(vision_tower\.layers\.\d+)\.mlp\.c_fc\.", r"\1.mlp.fc1."),
++    (r"(vision_tower\.layers\.\d+)\.mlp\.c_proj\.", r"\1.mlp.fc2."),
++    (r"(vision_tower\.layers\.\d+)\.ls_(\d)\.gamma$", r"\1.lambda_\2"),
++)
++
++_QUANT_SUFFIXES = ("weight", "scales", "biases")
++
++
++def _runtime_vision_name(key: str) -> str:
++    for pattern, replacement in _RUNTIME_VISION_RENAMES:
++        key = re.sub(pattern, replacement, key)
++    return key
++
++
++def _split_fused(d: dict, src: str, parts: list, pre: str, out: dict) -> None:
++    """Split a row-concatenated quantized projection back into its parts."""
++    for suffix in _QUANT_SUFFIXES:
++        key = f"{src}.{suffix}"
++        if key not in d:
++            continue
++        fused = d.pop(key)
++        offset = 0
++        for name, rows in parts:
++            out[f"{pre}{name}.{suffix}"] = fused[offset : offset + rows]
++            offset += rows
++        if offset != fused.shape[0]:
++            raise ValueError(
++                f"{key}: fused row count {fused.shape[0]} does not match "
++                f"the module's {offset}"
++            )
++
++
++def _runtime_layer(model, layer: int, d: dict, out: dict, queries: dict) -> None:
++    """Map one ``model.layers.N`` group of the sglang-native layout."""
++    pre = f"model.language_model.layers.{layer}."
++    attn = model.model.language_model.layers[layer].self_attn
++    hidden = model.args.text.hidden_size
++    ksize = model.args.text.sconv_kernel_size
++    a = "self_attn."
++
++    def rows(*names):
++        return [(a + n, getattr(attn, n).weight.shape[0]) for n in names]
++
++    if "attn.in_proj.weight" in d:
++        _split_fused(
++            d,
++            "attn.in_proj",
++            rows("q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj"),
++            pre,
++            out,
++        )
++        for n in ("k", "v"):
++            out[f"{pre}{a}{n}_sconv.conv1d.weight"] = d.pop(
++                f"attn.{n}_conv"
++            ).reshape(-1, ksize, 1)
++        out[pre + "input_layernorm.weight"] = d.pop("attn_norm.weight")
++    else:
++        _split_fused(
++            d,
++            "attn.q_proj",
++            rows("q_proj", "r_proj", "gate_proj", "sink_proj"),
++            pre,
++            out,
++        )
++        for n in ("k", "v"):
++            sconv = getattr(attn, f"{n}_sconv")
++            parts = [(a + f"{n}_proj", getattr(attn, f"{n}_proj").weight.shape[0])]
++            parts.append(
++                (a + f"{n}_sconv.weight_proj", sconv.weight_proj.weight.shape[0])
++            )
++            _split_fused(d, f"attn.{n}_proj", parts, pre, out)
++            out[f"{pre}{a}{n}_sconv.static_weight"] = d.pop(f"attn.{n}_static")
++        for n in ("q", "k", "v"):
++            out[pre + f"{n}_input_layernorm.weight"] = d.pop(
++                f"{n}_input_norm.weight"
++            )
++
++    for suffix in _QUANT_SUFFIXES:
++        key = f"attn.o_proj.{suffix}"
++        if key in d:
++            out[f"{pre}{a}o_proj.{suffix}"] = d.pop(key)
++    out[pre + a + "q_l2_clip.scale"] = d.pop("attn.q_scale")
++    out[pre + a + "rel_l2_clip.scale"] = d.pop("attn.r_scale")
++    out[pre + a + "rel_logits_proj.proj"] = d.pop("attn.rel_proj")
++    out[pre + "post_attention_convolution.conv1d.weight"] = d.pop(
++        "attn_conv"
++    ).reshape(hidden, ksize, 1)
++    out[pre + "post_mlp_convolution.conv1d.weight"] = d.pop("mlp_conv").reshape(
++        hidden, ksize, 1
++    )
++    out[pre + "post_attention_layernorm.weight"] = d.pop("mlp_norm.weight")
++    out[pre + "mlp.gate.weight"] = d.pop("mlp.router_weight")
++    out[pre + "mlp.gate.e_score_correction_bias"] = d.pop("mlp.router_bias")
++
++    for src, dst in (("attn_input", "attention_input"), ("mlp_input", "mlp_input")):
++        key = f"{src}.query"
++        if key in d:
++            v = d.pop(key).reshape(-1, hidden)
++            out[pre + dst + ".query"] = v[0] if v.shape[0] == 1 else v
++
++    for src, dst in (("w13", "gate_up_proj"), ("w2", "down_proj")):
++        for name in [n for n in d if n.startswith(f"mlp.experts.{src}.")]:
++            out[f"{pre}mlp.experts.{dst}.{name.rsplit('.', 1)[1]}"] = d.pop(name)
++
++    if "loop_down" in d:
++        down = d.pop("loop_down")
++        gain_forget = d.pop("loop_gain_forget")
++        rank = gain_forget.shape[1]
++        for i, gate in enumerate(("q", "k", "v", "mlp")):
++            base = f"{pre}{gate}_message_gate."
++            out[base + "down_proj.weight"] = (
++                down[i].transpose(2, 0, 1).reshape(rank, 2 * hidden)
++            )
++            out[base + "message_gate_proj.weight"] = gain_forget[i][:, :hidden].T
++            out[base + "forget_gate_proj.weight"] = gain_forget[i][:, hidden:].T
++    if "loop_message.query" in d:
++        queries[layer] = d.pop("loop_message.query")
++
++    if d:
++        raise ValueError(
++            f"Unmapped Inkling 2 runtime tensors in layer {layer}: {sorted(d)}"
++        )
++
++
++def _sanitize_runtime(model, weights: dict) -> dict:
++    """Map the sglang-native (oQ) checkpoint layout onto this model's tree.
++
++    ``mlx-community/Inkling-2-Mini-oQ4e-mtp`` ships fused attention inputs
++    (``attn.in_proj`` on local layers, ``attn.{q,k,v}_proj`` on global ones),
++    ``w13``/``w2`` expert names, stacked loop controllers and a per-layer
++    ``loop_message.query`` table; this is the inverse of that pack.
++    """
++    per_layer: dict = {}
++    queries: dict = {}
++    out = {}
++    for key, value in weights.items():
++        if m := re.match(r"^model\.layers\.(\d+)\.(.+)$", key):
++            per_layer.setdefault(int(m.group(1)), {})[m.group(2)] = value
++            continue
++        if key.startswith("vision_tower."):
++            if model.args.vision is not None:
++                out[_runtime_vision_name(key)] = value
++            continue
++        if key.startswith("lm_head."):
++            out[key] = value
++        elif key.startswith("model.embed."):
++            out[f"model.language_model.embed_tokens.{key.rsplit('.', 1)[1]}"] = (
++                value
++            )
++        elif key in ("model.embed_norm.weight", "model.norm.weight"):
++            out["model.language_model." + key[len("model.") :]] = value
++        elif key == "model.final_input.query":
++            out["model.language_model.final_input.query"] = value.reshape(-1)
++        else:
++            raise ValueError(f"Unmapped Inkling 2 runtime tensor: {key}")
++    for layer, d in sorted(per_layer.items()):
++        _runtime_layer(model, layer, d, out, queries)
++    if queries:
++        out["model.language_model.message_input.query"] = mx.stack(
++            [queries[i] for i in model.args.text.loop_core]
++        )
++    return out
++
++
 +def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
++    if any(k.startswith("model.layers.") for k in weights):
++        return _sanitize_runtime(model, weights)
 +    experts = re.compile(r"^(.+\.mlp\.experts)\.(w13|w2)_weight(\w*)$")
 +    amax, denominator = {}, {}
 +    message_queries = {}
