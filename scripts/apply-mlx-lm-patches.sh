@@ -106,6 +106,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-conv-4dim.patch
   mlx-lm-inkling2-loopahead.patch
   mlx-lm-inkling2-kv-conv-norm.patch
+  mlx-lm-deferred-yield-timing.patch
 )
 series_already_applied() {
   local name="$1"
@@ -615,6 +616,18 @@ apply mlx-lm-inkling2-loopahead.patch
 # projection branches share _conv_attend. Opt out:
 # MLX_OMARCHY_INKLING_KV_CONV_NORM=0.
 apply mlx-lm-inkling2-kv-conv-norm.patch
+# Honest rates under deferred token yield: generate_step stamps each token when the reader
+# thread reads it back (token_ready_times), and stream_generate times prompt and generation
+# from those stamps instead of its own loop. The yield schedule is unchanged. Without it the
+# reported rates are shifted by MLX_OMARCHY_DEFER_TOKENS steps: Qwen3.8-2B ctx 512 on the base
+# M1 read 99.26 tok/s over 16 tokens against 51 measured per token; with it, 53.39. Time to the
+# last token over 6 interleaved pairs: median +0.35%, mixed signs. 0.31.3 series only, like the
+# deferred-yield patch it times.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-deferred-yield-timing.patch
+else
+  echo "deferred-yield-timing: 0.31.3 series only; skipped on $SERIES"
+fi
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
