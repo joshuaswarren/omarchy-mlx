@@ -262,14 +262,28 @@ TEST_CASE("big causal bf16 keeps the named storage-binding refusal") {
   unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH_MIN_L");
   unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH");
   setenv("MLX_OMARCHY_SDPA_BF16_FAST", "1", 1);
-  constexpr int length = 16384;
+  constexpr int q_length = 20480;
+  constexpr int k_length = 16384;
   constexpr int heads = 8;
-  // 8 x 16384^2 bf16 scores bind 4294967296 bytes; the f32 fallback the
-  // old unguarded path wandered into would bind 8589934592. The refusal
-  // must name the bf16 storage binding (w7Q review, 2026-10-09).
-  array q = make_bf16({1, heads, length, kHd}, 801, stream);
-  array k = make_bf16({1, heads, length, kHd}, 802, stream);
-  array v = make_bf16({1, heads, length, kHd}, 803, stream);
+  // 8 x 20480 x 16384 bf16 scores bind 5368709120 bytes; the f32 fallback
+  // the old unguarded path wandered into would bind 10737418240. The
+  // refusal must name the bf16 storage binding (w7Q review, 2026-10-09).
+  // k_length < q_length keeps the call out of the chunked composed route
+  // (causal joins only when k_len >= q_len) so the materializing path —
+  // the only one that can produce this refusal — is reached on every
+  // device, coopmat-capable or not.
+  const size_t limit = std::get<size_t>(
+      gpu::device_info(0).at("max_storage_buffer_range"));
+  if (limit == 0 ||
+      static_cast<uint64_t>(heads) * q_length * k_length * 2u <= limit) {
+    unsetenv("MLX_OMARCHY_SDPA_BF16_FAST");
+    printf("Skipping: device storage-buffer limit fits the bf16 score "
+           "plane\n");
+    return;
+  }
+  array q = make_bf16({1, heads, q_length, kHd}, 801, stream);
+  array k = make_bf16({1, heads, k_length, kHd}, 802, stream);
+  array v = make_bf16({1, heads, k_length, kHd}, 803, stream);
   bool refused_at_bf16 = false;
   std::string refusal;
   try {
@@ -281,13 +295,72 @@ TEST_CASE("big causal bf16 keeps the named storage-binding refusal") {
   } catch (const std::exception& e) {
     refusal = e.what();
     refused_at_bf16 =
-        refusal.find("4294967296") != std::string::npos &&
-        refusal.find("8589934592") == std::string::npos;
+        refusal.find("5368709120") != std::string::npos &&
+        refusal.find("10737418240") == std::string::npos;
   }
   CHECK_MESSAGE(refused_at_bf16,
                 "refusal message did not name the bf16 storage binding: ",
                 refusal);
   unsetenv("MLX_OMARCHY_SDPA_BF16_FAST");
+}
+
+// CloudRift wave-3, RTX 5090: the fp32 composed path materializes the
+// whole score matrix, so seq>=64k requests a 128 GiB vkAllocateMemory
+// and the driver crashes natively (rc=-11) instead of returning the
+// binding refusal seq=16k produces. The composed path must refuse the
+// shape BEFORE allocating — a catchable error on every device, not a
+// signal on the ones whose allocator chokes on the request.
+TEST_CASE("fp32 prefill refuses an unbindable score matrix before allocating") {
+  if (!compute_available()) return;
+  Stream stream = gpu_stream();
+  unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH_MIN_L");
+  unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH");
+  const size_t limit = std::get<size_t>(
+      gpu::device_info(0).at("max_storage_buffer_range"));
+  // The wave-3 repro shape: fp32, 8 q heads over 1 kv head, head_dim 64,
+  // S = 65536 -> 8 * 65536^2 * 4 = 137438953472 bytes of f32 scores.
+  constexpr int64_t heads = 8;
+  constexpr int64_t length = 65536;
+  constexpr int64_t width = 64;
+  const uint64_t score_bytes =
+      static_cast<uint64_t>(heads) * length * length * sizeof(float);
+  if (limit == 0 || score_bytes <= limit) {
+    printf("Skipping: device storage-buffer limit exceeds the repro score "
+           "plane\n");
+    return;
+  }
+  auto make_f32 = [&](Shape shape, uint32_t seed) {
+    auto values = pattern(
+        static_cast<size_t>(shape[0]) * shape[1] * shape[2] * shape[3],
+        seed);
+    array a = array(values.begin(), shape, float32);
+    a.eval();
+    return a;
+  };
+  array q = make_f32({1, heads, length, width}, 811);
+  array k = make_f32({1, 1, length, width}, 812);
+  array v = make_f32({1, 1, length, width}, 813);
+  std::string refusal;
+  try {
+    array out = fast::scaled_dot_product_attention(
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(width)), "",
+        std::nullopt, {}, false, stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+  } catch (const std::exception& e) {
+    refusal = e.what();
+  }
+  CHECK_MESSAGE(!refusal.empty(),
+                "fp32 composed path ran a 128 GiB score matrix to "
+                "completion instead of refusing");
+  CHECK_MESSAGE(
+      refusal.find("materializes a 137438953472-byte score matrix") !=
+          std::string::npos,
+      "refusal came from the allocator or the encoder, not the "
+      "pre-allocation score guard: ",
+      refusal);
+  // The stream must still work after the refusal.
+  CHECK(sum(array({1, 2, 3}, int32), stream).item<int32_t>() == 6);
 }
 
 TEST_CASE("chunked composed keeps GQA rows in place against flash") {
@@ -949,9 +1022,15 @@ TEST_CASE("chunked composed causal prefill is bit-identical to the whole pass") 
   }
   unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH_MIN_L");
   set_flash_enabled(false);
+  // The causal flash twins sit ahead of the composed route on coopmat
+  // devices and serve these small causal shapes in one dispatch, which
+  // would starve the chunked arm the test is for. CAUSAL_FLASH=0 keeps
+  // the comparison inside the composed family.
+  setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH", "0", 1);
   struct EnvRestore {
     ~EnvRestore() {
       unsetenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES");
+      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
       set_flash_enabled(true);
     }
   } restore;
@@ -1036,6 +1115,121 @@ TEST_CASE("chunked composed causal prefill is bit-identical to the whole pass") 
         whole.size(),
         " elements differ");
   }
+}
+
+TEST_CASE("chunked sdpa refuses when the minimum tile cannot bind") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& chunk_caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  if (!(chunk_caps.cooperative_matrix_f32_8 && chunk_caps.subgroup_size == 32u)) {
+    return;  // the chunked route lives in the bf16-direct coopmat composition
+  }
+  unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH_MIN_L");
+  set_flash_enabled(false);
+  struct EnvRestore {
+    ~EnvRestore() {
+      unsetenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES");
+      set_flash_enabled(true);
+    }
+  } restore;
+
+  // Chunk starts are multiples of 64 rows, so the smallest score tile a
+  // chunk can bind is chunk_denom * 64 = batch*heads*k_len*4*64 bytes. A
+  // cap below that — whether the device limit clamps it there or the
+  // test knob sets it there — leaves no dispatchable chunk, and the
+  // route must refuse instead of binding an out-of-range buffer.
+  constexpr int heads = 8;
+  constexpr int q_len = 128;
+  constexpr int k_len = 4096;
+  constexpr uint64_t min_tile =
+      static_cast<uint64_t>(heads) * k_len * sizeof(float) * 64;
+  static_assert(min_tile == 8388608, "tile math drifted");
+  setenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES", "131072", 1);
+  array q = make_bf16({1, heads, q_len, kHd}, 701, stream);
+  array k = make_bf16({1, heads, k_len, kHd}, 702, stream);
+  array v = make_bf16({1, heads, k_len, kHd}, 703, stream);
+  std::string refusal;
+  try {
+    array out = fast::scaled_dot_product_attention(
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "",
+        std::nullopt, {}, false, stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+  } catch (const std::exception& e) {
+    refusal = e.what();
+  }
+  const bool names_tile_and_cap =
+      refusal.find("8388608") != std::string::npos &&
+      refusal.find("131072") != std::string::npos;
+  CHECK_MESSAGE(
+      names_tile_and_cap,
+      "refusal did not name the minimum tile and the cap: ", refusal);
+}
+
+TEST_CASE("chunked sdpa prices a short query's smaller first tile") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& chunk_caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  if (!(chunk_caps.cooperative_matrix_f32_8 && chunk_caps.subgroup_size == 32u)) {
+    return;  // the chunked route lives in the bf16-direct coopmat composition
+  }
+  unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH_MIN_L");
+  set_flash_enabled(false);
+  struct EnvRestore {
+    ~EnvRestore() {
+      unsetenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES");
+      set_flash_enabled(true);
+    }
+  } restore;
+
+  // q_len = 24 < 64: the single chunk is a 24-row tile, so the minimum
+  // binding is denom*24 = 6291456 bytes, not denom*64 = 16777216. A cap
+  // between the two admits the call; a cap below the true minimum
+  // refuses it (wB4 review, #1941).
+  constexpr int heads = 8;
+  constexpr int q_len = 24;
+  constexpr int k_len = 8192;
+  array q = make_bf16({1, heads, q_len, kHd}, 711, stream);
+  array k = make_bf16({1, heads, k_len, kHd}, 712, stream);
+  array v = make_bf16({1, heads, k_len, kHd}, 713, stream);
+  auto run = [&] {
+    array out = fast::scaled_dot_product_attention(
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "",
+        std::nullopt, {}, false, stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+  };
+  setenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES", "8388608", 1);
+  std::string refusal;
+  try {
+    run();
+  } catch (const std::exception& e) {
+    refusal = e.what();
+  }
+  CHECK_MESSAGE(
+      refusal.empty(),
+      "24-row tile (6291456 bytes) fits the 8388608 cap but was refused "
+      "as 16777216: ",
+      refusal);
+  setenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES", "4194304", 1);
+  refusal.clear();
+  try {
+    run();
+  } catch (const std::exception& e) {
+    refusal = e.what();
+  }
+  const bool names_tile_and_cap =
+      refusal.find("6291456") != std::string::npos &&
+      refusal.find("4194304") != std::string::npos;
+  CHECK_MESSAGE(
+      names_tile_and_cap,
+      "refusal did not name the 24-row tile and the cap: ", refusal);
 }
 
 TEST_CASE("chunked causal prefill pins two score sets, not a pair per chunk") {
