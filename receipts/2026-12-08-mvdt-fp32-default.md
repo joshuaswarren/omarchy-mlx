@@ -49,17 +49,30 @@ default on Intel/NVIDIA/unknown, bf16 default on Honeykrisp/Borealis,
 
 ## Commands
 
+Exact command as run on the bench host (add `MV_DT=bf16` or
+`MV_DT=fp32` to the env line for the forced arms):
+
 ```bash
-# probe (fp64 oracle = numpy)
-flock /tmp/b60-gpu.lock env VK_ICD_FILENAMES=<intel icd> \
+flock /tmp/b60-gpu.lock env \
+  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json \
   MLX_OMARCHY_FOREIGN_ICD=intel_icd.json MLX_OMARCHY_ALLOW_NON_APPLE=1 \
-  PYTHONPATH=<worktree>/tools/torch-mlx-vulkan [MV_DT=bf16|fp32] \
-  python - <<'PY'
-  import torch, numpy as np, mlx_vulkan
-  w_q = rng.integers(-127,127,(4096,4096)); scale = |rng.randn(4096,1)|*0.01+0.001; x = rng.randn(4096)
-  fn = torch.compile(lambda: (w_q.float()*scale) @ x, backend="mlx_vulkan")
-  err = |fn().double() - (w_q.float64()*scale) @ x| .max()
-  PY
+  PYTHONPATH=$PWD/tools/torch-mlx-vulkan \
+  ~/.venvs/w80-b60/bin/python - <<'PY'
+import os, torch, numpy as np
+import mlx_vulkan
+rng = np.random.default_rng(0)
+w_q = rng.integers(-127, 127, (4096, 4096)).astype(np.int8)
+scale = np.abs(rng.standard_normal((4096, 1))) * 0.01 + 0.001
+x = rng.standard_normal(4096)
+ref = (w_q.astype(np.float64) * scale) @ x
+wt = torch.tensor(w_q.astype(np.float32))
+sc = torch.tensor(scale.astype(np.float32))
+xt = torch.tensor(x.astype(np.float32))
+fn = torch.compile(lambda: (wt * sc) @ xt, backend="mlx_vulkan")
+out = fn()
+err = float(np.abs(np.asarray(out.double()) - ref).max())
+print("MV_DT=%s  max_abs_err=%.4f" % (os.environ.get("MV_DT", "<unset>"), err))
+PY
 ```
 
 ## Provenance
