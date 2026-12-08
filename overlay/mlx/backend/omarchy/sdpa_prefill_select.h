@@ -59,7 +59,10 @@ inline bool sdpa_bf16_fast_enabled(
 // from 6.29 / 21.44 / 81.3 ms to 2.77 / 10.30 / 40.9 ms at k_len 1023 /
 // 2047 / 4095, and Qwen3-8B-4bit prefill of a 1024-token prompt (one
 // 1023-token chunk) gains +5.3% (receipts/2026-12-04-m4-pro-g16s-
-// sdpa-flash-tail). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces it on
+// sdpa-flash-tail). G13G (13-inch M1) also takes them at any k_len:
+// Qwen3-4B-4bit prefill +1.7 / +5.3 / +4.8 / +2.6% at 512 / 1024 / 2048 /
+// 4096 prompt tokens, ids identical (receipts/2026-12-08-g13g-sdpa-flash-
+// tail.json). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1 forces it on
 // anywhere at any k_len, =0 keeps the aligned-only gate.
 inline bool sdpa_causal_flash_tail_default(
     const char* env,
@@ -72,7 +75,8 @@ inline bool sdpa_causal_flash_tail_default(
     return false;
   }
   if (std::strstr(device_name, "G16S") != nullptr ||
-      std::strstr(device_name, "G13C") != nullptr) {
+      std::strstr(device_name, "G13C") != nullptr ||
+      std::strstr(device_name, "G13G") != nullptr) {
     return true;
   }
   return (std::strstr(device_name, "G13D") != nullptr ||
@@ -122,7 +126,10 @@ inline bool sdpa_causal_flash_heads2_requested(
 // them: isolated KV_HEADS=2 flash -24% at L 2048 / 4096 (-21% at 1023,
 // -26% at 8192) and Qwen3-8B-4bit prefill +1.5 / +4.1% at 2048 / 4096
 // prompt tokens, ranges disjoint
-// (receipts/2026-12-04-m4-pro-g16s-sdpa-flash-regsm). The element layout
+// (receipts/2026-12-04-m4-pro-g16s-sdpa-flash-regsm). On G13G (13-inch M1)
+// unset selects them too: Qwen3-4B-4bit prefill +3.0 / +3.0 / +3.9% at
+// 1024 / 2048 / 4096 prompt tokens over the tail twins, ids identical
+// (receipts/2026-12-08-g13g-sdpa-flash-tail.json). The element layout
 // they rely on is the Honeykrisp driver's, so "1" forces them only on Apple
 // parts with the f32 8x8 cooperative-matrix shape; any other set value
 // kills them. The caller also requires the Q_CHUNK=8 route.
@@ -134,7 +141,8 @@ inline bool sdpa_causal_flash_regsm_requested(
     return false;
   }
   if (env == nullptr) {
-    return std::strstr(device_name, "G16S") != nullptr;
+    return std::strstr(device_name, "G16S") != nullptr ||
+        std::strstr(device_name, "G13G") != nullptr;
   }
   return std::strcmp(env, "1") == 0 &&
       std::strstr(device_name, "Apple") != nullptr;

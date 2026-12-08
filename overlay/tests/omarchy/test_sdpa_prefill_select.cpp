@@ -44,10 +44,10 @@ int main() {
   }
   // Unset defaults the tail twins on for the measured parts: G14C only
   // for ragged k_len <= 1024 (BEY-06: +4.2% ctx 512 on G14C but -2.8% at
-  // 2048), G13C and G16S at any k_len. The BEY-06 -3.0% G13C ctx-2048
-  // bound is superseded by the 2026-12-05 G13C re-measurement (Qwen3-4B
-  // -4bit interleaved ABBA: wash at k_len ~1039, +7.5% at ~1974, +15.5%
-  // at ~4040, digests identical). Every other part keeps the
+  // 2048), G13C, G13G and G16S at any k_len. The BEY-06 -3.0% G13C
+  // ctx-2048 bound is superseded by the 2026-12-05 G13C re-measurement
+  // (Qwen3-4B-4bit interleaved ABBA: wash at k_len ~1039, +7.5% at ~1974,
+  // +15.5% at ~4040, digests identical). Every other part keeps the
   // aligned-only gate.
   if (!sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 511u) ||
@@ -55,9 +55,11 @@ int main() {
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 1024u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 2047u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 4095u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 4095u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
       sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
-      sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||
+      sdpa_causal_flash_tail_default("0", "Apple M1 (G13G B1)", 511u) ||
       sdpa_causal_flash_tail_default(nullptr, nullptr, 511u) ||
       sdpa_causal_flash_tail_default(nullptr, "NVIDIA", 511u)) {
     return 6;
@@ -138,12 +140,13 @@ int main() {
   }
 
   // --- sdpa_causal_flash_regsm_requested ---
-  // Unset selects the register-softmax twins on G16S only, and only with
-  // the f32 8x8 cooperative-matrix shape.
+  // Unset selects the register-softmax twins on G16S and G13G only, and
+  // only with the f32 8x8 cooperative-matrix shape.
   if (!sdpa_causal_flash_regsm_requested(nullptr, "Apple M4 Pro (G16S B1)", true) ||
+      !sdpa_causal_flash_regsm_requested(nullptr, "Apple M1 (G13G B1)", true) ||
       sdpa_causal_flash_regsm_requested(nullptr, "Apple M4 Pro (G16S B1)", false) ||
+      sdpa_causal_flash_regsm_requested(nullptr, "Apple M1 (G13G B1)", false) ||
       sdpa_causal_flash_regsm_requested(nullptr, "Apple M1 Max (G13C C0)", true) ||
-      sdpa_causal_flash_regsm_requested(nullptr, "Apple M1 (G13G B1)", true) ||
       sdpa_causal_flash_regsm_requested(nullptr, nullptr, true)) {
     return 12;
   }
