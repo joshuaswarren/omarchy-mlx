@@ -1476,6 +1476,12 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4ResNormVec4BF16R2S16W2FastD2048,
   QmmVecQ4ResNormVec4BF16R2S16W2FastD4096,
   QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M,
+  // DEC-05 follow-up (M1MD-1 lane): the Fast3w body compiled at
+  // SLOTS_PER_GROUP=4 (8 cols / 128-thread workgroup) so the QKV multi
+  // dispatch doubles its workgroup count on G13C. 0-ULP bit-identical:
+  // slots split columns, the per-output FP32 accumulation chain is
+  // unchanged. Appended to keep profile kernel ids stable.
+  QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w,
   // G13C-gated HD=128 SdpaOnlineRope with 4-key K-first branchless blocked
   // online softmax (dispatched for k_len >= 1024; k_len < 1024 uses the 2-key
   // blocked path in SdpaDecodeOnlineRopeSg32BF16Hd128G13C). Appended to keep

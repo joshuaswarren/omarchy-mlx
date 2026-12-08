@@ -205,6 +205,11 @@ struct QmmGeometry {
   // Split-width geometries (1x8w2): the multi kernel keeps its own
   // columns-per-workgroup when it differs from the word path.
   uint32_t multi_columns{0u};
+  // 1x8w2 multi upgrade: the plain 4-slot Multi kernel may switch to its
+  // Fast3w build when the shared fast gate holds (K % 512 == 0, every
+  // member n % 8 == 0, fast-only part). Off the gate the plain 4-slot
+  // body runs (bit-identical at every K); the Fast3w bake is fast-only.
+  bool multi_fast3w_4slot{false};
   // word_n_max != 0 scopes the word kernel to matrix_n <= word_n_max;
   // wider n falls back to word_wide at wide_columns.
   uint32_t word_n_max{0u};
@@ -273,10 +278,17 @@ const QmmGeometry& qmm_geometry() {
       // 6.74 waves, tail 28/38 cores). Same strided per-lane chain as 2x4,
       // 0-ULP bit-identical. N > 2560 keeps the 2x8w2 word kernel so the
       // wr2s4/midsb routing downstream is unchanged there.
+      // M1MD-1 lane (DEC-05 follow-up): the multi side rides the same
+      // 8-column form - 4-slot workgroups (8 cols, 128 threads) double
+      // the QKV workgroup count on G13C. The plain 4-slot Multi kernel
+      // covers every K bit-identically; the Fast3w build is selected at
+      // dispatch under the shared fast gate (multi_fast3w_4slot).
       auto g = make_2x8w2();
       g.columns = 8u;
       g.word = K::QmmVecQ4WordSubgroupBF16R1S8W2;
-      g.multi_columns = 16u;
+      g.multi = K::QmmVecQ4MultiSubgroupBF16R2S4W2;
+      g.multi_columns = 8u;
+      g.multi_fast3w_4slot = true;
       g.word_n_max = 2560u;
       g.word_wide = K::QmmVecQ4WordSubgroupBF16R2S8W2;
       g.wide_columns = 16u;
@@ -16733,7 +16745,8 @@ bool dispatch_quantized_gemv_group(
             ComputeKernel::QmmVecQ4MultiF16,
             ComputeKernel::QmmVecQ4MultiBF16);
   if ((kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 ||
-       kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Upfront) &&
+       kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Upfront ||
+       kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2) &&
       params.matrix_k % 512u == 0u) {
     bool all_n8 = true;
     for (size_t i = 0; i < members.size(); ++i) {
@@ -16754,6 +16767,14 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_g14c_fast_only_default_part(
               encoder.device().capabilities().device_name)) {
         kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast;
+      } else if (kernel ==
+                     ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2 &&
+          qmm_geometry().multi_fast3w_4slot &&
+          omarchy::qmm_fast_only_default_part(
+              encoder.device().capabilities().device_name)) {
+        kernel = (members.size() <= 3u)
+            ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w
+            : kernel;
       }
     }
   }

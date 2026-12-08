@@ -35,9 +35,11 @@
 #include <vector>
 
 #include "mlx/backend/omarchy/allocator.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/fused_chain.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
@@ -130,6 +132,36 @@ int scenario(const std::string& name, const std::string& out) {
     outs.push_back(oa);
     outs.push_back(ob);
     outs.push_back(oc);
+  } else if (name == "qkv3mk2560") {
+    // The real G13C 4B QKV shape: 4096+1024+1024 at K=2560.
+    auto x = make_x(2560, rng);
+    auto a = make_lin(4096, 2560, rng);
+    auto b = make_lin(1024, 2560, rng);
+    auto c = make_lin(1024, 2560, rng);
+    eval(x, a.w, a.s, a.b, b.w, b.s, b.b, c.w, c.s, c.b);
+    auto oa = qmm(x, a);
+    auto ob = qmm(x, b);
+    auto oc = qmm(x, c);
+    eval(oa, ob, oc);
+    outs.push_back(oa);
+    outs.push_back(ob);
+    outs.push_back(oc);
+  } else if (name == "qkv3m-route") {
+    // Routing probe: the last dispatched kernel after the fused QKV
+    // 3-member group, written for the parent to compare across geometries.
+    auto x = make_x(2560, rng);
+    auto a = make_lin(4096, 2560, rng);
+    auto b = make_lin(1024, 2560, rng);
+    auto c = make_lin(1024, 2560, rng);
+    eval(x, a.w, a.s, a.b, b.w, b.s, b.b, c.w, c.s, c.b);
+    auto oa = qmm(x, a);
+    auto ob = qmm(x, b);
+    auto oc = qmm(x, c);
+    eval(oa, ob, oc);
+    std::ofstream f(out);
+    f << mlx::core::omarchy::trace::counters().last_dispatched_kernel.load()
+      << "\n";
+    return 0;
   } else if (name == "gdn4m") {
     auto x = make_x(2048, rng);
     auto a = make_lin(2048, 2048, rng);
@@ -363,7 +395,9 @@ int main(int argc, char** argv) {
   }
   // Every default-eligible geometry must produce the exact 2x4 bytes.
   for (const char* geometry : {"2x8w2", "1x8w2", "2x16", "2x16w2", "2x4w2", "2x4"}) {
-    for (const char* name : {"single", "group", "swiglu", "k512", "k768", "k1024"}) {
+    for (const char* name :
+         {"single", "group", "swiglu", "k512", "k768", "k1024", "qkv3m",
+          "qkv3mk2560"}) {
       std::string base = "/tmp/w7p-geom-base.bin";
       std::string other = "/tmp/w7p-geom-other.bin";
       setenv("MLX_OMARCHY_QMM_GEOM", "2x4", 1);
@@ -383,6 +417,49 @@ int main(int argc, char** argv) {
         ++failures;
       } else {
         std::cout << "ok: " << geometry << " " << name << " identical\n";
+      }
+    }
+  }
+  // The 1x8w2 multi side must actually dispatch the 4-slot Fast3w kernel
+  // on a fast-only part (the whole point of the M1MD-1 lane: 8-column
+  // workgroups double the QKV workgroup count), while 2x8w2 keeps the
+  // 8-slot Fast3w. Checked on devices where the fast-only route applies
+  // at all; elsewhere the probe only verifies the child runs.
+  {
+    const std::string& dev = caps.device_name;
+    const bool fast_only =
+        mlx::core::omarchy::qmm_fast_only_default_part(dev);
+    setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+    int rc8 = run_child("qkv3m-route", "/tmp/w7p-geom-route-2x8w2.bin");
+    setenv("MLX_OMARCHY_QMM_GEOM", "1x8w2", 1);
+    int rc1 = run_child("qkv3m-route", "/tmp/w7p-geom-route-1x8w2.bin");
+    unsetenv("MLX_OMARCHY_QMM_GEOM");
+    auto read_route = [](const char* path) {
+      std::ifstream f(path);
+      long long v = -1;
+      f >> v;
+      return v;
+    };
+    if (rc8 != 0 || rc1 != 0) {
+      std::cout << "FAIL: qkv3m-route child rc " << rc8 << "/" << rc1 << "\n";
+      ++failures;
+    } else if (fast_only) {
+      long long r8 = read_route("/tmp/w7p-geom-route-2x8w2.bin");
+      long long r1 = read_route("/tmp/w7p-geom-route-1x8w2.bin");
+      const long long fast3w4 = static_cast<long long>(
+          mlx::core::omarchy::ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w);
+      // The 1x8w2 side must dispatch the 4-slot Fast3w build; the
+      // 2x8w2 side keeps main's existing route (the upfront/fast family
+      // on these parts - pinned by the rest of this suite), so only the
+      // difference is asserted there.
+      if (r1 != fast3w4 || r8 == r1) {
+        std::cout << "FAIL: qkv3m-route kernels 2x8w2=" << r8 << " 1x8w2="
+                  << r1 << " (1x8w2 want " << fast3w4
+                  << ", and the arms must differ)\n";
+        ++failures;
+      } else {
+        std::cout << "ok: qkv3m-route 2x8w2=" << r8 << " 1x8w2=" << r1
+                  << " (Fast3w@4slots)\n";
       }
     }
   }
