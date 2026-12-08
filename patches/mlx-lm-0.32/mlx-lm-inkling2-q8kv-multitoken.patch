@@ -48,7 +48,7 @@
 +                    )
 +                    rot_idx = int(cache._idx) if is_rot else 0
 +                    mask = mx.fast.inkling_rel_logits_mask(
-+                        relative_states[0],
++                        relative_states.squeeze(0),
 +                        self.rel_logits_proj.proj,
 +                        int(end) - L,
 +                        int(end),
