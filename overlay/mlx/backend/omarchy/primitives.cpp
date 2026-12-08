@@ -25712,14 +25712,18 @@ void HcInject::eval_gpu(
   const array& hyper = inputs.at(0);
   const array& x = inputs.at(1);
   const array& inject = inputs.at(2);
-  const uint32_t hd = checked_u32(hyper.size(), tag, out);
+  const uint32_t hd = checked_u32(hyper.shape(-1), tag, out);
   const uint32_t hc = static_cast<uint32_t>(hc_);
   const uint32_t d = hd / hc;
+  const uint32_t n = checked_u32(hyper.size(), tag, out);
   out.set_data(allocate_omarchy(out.nbytes()));
   omarchy::ComputeParams p{};
-  p.count = hd;
+  p.count = n;
   p.shape[0] = hc;
   p.shape[1] = d;
+  // A one-row x or inject broadcasts across hyper's outer rows.
+  p.in_strides[0] = x.size() == d ? 0u : d;
+  p.in_strides[1] = inject.size() == hc ? 0u : hc;
   p.lhs_offset = checked_item_offset(hyper, hyper.size(), tag, out);
   p.rhs_offset = checked_item_offset(x, x.size(), tag, out);
   p.aux_offset = checked_item_offset(inject, inject.size(), tag, out);
