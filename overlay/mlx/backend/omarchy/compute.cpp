@@ -690,6 +690,7 @@
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms.h"
 #include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1.h"
