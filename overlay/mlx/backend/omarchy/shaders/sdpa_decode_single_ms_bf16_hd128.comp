@@ -86,12 +86,12 @@ layout(push_constant) uniform Params {
   uint aux_size;       // mask element offset (SDPA_REL_MASK: rel states offset)
   uint aux_offset;     // v element offset (multiple of 4)
   uint matrix_m;       // heads
-  uint matrix_n;       // kv_heads
+  uint matrix_n;       // kv_heads (unread); SDPA_REL_MASK: q_start (int)
   uint matrix_k;       // k_len (1..256)
   uint flags;          // bit 0: has_mask, bit 1: has_sinks; SDPA_REL_MASK: bit 3
                        // rotating, bits 8-15 Dr (<= 32), bits 16-31 rot_idx
   float alpha;         // scale
-  float beta;          // SDPA_REL_MASK: q_start (int bits)
+  float beta;
   uint dims;           // sinks head stride
   uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride
                        // (SDPA_REL_MASK: [3]=proj offset)
@@ -157,7 +157,7 @@ float rel_bias(uint key, uint q_row, uint k_len) {
     }
   }
   int kpos = k + (int(params.operation) - si);
-  int dist = floatBitsToInt(params.beta) + int(q_row) - kpos;
+  int dist = int(params.matrix_n) + int(q_row) - kpos;
   int window = int(params.out_strides[1]);
   if (dist < 0 || kpos < 0 || (window != 0 && dist >= window)) {
     return uintBitsToFloat(0xff800000u);

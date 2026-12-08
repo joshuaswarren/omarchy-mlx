@@ -28203,7 +28203,7 @@ void ScaledDotProductAttention::eval_gpu(
             encoder.device().compute().binding_limit() >= 6;
         // Inkling rel-mask fold: the kernel reads the relative states and the
         // projection instead of a mask buffer; Dr and rot_idx ride the flag
-        // bits, q_start rides beta.
+        // bits, q_start rides matrix_n.
         const bool rel_fold = rel_mask != nullptr && single_ms_wanted &&
             q_len == 1 && mask_arr == &inputs.at(3) &&
             encoder.device().compute().binding_limit() >= 8u &&
@@ -28224,7 +28224,7 @@ void ScaledDotProductAttention::eval_gpu(
           p.in_strides[0] = checked_u32(pr.shape(1), tag, out);
           p.out_strides[1] = static_cast<uint32_t>(rel_mask->window);
           p.operation = static_cast<uint32_t>(rel_mask->key_end);
-          p.beta = std::bit_cast<float>(rel_mask->q_start);
+          p.matrix_n = static_cast<uint32_t>(rel_mask->q_start);
           p.flags |= (rel_mask->rotating ? 8u : 0u) |
               (static_cast<uint32_t>(rs.shape(2)) << 8u) |
               (static_cast<uint32_t>(rel_mask->rot_idx) << 16u);
