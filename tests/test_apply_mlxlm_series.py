@@ -403,3 +403,68 @@ assert r._host_offset is None
     )
     assert result.returncode == 0, result.stdout + result.stderr
     print(result.stdout, end="")
+
+
+@pytest.mark.parametrize("defer", ["default", "0"])
+def test_stream_generate_rates_survive_deferred_yield(tmp_path, monkeypatch, defer):
+    """stream_generate reports the real decode rate whether or not token yield is deferred.
+
+    The fake model spends 20 ms of host time per decode step, so the true rate is about
+    50 tok/s. With the default MLX_OMARCHY_DEFER_TOKENS=8 and no read-back stamps, a
+    16-token run reported about 110 tok/s on the upstream CPU wheel."""
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, "0.31.3")
+    code = """
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+if os.environ["DEFER_UNDER_TEST"] == "default":
+    os.environ.pop("MLX_OMARCHY_DEFER_TOKENS", None)
+else:
+    os.environ["MLX_OMARCHY_DEFER_TOKENS"] = os.environ["DEFER_UNDER_TEST"]
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.generate import stream_generate
+
+mx.set_default_device(mx.cpu)
+STEP_S = 0.02
+
+
+class Fake(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = []
+
+    def __call__(self, inputs, cache=None, input_embeddings=None, **kwargs):
+        if inputs.shape[1] == 1:
+            time.sleep(STEP_S)
+        return mx.zeros((inputs.shape[0], inputs.shape[1], 16)) + mx.arange(16)
+
+
+class Tok:
+    eos_token_id = 0
+    bos_token = None
+    chat_template = None
+    clean_up_tokenization_spaces = False
+
+    def decode(self, ids, **kwargs):
+        return "a" * len(ids)
+
+    def encode(self, text, add_special_tokens=True):
+        return [1] * len(text)
+
+    def get_vocab(self):
+        return {"a": 1}
+
+
+last = None
+for last in stream_generate(Fake(), Tok(), [1] * 8, max_tokens=16):
+    pass
+rate = last.generation_tps
+assert last.generation_tokens == 16, last.generation_tokens
+assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, rate
+"""
+    monkeypatch.setenv("DEFER_UNDER_TEST", defer)
+    _run_patched(code, mlx_lm_dir)
