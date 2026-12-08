@@ -8463,7 +8463,33 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
     std::unordered_set<std::uintptr_t> ep_da_private;
     for (const auto& [id, leaf] : ep_da_leaves) {
-      if (ep_use_count(*leaf) == ep_da_chain_refs[id]) {
+      if (ep_use_count(*leaf) != ep_da_chain_refs[id]) {
+        continue;
+      }
+      // Chain views never own buffers — a view with a consumer outside
+      // the fold (e.g. a sibling gate's pre sharing the slice) reads
+      // the leaf's storage, so the leaf must materialize: demote it.
+      std::unordered_map<std::uintptr_t,
+                         std::pair<const array*, size_t>> cn_refs;
+      for (const EpCand& c : ep_cands) {
+        for (const EpRow& r : {c.h, c.m}) {
+          if (r.leaf == leaf) {
+            for (const array* cn : r.chain) {
+              auto& e = cn_refs[cn->id()];
+              e.first = cn;
+              ++e.second;
+            }
+          }
+        }
+      }
+      bool clean = true;
+      for (const auto& [cid, e] : cn_refs) {
+        if (ep_use_count(*e.first) != e.second) {
+          clean = false;
+          break;
+        }
+      }
+      if (clean) {
         ep_da_private.insert(id);
       }
     }
@@ -8480,7 +8506,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     std::unordered_map<std::uintptr_t, int> ep_da_owner;
     for (size_t ci = 0; ci < ep_cands.size(); ++ci) {
       for (const array* leaf : {ep_cands[ci].h.leaf, ep_cands[ci].m.leaf}) {
-        if (!ep_priv_da(leaf)) {
+        if (!ep_is_da(leaf)) {
           continue;
         }
         auto [it, inserted] =
@@ -8537,7 +8563,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           }
         }
       }
-      if (!ep_ok || ep_das.empty() || ep_das.size() > 8) {
+      if (!ep_ok || ep_das.size() > 8) {
         if (ep_scan_trace) {
           fprintf(
               stderr,
