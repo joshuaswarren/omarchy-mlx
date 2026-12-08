@@ -11,8 +11,11 @@ venv. The environment lied; the numbers looked normal.
 
 This module closes that hole at measurement time:
 
-1. Resolve the binaries that are ACTUALLY loaded: the ``mlx.core`` Python
-   extension and the packaged ``mlx/lib/libmlx.so``.
+1. Resolve the binaries that are ACTUALLY loaded: on Linux, the ``mlx.core``
+   extension and the ``libmlx.so`` this process mapped (``/proc/self/maps``);
+   elsewhere, ``mlx.core``'s import origin and the packaged ``libmlx.so``.
+   A loaded binary outside the installed package, or no binary at all, is
+   never a match.
 2. Hash them and compare against the installed wheel's RECORD (what pip
    wrote at install time). On mismatch the caller must refuse to emit a
    number: the runtime binary is not the wheel the environment claims.
@@ -21,10 +24,10 @@ This module closes that hole at measurement time:
 4. Optionally compare against an explicitly claimed wheel file
    (``--expect-wheel``), member by member.
 
-Refusal contract: ``verify_installed`` raises ``ProvenanceRefusal`` when a
-hash mismatches. ``installed_provenance`` never raises for a mismatch - it
+Refusal contract: ``installed_provenance`` never raises for a mismatch - it
 returns a dict with ``verified="mismatch"`` and a human ``mismatch`` message
-so probe subprocesses can report the refusal as JSON.
+so probe subprocesses can report the refusal as JSON. ``require_match``
+exits 3 unless ``verified="match"``.
 
 Self-test (offline, no mlx import):
     python3 scripts/mlx_provenance.py --self-test
@@ -95,12 +98,16 @@ def _loaded_binaries(package_dir):
 
 
 def verify_paths(package_dir, record_hashes, expect_wheel=None,
-                 dist_version=None, mx_version=None):
-    """Hash the real binaries under package_dir against record_hashes.
+                 dist_version=None, mx_version=None, binaries=None):
+    """Hash ``binaries`` (label, path) - default: the ones installed under
+    package_dir - against record_hashes.
 
     Pure filesystem core of the gate, split out so the self-test can
     exercise it without importing mlx.
     """
+    if binaries is None:
+        binaries = _known_binaries(package_dir)
+    root = package_dir.resolve().parent
     result = {
         "dist_version": dist_version,
         "mx_version": mx_version,
@@ -110,9 +117,16 @@ def verify_paths(package_dir, record_hashes, expect_wheel=None,
         "mismatch": None,
         "verified": "match",
     }
-    for label, path in _known_binaries(package_dir):
+    for label, path in binaries:
+        try:
+            rel = str(path.resolve().relative_to(root))
+        except ValueError:
+            result["verified"] = "mismatch"
+            result["mismatch"] = (
+                f"loaded {label} at {path} is not in the installed package "
+                f"{package_dir}: the runtime binary is not this wheel's.")
+            continue
         actual = sha256_file(path)
-        rel = str(path.relative_to(package_dir.parent))
         expected = record_hashes.get(rel)
         entry = {
             "path": rel,
@@ -135,6 +149,9 @@ def verify_paths(package_dir, record_hashes, expect_wheel=None,
             )
         elif expected is None and result["verified"] == "match":
             result["verified"] = "unverified"
+    if not result["files"] and result["verified"] == "match":
+        result["verified"] = "unverified"
+        result["mismatch"] = "no mlx binary was resolved, so nothing was verified"
     if result["version_match"] is False:
         result["verified"] = "mismatch"
         version_msg = (
@@ -147,9 +164,8 @@ def verify_paths(package_dir, record_hashes, expect_wheel=None,
     if expect_wheel is not None:
         result["expected_wheel"] = str(expect_wheel)
         for wheel_rel, actual in _compare_against_wheel(expect_wheel,
-                                                        package_dir):
-            wheel_root = package_dir.parent
-            on_disk = wheel_root / wheel_rel
+                                                        root, binaries):
+            on_disk = root / wheel_rel
             disk_hash = sha256_file(on_disk) if on_disk.is_file() else None
             if actual is None:
                 result["verified"] = "mismatch"
@@ -168,7 +184,7 @@ def verify_paths(package_dir, record_hashes, expect_wheel=None,
                     f"claimed wheel."
                 )
                 break
-        if result["verified"] == "unverified":
+        if result["verified"] == "unverified" and result["files"]:
             # No RECORD entries, but the loaded binaries hash-match the
             # explicitly claimed wheel: the claim itself is verified.
             result["verified"] = "match"
@@ -197,11 +213,14 @@ def _wheel_members(wheel_path):
     return out
 
 
-def _compare_against_wheel(wheel_path, package_dir):
-    """Yield (member_name, wheel_sha256) for binaries this process loads."""
+def _compare_against_wheel(wheel_path, root, binaries):
+    """Yield (member_name, wheel_sha256) for the binaries inside root."""
     members = _wheel_members(wheel_path)
-    for label, path in _known_binaries(package_dir):
-        rel = str(path.relative_to(package_dir.parent))
+    for _, path in binaries:
+        try:
+            rel = str(path.resolve().relative_to(root))
+        except ValueError:
+            continue
         yield rel, members.get(rel)
 
 
@@ -239,11 +258,22 @@ def installed_provenance(expect_wheel=None, dist_name=DIST_NAME):
             f"{dist_name} metadata does not resolve to an mlx package dir"
         )
         return result
+    try:
+        if platform.system() == "Linux":
+            core, lib = _loaded_linux_binaries()
+            binaries = [("mlx.core extension", core), ("mlx/lib/libmlx.so", lib)]
+        else:
+            binaries = _loaded_binaries(package_dir)
+    except ProvenanceRefusal as exc:
+        result["verified"] = "mismatch"
+        result["mismatch"] = str(exc)
+        return result
     check = verify_paths(package_dir, _record_hashes(dist),
                          expect_wheel=expect_wheel,
                          dist_version=dist.version,
-                         mx_version=result["mx_version"])
-    if check["verified"] == "unverified":
+                         mx_version=result["mx_version"],
+                         binaries=binaries)
+    if check["verified"] == "unverified" and check["files"]:
         check["mismatch"] = (
             "loaded binaries carry no RECORD hash entries; cannot verify "
             "installed-binary provenance"
@@ -270,7 +300,7 @@ def _loaded_macos_binaries():
     return sorted(paths)
 
 
-def _loaded_linux_cpu_binaries():
+def _loaded_linux_binaries():
     import mlx.core as mx
 
     origin = getattr(getattr(mx, "__spec__", None), "origin", None)
@@ -310,7 +340,7 @@ def native_provenance(*, upstream_cpu=False):
               "mx_version": getattr(mx, "__version__", None),
               "version_match": None, "files": [], "verified": "unverified",
               "mismatch": None, "note": None, "packages": {}}
-    loaded = _loaded_linux_cpu_binaries() if upstream_cpu else _loaded_macos_binaries()
+    loaded = _loaded_linux_binaries() if upstream_cpu else _loaded_macos_binaries()
     owners = dict(zip(loaded, ("mlx", "mlx-cpu"))) if upstream_cpu else {}
     wanted = {path.name for path in loaded}
     records = {}
@@ -442,6 +472,17 @@ def provenance_line(prov):
         f"mx={prov.get('mx_version')} verified={prov.get('verified')} "
         f"harness={harness_commit()} {files}"
     )
+
+
+def require_match(expect_wheel=None):
+    """provenance_line for this interpreter; exits 3 unless the loaded
+    binaries match the installed wheel's RECORD (verified=match)."""
+    prov = installed_provenance(expect_wheel=expect_wheel)
+    line = provenance_line(prov)
+    if prov["verified"] != "match":
+        print(f"{line}\nREFUSING TO MEASURE: {prov['mismatch']}", file=sys.stderr)
+        sys.exit(3)
+    return line
 
 
 def _self_test():
