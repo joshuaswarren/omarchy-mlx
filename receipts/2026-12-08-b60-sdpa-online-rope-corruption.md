@@ -1,107 +1,101 @@
-# B60 (BMG G21) defect: SdpaDecodeOnlineRopeSg32BF16Hd128 stores divergent KV — deterministic corruption
+# B60 (BMG G21) defect: SdpaDecodeOnlineRopeSg32BF16Hd128 divergent logits — did not reproduce on +diag.06a23b8
 
-2026-12-08. Lane w80. Status: **defect found + isolated to stored cache data; root cause open.**
+2026-12-08. Lane w80. Status: **defect observed and isolated on
+`+diag.9da1812`; NOT reproduced on `+diag.06a23b8` (merged main +
+PR #1935 entry). Root cause unconfirmed.**
 
 ## Environment
 
 - Lab box (name withheld); kernel `7.3.0-2-20261110.1-lab-ARCH`
 - Intel Arc Pro B60 (BMG G21), PCI 0001:05:00.0, ANV Mesa `26.3.1-arch1.3`, deviceID `0xe211`
-- Wheel `mlx-0.32.4.dev202612072250+diag.9da1812` (PR #1929 head; BMG default QMM 2x8w2)
+- Original observation: wheel `mlx-0.32.4.dev202612072250+diag.9da1812`
+  (#1929 head, base `9787309bc`)
+- Reproduction attempt: wheel `mlx-0.32.4.dev202612080200+diag.06a23b8`
+  (#1935 head, base `55544889d`) — provenance below
 - Isolation: `flock /tmp/b60-gpu.lock` + `VK_ICD_FILENAMES=intel_icd.json` (B60 only)
 - Model: Qwen3-4B-4bit affine-g64, `model.safetensors` sha256 `e240c0bdc0ebb0681bf0da0f98d9719fd6ebe269a3633f81542c13e81345651d`
-- Route forced: `MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS=8448` (BMG has no default)
+- Rope route forced: `MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS=100000`;
+  legacy route: `MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS=0`; online: env unset
+  (the PR's new default)
 
-## Finding
+## Provenance (scripts/mlx_provenance.py, `~/.venvs/w80-b60`)
 
-The fused single-dispatch kernel (`SdpaDecodeOnlineRopeSg32BF16Hd128`,
-shaders/sdpa_decode_online_rope.comp) produces **deterministically wrong
-output** on BMG for some KV positions, versus the separate
-`FastRopeNormAppleBF16W128` + `SdpaDecodeOnlineSg32BF16Hd128` pair:
+```json
+{"dist": "mlx-omarchy", "verified": "match", "mismatch": null,
+ "dist_version": "0.32.4.dev202612080200+diag.06a23b8",
+ "mx_version": "0.32.4.dev202612080200+diag.06a23b8", "version_match": true,
+ "files": [
+  {"path": "mlx/core.cpython-314-aarch64-linux-gnu.so", "match": true,
+   "sha256": "150fba977f3b3c13788127aa3a603dbbbd7d355299edb769c52bfb921300523d"},
+  {"path": "mlx/lib/libmlx.so", "match": true,
+   "sha256": "28806a1c6652956a7bc85a97bf0290780beee2a956c9f116b4e19e91993be400"}]}
+```
 
-- 5-prompt probe (ctx 322-502, 64 decode steps, fp32 logit dumps per step):
-  - `online` vs split/native default: max|dlogit| 1.41, mean KL 3.05e-4,
-    **0/325 argmax flips** — online-softmax itself is numerically sound
-  - `rope` vs `online`: prompt ctx502 corrupts from decode step ~20
-    (k_len ~522): max|dlogit| **49.30**, KL 3.4, 45/64 token mismatches;
-    prompt ctx487 single-step blip at k~546 (|d| 1.38); other prompts clean
-  - At ctx~2000 a full 128-token generation matched plain-online exactly —
-    corruption is sporadic/position-dependent, not universal
-- **Deterministic**: two identical rope runs are bit-identical including
-  the corruption (not a race)
-- **`MLX_OMARCHY_SDPA_KV_COHERENT=1` does not heal it** — the G13G
-  writeonly-to-readonly `Coh` twin (omarchy-mlx#1365) produces identical
-  corruption, so it is a different mechanism
-- **Write-vs-read discriminator**: fused-rope for 25 decode steps then
-  mid-process env flip to plain online — post-flip logits remain
-  bit-identical to the all-rope run (vs-rope 0.000 at steps 26..64),
-  while diverging from the all-online run by ~30. Reading the
-  rope-written cache through the healthy online kernel reproduces the
-  corruption exactly => **the fused kernel stores different KV cache data
-  than the separate path**; the defect lives in the write payload
-  (rotated K from `s_k_words` / leader-WG write at
-  `head == kv_head * repeats`), not in same-dispatch read visibility
-- Small diffs (<=0.25) appear from step ~15 — bf16 store rounding
-  (`rope_round`) vs FastRopeNorm — then jump to defect scale at ~k=522
+## Original observation (+diag.9da1812)
 
-## Candidate root cause (unverified)
+5-prompt probe (ctx 322-502, 64 decode steps, fp32 logit dumps per step):
 
-The leader-WG cache-write guard `head == kv_head * repeats` (subgroup 0
-of one workgroup stores rotated K via uvec2) may select the wrong
-writer or wrong head-offset under BMG's grid on some alignments, so a
-given KV position receives wrong-head or wrongly-rotated K. Once
-stored, every later step attends to it — matching the sustained
-corruption and its sporadic visibility (a bad key only shows when
-attended).
+- `online` vs legacy route: max|dlogit| 1.41, mean KL 3.05e-4, 0/325
+  argmax flips — plain online-softmax numerically sound
+- `rope` vs `online`: prompt ctx502 diverged from decode step ~19
+  (k_len ~522): max|dlogit| **49.30**, 45/64 token mismatches;
+  prompt ctx487 single-step blip at k~546 (|d| 1.38); other prompts clean
+- Deterministic: identical rope reruns bit-identical including the
+  divergence
+- `MLX_OMARCHY_SDPA_KV_COHERENT=1` did not heal it (rules out the
+  omarchy-mlx#1365 writeonly-to-readonly mechanism)
+
+## Isolation chain on +diag.9da1812
+
+- Mid-run env flip (fused-rope for 25 steps, then plain online):
+  post-flip logits stayed bit-identical to the all-rope run — first read
+  as "stored KV differs", later shown to be downstream-token artifact
+- KV dump diff (argmax-driven): K at positions >=521 diverged ~13%
+  inflated norm, all 8 kv_heads — appeared to implicate the write payload
+- **Teacher-forced probe** (dump_kv3.py, identical forced token 9707 at
+  all 40 steps, same ctx502 prompt): stored K **bit-identical** across
+  all 768 positions x 8 heads => the KV write path is CLEAN; the earlier
+  divergent K was legitimately different sampled tokens after an argmax
+  flip, not corruption
+- Conclusion on that wheel: the fused kernel's READ/compute path produced
+  a different attention output at one step (k_len ~522) with identical
+  cache contents and inputs — sporadic/prompt-dependent, deterministic
+  within a session
+
+## Reproduction attempt on +diag.06a23b8 — CLEAN
+
+6-prompt probe (ctx 242..502 incl. the original ctx502 prompt plus a
+ctx500 truncation, 64 steps, fp32 logits, same harness):
+
+- `rope` vs `online`: **max|dlogit| = 0.00 on all 6 prompts, 0 token
+  mismatches** — bit-identical, including past k_len 522
+- `online` vs legacy: max|dlogit| <= 1.41, 0/390 argmax flips, mean KL
+  1.2e-4..6.6e-4
+
+The defect did not reproduce. Two candidate explanations:
+
+1. An intervening merge between `9787309bc` and `55544889d` healed it
+   (the merged set touches Inkling MoE fused kernels and mlx-lm loaders,
+   not the SDPA rope path — no obvious candidate)
+2. The trigger is session/allocation-layout dependent: deterministic
+   within a session on +diag.9da1812, absent in this session's memory
+   layout on +diag.06a23b8 — i.e. a latent bug that is flaky at the
+   coarse level
+
+Treat the defect as OPEN until either a second clean-wheel sighting
+confirms healing or a reoccurrence gives a live reproducer. If the fused
+route is ever proposed as a BMG default, re-run this probe on the exact
+candidate wheel first.
 
 ## Data on bench host
 
-`~/scratch/w80-b60-runs/lg-{split,online,rope,ropecoh,rope2}/logp-*.logits.npy`,
-`lg-midflip.npy`, prompts `logp-{0..4}.txt`, `dump_logits.py`, `midflip.py`.
+`~/scratch/w80-b60-runs/lg-{split,online,rope,ropecoh,rope2}/` (original),
+`lg2-{off,online,rope}/` (+diag.06a23b8 re-run),
+`kv{,f}-{rope,online}{,40}.npy`, `lg-midflip.npy`, prompts `logp-{0..4}.txt`,
+`logp-1t.txt`, `dump_logits.py`, `dump_kv{,2,3}.py`, `midflip.py`.
 
 ## Performance context (why this matters)
 
-If fixed, the fused route measured -21% decode GPU busy vs split at
-ctx~2k (1980.6 vs 2510.9 ms, 19.65 vs 23.94 ms/tok). Plain
-online-softmax (`SdpaDecodeOnlineSg32BF16Hd128`, no fused write) is
-numerically clean and worth -10% (2261.6 ms, 21.91 ms/tok) pending the
-bit-exactness policy call.
-
-## Boundary data (added later same session)
-
-- 40-step dump on the ctx502 prompt: EVERY position >=521 corrupt
-  (max|dK| 17-178 per position, all 8 kv_heads); <=520 clean.
-- 60-step dump on a ctx479 prompt (writes positions 479-538, crossing
-  521 at step 42): ZERO corrupt positions -> the >=521 boundary is not
-  universal; the defect is prompt/content-dependent, not positional.
-- Corrupt-position K norms are NOT outliers vs neighbors (155-283 vs
-  typical 94-283 range) - not a magnitude edge case.
-- corrupt values: same sign/direction as correct K (cos ~0.996) but
-  ~13% inflated norm + scattered per-dim errors - consistent with a
-  slightly-wrong RMSNorm factor or rotation angle, stored persistently.
-
-## CORRECTION — teacher-forced probe (replaces the write-payload hypothesis)
-
-Re-ran both routes on the SAME ctx502 prompt with identical forced input
-tokens (teacher forcing, 40 steps, token 9707 at every step) via
-dump_kv3.py -> kvf-{rope,online}.npy: ZERO differing positions across
-all 768 seq x 8 kv_heads. The stored-K "corruption" in the original
-argmax-driven dumps was an artifact: the fused-rope leg's logits flipped
-an argmax at decode step ~19 (k_len ~= 522), after which it stored
-legitimately different tokens' K vectors (same semantic direction,
-cos ~0.996 — near-tied continuations).
-
-Also tested the same prompt truncated to ctx500, argmax-driven, 25
-steps (writes positions 500-524, crossing k_len 522 at step 21): clean.
-So the trigger is NOT absolute position, NOT decode-step ordinal, NOT
-k_len alone — it is prompt/shape-dependent and first manifests as a
-LOGIT divergence at a single step while cache contents are still
-identical between routes.
-
-Revised defect statement: the fused SdpaDecodeOnlineRopeSg32BF16Hd128
-read/compute path diverges from SdpaDecodeOnlineSg32BF16Hd128 +
-FastRopeNorm (max|dlogit| 49.3, deterministic, sporadic/prompt-
-dependent, onset observed at k_len ~= 522 on one of five prompts).
-The KV write payload is CLEAN. The attention-path read/compute is the
-remaining suspect — candidates: just-written key tail handling, the
-shared-memory last_key register copy, or a key-block tail-boundary
-condition near the split threshold.
+The fused route measured -21% decode GPU busy vs split at ctx~1300
+(1980.6 vs 2510.9 ms on +diag.9da1812). Plain online-softmax is
+numerically clean and shipped in #1935 (cap 3071).

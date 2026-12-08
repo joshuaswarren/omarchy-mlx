@@ -11,9 +11,11 @@ through 3071 keys** (PR branch `w80/b60-sdpa-online`).
 - Isolation: `flock /tmp/b60-gpu.lock` per leg;
   `VK_ICD_FILENAMES=intel_icd.json` pins B60-only enumeration;
   `MLX_OMARCHY_FOREIGN_ICD=intel_icd.json`, `MLX_OMARCHY_ALLOW_NON_APPLE=1`
-- Wheel: `mlx-0.32.4.dev202612072250+diag.9da1812` (=#1929 head: BMG QMM
-  2x8w2 default), provenance-verified; route forced per leg with
-  `MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS` (env leg) vs unset (default leg)
+- Wheel: `mlx-0.32.4.dev202612080200+diag.06a23b8` (this branch's head,
+  installed in `~/.venvs/w80-b60`); route forced per leg with
+  `MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS=0` (legacy route) vs `=100000` (forced
+  online). `MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS` unset on BMG selects online
+  for <= 3071 keys by this PR's entry.
 - mlx-lm 0.32.0 with `scripts/apply-mlx-lm-patches.sh` applied
 - Model: `Qwen3-4B-4bit` affine-g64, `model.safetensors` sha256
   `e240c0bdc0ebb0681bf0da0f98d9719fd6ebe269a3633f81542c13e81345651d`,
@@ -25,55 +27,90 @@ through 3071 keys** (PR branch `w80/b60-sdpa-online`).
   --seed 0 --markers <f>`, `MLX_DISABLE_COMPILE=1`, greedy decode,
   per-dispatch NDJSON via `MLX_OMARCHY_GPU_PROFILE`
 
-## Crossover map (decode GPU busy, 128 tokens)
+## Provenance (scripts/mlx_provenance.py, `~/.venvs/w80-b60`)
 
-| ctx | default route | default busy | online busy | delta |
-|-----|---------------|--------------|-------------|-------|
-| ~400 | SdpaDecodeNativeBF16Hd128 | 4042.6/4075.1 ms | 2160.3/2153.1 ms | **-47%** |
-| ~2000 | SplitP1/P2 | 2510.9 ms | 2261.6 ms | **-10.0%** |
-| ~3000 | SplitP1/P2 | 2465.6 ms | 2436.9 ms | -1.2% |
-| ~4000 | SplitP1/P2 | 2346.9 ms | 2355.0 ms | +0.3% parity |
-| ~8000 | SplitP1/P2 | 2476.7 ms | 2538.5 ms | +2.5% loss |
+Command: `~/.venvs/w80-b60/bin/python scripts/mlx_provenance.py`
 
-- The native route's 185us `SdpaDecodeNativeBF16Hd128` (6x the online
-  kernel's 29us) drags the whole decode window ~2x; the <512 band is the
-  largest win.
-- Median inter-token ms tracks the same direction at every ctx.
-- Online route dispatches `SdpaDecodeOnlineSg32BF16Hd128` (42164
-  dispatches/token-tape vs split's 46736).
-
-## Numerics (not bit-exact — disclosed)
-
-5-prompt probe (ctx 322-502), 65 decode-step fp32 logit dumps, online vs
-split/native default:
-
-- max|dlogit| = 1.41, mean KL(p_default || p_online) = 3.05e-4
-- **0/325 argmax flips**; greedy token ids identical on all 5 prompts
-  in the probe window
-- Full-generation greedy (128 tokens, 5 ctx points): identical at
-  ctx~3000; the other 4 diverge at a single borderline token
-  (chars 179-506 of ~600) then resample downstream — coherent output
-  both sides; reduction-order divergence, not corruption
-- Contrast: the *fused* online-rope kernel
-  (`SdpaDecodeOnlineRopeSg32BF16Hd128`) is genuinely defective on BMG —
-  see receipts/2026-12-08-b60-sdpa-online-rope-corruption.md. That defect
-  does NOT touch this route: the plain online kernel stores no KV.
-
-## Commands
-
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {"path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+     "label": "mlx.core extension",
+     "sha256": "150fba977f3b3c13788127aa3a603dbbbd7d355299edb769c52bfb921300523d",
+     "record_sha256": "150fba977f3b3c13788127aa3a603dbbbd7d355299edb769c52bfb921300523d",
+     "match": true},
+    {"path": "mlx/lib/libmlx.so",
+     "label": "mlx/lib/libmlx.so",
+     "sha256": "28806a1c6652956a7bc85a97bf0290780beee2a956c9f116b4e19e91993be400",
+     "record_sha256": "28806a1c6652956a7bc85a97bf0290780beee2a956c9f116b4e19e91993be400",
+     "match": true}
+  ],
+  "dist_version": "0.32.4.dev202612080200+diag.06a23b8",
+  "mx_version": "0.32.4.dev202612080200+diag.06a23b8",
+  "version_match": true
+}
 ```
-flock /tmp/b60-gpu.lock env \
-  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json \
+
+## Crossover map (decode GPU busy, 128 tokens, `+diag.06a23b8`)
+
+Single-process legs, `flock`-serialized, GPU warm. `off` =
+`MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS=0` (legacy route), `onl` = `=100000`
+(forced online). ctx is the measured prompt token count.
+
+| ctx | legacy route | legacy busy | online busy | delta | greedy |
+|-----|--------------|-------------|-------------|-------|--------|
+| 242 | SdpaDecodeNativeBF16Hd128 (mean 266.7us) | 6073.4 ms | 2205.4 ms | **-63.7%** | diverges @char 506 |
+| 979 | SplitP1VR4/P2 | 2465.1 ms | 2210.4 ms | **-10.3%** | identical |
+| 1300 | SplitP1VR4/P2 | 2473.2 ms | 2216.4 ms | **-10.4%** | diverges @char 227 |
+| 2600 | SplitP1VR4/P2 | 2347.4 ms | 2337.8 ms | -0.4% | diverges @char 179 |
+| 3892 | SplitP1VR4/P2 | 2477.8 ms | 2447.4 ms | -1.2% | identical |
+| 5200 | SplitP1VR4/P2 | 2487.8 ms | 2521.3 ms | +1.3% | diverges @char 327 |
+
+- The native route's 266.7us `SdpaDecodeNativeBF16Hd128` (~9x the online
+  kernel's 29.9us) drags the whole decode window ~2.8x; the <512 band is
+  the largest win.
+- Crossover sits between 3892 (still -1.2%) and 5200 (+1.3% loss). The
+  3071 cap keeps the default inside the measured win/parity band.
+- Default-route confirmation (env unset, ctx~1300): dispatches
+  `SdpaDecodeOnlineSg32BF16Hd128`, decode busy 2220.7 ms, 21.60 ms/tok —
+  consistent with the forced-online leg above.
+
+## Greedy honesty
+
+Greedy completions are **not bit-exact**: 4/6 ctx points diverge from the
+legacy route's output (first diffs at chars 179-506; borderline argmax
+flips, coherent text both sides). 2/6 identical. The online softmax itself
+is numerically sound (companion defect receipt: 0/390 argmax flips on the
+6-prompt logit probe vs the native route on this wheel, mean KL
+1.2e-4..6.6e-4, max|dlogit| <= 1.41); the flips here are downstream
+accumulation over 128 generated tokens, same class of divergence accepted
+for prior online-route defaults on Apple parts.
+
+## Contamination note
+
+An unrelated resident `llama-server` holds ~17 GB B60 VRAM (zero dispatch,
+verified idle) and `strata-inkling` serving jobs hit two `xe` GT job
+timeouts at 19:57 and 20:19 during early legs; legs measured inside those
+windows inflated ~5-8x and were discarded (files `r2-400/2k/3k-*` from the
+first sweep; the table above uses the clean re-runs `r3-*` and `r2-4k/8k-*
+` which replicate the pre-incident `+diag.9da1812` figures within ~1%).
+
+## Reproduction
+
+```bash
+cd ~/scratch/w80-b60-runs   # prompts prompt-{s,400,2k,3k,4k,8k}.txt
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json \
   MLX_OMARCHY_FOREIGN_ICD=intel_icd.json MLX_OMARCHY_ALLOW_NON_APPLE=1 \
-  MLX_DISABLE_COMPILE=1 \
-  MLX_OMARCHY_GPU_PROFILE=<leg>.jsonl \
-  python scripts/profile_generate.py \
+  MLX_DISABLE_COMPILE=1 MLX_OMARCHY_NO_MLXLM_WARNING=1
+flock /tmp/b60-gpu.lock env MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS=<0|100000> \
+  MLX_OMARCHY_GPU_PROFILE=$PWD/<tag>.jsonl \
+  ~/.venvs/w80-b60/bin/python ~/scratch/w80-b60/scripts/profile_generate.py \
     --model /home/joshuawarren/models/Qwen3-4B-4bit \
-    --prompt "$(cat <prompt>)" --max-tokens 128 --temp 0 --seed 0 \
-    --markers <leg>.markers.jsonl
-python scripts/profile_analyze.py <leg>.jsonl --markers <leg>.markers.jsonl
+    --prompt "$(cat prompt-<ctx>.txt)" --max-tokens 128 --temp 0 --seed 0 \
+    --markers $PWD/<tag>.markers.jsonl
+~/.venvs/w80-b60/bin/python ~/scratch/w80-b60/scripts/profile_analyze.py \
+  <tag>.jsonl --markers <tag>.markers.jsonl
 ```
-
-Online legs add `MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS=8448|99999`.
-Raw legs: `~/scratch/w80-b60-runs/{s-def,s-def2,s-onl,s-onl2,def-1,online-1,k3-def,k3-onl,k4-def,k4-onl,k8-def,k8-onl}.jsonl`
-on the bench host.
