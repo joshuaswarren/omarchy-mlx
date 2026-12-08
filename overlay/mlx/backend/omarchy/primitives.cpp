@@ -16727,7 +16727,6 @@ bool dispatch_quantized_gemv_group(
             params, member_groups, 1u, 1u);
       }
     }
-    }
     // MLX_OMARCHY_QMM_DISPATCH_CENSUS=<path>: append one line per
     // member-specialized group naming the member kernels that ran.
     // Measurement instrument for the DEC-05 dispatch selection; off by
@@ -16741,6 +16740,9 @@ bool dispatch_quantized_gemv_group(
                      static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1),
                      static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2),
                      static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3));
+      }
+    }
+    return true;
   }
   encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
   return true;
