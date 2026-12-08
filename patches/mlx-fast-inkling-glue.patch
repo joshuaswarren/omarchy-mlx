@@ -852,7 +852,7 @@
 +      k.shape() != v.shape() || q.shape(-1) != k.shape(-1) ||
 +      q_scale.shape(0) != q.shape(-2) || q_scale.shape(1) != q.shape(-1) ||
 +      r_scale.shape(0) != r.shape(-2) || r_scale.shape(1) != r.shape(-1) ||
-+      q.shape(-2) != r.shape(-2) || q.shape(-1) < 1 || r.shape(-1) < 1 ||
++      q.shape(-2) != r.shape(-2) || q.shape(-2) < 1 || k.shape(-2) < 1 || q.shape(-1) < 1 || r.shape(-1) < 1 ||
 +      q.size() / (q.shape(-2) * q.shape(-1)) != k.size() / (k.shape(-2) * k.shape(-1)) ||
 +      q.size() / (q.shape(-2) * q.shape(-1)) != r.size() / (r.shape(-2) * r.shape(-1))) {
 +    return fallback({q, q_scale, k, v, r, r_scale});
