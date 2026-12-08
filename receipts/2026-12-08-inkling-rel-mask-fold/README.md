@@ -70,6 +70,26 @@ memory. On Mesa 22.3.6 (x86-64) with glibc malloc check 3, both cases pass after
 fails there before and after this change: its kernel reduces with `subgroupShuffleDown(v, 16)`,
 which has no partner lane at 16 lanes. On the CI runner's Mesa 25.2.8 all 11 cases pass.
 
+## The warp split computes the same bits on the M1 Max
+
+`sdpa_sg_probe.py` (in this directory) runs one decode SDPA call on fixed seeded Inkling shapes (24
+query heads, 8 KV heads, head dim 128, bf16, additive bf16 mask and sinks, one query row) and hashes
+the output. It ran on the 16-inch M1 Max before the warp split (`0b6087be4c`) and after it
+(`9bf17da3ee`):
+
+| Keys | Kernels | Output sha256, first 16 hex digits, before and after | Before: median us per call | After: median us per call |
+|---|---|---|---|---|
+| 40 | `SdpaDecodeSingleMsBF16Hd128` | `563a0791debd3b2f` | 214.8 | 218.5 |
+| 128 | `SdpaDecodeSingleMsBF16Hd128` | `dff3130e63691012` | 217.3 | 222.7 |
+| 200 | `SdpaDecodeSingleMsBF16Hd128` | `048176683301dce5` | 242.2 | 242.1 |
+| 256 | `SdpaDecodeSingleMsBF16Hd128` | `8edcb59ca500969c` | 244.9 | 249.6 |
+| 300 | `SdpaDecodeSplitMsP1R3BF16Hd128`, `SdpaDecodeSplitMsP2BF16Hd128` | `3a576bb2d6eb535b` | 266.0 | 276.3 |
+| 1024 | `SdpaDecodeSplitMsP1R3BF16Hd128`, `SdpaDecodeSplitMsP2BF16Hd128` | `fa7a4664dd5d9e37` | 269.0 | 281.7 |
+
+The hashes match for every key count. A call is one synchronous eval, 300 timed after 20 warm-up
+calls; submission and the wait take most of its time. The run before the change started at a
+1-minute load of 0.35 and 71.2 C, the run after it at 1.33 and 75.2 C.
+
 ## Run identity
 
 - Host: 16-inch M1 Max MacBook Pro. Vulkan device `Apple M1 Max (G13C C0)`, Borealis driver
@@ -94,6 +114,12 @@ omarchy_sdpa_split_tests
 MLX_OMARCHY_SDPA_REL_MASK=0 omarchy_sdpa_split_tests
 MLX_OMARCHY_ALLOW_NON_APPLE=1 omarchy_capability_sim_tests <profile>   # 16 profiles
 omarchy_runtime_tests '-tc=*reopen*'
+```
+
+The probe, from this directory, with the wheel of each build installed in turn:
+
+```
+python3 -u sdpa_sg_probe.py
 ```
 
 lavapipe:
