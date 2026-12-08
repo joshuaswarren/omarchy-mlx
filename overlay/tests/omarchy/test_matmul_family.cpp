@@ -7869,7 +7869,7 @@ TEST_CASE("G13G 64-row SG4 STEPK=32 coopmat prefill default and env overrides") 
         ComputeKernel::QmmPrefillCoopmatSG8BF16Xbf16FullNLdsPadK32);
 }
 
-TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
+TEST_CASE("G13C/G13G n-fastest RASTER_GM=1 twin default and env overrides") {
   using mlx::core::omarchy::ComputeKernel;
   using mlx::core::omarchy::qmm_g4_pad_ratio_kernel;
   using mlx::core::omarchy::qmm_k64_n1_requested;
@@ -7880,14 +7880,17 @@ TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
   // The GM=4 raster keeps four row bands of A live per wave
   // (4 * 128 * K * 4B); at K >= 8192 that live set thrashes the f32 A
   // panel on G13C, so deep-K 128-row SG8 K64 GEMMs take the n-fastest
-  // GM=1 twin. Below 8192 and on unmeasured parts the shipped GM=4
-  // pick stands.
+  // GM=1 twin. G13G (13-inch M1) takes it at every K. Below 8192 on G13C
+  // and on unmeasured parts the shipped GM=4 pick stands.
   const std::string g13c = "Apple M1 Max (G13C)";
+  const std::string g13g = "Apple M1 (G13G B1)";
   CHECK(qmm_k64_n1_requested(g13c, 8192u));
   CHECK(qmm_k64_n1_requested(g13c, 9728u));
   CHECK_FALSE(qmm_k64_n1_requested(g13c, 4096u));
+  CHECK(qmm_k64_n1_requested(g13g, 9728u));
+  CHECK(qmm_k64_n1_requested(g13g, 2048u));
   CHECK_FALSE(qmm_k64_n1_requested("Apple M2 Max (G14C)", 9728u));
-  CHECK_FALSE(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested("Apple M1 Pro (G13S)", 9728u));
 
   // The twin binds only inside the 128-row K64 family and mirrors the
   // FullM/ShiftM split.
@@ -7930,14 +7933,15 @@ TEST_CASE("G13C deep-K n-fastest RASTER_GM=1 twin default and env overrides") {
             true) ==
         ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1);
 
-  // Env override: 1 opts any deep-K device in, 0 restores GM=4.
+  // Env override: 1 opts any device in, 0 restores GM=4.
   setenv("MLX_OMARCHY_QMM_N1", "1", 1);
   omarchy::env_note_eval();
-  CHECK(qmm_k64_n1_requested("Apple M3 Pro (G13G)", 9728u));
+  CHECK(qmm_k64_n1_requested("Apple M2 Max (G14C)", 9728u));
   CHECK(qmm_k64_n1_requested(g13c, 4096u));
   setenv("MLX_OMARCHY_QMM_N1", "0", 1);
   omarchy::env_note_eval();
   CHECK_FALSE(qmm_k64_n1_requested(g13c, 9728u));
+  CHECK_FALSE(qmm_k64_n1_requested(g13g, 9728u));
 }
 
 TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
