@@ -966,6 +966,17 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
+  // BMG G21 (Intel Arc Pro B60 eGPU): online replaces the native decode
+  // route below 512 keys and wins the Split-K band through the measured
+  // 3071-key cap (receipt 2026-12-08-b60-sdpa-online); HD=256 stays off.
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3071u, 128));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3072u, 128));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 512u, 256));
+  // The environment cap overrides the part entry.
+  setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2049u, 128));
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
 
   if (!compute_available()) {
     return;
