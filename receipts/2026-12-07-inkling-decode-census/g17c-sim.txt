@@ -1,0 +1,33 @@
+trace=/tmp/census-kt1uxb04.log decode_steps=4 ids=[152717, 13, 68014, 4867, 279]
+dispatches/token=1181.0
+   120.0  [ 735] QmmVecQ4WordSubgroupBF16R2S8W2
+    96.0  [1060] InklingRmsNormCastVec4Sg32BF16
+    96.0  [1075] InklingMessageGatePreDownR2Vec4Sg32BF16
+    80.0  [ 874] InklingShortConvBF16
+    72.0  [1058] DepthAttentionVec4Sg32F32
+    72.0  [1077] InklingMessageGatePostR64Vec2Sg32F32
+    48.0  [1067] InklingQkvrNormSg32BF16
+    48.0  [1014] TakeRowVec4
+    48.0  [1127] SliceUpdatePairU128
+    48.0  [1068] InklingRelLogitsMask2DBF16
+    48.0  [ 798] QmmVecQ4WordSubgroupBF16R2S8W2Fast
+    48.0  [1179] InklingPostAttnConvNormSplitApplySg32BF16
+    48.0  [1059] DepthAttentionNormVec4Sg32BF16
+    48.0  [1181] InklingMoeRouterFusedVec4Sg32F32
+    48.0  [1180] InklingPostMlpConvResSplitApplySg32BF16
+    44.0  [1100] GatherQmmNvfp4L8S8BF16
+    44.0  [1231] GatherQmmNvfp4L8S8CmbBF16
+    32.0  [1070] SdpaDecodeSingleMsOutgateBF16Hd128
+    16.0  [ 883] InklingDynShortConvBF16
+    16.0  [1069] SdpaDecodeSingleMsBF16Hd128
+    16.0  [ 878] InklingGatedMulBF16
+     8.0  [1194] InklingMessageGatePreDownX3Sg32BF16
+     8.0  [1195] InklingMessageGatePostX3Sg32F32
+     8.0  [1042] GatherQmmMxfp8W4R4S8BF16
+     6.0  [   9] CastBF16F32
+     6.0  [ 997] FastRmsNormF32Vec4
+     4.0  [ 881] InklingMoeCombineBF16
+     2.0  [ 235] FastRmsNormBF16
+     1.0  [ 724] GatherDequantBF16
+     1.0  [1050] QmmVecQ4Top1S16BF16
+     1.0  [1051] QmmVecQ4Top1Merge

@@ -123,7 +123,6 @@ def test_qwen3_patches_once_without_needing_import_os(tmp_path):
     assert "import os as _os_eager_swiglu" in text
     assert '_EAGER_SWIGLU = _os_eager_swiglu.environ.get("MLX_OMARCHY_EAGER_SWIGLU", "1") != "0"' in text
     assert '_os_eager_swiglu.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1")' in text
-    assert "if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:" in text
     assert "gate * mx.sigmoid(gate) * self.up_proj(x)" in text
     assert text.count("return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))") == 1
     py_compile.compile(str(target), doraise=True)
@@ -193,7 +192,6 @@ def test_qwen3_upgrades_row1_gate(tmp_path):
     result = run_qwen3(venv)
     assert result.returncode == 0 and "repatched" in result.stdout
     text = target.read_text()
-    assert "if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:" in text
     assert "x.shape[-2] == 1" not in text
     # The repatch adds the rows flag to a flag block that predates it.
     assert '_EAGER_SWIGLU_ROWS = min(8, max(1, int(_os_eager_swiglu.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1"))))' in text
@@ -214,7 +212,6 @@ def test_qwen3_upgrades_row8_gate(tmp_path):
     result = run_qwen3(venv)
     assert result.returncode == 0 and "repatched" in result.stdout
     text = target.read_text()
-    assert "if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:" in text
     assert "x.shape[-2] <= 8" not in text
     assert '_EAGER_SWIGLU_ROWS = min(8, max(1, int(_os_eager_swiglu.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1"))))' in text
     py_compile.compile(str(target), doraise=True)

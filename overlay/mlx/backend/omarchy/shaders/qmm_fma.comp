@@ -40,12 +40,17 @@ uint bf16_bits(float value) {
 // and keeps ROWS x COLS independent f32 accumulators; per output the
 // sum is one ascending-k fused chain, the same arithmetic qmm_tile and
 // qmm_coopmat produce, with weights dequantized in registers
-// (scale*float(nibble)+bias, f32) and x widened exactly from f16 or bf16 - no
-// shared memory, no barriers, no coopMatLoad round trip.
+// (scale*float(nibble)+bias, f32). x is widened exactly from f16 or
+// bf16 once per workgroup: each 64-k group of the workgroup's rows is
+// staged through shared memory as f32 (two barriers per group), so the
+// 32 column lanes of a warp read the widened row instead of each
+// loading and unpacking it. On the M6 (G18G) that moved the Qwen3-4B
+// gate_up shape 1.93 -> 2.16 TFLOP/s.
 // Requires matrix_k % 8 == 0 (implied by group_size 64), even
 // matrix_n and output offset (word-pair f16 stores), and an x row
 // base 16-byte aligned (uvec4 loads; the host materializes rarer
-// views). Tails in m and n are masked at load and drain.
+// views). Tail rows and columns read a clamped in-range row or column
+// and are masked at the drain.
 
 #ifndef ROWS
 #define ROWS 16
@@ -102,6 +107,10 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+// One 64-k group of x for the workgroup's ROWS_PER_WG rows, widened to
+// f32 once per workgroup: s_x[row * 16 + quad] holds k = quad*4 .. +3.
+shared vec4 s_x[ROWS_PER_WG * 16u];
+
 void main() {
   uint lid = gl_LocalInvocationID.x;
   uint warp = lid / 32u;
@@ -130,6 +139,16 @@ void main() {
       for (uint block = gl_WorkGroupID.x; block < n_blocks;
            block += gl_NumWorkGroups.x) {
         uint col0 = block * COLS_PER_WARP + lane * COLS_U;
+        // Tail rows and columns read a clamped in-range row or column
+        // instead of a guarded zero: their accumulators are never
+        // stored (the drain keeps row < m, col < n), so stored outputs
+        // are unchanged, and the k loop carries no per-load branch.
+        // On the M6 (G18G, AGX3D) the guarded loads compiled to one
+        // branch per x row per k step and held the kernel at 1.5 TFLOP/s.
+        uint col_c[COLS];
+        for (uint c = 0u; c < COLS_U; ++c) {
+          col_c[c] = min(col0 + c, n - 1u);
+        }
         float acc[ROWS][COLS];
         for (uint r = 0u; r < ROWS_U; ++r) {
           for (uint c = 0u; c < COLS_U; ++c) {
@@ -137,48 +156,58 @@ void main() {
           }
         }
         for (uint g = 0u; g < groups_per_row; ++g) {
+          // Cooperative stage: ROWS_PER_WG rows x 8 words, one uvec4 per
+          // (row, word), spread over the 128 threads. Tail rows read a
+          // clamped row; their values are never stored.
+          barrier();
+          for (uint e = lid; e < ROWS_PER_WG * 8u; e += 128u) {
+            uint srow = e / 8u;
+            uint sw = e % 8u;
+            uint grow = min(band * ROWS_PER_WG + srow, m - 1u);
+            uvec4 xw = input_x4.values4[x_slice4 + grow * x_vec_per_row + g * 8u + sw];
+            s_x[srow * 16u + sw * 2u] = vec4(X_LO(xw.x), X_HI(xw.x), X_LO(xw.y), X_HI(xw.y));
+            s_x[srow * 16u + sw * 2u + 1u] = vec4(X_LO(xw.z), X_HI(xw.z), X_LO(xw.w), X_HI(xw.w));
+          }
+          barrier();
           float scale[COLS];
           float bias[COLS];
           for (uint c = 0u; c < COLS_U; ++c) {
-            uint col = col0 + c;
-            scale[c] = col < n
-                ? AFFINE_LOAD(scales.values[scale_slice + col * groups_per_row + g])
-                : 0.0;
-            bias[c] = col < n
-                ? AFFINE_LOAD(biases.values[bias_slice + col * groups_per_row + g])
-                : 0.0;
+            scale[c] = AFFINE_LOAD(
+                scales.values[scale_slice + col_c[c] * groups_per_row + g]);
+            bias[c] = AFFINE_LOAD(
+                biases.values[bias_slice + col_c[c] * groups_per_row + g]);
           }
           for (uint s = 0u; s < 8u; ++s) {
             uint kw = g * 8u + s;
-            uint xk = g * 8u + s;
             float wv[COLS][8];
             for (uint c = 0u; c < COLS_U; ++c) {
-              uint col = col0 + c;
-              uint packed = col < n
-                  ? input_w.values[w_slice + col * words_per_row + kw]
-                  : 0u;
-              wv[c][0] = scale[c] * float(packed & 0xFu) + bias[c];
-              wv[c][1] = scale[c] * float((packed >> 4u) & 0xFu) + bias[c];
-              wv[c][2] = scale[c] * float((packed >> 8u) & 0xFu) + bias[c];
-              wv[c][3] = scale[c] * float((packed >> 12u) & 0xFu) + bias[c];
-              wv[c][4] = scale[c] * float((packed >> 16u) & 0xFu) + bias[c];
-              wv[c][5] = scale[c] * float((packed >> 20u) & 0xFu) + bias[c];
-              wv[c][6] = scale[c] * float((packed >> 24u) & 0xFu) + bias[c];
-              wv[c][7] = scale[c] * float(packed >> 28u) + bias[c];
+              uint packed =
+                  input_w.values[w_slice + col_c[c] * words_per_row + kw];
+              // float(nibble) without an int-to-float convert: OR the
+              // nibble into the mantissa of 2^23 and subtract 2^23 (exact,
+              // so scale * float(nib) + bias is unchanged bit for bit).
+#define NIB(sh) (uintBitsToFloat(((packed >> (sh)) & 0xFu) | 0x4B000000u) - 8388608.0)
+              wv[c][0] = scale[c] * NIB(0u) + bias[c];
+              wv[c][1] = scale[c] * NIB(4u) + bias[c];
+              wv[c][2] = scale[c] * NIB(8u) + bias[c];
+              wv[c][3] = scale[c] * NIB(12u) + bias[c];
+              wv[c][4] = scale[c] * NIB(16u) + bias[c];
+              wv[c][5] = scale[c] * NIB(20u) + bias[c];
+              wv[c][6] = scale[c] * NIB(24u) + bias[c];
+              wv[c][7] = scale[c] * NIB(28u) + bias[c];
+#undef NIB
             }
             for (uint r = 0u; r < ROWS_U; ++r) {
-              uint row = row0 + r;
-              uvec4 xw = row < m
-                  ? input_x4.values4[x_slice4 + row * x_vec_per_row + xk]
-                  : uvec4(0u);
-              float x0 = X_LO(xw.x);
-              float x1 = X_HI(xw.x);
-              float x2 = X_LO(xw.y);
-              float x3 = X_HI(xw.y);
-              float x4 = X_LO(xw.z);
-              float x5 = X_HI(xw.z);
-              float x6 = X_LO(xw.w);
-              float x7 = X_HI(xw.w);
+              vec4 xa = s_x[(warp * ROWS_U + r) * 16u + s * 2u];
+              vec4 xb = s_x[(warp * ROWS_U + r) * 16u + s * 2u + 1u];
+              float x0 = xa.x;
+              float x1 = xa.y;
+              float x2 = xa.z;
+              float x3 = xa.w;
+              float x4 = xb.x;
+              float x5 = xb.y;
+              float x6 = xb.z;
+              float x7 = xb.w;
               for (uint c = 0u; c < COLS_U; ++c) {
 #ifdef PRECISE_ACCUM
                 precise float p0 = x0 * wv[c][0];

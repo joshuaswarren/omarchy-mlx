@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-08",
+  "device": "Apple M2 Max (G14C B1)",
+  "kernel": "7.3.0-6-1-egpu-ARCH",
+  "driver": "Mesa 26.3.0-devel, Borealis",
+  "production_source_commit": "841be36d5d4eed09dc7bce7621124c6668752392",
+  "libmlx_sha256": "a7a482296fab7c28ae353d38efebe9686f67a12f4c0d8d2f9a0d67eb20bf81b1",
+  "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
+  "shape_m_n_k": [256, 64, 128],
+  "exit_status": 0,
+  "test_cases_passed": 1,
+  "assertions_passed": 6,
+  "dispatched_kernels": [
+    "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+    "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM",
+    "SwigluBF16"
+  ],
+  "dispatch_counts": {"1244": 1, "733": 2, "421": 1},
+  "timeline_sha256": "0a997f1a17d02aa00bf0b8b194c82012b1085ed28fbe272755511e8d80db02a8",
+  "timeline_events_dropped": 0,
+  "source_sha256": {
+    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "4bd5c388fc85f862f8631b5c3cbfbdbbdc62b61c81c11332f935cbc27484baa5",
+    "overlay/mlx/backend/omarchy/shaders/swiglu.comp": "c5b46c78c02c30ae7a3bf5128866f486545fa11672b373896593abb8aefed374",
+    "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp": "fb29e6cd06638b1ebc91284ec083d410c7419457f46fe2e25865abf40f72f6c3"
+  },
+  "guard_nonce": "077dc186919564c9f5b7cd45732d5d92",
+  "foreign_gpu_used": 0,
+  "new_gpu_timeouts": 0,
+  "fresh_process_device_reopen": {
+    "exit_status": 0,
+    "operation": "Reduce int32 arange(1024) on the Apple Vulkan device and synchronize.",
+    "expected_sum": 523776,
+    "actual_sum": 523776
+  },
+  "validation_temperature_mC": {"peak_cpu_before": 70003, "peak_cpu_after": 82471},
+  "benchmark_reproduction": {
+    "rows": 2048,
+    "mode": "off",
+    "wheel": "0.32.4.dev202612081308+diag.a7a69d9b",
+    "elapsed_ns": [2092962767, 2090026574, 2094029394],
+    "input_sha256": "b8588098db390ef6ddd3e97072ac87c6345982f000cffd9a73c1769b794a1b52",
+    "matches_timing_input_and_16_greedy_ids": true,
+    "used_for_throughput_claim": false
+  }
+}

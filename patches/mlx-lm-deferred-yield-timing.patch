@@ -1,0 +1,114 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -574,6 +574,7 @@
+     quantized_kv_start: int = 0,
+     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
+     input_embeddings: Optional[mx.array] = None,
++    token_ready_times: Optional[List[float]] = None,
+ ) -> Generator[Tuple[mx.array, mx.array], None, None]:
+     """
+     A generator producing token ids based on the given prompt from the model.
+@@ -602,6 +603,10 @@
+            prompt tokens processed so far and the total number of prompt tokens.
+         input_embeddings (mx.array, optional): Input embeddings to use instead of or in
+           conjunction with prompt tokens. Default: ``None``.
++        token_ready_times (List[float], optional): When given, the time.perf_counter()
++          at which each yielded token was read back is appended before it is yielded.
++          Deferred token yield hands tokens over several steps after they exist, so a
++          caller that times its own loop sees shifted times; these are the real ones.
+ 
+     Yields:
+         Tuple[mx.array, mx.array]: One token and a vector of log probabilities.
+@@ -768,7 +773,7 @@
+         def _reader():
+             try:
+                 while (job := _inq.get()) is not None:
+-                    _outq.put((job[0].item(), job[1]))
++                    _outq.put((job[0].item(), job[1], time.perf_counter()))
+             except BaseException as _e:
+                 _outq.put(_e)
+ 
+@@ -776,7 +781,9 @@
+             got = _outq.get()
+             if isinstance(got, BaseException):
+                 raise got
+-            return got
++            if token_ready_times is not None:
++                token_ready_times.append(got[2])
++            return got[0], got[1]
+ 
+         _rd = _threading.Thread(target=_reader, daemon=True)
+         _rd.start()
+@@ -800,7 +807,10 @@
+             if n == max_tokens:
+                 break
+             if _inq is None:
+-                yield y.item(), logprobs
++                token = y.item()
++                if token_ready_times is not None:
++                    token_ready_times.append(time.perf_counter())
++                yield token, logprobs
+             else:
+                 _inq.put((y, logprobs))
+                 backlog += 1
+@@ -1219,6 +1229,7 @@
+     # Unset, empty or 0 keeps plain decode, as does max_kv_size. A draft model takes precedence.
+     lookup_k = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "")
+     lookup_k = int(lookup_k) if lookup_k.strip().isdigit() else 0
++    ready = None  # token read-back stamps from generate_step (plain decode path only)
+     if draft_model is None and lookup_k > 0 and kwargs.get("input_embeddings") is None and kwargs.get("max_kv_size") is None:
+         kwargs["num_draft_tokens"] = min(lookup_k, 7)
+         for k in ("prompt_progress_callback", "input_embeddings", "max_kv_size"):
+@@ -1228,7 +1239,8 @@
+         token_generator = speculative_generate_step(prompt, model, None, **kwargs)
+     elif draft_model is None:
+         kwargs.pop("num_draft_tokens", None)
+-        token_generator = generate_step(prompt, model, **kwargs)
++        ready = []
++        token_generator = generate_step(prompt, model, token_ready_times=ready, **kwargs)
+         # from_draft always false for non-speculative generation
+         token_generator = (
+             (token, logprobs, False) for token, logprobs in token_generator
+@@ -1240,12 +1252,22 @@
+             prompt, model, draft_model, **kwargs
+         )
+     with wired_limit(model, [generation_stream]):
++        # Deferred token yield hands tokens over steps after they exist; time each token by
++        # its read-back stamp from generate_step when there is one, so prompt and generation
++        # rates are not shifted by the deferral (MLX_OMARCHY_DEFER_TOKENS).
++        def _clock(i):
++            return ready[i] if ready is not None and i < len(ready) else time.perf_counter()
++
++        def _rate(i):
++            elapsed = _clock(i) - tic
++            return (i + 1) / elapsed if elapsed > 0 else 0.0
++
+         tic = time.perf_counter()
+         for n, (token, logprobs, from_draft) in enumerate(token_generator):
+             if n == 0:
+-                prompt_time = time.perf_counter() - tic
++                prompt_time = _clock(0) - tic
+                 prompt_tps = prompt.size / prompt_time
+-                tic = time.perf_counter()
++                tic = _clock(0)
+             if token in tokenizer.eos_token_ids:
+                 break
+ 
+@@ -1261,7 +1283,7 @@
+                 prompt_tokens=prompt.size,
+                 prompt_tps=prompt_tps,
+                 generation_tokens=n + 1,
+-                generation_tps=(n + 1) / (time.perf_counter() - tic),
++                generation_tps=_rate(n),
+                 peak_memory=mx.get_peak_memory() / 1e9,
+                 finish_reason=None,
+             )
+@@ -1275,7 +1297,7 @@
+             prompt_tokens=prompt.size,
+             prompt_tps=prompt_tps,
+             generation_tokens=n + 1,
+-            generation_tps=(n + 1) / (time.perf_counter() - tic),
++            generation_tps=_rate(n),
+             peak_memory=mx.get_peak_memory() / 1e9,
+             finish_reason="stop" if token in tokenizer.eos_token_ids else "length",
+         )

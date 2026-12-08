@@ -29,6 +29,7 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
@@ -40,6 +41,20 @@ bool fused_chain_enabled() {
       env_flag("MLX_OMARCHY_FUSED_CHAIN");
 }
 namespace {
+
+constexpr int kSg8SwigluK = 2560;
+constexpr int kSg8SwigluN = 9728;
+constexpr uint32_t kSg8SwigluTileRows = 128;
+constexpr uint32_t kSg8SwigluTileCols = 32;
+constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
+constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
+constexpr char kSg8SwigluDevice[] = "Apple M2 Max (G14C B1)";
+
+bool sg8_swiglu_enabled(int rows) {
+  const char* flag = omarchy::env_str(kSg8SwigluFlag);
+  return flag == nullptr ? rows == 2048 || rows == 4096
+                         : std::strcmp(flag, "1") == 0;
+}
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
 // is the chain's own packed-program space, mapped from primitives by
@@ -915,6 +930,10 @@ struct SliceUpdatePair {
   // and the keys side must now commit too (it runs later by data
   // dependency).
   bool values_committed{false};
+  // Inkling QKVR plan: the pair member (0 or 1) that takes the norm
+  // node's K output; -1 for every other pair. The norm's eval builds
+  // both windows (windows[0] keys) through claim_qkvr_kv_windows.
+  int8_t qkvr_keys{-1};
 };
 
 // Decode-rows SDPA out-transpose fold: the verify route's (1,H,S,D)
@@ -1093,7 +1112,7 @@ struct GatherQmmSwigluFold {
   array up_s;
   array up_b;
   std::optional<array> lhs;
-  array rhs;
+  std::optional<array> rhs;
   uint32_t index_count{0};
   uint32_t n_dim{0};
   uint32_t k_dim{0};
@@ -1137,6 +1156,26 @@ struct GatherFpSwigluFold {
   array swiglu_node;
   float gate_cap{0.0f};
   float up_cap{0.0f};
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+// Fused FP GatherQMM (nvfp4 lanes, m == 1) + InklingMoeCombine: skips the
+// private GatherQMM node and dispatches the combine gather matvec which
+// loops all index_count experts per column chunk, accumulating
+// wt[e] * acc_e in registers (one dispatch, bit-identical combine output).
+struct GatherFpCombineFold {
+  struct ReplayStep {
+    array node;
+    std::shared_ptr<Primitive> prim;
+    std::vector<array> inputs;
+  };
+  array gather_node;
+  std::shared_ptr<Primitive> gather_prim;
+  std::vector<array> gather_inputs;
+  array combine_node;
+  array wt;
+  // Private view nodes between the gather and the combine (the model's
+  // m == 1 squeeze), in producer-to-consumer order for failure replay.
+  std::vector<ReplayStep> extra_replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 // Eager full-chain GDN decode fold for unpatched models (e.g., Qwen4):
@@ -1278,6 +1317,7 @@ struct EagerFusionState {
   std::vector<SliceUpdatePair> slice_update_pairs;
   TapeIndex<size_t> rope_redirect_roles;
   TapeIndex<size_t> reshape_redirect_roles;
+  TapeIndex<size_t> qkvr_redirect_roles;
   TapeIndex<size_t> rope_pair_roles;
   std::vector<RopePair> rope_pairs;
   TapeIndex<size_t> add_norm_roles;
@@ -1315,6 +1355,9 @@ struct EagerFusionState {
   TapeIndex<size_t> gather_fp_swiglu_skip_roles;
   TapeIndex<size_t> gather_fp_swiglu_roles;
   std::vector<GatherFpSwigluFold> gather_fp_swiglu_folds;
+  TapeIndex<size_t> gather_fp_combine_skip_roles;
+  TapeIndex<size_t> gather_fp_combine_roles;
+  std::vector<GatherFpCombineFold> gather_fp_combine_folds;
   static constexpr uint32_t kGroupedRmsFireBit = 1u << 31u;
   static constexpr uint32_t kGroupedRmsIdxMask = (1u << 31u) - 1u;
   struct GroupedRmsNormFold {
@@ -1357,6 +1400,7 @@ struct EagerFusionState {
     slice_update_roles.prepare(tape_size);
     rope_redirect_roles.prepare(tape_size);
     reshape_redirect_roles.prepare(tape_size);
+    qkvr_redirect_roles.prepare(tape_size);
     rope_pair_roles.prepare(tape_size);
     add_norm_roles.prepare(tape_size);
     rope_norm_skip_roles.prepare(tape_size);
@@ -1378,6 +1422,8 @@ struct EagerFusionState {
     router_bf16w_roles.prepare(tape_size);
     gather_fp_swiglu_skip_roles.prepare(tape_size);
     gather_fp_swiglu_roles.prepare(tape_size);
+    gather_fp_combine_skip_roles.prepare(tape_size);
+    gather_fp_combine_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
     norm_gated_skip_roles.prepare(tape_size);
     norm_gated_roles.prepare(tape_size);
@@ -1409,6 +1455,7 @@ struct EagerFusionState {
     gather_swiglu_folds.clear();
     router_bf16w_folds.clear();
     gather_fp_swiglu_folds.clear();
+    gather_fp_combine_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
     gather_wsum_folds.clear();
@@ -1647,6 +1694,73 @@ DirectPlan plan_keys_window(const array& member, const array* update) {
   return plan;
 }
 
+// The array a chain of view-only ops (Transpose/Reshape) re-indexes,
+// walked from |node|; |chain| collects the views, |node| first.
+const array* view_chain_source(
+    const array* node,
+    std::vector<const array*>& chain) {
+  while (is_op(node, typeid(Reshape)) || is_op(node, typeid(Transpose))) {
+    chain.push_back(node);
+    node = &node->inputs()[0];
+  }
+  return node;
+}
+
+// Proves that |chain| (update first) re-indexes the freshly written
+// row-contiguous |source| without moving bytes, in the multi-token
+// window store the row producers emit: element (head, m, dim) of the 4-D
+// update |upd| reads source at m * heads * head_dim + head * head_dim +
+// dim. The map composes forward from source: Transpose always composes,
+// Reshape only from a contiguous map (a reshape of anything else
+// materializes).
+bool chain_maps_head_rows(
+    const array& source,
+    const std::vector<const array*>& chain,
+    const array& upd) {
+  auto contiguous_strides = [](const Shape& shape) {
+    Strides strides(shape.size(), 0);
+    strides.back() = 1;
+    for (int ax = static_cast<int>(shape.size()) - 2; ax >= 0; --ax) {
+      strides[ax] = strides[ax + 1] * shape[ax + 1];
+    }
+    return strides;
+  };
+  Shape map_shape(source.shape());
+  Strides map_strides = contiguous_strides(map_shape);
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    const array& view = **it;
+    if (is_op(&view, typeid(Transpose))) {
+      const auto& axes =
+          static_cast<const Transpose&>(view.primitive()).state();
+      if (axes.size() != map_shape.size()) {
+        return false;
+      }
+      Shape next_shape(map_shape.size());
+      Strides next_strides(map_shape.size());
+      for (size_t ax = 0; ax < axes.size(); ++ax) {
+        if (axes[ax] < 0 ||
+            static_cast<size_t>(axes[ax]) >= map_shape.size()) {
+          return false;
+        }
+        next_shape[ax] = map_shape[axes[ax]];
+        next_strides[ax] = map_strides[axes[ax]];
+      }
+      map_shape = std::move(next_shape);
+      map_strides = std::move(next_strides);
+    } else {
+      if (map_strides != contiguous_strides(map_shape)) {
+        return false;
+      }
+      map_shape = view.shape();
+      map_strides = contiguous_strides(map_shape);
+    }
+  }
+  const int64_t head_dim = upd.shape(3);
+  return map_shape == upd.shape() && map_strides[3] == 1 &&
+      map_strides[1] == head_dim &&
+      map_strides[2] == upd.shape(1) * head_dim;
+}
+
 // Values: the epilogue sum is one flat row of n_kv * head_dim columns;
 // its store maps column c to offset + (c / head_dim) * row_gap +
 // (c % head_dim), which needs a single batch and a window whose inner
@@ -1668,13 +1782,11 @@ DirectPlan plan_values_window(
   // exactly one consumer: the direct plan leaves no evaluated copy
   // behind that could serve a second one.
   std::vector<const array*> chain;
-  const array* node = update;
-  while (is_op(node, typeid(Reshape)) || is_op(node, typeid(Transpose))) {
-    if (use_count(*node) != 1) {
+  const array* node = view_chain_source(update, chain);
+  for (const array* view : chain) {
+    if (use_count(*view) != 1) {
       return plan;
     }
-    chain.push_back(node);
-    node = &node->inputs()[0];
   }
   if (dense_roles.count(node->id()) == 0 &&
       !is_op(node, typeid(QuantizedMatmul)) &&
@@ -1751,60 +1863,10 @@ DirectPlan plan_values_window(
   if (head_dim == 0) {
     return plan;
   }
-  // Prove the chain re-indexes the sum without moving bytes and in
-  // the store order the GEMV writes: element (head, dim) of the
-  // update must read the sum buffer at head * head_dim + dim.
-  // Compose the map from the freshly written row-contiguous sum
-  // forward through the chain. Reshape composes only from a
-  // contiguous map (a reshape of anything else materializes);
-  // Transpose always composes.
-  auto contiguous_strides = [](const Shape& shape) {
-    Strides strides(shape.size(), 0);
-    strides.back() = 1;
-    for (int ax = static_cast<int>(shape.size()) - 2; ax >= 0; --ax) {
-      strides[ax] = strides[ax + 1] * shape[ax + 1];
-    }
-    return strides;
-  };
-  Shape map_shape(sum->shape());
-  Strides map_strides = contiguous_strides(map_shape);
-  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-    const array& view = **it;
-    if (is_op(&view, typeid(Transpose))) {
-      const auto& axes =
-          static_cast<const Transpose&>(view.primitive()).state();
-      if (axes.size() != map_shape.size()) {
-        return plan;
-      }
-      Shape next_shape(map_shape.size());
-      Strides next_strides(map_shape.size());
-      for (size_t ax = 0; ax < axes.size(); ++ax) {
-        if (axes[ax] < 0 ||
-            static_cast<size_t>(axes[ax]) >= map_shape.size()) {
-          return plan;
-        }
-        next_shape[ax] = map_shape[axes[ax]];
-        next_strides[ax] = map_strides[axes[ax]];
-      }
-      map_shape = std::move(next_shape);
-      map_strides = std::move(next_strides);
-    } else {
-      if (map_strides != contiguous_strides(map_shape)) {
-        return plan;
-      }
-      map_shape = view.shape();
-      map_strides = contiguous_strides(map_shape);
-    }
-  }
-  // The seq axis must map onto contiguous sum rows: element (head, m,
-  // dim) of the update reads the sum buffer at m * n_kv*head_dim +
-  // head * head_dim + dim, which is the multi-token window store the
-  // rows kernel emits.
-  if (map_shape != upd.shape() || map_strides[3] != 1 ||
-      map_strides[1] != static_cast<ptrdiff_t>(head_dim) ||
-      map_strides[2] !=
-          static_cast<ptrdiff_t>(
-              static_cast<uint64_t>(upd.shape(1)) * head_dim)) {
+  // The chain must re-index the sum in the store order the GEMV writes:
+  // element (head, m, dim) of the update reads the sum buffer at m *
+  // n_kv*head_dim + head * head_dim + dim.
+  if (!chain_maps_head_rows(*sum, chain, upd)) {
     return plan;
   }
   for (const array* view : chain) {
@@ -1827,6 +1889,54 @@ DirectPlan plan_values_window(
     plan.kind = DirectKind::values_sum;
   }
   return plan;
+}
+
+// Inkling QKVR head norm as the producer of both cache rows: a pair whose
+// updates re-index the K and V outputs (1 and 2) of one InklingQkvrNorm
+// or InklingQkvrConvNorm node for one decode token needs no paste
+// dispatch. This only marks the pair; the norm's eval builds the windows
+// (claim_qkvr_kv_windows), so donation is asked when the rows are
+// stored. The plan cache keeps these pairs plain and every eval marks
+// them again, which also re-reads MLX_OMARCHY_KV_DIRECT.
+void plan_qkvr_kv_pairs(EagerFusionState& state) {
+  if (!kv_direct_enabled()) {
+    return;
+  }
+  for (size_t index = 0; index < state.slice_update_pairs.size(); ++index) {
+    auto& pair = state.slice_update_pairs[index];
+    if (pair.direct) {
+      continue;
+    }
+    const array* sources[2] = {nullptr, nullptr};
+    for (int side = 0; side < 2; ++side) {
+      const array& upd = pair.nodes[side].inputs()[1];
+      std::vector<const array*> chain;
+      const array* source = view_chain_source(&upd, chain);
+      // A cache grown in this eval (a concatenate on the tape) is not
+      // ready when the norm runs, so that token keeps the paste dispatch.
+      if ((is_op(source, typeid(fast::InklingQkvrNorm)) ||
+           is_op(source, typeid(fast::InklingQkvrConvNorm))) &&
+          upd.ndim() == 4 && upd.shape(0) == 1 && upd.shape(2) == 1 &&
+          source->size() == upd.size() &&
+          pair.nodes[side].inputs()[0].status() !=
+              array::Status::unscheduled &&
+          chain_maps_head_rows(*source, chain, upd)) {
+        sources[side] = source;
+      }
+    }
+    if (sources[0] == nullptr || sources[1] == nullptr ||
+        sources[0]->primitive_id() != sources[1]->primitive_id()) {
+      continue;
+    }
+    const int keys = sources[0]->sibling_position() == 1 ? 0 : 1;
+    if (sources[keys]->sibling_position() != 1 ||
+        sources[1 - keys]->sibling_position() != 2) {
+      continue;
+    }
+    pair.direct = true;
+    pair.qkvr_keys = static_cast<int8_t>(keys);
+    state.qkvr_redirect_roles.put_if_absent(sources[keys]->id(), index);
+  }
 }
 
 // The device that executes a tape node: its primitive's stream decides,
@@ -1950,6 +2060,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_EPILOGUE_GEMV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEMV_BALANCED_QKV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_GEMV_SWIGLU"));
+  mix_env(omarchy::env_str(kSg8SwigluFlag));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_MULTI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_TOKEN_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_Q4_WORD"));
@@ -1969,6 +2080,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MERGE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_P1KV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_TRIO"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
@@ -1982,6 +2094,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_COMBINE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_GATED_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM"));
@@ -2456,7 +2569,7 @@ struct GatherQmmSwigluTmpl {
   NodeRef up_s;
   NodeRef up_b;
   std::optional<NodeRef> lhs;
-  NodeRef rhs;
+  std::optional<NodeRef> rhs;
   uint32_t index_count{0};
   uint32_t n_dim{0};
   uint32_t k_dim{0};
@@ -2479,6 +2592,12 @@ struct GatherFpSwigluTmpl {
   uint32_t swiglu_idx{0};
   float gate_cap{0.0f};
   float up_cap{0.0f};
+};
+struct GatherFpCombineTmpl {
+  uint32_t gather_idx{0};
+  uint32_t combine_idx{0};
+  // Private view nodes between gather and combine, producer order.
+  std::vector<uint32_t> view_indices;
 };
 struct GdnEagerConvTmpl {
   uint32_t y_out_idx{0};
@@ -2572,6 +2691,7 @@ struct FoldPlanTemplate {
   std::vector<GatherQmmSwigluTmpl> gather_swiglu_folds;
   std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
+  std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
   std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
@@ -2861,9 +2981,10 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     SliceUpdatePairTmpl pt;
     pt.first_idx = *first_idx;
     pt.second_idx = *second_idx;
-    pt.direct = pair.direct;
-    if (pair.direct) {
-      if (!pair.windows[0] || !pair.windows[1]) {
+    // A QKVR pair is stored plain: instantiation marks it again.
+    pt.direct = pair.direct && pair.qkvr_keys < 0;
+    if (pt.direct) {
+      if (!pair.windows[0]) {
         return std::nullopt;
       }
       pt.rope_side =
@@ -2875,6 +2996,14 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       }
       pt.rope_idx = *r_idx;
       pt.sum_view_chain_indices = std::move(views_by_pair[pi]);
+
+      // Keys-only producer-direct (batched decode): sum_kind stays
+      // DirectKind::none and the values member evals on the ordinary
+      // path, so there is nothing more to record.
+      if (!pair.windows[1]) {
+        tmpl.slice_update_pairs.push_back(std::move(pt));
+        continue;
+      }
 
       const std::uintptr_t sum_su_id = pair.windows[1]->node.id();
       bool found_sum = false;
@@ -3387,7 +3516,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         return std::nullopt;
       }
       replay_indices.push_back(*s_idx);
-      if (is_op(&tape[*s_idx], typeid(GatherQMM))) {
+      if (is_op(&tape[*s_idx], f.rhs ? typeid(GatherQMM) : typeid(QuantizedMatmul))) {
         gqmm_indices.push_back(*s_idx);
       }
     }
@@ -3407,10 +3536,15 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     auto uw_ref = find_node_ref(f.up_w, up_idx, tape, id_map);
     auto us_ref = find_node_ref(f.up_s, up_idx, tape, id_map);
     auto ub_ref = find_node_ref(f.up_b, up_idx, tape, id_map);
-    auto rhs_ref = find_node_ref(f.rhs, gate_idx, tape, id_map);
-    if (!x_ref || !gw_ref || !gs_ref || !gb_ref || !uw_ref || !us_ref ||
-        !ub_ref || !rhs_ref) {
+    if (!x_ref || !gw_ref || !gs_ref || !gb_ref || !uw_ref || !us_ref || !ub_ref) {
       return std::nullopt;
+    }
+    std::optional<NodeRef> rhs_ref;
+    if (f.rhs) {
+      rhs_ref = find_node_ref(*f.rhs, gate_idx, tape, id_map);
+      if (!rhs_ref) {
+        return std::nullopt;
+      }
     }
     std::optional<NodeRef> lhs_ref;
     if (f.lhs) {
@@ -3429,7 +3563,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         *us_ref,
         *ub_ref,
         std::move(lhs_ref),
-        *rhs_ref,
+        std::move(rhs_ref),
         f.index_count,
         f.n_dim,
         f.k_dim,
@@ -3480,6 +3614,26 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
     tmpl.gather_fp_swiglu_folds.push_back(
         GatherFpSwigluTmpl{*g_idx, *s_idx, f.gate_cap, f.up_cap});
+  }
+  // 17. Fused FP GatherQMM + InklingMoeCombine folds.
+  tmpl.gather_fp_combine_folds.reserve(state.gather_fp_combine_folds.size());
+  for (const auto& f : state.gather_fp_combine_folds) {
+    auto g_idx = find_tape_pos(f.gather_node.id(), id_map);
+    auto c_idx = find_tape_pos(f.combine_node.id(), id_map);
+    if (!g_idx || !c_idx) {
+      return std::nullopt;
+    }
+    std::vector<uint32_t> view_indices;
+    view_indices.reserve(f.extra_replay.size());
+    for (const auto& step : f.extra_replay) {
+      auto v_idx = find_tape_pos(step.node.id(), id_map);
+      if (!v_idx) {
+        return std::nullopt;
+      }
+      view_indices.push_back(*v_idx);
+    }
+    tmpl.gather_fp_combine_folds.push_back(
+        GatherFpCombineTmpl{*g_idx, *c_idx, std::move(view_indices)});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -3814,11 +3968,14 @@ bool instantiate_fold_plan(
     state.slice_update_pairs.emplace_back(first, second);
     if (pt.direct) {
       auto& pair = state.slice_update_pairs.back();
+      // DirectKind::none encodes keys-only producer-direct (batched
+      // decode): only the rope side's window is rebuilt; the values
+      // member evals on the ordinary path.
+      const bool keys_only = pt.sum_kind == DirectKind::none;
       const array& keys_member = pt.rope_side == 0 ? first : second;
       const array& vals_member = pt.rope_side == 0 ? second : first;
       auto keys_geom = direct_window_geometry(keys_member);
-      auto vals_geom = direct_window_geometry(vals_member);
-      if (!keys_geom || !vals_geom) {
+      if (!keys_geom) {
         return false;
       }
       const array& k_upd = keys_member.inputs()[1];
@@ -3834,14 +3991,8 @@ bool instantiate_fold_plan(
       } else {
         matrix_stride = keys_geom->strides[0];
       }
-      const array& v_upd = vals_member.inputs()[1];
-      if (v_upd.ndim() != 4 || v_upd.shape(3) <= 0) {
-        return false;
-      }
-      const uint32_t head_dim = static_cast<uint32_t>(v_upd.shape(3));
       // Query donation BEFORE copying base handles into KvDirectWindow.
       const bool keys_in_place = kv_window_in_place(keys_member);
-      const bool vals_in_place = kv_window_in_place(vals_member);
       KvDirectWindow keys_win{
           keys_member,
           keys_member.inputs()[0],
@@ -3851,33 +4002,46 @@ bool instantiate_fold_plan(
           /*row_gap=*/0,
           /*head_dim=*/0,
           keys_in_place};
-      KvDirectWindow vals_win{
-          vals_member,
-          vals_member.inputs()[0],
-          vals_geom->offset,
-          {vals_geom->strides[0],
-           vals_geom->strides[1],
-           vals_geom->strides[2],
-           vals_geom->strides[3]},
-          vals_geom->ndim,
-          /*row_gap=*/vals_geom->strides[1],
-          /*head_dim=*/head_dim,
-          vals_in_place};
-      if (pt.sum_kind == DirectKind::dense_values) {
-        auto& windows = state.dense_gemv_groups[pt.sum_group_index].sum_windows;
-        if (windows.size() <
-            state.dense_gemv_groups[pt.sum_group_index].nodes.size()) {
-          windows.resize(
-              state.dense_gemv_groups[pt.sum_group_index].nodes.size());
+      if (!keys_only) {
+        auto vals_geom = direct_window_geometry(vals_member);
+        if (!vals_geom) {
+          return false;
         }
-        windows[pt.sum_member_index] = vals_win;
-      } else {
-        state.gemv_groups[pt.sum_group_index]
-            .members[pt.sum_member_index]
-            .sum_window = vals_win;
+        const array& v_upd = vals_member.inputs()[1];
+        if (v_upd.ndim() != 4 || v_upd.shape(3) <= 0) {
+          return false;
+        }
+        const uint32_t head_dim = static_cast<uint32_t>(v_upd.shape(3));
+        const bool vals_in_place = kv_window_in_place(vals_member);
+        KvDirectWindow vals_win{
+            vals_member,
+            vals_member.inputs()[0],
+            vals_geom->offset,
+            {vals_geom->strides[0],
+             vals_geom->strides[1],
+             vals_geom->strides[2],
+             vals_geom->strides[3]},
+            vals_geom->ndim,
+            /*row_gap=*/vals_geom->strides[1],
+            /*head_dim=*/head_dim,
+            vals_in_place};
+        if (pt.sum_kind == DirectKind::dense_values) {
+          auto& windows =
+              state.dense_gemv_groups[pt.sum_group_index].sum_windows;
+          if (windows.size() <
+              state.dense_gemv_groups[pt.sum_group_index].nodes.size()) {
+            windows.resize(
+                state.dense_gemv_groups[pt.sum_group_index].nodes.size());
+          }
+          windows[pt.sum_member_index] = vals_win;
+        } else {
+          state.gemv_groups[pt.sum_group_index]
+              .members[pt.sum_member_index]
+              .sum_window = vals_win;
+        }
+        pair.windows[1] = std::move(vals_win);
       }
       pair.windows[0] = std::move(keys_win);
-      pair.windows[1] = std::move(vals_win);
       state.rope_redirect_roles.put_if_absent(tape[pt.rope_idx].id(), pi);
       for (uint32_t vi : pt.sum_view_chain_indices) {
         state.reshape_redirect_roles.put_if_absent(tape[vi].id(), pi);
@@ -3885,6 +4049,7 @@ bool instantiate_fold_plan(
       pair.direct = true;
     }
   }
+  plan_qkvr_kv_pairs(state);
 
   // Attach freshly computed keys windows to any RopeEpiPlan.
   for (auto& group : state.gemv_groups) {
@@ -4063,7 +4228,9 @@ bool instantiate_fold_plan(
     }
     if (!pt.q_fold_only) {
       const auto& pair = state.slice_update_pairs[pt.pair_index];
-      if (!pair.direct || !pair.windows[0] || !pair.windows[1]) {
+      // windows[1] empty is the keys-only batched-decode mode.
+      if (!pair.direct || !pair.windows[0] ||
+          (!pair.windows[1] && sdpa.shape(0) <= 1)) {
         return false;
       }
     }
@@ -4365,6 +4532,15 @@ bool instantiate_fold_plan(
   for (size_t fi = 0; fi < tmpl.gather_swiglu_folds.size(); ++fi) {
     const auto& gt = tmpl.gather_swiglu_folds[fi];
     const array& out_node = tape[gt.out_idx];
+    if (!gt.rhs) {
+      for (uint32_t ri : gt.replay_indices) {
+        const array& step_node = tape[ri];
+        const size_t edges = ri == gt.replay_indices.front() ? 2 : 1;
+        if (!rope_norm_fold_node_private(step_node, edges)) {
+          return false;
+        }
+      }
+    }
     std::vector<GatherQmmSwigluFold::ReplayStep> replay;
     replay.reserve(gt.replay_indices.size());
     for (uint32_t ri : gt.replay_indices) {
@@ -4388,7 +4564,7 @@ bool instantiate_fold_plan(
         gt.up_s.resolve(tape),
         gt.up_b.resolve(tape),
         std::move(lhs),
-        gt.rhs.resolve(tape),
+        gt.rhs ? std::optional<array>(gt.rhs->resolve(tape)) : std::nullopt,
         gt.index_count,
         gt.n_dim,
         gt.k_dim,
@@ -4449,6 +4625,53 @@ bool instantiate_fold_plan(
         ft.gate_cap,
         ft.up_cap,
         GatherFpSwigluFold::State::pending});
+  }
+  // 17. Fused FP GatherQMM + InklingMoeCombine folds.
+  state.gather_fp_combine_folds.reserve(tmpl.gather_fp_combine_folds.size());
+  for (size_t fi = 0; fi < tmpl.gather_fp_combine_folds.size(); ++fi) {
+    const auto& ft = tmpl.gather_fp_combine_folds[fi];
+    const array& gather_node = tape[ft.gather_idx];
+    const array& combine_node = tape[ft.combine_idx];
+    if (!rope_norm_fold_node_private(gather_node, 1) ||
+        combine_node.inputs().size() != 2) {
+      return false;
+    }
+    // Revalidate the private view chain between the gather and the
+    // combine: producer order, each a single-input metadata view fed by
+    // the previous node and feeding only the next.
+    std::vector<GatherFpCombineFold::ReplayStep> extra_replay;
+    extra_replay.reserve(ft.view_indices.size());
+    const array* prev = &gather_node;
+    for (uint32_t v_idx : ft.view_indices) {
+      const array& vn = tape[v_idx];
+      const bool is_view = is_op(&vn, typeid(Squeeze)) ||
+          is_op(&vn, typeid(Reshape)) || is_op(&vn, typeid(ExpandDims));
+      if (!is_view || vn.inputs().size() != 1 ||
+          vn.inputs()[0].id() != prev->id() ||
+          !rope_norm_fold_node_private(vn, 1)) {
+        return false;
+      }
+      extra_replay.push_back(GatherFpCombineFold::ReplayStep{
+          vn, vn.primitive_ptr(), vn.inputs()});
+      prev = &tape[v_idx];
+    }
+    if (combine_node.inputs()[0].id() != prev->id()) {
+      return false;
+    }
+    state.gather_fp_combine_skip_roles.put_if_absent(gather_node.id(), fi);
+    state.gather_fp_combine_roles.put_if_absent(combine_node.id(), fi);
+    for (uint32_t v_idx : ft.view_indices) {
+      state.gather_fp_combine_skip_roles.put_if_absent(
+          tape[v_idx].id(), fi);
+    }
+    state.gather_fp_combine_folds.push_back(GatherFpCombineFold{
+        gather_node,
+        gather_node.primitive_ptr(),
+        gather_node.inputs(),
+        combine_node,
+        combine_node.inputs()[1],
+        std::move(extra_replay),
+        GatherFpCombineFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
   state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
@@ -5737,9 +5960,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         claimed.count(inner->id()) || claimed.count(sigmoid->id())) {
       continue;
     }
-    if (up != nullptr && stream_device(tail) != nullptr &&
-        fused_gemv_swiglu_enabled(*stream_device(tail)) &&
-        tail.dtype() != float32) {
+    const Device* dev = stream_device(tail);
+    if (up != nullptr && dev != nullptr && tail.dtype() != float32 &&
+        (fused_gemv_swiglu_enabled(*dev) ||
+         (tail.dtype() == bfloat16 && tail.ndim() >= 2 &&
+          tail.shape(-1) == kSg8SwigluN &&
+          dev->hardware_capabilities().device_name == kSg8SwigluDevice &&
+          sg8_swiglu_enabled(tail.shape(-2)) &&
+          is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul))))) {
       swiglu_plans.push_back(SwigluPlan{
           gate.id(), up->id(), sigmoid->id(), inner->id(), tail});
     }
@@ -6345,6 +6573,72 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           const std::uintptr_t r1 = (*readers)[1];
           return (r0 == w0 && r1 == w1) || (r0 == w1 && r1 == w0);
         };
+    {
+      auto lookup_id = [&](std::uintptr_t id) -> const array* {
+        auto* entry = nodes.find(id);
+        return entry == nullptr ? nullptr : *entry;
+      };
+      for (const auto& plan : swiglu_plans) {
+        const Device* dev = stream_device(plan.out);
+        if (plan.out.dtype() != bfloat16 || plan.out.ndim() < 2 || dev == nullptr ||
+            dev->hardware_capabilities().device_name != kSg8SwigluDevice ||
+            !sg8_swiglu_enabled(plan.out.shape(-2)) ||
+            state->gemv_roles.find(plan.out.id()) != nullptr) {
+          continue;
+        }
+        const Stream stream = plan.out.primitive().stream();
+        auto eligible_projection = [&](const array* node) {
+          if (!is_op(node, typeid(QuantizedMatmul)) ||
+              node->primitive().stream() != stream || node->inputs().size() != 4 ||
+              node->shape() != plan.out.shape() || node->dtype() != bfloat16 ||
+              claimed.count(node->id()) || state->gemv_roles.find(node->id()) != nullptr) {
+            return false;
+          }
+          const auto [group, bits, mode, transpose] =
+              static_cast<const QuantizedMatmul&>(node->primitive()).state();
+          const auto& in = node->inputs();
+          return group == 64 && bits == 4 && mode == QuantizationMode::Affine && transpose &&
+              in[1].dtype() == uint32 && in[1].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 8} &&
+              in[2].dtype() == bfloat16 && in[2].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 64} &&
+              in[3].dtype() == bfloat16 && in[3].shape() == in[2].shape() &&
+              !lookup(in[1]) && !lookup(in[2]) && !lookup(in[3]);
+        };
+        const array* gate = lookup_id(plan.gate_id);
+        const array* up = lookup_id(plan.up_id);
+        const array* sig = lookup_id(plan.sigmoid_id);
+        const array* inner = lookup_id(plan.inner_id);
+        if (!eligible_projection(gate) || !eligible_projection(up) || !sig || !inner ||
+            !only_two_readers(plan.gate_id, plan.sigmoid_id, plan.inner_id) ||
+            !only_one_reader(plan.up_id, plan.out.id()) ||
+            !rope_norm_fold_node_private(*gate, 2) || !rope_norm_fold_node_private(*up, 1) ||
+            !rope_norm_fold_node_private(*sig, 1) || !rope_norm_fold_node_private(*inner, 1)) {
+          continue;
+        }
+        const array& x = gate->inputs()[0];
+        if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
+            !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) ||
+            x.shape(-1) != kSg8SwigluK || x.shape(-2) < 1024 ||
+            x.shape(-2) % (4 * kSg8SwigluTileRows) != 0 ||
+            plan.out.size() > std::numeric_limits<uint32_t>::max()) {
+          continue;
+        }
+        const size_t fi = state->gather_swiglu_folds.size();
+        std::vector<GatherQmmSwigluFold::ReplayStep> replay;
+        replay.reserve(4);
+        for (const array* step : {gate, up, sig, inner}) {
+          replay.push_back({*step, step->primitive_ptr(), step->inputs()});
+          state->roles.erase(step->id());
+          state->gather_swiglu_skip_roles.put_if_absent(step->id(), fi);
+          claimed.put_if_absent(step->id(), 1);
+        }
+        state->roles.erase(plan.out.id());
+        state->gather_swiglu_roles.put_if_absent(plan.out.id(), fi);
+        state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
+            plan.out, x, gate->inputs()[1], gate->inputs()[2], gate->inputs()[3],
+            up->inputs()[1], up->inputs()[2], up->inputs()[3], std::nullopt, std::nullopt,
+            0, kSg8SwigluN, kSg8SwigluK, false, std::move(replay)});
+      }
+    }
     const bool swiglu_trace =
         std::getenv("MLX_OMARCHY_SWIGLU_TRACE") != nullptr;
     for (size_t gi = 0; gi < state->gemv_groups.size(); ++gi) {
@@ -6912,10 +7206,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // both producers store their rows straight into the updated cache
   // copies and the merged pair dispatch is deleted. Any structural
   // mismatch keeps the ordinary plan; runtime aborts unwind to it as
-  // well. The values side is a GEMV group, so there is nothing to plan
-  // without one.
-  if (kv_direct_enabled() &&
-      (!state->gemv_groups.empty() || !state->dense_gemv_groups.empty())) {
+  // well. The values side is a GEMV group, so full-direct has nothing
+  // to plan without one — but batched decode can still go keys-direct
+  // only, so the scan runs unconditionally.
+  if (kv_direct_enabled()) {
     for (size_t index = 0; index < state->slice_update_pairs.size();
          ++index) {
       auto& pair = state->slice_update_pairs[index];
@@ -6942,6 +7236,32 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (!classifiable || plans[0].kind == DirectKind::none ||
           plans[1].kind == DirectKind::none ||
           plans[0].kind == plans[1].kind) {
+        // Keys-only producer-direct for batched decode (B>1): the
+        // values-side window needs a GEMV group, and the flat-x
+        // contract means none forms once x carries a batch axis. The
+        // keys RoPE window is already batch-general (the (batch, kv-head)
+        // axes fold into one regular matrix axis), so plan just that
+        // side: the fused online-RoPE SDPA writes each row's K through
+        // it while the values member evaluates on the ordinary path.
+        for (int side = 0; side < 2 && !pair.direct; ++side) {
+          const array& member = pair.nodes[side];
+          const array* update = lookup(member.inputs()[1]);
+          const size_t* use_p = update ? uses.find(update->id()) : nullptr;
+          if (update == nullptr || use_p == nullptr || *use_p != 1 ||
+              update->ndim() != 4 || update->shape(0) <= 1) {
+            continue;
+          }
+          DirectPlan keys_plan =
+              plans[side].kind == DirectKind::keys_rope
+              ? std::move(plans[side])
+              : plan_keys_window(member, update);
+          if (keys_plan.kind != DirectKind::keys_rope) {
+            continue;
+          }
+          pair.windows[0] = std::move(keys_plan.window);
+          state->rope_redirect_roles.put_if_absent(update->id(), index);
+          pair.direct = true;
+        }
         static int kv_trace = 0;
         if (omarchy::env_str("MLX_OMARCHY_KV_TRACE") != nullptr && kv_trace < 6) {
           ++kv_trace;
@@ -7021,6 +7341,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       pair.direct = true;
     }
   }
+  plan_qkvr_kv_pairs(*state);
   // Backward epilogue fold (MLX_OMARCHY_QMM_RESIDUAL_NORM=1): a single-member
   // decode Qmm + ResidualAdd group whose materialized sum feeds a single-row
   // bf16/f16 fast::RMSNorm runs that norm in the last finishing workgroup
@@ -8179,7 +8500,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   if (fused_chain_enabled()) {
     for (const array& sdpa : tape) {
       if (!is_op(&sdpa, typeid(fast::ScaledDotProductAttention)) ||
-          sdpa.dtype() != bfloat16 || sdpa.ndim() != 4 || sdpa.shape(0) != 1 ||
+          sdpa.dtype() != bfloat16 || sdpa.ndim() != 4 ||
+          sdpa.shape(0) < 1 || sdpa.shape(0) > 8 ||
           sdpa.shape(2) != 1 ||
           (sdpa.shape(3) != 128 && sdpa.shape(3) != 256) ||
           sdpa.inputs().size() != 3 ||
@@ -8194,15 +8516,20 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (q_rope == nullptr || k_in == nullptr ||
           q_rope->dtype() != bfloat16 || k_in->dtype() != bfloat16 ||
           v_in.dtype() != bfloat16 || k_in->ndim() != 4 || v_in.ndim() != 4 ||
-          k_in->shape(0) != 1 || k_in->shape(3) != head_dim ||
-          v_in.shape(0) != 1 || v_in.shape(3) != head_dim ||
+          k_in->shape(0) != sdpa.shape(0) || k_in->shape(3) != head_dim ||
+          v_in.shape(0) != sdpa.shape(0) || v_in.shape(3) != head_dim ||
           k_in->shape(2) <= 0 || k_in->shape(1) <= 0 ||
           sdpa.shape(1) % k_in->shape(1) != 0) {
         continue;
       }
       const Device* sdpa_dev = stream_device(sdpa);
       const bool has_outgate = state->sdpa_outgate_plans.count(sdpa.id()) != 0;
-      if (sdpa_dev == nullptr) {
+      if (sdpa_dev == nullptr ||
+          (has_outgate && sdpa.shape(0) != 1)) {
+        // eval_gpu resolves the outgate plan only on the batch-1 dispatch;
+        // a batched fold would silently drop the gate, so stay unfused.
+        // (Outgate formation is itself batch-1 gated, so this is belt and
+        // suspenders for any plan that slips through.)
         continue;
       }
       const bool q_fold_only = !sdpa_online_rope_enabled(
@@ -8210,6 +8537,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           static_cast<uint32_t>(k_in->shape(2)),
           head_dim,
           has_outgate);
+      if (q_fold_only && sdpa.shape(0) != 1) {
+        // The split-qrope fused kernel indexes a single batch row; only
+        // the full online-rope path got the per-row batched dispatch.
+        continue;
+      }
       if (q_fold_only &&
           (has_outgate ||
            !sdpa_split_qrope_enabled(
@@ -8331,8 +8663,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const size_t pair_idx = *su_it;
       const auto& pair = state->slice_update_pairs[pair_idx];
+      // windows[1] empty is the keys-only batched-decode mode: the
+      // values member evaluates on the ordinary path instead of a
+      // producer-direct store.
       if (!pair.direct || !pair.windows[0].has_value() ||
-          !pair.windows[1].has_value() ||
+          (!pair.windows[1].has_value() && sdpa.shape(0) <= 1) ||
           pair.windows[0]->node.id() != k_su->id() ||
           state->sdpa_online_rope_su_roles.count(k_su->id())) {
         continue;
@@ -10457,6 +10792,100 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // Fused FP GatherQMM (nvfp4 lanes, m == 1) + InklingMoeCombine: skips the
+  // private GatherQMM node feeding InklingMoeCombine directly and computes
+  // the router-weighted expert sum inside the gather store epilogue.
+  // Default OFF pending the real-model divergence fix;
+  // MLX_OMARCHY_GATHER_FP_COMBINE=1 opts in.
+  {
+    const char* gfc_env = omarchy::env_str("MLX_OMARCHY_GATHER_FP_COMBINE");
+    // Default OFF: on G17C the fold fires and changes decode output
+    // (deterministic token divergence) while the A/B on clean inputs is
+    // bit-identical — the trigger is in the model-graph context and is
+    // still being isolated. Opt back in with =1 for debugging.
+    const bool gfc_enabled =
+        (gfc_env != nullptr && gfc_env[0] != '\0' &&
+         std::strcmp(gfc_env, "0") != 0);
+    if (gfc_enabled) {
+      for (const auto& combine_node : tape) {
+        if (!is_op(&combine_node, typeid(fast::InklingMoeCombine)) ||
+            claimed.count(combine_node.id()) ||
+            combine_node.dtype() != bfloat16 ||
+            combine_node.inputs().size() != 2) {
+          continue;
+        }
+        const array* gather = lookup(combine_node.inputs()[0]);
+        const array& wt_node = combine_node.inputs()[1];
+        // Inkling's experts call squeezes the m == 1 dim between the
+        // gather and the combine: walk that private single-input view
+        // chain (Squeeze/Reshape/ExpandDims, metadata-only) back to the
+        // GatherQMM. The views are claimed below so their eval does not
+        // materialize the gather the fused kernel replaces.
+        std::vector<const array*> chain_views;
+        while (gather != nullptr && chain_views.size() < 4 &&
+               (is_op(gather, typeid(Squeeze)) ||
+                is_op(gather, typeid(Reshape)) ||
+                is_op(gather, typeid(ExpandDims))) &&
+               gather->inputs().size() == 1 &&
+               gather->dtype() == bfloat16 &&
+               !claimed.count(gather->id()) && uses[gather->id()] == 1 &&
+               gather->primitive().stream() ==
+                   combine_node.primitive().stream() &&
+               rope_norm_fold_node_private(*gather, 1)) {
+          chain_views.push_back(gather);
+          gather = lookup(gather->inputs()[0]);
+        }
+        if (gather == nullptr || !is_op(gather, typeid(GatherQMM)) ||
+            claimed.count(gather->id()) || gather->dtype() != bfloat16 ||
+            gather->primitive().stream() !=
+                combine_node.primitive().stream() ||
+            uses[gather->id()] != 1 ||
+            !rope_norm_fold_node_private(*gather, 1) ||
+            wt_node.dtype() != float32) {
+          continue;
+        }
+        const auto [group_size, bits, mode, transpose, left_sorted,
+                    right_sorted] =
+            static_cast<const GatherQMM&>(gather->primitive()).state();
+        (void)left_sorted;
+        // The combine epilogue lives only in the NVFP4 lanes shaders and
+        // needs the per-expert global-scale input.
+        if (!transpose || mode != QuantizationMode::Nvfp4 || right_sorted ||
+            bits != 4 || group_size != 16 || gather->inputs().size() != 6) {
+          continue;
+        }
+        const array& lhs = gather->inputs()[4];
+        if (lhs.size() == 0 || lhs.size() >= 16 ||
+            wt_node.size() != lhs.size()) {
+          continue;
+        }
+        const size_t fi = state->gather_fp_combine_folds.size();
+        state->gather_fp_combine_skip_roles.put_if_absent(gather->id(), fi);
+        state->gather_fp_combine_roles.put_if_absent(combine_node.id(), fi);
+        claimed.put_if_absent(gather->id(), 1);
+        claimed.put_if_absent(combine_node.id(), 1);
+        std::vector<GatherFpCombineFold::ReplayStep> extra_replay;
+        extra_replay.reserve(chain_views.size());
+        for (const array* view : chain_views) {
+          state->gather_fp_combine_skip_roles.put_if_absent(view->id(), fi);
+          claimed.put_if_absent(view->id(), 1);
+        }
+        for (auto it = chain_views.rbegin(); it != chain_views.rend();
+             ++it) {
+          extra_replay.push_back(GatherFpCombineFold::ReplayStep{
+              **it, (*it)->primitive_ptr(), (*it)->inputs()});
+        }
+        state->gather_fp_combine_folds.push_back(GatherFpCombineFold{
+            *gather,
+            gather->primitive_ptr(),
+            gather->inputs(),
+            combine_node,
+            wt_node,
+            std::move(extra_replay),
+            GatherFpCombineFold::State::pending});
+      }
+    }
+  }
   // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
   //   r1  = [Reshape](x)                         (..., G, D)
   //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
@@ -10746,11 +11175,17 @@ EagerFusionScope::~EagerFusionScope() {
 // when disabled atop the 2x8w2 QMV path) and on G14C (M2 Max B1 paired ABBA
 // across Qwen3.8-2B and Qwen3.8-9B gained +0.97% to +1.92% when disabled,
 // 11/11 pair wins).
+// G17C (Apple M5 Max) joined the exclusion by default after the
+// FUSED_CHAIN on/off decode ABBA on Inkling-2-Mini-4bit ran 8% slower
+// fused (21.72 vs 23.63 tok/s, G2 dispatch): the fold fired by exclusion
+// on ~20 GDN out-gates per token while every beneficial admission
+// (GDN coalesced, SDPA online-rope/outgate) was closed to the part.
 // MLX_OMARCHY_OUTGATE_FOLD=0/1 forces either arm.
 bool outgate_fold_default_for_device(const std::string& device_name) {
   bool g13 = device_name.find("G13") != std::string::npos;
   bool g14c = device_name.find("G14C") != std::string::npos;
-  return !g13 && !g14c;
+  bool g17c = device_name.find("G17C") != std::string::npos;
+  return !g13 && !g14c && !g17c;
 }
 
 bool outgate_fold_enabled() {
@@ -10807,6 +11242,12 @@ bool qmm_residual_norm_enabled(
     // first. NOTE: the 3072 epilogue is NOT bit-exact on G13G (wEM
     // instrumented repro, 2026-12-06) — root-cause before widening.
     admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else if (norm_cols == 2304) {
+    // 2304 (Inkling-2-Mini hidden) is admitted on G17C only, ahead of
+    // the w7C bit-exactness + ABBA pass (G2 dispatch). The width is in
+    // the correctness domain: do not widen without the instrumented
+    // bit-exact check on the admitting part.
+    admitted = caps.device_name.find("G17C") != std::string::npos;
   } else {
     admitted = norm_cols == 256 || norm_cols == 2048 || norm_cols == 4096;
   }
@@ -11012,12 +11453,26 @@ bool norm_norm_pair_enabled(const std::string& device_name) {
   return norm_pair128_default_part(device_name);
 }
 
+// One-dispatch decode SDPA opt-in (omarchy-mlx#985): when set non-"0" the
+// SDPA folds defer so ScaledDotProductAttention::eval_gpu can check its
+// onedisp gate. "0" or unset keeps them.
+static bool sdpa_onedisp_requested() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 bool sdpa_online_rope_enabled(
     const CapabilityReport& caps,
     uint32_t k_len,
     int head_dim,
     bool has_outgate) {
   if (!fused_chain_enabled() || (head_dim != 128 && head_dim != 256)) {
+    return false;
+  }
+  // An explicit one-dispatch request defers: this fold claims the node
+  // before ScaledDotProductAttention::eval_gpu can check its onedisp gate
+  // (omarchy-mlx#985).
+  if (sdpa_onedisp_requested()) {
     return false;
   }
   const uint32_t min_shared = head_dim == 256 ? 17152u : 16896u;
@@ -11075,6 +11530,9 @@ bool sdpa_split_qrope_enabled(
   if (!fused_chain_enabled() || head_dim != 128) {
     return false;
   }
+  if (sdpa_onedisp_requested()) {
+    return false;
+  }
   const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_QROPE");
   if (env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "0") != 0;
@@ -11086,9 +11544,11 @@ static bool resolve_sdpa_rope_head_stride(
     const array& raw,
     const std::optional<array>& view,
     const std::shared_ptr<Primitive>& view_prim,
+    int expected_batch,
     int expected_heads,
     int expected_head_dim,
-    uint32_t& head_stride_out) {
+    uint32_t& head_stride_out,
+    uint32_t& batch_stride_out) {
   if (raw.data_shared_ptr() == nullptr || raw.dtype() != bfloat16 ||
       raw.offset() % raw.itemsize() != 0) {
     return false;
@@ -11135,12 +11595,17 @@ static bool resolve_sdpa_rope_head_stride(
     shape = raw.shape();
     strides = raw.strides();
   }
-  if (shape.size() != 4 || shape[0] != 1 || shape[1] != expected_heads ||
-      shape[2] != 1 || shape[3] != expected_head_dim || strides[3] != 1 ||
-      strides[1] < 0) {
+  if (shape.size() != 4 || shape[0] != expected_batch ||
+      shape[1] != expected_heads || shape[2] != 1 ||
+      shape[3] != expected_head_dim || strides[3] != 1 ||
+      strides[0] < 0 || strides[1] < 0 ||
+      strides[0] > UINT32_MAX || strides[1] > UINT32_MAX) {
     return false;
   }
   head_stride_out = static_cast<uint32_t>(strides[1]);
+  // Composed batch stride in raw-buffer elements: the folded-norm view
+  // can permute axes, so raw.strides()[0] need not be the batch stride.
+  batch_stride_out = static_cast<uint32_t>(strides[0]);
   return true;
 }
 
@@ -11195,6 +11660,8 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
   auto& pair = eager_state->slice_update_pairs[plan.pair_index];
   uint32_t q_hs = 0;
   uint32_t k_hs = 0;
+  uint32_t q_bs = 0;
+  uint32_t k_bs = 0;
   const bool weights_ok = !plan.has_norm ||
       (plan.q_weight.has_value() && plan.k_weight.has_value() &&
        plan.q_weight->data_shared_ptr() != nullptr &&
@@ -11211,16 +11678,20 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
           plan.q_raw,
           plan.q_view,
           plan.q_view_prim,
+          plan.sdpa.shape(0),
           plan.sdpa.shape(1),
           expected_hd,
-          q_hs) ||
+          q_hs,
+          q_bs) ||
       !resolve_sdpa_rope_head_stride(
           plan.k_raw,
           plan.k_view,
           plan.k_view_prim,
+          plan.sdpa.shape(0),
           plan.k_rope.shape(1),
           expected_hd,
-          k_hs)) {
+          k_hs,
+          k_bs)) {
     abort_sdpa_online_rope(out, stream);
     return nullptr;
   }
@@ -11233,6 +11704,8 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
       &*pair.windows[0],
       q_hs,
       k_hs,
+      q_bs,
+      k_bs,
       plan.has_norm,
       plan.eps,
       plan.base,
@@ -11263,15 +11736,18 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
   const bool off_ok = plan.offset.data_shared_ptr() != nullptr &&
       plan.offset.offset() % plan.offset.itemsize() == 0;
   uint32_t q_hs = 0;
+  uint32_t q_bs = 0;
   if (!weight_ok || !off_ok || plan.q_raw.data_shared_ptr() == nullptr ||
       plan.q_raw.ndim() != 4 || plan.q_raw.strides()[3] != 1 ||
       !resolve_sdpa_rope_head_stride(
           plan.q_raw,
           plan.q_view,
           plan.q_view_prim,
+          plan.sdpa.shape(0),
           plan.sdpa.shape(1),
           plan.sdpa.shape(3),
-          q_hs)) {
+          q_hs,
+          q_bs)) {
     abort_sdpa_online_rope(out, stream);
     return nullptr;
   }
@@ -11283,6 +11759,8 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
       nullptr,
       nullptr,
       q_hs,
+      0,
+      q_bs,
       0,
       plan.has_norm,
       plan.eps,
@@ -11373,8 +11851,11 @@ KvDirectWindow* find_rope_kv_redirect(const array& out) {
     return nullptr;
   }
   auto& pair = eager_state->slice_update_pairs[*it];
+  // A keys-only pair (windows[1] empty) has no values producer to wait
+  // on: the abort path re-arms it to pending so a replayed k_rope writes
+  // straight into the bound keys window.
   if (!pair.direct || pair.state != SliceUpdatePair::State::pending ||
-      !pair.values_committed) {
+      (pair.windows[1].has_value() && !pair.values_committed)) {
     return nullptr;
   }
   return &pair.windows[0].value();
@@ -11410,10 +11891,85 @@ void commit_values_kv_write(const array& sum_node) {
     return;
   }
   for (auto& pair : eager_state->slice_update_pairs) {
-    if (pair.direct && pair.windows[1]->node.id() == sum_node.id()) {
+    if (pair.direct && pair.windows[1].has_value() &&
+        pair.windows[1]->node.id() == sum_node.id()) {
       pair.values_committed = true;
       return;
     }
+  }
+}
+
+std::array<std::optional<KvDirectWindow>, 2>* claim_qkvr_kv_windows(
+    const array& k_out,
+    uint32_t align,
+    const Stream& stream) {
+  if (!eager_state) {
+    return nullptr;
+  }
+  const size_t* index = eager_state->qkvr_redirect_roles.find(k_out.id());
+  if (index == nullptr) {
+    return nullptr;
+  }
+  auto& pair = eager_state->slice_update_pairs[*index];
+  if (pair.qkvr_keys < 0) {
+    return nullptr;
+  }
+  auto unplan = [&pair]() {
+    pair.direct = false;
+    pair.qkvr_keys = -1;
+    pair.state = SliceUpdatePair::State::pending;
+    pair.windows = {};
+    return nullptr;
+  };
+  if (!pair.direct || pair.state != SliceUpdatePair::State::pending) {
+    return unplan();
+  }
+  for (int i = 0; i < 2; ++i) {
+    const array& member =
+        pair.nodes[i == 0 ? pair.qkvr_keys : 1 - pair.qkvr_keys];
+    const array& base = member.inputs()[0];
+    const array& upd = member.inputs()[1];
+    auto geometry = direct_window_geometry(member);
+    if (!geometry || member.data_shared_ptr() != nullptr ||
+        base.data_shared_ptr() == nullptr || !input_ready(base, stream)) {
+      return unplan();
+    }
+    // Ask donation before the window copies the base handle.
+    const bool in_place = kv_window_in_place(member);
+    const uint64_t offset =
+        (in_place ? base.offset() / base.itemsize() : 0) + geometry->offset;
+    const uint64_t span =
+        static_cast<uint64_t>(upd.shape(1) - 1) * geometry->strides[1] +
+        static_cast<uint64_t>(upd.shape(3));
+    if (offset % align != 0 || geometry->strides[1] % align != 0 ||
+        !compute_index_span_fits(offset, span)) {
+      return unplan();
+    }
+    pair.windows[i] = KvDirectWindow{
+        member,
+        base,
+        geometry->offset,
+        {geometry->strides[0],
+         geometry->strides[1],
+         geometry->strides[2],
+         geometry->strides[3]},
+        geometry->ndim,
+        /*row_gap=*/0,
+        /*head_dim=*/0,
+        in_place};
+  }
+  bind_kv_window_storage(*pair.windows[0], stream);
+  bind_kv_window_storage(*pair.windows[1], stream);
+  return &pair.windows;
+}
+
+void commit_qkvr_kv_windows(const array& k_out) {
+  if (!eager_state) {
+    return;
+  }
+  if (const size_t* index = eager_state->qkvr_redirect_roles.find(k_out.id())) {
+    eager_state->slice_update_pairs[*index].state =
+        SliceUpdatePair::State::done;
   }
 }
 
@@ -11446,6 +12002,11 @@ void commit_sdpa_transpose_out(const array& out) {
 }
 
 bool sdpa_outgate_enabled(const CapabilityReport& caps) {
+  // An explicit one-dispatch request defers: the planned outgate epilogue
+  // would never fire inside the onedisp dispatch (omarchy-mlx#985).
+  if (sdpa_onedisp_requested()) {
+    return false;
+  }
   const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE");
   if (v != nullptr && *v != '\0') {
     return !(v[0] == '0' && v[1] == '\0');
@@ -11462,6 +12023,12 @@ bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
 }
 
 bool sdpa_transpose_enabled(const CapabilityReport& caps) {
+  // An explicit one-dispatch request defers: the onedisp dispatch writes
+  // the head-major layout, so the transposed-store plan must not bind
+  // (omarchy-mlx#985).
+  if (sdpa_onedisp_requested()) {
+    return false;
+  }
   const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE");
   if (v != nullptr && *v != '\0') {
     return !(v[0] == '0' && v[1] == '\0');
@@ -11993,10 +12560,72 @@ bool dispatch_geglu_fold(
   return true;
 }
 
+bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().hardware_capabilities();
+  if (!qmm_coopmat_tile_family_capable(caps) || !caps.storage_buffer_16bit_access ||
+      !caps.shader_int16 || caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      caps.max_compute_shared_memory_size < kSg8SwigluSharedBytes ||
+      encoder.device().compute().binding_limit() < 8u) {
+    return false;
+  }
+  for (const char* knob : {"MLX_OMARCHY_NO_COOPMAT", "MLX_OMARCHY_QMM_NO_FULLN",
+                           "MLX_OMARCHY_QMM_RASTER", "MLX_OMARCHY_QMM_NO_RASTER",
+                           "MLX_OMARCHY_QMM_TWON", "MLX_OMARCHY_QMM_LDSPAD",
+                           "MLX_OMARCHY_QMM_CHUNK", "MLX_OMARCHY_QMM_COOPMAT_ROWS",
+                           "MLX_OMARCHY_QMM_COOPMAT_STEPK", "MLX_OMARCHY_QMM_XBF16"}) {
+    if (omarchy::env_str(knob) != nullptr) {
+      return false;
+    }
+  }
+  const auto& x = fold.x;
+  const std::array<const array*, 7> inputs{
+      &x, &fold.gate_w, &fold.gate_s, &fold.gate_b, &fold.up_w, &fold.up_s, &fold.up_b};
+  for (const array* input : inputs) {
+    if (input->data_shared_ptr() == nullptr || input->offset() != 0 ||
+        !input->flags().row_contiguous || input->size() != input->data_size() ||
+        (input->event().valid() && !input->event().is_signaled() &&
+         input->event().stream() != stream)) {
+      return false;
+    }
+  }
+  array x_f32(x.shape(), float32, nullptr, {});
+  x_f32.set_data(allocator().malloc(x_f32.nbytes()));
+  node.set_data(allocator().malloc(node.nbytes()));
+  for (const array* input : inputs) {
+    encoder.add_temporary(*input);
+  }
+  encoder.add_temporary(x_f32);
+  ComputeParams widen{};
+  widen.count = static_cast<uint32_t>(x.size());
+  const std::array<ComputeBinding, 3> cast{binding(x), binding(x), binding(x_f32)};
+  encoder.dispatch_compute(
+      ComputeKernel::CastBF16F32, cast, widen, compute_dispatch_group_count(widen.count));
+  ComputeParams params{};
+  params.count = static_cast<uint32_t>(node.size());
+  params.matrix_m = static_cast<uint32_t>(x.shape(-2));
+  params.matrix_n = kSg8SwigluN;
+  params.matrix_k = kSg8SwigluK;
+  params.shape[0] = 1u;
+  const std::array<ComputeBinding, 8> buffers{
+      binding(x_f32), binding(fold.gate_w), binding(fold.gate_s), binding(fold.gate_b),
+      binding(node), binding(fold.up_w), binding(fold.up_s), binding(fold.up_b)};
+  const uint32_t groups =
+      (params.matrix_m / kSg8SwigluTileRows) * (params.matrix_n / kSg8SwigluTileCols);
+  encoder.dispatch_compute(
+      ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu, buffers, params,
+      std::min(groups, kMaxComputeGroupCountX));
+  return true;
+}
+
 bool dispatch_gather_qmm_swiglu_fold(
     array& node,
     GatherQmmSwigluFold& fold,
     const Stream& stream) {
+  if (!fold.rhs) {
+    return dispatch_sg8_swiglu(node, fold, stream);
+  }
   const array& x = fold.x;
   const array& gw = fold.gate_w;
   const array& gs = fold.gate_s;
@@ -12004,7 +12633,7 @@ bool dispatch_gather_qmm_swiglu_fold(
   const array& uw = fold.up_w;
   const array& us = fold.up_s;
   const array& ub = fold.up_b;
-  const array& rhs = fold.rhs;
+  const array& rhs = *fold.rhs;
   if (x.data_shared_ptr() == nullptr || gw.data_shared_ptr() == nullptr ||
       gs.data_shared_ptr() == nullptr || gb.data_shared_ptr() == nullptr ||
       uw.data_shared_ptr() == nullptr || us.data_shared_ptr() == nullptr ||
@@ -12119,17 +12748,6 @@ bool dispatch_gather_qmm_swiglu_fold(
       std::min(wgs, kMaxComputeGroupCountX),
       1u,
       (wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
-  fold.out = array(0.0f);
-  fold.x = array(0.0f);
-  fold.gate_w = array(0.0f);
-  fold.gate_s = array(0.0f);
-  fold.gate_b = array(0.0f);
-  fold.up_w = array(0.0f);
-  fold.up_s = array(0.0f);
-  fold.up_b = array(0.0f);
-  fold.lhs.reset();
-  fold.rhs = array(0.0f);
-  fold.replay.clear();
   return true;
 }
 
@@ -12459,6 +13077,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.unit_weight_skip_roles, id) ||
         in_idx(es.gather_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_swiglu_skip_roles, id) ||
+        in_idx(es.gather_fp_combine_skip_roles, id) ||
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
@@ -12478,6 +13097,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
         in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
         in_idx(es.gather_fp_swiglu_roles, id) ||
+        in_idx(es.gather_fp_combine_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
         in_map(es.sdpa_outgate_plans, id) ||
         in_map(es.sdpa_online_rope_roles, id) ||
@@ -12925,6 +13545,20 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (!eager_state) {
     return false;
   }
+  // Replay one fold step whose node the skip path already detached:
+  // eval into a fresh output carrying the primitive, then share the
+  // buffer back so the tape node feeds its consumers.
+  auto replay_step = [](omarchy::CommandEncoder& encoder, auto& step) {
+    for (const auto& input : step.inputs) {
+      encoder.add_temporary(input);
+    }
+    array tmp(
+        step.node.shape(), step.node.dtype(), step.prim, {});
+    std::vector<array> outs{tmp};
+    step.prim->eval_gpu(step.inputs, outs);
+    step.node.copy_shared_buffer(tmp);
+    encoder.add_temporary(step.node);
+  };
   if (auto skip = eager_state->res_norm_skip_roles.find(node.id());
       skip != nullptr) {
     return eager_state->gemv_groups[*skip].res_norm_done;
@@ -12955,11 +13589,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = MoeWeightedSumFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -12980,16 +13610,24 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     if (dispatch_gather_qmm_swiglu_fold(node, fold, stream)) {
       fold.state = GatherQmmSwigluFold::State::done;
+      const array released(0.0f);
+      fold.out = released;
+      fold.x = released;
+      fold.gate_w = released;
+      fold.gate_s = released;
+      fold.gate_b = released;
+      fold.up_w = released;
+      fold.up_s = released;
+      fold.up_b = released;
+      fold.lhs.reset();
+      fold.rhs.reset();
+      fold.replay.clear();
       return true;
     }
     fold.state = GatherQmmSwigluFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13015,11 +13653,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = MoeRouterFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.pre_replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.pre_replay.clear();
     fold.post_skips.clear();
@@ -13044,11 +13678,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = GegluFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13080,11 +13710,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       fold.state = Bf16RouterMatmulFold::State::failed;
       auto& encoder = get_command_encoder(stream);
       for (auto& step : fold.replay) {
-        for (const auto& input : step.inputs) {
-          encoder.add_temporary(input);
-        }
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       }
       fold.replay.clear();
       return false;
@@ -13121,8 +13747,75 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     for (const auto& input : fold.gather_inputs) {
       encoder.add_temporary(input);
     }
-    std::vector<array> g_outs{fold.gather_node};
+    // The skip path already detached gather_node; eval the replay into
+    // a fresh output and share the buffer back (same contract as the
+    // gather_wsum replay below).
+    array tmp(
+        fold.gather_node.shape(),
+        fold.gather_node.dtype(),
+        fold.gather_prim,
+        {});
+    std::vector<array> g_outs{tmp};
     fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
+    fold.gather_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.gather_node);
+    return false;
+  }
+  if (auto skip = eager_state->gather_fp_combine_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->gather_fp_combine_folds[*skip].state !=
+        GatherFpCombineFold::State::failed;
+  }
+  if (auto cit = eager_state->gather_fp_combine_roles.find(node.id());
+      cit != nullptr) {
+    auto& fold = eager_state->gather_fp_combine_folds[*cit];
+    if (fold.state == GatherFpCombineFold::State::done) {
+      return true;
+    }
+    if (fold.state == GatherFpCombineFold::State::failed) {
+      return false;
+    }
+    if (fold.gather_prim &&
+        dispatch_gather_qmm_fp_combine(
+            *fold.gather_prim,
+            fold.gather_inputs,
+            fold.gather_node.dtype(),
+            node,
+            fold.wt,
+            stream)) {
+      fold.state = GatherFpCombineFold::State::done;
+      return true;
+    }
+    fold.state = GatherFpCombineFold::State::failed;
+    auto& encoder = get_command_encoder(stream);
+    for (const auto& input : fold.gather_inputs) {
+      encoder.add_temporary(input);
+    }
+    // The skip path already detached gather_node; eval the replay into
+    // a fresh output and share the buffer back (same contract as the
+    // gather_wsum replay below).
+    array tmp(
+        fold.gather_node.shape(),
+        fold.gather_node.dtype(),
+        fold.gather_prim,
+        {});
+    std::vector<array> g_outs{tmp};
+    fold.gather_prim->eval_gpu(fold.gather_inputs, g_outs);
+    fold.gather_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.gather_node);
+    // The skipped view nodes between the gather and the combine replay
+    // in producer order so the combine's real input materializes.
+    for (auto& step : fold.extra_replay) {
+      for (const auto& input : step.inputs) {
+        encoder.add_temporary(input);
+      }
+      array step_tmp(step.node.shape(), step.node.dtype(), step.prim, {});
+      std::vector<array> step_outs{step_tmp};
+      step.prim->eval_gpu(step.inputs, step_outs);
+      step.node.copy_shared_buffer(step_tmp);
+      encoder.add_temporary(step.node);
+    }
+    fold.extra_replay.clear();
     return false;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {
@@ -13182,11 +13875,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       fold.state = EagerFusionState::GroupedRmsNormFold::State::failed;
       auto& encoder = get_command_encoder(stream);
       for (auto& step : fold.replay) {
-        for (const auto& input : step.inputs) {
-          encoder.add_temporary(input);
-        }
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       }
       fold.replay.clear();
       return false;
@@ -13225,11 +13914,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = NormGatedFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
-      std::vector<array> outs{step.node};
-      step.prim->eval_gpu(step.inputs, outs);
+      replay_step(encoder, step);
     }
     fold.replay.clear();
     return false;
@@ -13255,19 +13940,22 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = GdnEagerConvFold::State::failed;
     auto& encoder = get_command_encoder(stream);
     for (auto& step : fold.pre_replay) {
-      for (const auto& input : step.inputs) {
-        encoder.add_temporary(input);
-      }
       if (step.node.siblings().empty()) {
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       } else {
+        for (const auto& input : step.inputs) {
+          encoder.add_temporary(input);
+        }
+        array tmp(
+            step.node.shape(), step.node.dtype(), step.prim, {});
         std::vector<array> outs(1 + step.node.siblings().size(), array(false));
-        outs[step.node.sibling_position()] = step.node;
+        outs[step.node.sibling_position()] = tmp;
         for (const auto& sib : step.node.siblings()) {
           outs[sib.sibling_position()] = sib;
         }
         step.prim->eval_gpu(step.inputs, outs);
+        step.node.copy_shared_buffer(tmp);
+        encoder.add_temporary(step.node);
       }
     }
     fold.pre_replay.clear();
@@ -13336,11 +14024,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       // the ordinary dequantize path below reads settled inputs.
       auto& encoder = get_command_encoder(stream);
       for (auto& step : fold.replay) {
-        for (const auto& input : step.inputs) {
-          encoder.add_temporary(input);
-        }
-        std::vector<array> outs{step.node};
-        step.prim->eval_gpu(step.inputs, outs);
+        replay_step(encoder, step);
       }
       return false;
     }
@@ -13370,6 +14054,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto sr_su = eager_state->sdpa_online_rope_su_roles.find(node.id());
       sr_su != eager_state->sdpa_online_rope_su_roles.end()) {
     auto& plan = eager_state->sdpa_online_rope_plans[sr_su->second];
+    auto& su_pair = eager_state->slice_update_pairs[plan.pair_index];
+    const bool su_keys_only =
+        su_pair.direct && !su_pair.windows[1].has_value();
+    const bool su_is_keys = su_pair.windows[0].has_value() &&
+        node.id() == su_pair.windows[0]->node.id();
+    if (su_keys_only && !su_is_keys) {
+      // Values member of a keys-only pair: no window to bind; the node
+      // takes the ordinary SliceUpdate path.
+      return false;
+    }
     if (plan.state == SdpaOnlineRopePlan::State::k_bound ||
         plan.state == SdpaOnlineRopePlan::State::done) {
       return true;
@@ -13379,10 +14073,13 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       // Only check KV-window readiness here; q_raw/k_raw may live on sibling
       // tape branches not yet evaluated when v_su or k_su is visited. Their
       // buffers and head strides are validated at SDPA time in
-      // find_sdpa_online_rope().
-      if (pair.direct && pair.values_committed && pair.windows[0].has_value() &&
-          pair.windows[1].has_value() &&
-          pair.windows[1]->node.data_shared_ptr() != nullptr &&
+      // find_sdpa_online_rope(). A keys-only pair has no values window or
+      // producer commit to wait for.
+      if (pair.direct && (pair.values_committed || su_keys_only) &&
+          pair.windows[0].has_value() &&
+          (su_keys_only ||
+           (pair.windows[1].has_value() &&
+            pair.windows[1]->node.data_shared_ptr() != nullptr)) &&
           pair.windows[0]->base.data_shared_ptr() != nullptr) {
         auto& win = *pair.windows[0];
         bind_kv_window_storage(win, stream);
@@ -13577,6 +14274,14 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto update = eager_state->slice_update_roles.find(node.id());
       update != nullptr) {
     auto& pair = eager_state->slice_update_pairs[*update];
+    if (pair.direct && pair.windows[0].has_value() &&
+        !pair.windows[1].has_value() &&
+        node.id() != pair.windows[0]->node.id()) {
+      // Keys-only pair (batched decode): the values member owns no
+      // producer-direct window and its update may not have a producer
+      // at all, so it evaluates on the ordinary SliceUpdate path.
+      return false;
+    }
     if (pair.direct) {
       if (pair.state == SliceUpdatePair::State::done) {
         // Producer-direct: both rows already landed in the live caches
@@ -13585,10 +14290,18 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
         // missing alias left keys_out on a fresh buffer and
         // in_place_pair false while every bit-exact check passed). Each
         // output aliases in its own eval hook; no cross-aliasing of the
-        // sibling, whose eval may not have run yet.
-        const array& base = node.inputs()[0];
-        node.copy_shared_buffer(base, base.strides(), base.flags(),
-                                base.data_size(), 0);
+        // sibling, whose eval may not have run yet. The alias only holds
+        // when the window wrote in place: a donated-out window bound
+        // this node to its own updated copy at bind time, and aliasing
+        // it back to base would return the stale pre-update cache.
+        const auto& win = pair.windows[0]->node.id() == node.id()
+            ? *pair.windows[0]
+            : *pair.windows[1];
+        if (win.in_place) {
+          const array& base = node.inputs()[0];
+          node.copy_shared_buffer(base, base.strides(), base.flags(),
+                                  base.data_size(), 0);
+        }
         return true;
       }
       // The producers did not commit (abort or fence): un-plan the

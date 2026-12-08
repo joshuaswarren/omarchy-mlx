@@ -30,6 +30,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
+#include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 #include "mlx/stream.h"
@@ -966,6 +967,17 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
+  // BMG G21 (Intel Arc Pro B60 eGPU): online replaces the native decode
+  // route below 512 keys and wins the Split-K band through the measured
+  // 3071-key cap (receipt 2026-12-08-b60-sdpa-online); HD=256 stays off.
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3071u, 128));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3072u, 128));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 512u, 256));
+  // The environment cap overrides the part entry.
+  setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2049u, 128));
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
 
   if (!compute_available()) {
     return;
@@ -1379,6 +1391,143 @@ TEST_CASE("omarchy fast::depth_attention fused shader matches fallback") {
   }
 }
 
+TEST_CASE("omarchy depth attention vec4: the q-major grid is byte-identical to the (N, Q) grid") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  struct Case {
+    int K;
+    int N;
+    int Q;
+    int D;
+  };
+  // N > 1 and Q > 1 take the q-major grid. D = 1028 and 2304 leave the second
+  // and third vec4 lanes partly idle; K = 9 runs the 4-state loop plus a tail.
+  const Case cases[] = {{3, 5, 3, 2304}, {9, 17, 4, 1028}, {1, 2, 2, 256}, {5, 33, 8, 3072}};
+  uint32_t seed = 20261207u;
+  auto make = [&](const Shape& shape, Dtype dt) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    const std::vector<float> buf = pattern(n, seed++, 1.5f);
+    return astype(array(buf.data(), shape, float32), dt, stream);
+  };
+  for (const auto& c : cases) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(c.D));
+    array blocks = make({c.K, 1, c.N, c.D}, float32);
+    array partial = make({1, c.N, c.D}, float32);
+    array queries = make({c.Q, c.D}, float32);
+    array nw = make({c.Q, c.D}, bfloat16);
+    eval({blocks, partial, queries, nw});
+    for (bool norm : {false, true}) {
+      auto run = [&](const char* q_major) {
+        setenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR", q_major, 1);
+        const uint64_t d0 = dispatches();
+        array out = norm
+            ? fast::depth_attention_norm(blocks, partial, queries, nw, scale, 1e-6f, stream)
+            : fast::depth_attention(blocks, partial, queries, scale, stream);
+        out.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        const uint64_t disp = dispatches() - d0;
+        unsetenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
+        return std::make_pair(flat(out, stream), disp);
+      };
+      const auto pinned = run("0");
+      const auto q_major = run("1");
+      INFO("K=" << c.K << " N=" << c.N << " Q=" << c.Q << " D=" << c.D << " norm=" << norm);
+      CHECK(q_major.second == pinned.second);
+      REQUIRE(q_major.first.size() == pinned.first.size());
+      CHECK(std::memcmp(q_major.first.data(), pinned.first.data(),
+                        pinned.first.size() * sizeof(float)) == 0);
+    }
+  }
+}
+
+TEST_CASE("omarchy message gate batches: each token of an N <= 8 batch matches its N == 1 bits") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  unsetenv("MLX_OMARCHY_INKLING_MG_ROWINV");
+  const Stream stream = default_stream(Device::gpu);
+  constexpr int D = 2304;
+  constexpr int R = 64;
+  constexpr int kMaxN = 8;
+  // The pre-change batch kernels differed from the N == 1 kernels on about
+  // 0.5-3% of rows; 100 trials at varied scales expose that every time.
+  constexpr int kTrials = 100;
+  array w = astype(array(pattern(R * 2 * D, 20261211u, 0.05f).data(), Shape{R, 2 * D}, float32),
+                   bfloat16, stream);
+  array wf = array(pattern(D * R, 20261212u, 0.1f).data(), Shape{D, R}, float32);
+  array wm = array(pattern(D * R, 20261213u, 0.1f).data(), Shape{D, R}, float32);
+  eval({w, wf, wm});
+  using K = omarchy::ComputeKernel;
+  // Runs one op and reports its last kernel and output bits.
+  auto run = [&](array out) {
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const auto kernel = static_cast<K>(omarchy::trace::counters().last_dispatched_kernel.load());
+    return std::make_pair(kernel, flat(out, stream));
+  };
+  int pre_diff = 0, post_diff = 0, rows_checked = 0;
+  K pre_single = K::Count, post_single = K::Count;
+  for (int t = 0; t < kTrials; ++t) {
+    const float amp = 0.1f * std::pow(300.0f, static_cast<float>(t) / kTrials);
+    array h(pattern(kMaxN * D, 3000u + 3u * t, amp).data(), Shape{kMaxN, D}, float32);
+    array m(pattern(kMaxN * D, 3001u + 3u * t, amp).data(), Shape{kMaxN, D}, float32);
+    array st = astype(array(pattern(kMaxN * R, 3002u + 3u * t, 1.0f).data(), Shape{kMaxN, R}, float32),
+                      bfloat16, stream);
+    eval({h, m, st});
+    auto rows = [&](const array& a, int first, int n) {
+      return slice(a, Shape{first, 0}, Shape{first + n, a.shape(1)}, stream);
+    };
+    auto pre = [&](int first, int n) {
+      return run(fast::inkling_message_gate_pre_down(rows(h, first, n), rows(m, first, n), w, 1e-6f, stream));
+    };
+    auto post = [&](int first, int n) {
+      return run(fast::inkling_message_gate_post(
+          rows(st, first, n), wf, wm, rows(h, first, n), rows(m, first, n), stream));
+    };
+    std::vector<std::pair<K, std::vector<float>>> pre1, post1;
+    for (int i = 0; i < kMaxN; ++i) {
+      pre1.push_back(pre(i, 1));
+      post1.push_back(post(i, 1));
+    }
+    pre_single = pre1[0].first;
+    post_single = post1[0].first;
+    const bool pre_vec4 = pre_single == K::InklingMessageGatePreDownR2Vec4Sg32BF16 ||
+        pre_single == K::InklingMessageGatePreDownVec4Sg32BF16;
+    const bool post_vec2 = post_single == K::InklingMessageGatePostR64Vec2Sg32F32;
+    for (int n = 2; n <= kMaxN; ++n) {
+      const auto pre_n = pre(0, n);
+      const auto post_n = post(0, n);
+      INFO("trial=" << t << " n=" << n);
+      // The bit contract covers the vec4 pre-down and R64 vec2 post routes;
+      // other routes (fast parts, unbacked capabilities) only owe accuracy.
+      if (pre_vec4) {
+        CHECK(pre_n.first == pre_single);
+      }
+      if (post_vec2) {
+        CHECK(post_n.first == K::InklingMessageGatePostBatch4R64Vec2Sg32F32);
+      }
+      for (int i = 0; i < n; ++i) {
+        ++rows_checked;
+        if (pre_vec4 &&
+            std::memcmp(pre_n.second.data() + i * R, pre1[i].second.data(), R * sizeof(float)) != 0) {
+          ++pre_diff;
+        }
+        if (post_vec2 &&
+            std::memcmp(post_n.second.data() + i * D, post1[i].second.data(), D * sizeof(float)) != 0) {
+          ++post_diff;
+        }
+      }
+    }
+  }
+  INFO("rows=" << rows_checked << " pre kernel=" << static_cast<int>(pre_single)
+               << " post kernel=" << static_cast<int>(post_single));
+  CHECK(pre_diff == 0);
+  CHECK(post_diff == 0);
+}
+
 TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
   if (!gpu::is_available()) {
     return;
@@ -1769,6 +1918,30 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       }
       if (fused_ready && dev.compute().binding_limit() >= 10u) CHECK(dc == 1u);
     }
+
+    // A zero head count runs the same composed ops as MLX_OMARCHY_INKLING_FUSE=0:
+    // the guard's size checks divide by the head count (SIGFPE on x86).
+    auto z = [&](const Shape& shape) { return zeros(shape, bfloat16, stream); };
+    for (bool no_q : {true, false}) {
+      CAPTURE(no_q);
+      const std::vector<array> in = no_q
+          ? std::vector<array>{z({1, 1, 0, 128}), z({0, 128}), k, v, z({1, 1, 0, 16}), z({0, 16})}
+          : std::vector<array>{q, qs, z({1, 1, 0, 128}), z({1, 1, 0, 128}), r, rs};
+      auto run = [&]() {
+        return fast::inkling_qkvr_norm(
+            in[0], in[1], in[2], in[3], in[4], in[5], 10.0f, 10.0f, 1.0f, 1e-6f, false, stream);
+      };
+      setenv("MLX_OMARCHY_INKLING_FUSE", "0", 1);
+      auto ref = run();
+      eval(ref);
+      unsetenv("MLX_OMARCHY_INKLING_FUSE");
+      auto out = run();
+      eval(out);
+      for (size_t j = 0; j < 4; ++j) {
+        CHECK(out[j].shape() == ref[j].shape());
+        CHECK(array_equal(out[j], ref[j], stream).item<bool>());
+      }
+    }
   }
 
   // 14. inkling_post_attn_conv_norm
@@ -1907,6 +2080,75 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
 
     CHECK(max_diff(fused, ref) < 8e-2);
     if (fused_ready) CHECK(dc == 1u);
+  }
+
+  // 18. inkling_qkvr_conv_norm: bit-exact against the unfused K and V
+  //     short convs + qkvr_norm. A raw K/V row at an unaligned offset is
+  //     copied first, so that case costs one copy dispatch per operand.
+  for (int raw_off : {0, 1}) {
+    const int Hq = 24, Hkv = 8, D = 128, Dr = 16, K = 4, C = Hkv * D;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    array q = make_arr({1, 1, Hq, D}, bfloat16, 2.0f);
+    array qs = make_arr({Hq, D}, bfloat16, 1.5f);
+    array kbuf = make_arr({1, 1, C + raw_off}, bfloat16, 2.0f);
+    array vbuf = make_arr({1, 1, C + raw_off}, bfloat16, 1.5f);
+    array kx = reshape(slice(kbuf, {0, 0, raw_off}, {1, 1, C + raw_off}, stream), {1, 1, Hkv, D}, stream);
+    array vx = reshape(slice(vbuf, {0, 0, raw_off}, {1, 1, C + raw_off}, stream), {1, 1, Hkv, D}, stream);
+    array r = make_arr({1, 1, Hq, Dr}, bfloat16, 2.0f);
+    array rs = make_arr({Hq, Dr}, bfloat16, 1.5f);
+    array kst = make_arr({1, K - 1, C}, bfloat16);
+    array vst = make_arr({1, K - 1, C}, bfloat16);
+    array kw = make_arr({C, K, 1}, bfloat16, 0.5f);
+    array vw = make_arr({C, K, 1}, bfloat16, 0.5f);
+    auto kc = fast::inkling_short_conv(kst, reshape(kx, {1, 1, C}, stream), kw, inv_scale, stream);
+    auto vc = fast::inkling_short_conv(vst, reshape(vx, {1, 1, C}, stream), vw, inv_scale, stream);
+    auto ref = fast::inkling_qkvr_norm(
+        q, qs, reshape(kc[0], {1, 1, Hkv, D}, stream), reshape(vc[0], {1, 1, Hkv, D}, stream),
+        r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, false, stream);
+    eval(ref);
+    eval(kc);
+    eval(vc);
+
+    const uint64_t d0 = dispatches();
+    auto fused = fast::inkling_qkvr_conv_norm(
+        q, qs, kx, vx, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale, 1.0f, 1e-6f, stream);
+    eval(fused);
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint64_t dc = dispatches() - d0;
+
+    REQUIRE(fused.size() == 6u);
+    for (size_t j = 0; j < 4; ++j) {
+      CHECK(array_equal(fused[j], ref[j], stream).item<bool>());
+    }
+    CHECK(array_equal(fused[4], kc[1], stream).item<bool>());
+    CHECK(array_equal(fused[5], vc[1], stream).item<bool>());
+    if (!fast::InklingQkvrConvNorm::use_fallback(stream)) {
+      CHECK(dc == (raw_off == 0 ? 1u : 3u));
+    }
+  }
+
+  // 19. inkling_qkvr_conv_norm refuses an empty head count or head width,
+  //     which the fused kernel would leave unwritten (K/V and conv states).
+  {
+    const int Hq = 24, Hkv = 8, D = 128, Dr = 16, C = Hkv * D;
+    array kst = make_arr({1, 3, C}, bfloat16);
+    array kw = make_arr({C, 4, 1}, bfloat16, 0.5f);
+    auto z = [&](const Shape& shape) { return zeros(shape, bfloat16, stream); };
+    auto refuses = [&](int hq, int hkv, int d, int dr) {
+      CAPTURE(hq);
+      CAPTURE(hkv);
+      CAPTURE(d);
+      CAPTURE(dr);
+      CHECK_THROWS_AS(
+          fast::inkling_qkvr_conv_norm(
+              z({1, 1, hq, d}), z({hq, d}), z({1, 1, hkv, d}), z({1, 1, hkv, d}), z({1, 1, hq, dr}),
+              z({hq, dr}), kst, kw, kst, kw, 10.0f, 8.0f, 0.5f, 1.0f, 1e-6f, stream),
+          std::invalid_argument);
+    };
+    refuses(0, Hkv, D, Dr);
+    refuses(Hq, 0, D, Dr);
+    refuses(Hq, Hkv, 0, Dr);
+    refuses(Hq, Hkv, D, 0);
   }
 }
 

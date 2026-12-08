@@ -4,13 +4,9 @@ Stock CPU MLX has no omarchy fast ops, so the subprocess stands in for the two
 the q8 decode route reads: `quantized_sdpa_decode` as dequantize + SDPA, and
 `inkling_rel_logits_mask` as the exact fused relative-logits + causal/window
 mask op. Everything else is the patched inkling2 code."""
-import os
-import subprocess
-import sys
-
 import pytest
 
-from tests.test_apply_mlxlm_series import REPO, SCRIPT, VERSIONS, _pristine_venv
+from tests.test_apply_mlxlm_series import VERSIONS, _patched_mlx_lm, _run_patched
 
 CODE = r"""
 import sys, types
@@ -133,28 +129,13 @@ assert mx.array_equal(wrapped_outs[0], wrapped_outs[1]).item()
 
 @pytest.fixture(scope="module", params=VERSIONS)
 def site(request, tmp_path_factory):
-    pytest.importorskip("mlx.core")
-    try:
-        from importlib.metadata import version as dist_version
-        dist_version("mlx-cpu")
-    except Exception:
-        pytest.skip("requires the upstream MLX CPU wheel")
-    root = _pristine_venv(tmp_path_factory.mktemp("q8kv"), request.param)
-    r = subprocess.run(["bash", str(SCRIPT), str(root)], capture_output=True, text=True, timeout=600)
-    assert r.returncode == 0, r.stdout[-400:] + r.stderr[-400:]
-    return root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
-
-
-def _run(code, site):
-    r = subprocess.run([sys.executable, "-c", code, str(site)], capture_output=True, text=True,
-                       timeout=300, env=dict(os.environ, PYTHONPATH=str(REPO / "scripts")))
-    assert r.returncode == 0, r.stderr[-1200:]
+    return _patched_mlx_lm(tmp_path_factory.mktemp("q8kv"), request.param)
 
 
 def test_q8_decode_matches_with_and_without_fused_rel_mask_op(site):
     """One-token decode on a q8 rotating cache takes quantized_sdpa_decode, and the fused
     rel-logits mask op's presence (which leaves position_bias unset) does not change the result."""
-    _run(DECODE, site)
+    _run_patched(DECODE, site)
 
 
 MULTI = CODE + r"""
@@ -179,5 +160,5 @@ assert mx.array_equal(outs[0], outs[1]).item()
 def test_multi_token_call_on_q8_rotating_cache(site):
     """A 4-token call (second prefill chunk, MTP verify) on a q8 rotating cache keeps it
     quantized and matches the bf16 cache within 8-bit KV error."""
-    _run(MULTI, site)
+    _run_patched(MULTI, site)
 

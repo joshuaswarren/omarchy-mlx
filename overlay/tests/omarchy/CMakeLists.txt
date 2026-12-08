@@ -934,6 +934,10 @@ target_link_options(omarchy_fused_chain_tests
 doctest_discover_tests(omarchy_fused_chain_tests)
 add_test(NAME omarchy_fused_chain_tests COMMAND omarchy_fused_chain_tests)
 
+# The physical parity runner selects this test; the lavapipe CTest suite cannot run it.
+add_executable(omarchy_sg8_prefill_swiglu_tests test_sg8_prefill_swiglu.cpp)
+target_link_libraries(omarchy_sg8_prefill_swiglu_tests PRIVATE mlx doctest)
+
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode
 # convolve / padded pool keep exact boundary bytes under allocator
@@ -1086,3 +1090,15 @@ set_tests_properties(omarchy_feature_chain_tests
                      PROPERTIES
                      ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
                      TIMEOUT 120)
+
+# Fused shared-expert gated residual (fast::moe_shared_residual): one
+# dispatch must carry the composed Sigmoid -> Multiply -> Add chain's
+# bytes.
+add_executable(omarchy_moe_shared_residual_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_moe_shared_residual.cpp)
+target_link_libraries(omarchy_moe_shared_residual_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_moe_shared_residual_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_moe_shared_residual_tests
+                     PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_moe_shared_residual_tests)

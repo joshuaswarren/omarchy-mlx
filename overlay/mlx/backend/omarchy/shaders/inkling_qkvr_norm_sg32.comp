@@ -13,6 +13,9 @@
 //   k_out:   (N, Hkv, Dq) bf16 (binding 7, uvec2, 4-elem aligned shape[2])
 //   v_out:   (N, Hkv, Dq) bf16 (binding 8, uvec2, 4-elem aligned shape[3])
 //   r_out:   (N, Hq, Dr)  bf16 (binding 9, uint16_t, in_strides[0])
+// flags bit 2 (one token): k_out and v_out are KV-cache windows; head h of
+// k_out starts at shape[2] + h * operation, of v_out at shape[3] + h *
+// out_strides[3] (4-element aligned offsets and head strides).
 //
 // Replaces the 128-thread 8-barrier 2-pass shared-memory tree in
 // InklingQkvrNormBF16 with 1 subgroup (32 lanes), 8-byte coalesced uvec2
@@ -38,9 +41,26 @@ layout(set = 0, binding = 7, std430) writeonly buffer KOBuf { uvec2 values[]; } 
 layout(set = 0, binding = 8, std430) writeonly buffer VOBuf { uvec2 values[]; } vo_data;
 layout(set = 0, binding = 9, std430) writeonly buffer ROBuf { uint16_t values[]; } ro_data;
 
+#if defined(QKVR_KV_CONV)
+// Decode K/V short convolutions folded in (one token, kernel size 4). The K and V
+// heads read their raw projection rows, run the 4-tap conv of each channel with the
+// InklingShortConv arithmetic (same fma order, same bf16 roundings), write the new
+// conv-state rows, and normalize the conv outputs.
+//   k_state, v_state:         (1, 3, Hkv*Dq) bf16  (bindings 10, 11; lhs_size, rhs_size)
+//   k_weight, v_weight:       (Hkv*Dq, 4, 1) bf16  (bindings 12, 13; reduce_size, output_size)
+//   k_new_state, v_new_state: (1, 3, Hkv*Dq) bf16  (bindings 14, 15; matrix_k, dims)
+//   conv inv_scale: out_strides[2] (float bits). All offsets are 4-element aligned.
+layout(set = 0, binding = 10, std430) readonly buffer KStBuf { uvec2 values[]; } kst_data;
+layout(set = 0, binding = 11, std430) readonly buffer VStBuf { uvec2 values[]; } vst_data;
+layout(set = 0, binding = 12, std430) readonly buffer KWBuf { uvec2 values[]; } kw_data;
+layout(set = 0, binding = 13, std430) readonly buffer VWBuf { uvec2 values[]; } vw_data;
+layout(set = 0, binding = 14, std430) writeonly buffer KNBuf { uvec2 values[]; } knst_data;
+layout(set = 0, binding = 15, std430) writeonly buffer VNBuf { uvec2 values[]; } vnst_data;
+#endif
+
 layout(push_constant) uniform Params {
   uint count;        // N
-  uint operation;
+  uint operation;    // k_out head stride (flags bit 2)
   uint lhs_size;
   uint rhs_size;
   uint reduce_size;
@@ -53,13 +73,13 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // total_heads = 2*Hq + 2*Hkv
   uint matrix_n;     // Dq (divisible by 4, <= 256)
   uint matrix_k;
-  uint flags;        // bit 0: has_tau, bit 1: transpose_qkv
+  uint flags;        // bit 0: has_tau, bit 1: transpose_qkv, bit 2: kv windows
   float alpha;       // qk_threshold
   float beta;        // tau
   uint dims;
   uint shape[4];     // [r_scale_off, q_out_off, k_out_off, v_out_off]
   uint in_strides[4];// [r_out_off, Hq, Hkv, Dr]
-  uint out_strides[4];// [floatBitsToUint(rel_threshold), floatBitsToUint(eps), 0, 0]
+  uint out_strides[4];// [rel_threshold bits, eps bits, conv inv_scale bits, v_out head stride (bit 2)]
   // Strided-input contract (element strides; dense operands carry the
   // natural strides so the read offsets match the dense layout). The
   // vec4 lanes divide them by 4 - the C++ gate only selects this
@@ -128,6 +148,45 @@ uvec2 pack_bf16_vec4(vec4 v) {
   return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
 }
 
+#if defined(QKVR_KV_CONV)
+// Channels 4*c4 .. 4*c4+3 of the K (is_v false) or V conv over C4*4 channels: the
+// bf16 values InklingShortConvBF16 stores, plus the new state rows it stores
+// (state rows 1 and 2, then the raw input).
+vec4 kv_conv4(bool is_v, uint c4, uint C4, uvec2 xraw) {
+  uint sb = (is_v ? params.rhs_size : params.lhs_size) >> 2u;
+  uint wb = (is_v ? params.output_size : params.reduce_size) >> 2u;
+  uint nb = (is_v ? params.dims : params.matrix_k) >> 2u;
+  uvec2 r0 = is_v ? vst_data.values[sb + c4] : kst_data.values[sb + c4];
+  uvec2 r1 = is_v ? vst_data.values[sb + C4 + c4] : kst_data.values[sb + C4 + c4];
+  uvec2 r2 = is_v ? vst_data.values[sb + 2u * C4 + c4] : kst_data.values[sb + 2u * C4 + c4];
+  vec4 s0 = unpack_bf16_vec4(r0);
+  vec4 s1 = unpack_bf16_vec4(r1);
+  vec4 s2 = unpack_bf16_vec4(r2);
+  vec4 x = unpack_bf16_vec4(xraw);
+  float alpha = uintBitsToFloat(params.out_strides[2]);
+  vec4 conv_out;
+  for (uint i = 0u; i < 4u; ++i) {
+    vec4 w = unpack_bf16_vec4(
+        is_v ? vw_data.values[wb + 4u * c4 + i] : kw_data.values[wb + 4u * c4 + i]);
+    float conv = fma(s0[i], w.x, 0.0);
+    conv = fma(s1[i], w.y, conv);
+    conv = fma(s2[i], w.z, conv);
+    conv = fma(x[i], w.w, conv);
+    conv_out[i] = bf16_round_f32((bf16_round_f32(conv) + x[i]) * alpha);
+  }
+  if (is_v) {
+    vnst_data.values[nb + c4] = r1;
+    vnst_data.values[nb + C4 + c4] = r2;
+    vnst_data.values[nb + 2u * C4 + c4] = xraw;
+  } else {
+    knst_data.values[nb + c4] = r1;
+    knst_data.values[nb + C4 + c4] = r2;
+    knst_data.values[nb + 2u * C4 + c4] = xraw;
+  }
+  return conv_out;
+}
+#endif
+
 void main() {
   uint t = gl_WorkGroupID.x;
   uint g = gl_WorkGroupID.y;
@@ -143,6 +202,7 @@ void main() {
   uint Dr = params.in_strides[3];
   bool has_tau = (params.flags & 1u) != 0u;
   bool tqkv = (params.flags & 2u) != 0u;
+  bool kv_window = (params.flags & 4u) != 0u;
 
   bool a0 = tid < Dq4;
   bool a1 = (tid + 32u) < Dq4;
@@ -178,10 +238,18 @@ void main() {
     // K: L2Clip
     uint h = g - Hq;
     uint x4_base = (params.aux_offset >> 2u) + t * (params.k_rowstride >> 2u) + h * (params.k_headstride >> 2u);
-    uint o4_base = (params.shape[2] >> 2u) +
-        (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+    uint o4_base = (params.shape[2] >> 2u) + (kv_window
+        ? h * (params.operation >> 2u)
+        : (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4);
+#if defined(QKVR_KV_CONV)
+    uint C4 = (Hkv * Dq) >> 2u;
+    vec4 v0 = a0 ? kv_conv4(false, h * Dq4 + tid, C4, k_data.values[x4_base + tid]) : vec4(0.0);
+    vec4 v1 = a1 ? kv_conv4(false, h * Dq4 + tid + 32u, C4, k_data.values[x4_base + tid + 32u])
+                 : vec4(0.0);
+#else
     vec4 v0 = a0 ? unpack_bf16_vec4(k_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(k_data.values[x4_base + tid + 32u]) : vec4(0.0);
+#endif
     float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
     float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
     if (a0) ko_data.values[o4_base + tid] = pack_bf16_vec4(v0 * factor);
@@ -190,11 +258,19 @@ void main() {
     // V: unweighted RMSNorm(eps) in f32 -> bf16
     uint h = g - (Hq + Hkv);
     uint x4_base = (params.aux_size >> 2u) + t * (params.v_rowstride >> 2u) + h * (params.v_headstride >> 2u);
-    uint o4_base = (params.shape[3] >> 2u) +
-        (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+    uint o4_base = (params.shape[3] >> 2u) + (kv_window
+        ? h * (params.out_strides[3] >> 2u)
+        : (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4);
     float eps = uintBitsToFloat(params.out_strides[1]);
+#if defined(QKVR_KV_CONV)
+    uint C4 = (Hkv * Dq) >> 2u;
+    vec4 v0 = a0 ? kv_conv4(true, h * Dq4 + tid, C4, v_data.values[x4_base + tid]) : vec4(0.0);
+    vec4 v1 = a1 ? kv_conv4(true, h * Dq4 + tid + 32u, C4, v_data.values[x4_base + tid + 32u])
+                 : vec4(0.0);
+#else
     vec4 v0 = a0 ? unpack_bf16_vec4(v_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(v_data.values[x4_base + tid + 32u]) : vec4(0.0);
+#endif
     float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
     float inv_rms = inversesqrt(tot / float(Dq) + eps);
     if (a0) vo_data.values[o4_base + tid] = pack_bf16_vec4(v0 * inv_rms);

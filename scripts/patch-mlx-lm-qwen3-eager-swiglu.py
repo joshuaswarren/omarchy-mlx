@@ -42,6 +42,23 @@ OLD = """    def __call__(self, x) -> mx.array:
 """
 
 NEW = """    def __call__(self, x) -> mx.array:
+        rows = x.shape[-2]
+        prefill_fold = (
+            rows >= 1024 and rows % 512 == 0 and x.shape[-1] == 2560
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and self.gate_proj.weight.shape == (9728, 320)
+            and self.up_proj.weight.shape == (9728, 320)
+            and (mode := _os_eager_swiglu.getenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU")) != "0"
+            and (mode == "1" or (mode is None and rows in (2048, 4096)))
+            and mx.device_info().get("device_name") == "Apple M2 Max (G14C B1)"
+        )
+        if (_EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS) or prefill_fold:
+            gate = self.gate_proj(x)
+            return self.down_proj(gate * mx.sigmoid(gate) * self.up_proj(x))
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+"""
+
+PREV_BOUNDED_NEW = """    def __call__(self, x) -> mx.array:
         # mlx-omarchy: single-token rows write silu(gate) * up as raw ops so the
         # backend can fold it into the gate/up GEMV dispatch (the compiled
         # swiglu is one opaque node the fold cannot match). Same operands and
@@ -544,6 +561,7 @@ def patch_qwen3_source(text: str, path: str) -> tuple[str, str | None]:
             _has_unique_line_match(text, NEW)
             and _has_unique_line_match(text, ROWS_LINE)
             and _has_unique_line_match(text, FLAG_LINE)
+            and PREV_BOUNDED_NEW not in text
             and PREV8_NEW not in text
             and PREV_NEW not in text
             and OLD not in text
@@ -556,7 +574,7 @@ def patch_qwen3_source(text: str, path: str) -> tuple[str, str | None]:
 
         if NEW not in text and OLD not in text:
             present_prevs = [
-                prev for prev in (PREV8_NEW, PREV_NEW) if prev in text
+                prev for prev in (PREV_BOUNDED_NEW, PREV8_NEW, PREV_NEW) if prev in text
             ]
             if len(present_prevs) == 1 and _has_unique_line_match(
                 text, present_prevs[0]

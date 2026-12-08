@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import CodeType, FunctionType, SimpleNamespace
 from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -144,8 +145,73 @@ class PatchQwen3SourceTests(unittest.TestCase):
         self.assertEqual(status2, "already_patched")
         self.assertIsNone(patched2)
 
-    def test_repatch_from_prev_new_and_prev8_new(self):
-        for name, prev_body in (("prev_new", MOD.PREV_NEW), ("prev8_new", MOD.PREV8_NEW)):
+    def test_prefill_exposes_only_eligible_swiglu(self):
+        _, patched = MOD.patch_qwen3_source(_make_qwen3_source(), "qwen3.py")
+        assert patched is not None
+        tree = ast.parse(patched)
+        mlp = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+        call = next(
+            node for node in mlp.body
+            if isinstance(node, ast.FunctionDef) and node.name == "__call__"
+        )
+        routes = []
+
+        def compiled(gate, up):
+            routes.append("compiled")
+            return gate * up
+
+        def sigmoid(value):
+            routes.append("eager")
+            return value / 2
+
+        namespace = {
+            "mx": SimpleNamespace(array=object, sigmoid=sigmoid, device_info=mock.Mock()),
+            "swiglu": compiled,
+            "_os_eager_swiglu": os,
+            "_EAGER_SWIGLU": True,
+            "_EAGER_SWIGLU_ROWS": 1,
+        }
+        compiled_call = compile(ast.Module(body=[call], type_ignores=[]), "qwen3.py", "exec")
+        call_code = next(
+            constant for constant in compiled_call.co_consts
+            if isinstance(constant, CodeType) and constant.co_name == "__call__"
+        )
+        call_route = FunctionType(call_code, namespace)
+        model = SimpleNamespace(
+            gate_proj=mock.Mock(return_value=2, weight=SimpleNamespace(shape=(9728, 320))),
+            up_proj=mock.Mock(return_value=3, weight=SimpleNamespace(shape=(9728, 320))),
+            down_proj=lambda value: value,
+        )
+        cases = (
+            (None, "G14C", (1, 2048, 2560), "eager"),
+            (None, "G14C", (1, 4096, 2560), "eager"),
+            (None, "G14C", (1, 1024, 2560), "compiled"),
+            (None, "G13G", (1, 2048, 2560), "compiled"),
+            ("1", "G13G", (1, 2048, 2560), "compiled"),
+            ("1", "G14C", (1, 1024, 2560), "eager"),
+            ("0", "G14C", (1, 2048, 2560), "compiled"),
+            ("1", "G14C", (1, 2049, 2560), "compiled"),
+            ("1", "G14C", (2, 2048, 2560), "compiled"),
+            ("1", "G14C", (1, 2048, 2048), "compiled"),
+            ("0", "G13G", (1, 1, 2560), "eager"),
+        )
+        flag_name = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU"
+        for flag, gpu, shape, route in cases:
+            with self.subTest(flag=flag, gpu=gpu, shape=shape), mock.patch.dict(os.environ):
+                if flag is None:
+                    os.environ.pop(flag_name, None)
+                else:
+                    os.environ[flag_name] = flag
+                namespace["mx"].device_info.return_value = {
+                    "device_name": "Apple M2 Max (G14C B1)" if gpu == "G14C" else "Apple M1 (G13G B1)"
+                }
+                routes.clear()
+                call_route(model, SimpleNamespace(shape=shape, ndim=len(shape)))
+                self.assertEqual(routes, [route])
+
+    def test_repatch_from_previous_routes(self):
+        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW):
+            name = prev_body.splitlines()[1]
             for has_rows in (False, True):
                 with self.subTest(prev=name, has_rows=has_rows):
                     src = _make_prev_patched_source(

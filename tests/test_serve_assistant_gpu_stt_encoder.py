@@ -328,5 +328,27 @@ class FastEncoderFallbackTest(unittest.TestCase):
         self.assertIs(model.encoder, sentinel)
 
 
+class RelShiftIndexTest(unittest.TestCase):
+    """The gather index matches the pad/reshape rel_shift. No mlx."""
+
+    def test_index_matches_pad_chain(self):
+        import numpy as np
+
+        def pad_chain(bd, k_len):
+            batch, heads, t_q, pos_len = bd.shape
+            padded = np.pad(bd, [(0, 0), (0, 0), (0, 0), (1, 0)])
+            shifted = padded.reshape(batch, heads, pos_len + 1, t_q)[:, :, 1:]
+            return shifted.reshape(batch, heads, t_q, pos_len)[:, :, :, :k_len]
+
+        rng = np.random.default_rng(0)
+        for t_q in (1, 2, 8, 17):
+            pos_len = 2 * t_q - 1
+            bd = rng.normal(size=(2, 3, t_q, pos_len))
+            t = np.arange(t_q)
+            idx = t.reshape(1, t_q) - t.reshape(t_q, 1) + (t_q - 1)
+            got = np.take_along_axis(bd, idx.reshape(1, 1, t_q, t_q), axis=-1)
+            self.assertTrue(np.allclose(got, pad_chain(bd, t_q)))
+
+
 if __name__ == "__main__":
     unittest.main()

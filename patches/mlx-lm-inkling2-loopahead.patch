@@ -1,0 +1,414 @@
+diff --git a/mlx_lm/models/inkling2/loopahead.py b/mlx_lm/models/inkling2/loopahead.py
+new file mode 100644
+index 0000000..3f2ce4f
+--- /dev/null
++++ b/mlx_lm/models/inkling2/loopahead.py
+@@ -0,0 +1,252 @@
++# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
++# SPDX-License-Identifier: MIT
++"""LoopAhead decoding for a looped Inkling2 model, without training.
++
++Loop pass p of token t reads only pass p of earlier tokens, so token t + 1 can
++start its first pass as soon as token t has finished its own. LoopAhead starts
++it from a draft: the token that an early exit (the coda and head run on the
++output of pass 1 or pass 2) predicts. When token t finishes its last pass, the
++true next token is known. A right draft keeps every pass already run on it; a
++wrong draft is rolled back from each visit cache it wrote.
++
++Each step moves every token in flight forward by one loop pass, oldest first.
++The oldest runs its last pass, the coda and the head; younger tokens run an
++earlier pass and an early exit. Every row runs the layers, kernels and caches
++of plain decode, so greedy output equals generate_step's token for token. This
++version runs the rows of a step one after another; one batched forward per step
++is what makes the schedule faster than plain decode.
++"""
++
++from dataclasses import dataclass, field
++from typing import Any, Generator, Optional, Tuple
++
++import mlx.core as mx
++
++from . import layers as _layers
++
++
++@dataclass(eq=False)
++class _Row:
++    """A token in flight and what its next loop pass needs."""
++
++    token: int
++    pos: int
++    known: bool  # the full model produced this token
++    stage: int = 0  # loop passes run so far
++    dtype: Any = None
++    conv_mask: Any = None
++    prelude: Optional[tuple] = None
++    out: Optional[tuple] = None  # (hidden, block states) after the last pass run
++    normed: Optional[list] = None  # layers._LAST_NORMED after the last pass run
++    saved: dict = field(default_factory=dict)  # visit -> its state before this row
++
++
++class _Engine:
++    def __init__(self, model, cache, greedy, stats):
++        self.model = model
++        self.lm = model.model.language_model
++        args = self.lm.args
++        if args.loop_config is None:
++            raise ValueError("LoopAhead needs a looped model (loop_config).")
++        self.cache = cache
++        self.greedy = greedy
++        self.layers = self.lm.layers
++        self.core = args.loop_core
++        self.width = len(self.core)
++        self.passes = args.loop_config["num_passes"]
++        self.coda_first = self.core.start + self.passes * self.width
++        sizes = [c[0].max_size for c in cache if hasattr(c[0], "max_size")]
++        # An early exit writes the coda caches ahead of older rows; once a
++        # rotating cache is full, that write evicts a row the older rows still
++        # read. shortcut: no drafts once the rotating caches fill (1024 tokens
++        # on Inkling-2-Mini); upgrade: keep the evicted slot and put it back.
++        self.limit = min(sizes) if sizes else None
++        self.coda_saved = None
++        self.stats = stats
++        for key in ("steps", "exits", "hits", "dropped"):
++            stats.setdefault(key, 0)
++
++    def can_draft(self, row):
++        """Drafting for row.pos + 1 fits before the rotating caches fill."""
++        return self.limit is None or row.pos + 2 < self.limit
++
++    def _state(self, visit):
++        entry = self.cache[visit]
++        return entry[0].offset, list(entry[1].cache)
++
++    def _restore(self, saved):
++        for visit, (offset, conv) in saved.items():
++            entry = self.cache[visit]
++            entry[0].trim(entry[0].offset - offset)
++            entry[1].cache = list(conv)
++
++    def _visits(self, row, start, stop, first, states, bank=None, record=True):
++        """Layers [start, stop) as visits first onward, on the row's states."""
++        if record:
++            for visit in range(first, first + stop - start):
++                if visit not in row.saved:
++                    row.saved[visit] = self._state(visit)
++        return self.lm._run_layers(
++            self.layers[start:stop],
++            self.cache[first : first + stop - start],
++            *states,
++            row.conv_mask,
++            bank,
++            first,
++        )
++
++    def advance(self, row):
++        """Run the row's next loop pass, after the prelude for a new row."""
++        core = self.core
++        if row.stage == 0:
++            _layers._LAST_NORMED[:] = [None, None]
++            hidden = self.lm.embed(mx.array([[row.token]], dtype=mx.uint32))
++            row.dtype = hidden.dtype
++            row.conv_mask = self.cache[0][1].make_mask(1)
++            row.prelude = self._visits(row, 0, core.start, 0, (hidden, None))
++            bank = None
++        else:
++            _layers._LAST_NORMED[:] = row.normed
++            bank = self.lm._loop_bank(row.prelude, *row.out)
++        first = core.start + row.stage * self.width
++        row.out = self._visits(row, core.start, core.stop, first, row.prelude, bank)
++        row.normed = list(_layers._LAST_NORMED)
++        row.stage += 1
++
++    def coda(self, row):
++        """The coda on the row's latest pass; its cache rows are not recorded."""
++        _layers._LAST_NORMED[:] = row.normed
++        last = len(self.layers)
++        return self._visits(
++            row, self.core.stop, last, self.coda_first, row.out, record=False
++        )
++
++    def head(self, row):
++        """(token, logprobs) from the row's latest pass, as generate_step's _step."""
++        hidden = self.lm._final_states(*self.coda(row), row.dtype)
++        if self.greedy is not None:
++            return self.greedy(hidden[:, -1, :])
++        logits = self.model._logits(hidden)[:, -1, :]
++        logprobs = logits - mx.logsumexp(logits, keepdims=True)
++        return mx.argmax(logprobs, axis=-1), logprobs.squeeze(0)
++
++    def draft(self, row):
++        """The early-exit token for row.pos + 1. Its coda rows stay until end_step."""
++        if self.coda_saved is None:
++            visits = range(self.coda_first, len(self.cache))
++            self.coda_saved = {visit: self._state(visit) for visit in visits}
++        self.stats["exits"] += 1
++        token, _ = self.head(row)
++        return int(token.item())
++
++    def end_step(self):
++        if self.coda_saved is not None:
++            self._restore(self.coda_saved)
++            self.coda_saved = None
++
++    def drop(self, rows):
++        """Roll rows back off every visit they wrote, youngest first."""
++        for row in reversed(rows):
++            self._restore(row.saved)
++
++    def settle(self, rows):
++        """Leave the cache holding the prompt and every yielded token."""
++        self.end_step()
++        self.drop([row for row in rows if not row.known])
++        for row in rows:
++            if row.known:
++                while row.stage < self.passes:
++                    self.advance(row)
++                self.coda(row)
++        mx.eval([c.state for c in self.cache])
++
++
++def loopahead_generate_step(
++    prompt: mx.array,
++    model,
++    *,
++    max_tokens: int = 256,
++    prompt_cache: Optional[list] = None,
++    prefill_step_size: Optional[int] = None,
++    stats: Optional[dict] = None,
++) -> Generator[Tuple[int, mx.array, bool], None, None]:
++    """Greedy decode of a looped Inkling2 model with LoopAhead drafts.
++
++    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``
++    and emits the tokens ``generate_step`` emits for the same arguments: the
++    prompt is prefilled the way ``generate_step`` prefills it, ``max_tokens=-1``
++    never stops, and afterwards the cache holds the prompt and every yielded
++    token. ``stats``, when given, receives the step, exit, hit and dropped-row
++    counts.
++    """
++    from ... import generate
++
++    # Mirror this tree's generate_step: the omarchy serve patches add a greedy
++    # head and prefill helpers; without them generate_step is upstream's.
++    greedy = getattr(generate, "_greedy_head", lambda model: None)(model)
++    cache = prompt_cache if prompt_cache is not None else model.make_cache()
++    total = prompt.size
++    start = cache[0][0].offset
++    auto = reserved = False
++    if hasattr(generate, "_omarchy_prefill_step"):
++        auto = prefill_step_size is None
++        step = generate._omarchy_prefill_step(
++            prefill_step_size,
++            total + max((getattr(c, "offset", 0) for c in cache), default=0),
++            generate._omarchy_prefill_headroom_bytes(),
++        )
++        reserved = generate._omarchy_reserve_kv(cache, total, max_tokens, None)
++    else:
++        step = prefill_step_size or 2048
++    while prompt.size > 1:
++        n = min(step, prompt.size - 1)
++        model(prompt[:n][None], cache=cache)
++        mx.eval([c.state for c in cache])
++        prompt = prompt[n:]
++        mx.clear_cache()
++        if auto and reserved:
++            auto = False
++            step = generate._omarchy_rechoose_step(step, cache, prompt.size)
++
++    engine = _Engine(model, cache, greedy, {} if stats is None else stats)
++    rows = [_Row(int(prompt[0].item()), start + total - 1, True)]
++    emitted = 0
++    try:
++        while max_tokens < 0 or emitted < max_tokens:
++            engine.stats["steps"] += 1
++            for row in list(rows):
++                if row not in rows:
++                    continue
++                if row.stage < engine.passes - 1:
++                    engine.advance(row)
++                    if engine.can_draft(row):
++                        guess = engine.draft(row)
++                        i = rows.index(row) + 1
++                        if i < len(rows) and rows[i].token != guess:
++                            engine.stats["dropped"] += len(rows) - i
++                            engine.drop(rows[i:])
++                            del rows[i:]
++                        if i == len(rows):
++                            rows.append(_Row(guess, row.pos + 1, False))
++                    continue
++                engine.advance(row)
++                token, logprobs = engine.head(row)
++                token = int(token.item())
++                rows.pop(0)
++                hit = bool(rows) and rows[0].token == token
++                if hit:
++                    rows[0].known = True
++                    engine.stats["hits"] += 1
++                else:
++                    engine.stats["dropped"] += len(rows)
++                    engine.drop(rows)
++                    rows[:] = [_Row(token, row.pos + 1, True)]
++                yield token, logprobs, hit
++                emitted += 1
++                if emitted == max_tokens:
++                    break
++            engine.end_step()
++    except GeneratorExit:
++        engine.settle(rows)
++        raise
++    engine.settle(rows)
+diff --git a/mlx_lm/models/inkling2/model.py b/mlx_lm/models/inkling2/model.py
+index ec860f6..67af7ae 100644
+--- a/mlx_lm/models/inkling2/model.py
++++ b/mlx_lm/models/inkling2/model.py
+@@ -101,42 +101,94 @@ class TextModel(PipelineMixin, nn.Module):
+             raise ValueError("Pipeline parallel does not support looped models.")
+         super().pipeline(group, split)
+ 
+-    def _run_loop(self, hidden_states, cache, conv_mask, capture=None):
+-        core = self.args.loop_core
+-        caches = iter(cache)
++    def _run_layers(
++        self,
++        layers,
++        caches,
++        hidden_states,
++        block_states,
++        conv_mask,
++        bank=None,
++        first_visit=0,
++        capture=None,
++    ):
++        """Run ``layers`` as visits ``first_visit`` onward, one cache each. With
++        a bank, layer i reads its messages from the previous loop pass."""
+         tap_visits = None if capture is None else capture.get("tap_visits", ())
+-        visit = 0
++        for i, (layer, cache) in enumerate(zip(layers, caches)):
++            if tap_visits is not None and first_visit + i in tap_visits:
++                capture["taps"].append(hidden_states)
++            messages = None if bank is None else self.message_input(bank, i)
++            hidden_states, block_states = layer(
++                hidden_states,
++                block_states,
++                cache=cache,
++                conv_mask=conv_mask,
++                messages=messages,
++            )
++        return hidden_states, block_states
+ 
+-        def run(layers, hidden_states, block_states, bank=None):
+-            nonlocal visit
+-            for i, layer in enumerate(layers):
+-                if tap_visits is not None and visit in tap_visits:
+-                    capture["taps"].append(hidden_states)
+-                visit += 1
+-                messages = None if bank is None else self.message_input(bank, i)
+-                hidden_states, block_states = layer(
+-                    hidden_states,
+-                    block_states,
+-                    cache=next(caches),
+-                    conv_mask=conv_mask,
+-                    messages=messages,
+-                )
+-            return hidden_states, block_states
++    def _loop_bank(self, prelude, hidden_states, block_states):
++        """What the next loop pass reads: this pass's block states and its
++        normalized output."""
++        return (
++            block_states[prelude[1].shape[0] + 1 :],
++            unweighted_rms_norm(hidden_states.astype(mx.float32)),
++        )
+ 
+-        prelude = run(self.layers[: core.start], hidden_states, None)
++    def _run_loop(self, hidden_states, cache, conv_mask, capture=None):
++        core = self.args.loop_core
++        width = len(core)
++        passes = self.args.loop_config["num_passes"]
++        prelude = self._run_layers(
++            self.layers[: core.start],
++            cache[: core.start],
++            hidden_states,
++            None,
++            conv_mask,
++            capture=capture,
++        )
+         hidden_states, block_states = prelude
+-        for loop_pass in range(self.args.loop_config["num_passes"]):
++        for loop_pass in range(passes):
+             bank = None
+             if loop_pass > 0:
+-                bank = (
+-                    block_states[prelude[1].shape[0] + 1 :],
+-                    unweighted_rms_norm(hidden_states.astype(mx.float32)),
+-                )
++                bank = self._loop_bank(prelude, hidden_states, block_states)
+                 hidden_states, block_states = prelude
+-            hidden_states, block_states = run(
+-                self.layers[core.start : core.stop], hidden_states, block_states, bank
++            first = core.start + loop_pass * width
++            hidden_states, block_states = self._run_layers(
++                self.layers[core.start : core.stop],
++                cache[first : first + width],
++                hidden_states,
++                block_states,
++                conv_mask,
++                bank,
++                first,
++                capture,
+             )
+-        return run(self.layers[core.stop :], hidden_states, block_states)
++        first = core.start + passes * width
++        return self._run_layers(
++            self.layers[core.stop :],
++            cache[first:],
++            hidden_states,
++            block_states,
++            conv_mask,
++            None,
++            first,
++            capture,
++        )
++
++    def _final_states(self, hidden_states, block_states, dtype):
++        """The hidden state the head reads, from the last layer's output."""
++        normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
++        if dtype == mx.bfloat16:
++            return self.final_input(
++                block_states,
++                normed_states,
++                norm_weight=self.norm.weight,
++                norm_eps=self.norm.eps,
++            )[..., 0, :]
++        hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
++        return self.norm(hidden_states).astype(dtype)
+ 
+     def __call__(
+         self,
+@@ -189,17 +241,7 @@ class TextModel(PipelineMixin, nn.Module):
+             # Only the output of rank 0 is used.
+             hidden_states = states[0].astype(dtype)
+         else:
+-            normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
+-            if dtype == mx.bfloat16:
+-                hidden_states = self.final_input(
+-                    block_states,
+-                    normed_states,
+-                    norm_weight=self.norm.weight,
+-                    norm_eps=self.norm.eps,
+-                )[..., 0, :]
+-            else:
+-                hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
+-                hidden_states = self.norm(hidden_states).astype(dtype)
++            hidden_states = self._final_states(hidden_states, block_states, dtype)
+ 
+         if capture is not None:
+             capture["out"] = hidden_states
+@@ -286,6 +328,9 @@ class Model(nn.Module):
+             input_embeddings=input_embeddings,
+             capture=capture,
+         )
++        return self._logits(hidden_states)
++
++    def _logits(self, hidden_states):
+         logits = self.lm_head(hidden_states)
+         if self.sharding_group is not None:
+             logits = gather_last_axis(logits, self.sharding_group)

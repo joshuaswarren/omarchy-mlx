@@ -231,8 +231,8 @@ def main():
 
     def phase_of_host(t):
         """Canonical phase of a host timestamp, or None if unknowable."""
-        if not markers:
-            return None
+        if not markers or t < markers[0]["t"]:
+            return None  # before the first marker no named phase owns the work
         cur = markers[0]["p"]
         for m in markers:
             if m["t"] > t:

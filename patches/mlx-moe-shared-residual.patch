@@ -1,0 +1,133 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -286,6 +286,17 @@
+     const array& x,
+     const array& inject,
+     int hc,
++    StreamOrDevice s = {});
++
++// Fused shared-expert gated residual (Qwen4 MoE __call__):
++// residual + expert * sigmoid(gate)[..., None] with the composed
++// Sigmoid -> Multiply -> Add bf16 rounding in one dispatch. Equivalent,
++// op for op, to the composed fallback. Returns the residual stream
++// [*, d].
++MLX_API array moe_shared_residual(
++    const array& residual,
++    const array& expert,
++    const array& gate,
+     StreamOrDevice s = {});
+ 
+ // Decode attention of each query over a selected list of K/V cache rows:
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2578,6 +2578,31 @@
+       /* inputs */ inputs)[0];
+ }
+ 
++array moe_shared_residual(
++    const array& residual,
++    const array& expert,
++    const array& gate,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  // The composition the model runs today: residual + expert *
++  // sigmoid(gate)[..., None] — a Sigmoid, a broadcast Multiply, and
++  // an Add.
++  auto fallback = [s](std::vector<array> in) {
++    return std::vector<array>{
++        add(in[0], multiply(in[1], sigmoid(in[2], s), s), s)};
++  };
++  std::vector<array> inputs{residual, expert, gate};
++  if (MoeSharedResidual::use_fallback(inputs, s)) {
++    return fallback(inputs)[0];
++  }
++  return array::make_arrays(
++      /* output shapes */ {residual.shape()},
++      /* dtypes */ {bfloat16},
++      /* primitive */
++      std::make_shared<MoeSharedResidual>(s, fallback),
++      /* inputs */ inputs)[0];
++}
++
+ array indexed_attention(
+     const array& q,
+     const array& keys,
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1064,6 +1064,54 @@
+   int hc_;
+ };
+ 
++// Fused shared-expert gated residual (Qwen4 MoE __call__): one dispatch
++// for residual + expert * sigmoid(gate)[..., None] carrying the
++// composed Sigmoid -> Multiply -> Add bf16 double rounding. Inputs:
++// residual [*, d] bf16, expert [*, d] bf16, gate [*] bf16 with one
++// scalar per row of d. Output: [*, d] bf16.
++class MoeSharedResidual : public Custom {
++ public:
++  MoeSharedResidual(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(const std::vector<array>& in, Stream s) {
++    if (s.device == Device::cpu || in.size() != 3 || in[0].ndim() < 1) {
++      return true;
++    }
++    for (const auto& a : in) {
++      if (a.dtype() != bfloat16 || !a.flags().row_contiguous) {
++        return true;
++      }
++    }
++    // residual + expert * sigmoid(gate)[..., None]: gate carries the
++    // model's [*, 1] shape — the kernel flat-indexes it per row of d.
++    // A gate with any other layout broadcasts differently in the
++    // composed ops, so it composes.
++    const int64_t d = in[0].shape(-1);
++    if (d <= 0 || in[1].shape() != in[0].shape() ||
++        in[2].ndim() != in[0].ndim() || in[2].shape(-1) != 1) {
++      return true;
++    }
++    for (int i = 0; i < in[0].ndim() - 1; ++i) {
++      if (in[2].shape(i) != in[0].shape(i)) {
++        return true;
++      }
++    }
++    return false;
++  }
++  void eval_cpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++  DEFINE_NAME(MoeSharedResidual)
++  DEFINE_INPUT_OUTPUT_SHAPE()
++};
++
+ // Decode attention over a selected K/V row list (Qwen4 sparse attention).
+ // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
+ // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -886,6 +886,19 @@
+             the composed Multiply -> Add rounding in one dispatch.
+         )");
+   m.def(
++      "moe_shared_residual",
++      &mlx::core::fast::moe_shared_residual,
++      "residual"_a,
++      "expert"_a,
++      "gate"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Fused shared-expert gated residual (Qwen4 MoE __call__):
++            residual + expert * sigmoid(gate)[..., None] with the
++            composed Sigmoid -> Multiply -> Add rounding in one
++            dispatch.
++        )");
++  m.def(
+       "indexed_attention",
+       &mlx::core::fast::indexed_attention,
+       "q"_a,

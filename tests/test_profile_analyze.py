@@ -117,6 +117,17 @@ class AttributionTests(unittest.TestCase):
             self.assertNotIn("gpu_busy=0.000ms", ln)
             self.assertNotIn("gpu_busy=0ns", ln)
 
+    def test_submit_before_the_first_marker_is_outside_named_phases(self):
+        # A harness that marks only prefill and decode (warm-up first): submission 4
+        # at t=2500 precedes prefill_start, so no named phase owns it.
+        with tempfile.TemporaryDirectory() as td:
+            profile, markers_path = write_fixture(td, PROFILE, MARKERS[2:])
+            r = run_analyzer(profile, markers_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("prefill: dispatches=1", r.stdout)
+        self.assertIn("unknown (submit outside named phases): dispatches=1",
+                      r.stdout)
+
     def test_decode_rates_use_interval_denominator(self):
         with tempfile.TemporaryDirectory() as td:
             profile, markers_path = write_fixture(td, PROFILE, MARKERS)

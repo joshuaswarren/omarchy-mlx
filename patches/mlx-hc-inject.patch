@@ -1,0 +1,182 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -277,6 +277,17 @@
+     float eps,
+     StreamOrDevice s = {});
+ 
++// Fused hyper-connection inject (qwen4_exp _inject4, decode geometry):
++// hyper + x[..., None, :] * inject[..., None] with the composed
++// Multiply -> Add bf16 rounding in one dispatch. Equivalent, op for
++// op, to the composed fallback. Returns hyper_next [*, hc*d].
++MLX_API array hc_inject(
++    const array& hyper,
++    const array& x,
++    const array& inject,
++    int hc,
++    StreamOrDevice s = {});
++
+ // Decode attention of each query over a selected list of K/V cache rows:
+ // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
+ // (Qwen4 sparse attention). Equivalent to gather + masked
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2542,6 +2542,52 @@
+       /* inputs */ inputs);
+ }
+ 
++array hc_inject(
++    const array& hyper,
++    const array& x,
++    const array& inject,
++    int hc,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  // Validate at the boundary: the composition divides the last hyper
++  // dimension by hc, so a nonpositive stream count or a scalar hyper must
++  // be rejected before any backend selection. A valid shape that does not
++  // qualify for fusion still uses the composition below.
++  if (hc <= 0) {
++    throw std::invalid_argument(
++        "[fast::hc_inject] hc must be positive; got " + std::to_string(hc));
++  }
++  if (hyper.ndim() == 0) {
++    throw std::invalid_argument(
++        "[fast::hc_inject] hyper must have at least one dimension");
++  }
++  // The composition the model runs today: hyper + x[..., None, :] *
++  // inject[..., None] — a broadcast Multiply then an Add.
++  auto fallback = [s, hc](std::vector<array> in) {
++    Shape hshape = in[0].shape();
++    Shape gshape = hshape;
++    gshape.pop_back();
++    gshape.push_back(hc);
++    gshape.push_back(hshape.back() / hc);
++    auto prod = multiply(
++        expand_dims(in[1], int(in[1].ndim()) - 1, s),
++        expand_dims(in[2], int(in[2].ndim()), s),
++        s);
++    return std::vector<array>{
++        reshape(add(reshape(in[0], gshape, s), prod, s), hshape, s)};
++  };
++  std::vector<array> inputs{hyper, x, inject};
++  if (HcInject::use_fallback(inputs, hc, s)) {
++    return fallback(inputs)[0];
++  }
++  return array::make_arrays(
++      /* output shapes */ {hyper.shape()},
++      /* dtypes */ {bfloat16},
++      /* primitive */
++      std::make_shared<HcInject>(s, fallback, hc),
++      /* inputs */ inputs)[0];
++}
++
+ array indexed_attention(
+     const array& q,
+     const array& keys,
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1014,6 +1014,82 @@
+   float eps_;
+ };
+ 
++// Fused hyper-connection inject (qwen4_exp _inject4 decode): one dispatch
++// for hyper + x[..., None, :] * inject[..., None] carrying the composed
++// Multiply -> Add bf16 double rounding. Inputs: hyper [*, hc*d] bf16,
++// x [d] or [*, d] bf16, inject [hc] or [*, hc] bf16. Output: [*, hc*d] bf16.
++class HcInject : public Custom {
++ public:
++  HcInject(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int hc)
++      : Custom(stream, std::move(fallback)), hc_{hc} {}
++  static bool use_fallback(
++      const std::vector<array>& in,
++      int hc,
++      Stream s) {
++    if (s.device == Device::cpu || in.size() != 3 || hc <= 0) {
++      return true;
++    }
++    for (const auto& a : in) {
++      if (a.dtype() != bfloat16 || !a.flags().row_contiguous) {
++        return true;
++      }
++    }
++    // Decode geometry: hyper [.., hc*d] with any count of outer rows.
++    // x and inject accept one shared row ([d] / [hc], the model's
++    // decode shape) or one row per hyper row. Anything else composes.
++    const int64_t hd = in[0].shape(-1);
++    if (in[0].size() == 0 || hd <= 0 || hd % hc != 0 || in[0].size() % hd != 0) {
++      return true;
++    }
++    const int64_t rows = in[0].size() / hd;
++    const int64_t d = hd / hc;
++    // Broadcast contract: last dim is the row width, and the leading
++    // dims either collapse to one shared row or match hyper's leading
++    // dims exactly. Element-total checks alone would accept shapes
++    // like [2, d/2] that broadcast wrong.
++    const auto fits = [&](const array& a, int64_t w) {
++      if (a.ndim() < 1 || a.shape(-1) != w) {
++        return false;
++      }
++      if (a.size() == w) {
++        return true;
++      }
++      if (a.ndim() != in[0].ndim() || a.size() != rows * w) {
++        return false;
++      }
++      for (int i = 0; i + 1 < a.ndim(); ++i) {
++        if (a.shape(i) != in[0].shape(i)) {
++          return false;
++        }
++      }
++      return true;
++    };
++    if (!fits(in[1], d) || !fits(in[2], hc)) {
++      return true;
++    }
++    return false;
++  }
++  void eval_cpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++  int hc() const {
++    return hc_;
++  }
++  DEFINE_NAME(HcInject)
++  DEFINE_INPUT_OUTPUT_SHAPE()
++
++ private:
++  int hc_;
++};
++
+ // Decode attention over a selected K/V row list (Qwen4 sparse attention).
+ // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
+ // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -873,6 +873,19 @@
+             Everything it cannot fuse composes exactly those ops.
+         )");
+   m.def(
++      "hc_inject",
++      &mlx::core::fast::hc_inject,
++      "hyper"_a,
++      "x"_a,
++      "inject"_a,
++      "hc"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Fused hyper-connection inject (qwen4_exp _inject4, decode
++            geometry): hyper + x[..., None, :] * inject[..., None] with
++            the composed Multiply -> Add rounding in one dispatch.
++        )");
++  m.def(
+       "indexed_attention",
+       &mlx::core::fast::indexed_attention,
+       "q"_a,

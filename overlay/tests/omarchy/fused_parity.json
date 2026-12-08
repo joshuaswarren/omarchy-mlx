@@ -1,0 +1,250 @@
+{
+  "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
+  "gates": {
+    "swiglu-bf16": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager bf16 swiglu is bit-exact and one dispatch",
+      "kernels": [
+        "SwigluBF16"
+      ]
+    },
+    "chain-swiglu-f16": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "fused swiglu-shaped chain matches eager (f16, bit-exact)",
+      "kernels": [
+        "FastTrioSwigluF16"
+      ]
+    },
+    "chain-special-values": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "special values carry through the chain bit-exactly",
+      "kernels": [
+        "FusedChainF32"
+      ]
+    },
+    "rope-norm-pair-kv-window": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "rope norm pair covers unequal heads and the kv window",
+      "kernels": [
+        "FastRopeNormPairBF16W64"
+      ]
+    },
+    "rope-norm-rows": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "fused rope_rms_norm writes every row past the one-dispatch clamp",
+      "kernels": [
+        "FastRopeNormBF16W128"
+      ]
+    },
+    "gemv-rope-epi": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "rope-epi member tail is bit-exact across rows and heads",
+      "kernels": [
+        "QmmVecQ4WordSubgroupRows8RopeEpiBF16"
+      ]
+    },
+    "gemv-group-split-pairs": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv split pairs: width-ordered interleaved window",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S16"
+      ]
+    },
+    "moe-router-topk": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "InklingMoeRouterTopK handles top_k > E without OOB access",
+      "kernels": [
+        "InklingMoeRouterTopKF32"
+      ]
+    },
+    "sdpa-online-rope-outgate": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",
+      "kernels": [
+        "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
+      ]
+    },
+    "gemv-rope-epi-token4": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "rope-epi token4 tail is bit-exact across rows and heads",
+      "kernels": [
+        "QmmVecQ4MultiToken4RopeEpiSubgroupBF16"
+      ]
+    },
+    "sg8-prefill-q4-swiglu": {
+      "binary": "omarchy_sg8_prefill_swiglu_tests",
+      "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
+      "kernels": [
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM",
+        "SwigluBF16"
+      ],
+      "runner": "g14c-fp32-coopmat",
+      "sources": [
+        "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp",
+        "overlay/mlx/backend/omarchy/shaders/swiglu.comp",
+        "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp"
+      ],
+      "receipt": "receipts/2026-12-08-g14c-sg8-prefill-parity.json"
+    }
+  },
+  "tolerances": {
+    "InklingMoeRouterTopKF32": {
+      "bound": "top-k expert ids and their order exact; renormalized weights within 1e-5 of the host reference",
+      "reason": "the kernel renormalizes the selected weights with a subgroup sum, so its f32 summation order differs from the host's sequential sum; expert selection is exact",
+      "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
+    }
+  },
+  "unverified_cap": 149,
+  "unverified": [
+    "ArgReduceCombine",
+    "ErgoMoeCombineBF16",
+    "ErgoMoeCombineF16",
+    "ErgoPostResNormBF16",
+    "Exl3SlcCombine",
+    "FastAddLayerNormF32Sg",
+    "FastAddRmsNormAppleBF16",
+    "FastAddRmsNormBF16Sg",
+    "FastAddRmsNormBF16Vec4",
+    "FastAddRmsNormF16Sg",
+    "FastAddRmsNormF32Sg",
+    "FastRmsNormPair128BF16",
+    "FastRopeNormAppleBF16",
+    "FastRopeNormAppleBF16W128",
+    "FastRopeNormBF16",
+    "FastRopeNormPairAppleBF16",
+    "FastRopeNormPairBF16",
+    "FastRopeNormPairSg128BF16",
+    "FastRopeNormSg128BF16",
+    "FastTrioRopePairF16",
+    "FusedChainBF16",
+    "FusedChainBF16L128",
+    "FusedChainF16",
+    "FusedChainF16L128",
+    "FusedChainF32L128",
+    "GatherQmmQ4W2R2S8SwigluBF16",
+    "HcMixUpCombineBF16",
+    "HcMixUpCombineQ4BF16",
+    "InklingMessageGatePreDownPairBF16",
+    "InklingMoeCombineBF16",
+    "InklingMoeRouterF32",
+    "InklingMoeRouterFusedVec4Sg32F32",
+    "InklingMoeRouterScoresBatch4Vec4Sg32F32",
+    "InklingMoeRouterScoresBatch8Vec4Sg32F32",
+    "InklingMoeRouterScoresBatchSg32F32",
+    "InklingMoeRouterScoresSg32F32",
+    "InklingMoeRouterScoresTileF32",
+    "InklingMoeRouterScoresVec4Sg32F32",
+    "InklingMoeRouterSg32F32",
+    "InklingMoeRouterTopKSg32F32",
+    "InklingSwigluInterleavedBF16",
+    "Int8SwigluEpilogueOp",
+    "LogSumExpCombineBF16",
+    "LogSumExpCombineF16",
+    "LogSumExpCombineF32",
+    "MatmulVecMultiBF16",
+    "MoeSoftmaxTopkRenormBF16",
+    "QmmVecQ4MultiBF16",
+    "QmmVecQ4MultiF16",
+    "QmmVecQ4MultiF32",
+    "QmmVecQ4MultiOutgateBF16",
+    "QmmVecQ4MultiSubgroupBF16",
+    "QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M",
+    "QmmVecQ4MultiSubgroupBF16R2S16KCONT",
+    "QmmVecQ4MultiSubgroupBF16R2S16KCONTS16",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S4W2",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Fast",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Member0",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Member1",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Member2",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Member3",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Upfront",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupF16",
+    "QmmVecQ4MultiSubgroupF32",
+    "QmmVecQ4MultiToken4ResNormSubgroupBF16",
+    "QmmVecQ4OutgateResNormBF16",
+    "QmmVecQ4OutgateResNormBF16R2S8W2",
+    "QmmVecQ4ResNormBF16",
+    "QmmVecQ4ResNormBF16R2S10W2VecFast",
+    "QmmVecQ4ResNormBF16R2S19W2VecUpFast",
+    "QmmVecQ4ResNormBF16R2S20W2VecUpFast",
+    "QmmVecQ4ResNormBF16R2S8W2",
+    "QmmVecQ4ResNormBF16R2S8W2Vec",
+    "QmmVecQ4ResNormBF16R2S8W2VecFast",
+    "QmmVecQ4ResNormF16R2S8",
+    "QmmVecQ4ResNormVec4BF16R2S16W2",
+    "QmmVecQ4ResNormVec4BF16R2S16W2Fast",
+    "QmmVecQ4ResNormVec4BF16R2S16W2FastD2048",
+    "QmmVecQ4ResNormVec4BF16R2S16W2FastD4096",
+    "QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512",
+    "QmmVecQ4ResNormVec4BF16R2S32W2",
+    "QmmVecQ4ResNormVec4BF16R2S32W2Fast",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD2048",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb",
+    "QmmVecQ4SwigluBF16R1S4W2",
+    "QmmVecQ4SwigluBF16R1S4W2Fast",
+    "QmmVecQ4SwigluBF16R1S8W2",
+    "QmmVecQ4SwigluBF16R1S8W2Fast",
+    "QmmVecQ4SwigluBF16R2S16W2Fast",
+    "QmmVecQ4SwigluBF16R2S19W2Fast",
+    "QmmVecQ4SwigluBF16R2S8W2",
+    "QmmVecQ4SwigluBF16R2S8W2Fast",
+    "Qwen4RouterScoresF32",
+    "ReduceRowCombineBF16",
+    "ReduceRowCombineF16",
+    "ReduceRowCombineF32",
+    "SdpaDecodeNativeOutgateBF16",
+    "SdpaDecodeNativeOutgateBF16Hd128",
+    "SdpaDecodeNativeOutgateBF16Hd160",
+    "SdpaDecodeNativeOutgateBF16Hd192",
+    "SdpaDecodeNativeOutgateBF16Hd224",
+    "SdpaDecodeNativeOutgateBF16Hd256",
+    "SdpaDecodeNativeOutgateBF16Hd32",
+    "SdpaDecodeNativeOutgateBF16Hd96",
+    "SdpaDecodeOnlineMaskSinksSg32BF16Hd128",
+    "SdpaDecodeOnlineOutgateSg16BF16Hd256",
+    "SdpaDecodeOnlineOutgateSg32BF16Hd128",
+    "SdpaDecodeOnlineOutgateSg32BF16Hd256",
+    "SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128Coh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13C",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8",
+    "SdpaDecodeOnlineRopeSg32BF16Hd256",
+    "SdpaDecodeOnlineRopeSg32BF16Hd256Coh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd256Fast",
+    "SdpaDecodeOnlineSg16BF16Hd256",
+    "SdpaDecodeOnlineSg32BF16Hd128",
+    "SdpaDecodeOnlineSg32BF16Hd256",
+    "SdpaDecodeSingleMsOutgateBF16Hd128",
+    "SdpaDecodeSplitP2OutgateBF16Hd128",
+    "SdpaDecodeSplitP2OutgateBF16Hd256",
+    "SdpaDecodeSplitP2OutgateBk32BF16Hd256",
+    "SdpaDecodeSplitP2OutgateBk64BF16Hd256",
+    "SliceUpdatePairBF16",
+    "SliceUpdatePairF16",
+    "SliceUpdatePairU128",
+    "SoftmaxMsCombineF32",
+    "SwigluF16"
+  ]
+}

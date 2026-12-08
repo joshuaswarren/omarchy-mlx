@@ -2412,9 +2412,13 @@ enum class ComputeKernel : uint16_t {
   // one dispatch writing normed/u/inject; HcMixUpCombineBF16
   // (shaders/hc_mix_up_combine.comp, 256 lanes) folds the second Q8-g64
   // GEMV + sigmoid*normed mean combine into one dispatch writing mixed.
+  // The Q4 pair (hc_mix_down_gate_q4.comp, hc_mix_up_combine_q4.comp)
+  // runs the same chain on 4-bit/g64 weights.
   // Appended before Count.
   HcMixDownGateBF16,
   HcMixUpCombineBF16,
+  HcMixDownGateQ4BF16,
+  HcMixUpCombineQ4BF16,
   // F16 residual+norm epilogue (shaders/qmm_vec.comp -DUSE_FP16
   // -DQMM_VEC_RESNORM, 8-slot 256-thread single-weight column, W1 loads):
   // single-weight Q4 word GEMV + residual Add epilogue + last-workgroup
@@ -2424,6 +2428,42 @@ enum class ComputeKernel : uint16_t {
   // tree (FastRmsNormF16 / FastTrioNormF16) under flag bit 26. Packed
   // vec/vec4 epilogue paths stay bf16-only. Appended before Count.
   QmmVecQ4ResNormF16R2S8,
+  // Gathered NVFP4 matvec + InklingMoeCombine epilogue
+  // (shaders/gather_qmm_nvfp4_combine_lanes.comp): wg loops all experts per
+  // column chunk and accumulates wt[e] * acc_e in registers — one dispatch
+  // replaces GatherQmmNvfp4 + InklingMoeCombine (0-ULP vs the pair).
+  // Appended before Count.
+  GatherQmmNvfp4L8S8CmbBF16,
+  GatherQmmNvfp4L16S8CmbBF16,
+  // Fused hyper-connection inject (shaders/hc_inject.comp, 256 lanes):
+  // out = hyper + x*inject with the row/stream/channel broadcast and the
+  // composed Multiply -> Add double rounding, one dispatch. Appended
+  // before Count.
+  HcInjectBF16,
+  // Fused shared-expert gated residual (shaders/moe_shared_residual.comp,
+  // 256 lanes): out = residual + expert*sigmoid(gate) with the composed
+  // Sigmoid -> Multiply -> Add rounding, one dispatch. Appended before
+  // Count.
+  MoeSharedResidualBF16,
+  // Four-column exact batch GEMV for 2-3 rows (QMM_BATCH_R4, 128 lanes, 16
+  // columns per workgroup): the Batch{5..8}R2S8BF16 per-row chain with four
+  // output columns per slot. Default on G13C (MLX_OMARCHY_QMV_BATCH_R4).
+  // Appended before Count.
+  QmmVecQ4WordSubgroupBatch2R4S4BF16,
+  QmmVecQ4WordSubgroupBatch3R4S4BF16,
+  // DEC-05 member-specialized Q4 multi decode: one live member body per
+  // build (QMM_MULTI_MEMBER baked), runtime opt-in via
+  // MLX_OMARCHY_QMM_MULTI_MEMBER. Appended before Count.
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member0,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
+  // InklingQkvrNormSg32BF16 with the decode K and V short convolutions folded
+  // in (shaders/inkling_qkvr_norm_sg32.comp -DQKVR_KV_CONV=1, 32 lanes): one
+  // dispatch instead of two InklingShortConvBF16 and the norm, same roundings.
+  // Appended before Count.
+  InklingQkvrNormSg32KvConvBF16,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
   Count,
 };
 

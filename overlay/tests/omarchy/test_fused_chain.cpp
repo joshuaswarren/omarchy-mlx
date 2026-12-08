@@ -2553,6 +2553,13 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   apple.device_name = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
   CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
+  // 2304 (Inkling-2-Mini hidden) is a measured G17C-only width
+  // (w7C verification set); every other part keeps the standalone norm.
+  apple.device_name = "Apple M5 Max (G17C B1)";
+  CHECK(omarchy::qmm_residual_norm_enabled(apple, 2304, false));
+  apple.device_name = "Apple M2 Max (G14C B1)";
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 2304, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(caps, 2304, false));
 
   auto g13g_caps = caps;
   g13g_caps.unified_memory = true;
@@ -3478,6 +3485,9 @@ TEST_CASE("outgate fold default: G13 and G14C default off, env overrides") {
   CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M1 Pro (G13S C0)"));
   CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M2 Max (G14C B1)"));
+  // G17C joined the exclusion after the Inkling-2-Mini-4bit FUSED_CHAIN
+  // ABBA ran 8% slower fused (21.72 vs 23.63 tok/s, G2 dispatch).
+  CHECK_FALSE(omarchy::outgate_fold_default_for_device("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::outgate_fold_default_for_device(
       "llvmpipe (LLVM 19.1.7, 256 bits)"));
 
@@ -3730,6 +3740,64 @@ TEST_CASE("dual-write member view keeps a real data_size") {
 
   CHECK_EQ(members[0].node.data_size(), members[0].node.size());
   CHECK_NE(members[0].node.data_size(), 0);
+}
+
+// 2304-wide residual-norm epilogue (Inkling-2-Mini hidden): the planner
+// admits the fold on G17C only, and dispatch_quantized_gemv_group mirrors
+// that on the hardware report — the flag-26 halving tree fires inside the
+// group dispatch on G17C and every other part keeps the composed chain.
+TEST_CASE("2304 residual-norm epilogue dispatches only on G17C") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const bool g17c =
+      omarchy::get_command_encoder(stream)
+          .device()
+          .hardware_capabilities()
+          .device_name.find("G17C") != std::string::npos;
+  const int n = 2304;
+  const int k = 512;
+  auto w = make_linear(n, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  x.eval();
+  array resid = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  resid.eval();
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  nw.eval();
+  sync_stream(stream);
+
+  array qmm = project(x, w, stream);
+  array sum = add(qmm, resid, stream);
+  array norm_out = fast::rms_norm(sum, nw, 1e-6f, stream);
+  std::vector<mlx::core::omarchy::GemvFusionMember> members;
+  members.push_back({qmm, sum, resid});
+  mlx::core::omarchy::ResNormPlan plan{norm_out, nw, 1e-6f, false};
+  bool done = false;
+  REQUIRE(mlx::core::omarchy::dispatch_quantized_gemv_group(
+      members, nullptr, stream, nullptr, &plan, &done));
+  if (!g17c) {
+    // The dispatch refuses what the planner would never attach here;
+    // the standalone norm still evals the sum it materialized.
+    CHECK_FALSE(done);
+    return;
+  }
+  CHECK(done);
+  array ref = fast::rms_norm(
+      add(project(x, w, stream), resid, stream), nw, 1e-6f, stream);
+  ref.eval();
+  sync_stream(stream);
+  expect_bit_exact(norm_out, ref, stream);
 }
 
 // TapeIndex scratch-map contract (EagerFusionScope): growth past the
@@ -4176,7 +4244,8 @@ TEST_CASE("sdpa online rope defers to explicit split overrides with SDPA_ONLINE 
       "MLX_OMARCHY_SDPA_SPLIT_BK64",
       "MLX_OMARCHY_SDPA_SPLIT_MERGE",
       "MLX_OMARCHY_SDPA_SPLIT_P1KV",
-      "MLX_OMARCHY_SDPA_SPLIT_QROPE"};
+      "MLX_OMARCHY_SDPA_SPLIT_QROPE",
+      "MLX_OMARCHY_SDPA_ONEDISP"};
   std::vector<std::optional<std::string>> saved;
   for (const char* n : names) {
     const char* v = std::getenv(n);
@@ -4216,12 +4285,22 @@ TEST_CASE("sdpa online rope defers to explicit split overrides with SDPA_ONLINE 
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
   omarchy::env_note_eval();
 
+  // An explicit one-dispatch request defers too: without it the fold
+  // claims the node before eval_gpu checks its onedisp gate, so the
+  // opt-in never fires on real decode (omarchy-mlx#985).
+  setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+  omarchy::env_note_eval();
+  CHECK_FALSE(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+  unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+  omarchy::env_note_eval();
+  CHECK(omarchy::sdpa_online_rope_enabled(caps, 512u, 128, false));
+
   // The fold-plan cache key tracks the same plan-time env state: a split
   // override set between dispatches must miss the cached fold plan, and
   // the other plan-time inputs (the qrope fold gate and the max-keys
   // ceiling) mix in too.
   auto k_unset = omarchy::compute_fold_plan_key({});
-  for (int i = 0; i < 9; ++i) {
+  for (int i = 0; i < 10; ++i) {
     setenv(names[i], "1", 1);
     omarchy::env_note_eval();
     CHECK_NE(k_unset, omarchy::compute_fold_plan_key({}));
@@ -4546,6 +4625,306 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
   unsetenv("MLX_OMARCHY_FUSED_TRIO");
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact") {
+  // Batched decode: no GEMV group forms (flat-x contract), so the pair
+  // can only go keys-direct and the fused kernel runs once per batch
+  // row. The values member takes the ordinary path.
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  const bool ready = caps.subgroup_size == 32u &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 16896u &&
+      (caps.subgroup_operations & kFeatures) == kFeatures;
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int B = 2;
+  const int H = 32;
+  const int KVH = 8;
+  const int D = 128;
+  const int CAP = 64;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  array xq_4d = astype(
+      random::normal(Shape{B, H, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array xk_4d = astype(
+      random::normal(Shape{B, KVH, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array keys_init = astype(
+      random::normal(Shape{B, KVH, CAP, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array values_init = astype(
+      random::normal(Shape{B, KVH, CAP, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array xv = astype(
+      random::normal(Shape{B, 128}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wv = transpose(
+      astype(
+          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          bfloat16, stream),
+      stream);
+  eval({xq_4d, xk_4d, keys_init, values_init, xv, wv});
+  sync_stream(stream);
+  std::vector<float> keys_host(B * KVH * CAP * D);
+  std::vector<float> values_host(B * KVH * CAP * D);
+  {
+    array kf = astype(keys_init, float32, stream);
+    array vf = astype(values_init, float32, stream);
+    eval({kf, vf});
+    sync_stream(stream);
+    std::memcpy(keys_host.data(), kf.data<float>(), keys_host.size() * 4);
+    std::memcpy(values_host.data(), vf.data<float>(), values_host.size() * 4);
+  }
+  auto run = [&](int pos, const char* fuse_flag) {
+    setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+    setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE", "1", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", fuse_flag, 1);
+    array keys_cache = astype(
+        array(keys_host.data(), {B, KVH, CAP, D}, float32), bfloat16, stream);
+    array values_cache = astype(
+        array(values_host.data(), {B, KVH, CAP, D}, float32), bfloat16, stream);
+    array offset = array(pos, int32);
+    array offset_k = array(pos, int32);
+    eval({keys_cache, values_cache, offset, offset_k});
+    sync_stream(stream);
+    array vproj = matmul(xv, wv, stream);
+    array vrow = transpose(
+        reshape(vproj, Shape{B, 1, KVH, D}, stream), {0, 2, 1, 3}, stream);
+    array qr = fast::rope(
+        xq_4d, D, false, 1000000.0f, 1.0f, offset, std::nullopt, stream);
+    array kr = fast::rope(
+        xk_4d, D, false, 1000000.0f, 1.0f, offset_k, std::nullopt, stream);
+    const int k_len = pos + 1;
+    array keys_out = slice_update(
+        keys_cache, kr, Shape{0, 0, pos, 0}, Shape{B, KVH, k_len, D}, stream);
+    array values_out = slice_update(
+        values_cache, vrow, Shape{0, 0, pos, 0}, Shape{B, KVH, k_len, D}, stream);
+    keys_cache = array(0.0f);
+    values_cache = array(0.0f);
+    array k_view = slice(
+        keys_out, Shape{0, 0, 0, 0}, Shape{B, KVH, k_len, D}, stream);
+    array v_view = slice(
+        values_out, Shape{0, 0, 0, 0}, Shape{B, KVH, k_len, D}, stream);
+    array attn = fast::scaled_dot_product_attention(
+        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({values_out, keys_out, attn, vproj});
+    sync_stream(stream);
+    uint64_t launched = counters().vk_compute_dispatches.load() - before;
+    int64_t last_k = counters().last_dispatched_kernel.load();
+    return std::make_tuple(attn, keys_out, values_out, launched, last_k);
+  };
+  for (int pos : {0, 36}) {
+    auto [a_off, k_off, v_off, n_off, lk_off] = run(pos, "0");
+    auto [a_on, k_on, v_on, n_on, lk_on] = run(pos, "1");
+    INFO("pos=" << pos);
+    if (ready) {
+      // Folded arm: q_rope and k_rope skip and the SDPA kernel
+      // dispatches once per batch row, so fewer launches than the
+      // unfused arm and a different last kernel than the plain decode
+      // SDPA.
+      CHECK_LT(n_on, n_off);
+      CHECK_NE(lk_on, lk_off);
+    }
+    expect_bit_exact(a_off, a_on, stream);
+    expect_bit_exact(k_off, k_on, stream);
+    expect_bit_exact(v_off, v_on, stream);
+  }
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE");
+  unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
+  // Inkling decode: the K and V outputs of one QKVR head-norm node feed a
+  // SliceUpdate pair. The norm kernel stores both rows straight into the
+  // cache windows, which deletes the pair's paste dispatch, and k and v
+  // become views of those windows. Covers the plain and the K/V-conv
+  // kernels and the transpose_qkv layout (heads ahead of the token axis,
+  // re-indexed back by a view), each in place over three plan-cache
+  // replays at fresh offsets, on a copy (the caller still holds the
+  // caches), and with a cache grown in the same eval, which keeps the
+  // paste dispatch.
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int Hq = 8, Hkv = 2, D = 128, Dr = 16, K = 4, C = Hkv * D, CAP = 64;
+  const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+  auto make = [&](Shape shape, float scale) {
+    return astype(
+        random::normal(shape, float32, std::nullopt, stream) * scale,
+        bfloat16,
+        stream);
+  };
+  array q = make({1, 1, Hq, D}, 2.0f);
+  array qs = make({Hq, D}, 1.0f);
+  array k = make({1, 1, Hkv, D}, 2.0f);
+  array v = make({1, 1, Hkv, D}, 1.5f);
+  array r = make({1, 1, Hq, Dr}, 2.0f);
+  array rs = make({Hq, Dr}, 1.0f);
+  array kst = make({1, K - 1, C}, 1.0f);
+  array vst = make({1, K - 1, C}, 1.0f);
+  array kw = make({C, K, 1}, 0.5f);
+  array vw = make({C, K, 1}, 0.5f);
+  array kc_init = make({1, Hkv, CAP, D}, 1.0f);
+  array vc_init = make({1, Hkv, CAP, D}, 1.0f);
+  eval({q, qs, k, v, r, rs, kst, vst, kw, vw, kc_init, vc_init});
+  sync_stream(stream);
+  const bool fused = !fast::InklingQkvrConvNorm::use_fallback(stream);
+  // One decode step: the norm (mode 0 plain, 1 K/V conv, 2 plain with
+  // transpose_qkv), then both cache writes at |pos|. Returns {keys, values,
+  // q, r, k, v}; evaluating the caches evaluates the norm's outputs too.
+  auto step = [&](const array& kc, const array& vc, int pos, int mode) {
+    auto outs = mode == 1
+        ? fast::inkling_qkvr_conv_norm(
+              q, qs, k, v, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale,
+              1.0f, 1e-6f, stream)
+        : fast::inkling_qkvr_norm(
+              q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, mode == 2, stream);
+    // (1, Hkv, 1, D) either way; mode 2's k is already head-major.
+    const std::vector<int> axes =
+        mode == 2 ? std::vector<int>{2, 1, 0, 3} : std::vector<int>{0, 2, 1, 3};
+    const Shape start{0, 0, pos, 0};
+    const Shape stop{1, Hkv, pos + 1, D};
+    return std::vector<array>{
+        slice_update(kc, transpose(outs[1], axes, stream), start, stop, stream),
+        slice_update(vc, transpose(outs[2], axes, stream), start, stop, stream),
+        outs[0],
+        outs[3],
+        outs[1],
+        outs[2]};
+  };
+  // A cache in a buffer of its own: copy() shares the source's buffer, so
+  // its result is never donatable while the source lives. The f32 round
+  // trip is exact for bf16.
+  auto fresh = [&](const array& init) {
+    array cache = astype(astype(init, float32, stream), bfloat16, stream);
+    eval({cache});
+    sync_stream(stream);
+    return cache;
+  };
+  auto run_caches = [&](const std::vector<array>& outs) {
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval({outs[0], outs[1]});
+    sync_stream(stream);
+    return counters().vk_compute_dispatches.load() - before;
+  };
+  auto expect_same = [&](const std::vector<array>& a,
+                         const std::vector<array>& b) {
+    REQUIRE_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      INFO("output " << i);
+      expect_bit_exact(a[i], b[i], stream);
+    }
+  };
+  // Float copies of a step's norm outputs: k and v can be views of the
+  // caches, and holding them into the next step would keep that step from
+  // donating the caches.
+  auto snapshot = [&](const std::vector<array>& outs) {
+    std::vector<array> snaps;
+    for (size_t j = 2; j < outs.size(); ++j) {
+      snaps.push_back(astype(outs[j], float32, stream));
+    }
+    eval(snaps);
+    sync_stream(stream);
+    return snaps;
+  };
+  setenv("MLX_OMARCHY_FOLD_PLAN_CACHE", "1", 1);
+  for (int mode : {0, 1, 2}) {
+    INFO("mode=" << mode);
+    // In place: the caches are donated at every step, so each keeps its
+    // buffer. Steps 2 and 3 replay the cached plan, which marks the pair
+    // again at the fresh offset.
+    std::vector<array> seq[2];
+    std::vector<uint64_t> counts[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      omarchy::clear_fold_plan_cache();
+      array kc = fresh(kc_init);
+      array vc = fresh(vc_init);
+      uint64_t replay_hits = 0;
+      for (int pos : {5, 6, 7}) {
+        auto outs = step(kc, vc, pos, mode);
+        const void* k_buf = kc.buffer().ptr();
+        const void* v_buf = vc.buffer().ptr();
+        kc = array(0.0f);
+        vc = array(0.0f);
+        const uint64_t hits = omarchy::fold_plan_cache_stats().hits;
+        counts[arm].push_back(run_caches(outs));
+        if (pos > 5) {
+          replay_hits += omarchy::fold_plan_cache_stats().hits - hits;
+        }
+        CHECK(outs[0].buffer().ptr() == k_buf);
+        CHECK(outs[1].buffer().ptr() == v_buf);
+        for (auto& snap : snapshot(outs)) {
+          seq[arm].push_back(std::move(snap));
+        }
+        kc = outs[0];
+        vc = outs[1];
+      }
+      CHECK_GE(replay_hits, 2u);
+      seq[arm].push_back(kc);
+      seq[arm].push_back(vc);
+    }
+    expect_same(seq[0], seq[1]);
+    if (fused) {
+      for (size_t i = 0; i < 3; ++i) {
+        CHECK_EQ(counts[1][i] + 1u, counts[0][i]);
+      }
+    }
+    // On a copy: the caller still holds the caches, which keep their
+    // rows, and the updated caches are fresh buffers.
+    std::vector<array> copied[2];
+    uint64_t copy_counts[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      array kc = fresh(kc_init);
+      array vc = fresh(vc_init);
+      copied[arm] = step(kc, vc, 9, mode);
+      copy_counts[arm] = run_caches(copied[arm]);
+      CHECK(copied[arm][0].buffer().ptr() != kc.buffer().ptr());
+      CHECK(copied[arm][1].buffer().ptr() != vc.buffer().ptr());
+      expect_bit_exact(kc, kc_init, stream);
+      expect_bit_exact(vc, vc_init, stream);
+    }
+    expect_same(copied[0], copied[1]);
+    if (fused) {
+      CHECK_EQ(copy_counts[1] + 1u, copy_counts[0]);
+    }
+    // A cache grown in the same eval is not ready when the norm runs, so
+    // the pair keeps its paste dispatch.
+    std::vector<array> grown[2];
+    uint64_t grow_counts[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      const array pad = zeros({1, Hkv, CAP, D}, bfloat16, stream);
+      array kc = concatenate({fresh(kc_init), pad}, 2, stream);
+      array vc = concatenate({fresh(vc_init), pad}, 2, stream);
+      grown[arm] = step(kc, vc, CAP + 1, mode);
+      kc = array(0.0f);
+      vc = array(0.0f);
+      grow_counts[arm] = run_caches(grown[arm]);
+    }
+    expect_same(grown[0], grown[1]);
+    CHECK_EQ(grow_counts[0], grow_counts[1]);
+  }
+  unsetenv("MLX_OMARCHY_KV_DIRECT");
+  unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
 }
 
 TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {

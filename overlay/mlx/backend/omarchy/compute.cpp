@@ -369,6 +369,8 @@
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_w1_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_xs_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch2_r4s4_bf16.h"
+#include "qmm_vec_q4_word_subgroup_batch3_r4s4_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch4_f32.h"
 #include "qmm_vec_q4_word_subgroup_batch4_w1_f32.h"
 #include "qmm_vec_q4_word_subgroup_batch8_f32.h"
@@ -399,6 +401,10 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16kconts16.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s4w2.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast_3w.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s8w2.h"
@@ -545,7 +551,11 @@
 #include "gated_delta_decode_conv_norm_split4_bf16_sg32_fast.h"
 #include "gdn_norm_apply_bf16_sg32.h"
 #include "hc_mix_down_gate.h"
+#include "hc_mix_down_gate_q4.h"
 #include "hc_mix_up_combine.h"
+#include "hc_mix_up_combine_q4.h"
+#include "hc_inject.h"
+#include "moe_shared_residual.h"
 #include "gated_delta_decode_conv_norm_ba_bf16_sg32.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -679,6 +689,7 @@
 #include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu.h"
 #include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1.h"
@@ -989,11 +1000,14 @@
 #include "inkling_moe_router_scores_batch8_vec4_sg32_f32.h"
 #include "inkling_norm_apply_vec4_f32.h"
 #include "inkling_qkvr_norm_sg32_bf16.h"
+#include "inkling_qkvr_norm_sg32_kvconv_bf16.h"
 #include "inkling_rel_logits_mask_2d_bf16.h"
 #include "sdpa_decode_single_ms_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_bf16_hd128.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
 #include "gather_qmm_nvfp4_l8s8_bf16.h"
+#include "gather_qmm_nvfp4_combine_l8s8_bf16.h"
+#include "gather_qmm_nvfp4_combine_l16s8_bf16.h"
 #include "gather_qmm_nvfp4_l16s8_bf16.h"
 #include "gather_qmm_mxfp4_l8s8_bf16.h"
 #include "gather_qmm_mxfp4_l16s8_bf16.h"
@@ -1253,6 +1267,9 @@ namespace mlx::core::omarchy {
 // otherwise rather than silently running at the wrong subgroup width.
 uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
   switch (kernel) {
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
+      return 256u;
+
     // 32-lane workgroups: a single subgroup per workgroup.
     case ComputeKernel::MatmulVecBF16:
     case ComputeKernel::MatmulVecMultiBF16:
@@ -1267,6 +1284,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaFlashCoopmat16NaxF16Hd128:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::InklingQkvrNormSg32BF16:
+    case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
     case ComputeKernel::MoeRegTopkRenormBF16:
       return 32u;
 
@@ -1292,6 +1310,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4W1BF16:
     case ComputeKernel::QmmVecQ4Batch2W2S4BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16:
     case ComputeKernel::QmmVecQ4Batch3W2S4BF16:
     case ComputeKernel::QmmVecQ4Batch4W2S4BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8BF16:
@@ -1524,6 +1544,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1F32:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F32:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1F32:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
@@ -1639,6 +1663,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
     case ComputeKernel::GatherQmmNvfp4L8S8BF16:
     case ComputeKernel::GatherQmmNvfp4L16S8BF16:
+    case ComputeKernel::GatherQmmNvfp4L8S8CmbBF16:
+    case ComputeKernel::GatherQmmNvfp4L16S8CmbBF16:
     case ComputeKernel::GatherQmmMxfp4L8S8BF16:
     case ComputeKernel::GatherQmmMxfp4L16S8BF16:
     case ComputeKernel::GatherQmmNvfp4Group4L8S8BF16:
@@ -1770,6 +1796,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     case ComputeKernel::HcMixDownGateBF16:
     case ComputeKernel::HcMixUpCombineBF16:
+    case ComputeKernel::HcMixDownGateQ4BF16:
+    case ComputeKernel::HcMixUpCombineQ4BF16:
       return 256u;
 
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
@@ -3869,6 +3897,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16,
           qmm_vec_q4_word_subgroup_batch8_r2s8_f16xs_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch2_r4s4_bf16,
+          qmm_vec_q4_word_subgroup_batch2_r4s4_bf16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16:
+      return {
+          qmm_vec_q4_word_subgroup_batch3_r4s4_bf16,
+          qmm_vec_q4_word_subgroup_batch3_r4s4_bf16_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBatch4F32:
       return {
           qmm_vec_q4_word_subgroup_batch4_f32,
@@ -4303,6 +4339,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_nvfp4_l16s8_bf16,
           gather_qmm_nvfp4_l16s8_bf16_size};
+    case ComputeKernel::GatherQmmNvfp4L8S8CmbBF16:
+      return {
+          gather_qmm_nvfp4_combine_l8s8_bf16,
+          gather_qmm_nvfp4_combine_l8s8_bf16_size};
+    case ComputeKernel::GatherQmmNvfp4L16S8CmbBF16:
+      return {
+          gather_qmm_nvfp4_combine_l16s8_bf16,
+          gather_qmm_nvfp4_combine_l16s8_bf16_size};
     case ComputeKernel::GatherQmmMxfp4L8S8BF16:
       return {
           gather_qmm_mxfp4_l8s8_bf16,
@@ -4525,6 +4569,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64, qmm_coopmat_sg8_x32_fn_g4_pad_k64_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu,
+              qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_size};
     case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM:
       return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
@@ -4546,6 +4593,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R2S8W2:
       return {
           qmm_vec_q4_swiglu_bf16_r2s8w2, qmm_vec_q4_swiglu_bf16_r2s8w2_size};
@@ -4683,6 +4746,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {hc_mix_down_gate, hc_mix_down_gate_size};
     case ComputeKernel::HcMixUpCombineBF16:
       return {hc_mix_up_combine, hc_mix_up_combine_size};
+    case ComputeKernel::HcMixDownGateQ4BF16:
+      return {hc_mix_down_gate_q4, hc_mix_down_gate_q4_size};
+    case ComputeKernel::HcMixUpCombineQ4BF16:
+      return {hc_mix_up_combine_q4, hc_mix_up_combine_q4_size};
+    case ComputeKernel::HcInjectBF16:
+      return {hc_inject, hc_inject_size};
+    case ComputeKernel::MoeSharedResidualBF16:
+      return {moe_shared_residual, moe_shared_residual_size};
+    case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
+      return {
+          inkling_qkvr_norm_sg32_kvconv_bf16,
+          inkling_qkvr_norm_sg32_kvconv_bf16_size};
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
       return {
           gated_delta_decode_bf16_sg32,

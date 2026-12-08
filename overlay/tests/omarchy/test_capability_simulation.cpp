@@ -2771,6 +2771,40 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
       [&] { return greedy_word_preferred(g15g); }, false);
 }
 
+// G17C (Apple M5 Max) admission table: the part inherits the measured-winner
+// GDN/SDPA fold family and the 2304 QMM residual-norm width (w7C
+// verification set, G2 dispatch) while the net-negative OUTGATE fold stays
+// off — it previously fired by exclusion and ran FUSED_CHAIN 8% slower on
+// Inkling-2-Mini-4bit (21.72 vs 23.63 tok/s).
+TEST_CASE("G17C takes the measured-winner fold admissions, outgate fold off") {
+  using namespace omarchy;
+  const std::string g17c = "Apple M5 Max (G17C B1)";
+
+  // GDN coalesced family: same shape rules as the admitted parts.
+  CHECK(gdn_conv_coalesced_default(g17c, 8, 8));
+  CHECK(!gdn_conv_coalesced_default(g17c, 8, 4));
+  CHECK(gdn_conv_coalesced_f32a_default(g17c));
+  CHECK(gdn_conv_sg32_fast_default(g17c));
+  CHECK(gdn_conv_dvsplit_default(g17c));
+  CHECK(gdn_decode_coalesced_default(g17c, 8, 4));
+  CHECK(!gdn_decode_coalesced_default(g17c, 8, 8));
+
+  // SDPA: online-rope at the G13C/G18G shape rule, outgate epilogue on.
+  CHECK(sdpa_online_rope_max_keys(g17c, 128) == 2304u);
+  CHECK(sdpa_online_rope_max_keys(g17c, 256, true) == 4096u);
+  CHECK(sdpa_online_rope_max_keys(g17c, 256, false) == 0u);
+  CHECK(sdpa_online_rope_default(g17c, 512u));
+  CHECK(!sdpa_online_rope_default(g17c, 4096u));
+  CHECK(sdpa_outgate_default(g17c));
+
+  // Env levers still reach the new rows.
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "777", 1);
+    CHECK(sdpa_online_rope_max_keys(g17c, 128) == 777u);
+  }
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;
@@ -2807,8 +2841,10 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   // Wave 9A: on non-fast parts at N >= 3, subgroup-32 batch_sg32 preempts
   // legacy batch when the profile claims sg32 + SHUFFLE_RELATIVE + wg>=256 +
   // smem>=8256 (throwing a named capsim refusal if hardware cannot back it);
-  // legacy batch takes N=2..8 only when !batch_sg32_ok. Every unset-selector
-  // cell below uses N=8 (plus an explicit N=2 check for legacy batch).
+  // legacy batch takes N=2..8 only when !batch_sg32_ok. Both now stand behind
+  // the row-invariant route: with D <= 3072, N=2..8 run the N=1 vec4 kernels
+  // once per token when claimed (MLX_OMARCHY_INKLING_MG_ROWINV unset). Every
+  // unset-selector cell below uses N=8 (plus an explicit N=2 check).
   const auto& h_caps = hw();
   constexpr uint32_t kMgPreDownBatchSg32SharedBytes = (8u * 256u + 16u) * 4u;
   const bool batch_sg32_claimed =
@@ -2907,39 +2943,6 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
         std::string::npos);
   };
 
-  // R=64, D=2304: the Inkling-2-Mini dims; eligibility reduces to the
-  // shared-memory floors.
-  array h = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
-  array m = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
-  array w = astype(
-      random::normal(Shape{64, 2 * 2304}, float32, std::nullopt, stream),
-      bfloat16, stream);
-  eval({h, m, w});
-  omarchy::get_command_encoder(stream).synchronize();
-  if (batch_sg32_picks && !batch_sg32_backed) {
-    check_sg32_refusal(nullptr, h, m, w);
-  } else {
-    CHECK_EQ(
-        run(nullptr, h, m, w),
-        batch_sg32_picks
-            ? batch_sg32_id
-            : (batch_picks ? batch_id
-                           : (pair_ok && fast_part
-                                  ? pair_id
-                                  : (token_ok && fast_part ? tok_id : row_id))));
-  }
-  if (batch_sg32_claimed && !batch_sg32_backed) {
-    check_sg32_refusal("batch_sg32", h, m, w);
-  } else {
-    CHECK_EQ(run("batch_sg32", h, m, w), batch_sg32_claimed ? batch_sg32_id : row_id);
-  }
-  CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
-  CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
-  CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
-  CHECK_EQ(run("batch", h, m, w), batch_id);
-  CHECK_EQ(run("row", h, m, w), row_id);
-  CHECK_EQ(run("bogus", h, m, w), row_id);
-
   auto check_vec4_refusal = [&](const char* sel,
                                 const char* kname,
                                 const array& h,
@@ -2958,32 +2961,76 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
     REQUIRE(error.find(kname) != std::string::npos);
   };
 
-  // Wave 9E/9I: N=2 uses batch4_vec4_r2 (when R>=2 and smem>=512) or
-  // batch4_vec4 on non-fast parts, falling back to legacy batch when unbacked
-  // or disabled.
+  // Unset selector with N > 1: the N=1 vec4 kernels once per token when
+  // claimed and D <= 3072, else the pre-change chain the caller passes.
+  auto check_rows = [&](const array& h,
+                        const array& m,
+                        const array& w,
+                        bool d_ok,
+                        int64_t fallback_id) {
+    const bool r2 = d_ok && vec4_r2_picks;
+    const bool v4 = d_ok && !vec4_r2_picks && vec4_picks;
+    if (r2 && !vec4_r2_backed) {
+      check_vec4_refusal(
+          nullptr, "InklingMessageGatePreDownR2Vec4Sg32BF16", h, m, w);
+    } else if (v4 && !vec4_backed) {
+      check_vec4_refusal(
+          nullptr, "InklingMessageGatePreDownVec4Sg32BF16", h, m, w);
+    } else if (!r2 && !v4 && batch_sg32_picks && !batch_sg32_backed) {
+      check_sg32_refusal(nullptr, h, m, w);
+    } else {
+      CHECK_EQ(
+          run(nullptr, h, m, w), r2 ? vec4_r2_id : (v4 ? vec4_id : fallback_id));
+    }
+  };
+
+  // R=64, D=2304: the Inkling-2-Mini dims; eligibility reduces to the
+  // shared-memory floors.
+  array h = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
+  array m = random::normal(Shape{8, 2304}, float32, std::nullopt, stream);
+  array w = astype(
+      random::normal(Shape{64, 2 * 2304}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({h, m, w});
+  omarchy::get_command_encoder(stream).synchronize();
+  check_rows(
+      h,
+      m,
+      w,
+      true,
+      batch_sg32_picks
+          ? batch_sg32_id
+          : (batch_picks ? batch_id
+                         : (pair_ok && fast_part
+                                ? pair_id
+                                : (token_ok && fast_part ? tok_id : row_id))));
+  if (batch_sg32_claimed && !batch_sg32_backed) {
+    check_sg32_refusal("batch_sg32", h, m, w);
+  } else {
+    CHECK_EQ(run("batch_sg32", h, m, w), batch_sg32_claimed ? batch_sg32_id : row_id);
+  }
+  CHECK_EQ(run("pair", h, m, w), pair_ok ? pair_id : row_id);
+  CHECK_EQ(run("token", h, m, w), token_ok ? tok_id : row_id);
+  CHECK_EQ(run("tile", h, m, w), tile_ok ? tile_id : row_id);
+  CHECK_EQ(run("batch", h, m, w), batch_id);
+  CHECK_EQ(run("row", h, m, w), row_id);
+  CHECK_EQ(run("bogus", h, m, w), row_id);
+
+  // N=2 takes the same per-token vec4 route; the batch4 vec4 kernels stay
+  // reachable through the selector, and legacy batch stands behind both.
   array h2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
   array m2 = random::normal(Shape{2, 2304}, float32, std::nullopt, stream);
   eval({h2, m2});
   omarchy::get_command_encoder(stream).synchronize();
-  if (vec4_r2_picks && !vec4_r2_backed) {
-    check_vec4_refusal(
-        nullptr, "InklingMessageGatePreDownBatch4R2Vec4Sg32BF16", h2, m2, w);
-  } else if (!vec4_r2_picks && vec4_picks && !vec4_backed) {
-    check_vec4_refusal(
-        nullptr, "InklingMessageGatePreDownBatch4Vec4Sg32BF16", h2, m2, w);
-  } else {
-    CHECK_EQ(
-        run(nullptr, h2, m2, w),
-        vec4_r2_picks
-            ? batch4_vec4_r2_id
-            : (vec4_picks
-                   ? batch4_vec4_id
-                   : (!fast_part
-                          ? batch_id
-                          : (pair_ok && fast_part
-                                 ? pair_id
-                                 : (token_ok && fast_part ? tok_id : row_id)))));
-  }
+  check_rows(
+      h2,
+      m2,
+      w,
+      true,
+      !fast_part ? batch_id
+                 : (pair_ok && fast_part
+                        ? pair_id
+                        : (token_ok && fast_part ? tok_id : row_id)));
   if (vec4_claimed && !vec4_backed) {
     check_vec4_refusal(
         "batch4_vec4",
@@ -3025,9 +3072,9 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
     CHECK_EQ(run("vec4", h1, m1, w), vec4_claimed ? vec4_id : row_id);
   }
 
-  // D=4096 drops pair regardless of the shared-memory budget; unset then
-  // picks token when its floor is met, else row (batch_sg32/batch still
-  // preempt both on non-fast parts).
+  // D=4096 drops pair regardless of the shared-memory budget, and the vec4
+  // kernels (D <= 3072); unset then picks token when its floor is met, else
+  // row (batch_sg32/batch still preempt both on non-fast parts).
   array h4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array m4 = random::normal(Shape{8, 4096}, float32, std::nullopt, stream);
   array w4 = astype(
@@ -3035,37 +3082,39 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       bfloat16, stream);
   eval({h4, m4, w4});
   omarchy::get_command_encoder(stream).synchronize();
-  if (batch_sg32_picks && !batch_sg32_backed) {
-    check_sg32_refusal(nullptr, h4, m4, w4);
-  } else {
-    CHECK_EQ(
-        run(nullptr, h4, m4, w4),
-        batch_sg32_picks
-            ? batch_sg32_id
-            : (batch_picks ? batch_id
-                           : (token_ok && fast_part ? tok_id : row_id)));
-  }
+  check_rows(
+      h4,
+      m4,
+      w4,
+      false,
+      batch_sg32_picks
+          ? batch_sg32_id
+          : (batch_picks ? batch_id
+                         : (token_ok && fast_part ? tok_id : row_id)));
   CHECK_EQ(run("pair", h4, m4, w4), row_id);
 
-  // R=128 drops every fast variant: the row kernel stands on the
-  // measured-fast part, and batch_sg32/batch still preempt elsewhere
-  // (neither has an R bound).
+  // R=128 drops the pair/token/tile variants: the row kernel stands on the
+  // measured-fast part, and the per-token vec4 kernels (no R bound), then
+  // batch_sg32/batch, preempt elsewhere.
   array w128 = astype(
       random::normal(Shape{128, 2 * 2304}, float32, std::nullopt, stream),
       bfloat16, stream);
   eval(w128);
   omarchy::get_command_encoder(stream).synchronize();
-  if (batch_sg32_picks && !batch_sg32_backed) {
-    check_sg32_refusal(nullptr, h, m, w128);
-  } else {
-    CHECK_EQ(
-        run(nullptr, h, m, w128),
-        batch_sg32_picks ? batch_sg32_id : (batch_picks ? batch_id : row_id));
-  }
+  check_rows(
+      h,
+      m,
+      w128,
+      true,
+      batch_sg32_picks ? batch_sg32_id : (batch_picks ? batch_id : row_id));
 
   std::cout << "[capsim mg-predown] profile=" << g_profile
             << " smem=" << c.max_compute_shared_memory_size << " -> "
-            << (batch_sg32_picks
+            << (vec4_r2_picks
+                    ? (vec4_r2_backed ? "vec4_r2" : "vec4_r2(refused)")
+                    : vec4_picks
+                    ? (vec4_backed ? "vec4" : "vec4(refused)")
+                    : batch_sg32_picks
                     ? (batch_sg32_backed ? "batch_sg32" : "batch_sg32(refused)")
                     : (batch_picks ? "batch"
                                    : (pair_ok && fast_part
@@ -3122,4 +3171,68 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   CHECK(qmm_resnorm_r2s32_default(g13c, 4096u));
   setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
+}
+
+// BEY-05 wire: the lm_head R2S32W2 arm won the matched jw16 ABBA against
+// R2S16W2FastMidsbB1 on G13C's measured greedy decode, so G13C alone gets
+// the R2S32 greedy default while the midsb default stays armed on
+// G13C/G13D as the fallback whenever R2S32's 1024-lane workgroup is not
+// admitted. Non-greedy lm_head and G13D keep their shipped defaults.
+TEST_CASE("BEY-05 G13C greedy lm_head R2S32 default, midsb fallback") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g13d = "Apple M1 Max (G13D C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  EnvScope midsb("MLX_OMARCHY_LM_R2S16_MIDSB");
+  unsetenv("MLX_OMARCHY_LM_R2S16_MIDSB");
+
+  // The R2S32 default flip is scoped to G13C greedy — not G13D, not the
+  // shared qmm_lm_r2s32_default list the non-greedy path also consults.
+  CHECK(qmm_lm_r2s32_greedy_default_part(g13c));
+  CHECK(!qmm_lm_r2s32_greedy_default_part(g13d));
+  CHECK(!qmm_lm_r2s32_greedy_default_part(g14c));
+  CHECK(!qmm_lm_r2s32_greedy_default_part(llp));
+  CHECK(!qmm_lm_r2s32_default(g13c));
+  CHECK(!qmm_lm_r2s32_default(g13d));
+
+  // The midsb default stays armed on G13C/G13D so a part that cannot
+  // admit R2S32's workgroup keeps R2S16, not geometry.word.
+  CHECK(qmm_lm_r2s16_midsb_default_part(g13c));
+  CHECK(qmm_lm_r2s16_midsb_default_part(g13d));
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g14c));
+
+  // The effective R2S32 preference resolves before the midsb default:
+  // explicit LM_R2S32=0 on a fully admitted G13C falls back to R2S16,
+  // not geometry.word; only a wanted-and-admitted R2S32 pick suppresses
+  // the midsb default, and a forced R2S32 suppresses it either way.
+  const char* off = "0";
+  const char* on = "1";
+  CHECK(qmm_lm_greedy_r2s32_want(g13c, nullptr));
+  CHECK(qmm_lm_greedy_r2s32_want(g13c, on));
+  CHECK(!qmm_lm_greedy_r2s32_want(g13c, off));
+  CHECK(!qmm_lm_greedy_r2s32_want(g13d, nullptr));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, off, true));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, nullptr, false));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, nullptr, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, on, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, on, false));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, on, on, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, off, nullptr, false));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13d, nullptr, nullptr, false));
+
+  // Workgroup admission boundaries: 512 lanes arms midsb, 1024 arms
+  // R2S32W2 — both axes of the bound checked at each boundary.
+  CHECK(qmm_lm_wg_fits(512u, 512u, 512u));
+  CHECK(!qmm_lm_wg_fits(512u, 511u, 512u));
+  CHECK(!qmm_lm_wg_fits(512u, 512u, 511u));
+  CHECK(qmm_lm_wg_fits(1024u, 1024u, 1024u));
+  CHECK(!qmm_lm_wg_fits(1024u, 512u, 1024u));
+  CHECK(!qmm_lm_wg_fits(1024u, 1024u, 512u));
+
+  setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "1", 1);
+  CHECK(qmm_lm_r2s16_midsb_default_part(g14c));
+  setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "0", 1);
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
 }
