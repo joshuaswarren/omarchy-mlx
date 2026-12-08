@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/conv_im2col_plan.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/ops.h"
@@ -364,6 +365,90 @@ TEST_CASE("[conv-im2col] row blocks match the host reference") {
       stream);
   check_close(actual, expected, stream, 1e-5);
   unsetenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES");
+}
+
+// The padded GEMM route (kernel_products not a multiple of 8) holds
+// three scratch blocks live: the compact gather matrix, its padded copy
+// and the padded weights. The row block must be priced on all of them —
+// the compact-only sizing that shipped let the live set exceed the cap
+// by the padded share (wB4 finding on PR #1939). The plan uses the
+// report's own numbers: BF16 [1,512,512,1] with [16,3,3,1] stride-2
+// weights gives K=9, k_eff=16, O=16 and a 1 MiB cap.
+TEST_CASE("[conv-im2col] padded route stays inside the scratch cap") {
+  const auto plan = omarchy::conv_im2col_row_plan(
+      65536, 9, 16, 16, 2, true, 1048576);
+  CHECK(plan.padded);
+  const int64_t live =
+      static_cast<int64_t>(plan.block_rows) * (9 + 16) * 2 + 16 * 16 * 2;
+  CHECK(live <= 1048576);
+  // Compact-only sizing picked 58254 rows here: 1,048,572 B gather plus
+  // 1,864,128 B padded plus 512 B weights = 2,913,212 B over a 1 MiB cap.
+  CHECK_LT(plan.block_rows, 58254u);
+  CHECK_GT(plan.block_rows, 0u);
+}
+
+TEST_CASE("[conv-im2col] padded route falls back when one row cannot fit") {
+  // 512 B of padded weights plus one 50 B padded+compact row needs 562 B;
+  // a 400 B cap must not still emit the padded route.
+  const auto plan = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, true, 400);
+  CHECK_FALSE(plan.padded);
+  CHECK_GT(plan.block_rows, 0u);
+  // A 19 B cap with the compact route leaves room for exactly one 18 B
+  // row: one row per block, never zero.
+  const auto snug = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, false, 19);
+  CHECK_EQ(snug.block_rows, 1u);
+}
+
+// Non-aligned K (3x3x1 = 9 products) on BF16 takes the padded im2col
+// GEMM. A 1 KiB cap forces many row blocks through the strided padded
+// copy, so a wrong block bound or a stale padding column shows up as
+// shifted or wrong rows.
+TEST_CASE("[conv-im2col] BF16 non-aligned K under a tight cap matches host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.storage_buffer_16bit_access ||
+      !capabilities.shader_int16) {
+    skip("Vulkan device lacks required BF16 storage and shader features.");
+    return;
+  }
+  std::mt19937 rng(83);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  Shape in_shape{1, 16, 16, 1};
+  Shape wt_shape{8, 3, 3, 1};
+  std::vector<float> in(1 * 16 * 16);
+  std::vector<float> wt(8 * 3 * 3);
+  for (auto& v : in) {
+    v = dist(rng);
+  }
+  for (auto& v : wt) {
+    v = dist(rng);
+  }
+  Conv2DSpec spec;
+  spec.pad_lo_h = 1;
+  spec.pad_lo_w = 1;
+  spec.pad_hi_h = 1;
+  spec.pad_hi_w = 1;
+  auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+  setenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "1024", 1);
+  auto actual = astype(
+      conv2d(
+          astype(array(in.begin(), in_shape, float32), bfloat16, stream),
+          astype(array(wt.begin(), wt_shape, float32), bfloat16, stream),
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          1,
+          stream),
+      float32,
+      stream);
+  unsetenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES");
+  // Same absolute epsilon the suite's other bf16 conv case uses.
+  check_close(actual, expected, stream, 1e-1);
 }
 
 // Grouped convolutions keep the direct kernel. With more than 4096 kernel
