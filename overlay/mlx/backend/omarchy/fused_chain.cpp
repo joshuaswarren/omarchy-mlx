@@ -50,9 +50,10 @@ constexpr char kSg8SwigluM2Max[] = "Apple M2 Max (G14C B1)";
 constexpr char kSg8SwigluM1[] = "Apple M1 (G13G B1)";
 
 // The tile needs whole 32-column tiles (FULL_N) and whole 64-deep K steps (STEP_K 64, Q4 group 64).
-// Defaults are the measured ones: the M2 Max at 2048 and 4096 rows of the Qwen3-4B FFN (K 2560,
-// N 9728), the M1 at every eligible row count and shape. "=1" admits any eligible rows and shape on
-// both devices, "=0" (or any other value) turns the fold off.
+// Defaults are the measured ones: the M2 Max at every eligible ragged row count from 1023 through
+// 4096 except 4095 of the Qwen3-4B FFN (K 2560, N 9728), the M1 at every eligible row count and
+// shape. "=1" admits any eligible rows and shape on both devices, "=0" (or any other value) turns
+// the fold off.
 bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, int k) {
   const bool m2_max = device_name == kSg8SwigluM2Max;
   if ((!m2_max && device_name != kSg8SwigluM1) || rows < static_cast<int>(kSg8SwigluTileRows) ||
@@ -71,7 +72,8 @@ bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, int k) 
   // +3.30% but one pair regressed 4.46%, so the band has no stable win yet.
   // Exact 4096 stays default-on from #1948.
   return !m2_max ||
-         ((rows >= 1023 && rows != 4095) && n == 9728 && k == 2560);
+         ((rows >= 1023 && rows <= 4096 && rows != 4095) && n == 9728 &&
+          k == 2560);
 }
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
