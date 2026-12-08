@@ -4181,9 +4181,9 @@ bool instantiate_fold_plan(
       const array& da = tape[i];
       if (!is_op(&da, typeid(fast::DepthAttention)) ||
           da.inputs().size() != 3 || da.dtype() != float32 ||
-          da.ndim() != 2 ||
-          da.shape(1) != static_cast<int>(ft.dim) || da.shape(0) < 1 ||
-          da.shape(0) > 8 || !da.flags().row_contiguous ||
+          da.ndim() != 4 || da.shape(0) != 1 || da.shape(1) != 1 ||
+          da.shape(3) != static_cast<int>(ft.dim) || da.shape(2) < 1 ||
+          da.shape(2) > 8 || !da.flags().row_contiguous ||
           static_cast<const fast::DepthAttention&>(da.primitive())
                   .scale() != ft.scale) {
         ok = false;
@@ -4193,7 +4193,7 @@ bool instantiate_fold_plan(
           da,
           std::array<array, 3>{
               da.inputs()[0], da.inputs()[1], da.inputs()[2]},
-          da.shape(0),
+          da.shape(2),
           da.inputs()[0].shape(0));
     }
     if (!ok) {
@@ -8422,28 +8422,30 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       std::unordered_map<std::uintptr_t, int> ep_da_index;
       for (size_t s = 0; s < ep_das.size(); ++s) {
         const array* da = ep_das[s];
-        if (da->inputs().size() != 3 || da->ndim() != 2 ||
-            da->dtype() != float32 ||
-            da->shape(1) != static_cast<int>(plan.dim) ||
-            da->shape(0) < 1 || da->shape(0) > 8 ||
+        // The model calls fast::depth_attention with 4-D blocks and a
+        // 3-D partial, so stages arrive as [1, 1, Q, D] nodes.
+        if (da->inputs().size() != 3 || da->ndim() != 4 ||
+            da->dtype() != float32 || da->shape(0) != 1 ||
+            da->shape(1) != 1 ||
+            da->shape(3) != static_cast<int>(plan.dim) ||
+            da->shape(2) < 1 || da->shape(2) > 8 ||
             !da->flags().row_contiguous) {
           ep_ok = false;
           break;
         }
+        const int da_q = da->shape(2);
         const array& blocks = da->inputs()[0];
         const array& partial = da->inputs()[1];
         const array& queries = da->inputs()[2];
         if (blocks.dtype() != float32 || partial.dtype() != float32 ||
-            queries.dtype() != float32 || blocks.ndim() != 2 ||
-            partial.ndim() != 2 || queries.ndim() != 2 ||
-            blocks.shape(1) != static_cast<int>(plan.dim) ||
-            partial.shape(1) != static_cast<int>(plan.dim) ||
-            queries.shape(0) != da->shape(0) ||
-            queries.shape(1) != static_cast<int>(plan.dim) ||
+            queries.dtype() != float32 ||
+            blocks.shape(-1) != static_cast<int>(plan.dim) ||
+            partial.shape(-1) != static_cast<int>(plan.dim) ||
             partial.size() != static_cast<size_t>(plan.dim) ||
+            queries.ndim() != 2 || queries.shape(0) != da_q ||
+            queries.shape(1) != static_cast<int>(plan.dim) ||
             blocks.shape(0) < 1 || blocks.shape(0) > 31 ||
             blocks.size() != static_cast<size_t>(blocks.shape(0)) * plan.dim ||
-            queries.size() != static_cast<size_t>(da->shape(0)) * plan.dim ||
             !blocks.flags().row_contiguous ||
             !partial.flags().row_contiguous ||
             !queries.flags().row_contiguous) {
@@ -8470,7 +8472,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             *da,
             std::array<array, 3>{
                 da->inputs()[0], da->inputs()[1], da->inputs()[2]},
-            da->shape(0),
+            da->shape(2),
             da->inputs()[0].shape(0));
       }
       plan.gates.reserve(gc.size());
