@@ -6618,7 +6618,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
             !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) ||
             x.shape(-1) != kSg8SwigluK || x.shape(-2) < 1024 ||
-            x.shape(-2) % (4 * kSg8SwigluTileRows) != 0 ||
             plan.out.size() > std::numeric_limits<uint32_t>::max()) {
           continue;
         }
@@ -12599,11 +12598,14 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
   const std::array<ComputeBinding, 8> buffers{
       binding(x_f32), binding(fold.gate_w), binding(fold.gate_s), binding(fold.gate_b),
       binding(node), binding(fold.up_w), binding(fold.up_s), binding(fold.up_b)};
-  const uint32_t groups =
-      (params.matrix_m / kSg8SwigluTileRows) * (params.matrix_n / kSg8SwigluTileCols);
+  // RASTER_GM=4 walks row tiles in groups of 4; a ragged M runs the shifted-last-tile twin.
+  const uint32_t m_tiles = (params.matrix_m + kSg8SwigluTileRows - 1u) / kSg8SwigluTileRows;
+  const uint32_t groups = (m_tiles + 3u) / 4u * 4u * (params.matrix_n / kSg8SwigluTileCols);
   encoder.dispatch_compute(
-      ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu, buffers, params,
-      std::min(groups, kMaxComputeGroupCountX));
+      params.matrix_m % kSg8SwigluTileRows == 0
+          ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+          : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+      buffers, params, std::min(groups, kMaxComputeGroupCountX));
   return true;
 }
 

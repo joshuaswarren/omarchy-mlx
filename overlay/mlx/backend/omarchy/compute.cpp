@@ -1267,6 +1267,7 @@ namespace mlx::core::omarchy {
 uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
   switch (kernel) {
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM:
       return 256u;
 
     // 32-lane workgroups: a single subgroup per workgroup.
@@ -4568,6 +4569,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu,
               qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms,
+              qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_size};
     case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM:
       return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
