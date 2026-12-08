@@ -202,7 +202,7 @@ uint16_t bf16_store(float value) {
 #error "QMM_VEC_TOKENS builds on the bf16 packed-x multi column"
 #endif
 #if defined(QMM_VEC_BATCH) && \
-    (ROWS_PER_SLOT != 2 || \
+    ((ROWS_PER_SLOT != 2 && !(ROWS_PER_SLOT == 4 && defined(QMM_BATCH_R4))) || \
      !(defined(USE_BF16) || defined(QMM_BATCH_F32)) || \
      !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI))
 #error "QMM_VEC_BATCH builds on the bf16 packed-x or f32 scalar-x single-weight column"
@@ -4515,6 +4515,9 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
   } \
 }
 #endif
+#if defined(QMM_BATCH_EXACT) && QMM_VEC_BATCH < 4 && !defined(QMM_BATCH_R4)
+#error "exact batch builds below 4 rows need QMM_BATCH_R4: the plain loop runs rows 0..3"
+#endif
 #define Q4_B2_STORE(BT, A0, A1) { \
   float t0_ = subgroupAdd(A0); \
   float t1_ = subgroupAdd(A1); \
@@ -4532,6 +4535,123 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
 #else
 #define Q4_B2_IF(BT, BODY) if (batch > (BT)) { BODY }
 #endif
+#if defined(QMM_BATCH_R4)
+#if !defined(USE_BF16) || !defined(QMM_BATCH_2W_ONLY) || !defined(QMM_BATCH_EXACT) || \
+    !defined(QMM_W2) || ROWS_PER_SLOT != 4 || defined(QMM_VEC_OUTGATE) || \
+    defined(QMM_BATCH_XSTAGE) || defined(QMM_BATCH_F16XS)
+#error "QMM_BATCH_R4 is the exact bf16 2W batch with uvec2 weight pairs, four columns per slot"
+#endif
+// Four-column exact batch for 2-3 rows (MLX_OMARCHY_QMV_BATCH_R4): each 32-lane
+// slot owns four consecutive output columns, so every x load, bf16 unpack and
+// input_sum serves four columns instead of two. The iteration runs in four quad
+// phases (word a low and high, word b low and high); each phase unpacks one
+// nibble quad per column and walks the rows. A row's x word loads once (uvec4)
+// in the low phase and its high half waits in two registers for the high phase.
+// Per (row, column) the quads enter dot in the order a lo, a hi, b lo, b hi,
+// input_sum takes the same sums, the epilogue fma is the same and the lane walk
+// over k is the single-row walk, so every row keeps the single-row chain bit for
+// bit. Each row adds four dot sums, input_sum, four accumulators and the waiting
+// x half to every lane's registers, so past three rows the Batch4/R2S8 builds,
+// with fewer registers per row, run faster.
+#if QMM_VEC_BATCH == 2
+#define QR_EACH(F, A) F(0, A) F(1, A)
+#elif QMM_VEC_BATCH == 3
+#define QR_EACH(F, A) F(0, A) F(1, A) F(2, A)
+#else
+#error "QMM_BATCH_R4 covers 2 and 3 rows"
+#endif
+#define QR_ACC(BT, U) \
+  precise float qa##BT##_0 = 0.0, qa##BT##_1 = 0.0, qa##BT##_2 = 0.0, qa##BT##_3 = 0.0;
+#define QR_DECL(BT, U) \
+  precise float qd##BT##_0 = 0.0, qd##BT##_1 = 0.0, qd##BT##_2 = 0.0, qd##BT##_3 = 0.0; \
+  precise float qs##BT = 0.0; \
+  uvec2 qh##BT;
+#define QR_QUAD(BT, A, B) { \
+  float x0 = uintBitsToFloat(((A) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((A) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((B) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((B) & 0xFFFF0000u); \
+  qs##BT += ((x0 + x1) + x2) + x3; \
+  qd##BT##_0 += fma(x3, qn0.w, fma(x2, qn0.z, fma(x1, qn0.y, x0 * qn0.x))); \
+  qd##BT##_1 += fma(x3, qn1.w, fma(x2, qn1.z, fma(x1, qn1.y, x0 * qn1.x))); \
+  qd##BT##_2 += fma(x3, qn2.w, fma(x2, qn2.z, fma(x1, qn2.y, x0 * qn2.x))); \
+  qd##BT##_3 += fma(x3, qn3.w, fma(x2, qn3.z, fma(x1, qn3.y, x0 * qn3.x))); \
+}
+#define QR_LO(BT, WI) { \
+  uvec4 xw = input_x.values[xv + (WI) + uint(BT) * xv_row]; \
+  qh##BT = xw.zw; \
+  QR_QUAD(BT, xw.x, xw.y) \
+}
+#define QR_HI(BT, U) QR_QUAD(BT, qh##BT.x, qh##BT.y)
+#define QR_PHASE(P0, P1, P2, P3, ROWS) { \
+  vec4 qn0 = Q4_NIB4(P0); \
+  vec4 qn1 = Q4_NIB4(P1); \
+  vec4 qn2 = Q4_NIB4(P2); \
+  vec4 qn3 = Q4_NIB4(P3); \
+  ROWS \
+}
+#define QR_EPI(BT, U) { \
+  precise float qb0 = qs##BT * bias0; \
+  precise float qb1 = qs##BT * bias1; \
+  precise float qb2 = qs##BT * bias2; \
+  precise float qb3 = qs##BT * bias3; \
+  qa##BT##_0 += fma(scale0, qd##BT##_0, qb0); \
+  qa##BT##_1 += fma(scale1, qd##BT##_1, qb1); \
+  qa##BT##_2 += fma(scale2, qd##BT##_2, qb2); \
+  qa##BT##_3 += fma(scale3, qd##BT##_3, qb3); \
+}
+#define QR_STORE1(BT, C, ACC) { \
+  float t_ = subgroupAdd(ACC); \
+  if (lane_in_slot == 0u && column + (C) < n) { \
+    output_data.values[params.output_offset + uint(BT) * params.matrix_n + column + (C)] = \
+        STORE_VALUE(t_); \
+  } \
+}
+#define QR_STORE(BT, U) \
+  QR_STORE1(BT, 0u, qa##BT##_0) QR_STORE1(BT, 1u, qa##BT##_1) \
+  QR_STORE1(BT, 2u, qa##BT##_2) QR_STORE1(BT, 3u, qa##BT##_3)
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint column_slot = lane / LANES;
+  uint lane_in_slot = lane % LANES;
+  uint column = gl_WorkGroupID.x * COLUMNS_PER_GROUP + column_slot * 4u;
+  uint n = params.matrix_n;
+  uint words_per_row = params.matrix_k / 8u;
+  uint groups_per_row = params.matrix_k / 64u;
+  QR_EACH(QR_ACC, _)
+  if (column < n) {
+    uint r0 = column;
+    uint r1 = min(column + 1u, n - 1u);
+    uint r2 = min(column + 2u, n - 1u);
+    uint r3 = min(column + 3u, n - 1u);
+    uint xv_row = X_ROW_STRIDE / 8u;
+    for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
+      uint wa0, wb0, wa1, wb1, wa2, wb2, wa3, wb3;
+      WLOAD_PAIR(input_w, params.rhs_offset + r0 * words_per_row + w, wa0, wb0)
+      WLOAD_PAIR(input_w, params.rhs_offset + r1 * words_per_row + w, wa1, wb1)
+      WLOAD_PAIR(input_w, params.rhs_offset + r2 * words_per_row + w, wa2, wb2)
+      WLOAD_PAIR(input_w, params.rhs_offset + r3 * words_per_row + w, wa3, wb3)
+      uint g = w / 8u;
+      float scale0 = LOAD_VALUE(scales.values[params.aux_offset + r0 * groups_per_row + g]);
+      float scale1 = LOAD_VALUE(scales.values[params.aux_offset + r1 * groups_per_row + g]);
+      float scale2 = LOAD_VALUE(scales.values[params.aux_offset + r2 * groups_per_row + g]);
+      float scale3 = LOAD_VALUE(scales.values[params.aux_offset + r3 * groups_per_row + g]);
+      float bias0 = LOAD_VALUE(biases.values[params.aux_size + r0 * groups_per_row + g]);
+      float bias1 = LOAD_VALUE(biases.values[params.aux_size + r1 * groups_per_row + g]);
+      float bias2 = LOAD_VALUE(biases.values[params.aux_size + r2 * groups_per_row + g]);
+      float bias3 = LOAD_VALUE(biases.values[params.aux_size + r3 * groups_per_row + g]);
+      uint xv = (params.lhs_offset + w * 8u) / 8u;
+      QR_EACH(QR_DECL, _)
+      QR_PHASE(wa0, wa1, wa2, wa3, QR_EACH(QR_LO, 0u))
+      QR_PHASE(wa0 >> 16u, wa1 >> 16u, wa2 >> 16u, wa3 >> 16u, QR_EACH(QR_HI, _))
+      QR_PHASE(wb0, wb1, wb2, wb3, QR_EACH(QR_LO, 1u))
+      QR_PHASE(wb0 >> 16u, wb1 >> 16u, wb2 >> 16u, wb3 >> 16u, QR_EACH(QR_HI, _))
+      QR_EACH(QR_EPI, _)
+    }
+  }
+  QR_EACH(QR_STORE, _)
+}
+#else
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
@@ -4795,6 +4915,7 @@ void main() {
   Q4_B2_IF(7u, Q4_B2_STORE(7u, a7_0, a7_1))
 #endif
 }
+#endif
 #elif ROWS_PER_SLOT > 1
 #ifndef QMM_VEC_Q4_WORD
 #error "ROWS_PER_SLOT > 1 builds on QMM_VEC_Q4_WORD"

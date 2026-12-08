@@ -2444,6 +2444,12 @@ enum class ComputeKernel : uint16_t {
   // Sigmoid -> Multiply -> Add rounding, one dispatch. Appended before
   // Count.
   MoeSharedResidualBF16,
+  // Four-column exact batch GEMV for 2-3 rows (QMM_BATCH_R4, 128 lanes, 16
+  // columns per workgroup): the Batch{5..8}R2S8BF16 per-row chain with four
+  // output columns per slot. Default on G13C (MLX_OMARCHY_QMV_BATCH_R4).
+  // Appended before Count.
+  QmmVecQ4WordSubgroupBatch2R4S4BF16,
+  QmmVecQ4WordSubgroupBatch3R4S4BF16,
   Count,
 };
 

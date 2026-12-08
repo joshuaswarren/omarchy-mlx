@@ -6972,6 +6972,50 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   }
 }
 
+// Four-column exact batch GEMV for 2-3 rows (QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16):
+// each 32-lane slot owns four output columns, so one x load and bf16 unpack
+// serve four columns, and every row stays bit-identical to the single-row
+// kernel. On the 16-inch M1 Max (G13C) it runs 4-18% faster than the W2S4
+// kernels at 2-3 rows on Inkling-2-Mini's projection shapes; from four rows its
+// per-row registers cost more than the shared x saves
+// (receipts/2026-12-07-qmm-batch-g13c). Default on G13C only;
+// MLX_OMARCHY_QMV_BATCH_R4 (read live) =0 turns it off, =1 on for any part.
+// The kernel reads x rows as uvec4 words and weights as uvec2 pairs.
+static std::optional<omarchy::ComputeKernel> qmv_batch_r4_kernel(
+    omarchy::CommandEncoder& encoder,
+    uint32_t rows,
+    bool bf16_out,
+    const omarchy::ComputeParams& params) {
+  const auto& caps = encoder.device().capabilities();
+  const int forced = decode_path_override("MLX_OMARCHY_QMV_BATCH_R4");
+  const bool enabled = forced >= 0
+      ? forced != 0
+      : caps.device_name.find("G13C") != std::string::npos;
+  if (!enabled || !bf16_out || rows < 2u || rows > 3u ||
+      params.matrix_k % 64u != 0u || params.matrix_n % 8u != 0u ||
+      (params.lhs_offset & 7u) != 0u || (params.in_strides[0] & 7u) != 0u ||
+      (params.rhs_offset & 1u) != 0u ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u ||
+      (params.matrix_n + 15u) / 16u > omarchy::kMaxComputeGroupCountX) {
+    return std::nullopt;
+  }
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16",
+      "subgroup_size==32||pin32_wg>=128+max_wg>=128",
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+          hw.max_compute_work_group_invocations >= 128u &&
+          hw.max_compute_work_group_size[0] >= 128u);
+  return rows == 2u ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16
+                    : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16;
+}
+
 static bool g13_legacy_part(omarchy::CommandEncoder& encoder) {
   const std::string& name = encoder.device().capabilities().device_name;
   return name.find("G13") != std::string::npos &&
@@ -12546,16 +12590,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x_dense = true;
     }
   }
-  // Batch-2..4 qmm_vec_q4_batch_w2.comp kernels (W2S4, W2S8, InlineS8)
-  // address x rows through params.in_strides[0] the same way the batch-8
-  // wide builds do, so a strided x view can ride them without a dense
-  // repack. Two layouts qualify:
+  // Batch-2..4 qmm_vec_q4_batch_w2.comp kernels (W2S4, W2S8, InlineS8) and
+  // the 2-3 row R4S4 build address x rows through params.in_strides[0] the
+  // same way the batch-8 wide builds do, so a strided x view can ride them
+  // without a dense repack. Two layouts qualify:
   //  [T, 1, K] - m == 1, batch == 2..4, vec-path batch branch
   //  [1, T, K] - 2 <= T <= 4, batch == 1, small_t block path
   // The predicate mirrors the resolved-kernel test at both dispatch
   // sites: a strided x skips the repack only when a batch_w2.comp build
   // is what actually dispatches, never a LowReg L{8,16,32}S8 or
-  // WordSubgroupBatch{4,W1} fallback.
+  // WordSubgroupBatch{4,W1} fallback. Where the R4S4 build takes 2-3 rows
+  // it dispatches instead of the batch_w2.comp build the predicate expects;
+  // both read the same row gap.
   const bool b24_shape_rows = x.ndim() == 3 && x.shape(0) == 1 &&
       x.shape(-2) >= 2 && x.shape(-2) <= 4;
   const bool b24_shape_batch = x.ndim() == 3 && x.shape(0) >= 2 &&
@@ -13184,7 +13230,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         scales.ndim() == 2 && biases.ndim() == 2) {
       const bool fast_2w =
           (params.matrix_k % 64u == 0u) && (params.matrix_n % 8u == 0u);
-      if (batch <= 4u) {
+      const auto r4_kernel =
+          qmv_batch_r4_kernel(encoder, batch, !vec_f32_batch, params);
+      if (r4_kernel) {
+        vec_kernel = *r4_kernel;
+        qmm_groups = (params.matrix_n + 15u) / 16u;
+      } else if (batch <= 4u) {
         if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           if (vec_f32_batch) {
             vec_kernel = fast_2w
@@ -13658,7 +13709,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         block.output_offset = params.output_offset + row * params.matrix_n;
         omarchy::ComputeKernel block_kernel = legacy_block_kernel;
         uint32_t group_x = n_groups_qmm_vec;
-        if (rows >= 2u && rows <= 4u && w2_s4_ok && !f32_batch) {
+        if (const auto r4_kernel =
+                qmv_batch_r4_kernel(encoder, rows, !f32_batch, block)) {
+          block_kernel = *r4_kernel;
+          group_x = (params.matrix_n + 15u) / 16u;
+        } else if (rows >= 2u && rows <= 4u && w2_s4_ok && !f32_batch) {
           if (small_t_wg256_ok && (small_t_lanes == 8 || small_t_lanes == 16) &&
               small_t_shuffle_ok) {
             const auto& hw = encoder.device().hardware_capabilities();
