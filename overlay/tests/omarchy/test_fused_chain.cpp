@@ -4809,8 +4809,11 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
         outs[1],
         outs[2]};
   };
+  // A cache in a buffer of its own: copy() shares the source's buffer, so
+  // its result is never donatable while the source lives. The f32 round
+  // trip is exact for bf16.
   auto fresh = [&](const array& init) {
-    array cache = copy(init, stream);
+    array cache = astype(astype(init, float32, stream), bfloat16, stream);
     eval({cache});
     sync_stream(stream);
     return cache;
