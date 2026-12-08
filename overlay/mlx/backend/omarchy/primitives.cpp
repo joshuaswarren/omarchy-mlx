@@ -8600,54 +8600,57 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES (default 1 GiB; a value that
   // is not a positive integer is ignored). Grouped convolutions keep the
   // direct kernel, including its chunked partial-reduction path.
-  if (groups_ == 1 && kernel_products > 0) {
-    int64_t cap = 1ll << 30;
-    if (const char* v = omarchy::env_str("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES")) {
-      char* end = nullptr;
-      const long long parsed = std::strtoll(v, &end, 10);
-      if (end != v && *end == '\0' && parsed > 0) {
-        cap = parsed;
-      }
+  int64_t cap = 1ll << 30;
+  if (const char* v = omarchy::env_str("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES")) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end != v && *end == '\0' && parsed > 0) {
+      cap = parsed;
     }
-    const uint32_t out_cols = checked_u32(out_channels, "Convolution", out);
-    const uint32_t rows = total / out_cols;
-    const auto& caps = encoder.device().capabilities();
-    static const bool coopmat_disabled =
-        omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
-    const Dtype im2col_dtype = out.dtype() == float16
-        ? float16
-        : out.dtype() == bfloat16 ? bfloat16 : float32;
-    static const bool matmul_fma_disabled =
-        omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_FMA");
-    static const bool rb_f32_disabled =
-        omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32");
-    const bool im2col_direct =
-        caps.cooperative_matrix_f32_8 &&
-        caps.subgroup_size == 32u && !coopmat_disabled &&
-        out_cols >= 32u && (out_cols & 1u) == 0u &&
-        (im2col_dtype == float32 ||
-         (im2col_dtype == float16 && caps.cooperative_matrix_f16_8) ||
-         (im2col_dtype == bfloat16 && caps.cooperative_matrix_bf16_8));
-    const uint32_t k_eff = (kernel_products + 7u) / 8u * 8u;
-    const bool im2col_bf16_fma = !im2col_direct && !matmul_fma_disabled &&
-        im2col_dtype == bfloat16 && (out_cols & 1u) == 0u &&
-        ((params.rhs_offset | params.output_offset) % 8u) == 0u &&
-        (k_eff == kernel_products || params.rhs_offset == 0u);
-    // The padded route keeps three scratch blocks live together: the
-    // compact [block, K] gather buffer, its padded [block, k_eff] copy,
-    // and the padded [O, k_eff] weights. Pricing the row block on the
-    // compact row alone let the live set exceed the cap by roughly the
-    // padded share (wB4 review on PR #1939), so the plan sizes it against
-    // all three and drops the padded route when even one row cannot fit.
-    const omarchy::ConvIm2colPlan im2col_plan =
-        omarchy::conv_im2col_row_plan(
-            rows,
-            kernel_products,
-            k_eff,
-            out_cols,
-            static_cast<int64_t>(out.itemsize()),
-            (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
-            cap);
+  }
+  const uint32_t out_cols = checked_u32(out_channels, "Convolution", out);
+  const uint32_t rows = total / out_cols;
+  const auto& caps = encoder.device().capabilities();
+  static const bool coopmat_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+  const Dtype im2col_dtype = out.dtype() == float16
+      ? float16
+      : out.dtype() == bfloat16 ? bfloat16 : float32;
+  static const bool matmul_fma_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_FMA");
+  static const bool rb_f32_disabled =
+      omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32");
+  const bool im2col_direct =
+      caps.cooperative_matrix_f32_8 &&
+      caps.subgroup_size == 32u && !coopmat_disabled &&
+      out_cols >= 32u && (out_cols & 1u) == 0u &&
+      (im2col_dtype == float32 ||
+       (im2col_dtype == float16 && caps.cooperative_matrix_f16_8) ||
+       (im2col_dtype == bfloat16 && caps.cooperative_matrix_bf16_8));
+  const uint32_t k_eff = (kernel_products + 7u) / 8u * 8u;
+  const bool im2col_bf16_fma = !im2col_direct && !matmul_fma_disabled &&
+      im2col_dtype == bfloat16 && (out_cols & 1u) == 0u &&
+      ((params.rhs_offset | params.output_offset) % 8u) == 0u &&
+      (k_eff == kernel_products || params.rhs_offset == 0u);
+  // The padded route keeps three scratch blocks live together: the
+  // compact [block, K] gather buffer, its padded [block, k_eff] copy,
+  // and the padded [O, k_eff] weights. Pricing the row block on the
+  // compact row alone let the live set exceed the cap by roughly the
+  // padded share (wB4 review on PR #1939), so the plan sizes it against
+  // all three and drops the padded route when even one row cannot fit.
+  // The plan runs ahead of the groups check because block_rows 0 — even
+  // one compact row over the cap — must skip the scratch route entirely
+  // and keep the conv on the direct kernel path below.
+  const omarchy::ConvIm2colPlan im2col_plan =
+      omarchy::conv_im2col_row_plan(
+          rows,
+          kernel_products,
+          k_eff,
+          out_cols,
+          static_cast<int64_t>(out.itemsize()),
+          (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
+          cap);
+  if (groups_ == 1 && kernel_products > 0 && im2col_plan.block_rows != 0u) {
     const uint32_t block_rows = im2col_plan.block_rows;
     array patches(
         Shape{static_cast<int>(

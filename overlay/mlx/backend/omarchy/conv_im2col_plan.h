@@ -10,7 +10,9 @@
 // bytes together — compact-K sizing alone under-counts the live set by
 // the padded share (wB4 finding on PR #1939). When even one row cannot
 // carry the padded set the plan drops the padded route and the caller
-// stays compact.
+// stays compact. When even one COMPACT row exceeds the cap no scratch
+// route can honor the budget: block_rows 0 tells the caller to take the
+// non-scratch path rather than breach the cap.
 
 #pragma once
 
@@ -33,21 +35,28 @@ constexpr ConvIm2colPlan conv_im2col_row_plan(
     bool padded_eligible,
     int64_t cap) {
   ConvIm2colPlan plan{1u, padded_eligible};
-  int64_t row_bytes = static_cast<int64_t>(kernel_products) * itemsize;
+  const int64_t compact_row = static_cast<int64_t>(kernel_products) * itemsize;
+  int64_t row_bytes = compact_row;
   int64_t fixed_bytes = 0;
   if (plan.padded) {
     row_bytes += static_cast<int64_t>(k_eff) * itemsize;
     fixed_bytes = static_cast<int64_t>(out_cols) * k_eff * itemsize;
     if (fixed_bytes + row_bytes > cap) {
       plan.padded = false;
-      row_bytes = static_cast<int64_t>(kernel_products) * itemsize;
+      row_bytes = compact_row;
       fixed_bytes = 0;
     }
   }
   const int64_t avail = cap - fixed_bytes;
+  if (avail < compact_row) {
+    // One compact row already breaches the cap — no scratch route can
+    // honor it, so the caller must take the non-scratch path.
+    plan.block_rows = 0u;
+    plan.padded = false;
+    return plan;
+  }
   plan.block_rows = static_cast<uint32_t>(std::min<int64_t>(
-      static_cast<int64_t>(rows),
-      std::max<int64_t>(1, avail / row_bytes)));
+      static_cast<int64_t>(rows), avail / row_bytes));
   return plan;
 }
 

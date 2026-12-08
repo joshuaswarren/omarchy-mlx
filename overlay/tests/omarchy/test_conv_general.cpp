@@ -32,6 +32,20 @@ void skip(const char* reason) {
   std::cout << "Skipping: " << reason << "\n";
 }
 
+// setenv override that restores on scope exit: the conv op is lazy, so
+// the cap is read during check_close's eval — after the setting site —
+// and a REQUIRE abort between them would otherwise leak the override
+// into later cases.
+struct ScopedEnv {
+  const char* name;
+  ScopedEnv(const char* key, const char* value) : name(key) {
+    setenv(key, value, 1);
+  }
+  ~ScopedEnv() {
+    unsetenv(name);
+  }
+};
+
 Stream gpu_stream() {
   set_default_device(Device::gpu);
   return new_stream(Device::gpu);
@@ -354,7 +368,7 @@ TEST_CASE("[conv-im2col] row blocks match the host reference") {
   auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
   REQUIRE_EQ(expected.size() % 5, 0u);
   REQUIRE_EQ(expected.size() / 5, 35u);
-  setenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "300", 1);
+  ScopedEnv cap_override("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "300");
   auto actual = conv2d(
       array(in.begin(), in_shape, float32),
       array(wt.begin(), wt_shape, float32),
@@ -364,7 +378,6 @@ TEST_CASE("[conv-im2col] row blocks match the host reference") {
       1,
       stream);
   check_close(actual, expected, stream, 1e-5);
-  unsetenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES");
 }
 
 // The padded GEMM route (kernel_products not a multiple of 8) holds
@@ -395,10 +408,22 @@ TEST_CASE("[conv-im2col] padded route falls back when one row cannot fit") {
   CHECK_FALSE(plan.padded);
   CHECK_GT(plan.block_rows, 0u);
   // A 19 B cap with the compact route leaves room for exactly one 18 B
-  // row: one row per block, never zero.
+  // row: one row per block.
   const auto snug = omarchy::conv_im2col_row_plan(
       64, 9, 16, 16, 2, false, 19);
   CHECK_EQ(snug.block_rows, 1u);
+  // A 17 B cap cannot hold even one 18 B compact row: block_rows 0 keeps
+  // the conv on the direct kernel path instead of breaching the cap.
+  const auto over = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, false, 17);
+  CHECK_EQ(over.block_rows, 0u);
+  CHECK_FALSE(over.padded);
+  // Same floor under a padded request: the padded weights alone do not
+  // fit either, and the compact fallback is still over budget.
+  const auto over_padded = omarchy::conv_im2col_row_plan(
+      64, 9, 16, 16, 2, true, 17);
+  CHECK_EQ(over_padded.block_rows, 0u);
+  CHECK_FALSE(over_padded.padded);
 }
 
 // Non-aligned K (3x3x1 = 9 products) on BF16 takes the padded im2col
@@ -434,7 +459,9 @@ TEST_CASE("[conv-im2col] BF16 non-aligned K under a tight cap matches host refer
   spec.pad_hi_h = 1;
   spec.pad_hi_w = 1;
   auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
-  setenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "1024", 1);
+  // The override must live past check_close: the cap is read when the
+  // lazy conv evaluates, not when conv2d returns.
+  ScopedEnv cap_override("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "1024");
   auto actual = astype(
       conv2d(
           astype(array(in.begin(), in_shape, float32), bfloat16, stream),
@@ -446,7 +473,6 @@ TEST_CASE("[conv-im2col] BF16 non-aligned K under a tight cap matches host refer
           stream),
       float32,
       stream);
-  unsetenv("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES");
   // Same absolute epsilon the suite's other bf16 conv case uses.
   check_close(actual, expected, stream, 1e-1);
 }
