@@ -1342,12 +1342,33 @@ inline bool qmm_swiglu_r2s19_default_part(
 // (QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1: QMM_Q4_MIDSB + QMM_WORD_BATCH1,
 // dispatched for batch==1, N>=65536, K>=4096 such as Qwen3.5-9B 248320x4096).
 // 0-ULP bit-identical. Default on G13C; MLX_OMARCHY_LM_R2S16_MIDSB=0/1
-// overrides. Pure.
+// overrides. After BEY-05 the G13C greedy site prefers R2S32W2 whenever its
+// 1024-lane workgroup is admitted; this default stays armed there as the
+// fallback for parts that cannot admit it. Pure.
 inline bool qmm_lm_r2s16_midsb_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_LM_R2S16_MIDSB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
+}
+
+// Workgroup-lane admission bound shared by the lm_head decode picks and
+// their tests: 512 for R2S16W2FastMidsbB1, 1024 for R2S32W2. Pure.
+inline bool qmm_lm_wg_fits(uint32_t lanes, uint32_t max_invocations,
+                           uint32_t max_wg_x) {
+  return max_invocations >= lanes && max_wg_x >= lanes;
+}
+
+// BEY-05: plain R2S32W2 won the matched disjoint jw16 ABBA on G13C's
+// measured greedy lm_head decode (batch==1, N>=65536: 4B@2048 +0.4% 4/5
+// pairs, 4B@512 +0.5% 3/3, 9B@2048 +0.4% 3/3, every leg bit-exact). Only
+// the GreedyQuantizedArgmax site consults this part list — the non-greedy
+// lm_head path and G13D keep their shipped defaults until measured. The
+// midsb default above stays armed on G13C as the fallback whenever
+// R2S32's workgroup is not admitted. MLX_OMARCHY_LM_R2S32=0/1 overrides
+// at the site. Pure.
+inline bool qmm_lm_r2s32_greedy_default_part(const std::string& device_name) {
+  return device_name.find("G13C") != std::string::npos;
 }
 
 // 1024-thread (32 subgroups, 64 cols/WG) Q4 word decode GEMV for large
@@ -1361,6 +1382,41 @@ inline bool qmm_lm_r2s32_default(const std::string& device_name) {
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G17C") != std::string::npos;
+}
+
+// Greedy lm_head R2S32 preference, resolved before the midsb default so
+// the midsb fallback is suppressed only by an R2S32 pick that is both
+// wanted and workgroup-admitted: explicit MLX_OMARCHY_LM_R2S32 wins
+// (anything but 0 forces), else the shared default list plus the BEY-05
+// G13C greedy-scoped pick. Pure.
+inline bool qmm_lm_greedy_r2s32_want(const std::string& device_name,
+                                     const char* lm_r2s32_env) {
+  if (lm_r2s32_env != nullptr && lm_r2s32_env[0] != '\0') {
+    return std::strcmp(lm_r2s32_env, "0") != 0;
+  }
+  return qmm_lm_r2s32_default(device_name) ||
+      qmm_lm_r2s32_greedy_default_part(device_name);
+}
+
+// Greedy lm_head R2S16W2FastMidsbB1 preference: explicit
+// MLX_OMARCHY_LM_R2S16 wins; else the midsb part default stays armed
+// unless the R2S32 pick is both wanted and workgroup-admitted — so
+// MLX_OMARCHY_LM_R2S32=0 or a workgroup-cap-limited part falls back to
+// R2S16, not geometry.word. An explicit MLX_OMARCHY_LM_R2S32=1
+// suppresses midsb whether or not the workgroup is admitted. Pure.
+inline bool qmm_lm_greedy_r2s16_midsb_want(const std::string& device_name,
+                                          const char* lm_r2s16_env,
+                                          const char* lm_r2s32_env,
+                                          bool lm_r2s32_admitted) {
+  if (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0') {
+    return std::strcmp(lm_r2s16_env, "0") != 0;
+  }
+  const bool lm_r2s32_forced = lm_r2s32_env != nullptr &&
+      lm_r2s32_env[0] != '\0' && std::strcmp(lm_r2s32_env, "0") != 0;
+  return !lm_r2s32_forced &&
+      qmm_lm_r2s16_midsb_default_part(device_name) &&
+      !(qmm_lm_greedy_r2s32_want(device_name, lm_r2s32_env) &&
+        lm_r2s32_admitted);
 }
 
 // Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path

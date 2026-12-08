@@ -3172,3 +3172,67 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
 }
+
+// BEY-05 wire: the lm_head R2S32W2 arm won the matched jw16 ABBA against
+// R2S16W2FastMidsbB1 on G13C's measured greedy decode, so G13C alone gets
+// the R2S32 greedy default while the midsb default stays armed on
+// G13C/G13D as the fallback whenever R2S32's 1024-lane workgroup is not
+// admitted. Non-greedy lm_head and G13D keep their shipped defaults.
+TEST_CASE("BEY-05 G13C greedy lm_head R2S32 default, midsb fallback") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g13d = "Apple M1 Max (G13D C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  EnvScope midsb("MLX_OMARCHY_LM_R2S16_MIDSB");
+  unsetenv("MLX_OMARCHY_LM_R2S16_MIDSB");
+
+  // The R2S32 default flip is scoped to G13C greedy — not G13D, not the
+  // shared qmm_lm_r2s32_default list the non-greedy path also consults.
+  CHECK(qmm_lm_r2s32_greedy_default_part(g13c));
+  CHECK(!qmm_lm_r2s32_greedy_default_part(g13d));
+  CHECK(!qmm_lm_r2s32_greedy_default_part(g14c));
+  CHECK(!qmm_lm_r2s32_greedy_default_part(llp));
+  CHECK(!qmm_lm_r2s32_default(g13c));
+  CHECK(!qmm_lm_r2s32_default(g13d));
+
+  // The midsb default stays armed on G13C/G13D so a part that cannot
+  // admit R2S32's workgroup keeps R2S16, not geometry.word.
+  CHECK(qmm_lm_r2s16_midsb_default_part(g13c));
+  CHECK(qmm_lm_r2s16_midsb_default_part(g13d));
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g14c));
+
+  // The effective R2S32 preference resolves before the midsb default:
+  // explicit LM_R2S32=0 on a fully admitted G13C falls back to R2S16,
+  // not geometry.word; only a wanted-and-admitted R2S32 pick suppresses
+  // the midsb default, and a forced R2S32 suppresses it either way.
+  const char* off = "0";
+  const char* on = "1";
+  CHECK(qmm_lm_greedy_r2s32_want(g13c, nullptr));
+  CHECK(qmm_lm_greedy_r2s32_want(g13c, on));
+  CHECK(!qmm_lm_greedy_r2s32_want(g13c, off));
+  CHECK(!qmm_lm_greedy_r2s32_want(g13d, nullptr));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, off, true));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, nullptr, false));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, nullptr, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, on, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, on, false));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, on, on, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, off, nullptr, false));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13d, nullptr, nullptr, false));
+
+  // Workgroup admission boundaries: 512 lanes arms midsb, 1024 arms
+  // R2S32W2 — both axes of the bound checked at each boundary.
+  CHECK(qmm_lm_wg_fits(512u, 512u, 512u));
+  CHECK(!qmm_lm_wg_fits(512u, 511u, 512u));
+  CHECK(!qmm_lm_wg_fits(512u, 512u, 511u));
+  CHECK(qmm_lm_wg_fits(1024u, 1024u, 1024u));
+  CHECK(!qmm_lm_wg_fits(1024u, 512u, 1024u));
+  CHECK(!qmm_lm_wg_fits(1024u, 1024u, 512u));
+
+  setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "1", 1);
+  CHECK(qmm_lm_r2s16_midsb_default_part(g14c));
+  setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "0", 1);
+  CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
+}
