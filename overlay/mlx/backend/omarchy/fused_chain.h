@@ -493,6 +493,29 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
     const array& out,
     const Stream& stream);
 
+// Inkling relative-logit mask fold (MLX_OMARCHY_SDPA_REL_MASK=0 disables):
+// a one-token SDPA whose additive mask is a private fast::InklingRelLogitsMask
+// computes the mask inside the single-ms decode kernel, so the mask node
+// skips its dispatch. find_sdpa_rel_mask returns the mask's inputs and state
+// while the plan is pending and the mask was skipped, else nullptr.
+// commit_sdpa_rel_mask marks the fold done after the fused dispatch;
+// replay_sdpa_rel_mask evaluates the skipped mask in place for any other
+// route, before that route reads the mask.
+struct SdpaRelMask {
+  const array* rel{nullptr};
+  const array* proj{nullptr};
+  int q_start{0};
+  int key_end{0};
+  int rot_idx{0};
+  int num_keys{0};
+  int window{0};
+  bool rotating{false};
+};
+bool sdpa_rel_mask_enabled();
+const SdpaRelMask* find_sdpa_rel_mask(const array& out);
+void commit_sdpa_rel_mask(const array& out);
+void replay_sdpa_rel_mask(const array& out, const Stream& stream);
+
 // find_sdpa_transpose_out returns the materializing Reshape node a
 // decode-rows SDPA should store into directly (the planned
 // (1,H,S,D) -> (1,S,H*D) out-transpose fold), or nullptr when the

@@ -13,6 +13,10 @@
 // - For k_len <= 128 (1 block): 0-ULP bit-exact to SdpaDecodeSplitMsP1 + P2.
 // - For 129 <= k_len <= 256 (2 blocks): online-softmax merge in float32 with
 //   exact sink folding and all-masked (-inf / sum==0) NaN protection.
+// - SDPA_REL_MASK (one token): no mask buffer; each key's additive bias is
+//   Inkling's relative-logit mask, computed here bit for bit as
+//   InklingRelLogitsMask writes it, from the head's relative states
+//   (binding 4) and the projection (binding 6, binding 7 with SDPA_OUTGATE).
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -35,9 +39,15 @@ layout(set = 0, binding = 2, std430) readonly buffer Value {
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   uint16_t values[];
 } output_data;
+#ifdef SDPA_REL_MASK
+layout(set = 0, binding = 4, std430) readonly buffer RelStates {
+  uint16_t values[];
+} rel_data;
+#else
 layout(set = 0, binding = 4, std430) readonly buffer Mask {
   uint16_t values[];
 } mask_data;
+#endif
 layout(set = 0, binding = 5, std430) readonly buffer Sinks {
   uint16_t values[];
 } sinks_data;
@@ -46,11 +56,22 @@ layout(set = 0, binding = 6, std430) readonly buffer Gate {
   uint16_t values[];
 } gate_data;
 #endif
+#ifdef SDPA_REL_MASK
+#ifdef SDPA_OUTGATE
+layout(set = 0, binding = 7, std430) readonly buffer Proj {
+  uint16_t values[];
+} proj_data;
+#else
+layout(set = 0, binding = 6, std430) readonly buffer Proj {
+  uint16_t values[];
+} proj_data;
+#endif
+#endif
 
 
 layout(push_constant) uniform Params {
   uint count;
-  uint operation;
+  uint operation;      // SDPA_REL_MASK: key_end (int)
   uint lhs_size;       // sinks bf16 element offset
   uint rhs_size;
   uint reduce_size;    // sinks q_row stride (0 for 1D sinks)
@@ -58,18 +79,22 @@ layout(push_constant) uniform Params {
   uint lhs_offset;     // q element offset
   uint rhs_offset;     // k element offset (multiple of 8)
   uint output_offset;  // out element offset
-  uint aux_size;       // mask element offset
+  uint aux_size;       // mask element offset (SDPA_REL_MASK: rel states offset)
   uint aux_offset;     // v element offset (multiple of 4)
   uint matrix_m;       // heads
   uint matrix_n;       // kv_heads
   uint matrix_k;       // k_len (1..256)
-  uint flags;          // bit 0: has_mask, bit 1: has_sinks
+  uint flags;          // bit 0: has_mask, bit 1: has_sinks; SDPA_REL_MASK: bit 3
+                       // rotating, bits 8-15 Dr (<= 32), bits 16-31 rot_idx
   float alpha;         // scale
-  float beta;
+  float beta;          // SDPA_REL_MASK: q_start (int bits)
   uint dims;           // sinks head stride
   uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride
-  uint in_strides[4];  // [0]=mask_key_stride, [1]=v_head_stride, [2]=v_key_stride, [3]=q_row_stride
-  uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride, [2]=out_q_stride, [3]=gqa_group
+                       // (SDPA_REL_MASK: [3]=proj offset)
+  uint in_strides[4];  // [0]=mask_key_stride (SDPA_REL_MASK: R), [1]=v_head_stride, [2]=v_key_stride,
+                       // [3]=q_row_stride
+  uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride (SDPA_REL_MASK: sliding window, 0 = none),
+                       // [2]=out_q_stride, [3]=gqa_group
 } params;
 
 const uint D = 128u;
@@ -81,6 +106,9 @@ shared float s_p[BK];
 shared float s_max[SUBGROUPS];
 shared float s_sum[SUBGROUPS];
 shared float s_vred[SUBGROUPS * D];
+#ifdef SDPA_REL_MASK
+shared float s_r[32];
+#endif
 
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
@@ -110,6 +138,39 @@ uint16_t apply_outgate(float val, uint gate_idx) {
 }
 #endif
 
+#ifdef SDPA_REL_MASK
+// InklingRelLogitsMask's value at (q_row, key), with the same rotation,
+// causal and sliding-window visibility, ascending-d fma chain and bf16
+// rounding as inkling_rel_logits_mask_2d.comp.
+float rel_bias(uint key, uint q_row, uint k_len) {
+  int si = int(k_len);
+  int k = int(key);
+  if ((params.flags & 8u) != 0u) {
+    k = (k - int(params.flags >> 16u)) % si;
+    if (k < 0) {
+      k += si;
+    }
+  }
+  int kpos = k + (int(params.operation) - si);
+  int dist = floatBitsToInt(params.beta) + int(q_row) - kpos;
+  int window = int(params.out_strides[1]);
+  if (dist < 0 || kpos < 0 || (window != 0 && dist >= window)) {
+    return uintBitsToFloat(0xff800000u);
+  }
+  uint r_len = params.in_strides[0];
+  if (dist >= int(r_len)) {
+    return 0.0;
+  }
+  uint dr = (params.flags >> 8u) & 0xffu;
+  uint p_col = params.shape[3] + uint(dist);
+  float acc = 0.0;
+  for (uint d = 0u; d < dr; ++d) {
+    acc = fma(s_r[d], bf16_load(proj_data.values[p_col + d * r_len]), acc);
+  }
+  return bf16_load(bf16_store(acc));
+}
+#endif
+
 void main() {
   uint t = gl_LocalInvocationID.x;
   uint head = gl_WorkGroupID.x;
@@ -127,6 +188,12 @@ void main() {
   s_q[t] = params.alpha * bf16_load(
       query_data.values[params.lhs_offset + head * params.shape[0] +
                         q_row * params.in_strides[3] + t]);
+#ifdef SDPA_REL_MASK
+  uint rel_dr = (params.flags >> 8u) & 0xffu;
+  if (t < rel_dr) {
+    s_r[t] = bf16_load(rel_data.values[params.aux_size + head * rel_dr + t]);
+  }
+#endif
   barrier();
 
   bool has_mask = (params.flags & 1u) != 0u;
@@ -134,7 +201,9 @@ void main() {
   uint k_head_off = params.rhs_offset + kv_head * params.shape[1];
   uint v_head_off = params.aux_offset + kv_head * params.in_strides[1];
   uint v_stride4 = params.in_strides[2] >> 2u;
+#ifndef SDPA_REL_MASK
   uint mk_head_base = params.aux_size + q_row * params.out_strides[1] + head * params.shape[3];
+#endif
 
   float g_max = NEGINF;
   float g_sum = 0.0;
@@ -164,7 +233,11 @@ void main() {
         score = fma(s_q[qb + 7u], uintBitsToFloat(w.w & 0xffff0000u), score);
       }
       if (has_mask) {
+#ifdef SDPA_REL_MASK
+        score += rel_bias(key, q_row, k_len);
+#else
         score += bf16_load(mask_data.values[mk_head_base + key * params.in_strides[0]]);
+#endif
       }
     } else {
       score = NEGINF;

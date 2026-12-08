@@ -2465,6 +2465,13 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
   // The fused SwiGLU tile with a shifted last row tile for M % 128 != 0 (-DSHIFT_M).
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+  // SdpaDecodeSingleMs{,Outgate}BF16Hd128 with Inkling's relative-logit mask
+  // folded in (-DSDPA_REL_MASK=1): each key's bias comes from the relative
+  // states (binding 4) and the projection (binding 6, outgate 7) in the
+  // InklingRelLogitsMask fma order and bf16 rounding, replacing the mask
+  // dispatch. Appended before Count.
+  SdpaDecodeSingleMsRelFoldBF16Hd128,
+  SdpaDecodeSingleMsOutgateRelFoldBF16Hd128,
   Count,
 };
 
