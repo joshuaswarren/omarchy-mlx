@@ -13,7 +13,10 @@ section 8 has the rules.
          the shrinking unverified list, every gate case exists, every
          tolerance carries its bound, reason and receipt.
   run    runs the lavapipe cases within a 60 s CI budget. Lavapipe uses
-         1024-bit vectors for 32-lane subgroups. FP32 cooperative matrix
+         1024-bit vectors so it reports 32-lane subgroups, but llvmpipe
+         still executes compute at most 16 lanes wide: a 128-wide workgroup
+         runs as eight 16-lane subgroups, so a kernel must fold
+         gl_NumSubgroups partials, not a fixed four. FP32 cooperative matrix
          cases run separately on physical G14C and require a pinned receipt.
          Every case must pass assertions without skipping, and its timeline
          must show every kernel named by the gate.
