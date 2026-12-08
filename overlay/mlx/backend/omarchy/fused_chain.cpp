@@ -793,6 +793,16 @@ struct InklingMgBatchFold {
       State::pending};
 };
 
+// A planned Inkling-2 layer epilogue fold: the DepthAttention stages,
+// dead view chain, gate pairs, and norms of one component, pending
+// until the first member eval fires the single dispatch, then done;
+// failed un-plans and every node takes the ordinary path.
+struct InklingEpilogueFold {
+  InklingEpiloguePlan plan;
+  enum class State : uint8_t { pending, dispatching, done, failed } state{
+      State::pending};
+};
+
 // The RMSNorm -> RoPE fold never gives the norm (or the view between it
 // and the rope) a buffer, so eval leaves those nodes evaluated without
 // data. That is only safe when nothing outside this eval can read them:
@@ -1288,6 +1298,11 @@ struct EagerFusionState {
   std::unordered_map<std::uintptr_t, size_t> sdpa_outgate_skip_roles;
   std::vector<InklingMgBatchFold> inkling_mg_batch_folds;
   std::unordered_map<std::uintptr_t, size_t> inkling_mg_batch_roles;
+  std::vector<InklingEpilogueFold> inkling_epilogue_folds;
+  std::unordered_map<std::uintptr_t, size_t> inkling_epilogue_roles;
+  // Dead Slice/Squeeze view members: claimed so no other fold touches
+  // them, but they never eval and never carry a buffer.
+  std::unordered_map<std::uintptr_t, size_t> inkling_epilogue_skip_roles;
   std::vector<SdpaOnlineRopePlan> sdpa_online_rope_plans;
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_skip_roles;
   std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_su_roles;
@@ -1447,6 +1462,9 @@ struct EagerFusionState {
     sdpa_outgate_skip_roles.clear();
     inkling_mg_batch_folds.clear();
     inkling_mg_batch_roles.clear();
+    inkling_epilogue_folds.clear();
+    inkling_epilogue_roles.clear();
+    inkling_epilogue_skip_roles.clear();
     sdpa_online_rope_plans.clear();
     sdpa_online_rope_skip_roles.clear();
     sdpa_online_rope_su_roles.clear();
@@ -2337,6 +2355,27 @@ struct SliceUpdatePairTmpl {
   std::vector<uint32_t> sum_view_chain_indices;
 };
 
+struct InklingEpilogueTmpl {
+  // Member tape positions: DA stages, gate pre/post pairs, norms, and
+  // the dead Slice/Squeeze chain nodes, plus the resolved row linkage
+  // (da index + elem offset, or a leaf ref for external rows).
+  std::vector<uint32_t> da_idx;
+  std::vector<uint32_t> pre_idx;
+  std::vector<uint32_t> post_idx;
+  std::vector<uint32_t> norm_idx;
+  std::vector<uint32_t> skip_idx;
+  std::vector<int32_t> h_da;
+  std::vector<uint32_t> h_off;
+  std::vector<int32_t> m_da;
+  std::vector<uint32_t> m_off;
+  std::vector<int32_t> gate_norm;
+  std::vector<int32_t> norm_post;
+  std::vector<uint8_t> post_ext;
+  float eps{0.f};
+  float scale{0.f};
+  uint32_t dim{0};
+};
+
 struct SdpaTransposeTmpl {
   uint32_t sdpa_idx{0};
   uint32_t reshape_idx{0};
@@ -2592,6 +2631,7 @@ struct FoldPlanTemplate {
   std::vector<SdpaTransposeTmpl> sdpa_transpose_folds;
   std::vector<SdpaOutgateTmpl> sdpa_outgate_folds;
   std::vector<InklingMgBatchTmpl> inkling_mg_batch_folds;
+  std::vector<InklingEpilogueTmpl> inkling_epilogue_folds;
   std::vector<SdpaOnlineRopeTmpl> sdpa_online_rope_plans;
   std::vector<RopePairTmpl> rope_pairs;
   std::vector<AddNormPairTmpl> add_norm_pairs;
@@ -3029,6 +3069,57 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       tmpl.inkling_mg_batch_folds[fi].post_idx[ch] = *o_idx;
     }
     tmpl.inkling_mg_batch_folds[fi].eps = f.plan.eps;
+  }
+
+  tmpl.inkling_epilogue_folds.resize(state.inkling_epilogue_folds.size());
+  for (size_t fi = 0; fi < state.inkling_epilogue_folds.size(); ++fi) {
+    const auto& p = state.inkling_epilogue_folds[fi].plan;
+    auto& t = tmpl.inkling_epilogue_folds[fi];
+    t.eps = p.eps;
+    t.scale = p.scale;
+    t.dim = p.dim;
+    auto pos = [&](const array& a) -> std::optional<uint32_t> {
+      return find_tape_pos(a.id(), id_map);
+    };
+    bool ok = true;
+    for (const auto& d : p.das) {
+      auto i = pos(d.node);
+      ok = ok && i.has_value();
+      if (i) {
+        t.da_idx.push_back(*i);
+      }
+    }
+    for (const auto& s : p.skips) {
+      auto i = pos(s);
+      ok = ok && i.has_value();
+      if (i) {
+        t.skip_idx.push_back(*i);
+      }
+    }
+    for (const auto& g : p.gates) {
+      auto pi = pos(g.pre);
+      auto oi = pos(g.post);
+      ok = ok && pi.has_value() && oi.has_value();
+      t.pre_idx.push_back(pi.value_or(0));
+      t.post_idx.push_back(oi.value_or(0));
+      t.h_da.push_back(g.h_da);
+      t.h_off.push_back(g.h_off);
+      t.m_da.push_back(g.m_da);
+      t.m_off.push_back(g.m_off);
+      t.gate_norm.push_back(g.norm);
+      t.post_ext.push_back(g.post_ext ? 1u : 0u);
+    }
+    for (const auto& n : p.norms) {
+      auto i = pos(n.node);
+      ok = ok && i.has_value();
+      if (i) {
+        t.norm_idx.push_back(*i);
+      }
+      t.norm_post.push_back(n.post);
+    }
+    if (!ok) {
+      return std::nullopt;
+    }
   }
 
   // 7. Add -> RMSNorm pairs.
@@ -4044,6 +4135,234 @@ bool instantiate_fold_plan(
     for (int ch = 0; ch < 3; ++ch) {
       state.inkling_mg_batch_roles.emplace(tape[ft.pre_idx[ch]].id(), fi);
       state.inkling_mg_batch_roles.emplace(tape[ft.post_idx[ch]].id(), fi);
+    }
+  }
+
+  // 5b. Inkling layer-epilogue folds. The template pins member tape
+  // positions plus the resolved row linkage; every primitive type,
+  // eps/scale, shape contract, and serialized linkage is re-verified
+  // against the fresh tape before the fold is armed.
+  for (const auto& ft : tmpl.inkling_epilogue_folds) {
+    const auto in_range = [&](uint32_t i) {
+      return i < tape.size();
+    };
+    bool ok = !ft.pre_idx.empty() && !ft.da_idx.empty() &&
+        ft.pre_idx.size() == ft.post_idx.size() &&
+        ft.pre_idx.size() == ft.h_da.size() &&
+        ft.pre_idx.size() == ft.m_da.size() &&
+        ft.gate_norm.size() == ft.pre_idx.size() &&
+        ft.post_ext.size() == ft.pre_idx.size() &&
+        ft.norm_post.size() == ft.norm_idx.size();
+    for (uint32_t i : ft.da_idx) {
+      ok = ok && in_range(i);
+    }
+    for (uint32_t i : ft.pre_idx) {
+      ok = ok && in_range(i);
+    }
+    for (uint32_t i : ft.post_idx) {
+      ok = ok && in_range(i);
+    }
+    for (uint32_t i : ft.norm_idx) {
+      ok = ok && in_range(i);
+    }
+    for (uint32_t i : ft.skip_idx) {
+      ok = ok && in_range(i);
+    }
+    if (!ok) {
+      continue;
+    }
+    InklingEpiloguePlan plan;
+    plan.eps = ft.eps;
+    plan.scale = ft.scale;
+    plan.dim = ft.dim;
+    // DA stages: DepthAttention nodes with the serialized scale and
+    // the shader's Q/K/shape contract.
+    for (uint32_t i : ft.da_idx) {
+      const array& da = tape[i];
+      if (!is_op(&da, typeid(fast::DepthAttention)) ||
+          da.inputs().size() != 3 || da.dtype() != float32 ||
+          da.ndim() != 2 ||
+          da.shape(1) != static_cast<int>(ft.dim) || da.shape(0) < 1 ||
+          da.shape(0) > 8 || !da.flags().row_contiguous ||
+          static_cast<const fast::DepthAttention&>(da.primitive())
+                  .scale() != ft.scale) {
+        ok = false;
+        break;
+      }
+      plan.das.emplace_back(
+          da,
+          std::array<array, 3>{
+              da.inputs()[0], da.inputs()[1], da.inputs()[2]},
+          da.shape(0),
+          da.inputs()[0].shape(0));
+    }
+    if (!ok) {
+      continue;
+    }
+    // Dead views ride the serialized positions; each must still be a
+    // Slice or Squeeze so the fold can drop it.
+    for (uint32_t i : ft.skip_idx) {
+      const array& n = tape[i];
+      if (!is_op(&n, typeid(Slice)) && !is_op(&n, typeid(Squeeze))) {
+        ok = false;
+        break;
+      }
+      plan.skips.push_back(n);
+    }
+    if (!ok) {
+      continue;
+    }
+    // Gates: pre/post types and eps, then the serialized h/msg
+    // linkage against the resolved leaves.
+    for (size_t gi = 0; gi < ft.pre_idx.size() && ok; ++gi) {
+      const array& pre = tape[ft.pre_idx[gi]];
+      const array& post = tape[ft.post_idx[gi]];
+      if (!is_op(&pre, typeid(fast::InklingMessageGatePreDown)) ||
+          !is_op(&post, typeid(fast::InklingMessageGatePost)) ||
+          pre.inputs().size() != 3 || post.inputs().size() != 5 ||
+          static_cast<const fast::InklingMessageGatePreDown&>(
+              pre.primitive())
+                  .eps() != ft.eps ||
+          post.inputs()[3].id() != pre.inputs()[0].id() ||
+          post.inputs()[4].id() != pre.inputs()[1].id()) {
+        ok = false;
+        break;
+      }
+      InklingEpiloguePlan::Gate g(
+          pre,
+          post,
+          std::array<array, 3>{
+              pre.inputs()[2], post.inputs()[1], post.inputs()[2]});
+      g.norm = ft.gate_norm[gi];
+      g.post_ext = ft.post_ext[gi] != 0;
+      // Re-trace each h/msg chain on the fresh tape and check the
+      // linkage the template serialized: DA rows must land on the same
+      // stage index at the same element offset; external rows rebind
+      // their resolved leaf.
+      for (int side = 0; side < 2 && ok; ++side) {
+        const array* cur = &pre.inputs()[side];
+        uint32_t off = 0;
+        bool trace_ok = false;
+        for (int depth = 0; depth < 8 && !trace_ok; ++depth) {
+          if (!cur->has_primitive() ||
+              (!is_op(cur, typeid(Slice)) &&
+               !is_op(cur, typeid(Squeeze)))) {
+            trace_ok = true;
+            break;
+          }
+          if (is_op(cur, typeid(Squeeze)) && cur->inputs().size() == 1) {
+            cur = &cur->inputs()[0];
+            continue;
+          }
+          if (is_op(cur, typeid(Slice)) && cur->inputs().size() == 1) {
+            const array& base = cur->inputs()[0];
+            const auto& st =
+                static_cast<const Slice&>(cur->primitive()).state();
+            const auto& start = std::get<0>(st);
+            const auto& strides = std::get<2>(st);
+            if (!base.flags().row_contiguous ||
+                start.size() != static_cast<size_t>(base.ndim())) {
+              break;
+            }
+            int64_t o = 0;
+            bool strides_ok = true;
+            for (size_t d = 0; d < start.size(); ++d) {
+              if (d >= strides.size() || strides[d] != 1) {
+                strides_ok = false;
+                break;
+              }
+              o += start[d] * base.strides()[d];
+            }
+            if (!strides_ok || o < 0) {
+              break;
+            }
+            off += static_cast<uint32_t>(o);
+            cur = &base;
+            continue;
+          }
+          break;
+        }
+        if (!trace_ok) {
+          ok = false;
+          break;
+        }
+        const int s_da = side == 0 ? ft.h_da[gi] : ft.m_da[gi];
+        const uint32_t s_off =
+            side == 0 ? ft.h_off[gi] : ft.m_off[gi];
+        if (s_da >= 0) {
+          if (s_da >= static_cast<int>(ft.da_idx.size()) ||
+              cur->id() != tape[ft.da_idx[s_da]].id() ||
+              off != s_off) {
+            ok = false;
+            break;
+          }
+          (side == 0 ? g.h_da : g.m_da) = s_da;
+          (side == 0 ? g.h_off : g.m_off) = s_off;
+        } else {
+          if (is_op(cur, typeid(fast::DepthAttention)) || off != s_off) {
+            ok = false;
+            break;
+          }
+          (side == 0 ? g.h_da : g.m_da) = -1;
+          (side == 0 ? g.h_off : g.m_off) = s_off;
+          (side == 0 ? g.h_ext : g.m_ext) = *cur;
+        }
+      }
+      if (!ok) {
+        break;
+      }
+      plan.gates.push_back(std::move(g));
+    }
+    if (!ok) {
+      continue;
+    }
+    // Norms: RmsNormCast nodes with the shared eps, bound back to
+    // their serialized post gate.
+    for (size_t ni = 0; ni < ft.norm_idx.size() && ok; ++ni) {
+      const array& node = tape[ft.norm_idx[ni]];
+      if (!is_op(&node, typeid(fast::InklingRmsNormCast)) ||
+          node.inputs().empty() ||
+          static_cast<const fast::InklingRmsNormCast&>(
+              node.primitive())
+                  .eps() != ft.eps) {
+        ok = false;
+        break;
+      }
+      const int post = ft.norm_post[ni];
+      if (post < 0 ||
+          post >= static_cast<int>(plan.gates.size()) ||
+          node.inputs()[0].id() != plan.gates[post].post.id() ||
+          plan.gates[post].norm != static_cast<int>(ni)) {
+        ok = false;
+        break;
+      }
+      InklingEpiloguePlan::Norm n(node, post);
+      n.has_w = node.inputs().size() == 2;
+      if (n.has_w) {
+        n.w = node.inputs()[1];
+      }
+      n.eps = ft.eps;
+      plan.norms.push_back(std::move(n));
+    }
+    if (!ok) {
+      continue;
+    }
+    const size_t fi = state.inkling_epilogue_folds.size();
+    state.inkling_epilogue_folds.push_back(InklingEpilogueFold{
+        std::move(plan), InklingEpilogueFold::State::pending});
+    const auto& placed = state.inkling_epilogue_folds.back().plan;
+    for (const auto& d : placed.das) {
+      state.inkling_epilogue_roles.emplace(d.node.id(), fi);
+    }
+    for (const auto& g : placed.gates) {
+      state.inkling_epilogue_roles.emplace(g.pre.id(), fi);
+      state.inkling_epilogue_roles.emplace(g.post.id(), fi);
+    }
+    for (const auto& n : placed.norms) {
+      state.inkling_epilogue_roles.emplace(n.node.id(), fi);
+    }
+    for (const auto& s : placed.skips) {
+      state.inkling_epilogue_skip_roles.emplace(s.id(), fi);
     }
   }
 
@@ -7834,6 +8153,434 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       state->sdpa_outgate_skip_roles.emplace(tail.id(), index);
       claimed.put_if_absent(tail.id(), 1);
+    }
+  }
+  // Inkling-2 layer epilogue: one visit's contiguous tail of
+  // DepthAttention stages, dead Slice/Squeeze views, MessageGate
+  // PreDown/Post pairs, and trailing RmsNormCast nodes folds into a
+  // single InklingLayerEpilogueSg32 dispatch. Runs ahead of the
+  // channel batch so a fully matched visit supersedes the x3 gate
+  // fold; gates a component leaves unclaimed still batch there.
+  {
+    auto ep_use_count = [&](const array& value) {
+      auto* it = uses.find(value.id());
+      return it == nullptr ? size_t{0} : *it;
+    };
+    std::unordered_map<std::uintptr_t, const array*> ep_post_by_states;
+    std::unordered_map<std::uintptr_t, const array*> ep_norm_by_src;
+    std::unordered_map<std::uintptr_t, size_t> ep_tape_pos;
+    ep_post_by_states.reserve(tape.size());
+    ep_norm_by_src.reserve(tape.size());
+    ep_tape_pos.reserve(tape.size());
+    for (size_t ti = 0; ti < tape.size(); ++ti) {
+      const array& n = tape[ti];
+      ep_tape_pos.emplace(n.id(), ti);
+      if (is_op(&n, typeid(fast::InklingMessageGatePost)) &&
+          n.inputs().size() == 5) {
+        ep_post_by_states.emplace(n.inputs()[0].id(), &n);
+      } else if (is_op(&n, typeid(fast::InklingRmsNormCast)) &&
+                 !n.inputs().empty()) {
+        ep_norm_by_src.emplace(n.inputs()[0].id(), &n);
+      }
+    }
+    // A gate h/msg row's chain of dead Slice/Squeeze views down to its
+    // producer. elem_off is the element offset the slices carve out of
+    // the leaf's layout; every chain node must be private to the fold.
+    struct EpRow {
+      const array* leaf{nullptr};
+      int64_t off{0};
+      bool ok{false};
+      std::vector<const array*> chain;
+    };
+    auto ep_trace = [&](const array& in) -> EpRow {
+      EpRow r;
+      const array* cur = &in;
+      for (int depth = 0; depth < 8; ++depth) {
+        const array* node = lookup(*cur);
+        if (node == nullptr || !node->has_primitive()) {
+          r.leaf = cur;
+          r.ok = true;
+          return r;
+        }
+        if (claimed.count(node->id())) {
+          return r;
+        }
+        if (is_op(node, typeid(Squeeze)) && node->inputs().size() == 1) {
+          r.chain.push_back(node);
+          cur = &node->inputs()[0];
+          continue;
+        }
+        if (is_op(node, typeid(Slice)) && node->inputs().size() == 1) {
+          const array& base = node->inputs()[0];
+          const auto& st =
+              static_cast<const Slice&>(node->primitive()).state();
+          const auto& start = std::get<0>(st);
+          const auto& strides = std::get<2>(st);
+          if (!base.flags().row_contiguous ||
+              start.size() != static_cast<size_t>(base.ndim())) {
+            return r;
+          }
+          int64_t off = 0;
+          for (size_t d = 0; d < start.size(); ++d) {
+            if (d >= strides.size() || strides[d] != 1) {
+              return r;
+            }
+            off += start[d] * base.strides()[d];
+          }
+          if (off < 0) {
+            return r;
+          }
+          r.off += off;
+          r.chain.push_back(node);
+          cur = &base;
+          continue;
+        }
+        r.leaf = node;
+        r.ok = true;
+        return r;
+      }
+      return r;
+    };
+    struct EpCand {
+      const array* pre{nullptr};
+      const array* post{nullptr};
+      const array* norm{nullptr};
+      EpRow h, m;
+      float eps{0.f};
+      int D{0};
+    };
+    std::vector<EpCand> ep_cands;
+    for (size_t pi = 0; pi < tape.size(); ++pi) {
+      const array& pre = tape[pi];
+      if (!is_op(&pre, typeid(fast::InklingMessageGatePreDown)) ||
+          pre.inputs().size() != 3 || claimed.count(pre.id()) ||
+          pre.dtype() != bfloat16) {
+        continue;
+      }
+      const Device* ep_dev = stream_device(pre);
+      if (ep_dev == nullptr ||
+          !inkling_epilogue_enabled(ep_dev->capabilities())) {
+        continue;
+      }
+      const array& h0 = pre.inputs()[0];
+      const int ep_D = h0.shape(-1);
+      if (h0.dtype() != float32 || ep_D <= 0 || (ep_D & 3) != 0 ||
+          ep_D > 3072 || h0.size() != static_cast<size_t>(ep_D) ||
+          h0.shape() != pre.inputs()[1].shape() ||
+          pre.inputs()[1].dtype() != float32 ||
+          pre.inputs()[2].dtype() != bfloat16 ||
+          pre.inputs()[2].ndim() != 2 ||
+          pre.inputs()[2].shape(0) != 64 ||
+          pre.inputs()[2].shape(1) != 2 * ep_D ||
+          pre.size() != 64 || !h0.flags().row_contiguous ||
+          !pre.inputs()[1].flags().row_contiguous ||
+          !pre.inputs()[2].flags().row_contiguous ||
+          ep_use_count(pre) != 1) {
+        continue;
+      }
+      const float ep_eps =
+          static_cast<const fast::InklingMessageGatePreDown&>(
+              pre.primitive())
+              .eps();
+      auto post_it = ep_post_by_states.find(pre.id());
+      const array* post = post_it == ep_post_by_states.end()
+          ? nullptr
+          : post_it->second;
+      if (post == nullptr || claimed.count(post->id()) ||
+          post->dtype() != float32 ||
+          post->size() != static_cast<size_t>(ep_D) ||
+          post->inputs()[1].dtype() != float32 ||
+          post->inputs()[1].ndim() != 2 ||
+          post->inputs()[1].shape(0) != ep_D ||
+          post->inputs()[1].shape(1) != 64 ||
+          post->inputs()[2].dtype() != float32 ||
+          post->inputs()[2].shape() != post->inputs()[1].shape() ||
+          !post->inputs()[1].flags().row_contiguous ||
+          !post->inputs()[2].flags().row_contiguous ||
+          post->inputs()[3].id() != pre.inputs()[0].id() ||
+          post->inputs()[4].id() != pre.inputs()[1].id() ||
+          post->primitive().stream() != pre.primitive().stream()) {
+        continue;
+      }
+      EpCand cand;
+      cand.pre = &pre;
+      cand.post = post;
+      cand.eps = ep_eps;
+      cand.D = ep_D;
+      cand.h = ep_trace(pre.inputs()[0]);
+      cand.m = ep_trace(pre.inputs()[1]);
+      if (!cand.h.ok || !cand.m.ok || cand.h.leaf == nullptr ||
+          cand.m.leaf == nullptr || cand.h.leaf->dtype() != float32 ||
+          cand.m.leaf->dtype() != float32 ||
+          !cand.h.leaf->flags().row_contiguous ||
+          !cand.m.leaf->flags().row_contiguous) {
+        continue;
+      }
+      // A norm on this post joins only when it shares the gate's eps:
+      // the shader applies one eps across the PreDown dual-norm and
+      // every RmsNormCast stage.
+      auto norm_it = ep_norm_by_src.find(post->id());
+      if (norm_it != ep_norm_by_src.end()) {
+        const array* norm = norm_it->second;
+        const auto& np =
+            static_cast<const fast::InklingRmsNormCast&>(
+                norm->primitive());
+        if (!claimed.count(norm->id()) && norm->dtype() == bfloat16 &&
+            norm->size() == static_cast<size_t>(ep_D) &&
+            np.eps() == cand.eps &&
+            np.has_weight() == (norm->inputs().size() == 2) &&
+            (norm->inputs().size() == 1 ||
+             (norm->inputs()[1].dtype() == bfloat16 &&
+              norm->inputs()[1].size() == static_cast<size_t>(ep_D) &&
+              norm->inputs()[1].flags().row_contiguous)) &&
+            norm->primitive().stream() == pre.primitive().stream()) {
+          cand.norm = norm;
+        }
+      }
+      ep_cands.push_back(std::move(cand));
+    }
+    // Union gates that share a DepthAttention ancestor: one visit's
+    // stages plus the gates they feed form the fold's component.
+    auto ep_is_da = [](const array* leaf) -> bool {
+      return leaf != nullptr &&
+          is_op(leaf, typeid(fast::DepthAttention));
+    };
+    std::vector<int> ep_parent(ep_cands.size());
+    for (size_t i = 0; i < ep_cands.size(); ++i) {
+      ep_parent[i] = static_cast<int>(i);
+    }
+    std::function<int(int)> ep_find = [&](int i) {
+      return ep_parent[i] == i ? i : ep_parent[i] = ep_find(ep_parent[i]);
+    };
+    std::unordered_map<std::uintptr_t, int> ep_da_owner;
+    for (size_t ci = 0; ci < ep_cands.size(); ++ci) {
+      for (const array* leaf : {ep_cands[ci].h.leaf, ep_cands[ci].m.leaf}) {
+        if (!ep_is_da(leaf)) {
+          continue;
+        }
+        auto [it, inserted] =
+            ep_da_owner.emplace(leaf->id(), static_cast<int>(ci));
+        if (!inserted) {
+          int a = ep_find(static_cast<int>(ci));
+          int b = ep_find(it->second);
+          if (a != b) {
+            ep_parent[a] = b;
+          }
+        }
+      }
+    }
+    std::unordered_map<int, std::vector<int>> ep_groups;
+    for (size_t ci = 0; ci < ep_cands.size(); ++ci) {
+      ep_groups[ep_find(static_cast<int>(ci))].push_back(
+          static_cast<int>(ci));
+    }
+    for (auto& [root, gc] : ep_groups) {
+      std::sort(gc.begin(), gc.end(), [&](int a, int b) {
+        return ep_tape_pos[ep_cands[a].pre->id()] <
+            ep_tape_pos[ep_cands[b].pre->id()];
+      });
+      InklingEpiloguePlan plan;
+      plan.eps = ep_cands[gc[0]].eps;
+      plan.dim = static_cast<uint32_t>(ep_cands[gc[0]].D);
+      // Dead view privacy: every chain node must be consumed only by
+      // fold members, and every DA out consumer must be a traced chain.
+      std::unordered_map<std::uintptr_t,
+                         std::pair<const array*, size_t>> ep_refs;
+      auto ep_add_ref = [&](const array* n) {
+        auto& e = ep_refs[n->id()];
+        e.first = n;
+        ++e.second;
+      };
+      std::unordered_map<std::uintptr_t, const array*> ep_da_map;
+      std::vector<const array*> ep_das;
+      bool ep_ok = gc.size() <= 4;
+      for (int ci : gc) {
+        const EpCand& c = ep_cands[ci];
+        if (c.eps != plan.eps || c.D != static_cast<int>(plan.dim)) {
+          ep_ok = false;
+          break;
+        }
+        for (const EpRow& r : {c.h, c.m}) {
+          for (const array* cn : r.chain) {
+            ep_add_ref(cn);
+          }
+          if (ep_is_da(r.leaf)) {
+            ep_add_ref(r.leaf);
+            if (ep_da_map.emplace(r.leaf->id(), r.leaf).second) {
+              ep_das.push_back(r.leaf);
+            }
+          }
+        }
+      }
+      if (!ep_ok || ep_das.size() > 8) {
+        continue;
+      }
+      // DA stages in tape order; each stage's rows feed gate h/msg.
+      std::sort(ep_das.begin(), ep_das.end(), [&](const array* a, const array* b) {
+        return ep_tape_pos[a->id()] < ep_tape_pos[b->id()];
+      });
+      std::unordered_map<std::uintptr_t, int> ep_da_index;
+      for (size_t s = 0; s < ep_das.size(); ++s) {
+        const array* da = ep_das[s];
+        if (da->inputs().size() != 3 || da->ndim() != 2 ||
+            da->dtype() != float32 ||
+            da->shape(1) != static_cast<int>(plan.dim) ||
+            da->shape(0) < 1 || da->shape(0) > 8 ||
+            !da->flags().row_contiguous) {
+          ep_ok = false;
+          break;
+        }
+        const array& blocks = da->inputs()[0];
+        const array& partial = da->inputs()[1];
+        const array& queries = da->inputs()[2];
+        if (blocks.dtype() != float32 || partial.dtype() != float32 ||
+            queries.dtype() != float32 || blocks.ndim() != 2 ||
+            partial.ndim() != 2 || queries.ndim() != 2 ||
+            blocks.shape(1) != static_cast<int>(plan.dim) ||
+            partial.shape(1) != static_cast<int>(plan.dim) ||
+            queries.shape(0) != da->shape(0) ||
+            queries.shape(1) != static_cast<int>(plan.dim) ||
+            partial.size() != static_cast<size_t>(plan.dim) ||
+            blocks.shape(0) < 1 || blocks.shape(0) > 31 ||
+            blocks.size() != static_cast<size_t>(blocks.shape(0)) * plan.dim ||
+            queries.size() != static_cast<size_t>(da->shape(0)) * plan.dim ||
+            !blocks.flags().row_contiguous ||
+            !partial.flags().row_contiguous ||
+            !queries.flags().row_contiguous) {
+          ep_ok = false;
+          break;
+        }
+        const float sc = static_cast<const fast::DepthAttention&>(
+                da->primitive()).scale();
+        if (ep_da_index.empty()) {
+          plan.scale = sc;
+        } else if (plan.scale != sc) {
+          ep_ok = false;
+          break;
+        }
+        ep_da_index.emplace(da->id(), static_cast<int>(ep_da_index.size()));
+      }
+      if (!ep_ok) {
+        continue;
+      }
+      // Assemble gates, norms, and the DA stage table.
+      plan.das.reserve(ep_das.size());
+      for (const array* da : ep_das) {
+        plan.das.emplace_back(
+            *da,
+            std::array<array, 3>{
+                da->inputs()[0], da->inputs()[1], da->inputs()[2]},
+            da->shape(0),
+            da->inputs()[0].shape(0));
+      }
+      plan.gates.reserve(gc.size());
+      plan.norms.reserve(gc.size());
+      for (int ci : gc) {
+        const EpCand& c = ep_cands[ci];
+        InklingEpiloguePlan::Gate g(
+            *c.pre,
+            *c.post,
+            std::array<array, 3>{c.pre->inputs()[2],
+                                 c.post->inputs()[1],
+                                 c.post->inputs()[2]});
+        for (int side = 0; side < 2; ++side) {
+          const EpRow& r = side == 0 ? c.h : c.m;
+          const array* leaf = r.leaf;
+          if (ep_is_da(leaf)) {
+            (side == 0 ? g.h_da : g.m_da) = ep_da_index[leaf->id()];
+            (side == 0 ? g.h_off : g.m_off) =
+                static_cast<uint32_t>(r.off);
+          } else {
+            (side == 0 ? g.h_ext : g.m_ext) = *leaf;
+          }
+        }
+        if (c.norm != nullptr) {
+          g.norm = static_cast<int>(plan.norms.size());
+          InklingEpiloguePlan::Norm n(
+              *c.norm, static_cast<int>(plan.gates.size()));
+          n.has_w = c.norm->inputs().size() == 2;
+          if (n.has_w) {
+            n.w = c.norm->inputs()[1];
+          }
+          n.eps = plan.eps;
+          plan.norms.push_back(std::move(n));
+        }
+        // The post buffer is real when its norm is external or when
+        // anything but the in-fold norm reads it.
+        g.post_ext = c.norm == nullptr || ep_use_count(*c.post) != 1;
+        plan.gates.push_back(std::move(g));
+      }
+      // Dead views and DA outs must have no readers outside the fold;
+      // the fold never writes them a real buffer.
+      for (const auto& [id, ref] : ep_refs) {
+        if (ep_use_count(*ref.first) != ref.second) {
+          ep_ok = false;
+          break;
+        }
+      }
+      // Binding budget: reads bind one slot per distinct input array
+      // (row offsets ride in the table); writes bind one slot per real
+      // output array.
+      std::unordered_set<std::uintptr_t> ep_reads;
+      int ep_writes = 0;
+      for (const auto& d : plan.das) {
+        for (const array& x : d.in) {
+          ep_reads.insert(x.id());
+        }
+      }
+      for (const auto& g : plan.gates) {
+        for (const array& x : g.w) {
+          ep_reads.insert(x.id());
+        }
+        if (g.h_da < 0) {
+          ep_reads.insert(g.h_ext->id());
+        }
+        if (g.m_da < 0) {
+          ep_reads.insert(g.m_ext->id());
+        }
+        if (g.post_ext) {
+          ++ep_writes;
+        }
+      }
+      for (const auto& n : plan.norms) {
+        if (n.has_w) {
+          ep_reads.insert(n.w->id());
+        }
+        ++ep_writes;
+      }
+      if (!ep_ok || ep_reads.size() > 22 || ep_writes > 4) {
+        continue;
+      }
+      const size_t ep_idx = state->inkling_epilogue_folds.size();
+      for (int ci : gc) {
+        const EpCand& c = ep_cands[ci];
+        for (const EpRow& r : {c.h, c.m}) {
+          for (const array* cn : r.chain) {
+            plan.skips.push_back(*cn);
+          }
+        }
+      }
+      state->inkling_epilogue_folds.push_back(InklingEpilogueFold{
+          std::move(plan), InklingEpilogueFold::State::pending});
+      const auto& placed = state->inkling_epilogue_folds.back().plan;
+      auto claim_id = [&](std::uintptr_t id) {
+        state->inkling_epilogue_roles.emplace(id, ep_idx);
+        claimed.put_if_absent(id, 1);
+      };
+      for (const auto& d : placed.das) {
+        claim_id(d.node.id());
+      }
+      for (const auto& g : placed.gates) {
+        claim_id(g.pre.id());
+        claim_id(g.post.id());
+      }
+      for (const auto& n : placed.norms) {
+        claim_id(n.node.id());
+      }
+      for (const auto& s : placed.skips) {
+        state->inkling_epilogue_skip_roles.emplace(s.id(), ep_idx);
+        claimed.put_if_absent(s.id(), 1);
+      }
     }
   }
   // MessageGate channel batch (q/k/v gates): three sibling
@@ -11775,6 +12522,14 @@ bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
   return true;
 }
 
+bool inkling_epilogue_enabled(const CapabilityReport& caps) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_INKLING_EPILOGUE");
+  if (v != nullptr && *v != '\0') {
+    return !(v[0] == '0' && v[1] == '\0');
+  }
+  return true;
+}
+
 bool sdpa_transpose_enabled(const CapabilityReport& caps) {
   // An explicit one-dispatch request defers: the onedisp dispatch writes
   // the head-major layout, so the transposed-store plan must not bind
@@ -12704,46 +13459,13 @@ bool dispatch_grouped_rms_norm_fold(
   return true;
 }
 
-// Fires the planned MessageGate channel batch at the first pair's pre
-// eval: settles sibling message views / weights (later tape slots),
-// allocates the five sibling buffers, then records PreDownX3 followed
-// by PostX3 so the post reads settled pre outputs in the same batch.
-// Returns false on any contract miss; the trigger node and every
-// skipped sibling then take the ordinary path.
-bool dispatch_inkling_mg_batch(
-    array& node,
-    InklingMgBatchFold& fold,
+// The multi-member settle ritual shared by the fold dispatches:
+// bfs_max_width tape segments can leave producers for later members
+// unscheduled when the first member evals, so the dispatch settles the
+// missing ancestors directly in dependency order.
+std::function<bool(const array&)> fold_settle_ritual(
+    EagerFusionState& es,
     const Stream& stream) {
-  auto& encoder = get_command_encoder(stream);
-  const auto& caps = encoder.device().capabilities();
-  const auto& hw = encoder.device().hardware_capabilities();
-  if (!inkling_mg_batch_enabled(caps) ||
-      encoder.device().compute().binding_limit() < 18 ||
-      (hw.subgroup_size != 32u &&
-       hw.subgroup_size_32_admitted_max_wg < 256u) ||
-      (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
-          0u ||
-      hw.max_compute_work_group_invocations < 256u ||
-      hw.max_compute_work_group_size[0] < 256u) {
-    return false;
-  }
-  const float eps = fold.plan.eps;
-  if (node.data_shared_ptr() != nullptr) {
-    return false;
-  }
-  // The sibling buffers must be unwritten: a nested settle that already
-  // ran any of them means their consumers read solo-dispatch data.
-  for (int ch = 0; ch < 3; ++ch) {
-    if (fold.plan.pre[ch].data_shared_ptr() != nullptr ||
-        fold.plan.post[ch].data_shared_ptr() != nullptr) {
-      return false;
-    }
-  }
-  // bfs_max_width tape segments can leave producers for later
-  // channels unscheduled when the first member evals; settle the
-  // missing ancestors directly in dependency order, mirroring the
-  // rope-pair ritual.
-  auto& es = *eager_state;
   auto in_idx = [](const auto& m, std::uintptr_t id) -> bool {
     return m.find(id) != nullptr;
   };
@@ -12771,7 +13493,8 @@ bool dispatch_inkling_mg_batch(
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
-        in_map(es.sdpa_online_rope_su_roles, id);
+        in_map(es.sdpa_online_rope_su_roles, id) ||
+        in_map(es.inkling_epilogue_skip_roles, id);
   };
   // A node in any claim map belongs to a pending fold plan; detaching
   // it would strip a member of the primitive or inputs that plan
@@ -12791,7 +13514,8 @@ bool dispatch_inkling_mg_batch(
         in_map(es.sdpa_transpose_plans, id) ||
         in_map(es.sdpa_outgate_plans, id) ||
         in_map(es.sdpa_online_rope_roles, id) ||
-        in_map(es.inkling_mg_batch_roles, id);
+        in_map(es.inkling_mg_batch_roles, id) ||
+        in_map(es.inkling_epilogue_roles, id);
   };
   std::function<bool(const array&)> settle = [&](const array& x) -> bool {
     if (x.data_shared_ptr() != nullptr) {
@@ -12924,6 +13648,50 @@ bool dispatch_inkling_mg_batch(
     }
     return x.data_shared_ptr() != nullptr;
   };
+  return settle;
+}
+
+// Fires the planned MessageGate channel batch at the first pair's pre
+// eval: settles sibling message views / weights (later tape slots),
+// allocates the five sibling buffers, then records PreDownX3 followed
+// by PostX3 so the post reads settled pre outputs in the same batch.
+// Returns false on any contract miss; the trigger node and every
+// skipped sibling then take the ordinary path.
+bool dispatch_inkling_mg_batch(
+    array& node,
+    InklingMgBatchFold& fold,
+    const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  if (!inkling_mg_batch_enabled(caps) ||
+      encoder.device().compute().binding_limit() < 18 ||
+      (hw.subgroup_size != 32u &&
+       hw.subgroup_size_32_admitted_max_wg < 256u) ||
+      (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
+          0u ||
+      hw.max_compute_work_group_invocations < 256u ||
+      hw.max_compute_work_group_size[0] < 256u) {
+    return false;
+  }
+  const float eps = fold.plan.eps;
+  if (node.data_shared_ptr() != nullptr) {
+    return false;
+  }
+  // The sibling buffers must be unwritten: a nested settle that already
+  // ran any of them means their consumers read solo-dispatch data.
+  for (int ch = 0; ch < 3; ++ch) {
+    if (fold.plan.pre[ch].data_shared_ptr() != nullptr ||
+        fold.plan.post[ch].data_shared_ptr() != nullptr) {
+      return false;
+    }
+  }
+  // bfs_max_width tape segments can leave producers for later
+  // channels unscheduled when the first member evals; settle the
+  // missing ancestors directly in dependency order, mirroring the
+  // rope-pair ritual.
+  auto& es = *eager_state;
+  auto settle = fold_settle_ritual(es, stream);
   const auto u32 = [](const array& x) -> std::optional<uint32_t> {
     // offset() is a byte offset; the kernels index in elements.
     if (x.offset() < 0 || x.offset() % x.itemsize() != 0) {
@@ -13054,6 +13822,437 @@ bool dispatch_inkling_mg_batch(
         1u);
   }
   fold.state = InklingMgBatchFold::State::done;
+  return true;
+}
+
+// Fires the planned Inkling-2 layer epilogue at the first member eval:
+// settles the DepthAttention inputs, weights, and external h/msg rows,
+// builds the descriptor row table (scratch states + scratch DA outs +
+// scratch post outs for in-fold norms, read rows 2..23, write rows
+// 24..27), then records the single InklingLayerEpilogueSg32 dispatch.
+// Returns false on any contract miss; every member then evals
+// ordinarily.
+bool dispatch_inkling_epilogue(
+    array& node,
+    InklingEpilogueFold& fold,
+    const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  if (!inkling_epilogue_enabled(caps) ||
+      encoder.device().compute().binding_limit() < 28 ||
+      (hw.subgroup_size != 32u &&
+       hw.subgroup_size_32_admitted_max_wg < 256u) ||
+      (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
+          0u ||
+      hw.max_compute_work_group_invocations < 256u ||
+      hw.max_compute_work_group_size[0] < 256u) {
+    return false;
+  }
+  auto& plan = fold.plan;
+  const uint32_t D = plan.dim;
+  const uint32_t R = 64u;
+  const uint32_t G = static_cast<uint32_t>(plan.gates.size());
+  const uint32_t H = static_cast<uint32_t>(plan.norms.size());
+  if (node.data_shared_ptr() != nullptr || G == 0u || G > 4u ||
+      H > 4u || plan.das.size() > 8) {
+    return false;
+  }
+  // No member may already carry data: a nested settle that ran one
+  // would leave its consumers reading solo-dispatch output.
+  for (const auto& d : plan.das) {
+    if (d.node.data_shared_ptr() != nullptr) {
+      return false;
+    }
+  }
+  for (const auto& g : plan.gates) {
+    if (g.pre.data_shared_ptr() != nullptr ||
+        g.post.data_shared_ptr() != nullptr) {
+      return false;
+    }
+  }
+  for (const auto& n : plan.norms) {
+    if (n.node.data_shared_ptr() != nullptr) {
+      return false;
+    }
+  }
+  auto& es = *eager_state;
+  auto settle = fold_settle_ritual(es, stream);
+  const auto u32 = [](const array& x) -> std::optional<uint32_t> {
+    // offset() is a byte offset; the rows index in elements.
+    if (x.offset() < 0 || x.offset() % x.itemsize() != 0) {
+      return std::nullopt;
+    }
+    const int64_t e = x.offset() / x.itemsize();
+    if (e > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      return std::nullopt;
+    }
+    return static_cast<uint32_t>(e);
+  };
+  // Element offsets of every external operand, in row element units.
+  struct ExtRow {
+    const array* a;
+    uint32_t off;
+  };
+  std::vector<ExtRow> da_in_rows;
+  std::vector<std::array<ExtRow, 3>> gate_w_rows(plan.gates.size());
+  std::vector<ExtRow> h_ext_rows(plan.gates.size(), ExtRow{nullptr, 0});
+  std::vector<ExtRow> m_ext_rows(plan.gates.size(), ExtRow{nullptr, 0});
+  std::vector<ExtRow> norm_w_rows(plan.norms.size(), ExtRow{nullptr, 0});
+  for (const auto& d : plan.das) {
+    for (const array& x : d.in) {
+      if (!settle(x)) {
+        return false;
+      }
+      auto off = u32(x);
+      if (!off) {
+        return false;
+      }
+      da_in_rows.push_back(ExtRow{&x, *off});
+    }
+  }
+  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
+    const auto& g = plan.gates[gi];
+    for (int wi = 0; wi < 3; ++wi) {
+      if (!settle(g.w[wi])) {
+        return false;
+      }
+      auto off = u32(g.w[wi]);
+      // bf16 down_w rows index packed u32 pairs: elem offsets are u16
+      // units, so the base must be u32-aligned.
+      if (!off || (wi == 0 && (*off & 1u) != 0u)) {
+        return false;
+      }
+      gate_w_rows[gi][wi] = ExtRow{&g.w[wi], *off};
+    }
+    for (int side = 0; side < 2; ++side) {
+      const array* ext = side == 0
+          ? (g.h_da < 0 ? &*g.h_ext : nullptr)
+          : (g.m_da < 0 ? &*g.m_ext : nullptr);
+      if (ext == nullptr) {
+        continue;
+      }
+      if (!settle(*ext)) {
+        return false;
+      }
+      auto off = u32(*ext);
+      if (!off) {
+        return false;
+      }
+      const uint32_t row_off =
+          side == 0 ? g.h_off : g.m_off;
+      (side == 0 ? h_ext_rows : m_ext_rows)[gi] =
+          ExtRow{ext, *off + row_off};
+    }
+  }
+  for (size_t ni = 0; ni < plan.norms.size(); ++ni) {
+    const auto& n = plan.norms[ni];
+    if (!n.has_w) {
+      continue;
+    }
+    if (!settle(*n.w)) {
+      return false;
+    }
+    auto off = u32(*n.w);
+    if (!off || (*off & 1u) != 0u) {
+      return false;
+    }
+    norm_w_rows[ni] = ExtRow{&*n.w, *off};
+  }
+  // Materialize every output that must carry a real buffer: posts with
+  // readers outside the fold and all norm outputs.
+  std::vector<uint32_t> post_out_off(plan.gates.size(), 0u);
+  std::vector<uint32_t> norm_out_off(plan.norms.size(), 0u);
+  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
+    auto& g = plan.gates[gi];
+    if (!g.post_ext) {
+      continue;
+    }
+    g.post.set_data(allocator().malloc(g.post.nbytes()));
+    auto off = u32(g.post);
+    if (!off) {
+      return false;
+    }
+    post_out_off[gi] = *off;
+  }
+  for (size_t ni = 0; ni < plan.norms.size(); ++ni) {
+    auto& n = plan.norms[ni];
+    n.node.set_data(allocator().malloc(n.node.nbytes()));
+    auto off = u32(n.node);
+    if (!off || (*off & 1u) != 0u) {
+      return false;
+    }
+    norm_out_off[ni] = *off;
+  }
+  // Binding pools: one read slot per distinct buffer (2..23), one write
+  // slot per distinct output buffer (24..27). Rows on the same
+  // allocation share the slot and ride different elem offsets.
+  std::unordered_map<VkBuffer, uint32_t> read_slot;
+  std::unordered_map<VkBuffer, uint32_t> write_slot;
+  auto read_binding = [&](const array& a) -> uint32_t {
+    auto b = binding(a);
+    VkBuffer h = b.buffer;
+    auto it = read_slot.find(h);
+    if (it != read_slot.end()) {
+      return it->second;
+    }
+    const uint32_t slot = 2u + static_cast<uint32_t>(read_slot.size());
+    read_slot.emplace(h, slot);
+    return slot;
+  };
+  auto write_binding = [&](const array& a) -> uint32_t {
+    auto b = binding(a);
+    VkBuffer h = b.buffer;
+    auto it = write_slot.find(h);
+    if (it != write_slot.end()) {
+      return it->second;
+    }
+    const uint32_t slot = 24u + static_cast<uint32_t>(write_slot.size());
+    write_slot.emplace(h, slot);
+    return slot;
+  };
+  // Scratch layout (u32 words): packed bf16 states G*R first, then the
+  // per-stage DA outs, then post outs consumed only inside the fold.
+  const uint32_t st_words = G * R / 2u;
+  uint32_t scratch_words = st_words;
+  std::vector<uint32_t> da_base;
+  for (const auto& d : plan.das) {
+    da_base.push_back(scratch_words);
+    scratch_words += static_cast<uint32_t>(d.q) * D;
+  }
+  std::vector<uint32_t> post_base(plan.gates.size(), 0u);
+  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
+    if (plan.gates[gi].norm >= 0) {
+      post_base[gi] = scratch_words;
+      scratch_words += D;
+    }
+  }
+  // Row table: states row 0, then Q consecutive out rows per DA stage.
+  std::vector<std::pair<uint32_t, uint32_t>> rows;
+  std::unordered_map<uint64_t, uint32_t> row_idx;
+  auto add_row = [&](uint32_t b, uint32_t e) -> uint32_t {
+    const uint64_t key =
+        (static_cast<uint64_t>(b) << 32u) | e;
+    auto it = row_idx.find(key);
+    if (it != row_idx.end()) {
+      return it->second;
+    }
+    const uint32_t idx = static_cast<uint32_t>(rows.size());
+    rows.emplace_back(b, e);
+    row_idx.emplace(key, idx);
+    return idx;
+  };
+  const uint32_t states_row = add_row(1u, 0u);
+  std::vector<uint32_t> da_out_row0;
+  for (size_t s = 0; s < plan.das.size(); ++s) {
+    const uint32_t first = static_cast<uint32_t>(rows.size());
+    for (int q = 0; q < plan.das[s].q; ++q) {
+      add_row(1u, da_base[s] + static_cast<uint32_t>(q) * D);
+    }
+    da_out_row0.push_back(first);
+  }
+  std::vector<std::array<uint32_t, 7>> gate_rows(plan.gates.size());
+  std::vector<std::array<uint32_t, 3>> norm_rows(plan.norms.size());
+  bool ep_fail = false;
+  for (size_t gi = 0; gi < plan.gates.size() && !ep_fail; ++gi) {
+    const auto& g = plan.gates[gi];
+    uint32_t h_row, m_row;
+    if (g.h_da >= 0) {
+      h_row = add_row(1u, da_base[g.h_da] + g.h_off);
+    } else {
+      const ExtRow& r = h_ext_rows[gi];
+      const uint32_t b = read_binding(*r.a);
+      if (b > 23u) {
+        ep_fail = true;
+        break;
+      }
+      h_row = add_row(b, r.off);
+    }
+    if (g.m_da >= 0) {
+      m_row = add_row(1u, da_base[g.m_da] + g.m_off);
+    } else {
+      const ExtRow& r = m_ext_rows[gi];
+      const uint32_t b = read_binding(*r.a);
+      if (b > 23u) {
+        ep_fail = true;
+        break;
+      }
+      m_row = add_row(b, r.off);
+    }
+    std::array<uint32_t, 3> w_rows;
+    for (int wi = 0; wi < 3; ++wi) {
+      const uint32_t b = read_binding(*gate_w_rows[gi][wi].a);
+      if (b > 23u) {
+        ep_fail = true;
+        break;
+      }
+      w_rows[wi] = add_row(b, gate_w_rows[gi][wi].off);
+    }
+    if (ep_fail) {
+      break;
+    }
+    const uint32_t out_row = g.norm >= 0
+        ? add_row(1u, post_base[gi])
+        : add_row(write_binding(g.post), post_out_off[gi]);
+    const uint32_t out_row2 =
+        (g.norm >= 0 && g.post_ext)
+        ? add_row(write_binding(g.post), post_out_off[gi])
+        : 0xFFFFFFFFu;
+    gate_rows[gi] = {h_row, m_row, w_rows[0], w_rows[1], w_rows[2],
+                     out_row, out_row2};
+  }
+  for (size_t ni = 0; ni < plan.norms.size() && !ep_fail; ++ni) {
+    const auto& n = plan.norms[ni];
+    const uint32_t src_row =
+        add_row(1u, post_base[n.post]);
+    const uint32_t w_row =
+        n.has_w ? add_row(read_binding(*n.w), norm_w_rows[ni].off)
+                : 0xFFFFFFFFu;
+    const uint32_t o_row =
+        add_row(write_binding(n.node), norm_out_off[ni]);
+    if (read_slot.size() > 22 || write_slot.size() > 4) {
+      ep_fail = true;
+      break;
+    }
+    norm_rows[ni] = {src_row, w_row, o_row};
+  }
+  for (const ExtRow& r : da_in_rows) {
+    if (read_binding(*r.a) > 23u) {
+      ep_fail = true;
+    }
+  }
+  if (ep_fail || read_slot.size() > 22 || write_slot.size() > 4) {
+    return false;
+  }
+  // DA stage rows: blocks/partial/queries ride read bindings.
+  std::vector<std::array<uint32_t, 8>> da_rows(plan.das.size());
+  for (size_t s = 0; s < plan.das.size(); ++s) {
+    const auto& d = plan.das[s];
+    const uint32_t b_row =
+        add_row(read_binding(d.in[0]), da_in_rows[3 * s + 0].off);
+    const uint32_t p_row =
+        add_row(read_binding(d.in[1]), da_in_rows[3 * s + 1].off);
+    const uint32_t q_row =
+        add_row(read_binding(d.in[2]), da_in_rows[3 * s + 2].off);
+    da_rows[s] = {b_row, p_row, q_row, da_out_row0[s],
+                  static_cast<uint32_t>(d.q),
+                  static_cast<uint32_t>(d.k), 0u, 0u};
+  }
+  if (read_slot.size() > 22 || write_slot.size() > 4) {
+    return false;
+  }
+  // Descriptor blob.
+  const uint32_t NR = static_cast<uint32_t>(rows.size());
+  const uint32_t rbase = 16u;
+  const uint32_t dbase = rbase + 2u * NR;
+  const uint32_t gbase = dbase + 8u * static_cast<uint32_t>(plan.das.size());
+  const uint32_t nbase = gbase + 7u * G;
+  std::vector<uint32_t> desc(nbase + 3u * H, 0u);
+  desc[0] = 0x494C4550u;
+  desc[1] = D;
+  desc[2] = R;
+  desc[3] = G;
+  desc[4] = H;
+  desc[5] = static_cast<uint32_t>(plan.das.size());
+  desc[6] = NR;
+  desc[7] = std::bit_cast<uint32_t>(plan.scale);
+  desc[8] = std::bit_cast<uint32_t>(plan.eps);
+  desc[9] = 0u;
+  desc[10] = states_row;
+  for (uint32_t r = 0; r < NR; ++r) {
+    desc[rbase + 2u * r] = rows[r].first;
+    desc[rbase + 2u * r + 1u] = rows[r].second;
+  }
+  for (size_t s = 0; s < plan.das.size(); ++s) {
+    for (int f = 0; f < 8; ++f) {
+      desc[dbase + s * 8u + f] = da_rows[s][f];
+    }
+  }
+  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
+    for (int f = 0; f < 7; ++f) {
+      desc[gbase + gi * 7u + f] = gate_rows[gi][f];
+    }
+  }
+  for (size_t ni = 0; ni < plan.norms.size(); ++ni) {
+    for (int f = 0; f < 3; ++f) {
+      desc[nbase + ni * 3u + f] = norm_rows[ni][f];
+    }
+  }
+  // Descriptor keeper (binding 0) and the dispatch-local scratch
+  // (binding 1); both ride temporaries.
+  array meta(Shape{static_cast<int>(desc.size())}, uint32, nullptr, {});
+  array::Flags mflags;
+  mflags.contiguous = true;
+  mflags.row_contiguous = true;
+  mflags.col_contiguous = true;
+  meta.set_data(
+      allocator().malloc(meta.nbytes()), meta.size(), Strides{1}, mflags, 0);
+  std::memcpy(meta.buffer().raw_ptr(), desc.data(), meta.nbytes());
+  encoder.add_temporary(meta);
+  array scratch(
+      Shape{static_cast<int>(scratch_words)}, uint32, nullptr, {});
+  array::Flags sflags;
+  sflags.contiguous = true;
+  sflags.row_contiguous = true;
+  sflags.col_contiguous = true;
+  scratch.set_data(
+      allocator().malloc(scratch.nbytes()),
+      scratch.size(),
+      Strides{1},
+      sflags,
+      0);
+  encoder.add_temporary(scratch);
+  // Bind all 28 slots: 0 desc, 1 scratch, 2..23 reads, 24..27 writes;
+  // unused slots bind the descriptor keeper as a dummy.
+  std::vector<omarchy::ComputeBinding> bindings(28, binding(meta));
+  bindings[0] = binding(meta);
+  bindings[1] = binding(scratch);
+  auto fill_slot = [&](std::unordered_map<VkBuffer, uint32_t>& pool,
+                       const array& a) {
+    auto b = binding(a);
+    auto it = pool.find(b.buffer);
+    if (it == pool.end()) {
+      return;
+    }
+    bindings[it->second] = b;
+    encoder.add_temporary(a);
+  };
+  for (const auto& d : plan.das) {
+    for (const array& x : d.in) {
+      fill_slot(read_slot, x);
+    }
+  }
+  for (size_t gi = 0; gi < plan.gates.size(); ++gi) {
+    const auto& g = plan.gates[gi];
+    for (const array& x : g.w) {
+      fill_slot(read_slot, x);
+    }
+    if (g.h_da < 0) {
+      fill_slot(read_slot, *g.h_ext);
+    }
+    if (g.m_da < 0) {
+      fill_slot(read_slot, *g.m_ext);
+    }
+    if (g.post_ext) {
+      fill_slot(write_slot, g.post);
+    }
+  }
+  for (const auto& n : plan.norms) {
+    if (n.has_w) {
+      fill_slot(read_slot, *n.w);
+    }
+    fill_slot(write_slot, n.node);
+  }
+  omarchy::ComputeParams params;
+  params.count = 1u;
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingLayerEpilogueSg32,
+      bindings,
+      params,
+      1u,
+      1u,
+      1u);
+  fold.state = InklingEpilogueFold::State::done;
   return true;
 }
 
@@ -13665,6 +14864,32 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = fired ? InklingMgBatchFold::State::done
                        : InklingMgBatchFold::State::failed;
     return fired;
+  }
+  if (auto role = eager_state->inkling_epilogue_roles.find(node.id());
+      role != eager_state->inkling_epilogue_roles.end()) {
+    auto& fold = eager_state->inkling_epilogue_folds[role->second];
+    // Whichever member evals first fires the single dispatch; a
+    // dispatching marker stops a nested settle from re-entering, and a
+    // failed dispatch leaves every member on the ordinary path.
+    if (fold.state == InklingEpilogueFold::State::done) {
+      return true;
+    }
+    if (fold.state != InklingEpilogueFold::State::pending) {
+      return false;
+    }
+    fold.state = InklingEpilogueFold::State::dispatching;
+    const bool fired = dispatch_inkling_epilogue(node, fold, stream);
+    fold.state = fired ? InklingEpilogueFold::State::done
+                       : InklingEpilogueFold::State::failed;
+    return fired;
+  }
+  if (auto skip = eager_state->inkling_epilogue_skip_roles.find(node.id());
+      skip != eager_state->inkling_epilogue_skip_roles.end()) {
+    // A dead view: evaluated only when the fold already fired (its
+    // buffer never materializes) or — while pending or after a failed
+    // dispatch — produced ordinarily for the unfused path.
+    return eager_state->inkling_epilogue_folds[skip->second].state ==
+        InklingEpilogueFold::State::done;
   }
   if (auto skip = eager_state->prologue_norm_skip_roles.find(node.id());
       skip != nullptr) {

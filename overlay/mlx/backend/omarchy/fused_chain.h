@@ -500,8 +500,65 @@ struct InklingMgBatchPlan {
   std::array<std::shared_ptr<Primitive>, 3> post_prim;
   float eps{0.f};
 };
+// Inkling-2 layer epilogue: one contiguous decode tail
+//   [DepthAttention xP] -> [dead Slice/Squeeze views]
+//   -> [MessageGatePreDown -> MessageGatePost xG] -> [RmsNormCast xH]
+// collapses into ONE InklingLayerEpilogueSg32 dispatch fired at the
+// first member eval. Every operand rides the shader's descriptor row
+// table: gate h/msg rows that trace through the dead views to a
+// DepthAttention output live in the dispatch-local scratch region
+// (never a real buffer), states round-trip through scratch as packed
+// bf16 between the PreDown and Post phases, and rows consumed only
+// inside the dispatch stay scratch-only. The shader replays each solo
+// kernel's reduction order, so the fold is bit-identical.
+struct InklingEpiloguePlan {
+  struct DaStage {
+    DaStage(const array& node, std::array<array, 3> in, int q, int k)
+        : node(node), in(std::move(in)), q(q), k(k) {}
+    array node;
+    // {blocks, partial, queries} snapshots.
+    std::array<array, 3> in;
+    int q{0};
+    int k{0};
+  };
+  struct Gate {
+    Gate(const array& pre, const array& post, std::array<array, 3> w)
+        : pre(pre), post(post), w(std::move(w)) {}
+    array pre, post;
+    // {down_w, wf, wm} weight snapshots.
+    std::array<array, 3> w;
+    // Row source for h/msg: da index + element offset into that stage's
+    // output when da >= 0, else ext is the settle-and-bind row array.
+    int h_da{-1}, m_da{-1};
+    uint32_t h_off{0}, m_off{0};
+    std::optional<array> h_ext, m_ext;
+    // Index into norms feeding on this gate's post, or -1.
+    int norm{-1};
+    // Post out needs its real buffer too (consumed outside the fold).
+    bool post_ext{false};
+  };
+  struct Norm {
+    Norm(const array& node, int post) : node(node), post(post) {}
+    array node;
+    std::optional<array> w;
+    bool has_w{false};
+    // Gate index whose post feeds src (scratch row), or -1 for an
+    // external src row.
+    int post{-1};
+    float eps{0.f};
+  };
+  std::vector<DaStage> das;
+  std::vector<Gate> gates;
+  std::vector<Norm> norms;
+  // Dead Slice/Squeeze view members claimed by the fold.
+  std::vector<array> skips;
+  float eps{0.f};
+  float scale{0.f};
+  uint32_t dim{0};
+};
 bool sdpa_outgate_enabled(const CapabilityReport& caps);
 bool inkling_mg_batch_enabled(const CapabilityReport& caps);
+bool inkling_epilogue_enabled(const CapabilityReport& caps);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
 bool sdpa_transpose_enabled(const CapabilityReport& caps);
