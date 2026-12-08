@@ -2363,6 +2363,18 @@ inline uint32_t sdpa_online_max_keys(
     if (head_dim == 256) return 767u;
     return 0u;
   }
+  // BMG (Intel Arc Pro B60, ANV/xe): Qwen3-4B 4-bit decode A/B
+  // (receipts/2026-12-08-b60-sdpa-online): online replaces the
+  // SdpaDecodeNativeBF16Hd128 route below 512 keys (-47% decode GPU
+  // busy at ctx~400) and beats Split-K in the 512..3071 band
+  // (-10.0% at ctx~2000, -1.2% at ctx~3000); parity at ~4000 and
+  // loss at 8000 cap the entry at the measured boundary 3071.
+  // Numerics: not bit-exact vs split - max|dlogit| 1.41, mean KL
+  // 3.05e-4, 0/325 argmax flips on the 5-prompt probe; one borderline
+  // greedy flip observed at ctx~2000 over 128 tokens.
+  if (device_name.find("BMG") != std::string::npos) {
+    return head_dim == 128 ? 3071u : 0u;
+  }
   return 0u;
 }
 
