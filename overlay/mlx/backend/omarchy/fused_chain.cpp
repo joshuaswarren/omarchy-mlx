@@ -14066,6 +14066,8 @@ bool dispatch_inkling_epilogue(
     array& node,
     InklingEpilogueFold& fold,
     const Stream& stream) {
+  const bool ep_disp_trace =
+      std::getenv("MLX_OMARCHY_EPILOGUE_SCAN") != nullptr;
   auto& encoder = get_command_encoder(stream);
   const auto& caps = encoder.device().capabilities();
   const auto& hw = encoder.device().hardware_capabilities();
