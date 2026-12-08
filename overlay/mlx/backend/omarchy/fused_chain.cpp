@@ -7983,6 +7983,24 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (tape_pos[tail.id()] >= sdpa_pos) {
         continue;
       }
+      // The gate must exist before the sdpa dispatches: evaluated before
+      // this eval or earlier in the tape. A Slice gate (the Inkling
+      // packed q/r/gate/sink row) qualifies by its input, wherever the
+      // view itself sits: resolve_sdpa_outgate materializes it.
+      auto runs_before_sdpa = [&](const array& a) {
+        auto pos = tape_pos.find(a.id());
+        return pos == tape_pos.end() || pos->second > sdpa_pos;
+      };
+      auto gate_ready = [&](const array& a) {
+        if (runs_before_sdpa(a)) {
+          return true;
+        }
+        const array* view = lookup(a);
+        return view != nullptr && is_op(view, typeid(Slice)) &&
+            view->inputs().size() == 1 &&
+            view->primitive().stream() == tail.primitive().stream() &&
+            runs_before_sdpa(view->inputs()[0]);
+      };
       const array* gate_node = lookup(gate_flat);
       const array* skip_gate_reshape = nullptr;
       std::optional<array> gate_src;
@@ -7991,16 +8009,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           gate_node->inputs().size() == 1 &&
           gate_node->primitive().stream() == tail.primitive().stream()) {
         const array& gsrc = gate_node->inputs()[0];
-        auto gsrc_pos = tape_pos.find(gsrc.id());
-        if (gsrc.dtype() == bfloat16 &&
-            (gsrc_pos == tape_pos.end() || gsrc_pos->second > sdpa_pos)) {
+        if (gsrc.dtype() == bfloat16 && gate_ready(gsrc)) {
           gate_src = gsrc;
           skip_gate_reshape = gate_node;
         }
       }
       if (!gate_src.has_value()) {
-        auto gf_pos = tape_pos.find(gate_flat.id());
-        if (gf_pos == tape_pos.end() || gf_pos->second > sdpa_pos) {
+        if (gate_ready(gate_flat)) {
           gate_src = gate_flat;
         } else {
           continue;
