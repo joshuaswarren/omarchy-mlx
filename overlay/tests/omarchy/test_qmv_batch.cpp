@@ -651,12 +651,13 @@ TEST_CASE("four-column batch GEMV takes 2-3 rows (default on G13C, MLX_OMARCHY_Q
   if (!have_gpu()) return;
   Stream s = gpu_stream();
   const auto& caps = omarchy::device(s.device.index).capabilities();
-  const bool sg32_ok =
-      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+  // The same subgroup_ready gate both dispatch routes take before the R4 selector.
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
-  if (!sg32_ok || caps.max_compute_work_group_invocations < 128u ||
-      caps.max_compute_work_group_size[0] < 128u) {
-    std::cout << "Skipping: device cannot launch 128-lane subgroup-32 workgroups\n";
+  if (!subgroup_ready) {
+    std::cout << "Skipping: device does not run the 32-lane subgroup GEMV kernels\n";
     return;
   }
   const omarchy::ComputeKernel want[2] = {

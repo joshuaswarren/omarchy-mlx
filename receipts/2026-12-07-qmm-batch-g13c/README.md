@@ -18,6 +18,76 @@ The experiment builds (commits 3dee92c and 2c6e6bb) are on branch
 `wFK/qmm-batch-p2`. What shipped is the 2-3 row R4S4 build, the default on
 G13C (`MLX_OMARCHY_QMV_BATCH_R4`).
 
+## Run identity
+
+- Host: 16-inch M1 Max MacBook Pro (`apple,j316c`, `apple,t6001`). Vulkan device
+  `Apple M1 Max (G13C C0)`, Borealis driver, Vulkan 1.4.363.
+- Kernel: `Linux 7.3.0-2-20261110.1-lab-ARCH #2 SMP PREEMPT_DYNAMIC Thu Nov 12 03:29:12 UTC 2026 aarch64`.
+- Firmware: OS firmware 13.5, `iBoot-8422.141.2`, m1n1 `1.0.0b18-g3f0fcc9d`.
+- Each run held the GPU as one lab scheduler job, with `VK_ICD_FILENAMES` set to the
+  Borealis ICD. The four-column job recorded no other GPU use and no GPU timeouts.
+  During the quad-outer job another inference process used the GPU (the scheduler
+  counted about 127 M GPU cycles); its arms alternate inside the run, so they shared
+  that load. Each A/B compares its arms inside one run, on one driver build and one
+  wheel. `vulkan-aurora` changed between runs (the pacman log upgrades it at
+  2026-12-07T23:16:03Z):
+
+| Run | Wheel | Harness | Vulkan driver (`vulkan-aurora`) |
+|---|---|---|---|
+| Baseline, x stage | `0.32.4.dev202612072043+0eb8e3ca4ab` | `cc168610`, `8d0515fc` | `1:26.3.0_devel.20261201.234660.a47a8a6766b-1` |
+| Quad-outer | `0.32.4.dev202612072315+3dee92ca` | `b2099a95` | `1:26.3.0_devel.20261207.236187.ea19aab59df4-3` |
+| Four columns | `0.32.4.dev202612072345+2c6e6bb6` | `2c6e6bb` | `1:26.3.0_devel.20261207.236187.ea19aab59df4-3` |
+
+Commands, run from this directory. The `MLX_OMARCHY_QMV_BATCH_QO` arms exist only in
+the experiment builds:
+
+```
+# Four columns (the default-enabling A/B)
+python3 -u qmm_batch_bench.py --rounds 12 --ms 1,2,3,4,5,6,7,8 \
+  --ab MLX_OMARCHY_QMV_BATCH_QO=r4s4 --ab MLX_OMARCHY_QMV_BATCH_QO=r4s8
+# Quad-outer
+python3 -u qmm_batch_bench.py --rounds 9 --ms 1,2,3,4,5,6,7,8 --ab MLX_OMARCHY_QMV_BATCH_QO=1
+# Register use and threads per route
+MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaderdb python3 -u shaderdb_probe.py 2 3 4 5 6 7 8
+```
+
+The baseline and x-stage logs were not kept; those tables name their wheel and
+harness commits.
+
+## Test battery
+
+The doctest suites that run 2-3 row 4-bit QuantizedMatmul, the 16-profile capability
+simulation matrix and the Vulkan device reopen check ran on the 16-inch M1 Max on
+2026-12-08 (02:08-02:20Z), built from this PR's tree, `vulkan-aurora`
+`1:26.3.0_devel.20261207.236187.ea19aab59df4-3`, one lab scheduler job each. The same
+binaries then ran every failing suite and profile again with
+`MLX_OMARCHY_QMV_BATCH_R4=0`:
+
+| Suite | Route on (default) | Route off, same binaries |
+|---|---|---|
+| `omarchy_primitive_tests` | 117 of 117 pass | - |
+| `omarchy_qmv_batch_tests` (holds the 2-3 row route case) | 8 of 10 pass | the same 2 cases fail |
+| `omarchy_qmm_geometry_tests` | `2x16kcont k768` differs from `2x4` (10 values, max 19 ULP) | the same failure |
+| `omarchy_fused_chain_tests` | 96 of 104 pass | the same 8 cases fail |
+| `omarchy_matmul_family_tests` | 116 of 120 pass | the same 4 cases fail |
+| `omarchy_capability_sim_tests`, 16 profiles | 8 profiles pass all 23 cases; 8 fail 1-2 | see below |
+| `omarchy_runtime_tests` reopen | the device reopens in a fresh process | - |
+
+No case fails only with the route on. In the four suites, the full runs with the route
+off fail exactly the same cases; some of them pass when they run alone with either
+setting, so they fail only inside their suite. In the capability matrix, `bf16 q4 g64
+prefill routes per the profile` (nvidia-c16-coopmat) and the two `apple norm width`
+cases (no-16bit-storage) fail with the route off too. `split-p2 dynamic fold matches the
+composed route per profile` changes result between runs with either setting: it failed
+with the route on in 7 profiles; with the route off it failed in 6 of them (4 alone, 2
+inside the suite), and it passed alone with the route on in 3 of them, among them
+m1-honeykrisp-fork, the one profile where it passed with the route off. The shader
+changes outside the `QMM_BATCH_R4` guards are two `#error` checks, so the other
+`qmm_vec.comp` builds compile as before. Harnesses: `qmv-tests-3.sh` (route on, each
+failing case rerun alone with the route off) and `qmv-tests-4.sh` (route off over the
+failing suites and profiles, the cases that passed alone rerun alone with the route on);
+per-case logs stay with the lab run.
+
 ## Routes
 
 2-D `(M, K)` x takes the small-T block path. One dispatch per call:

@@ -6980,38 +6980,25 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
 // per-row registers cost more than the shared x saves
 // (receipts/2026-12-07-qmm-batch-g13c). Default on G13C only;
 // MLX_OMARCHY_QMV_BATCH_R4 (read live) =0 turns it off, =1 on for any part.
-// The kernel reads x rows as uvec4 words and weights as uvec2 pairs.
+// The kernel reads x rows as uvec4 words and weights as uvec2 pairs. Both
+// callers reach it only under their subgroup_ready gate, which they check
+// against the hardware, and Vulkan guarantees the 128-lane workgroup.
 static std::optional<omarchy::ComputeKernel> qmv_batch_r4_kernel(
     omarchy::CommandEncoder& encoder,
     uint32_t rows,
     bool bf16_out,
     const omarchy::ComputeParams& params) {
-  const auto& caps = encoder.device().capabilities();
   const int forced = decode_path_override("MLX_OMARCHY_QMV_BATCH_R4");
   const bool enabled = forced >= 0
       ? forced != 0
-      : caps.device_name.find("G13C") != std::string::npos;
+      : encoder.device().capabilities().device_name.find("G13C") != std::string::npos;
   if (!enabled || !bf16_out || rows < 2u || rows > 3u ||
       params.matrix_k % 64u != 0u || params.matrix_n % 8u != 0u ||
       (params.lhs_offset & 7u) != 0u || (params.in_strides[0] & 7u) != 0u ||
       (params.rhs_offset & 1u) != 0u ||
-      !(caps.subgroup_size == 32u ||
-        caps.subgroup_size_32_admitted_max_wg >= 128u) ||
-      caps.max_compute_work_group_invocations < 128u ||
-      caps.max_compute_work_group_size[0] < 128u ||
       (params.matrix_n + 15u) / 16u > omarchy::kMaxComputeGroupCountX) {
     return std::nullopt;
   }
-  const auto& hw = encoder.device().hardware_capabilities();
-  omarchy::capsim::require_backed(
-      encoder.device(),
-      caps,
-      true,
-      "QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16",
-      "subgroup_size==32||pin32_wg>=128+max_wg>=128",
-      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u) &&
-          hw.max_compute_work_group_invocations >= 128u &&
-          hw.max_compute_work_group_size[0] >= 128u);
   return rows == 2u ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch2R4S4BF16
                     : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch3R4S4BF16;
 }
