@@ -43,17 +43,20 @@ def run(venv):
     return subprocess.run([sys.executable, str(PATCHER), str(venv)], capture_output=True, text=True, check=False)
 
 
-def test_patches_once_and_keeps_prefill_compiled(tmp_path):
+NEXT_COND = "if (_EAGER_SWIGLU and rows <= _EAGER_SWIGLU_ROWS) or prefill_fold:"
+
+
+def test_patches_once(tmp_path):
     venv, target = make_venv(tmp_path, STUB)
     first = run(venv)
     assert first.returncode == 0 and "patched:" in first.stdout
     text = target.read_text()
     assert '_EAGER_SWIGLU = os.environ.get("MLX_OMARCHY_EAGER_SWIGLU", "1") != "0"' in text
     assert 'os.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1")' in text
-    # Single-token rows stay the default; multi-token rows need the env opt-in.
-    assert "if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:" in text
+    # Single-token rows stay the default; multi-token decode rows need the env opt-in.
+    assert NEXT_COND in text
     assert "gate * mx.sigmoid(gate) * self.up_proj(x)" in text
-    # Prefill keeps the compiled swiglu, unchanged.
+    # Rows outside both gates keep the compiled swiglu, unchanged.
     assert text.count("return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))") == 1
     py_compile.compile(str(target), doraise=True)
     before = text
@@ -231,7 +234,7 @@ def test_next_upgrades_row1_gate(tmp_path):
     result = run(venv)
     assert result.returncode == 0 and "repatched" in result.stdout
     text = target.read_text()
-    assert "if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:" in text
+    assert NEXT_COND in text
     assert '_EAGER_SWIGLU_ROWS = min(8, max(1, int(os.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1"))))' in text
     py_compile.compile(str(target), doraise=True)
 
@@ -248,9 +251,88 @@ def test_next_upgrades_row8_gate(tmp_path):
     result = run(venv)
     assert result.returncode == 0 and "repatched" in result.stdout
     text = target.read_text()
-    assert "if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:" in text
+    assert NEXT_COND in text
     assert "x.shape[-2] <= 8" not in text
     assert '_EAGER_SWIGLU_ROWS = min(8, max(1, int(os.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1"))))' in text
     py_compile.compile(str(target), doraise=True)
     again = run(venv)
     assert again.returncode == 0 and "already patched" in again.stdout
+
+
+def test_next_upgrades_rows_gate(tmp_path):
+    rows_block = """    def __call__(self, x) -> mx.array:
+        # mlx-omarchy: single-token rows write silu(gate) * up as raw ops so the
+        # backend can fold it into the gate/up GEMV dispatch (the compiled
+        # swiglu is one opaque node the fold cannot match). Same operands and
+        # rounding as swiglu(); wider rows keep the compiled function.
+        # Kill switch: MLX_OMARCHY_EAGER_SWIGLU=0. Multi-token decode rows
+        # opt in with MLX_OMARCHY_EAGER_SWIGLU_ROWS=N (1..8).
+        if _EAGER_SWIGLU and x.shape[-2] <= _EAGER_SWIGLU_ROWS:
+            gate = self.gate_proj(x)
+            return self.down_proj(gate * mx.sigmoid(gate) * self.up_proj(x))
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+"""
+    flags = ('_EAGER_SWIGLU = os.environ.get("MLX_OMARCHY_EAGER_SWIGLU", "1") != "0"\n'
+             '_EAGER_SWIGLU_ROWS = min(8, max(1, int(os.environ.get("MLX_OMARCHY_EAGER_SWIGLU_ROWS", "1"))))\n\n\n')
+    anchor = "class Qwen3NextMLP(nn.Module):\n"
+    old = "    def __call__(self, x) -> mx.array:\n        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))\n"
+    venv, target = make_venv(tmp_path, STUB.replace(old, rows_block).replace(anchor, flags + anchor))
+    result = run(venv)
+    assert result.returncode == 0 and "repatched" in result.stdout
+    text = target.read_text()
+    assert NEXT_COND in text and rows_block not in text
+    py_compile.compile(str(target), doraise=True)
+    again = run(venv)
+    assert again.returncode == 0 and "already patched" in again.stdout
+
+
+def test_next_prefill_routes(tmp_path, monkeypatch):
+    """The patched Qwen3NextMLP.__call__ takes the raw ops exactly where the SG8 tile folds."""
+    import ast
+    import os
+    from types import SimpleNamespace
+    from unittest import mock
+
+    venv, target = make_venv(tmp_path, STUB)
+    assert run(venv).returncode == 0
+    tree = ast.parse(target.read_text())
+    mlp = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    call = next(node for node in mlp.body if isinstance(node, ast.FunctionDef) and node.name == "__call__")
+    routes = []
+    device = {}
+    namespace = {
+        "mx": SimpleNamespace(array=object, sigmoid=lambda value: routes.append("eager") or value,
+                              device_info=lambda: dict(device)),
+        "swiglu": lambda gate, up: routes.append("compiled") or gate,
+        "os": os, "_EAGER_SWIGLU": True, "_EAGER_SWIGLU_ROWS": 1,
+    }
+    # exec, not types.FunctionType: on Python 3.14 a FunctionType built from an annotated def raises in __annotate__.
+    exec(compile(ast.Module(body=[call], type_ignores=[]), "qwen3_next.py", "exec"), namespace)
+    route = namespace["__call__"]
+
+    def mlp_with(weight_shape, bits=4):
+        def proj():
+            return mock.Mock(return_value=2, bits=bits, group_size=64, weight=SimpleNamespace(shape=weight_shape))
+        return SimpleNamespace(gate_proj=proj(), up_proj=proj(), down_proj=lambda value: value)
+
+    m1, m2_max = "Apple M1 (G13G B1)", "Apple M2 Max (G14C B1)"
+    cases = (  # flag, device, x shape, weight shape, bits, route
+        (None, m1, (1, 2047, 2048), (6144, 256), 4, "eager"),
+        (None, m1, (1, 1, 2048), (6144, 256), 4, "eager"),
+        (None, m1, (1, 8, 2048), (6144, 256), 4, "compiled"),
+        ("0", m1, (1, 2047, 2048), (6144, 256), 4, "compiled"),
+        (None, m1, (1, 2047, 2048), (6144, 256), 8, "compiled"),
+        (None, m2_max, (1, 2048, 2048), (6144, 256), 4, "compiled"),
+        (None, m2_max, (1, 2048, 2560), (9728, 320), 4, "eager"),
+        ("1", m2_max, (1, 2047, 2048), (6144, 256), 4, "eager"),
+        ("1", "Apple M1 Max (G13C C0)", (1, 2047, 2048), (6144, 256), 4, "compiled"),
+    )
+    for flag, name, shape, weight_shape, bits, want in cases:
+        if flag is None:
+            monkeypatch.delenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", raising=False)
+        else:
+            monkeypatch.setenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", flag)
+        device["device_name"] = name
+        routes.clear()
+        route(mlp_with(weight_shape, bits), SimpleNamespace(shape=shape, ndim=len(shape)))
+        assert routes == [want], (flag, name, shape, weight_shape, bits)
