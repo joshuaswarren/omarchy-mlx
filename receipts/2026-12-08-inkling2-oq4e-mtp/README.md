@@ -48,7 +48,19 @@ runtime keys: 1090
 inverse keys: 1559
 missing: []  extra: []  mismatched: []
 ROUNDTRIP-OK 1559 tensors
+NVFP4/AFFINE-SUFFIX-OK: global_scale and biases both carried
 ```
+
+The last line is a synthetic-layer pass over `_sanitize_runtime`: the
+4bit weights only exercise `weight`/`scales`/`biases`, so a fabricated
+`model.layers.N` dict asserts oQ4e's nvfp4 `w{13,2}.global_scale`
+(layers 0-19, no `biases`) and affine-g64 `w{13,2}.biases`
+(layers 20-23, no `global_scale`) both land on
+`gate_up_proj`/`down_proj` unchanged.
+
+The same `checkpoint.py` ships in both patch series: `patches/` for
+mlx-lm 0.31.3 and `patches/mlx-lm-0.32/` for the 0.32 line oMLX pins;
+the two hunks produce byte-identical files.
 
 `checkpoint.sanitize` on the same 4bit dict returns every tensor
 unchanged (no renamed keys, no value changes), so the original and

@@ -68,3 +68,67 @@ print("runtime keys:", len(rt), "inverse keys:", len(inv))
 print("missing:", missing[:8], "extra:", extra[:8], "bad:", bad[:8])
 assert not missing and not extra and not bad
 print("ROUNDTRIP-OK", len(weights), "tensors")
+
+# The 4bit weights only exercise weight/scales/biases. oQ4e's nvfp4 layers
+# (0-19) carry experts.w{13,2}.global_scale instead of biases, and its
+# affine-g64 layers (20-23) carry biases with no global_scale; assert both
+# suffixes survive the w13/w2 -> gate_up_proj/down_proj rename.
+h = model.args.text.hidden_size
+ks = model.args.text.sconv_kernel_size
+
+
+def _runtime_layer_dict(biases=False):
+    attn = model.model.language_model.layers[0].self_attn
+    rows = sum(
+        getattr(attn, n).weight.shape[0]
+        for n in ("q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj")
+    )
+    expert = {"weight": (rows, 8), "scales": (rows, 1)}
+    expert["biases" if biases else "global_scale"] = (rows, 1)
+    return {
+        "attn.in_proj.weight": mx.zeros((rows, h)),
+        "attn.k_conv": mx.zeros((attn.k_proj.weight.shape[0], ks)),
+        "attn.v_conv": mx.zeros((attn.v_proj.weight.shape[0], ks)),
+        "attn_norm.weight": mx.zeros((h,)),
+        "attn.o_proj.weight": mx.zeros((h, h)),
+        "attn.q_scale": mx.zeros(()),
+        "attn.r_scale": mx.zeros(()),
+        "attn.rel_proj": mx.zeros((4,)),
+        "attn_conv": mx.zeros((h, ks)),
+        "mlp_conv": mx.zeros((h, ks)),
+        "mlp_norm.weight": mx.zeros((h,)),
+        "mlp.router_weight": mx.zeros((4,)),
+        "mlp.router_bias": mx.zeros((4,)),
+        **{
+            f"mlp.experts.{src}.{suffix}": mx.zeros(shape)
+            for src in ("w13", "w2")
+            for suffix, shape in expert.items()
+        },
+    }
+
+
+synthetic = {}
+for layer, extra in ((0, False), (20, True)):
+    for k, v in _runtime_layer_dict(biases=extra).items():
+        synthetic[f"model.layers.{layer}.{k}"] = v
+san = checkpoint.sanitize(model, synthetic)
+pre0 = "model.language_model.layers.0."
+pre20 = "model.language_model.layers.20."
+gs = synthetic["model.layers.0.mlp.experts.w13.global_scale"]
+assert mx.array_equal(san[pre0 + "mlp.experts.gate_up_proj.global_scale"], gs)
+assert mx.array_equal(
+    san[pre0 + "mlp.experts.down_proj.global_scale"],
+    synthetic["model.layers.0.mlp.experts.w2.global_scale"],
+)
+assert mx.array_equal(
+    san[pre20 + "mlp.experts.gate_up_proj.biases"],
+    synthetic["model.layers.20.mlp.experts.w13.biases"],
+)
+assert mx.array_equal(
+    san[pre20 + "mlp.experts.down_proj.biases"],
+    synthetic["model.layers.20.mlp.experts.w2.biases"],
+)
+assert "biases" not in {
+    k.rsplit(".", 1)[-1] for k in san if k.startswith(pre0 + "mlp.experts")
+}
+print("NVFP4/AFFINE-SUFFIX-OK: global_scale and biases both carried")
