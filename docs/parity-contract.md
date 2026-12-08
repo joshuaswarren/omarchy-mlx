@@ -255,3 +255,15 @@ Run stability separately from timing, once per model/length cell. Keep the model
 An acceptance record contains the manifest digest, exact commands, start/end times, exit statuses, per-case results, raw output/state paths and byte digests. It also contains traces, kernel/driver diagnostics before and after, thermal/load logs, exclusions, fresh-process device reopen result, and the decision for each gate. Preserve failing and null results alongside successful results.
 
 Physical-device qualification requires physical-device execution records for every required route. Update compatibility status only when the linked record covers every named gate. Keep each candidate's hardware acceptance record separate from the other candidates' records.
+
+## 8. Fused-kernel parity gate
+
+`overlay/tests/omarchy/fused_parity.json` names every fused `ComputeKernel` (the enum names that match its `fused_kernel_pattern`) and the doctest cases that compare each one against its unfused or composed reference. `scripts/ci/fused_parity_gate.py` enforces it.
+
+- A fused kernel is exact: bitwise equal to its reference. A kernel may carry a tolerance only when it changes the floating-point reduction order on purpose. Its `tolerances` entry states the bound, the reduction-order reason and an existing token-parity receipt.
+- A new fused kernel lands with a gate. The `unverified` list holds the kernels that had no differential case when the gate started. It only shrinks: `unverified_cap` equals its length, so adding a name means raising the cap in the diff.
+- `check` runs on every backend PR in seconds and needs no GPU.
+- `run` runs every gate case on lavapipe on every backend PR, within 60 s. The case suites, rerun on the lab Macs, stay the full shape sweep.
+- Lavapipe runs with `LP_NATIVE_VECTOR_WIDTH=1024`, so it reports 32-lane subgroups. At its default width of 8 lanes, the Apple kernels decline. A fused-versus-unfused case then compares the unfused path with itself and passes without testing the fused kernel.
+- Lavapipe gets a 32-lane subgroup sum wrong at that width. On Mesa 22.3.6 and on the CI runner's Mesa 25.2.8, a 32-lane sum of 1..32 returns 392, not 528. Kernels that reduce across a 32-lane subgroup therefore stay on the `unverified` list. Examples are the online-softmax SDPA family and the subgroup Add+RMSNorm kernels. They leave the list when a device with correct 32-lane reductions runs their cases. A gated case whose fused kernel and reference both reduce across 32 lanes still proves that the two agree, not that either is right.
+- A case passes only when it ran exactly one test case with assertions and skipped nothing. Its `MLX_OMARCHY_STEP_TIMELINE` must also show a dispatch of every kernel the gate credits it with.
