@@ -13228,7 +13228,13 @@ bool dispatch_inkling_mg_batch(
             }
           }
         }
-        if (n.data_shared_ptr() == nullptr) {
+        // A fired SDPA out-gate wrote its tail and leaves the SDPA output
+        // unmaterialized by design: a retry would dispatch the plain
+        // kernel a second time.
+        const auto og = es.sdpa_outgate_plans.find(n.id());
+        const bool outgate_fired = og != es.sdpa_outgate_plans.end() &&
+            es.sdpa_outgate_folds[og->second].fired;
+        if (n.data_shared_ptr() == nullptr && !outgate_fired) {
           pending.push_back(std::move(n));
           continue;
         }
