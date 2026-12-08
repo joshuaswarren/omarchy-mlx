@@ -471,6 +471,25 @@ inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
   return 0u;
 }
 
+// Smallest M the 128-row SG8 tile takes; 256 is the shipped value. On the
+// 13-inch M1 (G13G) it takes 128 <= M < 256 too, except where M is a whole
+// number of 64-row tiles (the exact 64-row FullM grid wins there): the Q4
+// GEMM at M 129-255 runs 10-34% faster and M 192 16% slower with the 128-row
+// tile, outputs bit-identical (receipts/2026-12-08-g13g-rows128-short-m.md).
+// MLX_OMARCHY_QMM_ROWS128_MIN_M (at least 128: a smaller M has no whole row
+// tile) overrides on every part.
+inline uint32_t qmm_rows128_min_m(
+    const std::string& device_name,
+    uint32_t matrix_m) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_ROWS128_MIN_M")) {
+    return std::max(128u, static_cast<uint32_t>(std::strtoul(env, nullptr, 10)));
+  }
+  if (device_name.find("G13G") != std::string::npos && matrix_m % 64u != 0u) {
+    return 128u;
+  }
+  return 256u;
+}
+
 inline uint32_t coopmat_tile_rows(
     uint32_t matrix_m,
     uint32_t n_groups,
@@ -483,11 +502,13 @@ inline uint32_t coopmat_tile_rows(
   const std::string& device_name = caps.device_name;
   uint32_t cores = apple_gpu_cores(device_name);
   uint32_t per_core = coopmat_workgroups_per_core();
-  // 128-row SG8 K=64 (256 threads/WG): take it when M >= 256 and the
-  // 128-row grid provides at least 4 workgroups per core (1024 threads/core).
-  // The prefer-64 gate skips it entirely below the measured crossover.
+  // 128-row SG8 K=64 (256 threads/WG): take it when M reaches
+  // qmm_rows128_min_m and the 128-row grid provides at least 4 workgroups
+  // per core (1024 threads/core). The prefer-64 gate skips it entirely
+  // below the measured crossover.
   if (allow_rows64 && allow_rows128 &&
-      qmm_coopmat_rows128_requested(caps) && matrix_m >= 256u &&
+      qmm_coopmat_rows128_requested(caps) &&
+      matrix_m >= qmm_rows128_min_m(device_name, matrix_m) &&
       matrix_m >= qmm_coopmat_pref64_m(device_name)) {
     uint32_t m_groups_128 = (matrix_m + 127u) / 128u;
     uint32_t sg8_per_core = per_core == 0u ? 0u : std::min(per_core, 4u);

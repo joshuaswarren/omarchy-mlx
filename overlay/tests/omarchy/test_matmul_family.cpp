@@ -882,6 +882,17 @@ TEST_CASE("the 64-row coopmat prefill tile is a q4-g64 FullN route only") {
         32u);
   CHECK(coopmat_tile_rows(
             128u, 16u, named_caps(g13g), qmm_prefill_allow_rows64(true, true)) == 32u);
+  // G13G takes the 128-row tile from M 129 (ShiftM) below 256, but keeps
+  // the exact 64-row grid where M is a whole number of 64-row tiles.
+  CHECK(coopmat_tile_rows(
+            200u, n_groups, named_caps(g13g), qmm_prefill_allow_rows64(true, true)) ==
+        128u);
+  CHECK(coopmat_tile_rows(
+            192u, n_groups, named_caps(g13g), qmm_prefill_allow_rows64(true, true)) ==
+        64u);
+  CHECK(coopmat_tile_rows(
+            200u, n_groups, named_caps("Apple M2 Max (G14C B1)"),
+            qmm_prefill_allow_rows64(true, true)) != 128u);
   CHECK(coopmat_tile_rows(
             128u, n_groups, named_caps("Apple M2 Max (G14C B1)"), true) == 32u);
   // G13C (32 cores): 2 m-groups x 64 n-groups meets the SG4 floor
