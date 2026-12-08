@@ -349,7 +349,7 @@ inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {
 // 9728 that is ~20 MB and the streamed A panel thrashes, costing the
 // down-projection ~25% vs its siblings. GM=1 confines a wave to ~1.6
 // bands. Bit-identical per-output ascending-k chain. On by default at
-// matrix_k >= 8192 on G13C and G13G (13-inch M1: Qwen3-4B prefill +8% at
+// matrix_k >= 8192 on G13C and G13G (13-inch M1: Qwen3-4B prefill +6.5% at
 // 2048 tokens, receipts/2026-12-08-g13g-qmm-n1.json); shallower K and
 // other parts keep GM=4.
 // MLX_OMARCHY_QMM_N1=1/0 overrides. Pure.
