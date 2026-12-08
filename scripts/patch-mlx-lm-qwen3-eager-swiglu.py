@@ -44,7 +44,7 @@ OLD = """    def __call__(self, x) -> mx.array:
 NEW = """    def __call__(self, x) -> mx.array:
         rows = x.shape[-2]
         prefill_fold = (
-            rows >= 1024 and x.shape[-1] == 2560
+            rows >= 128 and x.shape[-1] == 2560
             and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
             and self.gate_proj.weight.shape == (9728, 320)
             and self.up_proj.weight.shape == (9728, 320)

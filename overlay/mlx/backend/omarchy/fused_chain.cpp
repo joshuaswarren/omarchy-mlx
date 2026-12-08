@@ -6617,7 +6617,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array& x = gate->inputs()[0];
         if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
             !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) ||
-            x.shape(-1) != kSg8SwigluK || x.shape(-2) < 1024 ||
+            x.shape(-1) != kSg8SwigluK || x.shape(-2) < static_cast<int>(kSg8SwigluTileRows) ||
             plan.out.size() > std::numeric_limits<uint32_t>::max()) {
           continue;
         }
