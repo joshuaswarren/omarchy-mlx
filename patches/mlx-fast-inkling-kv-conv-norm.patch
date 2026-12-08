@@ -44,7 +44,7 @@
  bool InklingPostAttnConvNorm::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const InklingPostAttnConvNorm&>(other);
    return p.inv_scale_ == inv_scale_ && p.eps_ == eps_ && p.add_res_ == add_res_;
-@@ -4113,6 +4118,55 @@
+@@ -4113,6 +4118,63 @@
        {q, q_scale, k, v, r, r_scale});
  }
  
@@ -69,13 +69,21 @@
 +    return std::vector<array>{n[0], n[1], n[2], n[3], kc[1], vc[1]};
 +  };
 +  std::vector<array> inputs{q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight, v_state, v_weight};
-+  if (k_raw.ndim() != 4 || v_raw.shape() != k_raw.shape()) {
-+    throw std::invalid_argument("[fast::inkling_qkvr_conv_norm] k_raw and v_raw must be [B, L, Hkv, D]");
++  // An empty head count or head width is refused: the fused kernel would
++  // leave the K/V outputs and the new conv states unwritten.
++  for (const array* a : {&q, &k_raw, &v_raw, &r}) {
++    if (a->ndim() != 4 || a->shape(2) == 0 || a->shape(3) == 0) {
++      throw std::invalid_argument(
++          "[fast::inkling_qkvr_conv_norm] q, k_raw, v_raw and r must be [B, L, H, D] with H > 0 and D > 0");
++    }
++  }
++  if (v_raw.shape() != k_raw.shape()) {
++    throw std::invalid_argument("[fast::inkling_qkvr_conv_norm] k_raw and v_raw must have the same shape");
 +  }
 +  // The fused kernel covers one decode token with a 4-tap conv; everything
 +  // else composes the unfused ops.
 +  const int C = k_raw.shape(2) * k_raw.shape(3);
-+  bool fused = !InklingQkvrConvNorm::use_fallback(s) && q.ndim() == 4 && r.ndim() == 4 &&
++  bool fused = !InklingQkvrConvNorm::use_fallback(s) &&
 +      q.shape(0) == 1 && q.shape(1) == 1 && k_raw.shape(0) == 1 && k_raw.shape(1) == 1 &&
 +      r.shape(0) == 1 && r.shape(1) == 1 && q.shape(2) == r.shape(2) &&
 +      q.shape(3) == k_raw.shape(3) && q.shape(3) % 4 == 0 && q.shape(3) <= 256 &&

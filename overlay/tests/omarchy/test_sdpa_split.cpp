@@ -2102,6 +2102,30 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       CHECK(dc == (raw_off == 0 ? 1u : 3u));
     }
   }
+
+  // 19. inkling_qkvr_conv_norm refuses an empty head count or head width,
+  //     which the fused kernel would leave unwritten (K/V and conv states).
+  {
+    const int Hq = 24, Hkv = 8, D = 128, Dr = 16, C = Hkv * D;
+    array kst = make_arr({1, 3, C}, bfloat16);
+    array kw = make_arr({C, 4, 1}, bfloat16, 0.5f);
+    auto z = [&](const Shape& shape) { return zeros(shape, bfloat16, stream); };
+    auto refuses = [&](int hq, int hkv, int d, int dr) {
+      CAPTURE(hq);
+      CAPTURE(hkv);
+      CAPTURE(d);
+      CAPTURE(dr);
+      CHECK_THROWS_AS(
+          fast::inkling_qkvr_conv_norm(
+              z({1, 1, hq, d}), z({hq, d}), z({1, 1, hkv, d}), z({1, 1, hkv, d}), z({1, 1, hq, dr}),
+              z({hq, dr}), kst, kw, kst, kw, 10.0f, 8.0f, 0.5f, 1.0f, 1e-6f, stream),
+          std::invalid_argument);
+    };
+    refuses(0, Hkv, D, Dr);
+    refuses(Hq, 0, D, Dr);
+    refuses(Hq, Hkv, 0, Dr);
+    refuses(Hq, Hkv, D, 0);
+  }
 }
 
 TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contract") {
