@@ -179,8 +179,8 @@ int main() {
       !select_qmm_2x8w2("NVIDIA GeForce RTX 5060 Ti", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, no_arith, true),
       "refuses 2x8w2 without subgroup arithmetic");
   fails += check(
-      !select_qmm_2x8w2("Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true),
-      "BMG keeps its bit-identical 2x16w2 route");
+      select_qmm_2x8w2("Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true),
+      "BMG takes the discrete 2x8w2 route (2026-12-07 B60 A/B)");
   fails += check(
       !select_qmm_wide_2x16("Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, true),
       "Apple G14C does not select 2x16 even when opt-in env is set");
@@ -197,7 +197,7 @@ int main() {
       const char* want;
     };
     const GeomCase cases[] = {
-        {"BMG discrete", "Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x16w2"},
+        {"BMG discrete", "Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x8w2"},
         {"BMG no VRAM", "Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, false, "2x4"},
         {"RTX 5060 Ti", "NVIDIA GeForce RTX 5060 Ti", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x8w2"},
         {"RX 9070 wg256", "AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, wg256, true, "2x8w2"},
