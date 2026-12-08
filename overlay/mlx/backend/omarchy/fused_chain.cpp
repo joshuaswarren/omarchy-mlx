@@ -13872,6 +13872,35 @@ std::function<bool(const array&)> fold_settle_ritual(
     if (std::any_of(todo.begin(), todo.end(), [](const array& n) {
           return n.data_shared_ptr() == nullptr;
         })) {
+      static const bool ep_settle_trace =
+          getenv("MLX_OMARCHY_EPILOGUE_SCAN") != nullptr;
+      if (ep_settle_trace) {
+        for (const auto& n : todo) {
+          if (n.data_shared_ptr() != nullptr) {
+            continue;
+          }
+          fprintf(
+              stderr,
+              "EPILOGUE-SETTLE dead-node prim=%s id=%llu member=%d skip=%d\n",
+              n.has_primitive() ? n.primitive().name() : "<none>",
+              static_cast<unsigned long long>(n.id()),
+              static_cast<int>(member_claimed(n.id())),
+              static_cast<int>(skip_claimed(n.id())));
+          for (const auto& in : n.inputs()) {
+            if (in.data_shared_ptr() != nullptr) {
+              continue;
+            }
+            fprintf(
+                stderr,
+                "EPILOGUE-SETTLE   dead-in prim=%s id=%llu member=%d skip=%d status=%d\n",
+                in.has_primitive() ? in.primitive().name() : "<none>",
+                static_cast<unsigned long long>(in.id()),
+                static_cast<int>(member_claimed(in.id())),
+                static_cast<int>(skip_claimed(in.id())),
+                static_cast<int>(in.status()));
+          }
+        }
+      }
       return false;
     }
     return x.data_shared_ptr() != nullptr;
