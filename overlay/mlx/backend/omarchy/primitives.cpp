@@ -23412,7 +23412,30 @@ void QuantizeInt8Act::eval_gpu(
     params.matrix_m = rows;
     params.matrix_n = blocks_per_row;
     params.matrix_k = k_dim;
-    params.flags = hadamard_signs() ? 1u : 0u;
+    // inputs[1] is an explicit float32 sign vector [K]; the built-in
+    // SplitMix32 path keeps inputs[1] absent. The RHT shader statically
+    // declares binding 3, so unused paths still bind a placeholder.
+    std::optional<array> signs_temp;
+    std::optional<array> placeholder;
+    const array* signs_ptr = nullptr;
+    if (inputs.size() > 1) {
+      signs_ptr = &ensure_dense(
+          inputs.at(1), inputs.at(1).flags().row_contiguous, signs_temp, encoder, s);
+      if (signs_ptr->size() != static_cast<size_t>(k_dim) ||
+          signs_ptr->dtype() != float32) {
+        throw std::invalid_argument(
+            tag + " expects float32 signs of length K.");
+      }
+      params.rhs_offset =
+          checked_item_offset(*signs_ptr, signs_ptr->size(), tag, out_q);
+      params.flags = 2u;
+    } else {
+      placeholder.emplace(0.0f, float32);
+      placeholder->set_data(allocate_omarchy(placeholder->nbytes()));
+      encoder.add_temporary(*placeholder);
+      params.rhs_offset = 0;
+    }
+    params.flags |= hadamard_signs() ? 1u : 0u;
     params.alpha = 1.0f / std::sqrt(static_cast<float>(blk));
     omarchy::ComputeKernel kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtF32Op;
     if (xd.dtype() == float16) {
@@ -23420,9 +23443,14 @@ void QuantizeInt8Act::eval_gpu(
     } else if (xd.dtype() == bfloat16) {
       kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtBF16Op;
     }
+    std::array<omarchy::ComputeBinding, 4> rht_bindings{
+        binding(xd),
+        binding(out_q),
+        binding(out_scale),
+        signs_ptr ? binding(*signs_ptr) : binding(*placeholder)};
     encoder.dispatch_compute(
         kernel,
-        bindings,
+        rht_bindings,
         params,
         std::min(total_blocks, omarchy::kMaxComputeGroupCountX),
         1u,
