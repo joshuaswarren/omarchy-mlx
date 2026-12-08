@@ -211,7 +211,7 @@ def test_live_gpu_parity() -> None:
         import mlx.core as mx
     except ImportError:
         return
-    if mx.default_device() != mx.gpu:
+    if not mx.is_available(mx.gpu):
         return
 
     rng = np.random.default_rng(7)
