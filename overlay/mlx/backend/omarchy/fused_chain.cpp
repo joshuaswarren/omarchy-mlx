@@ -14054,6 +14054,14 @@ bool dispatch_inkling_mg_batch(
 // 24..27), then records the single InklingLayerEpilogueSg32 dispatch.
 // Returns false on any contract miss; every member then evals
 // ordinarily.
+#define EP_FAIL(tag)                                          \
+  do {                                                          \
+    if (ep_disp_trace) {                                          \
+      fprintf(stderr, "EPILOGUE-DISP fail %s\n", tag);            \
+    }                                                             \
+    return false;                                                 \
+  } while (0)
+
 bool dispatch_inkling_epilogue(
     array& node,
     InklingEpilogueFold& fold,
@@ -14069,7 +14077,7 @@ bool dispatch_inkling_epilogue(
           0u ||
       hw.max_compute_work_group_invocations < 256u ||
       hw.max_compute_work_group_size[0] < 256u) {
-    return false;
+    EP_FAIL("l14072");
   }
   auto& plan = fold.plan;
   const uint32_t D = plan.dim;
@@ -14078,24 +14086,24 @@ bool dispatch_inkling_epilogue(
   const uint32_t H = static_cast<uint32_t>(plan.norms.size());
   if (node.data_shared_ptr() != nullptr || G == 0u || G > 4u ||
       H > 4u || plan.das.size() > 8) {
-    return false;
+    EP_FAIL("l14081");
   }
   // No member may already carry data: a nested settle that ran one
   // would leave its consumers reading solo-dispatch output.
   for (const auto& d : plan.das) {
     if (d.node.data_shared_ptr() != nullptr) {
-      return false;
+      EP_FAIL("l14087");
     }
   }
   for (const auto& g : plan.gates) {
     if (g.pre.data_shared_ptr() != nullptr ||
         g.post.data_shared_ptr() != nullptr) {
-      return false;
+      EP_FAIL("l14093");
     }
   }
   for (const auto& n : plan.norms) {
     if (n.node.data_shared_ptr() != nullptr) {
-      return false;
+      EP_FAIL("l14098");
     }
   }
   auto& es = *eager_state;
@@ -14124,11 +14132,11 @@ bool dispatch_inkling_epilogue(
   for (const auto& d : plan.das) {
     for (const array& x : d.in) {
       if (!settle(x)) {
-        return false;
+        EP_FAIL("l14127");
       }
       auto off = u32(x);
       if (!off) {
-        return false;
+        EP_FAIL("l14131");
       }
       da_in_rows.push_back(ExtRow{&x, *off});
     }
@@ -14137,13 +14145,13 @@ bool dispatch_inkling_epilogue(
     const auto& g = plan.gates[gi];
     for (int wi = 0; wi < 3; ++wi) {
       if (!settle(g.w[wi])) {
-        return false;
+        EP_FAIL("l14140");
       }
       auto off = u32(g.w[wi]);
       // bf16 down_w rows index packed u32 pairs: elem offsets are u16
       // units, so the base must be u32-aligned.
       if (!off || (wi == 0 && (*off & 1u) != 0u)) {
-        return false;
+        EP_FAIL("l14146");
       }
       gate_w_rows[gi][wi] = ExtRow{&g.w[wi], *off};
     }
@@ -14155,11 +14163,11 @@ bool dispatch_inkling_epilogue(
         continue;
       }
       if (!settle(*ext)) {
-        return false;
+        EP_FAIL("l14158");
       }
       auto off = u32(*ext);
       if (!off) {
-        return false;
+        EP_FAIL("l14162");
       }
       const uint32_t row_off =
           side == 0 ? g.h_off : g.m_off;
@@ -14173,11 +14181,11 @@ bool dispatch_inkling_epilogue(
       continue;
     }
     if (!settle(*n.w)) {
-      return false;
+      EP_FAIL("l14176");
     }
     auto off = u32(*n.w);
     if (!off || (*off & 1u) != 0u) {
-      return false;
+      EP_FAIL("l14180");
     }
     norm_w_rows[ni] = ExtRow{&*n.w, *off};
   }
@@ -14214,7 +14222,7 @@ bool dispatch_inkling_epilogue(
       out_slot.emplace(&n.node, next_write++);
     }
     if (next_write > 28u) {
-      return false;
+      EP_FAIL("l14217");
     }
   }
   // Scratch layout (u32 words): packed bf16 states G*R first, then the
@@ -14328,7 +14336,7 @@ bool dispatch_inkling_epilogue(
     }
   }
   if (ep_fail || read_slot.size() > 22) {
-    return false;
+    EP_FAIL("l14331");
   }
   // DA stage rows: blocks/partial/queries ride read bindings.
   std::vector<std::array<uint32_t, 8>> da_rows(plan.das.size());
@@ -14345,7 +14353,7 @@ bool dispatch_inkling_epilogue(
                   static_cast<uint32_t>(d.k), 0u, 0u};
   }
   if (read_slot.size() > 22) {
-    return false;
+    EP_FAIL("l14348");
   }
   // Every check that can fail has run: materialize the outputs that
   // carry real buffers — posts with readers outside the fold and all
