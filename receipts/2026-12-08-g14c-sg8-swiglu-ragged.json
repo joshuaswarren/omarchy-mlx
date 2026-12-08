@@ -68,5 +68,18 @@
     "rows_4095": "+3.30% median with one -4.46% pair; stays opt-in"
   },
   "command": "per-leg: python -m mlx_lm generate --model <qwen3-4b-4bit> --prompt <pinned> --max-tokens 16 with first_token_ns sampled 3x; orchestrated by the SG8 widen ABBA harness under an idle-guard ticket",
-  "dispatch_trace": "branch asserts fused-route engagement by construction: default-on wheel vs main wheel differ only in fused_chain.cpp default gate; identical greedy IDs at both cells"
+  "dispatch_trace": {
+    "method": "MLX_OMARCHY_TRACE_DISPATCH=1 on the branch wheel; MLX_OMARCHY_GPU_PROFILE is compiled out of release wheels",
+    "leg": {
+      "wheel": "0.32.4.dev202612082145+5f11e7aa6",
+      "rows": 1023,
+      "first_token": 487
+    },
+    "fused_kernel_enum_id": 1245,
+    "fused_kernel_name": "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+    "fused_kernel_dispatches": 35,
+    "sample_line": "[rtmod] DISPATCH kernel=1245 count=9951744 gx=2432 gy=1 gz=1",
+    "total_dispatches_in_leg": 1680,
+    "swiglu_shiftm_twin_enum_id_1246_hits": 0
+  }
 }
