@@ -348,8 +348,10 @@ inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {
 // per workgroup wave (4 * TILE_M * matrix_k * 4 bytes); at matrix_k
 // 9728 that is ~20 MB and the streamed A panel thrashes, costing the
 // down-projection ~25% vs its siblings. GM=1 confines a wave to ~1.6
-// bands. Bit-identical per-output ascending-k chain. Gated to G13C
-// (the measured part) at matrix_k >= 8192;
+// bands. Bit-identical per-output ascending-k chain. On by default at
+// matrix_k >= 8192 on G13C and G13G (13-inch M1: Qwen3-4B prefill +6.5% at
+// 2048 tokens, receipts/2026-12-08-g13g-qmm-n1.json); shallower K and
+// other parts keep GM=4.
 // MLX_OMARCHY_QMM_N1=1/0 overrides. Pure.
 inline bool qmm_k64_n1_requested(
     const std::string& device_name,
@@ -357,7 +359,9 @@ inline bool qmm_k64_n1_requested(
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_N1")) {
     return env[0] == '1';
   }
-  return device_name.find("G13C") != std::string::npos && matrix_k >= 8192u;
+  return matrix_k >= 8192u &&
+      (device_name.find("G13C") != std::string::npos ||
+       device_name.find("G13G") != std::string::npos);
 }
 
 inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
