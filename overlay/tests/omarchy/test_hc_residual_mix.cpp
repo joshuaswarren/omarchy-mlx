@@ -130,10 +130,20 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
   {
     const uint64_t before = compute_dispatches();
     ref = composed();
-    CHECK_GT(compute_dispatches() - before, 2u);
+    // Elementwise tail fusion can fold the composed chain down to the
+    // fused route's count (G13G measures 2): assert it ran work and did
+    // not end on a fused kernel, never that it costs more.
+    CHECK_GE(compute_dispatches() - before, 2u);
+    CHECK_NE(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
   }
 
   auto [got, dispatches] = fused();
+  // Read the last kernel before array_equal: the comparisons dispatch
+  // their own ops.
+  const auto last_fused =
+      omarchy::trace::counters().last_dispatched_kernel.load();
   REQUIRE(got.size() == 2u);
   CHECK_EQ(got[0].shape(), ref[0].shape());
   CHECK_EQ(got[1].shape(), ref[1].shape());
@@ -144,6 +154,9 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
   CHECK_MESSAGE(
       array_equal(got[1], ref[1], s).item<bool>(), "inject drifted");
   CHECK_EQ(dispatches, 2u);
+  CHECK_EQ(
+      last_fused,
+      static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
 
   // A second row (prefill shape) keeps the composed path.
   const uint64_t before2 = compute_dispatches();
@@ -161,7 +174,10 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
       EPS,
       s);
   eval(out2);
-  CHECK_GT(compute_dispatches() - before2, 2u);
+  CHECK_GE(compute_dispatches() - before2, 1u);
+  CHECK_NE(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
@@ -237,10 +253,15 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
   {
     const uint64_t before = compute_dispatches();
     ref = composed();
-    CHECK_GT(compute_dispatches() - before, 2u);
+    CHECK_GE(compute_dispatches() - before, 2u);
+    CHECK_NE(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
   }
 
   auto [got, dispatches] = fused();
+  const auto last_fused =
+      omarchy::trace::counters().last_dispatched_kernel.load();
   REQUIRE(got.size() == 2u);
   CHECK_EQ(got[0].shape(), ref[0].shape());
   CHECK_EQ(got[1].shape(), ref[1].shape());
@@ -251,6 +272,9 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
   CHECK_MESSAGE(
       array_equal(got[1], ref[1], s).item<bool>(), "inject drifted");
   CHECK_EQ(dispatches, 2u);
+  CHECK_EQ(
+      last_fused,
+      static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
 
   // A second row (prefill shape) keeps the composed path.
   const uint64_t before2 = compute_dispatches();
@@ -268,7 +292,10 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
       EPS,
       s);
   eval(out2);
-  CHECK_GT(compute_dispatches() - before2, 2u);
+  CHECK_GE(compute_dispatches() - before2, 1u);
+  CHECK_NE(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
@@ -341,12 +368,21 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   const uint64_t before_ref = compute_dispatches();
   auto ref = reshape(composed(), {HD}, s);
   eval(ref);
-  CHECK_GT(compute_dispatches() - before_ref, 1u);
+  // Elementwise fusion can fold Multiply -> Add to one dispatch (G13G
+  // measures 1): the baseline check is that it ran, not that it costs
+  // more than the fused route.
+  CHECK_GE(compute_dispatches() - before_ref, 1u);
+  CHECK_NE(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcInjectBF16));
 
   const uint64_t before = compute_dispatches();
   auto got = fast::hc_inject(hyper, x, inject, HC, s);
   eval(got);
   CHECK_EQ(compute_dispatches() - before, 1u);
+  CHECK_EQ(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcInjectBF16));
   REQUIRE_EQ(got.shape(), ref.shape());
   REQUIRE_EQ(got.dtype(), ref.dtype());
   REQUIRE_MESSAGE(
@@ -384,6 +420,9 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   auto got2 = fast::hc_inject(hyper2, x2, inj2, HC, s);
   eval(got2);
   CHECK_EQ(compute_dispatches() - before2, 1u);
+  CHECK_EQ(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcInjectBF16));
   CHECK_MESSAGE(
       array_equal(got2, ref2, s).item<bool>(),
       "batched per-row inject drifted");
@@ -413,6 +452,9 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   auto got3 = fast::hc_inject(hyper4, x4, inj4, HC, s);
   eval(got3);
   CHECK_EQ(compute_dispatches() - before3, 1u);
+  CHECK_EQ(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::HcInjectBF16));
   CHECK_MESSAGE(
       array_equal(got3, ref4, s).item<bool>(),
       "batched shared-row inject drifted");
