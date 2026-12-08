@@ -74,6 +74,10 @@ class ConvTranspose1dGemmOlaTests(unittest.TestCase):
         self.assertIn("layout(local_size_x = 256) in;", shader_src)
         self.assertIn("USE_FP16", shader_src)
         self.assertIn("USE_BF16", shader_src)
+        self.assertRegex(
+            shader_src,
+            r"readonly\s+buffer\s+InputY\s*\{\s*float\s+values\[\];\s*\}",
+        )
 
         cmake = CMAKE.read_text()
         for target in (
@@ -139,6 +143,17 @@ class ConvTranspose1dGemmOlaTests(unittest.TestCase):
             want = _ref_conv_transpose1d_direct(x, w, stride, pad, out_pad)
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
 
+        # FP16 tap cancellation case: individual taps (+/-90000) exceed fp16
+        # max (65504), so intermediate storage must remain float32 until OLA
+        # finishes and cancels them to 0.0.
+        x_cancel = np.array([[[300.0], [300.0]]], dtype=np.float16)
+        w_cancel = np.array([[[300.0], [0.0], [-300.0]]], dtype=np.float16)
+        got_c = _sim_single_gemm_ola(x_cancel, w_cancel, stride=2, pad=1).astype(np.float16)
+        want_c = _ref_conv_transpose1d_direct(x_cancel, w_cancel, stride=2, pad=1).astype(np.float16)
+        self.assertTrue(np.isfinite(got_c[0, 1, 0]))
+        self.assertEqual(float(got_c[0, 1, 0]), 0.0)
+        self.assertEqual(float(want_c[0, 1, 0]), 0.0)
+
     def test_gpu_runtime_parity(self):
         try:
             import mlx.core as mx
@@ -187,6 +202,31 @@ class ConvTranspose1dGemmOlaTests(unittest.TestCase):
                         ).item()
                     )
                 )
+
+        # FP16 tap overflow cancellation parity gate: taps +/-90000 cancel to
+        # 0.0 at output row 1 only when Y stays in float32 through overlap-add.
+        x_f16 = mx.array([[[300.0], [300.0]]], dtype=mx.float16)
+        w_f16 = mx.array([[[300.0], [0.0], [-300.0]]], dtype=mx.float16)
+        mx.eval(x_f16, w_f16)
+        y_gpu = mx.conv_transpose1d(x_f16, w_f16, stride=2, padding=1, stream=mx.gpu)
+        y_cpu = mx.conv_transpose1d(x_f16, w_f16, stride=2, padding=1, stream=mx.cpu)
+        mx.eval(y_gpu, y_cpu)
+        self.assertTrue(np.isfinite(float(y_gpu[0, 1, 0].item())))
+        self.assertEqual(float(y_gpu[0, 1, 0].item()), 0.0)
+        self.assertEqual(float(y_cpu[0, 1, 0].item()), 0.0)
+
+        # BF16 cancellation precision parity gate: taps 1024.5 and -1023.5
+        # cancel to 1.0 only when Y stays in float32 through overlap-add.
+        x_bf16 = mx.array([[[1024.0, 1.0], [1024.0, 1.0]]], dtype=mx.bfloat16)
+        w_bf16 = mx.array(
+            [[[1.0, 0.5], [0.0, 0.0], [-1.0, 0.5]]], dtype=mx.bfloat16
+        )
+        mx.eval(x_bf16, w_bf16)
+        yb_gpu = mx.conv_transpose1d(x_bf16, w_bf16, stride=2, padding=1, stream=mx.gpu)
+        yb_cpu = mx.conv_transpose1d(x_bf16, w_bf16, stride=2, padding=1, stream=mx.cpu)
+        mx.eval(yb_gpu, yb_cpu)
+        self.assertEqual(float(yb_gpu[0, 1, 0].item()), 1.0)
+        self.assertEqual(float(yb_cpu[0, 1, 0].item()), 1.0)
 
 
 if __name__ == "__main__":

@@ -3,15 +3,18 @@
 // Overlap-add gather for 1-D transposed convolution (flip=true, groups=1,
 // kernel_stride=1, kernel_dilation=1, input_dilation=s > 1).
 //
-// Preceded by a single GEMM:
-//   Y[(b * L_in + t), (o * K + j)] = sum_c X[b, t, c] * W[o, j, c]
-// with shape [B * L_in, C_out * K], row-major.
+// Preceded by a single float32 GEMM:
+//   Y[(b * L_in + t), (o * K + j)] = sum_c float(X[b, t, c]) * float(W[o, j, c])
+// with shape [B * L_in, C_out * K], row-major, stored in float32 so
+// intermediate taps cannot overflow or lose precision in fp16/bf16 before
+// overlap-add cancellation.
 //
 // Each output element out[b, p, o] sums every contributing (t, j) pair that
 // satisfies the exact conv.comp tap_input_index mapping:
 //   t * s = p - pad + (K - 1 - j)  <=>  j = (p + K - 1 - pad) - t * s
 // for 0 <= t < L_in and 0 <= j < K.
-// Iterating t descending walks j in ascending tap order (matching conv.comp).
+// Iterating t descending walks j in ascending tap order (matching conv.comp),
+// keeping float32 accumulation until the single final store to out.dtype().
 //
 // Push constants (fixed omarchy::ComputeParams layout, first 9 words):
 //   count         B * L_out * C_out output elements
@@ -28,13 +31,11 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define STORAGE_TYPE float16_t
-#define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) STORAGE_TYPE(f)
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define STORAGE_TYPE uint16_t
-#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if (isnan(value)) {
@@ -45,17 +46,16 @@ uint16_t bf16_store(float value) {
 #define STORE_VALUE(f) bf16_store(f)
 #else
 #define STORAGE_TYPE float
-#define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) STORAGE_TYPE(f)
 #endif
 
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputY {
-  STORAGE_TYPE values[];
+  float values[];
 } input_y;
 layout(set = 0, binding = 1, std430) readonly buffer Unused {
-  STORAGE_TYPE values[];
+  float values[];
 } unused_buf;
 layout(set = 0, binding = 2, std430) writeonly buffer Output {
   STORAGE_TYPE values[];
@@ -99,7 +99,7 @@ void main() {
       uint base = params.lhs_offset + b * l_in * row_stride + o * k;
       for (int t = t_max; t >= t_min; --t) {
         uint j = uint(u - t * int(s));
-        acc += LOAD_VALUE(input_y.values[base + uint(t) * row_stride + j]);
+        acc += input_y.values[base + uint(t) * row_stride + j];
       }
     }
     output_data.values[params.output_offset + index] = STORE_VALUE(acc);

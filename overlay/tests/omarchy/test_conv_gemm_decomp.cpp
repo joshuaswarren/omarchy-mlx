@@ -387,4 +387,46 @@ TEST_CASE("conv_transpose1d single-gemm ola covers f16 bf16 batch and edge cases
     }
     CHECK_MESSAGE(max_err < ds.tol, "sliced conv_transpose1d ", ds.label, " max_err ", max_err);
   }
+
+  // Regression gate (wB4 review on PR #1947): intermediate GEMM taps must stay
+  // in float32 through overlap-add so fp16 taps > 65504 cancel cleanly instead
+  // of overflowing to +Inf / -Inf -> NaN, and bf16 taps retain precision until
+  // the final store.
+  {
+    array x_f16 = astype(
+        array({300.0f, 300.0f}, Shape{1, 2, 1}, float32), float16, cpu);
+    array w_f16 = astype(
+        array({300.0f, 0.0f, -300.0f}, Shape{1, 3, 1}, float32), float16, cpu);
+    x_f16.eval();
+    w_f16.eval();
+    array got = conv_transpose1d(x_f16, w_f16, 2, 1, 1, 0, 1, gpu);
+    array want = conv_transpose1d(x_f16, w_f16, 2, 1, 1, 0, 1, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), 3u);
+    CHECK_EQ(want_v.size(), 3u);
+    CHECK(std::isfinite(got_v[1]));
+    CHECK_EQ(got_v[1], 0.0f);
+    CHECK_EQ(want_v[1], 0.0f);
+  }
+  {
+    array x_bf16 = astype(
+        array({1024.0f, 1.0f, 1024.0f, 1.0f}, Shape{1, 2, 2}, float32),
+        bfloat16,
+        cpu);
+    array w_bf16 = astype(
+        array({1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 0.5f}, Shape{1, 3, 2}, float32),
+        bfloat16,
+        cpu);
+    x_bf16.eval();
+    w_bf16.eval();
+    array got = conv_transpose1d(x_bf16, w_bf16, 2, 1, 1, 0, 1, gpu);
+    array want = conv_transpose1d(x_bf16, w_bf16, 2, 1, 1, 0, 1, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), 3u);
+    CHECK_EQ(want_v.size(), 3u);
+    CHECK_EQ(got_v[1], 1.0f);
+    CHECK_EQ(want_v[1], 1.0f);
+  }
 }

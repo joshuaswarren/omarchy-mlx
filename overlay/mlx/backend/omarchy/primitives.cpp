@@ -8370,12 +8370,14 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // 1-D transposed convolution single-GEMM + overlap-add:
-  //   Y[b * L_in + t, o * K + j] = X[b, t, :] @ W[o, j, :]^T
+  //   Y[b * L_in + t, o * K + j] = float(X[b, t, :]) @ float(W[o, j, :])^T
   //   out[b, p, o] = sum_{t, j: t*s + j = p + K - 1 - pad} Y[b * L_in + t, o * K + j]
   // Replaces the im2col route (~s x redundant MACs on off-grid zero taps)
   // and the old fp32/batch=1 per-tap loop (k matmuls + k scatters + k-1 adds)
-  // with one full-width dispatch_matmul (riding coopmat/rb_f32 across f32,
-  // f16, and bf16 for any batch size) plus one linear overlap-add pass.
+  // with one full-width float32 dispatch_matmul plus one linear overlap-add
+  // pass. Keeping Y in float32 through overlap-add matches direct conv.comp's
+  // float accumulation semantics and prevents fp16/bf16 intermediate tap
+  // overflow or precision loss before taps cancel.
   if (spatial == 1 && groups_ == 1 && flip_ &&
       axis_or_one(kernel_strides_, 0) == 1u &&
       axis_or_one(kernel_dilation_, 0) == 1u &&
@@ -8390,44 +8392,83 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int ci = in_channels;
     const int co = out_channels;
     const int s = static_cast<int>(axis_or_one(input_dilation_, 0));
+    const bool widen_f32 = out.dtype() != float32;
     const int64_t M = static_cast<int64_t>(batch) * L_in;
     const int64_t N = static_cast<int64_t>(co) * k;
     const int64_t y_elems = M * N;
-    const int64_t scratch_bytes = y_elems * static_cast<int64_t>(out.itemsize());
     int64_t cap = 1ll << 30;
     if (const char* v =
             omarchy::env_str("MLX_OMARCHY_CONV_GEMM_MAX_SCRATCH_BYTES")) {
       cap = std::atoll(v);
     }
-    const bool fits_bounds =
+    const bool fits_dims =
         M <= std::numeric_limits<int>::max() &&
         N <= std::numeric_limits<int>::max() &&
         y_elems <= std::numeric_limits<uint32_t>::max() &&
-        static_cast<int64_t>(L_out) + k + s <= std::numeric_limits<int>::max() &&
-        scratch_bytes <= cap;
-    if (fits_bounds) {
-      array x_2d(Shape{static_cast<int>(M), ci}, x.dtype(), nullptr, {});
-      x_2d.copy_shared_buffer(
-          x,
-          Strides{ci, 1},
-          {true, true, ci == 1 || M == 1},
-          x.size(),
-          0);
-      array w_2d_t(Shape{ci, static_cast<int>(N)}, w.dtype(), nullptr, {});
-      w_2d_t.copy_shared_buffer(
-          w,
-          Strides{1, ci},
-          {true, ci == 1, true},
-          w.size(),
-          0);
+        (!widen_f32 ||
+         (x.size() <= std::numeric_limits<uint32_t>::max() &&
+          w.size() <= std::numeric_limits<uint32_t>::max())) &&
+        static_cast<int64_t>(L_out) + k + s <= std::numeric_limits<int>::max();
+    const int64_t scratch_bytes = fits_dims
+        ? (y_elems +
+           (widen_f32 ? static_cast<int64_t>(x.size()) +
+                            static_cast<int64_t>(w.size())
+                      : 0ll)) *
+              static_cast<int64_t>(sizeof(float))
+        : std::numeric_limits<int64_t>::max();
+    if (fits_dims && scratch_bytes <= cap) {
+      auto cast_to_f32 = [&](const array& src, Shape shape) {
+        array dst(std::move(shape), float32, nullptr, {});
+        dst.set_data(allocate_omarchy(dst.nbytes()));
+        encoder.add_temporary(dst);
+        omarchy::ComputeParams cparams;
+        cparams.count = checked_u32(src.size(), "Convolution", out);
+        cparams.lhs_offset =
+            checked_item_offset(src, src.size(), "Convolution", out);
+        cparams.output_offset = 0u;
+        std::array<omarchy::ComputeBinding, 3> cbindings{
+            binding(src), binding(src), binding(dst)};
+        encoder.dispatch_compute(
+            src.dtype() == float16 ? omarchy::ComputeKernel::CastF16F32
+                                   : omarchy::ComputeKernel::CastBF16F32,
+            cbindings,
+            cparams,
+            omarchy::compute_dispatch_group_count(cparams.count));
+        return dst;
+      };
+      array x_2d = widen_f32
+          ? cast_to_f32(x, Shape{static_cast<int>(M), ci})
+          : [&]() {
+              array v(Shape{static_cast<int>(M), ci}, float32, nullptr, {});
+              v.copy_shared_buffer(
+                  x,
+                  Strides{ci, 1},
+                  {true, true, ci == 1 || M == 1},
+                  x.size(),
+                  0);
+              encoder.add_temporary(v);
+              return v;
+            }();
+      array w_2d_t = [&]() {
+        array w_src = widen_f32
+            ? cast_to_f32(w, Shape{static_cast<int>(N), ci})
+            : w;
+        array v(Shape{ci, static_cast<int>(N)}, float32, nullptr, {});
+        v.copy_shared_buffer(
+            w_src,
+            Strides{1, ci},
+            {true, ci == 1 || N == 1, true},
+            w_src.size(),
+            0);
+        encoder.add_temporary(v);
+        return v;
+      }();
       array y(
           Shape{static_cast<int>(M), static_cast<int>(N)},
-          out.dtype(),
+          float32,
           nullptr,
           {});
       y.set_data(allocate_omarchy(y.nbytes()));
-      encoder.add_temporary(x_2d);
-      encoder.add_temporary(w_2d_t);
       encoder.add_temporary(y);
       dispatch_matmul(
           name(),
