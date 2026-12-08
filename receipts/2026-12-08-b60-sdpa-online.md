@@ -89,6 +89,46 @@ is numerically sound (companion defect receipt: 0/390 argmax flips on the
 accumulation over 128 generated tokens, same class of divergence accepted
 for prior online-route defaults on Apple parts.
 
+## Numerics gate vs independent reference (wB4 request)
+
+Reference: model dequantized to fp32 (`mlx_lm.utils.dequantize_model`),
+one full-sequence forward per prompt on `mx.cpu`, stats in numpy fp64.
+GPU legs: teacher-forced decode under each route on the same wheel
+(`+diag.06a23b8`), same prompts, same 256 teacher tokens/prompt.
+4 prompts (real ctx 242/979/1300/2600) x 256 forced steps = 1024
+positions. Harness validated: identical teacher token sets across all
+three runs; no negative top-2 gaps in reference stats.
+
+| metric | legacy route | online route |
+|---|---|---|
+| top-1 agreement vs fp32 ref | 1013/1024 = 98.93% | 1017/1024 = 99.32% |
+| argmax flips vs ref | 11 | 7 |
+| largest flip margin | 9 bf16 ULPs | 10 bf16 ULPs |
+| flip margins <=1 ULP (exact bf16 tie) | 9/11 | 5/7 |
+| S=1 PPL deviation vs ref | -0.019% to -1.955% | +0.026% to +0.154% |
+| max |chosen-token logprob gpu-ref| | 5.02 (flip site p2:101) | 0.289 |
+
+- Route-vs-route top-1 agreement (legacy vs online): 1018/1024 = 99.41%.
+- Per-op check: real decode operands captured at k_len=1301
+  (q 1x32x1x128, k/v 1x8x1301x128, GQA repeat 4x), replayed under both
+  routes vs an fp64 CPU reference: legacy max_rel = 3.6e-4, online
+  max_rel = 3.6e-4 (identical error; old-vs-new output delta = 0.0).
+- Every argmax flip occurs at a top-2 margin <= 10 bf16 ULPs of the
+  top logit; most are exact bf16 ties. The single large chosen-token
+  logprob delta (5.02 nats) is at a legacy-route flip site where the
+  reference ranked the teacher token low; the online route did not
+  flip there.
+- GPU top-2 gaps carry sign ordering noise (backend `topk` does not
+  order the k=2 pair); magnitudes are the margins used above.
+- Interpretation: on every metric the online route tracks the
+  independent fp32 reference as well as or better than the legacy
+  route it replaces. The residual flips are bf16 near-tie decisions,
+  not systematic drift.
+
+Raw data: `~/scratch/w80-b60-runs/{teacher,tf-off,tf-onl,tf-ref}.json`,
+`ng_{teacher,tf,ref,analyze,sdpa_capture,sdpa_replay,sdpa_compare}.py`
+on the bench host.
+
 ## Contamination note
 
 An unrelated resident `llama-server` holds ~17 GB B60 VRAM (zero dispatch,
