@@ -67,14 +67,25 @@ def trace_child(ids, warm, count):
     print("MARK-DECODE-END", file=sys.stderr, flush=True)
 
 
+def marked_window(r, start, end):
+    """The stderr between a child's markers; exits unless the child exited 0 and wrote
+    both markers in order."""
+    i, j = r.stderr.find(start), r.stderr.find(end)
+    if r.returncode != 0 or i < 0 or j < i:
+        sys.exit(f"trace child failed: rc={r.returncode} {start}@{i} {end}@{j}\n{r.stderr[-800:]}")
+    return r.stderr[i + len(start):j]
+
+
 def trace(arm_env, ids, warm, count):
     env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1", **arm_env)
     r = subprocess.run([sys.executable, __file__, "--trace-child", "--warm", str(warm),
                         "--count", str(count), "--ids", json.dumps(ids)],
                        env=env, capture_output=True, text=True, timeout=900, check=False)
-    window = r.stderr.split("MARK-DECODE-START", 1)[-1].split("MARK-DECODE-END", 1)[0]
+    window = marked_window(r, "MARK-DECODE-START", "MARK-DECODE-END")
     kernels = collections.Counter(int(m.group(1)) for m in DISPATCH.finditer(window))
-    return r.returncode, kernels
+    if not kernels:
+        sys.exit("trace window holds no dispatches")
+    return kernels
 
 
 def main():
@@ -134,9 +145,9 @@ def main():
             print(f"{p} | {arm} | {m:.3f} | {m / base:.4f} | {same}")
     if args.trace:
         for arm, env in arms.items():
-            rc, kernels = trace(env, ids["chat"], args.warm, 16)
+            kernels = trace(env, ids["chat"], args.warm, 16)
             total = sum(kernels.values())
-            print(f"trace arm {arm} rc={rc}: {total / 16:.1f} dispatches per decode token")
+            print(f"trace arm {arm}: {total / 16:.1f} dispatches per decode token")
             for kid, n in kernels.most_common(40):
                 print(f"  kernel {kid}: {n / 16:.2f} per token")
 

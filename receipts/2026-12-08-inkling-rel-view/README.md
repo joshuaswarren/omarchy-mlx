@@ -101,3 +101,9 @@ PYTHONPATH=<edited mlx-lm> python3 -u decode_steady.py --rounds 3 --tokens 64 --
 PYTHONPATH=<edited mlx-lm> python3 -u decode_steady.py --rounds 3 --tokens 64 --warm 8          # B
 python3 -u decode_steady.py --rounds 3 --tokens 64 --warm 8                             # A
 ```
+
+After these runs, both scripts gained fail-closed trace checks: they exit when a trace
+child fails, when its markers are missing or out of order, or when the window holds no
+dispatch. In the runs above the decode trace children exited 0 (the logs print `rc=0`
+with 1210 and 1162 dispatches per token), and every probe window held exactly 1000
+dispatches.

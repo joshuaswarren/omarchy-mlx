@@ -55,14 +55,19 @@ def main():
             env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1")
             r = subprocess.run([sys.executable, __file__, "--child", kind, str(size)], env=env,
                                capture_output=True, text=True, timeout=300, check=False)
-            window = r.stderr.split("MARK-START", 1)[-1].split("MARK-END", 1)[0]
-            dispatches = len(re.findall(r"DISPATCH kernel=", window))
+            i, j = r.stderr.find("MARK-START"), r.stderr.find("MARK-END")
+            if r.returncode != 0 or i < 0 or j < i:
+                sys.exit(f"{kind} size={size}: trace child failed: rc={r.returncode} "
+                         f"MARK-START@{i} MARK-END@{j}\n{r.stderr[-800:]}")
+            dispatches = len(re.findall(r"DISPATCH kernel=", r.stderr[i + len("MARK-START"):j]))
+            if dispatches == 0:
+                sys.exit(f"{kind} size={size}: trace window holds no dispatches")
             for seed in range(3):
                 sample(kind, size, seed)  # warmup
             times = [sample(kind, size, seed) for seed in range(15)]
             med = statistics.median(times)
             print(f"{kind} size={size}: {dispatches} dispatches per sample, median {med * 1e3:.2f} ms, "
-                  f"{med / max(dispatches, 1) * 1e6:.2f} us per dispatch", flush=True)
+                  f"{med / dispatches * 1e6:.2f} us per dispatch", flush=True)
 
 
 if __name__ == "__main__":
