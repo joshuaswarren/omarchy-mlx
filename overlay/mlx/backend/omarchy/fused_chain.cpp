@@ -42,39 +42,11 @@ bool fused_chain_enabled() {
 }
 namespace {
 
-constexpr uint32_t kSg8SwigluTileRows = 128;
-constexpr uint32_t kSg8SwigluTileCols = 32;
-constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
-constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
-constexpr char kSg8SwigluM2Max[] = "Apple M2 Max (G14C B1)";
-constexpr char kSg8SwigluM1[] = "Apple M1 (G13G B1)";
-
-// The tile needs whole 32-column tiles (FULL_N) and whole 64-deep K steps (STEP_K 64, Q4 group 64).
-// Defaults are the measured ones: the M2 Max at every eligible ragged row count from 1023 through
-// 4096 except 4095 of the Qwen3-4B FFN (K 2560, N 9728), the M1 at every eligible row count and
-// shape. "=1" admits any eligible rows and shape on both devices, "=0" (or any other value) turns
-// the fold off.
-bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, int k) {
-  const bool m2_max = device_name == kSg8SwigluM2Max;
-  if ((!m2_max && device_name != kSg8SwigluM1) || rows < static_cast<int>(kSg8SwigluTileRows) ||
-      n <= 0 || k <= 0 || n % static_cast<int>(kSg8SwigluTileCols) != 0 || k % 64 != 0) {
-    return false;
-  }
-  const char* flag = omarchy::env_str(kSg8SwigluFlag);
-  if (flag != nullptr) {
-    return std::strcmp(flag, "1") == 0;
-  }
-  // G14C ragged default widened on matched TTFT evidence (5 ABBA pairs x 3
-  // samples, 16 identical greedy IDs, wheel diag.3dc5056): 1023 rows +5.94%
-  // and +5.41% on an independent repeat, 2047 rows +2.96%, all wins positive.
-  // The lower bound is 1023, not 1024: generate_step forwards prompt_len - 1
-  // tokens, so a 1K prompt's FFN M is 1023. Ragged 4095 stays opt-in: median
-  // +3.30% but one pair regressed 4.46%, so the band has no stable win yet.
-  // Exact 4096 stays default-on from #1948.
-  return !m2_max ||
-         ((rows >= 1023 && rows <= 4096 && rows != 4095) && n == 9728 &&
-          k == 2560);
-}
+using omarchy::sg8_swiglu_enabled;
+using omarchy::kSg8SwigluFlag;
+using omarchy::kSg8SwigluSharedBytes;
+using omarchy::kSg8SwigluTileCols;
+using omarchy::kSg8SwigluTileRows;
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
 // is the chain's own packed-program space, mapped from primitives by
