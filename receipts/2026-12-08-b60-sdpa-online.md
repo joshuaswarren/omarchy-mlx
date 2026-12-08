@@ -49,8 +49,11 @@ split/native default:
 
 - max|dlogit| = 1.41, mean KL(p_default || p_online) = 3.05e-4
 - **0/325 argmax flips**; greedy token ids identical on all 5 prompts
-- At ctx~2000 one borderline greedy token flipped over 128 tokens
-  (both outputs coherent; reduction-order divergence, not corruption)
+  in the probe window
+- Full-generation greedy (128 tokens, 5 ctx points): identical at
+  ctx~3000; the other 4 diverge at a single borderline token
+  (chars 179-506 of ~600) then resample downstream — coherent output
+  both sides; reduction-order divergence, not corruption
 - Contrast: the *fused* online-rope kernel
   (`SdpaDecodeOnlineRopeSg32BF16Hd128`) is genuinely defective on BMG —
   see receipts/2026-12-08-b60-sdpa-online-rope-corruption.md. That defect

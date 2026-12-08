@@ -78,3 +78,30 @@ bit-exactness policy call.
 - corrupt values: same sign/direction as correct K (cos ~0.996) but
   ~13% inflated norm + scattered per-dim errors - consistent with a
   slightly-wrong RMSNorm factor or rotation angle, stored persistently.
+
+## CORRECTION — teacher-forced probe (replaces the write-payload hypothesis)
+
+Re-ran both routes on the SAME ctx502 prompt with identical forced input
+tokens (teacher forcing, 40 steps, token 9707 at every step) via
+dump_kv3.py -> kvf-{rope,online}.npy: ZERO differing positions across
+all 768 seq x 8 kv_heads. The stored-K "corruption" in the original
+argmax-driven dumps was an artifact: the fused-rope leg's logits flipped
+an argmax at decode step ~19 (k_len ~= 522), after which it stored
+legitimately different tokens' K vectors (same semantic direction,
+cos ~0.996 — near-tied continuations).
+
+Also tested the same prompt truncated to ctx500, argmax-driven, 25
+steps (writes positions 500-524, crossing k_len 522 at step 21): clean.
+So the trigger is NOT absolute position, NOT decode-step ordinal, NOT
+k_len alone — it is prompt/shape-dependent and first manifests as a
+LOGIT divergence at a single step while cache contents are still
+identical between routes.
+
+Revised defect statement: the fused SdpaDecodeOnlineRopeSg32BF16Hd128
+read/compute path diverges from SdpaDecodeOnlineSg32BF16Hd128 +
+FastRopeNorm (max|dlogit| 49.3, deterministic, sporadic/prompt-
+dependent, onset observed at k_len ~= 522 on one of five prompts).
+The KV write payload is CLEAN. The attention-path read/compute is the
+remaining suspect — candidates: just-written key tail handling, the
+shared-memory last_key register copy, or a key-block tail-boundary
+condition near the split threshold.
