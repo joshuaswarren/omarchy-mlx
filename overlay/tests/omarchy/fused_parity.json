@@ -65,46 +65,12 @@
         "InklingMoeRouterTopKF32"
       ]
     },
-    "sdpa-online-softmax": {
-      "binary": "omarchy_sdpa_split_tests",
-      "case": "online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and single-dispatch count",
-      "tier": "pr",
-      "kernels": [
-        "SdpaDecodeOnlineSg32BF16Hd128",
-        "SdpaDecodeOnlineSg32BF16Hd256",
-        "SdpaDecodeOnlineSg16BF16Hd256"
-      ]
-    },
-    "sdpa-online-rope-batch2": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact",
-      "tier": "pr",
-      "kernels": [
-        "SdpaDecodeOnlineRopeSg32BF16Hd128"
-      ]
-    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",
       "tier": "pr",
       "kernels": [
         "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
-      ]
-    },
-    "add-rms-norm-f32": {
-      "binary": "omarchy_fast_regression_tests",
-      "case": "FastAddRmsNormF32Sg is bit-identical to composed Add+RMSNorm across widths",
-      "tier": "pr",
-      "kernels": [
-        "FastAddRmsNormF32Sg"
-      ]
-    },
-    "add-rms-norm-pair-bf16": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "fused add+rmsnorm pair matches composed path bit-exactly",
-      "tier": "pr",
-      "kernels": [
-        "FastAddRmsNormAppleBF16"
       ]
     },
     "gemv-rope-epi-token4": {
@@ -114,72 +80,16 @@
       "kernels": [
         "QmmVecQ4MultiToken4RopeEpiSubgroupBF16"
       ]
-    },
-    "rope-norm-sg128": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "FastRopeNormSg128BF16 is bit-identical to FastRopeNormBF16W128",
-      "tier": "nightly",
-      "kernels": [
-        "FastRopeNormSg128BF16"
-      ]
-    },
-    "rope-norm-pair-sg128": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefill T=64",
-      "tier": "nightly",
-      "kernels": [
-        "FastRopeNormPairSg128BF16"
-      ]
-    },
-    "sdpa-online-rope-outgate-hd256": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "sdpa outgate and online-rope hd256: bit-exact output and k_cache",
-      "tier": "nightly",
-      "kernels": [
-        "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256",
-        "SdpaDecodeOnlineOutgateSg32BF16Hd256"
-      ]
-    },
-    "add-rms-norm-f16": {
-      "binary": "omarchy_fast_regression_tests",
-      "case": "FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm pair",
-      "tier": "nightly",
-      "kernels": [
-        "FastAddRmsNormF16Sg"
-      ]
-    },
-    "add-rms-norm-bf16": {
-      "binary": "omarchy_fast_regression_tests",
-      "case": "FastAddRmsNormBF16Sg is bit-identical to the composed bf16 Add+RMSNorm pair",
-      "tier": "nightly",
-      "kernels": [
-        "FastAddRmsNormBF16Sg"
-      ]
     }
   },
   "tolerances": {
-    "SdpaDecodeOnlineSg32BF16Hd128": {
-      "bound": "max |error| <= 3 x bf16 rounding + 1e-5 against the float64 reference, and within 2 x rounding of the two-pass route (test_sdpa_split.cpp, online-softmax case)",
-      "reason": "online softmax rescales the running max and denominator once per key block in a single pass, so its summation order differs from the two-pass route by design",
-      "token_parity_receipt": "receipts/2026-11-26-g13c-sdpa-online-merged/README.md"
-    },
-    "SdpaDecodeOnlineSg32BF16Hd256": {
-      "bound": "max |error| <= 3 x bf16 rounding + 1e-5 against the float64 reference, and within 2 x rounding of the two-pass route (test_sdpa_split.cpp, online-softmax case)",
-      "reason": "online softmax rescales the running max and denominator once per key block in a single pass, so its summation order differs from the two-pass route by design",
-      "token_parity_receipt": "receipts/2026-11-26-g13c-sdpa-online-merged/README.md"
-    },
-    "SdpaDecodeOnlineSg16BF16Hd256": {
-      "bound": "max |error| <= 3 x bf16 rounding + 1e-5 against the float64 reference, and within 2 x rounding of the two-pass route (test_sdpa_split.cpp, online-softmax case)",
-      "reason": "online softmax rescales the running max and denominator once per key block in a single pass, so its summation order differs from the two-pass route by design",
-      "token_parity_receipt": "receipts/2026-11-26-g13c-sdpa-online-merged/README.md"
-    },
     "InklingMoeRouterTopKF32": {
       "bound": "top-k expert ids and their order exact; renormalized weights within 1e-5 of the host reference",
       "reason": "the kernel renormalizes the selected weights with a subgroup sum, so its f32 summation order differs from the host's sequential sum; expert selection is exact",
       "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
     }
   },
-  "unverified_cap": 133,
+  "unverified_cap": 145,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -187,13 +97,19 @@
     "ErgoPostResNormBF16",
     "Exl3SlcCombine",
     "FastAddLayerNormF32Sg",
+    "FastAddRmsNormAppleBF16",
+    "FastAddRmsNormBF16Sg",
     "FastAddRmsNormBF16Vec4",
+    "FastAddRmsNormF16Sg",
+    "FastAddRmsNormF32Sg",
     "FastRmsNormPair128BF16",
     "FastRopeNormAppleBF16",
     "FastRopeNormAppleBF16W128",
     "FastRopeNormBF16",
     "FastRopeNormPairAppleBF16",
     "FastRopeNormPairBF16",
+    "FastRopeNormPairSg128BF16",
+    "FastRopeNormSg128BF16",
     "FastTrioRopePairF16",
     "FusedChainBF16",
     "FusedChainBF16L128",
@@ -289,13 +205,16 @@
     "SdpaDecodeOnlineMaskSinksSg32BF16Hd128",
     "SdpaDecodeOnlineOutgateSg16BF16Hd256",
     "SdpaDecodeOnlineOutgateSg32BF16Hd128",
+    "SdpaDecodeOnlineOutgateSg32BF16Hd256",
     "SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128",
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh",
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256",
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh",
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast",
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split",
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128",
     "SdpaDecodeOnlineRopeSg32BF16Hd128Coh",
     "SdpaDecodeOnlineRopeSg32BF16Hd128G13C",
     "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4",
@@ -304,6 +223,9 @@
     "SdpaDecodeOnlineRopeSg32BF16Hd256",
     "SdpaDecodeOnlineRopeSg32BF16Hd256Coh",
     "SdpaDecodeOnlineRopeSg32BF16Hd256Fast",
+    "SdpaDecodeOnlineSg16BF16Hd256",
+    "SdpaDecodeOnlineSg32BF16Hd128",
+    "SdpaDecodeOnlineSg32BF16Hd256",
     "SdpaDecodeSingleMsOutgateBF16Hd128",
     "SdpaDecodeSplitP2OutgateBF16Hd128",
     "SdpaDecodeSplitP2OutgateBF16Hd256",

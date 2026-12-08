@@ -265,4 +265,5 @@ Physical-device qualification requires physical-device execution records for eve
 - `check` runs on every backend PR in seconds and needs no GPU.
 - `run --tier pr` runs the fast cases on lavapipe on every backend PR, within 60 s. The nightly workflow runs `--tier nightly`, the slower cases.
 - Lavapipe runs with `LP_NATIVE_VECTOR_WIDTH=1024`, so it reports 32-lane subgroups. At its default width of 8 lanes, the Apple kernels decline. A fused-versus-unfused case then compares the unfused path with itself and passes without testing the fused kernel.
+- Lavapipe gets a 32-lane subgroup sum wrong at that width. On Mesa 22.3.6 a 32-lane sum of 1..32 returns 392, not 528. Kernels that reduce across a 32-lane subgroup therefore stay on the `unverified` list. Examples are the online-softmax SDPA family and the subgroup Add+RMSNorm kernels. They leave the list when a device with correct 32-lane reductions runs their cases.
 - A case passes only when it ran exactly one test case with assertions and skipped nothing. Its `MLX_OMARCHY_STEP_TIMELINE` must also show a dispatch of every kernel the gate credits it with.

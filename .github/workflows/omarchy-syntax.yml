@@ -151,13 +151,17 @@ jobs:
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
             omarchy_fast_regression_tests
-      - name: TEMP nightly-tier data (removed before merge)
+      - name: TEMP lavapipe 32-lane subgroup-sum probe (removed before merge)
         continue-on-error: true
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-          export VK_DRIVER_FILES="${icds[0]}"
-          vulkaninfo --summary 2>/dev/null | grep -iE "driverInfo|deviceName" || true
-          LP_NATIVE_VECTOR_WIDTH=1024 vulkaninfo 2>/dev/null | grep -m2 -iE "subgroupSize" || true
+          export VK_DRIVER_FILES="${icds[0]}" MLX_OMARCHY_ALLOW_NON_APPLE=1
+          for w in 256 1024; do
+            echo "== LP_NATIVE_VECTOR_WIDTH=$w"
+            LP_NATIVE_VECTOR_WIDTH=$w .work/build/tests/omarchy/omarchy_matmul_family_tests \
+              '-tc=single-row matvec sums 1..32 exactly through the subgroup reduction' 2>&1 \
+              | grep -E "Skipping|values:|test cases|assertions" | head -6
+          done
           python3 scripts/ci/fused_parity_gate.py run --tier nightly --build .work/build
       - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
         # Each fused kernel against its unfused or composed reference, bitwise
