@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""fused_parity_gate: the fused-kernel differential parity merge gate.
+
+The table overlay/tests/omarchy/fused_parity.json names every fused
+ComputeKernel (enum names matching its fused_kernel_pattern) and the
+differential doctest cases that compare it against the unfused or composed
+path. A kernel is exact (bitwise against its reference) unless the table
+declares a tolerance for it, and a tolerance needs a stated reduction-order
+reason and an existing token-parity receipt. docs/parity-contract.md
+section 8 has the rules.
+
+  check  static, no GPU, about a second: every fused kernel is gated or in
+         the shrinking unverified list, every gate case exists, every
+         tolerance carries its bound, reason and receipt.
+  run    runs one tier's cases on software Vulkan (pr: every PR, under a 60 s
+         budget; nightly: the slower cases). Lavapipe runs with 1024-bit
+         vectors so it exposes the 32-lane subgroups the Apple kernels need;
+         at its default 8 lanes those kernels decline and a fused-vs-unfused
+         case passes by comparing the unfused path with itself. A case passes
+         only when it ran exactly one test case with assertions, skipped
+         nothing, and its step timeline shows every kernel the table credits
+         it with.
+
+Usage:
+  fused_parity_gate.py check
+  fused_parity_gate.py run --tier pr --build .work/build [--budget 60]
+Exit: 0 pass, 1 gate failure, 2 usage error.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TABLE = ROOT / "overlay/tests/omarchy/fused_parity.json"
+ENUM_SOURCE = ROOT / "overlay/mlx/backend/omarchy/compute.h"
+TEST_SOURCES = ROOT / "overlay/tests/omarchy"
+TIERS = ("pr", "nightly")
+LAVAPIPE_VECTOR_BITS = "1024"  # llvmpipe subgroup size = vector bits / 32
+CASE_RE = re.compile(r'TEST_CASE\("((?:[^"\\]|\\.)*)"')
+SUMMARY_RE = re.compile(r"test cases:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
+ASSERT_RE = re.compile(r"assertions:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed")
+
+
+def kernel_names(source):
+    """ComputeKernel enum members in declaration order; the index is the enum value (the enum has no initializers)."""
+    body = re.search(r"enum class ComputeKernel\b[^{]*\{(.*?)\n\};", source, re.S)
+    if body is None:
+        raise ValueError("enum class ComputeKernel not found")
+    lines = (re.sub(r"//.*", "", line).strip() for line in body.group(1).splitlines())
+    names = [line.rstrip(",") for line in lines if line]
+    bad = [n for n in names if not re.fullmatch(r"[A-Za-z_]\w*", n)]
+    if bad:
+        raise ValueError("ComputeKernel members the gate cannot index: %s" % bad[:3])
+    return names
+
+
+def test_cases(test_dir):
+    cases = set()
+    for path in Path(test_dir).glob("*.cpp"):
+        cases.update(m.group(1).replace('\\"', '"') for m in CASE_RE.finditer(path.read_text(errors="replace")))
+    return cases
+
+
+def check(table, kernels, cases, root):
+    """Every rule the table must satisfy; returns the error messages."""
+    errors = []
+    fused = {k for k in kernels if re.search(table["fused_kernel_pattern"], k)}
+    gates = table["gates"]
+    covered = {}
+    for gid, gate in gates.items():
+        for key in ("binary", "case", "tier", "kernels"):
+            if not gate.get(key):
+                errors.append("gate %s: missing %s" % (gid, key))
+        if gate.get("tier") not in TIERS:
+            errors.append("gate %s: tier must be one of %s" % (gid, ", ".join(TIERS)))
+        if gate.get("case") and gate["case"] not in cases:
+            errors.append("gate %s: no TEST_CASE named %r in overlay/tests/omarchy" % (gid, gate["case"]))
+        for k in gate.get("kernels", []):
+            covered.setdefault(k, []).append(gid)
+    for k in sorted(set(covered) - set(kernels)):
+        errors.append("%s: gated but not a ComputeKernel (renamed or removed)" % k)
+    unverified = table["unverified"]
+    if unverified != sorted(set(unverified)):
+        errors.append("unverified: keep it sorted and free of duplicates")
+    for k in sorted(set(unverified) - fused):
+        errors.append("%s: listed unverified but not a fused ComputeKernel; delete the line" % k)
+    for k in sorted(set(unverified) & set(covered)):
+        errors.append("%s: gated by %s, so delete it from unverified" % (k, ", ".join(covered[k])))
+    for k in sorted(fused - set(covered) - set(unverified)):
+        errors.append("%s: new fused kernel without a parity gate; add a differential case and a gates entry" % k)
+    cap = table["unverified_cap"]
+    if len(unverified) > cap:
+        errors.append("unverified lists %d kernels, over the cap of %d: gate the new kernel instead" % (
+            len(unverified), cap))
+    elif len(unverified) < cap:
+        errors.append("unverified shrank to %d: lower unverified_cap from %d to %d" % (len(unverified), cap,
+                                                                                       len(unverified)))
+    for k, tol in table["tolerances"].items():
+        for key in ("bound", "reason", "token_parity_receipt"):
+            if not str(tol.get(key, "")).strip():
+                errors.append("tolerance %s: missing %s (a kernel is bitwise exact unless all three are given)" % (
+                    k, key))
+        receipt = tol.get("token_parity_receipt")
+        if receipt and not (Path(root) / receipt).is_file():
+            errors.append("tolerance %s: token-parity receipt %s does not exist" % (k, receipt))
+        if k not in covered:
+            errors.append("tolerance %s: no gate runs it" % k)
+    return errors
+
+
+def doctest_filter(name):
+    """A -tc= value matching exactly `name`: doctest splits filters on commas unless escaped."""
+    return name.replace("\\", "\\\\").replace(",", "\\,")
+
+
+def timeline_kernels(path, kernels):
+    """Kernel names whose pipelines the run looked up, from an MLX_OMARCHY_STEP_TIMELINE file; None when events
+    were dropped. Static pipelines carry the ComputeKernel index in d; dynamic (custom-kernel) pipelines carry their
+    SPIR-V size, which the fused cases do not create."""
+    seen = set()
+    with open(path) as f:
+        meta = json.loads(f.readline())
+        if meta.get("dropped") or meta.get("busy_dropped"):
+            return None
+        for line in f:
+            event = json.loads(line)
+            if event.get("kind") == "pipeline_lookup" and event.get("sub") in ("pipeline_hit", "pipeline_miss"):
+                d = event.get("d", -1)
+                if 0 <= d < len(kernels):
+                    seen.add(kernels[d])
+    return seen
+
+
+def run_case(binary, case, env):
+    """One doctest case in its own process: (stdout+stderr, step-timeline path)."""
+    fd, timeline = tempfile.mkstemp(suffix=".ndjson", prefix="fused-parity-")
+    os.close(fd)
+    os.unlink(timeline)
+    env = dict(env, MLX_OMARCHY_STEP_TIMELINE=timeline)
+    proc = subprocess.run([str(binary), "-tc=" + doctest_filter(case)], env=env, capture_output=True, text=True,
+                          timeout=120)
+    return proc.stdout + proc.stderr, proc.returncode, timeline
+
+
+def judge(gid, gate, output, returncode, seen):
+    """Why one gate run fails, or an empty list."""
+    errors = []
+    summary = SUMMARY_RE.search(output)
+    asserts = ASSERT_RE.search(output)
+    if "Skipping:" in output:
+        errors.append("%s: the case skipped on this device" % gid)
+    if summary is None or summary.groups() != ("1", "1", "0"):
+        errors.append("%s: expected exactly one passing test case, got %r" % (
+            gid, summary.group(0) if summary else "no doctest summary"))
+    if asserts is None or int(asserts.group(1)) == 0 or int(asserts.group(3)) != 0:
+        errors.append("%s: no assertions ran or some failed (%s)" % (gid, asserts.group(0) if asserts else "none"))
+    if returncode != 0:
+        errors.append("%s: exit status %d" % (gid, returncode))
+    if seen is None:
+        errors.append("%s: the step timeline dropped events, so kernel coverage is unproven" % gid)
+    else:
+        missing = sorted(set(gate["kernels"]) - seen)
+        if missing:
+            errors.append("%s: the case never dispatched %s" % (gid, ", ".join(missing)))
+    return errors
+
+
+def run(table, kernels, tier, build, budget):
+    env = dict(os.environ, MLX_OMARCHY_ALLOW_NON_APPLE="1")
+    env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
+    errors, start = [], time.monotonic()
+    for gid, gate in table["gates"].items():
+        if gate["tier"] != tier:
+            continue
+        binary = Path(build) / "tests/omarchy" / gate["binary"]
+        t = time.monotonic()
+        output, rc, timeline = run_case(binary, gate["case"], env)
+        try:
+            seen = timeline_kernels(timeline, kernels) if os.path.exists(timeline) else set()
+        finally:
+            if os.path.exists(timeline):
+                os.unlink(timeline)
+        found = judge(gid, gate, output, rc, seen)
+        print("%-34s %5.1f s  %s" % (gid, time.monotonic() - t, "FAIL" if found else "ok"), flush=True)
+        if found:
+            print(output[-3000:], file=sys.stderr)
+        errors += found
+    wall = time.monotonic() - start
+    print("tier %s: %.1f s wall" % (tier, wall))
+    if budget and wall > budget:
+        errors.append("tier %s took %.1f s, over its %.0f s budget: move a slow case to nightly" % (tier, wall, budget))
+    return errors
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="fused-kernel differential parity merge gate")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check")
+    r = sub.add_parser("run")
+    r.add_argument("--tier", choices=TIERS, required=True)
+    r.add_argument("--build", required=True)
+    r.add_argument("--budget", type=float, default=0.0, help="seconds; 0 means no limit")
+    args = parser.parse_args(argv)
+    table = json.loads(TABLE.read_text())
+    kernels = kernel_names(ENUM_SOURCE.read_text())
+    errors = check(table, kernels, test_cases(TEST_SOURCES), ROOT)
+    if not errors and args.cmd == "run":
+        errors = run(table, kernels, args.tier, args.build, args.budget)
+    for e in errors:
+        print("fused-parity: " + e, file=sys.stderr)
+    if args.cmd == "check" and not errors:
+        gated = {k for g in table["gates"].values() for k in g["kernels"]}
+        print("fused-parity: %d gated kernels, %d tolerances, %d unverified" % (
+            len(gated), len(table["tolerances"]), len(table["unverified"])))
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

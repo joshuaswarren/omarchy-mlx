@@ -1,0 +1,135 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+import fused_parity_gate as gate  # noqa: E402
+
+KERNELS = ["ElementwiseF32", "SwigluBF16", "SdpaDecodeOnlineSg32BF16Hd128", "FusedChainF32"]
+CASES = {"swiglu is bit-exact", "online sdpa within the f64 bound"}
+PASSED = "[doctest] test cases: 1 | 1 passed | 0 failed | 9 skipped\n[doctest] assertions: 12 | 12 passed | 0 failed |"
+
+
+def table():
+    return {
+        "fused_kernel_pattern": "Swiglu|Online|Chain",
+        "gates": {
+            "swiglu": {"binary": "b", "case": "swiglu is bit-exact", "tier": "pr", "kernels": ["SwigluBF16"]},
+            "online": {"binary": "b", "case": "online sdpa within the f64 bound", "tier": "nightly",
+                       "kernels": ["SdpaDecodeOnlineSg32BF16Hd128"]},
+        },
+        "tolerances": {"SdpaDecodeOnlineSg32BF16Hd128": {
+            "bound": "3 x rounding", "reason": "online softmax sums per key block",
+            "token_parity_receipt": "receipts/online.md"}},
+        "unverified_cap": 1,
+        "unverified": ["FusedChainF32"],
+    }
+
+
+class FusedParityCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "receipts").mkdir()
+        (self.root / "receipts/online.md").write_text("ids identical")
+
+    def errors(self, t, kernels=KERNELS):
+        return gate.check(t, kernels, CASES, self.root)
+
+    def test_a_consistent_table_passes(self):
+        self.assertEqual(self.errors(table()), [])
+
+    def test_a_new_fused_kernel_needs_a_gate(self):
+        errs = self.errors(table(), KERNELS + ["SwigluF16"])
+        self.assertTrue(any("SwigluF16: new fused kernel" in e for e in errs), errs)
+
+    def test_parking_a_new_kernel_as_unverified_trips_the_cap(self):
+        t = table()
+        t["unverified"] = ["FusedChainF32", "SwigluF16"]
+        errs = self.errors(t, KERNELS + ["SwigluF16"])
+        self.assertTrue(any("over the cap of 1" in e for e in errs), errs)
+
+    def test_gating_an_unverified_kernel_makes_the_cap_come_down(self):
+        t = table()
+        t["gates"]["swiglu"]["kernels"].append("FusedChainF32")
+        errs = self.errors(t)
+        self.assertTrue(any("FusedChainF32: gated by swiglu, so delete it from unverified" in e for e in errs), errs)
+        t["unverified"] = []
+        errs = self.errors(t)
+        self.assertEqual(errs, ["unverified shrank to 0: lower unverified_cap from 1 to 0"])
+
+    def test_a_tolerance_needs_a_reason_and_an_existing_receipt(self):
+        t = table()
+        t["tolerances"]["SdpaDecodeOnlineSg32BF16Hd128"]["reason"] = " "
+        t["tolerances"]["SdpaDecodeOnlineSg32BF16Hd128"]["token_parity_receipt"] = "receipts/missing.md"
+        errs = self.errors(t)
+        self.assertTrue(any("missing reason" in e for e in errs), errs)
+        self.assertTrue(any("receipts/missing.md does not exist" in e for e in errs), errs)
+
+    def test_a_gate_must_name_a_real_case_and_kernel(self):
+        t = table()
+        t["gates"]["swiglu"]["case"] = "renamed case"
+        t["gates"]["swiglu"]["kernels"] = ["SwigluBF16", "GoneKernel"]
+        errs = self.errors(t)
+        self.assertTrue(any("no TEST_CASE named 'renamed case'" in e for e in errs), errs)
+        self.assertTrue(any("GoneKernel: gated but not a ComputeKernel" in e for e in errs), errs)
+
+    def test_the_repository_table_passes(self):
+        self.assertEqual(gate.main(["check"]), 0)
+
+
+class FusedParityRunTests(unittest.TestCase):
+    def test_enum_parsing_skips_comments_and_keeps_order(self):
+        src = "enum class ComputeKernel : uint16_t {\n  A, // one\n  // gone\n  B,\n};\n"
+        self.assertEqual(gate.kernel_names(src), ["A", "B"])
+
+    def test_case_filters_escape_commas(self):
+        self.assertEqual(gate.doctest_filter("a (f16, bit-exact)"), "a (f16\\, bit-exact)")
+
+    def write_timeline(self, meta, events):
+        f = tempfile.NamedTemporaryFile("w", suffix=".ndjson", delete=False)
+        self.addCleanup(Path(f.name).unlink)
+        with f:
+            f.write(json.dumps(meta) + "\n")
+            for e in events:
+                f.write(json.dumps(e) + "\n")
+        return f.name
+
+    def test_the_timeline_names_looked_up_kernels(self):
+        path = self.write_timeline({"k": "meta", "dropped": 0, "busy_dropped": 0}, [
+            {"kind": "pipeline_lookup", "sub": "pipeline_miss", "d": 1},
+            {"kind": "pipeline_lookup", "sub": "pipeline_hit", "d": 5000},
+            {"kind": "pipeline_lookup", "sub": "binding_access", "d": 2},
+            {"kind": "queue_submit", "sub": "x", "d": 3},
+        ])
+        self.assertEqual(gate.timeline_kernels(path, KERNELS), {"SwigluBF16"})
+
+    def test_a_timeline_that_dropped_events_proves_nothing(self):
+        path = self.write_timeline({"k": "meta", "dropped": 3}, [])
+        self.assertIsNone(gate.timeline_kernels(path, KERNELS))
+
+    def test_a_passing_case_that_dispatched_its_kernel_passes(self):
+        g = table()["gates"]["swiglu"]
+        self.assertEqual(gate.judge("swiglu", g, PASSED, 0, {"SwigluBF16", "ElementwiseF32"}), [])
+
+    def test_a_case_that_fell_back_to_the_unfused_path_fails(self):
+        g = table()["gates"]["swiglu"]
+        errs = gate.judge("swiglu", g, PASSED, 0, {"ElementwiseF32"})
+        self.assertEqual(errs, ["swiglu: the case never dispatched SwigluBF16"])
+
+    def test_vacuous_and_skipped_runs_fail(self):
+        g = table()["gates"]["swiglu"]
+        vacuous = PASSED.replace("12 | 12 passed", "0 | 0 passed")
+        self.assertTrue(any("no assertions ran" in e for e in gate.judge("swiglu", g, vacuous, 0, {"SwigluBF16"})))
+        skipped = "Skipping: no device\n" + PASSED
+        self.assertTrue(any("skipped" in e for e in gate.judge("swiglu", g, skipped, 0, {"SwigluBF16"})))
+        none = PASSED.replace("test cases: 1 | 1 passed", "test cases: 0 | 0 passed")
+        self.assertTrue(any("exactly one passing" in e for e in gate.judge("swiglu", g, none, 0, {"SwigluBF16"})))
+
+
+if __name__ == "__main__":
+    unittest.main()

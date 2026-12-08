@@ -1,0 +1,318 @@
+{
+  "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
+  "gates": {
+    "swiglu-bf16": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager bf16 swiglu is bit-exact and one dispatch",
+      "tier": "pr",
+      "kernels": [
+        "SwigluBF16"
+      ]
+    },
+    "chain-swiglu-f16": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "fused swiglu-shaped chain matches eager (f16, bit-exact)",
+      "tier": "pr",
+      "kernels": [
+        "FastTrioSwigluF16"
+      ]
+    },
+    "chain-special-values": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "special values carry through the chain bit-exactly",
+      "tier": "pr",
+      "kernels": [
+        "FusedChainF32"
+      ]
+    },
+    "rope-norm-pair-kv-window": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "rope norm pair covers unequal heads and the kv window",
+      "tier": "pr",
+      "kernels": [
+        "FastRopeNormPairBF16W64"
+      ]
+    },
+    "rope-norm-rows": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "fused rope_rms_norm writes every row past the one-dispatch clamp",
+      "tier": "pr",
+      "kernels": [
+        "FastRopeNormBF16W128"
+      ]
+    },
+    "gemv-rope-epi": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "rope-epi member tail is bit-exact across rows and heads",
+      "tier": "pr",
+      "kernels": [
+        "QmmVecQ4WordSubgroupRows8RopeEpiBF16"
+      ]
+    },
+    "gemv-group-split-pairs": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv split pairs: width-ordered interleaved window",
+      "tier": "pr",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S16"
+      ]
+    },
+    "moe-router-topk": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "InklingMoeRouterTopK handles top_k > E without OOB access",
+      "tier": "pr",
+      "kernels": [
+        "InklingMoeRouterTopKF32"
+      ]
+    },
+    "sdpa-online-softmax": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and single-dispatch count",
+      "tier": "pr",
+      "kernels": [
+        "SdpaDecodeOnlineSg32BF16Hd128",
+        "SdpaDecodeOnlineSg32BF16Hd256",
+        "SdpaDecodeOnlineSg16BF16Hd256"
+      ]
+    },
+    "sdpa-online-rope-batch2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact",
+      "tier": "pr",
+      "kernels": [
+        "SdpaDecodeOnlineRopeSg32BF16Hd128"
+      ]
+    },
+    "sdpa-online-rope-outgate": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",
+      "tier": "pr",
+      "kernels": [
+        "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
+      ]
+    },
+    "add-rms-norm-f32": {
+      "binary": "omarchy_fast_regression_tests",
+      "case": "FastAddRmsNormF32Sg is bit-identical to composed Add+RMSNorm across widths",
+      "tier": "pr",
+      "kernels": [
+        "FastAddRmsNormF32Sg"
+      ]
+    },
+    "add-rms-norm-pair-bf16": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "fused add+rmsnorm pair matches composed path bit-exactly",
+      "tier": "pr",
+      "kernels": [
+        "FastAddRmsNormAppleBF16"
+      ]
+    },
+    "gemv-rope-epi-token4": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "rope-epi token4 tail is bit-exact across rows and heads",
+      "tier": "nightly",
+      "kernels": [
+        "QmmVecQ4MultiToken4RopeEpiSubgroupBF16"
+      ]
+    },
+    "rope-norm-sg128": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "FastRopeNormSg128BF16 is bit-identical to FastRopeNormBF16W128",
+      "tier": "nightly",
+      "kernels": [
+        "FastRopeNormSg128BF16"
+      ]
+    },
+    "rope-norm-pair-sg128": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "FastRopeNormPairSg128BF16 is bit-exact to solo RoPE+RMSNorm at prefill T=64",
+      "tier": "nightly",
+      "kernels": [
+        "FastRopeNormPairSg128BF16"
+      ]
+    },
+    "sdpa-online-rope-outgate-hd256": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "sdpa outgate and online-rope hd256: bit-exact output and k_cache",
+      "tier": "nightly",
+      "kernels": [
+        "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256",
+        "SdpaDecodeOnlineOutgateSg32BF16Hd256"
+      ]
+    },
+    "add-rms-norm-f16": {
+      "binary": "omarchy_fast_regression_tests",
+      "case": "FastAddRmsNormF16Sg is bit-identical to the composed f16 Add+RMSNorm pair",
+      "tier": "nightly",
+      "kernels": [
+        "FastAddRmsNormF16Sg"
+      ]
+    },
+    "add-rms-norm-bf16": {
+      "binary": "omarchy_fast_regression_tests",
+      "case": "FastAddRmsNormBF16Sg is bit-identical to the composed bf16 Add+RMSNorm pair",
+      "tier": "nightly",
+      "kernels": [
+        "FastAddRmsNormBF16Sg"
+      ]
+    }
+  },
+  "tolerances": {
+    "SdpaDecodeOnlineSg32BF16Hd128": {
+      "bound": "max |error| <= 3 x bf16 rounding + 1e-5 against the float64 reference, and within 2 x rounding of the two-pass route (test_sdpa_split.cpp, online-softmax case)",
+      "reason": "online softmax rescales the running max and denominator once per key block in a single pass, so its summation order differs from the two-pass route by design",
+      "token_parity_receipt": "receipts/2026-11-26-g13c-sdpa-online-merged/README.md"
+    },
+    "SdpaDecodeOnlineSg32BF16Hd256": {
+      "bound": "max |error| <= 3 x bf16 rounding + 1e-5 against the float64 reference, and within 2 x rounding of the two-pass route (test_sdpa_split.cpp, online-softmax case)",
+      "reason": "online softmax rescales the running max and denominator once per key block in a single pass, so its summation order differs from the two-pass route by design",
+      "token_parity_receipt": "receipts/2026-11-26-g13c-sdpa-online-merged/README.md"
+    },
+    "SdpaDecodeOnlineSg16BF16Hd256": {
+      "bound": "max |error| <= 3 x bf16 rounding + 1e-5 against the float64 reference, and within 2 x rounding of the two-pass route (test_sdpa_split.cpp, online-softmax case)",
+      "reason": "online softmax rescales the running max and denominator once per key block in a single pass, so its summation order differs from the two-pass route by design",
+      "token_parity_receipt": "receipts/2026-11-26-g13c-sdpa-online-merged/README.md"
+    },
+    "InklingMoeRouterTopKF32": {
+      "bound": "top-k expert ids and their order exact; renormalized weights within 1e-5 of the host reference",
+      "reason": "the kernel renormalizes the selected weights with a subgroup sum, so its f32 summation order differs from the host's sequential sum; expert selection is exact",
+      "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
+    }
+  },
+  "unverified_cap": 133,
+  "unverified": [
+    "ArgReduceCombine",
+    "ErgoMoeCombineBF16",
+    "ErgoMoeCombineF16",
+    "ErgoPostResNormBF16",
+    "Exl3SlcCombine",
+    "FastAddLayerNormF32Sg",
+    "FastAddRmsNormBF16Vec4",
+    "FastRmsNormPair128BF16",
+    "FastRopeNormAppleBF16",
+    "FastRopeNormAppleBF16W128",
+    "FastRopeNormBF16",
+    "FastRopeNormPairAppleBF16",
+    "FastRopeNormPairBF16",
+    "FastTrioRopePairF16",
+    "FusedChainBF16",
+    "FusedChainBF16L128",
+    "FusedChainF16",
+    "FusedChainF16L128",
+    "FusedChainF32L128",
+    "GatherQmmQ4W2R2S8SwigluBF16",
+    "HcMixUpCombineBF16",
+    "HcMixUpCombineQ4BF16",
+    "InklingMessageGatePreDownPairBF16",
+    "InklingMoeCombineBF16",
+    "InklingMoeRouterF32",
+    "InklingMoeRouterFusedVec4Sg32F32",
+    "InklingMoeRouterScoresBatch4Vec4Sg32F32",
+    "InklingMoeRouterScoresBatch8Vec4Sg32F32",
+    "InklingMoeRouterScoresBatchSg32F32",
+    "InklingMoeRouterScoresSg32F32",
+    "InklingMoeRouterScoresTileF32",
+    "InklingMoeRouterScoresVec4Sg32F32",
+    "InklingMoeRouterSg32F32",
+    "InklingMoeRouterTopKSg32F32",
+    "InklingSwigluInterleavedBF16",
+    "Int8SwigluEpilogueOp",
+    "LogSumExpCombineBF16",
+    "LogSumExpCombineF16",
+    "LogSumExpCombineF32",
+    "MatmulVecMultiBF16",
+    "MoeSoftmaxTopkRenormBF16",
+    "QmmVecQ4MultiBF16",
+    "QmmVecQ4MultiF16",
+    "QmmVecQ4MultiF32",
+    "QmmVecQ4MultiOutgateBF16",
+    "QmmVecQ4MultiSubgroupBF16",
+    "QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M",
+    "QmmVecQ4MultiSubgroupBF16R2S16KCONT",
+    "QmmVecQ4MultiSubgroupBF16R2S16KCONTS16",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S4W2",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Fast",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2Upfront",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast",
+    "QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupF16",
+    "QmmVecQ4MultiSubgroupF32",
+    "QmmVecQ4MultiToken4ResNormSubgroupBF16",
+    "QmmVecQ4OutgateResNormBF16",
+    "QmmVecQ4OutgateResNormBF16R2S8W2",
+    "QmmVecQ4ResNormBF16",
+    "QmmVecQ4ResNormBF16R2S10W2VecFast",
+    "QmmVecQ4ResNormBF16R2S19W2VecUpFast",
+    "QmmVecQ4ResNormBF16R2S20W2VecUpFast",
+    "QmmVecQ4ResNormBF16R2S8W2",
+    "QmmVecQ4ResNormBF16R2S8W2Vec",
+    "QmmVecQ4ResNormBF16R2S8W2VecFast",
+    "QmmVecQ4ResNormF16R2S8",
+    "QmmVecQ4ResNormVec4BF16R2S16W2",
+    "QmmVecQ4ResNormVec4BF16R2S16W2Fast",
+    "QmmVecQ4ResNormVec4BF16R2S16W2FastD2048",
+    "QmmVecQ4ResNormVec4BF16R2S16W2FastD4096",
+    "QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512",
+    "QmmVecQ4ResNormVec4BF16R2S32W2",
+    "QmmVecQ4ResNormVec4BF16R2S32W2Fast",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD2048",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb",
+    "QmmVecQ4SwigluBF16R1S4W2",
+    "QmmVecQ4SwigluBF16R1S4W2Fast",
+    "QmmVecQ4SwigluBF16R1S8W2",
+    "QmmVecQ4SwigluBF16R1S8W2Fast",
+    "QmmVecQ4SwigluBF16R2S16W2Fast",
+    "QmmVecQ4SwigluBF16R2S19W2Fast",
+    "QmmVecQ4SwigluBF16R2S8W2",
+    "QmmVecQ4SwigluBF16R2S8W2Fast",
+    "Qwen4RouterScoresF32",
+    "ReduceRowCombineBF16",
+    "ReduceRowCombineF16",
+    "ReduceRowCombineF32",
+    "SdpaDecodeNativeOutgateBF16",
+    "SdpaDecodeNativeOutgateBF16Hd128",
+    "SdpaDecodeNativeOutgateBF16Hd160",
+    "SdpaDecodeNativeOutgateBF16Hd192",
+    "SdpaDecodeNativeOutgateBF16Hd224",
+    "SdpaDecodeNativeOutgateBF16Hd256",
+    "SdpaDecodeNativeOutgateBF16Hd32",
+    "SdpaDecodeNativeOutgateBF16Hd96",
+    "SdpaDecodeOnlineMaskSinksSg32BF16Hd128",
+    "SdpaDecodeOnlineOutgateSg16BF16Hd256",
+    "SdpaDecodeOnlineOutgateSg32BF16Hd128",
+    "SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128Coh",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128G13C",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Coh",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split",
+    "SdpaDecodeOnlineRopeOutgateSg32BF16Hd256SplitCoh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128Coh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13C",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6",
+    "SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8",
+    "SdpaDecodeOnlineRopeSg32BF16Hd256",
+    "SdpaDecodeOnlineRopeSg32BF16Hd256Coh",
+    "SdpaDecodeOnlineRopeSg32BF16Hd256Fast",
+    "SdpaDecodeSingleMsOutgateBF16Hd128",
+    "SdpaDecodeSplitP2OutgateBF16Hd128",
+    "SdpaDecodeSplitP2OutgateBF16Hd256",
+    "SdpaDecodeSplitP2OutgateBk32BF16Hd256",
+    "SdpaDecodeSplitP2OutgateBk64BF16Hd256",
+    "SliceUpdatePairBF16",
+    "SliceUpdatePairF16",
+    "SliceUpdatePairU128",
+    "SoftmaxMsCombineF32",
+    "SwigluF16"
+  ]
+}
