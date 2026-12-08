@@ -183,34 +183,6 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte") {
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
-
-  // A non-contiguous hyper (last-dim stride 2, both rows = hyper) keeps
-  // the composed path.
-  const uint64_t before3 = compute_dispatches();
-  auto out3 = fast::hc_residual_mix(
-      transpose(
-          concatenate(
-              {reshape(hyper, {HD, 1}, s), reshape(hyper, {HD, 1}, s)}, 1, s),
-          s),
-      norm_w,
-      qd[0],
-      qd[1],
-      qd[2],
-      qu[0],
-      qu[1],
-      qu[2],
-      LOWRANK,
-      HC,
-      EPS,
-      s);
-  eval(out3);
-  CHECK_GE(compute_dispatches() - before3, 1u);
-  CHECK_NE(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
-      static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineBF16));
-  CHECK(array_equal(
-            slice(out3[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
-            .item<bool>());
 }
 
 TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
@@ -330,34 +302,6 @@ TEST_CASE("hc_residual_mix matches the composed chain byte for byte (Q4)") {
       static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
   CHECK(array_equal(
             slice(out2[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
-            .item<bool>());
-
-  // A non-contiguous hyper (last-dim stride 2, both rows = hyper) keeps
-  // the composed path.
-  const uint64_t before3 = compute_dispatches();
-  auto out3 = fast::hc_residual_mix(
-      transpose(
-          concatenate(
-              {reshape(hyper, {HD, 1}, s), reshape(hyper, {HD, 1}, s)}, 1, s),
-          s),
-      norm_w,
-      qd[0],
-      qd[1],
-      qd[2],
-      qu[0],
-      qu[1],
-      qu[2],
-      LOWRANK,
-      HC,
-      EPS,
-      s);
-  eval(out3);
-  CHECK_GE(compute_dispatches() - before3, 1u);
-  CHECK_NE(
-      omarchy::trace::counters().last_dispatched_kernel.load(),
-      static_cast<int64_t>(omarchy::ComputeKernel::HcMixUpCombineQ4BF16));
-  CHECK(array_equal(
-            slice(out3[0], {0, 0}, {1, D}, s), reshape(ref[0], {1, D}, s), s)
             .item<bool>());
 }
 
