@@ -21,7 +21,7 @@
     "procedure": "one wheel, one patched mlx_lm copy; one warmup per arm, then 3 ABBA pairs; prompt_tps from stream_generate",
     "token_yield": "MLX_OMARCHY_DEFER_TOKENS=0",
     "sampler": "greedy, seed 292",
-    "exclusion": "a first run at 14:49Z was discarded: another lane's GPU test overlapped its pairs 2 and 3 (base rows fell 10-23%)"
+    "exclusion": "a first run at 14:49Z was discarded: another GPU test overlapped its pairs 2 and 3 (base rows fell 10-23%)"
   },
   "default_dispatch": {
     "prompts": [
@@ -167,7 +167,7 @@
     "icd": "honeykrisp_icd_pr24.aarch64.json -> libvulkan_asahi_pr24.so (sha256 in vulkan_driver_sha256)",
     "abba_py": "one process per arm and pair; mlx_lm.stream_generate with greedy sampling; prompt = token ids, so prompt_tokens is exact; MLX_OMARCHY_DEFER_TOKENS=0 pinned; refuses a row when the opened device, driver or mlx site differs from the --expect values"
   },
-  "thermal_procedure": "No fixed cooldown and no temperature log. Control is the order: one warmup process per arm, then ABBA pairs (AB, BA, AB), so slow drift lands on both arms equally. The GPU lease and the GPU flock kept other lanes' GPU work off the machine, and the camera service was stopped for the run. Each measured row is its own process, 16 generated tokens, so no row ran long enough to heat-soak the 13-inch M1.",
+  "thermal_procedure": "No fixed cooldown and no temperature log. Control is the order: one warmup process per arm, then ABBA pairs (AB, BA, AB), so slow drift lands on both arms equally. An exclusive GPU lock kept other GPU work off the machine for the run. Each measured row is its own process, 16 generated tokens, so no row ran long enough to heat-soak the 13-inch M1.",
   "vulkan_reopen": "Passed. All 10 processes of the run (2 dispatch traces, 2 warmups, 6 measured rows, 15:01-15:07Z) opened the device afresh and passed the device and driver identity check. The next process on the same boot (15:45:03Z, the any-shape run) opened Apple M1 (G13G B1) with driver git-ea19aab59d and completed its rows.",
   "model_sha256": {
     "model.safetensors": "2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f"
