@@ -76,7 +76,9 @@
       "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
       "kernels": [
         "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM",
         "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM",
         "SwigluBF16"
       ],
       "runner": "g14c-fp32-coopmat",

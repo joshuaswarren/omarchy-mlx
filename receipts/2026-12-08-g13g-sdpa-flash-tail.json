@@ -1,0 +1,639 @@
+{
+  "date": "2026-12-08",
+  "device": "Apple M1 (G13G B1)",
+  "kernel": "7.3.0-6-1-ARCH",
+  "vulkan_driver": "Mesa 26.3.0-devel (git-ea19aab59d), omarchy-pkgs #24 ICD",
+  "vulkan_driver_sha256": "1dcaa932da6faa09678e15ef1d2d539b97d5180fa8e935562aaea4108cb15103",
+  "quantization": "affine Q4 group 64, BF16 activations",
+  "host_identity": {
+    "boot_id": "7a9b399b-f61f-4bea-995d-01c250e2c69c",
+    "system_firmware": "27.0",
+    "os_firmware": "13.5",
+    "iboot": "mBoot-20457.1.29 / iBoot-8422.141.2",
+    "m1n1": "stage1 v1.6.1-dirty, stage2 1.0.0b18-g3f0fcc9d",
+    "vulkan_device": "Apple M1 (G13G B1), driverInfo 'Mesa 26.3.0-devel (git-ea19aab59d), Borealis, derived from Honeykrisp'"
+  },
+  "why": "mlx-lm prefills prompt[:-1], so real prompts have a ragged k_len (511, 1023, 2047, 4095). The causal flash route refuses a ragged k_len unless the tail twins are on, and on G13G they were off, so every real prefill took the composed MatmulF32CoopmatQk / SoftmaxF32 / MatmulF32CoopmatPv path.",
+  "kernels": {
+    "MatmulF32CoopmatQkBF16": 481,
+    "MatmulF32CoopmatPvBF16": 482,
+    "SoftmaxF32": 33,
+    "SdpaCausalFlashCoopmatBF16Qchunk8Tail": 844,
+    "SdpaCausalFlashCoopmatBF16Qchunk8RsTail": 1092,
+    "SdpaCausalFlashCoopmatBF16Steel": 1125
+  },
+  "qualification": {
+    "source": {
+      "timed_commit": "f48d1fe8a68ffb3f1a6d239ae3e696eb61b9b834",
+      "wheel": "0.32.4.dev202612081802+f48d1fe",
+      "libmlx_sha256": "b0a17dd6221d7fcf15952f881f7b4f2b9fc09bc96418fa19ff258cdded492192",
+      "mlx_lm": "0.31.3 copy patched by scripts/patch-mlx-lm-qwen3-eager-swiglu.py and scripts/patch-mlx-lm-qwen3-next-eager-swiglu.py at the timed commit"
+    },
+    "arms": {
+      "base": "MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=0 MLX_OMARCHY_SDPA_FLASH_REGSM=0 (the old G13G route)",
+      "cand": "the new default (an inert MLX_OMARCHY_TRACE_NONE=1 fills the runner's env slot)"
+    },
+    "window": "18:08-18:16Z",
+    "dispatch_2048_warmup": {
+      "Qwen3-4B": {
+        "base": {
+          "481": 35,
+          "482": 35,
+          "33": 35,
+          "1092": 0
+        },
+        "cand": {
+          "481": 0,
+          "482": 0,
+          "33": 0,
+          "1092": 35
+        }
+      },
+      "Qwen3.8-2B": {
+        "base": {
+          "481": 5,
+          "482": 5,
+          "33": 5,
+          "1092": 0
+        },
+        "cand": {
+          "481": 5,
+          "482": 5,
+          "33": 5,
+          "1092": 0
+        }
+      }
+    },
+    "models": [
+      {
+        "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+        "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+        "model_sha256": {
+          "model.safetensors": "2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f"
+        },
+        "attention": "36 layers, 32 query / 8 KV heads, head_dim 128",
+        "raw": "sdpacand-abba-4B-20261208T180850Z.jsonl",
+        "timings_16_tokens": [
+          {
+            "prompt_tokens": 512,
+            "prefill_rows": 511,
+            "pairs": 3,
+            "base_prompt_tps_median": 213.291,
+            "fused_prompt_tps_median": 217.299,
+            "paired_prefill_percent": [
+              0.88,
+              -0.93,
+              2.0
+            ],
+            "median_paired_prefill_percent": 0.88,
+            "paired_decode_percent": [
+              0.86,
+              0.12,
+              -0.43
+            ],
+            "token_ids_identical": true
+          },
+          {
+            "prompt_tokens": 1024,
+            "prefill_rows": 1023,
+            "pairs": 3,
+            "base_prompt_tps_median": 197.234,
+            "fused_prompt_tps_median": 203.876,
+            "paired_prefill_percent": [
+              3.34,
+              2.12,
+              5.83
+            ],
+            "median_paired_prefill_percent": 3.34,
+            "paired_decode_percent": [
+              3.34,
+              -6.75,
+              -1.76
+            ],
+            "token_ids_identical": true
+          },
+          {
+            "prompt_tokens": 2048,
+            "prefill_rows": 2047,
+            "pairs": 3,
+            "base_prompt_tps_median": 171.98,
+            "fused_prompt_tps_median": 186.061,
+            "paired_prefill_percent": [
+              8.54,
+              8.3,
+              8.12
+            ],
+            "median_paired_prefill_percent": 8.3,
+            "paired_decode_percent": [
+              -2.16,
+              0.97,
+              0.59
+            ],
+            "token_ids_identical": true
+          },
+          {
+            "prompt_tokens": 4096,
+            "prefill_rows": 4095,
+            "pairs": 3,
+            "base_prompt_tps_median": 153.263,
+            "fused_prompt_tps_median": 163.518,
+            "paired_prefill_percent": [
+              6.26,
+              6.73,
+              6.88
+            ],
+            "median_paired_prefill_percent": 6.73,
+            "paired_decode_percent": [
+              0.09,
+              -7.48,
+              0.91
+            ],
+            "token_ids_identical": true
+          }
+        ]
+      },
+      {
+        "model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit",
+        "snapshot": "0867d98bfb174b042d88461c0e7c97b86b34b381",
+        "model_sha256": {
+          "model.safetensors": "b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863"
+        },
+        "attention": "gated-delta hybrid; its full-attention layers are not eligible for this route (control: both arms dispatch the same kernels)",
+        "raw": "sdpacand-abba-2B-20261208T181427Z.jsonl",
+        "timings_16_tokens": [
+          {
+            "prompt_tokens": 512,
+            "prefill_rows": 511,
+            "pairs": 3,
+            "base_prompt_tps_median": 514.231,
+            "fused_prompt_tps_median": 516.96,
+            "paired_prefill_percent": [
+              1.23,
+              -0.43,
+              -0.2
+            ],
+            "median_paired_prefill_percent": -0.2,
+            "paired_decode_percent": [
+              3.44,
+              -2.67,
+              9.09
+            ],
+            "token_ids_identical": true
+          },
+          {
+            "prompt_tokens": 1024,
+            "prefill_rows": 1023,
+            "pairs": 3,
+            "base_prompt_tps_median": 519.766,
+            "fused_prompt_tps_median": 519.318,
+            "paired_prefill_percent": [
+              0.67,
+              -0.09,
+              -0.39
+            ],
+            "median_paired_prefill_percent": -0.09,
+            "paired_decode_percent": [
+              -9.1,
+              -3.48,
+              2.33
+            ],
+            "token_ids_identical": true
+          },
+          {
+            "prompt_tokens": 2048,
+            "prefill_rows": 2047,
+            "pairs": 3,
+            "base_prompt_tps_median": 506.474,
+            "fused_prompt_tps_median": 506.488,
+            "paired_prefill_percent": [
+              -0.67,
+              0.87,
+              0.21
+            ],
+            "median_paired_prefill_percent": 0.21,
+            "paired_decode_percent": [
+              0.21,
+              12.33,
+              -0.4
+            ],
+            "token_ids_identical": true
+          },
+          {
+            "prompt_tokens": 4096,
+            "prefill_rows": 4095,
+            "pairs": 3,
+            "base_prompt_tps_median": 493.264,
+            "fused_prompt_tps_median": 492.005,
+            "paired_prefill_percent": [
+              -0.26,
+              0.26,
+              -1.89
+            ],
+            "median_paired_prefill_percent": -0.26,
+            "paired_decode_percent": [
+              -0.08,
+              5.1,
+              -2.64
+            ],
+            "token_ids_identical": true
+          }
+        ]
+      }
+    ]
+  },
+  "env_runs_on_main_984122705": {
+    "wheel": "0.32.4.dev202612081721+9841227 (libmlx sha256 f6af20eded46c07d363a5e972c40ae8d5e08cd82565df186374f39d97f99f370)",
+    "tail_vs_composed": {
+      "arms": {
+        "base": "default (composed)",
+        "cand": "MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1"
+      },
+      "window": "17:26-17:35Z",
+      "models": [
+        {
+          "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+          "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+          "model_sha256": {
+            "model.safetensors": "2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f"
+          },
+          "attention": "36 layers, 32 query / 8 KV heads, head_dim 128",
+          "raw": "sdpatail-abba-4B-20261208T172723Z.jsonl",
+          "timings_16_tokens": [
+            {
+              "prompt_tokens": 512,
+              "prefill_rows": 511,
+              "pairs": 3,
+              "base_prompt_tps_median": 213.189,
+              "fused_prompt_tps_median": 216.824,
+              "paired_prefill_percent": [
+                -0.5,
+                4.1,
+                1.71
+              ],
+              "median_paired_prefill_percent": 1.71,
+              "paired_decode_percent": [
+                -8.03,
+                -7.76,
+                -1.47
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 1024,
+              "prefill_rows": 1023,
+              "pairs": 3,
+              "base_prompt_tps_median": 193.537,
+              "fused_prompt_tps_median": 203.622,
+              "paired_prefill_percent": [
+                6.33,
+                2.39,
+                5.34
+              ],
+              "median_paired_prefill_percent": 5.34,
+              "paired_decode_percent": [
+                -0.3,
+                15.84,
+                0.51
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 2048,
+              "prefill_rows": 2047,
+              "pairs": 3,
+              "base_prompt_tps_median": 173.159,
+              "fused_prompt_tps_median": 180.648,
+              "paired_prefill_percent": [
+                4.82,
+                3.92,
+                4.81
+              ],
+              "median_paired_prefill_percent": 4.81,
+              "paired_decode_percent": [
+                1.27,
+                -0.7,
+                -4.57
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 4096,
+              "prefill_rows": 4095,
+              "pairs": 3,
+              "base_prompt_tps_median": 152.885,
+              "fused_prompt_tps_median": 156.713,
+              "paired_prefill_percent": [
+                1.63,
+                3.74,
+                2.63
+              ],
+              "median_paired_prefill_percent": 2.63,
+              "paired_decode_percent": [
+                0.61,
+                6.29,
+                2.53
+              ],
+              "token_ids_identical": true
+            }
+          ]
+        },
+        {
+          "model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit",
+          "snapshot": "0867d98bfb174b042d88461c0e7c97b86b34b381",
+          "model_sha256": {
+            "model.safetensors": "b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863"
+          },
+          "attention": "gated-delta hybrid; its full-attention layers are not eligible for this route (control: both arms dispatch the same kernels)",
+          "raw": "sdpatail-abba-2B-20261208T173305Z.jsonl",
+          "timings_16_tokens": [
+            {
+              "prompt_tokens": 512,
+              "prefill_rows": 511,
+              "pairs": 3,
+              "base_prompt_tps_median": 518.701,
+              "fused_prompt_tps_median": 513.367,
+              "paired_prefill_percent": [
+                -1.6,
+                -0.78,
+                0.16
+              ],
+              "median_paired_prefill_percent": -0.78,
+              "paired_decode_percent": [
+                -8.42,
+                5.06,
+                2.14
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 1024,
+              "prefill_rows": 1023,
+              "pairs": 3,
+              "base_prompt_tps_median": 517.865,
+              "fused_prompt_tps_median": 517.604,
+              "paired_prefill_percent": [
+                -2.31,
+                1.39,
+                -1.1
+              ],
+              "median_paired_prefill_percent": -1.1,
+              "paired_decode_percent": [
+                -1.61,
+                -3.3,
+                -9.88
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 2048,
+              "prefill_rows": 2047,
+              "pairs": 3,
+              "base_prompt_tps_median": 506.167,
+              "fused_prompt_tps_median": 490.01,
+              "paired_prefill_percent": [
+                -3.19,
+                0.68,
+                -15.28
+              ],
+              "median_paired_prefill_percent": -3.19,
+              "paired_decode_percent": [
+                -4.81,
+                0.65,
+                -23.19
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 4096,
+              "prefill_rows": 4095,
+              "pairs": 3,
+              "base_prompt_tps_median": 491.353,
+              "fused_prompt_tps_median": 474.012,
+              "paired_prefill_percent": [
+                -3.53,
+                -0.17,
+                -21.43
+              ],
+              "median_paired_prefill_percent": -3.53,
+              "paired_decode_percent": [
+                8.82,
+                -2.41,
+                -11.8
+              ],
+              "token_ids_identical": true
+            }
+          ]
+        }
+      ]
+    },
+    "regsm_vs_tail": {
+      "arms": {
+        "base": "TAIL=1",
+        "cand": "TAIL=1 REGSM=1"
+      },
+      "window": "17:49-17:55Z",
+      "models": [
+        {
+          "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+          "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+          "model_sha256": {
+            "model.safetensors": "2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f"
+          },
+          "attention": "36 layers, 32 query / 8 KV heads, head_dim 128",
+          "raw": "sdparegsm2-abba-4B-20261208T175023Z.jsonl",
+          "timings_16_tokens": [
+            {
+              "prompt_tokens": 512,
+              "prefill_rows": 511,
+              "pairs": 3,
+              "base_prompt_tps_median": 216.98,
+              "fused_prompt_tps_median": 218.284,
+              "paired_prefill_percent": [
+                -0.79,
+                0.7,
+                0.6
+              ],
+              "median_paired_prefill_percent": 0.6,
+              "paired_decode_percent": [
+                -1.9,
+                -1.37,
+                -1.04
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 1024,
+              "prefill_rows": 1023,
+              "pairs": 3,
+              "base_prompt_tps_median": 199.542,
+              "fused_prompt_tps_median": 207.117,
+              "paired_prefill_percent": [
+                4.98,
+                3.05,
+                1.01
+              ],
+              "median_paired_prefill_percent": 3.05,
+              "paired_decode_percent": [
+                1.1,
+                -5.45,
+                -3.12
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 2048,
+              "prefill_rows": 2047,
+              "pairs": 3,
+              "base_prompt_tps_median": 180.067,
+              "fused_prompt_tps_median": 185.453,
+              "paired_prefill_percent": [
+                1.94,
+                2.99,
+                3.87
+              ],
+              "median_paired_prefill_percent": 2.99,
+              "paired_decode_percent": [
+                -0.14,
+                -2.6,
+                -3.78
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 4096,
+              "prefill_rows": 4095,
+              "pairs": 3,
+              "base_prompt_tps_median": 157.083,
+              "fused_prompt_tps_median": 163.196,
+              "paired_prefill_percent": [
+                3.89,
+                4.71,
+                3.13
+              ],
+              "median_paired_prefill_percent": 3.89,
+              "paired_decode_percent": [
+                3.22,
+                -1.79,
+                -1.78
+              ],
+              "token_ids_identical": true
+            }
+          ]
+        }
+      ]
+    },
+    "steel_vs_tail": {
+      "arms": {
+        "base": "TAIL=1",
+        "cand": "TAIL=1 STEEL=1"
+      },
+      "window": "17:55-18:01Z",
+      "models": [
+        {
+          "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+          "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+          "model_sha256": {
+            "model.safetensors": "2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f"
+          },
+          "attention": "36 layers, 32 query / 8 KV heads, head_dim 128",
+          "raw": "sdpasteel2-abba-4B-20261208T175611Z.jsonl",
+          "timings_16_tokens": [
+            {
+              "prompt_tokens": 512,
+              "prefill_rows": 511,
+              "pairs": 3,
+              "base_prompt_tps_median": 218.742,
+              "fused_prompt_tps_median": 215.566,
+              "paired_prefill_percent": [
+                -2.37,
+                -0.48,
+                -2.15
+              ],
+              "median_paired_prefill_percent": -2.15,
+              "paired_decode_percent": [
+                0.95,
+                5.72,
+                3.04
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 1024,
+              "prefill_rows": 1023,
+              "pairs": 3,
+              "base_prompt_tps_median": 205.063,
+              "fused_prompt_tps_median": 201.026,
+              "paired_prefill_percent": [
+                -3.32,
+                -0.75,
+                -1.53
+              ],
+              "median_paired_prefill_percent": -1.53,
+              "paired_decode_percent": [
+                5.22,
+                -0.09,
+                1.16
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 2048,
+              "prefill_rows": 2047,
+              "pairs": 3,
+              "base_prompt_tps_median": 181.377,
+              "fused_prompt_tps_median": 178.97,
+              "paired_prefill_percent": [
+                -0.72,
+                -1.33,
+                -2.12
+              ],
+              "median_paired_prefill_percent": -1.33,
+              "paired_decode_percent": [
+                1.05,
+                0.96,
+                15.63
+              ],
+              "token_ids_identical": true
+            },
+            {
+              "prompt_tokens": 4096,
+              "prefill_rows": 4095,
+              "pairs": 3,
+              "base_prompt_tps_median": 157.321,
+              "fused_prompt_tps_median": 153.439,
+              "paired_prefill_percent": [
+                -2.68,
+                -2.25,
+                -2.47
+              ],
+              "median_paired_prefill_percent": -2.47,
+              "paired_decode_percent": [
+                6.69,
+                0.12,
+                -0.92
+              ],
+              "token_ids_identical": true
+            }
+          ]
+        }
+      ],
+      "reading": "slower at every length, so steel stays off"
+    },
+    "excluded": "A 17:36Z steel run is void: rows hit VK_ERROR_OUT_OF_DEVICE_MEMORY and the composed base rows fell 10-20%; another process held GPU memory. A 17:42Z regsm-vs-composed run is superseded by the paired regsm-vs-tail run."
+  },
+  "measurement": {
+    "input_unit": "prompt token ids; mlx_lm prefills prompt_tokens - 1 rows (prefill_step_size 2048, so 4096 runs two chunks)",
+    "procedure": "one wheel and one patched mlx_lm copy per run; one warmup process per arm, then 3 ABBA pairs (AB, BA, AB); prompt_tps from stream_generate",
+    "token_yield": "MLX_OMARCHY_DEFER_TOKENS=0",
+    "sampler": "greedy, seed 292",
+    "isolation": "exclusive GPU lock held; other GPU services on <host> stopped for the run"
+  },
+  "exact_command": {
+    "runner": "go-ab.sh (stops other GPU services on <host>, logs other GPU users, then takes the host GPU lock) -> run-ab.sh with LABEL, ARM, SRC_SHA, BASE_ENV, CAND_ENV, MODELS '4B 2B', CTXS 512,1024,2048,4096, PAIRS 3",
+    "per_row": "env PYTHONPATH=<arm site>:<patched mlx_lm site> VK_ICD_FILENAMES=<icd> VK_DRIVER_FILES=<icd> HK_SYSMEM=6442450944 HF_HUB_OFFLINE=1 [arm env] /usr/lib/omarchy-mlx/venv/bin/python abba.py --model-name <name> --model-path <snapshot> --arm <base|cand> --expect-icd <icd> --expect-driver git-ea19aab59d --expect-mlx <arm site> --out <jsonl> --pair <p> --slot <AB_A|AB_B|BA_B|BA_A> --ctxs 512,1024,2048,4096 --max-tokens 16 --seed 292",
+    "dispatch_trace": "MLX_OMARCHY_TRACE_DISPATCH=1 on one warmup process per arm (--ctxs 2048 --max-tokens 2); counted '[rtmod] DISPATCH kernel=<id> ' lines"
+  },
+  "thermal_procedure": "No fixed cooldown and no temperature log. Control is the order: one warmup process per arm, then AB/BA/AB pairs, so slow drift lands on both arms equally. Each measured row is its own process. The Qwen3.8-2B rows are a built-in control: both arms dispatch the same kernels, and they moved -0.43% to +1.23%.",
+  "vulkan_reopen": "Passed. All 32 processes of the qualification run (per model: 2 dispatch traces, 2 warmups, 12 measured rows) opened the device afresh and passed the device and driver check; the last finished at 18:16:47Z and nothing hung or reset.",
+  "operator_parity": "Greedy token ids are identical in every pair of every run here (16 tokens, 4 prompt lengths, two models). The tail and register-softmax twins already run by default on G13C and G16S."
+}

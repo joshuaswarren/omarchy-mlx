@@ -1,0 +1,168 @@
+{
+  "date": "2026-12-08",
+  "device": "Apple M1 (G13G B1)",
+  "kernel": "7.3.0-6-1-ARCH",
+  "vulkan_driver": "Mesa 26.3.0-devel (git-ea19aab59d), omarchy-pkgs #24 ICD",
+  "vulkan_driver_sha256": "1dcaa932da6faa09678e15ef1d2d539b97d5180fa8e935562aaea4108cb15103",
+  "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+  "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+  "quantization": "affine Q4 group 64, BF16 activations",
+  "source": {
+    "base_pr": "omarchy-mlx#1948 841be36d5d4",
+    "timed_commit": "b405561ecc1c041eca071d35f1cc83b34a3f4603",
+    "wheel": "0.32.4.dev202612081404+9fda44e",
+    "libmlx_sha256": "04e3640508c71577b4864ac415943aa0648e94128702ff26d118c94bed275e9e"
+  },
+  "measurement_only_override": {
+    "why": "the fold is gated to the M2 Max; these rows force it on the M1 to test the ragged-M tile, they do not change any default",
+    "cpp_patch_sha256": "359f190e7795a83bc3d8ac8b1a9fa412c15ee9ad10cb95ef88ef75a6394d66ef",
+    "cpp_patch": "MLX_OMARCHY_SG8_SWIGLU_ANY_DEVICE admits any device at the two kSg8SwigluDevice checks in fused_chain.cpp",
+    "qwen3_py": "the patched fold's device_name line replaced with True in the timed mlx_lm copy"
+  },
+  "measurement": {
+    "arms": {
+      "base": "no env",
+      "fused": "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=1 MLX_OMARCHY_SG8_SWIGLU_ANY_DEVICE=1"
+    },
+    "input_unit": "prompt token ids; mlx_lm prefills prompt_tokens - 1 rows in one chunk (prefill_step_size 2048)",
+    "procedure": "one wheel, arms differ only by env; one warmup per arm, then ABBA pairs; prompt_tps from mlx_lm stream_generate",
+    "token_yield": "MLX_OMARCHY_DEFER_TOKENS=0",
+    "sampler": "greedy, seed 292"
+  },
+  "operator_parity": {
+    "graph": "x (1, M, 2560) bf16 -> gate/up Q4 quantized_matmul (9728 x 2560) -> gate * sigmoid(gate) * up",
+    "rows": [
+      129,
+      511,
+      1023,
+      1025,
+      1500,
+      2047,
+      2048,
+      4095
+    ],
+    "fold_off": "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=0",
+    "fused_dispatches": {
+      "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM (1245)": 7,
+      "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu (1244)": 1,
+      "SwigluBF16 (421)": 0
+    },
+    "bf16_bits_equal": true
+  },
+  "model_dispatch": {
+    "prompts": [
+      512,
+      1024,
+      2048
+    ],
+    "base": {
+      "SwigluBF16 (421)": 105,
+      "total": 5000
+    },
+    "fused": {
+      "SwigluShiftM (1245)": 105,
+      "SwigluBF16 (421)": 0,
+      "total": 4755
+    }
+  },
+  "timings_16_tokens": [
+    {
+      "prompt_tokens": 512,
+      "prefill_rows": 511,
+      "pairs": 3,
+      "base_prompt_tps_median": 211.246,
+      "fused_prompt_tps_median": 221.958,
+      "paired_prefill_percent": [
+        5.98,
+        2.5,
+        5.07
+      ],
+      "median_paired_prefill_percent": 5.07,
+      "paired_decode_percent": [
+        7.96,
+        0.99,
+        -2.09
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 1024,
+      "prefill_rows": 1023,
+      "pairs": 3,
+      "base_prompt_tps_median": 196.299,
+      "fused_prompt_tps_median": 204.587,
+      "paired_prefill_percent": [
+        4.11,
+        4.22,
+        4.25
+      ],
+      "median_paired_prefill_percent": 4.22,
+      "paired_decode_percent": [
+        3.85,
+        -0.79,
+        -1.12
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 2048,
+      "prefill_rows": 2047,
+      "pairs": 3,
+      "base_prompt_tps_median": 173.21,
+      "fused_prompt_tps_median": 178.683,
+      "paired_prefill_percent": [
+        2.38,
+        3.22,
+        3.45
+      ],
+      "median_paired_prefill_percent": 3.22,
+      "paired_decode_percent": [
+        0.48,
+        1.06,
+        2.95
+      ],
+      "token_ids_identical": true
+    }
+  ],
+  "timings_128_tokens": [
+    {
+      "prompt_tokens": 1024,
+      "prefill_rows": 1023,
+      "pairs": 3,
+      "base_prompt_tps_median": 197.805,
+      "fused_prompt_tps_median": 203.034,
+      "paired_prefill_percent": [
+        3.49,
+        2.68,
+        2.04
+      ],
+      "median_paired_prefill_percent": 2.68,
+      "paired_decode_percent": [
+        11.43,
+        3.51,
+        -2.43
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 2048,
+      "prefill_rows": 2047,
+      "pairs": 3,
+      "base_prompt_tps_median": 173.555,
+      "fused_prompt_tps_median": 180.167,
+      "paired_prefill_percent": [
+        2.55,
+        4.01,
+        3.89
+      ],
+      "median_paired_prefill_percent": 3.89,
+      "paired_decode_percent": [
+        0.99,
+        0.18,
+        0.53
+      ],
+      "token_ids_identical": true,
+      "note": "run 1, wheel +058f5ef (same tile, row floor 1024)"
+    }
+  ]
+}

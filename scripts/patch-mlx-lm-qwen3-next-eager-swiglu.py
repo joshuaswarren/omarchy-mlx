@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Let the GEMV store-epilogue fold fire on the Qwen3-Next family's decode MLP.
+"""Let the GEMV store-epilogue fold fire on the Qwen3-Next family's decode MLP, and the SG8 tile on its prefill MLP.
 
 mlx_lm's Qwen3NextMLP (Qwen3.5 dense, Qwen3.8, the Qwen3.6 MoE shared expert) calls the
 compiled swiglu(gate, up) of mlx_lm/models/activations.py, defined there as swiglu(gate, x) = nn.silu(gate) * x. The compiled function reaches the omarchy backend as ONE Compiled
@@ -9,7 +9,11 @@ per layer per token (32 per Qwen3.5-9B decode token). The fold's planner matches
 Sigmoid and Multiply nodes, so for single-token rows this patch writes the same product as
 raw ops: gate * sigmoid(gate) * up. silu is gate * sigmoid(gate) and the product order is
 (gate * sigmoid) * up, so the operands and the bf16 rounding sequence equal the compiled
-swiglu. Rows > 1 keep the compiled function unchanged.
+swiglu. Wider decode rows keep the compiled function unchanged.
+Prefill rows (128 or more) take the same raw ops where the backend folds gate, up and SwiGLU
+into one SG8 Q4 tile (fused_chain.cpp sg8_swiglu_enabled): Q4 group-64 weights, N a multiple of
+32, K a multiple of 64; by default on the M1 (G13G) and on the M2 Max for the Qwen3-4B FFN at
+2048 or 4096 rows. MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=1 forces it on both, =0 turns it off.
 Multi-token decode rows widen the gate only on explicit opt-in: MLX_OMARCHY_EAGER_SWIGLU_ROWS=N
 (1..8, e.g. 8 for speculative decode). The single-row default is unchanged.
 MLX_OMARCHY_EAGER_SWIGLU=0 keeps the compiled function for decode too.
@@ -23,6 +27,35 @@ OLD = """    def __call__(self, x) -> mx.array:
 """
 
 NEW = """    def __call__(self, x) -> mx.array:
+        # mlx-omarchy: single-token rows write silu(gate) * up as raw ops so the
+        # backend can fold it into the gate/up GEMV dispatch (the compiled
+        # swiglu is one opaque node the fold cannot match). Same operands and
+        # rounding as swiglu(); wider rows keep the compiled function.
+        # Kill switch: MLX_OMARCHY_EAGER_SWIGLU=0. Multi-token decode rows
+        # opt in with MLX_OMARCHY_EAGER_SWIGLU_ROWS=N (1..8). Prefill rows the
+        # SG8 Q4 tile folds (MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU) take the same ops.
+        rows = x.shape[-2]
+        n, k = self.gate_proj.weight.shape[0], x.shape[-1]
+        prefill_fold = (
+            rows >= 128 and n % 32 == 0 and k % 64 == 0
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and getattr(self.gate_proj, "bits", None) == 4
+            and getattr(self.gate_proj, "group_size", None) == 64
+            and self.gate_proj.weight.shape == (n, k // 8)
+            and self.up_proj.weight.shape == (n, k // 8)
+            and (mode := os.environ.get("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU")) != "0"
+            and (device := mx.device_info().get("device_name")) in ("Apple M2 Max (G14C B1)", "Apple M1 (G13G B1)")
+            and (mode == "1" or (mode is None and (
+                device == "Apple M1 (G13G B1)" or (rows in (2048, 4096) and n == 9728 and k == 2560))))
+        )
+        if (_EAGER_SWIGLU and rows <= _EAGER_SWIGLU_ROWS) or prefill_fold:
+            gate = self.gate_proj(x)
+            return self.down_proj(gate * mx.sigmoid(gate) * self.up_proj(x))
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+"""
+
+# The block this script installed before prefill rows could take the SG8 tile.
+PREV_ROWS_NEW = """    def __call__(self, x) -> mx.array:
         # mlx-omarchy: single-token rows write silu(gate) * up as raw ops so the
         # backend can fold it into the gate/up GEMV dispatch (the compiled
         # swiglu is one opaque node the fold cannot match). Same operands and
@@ -77,7 +110,7 @@ if MARKER in text:
     if NEW in text and ROWS_LINE in text:
         print("already patched:", path)
         sys.exit(0)
-    for prev in (PREV8_NEW, PREV_NEW):
+    for prev in (PREV_ROWS_NEW, PREV8_NEW, PREV_NEW):
         if text.count(prev) == 1:
             new_text = text.replace(prev, NEW, 1)
             if ROWS_LINE not in new_text:

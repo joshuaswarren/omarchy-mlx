@@ -5797,16 +5797,19 @@ void dispatch_gather_qmm(
         is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
     const char* fp4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
-    // Default on on Apple G17C (M5 Max) and G13C (M1 Max): the low-register
+    // Default on on Apple G13C (M1 Max) and G13D: the low-register
     // lanes-per-row layout targets Group4 register pressure, and the
     // 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
     // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
     // slower" sweep predates the Group4 split and used different shapes).
-    // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32 keeps
-    // the W2 kernels, on any part.
-    int fp4_lanes_mode = (fp_caps.device_name.find("G17C") !=
-                                std::string::npos ||
-                            fp_caps.device_name.find("G13C") !=
+    // Apple G17C (M5 Max) keeps the W2 path: the 2026-12-08 M5 Max lanes
+    // A/B (Inkling-2-Mini-4bit, 6 rounds x 3 prompts, rotated arms in one
+    // process) measured lanes-8 as the device default and the W2 path
+    // 1.5-1.8% faster, with lanes-16 1.4-1.6% slower, so a wider fetch is
+    // not the limiter on that part and the M1 Max number does not carry
+    // over. MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
+    // keeps the W2 kernels, on any part.
+    int fp4_lanes_mode = (fp_caps.device_name.find("G13C") !=
                                 std::string::npos ||
                             fp_caps.device_name.find("G13D") !=
                                 std::string::npos)
@@ -18542,11 +18545,10 @@ bool dispatch_gather_qmm_fp_swiglu(
     const bool aligned_scales = is_nvfp4 ? ((k % 64) == 0) : ((k % 128) == 0);
     const bool fp4_shuffle_ok =
         (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+    // The M1 Max (G13C) keeps the lanes-8 default; the M5 Max (G17C) takes
+    // the W2 path, measured 1.5-1.8% faster there on 2026-12-08.
     int fp4_lanes_mode =
-        (fp_caps.device_name.find("G17C") != std::string::npos ||
-         fp_caps.device_name.find("G13C") != std::string::npos)
-            ? 8
-            : 32;
+        (fp_caps.device_name.find("G13C") != std::string::npos) ? 8 : 32;
     if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
         s != nullptr && s[0] != '\0') {
       if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
@@ -18818,11 +18820,12 @@ bool dispatch_gather_qmm_fp_combine(
     return false;
   }
 
+  // Same default as the other two dispatch sites: the M1 Max (G13C) keeps
+  // lanes-8, the M5 Max (G17C) takes the W2 path (measured 1.5-1.8% faster
+  // there on 2026-12-08), so the Group4 combined shader is not admitted
+  // there.
   int fp4_lanes_mode =
-      (fp_caps.device_name.find("G17C") != std::string::npos ||
-       fp_caps.device_name.find("G13C") != std::string::npos)
-          ? 8
-          : 32;
+      (fp_caps.device_name.find("G13C") != std::string::npos) ? 8 : 32;
   if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
       s != nullptr && s[0] != '\0') {
     if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {

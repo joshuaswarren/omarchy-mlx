@@ -42,18 +42,28 @@ bool fused_chain_enabled() {
 }
 namespace {
 
-constexpr int kSg8SwigluK = 2560;
-constexpr int kSg8SwigluN = 9728;
 constexpr uint32_t kSg8SwigluTileRows = 128;
 constexpr uint32_t kSg8SwigluTileCols = 32;
 constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
 constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
-constexpr char kSg8SwigluDevice[] = "Apple M2 Max (G14C B1)";
+constexpr char kSg8SwigluM2Max[] = "Apple M2 Max (G14C B1)";
+constexpr char kSg8SwigluM1[] = "Apple M1 (G13G B1)";
 
-bool sg8_swiglu_enabled(int rows) {
+// The tile needs whole 32-column tiles (FULL_N) and whole 64-deep K steps (STEP_K 64, Q4 group 64).
+// Defaults are the measured ones: the M2 Max at 2048 and 4096 rows of the Qwen3-4B FFN (K 2560,
+// N 9728), the M1 at every eligible row count and shape. "=1" admits any eligible rows and shape on
+// both devices, "=0" (or any other value) turns the fold off.
+bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, int k) {
+  const bool m2_max = device_name == kSg8SwigluM2Max;
+  if ((!m2_max && device_name != kSg8SwigluM1) || rows < static_cast<int>(kSg8SwigluTileRows) ||
+      n <= 0 || k <= 0 || n % static_cast<int>(kSg8SwigluTileCols) != 0 || k % 64 != 0) {
+    return false;
+  }
   const char* flag = omarchy::env_str(kSg8SwigluFlag);
-  return flag == nullptr ? rows == 2048 || rows == 4096
-                         : std::strcmp(flag, "1") == 0;
+  if (flag != nullptr) {
+    return std::strcmp(flag, "1") == 0;
+  }
+  return !m2_max || ((rows == 2048 || rows == 4096) && n == 9728 && k == 2560);
 }
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
@@ -5964,10 +5974,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     if (up != nullptr && dev != nullptr && tail.dtype() != float32 &&
         (fused_gemv_swiglu_enabled(*dev) ||
          (tail.dtype() == bfloat16 && tail.ndim() >= 2 &&
-          tail.shape(-1) == kSg8SwigluN &&
-          dev->hardware_capabilities().device_name == kSg8SwigluDevice &&
-          sg8_swiglu_enabled(tail.shape(-2)) &&
-          is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul))))) {
+          is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul)) &&
+          sg8_swiglu_enabled(dev->hardware_capabilities().device_name, tail.shape(-2),
+                             tail.shape(-1), gate.inputs()[0].shape(-1))))) {
       swiglu_plans.push_back(SwigluPlan{
           gate.id(), up->id(), sigmoid->id(), inner->id(), tail});
     }
@@ -6581,8 +6590,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const auto& plan : swiglu_plans) {
         const Device* dev = stream_device(plan.out);
         if (plan.out.dtype() != bfloat16 || plan.out.ndim() < 2 || dev == nullptr ||
-            dev->hardware_capabilities().device_name != kSg8SwigluDevice ||
-            !sg8_swiglu_enabled(plan.out.shape(-2)) ||
             state->gemv_roles.find(plan.out.id()) != nullptr) {
           continue;
         }
@@ -6598,8 +6605,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
               static_cast<const QuantizedMatmul&>(node->primitive()).state();
           const auto& in = node->inputs();
           return group == 64 && bits == 4 && mode == QuantizationMode::Affine && transpose &&
-              in[1].dtype() == uint32 && in[1].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 8} &&
-              in[2].dtype() == bfloat16 && in[2].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 64} &&
+              in[1].dtype() == uint32 &&
+              in[1].shape() == Shape{plan.out.shape(-1), in[0].shape(-1) / 8} &&
+              in[2].dtype() == bfloat16 &&
+              in[2].shape() == Shape{plan.out.shape(-1), in[0].shape(-1) / 64} &&
               in[3].dtype() == bfloat16 && in[3].shape() == in[2].shape() &&
               !lookup(in[1]) && !lookup(in[2]) && !lookup(in[3]);
         };
@@ -6617,8 +6626,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array& x = gate->inputs()[0];
         if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
             !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) ||
-            x.shape(-1) != kSg8SwigluK || x.shape(-2) < 1024 ||
-            x.shape(-2) % (4 * kSg8SwigluTileRows) != 0 ||
+            !sg8_swiglu_enabled(dev->hardware_capabilities().device_name, x.shape(-2),
+                                plan.out.shape(-1), x.shape(-1)) ||
             plan.out.size() > std::numeric_limits<uint32_t>::max()) {
           continue;
         }
@@ -6636,7 +6645,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
             plan.out, x, gate->inputs()[1], gate->inputs()[2], gate->inputs()[3],
             up->inputs()[1], up->inputs()[2], up->inputs()[3], std::nullopt, std::nullopt,
-            0, kSg8SwigluN, kSg8SwigluK, false, std::move(replay)});
+            0, static_cast<uint32_t>(plan.out.shape(-1)), static_cast<uint32_t>(x.shape(-1)),
+            false, std::move(replay)});
       }
     }
     const bool swiglu_trace =
@@ -12605,17 +12615,20 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
   ComputeParams params{};
   params.count = static_cast<uint32_t>(node.size());
   params.matrix_m = static_cast<uint32_t>(x.shape(-2));
-  params.matrix_n = kSg8SwigluN;
-  params.matrix_k = kSg8SwigluK;
+  params.matrix_n = fold.n_dim;
+  params.matrix_k = fold.k_dim;
   params.shape[0] = 1u;
   const std::array<ComputeBinding, 8> buffers{
       binding(x_f32), binding(fold.gate_w), binding(fold.gate_s), binding(fold.gate_b),
       binding(node), binding(fold.up_w), binding(fold.up_s), binding(fold.up_b)};
-  const uint32_t groups =
-      (params.matrix_m / kSg8SwigluTileRows) * (params.matrix_n / kSg8SwigluTileCols);
+  // RASTER_GM=4 walks row tiles in groups of 4; a ragged M runs the shifted-last-tile twin.
+  const uint32_t m_tiles = (params.matrix_m + kSg8SwigluTileRows - 1u) / kSg8SwigluTileRows;
+  const uint32_t groups = (m_tiles + 3u) / 4u * 4u * (params.matrix_n / kSg8SwigluTileCols);
   encoder.dispatch_compute(
-      ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu, buffers, params,
-      std::min(groups, kMaxComputeGroupCountX));
+      params.matrix_m % kSg8SwigluTileRows == 0
+          ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+          : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+      buffers, params, std::min(groups, kMaxComputeGroupCountX));
   return true;
 }
 
