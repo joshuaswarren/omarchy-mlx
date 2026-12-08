@@ -15065,20 +15065,6 @@ bool whole_dense(const array& value, size_t count) {
       value.flags().row_contiguous && value.data_size() == count;
 }
 
-// Ready to be read by a dispatch recorded now on `stream`: evaluated,
-// and not waiting on another stream's unsignaled event (the eval loop
-// performs that wait only ahead of the node's own turn).
-bool input_ready(const array& value, const Stream& stream) {
-  if (value.status() == array::Status::unscheduled) {
-    return false;
-  }
-  if (value.event().valid() && !value.event().is_signaled() &&
-      value.event().stream() != stream) {
-    return false;
-  }
-  return true;
-}
-
 } // namespace
 
 const char* qmm_geometry_name() {
@@ -33043,10 +33029,13 @@ void dispatch_qkvr_norm(
   const size_t Dr = static_cast<size_t>(r_in.shape(-1));
   const size_t N = (Hq > 0 && Dq > 0) ? q_in.size() / (Hq * Dq) : 0;
   qo.set_data(allocate_omarchy(qo.nbytes()));
-  ko.set_data(allocate_omarchy(ko.nbytes()));
-  vo.set_data(allocate_omarchy(vo.nbytes()));
   ro.set_data(allocate_omarchy(ro.nbytes()));
+  auto allocate_kv = [&] {
+    ko.set_data(allocate_omarchy(ko.nbytes()));
+    vo.set_data(allocate_omarchy(vo.nbytes()));
+  };
   if (N == 0) {
+    allocate_kv();
     return;
   }
   std::optional<array> q_m, qs_m, k_m, v_m, r_m, rs_m;
@@ -33108,6 +33097,49 @@ void dispatch_qkvr_norm(
   params.aux_size = checked_item_offset(vv, vv.size(), tag, qo);
   params.output_offset = checked_item_offset(rv, rv.size(), tag, qo);
   params.shape[0] = checked_item_offset(rsv, rsv.size(), tag, qo);
+  const bool sg32_inputs = Dq > 0u && Dq <= 256u && (Dq & 3u) == 0u &&
+      Dr > 0u && Dr <= 32u &&
+      // vec4 operand loads need 4-aligned strides on strided inputs
+      // (r/rs are scalar-indexed so they are exempt)
+      (!q_s || ((q_s->n | q_s->h) & 3u) == 0u) &&
+      (!k_s || ((k_s->n | k_s->h) & 3u) == 0u) &&
+      (!v_s || ((v_s->n | v_s->h) & 3u) == 0u) &&
+      (!qs_s || (qs_s->h & 3u) == 0u) &&
+      (params.lhs_offset & 3u) == 0u &&
+      (params.rhs_offset & 3u) == 0u &&
+      (params.aux_offset & 3u) == 0u &&
+      (params.aux_size & 3u) == 0u &&
+      inkling_sg32_ok(encoder.device(), 32u) &&
+      decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
+  // Producer-direct KV write (one decode token): when the planner paired k
+  // and v with a SliceUpdate pair, the sg32 kernel stores each kv head's
+  // row straight into its cache window (flags bit 2, head strides in
+  // operation and out_strides[3]) and k and v become views of the windows,
+  // so the pair's paste dispatch goes away. The 4-element window alignment
+  // keeps the kernel on its uvec2 stores.
+  auto* kv_windows = N == 1u && sg32_inputs
+      ? omarchy::claim_qkvr_kv_windows(ko, 4u, s)
+      : nullptr;
+  if (kv_windows != nullptr) {
+    // The kernel stores head h at w.offset + h * w.strides[1]; the head
+    // axis is -2, or -3 when transpose_qkv puts the heads ahead of the
+    // token axis. The other leading axes have size 1.
+    const int head_axis = transpose_qkv ? -3 : -2;
+    auto window_view = [&](array& out, const omarchy::KvDirectWindow& w) {
+      Strides strides(out.ndim(), static_cast<int64_t>(w.strides[0]));
+      strides[static_cast<int>(out.ndim()) + head_axis] = w.strides[1];
+      strides.back() = 1;
+      shared_buffer_slice(
+          w.node, strides, w.offset, (Hkv - 1) * w.strides[1] + Dq, out);
+    };
+    window_view(ko, *(*kv_windows)[0]);
+    window_view(vo, *(*kv_windows)[1]);
+    params.flags |= 4u;
+    params.operation = (*kv_windows)[0]->strides[1];
+    params.out_strides[3] = (*kv_windows)[1]->strides[1];
+  } else {
+    allocate_kv();
+  }
   params.shape[1] = checked_item_offset(qo, qo.size(), tag, qo);
   params.shape[2] = checked_item_offset(ko, ko.size(), tag, qo);
   params.shape[3] = checked_item_offset(vo, vo.size(), tag, qo);
@@ -33139,23 +33171,10 @@ void dispatch_qkvr_norm(
   std::array<omarchy::ComputeBinding, 10> bindings{
       binding(qv), binding(qsv), binding(kv), binding(vv), binding(rv),
       binding(rsv), binding(qo), binding(ko), binding(vo), binding(ro)};
-  const bool use_qkvr_sg32 = Dq > 0u && Dq <= 256u && (Dq & 3u) == 0u &&
-      Dr > 0u && Dr <= 32u &&
-      // vec4 operand loads need 4-aligned strides on strided inputs
-      // (r/rs are scalar-indexed so they are exempt)
-      (!q_s || ((q_s->n | q_s->h) & 3u) == 0u) &&
-      (!k_s || ((k_s->n | k_s->h) & 3u) == 0u) &&
-      (!v_s || ((v_s->n | v_s->h) & 3u) == 0u) &&
-      (!qs_s || (qs_s->h & 3u) == 0u) &&
-      (params.lhs_offset & 3u) == 0u &&
-      (params.rhs_offset & 3u) == 0u &&
-      (params.aux_offset & 3u) == 0u &&
-      (params.aux_size & 3u) == 0u &&
+  const bool use_qkvr_sg32 = sg32_inputs &&
       (params.shape[1] & 3u) == 0u &&
       (params.shape[2] & 3u) == 0u &&
-      (params.shape[3] & 3u) == 0u &&
-      inkling_sg32_ok(encoder.device(), 32u) &&
-      decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
+      (params.shape[3] & 3u) == 0u;
   auto require_sg32_backed = [&](const char* kernel) {
     const auto& qk_hw = encoder.device().hardware_capabilities();
     omarchy::capsim::require_backed(
@@ -33199,6 +33218,9 @@ void dispatch_qkvr_norm(
         1u,
         total_heads,
         1u);
+    if (kv_windows != nullptr) {
+      omarchy::commit_qkvr_kv_windows(ko);
+    }
     return;
   }
   if (use_qkvr_sg32) {
@@ -33210,6 +33232,9 @@ void dispatch_qkvr_norm(
         checked_u32(N, tag, qo),
         total_heads,
         1u);
+    if (kv_windows != nullptr) {
+      omarchy::commit_qkvr_kv_windows(ko);
+    }
     return;
   }
   encoder.dispatch_compute(

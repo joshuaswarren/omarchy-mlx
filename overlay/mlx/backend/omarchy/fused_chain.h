@@ -168,11 +168,12 @@ void clear_fold_plan_cache();
 
 // Producer-direct KV cache write window. When a SliceUpdate pair's new
 // rows can be stored by the row's PRODUCER (the RoPE kernel for keys,
-// the fused GEMV Add epilogue for values), the merged pair dispatch is
-// deleted: the producer writes the updated cache copy's window directly
-// and the copy of the bytes never happens. The window is the paste
-// region of the SliceUpdate output |node| (a fresh copy of |base|, the
-// cache), addressed in elements relative to the node buffer start.
+// the fused GEMV Add epilogue for values, the Inkling QKVR head norm for
+// both), the merged pair dispatch is deleted: the producer writes the
+// updated cache copy's window directly and the copy of the bytes never
+// happens. The window is the paste region of the SliceUpdate output
+// |node| (a fresh copy of |base|, the cache), addressed in elements
+// relative to the node buffer start.
 struct KvDirectWindow {
   array node;
   array base;
@@ -368,7 +369,21 @@ SliceUpdatePairDispatch dispatch_slice_update_pair(
     std::array<array, 2>& nodes,
     const Stream& stream);
 
-// Producer-direct KV write hooks for the planner's two producers.
+// Ready to be read by a dispatch recorded now on `stream`: evaluated,
+// and not waiting on another stream's unsignaled event (the eval loop
+// performs that wait only ahead of the node's own turn).
+inline bool input_ready(const array& value, const Stream& stream) {
+  if (value.status() == array::Status::unscheduled) {
+    return false;
+  }
+  if (value.event().valid() && !value.event().is_signaled() &&
+      value.event().stream() != stream) {
+    return false;
+  }
+  return true;
+}
+
+// Producer-direct KV write hooks for the planner's RoPE and GEMV producers.
 // find_rope_kv_redirect returns the planned window for this RoPE output
 // while its pair is still pending; commit marks the pair done (both
 // producers wrote their windows, the merged pair dispatch is skipped);
@@ -387,6 +402,20 @@ void commit_values_kv_write(const array& sum_node);
 // otherwise a fresh copy of |base| enqueued ahead of the stores. Pins
 // both buffers to the open batch.
 void bind_kv_window_storage(KvDirectWindow& window, const Stream& stream);
+
+// Inkling QKVR head norm as the producer of both cache rows. The planner
+// marks a pair whose two updates re-index the K and V outputs of one
+// InklingQkvrNorm/InklingQkvrConvNorm node for one decode token. The
+// norm's eval claims the pair: claim builds both windows (keys first)
+// when the caches are ready and every window element offset and head
+// stride is a multiple of |align|, binds their storage, and returns them;
+// the caller then stores both rows and commits. A refusal un-plans the
+// pair, and the merged pair dispatch writes the rows.
+std::array<std::optional<KvDirectWindow>, 2>* claim_qkvr_kv_windows(
+    const array& k_out,
+    uint32_t align,
+    const Stream& stream);
+void commit_qkvr_kv_windows(const array& k_out);
 
 // MLX_OMARCHY_KV_DIRECT=0 keeps both cache writes on the merged pair
 // dispatch (the MLX_OMARCHY_FUSED_CHAIN gate also covers it).
