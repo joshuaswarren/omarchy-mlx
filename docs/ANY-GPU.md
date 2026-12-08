@@ -105,6 +105,7 @@ editable wheel with the release flags:
 sudo apt install libvulkan-dev liblapacke-dev libopenblas-dev glslang-tools
 ./scripts/prepare-mlx.sh
 source scripts/wheel-cmake-args.sh   # sets CMAKE_ARGS, incl. -DMLX_BUILD_OMARCHY=ON
+export CMAKE_ARGS                    # the script does not export it; pip subprocesses need it
 rm -rf .work/mlx/build               # a stale cache keeps OMARCHY off silently
 python3 -m venv ~/vemlx && ~/vemlx/bin/pip install -e .work/mlx
 ```
@@ -113,6 +114,9 @@ python3 -m venv ~/vemlx && ~/vemlx/bin/pip install -e .work/mlx
 `pyproject.toml`; the buildable tree is the staged `.work/mlx`. A bare
 `pip install -e .work/mlx` without `wheel-cmake-args.sh` configures
 `MLX_BUILD_OMARCHY=OFF` and the backend sources do not compile. The
+script assigns `CMAKE_ARGS` without exporting it, so the
+`export CMAKE_ARGS` line is required — without it `pip` subprocesses
+silently compile with `MLX_BUILD_OMARCHY=OFF` anyway. The
 NVIDIA runtime ICD ships with the driver; `libvulkan-dev` supplies the
 headers and loader the build links against.
 
@@ -137,7 +141,8 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
 Verified on Ubuntu 24.04, RTX 5090 (sm_120, driver 580, CUDA 13.2):
 wheel `0.32.4.dev<timestamp>+49409e40b`, `torch.compile`
 `backend="mlx_vulkan"` runs a quantized GEMV correctly
-(`max_abs_err 5.0e-4` against eager).
+(`max_abs_err 5.04e-4` against eager). Full receipt:
+[`receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md`](receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md).
 
 ## Run the test suite
 
