@@ -65,3 +65,16 @@ ctx~2k (1980.6 vs 2510.9 ms, 19.65 vs 23.94 ms/tok). Plain
 online-softmax (`SdpaDecodeOnlineSg32BF16Hd128`, no fused write) is
 numerically clean and worth -10% (2261.6 ms, 21.91 ms/tok) pending the
 bit-exactness policy call.
+
+## Boundary data (added later same session)
+
+- 40-step dump on the ctx502 prompt: EVERY position >=521 corrupt
+  (max|dK| 17-178 per position, all 8 kv_heads); <=520 clean.
+- 60-step dump on a ctx479 prompt (writes positions 479-538, crossing
+  521 at step 42): ZERO corrupt positions -> the >=521 boundary is not
+  universal; the defect is prompt/content-dependent, not positional.
+- Corrupt-position K norms are NOT outliers vs neighbors (155-283 vs
+  typical 94-283 range) - not a magnitude edge case.
+- corrupt values: same sign/direction as correct K (cos ~0.996) but
+  ~13% inflated norm + scattered per-dim errors - consistent with a
+  slightly-wrong RMSNorm factor or rotation angle, stored persistently.
