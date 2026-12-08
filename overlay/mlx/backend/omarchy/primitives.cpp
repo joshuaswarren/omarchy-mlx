@@ -16695,10 +16695,13 @@ bool dispatch_quantized_gemv_group(
     encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
     return true;
   }
+  const char* mm_env = omarchy::env_str("MLX_OMARCHY_QMM_MULTI_MEMBER");
+  const bool member_want =
+      (mm_env != nullptr && mm_env[0] != '\0') ? std::strcmp(mm_env, "0") != 0
+                                               : false;
   if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 &&
       !swiglu_out && outgate == nullptr && !token_route &&
-      (params.flags & 524288u) == 0u && !res_norm_active &&
-      omarchy::env_str("MLX_OMARCHY_QMM_MULTI_MEMBER") != nullptr) {
+      (params.flags & 524288u) == 0u && !res_norm_active && member_want) {
     // DEC-05 member-specialized dispatch: each member rides its own build
     // (QMM_MULTI_MEMBER baked in), so the shader keeps one live member
     // body instead of four and the runtime `which` switch folds away.
@@ -16710,6 +16713,9 @@ bool dispatch_quantized_gemv_group(
     for (uint32_t m = 0u; m < 4u; ++m) {
       const uint32_t member_groups =
           (params.shape[m] + group_columns - 1u) / group_columns;
+      // Unreachable for real model dims (member widths of a loaded group
+      // fit the group-count limit); the census mask keeps the record exact
+      // if a synthetic width ever trips it.
       if (member_groups == 0u || member_groups > kMaxComputeGroupCountX) {
         continue;
       }

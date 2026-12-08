@@ -1252,10 +1252,6 @@ enum class ComputeKernel : uint16_t {
   // 1-pass ResNorm/OutgateResNorm). Appended to keep profile kernel ids stable.
   QmmVecQ4WordSubgroupBF16R2S8W2,
   QmmVecQ4MultiSubgroupBF16R2S8W2,
-  QmmVecQ4MultiSubgroupBF16R2S8W2Member0,
-  QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
-  QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
-  QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
   QmmVecQ4SwigluBF16R2S8W2,
   QmmVecQ4ResNormBF16R2S8W2,
   QmmVecQ4OutgateResNormBF16R2S8W2,
@@ -2434,6 +2430,13 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   GatherQmmNvfp4L8S8CmbBF16,
   GatherQmmNvfp4L16S8CmbBF16,
+  // DEC-05 member-specialized Q4 multi decode: one live member body per
+  // build (QMM_MULTI_MEMBER baked), runtime opt-in via
+  // MLX_OMARCHY_QMM_MULTI_MEMBER. Appended before Count.
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member0,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member1,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member2,
+  QmmVecQ4MultiSubgroupBF16R2S8W2Member3,
   Count,
 };
 
