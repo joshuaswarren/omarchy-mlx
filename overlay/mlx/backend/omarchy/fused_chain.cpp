@@ -915,6 +915,10 @@ struct SliceUpdatePair {
   // and the keys side must now commit too (it runs later by data
   // dependency).
   bool values_committed{false};
+  // Inkling QKVR plan: the pair member (0 or 1) that takes the norm
+  // node's K output; -1 for every other pair. The norm's eval builds
+  // both windows (windows[0] keys) through claim_qkvr_kv_windows.
+  int8_t qkvr_keys{-1};
 };
 
 // Decode-rows SDPA out-transpose fold: the verify route's (1,H,S,D)
@@ -1298,6 +1302,7 @@ struct EagerFusionState {
   std::vector<SliceUpdatePair> slice_update_pairs;
   TapeIndex<size_t> rope_redirect_roles;
   TapeIndex<size_t> reshape_redirect_roles;
+  TapeIndex<size_t> qkvr_redirect_roles;
   TapeIndex<size_t> rope_pair_roles;
   std::vector<RopePair> rope_pairs;
   TapeIndex<size_t> add_norm_roles;
@@ -1380,6 +1385,7 @@ struct EagerFusionState {
     slice_update_roles.prepare(tape_size);
     rope_redirect_roles.prepare(tape_size);
     reshape_redirect_roles.prepare(tape_size);
+    qkvr_redirect_roles.prepare(tape_size);
     rope_pair_roles.prepare(tape_size);
     add_norm_roles.prepare(tape_size);
     rope_norm_skip_roles.prepare(tape_size);
@@ -1673,6 +1679,73 @@ DirectPlan plan_keys_window(const array& member, const array* update) {
   return plan;
 }
 
+// The array a chain of view-only ops (Transpose/Reshape) re-indexes,
+// walked from |node|; |chain| collects the views, |node| first.
+const array* view_chain_source(
+    const array* node,
+    std::vector<const array*>& chain) {
+  while (is_op(node, typeid(Reshape)) || is_op(node, typeid(Transpose))) {
+    chain.push_back(node);
+    node = &node->inputs()[0];
+  }
+  return node;
+}
+
+// Proves that |chain| (update first) re-indexes the freshly written
+// row-contiguous |source| without moving bytes, in the multi-token
+// window store the row producers emit: element (head, m, dim) of the 4-D
+// update |upd| reads source at m * heads * head_dim + head * head_dim +
+// dim. The map composes forward from source: Transpose always composes,
+// Reshape only from a contiguous map (a reshape of anything else
+// materializes).
+bool chain_maps_head_rows(
+    const array& source,
+    const std::vector<const array*>& chain,
+    const array& upd) {
+  auto contiguous_strides = [](const Shape& shape) {
+    Strides strides(shape.size(), 0);
+    strides.back() = 1;
+    for (int ax = static_cast<int>(shape.size()) - 2; ax >= 0; --ax) {
+      strides[ax] = strides[ax + 1] * shape[ax + 1];
+    }
+    return strides;
+  };
+  Shape map_shape(source.shape());
+  Strides map_strides = contiguous_strides(map_shape);
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    const array& view = **it;
+    if (is_op(&view, typeid(Transpose))) {
+      const auto& axes =
+          static_cast<const Transpose&>(view.primitive()).state();
+      if (axes.size() != map_shape.size()) {
+        return false;
+      }
+      Shape next_shape(map_shape.size());
+      Strides next_strides(map_shape.size());
+      for (size_t ax = 0; ax < axes.size(); ++ax) {
+        if (axes[ax] < 0 ||
+            static_cast<size_t>(axes[ax]) >= map_shape.size()) {
+          return false;
+        }
+        next_shape[ax] = map_shape[axes[ax]];
+        next_strides[ax] = map_strides[axes[ax]];
+      }
+      map_shape = std::move(next_shape);
+      map_strides = std::move(next_strides);
+    } else {
+      if (map_strides != contiguous_strides(map_shape)) {
+        return false;
+      }
+      map_shape = view.shape();
+      map_strides = contiguous_strides(map_shape);
+    }
+  }
+  const int64_t head_dim = upd.shape(3);
+  return map_shape == upd.shape() && map_strides[3] == 1 &&
+      map_strides[1] == head_dim &&
+      map_strides[2] == upd.shape(1) * head_dim;
+}
+
 // Values: the epilogue sum is one flat row of n_kv * head_dim columns;
 // its store maps column c to offset + (c / head_dim) * row_gap +
 // (c % head_dim), which needs a single batch and a window whose inner
@@ -1694,13 +1767,11 @@ DirectPlan plan_values_window(
   // exactly one consumer: the direct plan leaves no evaluated copy
   // behind that could serve a second one.
   std::vector<const array*> chain;
-  const array* node = update;
-  while (is_op(node, typeid(Reshape)) || is_op(node, typeid(Transpose))) {
-    if (use_count(*node) != 1) {
+  const array* node = view_chain_source(update, chain);
+  for (const array* view : chain) {
+    if (use_count(*view) != 1) {
       return plan;
     }
-    chain.push_back(node);
-    node = &node->inputs()[0];
   }
   if (dense_roles.count(node->id()) == 0 &&
       !is_op(node, typeid(QuantizedMatmul)) &&
@@ -1777,60 +1848,10 @@ DirectPlan plan_values_window(
   if (head_dim == 0) {
     return plan;
   }
-  // Prove the chain re-indexes the sum without moving bytes and in
-  // the store order the GEMV writes: element (head, dim) of the
-  // update must read the sum buffer at head * head_dim + dim.
-  // Compose the map from the freshly written row-contiguous sum
-  // forward through the chain. Reshape composes only from a
-  // contiguous map (a reshape of anything else materializes);
-  // Transpose always composes.
-  auto contiguous_strides = [](const Shape& shape) {
-    Strides strides(shape.size(), 0);
-    strides.back() = 1;
-    for (int ax = static_cast<int>(shape.size()) - 2; ax >= 0; --ax) {
-      strides[ax] = strides[ax + 1] * shape[ax + 1];
-    }
-    return strides;
-  };
-  Shape map_shape(sum->shape());
-  Strides map_strides = contiguous_strides(map_shape);
-  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-    const array& view = **it;
-    if (is_op(&view, typeid(Transpose))) {
-      const auto& axes =
-          static_cast<const Transpose&>(view.primitive()).state();
-      if (axes.size() != map_shape.size()) {
-        return plan;
-      }
-      Shape next_shape(map_shape.size());
-      Strides next_strides(map_shape.size());
-      for (size_t ax = 0; ax < axes.size(); ++ax) {
-        if (axes[ax] < 0 ||
-            static_cast<size_t>(axes[ax]) >= map_shape.size()) {
-          return plan;
-        }
-        next_shape[ax] = map_shape[axes[ax]];
-        next_strides[ax] = map_strides[axes[ax]];
-      }
-      map_shape = std::move(next_shape);
-      map_strides = std::move(next_strides);
-    } else {
-      if (map_strides != contiguous_strides(map_shape)) {
-        return plan;
-      }
-      map_shape = view.shape();
-      map_strides = contiguous_strides(map_shape);
-    }
-  }
-  // The seq axis must map onto contiguous sum rows: element (head, m,
-  // dim) of the update reads the sum buffer at m * n_kv*head_dim +
-  // head * head_dim + dim, which is the multi-token window store the
-  // rows kernel emits.
-  if (map_shape != upd.shape() || map_strides[3] != 1 ||
-      map_strides[1] != static_cast<ptrdiff_t>(head_dim) ||
-      map_strides[2] !=
-          static_cast<ptrdiff_t>(
-              static_cast<uint64_t>(upd.shape(1)) * head_dim)) {
+  // The chain must re-index the sum in the store order the GEMV writes:
+  // element (head, m, dim) of the update reads the sum buffer at m *
+  // n_kv*head_dim + head * head_dim + dim.
+  if (!chain_maps_head_rows(*sum, chain, upd)) {
     return plan;
   }
   for (const array* view : chain) {
@@ -1853,6 +1874,54 @@ DirectPlan plan_values_window(
     plan.kind = DirectKind::values_sum;
   }
   return plan;
+}
+
+// Inkling QKVR head norm as the producer of both cache rows: a pair whose
+// updates re-index the K and V outputs (1 and 2) of one InklingQkvrNorm
+// or InklingQkvrConvNorm node for one decode token needs no paste
+// dispatch. This only marks the pair; the norm's eval builds the windows
+// (claim_qkvr_kv_windows), so donation is asked when the rows are
+// stored. The plan cache keeps these pairs plain and every eval marks
+// them again, which also re-reads MLX_OMARCHY_KV_DIRECT.
+void plan_qkvr_kv_pairs(EagerFusionState& state) {
+  if (!kv_direct_enabled()) {
+    return;
+  }
+  for (size_t index = 0; index < state.slice_update_pairs.size(); ++index) {
+    auto& pair = state.slice_update_pairs[index];
+    if (pair.direct) {
+      continue;
+    }
+    const array* sources[2] = {nullptr, nullptr};
+    for (int side = 0; side < 2; ++side) {
+      const array& upd = pair.nodes[side].inputs()[1];
+      std::vector<const array*> chain;
+      const array* source = view_chain_source(&upd, chain);
+      // A cache grown in this eval (a concatenate on the tape) is not
+      // ready when the norm runs, so that token keeps the paste dispatch.
+      if ((is_op(source, typeid(fast::InklingQkvrNorm)) ||
+           is_op(source, typeid(fast::InklingQkvrConvNorm))) &&
+          upd.ndim() == 4 && upd.shape(0) == 1 && upd.shape(2) == 1 &&
+          source->size() == upd.size() &&
+          pair.nodes[side].inputs()[0].status() !=
+              array::Status::unscheduled &&
+          chain_maps_head_rows(*source, chain, upd)) {
+        sources[side] = source;
+      }
+    }
+    if (sources[0] == nullptr || sources[1] == nullptr ||
+        sources[0]->primitive_id() != sources[1]->primitive_id()) {
+      continue;
+    }
+    const int keys = sources[0]->sibling_position() == 1 ? 0 : 1;
+    if (sources[keys]->sibling_position() != 1 ||
+        sources[1 - keys]->sibling_position() != 2) {
+      continue;
+    }
+    pair.direct = true;
+    pair.qkvr_keys = static_cast<int8_t>(keys);
+    state.qkvr_redirect_roles.put_if_absent(sources[keys]->id(), index);
+  }
 }
 
 // The device that executes a tape node: its primitive's stream decides,
@@ -2896,8 +2965,9 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     SliceUpdatePairTmpl pt;
     pt.first_idx = *first_idx;
     pt.second_idx = *second_idx;
-    pt.direct = pair.direct;
-    if (pair.direct) {
+    // A QKVR pair is stored plain: instantiation marks it again.
+    pt.direct = pair.direct && pair.qkvr_keys < 0;
+    if (pt.direct) {
       if (!pair.windows[0]) {
         return std::nullopt;
       }
@@ -3958,6 +4028,7 @@ bool instantiate_fold_plan(
       pair.direct = true;
     }
   }
+  plan_qkvr_kv_pairs(state);
 
   // Attach freshly computed keys windows to any RopeEpiPlan.
   for (auto& group : state.gemv_groups) {
@@ -7169,6 +7240,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       pair.direct = true;
     }
   }
+  plan_qkvr_kv_pairs(*state);
   // Backward epilogue fold (MLX_OMARCHY_QMM_RESIDUAL_NORM=1): a single-member
   // decode Qmm + ResidualAdd group whose materialized sum feeds a single-row
   // bf16/f16 fast::RMSNorm runs that norm in the last finishing workgroup
@@ -11723,6 +11795,80 @@ void commit_values_kv_write(const array& sum_node) {
       pair.values_committed = true;
       return;
     }
+  }
+}
+
+std::array<std::optional<KvDirectWindow>, 2>* claim_qkvr_kv_windows(
+    const array& k_out,
+    uint32_t align,
+    const Stream& stream) {
+  if (!eager_state) {
+    return nullptr;
+  }
+  const size_t* index = eager_state->qkvr_redirect_roles.find(k_out.id());
+  if (index == nullptr) {
+    return nullptr;
+  }
+  auto& pair = eager_state->slice_update_pairs[*index];
+  if (pair.qkvr_keys < 0) {
+    return nullptr;
+  }
+  auto unplan = [&pair]() {
+    pair.direct = false;
+    pair.qkvr_keys = -1;
+    pair.state = SliceUpdatePair::State::pending;
+    pair.windows = {};
+    return nullptr;
+  };
+  if (!pair.direct || pair.state != SliceUpdatePair::State::pending) {
+    return unplan();
+  }
+  for (int i = 0; i < 2; ++i) {
+    const array& member =
+        pair.nodes[i == 0 ? pair.qkvr_keys : 1 - pair.qkvr_keys];
+    const array& base = member.inputs()[0];
+    const array& upd = member.inputs()[1];
+    auto geometry = direct_window_geometry(member);
+    if (!geometry || member.data_shared_ptr() != nullptr ||
+        base.data_shared_ptr() == nullptr || !input_ready(base, stream)) {
+      return unplan();
+    }
+    // Ask donation before the window copies the base handle.
+    const bool in_place = kv_window_in_place(member);
+    const uint64_t offset =
+        (in_place ? base.offset() / base.itemsize() : 0) + geometry->offset;
+    const uint64_t span =
+        static_cast<uint64_t>(upd.shape(1) - 1) * geometry->strides[1] +
+        static_cast<uint64_t>(upd.shape(3));
+    if (offset % align != 0 || geometry->strides[1] % align != 0 ||
+        !compute_index_span_fits(offset, span)) {
+      return unplan();
+    }
+    pair.windows[i] = KvDirectWindow{
+        member,
+        base,
+        geometry->offset,
+        {geometry->strides[0],
+         geometry->strides[1],
+         geometry->strides[2],
+         geometry->strides[3]},
+        geometry->ndim,
+        /*row_gap=*/0,
+        /*head_dim=*/0,
+        in_place};
+  }
+  bind_kv_window_storage(*pair.windows[0], stream);
+  bind_kv_window_storage(*pair.windows[1], stream);
+  return &pair.windows;
+}
+
+void commit_qkvr_kv_windows(const array& k_out) {
+  if (!eager_state) {
+    return;
+  }
+  if (const size_t* index = eager_state->qkvr_redirect_roles.find(k_out.id())) {
+    eager_state->slice_update_pairs[*index].state =
+        SliceUpdatePair::State::done;
   }
 }
 

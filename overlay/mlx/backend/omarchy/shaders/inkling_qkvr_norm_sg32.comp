@@ -13,6 +13,9 @@
 //   k_out:   (N, Hkv, Dq) bf16 (binding 7, uvec2, 4-elem aligned shape[2])
 //   v_out:   (N, Hkv, Dq) bf16 (binding 8, uvec2, 4-elem aligned shape[3])
 //   r_out:   (N, Hq, Dr)  bf16 (binding 9, uint16_t, in_strides[0])
+// flags bit 2 (one token): k_out and v_out are KV-cache windows; head h of
+// k_out starts at shape[2] + h * operation, of v_out at shape[3] + h *
+// out_strides[3] (4-element aligned offsets and head strides).
 //
 // Replaces the 128-thread 8-barrier 2-pass shared-memory tree in
 // InklingQkvrNormBF16 with 1 subgroup (32 lanes), 8-byte coalesced uvec2
@@ -57,7 +60,7 @@ layout(set = 0, binding = 15, std430) writeonly buffer VNBuf { uvec2 values[]; }
 
 layout(push_constant) uniform Params {
   uint count;        // N
-  uint operation;
+  uint operation;    // k_out head stride (flags bit 2)
   uint lhs_size;
   uint rhs_size;
   uint reduce_size;
@@ -70,13 +73,13 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // total_heads = 2*Hq + 2*Hkv
   uint matrix_n;     // Dq (divisible by 4, <= 256)
   uint matrix_k;
-  uint flags;        // bit 0: has_tau, bit 1: transpose_qkv
+  uint flags;        // bit 0: has_tau, bit 1: transpose_qkv, bit 2: kv windows
   float alpha;       // qk_threshold
   float beta;        // tau
   uint dims;
   uint shape[4];     // [r_scale_off, q_out_off, k_out_off, v_out_off]
   uint in_strides[4];// [r_out_off, Hq, Hkv, Dr]
-  uint out_strides[4];// [floatBitsToUint(rel_threshold), floatBitsToUint(eps), 0, 0]
+  uint out_strides[4];// [rel_threshold bits, eps bits, conv inv_scale bits, v_out head stride (bit 2)]
   // Strided-input contract (element strides; dense operands carry the
   // natural strides so the read offsets match the dense layout). The
   // vec4 lanes divide them by 4 - the C++ gate only selects this
@@ -199,6 +202,7 @@ void main() {
   uint Dr = params.in_strides[3];
   bool has_tau = (params.flags & 1u) != 0u;
   bool tqkv = (params.flags & 2u) != 0u;
+  bool kv_window = (params.flags & 4u) != 0u;
 
   bool a0 = tid < Dq4;
   bool a1 = (tid + 32u) < Dq4;
@@ -234,8 +238,9 @@ void main() {
     // K: L2Clip
     uint h = g - Hq;
     uint x4_base = (params.aux_offset >> 2u) + t * (params.k_rowstride >> 2u) + h * (params.k_headstride >> 2u);
-    uint o4_base = (params.shape[2] >> 2u) +
-        (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+    uint o4_base = (params.shape[2] >> 2u) + (kv_window
+        ? h * (params.operation >> 2u)
+        : (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4);
 #if defined(QKVR_KV_CONV)
     uint C4 = (Hkv * Dq) >> 2u;
     vec4 v0 = a0 ? kv_conv4(false, h * Dq4 + tid, C4, k_data.values[x4_base + tid]) : vec4(0.0);
@@ -253,8 +258,9 @@ void main() {
     // V: unweighted RMSNorm(eps) in f32 -> bf16
     uint h = g - (Hq + Hkv);
     uint x4_base = (params.aux_size >> 2u) + t * (params.v_rowstride >> 2u) + h * (params.v_headstride >> 2u);
-    uint o4_base = (params.shape[3] >> 2u) +
-        (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4;
+    uint o4_base = (params.shape[3] >> 2u) + (kv_window
+        ? h * (params.out_strides[3] >> 2u)
+        : (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4);
     float eps = uintBitsToFloat(params.out_strides[1]);
 #if defined(QKVR_KV_CONV)
     uint C4 = (Hkv * Dq) >> 2u;
