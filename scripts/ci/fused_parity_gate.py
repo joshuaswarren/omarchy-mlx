@@ -215,11 +215,15 @@ def run(table, kernels, build, budget):
     env = dict(os.environ, MLX_OMARCHY_ALLOW_NON_APPLE="1")
     env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
     start = time.monotonic()
-    for gid, gate in table["gates"].items():
+    gates = list(table["gates"].items())
+    for n, (gid, gate) in enumerate(gates):
         binary = Path(build) / "tests/omarchy" / gate["binary"]
         t = time.monotonic()
-        left = budget - (time.monotonic() - start) if budget else CASE_TIMEOUT_S
-        output, rc, timeline = run_case(binary, gate["case"], env, max(left, 1.0))
+        left = budget - (t - start) if budget else CASE_TIMEOUT_S
+        if left <= 0:
+            errors.append("the %.0f s budget ran out before %s and %d more cases" % (budget, gid, len(gates) - n - 1))
+            break
+        output, rc, timeline = run_case(binary, gate["case"], env, left)
         try:
             seen = timeline_kernels(timeline, kernels) if os.path.exists(timeline) else set()
         finally:

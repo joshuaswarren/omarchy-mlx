@@ -163,6 +163,26 @@ class FusedParityRunTests(unittest.TestCase):
             self.assertTrue(any("missing: not built" in e for e in errors), errors)
             self.assertTrue(any("b is older than the compute.h" in e for e in errors), errors)
 
+    def test_the_run_stops_when_the_budget_runs_out(self):
+        clock = {"now": 0.0}
+        timeouts = []
+
+        def fake_case(binary, case, env, timeout):
+            timeouts.append(timeout)
+            clock["now"] += 40.0
+            return PASSED, 0, "/nonexistent-timeline"
+
+        t = {"gates": {g: {"binary": "b", "case": g, "kernels": []} for g in ("one", "two", "three", "four")}}
+        saved = (gate.time.monotonic, gate.run_case, gate.provenance)
+        gate.time.monotonic, gate.run_case = (lambda: clock["now"]), fake_case
+        gate.provenance = lambda build, binaries: ([], [])
+        try:
+            errors = gate.run(t, KERNELS, "build", 60.0)
+        finally:
+            gate.time.monotonic, gate.run_case, gate.provenance = saved
+        self.assertEqual(timeouts, [60.0, 20.0])
+        self.assertIn("the 60 s budget ran out before three and 1 more cases", errors)
+
 
 if __name__ == "__main__":
     unittest.main()
