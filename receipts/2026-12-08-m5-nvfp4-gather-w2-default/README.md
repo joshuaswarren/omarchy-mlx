@@ -94,7 +94,7 @@ bandwidth. The useful bytes are the active experts' own weights, read from
 the model's safetensors headers (snapshot 9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62)
 and its config: 128 routed experts, 8 active per token, no shared expert,
 intermediate 1152, hidden 2304, and every layer MoE. One expert is
-4,478,976 bytes - 3,982,080 bytes of 4-bit weights (gate_up 2,654,208 plus
+4,478,976 bytes - 3,981,312 bytes of 4-bit weights (gate_up 2,654,208 plus
 down 1,327,104) and 497,664 bytes of fp8 scales. The decoder loop visits 48
 layer instances per token (core_start 6, core_end 18, num_passes 3, so
 6 + 12x3 + 6), and each visit gathers twice (gate_up and down), which is the
