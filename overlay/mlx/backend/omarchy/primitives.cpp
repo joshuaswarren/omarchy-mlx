@@ -13531,9 +13531,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
         }
         // Large-vocab non-greedy lm_head (batch==1, N>=65536): mirror
-        // GreedyQuantizedArgmax's R2S16W2FastMidsbB1 (env-only after BEY-05 /
-        // MLX_OMARCHY_LM_R2S16) and 1024-thread R2S32W2 (G13C/G13D/G14C/G13G/
-        // G16G/G17C, FastB1 on the fast-only parts / MLX_OMARCHY_LM_R2S32)
+        // GreedyQuantizedArgmax's R2S16W2FastMidsbB1 (G13C / MLX_OMARCHY_LM_R2S16)
+        // and 1024-thread R2S32W2FastB1 (G14C/G13G/G16G/G17C / MLX_OMARCHY_LM_R2S32)
         // selection so sampling, logprobs, and direct lm_head dispatches use the
         // same 0-ULP wide GEMV instead of falling back to 128t R2S4W2 or 256t R2S8W2.
         if (batch == 1u && params.matrix_n >= 65536u &&
@@ -24349,25 +24348,41 @@ void GreedyQuantizedArgmax::eval_gpu(
           gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
         }
         const auto& caps = encoder.device().capabilities();
-        // BEY-05: plain R2S32W2 won the matched jw16 ABBA on G13C, so the
-        // 512-thread (32 cols/WG) R2S16W2FastMidsbB1 build is env-only now
-        // (batch-1, K % 512 == 0, N % 8 == 0) and G13C joins the R2S32
-        // default pick below. MLX_OMARCHY_LM_R2S16=0/1 overrides.
+        // BEY-05: plain R2S32W2 won the matched jw16 ABBA on G13C's
+        // measured greedy decode, so G13C defaults to it whenever the
+        // 1024-lane workgroup is admitted; the 512-thread (32 cols/WG)
+        // R2S16W2FastMidsbB1 build stays the G13C/G13D default fallback
+        // when R2S32 is not admitted. MLX_OMARCHY_LM_R2S16=0/1 and
+        // MLX_OMARCHY_LM_R2S32=0/1 override.
         const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
         const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
         const bool lm_r2s32_forced = lm_r2s32_env != nullptr &&
             lm_r2s32_env[0] != '\0' && std::strcmp(lm_r2s32_env, "0") != 0;
+        // R2S32W2's 1024-lane workgroup is over the 512-lane bound the
+        // 32-pin admission was derived at: native-32 only, checked on
+        // hardware truth so a simulated subgroup_size cannot arm it.
+        const bool lm_r2s32_admitted =
+            n >= 65536u && (params.rhs_offset % 2u == 0u) &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            omarchy::qmm_lm_wg_fits(
+                1024u, caps.max_compute_work_group_invocations,
+                caps.max_compute_work_group_size[0]);
         const bool lm_r2s16_want =
             (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0')
                 ? (std::strcmp(lm_r2s16_env, "0") != 0)
                 : !lm_r2s32_forced &&
-                      omarchy::qmm_lm_r2s16_midsb_default_part(caps.device_name);
+                      omarchy::qmm_lm_r2s16_midsb_default_part(
+                          caps.device_name) &&
+                      !(omarchy::qmm_lm_r2s32_greedy_default_part(
+                            caps.device_name) &&
+                        lm_r2s32_admitted);
         if (lm_r2s16_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
             (params.matrix_k % 512u == 0u) && (n % 8u == 0u) &&
             x.size() == static_cast<size_t>(params.matrix_k) &&
             encoder.device().hardware_capabilities().subgroup_size == 32u &&
-            caps.max_compute_work_group_invocations >= 512u &&
-            caps.max_compute_work_group_size[0] >= 512u) {
+            omarchy::qmm_lm_wg_fits(
+                512u, caps.max_compute_work_group_invocations,
+                caps.max_compute_work_group_size[0])) {
           gemv_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
           gemv_groups = (n + 31u) / 32u;
@@ -24375,15 +24390,10 @@ void GreedyQuantizedArgmax::eval_gpu(
         const bool lm_r2s32_want =
             (lm_r2s32_env != nullptr && lm_r2s32_env[0] != '\0')
                 ? (std::strcmp(lm_r2s32_env, "0") != 0)
-                : omarchy::qmm_lm_r2s32_default(caps.device_name);
-        // R2S32W2's 1024-lane workgroup is over the 512-lane bound the
-        // 32-pin admission was derived at: native-32 only, checked on
-        // hardware truth so a simulated subgroup_size cannot arm it.
-        if (lm_r2s32_want && !lm_r2s16_want && n >= 65536u &&
-            (params.rhs_offset % 2u == 0u) &&
-            encoder.device().hardware_capabilities().subgroup_size == 32u &&
-            caps.max_compute_work_group_invocations >= 1024u &&
-            caps.max_compute_work_group_size[0] >= 1024u) {
+                : omarchy::qmm_lm_r2s32_default(caps.device_name) ||
+                      omarchy::qmm_lm_r2s32_greedy_default_part(
+                          caps.device_name);
+        if (lm_r2s32_want && !lm_r2s16_want && lm_r2s32_admitted) {
           const bool lm_fo = (static_cast<uint32_t>(x.shape(-1)) % 512u == 0u) &&
               (n % 8u == 0u) &&
               omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
