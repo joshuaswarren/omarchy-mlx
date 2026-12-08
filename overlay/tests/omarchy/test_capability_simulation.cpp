@@ -3203,6 +3203,25 @@ TEST_CASE("BEY-05 G13C greedy lm_head R2S32 default, midsb fallback") {
   CHECK(qmm_lm_r2s16_midsb_default_part(g13d));
   CHECK(!qmm_lm_r2s16_midsb_default_part(g14c));
 
+  // The effective R2S32 preference resolves before the midsb default:
+  // explicit LM_R2S32=0 on a fully admitted G13C falls back to R2S16,
+  // not geometry.word; only a wanted-and-admitted R2S32 pick suppresses
+  // the midsb default, and a forced R2S32 suppresses it either way.
+  const char* off = "0";
+  const char* on = "1";
+  CHECK(qmm_lm_greedy_r2s32_want(g13c, nullptr));
+  CHECK(qmm_lm_greedy_r2s32_want(g13c, on));
+  CHECK(!qmm_lm_greedy_r2s32_want(g13c, off));
+  CHECK(!qmm_lm_greedy_r2s32_want(g13d, nullptr));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, off, true));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, nullptr, false));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, nullptr, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, on, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, nullptr, on, false));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13c, on, on, true));
+  CHECK(!qmm_lm_greedy_r2s16_midsb_want(g13c, off, nullptr, false));
+  CHECK(qmm_lm_greedy_r2s16_midsb_want(g13d, nullptr, nullptr, false));
+
   // Workgroup admission boundaries: 512 lanes arms midsb, 1024 arms
   // R2S32W2 — both axes of the bound checked at each boundary.
   CHECK(qmm_lm_wg_fits(512u, 512u, 512u));

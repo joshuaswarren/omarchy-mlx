@@ -1384,6 +1384,41 @@ inline bool qmm_lm_r2s32_default(const std::string& device_name) {
       device_name.find("G17C") != std::string::npos;
 }
 
+// Greedy lm_head R2S32 preference, resolved before the midsb default so
+// the midsb fallback is suppressed only by an R2S32 pick that is both
+// wanted and workgroup-admitted: explicit MLX_OMARCHY_LM_R2S32 wins
+// (anything but 0 forces), else the shared default list plus the BEY-05
+// G13C greedy-scoped pick. Pure.
+inline bool qmm_lm_greedy_r2s32_want(const std::string& device_name,
+                                     const char* lm_r2s32_env) {
+  if (lm_r2s32_env != nullptr && lm_r2s32_env[0] != '\0') {
+    return std::strcmp(lm_r2s32_env, "0") != 0;
+  }
+  return qmm_lm_r2s32_default(device_name) ||
+      qmm_lm_r2s32_greedy_default_part(device_name);
+}
+
+// Greedy lm_head R2S16W2FastMidsbB1 preference: explicit
+// MLX_OMARCHY_LM_R2S16 wins; else the midsb part default stays armed
+// unless the R2S32 pick is both wanted and workgroup-admitted — so
+// MLX_OMARCHY_LM_R2S32=0 or a workgroup-cap-limited part falls back to
+// R2S16, not geometry.word. An explicit MLX_OMARCHY_LM_R2S32=1
+// suppresses midsb whether or not the workgroup is admitted. Pure.
+inline bool qmm_lm_greedy_r2s16_midsb_want(const std::string& device_name,
+                                          const char* lm_r2s16_env,
+                                          const char* lm_r2s32_env,
+                                          bool lm_r2s32_admitted) {
+  if (lm_r2s16_env != nullptr && lm_r2s16_env[0] != '\0') {
+    return std::strcmp(lm_r2s16_env, "0") != 0;
+  }
+  const bool lm_r2s32_forced = lm_r2s32_env != nullptr &&
+      lm_r2s32_env[0] != '\0' && std::strcmp(lm_r2s32_env, "0") != 0;
+  return !lm_r2s32_forced &&
+      qmm_lm_r2s16_midsb_default_part(device_name) &&
+      !(qmm_lm_greedy_r2s32_want(device_name, lm_r2s32_env) &&
+        lm_r2s32_admitted);
+}
+
 // Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path
 // (MLX_OMARCHY_SDPA_G13C_BLK): 2, 4, 6 or 8 selects that blocked-online-
 // softmax build on any k_len; 0/unset/other keeps the default route
