@@ -1431,12 +1431,15 @@ TEST_CASE("int8_matmul matches the fp64 int8 reference with broadcast per-group 
     // form still rounds to the other within one bf16 rounding step
     // (2^-8 relative), which is the documented bar here.
     std::uniform_real_distribution<float> scales(0.001f, 0.011f);
-    std::vector<float> xs_any(rows * groups), ws_any(n_out);
+    std::vector<float> xs_any(rows * groups), ws_any(n_out),
+        ws_any_g(n_out * groups);
     for (auto& v : xs_any) v = scales(rng);
     for (auto& v : ws_any) v = scales(rng);
+    // Per-group copy of the per-channel scale: WS[n, g] = WS[n].
+    for (int i = 0; i < n_out * groups; i++) ws_any_g[i] = ws_any[i / groups];
     auto mx_xs = array(xs_any.data(), {rows, groups}, float32);
     auto mx_ws = array(ws_any.data(), {n_out}, float32);
-    auto mx_ws_g = array(ws_any.data(), {n_out, 1}, float32);
+    auto mx_ws_g = array(ws_any_g.data(), {n_out, groups}, float32);
     auto per_channel = fast::int8_matmul(
         mx_x, mx_xs, mx_w, mx_ws, mx_bias, group, false,
         new_stream(Device::gpu));
