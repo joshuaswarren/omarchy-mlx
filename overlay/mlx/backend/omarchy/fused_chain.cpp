@@ -66,10 +66,12 @@ bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, int k) 
   // G14C ragged default widened on matched TTFT evidence (5 ABBA pairs x 3
   // samples, 16 identical greedy IDs, wheel diag.3dc5056): 1023 rows +5.94%
   // and +5.41% on an independent repeat, 2047 rows +2.96%, all wins positive.
-  // Ragged 4095 stays opt-in: median +3.30% but one pair regressed 4.46%, so
-  // the band has no stable win yet. Exact 4096 stays default-on from #1948.
+  // The lower bound is 1023, not 1024: generate_step forwards prompt_len - 1
+  // tokens, so a 1K prompt's FFN M is 1023. Ragged 4095 stays opt-in: median
+  // +3.30% but one pair regressed 4.46%, so the band has no stable win yet.
+  // Exact 4096 stays default-on from #1948.
   return !m2_max ||
-         ((rows >= 1024 && rows != 4095) && n == 9728 && k == 2560);
+         ((rows >= 1023 && rows != 4095) && n == 9728 && k == 2560);
 }
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
