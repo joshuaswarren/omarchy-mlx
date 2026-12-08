@@ -8494,6 +8494,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                 static_cast<uint32_t>(r.off);
           } else {
             (side == 0 ? g.h_ext : g.m_ext) = *leaf;
+            (side == 0 ? g.h_off : g.m_off) =
+                static_cast<uint32_t>(r.off);
           }
         }
         if (c.norm != nullptr) {
@@ -13468,61 +13470,71 @@ bool dispatch_grouped_rms_norm_fold(
 std::function<bool(const array&)> fold_settle_ritual(
     EagerFusionState& es,
     const Stream& stream) {
-  auto in_idx = [](const auto& m, std::uintptr_t id) -> bool {
-    return m.find(id) != nullptr;
-  };
-  auto in_map = [](const auto& m, std::uintptr_t id) -> bool {
-    return m.find(id) != m.end();
-  };
-  // Skip-claimed nodes are dead: the owning fold folds their work into
-  // its own dispatch and never writes their buffer. They are descended
-  // but never evaled, because the member above them can fire its fold
-  // during this settle and that dispatch binds the skip node inputs
-  // (weights, indices) as its own arguments.
-  auto skip_claimed = [&](std::uintptr_t id) -> bool {
-    return in_idx(es.res_norm_skip_roles, id) ||
-        in_idx(es.rope_norm_skip_roles, id) ||
-        in_idx(es.prologue_skip_roles, id) ||
-        in_idx(es.prologue_norm_skip_roles, id) ||
-        in_idx(es.gdn_ba_skip_roles, id) ||
-        in_idx(es.moe_wsum_skip_roles, id) ||
-        in_idx(es.moe_router_skip_roles, id) ||
-        in_idx(es.geglu_skip_roles, id) ||
-        in_idx(es.unit_weight_skip_roles, id) ||
-        in_idx(es.gather_swiglu_skip_roles, id) ||
-        in_idx(es.gather_fp_swiglu_skip_roles, id) ||
-        in_idx(es.gather_fp_combine_skip_roles, id) ||
-        in_map(es.sdpa_transpose_skip_roles, id) ||
-        in_map(es.sdpa_outgate_skip_roles, id) ||
-        in_map(es.sdpa_online_rope_skip_roles, id) ||
-        in_map(es.sdpa_online_rope_su_roles, id) ||
-        in_map(es.inkling_epilogue_skip_roles, id);
-  };
-  // A node in any claim map belongs to a pending fold plan; detaching
-  // it would strip a member of the primitive or inputs that plan
-  // replays or binds.
-  auto member_claimed = [&](std::uintptr_t id) -> bool {
-    return es.roles.count(id) != 0 || in_idx(es.gemv_roles, id) ||
-        in_idx(es.dense_gemv_roles, id) || in_idx(es.slice_update_roles, id) ||
-        in_idx(es.rope_redirect_roles, id) ||
-        in_idx(es.reshape_redirect_roles, id) ||
-        in_idx(es.rope_pair_roles, id) || in_idx(es.add_norm_roles, id) ||
-        in_idx(es.norm_norm_roles, id) || in_idx(es.rope_norm_roles, id) ||
-        in_idx(es.prologue_fold_roles, id) || in_idx(es.gdn_ba_roles, id) ||
-        in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
-        in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
-        in_idx(es.gather_fp_swiglu_roles, id) ||
-        in_idx(es.gather_fp_combine_roles, id) ||
-        in_map(es.sdpa_transpose_plans, id) ||
-        in_map(es.sdpa_outgate_plans, id) ||
-        in_map(es.sdpa_online_rope_roles, id) ||
-        in_map(es.inkling_mg_batch_roles, id) ||
-        in_map(es.inkling_epilogue_roles, id);
-  };
-  std::function<bool(const array&)> settle = [&](const array& x) -> bool {
-    if (x.data_shared_ptr() != nullptr) {
-      return true;
-    }
+  // The returned settle outlives this frame: it may capture only es and
+  // stream, whose referents live in the caller. Every helper the DFS
+  // needs is a local of settle's own body — a capture of a frame local
+  // (the old [&] grab) dangled once the ritual returned.
+  return [&es, &stream](const array& x) -> bool {
+    auto in_idx = [](const auto& m, std::uintptr_t id) -> bool {
+      return m.find(id) != nullptr;
+    };
+    auto in_map = [](const auto& m, std::uintptr_t id) -> bool {
+      return m.find(id) != m.end();
+    };
+    // Skip-claimed nodes are dead: the owning fold folds their work
+    // into its own dispatch and never writes their buffer. They are
+    // descended but never evaled, because the member above them can
+    // fire its fold during this settle and that dispatch binds the
+    // skip node inputs (weights, indices) as its own arguments.
+    auto skip_claimed = [&](std::uintptr_t id) -> bool {
+      return in_idx(es.res_norm_skip_roles, id) ||
+          in_idx(es.rope_norm_skip_roles, id) ||
+          in_idx(es.prologue_skip_roles, id) ||
+          in_idx(es.prologue_norm_skip_roles, id) ||
+          in_idx(es.gdn_ba_skip_roles, id) ||
+          in_idx(es.moe_wsum_skip_roles, id) ||
+          in_idx(es.moe_router_skip_roles, id) ||
+          in_idx(es.geglu_skip_roles, id) ||
+          in_idx(es.unit_weight_skip_roles, id) ||
+          in_idx(es.gather_swiglu_skip_roles, id) ||
+          in_idx(es.gather_fp_swiglu_skip_roles, id) ||
+          in_idx(es.gather_fp_combine_skip_roles, id) ||
+          in_map(es.sdpa_transpose_skip_roles, id) ||
+          in_map(es.sdpa_outgate_skip_roles, id) ||
+          in_map(es.sdpa_online_rope_skip_roles, id) ||
+          in_map(es.sdpa_online_rope_su_roles, id) ||
+          in_map(es.inkling_epilogue_skip_roles, id);
+    };
+    // A node in any claim map belongs to a pending fold plan; detaching
+    // it would strip a member of the primitive or inputs that plan
+    // replays or binds.
+    auto member_claimed = [&](std::uintptr_t id) -> bool {
+      return es.roles.count(id) != 0 || in_idx(es.gemv_roles, id) ||
+          in_idx(es.dense_gemv_roles, id) ||
+          in_idx(es.slice_update_roles, id) ||
+          in_idx(es.rope_redirect_roles, id) ||
+          in_idx(es.reshape_redirect_roles, id) ||
+          in_idx(es.rope_pair_roles, id) || in_idx(es.add_norm_roles, id) ||
+          in_idx(es.norm_norm_roles, id) ||
+          in_idx(es.rope_norm_roles, id) ||
+          in_idx(es.prologue_fold_roles, id) ||
+          in_idx(es.gdn_ba_roles, id) || in_idx(es.moe_wsum_roles, id) ||
+          in_idx(es.moe_router_roles, id) || in_idx(es.geglu_roles, id) ||
+          in_idx(es.gather_swiglu_roles, id) ||
+          in_idx(es.gather_fp_swiglu_roles, id) ||
+          in_idx(es.gather_fp_combine_roles, id) ||
+          in_map(es.sdpa_transpose_plans, id) ||
+          in_map(es.sdpa_outgate_plans, id) ||
+          in_map(es.sdpa_online_rope_roles, id) ||
+          in_map(es.inkling_mg_batch_roles, id) ||
+          in_map(es.inkling_epilogue_roles, id);
+    };
+    std::function<bool(const array&)> descend =
+        [&](const array& root) -> bool {
+      const array& x = root;
+      if (x.data_shared_ptr() != nullptr) {
+        return true;
+      }
     std::vector<array> order;
     {
       std::unordered_set<uintptr_t> seen;
@@ -13614,7 +13626,7 @@ std::function<bool(const array&)> fold_settle_ritual(
               bool su_ready = true;
               for (auto& member : pair.nodes) {
                 for (const auto& in : member.inputs()) {
-                  su_ready = su_ready && settle(in);
+                  su_ready = su_ready && descend(in);
                 }
               }
               if (su_ready &&
@@ -13649,8 +13661,9 @@ std::function<bool(const array&)> fold_settle_ritual(
       return false;
     }
     return x.data_shared_ptr() != nullptr;
+    };
+    return descend(x);
   };
-  return settle;
 }
 
 // Fires the planned MessageGate channel batch at the first pair's pre
