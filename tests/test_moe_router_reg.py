@@ -35,7 +35,7 @@ def _kernel_id(name):
             continue
         if line.startswith("};"):
             break
-        token = line.strip().rstrip(",")
+        token = line.split("//")[0].strip().rstrip(",")
         if token and token[0].isupper() and " " not in token:
             members.append(token)
     return members.index(name)
