@@ -399,6 +399,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-moe-shared-residual.patch"
 
+# InklingQkvrNorm with the decode K and V short convolutions folded in
+# (fast::inkling_qkvr_conv_norm). Same last-in-series position: written
+# against the additions above; the omarchy eval and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-kv-conv-norm.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"

@@ -211,6 +211,13 @@ A/B gating and qualification, not for normal operation.
   chat-style text without repeats runs as plain decode. Unset, empty or `0` keeps plain decode, and so does a set
   `max_kv_size`: the speculative route builds an unbounded cache, so a bounded run stays on plain decode and keeps its
   `RotatingKVCache`. The batched server route is not covered.
+- `mlx-lm-inkling2-kv-conv-norm.patch` (both series): for one bf16 decode token, an Inkling2
+  sliding-attention layer calls `mx.fast.inkling_qkvr_conv_norm`, which runs the K and V short
+  convolutions inside the Q/K/V/Rel head-norm kernel (`InklingQkvrNormSg32KvConvBF16`): one
+  dispatch where the two convs and the norm took three. The outputs and new conv states are
+  bit-identical to the unfused ops. A device without the subgroup-32 norm kernel runs the unfused
+  ops inside the same call. `MLX_OMARCHY_INKLING_KV_CONV_NORM=0` (read per call) keeps the
+  unfused path.
 - The patches are idempotent and fail loudly on mlx-lm version drift.
 
 ## Acceptance bar

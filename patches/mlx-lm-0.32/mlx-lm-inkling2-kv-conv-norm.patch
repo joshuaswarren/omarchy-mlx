@@ -1,0 +1,192 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -424,6 +424,7 @@
+         *,
+         gate: mx.array | None = None,
+         sinks: mx.array | None = None,
++        normed: bool = False,
+     ) -> mx.array:
+         B, L, _ = hidden_states.shape
+         if gate is None:
+@@ -437,7 +438,10 @@
+         relative_states = relative_states.reshape(B, L, self.num_heads, -1)
+         tau_scalar = tau if isinstance(tau, float) else 1.0
+         qkv_transposed = False
+-        if (
++        if normed:
++            # The caller ran inkling_qkvr_conv_norm, which applies these norms.
++            pass
++        elif (
+             hasattr(mx.fast, "inkling_qkvr_norm")
+             and query_states.dtype == mx.bfloat16
+             and key_states.dtype == mx.bfloat16
+@@ -874,25 +878,16 @@
+                 fused = mx.quantized_matmul(
+                     hidden_states, w, scales=s, biases=b, transpose=True, group_size=64, bits=4
+                 )
+-                key_states, conv_states[0] = self.k_sconv(
+-                    fused[..., offs[4] : offs[5]],
+-                    conv_states[0],
+-                    conv_mask,
+-                    mtp_capture=mtp_cap,
+-                )
+-                value_states, conv_states[1] = self.v_sconv(
+-                    fused[..., offs[5] : offs[6]],
+-                    conv_states[1],
+-                    conv_mask,
+-                    mtp_capture=mtp_cap,
+-                )
+-                return self._attend(
++                return self._conv_attend(
+                     hidden_states,
+                     fused[..., offs[0] : offs[1]],
+-                    key_states,
+-                    value_states,
++                    fused[..., offs[4] : offs[5]],
++                    fused[..., offs[5] : offs[6]],
+                     fused[..., offs[1] : offs[2]],
+                     kv_cache,
++                    conv_states,
++                    conv_mask,
++                    mtp_cap,
+                     gate=fused[..., offs[2] : offs[3]],
+                     sinks=fused[..., offs[3] : offs[4]],
+                 )
+@@ -901,47 +896,113 @@
+                 qrgs = mx.quantized_matmul(
+                     hidden_states, w, scales=s, biases=b, transpose=True, group_size=64, bits=4
+                 )
+-                key_states, conv_states[0] = self.k_sconv(
+-                    self.k_proj(key_hidden_states),
+-                    conv_states[0],
+-                    conv_mask,
+-                    mtp_capture=mtp_cap,
+-                )
+-                value_states, conv_states[1] = self.v_sconv(
+-                    self.v_proj(value_hidden_states),
+-                    conv_states[1],
+-                    conv_mask,
+-                    mtp_capture=mtp_cap,
+-                )
+-                return self._attend(
++                return self._conv_attend(
+                     hidden_states,
+                     qrgs[..., offs[0] : offs[1]],
+-                    key_states,
+-                    value_states,
++                    self.k_proj(key_hidden_states),
++                    self.v_proj(value_hidden_states),
+                     qrgs[..., offs[1] : offs[2]],
+                     kv_cache,
++                    conv_states,
++                    conv_mask,
++                    mtp_cap,
+                     gate=qrgs[..., offs[2] : offs[3]],
+                     sinks=qrgs[..., offs[3] : offs[4]],
+                 )
+-        key_states, conv_states[0] = self.k_sconv(
++        return self._conv_attend(
++            hidden_states,
++            self.q_proj(hidden_states),
+             self.k_proj(key_hidden_states),
+-            conv_states[0],
++            self.v_proj(value_hidden_states),
++            self.r_proj(hidden_states),
++            kv_cache,
++            conv_states,
+             conv_mask,
+-            mtp_capture=mtp_cap,
++            mtp_cap,
+         )
++
++    def _conv_attend(
++        self,
++        hidden_states: mx.array,
++        query_states: mx.array,
++        key_raw: mx.array,
++        value_raw: mx.array,
++        relative_states: mx.array,
++        kv_cache: Any | None,
++        conv_states: list,
++        conv_mask: mx.array | None,
++        mtp_cap: bool,
++        **kwargs,
++    ) -> mx.array:
++        k_state, v_state = conv_states[0], conv_states[1]
++        K = self.k_sconv.kernel_size
++        k_weight = self.k_sconv.conv1d.weight
++        v_weight = self.v_sconv.conv1d.weight
++        # One decode token: the K and V short convs run inside the head-norm
++        # kernel instead of as two dispatches of their own.
++        if (
++            hidden_states.shape[:2] == (1, 1)
++            and K == 4
++            and conv_mask is None
++            and k_state is not None
++            and v_state is not None
++            and k_state.shape == (1, K - 1, key_raw.shape[-1])
++            and v_state.shape == k_state.shape
++            and all(
++                a.dtype == mx.bfloat16
++                for a in (
++                    query_states,
++                    key_raw,
++                    value_raw,
++                    relative_states,
++                    k_state,
++                    v_state,
++                    k_weight,
++                    v_weight,
++                    self.q_l2_clip.scale,
++                    self.rel_l2_clip.scale,
++                )
++            )
++            and hasattr(mx.fast, "inkling_qkvr_conv_norm")
++            and os.environ.get("MLX_OMARCHY_INKLING_KV_CONV_NORM", "1") != "0"
++        ):
++            q, k, v, r, k_new, v_new = mx.fast.inkling_qkvr_conv_norm(
++                query_states.reshape(1, 1, self.num_heads, -1),
++                self.q_l2_clip.scale,
++                key_raw.reshape(1, 1, self.num_key_value_heads, -1),
++                value_raw.reshape(1, 1, self.num_key_value_heads, -1),
++                relative_states.reshape(1, 1, self.num_heads, -1),
++                self.rel_l2_clip.scale,
++                k_state,
++                k_weight,
++                v_state,
++                v_weight,
++                self.q_l2_clip.threshold,
++                self.rel_l2_clip.threshold,
++                1.0 / math.sqrt(K + 1),
++                1.0,
++                self.eps,
++            )
++            # The MTP capture keeps what ShortConvolution keeps for a rollback.
++            conv_states[0] = (k_state, key_raw, k_new) if mtp_cap else k_new
++            conv_states[1] = (v_state, value_raw, v_new) if mtp_cap else v_new
++            return self._attend(
++                hidden_states, q, k, v, r, kv_cache, normed=True, **kwargs
++            )
++        key_states, conv_states[0] = self.k_sconv(
++            key_raw, k_state, conv_mask, mtp_capture=mtp_cap
++        )
+         value_states, conv_states[1] = self.v_sconv(
+-            self.v_proj(value_hidden_states),
+-            conv_states[1],
+-            conv_mask,
+-            mtp_capture=mtp_cap,
++            value_raw, v_state, conv_mask, mtp_capture=mtp_cap
+         )
+         return self._attend(
+             hidden_states,
+-            self.q_proj(hidden_states),
++            query_states,
+             key_states,
+             value_states,
+-            self.r_proj(hidden_states),
++            relative_states,
+             kv_cache,
++            **kwargs,
+         )
+ 
+ 
