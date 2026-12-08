@@ -109,3 +109,11 @@ reopen in a fresh process afterwards:
 | 4 | 56.75 | 56.24 | 0.991 |
 | 6 | 74.14 | 71.03 | 0.958 |
 | 8 | 87.90 | 84.83 | 0.965 |
+
+These are first-forward times, not steady decode times. The harness evaluates only
+the prefill logits, so the timed forward also runs the prefill's lazy conv-state
+gathers, and it runs the KV caches' first 256-slot grow. In a G13C GPU profile of the
+same procedure at L = 1 that is 432 of 1632 dispatches. Both arms carry the same extra
+work, so the B/A column stands. Steady decode after an evaluated prefill is 23.13 ms
+per token (system wheel `0.32.4.dev202612052121+6d50a472c`,
+`receipts/2026-12-08-inkling-rel-view`).
