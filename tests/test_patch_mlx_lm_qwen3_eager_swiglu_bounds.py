@@ -190,7 +190,12 @@ class PatchQwen3SourceTests(unittest.TestCase):
             ("1", "G13G", (1, 2048, 2560), "compiled"),
             ("1", "G14C", (1, 1024, 2560), "eager"),
             ("0", "G14C", (1, 2048, 2560), "compiled"),
-            ("1", "G14C", (1, 2049, 2560), "compiled"),
+            ("1", "G14C", (1, 2049, 2560), "eager"),
+            ("1", "G14C", (1, 2047, 2560), "eager"),
+            (None, "G14C", (1, 2047, 2560), "compiled"),
+            ("1", "G14C", (1, 1023, 2560), "eager"),
+            ("1", "G14C", (1, 128, 2560), "eager"),
+            ("1", "G14C", (1, 127, 2560), "compiled"),
             ("1", "G14C", (2, 2048, 2560), "compiled"),
             ("1", "G14C", (1, 2048, 2048), "compiled"),
             ("0", "G13G", (1, 1, 2560), "eager"),
@@ -210,7 +215,7 @@ class PatchQwen3SourceTests(unittest.TestCase):
                 self.assertEqual(routes, [route])
 
     def test_repatch_from_previous_routes(self):
-        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW):
+        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW, MOD.PREV_PREFILL512_NEW):
             name = prev_body.splitlines()[1]
             for has_rows in (False, True):
                 with self.subTest(prev=name, has_rows=has_rows):

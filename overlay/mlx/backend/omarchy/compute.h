@@ -2463,6 +2463,8 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   InklingQkvrNormSg32KvConvBF16,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
+  // The fused SwiGLU tile with a shifted last row tile for M % 128 != 0 (-DSHIFT_M).
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
   Count,
 };
 
