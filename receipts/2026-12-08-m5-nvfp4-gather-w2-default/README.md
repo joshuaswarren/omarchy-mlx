@@ -51,20 +51,53 @@ default (the last leg ran under contention and is excluded):
 | 16 | 20.83, 21.25 | `3c2c0548f321178f` |
 | 0 (W2) | 21.66, 21.74 | `1b561d9a503b59d1` |
 
-## Numerical note
+## Numerical note: the W2 path against a reference route
 
-Over 128 tokens the W2 path and lanes-16 produce different token ids from
-lanes-8 (the 64-token steady runs matched lanes-8 on all three prompts for
-lanes-16, and the W2 path differed on the chat prompt). The two paths
-accumulate the same products in a different order, so the difference is a
-bf16 accumulation-order class difference, and the merge is gated on the
-numeric comparison against a reference route; the measured numbers land in
-this receipt when that run finishes.
+The reference is the same model with fp32 activations on the GPU (the CPU
+cannot run it: `gather_qmm`'s global scale is GPU-only), and that fp32 route
+is bit-identical under `LANES=8` and `LANES=0`, so the reference does not
+depend on the switch. Teacher-forced on the lanes-8 128-token sequence, one
+decode token per step, the metric is the full-logit relative L2 per decode
+step against the fp32 route (not the #1791 metric):
+
+| arm | rel L2 vs fp32, median / max | max abs dlogit | top1 == fp32 |
+|---|---|---|---|
+| lanes-8 (default) | 8.04e-3 / 7.64e-2 | 2.328 | 127/128 |
+| W2 | 9.19e-3 / 8.08e-2 | 2.297 | 126/128 |
+| lanes-16 | 7.71e-3 / 4.36e-2 | 2.381 | 125/128 |
+
+Arm against lanes-8: W2 rel L2 median 8.07e-3, max 7.90e-2, top1 127/128;
+lanes-16 7.77e-3 / 8.38e-2, 126/128. The free-run divergences from lanes-8
+are near-tie flips: W2 at token 5, where the fp32 top1-top2 margin is
+0.0226 logits and fp32 picks the lanes-8 token; lanes-16 at token 89, margin
+0.0050. The median fp32 top1-top2 margin over the run is 3.59. W2 is in the
+same bf16 class as the current default (both about 0.8-0.9% rel L2 from
+fp32), which is what the token-id difference over 128 tokens (W2
+`1b561d9a503b59d1` against lanes-8 `d2c87f4b8f3373f5`) comes from: the two
+paths accumulate the same products in a different order.
+
+## What the profiler says about the gather
+
+The same run's profiled census (diagnostics wheels for the same main tip,
+`tools/profile_decode_driver.py` plus `tools/analyze_decode_profile.py`, 32
+tokens, 28 steady) puts the lanes-8 gather (kernel 1100,
+`GatherQmmNvfp4L8S8BF16`) at 15.727 ms per token over 96 calls and the W2
+gather (kernel 999, `GatherQmmNvfp4W2R4S8BF16`) at 15.452 ms per token over
+the same 96 calls, in a profiled step of 60.158 GPU ms. The gather is 26% of
+the profiled step, and the profiled times carry a barrier per dispatch, so
+they run 10-30% long and are reads on the shares rather than absolutes.
+
+The profiler records binding ranges rather than bytes read: the NVFP4 gather
+binds 27,313 MB per token (284.5 MB per call, the whole stacked expert
+tensor), so the analyzer's 1,737 GB/s is bound over time, not achieved
+bandwidth. Over the useful active-expert bytes (8 active experts x 24 layers
+x 3.98 MB = 764 MB per token) the profiled gather time gives 48.6 GB/s
+(lanes-8) and 49.4 GB/s (W2) - a lower bound, because the profiled time is
+inflated.
 
 ## NOT CHECKED
 
-- The numeric comparison of the W2 path against a reference route (fp32 /
-  fp64) is running; the receipt gets its numbers here before the merge.
 - The change was not rebuilt and re-run from this branch on a GPU host: the
   default it selects is the arm D that was measured, and the source change
   only moves which of the two already-measured paths the G17C picks.
+
