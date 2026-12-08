@@ -20,6 +20,9 @@
 // uses, so bf16-RNE stores are identical to the naive route), then
 // the accumulator is reset for the next group. The SwiGLU variant
 // runs two B tiles and two accumulators from the one staged X tile.
+// Flags bit2 (per-group wscale, WS [NOUT, K / group]): the drain scales
+// by the product XS[m,g] * WS[r,g] and the epilogue drops the WS
+// multiply, matching the naive kernel's bit2 form op for op.
 //
 // Push-constant routing matches the naive and tiled-fallback
 // kernels. shape[3] is unused (0); the shader grid-strides over
@@ -172,6 +175,7 @@ void main() {
       uint g_wcol = col_base + wpart * MAT + wcol;
       bool in_col = g_wcol < params.matrix_n;
       bool swiglu = (params.flags & 1u) != 0u;
+      bool ws_group = (params.flags & 4u) != 0u;
       uint groups_per_row = params.matrix_k / params.reduce_size;
 
       float gate_total = 0.0f;
@@ -265,12 +269,33 @@ void main() {
             float xs = in_xs.values[params.shape[0] +
                                     m_full * groups_per_row + g];
             uint e0 = m_local * TILE_N + n_local0;
-            for (uint i = 0u; i < 8u; ++i) {
-              gate_total += d_s[e0 + i] * xs;
-            }
-            if (swiglu) {
+            if (ws_group) {
+              // WS[r, g]: scale product first, then the drained group dot;
+              // pad columns clamp the WS read and are never stored.
               for (uint i = 0u; i < 8u; ++i) {
-                value_total += dv_s[e0 + i] * xs;
+                uint colc = min(col_base + n_local0 + i,
+                                params.matrix_n - 1u);
+                gate_total +=
+                    (xs * in_ws.values[params.shape[1] + colc * groups_per_row +
+                                       g]) *
+                    d_s[e0 + i];
+                if (swiglu) {
+                  value_total +=
+                      (xs *
+                       in_ws.values[params.shape[1] +
+                                    (params.matrix_n + colc) * groups_per_row +
+                                    g]) *
+                      dv_s[e0 + i];
+                }
+              }
+            } else {
+              for (uint i = 0u; i < 8u; ++i) {
+                gate_total += d_s[e0 + i] * xs;
+              }
+              if (swiglu) {
+                for (uint i = 0u; i < 8u; ++i) {
+                  value_total += dv_s[e0 + i] * xs;
+                }
               }
             }
           }
@@ -293,14 +318,26 @@ void main() {
           uint ws_base = params.shape[1];
           uint b_base = params.shape[2];
           if (swiglu) {
-            float gate = gate_total *
-                in_ws.values[ws_base + g_wcol] + in_b.values[b_base + g_wcol];
-            float value = value_total *
-                in_ws.values[ws_base + params.matrix_n + g_wcol] +
-                in_b.values[b_base + params.matrix_n + g_wcol];
+            float gate;
+            float value;
+            if (ws_group) {
+              gate = in_b.values[b_base + g_wcol] + gate_total;
+              value = in_b.values[b_base + params.matrix_n + g_wcol] +
+                  value_total;
+            } else {
+              gate = gate_total *
+                  in_ws.values[ws_base + g_wcol] + in_b.values[b_base + g_wcol];
+              value = value_total *
+                  in_ws.values[ws_base + params.matrix_n + g_wcol] +
+                  in_b.values[b_base + params.matrix_n + g_wcol];
+            }
             out_bf16.values[params.output_offset + m_full * params.matrix_n +
                             g_wcol] =
                 bf16_store(gate / (1.0f + exp(-gate)) * value);
+          } else if (ws_group) {
+            out_bf16.values[params.output_offset + m_full * params.matrix_n +
+                            g_wcol] =
+                bf16_store(in_b.values[b_base + g_wcol] + gate_total);
           } else {
             out_bf16.values[params.output_offset + m_full * params.matrix_n +
                             g_wcol] = bf16_store(

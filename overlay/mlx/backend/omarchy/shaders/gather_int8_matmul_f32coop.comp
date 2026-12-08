@@ -14,6 +14,10 @@
 // expert e, loads w[e] ONCE per run from packed int8 -> shared float32, and
 // runs hardware 8x8x8 f32 coopMatMulAdd. Bit-identical to the exact int32
 // fallback (gather_int8_matmul_tile.comp).
+// Flags bit0 (per-group wscale, WS [E, N, K / group]): the per-expert WS
+// stride becomes N * groups and every group flush forms the scale product
+// XS[m,g] * WS[e,n,g] before multiplying the group dot (ascending g); the
+// store drops the WS multiply: OUT = bf16(total).
 
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -98,6 +102,8 @@ void main() {
   const uint groups = k_total / group;
   const bool chunked = group > 1024u;
   const uint chunk_mark = chunked ? 1024u : group;
+  const bool ws_group = (params.flags & 1u) != 0u;
+  const uint ws_expert_stride = ws_group ? n * groups : n;
 
   const uint tid = gl_LocalInvocationID.x;
   const uint sg = tid >> 5u;
@@ -135,7 +141,7 @@ void main() {
         }
 
         const uint exp_w_base = w_word_base + expert * expert_w_words;
-        const uint exp_ws_base = ws_base + expert * n;
+        const uint exp_ws_base = ws_base + expert * ws_expert_stride;
 
         for (uint q = tid; q < TM * TN; q += 128u) {
           Total[q] = 0.0f;
@@ -219,7 +225,18 @@ void main() {
                       Acc32[lr * TN + lc] += int(v);
                     } else if (lr >= run_start && lr < run_end) {
                       uint gm = wg_row + lr;
-                      Total[lr * TN + lc] += v * in_xs.values[xs_base + gm * groups + g];
+                      if (ws_group) {
+                        // Scale product first, then the group dot; pad
+                        // columns clamp the WS read and are never stored.
+                        const float sp =
+                            in_xs.values[xs_base + gm * groups + g] *
+                            in_ws.values[exp_ws_base +
+                                         min(wg_col + lc, n - 1u) * groups + g];
+                        Total[lr * TN + lc] += sp * v;
+                      } else {
+                        Total[lr * TN + lc] +=
+                            v * in_xs.values[xs_base + gm * groups + g];
+                      }
                     }
                   }
                   barrier();
@@ -234,7 +251,17 @@ void main() {
                   uint lr = q / TN;
                   if (lr >= run_start && lr < run_end) {
                     uint gm = wg_row + lr;
-                    Total[q] += float(Acc32[q]) * in_xs.values[xs_base + gm * groups + g];
+                    if (ws_group) {
+                      const float sp =
+                          in_xs.values[xs_base + gm * groups + g] *
+                          in_ws.values[exp_ws_base +
+                                       min(wg_col + (q - lr * TN), n - 1u) *
+                                           groups + g];
+                      Total[q] += sp * float(Acc32[q]);
+                    } else {
+                      Total[q] +=
+                          float(Acc32[q]) * in_xs.values[xs_base + gm * groups + g];
+                    }
                   }
                 }
                 barrier();
@@ -251,7 +278,9 @@ void main() {
             uint gm = wg_row + lr;
             uint gn = wg_col + lc;
             if (gn < n) {
-              float y = Total[q] * in_ws.values[exp_ws_base + gn];
+              float y = ws_group
+                  ? Total[q]
+                  : Total[q] * in_ws.values[exp_ws_base + gn];
               out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
             }
           }

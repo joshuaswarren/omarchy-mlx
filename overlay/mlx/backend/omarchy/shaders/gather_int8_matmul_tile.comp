@@ -5,6 +5,10 @@
 // (fast::GatherInt8Matmul fallback for Lavapipe / non-coopmat / odd K).
 // 128 threads, 32x64 output tile (4x4 per thread), contiguous expert runs,
 // bit-identical to gather_int8_matmul_f32coop.comp.
+// Flags bit0 (per-group wscale, WS [E, N, K / group]): the per-expert WS
+// stride becomes N * groups and every group flush forms the scale product
+// XS[m,g] * WS[e,n,g] before multiplying the exact int32 dot (ascending g);
+// the store drops the WS multiply: OUT = bf16(total).
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
@@ -89,6 +93,8 @@ void main() {
   const uint group = params.reduce_size;
   const uint group4 = group >> 2u;
   const uint groups = k_total / group;
+  const bool ws_group = (params.flags & 1u) != 0u;
+  const uint ws_expert_stride = ws_group ? n * groups : n;
 
   const uint tid = gl_LocalInvocationID.x;
   const uint tr = tid >> 4u;  // 0..7 (4 rows each -> 32)
@@ -124,7 +130,7 @@ void main() {
         }
 
         const uint exp_w_base = w_word_base + expert * expert_w_words;
-        const uint exp_ws_base = ws_base + expert * n;
+        const uint exp_ws_base = ws_base + expert * ws_expert_stride;
 
         float total[4][4];
         for (uint r = 0u; r < 4u; ++r) {
@@ -183,7 +189,16 @@ void main() {
             if (lr >= run_start && lr < run_end) {
               float xs = in_xs.values[xs_base + (wg_row + lr) * groups + g];
               for (uint c = 0u; c < 4u; ++c) {
-                total[r][c] += float(acc[r][c]) * xs;
+                if (ws_group) {
+                  // Scale product first, then the exact int32 dot; pad
+                  // columns clamp the WS read and are never stored.
+                  const uint gnc = min(wg_col + tc * 4u + c, n - 1u);
+                  total[r][c] +=
+                      (xs * in_ws.values[exp_ws_base + gnc * groups + g]) *
+                      float(acc[r][c]);
+                } else {
+                  total[r][c] += float(acc[r][c]) * xs;
+                }
               }
             }
           }
@@ -196,7 +211,9 @@ void main() {
             for (uint c = 0u; c < 4u; ++c) {
               uint gn = wg_col + tc * 4u + c;
               if (gn < n) {
-                float y = total[r][c] * in_ws.values[exp_ws_base + gn];
+                float y = ws_group
+                    ? total[r][c]
+                    : total[r][c] * in_ws.values[exp_ws_base + gn];
                 out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
               }
             }

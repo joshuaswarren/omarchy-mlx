@@ -9,6 +9,10 @@
 // stores bf16(silu(gate) * value) with ONE bf16 rounding - the exact op
 // sequence and expression text of the scalar swiglu kernel
 // (int8_matmul_f32fma.comp), so the bits match the naive kill switch.
+// Flags bit0 (per-group wscale): the coop pass already folded WS[n, g]
+// into every group term, so this kernel applies only the bias,
+// gate = B[col] + G, value = B[n+col] + V, before the same swiglu product
+// and single bf16 round.
 //
 // Grid-strides over the rows*n outputs; count rides params.count and n
 // params.matrix_n; WS/B ride shape[1]/shape[2] as in every int8 kernel.
@@ -67,13 +71,22 @@ void main() {
   const uint n = params.matrix_n;
   const uint ws_base = params.shape[1];
   const uint b_base = params.shape[2];
+  const bool ws_done = (params.flags & 1u) != 0u;
   for (uint idx = gl_GlobalInvocationID.x; idx < params.count;
        idx += gl_NumWorkGroups.x * 256u) {
     const uint col = idx % n;
-    float gate = in_g.values[idx] * in_ws.values[ws_base + col] +
-        in_b.values[b_base + col];
-    float value = in_v.values[idx] * in_ws.values[ws_base + n + col] +
-        in_b.values[b_base + n + col];
+    float gate;
+    float value;
+    if (ws_done) {
+      // WS folded per group by the coop pass; only the bias remains.
+      gate = in_b.values[b_base + col] + in_g.values[idx];
+      value = in_b.values[b_base + n + col] + in_v.values[idx];
+    } else {
+      gate = in_g.values[idx] * in_ws.values[ws_base + col] +
+          in_b.values[b_base + col];
+      value = in_v.values[idx] * in_ws.values[ws_base + n + col] +
+          in_b.values[b_base + n + col];
+    }
     out_bf16.values[params.output_offset + idx] =
         bf16_store(gate / (1.0f + exp(-gate)) * value);
   }

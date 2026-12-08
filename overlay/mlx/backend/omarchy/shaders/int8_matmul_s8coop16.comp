@@ -16,7 +16,10 @@
 // for multi-workgroup occupancy per core. When groups == 1 (per-token
 // group == K <= 131072), the entire K loop accumulates in NAX int32 registers
 // with a single final drain straight to out_bf16. Bit-for-bit identical to
-// Int8MatmulNaiveOp.
+// Int8MatmulNaiveOp. Flags bit2 (per-group wscale, WS [N, K / group]):
+// every group drain forms the scale product XS[m,g] * WS[n,g] before
+// multiplying the int32 dot (ascending g; with groups == 1 the WS index is
+// unchanged), and the epilogue drops the WS multiply: OUT = bf16(B + total).
 
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -97,6 +100,7 @@ void main() {
   const uint k4_total = k_total >> 2u;
   const uint group = params.reduce_size;
   const uint groups = k_total / group;
+  const bool ws_group = (params.flags & 4u) != 0u;
 
   const uint tid = gl_LocalInvocationID.x;
   const uint sg = tid >> 5u;    // 0..3
@@ -182,10 +186,19 @@ void main() {
                 uint e = lane + (s << 5u);
                 uint gm = gr0 + (s << 1u) + lane_r0;
                 if (gm < rows) {
-                  // NoContraction on t matches Int8MatmulNaiveOp's exact
-                  // (float(acc) * xs) -> round -> * ws + bv ordering.
-                  precise float t = float(Drain[dbase + e]) * in_xs.values[xs_base + gm];
-                  float y = t * ws + bv;
+                  float y;
+                  if (ws_group) {
+                    // groups == 1: the per-group WS index equals the
+                    // per-channel one; form the scale product first.
+                    precise float sp =
+                        in_xs.values[xs_base + gm] * ws;
+                    y = bv + sp * float(Drain[dbase + e]);
+                  } else {
+                    // NoContraction on t matches Int8MatmulNaiveOp's exact
+                    // (float(acc) * xs) -> round -> * ws + bv ordering.
+                    precise float t = float(Drain[dbase + e]) * in_xs.values[xs_base + gm];
+                    y = t * ws + bv;
+                  }
                   out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
                 }
               }
@@ -262,9 +275,22 @@ void main() {
               coopMatStore(acc[i][j], Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
               controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                              gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+              // This lane's column (clamped for pad tiles, which never store).
+              float wsg = 0.0f;
+              if (ws_group) {
+                const uint gnj = wg_col + sc * 32u + j * MAT + lane_col;
+                wsg = (gnj < n)
+                    ? in_ws.values[ws_base + gnj * groups + g]
+                    : 0.0f;
+              }
               for (uint s = 0u; s < 8u; ++s) {
                 uint e = lane + (s << 5u);
-                tot[i][j][s] += float(Drain[dbase + e]) * xs_row[s];
+                if (ws_group) {
+                  // Scale product first, then the exact int32 dot.
+                  tot[i][j][s] += (xs_row[s] * wsg) * float(Drain[dbase + e]);
+                } else {
+                  tot[i][j][s] += float(Drain[dbase + e]) * xs_row[s];
+                }
               }
               controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                              gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -284,7 +310,8 @@ void main() {
             for (uint s = 0u; s < 8u; ++s) {
               uint gm = gr0 + (s << 1u) + lane_r0;
               if (gm < rows) {
-                float y = tot[i][j][s] * ws + bv;
+                float y = ws_group ? bv + tot[i][j][s]
+                                   : tot[i][j][s] * ws + bv;
                 out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
               }
             }

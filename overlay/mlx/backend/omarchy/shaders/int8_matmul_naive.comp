@@ -6,10 +6,15 @@
 // X [rows, K] int8 and W [NOUT, K] int8 arrive as raw byte storage read
 // through a uint word view: 4 int8 values per little-endian word, sign
 // extended by the constant shift chain. XS [rows, K / group] and WS [NOUT]
-// and B [NOUT] are float32. One thread owns one output element:
+// or [NOUT, K / group] and B [NOUT] are float32. One thread owns one output
+// element:
 //   acc_g   = sum_{k in g} int(x[m,k]) * int(w[r,k])      (exact int32)
 //   total  += float(acc_g) * XS[m,g]                      (float32)
 //   OUT[m,r]= bf16(total * WS[r] + B[r])                  (one bf16 round)
+// With flags bit2 (per-group wscale, [NOUT, K / group]) each group term
+// forms the scale product XS[m,g] * WS[r,g] first, multiplies float(acc_g),
+// accumulates in ascending g, and the epilogue drops the WS multiply:
+//   OUT[m,r] = bf16(B[r] + total)
 // With flags bit0 (swiglu) W is the fused [gate; value] fc1 of 2N rows and
 // each thread computes both row dots for its column n < N, then stores
 // bf16(silu(gate_total) * value_total) with no intermediate rounding.
@@ -82,6 +87,7 @@ void main() {
   const uint k_total = params.matrix_k;
   const uint groups = k_total / params.reduce_size;
   const bool swiglu = (params.flags & 1u) != 0u;
+  const bool ws_group = (params.flags & 4u) != 0u;
 
   const uint linear = params.shape[3] + gl_GlobalInvocationID.x;
   const uint m = linear / n;
@@ -108,7 +114,16 @@ void main() {
       }
       acc += xv * wv;
     }
-    gate_total += float(acc) * in_xs.values[params.shape[0] + m * groups + g];
+    if (ws_group) {
+      // WS[n, g]: scale product first, then the exact int32 dot (float32
+      // sum in ascending g, the op order of every route and the fallback;
+      // FMA contraction can still move a bf16 result by one ulp).
+      gate_total += (in_xs.values[params.shape[0] + m * groups + g] *
+                     in_ws.values[params.shape[1] + col * groups + g]) *
+          float(acc);
+    } else {
+      gate_total += float(acc) * in_xs.values[params.shape[0] + m * groups + g];
+    }
   }
 
   float result;
@@ -134,13 +149,28 @@ void main() {
         }
         acc += xv * wv;
       }
-      value_total += float(acc) * in_xs.values[params.shape[0] + m * groups + g];
+      if (ws_group) {
+        value_total += (in_xs.values[params.shape[0] + m * groups + g] *
+                        in_ws.values[params.shape[1] + (n + col) * groups + g]) *
+            float(acc);
+      } else {
+        value_total +=
+            float(acc) * in_xs.values[params.shape[0] + m * groups + g];
+      }
     }
-    float gate = gate_total * in_ws.values[params.shape[1] + col] +
-        in_b.values[params.shape[2] + col];
-    float value = value_total * in_ws.values[params.shape[1] + n + col] +
-        in_b.values[params.shape[2] + n + col];
-    result = gate / (1.0f + exp(-gate)) * value;
+    if (ws_group) {
+      float gate = in_b.values[params.shape[2] + col] + gate_total;
+      float value = in_b.values[params.shape[2] + n + col] + value_total;
+      result = gate / (1.0f + exp(-gate)) * value;
+    } else {
+      float gate = gate_total * in_ws.values[params.shape[1] + col] +
+          in_b.values[params.shape[2] + col];
+      float value = value_total * in_ws.values[params.shape[1] + n + col] +
+          in_b.values[params.shape[2] + n + col];
+      result = gate / (1.0f + exp(-gate)) * value;
+    }
+  } else if (ws_group) {
+    result = in_b.values[params.shape[2] + col] + gate_total;
   } else {
     result = gate_total * in_ws.values[params.shape[1] + col] +
         in_b.values[params.shape[2] + col];

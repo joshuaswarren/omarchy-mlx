@@ -41,7 +41,13 @@
 //
 // Shared budget: the per-subgroup 32x32 f32 flush quarter (4 KiB x 4)
 // plus the 64x64 f32 total (16 KiB) = exactly 32 KiB, the M1 threadgroup
-// limit. Swiglu is NOT routed here (the scalar f32-FMA kernel keeps it).
+// limit. Swiglu runs as two passes with flags bit1 (raw f32 totals into
+// temps; the epilogue kernel finishes), the value pass reading WS rows
+// through shape[1] advanced by N. Flags bit2 (per-group wscale, WS
+// [NOUT, K / group]): the flush forms the scale product XS[m,g] * WS[r,g]
+// before multiplying the group dot in ascending g, and the epilogue drops
+// the WS multiply (bit0 of the epilogue kernel) - the same op order as the
+// int32 tiled kernel.
 
 layout(local_size_x = 128) in;
 
@@ -115,6 +121,7 @@ void main() {
   const uint k_total = params.matrix_k;
   const uint group = params.reduce_size;
   const uint groups = k_total / group;
+  const bool ws_group = (params.flags & 4u) != 0u;
   const uint tid = gl_LocalInvocationID.x;
   const uint sub = gl_SubgroupID;
 
@@ -212,7 +219,15 @@ void main() {
           const uint row = min(row_out, rows - 1u);
           const uint gq = ((s >> 1u) * (TILE / 2u) + r) * TILE +
               ((s & 1u) * (TILE / 2u) + c);
-          total[gq] += dval * in_xs.values[params.shape[0] + row * groups + g];
+          if (ws_group) {
+            // Scale product first, then the group dot; pad columns clamp
+            // the WS read and their totals are never stored.
+            const float sp = in_xs.values[params.shape[0] + row * groups + g] *
+                in_ws.values[params.shape[1] + min(col_out, n - 1u) * groups + g];
+            total[gq] += sp * dval;
+          } else {
+            total[gq] += dval * in_xs.values[params.shape[0] + row * groups + g];
+          }
         }
       }
       barrier();
@@ -237,7 +252,13 @@ void main() {
         const uint row = min(row_out, rows - 1u);
         const float xs = in_xs.values[params.shape[0] + row * groups + g];
         const uint gq = r * TILE + c;
-        total[gq] += float(in_acc32.values[row_out * pad_n + col_out]) * xs;
+        if (ws_group) {
+          const float sp =
+              xs * in_ws.values[params.shape[1] + min(col_out, n - 1u) * groups + g];
+          total[gq] += sp * float(in_acc32.values[row_out * pad_n + col_out]);
+        } else {
+          total[gq] += float(in_acc32.values[row_out * pad_n + col_out]) * xs;
+        }
         in_acc32.values[row_out * pad_n + col_out] = 0;
       }
       barrier();
@@ -255,14 +276,20 @@ void main() {
     if (row < rows && col < n) {
       if (raw_total) {
         // Swiglu two-matmul mode: the exact f32 group-scaled total goes
-        // to the f32 temp untouched; the fused epilogue applies WS/B and
-        // the single bf16 rounding.
+        // to the f32 temp untouched; the fused epilogue applies WS/B (or
+        // just B under flags bit2, WS already folded per group) and the
+        // single bf16 rounding.
         out_f32.values[params.output_offset + row * n + col] = total[q];
         continue;
       }
-      out_bf16.values[params.output_offset + row * n + col] =
-          bf16_store(total[q] * in_ws.values[ws_base + col] +
-              in_b.values[b_base + col]);
+      if (ws_group) {
+        out_bf16.values[params.output_offset + row * n + col] =
+            bf16_store(in_b.values[b_base + col] + total[q]);
+      } else {
+        out_bf16.values[params.output_offset + row * n + col] =
+            bf16_store(total[q] * in_ws.values[ws_base + col] +
+                in_b.values[b_base + col]);
+      }
     }
   }
 }

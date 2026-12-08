@@ -191,6 +191,55 @@ std::vector<double> reference_linear(
   return out;
 }
 
+// Per-group weight scales, the documented order: each group term forms the
+// float scale product xs[m,g] * ws[r,g] first, multiplies the exact int32
+// dot, and accumulates in float32 in increasing g; the bias adds before the
+// single bf16 round. Computed here in double: the fp32 kernel's group sums
+// stay far inside one bf16 rounding of this reference.
+std::vector<double> reference_linear_wscale_groups(
+    const std::vector<int8_t>& x,
+    const std::vector<int8_t>& w,
+    const std::vector<float>& xs,
+    const std::vector<float>& ws, // [n_out, groups]
+    const std::vector<float>& bias,
+    int rows,
+    int n,
+    int k,
+    int group,
+    bool swiglu) {
+  int n_out = swiglu ? n * 2 : n;
+  int groups = k / group;
+  std::vector<double> acc(rows * n_out, 0.0);
+  for (int m = 0; m < rows; m++) {
+    for (int r = 0; r < n_out; r++) {
+      for (int g = 0; g < groups; g++) {
+        long long dot = 0;
+        for (int i = 0; i < group; i++) {
+          dot += static_cast<long long>(x[m * k + g * group + i]) *
+              static_cast<long long>(w[r * k + g * group + i]);
+        }
+        acc[m * n_out + r] +=
+            static_cast<double>(xs[m * groups + g]) *
+            static_cast<double>(ws[r * groups + g]) *
+            static_cast<double>(dot);
+      }
+      acc[m * n_out + r] += bias[r];
+    }
+  }
+  if (!swiglu) {
+    return acc;
+  }
+  std::vector<double> out(rows * n);
+  for (int m = 0; m < rows; m++) {
+    for (int c = 0; c < n; c++) {
+      double gate = acc[m * n * 2 + c];
+      double value = acc[m * n * 2 + n + c];
+      out[m * n + c] = gate / (1.0 + std::exp(-gate)) * value;
+    }
+  }
+  return out;
+}
+
 } // namespace
 
 TEST_CASE("tiled int8_matmul is bitwise identical to the naive kernel") {
@@ -1146,4 +1195,272 @@ TEST_CASE("quantize_int8_act explicit signs reject bad shapes and dtypes") {
   // int8 signs are accepted.
   auto int8_signs = astype(array(std::vector<float>(256, -1.0f).data(), {256}, float32), int8, s);
   CHECK_NOTHROW(fast::quantize_int8_act(x, 64, 64, int8_signs, s));
+}
+
+TEST_CASE("int8_matmul matches the fp64 int8 reference with per-group wscale (dense, swiglu, ragged rows, groups > 1)") {
+  if (!mlx::core::gpu::is_available()) {
+    MESSAGE("no GPU device; skipping");
+    return;
+  }
+  std::mt19937 rng(20261208);
+  std::uniform_int_distribution<int> values(-127, 127);
+  std::uniform_real_distribution<float> scales(0.001f, 0.011f);
+
+  struct Case {
+    int rows, k, group, n;
+    bool swiglu;
+  };
+  // Ragged row counts (tile guards), groups > 1, linear and fused SwiGLU.
+  for (const auto& tc : std::vector<Case>{
+           {19, 192, 64, 48, false},   // rows % 16 != 0, groups = 3
+           {13, 256, 128, 32, true},   // swiglu, 2N = 64
+           {8, 96, 32, 128, true},     // groups = 3, swiglu
+           {130, 512, 128, 64, true},  // f32 coopmat two-pass swiglu route
+           {65, 512, 64, 128, false},  // f32 coopmat dense route
+       }) {
+    const int groups = tc.k / tc.group;
+    const int n_out = tc.swiglu ? 2 * tc.n : tc.n;
+    std::vector<int8_t> x(tc.rows * tc.k), w(n_out * tc.k);
+    for (auto& v : x) v = static_cast<int8_t>(values(rng));
+    for (auto& v : w) v = static_cast<int8_t>(values(rng));
+    std::vector<float> xs(tc.rows * groups), ws(n_out * groups), bias(n_out);
+    for (auto& v : xs) v = scales(rng);
+    for (auto& v : ws) v = scales(rng);
+    for (auto& v : bias) v = scales(rng);
+
+    auto mx_x = array(x.data(), {tc.rows, tc.k}, int8);
+    auto mx_xs = array(xs.data(), {tc.rows, groups}, float32);
+    auto mx_w = array(w.data(), {n_out, tc.k}, int8);
+    auto mx_ws = array(ws.data(), {n_out, groups}, float32);
+    auto mx_bias = array(bias.data(), {n_out}, float32);
+    auto out = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_bias, tc.group, tc.swiglu,
+        new_stream(Device::gpu));
+    out.eval();
+    REQUIRE(out.shape() == Shape({tc.rows, tc.swiglu ? tc.n : n_out}));
+    auto ref = reference_linear_wscale_groups(
+        x, w, xs, ws, bias, tc.rows, tc.n, tc.k, tc.group, tc.swiglu);
+    CHECK(within_one_bf16_round(out, ref));
+  }
+}
+
+TEST_CASE("gather_int8_matmul matches the fp64 int8 reference with per-group wscale") {
+  if (!mlx::core::gpu::is_available()) {
+    MESSAGE("no GPU device; skipping");
+    return;
+  }
+  std::mt19937 rng(20261209);
+  std::uniform_int_distribution<int> values(-127, 127);
+  std::uniform_real_distribution<float> scales(0.001f, 0.012f);
+
+  struct Case {
+    int E, B, N, K, group;
+    bool sorted;
+  };
+  for (const auto& tc : std::vector<Case>{
+           {8, 73, 136, 256, 128, false}, // groups = 2, unsorted expert gather
+           {4, 45, 96, 192, 64, true},    // groups = 3, sorted
+       }) {
+    const int gpr = tc.K / tc.group;
+    std::vector<int8_t> x(tc.B * tc.K), w(tc.E * tc.N * tc.K);
+    for (auto& v : x) v = static_cast<int8_t>(values(rng));
+    for (auto& v : w) v = static_cast<int8_t>(values(rng));
+    std::vector<float> xs(tc.B * gpr), ws(tc.E * tc.N * gpr);
+    for (auto& v : xs) v = scales(rng);
+    for (auto& v : ws) v = scales(rng);
+    std::vector<uint32_t> idx(tc.B);
+    std::uniform_int_distribution<uint32_t> edist(0, tc.E - 1);
+    for (int b = 0; b < tc.B; ++b) idx[b] = edist(rng);
+    if (tc.sorted) {
+      std::sort(idx.begin(), idx.end());
+    }
+
+    auto mx_x = array(x.data(), {tc.B, 1, tc.K}, int8);
+    auto mx_xs = array(xs.data(), {tc.B, 1, gpr}, float32);
+    auto mx_w = array(w.data(), {tc.E, tc.N, tc.K}, int8);
+    auto mx_ws = array(ws.data(), {tc.E, tc.N, gpr}, float32);
+    auto mx_idx = array(idx.data(), {tc.B}, uint32);
+
+    auto out = fast::gather_int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_idx, tc.group, tc.sorted,
+        new_stream(Device::gpu));
+    out.eval();
+    REQUIRE(out.shape() == Shape({tc.B, 1, tc.N}));
+
+    // Exact int32 dots; the fp32 kernel's order (scale product first, then
+    // the dot, ascending g) mirrored in float, widened to double.
+    std::vector<double> ref(tc.B * tc.N);
+    for (int b = 0; b < tc.B; ++b) {
+      const uint32_t e = idx[b];
+      for (int nn = 0; nn < tc.N; ++nn) {
+        float acc_f = 0.0f;
+        for (int g = 0; g < gpr; ++g) {
+          int64_t dot = 0;
+          for (int kk = 0; kk < tc.group; ++kk) {
+            const int k = g * tc.group + kk;
+            dot += int64_t(x[b * tc.K + k]) *
+                int64_t(w[(e * tc.N + nn) * tc.K + k]);
+          }
+          acc_f += (xs[b * gpr + g] * ws[(e * tc.N + nn) * gpr + g]) *
+              float(static_cast<int32_t>(dot));
+        }
+        ref[b * tc.N + nn] = double(acc_f);
+      }
+    }
+    auto flat_out = reshape(out, {tc.B, tc.N}, new_stream(Device::gpu));
+    flat_out.eval();
+    CHECK(within_one_bf16_round(flat_out, ref));
+  }
+}
+
+TEST_CASE("int8_matmul matches the fp64 int8 reference with broadcast per-group wscale vs per-channel") {
+  if (!mlx::core::gpu::is_available()) {
+    MESSAGE("no GPU device; skipping");
+    return;
+  }
+  std::mt19937 rng(20261210);
+  std::uniform_int_distribution<int> values(-127, 127);
+
+  const int rows = 17; // ragged
+  const int k = 128;
+  const int group = 64;
+  const int groups = k / group; // 2
+  const int n = 40;
+  const int n_out = 2 * n;
+
+  std::vector<int8_t> x(rows * k), w(n_out * k);
+  for (auto& v : x) v = static_cast<int8_t>(values(rng));
+  for (auto& v : w) v = static_cast<int8_t>(values(rng));
+  // Power-of-two scales: every scale product is exact in fp32, so
+  // ((d * xs) * ws) and ((xs * ws) * d) and their group sums are bit-equal
+  // and the two wscale forms must give identical bits.
+  std::vector<float> xs(rows * groups);
+  std::uniform_real_distribution<float> po2(0.0f, 1.0f);
+  for (auto& v : xs) v = po2(rng) < 0.5f ? 0.25f : 0.5f;
+  std::vector<float> bias(n_out);
+  std::uniform_real_distribution<float> small(-0.01f, 0.01f);
+  for (auto& v : bias) v = small(rng);
+  float ws_value = 0.5f;
+
+  auto mx_x = array(x.data(), {rows, k}, int8);
+  auto mx_w = array(w.data(), {n_out, k}, int8);
+  auto mx_bias = array(bias.data(), {n_out}, float32);
+
+  {
+    std::vector<float> ws_channel(n_out, ws_value);
+    std::vector<float> ws_grouped(n_out * groups, ws_value);
+    auto mx_xs = array(xs.data(), {rows, groups}, float32);
+    auto mx_ws = array(ws_channel.data(), {n_out}, float32);
+    auto per_channel = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_bias, group, false,
+        new_stream(Device::gpu));
+    auto mx_ws_g = array(ws_grouped.data(), {n_out, groups}, float32);
+    auto per_group = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws_g, mx_bias, group, false,
+        new_stream(Device::gpu));
+    auto a = bits_of(per_channel);
+    auto b = bits_of(per_group);
+    REQUIRE(a.size() == b.size());
+    size_t mismatches = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+      if (a[i] != b[i]) {
+        mismatches++;
+      }
+    }
+    CHECK(mismatches == 0);
+  }
+  {
+    // Same broadcast equality for the fused SwiGLU epilogue.
+    std::vector<float> ws_channel(n_out, ws_value);
+    std::vector<float> ws_grouped(n_out * groups, ws_value);
+    auto mx_xs = array(xs.data(), {rows, groups}, float32);
+    auto mx_ws = array(ws_channel.data(), {n_out}, float32);
+    auto per_channel = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_bias, group, true,
+        new_stream(Device::gpu));
+    auto mx_ws_g = array(ws_grouped.data(), {n_out, groups}, float32);
+    auto per_group = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws_g, mx_bias, group, true,
+        new_stream(Device::gpu));
+    auto a = bits_of(per_channel);
+    auto b = bits_of(per_group);
+    REQUIRE(a.size() == b.size());
+    size_t mismatches = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+      if (a[i] != b[i]) {
+        mismatches++;
+      }
+    }
+    CHECK(mismatches == 0);
+  }
+  {
+    // Same broadcast equality for the expert gather (no bias there).
+    const int E = 4;
+    std::vector<int8_t> gw(E * n * k);
+    for (auto& v : gw) v = static_cast<int8_t>(values(rng));
+    std::vector<uint32_t> idx(rows);
+    std::uniform_int_distribution<uint32_t> edist(0, E - 1);
+    for (int m = 0; m < rows; m++) idx[m] = edist(rng);
+    std::vector<float> ws3_channel(E * n, ws_value);
+    std::vector<float> ws3_grouped(E * n * groups, ws_value);
+    auto mx_xs3 = array(xs.data(), {rows, groups}, float32);
+    auto mx_gw = array(gw.data(), {E, n, k}, int8);
+    auto mx_ws3 = array(ws3_channel.data(), {E, n}, float32);
+    auto mx_idx = array(idx.data(), {rows}, uint32);
+    auto per_channel = fast::gather_int8_matmul(
+        mx_x, mx_xs3, mx_gw, mx_ws3, mx_idx, group, false,
+        new_stream(Device::gpu));
+    auto mx_ws3g = array(ws3_grouped.data(), {E, n, groups}, float32);
+    auto per_group = fast::gather_int8_matmul(
+        mx_x, mx_xs3, mx_gw, mx_ws3g, mx_idx, group, false,
+        new_stream(Device::gpu));
+    auto a = bits_of(per_channel);
+    auto b = bits_of(per_group);
+    REQUIRE(a.size() == b.size());
+    size_t mismatches = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+      if (a[i] != b[i]) {
+        mismatches++;
+      }
+    }
+    CHECK(mismatches == 0);
+  }
+  {
+    // Arbitrary scales: fp32 is not associative, so ((d * xs) * ws) at the
+    // end and sum((xs * ws) * d) per group differ in the last ulps. Each
+    // form still rounds to the other within one bf16 rounding step
+    // (2^-8 relative), which is the documented bar here.
+    std::uniform_real_distribution<float> scales(0.001f, 0.011f);
+    std::vector<float> xs_any(rows * groups), ws_any(n_out),
+        ws_any_g(n_out * groups);
+    for (auto& v : xs_any) v = scales(rng);
+    for (auto& v : ws_any) v = scales(rng);
+    // Per-group copy of the per-channel scale: WS[n, g] = WS[n].
+    for (int i = 0; i < n_out * groups; i++) ws_any_g[i] = ws_any[i / groups];
+    auto mx_xs = array(xs_any.data(), {rows, groups}, float32);
+    auto mx_ws = array(ws_any.data(), {n_out}, float32);
+    auto mx_ws_g = array(ws_any_g.data(), {n_out, groups}, float32);
+    auto per_channel = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws, mx_bias, group, false,
+        new_stream(Device::gpu));
+    auto per_group = fast::int8_matmul(
+        mx_x, mx_xs, mx_w, mx_ws_g, mx_bias, group, false,
+        new_stream(Device::gpu));
+    per_channel.eval();
+    per_group.eval();
+    auto wide_c = astype(per_channel, float32);
+    auto wide_g = astype(per_group, float32);
+    wide_c.eval();
+    wide_g.eval();
+    std::vector<float> vc(per_channel.size()), vg(per_group.size());
+    std::memcpy(vc.data(), wide_c.data<float>(), vc.size() * sizeof(float));
+    std::memcpy(vg.data(), wide_g.data<float>(), vg.size() * sizeof(float));
+    double worst = 0.0;
+    double scale = 1.0;
+    for (size_t i = 0; i < vc.size(); i++) {
+      worst = std::max(worst, std::abs(double(vc[i]) - double(vg[i])));
+      scale = std::max(scale, std::abs(double(vg[i])));
+    }
+    CHECK(worst <= scale * 0.004);
+  }
 }
