@@ -290,7 +290,7 @@ def test_next_prefill_routes(tmp_path, monkeypatch):
     """The patched Qwen3NextMLP.__call__ takes the raw ops exactly where the SG8 tile folds."""
     import ast
     import os
-    from types import FunctionType, SimpleNamespace
+    from types import SimpleNamespace
     from unittest import mock
 
     venv, target = make_venv(tmp_path, STUB)
@@ -301,13 +301,14 @@ def test_next_prefill_routes(tmp_path, monkeypatch):
     routes = []
     device = {}
     namespace = {
-        "mx": SimpleNamespace(sigmoid=lambda value: routes.append("eager") or value,
+        "mx": SimpleNamespace(array=object, sigmoid=lambda value: routes.append("eager") or value,
                               device_info=lambda: dict(device)),
         "swiglu": lambda gate, up: routes.append("compiled") or gate,
         "os": os, "_EAGER_SWIGLU": True, "_EAGER_SWIGLU_ROWS": 1,
     }
-    code = compile(ast.Module(body=[call], type_ignores=[]), "qwen3_next.py", "exec")
-    route = FunctionType(next(c for c in code.co_consts if hasattr(c, "co_code")), namespace)
+    # exec, not types.FunctionType: on Python 3.14 a FunctionType built from an annotated def raises in __annotate__.
+    exec(compile(ast.Module(body=[call], type_ignores=[]), "qwen3_next.py", "exec"), namespace)
+    route = namespace["__call__"]
 
     def mlp_with(weight_shape, bits=4):
         def proj():
