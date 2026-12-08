@@ -415,6 +415,16 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
   CHECK_MESSAGE(
       array_equal(got3, ref4, s).item<bool>(),
       "batched shared-row inject drifted");
+
+  // An empty hyper has no rows to fuse: it stays composed rather than
+  // dispatching a kernel that would bind a null output buffer.
+  auto hyper0 = bf16({0, HD}, 29, 0.5f, s);
+  eval(hyper0);
+  const uint64_t before0 = compute_dispatches();
+  auto got0 = fast::hc_inject(hyper0, x, inject, HC, s);
+  eval(got0);
+  CHECK_GT(compute_dispatches() - before0, 1u);
+  CHECK_EQ(got0.size(), 0u);
 }
 
 TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {

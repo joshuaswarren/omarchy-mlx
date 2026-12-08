@@ -106,7 +106,7 @@
 +    // x and inject accept one shared row ([d] / [hc], the model's
 +    // decode shape) or one row per hyper row. Anything else composes.
 +    const int64_t hd = in[0].shape(-1);
-+    if (hd <= 0 || hd % hc != 0 || in[0].size() % hd != 0) {
++    if (in[0].size() == 0 || hd <= 0 || hd % hc != 0 || in[0].size() % hd != 0) {
 +      return true;
 +    }
 +    const int64_t rows = in[0].size() / hd;
