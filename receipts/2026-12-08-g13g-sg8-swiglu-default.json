@@ -1,0 +1,156 @@
+{
+  "date": "2026-12-08",
+  "device": "Apple M1 (G13G B1)",
+  "kernel": "7.3.0-6-1-ARCH",
+  "vulkan_driver": "Mesa 26.3.0-devel (git-ea19aab59d), omarchy-pkgs #24 ICD",
+  "vulkan_driver_sha256": "1dcaa932da6faa09678e15ef1d2d539b97d5180fa8e935562aaea4108cb15103",
+  "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+  "snapshot": "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b",
+  "quantization": "affine Q4 group 64, BF16 activations",
+  "source": {
+    "timed_commit": "a0507df467a9ee72c7ff61c2696f84b65ef59c51",
+    "wheel": "0.32.4.dev202612081444+a0507df",
+    "libmlx_sha256": "75e5b0d5c18e2cdfc68632ef6acc79913726b2421079b11a3aac73efb32d26e8"
+  },
+  "measurement": {
+    "arms": {
+      "base": "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=0",
+      "cand": "no env (the new M1 default)"
+    },
+    "input_unit": "prompt token ids; mlx_lm prefills prompt_tokens - 1 rows (prefill_step_size 2048)",
+    "procedure": "one wheel, one patched mlx_lm copy; one warmup per arm, then 3 ABBA pairs; prompt_tps from stream_generate",
+    "token_yield": "MLX_OMARCHY_DEFER_TOKENS=0",
+    "sampler": "greedy, seed 292",
+    "exclusion": "a first run at 14:49Z was discarded: another lane's GPU test overlapped its pairs 2 and 3 (base rows fell 10-23%)"
+  },
+  "default_dispatch": {
+    "prompts": [
+      129,
+      257
+    ],
+    "base": {
+      "SwigluBF16 (421)": 70
+    },
+    "cand": {
+      "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu (1244)": 70,
+      "SwigluBF16 (421)": 0
+    }
+  },
+  "timings_16_tokens": [
+    {
+      "prompt_tokens": 129,
+      "prefill_rows": 128,
+      "pairs": 3,
+      "base_prompt_tps_median": 183.165,
+      "fused_prompt_tps_median": 199.056,
+      "paired_prefill_percent": [
+        8.14,
+        8.68,
+        8.9
+      ],
+      "median_paired_prefill_percent": 8.68,
+      "paired_decode_percent": [
+        6.76,
+        5.75,
+        -1.71
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 257,
+      "prefill_rows": 256,
+      "pairs": 3,
+      "base_prompt_tps_median": 212.427,
+      "fused_prompt_tps_median": 223.082,
+      "paired_prefill_percent": [
+        5.02,
+        6.26,
+        3.92
+      ],
+      "median_paired_prefill_percent": 5.02,
+      "paired_decode_percent": [
+        -1.04,
+        -0.23,
+        5.09
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 512,
+      "prefill_rows": 511,
+      "pairs": 3,
+      "base_prompt_tps_median": 210.113,
+      "fused_prompt_tps_median": 221.658,
+      "paired_prefill_percent": [
+        5.49,
+        4.25,
+        5.31
+      ],
+      "median_paired_prefill_percent": 5.31,
+      "paired_decode_percent": [
+        -0.46,
+        -4.25,
+        -0.37
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 1024,
+      "prefill_rows": 1023,
+      "pairs": 3,
+      "base_prompt_tps_median": 194.148,
+      "fused_prompt_tps_median": 203.674,
+      "paired_prefill_percent": [
+        5.89,
+        4.89,
+        4.55
+      ],
+      "median_paired_prefill_percent": 4.89,
+      "paired_decode_percent": [
+        7.05,
+        1.88,
+        -5.63
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 2048,
+      "prefill_rows": 2047,
+      "pairs": 3,
+      "base_prompt_tps_median": 172.38,
+      "fused_prompt_tps_median": 179.406,
+      "paired_prefill_percent": [
+        4.37,
+        3.7,
+        3.32
+      ],
+      "median_paired_prefill_percent": 3.7,
+      "paired_decode_percent": [
+        0.56,
+        -0.94,
+        -0.61
+      ],
+      "token_ids_identical": true
+    },
+    {
+      "prompt_tokens": 4096,
+      "prefill_rows": 4095,
+      "pairs": 3,
+      "base_prompt_tps_median": 153.218,
+      "fused_prompt_tps_median": 157.987,
+      "paired_prefill_percent": [
+        3.14,
+        3.17,
+        3.05
+      ],
+      "median_paired_prefill_percent": 3.14,
+      "paired_decode_percent": [
+        -0.53,
+        -0.87,
+        -3.37
+      ],
+      "token_ids_identical": true
+    }
+  ],
+  "operator_parity": "receipts/2026-12-08-g13g-sg8-swiglu-ragged-m.json (bf16 bits equal at 129-4095 rows on this device)"
+}
