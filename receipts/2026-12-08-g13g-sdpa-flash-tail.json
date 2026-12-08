@@ -626,10 +626,10 @@
     "procedure": "one wheel and one patched mlx_lm copy per run; one warmup process per arm, then 3 ABBA pairs (AB, BA, AB); prompt_tps from stream_generate",
     "token_yield": "MLX_OMARCHY_DEFER_TOKENS=0",
     "sampler": "greedy, seed 292",
-    "isolation": "GPU lease and the jwm1 GPU flock held; :8095 serve stopped; camera service paused"
+    "isolation": "exclusive GPU lock held; other GPU services on <host> stopped for the run"
   },
   "exact_command": {
-    "runner": "go-ab.sh (stops the :8095 serve, logs other GPU users, then flock /tmp/jwm1-gpu.lock) -> run-ab.sh with LABEL, ARM, SRC_SHA, BASE_ENV, CAND_ENV, MODELS '4B 2B', CTXS 512,1024,2048,4096, PAIRS 3",
+    "runner": "go-ab.sh (stops other GPU services on <host>, logs other GPU users, then takes the host GPU lock) -> run-ab.sh with LABEL, ARM, SRC_SHA, BASE_ENV, CAND_ENV, MODELS '4B 2B', CTXS 512,1024,2048,4096, PAIRS 3",
     "per_row": "env PYTHONPATH=<arm site>:<patched mlx_lm site> VK_ICD_FILENAMES=<icd> VK_DRIVER_FILES=<icd> HK_SYSMEM=6442450944 HF_HUB_OFFLINE=1 [arm env] /usr/lib/omarchy-mlx/venv/bin/python abba.py --model-name <name> --model-path <snapshot> --arm <base|cand> --expect-icd <icd> --expect-driver git-ea19aab59d --expect-mlx <arm site> --out <jsonl> --pair <p> --slot <AB_A|AB_B|BA_B|BA_A> --ctxs 512,1024,2048,4096 --max-tokens 16 --seed 292",
     "dispatch_trace": "MLX_OMARCHY_TRACE_DISPATCH=1 on one warmup process per arm (--ctxs 2048 --max-tokens 2); counted '[rtmod] DISPATCH kernel=<id> ' lines"
   },
