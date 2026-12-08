@@ -4750,10 +4750,13 @@ TEST_CASE("sdpa online rope batch2: keys-direct window, per-row dispatch, bit-ex
 TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
   // Inkling decode: the K and V outputs of one QKVR head-norm node feed a
   // SliceUpdate pair. The norm kernel stores both rows straight into the
-  // cache windows, which deletes the pair's paste dispatch. Covers the
-  // plain and the K/V-conv kernels in place over three plan-cache replays
-  // at fresh offsets, on a copy (the caller still holds the caches), and
-  // a cache grown in the same eval, which keeps the paste dispatch.
+  // cache windows, which deletes the pair's paste dispatch, and k and v
+  // become views of those windows. Covers the plain and the K/V-conv
+  // kernels and the transpose_qkv layout (heads ahead of the token axis,
+  // re-indexed back by a view), each in place over three plan-cache
+  // replays at fresh offsets, on a copy (the caller still holds the
+  // caches), and with a cache grown in the same eval, which keeps the
+  // paste dispatch.
   if (!compute_available()) {
     return;
   }
@@ -4783,24 +4786,28 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
   eval({q, qs, k, v, r, rs, kst, vst, kw, vw, kc_init, vc_init});
   sync_stream(stream);
   const bool fused = !fast::InklingQkvrConvNorm::use_fallback(stream);
-  // One decode step: the norm, then both cache writes at |pos|. Returns
-  // {keys, values, q, r}; evaluating the caches evaluates q and r too.
-  auto step = [&](const array& kc, const array& vc, int pos, bool conv) {
-    auto outs = conv
+  // One decode step: the norm (mode 0 plain, 1 K/V conv, 2 plain with
+  // transpose_qkv), then both cache writes at |pos|. Returns {keys, values,
+  // q, r, k, v}; evaluating the caches evaluates the norm's outputs too.
+  auto step = [&](const array& kc, const array& vc, int pos, int mode) {
+    auto outs = mode == 1
         ? fast::inkling_qkvr_conv_norm(
               q, qs, k, v, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale,
               1.0f, 1e-6f, stream)
         : fast::inkling_qkvr_norm(
-              q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, false, stream);
+              q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, mode == 2, stream);
+    // (1, Hkv, 1, D) either way; mode 2's k is already head-major.
+    const std::vector<int> axes =
+        mode == 2 ? std::vector<int>{2, 1, 0, 3} : std::vector<int>{0, 2, 1, 3};
     const Shape start{0, 0, pos, 0};
     const Shape stop{1, Hkv, pos + 1, D};
     return std::vector<array>{
-        slice_update(
-            kc, transpose(outs[1], {0, 2, 1, 3}, stream), start, stop, stream),
-        slice_update(
-            vc, transpose(outs[2], {0, 2, 1, 3}, stream), start, stop, stream),
+        slice_update(kc, transpose(outs[1], axes, stream), start, stop, stream),
+        slice_update(vc, transpose(outs[2], axes, stream), start, stop, stream),
         outs[0],
-        outs[3]};
+        outs[3],
+        outs[1],
+        outs[2]};
   };
   auto fresh = [&](const array& init) {
     array cache = copy(init, stream);
@@ -4822,9 +4829,21 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
       expect_bit_exact(a[i], b[i], stream);
     }
   };
+  // Float copies of a step's norm outputs: k and v can be views of the
+  // caches, and holding them into the next step would keep that step from
+  // donating the caches.
+  auto snapshot = [&](const std::vector<array>& outs) {
+    std::vector<array> snaps;
+    for (size_t j = 2; j < outs.size(); ++j) {
+      snaps.push_back(astype(outs[j], float32, stream));
+    }
+    eval(snaps);
+    sync_stream(stream);
+    return snaps;
+  };
   setenv("MLX_OMARCHY_FOLD_PLAN_CACHE", "1", 1);
-  for (bool conv : {false, true}) {
-    INFO("conv=" << conv);
+  for (int mode : {0, 1, 2}) {
+    INFO("mode=" << mode);
     // In place: the caches are donated at every step, so each keeps its
     // buffer. Steps 2 and 3 replay the cached plan, which marks the pair
     // again at the fresh offset.
@@ -4835,25 +4854,27 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
       omarchy::clear_fold_plan_cache();
       array kc = fresh(kc_init);
       array vc = fresh(vc_init);
-      uint64_t hits = 0;
+      uint64_t replay_hits = 0;
       for (int pos : {5, 6, 7}) {
-        if (pos == 6) {
-          hits = omarchy::fold_plan_cache_stats().hits;
-        }
-        auto outs = step(kc, vc, pos, conv);
+        auto outs = step(kc, vc, pos, mode);
         const void* k_buf = kc.buffer().ptr();
         const void* v_buf = vc.buffer().ptr();
         kc = array(0.0f);
         vc = array(0.0f);
+        const uint64_t hits = omarchy::fold_plan_cache_stats().hits;
         counts[arm].push_back(run_caches(outs));
+        if (pos > 5) {
+          replay_hits += omarchy::fold_plan_cache_stats().hits - hits;
+        }
         CHECK(outs[0].buffer().ptr() == k_buf);
         CHECK(outs[1].buffer().ptr() == v_buf);
-        seq[arm].push_back(outs[2]);
-        seq[arm].push_back(outs[3]);
+        for (auto& snap : snapshot(outs)) {
+          seq[arm].push_back(std::move(snap));
+        }
         kc = outs[0];
         vc = outs[1];
       }
-      CHECK_GE(omarchy::fold_plan_cache_stats().hits, hits + 2u);
+      CHECK_GE(replay_hits, 2u);
       seq[arm].push_back(kc);
       seq[arm].push_back(vc);
     }
@@ -4871,7 +4892,7 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
       setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
       array kc = fresh(kc_init);
       array vc = fresh(vc_init);
-      copied[arm] = step(kc, vc, 9, conv);
+      copied[arm] = step(kc, vc, 9, mode);
       copy_counts[arm] = run_caches(copied[arm]);
       CHECK(copied[arm][0].buffer().ptr() != kc.buffer().ptr());
       CHECK(copied[arm][1].buffer().ptr() != vc.buffer().ptr());
@@ -4891,7 +4912,7 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
       const array pad = zeros({1, Hkv, CAP, D}, bfloat16, stream);
       array kc = concatenate({fresh(kc_init), pad}, 2, stream);
       array vc = concatenate({fresh(vc_init), pad}, 2, stream);
-      grown[arm] = step(kc, vc, CAP + 1, conv);
+      grown[arm] = step(kc, vc, CAP + 1, mode);
       kc = array(0.0f);
       vc = array(0.0f);
       grow_counts[arm] = run_caches(grown[arm]);

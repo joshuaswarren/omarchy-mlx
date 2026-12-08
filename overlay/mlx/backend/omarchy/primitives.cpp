@@ -33051,9 +33051,13 @@ void dispatch_qkvr_norm(
       ? omarchy::claim_qkvr_kv_windows(ko, 4u, s)
       : nullptr;
   if (kv_windows != nullptr) {
+    // The kernel stores head h at w.offset + h * w.strides[1]; the head
+    // axis is -2, or -3 when transpose_qkv puts the heads ahead of the
+    // token axis. The other leading axes have size 1.
+    const int head_axis = transpose_qkv ? -3 : -2;
     auto window_view = [&](array& out, const omarchy::KvDirectWindow& w) {
       Strides strides(out.ndim(), static_cast<int64_t>(w.strides[0]));
-      strides[out.ndim() - 2] = w.strides[1];
+      strides[static_cast<int>(out.ndim()) + head_axis] = w.strides[1];
       strides.back() = 1;
       shared_buffer_slice(
           w.node, strides, w.offset, (Hkv - 1) * w.strides[1] + Dq, out);
