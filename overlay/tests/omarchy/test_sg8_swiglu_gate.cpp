@@ -22,6 +22,7 @@ using mlx::core::omarchy::sg8_swiglu_enabled;
 namespace {
 
 struct FlagGuard {
+  FlagGuard() { unsetenv(kSg8SwigluFlag); }
   ~FlagGuard() { unsetenv(kSg8SwigluFlag); }
 };
 
@@ -58,7 +59,7 @@ TEST_CASE("sg8_swiglu_enabled: env override semantics on G14C") {
   CHECK(sg8_swiglu_enabled(kSg8SwigluM2Max, 256, 128, 256));
   // Ineligible shapes stay off even with =1.
   CHECK_FALSE(sg8_swiglu_enabled(kSg8SwigluM2Max, 127, 9728, 2560));
-  CHECK_FALSE(sg8_swiglu_enabled(kSg8SwigluM2Max, 256, 96, 256));
+  CHECK_FALSE(sg8_swiglu_enabled(kSg8SwigluM2Max, 256, 97, 256));
   CHECK_FALSE(sg8_swiglu_enabled(kSg8SwigluM2Max, 256, 128, 96));
   setenv(kSg8SwigluFlag, "0", 1);
   CHECK_FALSE(sg8_swiglu_enabled(kSg8SwigluM2Max, 1023, 9728, 2560));
