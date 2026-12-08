@@ -444,6 +444,17 @@ def provenance_line(prov):
     )
 
 
+def require_match(expect_wheel=None):
+    """provenance_line for this interpreter; exits 3 unless the loaded
+    binaries match the installed wheel's RECORD (verified=match)."""
+    prov = installed_provenance(expect_wheel=expect_wheel)
+    line = provenance_line(prov)
+    if prov["verified"] != "match":
+        print(f"{line}\nREFUSING TO MEASURE: {prov['mismatch']}", file=sys.stderr)
+        sys.exit(3)
+    return line
+
+
 def _self_test():
     """Exercise the hash-comparison core with a fake install tree."""
     import tempfile

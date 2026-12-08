@@ -7,17 +7,29 @@ Each sample evaluates N element-wise adds on bf16 vectors of `size` elements in 
 the eval's fixed submit cost (about 0.15 ms) adds about 0.15 us per dispatch at N = 1000.
 """
 
+import argparse
 import os
 import re
 import statistics
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import mlx.core as mx
 
 N = 1000
 SIZES = (1024, 8192, 65536)
+PROVENANCE = Path(__file__).resolve().parents[2] / "scripts" / "mlx_provenance.py"
+
+
+def require_provenance(path):
+    """The loaded wheel's provenance line; exits unless its binaries match the RECORD."""
+    if not Path(path).is_file():
+        sys.exit(f"no provenance script at {path}: pass --provenance PATH")
+    sys.path.insert(0, str(Path(path).resolve().parent))
+    from mlx_provenance import require_match
+    return require_match()
 
 
 def build(kind, size, seed):
@@ -46,10 +58,15 @@ def child(kind, size):
 
 
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] == "--child":
-        child(sys.argv[2], int(sys.argv[3]))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--provenance", metavar="PATH", default=str(PROVENANCE),
+                    help="scripts/mlx_provenance.py; no measurement without verified=match")
+    ap.add_argument("--child", nargs=2, metavar=("KIND", "SIZE"), help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    if args.child:
+        child(args.child[0], int(args.child[1]))
         return
-    print(f"mlx {mx.__version__}", flush=True)
+    print(require_provenance(args.provenance), flush=True)
     for size in SIZES:
         for kind in ("chain", "fan"):
             env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1")

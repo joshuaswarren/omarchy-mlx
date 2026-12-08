@@ -20,6 +20,7 @@ import statistics
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import mlx.core as mx
 import mlx_lm.utils
@@ -36,6 +37,17 @@ PROMPTS = {
            "scales and biases for coalesced loads on a unified-memory GPU.",
 }
 DISPATCH = re.compile(r"DISPATCH kernel=(\d+) count=\d+ gx=(\d+) gy=(\d+) gz=(\d+)")
+
+PROVENANCE = Path(__file__).resolve().parents[2] / "scripts" / "mlx_provenance.py"
+
+
+def require_provenance(path):
+    """The loaded wheel's provenance line; exits unless its binaries match the RECORD."""
+    if not Path(path).is_file():
+        sys.exit(f"no provenance script at {path}: pass --provenance PATH")
+    sys.path.insert(0, str(Path(path).resolve().parent))
+    from mlx_provenance import require_match
+    return require_match()
 
 
 def prompt_ids(tok, text):
@@ -95,8 +107,8 @@ def main():
     ap.add_argument("--warm", type=int, default=8)
     ap.add_argument("--ab", action="append", default=[], metavar="NAME=VALUE")
     ap.add_argument("--trace", action="store_true", help="also count dispatches per token per arm")
-    ap.add_argument("--provenance", metavar="PATH",
-                    help="scripts/mlx_provenance.py; refuse to measure on a mismatch")
+    ap.add_argument("--provenance", metavar="PATH", default=str(PROVENANCE),
+                    help="scripts/mlx_provenance.py; no measurement without verified=match")
     ap.add_argument("--trace-child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--count", type=int, default=16, help=argparse.SUPPRESS)
     ap.add_argument("--ids", default="[]", help=argparse.SUPPRESS)
@@ -110,11 +122,7 @@ def main():
         name, _, value = spec.partition("=")
         arms[chr(ord("B") + i)] = {name: value}
     names = sorted({n for env in arms.values() for n in env})
-    if args.provenance:
-        r = subprocess.run([sys.executable, args.provenance], capture_output=True, text=True, check=False)
-        print("provenance:", (r.stdout + r.stderr).strip(), flush=True)
-        if r.returncode:
-            sys.exit(2)
+    print(require_provenance(args.provenance), flush=True)
     print(json.dumps({"mlx": mx.__version__, "mlx_lm": mlx_lm.utils.__file__, "arms": arms, "tokens": args.tokens,
                       "warm": args.warm, "rounds": args.rounds}), flush=True)
     model, tok = load(REPO)

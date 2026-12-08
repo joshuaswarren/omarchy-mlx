@@ -91,8 +91,7 @@ Borealis ICD and `HF_HUB_OFFLINE=1`:
 
 ```
 # Baseline and census
-python3 -u decode_steady.py --rounds 4 --tokens 64 --warm 8 --trace \
-  --provenance ../../scripts/mlx_provenance.py
+python3 -u decode_steady.py --rounds 4 --tokens 64 --warm 8 --trace
 # Dispatch cost
 python3 -u dispatch_cost.py
 # ABBA, run in this order; arm B puts the edited mlx-lm copy first on PYTHONPATH
@@ -107,3 +106,9 @@ child fails, when its markers are missing or out of order, or when the window ho
 dispatch. In the runs above the decode trace children exited 0 (the logs print `rc=0`
 with 1210 and 1162 dispatches per token), and every probe window held exactly 1000
 dispatches.
+
+Both scripts now also refuse to measure unless `scripts/mlx_provenance.py` reports
+`verified=match` for the binaries they load. They print its provenance line before the
+first measurement and exit 3 on any other result. A copy that runs outside this checkout
+passes `--provenance PATH`. In the runs above, the baseline ran this check and printed
+`verified=match`; the dispatch-cost and ABBA runs used the same installed wheel without it.
