@@ -16738,6 +16738,76 @@ bool dispatch_quantized_gemv_group(
     encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
     return true;
   }
+  const char* mm_env = omarchy::env_str("MLX_OMARCHY_QMM_MULTI_MEMBER");
+  const bool member_want =
+      (mm_env != nullptr && mm_env[0] != '\0') ? std::strcmp(mm_env, "0") != 0
+                                               : false;
+  if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 &&
+      !swiglu_out && outgate == nullptr && !token_route &&
+      (params.flags & 524288u) == 0u && !res_norm_active && member_want) {
+    // DEC-05 member-specialized dispatch: each member rides its own build
+    // (QMM_MULTI_MEMBER baked in), so the shader keeps one live member
+    // body instead of four and the runtime `which` switch folds away.
+    // Bit-identical: the live loop is the shared kernel's member body,
+    // and the per-member grid covers exactly that member's columns.
+    // Opt-in (MLX_OMARCHY_QMM_MULTI_MEMBER) until the base R2S8W2 route
+    // has a matched A/B; wB4 2026-12-08 review finding.
+    uint32_t member_dispatched_mask = 0u;
+    for (uint32_t m = 0u; m < 4u; ++m) {
+      const uint32_t member_groups =
+          (params.shape[m] + group_columns - 1u) / group_columns;
+      // Unreachable for real model dims (member widths of a loaded group
+      // fit the group-count limit); the census mask keeps the record exact
+      // if a synthetic width ever trips it.
+      if (member_groups == 0u || member_groups > kMaxComputeGroupCountX) {
+        continue;
+      }
+      member_dispatched_mask |= (1u << m);
+      if (m == 0u) {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0, bindings,
+            params, member_groups, 1u, 1u);
+      } else if (m == 1u) {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1, bindings,
+            params, member_groups, 1u, 1u);
+      } else if (m == 2u) {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2, bindings,
+            params, member_groups, 1u, 1u);
+      } else {
+        encoder.dispatch_compute(
+            ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3, bindings,
+            params, member_groups, 1u, 1u);
+      }
+    }
+    // MLX_OMARCHY_QMM_DISPATCH_CENSUS=<path>: append one line per
+    // member-specialized group naming the member kernels that ran.
+    // Measurement instrument for the DEC-05 dispatch selection; off by
+    // default (same shape as MLX_OMARCHY_TAPE_CENSUS).
+    if (const char* census_path = std::getenv("MLX_OMARCHY_QMM_DISPATCH_CENSUS")) {
+      static FILE* qmm_census_out = std::fopen(census_path, "a");
+      if (qmm_census_out) {
+        std::fprintf(qmm_census_out, "MEMBER rows=%u members=%zu kernels=",
+                     rows, members.size());
+        const char* sep = "";
+        const int member_kernels[4] = {
+            static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0),
+            static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1),
+            static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2),
+            static_cast<int>(ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3)};
+        for (uint32_t m = 0u; m < 4u; ++m) {
+          if ((member_dispatched_mask & (1u << m)) == 0u) {
+            continue;
+          }
+          std::fprintf(qmm_census_out, "%s%d", sep, member_kernels[m]);
+          sep = ",";
+        }
+        std::fprintf(qmm_census_out, "\n");
+      }
+    }
+    return true;
+  }
   encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
   return true;
 }

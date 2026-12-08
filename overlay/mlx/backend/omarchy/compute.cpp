@@ -401,6 +401,10 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s16kconts16.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s4w2.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast_3w.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s8w2.h"
@@ -1532,6 +1536,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBatch7R2S8W1F32:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F32:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8W1F32:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
@@ -4572,6 +4580,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member0:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m0_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m1_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3,
+          qmm_vec_q4_multi_subgroup_bf16_r2s8w2_m3_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R2S8W2:
       return {
           qmm_vec_q4_swiglu_bf16_r2s8w2, qmm_vec_q4_swiglu_bf16_r2s8w2_size};
