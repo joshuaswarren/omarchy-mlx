@@ -34,8 +34,14 @@ constexpr ConvIm2colPlan conv_im2col_row_plan(
     int64_t itemsize,
     bool padded_eligible,
     int64_t cap) {
-  ConvIm2colPlan plan{1u, padded_eligible};
   const int64_t compact_row = static_cast<int64_t>(kernel_products) * itemsize;
+  if (compact_row == 0) {
+    // Zero-extent filter or zero itemsize: no gather work, and the
+    // row-block division below would be undefined. The caller takes the
+    // direct route.
+    return ConvIm2colPlan{0u, false};
+  }
+  ConvIm2colPlan plan{1u, padded_eligible};
   int64_t row_bytes = compact_row;
   int64_t fixed_bytes = 0;
   if (plan.padded) {

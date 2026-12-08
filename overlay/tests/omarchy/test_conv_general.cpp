@@ -426,6 +426,18 @@ TEST_CASE("[conv-im2col] padded route falls back when one row cannot fit") {
   CHECK_FALSE(over_padded.padded);
 }
 
+TEST_CASE("[conv-im2col] zero-extent filter takes the direct route") {
+  // kernel_products == 0 (a zero-extent weight dimension) has no gather
+  // work — and without the guard the row-block division is undefined.
+  const auto plan = omarchy::conv_im2col_row_plan(
+      64, 0, 0, 16, 2, true, 1048576);
+  CHECK_EQ(plan.block_rows, 0u);
+  CHECK_FALSE(plan.padded);
+  const auto compact = omarchy::conv_im2col_row_plan(
+      64, 0, 0, 16, 2, false, 1048576);
+  CHECK_EQ(compact.block_rows, 0u);
+}
+
 // Non-aligned K (3x3x1 = 9 products) on BF16 takes the padded im2col
 // GEMM. A 1 KiB cap forces many row blocks through the strided padded
 // copy, so a wrong block bound or a stale padding column shows up as

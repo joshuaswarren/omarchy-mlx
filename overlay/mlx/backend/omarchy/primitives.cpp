@@ -8642,14 +8642,16 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // one compact row over the cap — must skip the scratch route entirely
   // and keep the conv on the direct kernel path below.
   const omarchy::ConvIm2colPlan im2col_plan =
-      omarchy::conv_im2col_row_plan(
-          rows,
-          kernel_products,
-          k_eff,
-          out_cols,
-          static_cast<int64_t>(out.itemsize()),
-          (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
-          cap);
+      kernel_products == 0
+          ? omarchy::ConvIm2colPlan{0u, false}
+          : omarchy::conv_im2col_row_plan(
+                rows,
+                kernel_products,
+                k_eff,
+                out_cols,
+                static_cast<int64_t>(out.itemsize()),
+                (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
+                cap);
   if (groups_ == 1 && kernel_products > 0 && im2col_plan.block_rows != 0u) {
     const uint32_t block_rows = im2col_plan.block_rows;
     array patches(
