@@ -95,7 +95,10 @@
           ],
           "token_ids_identical": true
         }
-      ]
+      ],
+      "model_sha256": {
+        "model.safetensors": "b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863"
+      }
     },
     {
       "model": "mlx-community/Qwen3.5-4B-MLX-4bit",
@@ -168,8 +171,27 @@
           ],
           "token_ids_identical": true
         }
-      ]
+      ],
+      "model_sha256": {
+        "model.safetensors": "5fb9acd0246866381cf8c5c354c6db1019f6498eec4ccb4f5edcc71ffeacb2db"
+      }
     }
   ],
-  "operator_parity": "receipts/2026-12-08-g13g-sg8-swiglu-ragged-m.json (bf16 bits equal at 129-4095 rows on this device); the tile kernel is unchanged here, only the planner and patchers widen"
+  "operator_parity": "receipts/2026-12-08-g13g-sg8-swiglu-ragged-m.json (bf16 bits equal at 129-4095 rows on this device); the tile kernel is unchanged here, only the planner and patchers widen",
+  "host_identity": {
+    "boot_id": "7a9b399b-f61f-4bea-995d-01c250e2c69c",
+    "system_firmware": "27.0",
+    "os_firmware": "13.5",
+    "iboot": "mBoot-20457.1.29 / iBoot-8422.141.2",
+    "m1n1": "stage1 v1.6.1-dirty, stage2 1.0.0b18-g3f0fcc9d",
+    "vulkan_device": "Apple M1 (G13G B1), driverInfo 'Mesa 26.3.0-devel (git-ea19aab59d), Borealis, derived from Honeykrisp'"
+  },
+  "exact_command": {
+    "runner": "run-anyshape.sh (one wheel; models Qwen3.8-2B and Qwen3.5-4B; base arm env MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU=0, cand no env; ctxs 512,1024,2048; PAIRS 3)",
+    "per_row": "env PYTHONPATH=<arm site>:<patched mlx_lm site> VK_ICD_FILENAMES=<icd> VK_DRIVER_FILES=<icd> HK_SYSMEM=6442450944 HF_HUB_OFFLINE=1 [arm env] /usr/lib/omarchy-mlx/venv/bin/python abba.py --model-name <name> --model-path <snapshot> --arm <base|cand> --expect-icd <icd> --expect-driver git-ea19aab59d --expect-mlx <arm site> --out <jsonl> --pair <p> --slot <AB_A|AB_B|BA_B|BA_A> --ctxs <list> --max-tokens 16 --seed 292",
+    "icd": "honeykrisp_icd_pr24.aarch64.json -> libvulkan_asahi_pr24.so (sha256 in vulkan_driver_sha256)",
+    "abba_py": "one process per arm and pair; mlx_lm.stream_generate with greedy sampling; prompt = token ids, so prompt_tokens is exact; MLX_OMARCHY_DEFER_TOKENS=0 pinned; refuses a row when the opened device, driver or mlx site differs from the --expect values"
+  },
+  "thermal_procedure": "No fixed cooldown and no temperature log. Control is the order: one warmup process per arm, then ABBA pairs (AB, BA, AB), so slow drift lands on both arms equally. The GPU lease and the GPU flock kept other lanes' GPU work off the machine, and the camera service was stopped for the run. Each measured row is its own process, 16 generated tokens, so no row ran long enough to heat-soak the 13-inch M1.",
+  "vulkan_reopen": "Passed. All 20 processes of the run (per model: 2 dispatch traces, 2 warmups, 6 measured rows; 15:45-15:49Z) opened the device afresh and passed the device and driver check. The next processes on the same boot (the omarchy-mlx #1955 parity probe, finished 15:49:51Z) opened Apple M1 (G13G B1) with driver git-ea19aab59d and completed."
 }
