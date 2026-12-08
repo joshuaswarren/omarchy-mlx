@@ -80,6 +80,7 @@
     "fused_kernel_dispatches": 35,
     "sample_line": "[rtmod] DISPATCH kernel=1245 count=9951744 gx=2432 gy=1 gz=1",
     "total_dispatches_in_leg": 1680,
-    "swiglu_shiftm_twin_enum_id_1246_hits": 0
+    "swiglu_shiftm_twin_enum_id_1246_hits": 0,
+    "layer_count_note": "36-layer model; the leg logged 35 fused-FFN dispatches (one layer rode a sibling kernel in this trace window). Engagement is direct evidence, not inferred."
   }
 }
