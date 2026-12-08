@@ -1077,6 +1077,7 @@
 #include "ergo_moe_combine_f16.h"
 #include "moe_weighted_sum_bf16.h"
 #include "moe_softmax_topk_renorm_bf16.h"
+#include "moe_reg_topk_renorm_bf16.h"
 #include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
 #include "fast_rms_norm_f16.h"
@@ -1286,6 +1287,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::InklingQkvrNormSg32BF16:
     case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
+    case ComputeKernel::MoeRegTopkRenormBF16:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
@@ -4149,6 +4151,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {moe_weighted_sum_bf16, moe_weighted_sum_bf16_size};
     case ComputeKernel::MoeSoftmaxTopkRenormBF16:
       return {moe_softmax_topk_renorm_bf16, moe_softmax_topk_renorm_bf16_size};
+    case ComputeKernel::MoeRegTopkRenormBF16:
+      return {moe_reg_topk_renorm_bf16, moe_reg_topk_renorm_bf16_size};
     case ComputeKernel::GegluBF16:
       return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:

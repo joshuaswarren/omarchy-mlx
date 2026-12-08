@@ -12483,8 +12483,20 @@ bool dispatch_moe_router_fold(
       binding(logits),
       binding(node),
       binding(scores)};
+  // Register-resident variant (moe_reg_topk_renorm_bf16.comp): one 32-lane
+  // workgroup per row, no shared memory or barriers; bit-identical to the
+  // 256-thread kernel. Default ON wherever a 32-lane subgroup-32
+  // workgroup is native or the 32-pin is admitted for a 32-lane group;
+  // MLX_OMARCHY_MOE_ROUTER_REG=0 keeps the 256-thread kernel.
+  const char* rr_env = omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_REG");
+  const bool reg_kernel =
+      (rr_env == nullptr || rr_env[0] == '\0' ||
+       std::strcmp(rr_env, "0") != 0) &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 32u);
   encoder.dispatch_compute(
-      ComputeKernel::MoeSoftmaxTopkRenormBF16,
+      reg_kernel ? ComputeKernel::MoeRegTopkRenormBF16
+                 : ComputeKernel::MoeSoftmaxTopkRenormBF16,
       bindings,
       params,
       fold.n_rows,
