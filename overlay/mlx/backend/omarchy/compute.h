@@ -2471,6 +2471,12 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
   // The fused SwiGLU tile with a shifted last row tile for M % 128 != 0 (-DSHIFT_M).
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+  // M1MD-1 W-lever: the UpfrontFast3M body software-pipelined - iteration
+  // wi_'s loads issue before iteration wi_-1's FFMA compute so the memory
+  // pipeline stays busy through the compute phase. FFMA order per column
+  // unchanged; 0-ULP bit-identical. G13C-gated; MLX_OMARCHY_MULTI_R2S16_PIPE
+  // =0 disables. Appended before Count to keep profile kernel ids stable.
+  QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3MPipe,
   Count,
 };
 

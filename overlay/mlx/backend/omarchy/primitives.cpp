@@ -16652,8 +16652,12 @@ bool dispatch_quantized_gemv_group(
                    : (multi_r2s32_trim3_active
                           ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
                           : (multi_r2s16_trim3_active
-                                 ? ComputeKernel::
-                                       QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
+                                 ? (omarchy::qmm_multi_r2s16_pipe_default_part(
+                                        qmm_dev_name) &&
+                                    !omarchy::env_flag(
+                                        "MLX_OMARCHY_MULTI_R2S16_PIPE_OFF")
+                                        ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3MPipe
+                                        : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M)
                                  : ComputeKernel::
                                        QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M))),
         bindings3m,
@@ -16724,6 +16728,15 @@ bool dispatch_quantized_gemv_group(
               // R2S16W2UpfrontFast is controlled directly by MLX_OMARCHY_MULTI_R2S16
               // (independently of MLX_OMARCHY_Q4_UPFRONT for R2S8W2).
               if (multi_r2s16_active) {
+                if (multi_r2s16_trim3_active &&
+                    !multi_r2s31_trim3_active &&
+                    !multi_r4s8_trim3_active &&
+                    !multi_r2s32_trim3_active &&
+                    !multi_r2s15_trim4_active &&
+                    omarchy::qmm_multi_r2s16_pipe_default_part(qmm_dev_name) &&
+                    !omarchy::env_flag("MLX_OMARCHY_MULTI_R2S16_PIPE_OFF")) {
+                  return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3MPipe;
+                }
                 return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast;
               }
               auto mk = qmm_geometry().multi;

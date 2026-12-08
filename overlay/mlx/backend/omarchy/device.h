@@ -1550,6 +1550,14 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
          (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
 }
 
+// M1MD-1 W-lever: the software-pipelined UpfrontFast3M body ships on G13C
+// only (the part the matched ABBA measured); G13D and G14C keep the
+// unpipelined body until they run the same screen. The kill switch keeps
+// the default-on rule's opt-out: MLX_OMARCHY_MULTI_R2S16_PIPE_OFF.
+inline bool qmm_multi_r2s16_pipe_default_part(const std::string& device_name) {
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE
 // trig + 2-barrier subgroupShuffleDown K pack via disjoint s_q[128] + preloaded
 // epilogue with single 1/denom). Bit-identical (0 ULP) to the default HD=128

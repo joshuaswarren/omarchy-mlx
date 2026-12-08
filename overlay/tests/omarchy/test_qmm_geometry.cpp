@@ -461,6 +461,31 @@ int main(int argc, char** argv) {
         std::cout << "ok: qkv3m-route 2x8w2=" << r8 << " 1x8w2=" << r1
                   << " (Fast3w@4slots)\n";
       }
+      // M1MD-1 W-lever: on the r2s16 default route the pipelined
+      // UpfrontFast3M body is G13C default-on; PIPE_OFF=1 returns the
+      // unpipelined body.
+      if (r8 == static_cast<long long>(
+                    mlx::core::omarchy::ComputeKernel::
+                        QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M)) {
+        int rc9 = run_child("qkv3m-route", "/tmp/w7p-geom-route-pipe.bin");
+        setenv("MLX_OMARCHY_MULTI_R2S16_PIPE_OFF", "1", 1);
+        int rc10 = run_child("qkv3m-route", "/tmp/w7p-geom-route-pipeoff.bin");
+        unsetenv("MLX_OMARCHY_MULTI_R2S16_PIPE_OFF");
+        const long long pipe = static_cast<long long>(
+            mlx::core::omarchy::ComputeKernel::
+                QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3MPipe);
+        long long rp = read_route("/tmp/w7p-geom-route-pipe.bin");
+        long long rpo = read_route("/tmp/w7p-geom-route-pipeoff.bin");
+        if (rc9 != 0 || rc10 != 0 || rp != pipe || rpo != r8) {
+          std::cout << "FAIL: qkv3m-route pipe default=" << rp << " (want "
+                    << pipe << ") pipe_off=" << rpo << " (want " << r8
+                    << ")\n";
+          ++failures;
+        } else {
+          std::cout << "ok: qkv3m-route default=Pipe(" << rp
+                    << ") PIPE_OFF restores " << rpo << "\n";
+        }
+      }
     }
   }
   // Experimental 2x16kcont is NOT bit-identical to 2x4 for K >= 1024
@@ -764,6 +789,16 @@ int main(int argc, char** argv) {
     }
     unsetenv("MLX_OMARCHY_MULTI_3M_R2S32");
     unsetenv("MLX_OMARCHY_MULTI_3M_R4S8");
+    // M1MD-1 W-lever: the pipelined UpfrontFast3M body is G13C-only by
+    // default (the measured part); every other part keeps the unpipelined
+    // body. The kill switch is MLX_OMARCHY_MULTI_R2S16_PIPE_OFF.
+    if (!mlx::core::omarchy::qmm_multi_r2s16_pipe_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_multi_r2s16_pipe_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_multi_r2s16_pipe_default_part("Apple M1 (G13G B1)") ||
+        mlx::core::omarchy::qmm_multi_r2s16_pipe_default_part("Apple M1 Pro (G13S)")) {
+      std::cout << "FAIL: qmm_multi_r2s16_pipe_default_part part check\n";
+      ++failures;
+    }
     // R4S8 is pure env opt-in: off everywhere without the env.
     if (mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 Max (G13C C0)", 6144u) ||
         mlx::core::omarchy::qmm_g13c_multi_3m_r4s8_default_part("Apple M1 Max (G13C C0)", 10240u) ||
