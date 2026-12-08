@@ -19741,21 +19741,15 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     omarchy::unsupported("Scan row count", out);
   }
 
-  // Long-axis workgroup-per-row fast path for non-last/strided float Sum,
-  // float Min/Max, int32/uint32 Sum/Min/Max, and bool->int32 Sum. All
-  // covered ops are associative (float Min/Max keep exact earlier-NaN-wins
-  // ordering; integer/bool Sum use exact modular arithmetic), avoiding the
-  // 1-thread serial scan_general.comp cliff at large axis lengths.
+  // Long-axis workgroup-per-row fast path for strictly associative ops:
+  // float Min/Max (exact earlier-NaN-wins ordering), int32/uint32
+  // Sum/Min/Max (exact modular arithmetic / ordering), and bool->int32 Sum.
+  // Non-last/strided float Sum stays on the serial scan_general.comp route so
+  // non-associative float32 tile sums cannot introduce finite-to-infinite
+  // overflows relative to serial accumulation.
   std::optional<omarchy::ComputeKernel> rows_kernel;
   if (axis_length >= 1024) {
-    if (scan_float && reduce_type == Scan::Sum) {
-      rows_kernel = select_float_kernel(
-          out.dtype(),
-          omarchy::ComputeKernel::ScanRowsF32,
-          omarchy::ComputeKernel::ScanRowsF16,
-          omarchy::ComputeKernel::ScanRowsBF16);
-    } else if (
-        scan_float &&
+    if (scan_float &&
         (reduce_type == Scan::Min || reduce_type == Scan::Max)) {
       rows_kernel = select_float_kernel(
           out.dtype(),

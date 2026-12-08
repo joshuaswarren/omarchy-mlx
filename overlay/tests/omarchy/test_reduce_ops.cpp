@@ -2183,4 +2183,30 @@ TEST_CASE("long-axis workgroup scans cover float cummin, cummax, and non-last ax
   std::vector<float> exp_flip(
       c_flip.data<float>(), c_flip.data<float>() + c_flip.size());
   check_values(g_flip, exp_flip, stream, 1e-4f);
+
+  // Axis-0 float cummax/cummin (parallel fast path) and adversarial FLT_MAX
+  // axis-0 float cumsum (stays on serial scan_general, must remain finite).
+  array g_col_max = cummax(acol, 0, false, true, stream);
+  array c_col_max = cummax(acol, 0, false, true, Device::cpu);
+  array g_col_min = cummin(acol, 0, false, true, stream);
+  array c_col_min = cummin(acol, 0, false, true, Device::cpu);
+  eval({g_col_max, c_col_max, g_col_min, c_col_min});
+  for (size_t i = 0; i < g_col_max.size(); ++i) {
+    CHECK(g_col_max.data<float>()[i] == c_col_max.data<float>()[i]);
+    CHECK(g_col_min.data<float>()[i] == c_col_min.data<float>()[i]);
+  }
+
+  constexpr float fmax = std::numeric_limits<float>::max();
+  std::vector<float> adv(1024 * 2, 0.0f);
+  adv[0 * 2] = fmax;
+  adv[4 * 2] = -fmax;
+  adv[5 * 2] = -fmax;
+  adv[6 * 2] = fmax;
+  adv[7 * 2] = fmax;
+  array a_adv(adv.data(), {1024, 2}, float32);
+  array g_adv = cumsum(a_adv, 0, false, true, stream);
+  array c_adv = cumsum(a_adv, 0, false, true, Device::cpu);
+  eval({g_adv, c_adv});
+  CHECK(std::isfinite(g_adv.data<float>()[8 * 2]));
+  CHECK(g_adv.data<float>()[8 * 2] == c_adv.data<float>()[8 * 2]);
 }

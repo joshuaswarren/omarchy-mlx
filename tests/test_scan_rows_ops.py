@@ -241,7 +241,9 @@ def test_live_gpu_parity() -> None:
             mx.eval(g, c)
             np.testing.assert_array_equal(np.array(g), np.array(c))
 
-    # Non-last axis, strided, and transposed float scans
+    # Non-last axis, strided, and transposed float scans (including adversarial
+    # FLT_MAX cancellation on axis=0 float32 cumsum, which stays on the serial
+    # scan_general path and must remain finite rather than overflowing a tile).
     base = mx.array(rng.uniform(-0.1, 0.1, size=(4, 2400)).astype(np.float32))
     for view, ax in ((base.T, 0), (base[:, ::2], -1), (base[:, ::-1], -1)):
         for fn, exact in ((mx.cumsum, False), (mx.cummax, True), (mx.cummin, True)):
@@ -252,6 +254,19 @@ def test_live_gpu_parity() -> None:
                 np.testing.assert_array_equal(np.array(g), np.array(c))
             else:
                 np.testing.assert_allclose(np.array(g), np.array(c), rtol=1e-4, atol=1e-4)
+
+    fmax = np.finfo(np.float32).max
+    adv = np.zeros((1024, 2), dtype=np.float32)
+    adv[0, 0] = fmax
+    adv[4, 0] = -fmax
+    adv[5, 0] = -fmax
+    adv[6, 0] = fmax
+    adv[7, 0] = fmax
+    adv_mx = mx.array(adv)
+    g_adv = mx.cumsum(adv_mx, axis=0, stream=mx.gpu)
+    c_adv = mx.cumsum(adv_mx, axis=0, stream=mx.cpu)
+    mx.eval(g_adv, c_adv)
+    np.testing.assert_array_equal(np.array(g_adv), np.array(c_adv))
 
 
 if __name__ == "__main__":
