@@ -83,10 +83,14 @@ without ever materializing a score buffer:
 
 ## Provenance
 
-- **Source commit:** `958cec523e` on `w80/sdpa-score-binding-guard`
-  (doctest build and all runs below). Later branch amends touch only
-  this receipt file and the commit message — every `.cpp`/`.h` hash in
-  the tested build is unchanged.
+- **Source commit:** the doctest build ran on the bench worktree's copy
+  of this branch; its source files are byte-identical to the pushed
+  head `ea4105c8b` on `w80/sdpa-score-binding-guard`, verified by
+  sha256 on both sides:
+  `overlay/mlx/backend/omarchy/primitives.cpp`
+  `fdd1fb94b2583530d446f70f9344485c3808bcd652a15f78041c74faf1d751e2`,
+  `overlay/tests/omarchy/test_sdpa_prefill_flash.cpp`
+  `aaf7a7bf4ce6261f39102e3fcd0c5b679bac4cbdac78c1b70176d1e301f8b23e`.
 - **Kernel:** `7.3.0-2-20261110.1-lab-ARCH` (bench Linux host).
 - **Vulkan device:** Intel(R) Arc(TM) Pro B60 Graphics (BMG G21),
   vendorID 0x8086, deviceID 0xe211, discrete GPU; ANV —
