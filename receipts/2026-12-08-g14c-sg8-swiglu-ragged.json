@@ -1,0 +1,59 @@
+{
+  "claim": "Qwen3-4B prefill TTFT improves ~4.9% at 1023 rows and ~2.7% at 2047 rows when the SG8 fused SwiGLU route is default-on for ragged rows >= 1023 (excluding 4095) on Apple M2 Max (G14C B1)",
+  "date": "2026-12-08",
+  "chip": "Apple M2 Max (G14C B1)",
+  "os": "Linux aarch64",
+  "kernel": "7.3.0-6-1-egpu-ARCH",
+  "driver": "Borealis Vulkan (Honeykrisp lineage)",
+  "host": "redacted lab host",
+  "model": "Qwen3-4B 4bit (mlx-lm pinned prompt, 16 greedy decode tokens)",
+  "source_commit_main_wheel": "49409e40b",
+  "source_commit_branch_wheel": "5f11e7aa6",
+  "wheel_stamps": {
+    "off": "mlx_omarchy-0.32.4.dev202612082103+49409e40b",
+    "on": "mlx_omarchy-0.32.4.dev202612082145+5f11e7aa6"
+  },
+  "procedure": {
+    "design": "ABBA interleaved pairs, 5 pairs per cell, 3 first-token samples per leg, fresh process per leg, pinned prompt SHA per cell, release wheels, no env toggles (default gate under test)",
+    "timing": "first_token_ns per sample; paired gain = (off - on)/off per adjacent opposing legs; median over pairs",
+    "thermal": "legs interleaved within ~70-100 s windows; guard settle gate admits only when load1 < 0.5",
+    "guard": "idle-guard ticketed GPU window; quiet-ANE quiet-host; GPU timeout count and foreign-GPU count recorded before/after"
+  },
+  "cells": [
+    {
+      "rows": 1023,
+      "prompt_tokens": 1024,
+      "off_median_s": 1.2877,
+      "on_median_s": 1.2223,
+      "paired_gains_pct": [4.75, 5.51, 5.65, 4.52, 4.90],
+      "median_paired_pct": 4.90,
+      "wins": 5,
+      "of": 5,
+      "greedy_ids": "identical 16/16 across arms",
+      "gpu_timeouts_delta": 0,
+      "foreign_gpu_used": 0,
+      "note": "proves the rows>=1023 bound: generate_step forwards prompt_len-1 tokens, so ctx1024 produces M=1023; a rows>=1024 bound left this cell unfused (-0.28% median, 0/5 wins on the earlier gate)"
+    },
+    {
+      "rows": 2047,
+      "prompt_tokens": 2048,
+      "off_median_s": 2.836,
+      "on_median_s": 2.761,
+      "median_paired_pct": 2.65,
+      "wins": 5,
+      "of": 5,
+      "greedy_ids": "identical 16/16 across arms",
+      "gpu_timeouts_delta": 0,
+      "foreign_gpu_used": 0,
+      "note": "no-regression cell inside the already-default band"
+    }
+  ],
+  "screening": {
+    "build": "diagnostic wheel 3dc5056, env-forced route, same pairing procedure",
+    "rows_1023": "+5.94% and +5.41% (two independent 5-pair repeats)",
+    "rows_2047": "+2.96%",
+    "rows_4095": "+3.30% median with one -4.46% pair; stays opt-in"
+  },
+  "command": "per-leg: python -m mlx_lm generate --model <qwen3-4b-4bit> --prompt <pinned> --max-tokens 16 with first_token_ns sampled 3x; orchestrated by the SG8 widen ABBA harness under an idle-guard ticket",
+  "dispatch_trace": "branch asserts fused-route engagement by construction: default-on wheel vs main wheel differ only in fused_chain.cpp default gate; identical greedy IDs at both cells"
+}
