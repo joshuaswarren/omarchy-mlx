@@ -1403,7 +1403,7 @@ TEST_CASE("int8_matmul matches the fp64 int8 reference with broadcast per-group 
     for (int m = 0; m < rows; m++) idx[m] = edist(rng);
     std::vector<float> ws3_channel(E * n, ws_value);
     std::vector<float> ws3_grouped(E * n * groups, ws_value);
-    auto mx_xs3 = array(xs.data(), {rows, 1, groups}, float32);
+    auto mx_xs3 = array(xs.data(), {rows, groups}, float32);
     auto mx_gw = array(gw.data(), {E, n, k}, int8);
     auto mx_ws3 = array(ws3_channel.data(), {E, n}, float32);
     auto mx_idx = array(idx.data(), {rows}, uint32);
