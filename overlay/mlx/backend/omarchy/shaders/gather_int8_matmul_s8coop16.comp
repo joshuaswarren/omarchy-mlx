@@ -12,6 +12,10 @@
 // native 16x16x16 SINT8xSINT8->SINT32 coopMatMulAdd (2 accumulators per
 // subgroup). Exact int32 per group, bit-identical to GatherInt8MatmulTileOp.
 // Shared memory = 18.1 KiB < 32 KiB.
+// Flags bit0 (per-group wscale, WS [E, N, K / group]): the per-expert WS
+// stride becomes N * groups and every group drain forms the scale product
+// XS[m,g] * WS[e,n,g] before multiplying the int32 dot (ascending g); the
+// store drops the WS multiply: OUT = bf16(total).
 
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -94,6 +98,8 @@ void main() {
   const uint k4_total = k_total >> 2u;
   const uint group = params.reduce_size;
   const uint groups = k_total / group;
+  const bool ws_group = (params.flags & 1u) != 0u;
+  const uint ws_expert_stride = ws_group ? n * groups : n;
 
   const uint tid = gl_LocalInvocationID.x;
   const uint sg = tid >> 5u;
@@ -132,7 +138,7 @@ void main() {
         }
 
         const uint exp_w_base = w_word_base + expert * expert_w_words;
-        const uint exp_ws_base = ws_base + expert * n;
+        const uint exp_ws_base = ws_base + expert * ws_expert_stride;
 
         for (uint q = tid; q < TM * TN; q += 128u) {
           Total[q] = 0.0f;
@@ -203,7 +209,18 @@ void main() {
               uint lc = lc0 + (e & 15u);
               if (lr >= run_start && lr < run_end) {
                 uint gm = wg_row + lr;
-                Total[lr * TN + lc] += float(Drain[dbase + e]) * in_xs.values[xs_base + gm * groups + g];
+                if (ws_group) {
+                  // Scale product first, then the exact int32 dot; pad
+                  // columns clamp the WS read and are never stored.
+                  const float sp =
+                      in_xs.values[xs_base + gm * groups + g] *
+                      in_ws.values[exp_ws_base +
+                                   min(wg_col + lc, n - 1u) * groups + g];
+                  Total[lr * TN + lc] += sp * float(Drain[dbase + e]);
+                } else {
+                  Total[lr * TN + lc] +=
+                      float(Drain[dbase + e]) * in_xs.values[xs_base + gm * groups + g];
+                }
               }
             }
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
@@ -218,7 +235,9 @@ void main() {
             uint gm = wg_row + lr;
             uint gn = wg_col + lc;
             if (gn < n) {
-              float y = Total[q] * in_ws.values[exp_ws_base + gn];
+              float y = ws_group
+                  ? Total[q]
+                  : Total[q] * in_ws.values[exp_ws_base + gn];
               out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
             }
           }

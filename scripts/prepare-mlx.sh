@@ -409,6 +409,15 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-kv-conv-norm.patch"
 
+# Per-group weight scales for the symmetric-int8 ops (fast::int8_matmul and
+# fast::gather_int8_matmul take wscale [N] or [N, K / group], [E, N] or
+# [E, N, K / group]; the same group splits weight and activation scales).
+# Validation, the composed-fallback swiglu width fix, and the wscale_groups
+# primitive state; the shaders ride the overlay. Last in the series: written
+# against the tree after greedy_high_bits inserts ahead of Int8Matmul.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-int8-wscale-groups.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"

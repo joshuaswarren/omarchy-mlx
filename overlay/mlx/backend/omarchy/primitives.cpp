@@ -23071,6 +23071,10 @@ void Int8Matmul::eval_gpu(
     omarchy::unsupported(tag + " int8 word alignment", out);
   }
   const bool fused = swiglu();
+  // wscale [N] (per channel) or [N, K / group] (per group); the shader flag
+  // picks the indexing and epilogue form (bit2, alongside bit0 swiglu and
+  // bit1 f32coop raw totals).
+  const bool ws_group = wsd.ndim() == 2;
   const uint32_t k_dim = checked_u32(static_cast<uint64_t>(xd.shape(-1)), tag, out);
   const uint32_t rows = checked_u32(static_cast<uint64_t>(xd.size()) / k_dim, tag, out);
   const uint32_t n =
@@ -23085,7 +23089,7 @@ void Int8Matmul::eval_gpu(
   params.matrix_m = rows;
   params.matrix_n = n;
   params.matrix_k = k_dim;
-  params.flags = fused ? 1u : 0u;
+  params.flags = (fused ? 1u : 0u) | (ws_group ? 4u : 0u);
   params.shape[0] = checked_item_offset(xsd, xsd.size(), tag, out);
   params.shape[1] = checked_item_offset(wsd, wsd.size(), tag, out);
   params.shape[2] = checked_item_offset(bd, bd.size(), tag, out);
@@ -23291,6 +23295,11 @@ void Int8Matmul::eval_gpu(
             omarchy::unsupported(tag + " value-half weight offset", out);
           }
           coop_params.rhs_offset = static_cast<uint32_t>(value_base);
+          if (ws_group) {
+            // The flush folds WS per group inside the kernel: point the
+            // value pass at the value-half WS rows (n + col).
+            coop_params.shape[1] = params.shape[1] + n;
+          }
         }
       }
       array& half_out =
@@ -23314,6 +23323,8 @@ void Int8Matmul::eval_gpu(
       epi_params.output_offset = params.output_offset;
       epi_params.shape[1] = params.shape[1];
       epi_params.shape[2] = params.shape[2];
+      // bit0: WS already folded per group by the coop passes.
+      epi_params.flags = ws_group ? 1u : 0u;
       std::array<omarchy::ComputeBinding, 5> epi_bindings{
           binding(*gt_temp), binding(*vt_temp), binding(wsd), binding(bd),
           binding(out)};
@@ -23539,6 +23550,9 @@ void GatherInt8Matmul::eval_gpu(
   params.shape[1] = checked_item_offset(wsd, wsd.size(), tag, out);
   params.shape[2] = checked_item_offset(idxd, idxd.size(), tag, out);
   params.shape[3] = expert_w_words;
+  // wscale [E, N] (per channel) or [E, N, K / group] (per group); bit0
+  // selects the per-expert WS stride (N vs N * groups) and the flush form.
+  params.flags = wsd.ndim() == 3 ? 1u : 0u;
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(xd), binding(xsd), binding(wd), binding(wsd), binding(idxd),

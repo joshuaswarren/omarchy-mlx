@@ -43,6 +43,10 @@
 // X + value W, flush value) so the shared budget stays at
 // (16 + 128) * 34 * 4 = 19,584 bytes. The store is
 // bf16(silu(gate_total) * value_total) with no intermediate rounding.
+// Flags bit2 (per-group wscale, WS [NOUT, K / group]): each group flush
+// forms the scale product XS[m,g] * WS[r,g] before multiplying the exact
+// integer group sum (ascending g), and the epilogue drops the WS multiply:
+// OUT = bf16(B + total) - the same op order as the int32 tiled kernel.
 //
 // Push constants, bindings, word-view addressing (uint words, low byte
 // first, sign-extended in-shader), grid-stride over both tile axes, and
@@ -182,7 +186,10 @@ void main() {
   const uint groups = k_total / group;
   const uint k_eff = groups * group;
   const bool swiglu = (params.flags & 1u) != 0u;
+  const bool ws_group = (params.flags & 4u) != 0u;
   const uint passes = swiglu ? 2u : 1u;
+  const uint ws_base = params.shape[1];
+  const uint b_base = params.shape[2];
 
   const uint n_tiles = (n + TILE_N - 1u) / TILE_N;
   const uint m_tiles = (rows + TILE_M - 1u) / TILE_M;
@@ -237,7 +244,31 @@ void main() {
           }
           if (has_b) {
             float xs = in_xs.values[xs_idx];
-            if (pass == 0u) {
+            // col0: this thread's eight columns (clamped for pad tiles,
+            // whose totals are never stored).
+            const uint col0 = tc * TILE_N + lx * QUAD;
+            if (ws_group) {
+              // Scale product first, then the exact integer group sum.
+              if (pass == 0u) {
+                g0 += (xs * in_ws.values[ws_base + min(col0 + 0u, n - 1u) * groups + g]) * float(w0 + int(a0));
+                g1 += (xs * in_ws.values[ws_base + min(col0 + 1u, n - 1u) * groups + g]) * float(w1 + int(a1));
+                g2 += (xs * in_ws.values[ws_base + min(col0 + 2u, n - 1u) * groups + g]) * float(w2 + int(a2));
+                g3 += (xs * in_ws.values[ws_base + min(col0 + 3u, n - 1u) * groups + g]) * float(w3 + int(a3));
+                g4 += (xs * in_ws.values[ws_base + min(col0 + 4u, n - 1u) * groups + g]) * float(w4 + int(a4));
+                g5 += (xs * in_ws.values[ws_base + min(col0 + 5u, n - 1u) * groups + g]) * float(w5 + int(a5));
+                g6 += (xs * in_ws.values[ws_base + min(col0 + 6u, n - 1u) * groups + g]) * float(w6 + int(a6));
+                g7 += (xs * in_ws.values[ws_base + min(col0 + 7u, n - 1u) * groups + g]) * float(w7 + int(a7));
+              } else {
+                v0 += (xs * in_ws.values[ws_base + (n + min(col0 + 0u, n - 1u)) * groups + g]) * float(w0 + int(a0));
+                v1 += (xs * in_ws.values[ws_base + (n + min(col0 + 1u, n - 1u)) * groups + g]) * float(w1 + int(a1));
+                v2 += (xs * in_ws.values[ws_base + (n + min(col0 + 2u, n - 1u)) * groups + g]) * float(w2 + int(a2));
+                v3 += (xs * in_ws.values[ws_base + (n + min(col0 + 3u, n - 1u)) * groups + g]) * float(w3 + int(a3));
+                v4 += (xs * in_ws.values[ws_base + (n + min(col0 + 4u, n - 1u)) * groups + g]) * float(w4 + int(a4));
+                v5 += (xs * in_ws.values[ws_base + (n + min(col0 + 5u, n - 1u)) * groups + g]) * float(w5 + int(a5));
+                v6 += (xs * in_ws.values[ws_base + (n + min(col0 + 6u, n - 1u)) * groups + g]) * float(w6 + int(a6));
+                v7 += (xs * in_ws.values[ws_base + (n + min(col0 + 7u, n - 1u)) * groups + g]) * float(w7 + int(a7));
+              }
+            } else if (pass == 0u) {
               g0 += float(w0 + int(a0)) * xs;
               g1 += float(w1 + int(a1)) * xs;
               g2 += float(w2 + int(a2)) * xs;
@@ -279,20 +310,28 @@ void main() {
       }
 
       if (in_tile) {
-        const uint ws_base = params.shape[1];
-        const uint b_base = params.shape[2];
         const uint col0 = tc * TILE_N + lx * QUAD;
 #define STORE_COL(C)                                                          \
   do {                                                                        \
     const uint col = col0 + (C);                                              \
     if (col < n) {                                                            \
       if (swiglu) {                                                           \
-        float gate = g##C * in_ws.values[ws_base + col] +                     \
-            in_b.values[b_base + col];                                        \
-        float value = v##C * in_ws.values[ws_base + n + col] +                \
-            in_b.values[b_base + n + col];                                    \
+        float gate;                                                           \
+        float value;                                                          \
+        if (ws_group) {                                                       \
+          gate = in_b.values[b_base + col] + g##C;                            \
+          value = in_b.values[b_base + n + col] + v##C;                       \
+        } else {                                                              \
+          gate = g##C * in_ws.values[ws_base + col] +                         \
+              in_b.values[b_base + col];                                      \
+          value = v##C * in_ws.values[ws_base + n + col] +                    \
+              in_b.values[b_base + n + col];                                  \
+        }                                                                     \
         out_bf16.values[params.output_offset + row * n + col] =               \
             bf16_store(gate / (1.0f + exp(-gate)) * value);                   \
+      } else if (ws_group) {                                                  \
+        out_bf16.values[params.output_offset + row * n + col] =               \
+            bf16_store(in_b.values[b_base + col] + g##C);                     \
       } else {                                                                \
         out_bf16.values[params.output_offset + row * n + col] = bf16_store(   \
             g##C * in_ws.values[ws_base + col] +                              \

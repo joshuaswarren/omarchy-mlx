@@ -1,0 +1,337 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -379,7 +379,13 @@
+ // Y[m, n] = bf16(bias[n] + sum_g xscale[m, g] * wscale[n] *
+ //                sum_{k in g} int(x[m, k]) * int(w[n, k])),
+ // where the inner sum is exact in int32 and the group terms accumulate in
+-// float32. ``swiglu`` expects w of shape [2N, K] with gate rows first and
++// float32. ``wscale`` may instead carry per-group weight scales [N,
++// K / group] (swiglu: [2N, K / group]); the same ``group`` splits weight
++// scales and activation scales, and each group term then forms the scale
++// product xscale[m, g] * wscale[n, g] in float before multiplying
++// float(dot_g), accumulating over g in float32 in increasing g:
++// Y[m, n] = bf16(bias[n] + sum_g (xscale[m, g] * wscale[n, g]) * dot_g).
++// ``swiglu`` expects w of shape [2N, K] with gate rows first and
+ // returns silu(gate) * value in float32 before the single bfloat16 round.
+ // Reference: TensorFold MiniMax-H3 kernels (Apache-2.0), re-implemented.
+ MLX_API array int8_matmul(
+@@ -414,7 +420,10 @@
+ 
+ // Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
+ // expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
+-// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N],
++// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N]
++// or per-group [E, N, K / group] (the same ``group`` splits weight scales;
++// each group term forms the scale product before multiplying the exact
++// int32 dot, as in fast::int8_matmul),
+ // rhs_indices is uint32/int32 [B]. Returns bfloat16 [..., N].
+ MLX_API array gather_int8_matmul(
+     const array& x,
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -3008,7 +3008,8 @@
+ 
+ bool Int8Matmul::is_equivalent(const Primitive& other) const {
+   const auto& p = static_cast<const Int8Matmul&>(other);
+-  return p.group_ == group_ && p.swiglu_ == swiglu_;
++  return p.group_ == group_ && p.swiglu_ == swiglu_ &&
++      p.wscale_groups_ == wscale_groups_;
+ }
+ 
+ array int8_matmul(
+@@ -3058,12 +3059,22 @@
+     throw std::invalid_argument(
+         "[int8_matmul] xscale must have shape [..., K / group].");
+   }
+-  if (wscale.shape() != Shape{n_out} || bias.shape() != Shape{n_out}) {
++  // wscale is per output channel [N] or per group [N, K / group]; the same
++  // group size splits weight and activation scales (swiglu: 2N rows).
++  const bool wscale_groups = wscale.ndim() == 2;
++  if ((wscale_groups && wscale.shape() != Shape{n_out, k / group}) ||
++      (!wscale_groups && wscale.shape() != Shape{n_out})) {
+     throw std::invalid_argument(
+-        "[int8_matmul] wscale and bias must be [N] (swiglu: [2N], one per "
+-        "packed weight row).");
++        "[int8_matmul] wscale must be [N] or [N, K / group] (swiglu: [2N] "
++        "or [2N, K / group], one row per packed weight row).");
+   }
+-  auto fallback = [group, swiglu, n, s](const std::vector<array>& in) {
++  if (bias.shape() != Shape{n_out}) {
++    throw std::invalid_argument(
++        "[int8_matmul] bias must be [N] (swiglu: [2N], one per packed "
++        "weight row).");
++  }
++  auto fallback = [group, swiglu, n, n_out, wscale_groups, s](
++                      const std::vector<array>& in) {
+     // Exact per group: int8 values cast to float32, an in-group dot of
+     // integers with magnitude at most 127*127*group, which float32
+     // represents exactly for group <= 131072, and float32 group sums
+@@ -3073,14 +3084,26 @@
+     int rows = xf.shape(0);
+     int k_dim = xf.shape(1);
+     int groups = k_dim / group;
+-    array acc = zeros({rows, n}, float32, s);
++    // The swiglu split needs the full [gate; value] width, so acc and the
++    // wscale view cover 2N rows before the split (not N).
++    array acc = zeros({rows, n_out}, float32, s);
+     for (int g = 0; g < groups; g++) {
+       array xg = slice(xf, {0, g * group}, {rows, (g + 1) * group}, s);
+       array wg = slice(wf, {0, g * group}, {static_cast<int>(wf.shape(0)), (g + 1) * group}, s);
+       array partial = matmul(xg, transpose(wg, {1, 0}, s), s);
++      array wsg = wscale_groups
++          ? reshape(
++                slice(
++                    reshape(in[3], {n_out, groups}, s),
++                    {0, g},
++                    {n_out, g + 1},
++                    s),
++                {1, n_out},
++                s)
++          : reshape(in[3], {1, n_out}, s);
+       array scale = multiply(
+           slice(in[1], {0, g}, {rows, g + 1}, s),
+-          reshape(in[3], {1, n}, s),
++          wsg,
+           s);
+       acc = add(acc, multiply(partial, scale, s), s);
+     }
+@@ -3102,7 +3125,7 @@
+   auto outputs = array::make_arrays(
+       {std::move(out_shape)},
+       {bfloat16},
+-      std::make_shared<Int8Matmul>(s, fallback, group, swiglu),
++      std::make_shared<Int8Matmul>(s, fallback, group, swiglu, wscale_groups),
+       std::move(inputs));
+   return std::move(outputs[0]);
+ }
+@@ -3209,7 +3232,8 @@
+ 
+ bool GatherInt8Matmul::is_equivalent(const Primitive& other) const {
+   const auto& p = static_cast<const GatherInt8Matmul&>(other);
+-  return p.group_ == group_ && p.sorted_indices_ == sorted_indices_;
++  return p.group_ == group_ && p.sorted_indices_ == sorted_indices_ &&
++      p.wscale_groups_ == wscale_groups_;
+ }
+ 
+ array gather_int8_matmul(
+@@ -3222,9 +3246,10 @@
+     bool sorted_indices,
+     StreamOrDevice s_) {
+   auto s = to_stream(s_);
+-  if (x.ndim() < 2 || w.ndim() != 3 || wscale.ndim() != 2) {
++  if (x.ndim() < 2 || w.ndim() != 3 || wscale.ndim() < 2 || wscale.ndim() > 3) {
+     throw std::invalid_argument(
+-        "[gather_int8_matmul] x must be >=2D, w must be [E, N, K], wscale [E, N].");
++        "[gather_int8_matmul] x must be >=2D, w must be [E, N, K], and "
++        "wscale [E, N] or [E, N, K / group].");
+   }
+   int k = x.shape(-1);
+   int num_experts = w.shape(0);
+@@ -3233,14 +3258,19 @@
+     throw std::invalid_argument(
+         "[gather_int8_matmul] w.shape(2) must equal x.shape(-1).");
+   }
+-  if (wscale.shape(0) != num_experts || wscale.shape(1) != n) {
+-    throw std::invalid_argument(
+-        "[gather_int8_matmul] wscale must have shape [E, N].");
+-  }
+   if (group <= 0 || (group % 4) != 0 || (k % group) != 0) {
+     throw std::invalid_argument(
+         "[gather_int8_matmul] group must be a positive multiple of 4 dividing K.");
+   }
++  // wscale is per output channel [E, N] or per group [E, N, K / group];
++  // the same group size splits weight and activation scales.
++  const bool wscale_groups = wscale.ndim() == 3;
++  if ((wscale_groups && wscale.shape() != Shape{num_experts, n, k / group}) ||
++      (!wscale_groups && wscale.shape() != Shape{num_experts, n})) {
++    throw std::invalid_argument(
++        "[gather_int8_matmul] wscale must have shape [E, N] or "
++        "[E, N, K / group].");
++  }
+   if (x.dtype() != int8 || w.dtype() != int8) {
+     throw std::invalid_argument(
+         "[gather_int8_matmul] x and w must be int8.");
+@@ -3268,16 +3298,24 @@
+     throw std::invalid_argument(
+         "[gather_int8_matmul] xscale must have shape [..., K / group].");
+   }
+-  auto fallback = [group, n, rows, s](const std::vector<array>& in) {
++  auto fallback = [group, n, rows, wscale_groups, s](
++                      const std::vector<array>& in) {
+     int k_dim = in[0].shape(-1);
+     int groups = k_dim / group;
+     array xf = reshape(astype(in[0], float32, s), {static_cast<int>(rows), k_dim}, s);
+     array xsf = reshape(in[1], {static_cast<int>(rows), groups}, s);
+     array wf = astype(in[2], float32, s);
+-    array wsf = in[3];
+     array idx = reshape(astype(in[4], uint32, s), {static_cast<int>(rows)}, s);
+     array w_sel = take(wf, idx, 0, s);
+-    array ws_sel = take(wsf, idx, 0, s);
++    // Per-group wscale rides the group loop as a scale product; per-channel
++    // wscale multiplies the finished group sum after the loop.
++    array wsg_sel = wscale_groups
++        ? take(
++              reshape(in[3], {static_cast<int>(in[3].shape(0)), n, groups}, s),
++              idx,
++              0,
++              s)
++        : in[3];
+     array acc = zeros({static_cast<int>(rows), n}, float32, s);
+     for (int g = 0; g < groups; ++g) {
+       array xg = slice(xf, {0, g * group}, {static_cast<int>(rows), (g + 1) * group}, s);
+@@ -3285,9 +3323,23 @@
+       array partial = squeeze(
+           matmul(expand_dims(xg, 1, s), transpose(wg, {0, 2, 1}, s), s), 1, s);
+       array xs_g = slice(xsf, {0, g}, {static_cast<int>(rows), g + 1}, s);
+-      acc = add(acc, multiply(partial, xs_g, s), s);
++      if (wscale_groups) {
++        array wsg = squeeze(
++            slice(
++                wsg_sel,
++                {0, 0, g},
++                {static_cast<int>(rows), n, g + 1},
++                s),
++            2,
++            s);
++        acc = add(acc, multiply(partial, multiply(xs_g, wsg, s), s), s);
++      } else {
++        acc = add(acc, multiply(partial, xs_g, s), s);
++      }
+     }
+-    acc = multiply(acc, ws_sel, s);
++    if (!wscale_groups) {
++      acc = multiply(acc, take(in[3], idx, 0, s), s);
++    }
+     Shape out_sh(in[0].shape().begin(), in[0].shape().end() - 1);
+     out_sh.push_back(n);
+     return std::vector<array>{reshape(astype(acc, bfloat16, s), out_sh, s)};
+@@ -3303,7 +3355,8 @@
+   auto outputs = array::make_arrays(
+       {std::move(out_shape)},
+       {bfloat16},
+-      std::make_shared<GatherInt8Matmul>(s, fallback, group, sorted_indices),
++      std::make_shared<GatherInt8Matmul>(
++          s, fallback, group, sorted_indices, wscale_groups),
+       std::move(inputs));
+   return std::move(outputs[0]);
+ }
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -554,10 +554,12 @@
+       Stream stream,
+       std::function<std::vector<array>(std::vector<array>)> fallback,
+       int group,
+-      bool swiglu)
++      bool swiglu,
++      bool wscale_groups)
+       : Custom(stream, std::move(fallback)),
+         group_(group),
+-        swiglu_(swiglu) {}
++        swiglu_(swiglu),
++        wscale_groups_(wscale_groups) {}
+ 
+   static bool use_fallback(Stream s);
+ 
+@@ -569,6 +571,11 @@
+     return swiglu_;
+   }
+ 
++  // True when wscale is [N, K / group] instead of [N].
++  bool wscale_groups() const {
++    return wscale_groups_;
++  }
++
+   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override {
+     throw std::runtime_error("NYI");
+@@ -580,12 +587,13 @@
+   DEFINE_NAME(Int8Matmul);
+   bool is_equivalent(const Primitive& other) const override;
+   auto state() const {
+-    return std::make_tuple(nullptr, group_, swiglu_);
++    return std::make_tuple(nullptr, group_, swiglu_, wscale_groups_);
+   }
+ 
+  private:
+   int group_;
+   bool swiglu_;
++  bool wscale_groups_;
+ };
+ 
+ class QuantizeInt8Act : public Custom {
+@@ -641,10 +649,12 @@
+       Stream stream,
+       std::function<std::vector<array>(std::vector<array>)> fallback,
+       int group,
+-      bool sorted_indices)
++      bool sorted_indices,
++      bool wscale_groups)
+       : Custom(stream, std::move(fallback)),
+         group_(group),
+-        sorted_indices_(sorted_indices) {}
++        sorted_indices_(sorted_indices),
++        wscale_groups_(wscale_groups) {}
+ 
+   static bool use_fallback(Stream s);
+ 
+@@ -656,6 +666,11 @@
+     return sorted_indices_;
+   }
+ 
++  // True when wscale is [E, N, K / group] instead of [E, N].
++  bool wscale_groups() const {
++    return wscale_groups_;
++  }
++
+   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override {
+     throw std::runtime_error("NYI");
+@@ -667,12 +682,13 @@
+   DEFINE_NAME(GatherInt8Matmul);
+   bool is_equivalent(const Primitive& other) const override;
+   auto state() const {
+-    return std::make_tuple(nullptr, group_, sorted_indices_);
++    return std::make_tuple(nullptr, group_, sorted_indices_, wscale_groups_);
+   }
+ 
+  private:
+   int group_;
+   bool sorted_indices_;
++  bool wscale_groups_;
+ };
+ 
+ // Inputs (w); outputs (high_bits). See fast::greedy_high_bits.
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -713,13 +713,18 @@
+             one float32 scale per ``group`` channels of every row. The
+             in-group integer dot is exact in int32; group terms accumulate
+             in float32, then the bias adds and one bfloat16 round applies.
++            ``wscale`` may instead carry per-group weight scales of shape
++            ``[N, K // group]`` (swiglu: ``[2N, K // group]``); the same
++            ``group`` splits weight and activation scales, and each group
++            term forms the scale product before multiplying the exact dot.
+             With ``swiglu`` the weight packs [gate; value] rows of a fused
+             fc1 and the result is ``silu(gate) * value``.
+             Args:
+                 x: int8 activations [..., K]
+                 xscale: float32 activation scales [..., K / group]
+                 w: int8 weight [N, K] (swiglu: [2N, K], gate rows first)
+-                wscale: float32 weight scales [N]
++                wscale: float32 weight scales [N] or per group [N, K / group]
++                    (swiglu: [2N] or [2N, K // group])
+                 bias: float32 bias [N] (swiglu: [2N])
+                 group: activation quantization group size dividing K
+                 swiglu: apply the fused SwiGLU epilogue
+@@ -771,7 +776,10 @@
+                 x: int8 activations [..., K]
+                 xscale: float32 activation scales [..., K // group]
+                 w: int8 expert weights [E, N, K]
+-                wscale: float32 expert weight scales [E, N]
++                wscale: float32 expert weight scales [E, N] or per group
++                    [E, N, K // group] (the same ``group`` splits weight and
++                    activation scales; each group term forms the scale
++                    product before multiplying the exact dot)
+                 rhs_indices: uint32/int32 expert indices matching leading dims of x
+                 group: activation quantization group size dividing K
+                 sorted_indices: whether rhs_indices is sorted by expert
