@@ -23286,7 +23286,7 @@ void Int8Matmul::eval_gpu(
         // Raw f32 totals into the half's temp: no WS/B, no bf16 store.
         coop_params.count = checked_u32(
             static_cast<uint64_t>(rows) * n, tag, out);
-        coop_params.flags = 2u;
+        coop_params.flags = ws_group ? 6u : 2u;
         coop_params.output_offset = 0u;
         if (half == 1u) {
           const uint64_t value_base =
@@ -23297,8 +23297,14 @@ void Int8Matmul::eval_gpu(
           coop_params.rhs_offset = static_cast<uint32_t>(value_base);
           if (ws_group) {
             // The flush folds WS per group inside the kernel: point the
-            // value pass at the value-half WS rows (n + col).
-            coop_params.shape[1] = params.shape[1] + n;
+            // value pass at the value-half WS rows, n rows of K / group.
+            const uint64_t ws_value =
+                params.shape[1] + static_cast<uint64_t>(n) *
+                    (params.matrix_k / params.reduce_size);
+            if (ws_value > 0xffffffffu) {
+              omarchy::unsupported(tag + " value-half wscale offset", out);
+            }
+            coop_params.shape[1] = static_cast<uint32_t>(ws_value);
           }
         }
       }

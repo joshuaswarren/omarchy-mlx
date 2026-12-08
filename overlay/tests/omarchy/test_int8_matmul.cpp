@@ -1215,6 +1215,8 @@ TEST_CASE("int8_matmul matches the fp64 int8 reference with per-group wscale (de
            {19, 192, 64, 48, false},   // rows % 16 != 0, groups = 3
            {13, 256, 128, 32, true},   // swiglu, 2N = 64
            {8, 96, 32, 128, true},     // groups = 3, swiglu
+           {130, 512, 128, 64, true},  // f32 coopmat two-pass swiglu route
+           {65, 512, 64, 128, false},  // f32 coopmat dense route
        }) {
     const int groups = tc.k / tc.group;
     const int n_out = tc.swiglu ? 2 * tc.n : tc.n;

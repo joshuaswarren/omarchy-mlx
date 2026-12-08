@@ -116,7 +116,8 @@ void main() {
     }
     if (ws_group) {
       // WS[n, g]: scale product first, then the exact int32 dot (float32
-      // sum in ascending g, matching every route and the fallback).
+      // sum in ascending g, the op order of every route and the fallback;
+      // FMA contraction can still move a bf16 result by one ulp).
       gate_total += (in_xs.values[params.shape[0] + m * groups + g] *
                      in_ws.values[params.shape[1] + col * groups + g]) *
           float(acc);
