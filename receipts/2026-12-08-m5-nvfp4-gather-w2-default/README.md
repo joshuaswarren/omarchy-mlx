@@ -90,10 +90,18 @@ they run 10-30% long and are reads on the shares rather than absolutes.
 The profiler records binding ranges rather than bytes read: the NVFP4 gather
 binds 27,313 MB per token (284.5 MB per call, the whole stacked expert
 tensor), so the analyzer's 1,737 GB/s is bound over time, not achieved
-bandwidth. Over the useful active-expert bytes (8 active experts x 24 layers
-x 3.98 MB = 764 MB per token) the profiled gather time gives 48.6 GB/s
-(lanes-8) and 49.4 GB/s (W2) - a lower bound, because the profiled time is
-inflated.
+bandwidth. The useful bytes are the active experts' own weights, read from
+the model's safetensors headers (snapshot 9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62)
+and its config: 128 routed experts, 8 active per token, no shared expert,
+intermediate 1152, hidden 2304, and every layer MoE. One expert is
+4,478,976 bytes - 3,981,312 bytes of 4-bit weights (gate_up 2,654,208 plus
+down 1,327,104) and 497,664 bytes of fp8 scales. The decoder loop visits 48
+layer instances per token (core_start 6, core_end 18, num_passes 3, so
+6 + 12x3 + 6), and each visit gathers twice (gate_up and down), which is the
+96 calls. The bytes per token are therefore 48 x 8 x 4,478,976 =
+1,719,926,784 bytes (1.72 GB), and the profiled gather time gives 109 GB/s
+(lanes-8) and 111 GB/s (W2) over those bytes - a lower bound, because the
+profiled time is inflated.
 
 ## NOT CHECKED
 
