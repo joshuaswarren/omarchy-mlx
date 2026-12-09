@@ -18,9 +18,12 @@
 // - 16-byte coalesced vec4 loads and stores (4x fewer memory instructions;
 //   D <= 3072 maps to <= 3 vec4s per thread across 256 threads).
 // - Caches queries[q] once in registers (q0, q1, q2) across all M states.
-// - Pipelines 4 states per iteration in Pass 1 and Pass 3 to hide L2/DRAM
-//   latency, reducing all M states into s_sg[32][8] (1024 B) with ONE barrier
-//   before subgroup-parallel softmax (2 workgroup barriers total).
+// - Takes 4 states per iteration in Pass 1 and Pass 3 and issues every global
+//   load of the iteration before its first use, so an iteration costs one
+//   memory round trip. Lanes past D / 4 load the last vec4 (clamped index) and
+//   drop it, so no load waits behind a branch. All M states reduce into
+//   s_sg[32][8] (1024 B) with ONE barrier before the subgroup-parallel softmax
+//   (2 workgroup barriers total).
 
 #version 460
 #extension GL_EXT_control_flow_attributes : require
@@ -99,52 +102,62 @@ void main() {
   bool a0 = i0 < D4;
   bool a1 = i1 < D4;
   bool a2 = i2 < D4;
+  uint j0 = min(i0, D4 - 1u);
+  uint j1 = min(i1, D4 - 1u);
+  uint j2 = min(i2, D4 - 1u);
 
-  vec4 q0 = a0 ? queries_data.values[q4_base + i0] : vec4(0.0);
-  vec4 q1 = a1 ? queries_data.values[q4_base + i1] : vec4(0.0);
-  vec4 q2 = a2 ? queries_data.values[q4_base + i2] : vec4(0.0);
+  vec4 qa = queries_data.values[q4_base + j0];
+  vec4 qb = queries_data.values[q4_base + j1];
+  vec4 qc = queries_data.values[q4_base + j2];
+  vec4 pa = partial_data.values[p4_base + j0];
+  vec4 pb = partial_data.values[p4_base + j1];
+  vec4 pc = partial_data.values[p4_base + j2];
+  vec4 q0 = a0 ? qa : vec4(0.0);
+  vec4 q1 = a1 ? qb : vec4(0.0);
+  vec4 q2 = a2 ? qc : vec4(0.0);
+  vec4 p0 = a0 ? pa : vec4(0.0);
+  vec4 p1 = a1 ? pb : vec4(0.0);
+  vec4 p2 = a2 ? pc : vec4(0.0);
 
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
 
-  // Pass 1: 4-state pipelined dot products S[m] . queries[q].
   uint m = 0u;
   for (; m + 3u < K; m += 4u) {
     uint bm0 = b4_base + m * b4_stride;
     uint bm1 = bm0 + b4_stride;
     uint bm2 = bm1 + b4_stride;
     uint bm3 = bm2 + b4_stride;
-
+    vec4 x00 = blocks_data.values[bm0 + j0];
+    vec4 x01 = blocks_data.values[bm1 + j0];
+    vec4 x02 = blocks_data.values[bm2 + j0];
+    vec4 x03 = blocks_data.values[bm3 + j0];
+    vec4 x10 = blocks_data.values[bm0 + j1];
+    vec4 x11 = blocks_data.values[bm1 + j1];
+    vec4 x12 = blocks_data.values[bm2 + j1];
+    vec4 x13 = blocks_data.values[bm3 + j1];
+    vec4 x20 = blocks_data.values[bm0 + j2];
+    vec4 x21 = blocks_data.values[bm1 + j2];
+    vec4 x22 = blocks_data.values[bm2 + j2];
+    vec4 x23 = blocks_data.values[bm3 + j2];
     float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
     if (a0) {
-      vec4 x0 = blocks_data.values[bm0 + i0];
-      vec4 x1 = blocks_data.values[bm1 + i0];
-      vec4 x2 = blocks_data.values[bm2 + i0];
-      vec4 x3 = blocks_data.values[bm3 + i0];
-      d0 = dot(x0, q0);
-      d1 = dot(x1, q0);
-      d2 = dot(x2, q0);
-      d3 = dot(x3, q0);
+      d0 = dot(x00, q0);
+      d1 = dot(x01, q0);
+      d2 = dot(x02, q0);
+      d3 = dot(x03, q0);
     }
     if (a1) {
-      vec4 x0 = blocks_data.values[bm0 + i1];
-      vec4 x1 = blocks_data.values[bm1 + i1];
-      vec4 x2 = blocks_data.values[bm2 + i1];
-      vec4 x3 = blocks_data.values[bm3 + i1];
-      d0 += dot(x0, q1);
-      d1 += dot(x1, q1);
-      d2 += dot(x2, q1);
-      d3 += dot(x3, q1);
+      d0 += dot(x10, q1);
+      d1 += dot(x11, q1);
+      d2 += dot(x12, q1);
+      d3 += dot(x13, q1);
     }
     if (a2) {
-      vec4 x0 = blocks_data.values[bm0 + i2];
-      vec4 x1 = blocks_data.values[bm1 + i2];
-      vec4 x2 = blocks_data.values[bm2 + i2];
-      vec4 x3 = blocks_data.values[bm3 + i2];
-      d0 += dot(x0, q2);
-      d1 += dot(x1, q2);
-      d2 += dot(x2, q2);
-      d3 += dot(x3, q2);
+      d0 += dot(x20, q2);
+      d1 += dot(x21, q2);
+      d2 += dot(x22, q2);
+      d3 += dot(x23, q2);
     }
     float s0 = subgroupAdd(d0);
     float s1 = subgroupAdd(d1);
@@ -157,28 +170,51 @@ void main() {
       s_sg[m + 3u][sg] = s3;
     }
   }
-  for (; m < K; ++m) {
-    uint bm = b4_base + m * b4_stride;
-    vec4 s0 = a0 ? blocks_data.values[bm + i0] : vec4(0.0);
-    vec4 s1 = a1 ? blocks_data.values[bm + i1] : vec4(0.0);
-    vec4 s2 = a2 ? blocks_data.values[bm + i2] : vec4(0.0);
-    float sg_sum = subgroupAdd(dot(s0, q0) + dot(s1, q1) + dot(s2, q2));
+  uint rem = K - m;
+  if (rem > 0u) {
+    uint bt0 = b4_base + m * b4_stride;
+    uint bt1 = b4_base + min(m + 1u, K - 1u) * b4_stride;
+    uint bt2 = b4_base + min(m + 2u, K - 1u) * b4_stride;
+    vec4 y00 = blocks_data.values[bt0 + j0];
+    vec4 y10 = blocks_data.values[bt0 + j1];
+    vec4 y20 = blocks_data.values[bt0 + j2];
+    vec4 y01 = blocks_data.values[bt1 + j0];
+    vec4 y11 = blocks_data.values[bt1 + j1];
+    vec4 y21 = blocks_data.values[bt1 + j2];
+    vec4 y02 = blocks_data.values[bt2 + j0];
+    vec4 y12 = blocks_data.values[bt2 + j1];
+    vec4 y22 = blocks_data.values[bt2 + j2];
+    float g0 = subgroupAdd(
+        dot(a0 ? y00 : vec4(0.0), q0) + dot(a1 ? y10 : vec4(0.0), q1) +
+        dot(a2 ? y20 : vec4(0.0), q2));
     if (lane == 0u) {
-      s_sg[m][sg] = sg_sum;
+      s_sg[m][sg] = g0;
+    }
+    if (rem > 1u) {
+      float g1 = subgroupAdd(
+          dot(a0 ? y01 : vec4(0.0), q0) + dot(a1 ? y11 : vec4(0.0), q1) +
+          dot(a2 ? y21 : vec4(0.0), q2));
+      if (lane == 0u) {
+        s_sg[m + 1u][sg] = g1;
+      }
+    }
+    if (rem > 2u) {
+      float g2 = subgroupAdd(
+          dot(a0 ? y02 : vec4(0.0), q0) + dot(a1 ? y12 : vec4(0.0), q1) +
+          dot(a2 ? y22 : vec4(0.0), q2));
+      if (lane == 0u) {
+        s_sg[m + 2u][sg] = g2;
+      }
     }
   }
   {
-    vec4 p0 = a0 ? partial_data.values[p4_base + i0] : vec4(0.0);
-    vec4 p1 = a1 ? partial_data.values[p4_base + i1] : vec4(0.0);
-    vec4 p2 = a2 ? partial_data.values[p4_base + i2] : vec4(0.0);
-    float sg_sum = subgroupAdd(dot(p0, q0) + dot(p1, q1) + dot(p2, q2));
+    float gp = subgroupAdd(dot(p0, q0) + dot(p1, q1) + dot(p2, q2));
     if (lane == 0u) {
-      s_sg[K][sg] = sg_sum;
+      s_sg[K][sg] = gp;
     }
   }
   barrier();
 
-  // Pass 2: exact float32 softmax over M <= 32 states in Subgroup 0.
   if (tid < 32u) {
     uint mi = min(tid, M - 1u);
     float sc =
@@ -194,11 +230,10 @@ void main() {
   }
   barrier();
 
-  // Pass 3: 4-state pipelined weighted sum across all M = K + 1 states.
   vec4 wp = vec4(s_w[K]);
-  vec4 acc0 = a0 ? wp * partial_data.values[p4_base + i0] : vec4(0.0);
-  vec4 acc1 = a1 ? wp * partial_data.values[p4_base + i1] : vec4(0.0);
-  vec4 acc2 = a2 ? wp * partial_data.values[p4_base + i2] : vec4(0.0);
+  vec4 acc0 = a0 ? wp * p0 : vec4(0.0);
+  vec4 acc1 = a1 ? wp * p1 : vec4(0.0);
+  vec4 acc2 = a2 ? wp * p2 : vec4(0.0);
 
   m = 0u;
   for (; m + 3u < K; m += 4u) {
@@ -210,39 +245,75 @@ void main() {
     uint bm1 = bm0 + b4_stride;
     uint bm2 = bm1 + b4_stride;
     uint bm3 = bm2 + b4_stride;
+    vec4 x00 = blocks_data.values[bm0 + j0];
+    vec4 x01 = blocks_data.values[bm1 + j0];
+    vec4 x02 = blocks_data.values[bm2 + j0];
+    vec4 x03 = blocks_data.values[bm3 + j0];
+    vec4 x10 = blocks_data.values[bm0 + j1];
+    vec4 x11 = blocks_data.values[bm1 + j1];
+    vec4 x12 = blocks_data.values[bm2 + j1];
+    vec4 x13 = blocks_data.values[bm3 + j1];
+    vec4 x20 = blocks_data.values[bm0 + j2];
+    vec4 x21 = blocks_data.values[bm1 + j2];
+    vec4 x22 = blocks_data.values[bm2 + j2];
+    vec4 x23 = blocks_data.values[bm3 + j2];
     if (a0) {
-      vec4 x0 = blocks_data.values[bm0 + i0];
-      vec4 x1 = blocks_data.values[bm1 + i0];
-      vec4 x2 = blocks_data.values[bm2 + i0];
-      vec4 x3 = blocks_data.values[bm3 + i0];
-      acc0 = fma(w3, x3, fma(w2, x2, fma(w1, x1, fma(w0, x0, acc0))));
+      acc0 = fma(w3, x03, fma(w2, x02, fma(w1, x01, fma(w0, x00, acc0))));
     }
     if (a1) {
-      vec4 x0 = blocks_data.values[bm0 + i1];
-      vec4 x1 = blocks_data.values[bm1 + i1];
-      vec4 x2 = blocks_data.values[bm2 + i1];
-      vec4 x3 = blocks_data.values[bm3 + i1];
-      acc1 = fma(w3, x3, fma(w2, x2, fma(w1, x1, fma(w0, x0, acc1))));
+      acc1 = fma(w3, x13, fma(w2, x12, fma(w1, x11, fma(w0, x10, acc1))));
     }
     if (a2) {
-      vec4 x0 = blocks_data.values[bm0 + i2];
-      vec4 x1 = blocks_data.values[bm1 + i2];
-      vec4 x2 = blocks_data.values[bm2 + i2];
-      vec4 x3 = blocks_data.values[bm3 + i2];
-      acc2 = fma(w3, x3, fma(w2, x2, fma(w1, x1, fma(w0, x0, acc2))));
+      acc2 = fma(w3, x23, fma(w2, x22, fma(w1, x21, fma(w0, x20, acc2))));
     }
   }
-  for (; m < K; ++m) {
+  rem = K - m;
+  if (rem > 0u) {
+    uint bt0 = b4_base + m * b4_stride;
+    uint bt1 = b4_base + min(m + 1u, K - 1u) * b4_stride;
+    uint bt2 = b4_base + min(m + 2u, K - 1u) * b4_stride;
+    vec4 y00 = blocks_data.values[bt0 + j0];
+    vec4 y10 = blocks_data.values[bt0 + j1];
+    vec4 y20 = blocks_data.values[bt0 + j2];
+    vec4 y01 = blocks_data.values[bt1 + j0];
+    vec4 y11 = blocks_data.values[bt1 + j1];
+    vec4 y21 = blocks_data.values[bt1 + j2];
+    vec4 y02 = blocks_data.values[bt2 + j0];
+    vec4 y12 = blocks_data.values[bt2 + j1];
+    vec4 y22 = blocks_data.values[bt2 + j2];
     vec4 wm = vec4(s_w[m]);
-    uint bm = b4_base + m * b4_stride;
     if (a0) {
-      acc0 = fma(wm, blocks_data.values[bm + i0], acc0);
+      acc0 = fma(wm, y00, acc0);
     }
     if (a1) {
-      acc1 = fma(wm, blocks_data.values[bm + i1], acc1);
+      acc1 = fma(wm, y10, acc1);
     }
     if (a2) {
-      acc2 = fma(wm, blocks_data.values[bm + i2], acc2);
+      acc2 = fma(wm, y20, acc2);
+    }
+    if (rem > 1u) {
+      wm = vec4(s_w[m + 1u]);
+      if (a0) {
+        acc0 = fma(wm, y01, acc0);
+      }
+      if (a1) {
+        acc1 = fma(wm, y11, acc1);
+      }
+      if (a2) {
+        acc2 = fma(wm, y21, acc2);
+      }
+    }
+    if (rem > 2u) {
+      wm = vec4(s_w[m + 2u]);
+      if (a0) {
+        acc0 = fma(wm, y02, acc0);
+      }
+      if (a1) {
+        acc1 = fma(wm, y12, acc1);
+      }
+      if (a2) {
+        acc2 = fma(wm, y22, acc2);
+      }
     }
   }
 
