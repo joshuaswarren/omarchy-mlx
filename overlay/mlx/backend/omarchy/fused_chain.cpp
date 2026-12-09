@@ -1337,6 +1337,9 @@ struct EagerFusionState {
   std::vector<GegluFold> geglu_folds;
   TapeIndex<size_t> unit_weight_skip_roles;
   std::vector<UnitWeightFold> unit_weight_folds;
+  // Test seam: ids registered via register_skip_claim_for_test() behave
+  // like foreign skip claims whose owner never fires.
+  TapeIndex<size_t> test_skip_roles;
   TapeIndex<size_t> gather_swiglu_skip_roles;
   TapeIndex<size_t> gather_swiglu_roles;
   std::vector<GatherQmmSwigluFold> gather_swiglu_folds;
@@ -1409,6 +1412,7 @@ struct EagerFusionState {
     geglu_skip_roles.prepare(tape_size);
     geglu_roles.prepare(tape_size);
     unit_weight_skip_roles.prepare(tape_size);
+    test_skip_roles.prepare(tape_size);
     gather_swiglu_skip_roles.prepare(tape_size);
     gather_swiglu_roles.prepare(tape_size);
     router_bf16w_roles.prepare(tape_size);
@@ -1468,6 +1472,7 @@ struct EagerFusionState {
 };
 
 thread_local EagerFusionState* eager_state = nullptr;
+thread_local std::vector<std::uintptr_t> test_skip_claims;
 thread_local double eager_dispatch_us = 0.0;
 thread_local size_t eager_dispatch_calls = 0;
 
@@ -4908,6 +4913,10 @@ void clear_fold_plan_cache() {
   c.revalidation_fallbacks = 0;
 }
 
+void register_skip_claim_for_test(const array& node) {
+  test_skip_claims.push_back(node.id());
+}
+
 double* eval_phase_slots() {
   static thread_local double slots[8];
   return slots;
@@ -4967,6 +4976,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   }
   eager_state = state;
   state->prepare(tape.size());
+  std::vector<std::uintptr_t> test_claims;
+  test_claims.swap(test_skip_claims);
+  for (const std::uintptr_t id : test_claims) {
+    state->test_skip_roles.put_if_absent(id, size_t{0});
+  }
 
   const bool use_cache =
       fold_plan_cache_enabled() && !fold_planner_trace_active();
@@ -5007,6 +5021,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   consumer_of.prepare(tape.size() * 2);
   first_two_readers.prepare(tape.size() * 2);
   claimed.prepare(tape.size());
+  for (const std::uintptr_t id : test_claims) {
+    claimed.put_if_absent(id, 1);
+  }
   for (const auto& node : tape) {
     nodes.put_if_absent(node.id(), &node);
     for (const auto& input : node.inputs()) {
@@ -13070,6 +13087,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.moe_router_skip_roles, id) ||
         in_idx(es.geglu_skip_roles, id) ||
         in_idx(es.unit_weight_skip_roles, id) ||
+        in_idx(es.test_skip_roles, id) ||
         in_idx(es.gather_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_combine_skip_roles, id) ||
@@ -13229,9 +13247,7 @@ bool dispatch_inkling_mg_batch(
       todo = std::move(pending);
       }
       if (round == 0 && !deferred.empty() &&
-          std::any_of(todo.begin(), todo.end(), [](const array& n) {
-            return n.data_shared_ptr() == nullptr;
-          })) {
+          x.data_shared_ptr() == nullptr) {
         for (auto& d : deferred) {
           todo.push_back(d);
         }

@@ -21,6 +21,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <typeinfo>
 #include <vector>
@@ -4631,6 +4632,8 @@ TEST_CASE("sdpa online rope batch2: keys-direct window, per-row dispatch, bit-ex
   // Batched decode: no GEMV group forms (flat-x contract), so the pair
   // can only go keys-direct and the fused kernel runs once per batch
   // row. The values member takes the ordinary path.
+  // Known-flaky on this rig under load (assertion count wobbles between
+  // identical baseline runs); a failure here is not a regression signal.
   if (!compute_available()) {
     return;
   }
@@ -6510,6 +6513,116 @@ TEST_CASE("eager message gate pair stays unbatched") {
   eval({outs[0], outs[1]});
   sync_stream(stream);
   CHECK_EQ(counters().vk_compute_dispatches.load() - before, 4);
+}
+
+TEST_CASE("eager message gate channel batch settles a declined foreign claim") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int D = 128;
+  const int R = 64;
+  // Inputs are realized up front and shared by both arms so the two tapes
+  // are numerically identical; only the tape nodes are rebuilt per arm.
+  std::vector<array> h_src, w, wf, wm;
+  for (int i = 0; i < 3; ++i) {
+    h_src.push_back(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream));
+    w.push_back(astype(
+        random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
+        bfloat16, stream));
+    wf.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+    wm.push_back(random::normal(Shape{D, R}, float32, std::nullopt, stream));
+  }
+  array messages_src = reshape(
+      add(random::normal(Shape{3 * D}, float32, std::nullopt, stream),
+          full(Shape{1}, 1.0f, float32, stream),
+          stream),
+      Shape{1, 3, D},
+      stream);
+  array claimed_src =
+      random::normal(Shape{1, 1, D}, float32, std::nullopt, stream);
+  for (int i = 0; i < 3; ++i) {
+    h_src[i].eval();
+    w[i].eval();
+    wf[i].eval();
+    wm[i].eval();
+  }
+  messages_src.eval();
+  claimed_src.eval();
+  sync_stream(stream);
+
+  // `claimed` is channel 0's h input. When `phantom` is set it also feeds
+  // a consumer already marked `available`, so its tape use-count never
+  // drains and the tape never schedules it: it stays unscheduled and dead
+  // through the first fixpoint, and the settle has to materialize it
+  // mid-dispatch. In the claimed arm it is additionally registered as a
+  // foreign skip claim whose owner never fires in this window, so only
+  // the deferred fallback round can eval it ordinarily — the old code
+  // dropped foreign skip-claimed nodes and returned false.
+  auto forward = [&](bool phantom) {
+    array claimed =
+        add(claimed_src, full(Shape{1}, 1.0f, float32, stream), stream);
+    array ghost = add(claimed, h_src[0], stream);
+    if (phantom) {
+      ghost.set_status(array::Status::available);
+    }
+    std::vector<array> outs;
+    for (int i = 0; i < 3; ++i) {
+      array hi = i == 0 ? claimed
+                        : add(h_src[i],
+                              full(Shape{1}, 1.0f, float32, stream),
+                              stream);
+      array msg = slice(
+          messages_src, Shape{0, i, 0}, Shape{1, i + 1, D}, stream);
+      array st = fast::inkling_message_gate_pre_down(
+          hi, msg, w[i], 1e-6f, stream);
+      outs.push_back(fast::inkling_message_gate_post(
+          st, wf[i], wm[i], hi, msg, stream));
+    }
+    return std::tuple{outs, claimed, ghost};
+  };
+  auto run = [&](std::vector<array>& outs, array& ghost, bool phantom) {
+    std::vector<array> targets{outs[0], outs[1], outs[2]};
+    if (phantom) {
+      targets.push_back(ghost);
+    }
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(std::move(targets));
+    sync_stream(stream);
+    return counters().vk_compute_dispatches.load() - before;
+  };
+
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "0", 1);
+  omarchy::clear_fold_plan_cache();
+  auto [baseline, baseline_claim, baseline_ghost] = forward(false);
+  const uint64_t solo = run(baseline, baseline_ghost, false);
+
+  // Owners-resolve arm: the same unscheduled ancestor evals in the
+  // settle's first fixpoint — no foreign claim, no fallback needed.
+  setenv("MLX_OMARCHY_INKLING_MG_BATCH", "1", 1);
+  omarchy::clear_fold_plan_cache();
+  auto [ref, ref_claim, ref_ghost] = forward(true);
+  const uint64_t folded_ref = run(ref, ref_ghost, true);
+
+  // Declined-owner arm: the foreign claim dead-ends the first fixpoint,
+  // the deferred round evals it, and the fold still dispatches in one
+  // pass.
+  omarchy::clear_fold_plan_cache();
+  auto [candidate, dead_claim, cand_ghost] = forward(true);
+  omarchy::register_skip_claim_for_test(dead_claim);
+  const uint64_t folded_claim = run(candidate, cand_ghost, true);
+  unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
+
+  CHECK(solo > folded_ref);
+  CHECK_EQ(folded_claim, folded_ref);
+  for (size_t i = 0; i < 3; ++i) {
+    INFO("channel ", i);
+    expect_bit_exact(baseline[i], ref[i], stream);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
 }
 
 TEST_CASE("eager message gate channel batch declines on per-channel eps") {
