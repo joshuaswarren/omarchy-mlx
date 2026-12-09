@@ -135,12 +135,16 @@ M2vReflection parse_reflection(const std::string& json);
 // Dispatch-time check of a resolved module against what the encoder will
 // bind: every argument a storage buffer at its own position, a push
 // constant block inside the shared pipeline layout, and a workgroup size
-// story. Returns an empty string when the dispatch is safe, else the
-// reason the metal2vk route must not run this module.
+// story. |cooperative_matrix_f32_8| is the device fact from
+// CapabilityReport: an 8x8x8 all-fp32 subgroup-scope cooperative-matrix
+// shape is advertised, the only shape family the clspv lowering emits.
+// Returns an empty string when the dispatch is safe, else the reason the
+// metal2vk route must not run this module.
 std::string validate_dispatch(
     const M2vReflection& reflection,
     size_t binding_count,
-    const std::array<uint32_t, 3>& threadgroup);
+    const std::array<uint32_t, 3>& threadgroup,
+    bool cooperative_matrix_f32_8);
 
 // Runs `m2v-compile --msl <path> --out <dir> --name <name> --json` as a
 // direct child (no shell), with a wall-clock cap that kills the child's

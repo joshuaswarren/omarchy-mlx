@@ -4722,7 +4722,10 @@ void CustomKernel::eval_gpu(
           bindings.size(),
           {static_cast<uint32_t>(local_x),
            static_cast<uint32_t>(local_y),
-           static_cast<uint32_t>(local_z)});
+           static_cast<uint32_t>(local_z)},
+          encoder.device()
+              .hardware_capabilities()
+              .cooperative_matrix_f32_8);
       if (!problem.empty()) {
         throw std::runtime_error(problem);
       }
