@@ -117,7 +117,7 @@ uint16_t bf16_store(float value) {
 // The walks and the gate prologue sit in their own functions because
 // glslang propagates `precise` backward through everything that feeds a
 // precise value inside one function.
-const uint ROWS = 32u;
+const uint ROWS = 16u;
 const uint TILE_STRIDE = 129u;  // padded: row r, column i -> bank (r + i) % 32
 
 shared float sk[128];
