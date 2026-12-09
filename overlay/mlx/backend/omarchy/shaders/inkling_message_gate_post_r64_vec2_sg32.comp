@@ -28,6 +28,13 @@
 #ifndef BATCH_MODE
 #define BATCH_MODE 0
 #endif
+// BATCH_MODE 0 only: each subgroup computes ROWS_PER_SG consecutive output rows with the one-row arithmetic.
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 1
+#endif
+#if ROWS_PER_SG > 1
+#extension GL_EXT_control_flow_attributes : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -92,6 +99,33 @@ void main() {
 
   uint D = params.matrix_m;
   uint N = params.count;
+#if BATCH_MODE == 0 && ROWS_PER_SG > 1
+  uint d0 = (gl_WorkGroupID.x * 8u + sg) * uint(ROWS_PER_SG);
+  if (d0 >= D) {
+    return;
+  }
+  vec2 sv = unpack_bf16_vec2(states_data.values[(params.lhs_offset >> 1u) + lane]);
+  vec2 wfv[ROWS_PER_SG];
+  vec2 wmv[ROWS_PER_SG];
+  [[unroll]] for (uint j = 0u; j < uint(ROWS_PER_SG); ++j) {
+    uint dj = min(d0 + j, D - 1u);
+    wfv[j] = wf_data.values[(params.rhs_offset >> 1u) + dj * 32u + lane];
+    wmv[j] = wm_data.values[(params.aux_offset >> 1u) + dj * 32u + lane];
+  }
+  [[unroll]] for (uint j = 0u; j < uint(ROWS_PER_SG); ++j) {
+    uint d = d0 + j;
+    if (d < D) {
+      float df = subgroupAdd(fma(sv.x, wfv[j].x, sv.y * wfv[j].y));
+      float dm = subgroupAdd(fma(sv.x, wmv[j].x, sv.y * wmv[j].y));
+      if (lane == 0u) {
+        out_data.values[params.output_offset + d] =
+            (1.0 - tanh(df)) * h_data.values[params.shape[0] + d] +
+            tanh(dm) * msg_data.values[params.shape[1] + d];
+      }
+    }
+  }
+  return;
+#endif
   uint d = gl_WorkGroupID.x * 8u + sg;
   if (d >= D) {
     return;

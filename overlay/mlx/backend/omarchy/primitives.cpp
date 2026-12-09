@@ -32275,13 +32275,25 @@ void InklingMessageGatePost::eval_gpu(
              VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
             post_hw.max_compute_work_group_invocations >= 256u &&
             post_hw.max_compute_work_group_size[0] >= 256u);
+    // Experiment: MLX_OMARCHY_MG_POST_ROWS=2|4|8 gives each N == 1 subgroup
+    // that many output rows.
+    const char* rows_env = omarchy::env_str("MLX_OMARCHY_MG_POST_ROWS");
+    const uint32_t rows = is_batch || rows_env == nullptr ? 1u
+        : std::strcmp(rows_env, "2") == 0 ? 2u
+        : std::strcmp(rows_env, "4") == 0 ? 4u
+        : std::strcmp(rows_env, "8") == 0 ? 8u
+        : 1u;
+    const omarchy::ComputeKernel post_kernel = is_batch
+        ? omarchy::ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32
+        : rows == 2u ? omarchy::ComputeKernel::InklingMessageGatePostR64Vec2R2Sg32F32
+        : rows == 4u ? omarchy::ComputeKernel::InklingMessageGatePostR64Vec2R4Sg32F32
+        : rows == 8u ? omarchy::ComputeKernel::InklingMessageGatePostR64Vec2R8Sg32F32
+        : omarchy::ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32;
     encoder.dispatch_compute(
-        is_batch
-            ? omarchy::ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32
-            : omarchy::ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32,
+        post_kernel,
         bindings,
         params,
-        checked_u32((D + 7u) / 8u, tag, out),
+        checked_u32((D + 8u * rows - 1u) / (8u * rows), tag, out),
         checked_u32((N + 3u) / 4u, tag, out),
         1u);
     return;

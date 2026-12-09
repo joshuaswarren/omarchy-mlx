@@ -2520,6 +2520,11 @@ enum class ComputeKernel : uint16_t {
   // The NVFP4 lanes-8 gather with 2 rows per lane: one x load feeds both
   // rows of the lane. Appended before Count.
   GatherQmmNvfp4L8S8R2BF16,
+  // Experiment: the N == 1 R64 vec2 MessageGate post with 2, 4 or 8 output
+  // rows per subgroup. Appended before Count.
+  InklingMessageGatePostR64Vec2R2Sg32F32,
+  InklingMessageGatePostR64Vec2R4Sg32F32,
+  InklingMessageGatePostR64Vec2R8Sg32F32,
   Count,
 };
 

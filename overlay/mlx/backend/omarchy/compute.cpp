@@ -1054,6 +1054,9 @@
 #include "inkling_message_gate_pre_down_r2_vec4_sg32_bf16.h"
 #include "inkling_message_gate_pre_down_batch4_r2_vec4_sg32_bf16.h"
 #include "inkling_message_gate_post_r64_vec2_sg32_f32.h"
+#include "inkling_message_gate_post_r64_vec2_r2_sg32_f32.h"
+#include "inkling_message_gate_post_r64_vec2_r4_sg32_f32.h"
+#include "inkling_message_gate_post_r64_vec2_r8_sg32_f32.h"
 #include "inkling_message_gate_pre_down_x3_sg32_bf16.h"
 #include "inkling_message_gate_post_x3_sg32_f32.h"
 #include "inkling_message_gate_post_batch4_r64_vec2_sg32_f32.h"
@@ -1696,6 +1699,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePreDownBatch4R2Vec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32:
+    case ComputeKernel::InklingMessageGatePostR64Vec2R2Sg32F32:
+    case ComputeKernel::InklingMessageGatePostR64Vec2R4Sg32F32:
+    case ComputeKernel::InklingMessageGatePostR64Vec2R8Sg32F32:
     case ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32:
     case ComputeKernel::InklingMessageGatePreDownX3Sg32BF16:
     case ComputeKernel::InklingMessageGatePostX3Sg32F32:
@@ -4528,6 +4534,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_post_r64_vec2_sg32_f32,
           inkling_message_gate_post_r64_vec2_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostR64Vec2R2Sg32F32:
+      return {
+          inkling_message_gate_post_r64_vec2_r2_sg32_f32,
+          inkling_message_gate_post_r64_vec2_r2_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostR64Vec2R4Sg32F32:
+      return {
+          inkling_message_gate_post_r64_vec2_r4_sg32_f32,
+          inkling_message_gate_post_r64_vec2_r4_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostR64Vec2R8Sg32F32:
+      return {
+          inkling_message_gate_post_r64_vec2_r8_sg32_f32,
+          inkling_message_gate_post_r64_vec2_r8_sg32_f32_size};
     case ComputeKernel::InklingMessageGatePreDownX3Sg32BF16:
       return {
           inkling_message_gate_pre_down_x3_sg32_bf16,
