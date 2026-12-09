@@ -1,0 +1,19 @@
+96ab059e3675ed7191ee5a6dc9757b939a6e2e6e0c46ed5404b6614bee1bedba  plain_loop.py
+provenance: mlx-omarchy 0.32.4.dev202612090843+diag.ea2f98a mx=0.32.4.dev202612090843+diag.ea2f98a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:bb89f9ca1584683f
+mtp module ~/scratch/wfk-p2/mtpx/gate-mlxlm/mlx_lm/models/inkling2/mtp.py
+greedy head: True
+rep 0 gen         24.912 ms/token  ids same
+rep 0 loop        21.645 ms/token  ids same
+rep 0 loop+cap    21.681 ms/token  ids same
+rep 0 loop+st     21.645 ms/token  ids same
+rep 0 loop+idx    32.646 ms/token  ids same
+rep 0 mtp-plain   32.794 ms/token  ids same
+rep 0 mtp-item    21.930 ms/token  ids same
+rep 1 mtp-item    21.936 ms/token  ids same
+rep 1 mtp-plain   32.318 ms/token  ids same
+rep 1 loop+idx    32.203 ms/token  ids same
+rep 1 loop+st     21.710 ms/token  ids same
+rep 1 loop+cap    21.745 ms/token  ids same
+rep 1 loop        21.789 ms/token  ids same
+rep 1 gen         21.880 ms/token  ids same
+== exit

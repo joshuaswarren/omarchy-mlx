@@ -1,0 +1,10 @@
+prompt     plain   A mtp   B mtp  A/plain  B/plain    B/A B rounds B plain toks ids
+code       22.36   18.74   21.14    0.840    0.944  1.128     34.0        145.0 same
+chat       22.27   30.63   23.43    1.367    1.053  0.765     19.0        217.0 same
+sql        22.38   26.20   22.54    1.168    1.007  0.860     32.0        159.0 same
+story      22.21   29.23   22.86    1.316    1.030  0.782     32.0        166.0 same
+facts      22.21   28.57   23.35    1.284    1.051  0.817     16.0        222.0 same
+steps      22.21   30.14   23.34    1.354    1.051  0.774     15.0        228.0 same
+french     22.30   28.42   23.83    1.276    1.001  0.838     19.0        215.0 same
+compare    22.32   28.05   23.51    1.259    1.052  0.838     16.0        226.0 same
+sum of ms/token over prompts: plain 178.26, A 219.98, B 183.99; B/A 0.836, B/plain 1.032, A/plain 1.234

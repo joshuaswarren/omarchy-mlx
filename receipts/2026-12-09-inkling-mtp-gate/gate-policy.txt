@@ -1,0 +1,13 @@
+ratio to plain (code, chat, sql); always-MTP: 0.837, 1.369, 1.176
+W8 MIN2 X1.0 SMAX128 keep1       mean 0.946  0.831  1.015  0.992
+W8 MIN2 X1.0 SMAX64 keep1        mean 0.946  0.831  1.015  0.992
+W8 MIN1 X1.0 SMAX128 keep0       mean 0.955  0.853  1.017  0.997
+W8 MIN1 X1.0 SMAX64 keep0        mean 0.955  0.853  1.017  0.997
+W8 MIN2 X1.0 SMAX128 keep0       mean 0.961  0.831  1.032  1.019
+W8 MIN2 X1.0 SMAX64 keep0        mean 0.961  0.831  1.032  1.019
+W8 MIN1 X1.0 SMAX128 keep1       mean 0.963  0.883  1.017  0.989
+W8 MIN1 X1.0 SMAX64 keep1        mean 0.963  0.883  1.017  0.989
+W8 MIN3 X1.0 SMAX128 keep1       mean 0.967  0.872  1.029  1.000
+W8 MIN3 X1.0 SMAX64 keep1        mean 0.967  0.872  1.029  1.000
+W8 MIN3 X1.0 SMAX128 keep0       mean 0.978  0.872  1.033  1.028
+W8 MIN3 X1.0 SMAX64 keep0        mean 0.978  0.872  1.033  1.028
