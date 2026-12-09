@@ -36,14 +36,7 @@ for arm in "${order[@]}"; do
   echo "decode exit $rc" >> "$log"
   grep -E '^(chat|code|eng) \| A |^trace arm A' "$log"
   echo "decode exit $rc"
+  [ "$rc" -eq 0 ] || exit 1
 done
-python3 check_digests.py "$WORK"/bw2-*.log
-python3 -c 'import glob, json, sys
-d = {}
-for f in sorted(glob.glob(sys.argv[1] + "/bw2-*.log")):
-    for line in open(f):
-        if line.startswith("{\"round\""):
-            r = json.loads(line)
-            d.setdefault(r["prompt"], set()).add(r["digest"])
-print("digests per prompt across all processes:", {p: len(v) for p, v in sorted(d.items())})' "$WORK"
+python3 check_digests.py --across "$WORK"/bw2-*.log || exit 1
 echo "== done load $(cut -d' ' -f1-3 /proc/loadavg)"

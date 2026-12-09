@@ -38,10 +38,10 @@ reverse order. Median ms/token per prompt, both passes:
 
 Sweep 1 is `bw-sweep.log`; sweep 2 is `bw-sweep2.log` and `bw2-1.log` to `bw2-8.log`, which also count
 submissions per token in a traced decode of the chat prompt. 160000 takes 0.980-0.982 of the default's time per
-token. In sweep 2 every process emitted the same tokens for each prompt (the last lines of `bw-sweep2.log`), and
-`python3 check_digests.py bw2-*.log` exits 0. Sweep 1 logged only each process's summary, in which every
-process's rounds agree. `MLX_OMARCHY_WAVE_SCHED=0` in sweep 1 took 21.50-21.58 ms/token, so the wave scheduler
-stays on.
+token. In sweep 2 every process emitted the same tokens for each prompt: `python3 check_digests.py --across
+bw2-*.log` checks each run and then requires one digest per prompt across all eight processes, and exits 0. With
+one log's digests replaced it exits 1. Sweep 1 logged only each process's summary, in which every process's rounds
+agree. `MLX_OMARCHY_WAVE_SCHED=0` in sweep 1 took 21.50-21.58 ms/token, so the wave scheduler stays on.
 
 ## Submission GPU time
 
@@ -61,4 +61,6 @@ At 160000 the longest submission took 22.21 ms, under the 33.3 ms cap.
 - `bw-sweep.sh`, `bw-sweep.log`: sweep 1. `bw-sweep2.sh`, `bw-sweep2.log`, `bw2-*.log`: sweep 2.
 - `bw-anat.sh`, `bw-anat.log`, `buf_spans.py`: the command-buffer spans.
 - `decode_steady.py` (sweep 2's harness), `check_digests.py`. The runners read the work directory from `WORK`; the
-  logs show it as `<work>`.
+  logs show it as `<work>`. `bw-sweep2.sh` as committed stops on a failed decode and ends with the `--across`
+  check; the run that produced the logs printed the cross-process digest count instead (last line of
+  `bw-sweep2.log`), and its logs pass the committed check.
