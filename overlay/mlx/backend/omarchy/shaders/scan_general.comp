@@ -48,7 +48,7 @@ uint16_t bf16_store(float value) {
 #define STORE_VALUE(f) bf16_store(f)
 #define ACC_TYPE float
 #define FLOAT_ACC 1
-#elif defined(USE_I32) || defined(USE_I8) || defined(USE_I16)
+#elif defined(USE_I32) || defined(USE_I8) || defined(USE_I16) || defined(USE_BOOL)
 #define STORAGE_TYPE int
 #define LOAD_VALUE(x) STORAGE_TYPE(x)
 #define STORE_VALUE(f) STORAGE_TYPE(f)
@@ -142,12 +142,27 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-#if defined(USE_I32) || defined(USE_I8) || defined(USE_I16)
+#if defined(USE_I8)
+#define MAX_SENTINEL 127
+#define MIN_SENTINEL (-128)
+#elif defined(USE_I16)
+#define MAX_SENTINEL 32767
+#define MIN_SENTINEL (-32768)
+#elif defined(USE_BOOL)
+#define MAX_SENTINEL 1
+#define MIN_SENTINEL 0
+#elif defined(USE_I32)
 // -2147483648 has no direct GLSL literal; the C-style two-step avoids the
 // unary-minus-parses-first trap.
 #define MAX_SENTINEL 2147483647
 #define MIN_SENTINEL (-2147483647 - 1)
-#elif defined(USE_U32) || defined(USE_U8) || defined(USE_U16)
+#elif defined(USE_U8)
+#define MAX_SENTINEL 255u
+#define MIN_SENTINEL 0u
+#elif defined(USE_U16)
+#define MAX_SENTINEL 65535u
+#define MIN_SENTINEL 0u
+#elif defined(USE_U32)
 #define MAX_SENTINEL 0xffffffffu
 #define MIN_SENTINEL 0u
 #elif defined(USE_I64)
