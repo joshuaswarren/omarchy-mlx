@@ -2466,6 +2466,15 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
   // The fused SwiGLU tile with a shifted last row tile for M % 128 != 0 (-DSHIFT_M).
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+  // Workgroup-per-row long-axis scans (shaders/scan_suffix_rows_ops.comp):
+  // int32/uint32 (Sum/Min/Max), bool->int32 (Sum), and float (Min/Max).
+  // Appended before Count so earlier profile ids do not move.
+  ScanRowsI32,
+  ScanRowsU32,
+  ScanRowsBoolSum,
+  ScanRowsMinMaxF32,
+  ScanRowsMinMaxF16,
+  ScanRowsMinMaxBF16,
   Count,
 };
 

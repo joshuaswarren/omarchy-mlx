@@ -317,6 +317,12 @@
 #include "scan_rows_bf16.h"
 #include "scan_rows_f16.h"
 #include "scan_rows_f32.h"
+#include "scan_rows_i32.h"
+#include "scan_rows_u32.h"
+#include "scan_rows_bool_sum.h"
+#include "scan_rows_minmax_f32.h"
+#include "scan_rows_minmax_f16.h"
+#include "scan_rows_minmax_bf16.h"
 #include "scan_general_f16.h"
 #include "scan_general_f32.h"
 #include "scan_general_i32.h"
@@ -2033,6 +2039,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_rows_f16, scan_rows_f16_size};
     case ComputeKernel::ScanRowsBF16:
       return {scan_rows_bf16, scan_rows_bf16_size};
+    case ComputeKernel::ScanRowsI32:
+      return {scan_rows_i32, scan_rows_i32_size};
+    case ComputeKernel::ScanRowsU32:
+      return {scan_rows_u32, scan_rows_u32_size};
+    case ComputeKernel::ScanRowsBoolSum:
+      return {scan_rows_bool_sum, scan_rows_bool_sum_size};
+    case ComputeKernel::ScanRowsMinMaxF32:
+      return {scan_rows_minmax_f32, scan_rows_minmax_f32_size};
+    case ComputeKernel::ScanRowsMinMaxF16:
+      return {scan_rows_minmax_f16, scan_rows_minmax_f16_size};
+    case ComputeKernel::ScanRowsMinMaxBF16:
+      return {scan_rows_minmax_bf16, scan_rows_minmax_bf16_size};
     case ComputeKernel::SearchSortedF32:
       return {searchsorted_f32, searchsorted_f32_size};
     case ComputeKernel::SearchSortedF16:

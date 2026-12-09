@@ -1,0 +1,237 @@
+// Workgroup-per-row long-axis scan for int32/uint32 (Sum/Min/Max),
+// bool->int32 (Sum), and float32/float16/bfloat16 (Min/Max).
+// One 256-lane workgroup owns one row: each lane reduces its contiguous
+// tile [t0, t1), a Hillis-Steele pass over shared memory turns the 256 tile
+// values into inclusive prefixes (forward) or suffixes (reverse), and each
+// lane re-walks its tile emitting the scan with its exclusive carry.
+//
+// Push-constant contract matches scan_suffix_rows.comp with aux_size carrying
+// the scan op selector (0 = Sum, 2 = Min, 3 = Max), operation carrying
+// inclusivity (0 = inclusive, 1 = exclusive), and flags bit 0 carrying
+// direction (0 = forward, 1 = reverse).
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define OUT_TYPE float16_t
+#define ACC_TYPE float
+#define FLOAT_ACC 1
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) OUT_TYPE(f)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define OUT_TYPE uint16_t
+#define ACC_TYPE float
+#define FLOAT_ACC 1
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+#elif defined(USE_I32)
+#define STORAGE_TYPE int
+#define OUT_TYPE int
+#define ACC_TYPE int
+#define LOAD_VALUE(x) (x)
+#define STORE_VALUE(v) (v)
+#define MAX_SENTINEL 2147483647
+#define MIN_SENTINEL (-2147483647 - 1)
+#elif defined(USE_U32)
+#define STORAGE_TYPE uint
+#define OUT_TYPE uint
+#define ACC_TYPE uint
+#define LOAD_VALUE(x) (x)
+#define STORE_VALUE(v) (v)
+#define MAX_SENTINEL 0xffffffffu
+#define MIN_SENTINEL 0u
+#elif defined(USE_BOOL_SUM)
+#define STORAGE_TYPE uint
+#define OUT_TYPE int
+#define ACC_TYPE int
+#define STORE_VALUE(v) (v)
+// Honeykrisp miscompiles shift-then-mask byte extraction with a
+// data-dependent shift amount (receipt 2026-09-02-masked-scatter-m1-fix);
+// keep the receipt-proven constant-shift select chain.
+#define BYTE_AT(word, lane)                                                  \
+  ((lane) == 0u ? ((word) & 0xFFu)                                           \
+       : (lane) == 1u ? (((word) >> 8u) & 0xFFu)                             \
+       : (lane) == 2u ? (((word) >> 16u) & 0xFFu)                            \
+                      : (((word) >> 24u) & 0xFFu))
+#else
+#define STORAGE_TYPE float
+#define OUT_TYPE float
+#define ACC_TYPE float
+#define FLOAT_ACC 1
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) OUT_TYPE(f)
+#endif
+
+#ifdef FLOAT_ACC
+#define MAX_SENTINEL uintBitsToFloat(0x7f800000u)
+#define MIN_SENTINEL uintBitsToFloat(0xff800000u)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  OUT_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+ACC_TYPE load_elem(uint addr) {
+#ifdef USE_BOOL_SUM
+  uint b = BYTE_AT(input_data.values[addr >> 2u], addr & 3u);
+  return b != 0u ? 1 : 0;
+#else
+  return LOAD_VALUE(input_data.values[addr]);
+#endif
+}
+
+ACC_TYPE identity_value(uint op) {
+#ifdef USE_BOOL_SUM
+  return 0;
+#elif defined(FLOAT_ACC)
+  return op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
+#else
+  if (op == 0u) {
+    return ACC_TYPE(0);
+  }
+  return op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
+#endif
+}
+
+ACC_TYPE combine_op(ACC_TYPE acc, ACC_TYPE next, uint op) {
+#ifdef USE_BOOL_SUM
+  return acc + next;
+#elif defined(FLOAT_ACC)
+  // Exact NaN propagation matching scan_general.comp: earlier NaN wins.
+  if (isnan(acc)) {
+    return acc;
+  }
+  if (isnan(next)) {
+    return next;
+  }
+  return op == 2u ? (acc < next ? acc : next) : (acc > next ? acc : next);
+#else
+  if (op == 0u) {
+    return acc + next;
+  }
+  return op == 2u ? (acc < next ? acc : next) : (acc > next ? acc : next);
+#endif
+}
+
+shared ACC_TYPE tile_vals[256];
+
+void main() {
+  uint row = gl_WorkGroupID.x;
+  if (row >= params.output_size) {
+    return;
+  }
+  uint n = params.reduce_size;
+  uint op = params.aux_size;
+  bool reverse = (params.flags & 1u) != 0u;
+  uint start = params.lhs_offset + row * n;
+  uint out_start = params.output_offset + row * n;
+  // ceil(n / 256) without overflow at n = 2^32 - 1; lane*tile stays < 2^32.
+  uint tile = n / 256u + (n % 256u != 0u ? 1u : 0u);
+  uint t0 = gl_LocalInvocationID.x * tile;
+  uint t1 = (t0 >= n || n - t0 <= tile) ? n : t0 + tile;
+
+  ACC_TYPE id = identity_value(op);
+  ACC_TYPE acc = id;
+  if (reverse) {
+    for (uint i = t1; i-- > t0;) {
+      acc = combine_op(acc, load_elem(start + i), op);
+    }
+  } else {
+    for (uint i = t0; i < t1; ++i) {
+      acc = combine_op(acc, load_elem(start + i), op);
+    }
+  }
+  tile_vals[gl_LocalInvocationID.x] = acc;
+  barrier();
+
+  if (!reverse) {
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      ACC_TYPE carry = gl_LocalInvocationID.x >= offset
+          ? tile_vals[gl_LocalInvocationID.x - offset]
+          : id;
+      barrier();
+      if (gl_LocalInvocationID.x >= offset) {
+        tile_vals[gl_LocalInvocationID.x] =
+            combine_op(carry, tile_vals[gl_LocalInvocationID.x], op);
+      }
+      barrier();
+    }
+  } else {
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      ACC_TYPE carry = gl_LocalInvocationID.x + offset < 256u
+          ? tile_vals[gl_LocalInvocationID.x + offset]
+          : id;
+      barrier();
+      if (gl_LocalInvocationID.x + offset < 256u) {
+        tile_vals[gl_LocalInvocationID.x] =
+            combine_op(carry, tile_vals[gl_LocalInvocationID.x], op);
+      }
+      barrier();
+    }
+  }
+
+  ACC_TYPE prefix = !reverse
+      ? (gl_LocalInvocationID.x > 0u ? tile_vals[gl_LocalInvocationID.x - 1u]
+                                     : id)
+      : (gl_LocalInvocationID.x < 255u ? tile_vals[gl_LocalInvocationID.x + 1u]
+                                       : id);
+
+  if (reverse) {
+    if (params.operation == 0u) {
+      for (uint i = t1; i-- > t0;) {
+        prefix = combine_op(prefix, load_elem(start + i), op);
+        output_data.values[out_start + i] = STORE_VALUE(prefix);
+      }
+    } else {
+      for (uint i = t1; i-- > t0;) {
+        output_data.values[out_start + i] = STORE_VALUE(prefix);
+        prefix = combine_op(prefix, load_elem(start + i), op);
+      }
+    }
+  } else if (params.operation == 0u) {
+    for (uint i = t0; i < t1; ++i) {
+      prefix = combine_op(prefix, load_elem(start + i), op);
+      output_data.values[out_start + i] = STORE_VALUE(prefix);
+    }
+  } else {
+    for (uint i = t0; i < t1; ++i) {
+      output_data.values[out_start + i] = STORE_VALUE(prefix);
+      prefix = combine_op(prefix, load_elem(start + i), op);
+    }
+  }
+}
