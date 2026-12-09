@@ -166,6 +166,11 @@ struct FoldPlanCacheStats {
 FoldPlanCacheStats fold_plan_cache_stats();
 void clear_fold_plan_cache();
 
+// Test seam: mark a tape node as skip-claimed by a foreign fold whose
+// owner never fires in the next eval scope, so settle rituals exercise
+// their deferred-fallback round. Drained by the next EagerFusionScope.
+void register_skip_claim_for_test(const array& node);
+
 // Producer-direct KV cache write window. When a SliceUpdate pair's new
 // rows can be stored by the row's PRODUCER (the RoPE kernel for keys,
 // the fused GEMV Add epilogue for values, the Inkling QKVR head norm for
