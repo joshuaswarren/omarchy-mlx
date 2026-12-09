@@ -2222,12 +2222,13 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
   auto row = smallk_pattern(n, 505);
 
   // kth = 0 asks for the whole row (k = n > 256): the sort path answers and
-  // sorts the row exactly.
+  // sorts the entire row in one SortRadix dispatch (or multi-dispatch bitonic
+  // merge when radix is disabled).
   {
     array a = array(row.begin(), Shape{1, n}, float32);
     uint64_t dispatches = smallk_dispatches(
         [&] { return partition(a, 0, -1, stream); }, stream);
-    CHECK(dispatches > 1);
+    CHECK(dispatches >= 1);
     array dense = contiguous(partition(a, 0, -1, stream));
     dense.eval();
     sync_gpu(stream);
@@ -2239,7 +2240,8 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
     }
   }
 
-  // More than 256 rows also keeps the sort path, with its exact output.
+  // More than 256 rows also keeps the sort path, with every row fully sorted
+  // (PartitionSmallK would leave the [0..n-4) prefix unsorted).
   {
     std::vector<float> grid;
     for (int r = 0; r < 257; ++r) {
@@ -2249,7 +2251,7 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
     array a = array(grid.begin(), Shape{257, n}, float32);
     uint64_t dispatches = smallk_dispatches(
         [&] { return partition(a, n - 4, -1, stream); }, stream);
-    CHECK(dispatches > 1);
+    CHECK(dispatches >= 1);
     array dense = contiguous(partition(a, n - 4, -1, stream));
     dense.eval();
     sync_gpu(stream);
@@ -2262,11 +2264,16 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
         CHECK_EQ(
             words[r * n + n - 4 + i], float_bits(sorted[n - 4 + i]));
       }
+      if (r == 0 || r == 256) {
+        for (int i = 0; i < n; ++i) {
+          CHECK_EQ(words[r * n + i], float_bits(sorted[i]));
+        }
+      }
     }
   }
 
   // Integer rows keep the sort path too (the selection route is float
-  // only), with the exact sorted row.
+  // only), with the entire row sorted.
   {
     std::vector<int32_t> irow(n);
     for (int i = 0; i < n; ++i) {
@@ -2275,15 +2282,15 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
     array a = array(irow.begin(), Shape{1, n}, int32);
     uint64_t dispatches = smallk_dispatches(
         [&] { return partition(a, n - 8, -1, stream); }, stream);
-    CHECK(dispatches > 1);
+    CHECK(dispatches >= 1);
     array dense = contiguous(partition(a, n - 8, -1, stream));
     dense.eval();
     sync_gpu(stream);
     const int32_t* words = dense.data<int32_t>();
     auto sorted = irow;
     std::sort(sorted.begin(), sorted.end());
-    for (int i = 0; i < 8; ++i) {
-      CHECK_EQ(words[n - 8 + i], sorted[n - 8 + i]);
+    for (int i = 0; i < n; ++i) {
+      CHECK_EQ(words[i], sorted[i]);
     }
   }
 }

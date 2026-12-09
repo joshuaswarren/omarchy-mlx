@@ -3077,21 +3077,22 @@ void dispatch_sort_wide(
         checked_u32(rows, name, out));
     return;
   }
-  // Single-dispatch 4-pass 8-bit LSD stable radix ArgSort for uint32 / int32
-  // and float rows up to 8192 elements (shaders/argsort_radix.comp):
+  // Single-dispatch 8-bit LSD stable radix Sort / ArgSort for uint32 / int32
+  // (up to 16384) and float rows (up to 8192) (shaders/argsort_radix.comp):
   // replaces O(log^2 N) serial bitonic merge dispatches with one 256-thread
   // WG per row and skips constant byte lanes (e.g. MoE expert IDs in
   // [0, 255] run a single pass straight to output with zero scratch
-  // writes). Float inputs widen to f32 and map through an order-preserving
-  // key (-0 -> +0, NaN above +inf), so the digit order reproduces the
-  // bitonic (value, index) order exactly. Bit-identical to the ArgSortMerge
-  // path. Float rows wider than 8192 route to the multi-workgroup
-  // argsort_radix_wide kernels instead (up to 2^20, vocab-width logits):
-  // a single workgroup is compute-bound there and loses to the merge
-  // path. MLX_OMARCHY_RADIX_ARGSORT=0 falls back to the bitonic merge
-  // path for both routes.
+  // writes; float16/bfloat16 use native 16-bit order-preserving keys so
+  // passes 2 and 3 are always skipped). Float inputs map through an
+  // order-preserving key (-0 -> +0, NaN above +inf) and SORT_VALUES gathers
+  // original bits via my_idx so -0/+0 and NaN payloads match the bitonic
+  // merge path bit-identically. Wider rows route to the multi-workgroup
+  // argsort_radix_wide / sort_radix_wide kernels (up to 2^20): a single
+  // workgroup is compute-bound there and loses to the wide/merge paths.
+  // MLX_OMARCHY_RADIX_ARGSORT=0 falls back to the bitonic merge path for
+  // both routes.
   constexpr uint32_t kArgSortRadixSharedBytes = (256u + 8u * 256u + 256u) * 4u;
-  constexpr uint32_t kArgSortRadixFloatMaxRow = 1u << 20;
+  constexpr uint32_t kArgSortRadixWideMaxRow = 1u << 20;
   const char* radix_env = omarchy::env_str("MLX_OMARCHY_RADIX_ARGSORT");
   const bool radix_enabled = (radix_env == nullptr || radix_env[0] != '0');
   const auto& radix_caps = encoder.device().capabilities();
@@ -3099,10 +3100,11 @@ void dispatch_sort_wide(
       src.dtype() == uint32 || src.dtype() == int32;
   const bool radix_dtype_float = src.dtype() == float32 ||
       src.dtype() == float16 || src.dtype() == bfloat16;
+  const bool radix_out_ok =
+      argsort ? (out.dtype() == uint32) : (out.dtype() == src.dtype());
   const uint32_t radix_max_row = radix_dtype_float ? 8192u : 16384u;
-  const bool radix_shape_ok = argsort && radix_enabled &&
-      (radix_dtype_int || radix_dtype_float) &&
-      out.dtype() == uint32 &&
+  const bool radix_shape_ok = radix_enabled &&
+      (radix_dtype_int || radix_dtype_float) && radix_out_ok &&
       row_length > kSortMaxRowLength && row_length <= radix_max_row &&
       rows >= 1 && rows <= omarchy::kMaxComputeGroupCountX &&
       rows * row_length <= 32u * 1024u * 1024u;
@@ -3121,9 +3123,14 @@ void dispatch_sort_wide(
         encoder.device(),
         radix_caps,
         true,
-        radix_dtype_int
-            ? (src.dtype() == int32 ? "ArgSortRadixI32" : "ArgSortRadixU32")
-            : "ArgSortRadixFloat",
+        argsort
+            ? (radix_dtype_int
+                   ? (src.dtype() == int32 ? "ArgSortRadixI32"
+                                           : "ArgSortRadixU32")
+                   : "ArgSortRadixFloat")
+            : (radix_dtype_int
+                   ? (src.dtype() == int32 ? "SortRadixI32" : "SortRadixU32")
+                   : "SortRadixFloat"),
         "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[BALLOT]",
         (radix_hw.subgroup_size == 32u ||
          radix_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -3157,38 +3164,55 @@ void dispatch_sort_wide(
     std::array<omarchy::ComputeBinding, 4> bindings{
         binding(src), binding(out), binding(scratch_a), binding(scratch_b)};
     omarchy::ComputeKernel kernel;
-    switch (src.dtype()) {
-      case int32:
-        kernel = omarchy::ComputeKernel::ArgSortRadixI32;
-        break;
-      case uint32:
-        kernel = omarchy::ComputeKernel::ArgSortRadixU32;
-        break;
-      default:
-        kernel = select_float_kernel(
-            src.dtype(),
-            omarchy::ComputeKernel::ArgSortRadixF32,
-            omarchy::ComputeKernel::ArgSortRadixF16,
-            omarchy::ComputeKernel::ArgSortRadixBF16);
-        break;
+    if (argsort) {
+      switch (src.dtype()) {
+        case int32:
+          kernel = omarchy::ComputeKernel::ArgSortRadixI32;
+          break;
+        case uint32:
+          kernel = omarchy::ComputeKernel::ArgSortRadixU32;
+          break;
+        default:
+          kernel = select_float_kernel(
+              src.dtype(),
+              omarchy::ComputeKernel::ArgSortRadixF32,
+              omarchy::ComputeKernel::ArgSortRadixF16,
+              omarchy::ComputeKernel::ArgSortRadixBF16);
+          break;
+      }
+    } else {
+      switch (src.dtype()) {
+        case int32:
+          kernel = omarchy::ComputeKernel::SortRadixI32;
+          break;
+        case uint32:
+          kernel = omarchy::ComputeKernel::SortRadixU32;
+          break;
+        default:
+          kernel = select_float_kernel(
+              src.dtype(),
+              omarchy::ComputeKernel::SortRadixF32,
+              omarchy::ComputeKernel::SortRadixF16,
+              omarchy::ComputeKernel::SortRadixBF16);
+          break;
+      }
     }
     encoder.dispatch_compute(
         kernel, bindings, params, checked_u32(rows, name, out));
     return;
   }
-  // Multi-workgroup 4-pass 8-bit LSD stable radix ArgSort for wide float
-  // rows (shaders/argsort_radix_wide.comp): grid is (tile, row) over
-  // 2048-element tiles — histogram, per-row digit-major exclusive scan of
-  // the tile histograms, then a stable scatter using the same
-  // subgroup-ballot intra-tile rank as argsort_radix.comp. Three
-  // dispatches per byte lane, every tile and row in parallel, keys and
-  // indices ping-ponging through two scratch buffers; the last pass
-  // writes indices straight to out. Same float key, so output is
-  // bit-identical to the bitonic merge path (duplicates, signed zero and
+  // Multi-workgroup 8-bit LSD stable radix Sort / ArgSort for wide float
+  // (> 8192) and int32/uint32 (> 16384) rows (shaders/argsort_radix_wide.comp):
+  // grid is (tile, row) over 2048-element tiles — histogram, per-row
+  // digit-major exclusive scan of the tile histograms, then a stable scatter
+  // using the same subgroup-ballot intra-tile rank as argsort_radix.comp.
+  // Three dispatches per byte lane: 2 passes (6 dispatches) for native 16-bit
+  // float16/bfloat16 keys and 4 passes (12 dispatches) for 32-bit keys.
+  // Bit-identical to the bitonic merge path (duplicates, signed zero and
   // NaNs included). rows rides grid.y (max 65535).
-  const bool radix_wide_shape_ok = argsort && radix_enabled &&
-      radix_dtype_float && out.dtype() == uint32 &&
-      row_length > 8192u && row_length <= kArgSortRadixFloatMaxRow &&
+  const bool radix_wide_shape_ok = radix_enabled &&
+      (radix_dtype_int || radix_dtype_float) && radix_out_ok &&
+      row_length > radix_max_row && row_length <= kArgSortRadixWideMaxRow &&
       rows >= 1 && rows <= 65535u &&
       rows * row_length <= 32u * 1024u * 1024u;
   const uint32_t radix_wide_lhs_off =
@@ -3211,7 +3235,7 @@ void dispatch_sort_wide(
         encoder.device(),
         radix_caps,
         true,
-        "ArgSortRadixWide",
+        argsort ? "ArgSortRadixWide" : "SortRadixWide",
         "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[BALLOT]",
         (radix_wide_hw.subgroup_size == 32u ||
          radix_wide_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -3262,13 +3286,44 @@ void dispatch_sort_wide(
         binding(scratch_b),
         binding(histbuf),
         binding(offbuf)};
-    const omarchy::ComputeKernel kernel = select_float_kernel(
-        src.dtype(),
-        omarchy::ComputeKernel::ArgSortRadixWideF32,
-        omarchy::ComputeKernel::ArgSortRadixWideF16,
-        omarchy::ComputeKernel::ArgSortRadixWideBF16);
+    omarchy::ComputeKernel kernel;
+    if (argsort) {
+      switch (src.dtype()) {
+        case int32:
+          kernel = omarchy::ComputeKernel::ArgSortRadixWideI32;
+          break;
+        case uint32:
+          kernel = omarchy::ComputeKernel::ArgSortRadixWideU32;
+          break;
+        default:
+          kernel = select_float_kernel(
+              src.dtype(),
+              omarchy::ComputeKernel::ArgSortRadixWideF32,
+              omarchy::ComputeKernel::ArgSortRadixWideF16,
+              omarchy::ComputeKernel::ArgSortRadixWideBF16);
+          break;
+      }
+    } else {
+      switch (src.dtype()) {
+        case int32:
+          kernel = omarchy::ComputeKernel::SortRadixWideI32;
+          break;
+        case uint32:
+          kernel = omarchy::ComputeKernel::SortRadixWideU32;
+          break;
+        default:
+          kernel = select_float_kernel(
+              src.dtype(),
+              omarchy::ComputeKernel::SortRadixWideF32,
+              omarchy::ComputeKernel::SortRadixWideF16,
+              omarchy::ComputeKernel::SortRadixWideBF16);
+          break;
+      }
+    }
     const uint32_t wide_rows = checked_u32(rows, name, out);
-    for (uint32_t pass = 0; pass < 4u; ++pass) {
+    const uint32_t wide_passes =
+        (src.dtype() == float16 || src.dtype() == bfloat16) ? 2u : 4u;
+    for (uint32_t pass = 0; pass < wide_passes; ++pass) {
       params.matrix_m = pass;
       params.operation = 0u;
       encoder.dispatch_compute(

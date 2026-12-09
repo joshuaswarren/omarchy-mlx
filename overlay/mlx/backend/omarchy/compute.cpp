@@ -281,6 +281,18 @@
 #include "argsort_radix_wide_bf16.h"
 #include "argsort_radix_wide_f16.h"
 #include "argsort_radix_wide_f32.h"
+#include "argsort_radix_wide_i32.h"
+#include "argsort_radix_wide_u32.h"
+#include "sort_radix_bf16.h"
+#include "sort_radix_f16.h"
+#include "sort_radix_f32.h"
+#include "sort_radix_i32.h"
+#include "sort_radix_u32.h"
+#include "sort_radix_wide_bf16.h"
+#include "sort_radix_wide_f16.h"
+#include "sort_radix_wide_f32.h"
+#include "sort_radix_wide_i32.h"
+#include "sort_radix_wide_u32.h"
 #include "searchsorted_i64.h"
 #include "logical_or_bool.h"
 #include "compare_bool.h"
@@ -1630,6 +1642,18 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::ArgSortRadixWideF32:
     case ComputeKernel::ArgSortRadixWideF16:
     case ComputeKernel::ArgSortRadixWideBF16:
+    case ComputeKernel::ArgSortRadixWideI32:
+    case ComputeKernel::ArgSortRadixWideU32:
+    case ComputeKernel::SortRadixI32:
+    case ComputeKernel::SortRadixU32:
+    case ComputeKernel::SortRadixF32:
+    case ComputeKernel::SortRadixF16:
+    case ComputeKernel::SortRadixBF16:
+    case ComputeKernel::SortRadixWideI32:
+    case ComputeKernel::SortRadixWideU32:
+    case ComputeKernel::SortRadixWideF32:
+    case ComputeKernel::SortRadixWideF16:
+    case ComputeKernel::SortRadixWideBF16:
     case ComputeKernel::GatherQmmNbSubF32:
     case ComputeKernel::GatherQmmNbSubF16:
     case ComputeKernel::GatherQmmNbSubBF16:
@@ -2338,6 +2362,30 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {argsort_radix_wide_f16, argsort_radix_wide_f16_size};
     case ComputeKernel::ArgSortRadixWideBF16:
       return {argsort_radix_wide_bf16, argsort_radix_wide_bf16_size};
+    case ComputeKernel::ArgSortRadixWideI32:
+      return {argsort_radix_wide_i32, argsort_radix_wide_i32_size};
+    case ComputeKernel::ArgSortRadixWideU32:
+      return {argsort_radix_wide_u32, argsort_radix_wide_u32_size};
+    case ComputeKernel::SortRadixI32:
+      return {sort_radix_i32, sort_radix_i32_size};
+    case ComputeKernel::SortRadixU32:
+      return {sort_radix_u32, sort_radix_u32_size};
+    case ComputeKernel::SortRadixF32:
+      return {sort_radix_f32, sort_radix_f32_size};
+    case ComputeKernel::SortRadixF16:
+      return {sort_radix_f16, sort_radix_f16_size};
+    case ComputeKernel::SortRadixBF16:
+      return {sort_radix_bf16, sort_radix_bf16_size};
+    case ComputeKernel::SortRadixWideI32:
+      return {sort_radix_wide_i32, sort_radix_wide_i32_size};
+    case ComputeKernel::SortRadixWideU32:
+      return {sort_radix_wide_u32, sort_radix_wide_u32_size};
+    case ComputeKernel::SortRadixWideF32:
+      return {sort_radix_wide_f32, sort_radix_wide_f32_size};
+    case ComputeKernel::SortRadixWideF16:
+      return {sort_radix_wide_f16, sort_radix_wide_f16_size};
+    case ComputeKernel::SortRadixWideBF16:
+      return {sort_radix_wide_bf16, sort_radix_wide_bf16_size};
     case ComputeKernel::RandomBitsU32:
       return {random_bits_u32, random_bits_u32_size};
     case ComputeKernel::QmmF32:

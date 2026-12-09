@@ -40,17 +40,47 @@
 
 #if defined(USE_FP16)
 #extension GL_EXT_shader_16bit_storage : require
-#define STORAGE_TYPE float16_t
-#define LOAD_FLOAT(x) float(x)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LAST_PASS 1u
+uint key_of_f16(uint16_t raw) {
+  uint u = uint(raw);
+  if ((u & 0x7FFFu) > 0x7C00u) {
+    return 0xFFFFu;
+  }
+  if (u == 0x8000u) {
+    u = 0u;
+  }
+  return (u & 0x8000u) != 0u ? ((~u) & 0xFFFFu) : (u | 0x8000u);
+}
+#define LOAD_KEY(x) key_of_f16(x)
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define STORAGE_TYPE uint16_t
-#define LOAD_FLOAT(x) uintBitsToFloat(uint(x) << 16u)
+#define LAST_PASS 1u
+uint key_of_bf16(uint16_t raw) {
+  uint u = uint(raw);
+  if ((u & 0x7FFFu) > 0x7F80u) {
+    return 0xFFFFu;
+  }
+  if (u == 0x8000u) {
+    u = 0u;
+  }
+  return (u & 0x8000u) != 0u ? ((~u) & 0xFFFFu) : (u | 0x8000u);
+}
+#define LOAD_KEY(x) key_of_bf16(x)
+#elif defined(USE_I32)
+#define STORAGE_TYPE int
+#define LAST_PASS 3u
+#define LOAD_KEY(x) (uint(x) ^ 0x80000000u)
+#elif defined(USE_U32)
+#define STORAGE_TYPE uint
+#define LAST_PASS 3u
+#define LOAD_KEY(x) (x)
 #else
 #define STORAGE_TYPE float
-#define LOAD_FLOAT(x) (x)
-#endif
-
+#define LAST_PASS 3u
 uint key_of(float v) {
   if (isnan(v)) {
     return 0xFFFFFFFFu;
@@ -58,7 +88,8 @@ uint key_of(float v) {
   uint b = floatBitsToUint(v == 0.0 ? 0.0 : v);
   return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
 }
-#define LOAD_KEY(x) key_of(LOAD_FLOAT(x))
+#define LOAD_KEY(x) key_of(x)
+#endif
 
 #define TILE_ELEMS 2048u
 
@@ -67,9 +98,15 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input {
   STORAGE_TYPE values[];
 } input_data;
+#ifdef SORT_VALUES
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+#else
 layout(set = 0, binding = 1, std430) writeonly buffer Output {
   uint values[];
 } output_data;
+#endif
 layout(set = 0, binding = 2, std430) buffer ScratchA {
   uint values[];
 } scratch_a;
@@ -335,8 +372,20 @@ void main() {
     barrier();
     if (valid) {
       uint dst = s_grp_count[grp * 256u + my_d] + intra_rank;
-      if (p == 3u) {
+      if (p == LAST_PASS) {
+#ifdef SORT_VALUES
+#if defined(USE_I32)
+        output_data.values[params.output_offset + row * N + dst] =
+            int(my_k ^ 0x80000000u);
+#elif defined(USE_U32)
+        output_data.values[params.output_offset + row * N + dst] = my_k;
+#else
+        output_data.values[params.output_offset + row * N + dst] =
+            input_data.values[params.lhs_offset + row * N + my_idx];
+#endif
+#else
         output_data.values[params.output_offset + row * N + dst] = my_idx;
+#endif
       } else if (p == 1u) {
         scratch_b.values[sc_keys_base + dst] = my_k;
         scratch_b.values[sc_idx_base + dst] = my_idx;

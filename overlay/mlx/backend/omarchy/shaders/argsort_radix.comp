@@ -21,23 +21,44 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-#if defined(USE_F32) || defined(USE_FP16) || defined(USE_BF16)
-// Float inputs widen to float32 and map through an order-preserving key so
-// the radix digit order reproduces the bitonic (value, index) order:
-//   -0 canonicalizes to +0 (the bitonic comparator treats them equal),
-//   every NaN maps above +inf so NaNs order last by source index.
 #if defined(USE_FP16)
 #extension GL_EXT_shader_16bit_storage : require
-#define STORAGE_TYPE float16_t
-#define LOAD_FLOAT(x) float(x)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+// 16-bit order-preserving key for IEEE binary16: -0 -> +0, every NaN maps to
+// 0xFFFF (strictly above +inf = 0xFC00), high 16 bits stay 0 so diff_mask
+// skips passes 2 and 3 automatically (2 passes total).
+uint key_of_f16(uint16_t raw) {
+  uint u = uint(raw);
+  if ((u & 0x7FFFu) > 0x7C00u) {
+    return 0xFFFFu;
+  }
+  if (u == 0x8000u) {
+    u = 0u;
+  }
+  return (u & 0x8000u) != 0u ? ((~u) & 0xFFFFu) : (u | 0x8000u);
+}
+#define LOAD_KEY(x) key_of_f16(x)
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define STORAGE_TYPE uint16_t
-#define LOAD_FLOAT(x) uintBitsToFloat(uint(x) << 16u)
-#else
+// 16-bit order-preserving key for bfloat16: -0 -> +0, every NaN maps to
+// 0xFFFF (strictly above +inf = 0xFF80), high 16 bits stay 0 so diff_mask
+// skips passes 2 and 3 automatically (2 passes total).
+uint key_of_bf16(uint16_t raw) {
+  uint u = uint(raw);
+  if ((u & 0x7FFFu) > 0x7F80u) {
+    return 0xFFFFu;
+  }
+  if (u == 0x8000u) {
+    u = 0u;
+  }
+  return (u & 0x8000u) != 0u ? ((~u) & 0xFFFFu) : (u | 0x8000u);
+}
+#define LOAD_KEY(x) key_of_bf16(x)
+#elif defined(USE_F32)
 #define STORAGE_TYPE float
-#define LOAD_FLOAT(x) (x)
-#endif
 uint key_of(float v) {
   if (isnan(v)) {
     return 0xFFFFFFFFu;
@@ -45,7 +66,7 @@ uint key_of(float v) {
   uint b = floatBitsToUint(v == 0.0 ? 0.0 : v);
   return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
 }
-#define LOAD_KEY(x) key_of(LOAD_FLOAT(x))
+#define LOAD_KEY(x) key_of(x)
 #elif defined(USE_I32)
 #define STORAGE_TYPE int
 #define LOAD_KEY(x) (uint(x) ^ 0x80000000u)
@@ -59,9 +80,15 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input {
   STORAGE_TYPE values[];
 } input_data;
+#ifdef SORT_VALUES
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+#else
 layout(set = 0, binding = 1, std430) writeonly buffer Output {
   uint values[];
 } output_data;
+#endif
 layout(set = 0, binding = 2, std430) buffer ScratchA {
   uint values[];
 } scratch_a;
@@ -138,10 +165,14 @@ void main() {
   if ((diff_mask & 0x00FF0000u) != 0u) { active_mask |= 4u; last_pass = 2u; }
   if ((diff_mask & 0xFF000000u) != 0u) { active_mask |= 8u; last_pass = 3u; }
 
-  // All keys identical: stable argsort is the identity permutation.
+  // All keys identical: stable sort preserves input order (identity indices).
   if (active_mask == 0u) {
     for (uint i = tid; i < N; i += 256u) {
+#ifdef SORT_VALUES
+      output_data.values[out_base + i] = input_data.values[in_base + i];
+#else
       output_data.values[out_base + i] = i;
+#endif
     }
     return;
   }
@@ -252,7 +283,18 @@ void main() {
       if (valid) {
         uint dst = s_grp_count[grp * 256u + my_d] + intra_rank;
         if (dst_kind == 3u) {
+#ifdef SORT_VALUES
+#if defined(USE_I32)
+          output_data.values[out_base + dst] = int(my_k ^ 0x80000000u);
+#elif defined(USE_U32)
+          output_data.values[out_base + dst] = my_k;
+#else
+          output_data.values[out_base + dst] =
+              input_data.values[in_base + my_idx];
+#endif
+#else
           output_data.values[out_base + dst] = my_idx;
+#endif
         } else if (dst_kind == 1u) {
           scratch_a.values[sc_keys_base + dst] = my_k;
           scratch_a.values[sc_idx_base + dst] = my_idx;
