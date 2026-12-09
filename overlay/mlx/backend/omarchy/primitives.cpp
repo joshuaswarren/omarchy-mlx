@@ -23318,6 +23318,36 @@ void Int8Matmul::eval_gpu(
   }
   params.shape[3] = 0u;
   const auto& caps = encoder.device().capabilities();
+  // 8x16x32 SINT8 cooperative-matrix route (shaders/int8_matmul_coop_i8.comp,
+  // Intel Battlemage DPAS): opt-in via MLX_OMARCHY_INT8_COOP_I8=1 while the
+  // hardware parity and perf rows run. Gates mirror the s8coop16 route:
+  // the exact M8 N16 K32 s8->s32 subgroup shape, subgroup size 32 (the
+  // 64-lane workgroup carries a requiredSubgroupSize pin), group and K
+  // multiples of the 32-byte MMA step with whole 64-byte groups, the
+  // non-swiglu payload (the swiglu variant is not routed here yet), and
+  // per-channel wscale (the coop kernel applies WS once per column;
+  // per-group [N, K/G] forms keep the scalar semantics).
+  static const bool int8_coop_i8_env = []() {
+    const char* env = omarchy::env_str("MLX_OMARCHY_INT8_COOP_I8");
+    return env != nullptr && env[0] == '1';
+  }();
+  const bool coop_i8_ready = int8_coop_i8_env && !fused &&
+      wsd.ndim() == 1 &&
+      caps.cooperative_matrix_s8_m8n16k32 && caps.subgroup_size == 32u &&
+      (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
+      params.matrix_m >= 1u && params.matrix_n >= 16u;
+  if (coop_i8_ready) {
+    const uint32_t n_groups = (params.matrix_n + 15u) / 16u;
+    const uint32_t m_groups = (params.matrix_m + 15u) / 16u;
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Int8MatmulCoopI8Op,
+        bindings,
+        params,
+        std::min(n_groups, omarchy::kMaxComputeGroupCountX),
+        std::min(m_groups, omarchy::kMaxComputeGroupCountX),
+        1u);
+    return;
+  }
   const bool coopmat_ready =
       int8_coopmat_enabled() && caps.cooperative_matrix_f16_8 &&
       caps.subgroup_size == 32u && params.matrix_k >= 8u &&

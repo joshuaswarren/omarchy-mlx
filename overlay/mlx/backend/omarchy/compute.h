@@ -2475,6 +2475,10 @@ enum class ComputeKernel : uint16_t {
   ScanRowsMinMaxF32,
   ScanRowsMinMaxF16,
   ScanRowsMinMaxBF16,
+  // Native 8x16x32 SINT8xSINT8->SINT32 cooperative-matrix route
+  // (Intel Battlemage DPAS via ANV's VK_KHR_cooperative_matrix shape
+  // list; shaders/int8_matmul_coop_i8.comp).
+  Int8MatmulCoopI8Op,
   // 1-D transposed convolution overlap-add gather
   // (shaders/conv_transpose1d_ola.comp): follows a single
   // [B * L_in, C_in] @ [C_in, C_out * K] GEMM across f32/f16/bf16 and

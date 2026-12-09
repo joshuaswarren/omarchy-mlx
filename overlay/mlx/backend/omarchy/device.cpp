@@ -630,6 +630,7 @@ CapabilityReport collect_capabilities(
   caps.cooperative_matrix_f16_8 = false;
   caps.cooperative_matrix_bf16_8 = false;
   caps.cooperative_matrix_s8_16 = false;
+  caps.cooperative_matrix_s8_m8n16k32 = false;
   bool has_coopmat_ext = false;
   bool has_shader_core_props2 = false;
 #ifdef OMARCHY_BF16_CMAT
@@ -780,6 +781,16 @@ CapabilityReport collect_capabilities(
               p.saturatingAccumulation == VK_FALSE &&
               caps.shader_int8) {
             caps.cooperative_matrix_s8_16 = true;
+          }
+          if (p.MSize == 8 && p.NSize == 16 && p.KSize == 32 &&
+              p.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+              p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+              p.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+              p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+              p.scope == VK_SCOPE_SUBGROUP_KHR &&
+              p.saturatingAccumulation == VK_FALSE &&
+              caps.shader_int8) {
+            caps.cooperative_matrix_s8_m8n16k32 = true;
           }
           if (p.MSize != 8 || p.NSize != 8 || p.KSize != 8 ||
               p.CType != VK_COMPONENT_TYPE_FLOAT32_KHR ||
@@ -1745,9 +1756,13 @@ Device::Device(uint32_t physical_device_index) {
   // requires the extended-types feature; enable where advertised.
   enabled12.shaderSubgroupExtendedTypes =
       hw.shader_subgroup_extended_types ? VK_TRUE : VK_FALSE;
-  // Int8 shader capability is only consumed by the 16x16x16 s8->s32
-  // cooperative-matrix shaders; request it only when that shape is present.
-  enabled12.shaderInt8 = hw.cooperative_matrix_s8_16 ? VK_TRUE : VK_FALSE;
+  // Int8 shader capability is consumed by the 16x16x16 and 8x16x32
+  // s8->s32 cooperative-matrix shaders; request it only when one of
+  // those shapes is present.
+  enabled12.shaderInt8 = (hw.cooperative_matrix_s8_16 ||
+                          hw.cooperative_matrix_s8_m8n16k32)
+                             ? VK_TRUE
+                             : VK_FALSE;
   VkPhysicalDeviceVulkan13Features enabled13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   enabled13.subgroupSizeControl =

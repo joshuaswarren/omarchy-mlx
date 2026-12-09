@@ -731,6 +731,7 @@
 #include "int8_matmul.h"
 #include "int8_matmul_naive.h"
 #include "int8_matmul_coop.h"
+#include "int8_matmul_coop_i8.h"
 #include "int8_matmul_f32fma.h"
 #include "int8_matmul_f32coop.h"
 #include "int8_swiglu_epilogue.h"
@@ -1301,6 +1302,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
     case ComputeKernel::QmmPrefillCoopmat16BF16:
+    // 8x16x32 SINT8 cooperative-matrix route: 64-lane workgroup (two
+    // 32-lane subgroups, one 8x16 output tile each).
+    case ComputeKernel::Int8MatmulCoopI8Op:
     // CMAT16 32-row STEP_K twins (qmm_coopmat.comp -DCMAT16,
     // TILE_ROWS=32): same 64-lane workgroup, wider K staging step.
     case ComputeKernel::QmmPrefillCoopmat16BF16K32:
@@ -3283,6 +3287,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {int8_matmul_naive, int8_matmul_naive_size};
     case ComputeKernel::Int8MatmulCoopOp:
       return {int8_matmul_coop, int8_matmul_coop_size};
+    case ComputeKernel::Int8MatmulCoopI8Op:
+      return {int8_matmul_coop_i8, int8_matmul_coop_i8_size};
     case ComputeKernel::Int8MatmulF32FmaOp:
       return {int8_matmul_f32fma, int8_matmul_f32fma_size};
     case ComputeKernel::Int8MatmulF32CoopOp:
