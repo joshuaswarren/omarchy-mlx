@@ -93,17 +93,14 @@ const uint TM = 8u;      // coopmat M: rows per subgroup
 const uint TN = 16u;     // coopmat N: cols per subgroup
 const uint TK = 32u;     // coopmat K: bytes per muladd step
 const uint GROUP_BYTES = 64u;
-const uint GPD = 2u;     // reduction groups staged per pass / per drain
-const uint WIN_BYTES = GPD * GROUP_BYTES;  // 128 bytes per row per window
-const uint WIN_WORDS = WIN_BYTES / 4u;     // 32 uint words per row
+const uint K_WORDS = TK / 4u;   // 8 uint words per K step row
 
-// Staging: one two-group window per pass. X rows [16][128 bytes] and W
-// cols [16][128 bytes]. Byte view only: coopMatLoad requires the pointer
-// element type to match the coopmat element type (int8_t here), so the
-// uint word view is unpacked to bytes on store.
-shared int8_t As_b[TILE * WIN_BYTES];
-shared int8_t Bs_b[TILE * WIN_BYTES];
-shared int32_t Drain[2u * GPD * TM * TN];  // per subgroup per group
+// Staging: X rows [16][32] bytes and W cols [16][32] bytes. Byte view only:
+// coopMatLoad requires the pointer element type to match the coopmat element
+// type (int8_t here), so the uint word view is unpacked to bytes on store.
+shared int8_t As_b[TILE * TK];
+shared int8_t Bs_b[TILE * TK];
+shared int32_t Drain[2u * TM * TN];  // one 8x16 i32 tile per subgroup
 
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
@@ -149,100 +146,88 @@ void main() {
       const uint wg_row = tr * TILE;
       const uint wg_col = tc * TILE;
 
-      // Two reduction groups per pass: one staging barrier and one drain
-      // round-trip per two groups (the merged single-group version pays
-      // three barriers and one drain per group).
-      for (uint g0 = 0u; g0 < groups; g0 += GPD) {
-        const uint gcount = min(GPD, groups - g0);
-        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc0 =
-            coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0);
-        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc1 =
+      for (uint g = 0u; g < groups; ++g) {
+        const uint g_k0 = g * group;
+        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
             coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0);
 
-        // Stage the window: X rows and W cols, 16 x 32 words each (two
-        // groups = 128 bytes per row). Words past the row's k_total
-        // zero-fill, so a tail single-group window contributes nothing.
-        for (uint idx = tid; idx < TILE * WIN_WORDS; idx += 64u) {
-          const uint r = idx / WIN_WORDS;
-          const uint w4 = idx - r * WIN_WORDS;
-          const uint m_row = wg_row + r;
-          const uint gbyte = g0 * group + w4 * 4u;
-          const uint word = (m_row < rows && gbyte + 4u <= k_total)
-              ? in_x.words[x_word_base + (m_row * k_total + gbyte) / 4u]
-              : 0u;
-          const uint base = idx * 4u;
-          As_b[base + 0u] = int8_t((word >> 0u) & 0xffu);
-          As_b[base + 1u] = int8_t((word >> 8u) & 0xffu);
-          As_b[base + 2u] = int8_t((word >> 16u) & 0xffu);
-          As_b[base + 3u] = int8_t((word >> 24u) & 0xffu);
-        }
-        for (uint idx = tid; idx < TILE * WIN_WORDS; idx += 64u) {
-          const uint c = idx / WIN_WORDS;
-          const uint w4 = idx - c * WIN_WORDS;
-          const uint n_col = wg_col + c;
-          const uint gbyte = g0 * group + w4 * 4u;
-          const uint word = (n_col < n && gbyte + 4u <= k_total)
-              ? in_w.words[w_word_base + (n_col * k_total + gbyte) / 4u]
-              : 0u;
-          const uint base = idx * 4u;
-          Bs_b[base + 0u] = int8_t((word >> 0u) & 0xffu);
-          Bs_b[base + 1u] = int8_t((word >> 8u) & 0xffu);
-          Bs_b[base + 2u] = int8_t((word >> 16u) & 0xffu);
-          Bs_b[base + 3u] = int8_t((word >> 24u) & 0xffu);
-        }
-        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
-                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-
-        const uint abase = sg * TM * WIN_BYTES;
-        for (uint gi = 0u; gi < gcount; ++gi) {
-          for (uint s = 0u; s < k_steps_per_group; ++s) {
-            const uint sbyte = gi * group + s * TK;
-            coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> mA;
-            coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> mB;
-            coopMatLoad(mA, As_b, abase + sbyte, WIN_BYTES,
-                        gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(mB, Bs_b, sbyte, WIN_BYTES,
-                        gl_CooperativeMatrixLayoutColumnMajor);
-            if (gi == 0u) {
-              acc0 = coopMatMulAdd(mA, mB, acc0);
-            } else {
-              acc1 = coopMatMulAdd(mA, mB, acc1);
-            }
+        for (uint s = 0u; s < k_steps_per_group; ++s) {
+          const uint k0 = g_k0 + s * TK;
+          // Stage X rows (16 x 8 words) then W cols (16 x 8 words) as bytes,
+          // bounds-checked and zero-filled. Word-aligned rows only: the host
+          // gate requires matrix_k % 64 == 0, so one uint word always covers
+          // 4 in-row bytes.
+          for (uint idx = tid; idx < TILE * K_WORDS; idx += 64u) {
+            const uint r = idx / K_WORDS;
+            const uint w4 = idx - r * K_WORDS;
+            const uint m_row = wg_row + r;
+            const uint word = (m_row < rows)
+                ? in_x.words[x_word_base + (m_row * k_total + k0) / 4u + w4]
+                : 0u;
+            const uint base = idx * 4u;
+            As_b[base + 0u] = int8_t((word >> 0u) & 0xffu);
+            As_b[base + 1u] = int8_t((word >> 8u) & 0xffu);
+            As_b[base + 2u] = int8_t((word >> 16u) & 0xffu);
+            As_b[base + 3u] = int8_t((word >> 24u) & 0xffu);
           }
+          for (uint idx = tid; idx < TILE * K_WORDS; idx += 64u) {
+            const uint c = idx / K_WORDS;
+            const uint w4 = idx - c * K_WORDS;
+            const uint n_col = wg_col + c;
+            const uint word = (n_col < n)
+                ? in_w.words[w_word_base + (n_col * k_total + k0) / 4u + w4]
+                : 0u;
+            const uint base = idx * 4u;
+            Bs_b[base + 0u] = int8_t((word >> 0u) & 0xffu);
+            Bs_b[base + 1u] = int8_t((word >> 8u) & 0xffu);
+            Bs_b[base + 2u] = int8_t((word >> 16u) & 0xffu);
+            Bs_b[base + 3u] = int8_t((word >> 24u) & 0xffu);
+          }
+          controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                         gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+          // The subgroup's A rows live at As row block sg*8..+8; the B
+          // tile (K x N) is the column-major view of the [n][k]-staged
+          // bytes, shared by both subgroups. Offsets and strides are in
+          // int8 elements, matching the pointer type.
+          const uint abase = sg * TM * TK;
+          coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> mA;
+          coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> mB;
+          coopMatLoad(mA, As_b, abase, TK, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(mB, Bs_b, 0u, TK, gl_CooperativeMatrixLayoutColumnMajor);
+          acc = coopMatMulAdd(mA, mB, acc);
+
+          controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                         gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
 
-        // Drain both groups' int32 sums; scale by XS per row per group in
-        // ascending group order.
-        coopMatStore(acc0, Drain, sg * GPD * TM * TN, TN,
+        // Drain the group's int32 sums; scale by XS in ascending group order.
+        coopMatStore(acc, Drain, sg * TM * TN, TN,
                      gl_CooperativeMatrixLayoutRowMajor);
-        if (gcount == 2u) {
-          coopMatStore(acc1, Drain, sg * GPD * TM * TN + TM * TN, TN,
-                       gl_CooperativeMatrixLayoutRowMajor);
-        }
         controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         {
           const uint col = lane_col;
           // XS is per (row, group): each of the lane's four rows reads its
-          // own scale for its own group; rows past matrix_m are zero-padded
-          // and never stored, so their scale reads clamp to element 0.
+          // own scale. m_row0 is the first of the four rows; rows past
+          // matrix_m are zero-padded and never stored, so their scale read
+          // clamps to element 0.
           const uint m_row0 = wg_row + sg * TM + lane_rows0;
           const uint xs_col0 = (m_row0 < rows)
-              ? xs_base + m_row0 * groups + g0
+              ? xs_base + m_row0 * groups + g
               : xs_base;
-          const uint dcol = sg * GPD * TM * TN + lane_rows0 * TN + (wg_col + col < n ? col : 0u);
-          for (uint gi = 0u; gi < gcount; ++gi) {
-            const uint xs_base_g = xs_col0 + gi * groups;
-            const float xs0 = in_xs.values[xs_base_g];
-            const float xs1 = in_xs.values[(m_row0 + 1u < rows) ? xs_base_g + groups : xs_base];
-            const float xs2 = in_xs.values[(m_row0 + 2u < rows) ? xs_base_g + 2u * groups : xs_base];
-            const float xs3 = in_xs.values[(m_row0 + 3u < rows) ? xs_base_g + 3u * groups : xs_base];
-            const uint dgi = gi * TM * TN;
-            t0 += float(Drain[dcol + dgi]) * xs0;
-            t1 += float(Drain[dcol + dgi + TN]) * xs1;
-            t2 += float(Drain[dcol + dgi + 2u * TN]) * xs2;
-            t3 += float(Drain[dcol + dgi + 3u * TN]) * xs3;
-          }
+          const float xs0 = in_xs.values[xs_col0];
+          const float xs1 = in_xs.values[(m_row0 + 1u < rows)
+              ? xs_col0 + groups : xs_base];
+          const float xs2 = in_xs.values[(m_row0 + 2u < rows)
+              ? xs_col0 + 2u * groups : xs_base];
+          const float xs3 = in_xs.values[(m_row0 + 3u < rows)
+              ? xs_col0 + 3u * groups : xs_base];
+          const uint drow0 = sg * TM * TN + lane_rows0 * TN + (wg_col + col < n ? col : 0u);
+          t0 += float(Drain[drow0]) * xs0;
+          t1 += float(Drain[drow0 + TN]) * xs1;
+          t2 += float(Drain[drow0 + 2u * TN]) * xs2;
+          t3 += float(Drain[drow0 + 3u * TN]) * xs3;
         }
         controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
