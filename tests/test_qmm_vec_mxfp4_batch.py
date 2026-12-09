@@ -119,7 +119,8 @@ class QmmVecMxfp4BatchContractTests(unittest.TestCase):
         glslc = shutil.which("glslc")
         glslang = shutil.which("glslangValidator")
         spirv_val = shutil.which("spirv-val")
-        self.assertTrue(glslc or glslang, "need glslc or glslangValidator")
+        if not glslc and not glslang:
+            self.skipTest("glslc/glslangValidator not installed")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             for b in range(2, 9):
