@@ -99,19 +99,44 @@ class Status:
 # Filesystem magics (linux/magic.h) whose reads the ring has been measured to win on: a network share's latency
 # hides the Python per-chunk cost that loses to plain preads on local NVMe (receipt README, matched ABBA bench).
 NETWORK_FS_MAGICS = {0x6969}  # NFS_SUPER_MAGIC
-_STATFS_BUF = ctypes.create_string_buffer(1024)
+
+_statfs = None  # resolved once: getattr + argtypes are not free and must not run per read
+_statfs_ready = False
+_statfs_lock = threading.Lock()
+_network_fs_cache = {}  # path -> True/False/None; a mount does not change under a live serve process
+
+
+def _resolve_statfs():
+    global _statfs, _statfs_ready
+    with _statfs_lock:
+        if _statfs_ready:
+            return _statfs
+        fn = None
+        if platform.system() == "Linux":
+            fn = getattr(ctypes.CDLL(None, use_errno=True), "statfs", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+        _statfs = fn
+        _statfs_ready = True
+        return _statfs
 
 
 def is_network_fs(path):
-    """True for a known network filesystem (NFS today), False for everything else, None if statfs is unavailable."""
-    statfs = getattr(ctypes.CDLL(None, use_errno=True), "statfs", None)
-    if statfs is None or platform.system() != "Linux":
-        return None
-    statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
-    rc = statfs(os.fspath(path).encode(), _STATFS_BUF)
-    if rc != 0:
-        return None
-    return int.from_bytes(bytes(_STATFS_BUF.raw[0:8]), "little", signed=True) in NETWORK_FS_MAGICS
+    """True for a known network filesystem (NFS today), False for everything else, None if statfs is unavailable.
+    Cached per path: a mount does not change for a live serve process, and every read_slice call would otherwise
+    repeat the syscall."""
+    path = os.fspath(path)
+    if path in _network_fs_cache:
+        return _network_fs_cache[path]
+    fn = _resolve_statfs()
+    got = None
+    if fn:
+        buf = ctypes.create_string_buffer(1024)  # per call: a shared module buffer would race across threads
+        if fn(path.encode(), buf) == 0:
+            magic = int.from_bytes(bytes(buf.raw[0:8]), "little", signed=True)
+            got = magic in NETWORK_FS_MAGICS
+    _network_fs_cache[path] = got
+    return got
 
 
 class _Cqe(ctypes.Structure):
@@ -403,7 +428,7 @@ class ExpertReader:
     def _use_ring(self, path):
         """Ring reads only where they have been measured to win: a network share. Local block devices keep preads
         (the matched bench measured -31% for the ring on local NVMe at expert-read size), so default-on never
-        regresses a local read."""
+        regresses a local read. The statfs verdict is cached per path, so this is a dict hit after a path's first slice."""
         return self._ring is not None and is_network_fs(path) is True
 
     def read_slices(self, wants):
