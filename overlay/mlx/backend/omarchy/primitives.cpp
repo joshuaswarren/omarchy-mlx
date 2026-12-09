@@ -21409,15 +21409,35 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     omarchy::unsupported("Scan row count", out);
   }
 
-  // Long-axis workgroup-per-row fast path for associative / monotone ops:
-  // float Min/Max (exact earlier-NaN-wins ordering) and LogAddExp (monotone
-  // non-decreasing with max-shift stability, no cancellation or finite
-  // overflow), int32/uint32 Sum/Prod/Min/Max (exact modular arithmetic /
-  // ordering), and bool->int32 Sum. Non-last/strided float Sum and float Prod
-  // stay on serial scan_general.comp so non-associative tile combinations
-  // cannot introduce finite-to-infinite overflows relative to serial order.
+  // Long-axis workgroup-per-row fast path (axis_length >= 1024):
+  // - float Min/Max (exact earlier-NaN-wins ordering) and LogAddExp (monotone
+  //   max-shift stability, no cancellation or finite overflow).
+  // - int32/uint32/int64/uint64 Sum/Prod/Min/Max (exact modular arithmetic /
+  //   ordering).
+  // - narrow ints (int8/uint8/int16/uint16) Sum/Prod/Min/Max via lossless
+  //   widening to int32/uint32 -> ScanRowsI32/U32 -> modular truncation back
+  //   (since 2^k | 2^32, modular sum/prod commute with truncation, sign/zero
+  //   extension preserves min/max, and flags bits 1..2 pass narrow signed
+  //   min/max identities for exclusive scans).
+  // - bool->int32 Sum via ScanRowsBoolSum, and bool Prod/Min/Max via
+  //   widening to uint32 ({0, 1}) -> ScanRowsU32 (Prod for Prod/Min so the
+  //   exclusive identity stays 1; Max for Max) -> narrowing back to bool.
+  // Non-last/strided float Sum and float Prod stay on serial scan_general.comp
+  // so non-associative tile combinations cannot introduce finite-to-infinite
+  // overflows relative to serial order.
   std::optional<omarchy::ComputeKernel> rows_kernel;
+  std::optional<Dtype> rows_wide_dtype;
+  uint32_t rows_op = operation_selector;
+  uint32_t rows_width_flag = 0u;
   if (axis_length >= 1024) {
+    const auto& scan_caps = encoder.device().capabilities();
+    const uint64_t wide_range_limit =
+        static_cast<uint64_t>(scan_caps.max_storage_buffer_range);
+    const bool wide_fits =
+        static_cast<uint64_t>(input.size()) <=
+            std::numeric_limits<uint64_t>::max() / 4u &&
+        (wide_range_limit == 0u ||
+         static_cast<uint64_t>(input.size()) * 4u <= wide_range_limit);
     if (scan_float &&
         (reduce_type == Scan::Min || reduce_type == Scan::Max ||
          reduce_type == Scan::LogAddExp)) {
@@ -21434,9 +21454,41 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
           ? omarchy::ComputeKernel::ScanRowsI32
           : omarchy::ComputeKernel::ScanRowsU32;
     } else if (
+        (input.dtype() == int64 || input.dtype() == uint64) &&
+        scan_caps.shader_int64 &&
+        (reduce_type == Scan::Sum || reduce_type == Scan::Prod ||
+         reduce_type == Scan::Min || reduce_type == Scan::Max)) {
+      rows_kernel = input.dtype() == int64
+          ? omarchy::ComputeKernel::ScanRowsI64
+          : omarchy::ComputeKernel::ScanRowsU64;
+    } else if (
+        wide_fits &&
+        (input.dtype() == int8 || input.dtype() == uint8 ||
+         ((input.dtype() == int16 || input.dtype() == uint16) &&
+          scan_caps.storage_buffer_16bit_access && scan_caps.shader_int16)) &&
+        (reduce_type == Scan::Sum || reduce_type == Scan::Prod ||
+         reduce_type == Scan::Min || reduce_type == Scan::Max)) {
+      const bool is_signed = input.dtype() == int8 || input.dtype() == int16;
+      rows_wide_dtype = is_signed ? int32 : uint32;
+      rows_kernel = is_signed ? omarchy::ComputeKernel::ScanRowsI32
+                              : omarchy::ComputeKernel::ScanRowsU32;
+      if (input.dtype() == int8) {
+        rows_width_flag = 1u << 1u;
+      } else if (input.dtype() == int16) {
+        rows_width_flag = 2u << 1u;
+      }
+    } else if (
         input.dtype() == bool_ && reduce_type == Scan::Sum &&
         out.dtype() == int32) {
       rows_kernel = omarchy::ComputeKernel::ScanRowsBoolSum;
+    } else if (
+        wide_fits &&
+        input.dtype() == bool_ && out.dtype() == bool_ &&
+        (reduce_type == Scan::Prod || reduce_type == Scan::Min ||
+         reduce_type == Scan::Max)) {
+      rows_wide_dtype = uint32;
+      rows_kernel = omarchy::ComputeKernel::ScanRowsU32;
+      rows_op = (reduce_type == Scan::Max) ? 3u : 1u;
     }
   }
   if (rows_kernel.has_value()) {
@@ -21453,8 +21505,71 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     params.operation = inclusive ? 0u : 1u;
     params.reduce_size = checked_u32(axis_length, "Scan", out);
     params.output_size = output_size;
-    params.aux_size = operation_selector;
-    params.flags = reverse ? 1u : 0u;
+    params.aux_size = rows_op;
+    params.flags = (reverse ? 1u : 0u) | rows_width_flag;
+    if (rows_wide_dtype.has_value()) {
+      if (axis_effective_last && out.flags().row_contiguous) {
+        std::optional<array> dense_temp;
+        const array& src = ensure_dense(
+            input, input.flags().row_contiguous, dense_temp, encoder, s);
+        array wide_in(src.shape(), *rows_wide_dtype, nullptr, {});
+        copy_gpu(src, wide_in, CopyType::Vector, s);
+        array wide_out(out.shape(), *rows_wide_dtype, nullptr, {});
+        wide_out.set_data(allocate_omarchy(wide_out.nbytes()));
+        params.lhs_offset =
+            checked_item_offset(wide_in, wide_in.size(), "Scan", out);
+        params.output_offset =
+            checked_item_offset(wide_out, wide_out.size(), "Scan", out);
+        std::array<omarchy::ComputeBinding, 3> bindings{
+            binding(wide_in), binding(wide_in), binding(wide_out)};
+        encoder.dispatch_compute(*rows_kernel, bindings, params, output_size);
+        copy_gpu(wide_out, out, CopyType::Vector, s);
+        encoder.add_temporary(wide_in);
+        encoder.add_temporary(wide_out);
+        return;
+      }
+      AxisMoveTables tables = axis_move_tables(input, axis);
+      array moved(tables.shape, input.dtype(), nullptr, {});
+      moved.set_data(allocate_omarchy(moved.nbytes()));
+      copy_gpu_inplace(
+          input,
+          moved,
+          tables.shape,
+          tables.in_strides,
+          tables.moved_strides,
+          /* i_offset = */ 0,
+          /* o_offset = */ 0,
+          CopyType::GeneralGeneral,
+          s);
+      array wide_in(tables.shape, *rows_wide_dtype, nullptr, {});
+      copy_gpu(moved, wide_in, CopyType::Vector, s);
+      array wide_out(tables.shape, *rows_wide_dtype, nullptr, {});
+      wide_out.set_data(allocate_omarchy(wide_out.nbytes()));
+      params.lhs_offset =
+          checked_item_offset(wide_in, wide_in.size(), "Scan", out);
+      params.output_offset =
+          checked_item_offset(wide_out, wide_out.size(), "Scan", out);
+      std::array<omarchy::ComputeBinding, 3> bindings{
+          binding(wide_in), binding(wide_in), binding(wide_out)};
+      encoder.dispatch_compute(*rows_kernel, bindings, params, output_size);
+      array scanned(tables.shape, out.dtype(), nullptr, {});
+      copy_gpu(wide_out, scanned, CopyType::Vector, s);
+      copy_gpu_inplace(
+          scanned,
+          out,
+          tables.shape,
+          tables.moved_strides,
+          permuted_out_strides(out, axis),
+          /* i_offset = */ 0,
+          /* o_offset = */ 0,
+          CopyType::GeneralGeneral,
+          s);
+      encoder.add_temporary(moved);
+      encoder.add_temporary(wide_in);
+      encoder.add_temporary(wide_out);
+      encoder.add_temporary(scanned);
+      return;
+    }
     if (axis_effective_last && out.flags().row_contiguous) {
       std::optional<array> dense_temp;
       const array& src = ensure_dense(
