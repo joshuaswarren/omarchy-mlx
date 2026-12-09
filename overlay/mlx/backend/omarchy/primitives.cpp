@@ -7113,6 +7113,39 @@ static bool q8_batch_device_ready(
       q8_groups <= omarchy::kMaxComputeGroupCountX;
 }
 
+static omarchy::ComputeKernel select_qmv_mxfp4_batch_kernel(uint32_t rows) {
+  switch (rows) {
+    case 2u:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch2BF16;
+    case 3u:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch3BF16;
+    case 4u:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch4BF16;
+    case 5u:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch5BF16;
+    case 6u:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch6BF16;
+    case 7u:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch7BF16;
+    default:
+      return omarchy::ComputeKernel::QmmVecMxfp4Batch8BF16;
+  }
+}
+
+static bool mxfp4_batch_device_ready(
+    const omarchy::CapabilityReport& caps,
+    uint64_t matrix_n) {
+  const uint64_t groups = (matrix_n + 15u) / 16u;
+  return (caps.subgroup_size == 32u ||
+          caps.subgroup_size_32_wide_admitted ||
+          caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 2048u &&
+      groups <= omarchy::kMaxComputeGroupCountX;
+}
+
 // Four-column exact batch GEMV for 2-3 rows (QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16):
 // each 32-lane slot owns four output columns, so one x load and bf16 unpack
 // serve four columns, and every row stays bit-identical to the single-row
@@ -12210,11 +12243,41 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const bool fp4_word_x =
         (out.dtype() == float16 || out.dtype() == bfloat16) &&
         bits_ == 4 && group_size_ == 32 && transpose_;
+    bool x_fp_dense = x.flags().row_contiguous &&
+        (!fp4_word_x || x.offset() % (8 * x.itemsize()) == 0);
+    uint32_t x_fp_row_stride = 0u;
+    // Strided-x bypass for MXFP4 small-batch GEMV (2 <= rows <= 8, bf16):
+    // qmm_vec_mxfp4_batch.comp reads each row through params.in_strides[0], so
+    // an aligned strided [1, T, K], [T, K], or [B, 1, K] view skips the dense
+    // CopyGeneral repack when the MXFP4 batch kernel is guaranteed to fire.
+    const bool fp_strided_rows =
+        (x.ndim() == 3 && x.shape(0) == 1 && x.shape(-2) >= 2 && x.shape(-2) <= 8) ||
+        (x.ndim() == 2 && x.shape(0) >= 2 && x.shape(0) <= 8);
+    const bool fp_strided_batch =
+        x.ndim() == 3 && x.shape(0) >= 2 && x.shape(0) <= 8 && x.shape(1) == 1;
+    const int64_t fp_gap = fp_strided_rows ? x.strides(-2)
+        : fp_strided_batch                 ? x.strides(0)
+                                           : 0;
+    if (!x_fp_dense && out.dtype() == bfloat16 && bits_ == 4 &&
+        group_size_ == 32 && transpose_ && w.ndim() == 2 &&
+        (fp_strided_rows || fp_strided_batch) && x.strides(-1) == 1 &&
+        x.shape(-1) > 0 && out.shape(-1) > 0 &&
+        fp_gap >= x.shape(-1) && fp_gap % 8 == 0 &&
+        x.offset() % (8 * x.itemsize()) == 0 &&
+        (x.shape(-1) % 32) == 0 &&
+        w.offset() % (2 * w.itemsize()) == 0 &&
+        decode_path_override("MLX_OMARCHY_QMM_VEC_FP4_WORD") != 0 &&
+        decode_path_override("MLX_OMARCHY_QMV_MXFP4_BATCH") != 0 &&
+        decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+        mxfp4_batch_device_ready(
+            fp_encoder.device().capabilities(),
+            static_cast<uint64_t>(out.shape(-1))) &&
+        fp_gap <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      x_fp_row_stride = static_cast<uint32_t>(fp_gap);
+      x_fp_dense = true;
+    }
     const array& x_d = ensure_dense(
-        x,
-        x.flags().row_contiguous &&
-            (!fp4_word_x || x.offset() % (8 * x.itemsize()) == 0),
-        x_temp, fp_encoder, stream());
+        x, x_fp_dense, x_temp, fp_encoder, stream());
     const array& w_d = ensure_dense(
         w, w.flags().row_contiguous, w_temp, fp_encoder, stream());
     const array& scales_d = ensure_dense(
@@ -12364,6 +12427,47 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             1u);
       }
       return;
+    }
+    // Exact-row pre-unpacked MXFP4 small-batch GEMV (2 <= M <= 8, bf16):
+    // replaces scalar 16x16 QmmTileFpBF16 with a 256-lane uvec2 + 2 KiB e2m1
+    // LUT batch-shared GEMV that is 0-ULP bit-identical per row to M=1
+    // QmmVecFp4WordSubgroupBF16. MLX_OMARCHY_QMV_MXFP4_BATCH=0 disables.
+    if (params.matrix_m >= 2u && params.matrix_m <= 8u &&
+        transpose_ && bits_ == 4 && group_size_ == 32 &&
+        out.dtype() == bfloat16 &&
+        (params.matrix_k % 32u) == 0u &&
+        (params.lhs_offset & 7u) == 0u && (lhs_step & 7u) == 0u &&
+        (params.rhs_offset & 1u) == 0u && (rhs_step & 1u) == 0u &&
+        decode_path_override("MLX_OMARCHY_QMM_VEC_FP4_WORD") != 0 &&
+        decode_path_override("MLX_OMARCHY_QMV_MXFP4_BATCH") != 0) {
+      const auto& caps = fp_encoder.device().capabilities();
+      if (mxfp4_batch_device_ready(caps, params.matrix_n)) {
+        const auto& hw = fp_encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            fp_encoder.device(),
+            caps,
+            true,
+            "QmmVecMxfp4Batch{2..8}BF16",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shmem>=2048",
+            mxfp4_batch_device_ready(hw, params.matrix_n));
+        const uint32_t mxfp4_groups = (params.matrix_n + 15u) / 16u;
+        const auto batch_kernel = select_qmv_mxfp4_batch_kernel(params.matrix_m);
+        params.in_strides[0] = x_fp_row_stride;
+        for (size_t slice = 0; slice < batch; ++slice) {
+          params.lhs_offset += slice == 0 ? 0u : lhs_step;
+          params.rhs_offset += slice == 0 ? 0u : rhs_step;
+          params.aux_offset += slice == 0 ? 0u : aux_step;
+          params.output_offset += slice == 0 ? 0u : out_step;
+          fp_encoder.dispatch_compute(
+              batch_kernel,
+              bindings,
+              params,
+              mxfp4_groups,
+              1u,
+              1u);
+        }
+        return;
+      }
     }
 #ifdef MLX_OMARCHY_BF16_DIRECT
     {
