@@ -76,12 +76,12 @@ token at all.
   `6834d47a6e13a1ac135f27be825abfa0fa54b9e33980599a5575e2f298503a34`;
   quantization `{"group_size": 64, "bits": 4, "mode": "affine"}`
 - wheels: `mlx_omarchy-0.32.4.dev202612090018+diag.b918d04` (GPU_PROFILE arm,
-  PYTHONPATH install `~/scratch/wAY-r65/dg`),
+  PYTHONPATH install `<diagnostics wheel dir>`),
   `mlx_omarchy-0.32.4.dev202612090033+b918d04` (STEP_TIMELINE arm);
   `scripts/mlx_provenance.py` under each arm's own PYTHONPATH reports
   `verified: match` for both — full output in `provenance-diag.json` and
   `provenance-rel.json`
-- both wheels built on `<m1-host>` from `~/src/mlx-omarchy` @ `b918d0459` via
+- both wheels built on `<m1-host>` from the mlx-omarchy checkout @ `b918d0459` via
   `scripts/build-wheel.sh` with `MLX_OMARCHY_WHOLE_BUNDLE_DIR` (the runtime
   pin at this head refuses a wheel without the parakeet-encoder-whole bundle)
 - thermal procedure: one idle-guard `<m1-host>` GPU ticket (`05d88e3c1024`),
