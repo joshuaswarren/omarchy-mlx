@@ -136,6 +136,27 @@ class TestPerFileSelection(unittest.TestCase):
         for (p, off, n), b in zip(wants, got):
             self.assertEqual(b, self.data[off : off + n])
 
+    def test_repeated_calls_do_not_leak_fds(self):
+        """One fd per path for the reader's lifetime, closed at close() — not one per slice per call
+        (wFQ review: 100 calls x 8 slices went 4 -> 804 open fds)."""
+        import tempfile
+
+        paths = [make_file(tempfile.mkdtemp(), 8192)[0] for _ in range(4)]
+
+        def open_fds():
+            return len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+
+        before = open_fds()
+        for _ in range(100):
+            self.reader.read_slices([(p, 0, 256) for p in paths])
+        after = open_fds()
+        if before is not None and after is not None:
+            self.assertLessEqual(after - before, len(paths) + 2, "one fd per path, not per slice")
+        self.reader.close()
+        closed = open_fds()
+        if before is not None and closed is not None:
+            self.assertLessEqual(closed, before + 1, "close() releases the per-path fds")
+
     def test_use_ring_false_for_local(self):
         got = mflashkv_io.is_network_fs(self.path)
         if got is None:

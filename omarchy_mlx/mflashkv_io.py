@@ -392,6 +392,7 @@ class ExpertReader:
         self.window = window
         self._ring = None
         self._fallback = None
+        self._pread_fds = {}
         if available() and not force_pread:
             self._ring = IoRing(chunk=chunk, direct=direct)
         if self._fallback is None:
@@ -424,12 +425,14 @@ class ExpertReader:
         return self._pread_slices(wants)
 
     def _pread_slices(self, wants):
-        fds = {}
-        for p, _, _ in wants:
-            fds.setdefault(p, os.open(p, os.O_RDONLY))
+        # Per-path descriptors kept for the reader's lifetime (closed in close()): stream reads revisit the same
+        # shards every step, and an open-per-call leaks one fd per slice (wFQ review, repro 4 -> 804 fds).
+        for p in {w[0] for w in wants}:
+            if p not in self._pread_fds:
+                self._pread_fds[p] = os.open(p, os.O_RDONLY)
         pool = self._fallback
         assert pool is not None
-        out = list(pool.map(lambda w: os.pread(fds[w[0]], w[2], w[1]), wants))
+        out = list(pool.map(lambda w: os.pread(self._pread_fds[w[0]], w[2], w[1]), wants))
         for (p, off, n), b in zip(wants, out):  # the ring path raises at EOF; the fallback must match
             if len(b) != n:
                 raise OSError("short read of %d bytes at %d: got %d" % (n, off, len(b)))
@@ -443,3 +446,6 @@ class ExpertReader:
         if self._fallback is not None:
             self._fallback.shutdown()
             self._fallback = None
+        for fd in self._pread_fds.values():
+            os.close(fd)
+        self._pread_fds.clear()
