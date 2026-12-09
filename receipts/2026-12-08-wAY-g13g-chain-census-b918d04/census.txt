@@ -1,0 +1,383 @@
+dispatch events parsed: 6003
+decode tokens: 31
+dispatches/token: min=155 median=155 max=155
+
+== whole-run by kernel ==
+  QmmVecQ4ResNormVec4BF16R2S16W2Fast    1584   26.4%
+  QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast     792   13.2%
+  QmmVecQ4SwigluBF16R1S8W2Fast     792   13.2%
+  GatedDeltaDecodeConvNormSplit4BF16Sg32Fast     594    9.9%
+  GatedDeltaNormApplyBF16Sg32      594    9.9%
+  FastRopeNormAppleBF16            407    6.8%
+  SdpaDecodeNativeOutgateBF16Hd256     186    3.1%
+  CopyGeneralU128                  154    2.6%
+  QmmPrefillCoopmatM16BF16Xbf16FullN     145    2.4%
+  CastBF16F32                       90    1.5%
+  ElementwiseLiteF32                72    1.2%
+  FastAddRmsNormAppleBF16           46    0.8%
+  QmmPrefillCoopmatM16BF16X32       36    0.6%
+  FastNormGatedBF16                 36    0.6%
+  GatherDequantNormBF16             33    0.5%
+  QmmVecQ4WordSubgroupBF16R2S32W2FastB1      33    0.5%
+  LogSumExpBF16                     33    0.5%
+  BinarySimpleBF16                  33    0.5%
+  ArgReduceBF16                     33    0.5%
+  CopyGeneralBF16                   30    0.5%
+  BinaryVecBF16                     30    0.5%
+  UnaryVecBF16                      30    0.5%
+  MatmulF32                         24    0.4%
+  SwigluBF16                        23    0.4%
+  CopyGeneralF32                    18    0.3%
+  ConvDw1dBF16                      18    0.3%
+  SiluBF16                          18    0.3%
+  ElementwiseBF16                   18    0.3%
+  GatedDeltaPrefillBF16             18    0.3%
+  FastNormGatedOnlyBF16             18    0.3%
+  SoftmaxF32                        17    0.3%
+  BinarySimpleF32                   12    0.2%
+  CastF32BF16                       12    0.2%
+  SliceUpdatePairU128                6    0.1%
+  MatmulF32CoopmatQkBF16             5    0.1%
+  MatmulF32CoopmatPvBF16             5    0.1%
+  FusedChainBF16                     5    0.1%
+  ElementwiseF32                     1    0.0%
+  GatherDequantBF16                  1    0.0%
+  FastRmsNormAppleBF16               1    0.0%
+
+== whole-run TAPE-path by kernel ==
+
+== median decode token: kernel composition ==
+(token 16: 155 dispatches, 0 tape-path)
+
+-- all paths --
+  QmmVecQ4ResNormVec4BF16R2S16W2Fast      48   31.0%
+  QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast      24   15.5%
+  QmmVecQ4SwigluBF16R1S8W2Fast      24   15.5%
+  GatedDeltaDecodeConvNormSplit4BF16Sg32Fast      18   11.6%
+  GatedDeltaNormApplyBF16Sg32       18   11.6%
+  FastRopeNormAppleBF16             12    7.7%
+  SdpaDecodeNativeOutgateBF16Hd256       6    3.9%
+  GatherDequantNormBF16              1    0.6%
+  QmmVecQ4WordSubgroupBF16R2S32W2FastB1       1    0.6%
+  LogSumExpBF16                      1    0.6%
+  BinarySimpleBF16                   1    0.6%
+  ArgReduceBF16                      1    0.6%
+
+-- tape path --
+
+== chain census, decode tokens, all paths ==
+chains>=2: 0, dispatches inside chains: 0
+
+== token 1 dispatch sequence ==
+  e GatherDequantNormBF16    op=  4 n=   256
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4WordSubgroupBF16R2S32W2FastB1 op=  4 n=248320
+  e LogSumExpBF16            op=  0 n=     1
+  e BinarySimpleBF16         op=  9 n=248320
+  e ArgReduceBF16            op=  1 n=     1
+
+== token 2 dispatch sequence ==
+  e GatherDequantNormBF16    op=  4 n=   256
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   514
+  e GatedDeltaDecodeConvNormSplit4BF16Sg32Fast op=  4 n=   128
+  e GatedDeltaNormApplyBF16Sg32 op=  4 n=   128
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast op=  4 n=   320
+  e FastRopeNormAppleBF16    op=897988541 n=     2
+  e FastRopeNormAppleBF16    op=897988541 n=     8
+  e SdpaDecodeNativeOutgateBF16Hd256 op=  0 n=  2048
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4SwigluBF16R1S8W2Fast op=  4 n=   768
+  e QmmVecQ4ResNormVec4BF16R2S16W2Fast op=  4 n=    64
+  e QmmVecQ4WordSubgroupBF16R2S32W2FastB1 op=  4 n=248320
+  e LogSumExpBF16            op=  0 n=     1
+  e BinarySimpleBF16         op=  9 n=248320
+  e ArgReduceBF16            op=  1 n=     1
