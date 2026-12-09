@@ -1,0 +1,43 @@
+--- a/mlx/backend/cuda/quantized/quantized.cpp
++++ b/mlx/backend/cuda/quantized/quantized.cpp
+@@ -310,7 +310,7 @@
+       fp_dequantize(wq, scales, w, group_size_, bits_, global_scale, enc, s);
+     }
+   } else {
+-    auto w = ensure_contiguous(inputs[0], enc, s);
++    auto w = ensure_row_contiguous(inputs[0], enc, s);
+     auto& wq = outputs[0];
+     auto& scales = outputs[1];
+ 
+--- a/tests/ops_tests.cpp
++++ b/tests/ops_tests.cpp
+@@ -3567,6 +3567,29 @@
+   }
+ }
+ 
++TEST_CASE("test quantize transposed input") {
++  // A transposed view is col-contiguous but not row-contiguous. A
++  // backend that reads the input linearly must materialize it first,
++  // or it packs the underlying buffer instead of the view's elements.
++  auto w = reshape(arange(0, 64 * 128, float32), {64, 128});
++  auto wt = transpose(w, {1, 0});
++  eval(wt);
++  CHECK(!wt.flags().row_contiguous);
++  auto wc = abs(wt);
++
++  for (int i = 2; i <= 8; i *= 2) {
++    auto qt = quantize(wt, 32, i);
++    auto qc = quantize(wc, 32, i);
++    CHECK(array_equal(qt[0], qc[0]).item<bool>());
++    CHECK(array_equal(qt[1], qc[1]).item<bool>());
++    CHECK(array_equal(qt[2], qc[2]).item<bool>());
++
++    auto wt_hat = dequantize(qt[0], qt[1], qt[2], 32, i);
++    auto max_diff = max(abs(wt_hat - wt)).item<float>();
++    CHECK(max_diff <= 3968.0 / ((1 << i) - 1) + 1e-3);
++  }
++}
++
+ TEST_CASE("test repeat") {
+   auto data = array({13, 3, 16, 6, 14, 4, 15, 5, 11, 1, 12, 2}, {3, 2, 2});
+   auto repeat_axis_0 = repeat(data, 2, 0);

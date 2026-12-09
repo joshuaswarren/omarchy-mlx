@@ -424,6 +424,14 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-import-collapse-identity-broadcast.patch"
 
+# CUDA Quantize::eval_gpu materialized the input only when it was neither
+# row- nor col-contiguous, so a transposed (col-contiguous) weight view
+# passed through and the linear quantize kernel packed the underlying
+# buffer instead of the view's elements. Match the dequantize branch and
+# the Metal backend: require row-contiguous.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-cuda-quantize-strided-input.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
