@@ -12754,7 +12754,12 @@ bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
   if (v != nullptr && *v != '\0') {
     return !(v[0] == '0' && v[1] == '\0');
   }
-  return true;
+  // Default to measured-fast parts only (same policy as the pair/token
+  // kernels it replaces): on Intel Arc BMG G21 the x3 fold is a bitwise-
+  // identical ~3% decode REGRESSION vs solo vec4/R2 paths (Inkling-2-
+  // Mini-4bit n=64 ABBA: 45.5 vs 47.0 tok/s). Re-admit a part by
+  // measurement; the env pin still overrides everywhere.
+  return inkling_mg_predown_fast_part(caps.device_name);
 }
 
 bool inkling_epilogue_enabled(const CapabilityReport& caps) {
