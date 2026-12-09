@@ -1,0 +1,246 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Windowed 8x16x32 SINT8xSINT8->SINT32 cooperative-matrix matmul
+// (fast::Int8Matmul), second revision: same 16x16 workgroup tile and per-lane output
+// mapping as int8_matmul_coop_i8.comp, but X and W are staged in 512-byte
+// K windows (16 muladds per window, one barrier pair per window instead of
+// per 32-byte step), and the per-group int32 sums are scaled in registers
+// directly out of the accumulator fragment - no shared-memory drain and
+// no per-group barriers.
+//
+// Element mapping: on ANV/BMG the SINT32 8x16 subgroup accumulator holds
+// 4 elements per lane, row-interleaved: lane L owns column (L & 15) and
+// rows (((L >> 4) & 1) + 2*e) for e=0..3 - lanes 0..15 cover the even
+// rows 0,2,4,6 and lanes 16..31 the odd rows 1,3,5,7. Measured on the
+// B60 via a crafted single-group matmul that decodes each fragment
+// slot's true (row, col). The seeded bit-exact bench pins this mapping;
+// if a driver ever gave a different fragment order the sha gate catches
+// it (opt-in route).
+//
+// Bit-exactness: |x*w| <= 16129 and one group holds at most `group`
+// int8 terms, so every per-group int32 sum is exact regardless of the
+// accumulation order inside the DPAS steps. Each group sum is scaled by
+// XS[m,g] and accumulated into the f32 totals in ascending group order -
+// the same op sequence as the tiled and naive kernels - so bf16-RNE
+// stores are bit-identical.
+//
+// The SwiGLU variant is not routed here (host gate); the store is still
+// guarded. Dispatch matches v1: ceil(rows/16) x ceil(n/16) workgroups,
+// grid-strided over both tile axes.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uint words[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uint words[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer InB {
+  float values[];
+} in_b;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint TILE = 16u;        // workgroup output tile (rows and cols)
+const uint TM = 8u;           // coopmat M: rows per subgroup
+const uint TN = 16u;          // coopmat N: cols per subgroup
+const uint TK = 32u;          // coopmat K: bytes per muladd step
+const uint WIN = 512u;        // staged K bytes per window
+const uint WIN_STEPS = WIN / TK;   // 16 muladds per window
+const uint WIN_VECS = WIN / 16u;   // 32 uvec4 per row per window
+
+// X rows [16][512] bytes and W cols [16][512] bytes, byte-staged because
+// coopMatLoad's pointer element type must be int8_t.
+shared int8_t As_b[TILE * WIN];
+shared int8_t Bs_b[TILE * WIN];
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void main() {
+  const uint rows = params.matrix_m;
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint group = params.reduce_size;
+  const uint groups = k_total / group;
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg = tid >> 5u;    // 0..1: row block
+  const uint lane = tid & 31u;
+
+  // uvec4 element offsets: the push constants carry byte offsets.
+  const uint x_word_base = params.lhs_offset >> 2u;
+  const uint w_word_base = params.rhs_offset >> 2u;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint b_base = params.shape[2];
+  const bool swiglu = (params.flags & 1u) != 0u;
+
+  const uint n_tiles = (n + TILE - 1u) / TILE;
+  const uint m_tiles = (rows + TILE - 1u) / TILE;
+
+  // Per-lane f32 totals: lane owns rows lane_row_base+{0,2,4,6} of
+  // column lane_col within its subgroup's 8x16 block (see the
+  // element-mapping comment).
+  const uint lane_col = lane & 15u;
+  const uint lane_row_base = (lane >> 4u) & 1u;  // 0 or 1
+  float t0 = 0.0f;
+  float t1 = 0.0f;
+  float t2 = 0.0f;
+  float t3 = 0.0f;
+
+  for (uint tc = gl_WorkGroupID.x; tc < n_tiles; tc += gl_NumWorkGroups.x) {
+    for (uint tr = gl_WorkGroupID.y; tr < m_tiles; tr += gl_NumWorkGroups.y) {
+      const uint wg_row = tr * TILE;
+      const uint wg_col = tc * TILE;
+
+      coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc =
+          coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+      uint g = 0u;   // group index the accumulator currently belongs to
+
+      for (uint k0 = 0u; k0 < k_total; k0 += WIN) {
+        // Stage X rows and W cols for this window: 16 rows/cols x 512
+        // bytes as uvec4 loads (32 vectors per row), row/column bounds
+        // checked and zero-filled. K coverage is the host gate's job:
+        // matrix_k % 512 == 0 keeps every window whole so no load
+        // crosses the K edge.
+        for (uint idx = tid; idx < TILE * WIN_VECS; idx += 64u) {
+          const uint r = idx / WIN_VECS;
+          const uint v = idx - r * WIN_VECS;
+          const uint m_row = wg_row + r;
+          const uint wbase = x_word_base + (m_row * k_total + k0) / 4u + v * 4u;
+          const uint base = idx * 16u;
+          for (uint e = 0u; e < 16u; ++e) {
+            const uint word = (m_row < rows) ? in_x.words[wbase + (e >> 2u)] : 0u;
+            As_b[base + e] = int8_t((word >> ((e & 3u) * 8u)) & 0xffu);
+          }
+        }
+        for (uint idx = tid; idx < TILE * WIN_VECS; idx += 64u) {
+          const uint c = idx / WIN_VECS;
+          const uint v = idx - c * WIN_VECS;
+          const uint n_col = wg_col + c;
+          const uint wbase = w_word_base + (n_col * k_total + k0) / 4u + v * 4u;
+          const uint base = idx * 16u;
+          for (uint e = 0u; e < 16u; ++e) {
+            const uint word = (n_col < n) ? in_w.words[wbase + (e >> 2u)] : 0u;
+            Bs_b[base + e] = int8_t((word >> ((e & 3u) * 8u)) & 0xffu);
+          }
+        }
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+        const uint kbase = sg * TM * WIN;
+        for (uint s = 0u; s < WIN_STEPS; ++s) {
+          const uint off = s * TK;
+          coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> mA;
+          coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> mB;
+          coopMatLoad(mA, As_b, kbase + off, WIN,
+                      gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(mB, Bs_b, off, WIN,
+                      gl_CooperativeMatrixLayoutColumnMajor);
+          acc = coopMatMulAdd(mA, mB, acc);
+
+          const uint k_end = k0 + off + TK;
+          if (k_end % group == 0u) {
+            // Group boundary: scale this group's int32 sums by XS in
+            // registers and fold them into the f32 totals. Element e of
+            // this lane's fragment is (row lane_row_base+2*e, col
+            // lane_col).
+            const uint m_row0 = wg_row + sg * TM + lane_row_base;
+            const float xs0 = in_xs.values[(m_row0 < rows)
+                ? xs_base + m_row0 * groups + g : xs_base];
+            const float xs1 = in_xs.values[(m_row0 + 2u < rows)
+                ? xs_base + (m_row0 + 2u) * groups + g : xs_base];
+            const float xs2 = in_xs.values[(m_row0 + 4u < rows)
+                ? xs_base + (m_row0 + 4u) * groups + g : xs_base];
+            const float xs3 = in_xs.values[(m_row0 + 6u < rows)
+                ? xs_base + (m_row0 + 6u) * groups + g : xs_base];
+            t0 += float(acc[0]) * xs0;
+            t1 += float(acc[1]) * xs1;
+            t2 += float(acc[2]) * xs2;
+            t3 += float(acc[3]) * xs3;
+            acc = coopmat<int32_t, gl_ScopeSubgroup, TM, TN,
+                          gl_MatrixUseAccumulator>(0);
+            ++g;
+          }
+        }
+
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+      }
+
+      if (swiglu) {
+        // Not routed here; the host gate excludes swiglu. Keep the store
+        // guarded so an accidental dispatch still writes defined values.
+        continue;
+      }
+      {
+        const uint col = lane_col;
+        const uint gn = wg_col + col;
+        const bool col_ok = gn < n;
+        const float ws = col_ok ? in_ws.values[ws_base + gn] : 0.0f;
+        const float bv = col_ok ? in_b.values[b_base + gn] : 0.0f;
+        const float vals[4] = float[4](t0, t1, t2, t3);
+        for (uint rr = 0u; rr < 4u; ++rr) {
+          const uint r_local = lane_row_base + rr * 2u;
+          const uint m_row = wg_row + sg * TM + r_local;
+          if (m_row < rows && col_ok) {
+            out_bf16.values[params.output_offset + m_row * n + gn] =
+                bf16_store(vals[rr] * ws + bv);
+          }
+        }
+        t0 = 0.0f;
+        t1 = 0.0f;
+        t2 = 0.0f;
+        t3 = 0.0f;
+      }
+    }
+  }
+}

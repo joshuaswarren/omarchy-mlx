@@ -732,6 +732,8 @@
 #include "int8_matmul_naive.h"
 #include "int8_matmul_coop.h"
 #include "int8_matmul_coop_i8.h"
+#include "int8_matmul_coop_i8_v2.h"
+#include "int8_matmul_gemv_i8.h"
 #include "int8_matmul_f32fma.h"
 #include "int8_matmul_f32coop.h"
 #include "int8_swiglu_epilogue.h"
@@ -1314,6 +1316,16 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
       return 64u;
+
+    // int8_matmul_coop_i8_v2.comp: 64 lanes, two 32-lane subgroups,
+    // same 16x16 tile geometry as v1.
+    case ComputeKernel::Int8MatmulCoopI8V2Op:
+      return 64u;
+
+    // int8_matmul_gemv_i8.comp: 256-lane workgroup, one lane per output
+    // column.
+    case ComputeKernel::Int8MatmulGemvI8Op:
+      return 256u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
     case ComputeKernel::QmmVecQ4WordSubgroupF16:
@@ -3289,6 +3301,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {int8_matmul_coop, int8_matmul_coop_size};
     case ComputeKernel::Int8MatmulCoopI8Op:
       return {int8_matmul_coop_i8, int8_matmul_coop_i8_size};
+    case ComputeKernel::Int8MatmulCoopI8V2Op:
+      return {int8_matmul_coop_i8_v2, int8_matmul_coop_i8_v2_size};
+    case ComputeKernel::Int8MatmulGemvI8Op:
+      return {int8_matmul_gemv_i8, int8_matmul_gemv_i8_size};
     case ComputeKernel::Int8MatmulF32FmaOp:
       return {int8_matmul_f32fma, int8_matmul_f32fma_size};
     case ComputeKernel::Int8MatmulF32CoopOp:

@@ -1761,6 +1761,23 @@ inline bool qmm_intel_default_part(const std::string& device_name) {
   return true;
 }
 
+// Streaming int8 GEMV (int8_matmul_gemv_i8.comp) rows==1 default rule.
+// BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe driver): kernel-marginal
+// ~224 GB/s vs the 16x16 coopmat tile's ~135 GB/s at matrix_m==1 (the
+// tile spends 15 of 16 rows on padding), bit-identical bf16 stores -
+// each lane's int32 group sums fold into f32 in the same ascending
+// group order the tiled and coop kernels emit (k-sweep receipts on
+// the Arc Pro B60 eGPU, 2026-12-09).
+// MLX_OMARCHY_INT8_GEMV_I8=0 switches off; =1 opts an unmeasured part
+// in. The call-site gate still confines dispatch to matrix_m==1,
+// group==64, subgroup 32, and 16-byte aligned offsets.
+inline bool int8_gemv_i8_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INT8_GEMV_I8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("BMG") != std::string::npos;
+}
+
 // Short-pass GEMV (MLX_OMARCHY_QMV_SMALL_T) default row cap per part.
 // G16S/G13C: 8 (measured ~3x at M=2..4 vs the coopmat tile). G13G: 8 —
 // the short-pass GEMV beat the shipped routes at every measured row

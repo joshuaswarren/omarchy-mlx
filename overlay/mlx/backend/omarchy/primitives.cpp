@@ -23333,20 +23333,68 @@ void Int8Matmul::eval_gpu(
   // non-swiglu payload (the swiglu variant is not routed here yet), and
   // per-channel wscale (the coop kernel applies WS once per column;
   // per-group [N, K/G] forms keep the scalar semantics).
-  static const bool int8_coop_i8_env = []() {
+  static const uint32_t int8_coop_i8_env = []() {
     const char* env = omarchy::env_str("MLX_OMARCHY_INT8_COOP_I8");
-    return env != nullptr && env[0] == '1';
+    return env != nullptr && env[0] >= '1' && env[0] <= '3'
+        ? static_cast<uint32_t>(env[0] - '0')
+        : 0u;
   }();
-  const bool coop_i8_ready = int8_coop_i8_env && !fused &&
+  // The streaming GEMV kernel (int8_matmul_gemv_i8.comp) is the
+  // default rows==1 route on parts it was measured on (device.h
+  // int8_gemv_i8_default_part): one lane per output column, uvec4 SSBO
+  // streams, no shared memory, barriers, coopmat, or subgroup ops.
+  // Env=3 forces it on unmeasured parts; env=1/2 explicitly picks a
+  // coopmat arm for A/B and overrides the default for the process.
+  // The uvec4 view needs 16-byte aligned element offsets; the
+  // group==64 / k%64 gate keeps each quantization group at exactly
+  // four streamed words.
+  const bool gemv_i8_ready =
+      (int8_coop_i8_env == 3u ||
+       (int8_coop_i8_env == 0u && !int8_imad_forced() &&
+        !int8_f32fma_forced() &&
+        omarchy::int8_gemv_i8_default_part(caps.device_name))) &&
+      !fused &&
+      wsd.ndim() == 1 && params.matrix_m == 1u &&
+      caps.subgroup_size == 32u && params.reduce_size == 64u &&
+      (params.matrix_k % 64u) == 0u &&
+      (params.lhs_offset % 16u) == 0u && (params.rhs_offset % 16u) == 0u;
+  if (gemv_i8_ready) {
+    const uint32_t n_groups = (params.matrix_n + 255u) / 256u;
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Int8MatmulGemvI8Op,
+        bindings,
+        params,
+        std::min(n_groups, omarchy::kMaxComputeGroupCountX),
+        1u,
+        1u);
+    return;
+  }
+  const bool coop_i8_ready = int8_coop_i8_env != 0u && int8_coop_i8_env <= 2u &&
+      !fused &&
       wsd.ndim() == 1 &&
       caps.cooperative_matrix_s8_m8n16k32 && caps.subgroup_size == 32u &&
       (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
-      params.matrix_m >= 1u && params.matrix_n >= 16u;
+      params.matrix_m >= 1u && params.matrix_n >= 16u &&
+      // The v2 kernel stages K in fixed 512-byte windows whose bounds
+      // checks cover rows and columns only, so it additionally needs
+      // K a whole multiple of the window and whole 512-byte groups per
+      // window (env=1 keeps the per-32B-step staging, k%64 alone).
+      (int8_coop_i8_env != 2u ||
+       ((params.matrix_k % 512u) == 0u &&
+        (512u % params.reduce_size) == 0u));
   if (coop_i8_ready) {
+    // =2 selects the v2 kernel (int8_matmul_coop_i8_v2.comp): same
+    // 64-lane two-subgroup 16x16 tile geometry, but X and W are staged
+    // in 512-byte K windows (16 muladds per barrier pair instead of one
+    // per 32-byte step) and each group's int32 sums are scaled straight
+    // out of the accumulator fragment in registers, so there is no
+    // shared-memory drain and no per-group barrier.
+    const bool coop_i8_v2 = int8_coop_i8_env == 2u;
     const uint32_t n_groups = (params.matrix_n + 15u) / 16u;
     const uint32_t m_groups = (params.matrix_m + 15u) / 16u;
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::Int8MatmulCoopI8Op,
+        coop_i8_v2 ? omarchy::ComputeKernel::Int8MatmulCoopI8V2Op
+                   : omarchy::ComputeKernel::Int8MatmulCoopI8Op,
         bindings,
         params,
         std::min(n_groups, omarchy::kMaxComputeGroupCountX),
