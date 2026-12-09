@@ -19638,21 +19638,89 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
           checked_item_offset(input, input.size(), operation_name, out);
       uint32_t output_offset =
           checked_item_offset(out, out.size(), operation_name, out);
-      omarchy::ComputeParams params;
-      params.count = output_size;
-      params.operation =
-          reduce_type == Reduce::Min ? ReduceMinOperation : ReduceMaxOperation;
-      params.reduce_size = static_cast<uint32_t>(row_reduce_size);
-      params.output_size = output_size;
-      params.lhs_offset = lhs_offset;
-      params.output_offset = output_offset;
       auto kernel = select_float_kernel(
           out.dtype(),
           omarchy::ComputeKernel::ReduceRowExtremeF32,
           omarchy::ComputeKernel::ReduceRowExtremeF16,
           omarchy::ComputeKernel::ReduceRowExtremeBF16);
-      std::array<omarchy::ComputeBinding, 2> bindings{
-          binding(input), binding(out)};
+      const uint32_t op =
+          reduce_type == Reduce::Min ? ReduceMinOperation : ReduceMaxOperation;
+      const uint64_t max_index =
+          static_cast<uint64_t>(lhs_offset) + static_cast<uint64_t>(input.size());
+      const bool can_vec =
+          max_index <=
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u);
+      const uint32_t vec_flag = can_vec ? 4u : 0u;
+      auto input_binding = binding(input);
+
+      // Two-phase multi-workgroup vectorized split reduction for long rows
+      // (matching ReduceRowChunk + ReduceRowCombine's 16384-element threshold).
+      // Each chunk writes one (value, row_index) uvec2 pair to scratch, and
+      // phase 2 folds chunks under the same total order so output bits stay
+      // identical to the single-workgroup and serial kernels.
+      constexpr uint32_t kExtremeChunkTarget = 16384u;
+      constexpr uint32_t kExtremeMaxChunks = 4096u;
+      constexpr uint64_t kExtremeMaxScratchPairs = 1ULL << 25;
+      uint32_t chunks = std::min<uint32_t>(
+          kExtremeMaxChunks,
+          static_cast<uint32_t>(
+              (row_reduce_size + kExtremeChunkTarget - 1) /
+              kExtremeChunkTarget));
+      uint64_t total_partials = static_cast<uint64_t>(output_size) * chunks;
+      if (chunks >= 2u && can_vec &&
+          total_partials <= kExtremeMaxScratchPairs) {
+        array scratch(
+            Shape{static_cast<int>(total_partials * 2u)}, uint32, nullptr, {});
+        scratch.set_data(allocate_omarchy(scratch.nbytes()));
+        encoder.add_temporary(scratch);
+
+        omarchy::ComputeParams chunk_params;
+        chunk_params.count = static_cast<uint32_t>(total_partials);
+        chunk_params.operation = op;
+        chunk_params.reduce_size = static_cast<uint32_t>(row_reduce_size);
+        chunk_params.output_size = output_size;
+        chunk_params.lhs_offset = lhs_offset;
+        chunk_params.output_offset = 0u;
+        chunk_params.matrix_n = chunks;
+        chunk_params.flags = 1u | vec_flag;
+        std::array<omarchy::ComputeBinding, 4> chunk_bindings{
+            input_binding, binding(out), input_binding, binding(scratch)};
+        encoder.dispatch_compute(
+            kernel,
+            chunk_bindings,
+            chunk_params,
+            chunks,
+            std::min(output_size, omarchy::kMaxComputeGroupCountX),
+            1u);
+
+        omarchy::ComputeParams combine_params;
+        combine_params.count = output_size;
+        combine_params.operation = op;
+        combine_params.reduce_size = chunks;
+        combine_params.output_size = output_size;
+        combine_params.lhs_offset = 0u;
+        combine_params.output_offset = output_offset;
+        combine_params.flags = 2u;
+        std::array<omarchy::ComputeBinding, 4> combine_bindings{
+            input_binding, binding(out), input_binding, binding(scratch)};
+        encoder.dispatch_compute(
+            kernel,
+            combine_bindings,
+            combine_params,
+            std::min(output_size, omarchy::kMaxComputeGroupCountX));
+        return;
+      }
+
+      omarchy::ComputeParams params;
+      params.count = output_size;
+      params.operation = op;
+      params.reduce_size = static_cast<uint32_t>(row_reduce_size);
+      params.output_size = output_size;
+      params.lhs_offset = lhs_offset;
+      params.output_offset = output_offset;
+      params.flags = vec_flag;
+      std::array<omarchy::ComputeBinding, 4> bindings{
+          input_binding, binding(out), input_binding, binding(out)};
       encoder.dispatch_compute(
           kernel,
           bindings,
