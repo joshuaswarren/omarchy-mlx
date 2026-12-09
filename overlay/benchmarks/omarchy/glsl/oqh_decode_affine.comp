@@ -5,7 +5,9 @@
 // Signed block FWHT rotation + rotated-uniform-codes decode with MLX affine
 // scales/biases per group of inputs (oqh_scales/oqh_biases checkpoint layout).
 // Contract: bit-identical to the CPU oracle (float32, strictly ascending-k
-// accumulation — a single fp32 chain per output row).
+// accumulation — a single fp32 chain per output row). Callers must uphold
+// k_dim <= 4096 (SH_MAX), k_dim % blk == 0, and 32 % bits == 0 — harness-only
+// callers today; there is no in-kernel guard.
 //
 // One workgroup = one 32-lane subgroup x a 32-row tile x one x row.
 //   Stage A: the subgroup rotates every 128-block of x into shared memory
