@@ -10733,45 +10733,6 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
     default:
       omarchy::unsupported("indexed Take dtype", out);
   }
-  // Strided/broadcast index arrays ride in place: the shader walks the
-  // index layout through out_strides[] + matrix_k (axis stride), so only
-  // genuinely exotic layouts densify. The read element sequence is the
-  // flat output walk, so results stay bit-exact.
-  const char* idx_stride_env =
-      std::getenv("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
-  bool idx_strided = idx_stride_env == nullptr ||
-      std::strcmp(idx_stride_env, "0") != 0;
-  idx_strided = idx_strided && indices.ndim() == out.ndim() &&
-      indices.shape() == out.shape();
-  int64_t idx_hi = 0;
-  if (idx_strided) {
-    for (int i = 0; i < indices.ndim() && idx_strided; ++i) {
-      const int64_t ist = indices.strides()[i];
-      if (ist < 0 ||
-          ist > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-        idx_strided = false;
-      }
-      idx_hi += ist * static_cast<int64_t>(indices.shape(i) - 1);
-    }
-    const uint64_t idx_word_hi = static_cast<uint64_t>(
-        checked_item_offset(
-            indices, indices.size(), "Take", out) *
-            indices.itemsize() / 4 +
-        (index_mode == 2u ? 2ull : 1ull) *
-            static_cast<uint64_t>(idx_hi));
-    if (idx_word_hi > std::numeric_limits<uint32_t>::max()) {
-      idx_strided = false;
-    }
-  }
-  std::optional<array> indices_temp;
-  const array& indices_d = idx_strided
-      ? indices
-      : ensure_dense(
-            indices,
-            indices.flags().row_contiguous,
-            indices_temp,
-            encoder,
-            out.primitive().stream());
   int non_axis = out.ndim() - 1;
   if (non_axis > 4) {
     // shape[] and in_strides[] cap at four slots for the non-axis walk.
@@ -10785,6 +10746,62 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (out.size() == 0) {
     return;
   }
+  // Strided/broadcast index arrays ride in place: the shader walks the
+  // index layout through out_strides[] + matrix_k (axis stride), so only
+  // genuinely exotic layouts densify. The read element sequence is the
+  // flat output walk, so results stay bit-exact.
+  const char* idx_stride_env =
+      std::getenv("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
+  bool idx_strided = idx_stride_env == nullptr ||
+      std::strcmp(idx_stride_env, "0") != 0;
+  idx_strided = idx_strided && indices.ndim() == out.ndim() &&
+      indices.shape() == out.shape();
+  int64_t idx_hi = 0;
+  if (idx_strided && indices.size() > 0) {
+    for (int i = 0; i < indices.ndim() && idx_strided; ++i) {
+      const int64_t ist = indices.strides()[i];
+      if (ist < 0 ||
+          ist > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        idx_strided = false;
+      } else {
+        idx_hi += ist * static_cast<int64_t>(indices.shape(i) - 1);
+      }
+    }
+    if (idx_strided) {
+      const uint64_t idx_word_hi = static_cast<uint64_t>(
+          checked_item_offset(
+              indices, indices.size(), "Take", out) *
+              indices.itemsize() / 4 +
+          (index_mode == 2u ? 2ull : 1ull) *
+              static_cast<uint64_t>(idx_hi));
+      if (idx_word_hi > std::numeric_limits<uint32_t>::max()) {
+        idx_strided = false;
+      }
+    }
+  }
+  std::optional<array> indices_temp;
+  const array& indices_d = idx_strided
+      ? indices
+      : ensure_dense(
+            indices,
+            indices.flags().row_contiguous,
+            indices_temp,
+            encoder,
+            out.primitive().stream());
+  // Negative strides on any src axis cannot be represented in the shader's
+  // uint32 stride table (checked_u32 casts negative int64_t to > UINT32_MAX);
+  // densify src only when a stride is negative so positive-strided and
+  // broadcast sources keep their zero-copy walk.
+  bool src_neg_stride = false;
+  for (int i = 0; i < src.ndim(); ++i) {
+    if (src.strides(i) < 0) {
+      src_neg_stride = true;
+      break;
+    }
+  }
+  std::optional<array> src_temp;
+  const array& src_d = ensure_dense(
+      src, !src_neg_stride, src_temp, encoder, out.primitive().stream());
   // Packed-bool output merges through atomicOr; zero first.
   if (bool_src) {
     size_t zero_bytes = (out.nbytes() + 3u) & ~size_t{3u};
@@ -10794,12 +10811,12 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   omarchy::ComputeParams params;
   params.count = count;
   params.operation = index_mode;
-  params.lhs_size = checked_u32(src.size(), "Take", out);
+  params.lhs_size = checked_u32(src_d.size(), "Take", out);
   params.rhs_size = checked_u32(index_words, "Take", out);
-  params.reduce_size = checked_u32(src.shape(axis), "Take", out);
+  params.reduce_size = checked_u32(src_d.shape(axis), "Take", out);
   params.output_size = checked_u32(post_size, "Take", out);
   params.aux_size = checked_u32(indices.shape(axis), "Take", out);
-  params.lhs_offset = checked_item_offset(src, src.size(), "Take", out);
+  params.lhs_offset = checked_item_offset(src_d, src_d.size(), "Take", out);
   uint32_t index_offset =
       checked_item_offset(indices_d, indices_d.size(), "Take", out);
   if (index_mode == 2) {
@@ -10811,7 +10828,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   params.rhs_offset = index_offset;
   params.output_offset = checked_item_offset(out, out.size(), "Take", out);
   params.matrix_m = checked_u32(axis, "Take", out);
-  params.matrix_n = checked_u32(src.strides(axis), "Take", out);
+  params.matrix_n = checked_u32(src_d.strides(axis), "Take", out);
   params.flags = checked_u32(non_axis, "Take", out);
   // matrix_k doubles as the index array's gather-axis element stride;
   // dense indices make the shader's idx_elem walk collapse to t.
@@ -10821,13 +10838,13 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
       continue;
     }
     params.shape[d] = checked_u32(out.shape(i), "Take", out);
-    params.in_strides[d] = checked_u32(src.strides(i), "Take", out);
+    params.in_strides[d] = checked_u32(src_d.strides(i), "Take", out);
     params.out_strides[d] =
         static_cast<uint32_t>(indices_d.strides(i));
     ++d;
   }
   std::array<omarchy::ComputeBinding, 3> bindings{
-      binding(src), binding(indices_d), binding(out)};
+      binding(src_d), binding(indices_d), binding(out)};
   auto kernel = complex ? omarchy::ComputeKernel::GatherAxisComplex64
       : bool_src ? omarchy::ComputeKernel::GatherAxisBool
       : raw_i64 ? omarchy::ComputeKernel::GatherAxisI64
@@ -20782,7 +20799,7 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
       ? CopyType::Vector
       : CopyType::General;
   copy_gpu(src, out, copy_type, out.primitive().stream());
-  if (indices.size() == 0) {
+  if (indices.size() == 0 || out.size() == 0) {
     return;
   }
   if (indices.size() > (size_t{1} << 31)) {
@@ -20799,27 +20816,23 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
     encoder.add_temporary(*idx_mat);
     idx = &*idx_mat;
   }
-  // A negative axis-stride on src or updates used to be passed into
-  // checked_u32(size_t, ...) unchecked, where the int64_t-to-size_t
-  // cast turned -8 into 0xFFFFFFFFFFFFFFF8 and tripped the
-  // "with more than UINT32_MAX elements" refusal. Materialize the
-  // operand to a dense contiguous buffer so the downstream check sees
-  // a non-negative stride; out is always dense because the upstream
-  // Primitive::eval_gpu allocates a fresh output. The optional owns
-  // the buffer for the rest of the eval; the pointer is taken from
-  // the optional (never from a local), matching the idx_mat pattern
-  // above.
-  const array* src_ptr = &src;
-  std::optional<array> src_mat;
+  // The shader writes into |out| (already freshly allocated and dense
+  // row-contiguous from copy_gpu above) and its matching dense scratch
+  // buffer, so destination strides must come from |out| rather than
+  // |src| (otherwise transposed, broadcast, or gapped-stride |src| views
+  // corrupt memory or write out of bounds). Materialize |updates| if any
+  // stride is negative so checked_u32 never casts a negative int64_t
+  // stride into size_t.
   const array* upd_ptr = &updates;
   std::optional<array> upd_mat;
-  if (src.strides(axis) < 0) {
-    src_mat = array(src.shape(), src.dtype(), nullptr, {});
-    copy_gpu(src, *src_mat, CopyType::General, out.primitive().stream());
-    encoder.add_temporary(*src_mat);
-    src_ptr = &*src_mat;
+  bool upd_neg_stride = false;
+  for (int i = 0; i < updates.ndim(); ++i) {
+    if (updates.strides(i) < 0) {
+      upd_neg_stride = true;
+      break;
+    }
   }
-  if (updates.strides(axis) < 0) {
+  if (upd_neg_stride) {
     upd_mat = array(updates.shape(), updates.dtype(), nullptr, {});
     copy_gpu(updates, *upd_mat, CopyType::General, out.primitive().stream());
     encoder.add_temporary(*upd_mat);
@@ -20836,7 +20849,7 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   uint32_t count = checked_u32(indices.size(), "ScatterAxis", out);
   omarchy::ComputeParams params;
   params.count = count;
-  params.reduce_size = checked_u32(src_ptr->shape(axis), "ScatterAxis", out);
+  params.reduce_size = checked_u32(out.shape(axis), "ScatterAxis", out);
   params.output_size = checked_u32(post_size, "ScatterAxis", out);
   params.aux_size = checked_u32(indices.shape(axis), "ScatterAxis", out);
   params.aux_offset = scatter_index_mode(*idx, out, "ScatterAxis");
@@ -20846,7 +20859,7 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
       checked_item_offset(*upd_ptr, upd_ptr->size(), "ScatterAxis", out);
   params.rhs_offset = scatter_index_offset(*idx, out, "ScatterAxis");
   params.output_offset = checked_item_offset(out, out.size(), "ScatterAxis", out);
-  params.matrix_m = checked_u32(src_ptr->strides(axis), "ScatterAxis", out);
+  params.matrix_m = checked_u32(out.strides(axis), "ScatterAxis", out);
   params.matrix_n = checked_u32(upd_ptr->strides(axis), "ScatterAxis", out);
   params.matrix_k = checked_u32(axis, "ScatterAxis", out);
   params.flags = checked_u32(non_axis, "ScatterAxis", out);
@@ -20855,7 +20868,7 @@ void ScatterAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
       continue;
     }
     params.shape[d] = checked_u32(out.shape(i), "ScatterAxis", out);
-    params.in_strides[d] = checked_u32(src_ptr->strides(i), "ScatterAxis", out);
+    params.in_strides[d] = checked_u32(out.strides(i), "ScatterAxis", out);
     params.out_strides[d] = checked_u32(upd_ptr->strides(i), "ScatterAxis", out);
     ++d;
   }

@@ -999,6 +999,149 @@ TEST_CASE("put_along_axis on a negative-stride source matches contiguous copy") 
              stream);
 }
 
+TEST_CASE("put_along_axis and scatter_add_axis handle non-contiguous src and non-axis negative strides") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  Stream cpu_stream = new_stream(Device::cpu);
+
+  // Build strided-gap, transposed, broadcast, and row-reversed sources:
+  // ScatterAxis copies src into a fresh dense out, so destination strides
+  // must come from out rather than src (otherwise gapped src writes OOB
+  // and transposed/broadcast src corrupt rows).
+  array base_f = reshape(arange(0, 60, 1, float32, stream), {6, 10}, stream);
+  array idx_gap = array(
+      {0, 4, 2, 1, 3, 2, 4, 0, 1, 3, 0, 2, 3, 1, 4, 2, 0, 4},
+      {6, 3},
+      int32);
+  array upd_gap = reshape(arange(100, 118, 1, float32, stream), {6, 3}, stream);
+
+  auto verify_same = [&](const array& got, const array& ref, const char* label) {
+    array got_f = astype(contiguous(got, false, stream), float32, stream);
+    array ref_f = astype(contiguous(ref, false, cpu_stream), float32, cpu_stream);
+    got_f.eval();
+    ref_f.eval();
+    sync_gpu(stream);
+    REQUIRE_EQ(got_f.size(), ref_f.size());
+    const float* g = got_f.data<float>();
+    const float* r = ref_f.data<float>();
+    for (size_t i = 0; i < got_f.size(); ++i) {
+      INFO(label, " idx=", i, " got=", g[i], " want=", r[i]);
+      CHECK(g[i] == doctest::Approx(r[i]).epsilon(1e-4));
+    }
+  };
+
+  // 1) Strided-gap src (base[:, ::2]) across dtypes and both None + Sum modes
+  for (Dtype dt : {float32, float16, bfloat16, int32, bool_}) {
+    array b = dt == bool_
+        ? equal(remainder(arange(0, 60, 1, int32, stream), array(3, int32), stream),
+                array(0, int32),
+                stream)
+        : astype(arange(0, 60, 1, int32, stream), dt, stream);
+    b = reshape(b, {6, 10}, stream);
+    array u = dt == bool_
+        ? equal(remainder(arange(0, 18, 1, int32, stream), array(2, int32), stream),
+                array(1, int32),
+                stream)
+        : astype(arange(1, 19, 1, int32, stream), dt, stream);
+    u = reshape(u, {6, 3}, stream);
+    array src_gap = slice(b, Shape{0, 0}, Shape{6, 10}, Shape{1, 2});
+    verify_same(
+        put_along_axis(src_gap, idx_gap, u, 1, stream),
+        put_along_axis(src_gap, idx_gap, u, 1, cpu_stream),
+        "put_along_axis strided-gap");
+    verify_same(
+        scatter_add_axis(src_gap, idx_gap, u, 1, stream),
+        scatter_add_axis(src_gap, idx_gap, u, 1, cpu_stream),
+        "scatter_add_axis strided-gap");
+  }
+
+  // 2) Transposed src (col-major strides on row-major out)
+  array src_t = transpose(base_f, {1, 0}, stream); // shape (10, 6)
+  array idx_t = reshape(
+      remainder(arange(0, 30, 1, int32, stream), array(6, int32), stream),
+      {10, 3},
+      stream);
+  array upd_t = reshape(arange(200, 230, 1, float32, stream), {10, 3}, stream);
+  verify_same(
+      put_along_axis(src_t, idx_t, upd_t, 1, stream),
+      put_along_axis(src_t, idx_t, upd_t, 1, cpu_stream),
+      "put_along_axis transposed");
+  verify_same(
+      scatter_add_axis(src_t, idx_t, upd_t, 1, stream),
+      scatter_add_axis(src_t, idx_t, upd_t, 1, cpu_stream),
+      "scatter_add_axis transposed");
+
+  // 3) Broadcast src (zero stride on axis 0)
+  array row = reshape(arange(1, 6, 1, float32, stream), {1, 5}, stream);
+  array src_bcast = broadcast_to(row, {6, 5}, stream);
+  verify_same(
+      put_along_axis(src_bcast, idx_gap, upd_gap, 1, stream),
+      put_along_axis(src_bcast, idx_gap, upd_gap, 1, cpu_stream),
+      "put_along_axis broadcast");
+  verify_same(
+      scatter_add_axis(src_bcast, idx_gap, upd_gap, 1, stream),
+      scatter_add_axis(src_bcast, idx_gap, upd_gap, 1, cpu_stream),
+      "scatter_add_axis broadcast");
+
+  // 4) Non-axis negative strides on both src and updates (scatter along axis 1)
+  array src_rev_row = slice(base_f, Shape{5, 0}, Shape{-7, 5}, Shape{-1, 1});
+  array upd_rev_row = slice(upd_gap, Shape{5, 0}, Shape{-7, 3}, Shape{-1, 1});
+  verify_same(
+      put_along_axis(src_rev_row, idx_gap, upd_rev_row, 1, stream),
+      put_along_axis(src_rev_row, idx_gap, upd_rev_row, 1, cpu_stream),
+      "put_along_axis non-axis neg stride");
+  verify_same(
+      scatter_add_axis(src_rev_row, idx_gap, upd_rev_row, 1, stream),
+      scatter_add_axis(src_rev_row, idx_gap, upd_rev_row, 1, cpu_stream),
+      "scatter_add_axis non-axis neg stride");
+}
+
+TEST_CASE("take_along_axis handles negative-stride sources on axis and non-axis dims") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  Stream cpu_stream = new_stream(Device::cpu);
+
+  array idx = array(
+      {0, 4, 2, -1, 1, 3, 2, 0, -2, 4, 1, 2},
+      {4, 3},
+      int32);
+  for (Dtype dt : {float32, float16, bfloat16, int32, bool_}) {
+    array base = dt == bool_
+        ? equal(remainder(arange(0, 20, 1, int32, stream), array(2, int32), stream),
+                array(0, int32),
+                stream)
+        : astype(arange(0, 20, 1, int32, stream), dt, stream);
+    base = reshape(base, {4, 5}, stream);
+    // Negative stride on non-axis dim (axis 0 reversed, gather axis 1)
+    array rev_row = slice(base, Shape{3, 0}, Shape{-5, 5}, Shape{-1, 1});
+    // Negative stride on gather axis (axis 1 reversed, gather axis 1)
+    array rev_col = slice(base, Shape{0, 4}, Shape{4, -6}, Shape{1, -1});
+    for (const auto& src : {rev_row, rev_col}) {
+      array got = astype(
+          contiguous(take_along_axis(src, idx, 1, stream), false, stream),
+          float32,
+          stream);
+      array ref = astype(
+          contiguous(take_along_axis(src, idx, 1, cpu_stream), false, cpu_stream),
+          float32,
+          cpu_stream);
+      got.eval();
+      ref.eval();
+      sync_gpu(stream);
+      REQUIRE_EQ(got.size(), ref.size());
+      const float* g = got.data<float>();
+      const float* r = ref.data<float>();
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK(g[i] == doctest::Approx(r[i]).epsilon(1e-4));
+      }
+    }
+  }
+}
+
 TEST_CASE("scatter_add_axis accumulates both complex components") {
   if (!compute_available()) {
     return;
