@@ -250,20 +250,7 @@ void note_heap_above_kernel_limit(size_t heap_bytes) {
 
 // ICD JSON files in the system search directories, in search order.
 std::vector<std::string> system_icd_candidates() {
-  std::vector<std::string> candidates;
-  for (const char* directory : {
-           "/etc/vulkan/icd.d",
-           "/usr/local/share/vulkan/icd.d",
-           "/usr/share/vulkan/icd.d"}) {
-    std::error_code error;
-    for (std::filesystem::directory_iterator it(directory, error), end;
-         !error && it != end; it.increment(error)) {
-      if (it->path().extension() == ".json") {
-        candidates.push_back(it->path().string());
-      }
-    }
-  }
-  return candidates;
+  return collect_system_icd_candidates(default_system_icd_dirs());
 }
 
 HoneykrispIcdSelection configure_honeykrisp_icd() {
