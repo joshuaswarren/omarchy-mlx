@@ -313,12 +313,12 @@ TEST_CASE("dispatch validation") {
       {"ordinal": 0, "kind": "storage_buffer", "set": 0, "binding": 0},
       {"ordinal": 1, "kind": "storage_buffer", "set": 0, "binding": 1}]}})json";
   const auto good = parse_reflection(storage_only);
-  CHECK(validate_dispatch(good, 2, {256, 1, 1}).empty());
-  CHECK_FALSE(validate_dispatch(good, 1, {256, 1, 1}).empty());
+  CHECK(validate_dispatch(good, 2, {256, 1, 1}, false).empty());
+  CHECK_FALSE(validate_dispatch(good, 1, {256, 1, 1}, false).empty());
 
   SUBCASE("the worked example carries a POD argument") {
     const auto example = parse_reflection(kWorkedExample);
-    const std::string reason = validate_dispatch(example, 3, {256, 1, 1});
+    const std::string reason = validate_dispatch(example, 3, {256, 1, 1}, false);
     CHECK(reason.find("pod_push_constant") != std::string::npos);
     CHECK(reason.find("storage-buffer") != std::string::npos);
   }
@@ -327,22 +327,22 @@ TEST_CASE("dispatch validation") {
     moved.replace(
         moved.find("\"binding\": 1"), 12, "\"binding\": 5");
     const std::string reason =
-        validate_dispatch(parse_reflection(moved), 2, {256, 1, 1});
+        validate_dispatch(parse_reflection(moved), 2, {256, 1, 1}, false);
     CHECK(reason.find("binds at slot 5") != std::string::npos);
   }
   SUBCASE("dropped arguments leave sparse ordinals over dense bindings") {
     auto sparse = std::string(storage_only);
     sparse.replace(sparse.find("\"ordinal\": 1"), 12, "\"ordinal\": 5");
     const auto reflection = parse_reflection(sparse);
-    CHECK(validate_dispatch(reflection, 6, {256, 1, 1}).empty());
-    const std::string reason = validate_dispatch(reflection, 5, {256, 1, 1});
+    CHECK(validate_dispatch(reflection, 6, {256, 1, 1}, false).empty());
+    const std::string reason = validate_dispatch(reflection, 5, {256, 1, 1}, false);
     CHECK(reason.find("beyond the kernel's 5 buffers") != std::string::npos);
   }
   SUBCASE("ordinals out of order are refused") {
     auto swapped = std::string(storage_only);
     swapped.replace(swapped.find("\"ordinal\": 0"), 12, "\"ordinal\": 3");
     const std::string reason =
-        validate_dispatch(parse_reflection(swapped), 4, {256, 1, 1});
+        validate_dispatch(parse_reflection(swapped), 4, {256, 1, 1}, false);
     CHECK(reason.find("out of order") != std::string::npos);
   }
   SUBCASE("an oversized push constant block is refused") {
@@ -352,7 +352,7 @@ TEST_CASE("dispatch validation") {
         53,
         "\"PushConstantRegionOffset\": {\"offset\": 0, \"size\": 200}");
     const std::string reason =
-        validate_dispatch(parse_reflection(big), 2, {256, 1, 1});
+        validate_dispatch(parse_reflection(big), 2, {256, 1, 1}, false);
     CHECK(reason.find("push constant block") != std::string::npos);
   }
   SUBCASE("a fixed workgroup size must match the dispatch") {
@@ -363,16 +363,18 @@ TEST_CASE("dispatch validation") {
       "push_constant_regions": {},
       "kernel": {"name": "k", "args": [
         {"ordinal": 0, "kind": "storage_buffer", "set": 0, "binding": 0}]}})json");
-    CHECK(validate_dispatch(fixed, 1, {8, 8, 1}).empty());
-    const std::string reason = validate_dispatch(fixed, 1, {256, 1, 1});
+    CHECK(validate_dispatch(fixed, 1, {8, 8, 1}, false).empty());
+    const std::string reason = validate_dispatch(fixed, 1, {256, 1, 1}, false);
     CHECK(reason.find("fixes the workgroup size") != std::string::npos);
   }
-  SUBCASE("cooperative matrix is refused") {
+  SUBCASE("cooperative matrix needs the f32 8x8 device shape") {
     auto coop = std::string(storage_only);
     coop.replace(coop.find("false"), 5, "true");
     const std::string reason =
-        validate_dispatch(parse_reflection(coop), 2, {256, 1, 1});
+        validate_dispatch(parse_reflection(coop), 2, {256, 1, 1}, false);
     CHECK(reason.find("cooperative matrix") != std::string::npos);
+    CHECK(validate_dispatch(parse_reflection(coop), 2, {256, 1, 1}, true)
+              .empty());
   }
 }
 

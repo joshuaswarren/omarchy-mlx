@@ -801,10 +801,12 @@ M2vReflection parse_reflection(const std::string& json) {
 std::string validate_dispatch(
     const M2vReflection& reflection,
     size_t binding_count,
-    const std::array<uint32_t, 3>& threadgroup) {
-  if (reflection.uses_cooperative_matrix) {
-    return "the module uses cooperative matrix, which the metal2vk route "
-           "does not enable on this backend";
+    const std::array<uint32_t, 3>& threadgroup,
+    bool cooperative_matrix_f32_8) {
+  if (reflection.uses_cooperative_matrix && !cooperative_matrix_f32_8) {
+    return "the module uses cooperative matrix and the device advertises "
+           "no f32 8x8x8 subgroup cooperative-matrix shape "
+           "(VK_KHR_cooperative_matrix)";
   }
   if (reflection.args.empty()) {
     return "the reflection lists no arguments";
