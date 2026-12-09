@@ -515,9 +515,11 @@ def run_runtime_nvfp4_mtp_check(require_runtime: bool = False) -> None:
         f"expected CPU global_scale error, got: {cpu_err!r}"
     )
 
-    # 2. Plain greedy reference (T=1 decode).
+    # 2. Plain greedy reference, split as generate_step splits it: prompt[:-1],
+    #    then the last prompt token as a one-row step, then T=1 decode.
     ref_cache = model.make_cache()
-    logits = model(prompt[None], cache=ref_cache)
+    model(prompt[:-1][None], cache=ref_cache)
+    logits = model(prompt[-1:][None], cache=ref_cache)
     tok = int(mx.argmax(logits[0, -1], axis=-1).item())
     ref_tokens = [tok]
     for _ in range(9):

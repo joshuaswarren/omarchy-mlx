@@ -1,0 +1,3 @@
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [240, 240], "first_divergence": null, "max_drift": 1.29677, "drafted": 291, "accepted": 178, "k_hist": {"1": 1, "2": 1, "3": 8, "4": 14, "5": 18, "6": 15, "7": 4}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [240, 240], "first_divergence": 199, "max_drift": 1.44995, "drafted": 318, "accepted": 100, "k_hist": {"1": 43, "2": 61, "3": 9, "4": 11, "5": 9, "6": 5, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [240, 240], "first_divergence": 125, "max_drift": 1.19025, "drafted": 283, "accepted": 178, "k_hist": {"1": 1, "2": 3, "3": 8, "4": 20, "5": 11, "6": 16, "7": 3}}

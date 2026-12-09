@@ -1,0 +1,67 @@
+bcf0c0ff9ad64b9d8214d0c87038e27568d472d891152c1dc9aeace3b4208a18  ~/scratch/wfk-p2/mtp_exact3.py
+af9a43ba54ec9c794986f5a8892970628924ed7bff9fbe295695bed3a04c210c  ~/scratch/wfk-p2/mtpx/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+bd01bea79de4ef79fd669eab06b633811733f570a22e7196a7ff89c6446bc23e  ~/scratch/wfk-p2/mtpx/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+load before 4.88 2.65 1.07
+venv-base: "verified":"match","dist_version":"0.32.4.dev202612090317+877e8bc",
+venv-mix: "verified":"match","dist_version":"0.32.4.dev202612090317+877e8bc",
+venv-head: "verified":"match","dist_version":"0.32.4.dev202612090326+ba895a8",
+red96-apple rc=1 0.49 s [doctest] test cases:   1 |   0 passed |  1 failed | 35 skipped [doctest] assertions: 432 | 362 passed | 70 failed | 
+  red96-apple   logged: keys 129 rows 8 row 1 visible 123
+  red96-apple   logged: keys 135 rows 5 row 1 visible 132
+  red96-apple   logged: keys 140 rows 3 row 1 visible 139
+  red96-apple   logged: keys 140 rows 5 row 2 visible 138
+  red96-apple   logged: keys 140 rows 8 row 2 visible 135
+  red96-apple   logged: keys 150 rows 3 row 2 visible 150
+  red96-apple   logged: keys 150 rows 5 row 4 visible 150
+  red96-apple   logged: keys 160 rows 3 row 1 visible 159
+  red96-apple   logged: keys 160 rows 8 row 3 visible 156
+  red96-apple   logged: keys 160 rows 8 row 4 visible 157
+  red96-apple   logged: keys 170 rows 5 row 2 visible 168
+  red96-apple   logged: keys 170 rows 8 row 0 visible 163
+  red96-apple failing rows: 70
+  red96-apple mismatched outputs: 80
+red96-lvp rc=1 0.49 s [doctest] test cases:   1 |   0 passed |  1 failed | 35 skipped [doctest] assertions: 432 | 369 passed | 63 failed | 
+  red96-lvp   logged: keys 130 rows 8 row 6 visible 129
+  red96-lvp   logged: keys 135 rows 5 row 1 visible 132
+  red96-lvp   logged: keys 150 rows 3 row 0 visible 148
+  red96-lvp   logged: keys 150 rows 5 row 3 visible 149
+  red96-lvp   logged: keys 160 rows 8 row 0 visible 153
+  red96-lvp   logged: keys 160 rows 8 row 3 visible 156
+  red96-lvp   logged: keys 170 rows 3 row 2 visible 170
+  red96-lvp   logged: keys 170 rows 5 row 0 visible 166
+  red96-lvp   logged: keys 170 rows 8 row 2 visible 165
+  red96-lvp   logged: keys 176 rows 8 row 2 visible 171
+  red96-lvp   logged: keys 176 rows 8 row 3 visible 172
+  red96-lvp   logged: keys 176 rows 8 row 4 visible 173
+  red96-lvp failing rows: 63
+  red96-lvp mismatched outputs: 68
+green96-apple rc=1 0.39 s [doctest] test cases:   1 |   0 passed | 1 failed | 35 skipped [doctest] assertions: 432 | 429 passed | 3 failed | 
+  green96-apple   logged: keys 129 rows 8 row 1 visible 123
+  green96-apple   logged: keys 135 rows 5 row 1 visible 132
+  green96-apple   logged: keys 255 rows 8 row 6 visible 254
+  green96-apple failing rows: 3
+  green96-apple mismatched outputs: 3
+green96-lvp rc=0 0.52 s [doctest] test cases:   1 |   1 passed | 0 failed | 35 skipped [doctest] assertions: 432 | 432 passed | 0 failed | 
+  green96-lvp failing rows: 0
+  green96-lvp mismatched outputs: 0
+== mtp pytest (head)
+../venv-head/lib/python3.14/site-packages/mlx_lm/models/inkling2/mtp.py:228: ValueError
+=========================== short test summary info ============================
+FAILED tests/test_mlx_lm_inkling2_mtp.py::test_mtp_cached_ctx_kv_matches_uncached
+1 failed, 12 passed in 32.26s
+provenance: mlx-omarchy 0.32.4.dev202612090326+ba895a8 mx=0.32.4.dev202612090326+ba895a8 verified=match harness=cfe7eec core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1962f2356d8d14df
+PASS runtime NVFP4 global_scale MTP default(stream=None): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+PASS runtime NVFP4 global_scale MTP explicit(default_stream): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+== mtp_exact3 (base)
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [240, 240], "first_divergence": 112, "max_drift": 2.43054, "drafted": 308, "accepted": 166, "k_hist": {"1": 3, "2": 13, "3": 12, "4": 11, "5": 17, "6": 12, "7": 6}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [240, 240], "first_divergence": 134, "max_drift": 1.60018, "drafted": 340, "accepted": 143, "k_hist": {"1": 4, "2": 31, "3": 17, "4": 13, "5": 22, "6": 9, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [240, 240], "first_divergence": null, "max_drift": 1.57445, "drafted": 283, "accepted": 176, "k_hist": {"2": 4, "3": 10, "4": 21, "5": 11, "6": 13, "7": 4}}
+== mtp_exact3 (mix)
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [240, 240], "first_divergence": null, "max_drift": 1.22542, "drafted": 291, "accepted": 178, "k_hist": {"1": 1, "2": 1, "3": 8, "4": 14, "5": 18, "6": 15, "7": 4}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [240, 240], "first_divergence": 82, "max_drift": 0.35108, "drafted": 321, "accepted": 103, "k_hist": {"1": 40, "2": 56, "3": 14, "4": 11, "5": 8, "6": 6, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [240, 240], "first_divergence": 218, "max_drift": 1.10981, "drafted": 310, "accepted": 179, "k_hist": {"1": 1, "2": 2, "3": 5, "4": 15, "5": 10, "6": 16, "7": 12}}
+== mtp_exact3 (head)
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [240, 240], "first_divergence": null, "max_drift": 1.29677, "drafted": 291, "accepted": 178, "k_hist": {"1": 1, "2": 1, "3": 8, "4": 14, "5": 18, "6": 15, "7": 4}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [240, 240], "first_divergence": 199, "max_drift": 1.44995, "drafted": 318, "accepted": 100, "k_hist": {"1": 43, "2": 61, "3": 9, "4": 11, "5": 9, "6": 5, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [240, 240], "first_divergence": 125, "max_drift": 1.19025, "drafted": 283, "accepted": 178, "k_hist": {"1": 1, "2": 3, "3": 8, "4": 20, "5": 11, "6": 16, "7": 3}}
+== exit load after 3.00 2.84 1.43

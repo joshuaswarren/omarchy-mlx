@@ -120,6 +120,33 @@ def test_mtp_generate_identical_to_greedy():
     assert toks == greedy
 
 
+def test_mtp_prefill_splits_the_prompt_where_generate_step_does(monkeypatch):
+    """With an automatic chunk size, MTP prefill takes generate_step's chunk schedule, so both caches carry the
+    same bits; the CPU backend picks 2048 either way, so the test forces a small automatic chunk."""
+    import importlib
+
+    from mlx_lm.models.inkling2.mtp import mtp_generate_step
+
+    gen = importlib.import_module("mlx_lm.generate")
+    monkeypatch.setattr(gen, "_omarchy_prefill_step", lambda requested, context, headroom: requested or 3)
+    model, args = _micro_model()
+    _attach_micro_mtp(model, args)
+    rows = []
+    forward = type(model).__call__
+
+    def counted(self, inputs, *a, **k):
+        rows.append(int(inputs.shape[1]))
+        return forward(self, inputs, *a, **k)
+
+    monkeypatch.setattr(type(model), "__call__", counted)
+    prompt = mx.array(PROMPT, dtype=mx.uint32)
+    next(gen.generate_step(prompt, model, max_tokens=1))
+    plain = [n for n in rows if n > 1]
+    rows.clear()
+    next(mtp_generate_step(prompt, model, max_tokens=1))
+    assert [n for n in rows if n > 1] == plain == [3, 3]
+
+
 def test_mtp_oracle_draft_accept_path():
     model, args = _micro_model()
     mtp = _attach_micro_mtp(model, args)
@@ -650,7 +677,7 @@ def test_mtp_draft_length_policy():
 
 def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
     """Default-on adaptive draft length changes the draft size, never the tokens;
-    MLX_OMARCHY_MTP_ADAPT=0 drafts the full gamma every round."""
+    MLX_OMARCHY_MTP_ADAPT=0 drafts the full cap (gamma, at most MAX_VERIFY_ROWS - 1) every round."""
     from mlx_lm.models.inkling2 import mtp as mtp_mod
 
     model, args = _micro_model()
@@ -669,12 +696,13 @@ def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
     toks, _ = _mtp_ids(model, MAX_TOKENS)
     assert toks == greedy
     adaptive_sizes = list(sizes)
-    # first round already drafts fewer than gamma with tokens to spare
-    assert adaptive_sizes[0] < mtp.gamma, adaptive_sizes
+    cap = min(mtp.gamma, mtp_mod.MAX_VERIFY_ROWS - 1)
+    # first round already drafts fewer than the cap with tokens to spare
+    assert adaptive_sizes[0] < cap, adaptive_sizes
 
     sizes.clear()
     monkeypatch.setenv("MLX_OMARCHY_MTP_ADAPT", "0")
     toks, _ = _mtp_ids(model, MAX_TOKENS)
     assert toks == greedy
-    # fixed gamma, shortened only by the tokens left at the end
-    assert sizes[0] == mtp.gamma and sizes == sorted(sizes, reverse=True), sizes
+    # the full cap, shortened only by the tokens left at the end
+    assert sizes[0] == cap and sizes == sorted(sizes, reverse=True), sizes
