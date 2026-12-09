@@ -16491,6 +16491,13 @@ bool dispatch_quantized_gemv_group(
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048;
             } else if (
                 encoder.device().hardware_capabilities().subgroup_size == 32u &&
+                rn4_caps.max_compute_work_group_invocations >= 512u &&
+                rn4_caps.max_compute_work_group_size[0] >= 512u &&
+                omarchy::qmm_resnorm_d4096_r4s16_t512_default_part()) {
+              resnorm_kernel =
+                  ComputeKernel::QmmVecQ4ResNormVec4BF16R4S16W2FastD4096T512;
+            } else if (
+                encoder.device().hardware_capabilities().subgroup_size == 32u &&
                 rn4_caps.max_compute_work_group_invocations >= 992u &&
                 rn4_caps.max_compute_work_group_size[0] >= 992u &&
                 omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part(

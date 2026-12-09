@@ -148,8 +148,8 @@ uint16_t bf16_store(float value) {
      defined(QMM_VEC_SWIGLU) || \
      defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS) || \
      defined(QMM_VEC_GREEDY) || \
-     ROWS_PER_SLOT != 2 || SLOTS_PER_GROUP < 8)
-#error "QMM_VEC_RESNORM builds on bf16/f16 subgroup Q4 word 2-row >=8-slot single weight"
+     (ROWS_PER_SLOT != 2 && ROWS_PER_SLOT != 4) || SLOTS_PER_GROUP < 8)
+#error "QMM_VEC_RESNORM builds on bf16/f16 subgroup Q4 word 2- or 4-row >=8-slot single weight"
 #endif
 #if defined(QMM_VEC_SWIGLU) && \
     (!defined(USE_BF16) || !defined(USE_SUBGROUP) || \
@@ -2869,6 +2869,25 @@ void main() {
       }
       sum0_u32.values[c2] =
           uint(STORE_VALUE(r0 + a0)) | (uint(STORE_VALUE(r1 + a1)) << 16u);
+    }
+#elif defined(QMM_RESNORM_PACK32) && (ROWS_PER_SLOT == 4)
+    // The same packed 2-bf16 store per row pair (columns c, c+1 and c+2, c+3).
+    for (uint p = 0u; p < 2u; ++p) {
+      uint col = column + 2u * p;
+      if (col + 1u < n) {
+        uint c2 = col >> 1u;
+        uint a01 = addend0_u32.values[c2];
+        float a0 = uintBitsToFloat((a01 & 0xFFFFu) << 16u);
+        float a1 = uintBitsToFloat(a01 & 0xFFFF0000u);
+        float r0 = ROUND_STORAGE(total[2u * p]);
+        float r1 = ROUND_STORAGE(total[2u * p + 1u]);
+        if ((params.flags & 0x1000000u) == 0u) {
+          output0_u32.values[c2] =
+              uint(STORE_VALUE(r0)) | (uint(STORE_VALUE(r1)) << 16u);
+        }
+        sum0_u32.values[c2] =
+            uint(STORE_VALUE(r0 + a0)) | (uint(STORE_VALUE(r1 + a1)) << 16u);
+      }
     }
 #else
     for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {

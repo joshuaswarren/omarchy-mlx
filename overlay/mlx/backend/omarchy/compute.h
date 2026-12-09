@@ -2486,6 +2486,11 @@ enum class ComputeKernel : uint16_t {
   ConvTranspose1dOlaF32,
   ConvTranspose1dOlaF16,
   ConvTranspose1dOlaBF16,
+  // 512-thread (16 subgroups x 4 rows, 64 cols/WG) D=4096 ResNormVec4 kernel
+  // with the 512-thread RMSNorm epilogue (QMM_RESNORM_D4096_512T): reads x once
+  // per four rows instead of two; per-row summation order is unchanged, so it
+  // is bit-identical to the 2-row kernels. Appended before Count.
+  QmmVecQ4ResNormVec4BF16R4S16W2FastD4096T512,
   Count,
 };
 

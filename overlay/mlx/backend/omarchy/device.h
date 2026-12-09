@@ -1233,6 +1233,17 @@ inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
   return (width + 61u) / 62u;
 }
 
+// 512-thread (16 subgroups x 4 rows, 64 cols/WG) D=4096 ResNormVec4 kernel
+// (QmmVecQ4ResNormVec4BF16R4S16W2FastD4096T512): four rows per slot read each x
+// quad once for four weight rows (half the x traffic of the 2-row kernels) and
+// keep the per-row summation order, so it is 0-ULP bit-identical. 64 WGs at
+// N=4096. Opt-in only until a matched ABBA wins: MLX_OMARCHY_RESNORM_D4096_R4S16=1.
+// Pure.
+inline bool qmm_resnorm_d4096_r4s16_t512_default_part() {
+  const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_R4S16");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 // G14C-gated 640-thread (20 subgroups, 40 cols/WG) upfront 8-load D=2560
 // ResNormVec kernel (QmmVecQ4ResNormBF16R2S20W2VecUpFast): yields 64 WGs
 // (halving x reads and ticket atomics vs R2S10 while preserving 1-wave 8-load
