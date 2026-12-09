@@ -95,11 +95,12 @@ class ExpertStore:
         for fc in {fc for fc, _ in missing}:  # open shards and parse headers before the threads share them
             stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
             self._tensor(stem), self._tensor(stem + "_scale")
-        if len(missing) > 1 and self._pool is None and self._io._ring is None:
+        io = getattr(self, "_io", None)  # a __new__-built store (the get_many bounds fixture) has no reader
+        if len(missing) > 1 and self._pool is None and (io is None or io._ring is None):
             self._pool = ThreadPoolExecutor(READERS)
         for i in range(0, len(missing), READ_BATCH):  # bound the numpy bytes in flight
             chunk = missing[i : i + READ_BATCH]
-            if self._io._ring is not None:
+            if io is not None and io._ring is not None:
                 wants = []
                 for k in chunk:
                     stem = f"layers.{layer}.feed_forward.{_PROJ[k[0]]}"
@@ -109,7 +110,7 @@ class ExpertStore:
                             (str(self.path / self.weight_map[name]),
                              offset + k[1] * int(np.prod(shape[1:])),
                              int(np.prod(shape[1:]))))
-                got = self._io.read_slices(wants)
+                got = io.read_slices(wants)
                 raw = {}
                 at = 0
                 for k in chunk:
@@ -147,7 +148,8 @@ class ExpertStore:
         if self._pool is not None:
             self._pool.shutdown()
             self._pool = None
-        self._io.close()
+        if getattr(self, "_io", None) is not None:
+            self._io.close()
         for fd in {f[0] for f in self._files.values()}:
             os.close(fd)
         self._files.clear()
