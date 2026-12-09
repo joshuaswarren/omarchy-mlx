@@ -9348,3 +9348,152 @@ TEST_CASE("radix sort values and wide integer sort/argsort match bitonic merge")
   unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
 }
 
+TEST_CASE("omarchy wide sort/argsort/partition handles narrow integer dtypes") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = default_stream(Device::gpu);
+  auto cpu = default_stream(Device::cpu);
+
+  auto make_inputs = [](int rows, int cols, Dtype dt) -> array {
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    Shape shape = rows == 1 ? Shape{cols} : Shape{rows, cols};
+    uint32_t s = 0x51a7c0deu ^ static_cast<uint32_t>(cols);
+    auto next_u32 = [&s]() {
+      s = s * 1664525u + 1013904223u;
+      return s;
+    };
+    if (dt == int8) {
+      std::vector<int8_t> v(total);
+      for (size_t i = 0; i < total; ++i) {
+        v[i] = static_cast<int8_t>(next_u32() >> 24);
+      }
+      if (total >= 4) {
+        v[0] = std::numeric_limits<int8_t>::max();
+        v[1] = std::numeric_limits<int8_t>::min();
+        v[2] = 0;
+        v[3] = -1;
+      }
+      return array(v.begin(), shape, int8);
+    }
+    if (dt == uint8) {
+      std::vector<uint8_t> v(total);
+      for (size_t i = 0; i < total; ++i) {
+        v[i] = static_cast<uint8_t>(next_u32() >> 24);
+      }
+      if (total >= 3) {
+        v[0] = std::numeric_limits<uint8_t>::max();
+        v[1] = 0;
+        v[2] = 128;
+      }
+      return array(v.begin(), shape, uint8);
+    }
+    if (dt == int16) {
+      std::vector<int16_t> v(total);
+      for (size_t i = 0; i < total; ++i) {
+        v[i] = static_cast<int16_t>(next_u32() >> 16);
+      }
+      if (total >= 4) {
+        v[0] = std::numeric_limits<int16_t>::max();
+        v[1] = std::numeric_limits<int16_t>::min();
+        v[2] = 0;
+        v[3] = -1;
+      }
+      return array(v.begin(), shape, int16);
+    }
+    std::vector<uint16_t> v(total);
+    for (size_t i = 0; i < total; ++i) {
+      v[i] = static_cast<uint16_t>(next_u32() >> 16);
+    }
+    if (total >= 3) {
+      v[0] = std::numeric_limits<uint16_t>::max();
+      v[1] = 0;
+      v[2] = 32768;
+    }
+    return array(v.begin(), shape, uint16);
+  };
+
+  for (Dtype dt : {int8, uint8, int16, uint16}) {
+    for (auto [rows, cols] :
+         std::vector<std::pair<int, int>>{{1, 1025}, {3, 2051}, {1, 16385}}) {
+      array in = make_inputs(rows, cols, dt);
+      in.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+
+      // Test both radix-enabled and bitonic-merge-forced paths.
+      for (const char* radix_env : {"1", "0"}) {
+        setenv("MLX_OMARCHY_RADIX_ARGSORT", radix_env, 1);
+
+        array gpu_s = sort(in, -1, stream);
+        array cpu_s = sort(in, -1, cpu);
+        array gpu_a = argsort(in, -1, stream);
+        array cpu_a = argsort(in, -1, cpu);
+        gpu_s.eval();
+        cpu_s.eval();
+        gpu_a.eval();
+        cpu_a.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+
+        REQUIRE_EQ(gpu_s.nbytes(), cpu_s.nbytes());
+        CHECK_EQ(
+            std::memcmp(gpu_s.data<void>(), cpu_s.data<void>(), gpu_s.nbytes()),
+            0);
+        REQUIRE_EQ(gpu_a.nbytes(), cpu_a.nbytes());
+        CHECK_EQ(
+            std::memcmp(gpu_a.data<void>(), cpu_a.data<void>(), gpu_a.nbytes()),
+            0);
+      }
+
+      // Partition / argpartition (kth in middle and near top-k).
+      const int kth = cols - 16;
+      array gpu_p = partition(in, kth, -1, stream);
+      array cpu_s = sort(in, -1, cpu);
+      array gpu_ps = sort(gpu_p, -1, cpu);
+      gpu_p.eval();
+      cpu_s.eval();
+      gpu_ps.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(
+          std::memcmp(gpu_ps.data<void>(), cpu_s.data<void>(), cpu_s.nbytes()),
+          0);
+
+      array gpu_ap = argpartition(in, kth, -1, stream);
+      array cpu_ap_gathered = take_along_axis(in, gpu_ap, -1, cpu);
+      array cpu_ap_sorted = sort(cpu_ap_gathered, -1, cpu);
+      gpu_ap.eval();
+      cpu_ap_sorted.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(
+          std::memcmp(
+              cpu_ap_sorted.data<void>(), cpu_s.data<void>(), cpu_s.nbytes()),
+          0);
+    }
+
+    // Unaligned slice offset (non-4-byte-aligned byte offset) and non-last axis.
+    array base = make_inputs(1, 1040, dt);
+    base.eval();
+    array sliced = slice(base, {3}, {1028}, stream);
+    array gpu_sl = sort(sliced, -1, stream);
+    array cpu_sl = sort(sliced, -1, cpu);
+    gpu_sl.eval();
+    cpu_sl.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(
+        std::memcmp(gpu_sl.data<void>(), cpu_sl.data<void>(), cpu_sl.nbytes()),
+        0);
+
+    array col_in = make_inputs(1025, 3, dt);
+    col_in.eval();
+    array gpu_ax0 = sort(col_in, 0, stream);
+    array cpu_ax0 = sort(col_in, 0, cpu);
+    gpu_ax0.eval();
+    cpu_ax0.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK_EQ(
+        std::memcmp(
+            gpu_ax0.data<void>(), cpu_ax0.data<void>(), cpu_ax0.nbytes()),
+        0);
+  }
+  unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
+}
+

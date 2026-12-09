@@ -107,6 +107,34 @@ class TestRadixArgSort(unittest.TestCase):
             self.assertTrue(np.isnan(sn[-1]))
             self.assertTrue(np.all(sn[:-2] <= sn[1:-1]))
 
+    def test_wide_narrow_int_sort_and_argsort(self):
+        rng = np.random.default_rng(2027)
+        cases = [
+            (mx.int8, np.int8, -128, 127),
+            (mx.uint8, np.uint8, 0, 255),
+            (mx.int16, np.int16, -32768, 32767),
+            (mx.uint16, np.uint16, 0, 65535),
+        ]
+        for mx_dt, np_dt, lo, hi in cases:
+            for shape in [(1025,), (3, 2051), (16385,)]:
+                arr = rng.integers(lo, hi + 1, size=shape, dtype=np_dt)
+                arr.reshape(-1)[0] = hi
+                arr.reshape(-1)[1] = lo
+                arr.reshape(-1)[2] = 0
+                arr.reshape(-1)[3] = lo
+                self._assert_exact_stable(arr, mx_dt)
+            # Non-4-byte-aligned sliced contiguous input
+            big = mx.array(rng.integers(lo, hi + 1, size=2500, dtype=np_dt), dtype=mx_dt)
+            for off in (1, 3, 17):
+                sliced = big[off : off + 1029]
+                got_s = mx.sort(sliced)
+                got_a = mx.argsort(sliced)
+                mx.eval(got_s, got_a)
+                sl_np = np.array(sliced)
+                ref_a = np.argsort(sl_np, kind="stable").astype(np.uint32)
+                np.testing.assert_array_equal(np.array(got_a), ref_a)
+                np.testing.assert_array_equal(np.array(got_s), sl_np[ref_a])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
