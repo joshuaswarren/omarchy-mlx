@@ -35,31 +35,31 @@ where rounds lose, keep plain decode's token ids, and keep most of the code gain
 
 `gate_speed.py`, 8 prompts x 256 greedy tokens, plain decode and MTP in each process after one warm pass of each.
 Legs A B B A: A is main's MTP (`mtp.py` sha256 `cadcda08...`), B is this branch's (`3d1bb6b1...`, the committed
-`mtp.py`), loaded through `PYTHONPATH` over the same venv. MTP ms/token, with that process's plain decode
-ms/token in parentheses:
+`mtp.py`), loaded through `PYTHONPATH` over the same venv. `gate-speed.sh` refuses to run when the two files are
+the same, and each leg's `gate_speed.py` refuses to measure unless it imported that leg's file (its `mtp module`
+line). MTP ms/token, with that process's plain decode ms/token in parentheses:
 
-| Prompt | run 1, A | run 2, B | run 3, B | run 4, A | B mean / A run 4 | B plain tokens |
+| Prompt | run 1, A | run 2, B | run 3, B | run 4, A | B / A | B plain tokens |
 |---|---|---|---|---|---|---|
-| code | 19.77 (22.86) | 19.79 (22.37) | 19.48 (22.28) | 18.70 (22.23) | 1.050 | 121, 121 |
-| chat | 30.36 (22.29) | 23.70 (22.29) | 23.86 (22.29) | 30.62 (22.21) | 0.777 | 188, 188 |
-| sql | 29.58 (24.31) | 23.43 (22.31) | 23.79 (22.38) | 26.39 (22.36) | 0.895 | 153, 145 |
-| story | 31.70 (23.83) | 23.63 (22.16) | 23.62 (22.20) | 28.39 (22.25) | 0.832 | 158, 158 |
-| facts | 28.67 (22.63) | 23.85 (22.11) | 23.88 (22.18) | 28.15 (22.15) | 0.848 | 200, 200 |
-| steps | 29.98 (22.25) | 24.33 (22.12) | 24.25 (22.18) | 29.95 (22.20) | 0.811 | 195, 195 |
-| french | 28.33 (22.22) | 23.67 (22.26) | 23.72 (22.27) | 28.28 (22.26) | 0.838 | 198, 198 |
-| compare | 28.01 (22.24) | 23.68 (22.17) | 24.16 (22.27) | 28.26 (22.21) | 0.846 | 209, 195 |
+| code | 18.67 (22.20) | 19.44 (22.25) | 19.54 (22.26) | 18.77 (22.23) | 1.041 | 121, 121 |
+| chat | 30.43 (22.27) | 22.79 (22.23) | 23.72 (22.32) | 30.50 (22.13) | 0.763 | 189, 188 |
+| sql | 26.23 (22.31) | 23.77 (22.37) | 23.70 (22.35) | 26.33 (22.33) | 0.903 | 153, 145 |
+| story | 28.36 (22.17) | 23.65 (22.18) | 23.73 (22.14) | 28.48 (22.22) | 0.833 | 158, 158 |
+| facts | 28.01 (22.12) | 23.92 (22.11) | 23.87 (22.17) | 28.45 (22.25) | 0.847 | 200, 200 |
+| steps | 29.97 (22.18) | 24.20 (22.18) | 24.18 (22.18) | 29.99 (22.28) | 0.807 | 195, 195 |
+| french | 28.30 (22.25) | 23.96 (22.27) | 23.85 (22.26) | 28.39 (22.25) | 0.843 | 206, 198 |
+| compare | 27.91 (22.21) | 23.67 (22.19) | 23.64 (22.28) | 28.30 (22.25) | 0.842 | 209, 209 |
 
-Every run of both legs emitted plain decode's token ids on every prompt (`first_divergence` null). Run 1 had a
-slow period: its plain decode on sql and story also ran at 24.3 and 23.8 ms/token, against 22.2-22.4 elsewhere.
-The sum of the 8 prompts' MTP ms/token is 186.4 with the gate and 218.8 for main in run 4 (0.852x), or 222.6 with
-run 1 in the mean (0.838x). Against the plain decode sum (178.1), MTP mode goes from 1.25x to 1.05x. On code the
-gate takes 0.88x of plain decode's time, against main's 0.84x (run 4) and 0.86x (run 1).
+B / A is the mean of the two B runs over the mean of the two A runs. Every run of both legs emitted plain decode's
+token ids on every prompt (`first_divergence` null). The sum of the 8 prompts' MTP ms/token is 185.8 with the gate
+and 218.5 for main (0.850x). Against the plain decode sum (177.8), MTP mode goes from 1.23x to 1.04x. On code the
+gate takes 0.88x of plain decode's time, against main's 0.84x.
 
 ## Rejected variant: end a run when its first round accepts no draft
 
-`missed-first-round/`: the same A B B A run with `missed-first-round/gate_mtp.py`, which ends a run at once when
-its untimed first round accepts no draft. Against the gate above, it took 1.5-4.5% less MTP time per token on six of
-the other seven prompts, 0.5% more on french, and 7.7% more on code (21.14 against 19.64 ms/token)
+`missed-first-round/`: an A B B A run with `missed-first-round/gate_mtp.py`, which ends a run at once when its
+untimed first round accepts no draft. Against the gate above, it took 8.5% more MTP time per token on code (21.14
+against 19.49 ms/token) and 0.3-5.0% less on six of the other seven prompts (0.7% more on chat)
 (`missed-first-round/summary.txt`). The offline replay over main's round trace (`round_trace.py`,
 `round-trace.log`, `gate_policy.py`, `gate-policy.txt`: rows `keep1` and `keep0` at `MIN2`) predicted no loss on
 code. The replay keeps each round's k from main's run, and the gate's k differs.
@@ -93,10 +93,10 @@ All variants emitted the same ids.
 
 - `gate-speed.sh`: the lab row; `gate_speed.py`: the speed probe (prints the `mlx_provenance.py` line through
   `provenance_gate.py` first); `gate_summary.py`: the per-prompt summary.
-- `final/`: the run in the table (`gate-speed.log`, one `runN-LEG.jsonl` per run, `summary.txt`). Its runtime
-  check tail failed before the guard existed; `rt-check.log` is the run after it.
-- `missed-first-round/`: the rejected variant's run, its `gate_mtp.py`, and its summary. That row ran
-  `gate-speed.sh` without the runtime check tail.
+- `final/`: the run in the table (`gate-speed.log`, one `runN-LEG.jsonl` per run, `summary.txt`).
+- `missed-first-round/`: the rejected variant's run, its `gate_mtp.py`, and its summary. That row ran an earlier
+  `gate-speed.sh` that printed both `mtp.py` hashes and each leg's module path but did not refuse on them; its
+  log shows `e50b9e89...` for B and `cadcda08...` for A.
 - `plain_loop.py`, `plain-loop.log`: the pipelining stall.
 - `round_trace.py`, `round-trace.log`, `gate_policy.py`, `gate-policy.txt`: main's per-round trace on code, chat
   and sql, and the offline policy replay.

@@ -4,9 +4,11 @@
 Per prompt: plain = generate_step (greedy) and mtp = mtp_generate_step, N tokens each, after one untimed warm pass
 of each. Prints one JSON line per prompt: ms/token of each, MTP rounds (draft calls), the tokens that came from
 rounds and from plain steps (a round's tokens are its accepted drafts plus the next non-draft yield), the
-draft-length histogram, and the first token where the ids differ.
+draft-length histogram, and the first token where the ids differ. Refuses to measure unless the imported mtp.py has
+the sha256 the caller expects for this leg.
 """
 import argparse
+import hashlib
 import json
 import time
 
@@ -38,8 +40,13 @@ PROMPTS = {
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--tokens", type=int, default=256)
+ap.add_argument("--expect-mtp-sha256", required=True, help="sha256 of the mtp.py this leg must import")
 a = ap.parse_args()
 N = a.tokens
+got = hashlib.sha256(open(mtpmod.__file__, "rb").read()).hexdigest()
+print(f"mtp module {mtpmod.__file__} sha256 {got}", flush=True)
+if got != a.expect_mtp_sha256:
+    raise SystemExit(f"refuse: imported mtp.py sha256 {got}, expected {a.expect_mtp_sha256}")
 
 model, tok = load(a.model)
 assert mtpmod.load_mtp(model, a.model) is not None
