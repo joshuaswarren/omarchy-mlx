@@ -225,7 +225,24 @@ uint16_t bf16_store(float value) {
 #define OUTGATE_XWORDS(x_base) input_x.values[(x_base) / 8u]
 #define OUTGATE_XQUAD(q_idx) input_x.values[q_idx]
 #endif
-#ifdef QMM_W2
+#ifdef QMM_W4_PAIR
+#if !defined(USE_SUBGROUP)
+#error "QMM_W4_PAIR pairs lanes via subgroupShuffleXor and needs USE_SUBGROUP"
+#endif
+#extension GL_KHR_shader_subgroup_shuffle : require
+// 16-byte paired-lane weight loads: even lanes read one uvec4 covering their
+// own pair plus the odd neighbor's pair; the odd lane receives the far half
+// via subgroupShuffleXor(, 1). Lane->pair ownership and the per-lane FMA
+// order are unchanged (bit-exact); weight load instructions halve. Requires
+// gl_SubgroupSize == 32 (the slot-subgroup pairing the Q4 bodies already
+// assume) and an even words_per_row so no quad spans two rows.
+#define WVEC_T uvec4
+#define WLOAD(W, I) (W.values[(I) >> 2u][(I) & 3u])
+#define WLOAD_PAIR(W, I, A, B) { \
+  uvec4 wq_ = W.values[(I) >> 2u]; \
+  uvec2 wv_ = ((I) & 2u) == 0u ? wq_.xy : wq_.zw; \
+  (A) = wv_.x; (B) = wv_.y; }
+#elif defined(QMM_W2)
 // uvec2 weight words: the fast tile's adjacent w/w+1 pair rides one load.
 #define WVEC_T uvec2
 #define WLOAD(W, I) (W.values[(I) >> 1u][(I) & 1u])
@@ -1584,6 +1601,49 @@ shared vec2 s_fp4_lut[256];
   } \
 }
 #else
+#ifdef QMM_W4_PAIR
+// W4_PAIR twin of the hoisted low-register body: one uvec4 weight load per
+// lane pair instead of one uvec2 per lane (subgroupShuffleXor hands the odd
+// lane its pair). Same lane->pair ownership, same per-lane FMA order and
+// subgroupAdd tree -> bit-identical. The fast tile additionally requires
+// words_per_row % 4 == 0 so no uvec4 spans two rows; otherwise the fallback
+// runs.
+#define Q4_ROWS(W, S, B) { \
+  uint row_base[ROWS_PER_SLOT]; \
+  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+    row_base[r] = min(column + r, n - 1u); \
+  } \
+  if (params.matrix_k % 64u == 0u && n % 8u == 0u && (w_base & 1u) == 0u && (words_per_row & 3u) == 0u) { \
+    uint pairs_per_row = words_per_row >> 1u; \
+    uint w_base_pair = w_base >> 1u; \
+    uint wp[ROWS_PER_SLOT]; \
+    uint sp[ROWS_PER_SLOT]; \
+    uint sb_delta = b_base - s_base; \
+    uint g0 = lane_in_slot >> 2u; \
+    bool even = (lane_in_slot & 1u) == 0u; \
+    for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+      wp[r] = w_base_pair + row_base[r] * pairs_per_row + lane_in_slot; \
+      sp[r] = s_base + row_base[r] * groups_per_row + g0; \
+    } \
+    uint xp = (x_row >> 3u) + (lane_in_slot << 1u); \
+    for (uint p_ = lane_in_slot; p_ < pairs_per_row; p_ += 32u) { \
+      precise float dot[ROWS_PER_SLOT]; \
+      precise float input_sum = 0.0; \
+      uvec2 wv[ROWS_PER_SLOT]; \
+      for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+        dot[r] = 0.0; \
+        uvec4 wq = uvec4(0u); \
+        if (even) wq = W.values[wp[r] >> 1u]; \
+        wv[r] = even ? wq.xy : subgroupShuffleXor(wq, 1u).zw; \
+        wp[r] += 32u; \
+      } \
+      Q4_ROWS_LOWREG_BODY(S, B) \
+    } \
+  } else { \
+    Q4_ROWS_W2_FALLBACK(W, S, B) \
+  } \
+}
+#else
 // Hoisted uvec2 fast-tile loop with low register footprint: replaces bp[] with
 // uniform sb_delta, splits xa/xb live ranges across the two halves of each
 // weight uvec2, and sinks L1-hot scale/bias loads after Q4_QUAD_ROWS so live
@@ -1620,6 +1680,7 @@ shared vec2 s_fp4_lut[256];
     Q4_ROWS_W2_FALLBACK(W, S, B) \
   } \
 }
+#endif
 #endif
 #else
 #define Q4_ROWS(W, S, B) { \

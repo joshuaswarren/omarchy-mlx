@@ -909,6 +909,25 @@ int main(int argc, char** argv) {
       std::cout << "ok: word R2S4W2 identical\n";
     }
   }
+  // DEC-06: the W4 twin (paired-lane 16B weight loads) must be bit-identical
+  // to the plain 2x8w2 word kernel, and the fast-only rewrite diverted to its
+  // W4 twin must stay bit-identical to the plain fast kernel.
+  {
+    std::string base = "/tmp/w7p-geom-base.bin";
+    std::string other = "/tmp/w7p-geom-w4p.bin";
+    setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+    int rc = run_child("single", base.c_str());
+    setenv("MLX_OMARCHY_QMM_W4_PAIR", "1", 1);
+    int rc2 = run_child("single", other.c_str());
+    unsetenv("MLX_OMARCHY_QMM_W4_PAIR");
+    unsetenv("MLX_OMARCHY_QMM_GEOM");
+    if (rc != 0 || rc2 != 0 || fnv(base) != fnv(other)) {
+      std::cout << "FAIL: W4Pair word differed from R2S8W2 (rc " << rc << "/" << rc2 << ")\n";
+      ++failures;
+    } else {
+      std::cout << "ok: W4Pair word identical to R2S8W2\n";
+    }
+  }
   // Upfront 8-load Multi R2S8W2Upfront must be bit-identical to 2x4.
   {
     std::string base = "/tmp/w7p-geom-base.bin";

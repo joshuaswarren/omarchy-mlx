@@ -2500,6 +2500,11 @@ enum class ComputeKernel : uint16_t {
   // MLX_OMARCHY_INT8_COOP_I8=3; appended before Count so earlier ids do
   // not move.
   Int8MatmulGemvI8Op,
+  // DEC-06 W4 twins of the R2S8W2 word kernels (paired-lane 16B weight loads
+  // via subgroupShuffleXor, bit-identical). Appended before Count so earlier
+  // profile kernel ids do not move; selected only by MLX_OMARCHY_QMM_W4_PAIR=1.
+  QmmVecQ4WordSubgroupBF16R2S8W2W4Pair,
+  QmmVecQ4WordSubgroupBF16R2S8W2FastW4Pair,
   Count,
 };
 

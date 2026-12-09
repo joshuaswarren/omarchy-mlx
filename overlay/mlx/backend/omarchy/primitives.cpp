@@ -215,7 +215,7 @@ const QmmGeometry& qmm_geometry() {
   static const QmmGeometry geometry = [] {
     using K = omarchy::ComputeKernel;
     auto make_2x8w2 = [] {
-      return QmmGeometry{
+      QmmGeometry g{
           16u,
           K::QmmVecQ4WordSubgroupBF16R2S8W2,
           K::QmmVecQ4MultiSubgroupBF16R2S8W2,
@@ -228,6 +228,13 @@ const QmmGeometry& qmm_geometry() {
           K::QmmVecQ4ResNormBF16R2S8W2,
           16u,
           K::QmmVecQ4OutgateResNormBF16R2S8W2};
+      // DEC-06 A/B arm: shapes that skip the fast-only rewrite run the plain
+      // word kernel; divert it to its W4 twin when the env asks.
+      const char* w4p_env = omarchy::env_str("MLX_OMARCHY_QMM_W4_PAIR");
+      if (w4p_env != nullptr && std::strcmp(w4p_env, "1") == 0) {
+        g.word = K::QmmVecQ4WordSubgroupBF16R2S8W2W4Pair;
+      }
+      return g;
     };
     const char* env = omarchy::env_str("MLX_OMARCHY_QMM_GEOM");
     const std::string v = env == nullptr ? std::string() : std::string(env);
@@ -13627,8 +13634,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
             omarchy::qmm_fast_only_default_part(
                 encoder.device().capabilities().device_name)) {
-          vec_kernel =
-              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
+          const char* w4p_env = omarchy::env_str("MLX_OMARCHY_QMM_W4_PAIR");
+          vec_kernel = (w4p_env != nullptr && std::strcmp(w4p_env, "1") == 0)
+              ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastW4Pair
+              : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
         }
         // Large-vocab non-greedy lm_head (batch==1, N>=65536): mirror
         // GreedyQuantizedArgmax's R2S16W2FastMidsbB1 (G13C / MLX_OMARCHY_LM_R2S16)
