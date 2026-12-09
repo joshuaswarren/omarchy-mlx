@@ -15,7 +15,7 @@
   "base": "omlx_chain_attn_partial",
   "entry": "custom_kernel_omlx_chain_attn_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float",
   "key": "73556e2e43955d6796621df09e56d4b0187b406055253281697b65685a980f9c",
-  "state": "unverified"
+  "state": "verified"
  },
  "omlx_gdn_norm_gate_eps1em06": {
   "base": "omlx_gdn_norm_gate_eps1em06",
@@ -147,7 +147,7 @@
   "base": "omlx_qwen4_gdn_verify_step_states",
   "entry": "custom_kernel_omlx_qwen4_gdn_verify_step_states__bfloat16_t_16_32_128_128_8192_4_bfloat16_t_bfloat16_t_bfloat16_t_bfloat16_ts_bfloat16_t_bfloat16_t_float_bfloat16_t_floats_bfloat16_t_bfloat16_t_float_float_bfloat16_t",
   "key": "138bfa0d2fcd75ed58b82275b039b0646367f29d2a17d57fa549ba93b1720685",
-  "state": "unverified"
+  "state": "verified"
  },
  "omlx_verify_attn_gqa_combine": {
   "base": "omlx_verify_attn_gqa_combine",
@@ -183,19 +183,19 @@
   "base": "qwen35_ragged_sdpa_1p",
   "entry": "custom_kernel_qwen35_ragged_sdpa_1p__bfloat16_t_256_256_16_2_8_bfloat16_t_bfloat16_t_bfloat16_t_int32_tc_floatc_int32_tc_bfloat16_t",
   "key": "668ace78f8fc55d5db1bac49911afcc678fbd8fcbba1c46fb38b5fcbb6e5ba9c",
-  "state": "unverified"
+  "state": "verified"
  },
  "qwen35_ragged_sdpa_2p1": {
   "base": "qwen35_ragged_sdpa_2p1",
   "entry": "custom_kernel_qwen35_ragged_sdpa_2p1__bfloat16_t_256_256_16_2_8_4_bfloat16_t_bfloat16_t_bfloat16_t_int32_tc_floatc_int32_tc_bfloat16_t_float_float",
   "key": "a28bb2af7b596934602e8051575da77c649c7b7aedda36a0725468a50eced7fe",
-  "state": "unverified"
+  "state": "verified"
  },
  "qwen35_ragged_sdpa_2p2": {
   "base": "qwen35_ragged_sdpa_2p2",
   "entry": "custom_kernel_qwen35_ragged_sdpa_2p2__bfloat16_t_256_4_bfloat16_t_float_float_bfloat16_t",
   "key": "c5d7abfc54fd7cc10901f576f8181868ecdaa820ab943c0abfe959c4538058cb",
-  "state": "unverified"
+  "state": "verified"
  },
  "qwen3_5_ragged_sdpa_1p_bf16_d256_v256": {
   "base": "qwen3_5_ragged_sdpa_1p_bf16_d256_v256",
