@@ -27,8 +27,9 @@ Reading the two columns honestly:
   prefill peak, not just the cache - `max_kv_size` (bounded KV) and
   chunked prefill are the levers if that peak matters.
 
-Reproduction: `/tmp/w73-m2-kv-rss.py <ctx>` on the host (boot
-dc6658a5-f4cb-4d03-8030-8d58b7bf899d); model copied from jwm1 for the
-R63 run.
+Reproduction: `harness/w73-m2-kv-rss.py <ctx>` on the host (boot
+dc6658a5-f4cb-4d03-8030-8d58b7bf899d); `harness/probe-2026-12-09.log`
+re-ran the 512-row probe under host load and reproduced kv_bytes
+exactly. Model copied from the lab's model store for the R63 run.
 
 Author-Model: zai/glm-5.3-flash

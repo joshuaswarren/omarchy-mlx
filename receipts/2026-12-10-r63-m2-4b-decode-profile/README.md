@@ -1,7 +1,10 @@
 # R63: M2 Max 4B decode profile — one token, kernel time shares (2026-12-10)
 
-Row: M2 Qwen3-4B 4-bit decode at 88% of macOS (108.65 tok/s vs 122.8,
-table rows 221/259 of the public README; the harness receipt is PR #1289).
+Row: M2 Qwen3-4B 4-bit decode at 88% of macOS **if** the macOS 122.8
+tok/s comparison holds — the cited public-README rows (221 = a 2B model,
+259 = Linux 4B) do not cover this 4B config, so 122.8 is an ASSUMPTION
+pending a matching macOS 4B run. The Linux side (108.65 tok/s) is
+verified by the PR #1289 harness receipt.
 Machine: 14-inch M2 Max (38-core GPU). This note decomposes ONE decode
 token and ranks where the 9.20 ms/token (108.65 tok/s) goes.
 
@@ -25,8 +28,8 @@ token and ranks where the 9.20 ms/token (108.65 tok/s) goes.
 ## Where one token's 9.20 ms goes (bandwidth model, weights read once)
 
 Token weight traffic: ~2.24 GB (all weights, 4-bit + scales), 2.24 GB /
-9.20 ms = 243 GB/s achieved. macOS 122.8 tok/s = 299 GB/s on the same
-traffic. Ranked shares:
+9.20 ms = 243 GB/s achieved. The assumed macOS 122.8 tok/s (8.14
+ms/token) would be ~275 GB/s on the same traffic. Ranked shares:
 
 | rank | kernel (per token) | weight bytes | share | ~ms |
 |---|---|---|---|---|
@@ -43,10 +46,11 @@ bandwidth-bound class of kernels (quantized GEMV).
 
 ## Biggest lever
 
-**The quantized-GEMV achieved bandwidth: 243 GB/s vs the 299 GB/s the
-identical traffic reaches on macOS.** Closing that 56 GB/s gap in the
-4-bit group-dequant GEMV shader is worth ~+14% end to end (108.65 ->
-~122.8, parity) and it is one kernel family — the MLP trio alone carries
+**The quantized-GEMV achieved bandwidth: 243 GB/s vs the ~275 GB/s the
+identical traffic would reach at the assumed macOS rate.** Closing that
+~32 GB/s gap in the
+4-bit group-dequant GEMV shader is worth ~+13% end to end (108.65 ->
+122.8, parity — all macOS-side numbers inherit the assumption above) and it is one kernel family — the MLP trio alone carries
 two thirds of the win. Concrete follow-ups, in order: (1) profile the
 GEMV shader's achieved bytes/s on the M2 (VK query timestamp or a
 torch-style large-GEMV calibration) to split shader inefficiency from
@@ -58,8 +62,12 @@ port the group-dequant inner loop to the coopmat path already shipped in
 
 ## Reproduction
 
-Model: `Qwen3-4B-4bit` (2.2 GB, copied from jwm1 to the M2 for this run;
-scripts `/tmp/w73-m2-decode-profile.py` and `/tmp/w73-m2-gemv-bench.py`
-on the M2). The full-traffic rate (108.65) is from PR #1289's committed
-receipt at Mesa `53ad9af196f5`; the measured host today runs the same
-serve stack (qwen38-server on this box was idle during the probes).
+Model: `Qwen3-4B-4bit` (2.2 GB, copied from the lab's model store to the
+M2 for this run). `harness/` carries the two probe scripts and
+`probe-2026-12-09.log`: `mlx_provenance.py` output (wheel
+`0.32.4.dev202612051235+05026f8`, libmlx RECORD sha256
+`2335b3c0`, match) plus a re-run under host load — 24.8 vs
+28.4 tok/s and per-layer ~10% slower, shares unchanged; the original
+quiet-host console output was not preserved. The full-traffic rate
+(108.65) is from PR #1289's committed receipt at Mesa `53ad9af196f5`;
+the serving stack on this box was verified idle during the probes.
