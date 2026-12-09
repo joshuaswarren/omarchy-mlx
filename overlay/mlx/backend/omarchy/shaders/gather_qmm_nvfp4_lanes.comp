@@ -163,26 +163,61 @@ void main() {
   uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
 
   float acc = 0.0;
-  for (uint h = lane_r; h < half_groups; h += kLanesPerRow) {
-    uvec2 ww = input_w.values[wp];
-    wp += kLanesPerRow;
-    uint sw_val = scales.values[sw];
-    sw += s_word_step;
-
-    float d;
-    {
+  if ((params.flags & 16u) != 0u) {
+    // Experiment: the next iteration's weight and scale words load before this
+    // iteration's math; the last iteration reloads its own words. Same math.
+    uint iters = lane_r < half_groups
+        ? (half_groups - lane_r + kLanesPerRow - 1u) / kLanesPerRow
+        : 0u;
+    uvec2 ww = iters > 0u ? input_w.values[wp] : uvec2(0u);
+    uint sw_val = iters > 0u ? scales.values[sw] : 0u;
+    for (uint it = 0u; it < iters; ++it) {
       uvec4 xb = input_x.values[xp + 1u];
-      UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
-      FP4_DOT8_INIT(ww.y, x0, x1, x2, x3, x4, x5, x6, x7, d)
-    }
-    {
       uvec4 xa = input_x.values[xp];
       xp += xp_step;
-      UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
-      float dr;
-      FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
-      uint sb = (sw_val >> s_shift) & 0xFFu;
-      acc = fma(fp8_decode_scaled(sb), dr, acc);
+      bool more = it + 1u < iters;
+      wp += more ? kLanesPerRow : 0u;
+      sw += more ? s_word_step : 0u;
+      uvec2 ww_n = input_w.values[wp];
+      uint sw_n = scales.values[sw];
+
+      float d;
+      {
+        UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+        FP4_DOT8_INIT(ww.y, x0, x1, x2, x3, x4, x5, x6, x7, d)
+      }
+      {
+        UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+        float dr;
+        FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
+        uint sb = (sw_val >> s_shift) & 0xFFu;
+        acc = fma(fp8_decode_scaled(sb), dr, acc);
+      }
+      ww = ww_n;
+      sw_val = sw_n;
+    }
+  } else {
+    for (uint h = lane_r; h < half_groups; h += kLanesPerRow) {
+      uvec2 ww = input_w.values[wp];
+      wp += kLanesPerRow;
+      uint sw_val = scales.values[sw];
+      sw += s_word_step;
+
+      float d;
+      {
+        uvec4 xb = input_x.values[xp + 1u];
+        UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+        FP4_DOT8_INIT(ww.y, x0, x1, x2, x3, x4, x5, x6, x7, d)
+      }
+      {
+        uvec4 xa = input_x.values[xp];
+        xp += xp_step;
+        UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+        float dr;
+        FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
+        uint sb = (sw_val >> s_shift) & 0xFFu;
+        acc = fma(fp8_decode_scaled(sb), dr, acc);
+      }
     }
   }
 

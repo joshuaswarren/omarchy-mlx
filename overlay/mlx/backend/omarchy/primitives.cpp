@@ -6061,6 +6061,10 @@ void dispatch_gather_qmm(
       const omarchy::ComputeKernel lanes_kernel = (fp4_lanes_mode == 8)
           ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16
           : omarchy::ComputeKernel::GatherQmmNvfp4L16S8BF16;
+      if (const char* pf = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_PREFETCH");
+          pf != nullptr && pf[0] == '1') {
+        params.flags |= 16u;
+      }
       const uint64_t l1_cols = (fp4_lanes_mode == 8) ? 32u : 16u;
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + l1_cols - 1u) / l1_cols;
@@ -18773,6 +18777,13 @@ bool dispatch_gather_qmm_fp_swiglu(
     }
     params.flags |= 4u;
     params.aux_size = static_cast<uint32_t>(gs_ptr->offset() / 4);
+  }
+  if ((kernel == ComputeKernel::GatherQmmNvfp4L8S8BF16 ||
+       kernel == ComputeKernel::GatherQmmNvfp4L16S8BF16)) {
+    if (const char* pf = env_str("MLX_OMARCHY_GATHER_NVFP4_PREFETCH");
+        pf != nullptr && pf[0] == '1') {
+      params.flags |= 16u;
+    }
   }
   params.alpha = gate_cap;
   params.beta = up_cap;
