@@ -28606,6 +28606,9 @@ void ScaledDotProductAttention::eval_gpu(
                   mask_arr != nullptr ? binding(*mask_arr) : binding(q),
                   sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
                   binding(*og->gate)};
+              if (decode_path_override("MLX_OMARCHY_SDPA_VLOADS") == 1) {
+                sp.flags |= 8u;
+              }
               encoder.dispatch_compute(
                   omarchy::ComputeKernel::
                       SdpaDecodeSingleMsOutgateBF16Hd128,
@@ -28666,6 +28669,9 @@ void ScaledDotProductAttention::eval_gpu(
               binding(out),
               mask_arr != nullptr ? binding(*mask_arr) : binding(q),
               sinks_arr != nullptr ? binding(*sinks_arr) : binding(q)};
+          if (decode_path_override("MLX_OMARCHY_SDPA_VLOADS") == 1) {
+            sp.flags |= 8u;
+          }
           encoder.dispatch_compute(
               omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128,
               sb,

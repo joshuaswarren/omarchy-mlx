@@ -215,14 +215,37 @@ void main() {
     uint k_end = min(nk, k_start + 32u);
     uint v_base4 = ((v_head_off + block * BK * params.in_strides[2]) >> 2u) + wlane;
     vec4 o_blk = vec4(0.0);
-    for (uint kk = k_start; kk < k_end; ++kk) {
-      uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
-      vec4 vv = vec4(
-          uintBitsToFloat(vw.x << 16u),
-          uintBitsToFloat(vw.x & 0xffff0000u),
-          uintBitsToFloat(vw.y << 16u),
-          uintBitsToFloat(vw.y & 0xffff0000u));
-      o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+    if ((params.flags & 8u) != 0u) {
+      // Experiment: blocks of 8 keys, every value load of a block first
+      // (clamped to this warp's last key), then the same fma order.
+      for (uint kk0 = k_start; kk0 < k_end; kk0 += 8u) {
+        uvec2 vws[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+          uint kk = min(kk0 + j, k_end - 1u);
+          vws[j] = value_data.values[v_base4 + kk * v_stride4];
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+          if (kk0 + j < k_end) {
+            uvec2 vw = vws[j];
+            vec4 vv = vec4(
+                uintBitsToFloat(vw.x << 16u),
+                uintBitsToFloat(vw.x & 0xffff0000u),
+                uintBitsToFloat(vw.y << 16u),
+                uintBitsToFloat(vw.y & 0xffff0000u));
+            o_blk = fma(vec4(s_p[kk0 + j]), vv, o_blk);
+          }
+        }
+      }
+    } else {
+      for (uint kk = k_start; kk < k_end; ++kk) {
+        uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
+        vec4 vv = vec4(
+            uintBitsToFloat(vw.x << 16u),
+            uintBitsToFloat(vw.x & 0xffff0000u),
+            uintBitsToFloat(vw.y << 16u),
+            uintBitsToFloat(vw.y & 0xffff0000u));
+        o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+      }
     }
 
     // Fold the 4 warp partials into this thread's dim, as pass 1 does.
