@@ -2210,3 +2210,149 @@ TEST_CASE("long-axis workgroup scans cover float cummin, cummax, and non-last ax
   CHECK(std::isfinite(g_adv.data<float>()[8 * 2]));
   CHECK(g_adv.data<float>()[8 * 2] == c_adv.data<float>()[8 * 2]);
 }
+
+TEST_CASE("long-axis workgroup scans cover integer cumprod and float logcumsumexp") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = default_stream(Device::gpu);
+  constexpr int n = 1300;
+
+  // int32 and uint32 cumprod (forward/reverse, inclusive/exclusive, wrapping
+  // modular arithmetic and non-last axis).
+  std::vector<int32_t> i32_vals(n);
+  std::vector<uint32_t> u32_vals(n);
+  for (int i = 0; i < n; ++i) {
+    int32_t v = ((i * 7 + 3) % 5) - 2;
+    if (v == 0 && (i % 97) != 41) {
+      v = 3;
+    }
+    i32_vals[i] = v;
+    u32_vals[i] = static_cast<uint32_t>((i * 11 + 1) % 7 + 1);
+  }
+  array ai32(i32_vals.data(), {n}, int32);
+  array au32(u32_vals.data(), {n}, uint32);
+  for (bool reverse : {false, true}) {
+    for (bool inclusive : {true, false}) {
+      array gi = cumprod(ai32, 0, reverse, inclusive, stream);
+      array ci = cumprod(ai32, 0, reverse, inclusive, Device::cpu);
+      array gu = cumprod(au32, 0, reverse, inclusive, stream);
+      array cu = cumprod(au32, 0, reverse, inclusive, Device::cpu);
+      eval({gi, ci, gu, cu});
+      for (int i = 0; i < n; ++i) {
+        CHECK(gi.data<int32_t>()[i] == ci.data<int32_t>()[i]);
+        CHECK(gu.data<uint32_t>()[i] == cu.data<uint32_t>()[i]);
+      }
+    }
+  }
+  // Non-last axis (axis 0 on [n, 3]) integer cumprod.
+  constexpr int cols = 3;
+  std::vector<int32_t> i32_2d(n * cols);
+  for (int i = 0; i < n * cols; ++i) {
+    i32_2d[i] = ((i % 7) - 3) | 1;
+  }
+  array ai32_2d(i32_2d.data(), {n, cols}, int32);
+  array gi2d = cumprod(ai32_2d, 0, false, true, stream);
+  array ci2d = cumprod(ai32_2d, 0, false, true, Device::cpu);
+  eval({gi2d, ci2d});
+  for (size_t i = 0; i < gi2d.size(); ++i) {
+    CHECK(gi2d.data<int32_t>()[i] == ci2d.data<int32_t>()[i]);
+  }
+
+  // float32, float16, bfloat16 logcumsumexp: forward/reverse, inclusive/
+  // exclusive, non-last axis, flipped non-contiguous view, and special values
+  // (-inf, +inf, NaN, FLT_MAX).
+  std::vector<float> f32_vals(n);
+  for (int i = 0; i < n; ++i) {
+    f32_vals[i] = -6.0f + static_cast<float>((i * 13) % 29) * 0.45f;
+  }
+  array af32(f32_vals.data(), {n}, float32);
+  for (bool reverse : {false, true}) {
+    for (bool inclusive : {true, false}) {
+      array g = logcumsumexp(af32, 0, reverse, inclusive, stream);
+      array c = logcumsumexp(af32, 0, reverse, inclusive, Device::cpu);
+      eval({g, c});
+      for (int i = 0; i < n; ++i) {
+        float gv = g.data<float>()[i];
+        float cv = c.data<float>()[i];
+        if (std::isinf(cv)) {
+          CHECK(gv == cv);
+        } else {
+          CHECK(std::abs(gv - cv) <= 1e-4f);
+        }
+      }
+    }
+  }
+
+  // float16 and bfloat16 logcumsumexp parity against float32-accumulated CPU
+  // reference (matching scan_general.comp's float32 accumulator contract).
+  for (Dtype dt : {float16, bfloat16}) {
+    array adt = astype(af32, dt, stream);
+    array adt_cpu = astype(af32, dt, Device::cpu);
+    array g = astype(logcumsumexp(adt, 0, false, true, stream), float32, stream);
+    array c = astype(
+        astype(
+            logcumsumexp(
+                astype(adt_cpu, float32, Device::cpu), 0, false, true, Device::cpu),
+            dt,
+            Device::cpu),
+        float32,
+        Device::cpu);
+    eval({g, c});
+    float tol = dt == float16 ? 2e-2f : 1e-1f;
+    for (int i = 0; i < n; ++i) {
+      CHECK(std::abs(g.data<float>()[i] - c.data<float>()[i]) <= tol);
+    }
+  }
+
+  // Non-last axis + flipped strided view for float32 logcumsumexp.
+  std::vector<float> f32_2d(n * cols);
+  for (int i = 0; i < n * cols; ++i) {
+    f32_2d[i] = -4.0f + static_cast<float>((i * 7) % 19) * 0.35f;
+  }
+  array af32_2d(f32_2d.data(), {n, cols}, float32);
+  array gf2d = logcumsumexp(af32_2d, 0, true, false, stream);
+  array cf2d = logcumsumexp(af32_2d, 0, true, false, Device::cpu);
+  array flipped = flip(af32_2d, 0, stream);
+  array gflip = logcumsumexp(flipped, 0, false, true, stream);
+  array cflip = logcumsumexp(flipped, 0, false, true, Device::cpu);
+  eval({gf2d, cf2d, gflip, cflip});
+  for (size_t i = 0; i < gf2d.size(); ++i) {
+    float gv = gf2d.data<float>()[i];
+    float cv = cf2d.data<float>()[i];
+    if (std::isinf(cv)) {
+      CHECK(gv == cv);
+    } else {
+      CHECK(std::abs(gv - cv) <= 1e-4f);
+    }
+    CHECK(std::abs(gflip.data<float>()[i] - cflip.data<float>()[i]) <= 1e-4f);
+  }
+
+  // Edge values: leading -inf, finite values, FLT_MAX (stays finite), +inf,
+  // and NaN poisoning all subsequent elements.
+  constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+  constexpr float pos_inf = std::numeric_limits<float>::infinity();
+  constexpr float qnan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float fmax = std::numeric_limits<float>::max();
+  std::vector<float> edge(1024, neg_inf);
+  edge[10] = -2.0f;
+  edge[300] = 3.0f;
+  edge[512] = fmax;
+  edge[700] = pos_inf;
+  edge[900] = qnan;
+  array aedge(edge.data(), {1024}, float32);
+  array gedge = logcumsumexp(aedge, 0, false, true, stream);
+  array cedge = logcumsumexp(aedge, 0, false, true, Device::cpu);
+  eval({gedge, cedge});
+  for (int i = 0; i < 1024; ++i) {
+    float gv = gedge.data<float>()[i];
+    float cv = cedge.data<float>()[i];
+    if (std::isnan(cv)) {
+      CHECK(std::isnan(gv));
+    } else if (std::isinf(cv)) {
+      CHECK(gv == cv);
+    } else {
+      CHECK(std::abs(gv - cv) <= 1e-4f);
+    }
+  }
+}

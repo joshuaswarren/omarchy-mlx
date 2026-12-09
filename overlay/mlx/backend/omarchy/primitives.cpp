@@ -19841,16 +19841,18 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     omarchy::unsupported("Scan row count", out);
   }
 
-  // Long-axis workgroup-per-row fast path for strictly associative ops:
-  // float Min/Max (exact earlier-NaN-wins ordering), int32/uint32
-  // Sum/Min/Max (exact modular arithmetic / ordering), and bool->int32 Sum.
-  // Non-last/strided float Sum stays on the serial scan_general.comp route so
-  // non-associative float32 tile sums cannot introduce finite-to-infinite
-  // overflows relative to serial accumulation.
+  // Long-axis workgroup-per-row fast path for associative / monotone ops:
+  // float Min/Max (exact earlier-NaN-wins ordering) and LogAddExp (monotone
+  // non-decreasing with max-shift stability, no cancellation or finite
+  // overflow), int32/uint32 Sum/Prod/Min/Max (exact modular arithmetic /
+  // ordering), and bool->int32 Sum. Non-last/strided float Sum and float Prod
+  // stay on serial scan_general.comp so non-associative tile combinations
+  // cannot introduce finite-to-infinite overflows relative to serial order.
   std::optional<omarchy::ComputeKernel> rows_kernel;
   if (axis_length >= 1024) {
     if (scan_float &&
-        (reduce_type == Scan::Min || reduce_type == Scan::Max)) {
+        (reduce_type == Scan::Min || reduce_type == Scan::Max ||
+         reduce_type == Scan::LogAddExp)) {
       rows_kernel = select_float_kernel(
           out.dtype(),
           omarchy::ComputeKernel::ScanRowsMinMaxF32,
@@ -19858,8 +19860,8 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
           omarchy::ComputeKernel::ScanRowsMinMaxBF16);
     } else if (
         (input.dtype() == int32 || input.dtype() == uint32) &&
-        (reduce_type == Scan::Sum || reduce_type == Scan::Min ||
-         reduce_type == Scan::Max)) {
+        (reduce_type == Scan::Sum || reduce_type == Scan::Prod ||
+         reduce_type == Scan::Min || reduce_type == Scan::Max)) {
       rows_kernel = input.dtype() == int32
           ? omarchy::ComputeKernel::ScanRowsI32
           : omarchy::ComputeKernel::ScanRowsU32;

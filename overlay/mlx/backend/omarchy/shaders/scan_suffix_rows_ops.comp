@@ -1,14 +1,14 @@
-// Workgroup-per-row long-axis scan for int32/uint32 (Sum/Min/Max),
-// bool->int32 (Sum), and float32/float16/bfloat16 (Min/Max).
+// Workgroup-per-row long-axis scan for int32/uint32 (Sum/Prod/Min/Max),
+// bool->int32 (Sum), and float32/float16/bfloat16 (Min/Max/LogAddExp).
 // One 256-lane workgroup owns one row: each lane reduces its contiguous
 // tile [t0, t1), a Hillis-Steele pass over shared memory turns the 256 tile
 // values into inclusive prefixes (forward) or suffixes (reverse), and each
 // lane re-walks its tile emitting the scan with its exclusive carry.
 //
 // Push-constant contract matches scan_suffix_rows.comp with aux_size carrying
-// the scan op selector (0 = Sum, 2 = Min, 3 = Max), operation carrying
-// inclusivity (0 = inclusive, 1 = exclusive), and flags bit 0 carrying
-// direction (0 = forward, 1 = reverse).
+// the scan op selector (0 = Sum, 1 = Prod, 2 = Min, 3 = Max, 4 = LogAddExp),
+// operation carrying inclusivity (0 = inclusive, 1 = exclusive), and flags bit 0
+// carrying direction (0 = forward, 1 = reverse).
 #version 460
 
 #ifdef USE_FP16
@@ -115,14 +115,30 @@ ACC_TYPE load_elem(uint addr) {
 #endif
 }
 
+#ifdef FLOAT_ACC
+// Natural log of 1 + x through the Goldberg correction, matching
+// scan_general.comp (GLSL has no log1p builtin).
+float log1p_impl(float x) {
+  float u = 1.0f + x;
+  if (u == 1.0f) {
+    return x;
+  }
+  return log(u) * (x / (u - 1.0f));
+}
+#endif
+
 ACC_TYPE identity_value(uint op) {
 #ifdef USE_BOOL_SUM
   return 0;
 #elif defined(FLOAT_ACC)
+  // Min starts at +inf; Max and LogAddExp both start at -inf.
   return op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
 #else
   if (op == 0u) {
     return ACC_TYPE(0);
+  }
+  if (op == 1u) {
+    return ACC_TYPE(1);
   }
   return op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
 #endif
@@ -132,6 +148,20 @@ ACC_TYPE combine_op(ACC_TYPE acc, ACC_TYPE next, uint op) {
 #ifdef USE_BOOL_SUM
   return acc + next;
 #elif defined(FLOAT_ACC)
+  if (op == 4u) {
+    // Matches scan_general.comp LogAddExp: NaN wins first, and infinities
+    // short-circuit to the maximum (so -inf + -inf stays -inf).
+    const float QUIET_NAN = uintBitsToFloat(0x7fc00000u);
+    if (isnan(acc) || isnan(next)) {
+      return QUIET_NAN;
+    }
+    ACC_TYPE maxv = max(acc, next);
+    ACC_TYPE minv = min(acc, next);
+    if (minv == MIN_SENTINEL || maxv == MAX_SENTINEL) {
+      return maxv;
+    }
+    return maxv + log1p_impl(exp(minv - maxv));
+  }
   // Exact NaN propagation matching scan_general.comp: earlier NaN wins.
   if (isnan(acc)) {
     return acc;
@@ -143,6 +173,9 @@ ACC_TYPE combine_op(ACC_TYPE acc, ACC_TYPE next, uint op) {
 #else
   if (op == 0u) {
     return acc + next;
+  }
+  if (op == 1u) {
+    return acc * next;
   }
   return op == 2u ? (acc < next ? acc : next) : (acc > next ? acc : next);
 #endif
