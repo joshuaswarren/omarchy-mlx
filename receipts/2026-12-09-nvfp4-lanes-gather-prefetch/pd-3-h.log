@@ -1,0 +1,44 @@
+provenance: mlx-omarchy 0.32.4.dev202612092034+a558b8d mx=0.32.4.dev202612092034+a558b8d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:2368f54714ebd73b
+{"mlx": "0.32.4.dev202612092034+a558b8d", "mlx_lm": "<work>/cra/venv-ph/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}}, "tokens": 64, "warm": 8, "rounds": 3, "prompts": ["chat", "code", "eng"]}
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 20.335, "digest": "5b7cd87b36ab6458"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 20.237, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 20.246, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 20.238, "digest": "5b7cd87b36ab6458"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 20.242, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 20.321, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 20.227, "digest": "5b7cd87b36ab6458"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 20.22, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 20.217, "digest": "562158fd0c94d9c1"}
+prompt | arm | median ms/token | B/A | tokens match arm A
+chat | A | 20.238 | 1.0000 | True
+code | A | 20.237 | 1.0000 | True
+eng | A | 20.246 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+  kernel 735: 121.00 per token
+  kernel 1066: 96.00 per token
+  kernel 1075: 96.00 per token
+  kernel 1077: 96.00 per token
+  kernel 1060: 96.00 per token
+  kernel 1100: 88.00 per token
+  kernel 1058: 72.00 per token
+  kernel 1068: 48.00 per token
+  kernel 1070: 48.00 per token
+  kernel 798: 48.00 per token
+  kernel 970: 48.00 per token
+  kernel 1059: 48.00 per token
+  kernel 1182: 48.00 per token
+  kernel 881: 48.00 per token
+  kernel 971: 48.00 per token
+  kernel 1244: 40.00 per token
+  kernel 883: 16.00 per token
+  kernel 1067: 8.00 per token
+  kernel 1042: 8.00 per token
+  kernel 9: 7.00 per token
+  kernel 997: 6.00 per token
+  kernel 235: 2.00 per token
+  kernel 727: 2.00 per token
+  kernel 724: 1.00 per token
+  kernel 0: 1.00 per token
+  kernel 631: 1.00 per token
+  kernel 634: 1.00 per token
+decode exit 0

@@ -1,0 +1,10 @@
+disk avail 20 GiB
+source cdb585e5f73bb1dacbe165ef7dba2af91d245a26 experiment: nvfp4 lanes gather loads the next weight and scale words first
+e75994dbe0cbf9fd3dea52eecb4e2b5ece5eadcba945630c27c805067551547a  <work>/pf-wheels/mlx-0.32.4.dev202612092012+cdb585e-py3-none-any.whl
+5e031be60d55ee33eb05f2c64ececace780ebeff74760cab8ebb42af30cacfb8  <work>/pf-wheels/mlx_omarchy-0.32.4.dev202612092012+cdb585e-cp314-cp314-linux_aarch64.whl
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-p/lib/python3.14/site-packages/mlx_lm/server.py
+7.6G	<work>/cra
+/dev/nvme0n1p6    483349 461836     18944  97% /
+== build done
