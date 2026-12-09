@@ -300,6 +300,49 @@ TEST_CASE("conv_transpose1d gemm decomposition matches cpu reference") {
   }
 }
 
+TEST_CASE("conv_transpose1d single-gemm ola keeps strided inputs correct") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  // The OLA route reads x and w as dense row-major, so a strided view of a
+  // larger buffer must either pass the row_contiguous gate or fall back to
+  // the direct route; either way the result must match the CPU reference.
+  // Before the row-contiguity gate (issue in PR 1947 review) the route read
+  // the whole backing buffer flat and returned wrong values.
+  std::mt19937 rng(1947);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const int L_buf = 48, ci = 8, co = 12, k = 4, stride = 2, pad = 1;
+  const int L = 16;
+  std::vector<float> xd(L_buf * ci);
+  std::vector<float> wd(co * k * ci);
+  for (auto& v : xd) v = dist(rng);
+  for (auto& v : wd) v = 0.1f * dist(rng);
+  array x_buf(xd.begin(), Shape{L_buf, ci}, float32);
+  array w(wd.begin(), Shape{co, k, ci}, float32);
+  // Offsets keep the view non-row-contiguous for its own shape but readable
+  // via checked_item_offset.
+  for (int off : {4, 12}) {
+    array x_view = slice(x_buf, {off, 0}, {off + L, ci}, Stream(gpu));
+    array got = conv_transpose1d(
+        x_view, w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
+        /*groups=*/1, Stream(gpu));
+    array x_dense = slice(x_buf, {off, 0}, {off + L, ci}, Stream(cpu));
+    array want = conv_transpose1d(
+        x_dense, w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
+        /*groups=*/1, Stream(cpu));
+    auto got_v = flat(got, Stream(gpu));
+    auto want_v = flat(want, Stream(cpu));
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size(); ++i) {
+      max_err = std::max(max_err, static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(max_err < 1e-3, "strided-view conv_transpose1d max_err ", max_err, " at offset ", off);
+  }
+}
+
 TEST_CASE("conv_transpose1d single-gemm ola covers f16 bf16 batch and edge cases") {
   if (!compute_available()) {
     return;

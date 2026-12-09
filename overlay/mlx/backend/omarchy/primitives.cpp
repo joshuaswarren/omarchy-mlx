@@ -8384,7 +8384,12 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
       axis_or_one(input_dilation_, 0) > 1u &&
       kern_ext[0] >= 2 && in_ext[0] > 0 &&
       in_channels > 0 && out_channels > 0 &&
-      padding_lo_[0] >= 0) {
+      padding_lo_[0] >= 0 &&
+      // The GEMM packs x and w as dense row-major (Strides{ci, 1} and
+      // {1, ci}) and cast_to_f32 reads flat elements, so strided or
+      // broadcast views must fall back to the direct/im2col routes, same
+      // gate as the dw2d route below.
+      x.flags().row_contiguous && w.flags().row_contiguous) {
     const int L_in = in_ext[0];
     const int L_out = out.shape(1);
     const int k = kern_ext[0];
