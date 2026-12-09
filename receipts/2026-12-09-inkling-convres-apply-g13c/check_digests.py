@@ -1,26 +1,61 @@
 #!/usr/bin/env python3
-"""Fail unless every decode_steady.py run in the given logs emitted one token digest per prompt.
+"""Fail unless every decode_steady.py run in the given logs is complete, succeeded and kept the token ids.
 
-A run starts at the harness's JSON header line ({"mlx": ...}). Within a run, every round of every arm must
-produce the same digest for a prompt; arms named with --allow may differ (an arm expected to change tokens).
+A run starts at the harness's JSON header line ({"mlx": ...}) and ends at the runner's "decode exit N" line. Each
+log must hold at least one run. Each run must exit 0 and hold exactly one row for every arm in its header, every
+scored round 1..rounds and every prompt, and every round of every arm must produce the same digest for a prompt.
+Arms named with --allow may change tokens (an arm expected to emit other tokens than arm A).
 """
 import argparse
 import json
+import re
 import sys
+
+EXIT = re.compile(r"^decode exit (\d+)$")
 
 
 def runs(path):
     out = []
     with open(path, encoding="utf-8") as f:
         for line in f:
+            line = line.rstrip("\n")
+            m = EXIT.match(line)
+            if m and out and out[-1]["exit"] is None:
+                out[-1]["exit"] = int(m.group(1))
             if not line.startswith("{"):
                 continue
             row = json.loads(line)
             if "arms" in row:
-                out.append({"header": row, "rows": []})
+                out.append({"header": row, "rows": [], "exit": None})
             elif "round" in row and out:
                 out[-1]["rows"].append(row)
     return out
+
+
+def check(run, allow):
+    arms = sorted(run["header"]["arms"])
+    rounds = range(1, int(run["header"]["rounds"]) + 1)
+    prompts = sorted({row["prompt"] for row in run["rows"]})
+    cells = {}
+    for row in run["rows"]:
+        key = (row["arm"], row["round"], row["prompt"])
+        cells[key] = cells.get(key, 0) + 1
+    want = {(a, r, p) for a in arms for r in rounds for p in prompts}
+    problems = []
+    if run["exit"] != 0:
+        problems.append(f"decode exit {run['exit']}")
+    if not prompts:
+        problems.append("no rows")
+    if set(cells) != want or any(n != 1 for n in cells.values()):
+        problems.append(f"{len(cells)} of {len(want)} arm/round/prompt cells, duplicates "
+                        f"{sum(n - 1 for n in cells.values())}")
+    digests = {}
+    for row in run["rows"]:
+        if row["arm"] not in allow:
+            digests.setdefault(row["prompt"], set()).add(row["digest"])
+    if any(len(d) != 1 for d in digests.values()):
+        problems.append("token digests differ: " + ", ".join(f"{p}: {len(d)}" for p, d in sorted(digests.items())))
+    return arms, len(rounds), prompts, problems
 
 
 def main():
@@ -30,17 +65,15 @@ def main():
     args = ap.parse_args()
     bad = 0
     for path in args.logs:
-        for i, run in enumerate(runs(path)):
-            digests = {}
-            for row in run["rows"]:
-                if row["arm"] not in args.allow:
-                    digests.setdefault(row["prompt"], set()).add(row["digest"])
-            ok = bool(run["rows"]) and all(len(d) == 1 for d in digests.values())
-            bad += not ok
-            arms = ",".join(sorted(run["header"]["arms"]))
-            print(f"{path} run {i}: arms {arms}, {len(run['rows'])} rows, "
-                  f"digests per prompt {{{', '.join(f'{p}: {len(d)}' for p, d in sorted(digests.items()))}}} "
-                  f"{'OK' if ok else 'MISMATCH'}")
+        found = runs(path)
+        if not found:
+            print(f"{path}: no decode run")
+            bad += 1
+        for i, run in enumerate(found):
+            arms, rounds, prompts, problems = check(run, set(args.allow))
+            bad += bool(problems)
+            print(f"{path} run {i}: arms {','.join(arms)}, {rounds} rounds, prompts {','.join(prompts)}, "
+                  f"{len(run['rows'])} rows: {'; '.join(problems) if problems else 'OK'}")
     return 1 if bad else 0
 
 

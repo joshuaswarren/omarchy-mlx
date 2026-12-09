@@ -36,11 +36,15 @@ if ! printf '%s\n' "$out" | grep -q '"verified": "match"' || ! printf '%s\n' "$o
   exit 1
 fi
 for icd in /usr/share/vulkan/icd.d/asahi_icd.aarch64.json /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json; do
+  log=$B/decode-$(basename "$icd" .json).log
   echo "== decode icd $icd load $(cut -d' ' -f1-3 /proc/loadavg)"
   VK_ICD_FILENAMES=$icd timeout 1200 "$V/bin/python" -u decode_steady.py --rounds 5 --tokens 64 --warm 8 --trace \
     --ab MLX_OMARCHY_INKLING_CONVRES_FUSED=1 --provenance "$WORK/mlx_provenance.py" 2>&1 \
-    | grep -vE '^\[notice\]|^\[transformers\]'
-  echo "decode exit ${PIPESTATUS[0]}"
+    | grep -vE '^\[notice\]|^\[transformers\]' | tee "$log"
+  rc=${PIPESTATUS[0]}
+  echo "decode exit $rc" | tee -a "$log"
+  [ "$rc" -eq 0 ] || exit 1
 done
+python3 check_digests.py "$B"/decode-*.log || exit 1
 echo "$HEAD_SHA" > "$B/test-a.done"
 echo "== done load $(cut -d' ' -f1-3 /proc/loadavg)"

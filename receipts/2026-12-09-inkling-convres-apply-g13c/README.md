@@ -89,11 +89,16 @@ dispatches: 1090 dispatches per token, 1.019-1.025 of the default's time on both
   combine-fold arm.
 - `decode_steady.py`: the decode harness (sha256 `039ff6c0...`). It prints whether each arm's tokens match arm A
   and exits 0 either way.
-- `check_digests.py`: exits 1 unless every run in the given logs emitted one token digest per prompt across all
-  arms and rounds (`--allow ARM` exempts an arm that is expected to change tokens).
-  `python3 check_digests.py cra-test.log rec-test.log fold-ab.log` prints OK for all five runs and exits 0.
+- `check_digests.py`: exits 1 unless each given log holds at least one decode run, and every run exited 0, holds
+  exactly one row for every arm, scored round and prompt, and emitted one token digest per prompt across all arms
+  and rounds (`--allow ARM` exempts an arm that is expected to change tokens).
+  `python3 check_digests.py cra-test.log rec-test.log fold-ab.log` prints OK for all five runs and exits 0. It
+  exits 1 on `/dev/null`, on a two-arm, five-round header with one row, on a run without a `decode exit` line or
+  with `decode exit 1`, on a duplicated row, and on a run where an arm changed the tokens.
 
-The runners read the work directory from `WORK`; the logs show it as `<work>`.
+The runners read the work directory from `WORK`; the logs show it as `<work>`. `cra-test.sh` as committed also
+stops on a failed decode and runs `check_digests.py` on both decode logs before it writes its completion marker;
+the run that produced `cra-test.log` did not have these two gates, and its decodes and its log pass both.
 
 Driver files:
 
