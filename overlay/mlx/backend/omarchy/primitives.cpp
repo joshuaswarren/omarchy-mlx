@@ -3001,6 +3001,36 @@ void dispatch_sort_wide(
     int kth,
     omarchy::CommandEncoder& encoder,
     const Stream& s) {
+  if (out.size() == 0) {
+    out.set_data(allocate_omarchy(0));
+    return;
+  }
+  // Narrow integers (int8/uint8/int16/uint16) have no dedicated wide-row
+  // radix or bitonic merge shaders. Previously they fell through to the
+  // float32 fallback in the bitonic merge block below, dispatching 4-byte
+  // SortF32/SortMergeF32 over 1- or 2-byte storage (silent data corruption
+  // and 2x-4x out-of-bounds GPU reads/writes). Widen losslessly to signed
+  // int32 or unsigned uint32 (strictly order-preserving, well below the
+  // 32-bit bitonic pad sentinels) so both the 32-bit radix and bitonic
+  // paths execute safely and stably, then narrow back for value sorts.
+  if (src.dtype() == int8 || src.dtype() == uint8 ||
+      src.dtype() == int16 || src.dtype() == uint16) {
+    const Dtype wide_dtype =
+        (src.dtype() == int8 || src.dtype() == int16) ? int32 : uint32;
+    array widened(src.shape(), wide_dtype, nullptr, {});
+    copy_gpu(src, widened, CopyType::Vector, s);
+    encoder.add_temporary(widened);
+    if (argsort) {
+      dispatch_sort_wide(name, widened, out, /*argsort=*/true, kth, encoder, s);
+    } else {
+      array wide_out(out.shape(), wide_dtype, nullptr, {});
+      dispatch_sort_wide(
+          name, widened, wide_out, /*argsort=*/false, kth, encoder, s);
+      encoder.add_temporary(wide_out);
+      copy_gpu(wide_out, out, CopyType::Vector, s);
+    }
+    return;
+  }
   size_t row_length = src.shape(-1);
   size_t rows = src.size() / row_length;
   // Attn128: value Partition with a small k on long rows is a selection,
@@ -3375,7 +3405,9 @@ void dispatch_sort_wide(
     value_kernel = omarchy::ComputeKernel::SortC64;
     arg_kernel = omarchy::ComputeKernel::ArgSortC64;
     merge_kernel = omarchy::ComputeKernel::ArgSortMergeC64;
-  } else {
+  } else if (
+      src.dtype() == float32 || src.dtype() == float16 ||
+      src.dtype() == bfloat16) {
     value_kernel = select_float_kernel(
         src.dtype(),
         omarchy::ComputeKernel::SortF32,
@@ -3397,6 +3429,8 @@ void dispatch_sort_wide(
               omarchy::ComputeKernel::SortMergeF32,
               omarchy::ComputeKernel::SortMergeF16,
               omarchy::ComputeKernel::SortMergeBF16);
+  } else {
+    omarchy::unsupported(name + " wide dtype", out);
   }
 
   // The chunk stage reads the source copy and writes the sorted keys
