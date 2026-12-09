@@ -1,11 +1,25 @@
 50117f9f4bdfadfa9ea2aa865f2cd6d082d72127700eb669ee4521b0b50848ad  tests/test_wave8b_mg_router_batch8.py
 dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  scripts/mlx_provenance.py
+eb126b71ad8c49484679d424ca0166862afae87892b68b3fdb6477a6aa158d31  <work>/w8b/receipts/2026-12-09-wave8b-batch-vs-n1/mg_trace.py
+59b21427ead0f4ac071a71e569f313fdfc2e7c556fb8b4dea5a61d76a72b8fd1  overlay/mlx/backend/omarchy/compute.h
 kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
 == as written
 test_shaders_and_wiring_present (__main__.Wave8BMgRouterBatch8ContractTests.test_shaders_and_wiring_present) ... ok
 
 ----------------------------------------------------------------------
-Ran 1 test in 0.004s
+Ran 1 test in 0.002s
 
 OK
 provenance: mlx-omarchy 0.32.4.dev202612092129+6ae77c7 mx=0.32.4.dev202612092129+6ae77c7 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:825002be527d9381
@@ -22,5 +36,33 @@ AssertionError: a batch differs from its N == 1 calls:
   post_N6_2304: 2477 of 13824 values differ (shapes (1, 6, 2304) (1, 6, 2304))
   post_N8_2304: 2893 of 18432 values differ (shapes (1, 8, 2304) (1, 8, 2304))
 exit 1
+== dispatch trace (batch call, then the first token's N == 1 call)
+post_N2_2304:batch: InklingMessageGatePostBatch4R64Vec2Sg32F32 x1
+post_N2_2304:single: InklingMessageGatePostR64Vec2Sg32F32 x1
+post_N5_2304:batch: InklingMessageGatePostBatch4R64Vec2Sg32F32 x1
+post_N5_2304:single: InklingMessageGatePostR64Vec2Sg32F32 x1
+post_N6_2304:batch: InklingMessageGatePostBatch4R64Vec2Sg32F32 x1
+post_N6_2304:single: InklingMessageGatePostR64Vec2Sg32F32 x1
+post_N7_unaligned:batch: InklingMessageGatePostBatchSg32F32 x1
+post_N7_unaligned:single: InklingMessageGatePostSg32F32 x1
+post_N8_2304:batch: InklingMessageGatePostBatch4R64Vec2Sg32F32 x1
+post_N8_2304:single: InklingMessageGatePostR64Vec2Sg32F32 x1
+pre_N2_2304:batch: InklingMessageGatePreDownR2Vec4Sg32BF16 x1
+pre_N2_2304:single: InklingMessageGatePreDownR2Vec4Sg32BF16 x1
+pre_N5_2304:batch: InklingMessageGatePreDownR2Vec4Sg32BF16 x1
+pre_N5_2304:single: InklingMessageGatePreDownR2Vec4Sg32BF16 x1
+pre_N7_unaligned:batch: InklingMessageGatePreDownBatchSg32BF16 x1
+pre_N7_unaligned:single: InklingMessageGatePreDownBF16 x1
+pre_N8_2304:batch: InklingMessageGatePreDownR2Vec4Sg32BF16 x1
+pre_N8_2304:single: InklingMessageGatePreDownR2Vec4Sg32BF16 x1
+rtr_N2_128:batch: InklingMoeRouterTopKSg32F32 x1, InklingMoeRouterScoresBatch4Vec4Sg32F32 x1
+rtr_N2_128:single: InklingMoeRouterFusedVec4Sg32F32 x1
+rtr_N5_128:batch: InklingMoeRouterTopKSg32F32 x1, InklingMoeRouterScoresBatch8Vec4Sg32F32 x1
+rtr_N5_128:single: InklingMoeRouterFusedVec4Sg32F32 x1
+rtr_N7_unaligned:batch: InklingMoeRouterSg32F32 x1
+rtr_N7_unaligned:single: InklingMoeRouterSg32F32 x1
+rtr_N8_128:batch: InklingMoeRouterTopKSg32F32 x1, InklingMoeRouterScoresBatch8Vec4Sg32F32 x1
+rtr_N8_128:single: InklingMoeRouterFusedVec4Sg32F32 x1
+exit 0
 == reopen
 reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
