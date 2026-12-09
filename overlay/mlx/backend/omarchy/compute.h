@@ -2500,6 +2500,23 @@ enum class ComputeKernel : uint16_t {
   // MLX_OMARCHY_INT8_COOP_I8=3; appended before Count so earlier ids do
   // not move.
   Int8MatmulGemvI8Op,
+  // Wide multi-workgroup LSD radix ArgSort for int32/uint32 rows (> 16384)
+  // and value-output LSD radix Sort (single-WG and multi-WG) across
+  // i32/u32/f32/f16/bf16 (shaders/argsort_radix.comp, argsort_radix_wide.comp
+  // with -DSORT_VALUES=1). Appended before Count so earlier profile ids do
+  // not move.
+  ArgSortRadixWideI32,
+  ArgSortRadixWideU32,
+  SortRadixI32,
+  SortRadixU32,
+  SortRadixF32,
+  SortRadixF16,
+  SortRadixBF16,
+  SortRadixWideI32,
+  SortRadixWideU32,
+  SortRadixWideF32,
+  SortRadixWideF16,
+  SortRadixWideBF16,
   Count,
 };
 

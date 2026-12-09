@@ -12,14 +12,19 @@ class TestRadixArgSort(unittest.TestCase):
     def setUp(self):
         if mx is None or np is None:
             self.skipTest("mlx unavailable")
+        if not mx.is_available(mx.gpu):
+            self.skipTest("GPU unavailable")
 
     def _assert_exact_stable(self, arr_np, dtype):
         x = mx.array(arr_np, dtype=dtype)
         got = mx.argsort(x, axis=-1)
-        mx.eval(got)
+        got_vals = mx.sort(x, axis=-1)
+        mx.eval(got, got_vals)
         got_np = np.array(got)
         ref_np = np.argsort(arr_np, axis=-1, kind="stable").astype(np.uint32)
         np.testing.assert_array_equal(got_np, ref_np)
+        ref_vals = np.take_along_axis(arr_np, ref_np, axis=-1)
+        np.testing.assert_array_equal(np.array(got_vals), ref_vals)
 
     def test_u32_moe_patterns_and_ragged_lengths(self):
         rng = np.random.default_rng(123)
@@ -70,6 +75,37 @@ class TestRadixArgSort(unittest.TestCase):
         mx.eval(got)
         ref = np.argsort(np.array(sliced), kind="stable").astype(np.uint32)
         np.testing.assert_array_equal(np.array(got), ref)
+
+
+    def test_wide_int_and_float16_sort_and_argsort(self):
+        rng = np.random.default_rng(2026)
+        for n in [16385, 65537]:
+            vals_i32 = rng.integers(-100000, 100000, size=n, dtype=np.int32)
+            vals_i32[0] = -2147483648
+            vals_i32[1] = 2147483647
+            self._assert_exact_stable(vals_i32, mx.int32)
+            vals_u32 = rng.integers(
+                0, 0x100000000, size=n, dtype=np.uint64
+            ).astype(np.uint32)
+            vals_u32[0] = 0
+            vals_u32[1] = 0xFFFFFFFF
+            self._assert_exact_stable(vals_u32, mx.uint32)
+        for n in [2049, 12000]:
+            vals_f16 = rng.normal(size=n).astype(np.float16)
+            vals_f16[0] = np.float16(-0.0)
+            vals_f16[1] = np.float16(0.0)
+            vals_f16[2] = np.float16(np.inf)
+            vals_f16[3] = np.float16(-np.inf)
+            vals_f16[4] = np.float16(np.nan)
+            x = mx.array(vals_f16, dtype=mx.float16)
+            s = mx.sort(x)
+            idx = mx.argsort(x)
+            gathered = x[idx]
+            mx.eval(s, idx, gathered)
+            self.assertEqual(bytes(memoryview(s)), bytes(memoryview(gathered)))
+            sn = np.array(s)
+            self.assertTrue(np.isnan(sn[-1]))
+            self.assertTrue(np.all(sn[:-2] <= sn[1:-1]))
 
 
 if __name__ == "__main__":
