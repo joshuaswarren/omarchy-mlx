@@ -1,0 +1,13 @@
+disk avail 23 GiB
+source <work>/cra/head a558b8d2402dbc18023b873e3abe864ef232ceb0 omarchy: the nvfp4 lanes gather loads the next weight and scale words first
+3ae365a53a5debe6579f9aa28825d62088889596bff5c967a8b0bc95d93513e8  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_matmul_family_tests
+
+source <work>/cra/base 740cc11b7e5662ae04c633603fc0119de876ee78 q4-bw-bench: run-roof-g18g — one-command M6 (G18G) roofline window (R82) (#2003)
+
+5f1a4d15fcbddacccc9b9acbbcf8844405c1230f58110a0befa92c040f5adb28  <work>/pd-wheels/mlx-0.32.4.dev202612092034+a558b8d-py3-none-any.whl
+3305b98b798dc3df185cb0c0d20c97e93ffa292b5cbd3995188695e01c0f1f19  <work>/pd-wheels/mlx-0.32.4.dev202612092038+740cc11-py3-none-any.whl
+18be4195ab9d0b23e4b9e79ecbdc7f20cb37e5d9a5a744c4dcd911e1a1f885a1  <work>/pd-wheels/mlx_omarchy-0.32.4.dev202612092034+a558b8d-cp314-cp314-linux_aarch64.whl
+507448699a159a85a4b27d1b87dcb112962f22077e64d32beed319c6e8bb1c77  <work>/pd-wheels/mlx_omarchy-0.32.4.dev202612092038+740cc11-cp314-cp314-linux_aarch64.whl
+7.3G	<work>/cra
+/dev/nvme0n1p6    483349 459699     21078  96% /
+== build done
