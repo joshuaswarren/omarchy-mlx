@@ -279,8 +279,8 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}"
           .work/build/tests/omarchy/omarchy_sdpa_split_tests -tc='masked verify rows*' | tee .work/verify-rows.out
           ! grep -q 'Skipping:' .work/verify-rows.out
-          grep -Eq 'test cases: *1 \| *1 passed \| 0 failed' .work/verify-rows.out
-          grep -Eq 'assertions: *432 \| *432 passed \| 0 failed' .work/verify-rows.out
+          grep -Eq 'test cases: *2 \| *2 passed \| 0 failed' .work/verify-rows.out
+          grep -Eq 'assertions: *436 \| *436 passed \| 0 failed' .work/verify-rows.out
       - name: Verify opt-in step-timeline dump on software Vulkan
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"

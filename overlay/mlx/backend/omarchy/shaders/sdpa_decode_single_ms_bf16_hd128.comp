@@ -271,7 +271,9 @@ void main() {
   float inv_den = gden > 0.0 ? (1.0 / gden) : 0.0;
   precise float a0 = l0 > 0.0 ? o0 * exp(m0 - gmax) : 0.0;
   precise float a1 = use1 ? o1 * exp(m1 - gmax) : 0.0;
-  precise float total = a0 + a1;
+  // Pass 2 adds each term to a +0 accumulator, so a term that underflowed to
+  // -0 (a sink far above every score) comes out +0; the + 0.0 does the same.
+  precise float total = a0 + a1 + 0.0;
   float out_val = total * inv_den;
 
   uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
