@@ -2520,6 +2520,16 @@ enum class ComputeKernel : uint16_t {
   // The NVFP4 lanes-8 gather with 2 rows per lane: one x load feeds both
   // rows of the lane. Appended before Count.
   GatherQmmNvfp4L8S8R2BF16,
+  // Exact-row pre-unpacked batch-shared affine Q8 group-64 bf16 decode GEMV
+  // for B in {2,3,5,6,7,8} (companion to QmmVecQ8G64Batch4BF16; 0-ULP
+  // bit-identical per row to M=1 QmmVecWordSubgroupBF16Q8G64). Appended
+  // before Count so earlier ComputeKernel profile ids stay stable.
+  QmmVecQ8G64Batch2BF16,
+  QmmVecQ8G64Batch3BF16,
+  QmmVecQ8G64Batch5BF16,
+  QmmVecQ8G64Batch6BF16,
+  QmmVecQ8G64Batch7BF16,
+  QmmVecQ8G64Batch8BF16,
   Count,
 };
 

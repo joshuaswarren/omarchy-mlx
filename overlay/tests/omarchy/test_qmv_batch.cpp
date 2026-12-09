@@ -919,3 +919,148 @@ TEST_CASE("batch-shared f32 GEMV rows match the per-row kernel bit for bit") {
   unsetenv("MLX_OMARCHY_QMV_BATCH8_WIDE");
 }
 
+TEST_CASE("q8 g64 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batches, and strided views") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  auto make_q8 = [&](int n, int k) {
+    array w = multiply(
+        random::normal(Shape{n, k}, float32, std::nullopt, s), array(0.05f), s);
+    auto parts = quantize(w, 64, 8, "affine", std::nullopt, s);
+    Weight q{
+        parts[0],
+        astype(parts[1], bfloat16, s),
+        astype(parts[2], bfloat16, s)};
+    eval({q.w, q.scales, q.biases});
+    return q;
+  };
+  auto run_q8 = [&](const array& x, const Weight& q, bool enabled) {
+    setenv("MLX_OMARCHY_QMV_Q8_BATCH", enabled ? "1" : "0", 1);
+    array out = quantized_matmul(
+        x, q.w, q.scales, q.biases, true, 64, 8, "affine", s);
+    out.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    unsetenv("MLX_OMARCHY_QMV_Q8_BATCH");
+    return out;
+  };
+  auto rows_one_by_one_q8 = [&](const array& x, const Weight& q) {
+    int t = x.shape(1);
+    int k = x.shape(2);
+    std::vector<array> parts;
+    parts.reserve(t);
+    for (int i = 0; i < t; ++i) {
+      array row = contiguous(slice(x, {0, i, 0}, {1, i + 1, k}, s), false, s);
+      row.eval();
+      parts.push_back(run_q8(row, q, false));
+    }
+    array joined = concatenate(parts, 1, s);
+    joined.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    return joined;
+  };
+
+  const omarchy::ComputeKernel want_q8[7] = {
+      omarchy::ComputeKernel::QmmVecQ8G64Batch2BF16,
+      omarchy::ComputeKernel::QmmVecQ8G64Batch3BF16,
+      omarchy::ComputeKernel::QmmVecQ8G64Batch4BF16,
+      omarchy::ComputeKernel::QmmVecQ8G64Batch5BF16,
+      omarchy::ComputeKernel::QmmVecQ8G64Batch6BF16,
+      omarchy::ComputeKernel::QmmVecQ8G64Batch7BF16,
+      omarchy::ComputeKernel::QmmVecQ8G64Batch8BF16,
+  };
+
+  Weight probe = make_q8(128, 64);
+  array probe_x = astype(
+      random::normal(Shape{1, 2, 64}, float32, std::nullopt, s), bfloat16, s);
+  eval(probe_x);
+  const bool q8_batch_active = ran(
+      traced_kernels([&] { run_q8(probe_x, probe, true); }),
+      omarchy::ComputeKernel::QmmVecQ8G64Batch2BF16);
+
+  struct Cell {
+    int n;
+    int k;
+  };
+  for (Cell cell : {Cell{128, 64}, Cell{131, 512}}) {
+    Weight q = make_q8(cell.n, cell.k);
+    for (int m = 2; m <= 8; ++m) {
+      CAPTURE(cell.n);
+      CAPTURE(cell.k);
+      CAPTURE(m);
+      // 1) [1, M, K] short-pass layout
+      array x = astype(
+          random::normal(Shape{1, m, cell.k}, float32, std::nullopt, s),
+          bfloat16,
+          s);
+      eval(x);
+      array out_rows = run_q8(x, q, true);
+      if (q8_batch_active) {
+        auto ks = traced_kernels([&] { run_q8(x, q, true); });
+        CHECK(ran(ks, want_q8[m - 2]));
+        CHECK(array_equal(out_rows, rows_one_by_one_q8(x, q), s).item<bool>());
+        auto ks_off = traced_kernels([&] { run_q8(x, q, false); });
+        CHECK_FALSE(ran(ks_off, want_q8[m - 2]));
+      } else {
+        // Non-subgroup-32 fallback (e.g. llvmpipe): verify exact match with
+        // disabled batch path and non-empty finite values.
+        CHECK(array_equal(out_rows, run_q8(x, q, false), s).item<bool>());
+      }
+
+      // 2) [B, 1, K] batched decode layout
+      array xb = contiguous(swapaxes(x, 0, 1, s), false, s);
+      eval(xb);
+      array out_b = run_q8(xb, q, true);
+      array ref_b = run_q8(xb, q, false);
+      if (q8_batch_active) {
+        auto ks_b = traced_kernels([&] { run_q8(xb, q, true); });
+        CHECK(ran(ks_b, want_q8[m - 2]));
+        auto ks_boff = traced_kernels([&] { run_q8(xb, q, false); });
+        CHECK_FALSE(ran(ks_boff, want_q8[m - 2]));
+      }
+      CHECK(array_equal(out_b, ref_b, s).item<bool>());
+    }
+
+    // 3) Aligned strided [1, M, K] and [B, 1, K] views (row gap = K + 64) and
+    //    unaligned strided fallback (row gap = K + 2).
+    for (int m : {2, 5, 8}) {
+      array x_pad = astype(
+          random::normal(Shape{1, m, cell.k + 64}, float32, std::nullopt, s),
+          bfloat16,
+          s);
+      eval(x_pad);
+      array x_strided = slice(x_pad, {0, 0, 0}, {1, m, cell.k}, s);
+      array x_dense = contiguous(x_strided, false, s);
+      eval(x_dense);
+      array out_s = x_dense;
+      auto ks_s = traced_kernels([&] { out_s = run_q8(x_strided, q, true); });
+      CHECK(array_equal(out_s, run_q8(x_dense, q, true), s).item<bool>());
+      if (q8_batch_active) {
+        CHECK(ran(ks_s, want_q8[m - 2]));
+        CHECK(ks_s.size() == 1u);
+      }
+
+      array xb_pad = astype(
+          random::normal(Shape{m, 1, cell.k + 64}, float32, std::nullopt, s),
+          bfloat16,
+          s);
+      eval(xb_pad);
+      array xb_strided = slice(xb_pad, {0, 0, 0}, {m, 1, cell.k}, s);
+      array xb_dense = contiguous(xb_strided, false, s);
+      eval(xb_dense);
+      CHECK(array_equal(run_q8(xb_strided, q, true), run_q8(xb_dense, q, true), s)
+                .item<bool>());
+
+      // Unaligned row gap (K + 2): must still match dense via repack fallback.
+      array xu_pad = astype(
+          random::normal(Shape{1, m, cell.k + 2}, float32, std::nullopt, s),
+          bfloat16,
+          s);
+      eval(xu_pad);
+      array xu_strided = slice(xu_pad, {0, 0, 0}, {1, m, cell.k}, s);
+      array xu_dense = contiguous(xu_strided, false, s);
+      eval(xu_dense);
+      CHECK(array_equal(run_q8(xu_strided, q, true), run_q8(xu_dense, q, true), s)
+                .item<bool>());
+    }
+  }
+}
+
