@@ -441,7 +441,7 @@ const char kGateTableJson[] = R"json({
     "qwen35_ragged_sdpa_1p": {"state": "verified", "evidence": "GPU run 2026-12-09, AOT module through m2v-run on Apple G13C vs the op-for-op numpy reference: out max rel 7.6e-6"},
     "qwen35_ragged_sdpa_2p1": {"state": "verified", "evidence": "GPU run 2026-12-09, AOT module through m2v-run on Apple G13C vs the op-for-op numpy reference, the grid-corrected re-run: partials max rel 8.3e-4 (bf16 resolution class), sums max rel 3.4e-7, maxs max rel 8e-8"},
     "qwen35_ragged_sdpa_2p2": {"state": "verified", "evidence": "GPU run 2026-12-09, AOT module through m2v-run on Apple G13C vs the op-for-op numpy reference: out bit exact"},
-    "omlx_verify_attn_wide_partial": {"state": "failed", "evidence": "clspv emits an invalid module; the producer fix is in flight"},
+    "omlx_verify_attn_wide_partial": {"state": "verified", "evidence": "GPU run 2026-12-09, production call contract through mx.fast.metal_kernel on a 16-inch M1 Max, wheel fd29903eb5, m2v dispatch with 0 fallbacks; o_part matches the op-for-op numpy reference within the bf16-P freedom (255/256 lines at the strict 5e-4 criterion, worst 5.9e-4 under the 3.9e-3 bf16-ulp bound; ml_part m/l max rel 3.8e-7/9.5e-7)"},
     "omlx_verify_attn_gqa_partial": {"state": "failed", "evidence": "metal2vk refuses it by name (Metal 4 tensor ops)"}
   }
 })json";

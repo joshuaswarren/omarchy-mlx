@@ -1,0 +1,194 @@
+{
+ "module": "custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float.spv",
+ "capabilities": [
+  "CooperativeMatrixKHR",
+  "GroupNonUniform",
+  "GroupNonUniformShuffle",
+  "Int16",
+  "Int64",
+  "Shader",
+  "VulkanMemoryModel"
+ ],
+ "extensions": [
+  "SPV_KHR_cooperative_matrix",
+  "SPV_KHR_non_semantic_info",
+  "SPV_KHR_vulkan_memory_model"
+ ],
+ "uses_cooperative_matrix": true,
+ "workgroup_size_spec_constant_ids": [
+  0,
+  1,
+  2
+ ],
+ "push_constant_regions": {
+  "PushConstantRegionGroupOffset": {
+   "offset": 0,
+   "size": 12
+  }
+ },
+ "kernels": [
+  {
+   "name": "custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float",
+   "args": [
+    {
+     "ordinal": 0,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 0,
+     "metal_name": "q",
+     "metal_type": "const device bfloat16_t*"
+    },
+    {
+     "ordinal": 1,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 1,
+     "metal_name": "k",
+     "metal_type": "const device bfloat16_t*"
+    },
+    {
+     "ordinal": 2,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 2,
+     "metal_name": "k_strides",
+     "metal_type": "const constant int64_t*"
+    },
+    {
+     "ordinal": 3,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 3,
+     "metal_name": "v",
+     "metal_type": "const device bfloat16_t*"
+    },
+    {
+     "ordinal": 4,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 4,
+     "metal_name": "v_strides",
+     "metal_type": "const constant int64_t*"
+    },
+    {
+     "ordinal": 5,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 5,
+     "metal_name": "params",
+     "metal_type": "const constant uint32_t*"
+    },
+    {
+     "ordinal": 6,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 6,
+     "metal_name": "o_part",
+     "metal_type": "device float*"
+    },
+    {
+     "ordinal": 7,
+     "kind": "storage_buffer",
+     "set": 0,
+     "binding": 7,
+     "metal_name": "ml_part",
+     "metal_type": "device float*"
+    }
+   ],
+   "workgroup_size": null
+  }
+ ],
+ "name": "custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float",
+ "kernel": {
+  "name": "custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float",
+  "args": [
+   {
+    "ordinal": 0,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 0,
+    "metal_name": "q",
+    "metal_type": "const device bfloat16_t*"
+   },
+   {
+    "ordinal": 1,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 1,
+    "metal_name": "k",
+    "metal_type": "const device bfloat16_t*"
+   },
+   {
+    "ordinal": 2,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 2,
+    "metal_name": "k_strides",
+    "metal_type": "const constant int64_t*"
+   },
+   {
+    "ordinal": 3,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 3,
+    "metal_name": "v",
+    "metal_type": "const device bfloat16_t*"
+   },
+   {
+    "ordinal": 4,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 4,
+    "metal_name": "v_strides",
+    "metal_type": "const constant int64_t*"
+   },
+   {
+    "ordinal": 5,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 5,
+    "metal_name": "params",
+    "metal_type": "const constant uint32_t*"
+   },
+   {
+    "ordinal": 6,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 6,
+    "metal_name": "o_part",
+    "metal_type": "device float*"
+   },
+   {
+    "ordinal": 7,
+    "kind": "storage_buffer",
+    "set": 0,
+    "binding": 7,
+    "metal_name": "ml_part",
+    "metal_type": "device float*"
+   }
+  ],
+  "workgroup_size": null
+ },
+ "module_sha256": "98895845abf733ab47c27f5991d95fd09c9f42331ca9598c817064d7a91030df",
+ "source": {
+  "file": "omlx_verify_attn_wide_partial.metal",
+  "sha256": "e4877ebdd6781c9099147b7e10b5008476367a4a53459893990373c8f81f3a93",
+  "name": "custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float",
+  "native_builtins": "none",
+  "defs": []
+ },
+ "toolchain": {
+  "clang": "clang version 23.1.1",
+  "opt": "LLVM (http://llvm.org/):",
+  "clspv": "LLVM (http://llvm.org/):",
+  "clspv_sha256": "a2ad5a02e89101ec5b28410f57b1b8893f91468d3d296550503ef785662eab3c",
+  "include_sha256": "1eef9c23e10771f0cd7b9da7947abf85c457fa3ee6145a5d5ba2384762677d07",
+  "clspv_patches_sha256": "556941e36648495c6db3a509846b9a8dad435a8570e29951a15a52a2d52fc974",
+  "native_builtins": "none",
+  "sources_sha256": "ba140df5a318aadbef03f14fa419437ef2bd91286eeb07f7ef75b51547617408",
+  "clspv_markers": [
+   "metal2vk:apply-implicit-casts-lossless-merge:v2",
+   "metal2vk:apply-structured-merge-continue:v1"
+  ]
+ }
+}

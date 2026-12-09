@@ -171,7 +171,7 @@
   "base": "omlx_verify_attn_wide_partial",
   "entry": "custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float",
   "key": "cab5891104ae2edc8e13ba327114f96a0ffac07ce6148a065fb330cc64a3d87f",
-  "state": "invalid"
+  "state": "verified"
  },
  "qwen35_gated_delta_step": {
   "base": "qwen35_gated_delta_step",
