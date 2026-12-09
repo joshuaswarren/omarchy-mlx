@@ -5284,8 +5284,26 @@ void dispatch_gather_qmm(
               direct_bindings[5],
               direct_bindings[6],
               direct_bindings[6]};
+          // Expert-grouped form (gather_qmm_q4_w2.comp -DEXPERT_GROUP4): items that name one
+          // expert, as the rows of a multi-row MTP verify pass do, share one read of its weights
+          // in groups of up to 4, and every output keeps the per-item bits.
+          // MLX_OMARCHY_GATHER_QMM_Q4_GROUP=0 keeps the per-item kernel.
+          const char* q4_group_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q4_GROUP");
+          const bool use_q4_group = index_count >= 2u && index_count <= 128u &&
+              (word_caps.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0u &&
+              (q4_group_env == nullptr || q4_group_env[0] != '0');
+          if (use_q4_group) {
+            omarchy::capsim::require_backed(
+                encoder.device(),
+                word_caps,
+                true,
+                "GatherQmmQ4W2Group4R4S8BF16",
+                "subgroup_ops_mask[BALLOT]",
+                (hw.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0u);
+          }
           encoder.dispatch_compute(
-              omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+              use_q4_group ? omarchy::ComputeKernel::GatherQmmQ4W2Group4R4S8BF16
+                           : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
               q4_w2_bindings,
               params,
               std::min(total_wgs, omarchy::kMaxComputeGroupCountX),

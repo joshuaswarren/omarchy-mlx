@@ -2486,6 +2486,11 @@ enum class ComputeKernel : uint16_t {
   ConvTranspose1dOlaF32,
   ConvTranspose1dOlaF16,
   ConvTranspose1dOlaBF16,
+  // Expert-grouped GatherQmmQ4W2R4S8BF16 (shaders/gather_qmm_q4_w2.comp
+  // -DEXPERT_GROUP4): items that name one expert share one read of its
+  // weights, in groups of up to 4, with the per-item output bits. Appended
+  // before Count so earlier profile ids do not move.
+  GatherQmmQ4W2Group4R4S8BF16,
   Count,
 };
 

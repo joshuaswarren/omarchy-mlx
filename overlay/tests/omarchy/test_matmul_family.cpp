@@ -8499,6 +8499,102 @@ TEST_CASE("gather_qmm multi-output decode rows give the one-output kernel's outp
   }
 }
 
+// A multi-row MTP verify pass names some experts in several rows. The expert-grouped q4 kernel
+// reads such an expert once for up to 4 items, so its outputs must keep the per-item kernel's
+// bits: for rows that share one x across their experts (the gate and up projection) and for
+// items with their own x (the down projection), at 2 to 128 items, with all-distinct experts
+// and with experts that head several groups. K 320 leaves 12 lanes idle in the K loop; N 40
+// ends in a partial column block.
+TEST_CASE("gather_qmm q4 expert groups give the per-item kernel's output bits") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (caps.subgroup_size != 32u ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u || !caps.storage_buffer_16bit_access) {
+    skip("no 32-lane subgroup arithmetic and ballot");
+    return;
+  }
+  EnvGuard group_route("MLX_OMARCHY_GATHER_QMM_Q4_GROUP");
+  EnvGuard word_route("MLX_OMARCHY_GATHER_QMM_WORD");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
+  std::mt19937 gen(1978);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  constexpr int experts = 12;
+  constexpr int k = 320;
+  constexpr int n = 40;
+  std::vector<uint32_t> w_all;
+  std::vector<float> scales_all;
+  std::vector<float> biases_all;
+  for (int e = 0; e < experts; ++e) {
+    std::vector<float> matrix(static_cast<size_t>(n) * k);
+    for (auto& value : matrix) {
+      value = dist(gen);
+    }
+    HostQuantizedWeights host = host_affine_quantize(matrix, n, k, 64, 4);
+    w_all.insert(w_all.end(), host.words.begin(), host.words.end());
+    scales_all.insert(scales_all.end(), host.scales.begin(), host.scales.end());
+    biases_all.insert(biases_all.end(), host.biases.begin(), host.biases.end());
+  }
+  array w_words(w_all.begin(), Shape{experts, n, k / 8}, uint32);
+  array scales = astype(
+      array(scales_all.begin(), Shape{experts, n, k / 64}, float32), bfloat16, stream);
+  array biases = astype(
+      array(biases_all.begin(), Shape{experts, n, k / 64}, float32), bfloat16, stream);
+  // rows * top items; their experts come from the first |pool| experts (pool == experts: item b
+  // names expert b).
+  struct Case {
+    int rows;
+    int top;
+    int pool;
+  };
+  for (Case c : {Case{1, 2, 1}, Case{1, 8, experts}, Case{3, 8, 9}, Case{8, 8, 6}, Case{16, 8, 5}}) {
+    const int index_count = c.rows * c.top;
+    std::uniform_int_distribution<int> pick(0, c.pool - 1);
+    std::vector<uint32_t> rhs_v(index_count);
+    for (int b = 0; b < index_count; ++b) {
+      rhs_v[b] = static_cast<uint32_t>(c.pool == experts ? b : pick(gen));
+    }
+    array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+    for (bool shared_x : {true, false}) {
+      const int x_rows = shared_x ? c.rows : index_count;
+      std::vector<float> x_all(static_cast<size_t>(x_rows) * k);
+      for (auto& value : x_all) {
+        value = dist(gen);
+      }
+      array x = astype(array(x_all.begin(), Shape{x_rows, 1, k}, float32), bfloat16, stream);
+      std::vector<uint32_t> lhs_v(index_count);
+      for (int b = 0; b < index_count; ++b) {
+        lhs_v[b] = static_cast<uint32_t>(shared_x ? b / c.top : b);
+      }
+      array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+      auto run = [&](bool grouped) {
+        if (grouped) {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_Q4_GROUP");
+        } else {
+          setenv("MLX_OMARCHY_GATHER_QMM_Q4_GROUP", "0", 1);
+        }
+        array out = gather_qmm(x, w_words, scales, biases, lhs, rhs, true, 64, 4, "affine",
+            std::nullopt, false, stream);
+        out.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+            static_cast<int64_t>(grouped ? omarchy::ComputeKernel::GatherQmmQ4W2Group4R4S8BF16
+                                         : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16));
+        return readback_f32(stream, out);
+      };
+      INFO("rows=" << c.rows << " top=" << c.top << " pool=" << c.pool << " shared_x=" << shared_x);
+      const std::vector<float> per_item = run(false);
+      REQUIRE_EQ(per_item.size(), static_cast<size_t>(index_count) * n);
+      CHECK(bits_identical(run(true), per_item));
+    }
+  }
+}
+
 TEST_CASE("gather_qmm staged index broadcast: every output row uses its own lhs/rhs element") {
   if (!compute_available()) {
     return;
@@ -10705,12 +10801,14 @@ TEST_CASE("6-bit affine decode matches a host reference at 1 to 17 rows") {
 
 // The route is on by default (MLX_OMARCHY_GATHER_QMM_WORD=0 turns it off). Then bf16 4-bit group-64 transposed
 // gather_qmm at one row per index (the decode shape) takes the word-per-lane kernel on a
-// 32-lane subgroup device. Each selected expert's output equals
-// quantized_matmul on that expert's slice bit for bit there. K 640 and K 1024 with N 12 take the
-// one-word tile of the dense kernel, K 1024 with N 16 the two-word tile; N 21 makes the output
-// count (105) not a multiple of the 4 outputs a workgroup owns. An x view that starts 4 elements
-// in is not 16-byte aligned: that call must skip the word route and still match. Without a
-// 32-lane subgroup device the route is not taken and the output must match within bf16 rounding.
+// 32-lane subgroup device, or its q4 W2 form when K is a multiple of 64 and N of 8; the five
+// indices name expert 3 twice, so with subgroup ballots that form is the expert-grouped kernel.
+// Each selected expert's output equals quantized_matmul on that expert's slice bit for bit there.
+// K 640 and K 1024 with N 12 take the one-word tile of the dense kernel, K 1024 with N 16 the
+// two-word tile; N 21 makes the output count (105) not a multiple of the 4 outputs a workgroup
+// owns. An x view that starts 4 elements in is not 16-byte aligned: that call must skip the word
+// route and still match. Without a 32-lane subgroup device the route is not taken and the output
+// must match within bf16 rounding.
 TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected expert") {
   if (!compute_available()) {
     return;
@@ -10718,9 +10816,12 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
   Stream stream = gpu_stream();
   EnvGuard word_route("MLX_OMARCHY_GATHER_QMM_WORD");
   unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
+  EnvGuard group_route("MLX_OMARCHY_GATHER_QMM_Q4_GROUP");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_Q4_GROUP");
   const auto& caps = omarchy::device(0).capabilities();
   const bool subgroup_ready = caps.subgroup_size == 32u &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  const bool ballot_ready = (caps.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
   constexpr int experts = 6;
   constexpr int top = 5;
   struct Dims {
@@ -10774,8 +10875,10 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       if (subgroup_ready) {
         CHECK_EQ(
             dispatched,
-            static_cast<int64_t>(expect_w2 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16
-                                           : omarchy::ComputeKernel::GatherQmmWordBF16));
+            static_cast<int64_t>(
+                !expect_w2   ? omarchy::ComputeKernel::GatherQmmWordBF16
+                : ballot_ready ? omarchy::ComputeKernel::GatherQmmQ4W2Group4R4S8BF16
+                               : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16));
       }
       auto got = readback_f32(stream, gathered);
       REQUIRE_EQ(got.size(), static_cast<size_t>(top) * shape.n);
@@ -10831,6 +10934,8 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
       if (subgroup_ready) {
         CHECK_NE(viewed_kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
         CHECK_NE(viewed_kernel, static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16));
+        CHECK_NE(viewed_kernel,
+                 static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2Group4R4S8BF16));
       }
       auto viewed = readback_f32(stream, viewed_out);
       auto aligned = readback_f32(stream, gather_qmm(
@@ -10852,6 +10957,8 @@ TEST_CASE("gather_qmm bf16 4-bit decode equals quantized_matmul per selected exp
                static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmWordBF16));
       CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
                static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16));
+      CHECK_NE(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmQ4W2Group4R4S8BF16));
       unsetenv("MLX_OMARCHY_GATHER_QMM_WORD");
     }
   }
