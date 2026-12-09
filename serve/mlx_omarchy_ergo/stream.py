@@ -103,8 +103,17 @@ class ExpertStore:
                     self.held += size
                 pairs[k] = pair
         self.misses += len(missing)
-        self.hits += len(wanted) - len(missing)
+        self.hits += len(dict.fromkeys(wanted)) - len(missing)
         return [pairs[k] for k in wanted]
+
+    def close(self):
+        """Shut the reader pool and drop the shard descriptors."""
+        if self._pool is not None:
+            self._pool.shutdown()
+            self._pool = None
+        for fd in {f[0] for f in self._files.values()}:
+            os.close(fd)
+        self._files.clear()
 
 
 class StreamedSwitchMLP(nn.Module):

@@ -20,7 +20,10 @@ from . import CHAT_TEMPLATE_KWARGS, REASONING_END, SAMPLING
 
 # A streamed run's expert cache lives in the same unified memory as the resident weights; past ~20 GiB the Spark and
 # the Mac Studio both OOM under load (one-shot eval's transient on top of cache + resident).
-STREAM_GB_CAP = float(os.environ.get("ERGO_STREAM_GB_MAX", "20"))
+try:
+    STREAM_GB_CAP = float(os.environ.get("ERGO_STREAM_GB_MAX", "20"))
+except ValueError:
+    STREAM_GB_CAP = 20.0
 
 
 def load(path, stream="all", cache_gb=8.0):
@@ -99,8 +102,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int)
     p.add_argument("--stream", choices=["all", "none"], default="all")
     p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
-    p.add_argument("--prefill-step", type=int, default=0,
-                   help="prompt chunk size; 0 = 8 positions when streaming, library default otherwise")
+    p.add_argument("--prefill-step", type=int, default=None,
+                   help="prompt chunk size; default 8 positions when streaming, library default otherwise")
     p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
     a = p.parse_args(argv)
     if a.raw and a.chat:
@@ -127,7 +130,7 @@ def main(argv=None):
         prompt = text if a.raw else tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                                                   **CHAT_TEMPLATE_KWARGS)
         # Small prefill chunks bound each MoE layer's router union (~8 picks not ~250) and its fetch/stack transient.
-        prefill_step = a.prefill_step or (8 if a.stream == "all" else 0)
+        prefill_step = a.prefill_step if a.prefill_step is not None else (8 if a.stream == "all" else 0)
         answer, last = reply(model, tokenizer, prompt, a.max_tokens, sampler, write, prefill_step)
         messages.append({"role": "assistant", "content": answer})
         print()
