@@ -66,8 +66,7 @@ token at all.
   1:26.3.0_devel.20261201.234660.a47a8a6766b-1`
 - Vulkan device reopen: the packaged Honeykrisp ICD
   (`/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json`) found no
-  supported device; the system ICD
-  (`/usr/share/vulkan/icd.d/asahi_icd.aarch64.json`) reopened
+  supported device; the distro-installed aarch64 Vulkan ICD reopened
   `Apple M1 (G13G B1)` — the profile meta line records that device
 - model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit` snapshot
   `0867d98bfb174b042d88461c0e7c97b86b34b381`; `model.safetensors` sha256
