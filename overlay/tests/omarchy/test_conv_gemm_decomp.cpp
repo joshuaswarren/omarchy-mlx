@@ -511,3 +511,107 @@ TEST_CASE("conv_transpose1d single-gemm ola covers f16 bf16 batch and edge cases
     CHECK_EQ(want_v[1], 1.0f);
   }
 }
+
+TEST_CASE("conv_transpose1d single-gemm ola covers dilated and grouped convolutions") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  struct Case {
+    int B, L, ci, co, k, stride, pad, dil, out_pad, groups;
+  };
+  std::vector<Case> cases{
+      // Dilated ungrouped: coprime (s, kd) and shared-factor (s, kd)
+      {2, 20, 16, 12, 5, 2, 2, 2, 0, 1},
+      {2, 17, 12, 8, 4, 3, 1, 2, 1, 1},
+      {1, 13, 9, 7, 3, 4, 2, 3, 2, 1},
+      {2, 1, 8, 6, 3, 2, 0, 2, 0, 1},    // L == 1 with dilation
+      // Grouped (1 < groups < ci), stride > 1 and stride == 1
+      {2, 24, 16, 24, 8, 4, 2, 1, 0, 4},
+      {3, 15, 12, 18, 5, 3, 1, 1, 2, 3},
+      {2, 19, 16, 16, 4, 1, 1, 1, 0, 4}, // stride == 1 grouped
+      // Depthwise transposed (groups == ci == co)
+      {2, 20, 16, 16, 7, 4, 3, 1, 0, 16},
+      {2, 16, 8, 8, 5, 2, 2, 2, 0, 8},   // depthwise + dilated
+      // Combined grouped + dilated + output_padding + batch > 1
+      {2, 18, 24, 18, 4, 3, 2, 2, 1, 6},
+      {2, 14, 12, 16, 5, 4, 3, 3, 2, 4},
+  };
+  struct DtypeSpec {
+    Dtype dtype;
+    double tol;
+    const char* label;
+  };
+  std::vector<DtypeSpec> dtypes{
+      {float32, 1e-3, "f32"},
+      {float16, 2e-2, "f16"},
+      {bfloat16, 6e-2, "bf16"},
+  };
+  std::mt19937 rng(20261210);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (const auto& ds : dtypes) {
+    for (const auto& c : cases) {
+      const int ci_g = c.ci / c.groups;
+      std::vector<float> xd(c.B * c.L * c.ci);
+      std::vector<float> wd(c.co * c.k * ci_g);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(ci_g));
+      for (auto& v : xd) v = scale * dist(rng);
+      for (auto& v : wd) v = scale * dist(rng);
+      array x = astype(
+          array(xd.begin(), Shape{c.B, c.L, c.ci}, float32), ds.dtype, cpu);
+      array w = astype(
+          array(wd.begin(), Shape{c.co, c.k, ci_g}, float32), ds.dtype, cpu);
+      x.eval();
+      w.eval();
+      array got = conv_transpose1d(
+          x, w, c.stride, c.pad, c.dil, c.out_pad, c.groups, gpu);
+      array want = conv_transpose1d(
+          x, w, c.stride, c.pad, c.dil, c.out_pad, c.groups, cpu);
+      auto got_v = flat(got, gpu);
+      auto want_v = flat(want, cpu);
+      CHECK_EQ(got_v.size(), want_v.size());
+      double max_err = 0.0;
+      for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+        max_err = std::max(
+            max_err,
+            static_cast<double>(std::abs(got_v[i] - want_v[i])));
+      }
+      CHECK_MESSAGE(
+          max_err < ds.tol,
+          "conv_transpose1d ", ds.label, " max_err ", max_err,
+          " for B=", c.B, " L=", c.L, " ci=", c.ci, " co=", c.co,
+          " k=", c.k, " s=", c.stride, " pad=", c.pad,
+          " dil=", c.dil, " opad=", c.out_pad, " G=", c.groups);
+    }
+
+    // Sliced contiguous inputs with non-zero offsets on grouped + dilated.
+    std::vector<float> xb(4 * 16 * 12);
+    std::vector<float> wb(24 * 4 * 3);
+    for (auto& v : xb) v = 0.2f * dist(rng);
+    for (auto& v : wb) v = 0.2f * dist(rng);
+    array x_full =
+        astype(array(xb.begin(), Shape{4, 16, 12}, float32), ds.dtype, cpu);
+    array w_full =
+        astype(array(wb.begin(), Shape{24, 4, 3}, float32), ds.dtype, cpu);
+    x_full.eval();
+    w_full.eval();
+    array x_sl = slice(x_full, {1, 0, 0}, {3, 16, 12}, cpu);
+    array w_sl = slice(w_full, {4, 0, 0}, {20, 4, 3}, cpu);
+    array got = conv_transpose1d(x_sl, w_sl, 3, 2, 2, 1, 4, gpu);
+    array want = conv_transpose1d(x_sl, w_sl, 3, 2, 2, 1, 4, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+      max_err = std::max(
+          max_err,
+          static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(
+        max_err < ds.tol,
+        "sliced grouped+dilated conv_transpose1d ", ds.label, " max_err ",
+        max_err);
+  }
+}
