@@ -286,9 +286,10 @@ rejects dead tensor-producing statements (dead consts and dead inputs are
 fine, so prefix bisection must DCE first), and `weights.bin` without the
 `0xdeadbeef` blob-file header. On macOS 26+ `ANECompiler.framework` is
 dyld-cache-only, so `ane-compile-hwx` resolves `ANECCompile` with
-`dlopen`/`dlsym` rather than a `-framework` link. Measured: `TargetArchitecture
-h16` compiles the 3259-statement rewritten encoder to a subtype-7 HWX in
-about 13 s (ANECompiler on macOS 26.6.2, Xcode 27.2).
+`dlopen`/`dlsym` rather than a `-framework` link. `TargetArchitecture h16`
+accepts the rewritten encoder: the compile returns `ANECCompile=0` and emits a
+subtype-7 (H16G) HWX in roughly 13–15 s
+(`receipts/2026-12-09-anec-h16-encoder-compile/`).
 
 H16_LOAD reports each surface's tensor span, which can be shorter than the
 surface allocation (the mask: 6016 of 16384 bytes); the worker stages the
