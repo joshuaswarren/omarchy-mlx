@@ -1,0 +1,63 @@
+d983e7ba7037ddb935c76604459fd1ff27d05d4a73892f194b55dbe86c9a8909  decode_steady.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+13f9e0ec4176e6a2ea902e98d34fe64d963feffc2211314a7239176eaebd915f  check_digests.py
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+venv: "verified":"match","dist_version":"0.32.4.dev202612091440+ffc7a50",
+== arm default load 0.57 1.06 1.34
+chat | A | 21.131 | 1.0000 | True
+code | A | 21.093 | 1.0000 | True
+eng | A | 21.128 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== arm BATCH_WORK=160000 load 1.63 1.27 1.40
+chat | A | 20.687 | 1.0000 | True
+code | A | 20.697 | 1.0000 | True
+eng | A | 20.753 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== arm BATCH_WORK=200000 load 2.61 1.52 1.48
+chat | A | 20.747 | 1.0000 | True
+code | A | 20.734 | 1.0000 | True
+eng | A | 20.730 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== arm BATCH_WORK=0 load 2.13 1.55 1.49
+chat | A | 20.708 | 1.0000 | True
+code | A | 20.707 | 1.0000 | True
+eng | A | 20.741 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== arm BATCH_WORK=0 load 2.23 1.65 1.53
+chat | A | 20.688 | 1.0000 | True
+code | A | 20.690 | 1.0000 | True
+eng | A | 20.722 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== arm BATCH_WORK=200000 load 2.23 1.71 1.56
+chat | A | 20.730 | 1.0000 | True
+code | A | 20.728 | 1.0000 | True
+eng | A | 20.731 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== arm BATCH_WORK=160000 load 2.07 1.75 1.57
+chat | A | 20.708 | 1.0000 | True
+code | A | 20.701 | 1.0000 | True
+eng | A | 20.728 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== arm default load 1.91 1.75 1.58
+chat | A | 21.121 | 1.0000 | True
+code | A | 21.068 | 1.0000 | True
+eng | A | 21.120 | 1.0000 | True
+trace arm A: 1110.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+<work>/bw2-1.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-2.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-3.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-4.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-5.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-6.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-7.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/bw2-8.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+digests per prompt across all processes: {'chat': 1, 'code': 1, 'eng': 1}
+== done load 1.73 1.74 1.58

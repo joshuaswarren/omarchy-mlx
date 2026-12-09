@@ -1,0 +1,17 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+997be3706311c4e8dc3a52287fe4411ec65d5576b313af4330a412007a1230b2  mtp_profile.py
+0800553f58d4005496fec7552b11e212b9deb7089be227f0f9834308cfb3e568  buf_spans.py
+venv-diag: "verified":"match","dist_version":"0.32.4.dev202612090843+diag.ea2f98a",
+== arm default load 1.19
+{"mode": "plain", "tokens": 160, "skip": 32, "ids_head": [200001, 200008, 371, 150409, 171960, 149887, 149878, 151537, 155750, 161043, 149879, 150202]}
+profile exit 0
+decode window: 126 tokens, 374 command buffers, 2.97 per token
+GPU span ms: p50 7.45 p90 9.32 p99 9.42 max 9.47
+GPU busy per token ms: 21.16; wall per token ms: 21.99
+== arm 160000 load 1.37
+{"mode": "plain", "tokens": 160, "skip": 32, "ids_head": [200001, 200008, 371, 150409, 171960, 149887, 149878, 151537, 155750, 161043, 149879, 150202]}
+profile exit 0
+decode window: 126 tokens, 123 command buffers, 0.98 per token
+GPU span ms: p50 21.40 p90 21.48 p99 22.07 max 22.21
+GPU busy per token ms: 20.79; wall per token ms: 22.00
+== done load 1.47 1.29 1.79

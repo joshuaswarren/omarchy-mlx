@@ -1,0 +1,22 @@
+2ffb8924d20fcac153e9d7b0cde829d3ff5ebdcfa29e76790382fa8680e4d92b  <work>/cra/base/.work/build-doctest/tests/omarchy/omarchy_runtime_tests
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== budget cases
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:   2 |   2 passed | 0 failed | 86 skipped
+[doctest] assertions: 104 | 104 passed | 0 failed |
+[doctest] Status: SUCCESS!
+exit 0
+== whole binary
+exit 1
+[doctest] test cases:    88 |    87 passed | 1 failed | 0 skipped
+[doctest] assertions: 52996 | 52991 passed | 5 failed |
+[doctest] Status: FAILURE!
+TEST CASE:  dependency-gated barriers keep hazard chains correct
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3938: ERROR: CHECK( counters.barriers_skipped.load() - raw0.second == 0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3951: ERROR: CHECK( counters.barriers_skipped.load() - waw0.second == 0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3970: ERROR: CHECK( counters.barriers_skipped.load() - war0.second == 0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:4002: ERROR: CHECK( counters.barriers_skipped.load() - dsp0.second == 0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:4019: ERROR: CHECK( counters.barriers_skipped.load() - wr0.second == 0 ) is NOT correct!
+== done

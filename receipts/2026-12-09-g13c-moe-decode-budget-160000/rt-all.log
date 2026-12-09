@@ -1,0 +1,47 @@
+[child/reopen] fresh process device reopen ok
+[child/reopen] fresh process device reopen ok
+[rtmod] SUBMIT-RECOVER tid=1787973 resubmitted 1 stalled batch(es) through cv>=2 (round 1, fresh signals)
+[rtmod] SUBMIT-RECOVER tid=1787973 resubmitted 1 stalled batch(es) through cv>=2 (round 2, fresh signals)
+[rtmod] SUBMIT-RECOVER tid=1811743 resubmitted 1 stalled batch(es) through cv>=10 (round 1, fresh signals)
+[rtmod] SUBMIT-RECOVER tid=1811743 resubmitted 1 stalled batch(es) through cv>=10 (round 2, fresh signals)
+[child/reused_slot_blocked_dependency] [omarchy] Vulkan timeline counter failed to advance for 200 ms (last observed=9, target=10). The device may be hung; no CPU fallback is available.
+[child/unrelated_work_event_wait] [omarchy] Vulkan timeline counter failed to advance for 100 ms (last observed=0, target=1). The device may be hung; no CPU fallback is available.
+[rtmod] SUBMIT-RECOVER tid=1811773 resubmitted 2 stalled batch(es) through cv>=4 (round 1, fresh signals)
+[rtmod] SUBMIT-RECOVER tid=1811773 resubmitted 2 stalled batch(es) through cv>=4 (round 2, fresh signals)
+[child/completed_marker_behind_handler] [omarchy] Vulkan timeline counter failed to advance for 100 ms (last observed=3, target=4). The device may be hung; no CPU fallback is available.
+[child/long_matmul_progress] valid matmul completed
+[child/watchdog_teardown] submit completed before the watchdog fired; teardown is the assertion
+[omarchy] submit stuck: waiting for timeline value=1002, counter frozen at 2, reserved through 2, no progress for 1 s, last dispatched kernel=0 (pid 1811804). The submission started but has not retired; a longer freeze means a wedged GPU job.
+[omarchy] submit stuck: waiting for timeline value=1002, counter frozen at 2, reserved through 2, no progress for 1 s, last dispatched kernel=0 (pid 1811804). The submission started but has not retired; a longer freeze means a wedged GPU job.
+[child/stuck_warning] warning fired before the wall typed error
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+Skipping: needs the development override and a non-Honeykrisp driver.
+Skipping: a qualifying GPU is present; the refusal path is exercised by the classification tests and this test is meaningless there.
+[receipt] compute queue families expose 1 queue(s)
+Skipping: no inference-weight placement on this device.
+[receipt] device exposes 1 queue(s); measuring overlap on one VkQueue
+[receipt] iters=400 serialized_median=0.155324s concurrent_median=0.0572803s ratio=2.71165
+===============================================================================
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3849:
+TEST CASE:  dependency-gated barriers keep hazard chains correct
+
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3938: ERROR: CHECK( counters.barriers_skipped.load() - raw0.second == 0 ) is NOT correct!
+  values: CHECK( 1 == 0 )
+
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3951: ERROR: CHECK( counters.barriers_skipped.load() - waw0.second == 0 ) is NOT correct!
+  values: CHECK( 1 == 0 )
+
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:3970: ERROR: CHECK( counters.barriers_skipped.load() - war0.second == 0 ) is NOT correct!
+  values: CHECK( 1 == 0 )
+
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:4002: ERROR: CHECK( counters.barriers_skipped.load() - dsp0.second == 0 ) is NOT correct!
+  values: CHECK( 1 == 0 )
+
+<work>/cra/base/.work/mlx/tests/omarchy/test_runtime.cpp:4019: ERROR: CHECK( counters.barriers_skipped.load() - wr0.second == 0 ) is NOT correct!
+  values: CHECK( 1 == 0 )
+
+===============================================================================
+[doctest] test cases:    88 |    87 passed | 1 failed | 0 skipped
+[doctest] assertions: 52996 | 52991 passed | 5 failed |
+[doctest] Status: FAILURE!
