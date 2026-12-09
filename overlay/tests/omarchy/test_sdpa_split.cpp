@@ -76,12 +76,14 @@ uint64_t dispatches() {
 
 // Mirrors the fused split+apply gate inside the convres split path in
 // primitives.cpp: at decode sizes (B*L <= 64, >= 9 bindings) the split
-// route collapses split+apply into a single dispatch by default;
-// MLX_OMARCHY_INKLING_CONVRES_FUSED=0 keeps the two-dispatch form.
+// route collapses split+apply into a single dispatch by default, except on
+// G13C; MLX_OMARCHY_INKLING_CONVRES_FUSED=0/1 forces either form.
 bool convres_apply_fused(int64_t bl) {
   const char* env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
-  const bool off = env != nullptr && std::strcmp(env, "0") == 0;
-  return !off && bl <= 64 &&
+  const bool on = env != nullptr && *env != '\0'
+      ? std::strcmp(env, "0") != 0
+      : omarchy::device(0).capabilities().device_name.find("G13C") == std::string::npos;
+  return on && bl <= 64 &&
       omarchy::device(0).compute().binding_limit() >= 9u;
 }
 

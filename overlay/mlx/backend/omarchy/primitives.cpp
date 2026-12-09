@@ -33628,6 +33628,20 @@ void InklingQkvrConvNorm::eval_gpu(
       false, &conv);
 }
 
+// The conv-norm split's NormApply tail folded into the split dispatch: the last
+// workgroup of a row scales the whole row through coherent buffers. On the
+// 16-inch M1 Max (G13C) the split + NormApply pair runs faster than the fold
+// (Inkling-2-Mini decode 21.6 -> 21.1 ms/token, tokens identical;
+// receipts/2026-12-09-inkling-convres-apply-g13c). Other parts keep the fold.
+// MLX_OMARCHY_INKLING_CONVRES_FUSED=0/1 forces it either way.
+static bool inkling_convres_apply_fused(omarchy::Device& dev) {
+  const int forced = decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+  if (forced >= 0) {
+    return forced == 1;
+  }
+  return dev.capabilities().device_name.find("G13C") == std::string::npos;
+}
+
 bool InklingPostAttnConvNorm::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 7u, 256u, 1024u);
 }
@@ -33728,7 +33742,7 @@ void InklingPostAttnConvNorm::eval_gpu(
         checked_item_offset(scratch, scratch.size(), tag, ores);
     const bool fused_apply = B * L <= 64u &&
         encoder.device().compute().binding_limit() >= 9u &&
-        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
+        inkling_convres_apply_fused(encoder.device());
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> fused_bindings{
           binding(st), binding(xv), binding(wt), binding(br),
@@ -33896,7 +33910,7 @@ void InklingPostMlpConvRes::eval_gpu(
         checked_item_offset(scratch, scratch.size(), tag, nh);
     const bool fused_apply = B * L <= 64u &&
         encoder.device().compute().binding_limit() >= 9u &&
-        decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED") != 0;
+        inkling_convres_apply_fused(encoder.device());
     if (fused_apply) {
       std::array<omarchy::ComputeBinding, 9> fused_bindings{
           binding(st), binding(xv), binding(wt), binding(rv),
