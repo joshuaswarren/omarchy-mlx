@@ -3850,8 +3850,11 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   // Pins the MLX_OMARCHY_GATED_BARRIERS contract: RAW, WAW, and WAR
   // chains on ONE buffer across consecutive nodes (fills, copies, and
   // compute dispatches) must hold their values with the gate on, the
-  // tracker must emit a barrier for every hazard pair and never skip
-  // one, and a disjoint pair must actually be skipped. Value asserts
+  // tracker must emit a barrier for every hazard pair, and a disjoint
+  // pair must actually be skipped. Each case runs in a fresh submission,
+  // and the tracker is empty at a submission boundary (M2D-6 phase 3:
+  // the in-order timeline wait covers earlier work), so the batch head
+  // always skips; no other node of a hazard chain may. Value asserts
   // run in both gate modes; the counter asserts are the tracker's
   // observable behavior and are asserted per mode (the default
   // unconditional path records no copy/fill barriers and skips
@@ -3875,6 +3878,7 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
     std::string t = v;
     return t == "1" || t == "on" || t == "true" || t == "yes";
   }();
+  const uint64_t head_skips = gated ? 1u : 0u;
 
   constexpr size_t kBytes = 1 << 16;
   constexpr uint32_t kFloats = kBytes / sizeof(float);
@@ -3935,7 +3939,7 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   CHECK(
       counters.barriers_emitted.load() - raw0.first >=
       (gated ? 1u : 0u));
-  CHECK(counters.barriers_skipped.load() - raw0.second == 0);
+  CHECK(counters.barriers_skipped.load() - raw0.second == head_skips);
 
   // WAW: two fills to the same buffer, the later must win.
   auto waw = alloc.malloc(kBytes);
@@ -3948,7 +3952,7 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   CHECK(
       counters.barriers_emitted.load() - waw0.first >=
       (gated ? 1u : 0u));
-  CHECK(counters.barriers_skipped.load() - waw0.second == 0);
+  CHECK(counters.barriers_skipped.load() - waw0.second == head_skips);
 
   // WAR: a copy reads buf, then a fill overwrites it. The copy must
   // keep the pre-fill bytes and the fill must land.
@@ -3967,11 +3971,12 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   CHECK(
       counters.barriers_emitted.load() - war0.first >=
       (gated ? 1u : 0u));
-  CHECK(counters.barriers_skipped.load() - war0.second == 0);
+  CHECK(counters.barriers_skipped.load() - war0.second == head_skips);
 
   // Disjoint pair: writes to two separate buffers may skip. Only the
   // gate makes the skip observable; with the gate off nothing records
-  // or skips a barrier for fills.
+  // or skips a barrier for fills. Gated, the batch head and the second
+  // fill both skip.
   auto dis_a = alloc.malloc(kBytes);
   auto dis_b = alloc.malloc(kBytes);
   auto dis0 = snapshot();
@@ -3981,11 +3986,7 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   encoder.synchronize();
   CHECK(all_bytes(dis_a, 0x11));
   CHECK(all_bytes(dis_b, 0x22));
-  if (gated) {
-    CHECK(counters.barriers_skipped.load() - dis0.second >= 1);
-  } else {
-    CHECK(counters.barriers_skipped.load() - dis0.second == 0);
-  }
+  CHECK(counters.barriers_skipped.load() - dis0.second == head_skips * 2u);
 
   // Dispatch RAW: a compute dispatch writes, a copy reads. The copy
   // must see the dispatched floats, not stale bytes.
@@ -3999,7 +4000,7 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   CHECK(all_floats(dsp_src, 6.5f));
   CHECK(all_floats(dsp_dst, 6.5f));
   CHECK(counters.barriers_emitted.load() - dsp0.first >= 1);
-  CHECK(counters.barriers_skipped.load() - dsp0.second == 0);
+  CHECK(counters.barriers_skipped.load() - dsp0.second == head_skips);
 
   // Dispatch WAR: a copy reads, then a compute dispatch overwrites the
   // same buffer. The copy keeps the old bytes and the dispatch lands.
@@ -4016,7 +4017,7 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   CHECK(all_bytes(wr_dst, 0x04));
   CHECK(all_floats(wr_src, 2.25f));
   CHECK(counters.barriers_emitted.load() - wr0.first >= 1);
-  CHECK(counters.barriers_skipped.load() - wr0.second == 0);
+  CHECK(counters.barriers_skipped.load() - wr0.second == head_skips);
 
   alloc.free(raw_src);
   alloc.free(raw_dst);

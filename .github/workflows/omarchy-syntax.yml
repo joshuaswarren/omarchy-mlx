@@ -350,7 +350,7 @@ jobs:
           fi
           grep -Eq 'assertions: *[1-9][0-9]* \| *[1-9][0-9]* passed \| 0 failed' .work/bm32-probe.out
           grep -Eq 'test cases: *2 \| *2 passed \| 0 failed' .work/bm32-probe.out
-      - name: Run staging transfer and pending-shutdown teardown tests (software Vulkan)
+      - name: Run staging transfer, pending-shutdown teardown and barrier-gate tests (software Vulkan)
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
         run: |
@@ -358,13 +358,13 @@ jobs:
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
-          .work/build/tests/omarchy/omarchy_runtime_tests -tc='*staging*' \
+          .work/build/tests/omarchy/omarchy_runtime_tests -tc='*staging*,dependency-gated barriers*' \
             | tee .work/staging-teardown.out
           if grep -q 'Skipping:' .work/staging-teardown.out; then
             exit 1
           fi
           grep -Eq 'assertions: *[1-9][0-9]* \| *[1-9][0-9]* passed \| 0 failed' .work/staging-teardown.out
-          grep -Eq 'test cases: *3 \| *3 passed \| 0 failed' .work/staging-teardown.out
+          grep -Eq 'test cases: *4 \| *4 passed \| 0 failed' .work/staging-teardown.out
       - name: Run row-reduce route and accuracy tests (software Vulkan)
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
