@@ -1325,14 +1325,12 @@ void CommandEncoder::dispatch_compute_pipeline(
   if (tape_full_barriers()) {
     record_dependency_barrier();
   }
-  // MLX_OMARCHY_GATED_BARRIERS (default off): one full barrier before
-  // the dispatch only when a binding overlaps unsynced work of the open
-  // batch (RAW/WAW against tracked writes, WAR against tracked reads)
-  // or when this is the first node of a fresh command buffer. Off: the
-  // historic unconditional pre-dispatch barrier. Bindings carry no
-  // read/write split, so each binding is tracked as both read and
-  // write - the tracker may barrier a read-read pair, never skip a
-  // real hazard.
+  // MLX_OMARCHY_GATED_BARRIERS (default on): one full barrier before the
+  // dispatch only when a binding overlaps unsynced work of the open batch
+  // (RAW/WAW against tracked writes, WAR against tracked reads). The first
+  // node of a submission skips: the tracker is empty at the submission
+  // boundary and the in-order timeline wait covers earlier work. Off: the
+  // historic unconditional pre-dispatch barrier.
   bool barrier_recorded = false;
   if (gated_barriers()) {
     std::array<TrackedRange, kComputeBindingBudget> ranges{};
