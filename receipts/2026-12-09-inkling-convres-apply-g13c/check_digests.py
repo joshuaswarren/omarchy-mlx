@@ -3,7 +3,8 @@
 
 A run starts at the harness's JSON header line ({"mlx": ...}) and ends at the runner's "decode exit N" line. Each
 log must hold at least one run. Each run must exit 0 and hold exactly one row for every arm in its header, every
-scored round 1..rounds and every prompt, and every round of every arm must produce the same digest for a prompt.
+scored round 1..rounds and every expected prompt (the header's "prompts" when present, else --prompts, default
+chat,code,eng: decode_steady.py's prompts), and every round of every arm must produce the same digest for a prompt.
 Arms named with --allow may change tokens (an arm expected to emit other tokens than arm A).
 """
 import argparse
@@ -32,10 +33,10 @@ def runs(path):
     return out
 
 
-def check(run, allow):
+def check(run, allow, expected):
     arms = sorted(run["header"]["arms"])
     rounds = range(1, int(run["header"]["rounds"]) + 1)
-    prompts = sorted({row["prompt"] for row in run["rows"]})
+    prompts = sorted(run["header"].get("prompts") or expected)
     cells = {}
     for row in run["rows"]:
         key = (row["arm"], row["round"], row["prompt"])
@@ -44,7 +45,7 @@ def check(run, allow):
     problems = []
     if run["exit"] != 0:
         problems.append(f"decode exit {run['exit']}")
-    if not prompts:
+    if not run["rows"]:
         problems.append("no rows")
     if set(cells) != want or any(n != 1 for n in cells.values()):
         problems.append(f"{len(cells)} of {len(want)} arm/round/prompt cells, duplicates "
@@ -62,6 +63,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("logs", nargs="+")
     ap.add_argument("--allow", action="append", default=[], metavar="ARM")
+    ap.add_argument("--prompts", default="chat,code,eng", help="expected prompts when the header has none")
     args = ap.parse_args()
     bad = 0
     for path in args.logs:
@@ -70,7 +72,7 @@ def main():
             print(f"{path}: no decode run")
             bad += 1
         for i, run in enumerate(found):
-            arms, rounds, prompts, problems = check(run, set(args.allow))
+            arms, rounds, prompts, problems = check(run, set(args.allow), args.prompts.split(","))
             bad += bool(problems)
             print(f"{path} run {i}: arms {','.join(arms)}, {rounds} rounds, prompts {','.join(prompts)}, "
                   f"{len(run['rows'])} rows: {'; '.join(problems) if problems else 'OK'}")
