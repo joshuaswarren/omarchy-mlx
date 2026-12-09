@@ -25,29 +25,37 @@ On main 877e8bc it does not.
      (`p1-block-sum-nir.txt`, from `AGX_MESA_DEBUG=shaders`), while the one-dispatch kernel kept source order.
 
    Either one flips a bf16 output bit in some rows, and the next layers carry it into a different greedy pick.
+3. **Sign of a zero.** With a sink far above every score, each block's term underflows to -0. Pass 2 adds the
+   terms to the +0 values of its idle lanes and writes +0; the one-dispatch kernel wrote -0.
 
 ## Fix
 
 - `sdpa_decode_single_ms_bf16_hd128.comp`: each 128-key block folds its warps as pass 1 does, and the blocks
-  merge in pass 2's order, under `precise`.
+  merge in pass 2's order, under `precise`. A zero total gets its sign cleared by its bits. A constant `+ 0.0`
+  does not work: the compiler drops it (`single-ms-zero-sign-nir.txt`).
 - `sdpa_decode_split_ms_p1.comp`: the warp fold and the subgroup-sum fold run under `precise`, so no compiler
   reorders them.
-- MTP patch: prefill mirrors `generate_step` and uses its chunk-size helpers. A round drafts at most 7 tokens
-  (8 verify rows), the largest `q_len` the row-exact decode routes take. Inkling-2-Mini's MTP block size is 8, so
-  its drafts were already at most 7.
+- MTP patch: prefill mirrors `generate_step` and calls its chunk-size helpers. `mlx_lm/__init__.py` rebinds
+  `mlx_lm.generate` to the function, so the patch loads the module with `importlib`. A round drafts at most 7
+  tokens (8 verify rows), the largest `q_len` the row-exact decode routes take. Inkling-2-Mini's MTP block size is
+  8, so its drafts were already at most 7.
 
 ## Results
 
 `masked verify rows` doctest: 96 cases, 432 rows; a row fails when any of its 3,072 bf16 outputs differs from that
-token decoded alone.
+token decoded alone. A second case (sink 120, values -1, 200 keys, 3 rows) checks that split-ms writes +0 and that
+each row decoded alone writes the same bits.
 
 | Tree | G13C failing rows | lavapipe (32 lanes) failing rows |
 |---|---|---|
 | main 877e8bc | 70 (80 outputs) | 63 (68 outputs) |
 | cfe7eec (kernel merge order only) | 3 (3 outputs; the same 3 rows in 3 runs) | 0 |
 | 6165d02 (and pass 1 `precise`) | 0 | 0 |
+| 6165d02, sink case | 3 of 3 | 3 of 3 |
+| c7a29ef (constant `+ 0.0`), sink case | 3 of 3 | 3 of 3 |
+| 759b6c1 (sign cleared by bits), both cases | 0 | 0 |
 
-CI (x86 lavapipe, 32 lanes) passes 432 of 432 at cfe7eec and 6165d02.
+CI (x86 lavapipe, 32 lanes) passes 432 of 432 at cfe7eec and 6165d02, and 436 of 436 (both cases) at 759b6c1.
 
 Plain vs MTP greedy ids, first index where they differ (`none` = identical):
 
@@ -57,9 +65,11 @@ Plain vs MTP greedy ids, first index where they differ (`none` = identical):
 | mix | 877e8bc | head | 240 | none | 82 | 218 |
 | head | ba895a8 (kernels of cfe7eec) | head | 240 | none | 199 | 125 |
 | head | 6165d02 | head | 400 | none | none | none |
+| head | c7a29ef | head | 400 | none | none | none |
 
-At 6165d02 the MTP logprobs equal plain decode's to 5 decimals on every token of the three prompts
+At 6165d02 and c7a29ef the MTP logprobs equal plain decode's to 5 decimals on every token of the three prompts
 (`max_drift` 0.0). The long prompt runs to 639 keys, so its rows cross the 128- and 256-key route changes.
+759b6c1 changes only a total that is -0.
 
 Plain decode speed, `decode_steady.py`, 320 tokens, 3 prompts x 3 rounds, legs A B B A (A = main 877e8bc,
 B = 6165d02), median ms/token per leg:
@@ -92,7 +102,7 @@ Main's MTP text leaves plain decode's text on all 8 prompts, so after the split 
 Over the same 2,040 MTP tokens, main ran 968 rounds and 6165d02 ran 986. On this machine MTP is slower than plain
 decode on 7 of the 8 prompts at both trees.
 
-## Other suite results at 6165d02
+## Other suite results at 6165d02 and later
 
 - `omarchy_sdpa_split_tests`: the one failing case fails on main too (`inkling_relative_attention prefill matches
   the composed float32 reference`).
@@ -102,7 +112,9 @@ decode on 7 of the 8 prompts at both trees.
   composed route per profile`, which draws unseeded random inputs and fails on some runs on main too
   (m1-honeykrisp-fork: 1 of 3 runs on main, 1 of 3 at 6165d02).
 - `test_mlx_lm_inkling2_mtp.py::test_mtp_cached_ctx_kv_matches_uncached` fails on main too (a broadcast of
-  (8, 72) against (8, 10) at `mtp.py:228`; reproduced on CPU mlx 0.32.5).
+  (8, 72) against (8, 10) at `mtp.py:228`; reproduced on CPU mlx 0.32.5). The other 13 tests in the two MTP test
+  files pass at c7a29ef, among them `test_mtp_prefill_splits_the_prompt_where_generate_step_does`, which failed
+  before the import fix (MTP prefill forward lengths [6] against generate_step's [3, 3]).
 
 ## Files
 
@@ -114,3 +126,9 @@ decode on 7 of the 8 prompts at both trees.
 - `p1-block-sum-nir.txt`: pass 1's compiled NIR on G13C before the fix. `%1538` loads the four subgroup exp-sums
   as one vec4, and `%1539`-`%1541` add them as `((w + x) + y) + z`.
 - `mtp_speed.py`: plain vs MTP speed over 8 prompts; output in `speed-main.jsonl`, `speed-6165d02.jsonl`.
+- `mtp_exact3.py`, `mtp_speed.py` and `provenance_gate.py`: the probes now refuse to measure unless
+  `mlx_provenance.py` reports `verified=match`, and print its line first; the c7a29ef run in `row-val4.log` shows it.
+- `row-*.log`: each lab row as run, with the `mlx_provenance.py` lines (`verified`, `dist_version`) for every venv
+  before its measurements: `e2e` (cfe7eec), `e2e2` (6165d02), `val3` (400 tokens, flakiness), `speed`, `val4`
+  (c7a29ef), `val5` (759b6c1 doctests).
+- `single-ms-zero-sign-nir.txt`: the one-dispatch kernel's compiled total on G13C at c7a29ef and 759b6c1.

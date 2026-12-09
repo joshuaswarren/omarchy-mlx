@@ -1,0 +1,47 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+9367ce75d55bfe598a333892bdcfce746e5505add595ca62f13b8a590f82fa9a  ~/scratch/wfk-p2/mtp_exact3.py
+0f38f8749d55a7b3229263eb5c1e3771e39d95adba31833251a01ccbeb18691c  ~/scratch/wfk-p2/mtpx/red3/omarchy_sdpa_split_tests
+c1ee59651342352bfce9eb00058cd02789b9db9bb00486c405a1828dc8c1cdea  ~/scratch/wfk-p2/mtpx/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+venv-head3: "verified":"match","dist_version":"0.32.4.dev202612090613+c7a29ef",
+load before 2.18 3.91 3.61
+red3-apple rc=1 [doctest] test cases:   2 |   1 passed | 1 failed | 35 skipped [doctest] assertions: 436 | 433 passed | 3 failed | 
+  red3-apple case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  red3-apple   logged: row 0 visible 198
+  red3-apple   logged: row 1 visible 199
+  red3-apple   logged: row 2 visible 200
+red3-lvp rc=1 [doctest] test cases:   2 |   1 passed | 1 failed | 35 skipped [doctest] assertions: 436 | 433 passed | 3 failed | 
+  red3-lvp case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  red3-lvp   logged: row 0 visible 198
+  red3-lvp   logged: row 1 visible 199
+  red3-lvp   logged: row 2 visible 200
+green3-apple rc=1 [doctest] test cases:   2 |   1 passed | 1 failed | 35 skipped [doctest] assertions: 436 | 433 passed | 3 failed | 
+  green3-apple case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  green3-apple   logged: row 0 visible 198
+  green3-apple   logged: row 1 visible 199
+  green3-apple   logged: row 2 visible 200
+green3-lvp rc=1 [doctest] test cases:   2 |   1 passed | 1 failed | 35 skipped [doctest] assertions: 436 | 433 passed | 3 failed | 
+  green3-lvp case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  green3-lvp   logged: row 0 visible 198
+  green3-lvp   logged: row 1 visible 199
+  green3-lvp   logged: row 2 visible 200
+head3-omarchy_sdpa_split_tests rc=1 [doctest] test cases:     37 |     35 passed | 2 failed | 0 skipped [doctest] assertions: 379364 | 379355 passed | 9 failed | 
+  head3-omarchy_sdpa_split_tests case: TEST CASE:  inkling_relative_attention prefill matches the composed float32 reference
+  head3-omarchy_sdpa_split_tests case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  head3-omarchy_sdpa_split_tests   logged: row 0 visible 198
+  head3-omarchy_sdpa_split_tests   logged: row 1 visible 199
+  head3-omarchy_sdpa_split_tests   logged: row 2 visible 200
+== mtp pytest (head)
+../venv-head3/lib/python3.14/site-packages/mlx_lm/models/inkling2/mtp.py:229: ValueError
+=========================== short test summary info ============================
+FAILED tests/test_mlx_lm_inkling2_mtp.py::test_mtp_cached_ctx_kv_matches_uncached
+1 failed, 13 passed in 31.74s
+provenance: mlx-omarchy 0.32.4.dev202612090613+c7a29ef mx=0.32.4.dev202612090613+c7a29ef verified=match harness=c7a29ef core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:cf9de4fb898f87dd
+PASS runtime NVFP4 global_scale MTP default(stream=None): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+PASS runtime NVFP4 global_scale MTP explicit(default_stream): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+== mtp_exact3 (head c7a29ef, 400 tokens)
+provenance: mlx-omarchy 0.32.4.dev202612090613+c7a29ef mx=0.32.4.dev202612090613+c7a29ef verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:cf9de4fb898f87dd
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [400, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 467, "accepted": 307, "k_hist": {"1": 2, "2": 2, "3": 9, "4": 23, "5": 20, "6": 17, "7": 20}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [400, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 535, "accepted": 177, "k_hist": {"1": 59, "2": 88, "3": 38, "4": 14, "5": 15, "6": 8, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [400, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 496, "accepted": 278, "k_hist": {"1": 8, "2": 15, "3": 13, "4": 40, "5": 24, "6": 15, "7": 7}}
+boot after 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== exit load after 2.94 3.69 3.56

@@ -1,0 +1,71 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+bcf0c0ff9ad64b9d8214d0c87038e27568d472d891152c1dc9aeace3b4208a18  ~/scratch/wfk-p2/mtp_exact3.py
+e7f1e24070663890e71be9f90c4551e7503df0edbe87e6f66b73aa27388808d7  ~/scratch/wfk-p2/mtpx/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+load before 1.62 4.13 4.18
+venv-head: "verified":"match","dist_version":"0.32.4.dev202612090442+6165d02",
+green2-apple rc=0 [doctest] test cases:   1 |   1 passed | 0 failed | 35 skipped [doctest] assertions: 432 | 432 passed | 0 failed | 
+green2-lvp rc=0 [doctest] test cases:   1 |   1 passed | 0 failed | 35 skipped [doctest] assertions: 432 | 432 passed | 0 failed | 
+head2-omarchy_sdpa_split_tests rc=1 [doctest] test cases:     36 |     35 passed | 1 failed | 0 skipped [doctest] assertions: 379360 | 379354 passed | 6 failed | 
+  head2-omarchy_sdpa_split_tests fails: TEST CASE:  inkling_relative_attention prefill matches the composed float32 reference
+head2-omarchy_fused_chain_tests rc=1 [doctest] test cases:      105 |       97 passed |  8 failed | 0 skipped [doctest] assertions: 14796003 | 14795978 passed | 25 failed | 
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  broadcast identity is reclassified per eval shape
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  identity broadcast as tape output resolves through the alias
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  nonidentity broadcast keeps the per-node fallback (shapeless)
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  rope norm fold leaves a caller-held norm view readable
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  rope norm pair covers unequal heads and the kv window
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  sdpa online rope default: G13G is off
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  sdpa outgate and online-rope hd256: bit-exact output and k_cache
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  square row-broadcast leaf fuses and matches eager
+  head2-omarchy_fused_chain_tests fails: TEST CASE:  token-multi q4 gemv group is per-row bit-identical to the single-row route
+head2-capsim-m1-honeykrisp-fork rc=1 [doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped [doctest] assertions: 6951 | 6950 passed | 1 failed | 
+  head2-capsim-m1-honeykrisp-fork fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-m1-stock-no-coopmat rc=1 [doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped [doctest] assertions: 7690 | 7689 passed | 1 failed | 
+  head2-capsim-m1-stock-no-coopmat fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-subgroup-size-64 rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 7660 | 7660 passed | 0 failed | 
+head2-capsim-small-shared-memory rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 6954 | 6954 passed | 0 failed | 
+head2-capsim-smem-pair-unmet rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 6953 | 6953 passed | 0 failed | 
+head2-capsim-no-cooperative-matrix rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 7662 | 7662 passed | 0 failed | 
+head2-capsim-workgroup-256 rc=1 [doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped [doctest] assertions: 6951 | 6950 passed | 1 failed | 
+  head2-capsim-workgroup-256 fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-workgroup-128 rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 6921 | 6921 passed | 0 failed | 
+head2-capsim-m1-g13-legacy rc=1 [doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped [doctest] assertions: 6950 | 6949 passed | 1 failed | 
+  head2-capsim-m1-g13-legacy fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-m6-g18g rc=1 [doctest] test cases:   24 |   22 passed | 2 failed | 0 skipped [doctest] assertions: 6945 | 6942 passed | 3 failed | 
+  head2-capsim-m6-g18g fails: TEST CASE:  capability report is stamped with the active profile
+  head2-capsim-m6-g18g fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-m3-g15g rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 7691 | 7691 passed | 0 failed | 
+head2-capsim-m3-pro-g15s rc=1 [doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped [doctest] assertions: 7691 | 7690 passed | 1 failed | 
+  head2-capsim-m3-pro-g15s fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-m3-max-g15c rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 7691 | 7691 passed | 0 failed | 
+head2-capsim-nvidia-c16-coopmat rc=1 [doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped [doctest] assertions: 2855 | 2854 passed | 1 failed | 
+  head2-capsim-nvidia-c16-coopmat fails: TEST CASE:  bf16 q4 g64 prefill routes per the profile
+head2-capsim-rdna4-radv-coopmat16 rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 4872 | 4872 passed | 0 failed | 
+head2-capsim-min-storage-buffer-range rc=1 [doctest] test cases:   24 |   22 passed | 2 failed | 0 skipped [doctest] assertions: 6945 | 6943 passed | 2 failed | 
+  head2-capsim-min-storage-buffer-range fails: TEST CASE:  capability report is stamped with the active profile
+  head2-capsim-min-storage-buffer-range fails: TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+head2-capsim-radv-rdna-subgroup64-pin32 rc=0 [doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped [doctest] assertions: 4884 | 4884 passed | 0 failed | 
+head2-capsim-m5-g17c rc=1 [doctest] test cases:  24 |  21 passed | 3 failed | 0 skipped [doctest] assertions: 804 | 801 passed | 3 failed | 
+  head2-capsim-m5-g17c fails: TEST CASE:  bf16 q4 g64 prefill routes per the profile
+  head2-capsim-m5-g17c fails: TEST CASE:  cmat16 dense matmul routes per the profile
+  head2-capsim-m5-g17c fails: TEST CASE:  f16 q4 g64 prefill routes per the profile
+head2-capsim-no-16bit-storage rc=1 [doctest] test cases:  24 |  22 passed | 2 failed | 0 skipped [doctest] assertions: 555 | 555 passed | 0 failed | 
+  head2-capsim-no-16bit-storage fails: TEST CASE:  apple norm width 2560 selection and fused-vs-composed bits
+  head2-capsim-no-16bit-storage fails: TEST CASE:  apple norm width 4096 selection and fused-vs-composed bits
+== mtp pytest (head)
+../venv-head/lib/python3.14/site-packages/mlx_lm/models/inkling2/mtp.py:228: ValueError
+=========================== short test summary info ============================
+FAILED tests/test_mlx_lm_inkling2_mtp.py::test_mtp_cached_ctx_kv_matches_uncached
+1 failed, 12 passed in 33.61s
+provenance: mlx-omarchy 0.32.4.dev202612090442+6165d02 mx=0.32.4.dev202612090442+6165d02 verified=match harness=6165d02 core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:49f81caf453e79e7
+PASS runtime NVFP4 global_scale MTP default(stream=None): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+PASS runtime NVFP4 global_scale MTP explicit(default_stream): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+== mtp_exact3 (head 6165d02, 400 tokens)
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [256, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 467, "accepted": 307, "k_hist": {"1": 2, "2": 2, "3": 9, "4": 23, "5": 20, "6": 17, "7": 20}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [256, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 535, "accepted": 177, "k_hist": {"1": 59, "2": 88, "3": 38, "4": 14, "5": 15, "6": 8, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [256, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 496, "accepted": 278, "k_hist": {"1": 8, "2": 15, "3": 13, "4": 40, "5": 24, "6": 15, "7": 7}}
+boot after 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== exit load after 1.81 3.52 3.96

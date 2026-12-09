@@ -1,0 +1,28 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+cdcdba07a53d0e2e154e7502af90aa9af236ae166f0dfa75b878b3db9d58d049  ~/scratch/wfk-p2/mtp_exact3.py
+"verified":"match","dist_version":"0.32.4.dev202612090442+6165d02",
+load before 2.31 1.07 1.40
+== mtp_exact3 (head 6165d02, 400 tokens)
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "tokens": [400, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 467, "accepted": 307, "k_hist": {"1": 2, "2": 2, "3": 9, "4": 23, "5": 20, "6": 17, "7": 20}}
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "tokens": [400, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 535, "accepted": 177, "k_hist": {"1": 59, "2": 88, "3": 38, "4": 14, "5": 15, "6": 8, "7": 1}}
+{"prompt": "Read this incident log and write a short", "prompt_len": 239, "tokens": [400, 400], "first_divergence": null, "max_drift": 0.0, "drafted": 496, "accepted": 278, "k_hist": {"1": 8, "2": 15, "3": 13, "4": 40, "5": 24, "6": 15, "7": 7}}
+base-onlinerope run 1 rc=1 [doctest] assertions: 540682 | 540677 passed | 5 failed |
+base-onlinerope run 2 rc=1 [doctest] assertions: 540682 | 540681 passed | 1 failed |
+base-onlinerope run 3 rc=1 [doctest] assertions: 540682 | 540679 passed | 3 failed |
+base-splitp2-legacy run 1 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+base-splitp2-legacy run 2 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+base-splitp2-legacy run 3 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+base-splitp2-fork run 1 rc=1 [doctest] assertions: 6 | 5 passed | 1 failed |
+base-splitp2-fork run 2 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+base-splitp2-fork run 3 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+head-onlinerope run 1 rc=1 [doctest] assertions: 540682 | 540679 passed | 3 failed |
+head-onlinerope run 2 rc=0 [doctest] assertions: 540682 | 540682 passed | 0 failed |
+head-onlinerope run 3 rc=1 [doctest] assertions: 540682 | 540679 passed | 3 failed |
+head-splitp2-legacy run 1 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+head-splitp2-legacy run 2 rc=1 [doctest] assertions: 6 | 4 passed | 2 failed |
+head-splitp2-legacy run 3 rc=1 [doctest] assertions: 6 | 4 passed | 2 failed |
+head-splitp2-fork run 1 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+head-splitp2-fork run 2 rc=1 [doctest] assertions: 6 | 5 passed | 1 failed |
+head-splitp2-fork run 3 rc=0 [doctest] assertions: 6 | 6 passed | 0 failed |
+boot after 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== exit load after 1.95 1.25 1.43

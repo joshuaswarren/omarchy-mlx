@@ -14,6 +14,10 @@ import mlx_lm.models.inkling2.mtp as mtpmod
 from mlx_lm.generate import generate_step
 from mlx_lm.utils import load
 
+from provenance_gate import provenance
+
+print(provenance(), flush=True)
+
 PROMPTS = {
     "code": "Write a Python function that merges two sorted lists into one sorted list, with type hints, a docstring, "
             "and three doctest examples. Return only the code.",

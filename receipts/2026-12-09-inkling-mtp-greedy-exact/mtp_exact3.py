@@ -15,6 +15,9 @@ import mlx_lm.models.inkling2.mtp as mtpmod
 from mlx_lm.generate import generate_step
 from mlx_lm.utils import load
 
+from provenance_gate import provenance
+
+print(provenance(), flush=True)
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--tokens", type=int, default=240)

@@ -1,0 +1,20 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+c1ee59651342352bfce9eb00058cd02789b9db9bb00486c405a1828dc8c1cdea  ~/scratch/wfk-p2/mtpx/red4/omarchy_sdpa_split_tests
+ca1060696253016752be570be8198d6c7389db952434e187e73597443ba742b7  ~/scratch/wfk-p2/mtpx/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+red4-apple rc=1 [doctest] test cases:   2 |   1 passed | 1 failed | 35 skipped [doctest] assertions: 436 | 433 passed | 3 failed | 
+  red4-apple case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  red4-apple   logged: row 0 visible 198
+  red4-apple   logged: row 1 visible 199
+  red4-apple   logged: row 2 visible 200
+red4-lvp rc=1 [doctest] test cases:   2 |   1 passed | 1 failed | 35 skipped [doctest] assertions: 436 | 433 passed | 3 failed | 
+  red4-lvp case: TEST CASE:  masked verify rows: a sink that drowns both key blocks still gives split-ms's +0
+  red4-lvp   logged: row 0 visible 198
+  red4-lvp   logged: row 1 visible 199
+  red4-lvp   logged: row 2 visible 200
+green4-apple rc=0 [doctest] test cases:   2 |   2 passed | 0 failed | 35 skipped [doctest] assertions: 436 | 436 passed | 0 failed | 
+green4-lvp rc=0 [doctest] test cases:   2 |   2 passed | 0 failed | 35 skipped [doctest] assertions: 436 | 436 passed | 0 failed | 
+head4-omarchy_sdpa_split_tests rc=1 [doctest] test cases:     37 |     36 passed | 1 failed | 0 skipped [doctest] assertions: 379364 | 379358 passed | 6 failed | 
+  head4-omarchy_sdpa_split_tests case: TEST CASE:  inkling_relative_attention prefill matches the composed float32 reference
+nir red4 rc=1 26118 lines
+nir green4 rc=0 26109 lines
+== exit load after 1.66 1.99 2.72

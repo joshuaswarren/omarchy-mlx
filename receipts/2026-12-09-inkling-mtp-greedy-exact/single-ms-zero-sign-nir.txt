@@ -1,0 +1,22 @@
+c7a29ef (total = a0 + a1 + 0.0 under precise): the + 0.0 is gone
+    con 32    %785 = bcsel %784, %783, %10 (0x0)
+    div 32    %786 = fmul %729, %761 // exact
+    div 32    %787 = bcsel %763, %786, %10 (0x0)
+    div 32    %788 = fmul %728, %767 // exact
+    div 32    %789 = bcsel %771, %788, %10 (0x0)
+    div 32    %790 = fadd %787, %789 // exact
+    div 32    %791 = fmul %790, %785
+    con 32    %792 = @load_preamble (base=90)
+    con 32    %793 = @load_preamble (base=92)
+
+759b6c1 (clear the sign of a zero total by its bits): the compare and select stay
+    con 32    %785 = bcsel %784, %783, %10 (0x0)
+    div 32    %786 = fmul %729, %761 // exact
+    div 32    %787 = bcsel %763, %786, %10 (0x0)
+    div 32    %788 = fmul %728, %767 // exact
+    div 32    %789 = bcsel %771, %788, %10 (0x0)
+    div 32    %790 = fadd %787, %789 // exact
+    con 32    %791 = load_const (0x80000000 = -2147483648 = 2147483648)
+    div 1     %792 = ieq %790, %791 (0x80000000)
+    div 32    %793 = bcsel %792, %10 (0x0), %790
+    div 32    %794 = fmul %793, %785
