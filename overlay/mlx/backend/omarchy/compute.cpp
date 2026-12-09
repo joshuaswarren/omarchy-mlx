@@ -641,6 +641,7 @@
 #include "sdpa_decode_online_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_mask_sinks_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128.h"
+#include "sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4.h"
@@ -2185,6 +2186,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
@@ -3126,6 +3128,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128:
       return {sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128,
               sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128:
+      return {sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128,
+              sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
       return {sdpa_decode_online_rope_sg32_bf16_hd128,
               sdpa_decode_online_rope_sg32_bf16_hd128_size};

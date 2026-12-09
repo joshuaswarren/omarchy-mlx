@@ -2917,6 +2917,10 @@ enum class ComputeKernel : uint16_t {
   // kernel ids do not move.
   FusedChainF32ToBF16,
   FusedChainF32ToBF16L128,
+  // Single-dispatch online-softmax affine-q4 KV decode SDPA (HD=128,
+  // SUBGROUPS=32, group_size 64) with optional additive bf16 mask and/or
+  // attention sinks (sdpa_decode_online_q4.comp). Appended before Count.
+  SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128,
   Count,
 };
 
