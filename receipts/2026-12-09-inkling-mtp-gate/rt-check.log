@@ -1,0 +1,31 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+guarded ~/scratch/wfk-p2/mtpx/rt-mlxlm/mlx_lm/generate.py
+31d1c53f8a98ff5a48884b4e534c2a78fe7c3c365fad57cae5670cb5758721e8  ~/scratch/wfk-p2/mtpx/rt-main/tests/test_mlx_lm_mtp_stream_and_patch_drift.py
+2ee905b8a7026973d7cc814297fd7fbfabfdef29a160eccd34cae701e286dae6  ~/scratch/wfk-p2/mtpx/rt-main/patches/mlx-lm-inkling2-mtp.patch
+c48eeaf2a459c95714b0fd0942ff1f601bbc614083166cf6067a2411ea7810e7  ~/scratch/wfk-p2/mtpx/rt-branch/tests/test_mlx_lm_mtp_stream_and_patch_drift.py
+cf795516f4bbce86f5b7e5444f0da7683cd374b034061ebd9db15eb1ba6635b2  ~/scratch/wfk-p2/mtpx/rt-branch/patches/mlx-lm-inkling2-mtp.patch
+== main test + main patch, venv mlx_lm
+provenance: mlx-omarchy 0.32.4.dev202612090843+diag.ea2f98a mx=0.32.4.dev202612090843+diag.ea2f98a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:bb89f9ca1584683f
+PASS runtime NVFP4 global_scale MTP default(stream=None): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+PASS runtime NVFP4 global_scale MTP explicit(default_stream): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+== exit 0
+== branch test + branch patch, guarded generate.py
+provenance: mlx-omarchy 0.32.4.dev202612090843+diag.ea2f98a mx=0.32.4.dev202612090843+diag.ea2f98a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:bb89f9ca1584683f
+PASS runtime NVFP4 global_scale MTP default(stream=None): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+PASS runtime NVFP4 global_scale MTP explicit(default_stream): tokens=[19, 6, 28, 4, 25, 7, 28, 4, 25, 7]
+== exit 0
+== branch test + branch patch, venv mlx_lm (unguarded generate.py)
+provenance: mlx-omarchy 0.32.4.dev202612090843+diag.ea2f98a mx=0.32.4.dev202612090843+diag.ea2f98a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:bb89f9ca1584683f
+Traceback (most recent call last):
+  File "~/scratch/wfk-p2/mtpx/rt-branch/tests/test_mlx_lm_mtp_stream_and_patch_drift.py", line 564, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "~/scratch/wfk-p2/mtpx/rt-branch/tests/test_mlx_lm_mtp_stream_and_patch_drift.py", line 551, in main
+    run_runtime_nvfp4_mtp_check(require_runtime=True)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "~/scratch/wfk-p2/mtpx/rt-branch/tests/test_mlx_lm_mtp_stream_and_patch_drift.py", line 514, in run_runtime_nvfp4_mtp_check
+    assert cpu_err and "Global scale is only supported on the GPU" in cpu_err, (
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: expected CPU global_scale error, got: "'_MiniNvfp4GlobalScaleModel' object has no attribute 'model'"
+== exit 1
+== done

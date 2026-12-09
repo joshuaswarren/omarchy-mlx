@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
 new file mode 100644
-index 00000000..19bd1cb
+index 00000000..896cb0b
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,1015 @@
+@@ -0,0 +1,1155 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -22,6 +22,8 @@ index 00000000..19bd1cb
 +import json
 +import math
 +import os
++import time
++from collections import deque
 +from dataclasses import dataclass
 +from pathlib import Path
 +from typing import Any, Generator, Optional, Tuple
@@ -791,34 +793,111 @@ index 00000000..19bd1cb
 +
 +
 +class _DraftLength:
-+    """Per-round draft length from what the verify pass costs and what it accepts.
++    """Per-round draft length from timed rounds and accepted drafts; 0 asks for plain decode.
 +
 +    ``p[i]`` is a running estimate of P(draft i accepted | drafts before it
 +    accepted). A round drafting ``k`` returns ``1 + sum_j prod_{i<j} p[i]``
-+    tokens on average and costs ``1 + ROW_COST * k`` plain decode steps (verify
-+    and draft both grow about linearly in rows), so each round drafts the ``k``
-+    with the most tokens per cost. Greedy output does not depend on ``k``: every
-+    proposal is checked by the verify pass.
++    tokens on average. Its cost in plain decode steps is ``FIXED + ROW * k``
++    until plain steps are timed; after that it is a least-squares line through
++    the timed rounds' wall times, anchored by the same two points. Each round
++    drafts the ``k`` with the most tokens per step.
++
++    With ``gate`` on, decode alternates plain stretches and runs of rounds.
++    ``choose`` returns 0 for a stretch; the caller runs ``stretch()`` plain
++    steps, and the round after them starts a run. That first round is not
++    timed. A run ends once it has MIN_RUN timed rounds and its latest WINDOW
++    rounds return fewer tokens per plain step than one. The stretch doubles
++    after a run that ended at once and restarts at its minimum after a longer
++    one. Greedy output does not depend on any of this: every proposal is
++    checked by the verify pass, and plain steps are plain decode.
 +    """
 +
-+    # shortcut: one row-cost ratio for every GPU, fitted from round times at
-+    # k = 4, 5, 7 (M1 Max 0.21, M5 Max 0.16); time rounds online if a GPU drifts far.
-+    ROW_COST = 0.18
++    # shortcut: the anchor line is the 16-inch M1 Max fit over 8 prompts (round
++    # = 1.60 + 0.366 k plain steps); timed rounds outweigh it after a few rounds.
++    FIXED = 1.6
++    ROW = 0.37
++    WINDOW = 8
++    MIN_RUN = 2
 +    PRIOR = 0.7
 +    ALPHA = 0.25
++    DECAY = 0.9
++    STRETCH_MIN = 8
++    STRETCH_MAX = 64
 +
-+    def __init__(self, max_draft: int):
++    def __init__(self, max_draft: int, gate: bool = True):
 +        self.p = [self.PRIOR] * max_draft
++        self.gate = gate
++        self.plain_ms = None
++        self._sums = [0.0] * 5  # decayed n, k, k^2, ms, k*ms of timed rounds
++        self._anchor = None
++        self._stretch = self.STRETCH_MIN
++        self._probe = False
++        self._probing = False
++        self._run = deque(maxlen=self.WINDOW)  # (tokens, ms) of the run's latest timed rounds
++
++    def _cost(self, k: int) -> float:
++        if self._anchor is None:
++            return self.FIXED + self.ROW * k
++        n, s1, s2, t0, t1 = (a + b for a, b in zip(self._sums, self._anchor))
++        slope = (n * t1 - s1 * t0) / (n * s2 - s1 * s1)
++        return ((t0 - slope * s1) / n + slope * k) / self.plain_ms
 +
 +    def choose(self, limit: int) -> int:
++        if self.gate and self.plain_ms is None:
++            return 0
 +        best_k, best, expect, run = 1, -1.0, 1.0, 1.0
 +        for k in range(1, min(limit, len(self.p)) + 1):
 +            run *= self.p[k - 1]
 +            expect += run
-+            rate = expect / (1.0 + self.ROW_COST * k)
++            rate = expect / self._cost(k)
 +            if rate > best:
 +                best_k, best = k, rate
-+        return best_k
++        if not self.gate:
++            return best_k
++        if self._probe:
++            self._probe = False
++            self._probing = True
++            self._run.clear()
++            return best_k
++        if len(self._run) < self.MIN_RUN or self._run_rate() >= 1.0:
++            return best_k
++        if len(self._run) > self.MIN_RUN:
++            self._stretch = self.STRETCH_MIN
++        return 0
++
++    def _run_rate(self) -> float:
++        """Tokens per plain step over the run's latest timed rounds."""
++        return sum(t for t, _ in self._run) * self.plain_ms / sum(ms for _, ms in self._run)
++
++    def stretch(self) -> int:
++        """Plain steps to run now; the round after them drafts to re-measure."""
++        n = self._stretch
++        self._stretch = min(2 * n, self.STRETCH_MAX)
++        self._probe = True
++        return n
++
++    def time_plain(self, ms: float):
++        """Wall time of one pipelined plain step."""
++        if self.plain_ms is None:
++            points = [(k, (self.FIXED + self.ROW * k) * ms) for k in (1, MAX_VERIFY_ROWS - 1)]
++            self._anchor = [2.0, sum(k for k, _ in points), sum(k * k for k, _ in points),
++                            sum(t for _, t in points), sum(k * t for k, t in points)]
++            self.plain_ms = ms
++        else:
++            self.plain_ms += self.ALPHA * (ms - self.plain_ms)
++
++    def time_round(self, k: int, ms: float, tokens: int):
++        """Wall time of one round that drafted ``k`` and emitted ``tokens``.
++
++        The round that starts a run also pays for leaving plain decode (the
++        draft context takes in the whole stretch), so it is not a sample of what
++        a round costs.
++        """
++        if self._probing:
++            self._probing = False
++            return
++        self._sums = [self.DECAY * s + v for s, v in zip(self._sums, (1.0, k, k * k, ms, k * ms))]
++        self._run.append((tokens, ms))
 +
 +    def update(self, drafted: int, accepted: int):
 +        for i in range(min(accepted + 1, drafted)):
@@ -848,13 +927,17 @@ index 00000000..19bd1cb
 +    draft_min_p: float | None = None,
 +    num_draft_tokens: int | None = None,
 +    **kwargs,
-+) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
++) -> Generator[Tuple[int, mx.array, bool], None, None]:
 +    """Draft + verify generator for an Inkling2 model with an MTP head.
 +
-+    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``.
++    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``,
++    the token as a Python int: indexing a yielded array would put an eval
++    behind the plain step already in flight and serialize plain decode.
 +    With a greedy sampler the emitted tokens are identical to ``generate_step``'s
 +    for the same arguments: the prompt is prefilled the way ``generate_step``
-+    prefills it, and a verify round has at most ``MAX_VERIFY_ROWS`` rows.
++    prefills it, and a verify round has at most ``MAX_VERIFY_ROWS`` rows. When a
++    round would return fewer tokens per second than plain decode, the generator
++    decodes plain steps instead (``_DraftLength``).
 +    """
 +    mtp = model.mtp
 +    sampler = sampler or _greedy_sampler
@@ -867,8 +950,9 @@ index 00000000..19bd1cb
 +        else max(1, min(int(num_draft_tokens), mtp.gamma)),
 +    )
 +    # MLX_OMARCHY_MTP_ADAPT=0 restores the fixed max_draft every round.
++    # MLX_OMARCHY_MTP_GATE=0 keeps the adaptive length but never decodes plain.
 +    draft_len = (
-+        _DraftLength(max_draft)
++        _DraftLength(max_draft, os.environ.get("MLX_OMARCHY_MTP_GATE", "1") != "0")
 +        if os.environ.get("MLX_OMARCHY_MTP_ADAPT", "1") != "0"
 +        else None
 +    )
@@ -898,6 +982,25 @@ index 00000000..19bd1cb
 +        # mlx_lm/__init__.py rebinds mlx_lm.generate to the generate function; the
 +        # chunk-size helpers live on the module.
 +        generate = importlib.import_module("mlx_lm.generate")
++        # Plain steps take generate_step's route, its greedy head included, so
++        # they carry plain decode's bits.
++        head = generate._greedy_head(model) if is_greedy and hasattr(generate, "_greedy_head") else None
++
++        def _plain(tokens):
++            capture["taps"] = []
++            if head is not None:
++                hidden = head.body(tokens[None], cache=model_cache, capture=capture)
++                tok, lp = head(hidden[:, -1, :])
++            else:
++                logits = model(tokens[None], cache=model_cache, capture=capture)
++                raw = logits[0, -1].astype(mx.float32)
++                lp = raw - mx.logsumexp(raw, -1, keepdims=True)
++                tok = sampler(lp[None])
++            taps = mx.concatenate(
++                [t[:, :, None, :] for t in capture["taps"] + [capture["out"]]],
++                axis=2,
++            )[0]
++            return tok.reshape(1).astype(mx.uint32), lp, taps
 +
 +        auto = reserved = False
 +        if hasattr(generate, "_omarchy_prefill_step"):
@@ -940,7 +1043,7 @@ index 00000000..19bd1cb
 +            anchor = int(anchor_arr.item()) if hasattr(anchor_arr, "item") else int(anchor_arr)
 +        mtp.stage_f_rnn(taps[-1])
 +        anchor_pos = int(y.size)
-+        yield mx.array([anchor], mx.uint32), logprobs, False
++        yield anchor, logprobs, False
 +
 +        ntoks = 1
 +        # Early first-batch flush around synchronous MTP verify rounds so the
@@ -954,6 +1057,41 @@ index 00000000..19bd1cb
 +                num_draft = min(max_tokens - ntoks, max_draft)
 +                if draft_len is not None:
 +                    num_draft = draft_len.choose(num_draft)
++                if num_draft == 0:
++                    # Pipelined plain decode, as generate_step runs it; the taps of
++                    # every fed row go to the draft context afterwards.
++                    n_plain = min(draft_len.stretch(), max_tokens - ntoks)
++                    if _bf_set:
++                        os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
++                    fed = []
++                    tok, lp, tp = _plain(mx.array([anchor], mx.uint32))
++                    mx.async_eval(tok)
++                    for i in range(n_plain):
++                        nxt = _plain(tok) if i + 1 < n_plain else None
++                        if nxt is not None:
++                            mx.async_eval(nxt[0])
++                        anchor = int(tok.item())
++                        if i == 0:
++                            t_plain = time.perf_counter()
++                        fed.append(tp)
++                        yield anchor, lp, False
++                        ntoks += 1
++                        if nxt is not None:
++                            tok, lp, tp = nxt
++                    if n_plain > 1:
++                        draft_len.time_plain((time.perf_counter() - t_plain) * 1e3 / (n_plain - 1))
++                    if _bf_set:
++                        os.environ["MLX_OMARCHY_BATCH_FIRST"] = "64"
++                    taps = mx.concatenate(fed)
++                    mtp.observe(
++                        taps,
++                        anchor_pos + mx.arange(n_plain, dtype=mx.int32),
++                        start_pos=anchor_pos,
++                    )
++                    mtp.stage_f_rnn(taps[-1])
++                    anchor_pos += n_plain
++                    continue
++                t_round, n_before = time.perf_counter(), ntoks
 +                draft_arr = _call_draft(mtp, anchor, anchor_pos, num_draft, draft_min_p)
 +                num_draft = draft_arr.size
 +                # The GPU runs the draft while the host builds the verify graph;
@@ -975,13 +1113,13 @@ index 00000000..19bd1cb
 +                drafts = draft_arr.tolist()
 +                n = 0
 +                while n < num_draft and toks[n] == drafts[n]:
-+                    yield mx.array([toks[n]], mx.uint32), logprobs[n], True
++                    yield toks[n], logprobs[n], True
 +                    ntoks += 1
 +                    n += 1
 +                    if ntoks >= max_tokens:
 +                        break
 +                if ntoks < max_tokens:
-+                    yield mx.array([toks[n]], mx.uint32), logprobs[n], False
++                    yield toks[n], logprobs[n], False
 +                    ntoks += 1
 +                keep = n + 1
 +                if draft_len is not None:
@@ -995,6 +1133,8 @@ index 00000000..19bd1cb
 +                )
 +                mtp.stage_f_rnn(taps[keep - 1])
 +                anchor, anchor_pos = toks[n], anchor_pos + keep
++                if draft_len is not None:
++                    draft_len.time_round(num_draft, (time.perf_counter() - t_round) * 1e3, ntoks - n_before)
 +        finally:
 +            if _bf_set:
 +                os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)

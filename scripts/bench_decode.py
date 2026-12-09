@@ -382,7 +382,7 @@ def main():
                         max_tokens=n):
                     mtp_stats["from_draft"] = (
                         mtp_stats.get("from_draft", 0) + int(bool(from_draft)))
-                    yield int(y[0])
+                    yield y
             return mtp_iter()
         gen_kwargs = {"max_tokens": n, "sampler": sampler}
         if args.kv_bits is not None:
