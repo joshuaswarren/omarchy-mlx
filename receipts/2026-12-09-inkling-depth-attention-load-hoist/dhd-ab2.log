@@ -1,0 +1,62 @@
+eca4421772f32dab56faa01db8f573fc69718120db9f345a100fa11381d5786e  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+c682884d957ecd6f60b2cd6152e0befb07519acaf331407e0789925dbf55ebdb  dhd-wheels/mlx-0.32.4.dev202612091948+4035d3d-py3-none-any.whl
+071402d29b888e4616dadfd5eef678e1e83b296cb247f761addca796e4c9245a  dhd-wheels/mlx-0.32.4.dev202612091952+3accd06-py3-none-any.whl
+361e41131469c0fc70d9cd22e9e29446b372544424ac18d62726502afe127065  dhd-wheels/mlx_omarchy-0.32.4.dev202612091948+4035d3d-cp314-cp314-linux_aarch64.whl
+5efdfd4e4c10468a35b331bf3a15a2618c59b4ebd8a921eaa2458b84cf683717  dhd-wheels/mlx_omarchy-0.32.4.dev202612091952+3accd06-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-m: "verified":"match","dist_version":"0.32.4.dev202612091952+3accd06",
+venv-h: "verified":"match","dist_version":"0.32.4.dev202612091948+4035d3d",
+== decode 1 venv-m load 4.22 5.32 6.32; before: soc_die 69.2 C, max sensor 69.2 C
+after: soc_die 84.3 C, max sensor 84.3 C
+provenance: mlx-omarchy 0.32.4.dev202612091952+3accd06 mx=0.32.4.dev202612091952+3accd06 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3e668c1b4bd11f26
+chat | A | 20.723 | 1.0000 | True
+code | A | 20.743 | 1.0000 | True
+eng | A | 20.754 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== decode 2 venv-h load 4.79 5.33 6.28; before: soc_die 84.3 C, max sensor 84.3 C
+after: soc_die 89.6 C, max sensor 89.6 C
+provenance: mlx-omarchy 0.32.4.dev202612091948+4035d3d mx=0.32.4.dev202612091948+4035d3d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:6c602c0772da3a13
+chat | A | 20.437 | 1.0000 | True
+code | A | 20.453 | 1.0000 | True
+eng | A | 20.444 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== decode 3 venv-h load 5.09 5.33 6.24; before: soc_die 89.6 C, max sensor 89.6 C
+after: soc_die 93.5 C, max sensor 93.5 C
+provenance: mlx-omarchy 0.32.4.dev202612091948+4035d3d mx=0.32.4.dev202612091948+4035d3d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:6c602c0772da3a13
+chat | A | 20.447 | 1.0000 | True
+code | A | 20.484 | 1.0000 | True
+eng | A | 20.455 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== decode 4 venv-m load 5.57 5.45 6.25; before: soc_die 93.5 C, max sensor 93.5 C
+after: soc_die 95.9 C, max sensor 95.9 C
+provenance: mlx-omarchy 0.32.4.dev202612091952+3accd06 mx=0.32.4.dev202612091952+3accd06 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3e668c1b4bd11f26
+chat | A | 20.698 | 1.0000 | True
+code | A | 20.714 | 1.0000 | True
+eng | A | 20.718 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+<work>/dhd2-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dhd2-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dhd2-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dhd2-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 5.18 5.37 6.19; soc_die 95.9 C, max sensor 95.9 C
