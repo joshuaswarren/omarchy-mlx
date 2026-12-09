@@ -1,4 +1,4 @@
-93375c059c92959dfc660ebbb55fba285186f99ccd61661fae5bd8a9ec63bf00  ~/scratch/wfk-p2/cra/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+93375c059c92959dfc660ebbb55fba285186f99ccd61661fae5bd8a9ec63bf00  <work>/cra/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
 source d9d174b9694e4007b284ece26bd6bdc74966145d test: inkling_relative_attention prefill expects the 8x8x8 kernel where it runs
 kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
 firmware os-fw-version: 13.5

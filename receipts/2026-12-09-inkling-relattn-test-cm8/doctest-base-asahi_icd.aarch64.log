@@ -1,10 +1,10 @@
 [doctest] doctest version is "2.4.12"
 [doctest] run with "--help" for options
 ===============================================================================
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3786:
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3786:
 TEST CASE:  inkling_relative_attention prefill matches the composed float32 reference
 
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
   values: CHECK( 0.0078125 == 0 )
   logged: c.L := 40
           c.S := 40
@@ -12,7 +12,7 @@ TEST CASE:  inkling_relative_attention prefill matches the composed float32 refe
           rel_l2 := 0.00265231
           md := 0.0078125
 
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
   values: CHECK( 0.00390625 == 0 )
   logged: c.L := 100
           c.S := 130
@@ -20,7 +20,7 @@ TEST CASE:  inkling_relative_attention prefill matches the composed float32 refe
           rel_l2 := 0.00260753
           md := 0.00390625
 
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
   values: CHECK( 0.0078125 == 0 )
   logged: c.L := 17
           c.S := 17
@@ -28,7 +28,7 @@ TEST CASE:  inkling_relative_attention prefill matches the composed float32 refe
           rel_l2 := 0.00279764
           md := 0.0078125
 
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
   values: CHECK( 0.00195312 == 0 )
   logged: c.L := 77
           c.S := 200
@@ -36,7 +36,7 @@ TEST CASE:  inkling_relative_attention prefill matches the composed float32 refe
           rel_l2 := 0.0025501
           md := 0.00195312
 
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
   values: CHECK( 0.0078125 == 0 )
   logged: c.L := 33
           c.S := 33
@@ -44,7 +44,7 @@ TEST CASE:  inkling_relative_attention prefill matches the composed float32 refe
           rel_l2 := 0.00257113
           md := 0.0078125
 
-~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+<work>/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
   values: CHECK( 0.00390625 == 0 )
   logged: c.L := 48
           c.S := 80

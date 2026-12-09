@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# wFK: receipt fields for omarchy-mlx#1996 on the 16-inch M1 Max. Firmware and Vulkan device identity on both
+# receipt fields for omarchy-mlx#1996 on the 16-inch M1 Max. Firmware and Vulkan device identity on both
 # drivers; the test case 'inkling_relative_attention prefill matches the composed float32 reference' at d9d174b
 # with MLX_OMARCHY_TRACE_DISPATCH=1 (kernel ids at d9d174b: 1197 = InklingRelAttentionPrefillCoopmat8BF16,
 # 936 = InklingRelAttentionPrefillCoopmat16BF16); then a Vulkan device reopen in a new process. The guard row
 # holds /tmp/m1-gpu.lock.
 set -uo pipefail
+: "${WORK:?set WORK to the work directory}"
 RAT_SHA=d9d174b9694e4007b284ece26bd6bdc74966145d
-B=$HOME/scratch/wfk-p2/cra
+B=$WORK/cra
 T=$B/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
 [ "$(git -C "$B/base" rev-parse HEAD)" = "$RAT_SHA" ] || { echo "refuse: cra/base is not $RAT_SHA"; exit 1; }
 sha256sum "$T"
