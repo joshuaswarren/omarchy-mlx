@@ -31,6 +31,34 @@ X = torch.tensor([[-4.0, -3.0, -1.0, 0.0, 1.0, 3.0, 4.0],
 XB = X.bfloat16()
 
 
+def _provenance():
+    # AGENTS.md: a parity result travels with the loaded binary's identity.
+    # The repo gate hashes the loaded libmlx against the wheel's RECORD and
+    # refuses on mismatch; a bare file copy outside the tree falls back to a
+    # direct libmlx hash.
+    scripts = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           os.pardir, os.pardir, "scripts")
+    if os.path.exists(os.path.join(scripts, "mlx_provenance.py")):
+        sys.path.insert(0, scripts)
+        import mlx_provenance
+        prov = mlx_provenance.installed_provenance()
+        line = mlx_provenance.provenance_line(prov)
+        if prov["verified"] == "mismatch":
+            print(f"{line}\nREFUSING TO MEASURE: {prov['mismatch']}",
+                  file=sys.stderr)
+            sys.exit(3)
+        print(line)
+        return
+    import hashlib
+    lib = os.path.join(os.path.dirname(mx.__file__), "lib", "libmlx.so")
+    h = hashlib.sha256(open(lib, "rb").read()).hexdigest()[:16]
+    print(f"provenance: mx={mx.__version__} libmlx sha256:{h} "
+          "(source build, no RECORD)")
+
+
+_provenance()
+
+
 def _run_case(target, ins, args, ref, atol):
     g = torch.fx.Graph()
     phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
