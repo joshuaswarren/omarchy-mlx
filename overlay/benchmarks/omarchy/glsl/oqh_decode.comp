@@ -1,8 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_basic : require
-// HINT8-oQh Vulkan port stage 1 (w9Z takeover of lab-w7P's g401 draft).
-// Signed block FWHT rotation + rotated-uniform-codes decode GEMV.
+// oQh decode GEMV: fused signed block FWHT rotation of x plus a
+// rotated-uniform-codes weight decode (4-bit codes, MLX affine packing).
 // Contract: bit-identical to the CPU oracle (float32, strictly ascending-k
 // accumulation — a single fp32 chain per output row).
 //
