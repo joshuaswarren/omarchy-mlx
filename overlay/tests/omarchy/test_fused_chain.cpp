@@ -4415,6 +4415,32 @@ TEST_CASE("fold plan key masks the inkling rel-logits key axis") {
       omarchy::compute_fold_plan_key({c}));
 }
 
+TEST_CASE("fold plan key masks the concat-grown KV sequence axis") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Imported step graphs thread cache state as an external input a
+  // concatenate appends to each decode step; the key must be stable as the
+  // appended leaf's sequence axis grows, like the SliceUpdate KV window.
+  auto grown = [&](int heads, int len) {
+    array state = zeros({1, heads, len, 256}, bfloat16, stream);
+    array next = zeros({1, heads, 1, 256}, bfloat16, stream);
+    return concatenate({state, next}, 2, stream);
+  };
+  array a = grown(2, 7);
+  array b = grown(2, 8);
+  array c = grown(3, 7);
+  CHECK_EQ(a.shape(2), 8);
+  CHECK_EQ(b.shape(2), 9);
+  CHECK_EQ(
+      omarchy::compute_fold_plan_key({a}),
+      omarchy::compute_fold_plan_key({b}));
+  CHECK_NE(
+      omarchy::compute_fold_plan_key({a}),
+      omarchy::compute_fold_plan_key({c}));
+}
+
 TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches") {
   unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
   CHECK(omarchy::sdpa_online_rope_default("Apple M1 Max (G13C C0)", 512u));
