@@ -1,6 +1,6 @@
 # NVFP4 expert-gather W2 variant sweep + G17C batch-work calibration — 2026-12-08
 
-Lane w92. Two related experiments against the Inkling-2-Mini decode path
+Two related experiments against the Inkling-2-Mini decode path
 (the nvfp4 expert gather is the largest single kernel family in the decode
 step, ~1.7 GB/token of weight reads), plus the `{"G17C", 100000}` batch-work
 row that was an uncalibrated G14C guess.
@@ -22,7 +22,7 @@ in-model token-digest equality across all W2 arms on both parts.
 
 ## Decode medians (6 rounds × 3 prompts × 64 tok, ms/token)
 
-| arm | G13C (M1 Max, jw16) | G17C (M5 Max, w7C) |
+| arm | G13C (the 16-inch M1 Max) | G17C (the M5 Max) |
 |-----|--------------------|--------------------|
 | default (lanes8 on G13C / W2R4 on G17C) | 22.33 | 46.7–46.9 |
 | W2R4 (forced on G13C) | 22.63 | — |
@@ -54,20 +54,37 @@ note (≥40000) is defensible — reflected in the encoder.h comment.
 ## Infrastructure findings
 
 1. **>2 GiB single-buffer binds are not portable.** G13C's driver accepted
-   a 2.95 GB storage-buffer binding in one dispatch; M5/daily2 reports
+   a 2.95 GB storage-buffer binding in one dispatch; the M5 Max reports
    maxStorageBufferRange = INT32_MAX and rejects it. Anything doing
    one-shot multi-GB tensor binds (benches, big model loads) needs
    chunking under 2 GiB to run on both driver lines.
-2. **jw16-built wheels are not portable to M5.** The jw16 (G13C line)
-   build of this branch's wheel crashed natively at model load on M5;
-   the same branch built natively on M5 ran clean with digests identical
+2. **Wheels built on the 16-inch M1 Max are not portable to the M5 Max.**
+   The G13C-line build of this branch's wheel crashed natively at model
+   load on the M5 Max; the same branch built natively on the M5 Max ran
+   clean with digests identical
    to the system wheel. Per-host wheel builds are required for cross-part
    A/B — a git bundle + `MLX_OMARCHY_WHOLE_BUNDLE_WHEEL=<whl>` build on
    the target host works.
 
 ## Data
 
-G13C: jw16 receipts decode-r8.log, gqmm-r8.log, parity-r8h2.log
-(guard-queued rows). M5: receipts shipped to
-jw16:~/scratch/w92/m5-leg/receipts-m5/ (decode-m5.log, gqmm-m5.log,
-batchwork-m5.log, isolation-system.log, legs-runner.log).
+Summarized raw rows committed beside this file:
+`2026-12-08-nvfp4-gather-w2-variants-m5-calibration.rows.jsonl`
+(one JSON object per measurement: decode_steady_multi arms per part,
+the G17C batch-work sweep, and the gqmm_bank microbench tables,
+including per-round token digests).
+
+Provenance:
+
+- **G13C (the 16-inch M1 Max):** wheel
+  `0.32.4.dev202612082328+ed03e6ed9e` (branch build, commit
+  `ed03e6ed9e`), packaged Honeykrisp ICD, kernel
+  7.3.0-2-20261110.1-lab-ARCH. Suite: `decode_steady_multi` 6 rounds ×
+  3 prompts × 64 tokens per arm; gqmm_bank 15 runs × 16 calls;
+  0-ULP parity pytest 3/3.
+- **G17C (the M5 Max):** wheel `0.32.4.dev202612090042+7866bfd58`
+  (same branch built natively on the M5 Max, commit `7866bfd58`),
+  system asahi_icd.aarch64.json (the packaged Honeykrisp ICD declined
+  the device and fell back). Suite: `decode_steady_multi` 6 rounds ×
+  3 prompts × 64 tokens per arm; gqmm_bank 15 runs; batch-work sweep
+  3 rounds × 3 prompts × 64 tokens at 7 budgets.

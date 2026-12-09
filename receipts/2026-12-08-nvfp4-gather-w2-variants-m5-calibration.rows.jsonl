@@ -1,0 +1,318 @@
+{"part": "G13C", "machine": "16-inch M1 Max", "wheel_commit": "ed03e6ed9e", "mlx": "0.32.4.dev202612082328+ed03e6ed9e", "driver": "packaged Honeykrisp ICD (mesa honeykrisp), kernel 7.3.0-2-20261110.1", "kind": "meta"}
+{"part": "G17C", "machine": "M5 Max", "wheel_commit": "7866bfd58", "mlx": "0.32.4.dev202612090042+7866bfd58", "driver": "system asahi_icd.aarch64.json (packaged Honeykrisp ICD declined device)", "kind": "meta"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 22.642, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "code", "ms_per_token": 22.584, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 22.612, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "C", "prompt": "chat", "ms_per_token": 23.186, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "C", "prompt": "code", "ms_per_token": 23.058, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "C", "prompt": "eng", "ms_per_token": 23.106, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "D", "prompt": "chat", "ms_per_token": 24.477, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "D", "prompt": "code", "ms_per_token": 24.453, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "D", "prompt": "eng", "ms_per_token": 24.455, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "E", "prompt": "chat", "ms_per_token": 23.131, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "E", "prompt": "code", "ms_per_token": 23.139, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "E", "prompt": "eng", "ms_per_token": 23.157, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 22.329, "digest": "5b7cd87b36ab6458"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 22.463, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 22.344, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "C", "prompt": "chat", "ms_per_token": 23.066, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "C", "prompt": "code", "ms_per_token": 23.234, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "C", "prompt": "eng", "ms_per_token": 23.084, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "D", "prompt": "chat", "ms_per_token": 24.467, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "D", "prompt": "code", "ms_per_token": 24.42, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "D", "prompt": "eng", "ms_per_token": 24.559, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "E", "prompt": "chat", "ms_per_token": 23.082, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "E", "prompt": "code", "ms_per_token": 23.133, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "E", "prompt": "eng", "ms_per_token": 23.121, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.288, "digest": "5b7cd87b36ab6458"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 22.365, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 22.295, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "B", "prompt": "chat", "ms_per_token": 22.572, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "B", "prompt": "code", "ms_per_token": 22.561, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 2, "arm": "B", "prompt": "eng", "ms_per_token": 22.576, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "D", "prompt": "chat", "ms_per_token": 24.422, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "D", "prompt": "code", "ms_per_token": 24.491, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "D", "prompt": "eng", "ms_per_token": 24.47, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "E", "prompt": "chat", "ms_per_token": 23.137, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "E", "prompt": "code", "ms_per_token": 23.125, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "E", "prompt": "eng", "ms_per_token": 23.168, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 22.341, "digest": "5b7cd87b36ab6458"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 22.301, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 22.333, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "B", "prompt": "chat", "ms_per_token": 22.607, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "B", "prompt": "code", "ms_per_token": 22.601, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "B", "prompt": "eng", "ms_per_token": 22.71, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "C", "prompt": "chat", "ms_per_token": 23.114, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "C", "prompt": "code", "ms_per_token": 23.127, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 3, "arm": "C", "prompt": "eng", "ms_per_token": 23.121, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "E", "prompt": "chat", "ms_per_token": 23.189, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "E", "prompt": "code", "ms_per_token": 23.233, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "E", "prompt": "eng", "ms_per_token": 23.16, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "A", "prompt": "chat", "ms_per_token": 22.331, "digest": "5b7cd87b36ab6458"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "A", "prompt": "code", "ms_per_token": 22.336, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "A", "prompt": "eng", "ms_per_token": 22.359, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "B", "prompt": "chat", "ms_per_token": 22.748, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "B", "prompt": "code", "ms_per_token": 22.642, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "B", "prompt": "eng", "ms_per_token": 22.637, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "C", "prompt": "chat", "ms_per_token": 23.091, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "C", "prompt": "code", "ms_per_token": 23.084, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "C", "prompt": "eng", "ms_per_token": 23.13, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "D", "prompt": "chat", "ms_per_token": 24.474, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "D", "prompt": "code", "ms_per_token": 24.429, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 4, "arm": "D", "prompt": "eng", "ms_per_token": 24.439, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "A", "prompt": "chat", "ms_per_token": 22.335, "digest": "5b7cd87b36ab6458"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "A", "prompt": "code", "ms_per_token": 22.32, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "A", "prompt": "eng", "ms_per_token": 22.339, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "B", "prompt": "chat", "ms_per_token": 22.632, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "B", "prompt": "code", "ms_per_token": 22.631, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "B", "prompt": "eng", "ms_per_token": 22.653, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "C", "prompt": "chat", "ms_per_token": 23.091, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "C", "prompt": "code", "ms_per_token": 23.139, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "C", "prompt": "eng", "ms_per_token": 23.126, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "D", "prompt": "chat", "ms_per_token": 24.456, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "D", "prompt": "code", "ms_per_token": 24.439, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "D", "prompt": "eng", "ms_per_token": 24.514, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "E", "prompt": "chat", "ms_per_token": 23.166, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "E", "prompt": "code", "ms_per_token": 23.221, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 5, "arm": "E", "prompt": "eng", "ms_per_token": 23.16, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "B", "prompt": "chat", "ms_per_token": 22.632, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "B", "prompt": "code", "ms_per_token": 22.605, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "B", "prompt": "eng", "ms_per_token": 22.63, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "C", "prompt": "chat", "ms_per_token": 23.154, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "C", "prompt": "code", "ms_per_token": 23.087, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "C", "prompt": "eng", "ms_per_token": 23.108, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "D", "prompt": "chat", "ms_per_token": 24.443, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "D", "prompt": "code", "ms_per_token": 24.521, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "D", "prompt": "eng", "ms_per_token": 24.508, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "E", "prompt": "chat", "ms_per_token": 23.205, "digest": "2b2603e91e6a3f46"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "E", "prompt": "code", "ms_per_token": 23.241, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "E", "prompt": "eng", "ms_per_token": 23.105, "digest": "562158fd0c94d9c1"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "A", "prompt": "chat", "ms_per_token": 22.433, "digest": "5b7cd87b36ab6458"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "A", "prompt": "code", "ms_per_token": 22.333, "digest": "0e200c619aa46e3f"}
+{"part": "G13C", "bench": "decode_steady_multi", "round": 6, "arm": "A", "prompt": "eng", "ms_per_token": 22.291, "digest": "562158fd0c94d9c1"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 47.298, "digest": "5b7cd87b36ab6458"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "code", "ms_per_token": 47.535, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 46.535, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "C", "prompt": "chat", "ms_per_token": 48.618, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "C", "prompt": "code", "ms_per_token": 49.062, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "C", "prompt": "eng", "ms_per_token": 49.003, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "D", "prompt": "chat", "ms_per_token": 48.22, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "D", "prompt": "code", "ms_per_token": 48.003, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "D", "prompt": "eng", "ms_per_token": 48.226, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "E", "prompt": "chat", "ms_per_token": 46.962, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "E", "prompt": "code", "ms_per_token": 47.028, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "E", "prompt": "eng", "ms_per_token": 46.915, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.848, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 47.029, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 47.02, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "C", "prompt": "chat", "ms_per_token": 49.037, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "C", "prompt": "code", "ms_per_token": 48.964, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "C", "prompt": "eng", "ms_per_token": 48.877, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "D", "prompt": "chat", "ms_per_token": 48.18, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "D", "prompt": "code", "ms_per_token": 47.979, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "D", "prompt": "eng", "ms_per_token": 48.133, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "E", "prompt": "chat", "ms_per_token": 46.653, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "E", "prompt": "code", "ms_per_token": 46.708, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "E", "prompt": "eng", "ms_per_token": 47.035, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.656, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.334, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.766, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "B", "prompt": "chat", "ms_per_token": 47.502, "digest": "5b7cd87b36ab6458"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "B", "prompt": "code", "ms_per_token": 47.499, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 2, "arm": "B", "prompt": "eng", "ms_per_token": 47.515, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "D", "prompt": "chat", "ms_per_token": 48.031, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "D", "prompt": "code", "ms_per_token": 48.301, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "D", "prompt": "eng", "ms_per_token": 48.108, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "E", "prompt": "chat", "ms_per_token": 47.062, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "E", "prompt": "code", "ms_per_token": 46.535, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "E", "prompt": "eng", "ms_per_token": 47.005, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.979, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.869, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.958, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "B", "prompt": "chat", "ms_per_token": 47.586, "digest": "5b7cd87b36ab6458"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "B", "prompt": "code", "ms_per_token": 47.345, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "B", "prompt": "eng", "ms_per_token": 46.766, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "C", "prompt": "chat", "ms_per_token": 48.996, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "C", "prompt": "code", "ms_per_token": 47.57, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 3, "arm": "C", "prompt": "eng", "ms_per_token": 49.398, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "E", "prompt": "chat", "ms_per_token": 46.614, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "E", "prompt": "code", "ms_per_token": 46.565, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "E", "prompt": "eng", "ms_per_token": 46.905, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "A", "prompt": "chat", "ms_per_token": 46.669, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "A", "prompt": "code", "ms_per_token": 46.696, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "A", "prompt": "eng", "ms_per_token": 46.73, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "B", "prompt": "chat", "ms_per_token": 47.249, "digest": "5b7cd87b36ab6458"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "B", "prompt": "code", "ms_per_token": 47.578, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "B", "prompt": "eng", "ms_per_token": 47.219, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "C", "prompt": "chat", "ms_per_token": 48.668, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "C", "prompt": "code", "ms_per_token": 48.856, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "C", "prompt": "eng", "ms_per_token": 49.003, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "D", "prompt": "chat", "ms_per_token": 48.196, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "D", "prompt": "code", "ms_per_token": 47.901, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 4, "arm": "D", "prompt": "eng", "ms_per_token": 48.146, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "A", "prompt": "chat", "ms_per_token": 46.92, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "A", "prompt": "code", "ms_per_token": 46.671, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "A", "prompt": "eng", "ms_per_token": 46.988, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "B", "prompt": "chat", "ms_per_token": 47.505, "digest": "5b7cd87b36ab6458"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "B", "prompt": "code", "ms_per_token": 47.571, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "B", "prompt": "eng", "ms_per_token": 47.469, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "C", "prompt": "chat", "ms_per_token": 48.833, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "C", "prompt": "code", "ms_per_token": 49.017, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "C", "prompt": "eng", "ms_per_token": 48.924, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "D", "prompt": "chat", "ms_per_token": 48.288, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "D", "prompt": "code", "ms_per_token": 48.166, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "D", "prompt": "eng", "ms_per_token": 48.049, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "E", "prompt": "chat", "ms_per_token": 46.565, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "E", "prompt": "code", "ms_per_token": 46.629, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 5, "arm": "E", "prompt": "eng", "ms_per_token": 46.452, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "B", "prompt": "chat", "ms_per_token": 47.208, "digest": "5b7cd87b36ab6458"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "B", "prompt": "code", "ms_per_token": 47.131, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "B", "prompt": "eng", "ms_per_token": 47.648, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "C", "prompt": "chat", "ms_per_token": 48.973, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "C", "prompt": "code", "ms_per_token": 49.085, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "C", "prompt": "eng", "ms_per_token": 48.759, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "D", "prompt": "chat", "ms_per_token": 48.292, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "D", "prompt": "code", "ms_per_token": 48.249, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "D", "prompt": "eng", "ms_per_token": 48.242, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "E", "prompt": "chat", "ms_per_token": 46.647, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "E", "prompt": "code", "ms_per_token": 46.953, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "E", "prompt": "eng", "ms_per_token": 46.637, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "A", "prompt": "chat", "ms_per_token": 46.878, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "A", "prompt": "code", "ms_per_token": 46.766, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "decode_steady_multi", "round": 6, "arm": "A", "prompt": "eng", "ms_per_token": 46.301, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 53.18, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 52.823, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 52.834, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 52.859, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 52.983, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 52.598, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 52.954, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 52.944, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 52.951, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 47.278, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 47.295, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.926, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.962, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 47.063, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 47.062, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.751, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 47.129, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 47.079, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.251, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.629, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.879, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.827, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.469, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.849, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.767, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.838, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.781, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.894, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.706, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.948, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.604, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.543, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.95, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.82, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.688, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.735, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.288, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.534, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.578, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.484, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.477, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.529, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.573, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.522, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.456, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.397, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 45.887, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.6, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.678, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.508, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.647, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.347, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.436, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.467, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.285, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.555, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.598, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.371, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 45.927, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.497, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.382, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.468, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.37, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 52.993, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 52.885, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 52.915, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 52.809, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 52.463, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 52.943, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 52.829, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 52.763, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 5000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 52.621, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 47.381, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.736, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 47.371, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 47.04, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 47.341, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 47.228, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.807, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 47.259, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 40000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 47.344, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.427, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.619, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.381, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.645, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.649, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.991, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.866, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.777, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 80000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.901, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.634, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.604, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.843, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.792, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.866, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.935, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.563, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.67, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 100000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.484, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.289, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.678, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.744, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.124, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.826, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.447, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.412, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.468, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 150000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.26, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 46.64, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.519, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.66, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.489, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.593, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.092, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 46.32, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.687, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 200000, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.19, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 44.267, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 1, "arm": "A", "prompt": "code", "ms_per_token": 46.594, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 46.367, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 46.374, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 2, "arm": "A", "prompt": "code", "ms_per_token": 46.642, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 46.285, "digest": "c0572976f5d717f9"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 45.904, "digest": "2138290c61bc9c7b"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 3, "arm": "A", "prompt": "code", "ms_per_token": 46.226, "digest": "0e200c619aa46e3f"}
+{"part": "G17C", "bench": "batchwork_sweep", "budget": 0, "round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 46.31, "digest": "c0572976f5d717f9"}
+{"part": "G13C", "bench": "gqmm_bank", "arm": "default", "median_ms": 0.083, "gbps": 214.6}
+{"part": "G13C", "bench": "gqmm_bank", "arm": "w2r4", "median_ms": 0.086, "gbps": 209.3}
+{"part": "G13C", "bench": "gqmm_bank", "arm": "w2r8", "median_ms": 0.088, "gbps": 203.2}
+{"part": "G13C", "bench": "gqmm_bank", "arm": "w2h2", "median_ms": 0.098, "gbps": 182.6}
+{"part": "G13C", "bench": "gqmm_bank", "arm": "w2r2", "median_ms": 0.089, "gbps": 200.9}
+{"part": "G17C", "bench": "gqmm_bank", "arm": "default", "median_ms": 0.147, "gbps": 122.3}
+{"part": "G17C", "bench": "gqmm_bank", "arm": "w2r4", "median_ms": 0.148, "gbps": 120.7}
+{"part": "G17C", "bench": "gqmm_bank", "arm": "w2r8", "median_ms": 0.157, "gbps": 113.9}
+{"part": "G17C", "bench": "gqmm_bank", "arm": "w2h2", "median_ms": 0.152, "gbps": 118.1}
+{"part": "G17C", "bench": "gqmm_bank", "arm": "w2r2", "median_ms": 0.151, "gbps": 118.6}
