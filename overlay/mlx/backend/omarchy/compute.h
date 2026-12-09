@@ -2517,6 +2517,11 @@ enum class ComputeKernel : uint16_t {
   SortRadixWideF32,
   SortRadixWideF16,
   SortRadixWideBF16,
+  // NVFP4 lanes-8 gathers with 2 or 4 rows per lane (one x load feeds every
+  // row of the lane), 8 or 4 subgroups per workgroup. Appended before Count.
+  GatherQmmNvfp4L8S8R2BF16,
+  GatherQmmNvfp4L8S4R2BF16,
+  GatherQmmNvfp4L8S4R4BF16,
   Count,
 };
 
