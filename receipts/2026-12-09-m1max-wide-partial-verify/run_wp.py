@@ -2,10 +2,10 @@
 """Reproduce the omlx_verify_attn_wide_partial verification run via m2v-run
 (the same .spv artifact the wheel dispatches), then run the corpus judge and
 self_check negative controls."""
-import pathlib, subprocess, sys, json
+import os, pathlib, subprocess, sys, json
 import numpy as np
 
-SWEEP = pathlib.Path.home() / "src/metal2vk/sweep"
+SWEEP = pathlib.Path(os.environ.get("M2V_SWEEP", "~/src/metal2vk/sweep")).expanduser()
 sys.path.insert(0, str(SWEEP))
 import parity_common as pc
 import refs_attention as ra
@@ -13,8 +13,8 @@ import refs_attention as ra
 NAME = "omlx_verify_attn_wide_partial"
 ENTRY = ("custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_"
          "bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float")
-RUNNER = pathlib.Path.home() / "src/metal2vk/sweep/mlx-batch/m2v-run"
-BASE = pathlib.Path.home() / "scratch/w82-wp-verify"
+RUNNER = SWEEP / "mlx-batch/m2v-run"
+BASE = pathlib.Path(__file__).resolve().parent
 work = BASE / "work"
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1234
 
