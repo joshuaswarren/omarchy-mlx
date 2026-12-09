@@ -96,11 +96,20 @@ A-B pair has B lower, by 0.095, 0.051, 0.025 and 0.066 ms/token. Every leg of bo
 (digests `5b7cd87b36ab6458` chat, `0e200c619aa46e3f` code, `562158fd0c94d9c1` eng). The hottest sensor read
 67.6 C before leg 1 and 100.2 C after leg 8; the 1-minute load average was 0.44 to 2.18.
 
+## Device reopen
+
+Each leg ran in a new process that opened the Vulkan device after the previous leg closed it. The guard counted
+0 GPU timeouts before and after the ABBA run. After the run, on the same boot, a new process with the
+`8f4c8e0` wheel opened the device again and ran a 64x64 matmul plus 1 on the GPU: the maximum absolute
+difference from numpy was 0, and the GPU-timeout counter stayed at 0.
+
 ## Run identity
 
 - Host: 16-inch M1 Max MacBook Pro. Vulkan device `Apple M1 Max (G13C C0)`, Borealis driver
   (`vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3`).
 - Kernel: `Linux 7.3.0-2-20261110.1-lab-ARCH #2 SMP PREEMPT_DYNAMIC Thu Nov 12 03:29:12 UTC 2026 aarch64`.
+- Firmware: OS firmware 13.5, system firmware 26.6.2, iBoot1 `mBoot-18000.161.10`, iBoot2 `iBoot-8422.141.2`,
+  m1n1 stage 1 `v1.6.1-dirty`, stage 2 `1.0.0b18-g3f0fcc9d`. All runs on one boot.
 - Wheels: `mlx-omarchy 0.32.4.dev202612082116+49409e4` (sha256
   `28aea54398f8eeacd764285533b156f612bb24d95478147206474aee8c8be424`) and `0.32.4.dev202612082212+8f4c8e0`
   (sha256 `82f9651a5c4d14ae8d3ebb519987a17fc241dcecbf69cfe1ae9880b440f3444e`). Each leg printed `verified=match`
