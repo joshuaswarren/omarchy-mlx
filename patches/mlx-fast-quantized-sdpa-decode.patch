@@ -10,7 +10,7 @@
  namespace distributed {
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3616,4 +3616,108 @@
+@@ -3616,4 +3616,117 @@
        {h, msg, down_w})[0];
  }
  
@@ -94,13 +94,22 @@
 +       (q8_group == 1 || q8_group == 2 || q8_group == 3 ||
 +        q8_group == 4 || q8_group == 8) &&
 +       k_len < 1048577 && heads <= 65535 && kv_heads <= 65535);
++  const char* q4_env = std::getenv("MLX_OMARCHY_Q4_SDPA_DECODE");
++  const bool q4 =
++      bits == 4 &&
++      !(q4_env != nullptr && q4_env[0] == '0' && q4_env[1] == '\0');
 +  // gs32 stays on the reference path: its arm diverged tokens on all three
 +  // receipt prompts and was never verified against the float64 reference.
-+  const bool routed = bits == 8 && group_size == 64 &&
-+      batch == 1 && q_len_ok && head_dim == 128 && q.dtype() == bfloat16 &&
++  // bits==4 routes the sibling q4 kernel (single-dispatch only, so it admits
++  // q_len == 1; multi-row q4 falls back to dequantize + reference).
++  const bool routed = (bits == 8 || q4) && group_size == 64 &&
++      batch == 1 && (q4 ? q_len == 1 : q_len_ok) &&
++      head_dim == 128 && q.dtype() == bfloat16 &&
 +      heads > 0 && kv_heads > 0 && (heads % kv_heads) == 0 && k_len > 0 &&
-+      k_q.dtype() == uint32 && k_q.shape() == Shape{1, kv_heads, k_len, 32} &&
-+      v_q.dtype() == uint32 && v_q.shape() == Shape{1, kv_heads, k_len, 32} &&
++      k_q.dtype() == uint32 &&
++      k_q.shape() == Shape{1, kv_heads, k_len, head_dim * bits / 32} &&
++      v_q.dtype() == uint32 &&
++      v_q.shape() == Shape{1, kv_heads, k_len, head_dim * bits / 32} &&
 +      k_scales.dtype() == bfloat16 && k_scales.shape() == sb_shape &&
 +      k_biases.dtype() == bfloat16 && k_biases.shape() == sb_shape &&
 +      v_scales.dtype() == bfloat16 && v_scales.shape() == sb_shape &&
