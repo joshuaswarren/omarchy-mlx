@@ -32187,6 +32187,9 @@ void InklingMessageGatePost::eval_gpu(
       post_caps.max_compute_work_group_size[0] >= 256u &&
       (N == 1u || decode_path_override("MLX_OMARCHY_MG_POST_BATCH") != 0);
   if (use_post_r64_vec2) {
+    if (decode_path_override("MLX_OMARCHY_MG_HOIST") == 1) {
+      params.flags |= 1u;
+    }
     const auto& post_hw = encoder.device().hardware_capabilities();
     const bool is_batch = N >= 2u;
     omarchy::capsim::require_backed(
@@ -32658,6 +32661,10 @@ void InklingMoeRouter::eval_gpu(
             decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0;
         const bool use_b4 = allow_batch && N >= 2u && N <= 4u;
         const bool use_b8 = allow_batch && N >= 5u && N <= 8u;
+        if (!use_b4 && !use_b8 &&
+            decode_path_override("MLX_OMARCHY_ROUTER_WIDE") == 1) {
+          p1.flags |= 1u;
+        }
         const char* kname = use_b8
             ? "InklingMoeRouterScoresBatch8Vec4Sg32F32"
             : (use_b4 ? "InklingMoeRouterScoresBatch4Vec4Sg32F32"
@@ -34194,6 +34201,9 @@ void InklingMessageGatePreDown::eval_gpu(
         1u,
         1u);
   } else if (batch4_vec4_r2_ok || vec4_r2_ok) {
+    if (decode_path_override("MLX_OMARCHY_MG_HOIST") == 1) {
+      params.flags |= 1u;
+    }
     const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
     const char* kname = batch4_vec4_r2_ok
         ? "InklingMessageGatePreDownBatch4R2Vec4Sg32BF16"
@@ -34226,6 +34236,9 @@ void InklingMessageGatePreDown::eval_gpu(
         1u,
         1u);
   } else if (batch4_vec4_ok || vec4_ok) {
+    if (decode_path_override("MLX_OMARCHY_MG_HOIST") == 1) {
+      params.flags |= 1u;
+    }
     const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
     const char* kname = batch4_vec4_ok
         ? "InklingMessageGatePreDownBatch4Vec4Sg32BF16"

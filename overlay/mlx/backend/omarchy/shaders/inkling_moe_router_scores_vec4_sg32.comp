@@ -106,24 +106,44 @@ void main() {
   }
   uint x4_base = (params.lhs_offset >> 2u) + t * D4;
   float acc = 0.0;
-  uint d4 = lane;
-  for (; d4 + 3u * 32u < D4; d4 += 4u * 32u) {
-    vec4 w0 = w_data.values[w4_base + d4];
-    vec4 w1 = w_data.values[w4_base + d4 + 32u];
-    vec4 w2 = w_data.values[w4_base + d4 + 64u];
-    vec4 w3 = w_data.values[w4_base + d4 + 96u];
-    vec4 x0 = unpack_bf16_vec4(x_data.values[x4_base + d4]);
-    vec4 x1 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 32u]);
-    vec4 x2 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 64u]);
-    vec4 x3 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 96u]);
-    acc += dot(x0, w0);
-    acc += dot(x1, w1);
-    acc += dot(x2, w2);
-    acc += dot(x3, w3);
-  }
-  for (; d4 < D4; d4 += 32u) {
-    acc += dot(unpack_bf16_vec4(x_data.values[x4_base + d4]),
-               w_data.values[w4_base + d4]);
+  if ((params.flags & 1u) != 0u) {
+    // Experiment: blocks of 8 vec4 per lane, every load of a block first
+    // (clamped index), then the adds in the same ascending order.
+    uint last = D4 - 1u;
+    for (uint base = lane; base < D4; base += 8u * 32u) {
+      vec4 wv[8];
+      uvec2 xv[8];
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        uint i = min(base + j * 32u, last);
+        wv[j] = w_data.values[w4_base + i];
+        xv[j] = x_data.values[x4_base + i];
+      }
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        if (base + j * 32u < D4) {
+          acc += dot(unpack_bf16_vec4(xv[j]), wv[j]);
+        }
+      }
+    }
+  } else {
+    uint d4 = lane;
+    for (; d4 + 3u * 32u < D4; d4 += 4u * 32u) {
+      vec4 w0 = w_data.values[w4_base + d4];
+      vec4 w1 = w_data.values[w4_base + d4 + 32u];
+      vec4 w2 = w_data.values[w4_base + d4 + 64u];
+      vec4 w3 = w_data.values[w4_base + d4 + 96u];
+      vec4 x0 = unpack_bf16_vec4(x_data.values[x4_base + d4]);
+      vec4 x1 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 32u]);
+      vec4 x2 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 64u]);
+      vec4 x3 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 96u]);
+      acc += dot(x0, w0);
+      acc += dot(x1, w1);
+      acc += dot(x2, w2);
+      acc += dot(x3, w3);
+    }
+    for (; d4 < D4; d4 += 32u) {
+      acc += dot(unpack_bf16_vec4(x_data.values[x4_base + d4]),
+                 w_data.values[w4_base + d4]);
+    }
   }
   float s = subgroupAdd(acc);
   if (lane == 0u) {

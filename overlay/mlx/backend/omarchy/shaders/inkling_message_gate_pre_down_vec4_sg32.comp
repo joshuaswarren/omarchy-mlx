@@ -199,6 +199,39 @@ void main() {
   vec4 hv2 = a2 ? h_data.values[h4_base + i2] : vec4(0.0);
   vec4 mv2 = a2 ? msg_data.values[m4_base + i2] : vec4(0.0);
 
+  // Experiment (flags bit 1): the down_w words load here, before the RMS
+  // reduction (clamped index); the math below is the same.
+  bool hoist = (params.flags & 1u) != 0u;
+  uint j0 = min(i0, D4 - 1u);
+  uint j1 = min(i1, D4 - 1u);
+  uint j2 = min(i2, D4 - 1u);
+  uvec2 pwh0 = uvec2(0u), pwm0 = uvec2(0u);
+  uvec2 pwh1 = uvec2(0u), pwm1 = uvec2(0u);
+  uvec2 pwh2 = uvec2(0u), pwm2 = uvec2(0u);
+#if ROWS_PER_WG == 2
+  uint qh4 = has_r1 ? wh4_base1 : wh4_base;
+  uint qm4 = has_r1 ? wm4_base1 : wm4_base;
+  uvec2 qwh0 = uvec2(0u), qwm0 = uvec2(0u);
+  uvec2 qwh1 = uvec2(0u), qwm1 = uvec2(0u);
+  uvec2 qwh2 = uvec2(0u), qwm2 = uvec2(0u);
+#endif
+  if (hoist) {
+    pwh0 = w_data.values[wh4_base + j0];
+    pwm0 = w_data.values[wm4_base + j0];
+    pwh1 = w_data.values[wh4_base + j1];
+    pwm1 = w_data.values[wm4_base + j1];
+    pwh2 = w_data.values[wh4_base + j2];
+    pwm2 = w_data.values[wm4_base + j2];
+#if ROWS_PER_WG == 2
+    qwh0 = w_data.values[qh4 + j0];
+    qwm0 = w_data.values[qm4 + j0];
+    qwh1 = w_data.values[qh4 + j1];
+    qwm1 = w_data.values[qm4 + j1];
+    qwh2 = w_data.values[qh4 + j2];
+    qwm2 = w_data.values[qm4 + j2];
+#endif
+  }
+
   float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
   float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
   float sg_h = subgroupAdd(sq_h);
@@ -225,13 +258,13 @@ void main() {
   if (a0) {
     vec4 rh = bf16_round_vec4(hv0 * inv_h);
     vec4 rm = bf16_round_vec4(mv0 * inv_m);
-    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i0]);
-    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i0]);
+    vec4 wh = unpack_bf16_vec4(hoist ? pwh0 : w_data.values[wh4_base + i0]);
+    vec4 wm = unpack_bf16_vec4(hoist ? pwm0 : w_data.values[wm4_base + i0]);
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
-      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i0]);
-      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i0]);
+      vec4 wh1 = unpack_bf16_vec4(hoist ? qwh0 : w_data.values[wh4_base1 + i0]);
+      vec4 wm1 = unpack_bf16_vec4(hoist ? qwm0 : w_data.values[wm4_base1 + i0]);
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
@@ -239,13 +272,13 @@ void main() {
   if (a1) {
     vec4 rh = bf16_round_vec4(hv1 * inv_h);
     vec4 rm = bf16_round_vec4(mv1 * inv_m);
-    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i1]);
-    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i1]);
+    vec4 wh = unpack_bf16_vec4(hoist ? pwh1 : w_data.values[wh4_base + i1]);
+    vec4 wm = unpack_bf16_vec4(hoist ? pwm1 : w_data.values[wm4_base + i1]);
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
-      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i1]);
-      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i1]);
+      vec4 wh1 = unpack_bf16_vec4(hoist ? qwh1 : w_data.values[wh4_base1 + i1]);
+      vec4 wm1 = unpack_bf16_vec4(hoist ? qwm1 : w_data.values[wm4_base1 + i1]);
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
@@ -253,13 +286,13 @@ void main() {
   if (a2) {
     vec4 rh = bf16_round_vec4(hv2 * inv_h);
     vec4 rm = bf16_round_vec4(mv2 * inv_m);
-    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i2]);
-    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i2]);
+    vec4 wh = unpack_bf16_vec4(hoist ? pwh2 : w_data.values[wh4_base + i2]);
+    vec4 wm = unpack_bf16_vec4(hoist ? pwm2 : w_data.values[wm4_base + i2]);
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
-      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i2]);
-      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i2]);
+      vec4 wh1 = unpack_bf16_vec4(hoist ? qwh2 : w_data.values[wh4_base1 + i2]);
+      vec4 wm1 = unpack_bf16_vec4(hoist ? qwm2 : w_data.values[wm4_base1 + i2]);
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif

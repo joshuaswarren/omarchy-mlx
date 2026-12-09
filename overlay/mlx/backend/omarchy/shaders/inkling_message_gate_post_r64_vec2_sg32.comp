@@ -105,13 +105,21 @@ void main() {
   vec2 wm_v = wm_data.values[wm2_idx];
 
 #if BATCH_MODE == 0
+  // Experiment (flags bit 1): h and msg load before the subgroup sums.
+  bool hoist = (params.flags & 1u) != 0u;
+  float hv = 0.0;
+  float mv = 0.0;
+  if (hoist) {
+    hv = h_data.values[params.shape[0] + d];
+    mv = msg_data.values[params.shape[1] + d];
+  }
   vec2 sv0 = unpack_bf16_vec2(states_data.values[st2_base]);
   float df0 = subgroupAdd(fma(sv0.x, wf_v.x, sv0.y * wf_v.y));
   float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
   if (lane == 0u) {
     out_data.values[params.output_offset + d] =
-        (1.0 - tanh(df0)) * h_data.values[params.shape[0] + d] +
-        tanh(dm0) * msg_data.values[params.shape[1] + d];
+        (1.0 - tanh(df0)) * (hoist ? hv : h_data.values[params.shape[0] + d]) +
+        tanh(dm0) * (hoist ? mv : msg_data.values[params.shape[1] + d]);
   }
 #else
   // Each y group runs the same per-token code on its 4 tokens, so every token
