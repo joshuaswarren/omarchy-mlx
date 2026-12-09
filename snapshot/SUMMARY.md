@@ -1,6 +1,6 @@
 # Community hardware data snapshot
 
-Records: 248 | dataset generated_at: - | source: https://mlx-omarchy-community-data.joshua-s-warren.workers.dev
+Records: 250 | dataset generated_at: - | source: https://mlx-omarchy-community-data.joshua-s-warren.workers.dev
 
 Mirrored by `.github/workflows/community-data.yml` from the public
 read API. Summaries only; archive blobs stay on the endpoint.
@@ -255,6 +255,8 @@ read API. Summaries only; archive blobs stay on the endpoint.
 | [9bc00fd8e223](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/9bc00fd8e223f3699138e26575876ab176999461ca6881bea542a51ca0f0872b) | deep | apple,t6041 | 7.3.0-1-40-ARCH | Borealis | 0.32.4.dev202611272152+d75a3d0a | [6](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/9bc00fd8e223f3699138e26575876ab176999461ca6881bea542a51ca0f0872b/archive) |
 | [09e6fabceb7d](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/09e6fabceb7df4fa2bc4afac37d23a8c95d639120f3415e85eb88fcc02908905) | deep | apple,t8122 | 7.3.0-2-1-ARCH | - | 0.32.4.dev202611272152+d75a3d0a | [6](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/09e6fabceb7df4fa2bc4afac37d23a8c95d639120f3415e85eb88fcc02908905/archive) |
 | [e6b169959912](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/e6b169959912fe4fa6792ce184e16cc01014301c0fd159cd0670702d24135145) | deep | apple,t6001 | 7.3.0-2-20261110.1-lab-ARCH | Borealis | 0.32.4.dev202612031906+9a89fad90 | [6](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/e6b169959912fe4fa6792ce184e16cc01014301c0fd159cd0670702d24135145/archive) |
+| [8daf7f3eae06](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/8daf7f3eae06b88b42803e34bed49d213defb8b9ad5c2a9457e969e5440037d7) | deep | apple,t8112 | 7.3.0-11-1-ARCH | - | - | [0](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/8daf7f3eae06b88b42803e34bed49d213defb8b9ad5c2a9457e969e5440037d7/archive) |
+| [a69b290c3709](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/a69b290c3709cc1f128fd77b40ac87053509b75e3f392faccfe4f5505899a051) | deep | apple,t8142 | 7.3.0+ | - | 0.32.4.dev202612031906+9a89fad90 | [6](https://mlx-omarchy-community-data.joshua-s-warren.workers.dev/v1/results/a69b290c3709cc1f128fd77b40ac87053509b75e3f392faccfe4f5505899a051/archive) |
 
 Query this snapshot:
 
