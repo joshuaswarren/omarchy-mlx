@@ -210,7 +210,10 @@ void main() {
     }
   }
 
-  // 5. Fold 4 warp partials per query head and write scratch.
+  // 5. Fold 4 warp partials per query head and write scratch. `precise` keeps
+  //    both folds in source order: the one-dispatch kernel computes the same
+  //    block values under `precise`, and without it the G13 compiler adds the
+  //    four subgroup sums as ((s3 + s0) + s1) + s2, one ulp off in some blocks.
   [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
     uint dst = warp * D + wlane * 4u;
     s_vred[dst + 0u] = o[r].x;
@@ -221,12 +224,12 @@ void main() {
 
     uint head = kv_head * uint(SPLIT_R) + r;
     uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u);
-    scratch_data.values[base + t] =
-        s_vred[0u * D + t] + s_vred[1u * D + t] +
-        s_vred[2u * D + t] + s_vred[3u * D + t];
+    precise float o_fold = s_vred[0u * D + t] + s_vred[1u * D + t] +
+                           s_vred[2u * D + t] + s_vred[3u * D + t];
+    scratch_data.values[base + t] = o_fold;
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
-      float block_sum = s_sum[r * MAX_SUBGROUPS];
+      precise float block_sum = s_sum[r * MAX_SUBGROUPS];
       for (uint s = 1u; s < gl_NumSubgroups; ++s) {
         block_sum += s_sum[r * MAX_SUBGROUPS + s];
       }
