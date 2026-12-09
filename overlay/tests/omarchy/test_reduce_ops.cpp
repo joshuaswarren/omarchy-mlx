@@ -1861,6 +1861,64 @@ TEST_CASE("scans cover int64, complex64, and bool cumsum widths") {
   check_bool_values(
       cummax(bvals, 0, false, true, stream), {true, true, true, true},
       stream);
+  check_bool_values(
+      cummin(bvals, 0, false, false, stream), {true, true, true, false},
+      stream);
+  check_bool_values(
+      cummax(bvals, 0, false, false, stream), {false, true, true, true},
+      stream);
+  check_bool_values(
+      cumprod(bvals, 0, false, false, stream), {true, true, true, false},
+      stream);
+  check_int32_values(
+      cumsum(bvals, 0, false, false, stream), {0, 1, 2, 2}, stream);
+}
+
+TEST_CASE("narrow signed integer exclusive cummin and cummax emit type-width sentinels") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  Stream cpu_stream = new_stream(Device::cpu);
+
+  auto check_i32_eq = [&](const array& got, const array& ref, const char* label) {
+    array g = astype(contiguous(got, false, stream), int32, stream);
+    array r = astype(contiguous(ref, false, cpu_stream), int32, cpu_stream);
+    g.eval();
+    r.eval();
+    sync(stream);
+    REQUIRE_EQ(g.size(), r.size());
+    const int32_t* gp = g.data<int32_t>();
+    const int32_t* rp = r.data<int32_t>();
+    for (size_t i = 0; i < g.size(); ++i) {
+      INFO(label, " idx=", i, " got=", gp[i], " want=", rp[i]);
+      CHECK_EQ(gp[i], rp[i]);
+    }
+  };
+
+  // int8 and int16 previously shared int32 sentinels (0x7fffffff / 0x80000000),
+  // which truncated to -1 and 0 on store instead of 127/-128 and 32767/-32768.
+  std::vector<int8_t> i8_vals = {-128, -5, 0, 42, 127, -1, 17, -64, 10, 20, -30, 40};
+  array x8(i8_vals.begin(), Shape{3, 4}, int8);
+  std::vector<int16_t> i16_vals = {-32768, -100, 0, 1234, 32767, -1, 500, -900, 10, 20, -30, 40};
+  array x16(i16_vals.begin(), Shape{3, 4}, int16);
+
+  for (const array& x : {x8, x16}) {
+    for (int axis : {0, 1}) {
+      for (bool rev : {false, true}) {
+        for (bool inc : {false, true}) {
+          check_i32_eq(
+              cummin(x, axis, rev, inc, stream),
+              cummin(x, axis, rev, inc, cpu_stream),
+              "narrow cummin");
+          check_i32_eq(
+              cummax(x, axis, rev, inc, stream),
+              cummax(x, axis, rev, inc, cpu_stream),
+              "narrow cummax");
+        }
+      }
+    }
+  }
 }
 
 
