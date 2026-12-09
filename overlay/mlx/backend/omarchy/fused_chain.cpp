@@ -795,12 +795,20 @@ struct InklingMgBatchFold {
 
 // A planned Inkling-2 layer epilogue fold: the DepthAttention stages,
 // dead view chain, gate pairs, and norms of one component, pending
-// until the first member eval fires the single dispatch, then done;
-// failed un-plans and every node takes the ordinary path.
+// until a member eval fires the single dispatch, then done; a settle
+// that cannot materialize a producer yet defers the member to the
+// ordinary path and the next member retries; failed un-plans and
+// every node takes the ordinary path.
 struct InklingEpilogueFold {
   InklingEpiloguePlan plan;
   enum class State : uint8_t { pending, dispatching, done, failed } state{
       State::pending};
+  // The last dispatch attempt hit a producer settle could not
+  // materialize yet — a leaf whose tail is owned by another
+  // still-pending fold. That member took the ordinary path and the
+  // next member's eval retries; the fused kernel overwrites any
+  // solo-dispatched member rows with bit-identical values.
+  bool deferred = false;
 };
 
 // The RMSNorm -> RoPE fold never gives the norm (or the view between it
@@ -8172,12 +8180,171 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       claimed.put_if_absent(tail.id(), 1);
     }
   }
+  // MessageGate channel batch (q/k/v gates): three sibling
+  // InklingMessageGatePreDown -> InklingMessageGatePost pairs sharing
+  // one hidden_states row collapse into PreDownX3 + PostX3 fired at the
+  // first pair's pre eval. The tape interleaves the six nodes
+  // (pre,post,pre,post,pre,post), so every sibling is a skip role whose
+  // buffer the fold dispatch writes ahead of its own eval.
+  {
+    auto mg_use_count = [&](const array& value) {
+      auto* it = uses.find(value.id());
+      return it == nullptr ? size_t{0} : *it;
+    };
+    // eval_impl pops from the back of tape, so any member can reach
+    // eval first: every one carries the role and the first dispatch
+    // writes all six buffers.
+    std::unordered_map<std::uintptr_t, size_t> mg_tape_pos;
+    mg_tape_pos.reserve(tape.size());
+    std::unordered_map<std::uintptr_t, const array*> mg_post_by_states;
+    mg_post_by_states.reserve(tape.size());
+    for (size_t ti = 0; ti < tape.size(); ++ti) {
+      mg_tape_pos.emplace(tape[ti].id(), ti);
+      // eval builds the tape breadth-first from the outputs, so the
+      // posts precede the pres regardless of creation order; index the
+      // post by the pre-states it consumes instead of scanning a window.
+      if (is_op(&tape[ti], typeid(fast::InklingMessageGatePost)) &&
+          tape[ti].inputs().size() == 5) {
+        mg_post_by_states.emplace(tape[ti].inputs()[0].id(), &tape[ti]);
+      }
+    }
+    for (size_t pi = 0; pi < tape.size(); ++pi) {
+      const array& pre0 = tape[pi];
+      if (!is_op(&pre0, typeid(fast::InklingMessageGatePreDown)) ||
+          pre0.inputs().size() != 3 || claimed.count(pre0.id()) ||
+          pre0.dtype() != bfloat16) {
+        continue;
+      }
+      const Device* mg_dev = stream_device(pre0);
+      if (mg_dev == nullptr ||
+          !inkling_mg_batch_enabled(mg_dev->capabilities())) {
+        continue;
+      }
+      const array& h0 = pre0.inputs()[0];
+      const int mg_D = h0.shape(-1);
+      // One token row per gate regardless of leading dims: the decode
+      // tape emits {1,1,D} rows while the MTP tape emits {1,15,D} and
+      // correctly falls through to the solo kernels.
+      if (h0.dtype() != float32 || mg_D <= 0 || (mg_D & 3) != 0 ||
+          mg_D > 3072 || h0.size() != static_cast<size_t>(mg_D) ||
+          h0.shape() != pre0.inputs()[1].shape() ||
+          pre0.inputs()[1].dtype() != float32 ||
+          pre0.inputs()[2].dtype() != bfloat16 ||
+          pre0.inputs()[2].ndim() != 2 ||
+          pre0.inputs()[2].shape(0) != 64 ||
+          pre0.inputs()[2].shape(1) != 2 * mg_D ||
+          pre0.size() != 64 || !h0.flags().row_contiguous ||
+          !pre0.inputs()[1].flags().row_contiguous ||
+          !pre0.inputs()[2].flags().row_contiguous) {
+        continue;
+      }
+      const float mg_eps =
+          static_cast<const fast::InklingMessageGatePreDown&>(
+              pre0.primitive())
+              .eps();
+      std::array<const array*, 3> pres{&pre0, nullptr, nullptr};
+      std::array<const array*, 3> posts{nullptr, nullptr, nullptr};
+      int nch = 1;
+      for (size_t pj = 0; pj < tape.size() && nch < 3; ++pj) {
+        if (pj == pi) {
+          continue;
+        }
+        const array& cand = tape[pj];
+        // The q/k/v gates carry distinct hidden rows (q_states/k_states/
+        // v_states), so siblings match on the structural contract alone:
+        // same states shape, f32 h/msg of matching shape, same
+        // down-weight shape, same eps.
+        if (is_op(&cand, typeid(fast::InklingMessageGatePreDown)) &&
+            cand.inputs().size() == 3 && !claimed.count(cand.id()) &&
+            cand.dtype() == bfloat16 && cand.shape() == pre0.shape() &&
+            cand.inputs()[0].dtype() == float32 &&
+            cand.inputs()[0].shape() == h0.shape() &&
+            cand.inputs()[1].dtype() == float32 &&
+            cand.inputs()[1].shape() == cand.inputs()[0].shape() &&
+            cand.inputs()[2].dtype() == bfloat16 &&
+            cand.inputs()[2].shape() == pre0.inputs()[2].shape() &&
+            cand.inputs()[0].flags().row_contiguous &&
+            cand.inputs()[1].flags().row_contiguous &&
+            cand.inputs()[2].flags().row_contiguous &&
+            static_cast<const fast::InklingMessageGatePreDown&>(
+                cand.primitive())
+                    .eps() == mg_eps) {
+          pres[nch++] = &cand;
+        }
+      }
+      if (nch != 3) {
+        continue;
+      }
+      bool mg_ok = true;
+      for (int ch = 0; ch < 3 && mg_ok; ++ch) {
+        auto pre_pos = mg_tape_pos.find(pres[ch]->id());
+        if (pre_pos == mg_tape_pos.end() ||
+            mg_use_count(*pres[ch]) != 1) {
+          mg_ok = false;
+          break;
+        }
+        auto post_it = mg_post_by_states.find(pres[ch]->id());
+        const array* post =
+            post_it == mg_post_by_states.end() ? nullptr : post_it->second;
+        if (post == nullptr || claimed.count(post->id()) ||
+            post->dtype() != float32 ||
+            post->size() != static_cast<size_t>(mg_D) ||
+            post->inputs()[1].dtype() != float32 ||
+            post->inputs()[1].ndim() != 2 ||
+            post->inputs()[1].shape(0) != mg_D ||
+            post->inputs()[1].shape(1) != 64 ||
+            post->inputs()[2].dtype() != float32 ||
+            post->inputs()[2].shape() != post->inputs()[1].shape() ||
+            !post->inputs()[1].flags().row_contiguous ||
+            !post->inputs()[2].flags().row_contiguous ||
+            post->inputs()[3].id() != pres[ch]->inputs()[0].id() ||
+            post->inputs()[4].id() != pres[ch]->inputs()[1].id() ||
+            post->primitive().stream() != pre0.primitive().stream()) {
+          mg_ok = false;
+          break;
+        }
+        posts[ch] = post;
+      }
+      if (!mg_ok) {
+        continue;
+      }
+      InklingMgBatchPlan mg_plan{
+          {*pres[0], *pres[1], *pres[2]},
+          {*posts[0], *posts[1], *posts[2]}};
+      for (int ch = 0; ch < 3; ++ch) {
+        mg_plan.pre_in[ch] = {
+            pres[ch]->inputs()[0],
+            pres[ch]->inputs()[1],
+            pres[ch]->inputs()[2]};
+        mg_plan.post_in[ch] = {
+            posts[ch]->inputs()[0],
+            posts[ch]->inputs()[1],
+            posts[ch]->inputs()[2],
+            posts[ch]->inputs()[3],
+            posts[ch]->inputs()[4]};
+        mg_plan.pre_prim[ch] = pres[ch]->primitive_ptr();
+        mg_plan.post_prim[ch] = posts[ch]->primitive_ptr();
+      }
+      mg_plan.eps = mg_eps;
+      const size_t mg_idx = state->inkling_mg_batch_folds.size();
+      state->inkling_mg_batch_folds.push_back(InklingMgBatchFold{
+          std::move(mg_plan), InklingMgBatchFold::State::pending});
+      for (int ch = 0; ch < 3; ++ch) {
+        state->inkling_mg_batch_roles.emplace(pres[ch]->id(), mg_idx);
+        claimed.put_if_absent(pres[ch]->id(), 1);
+        state->inkling_mg_batch_roles.emplace(posts[ch]->id(), mg_idx);
+        claimed.put_if_absent(posts[ch]->id(), 1);
+      }
+    }
+  }
   // Inkling-2 layer epilogue: one visit's contiguous tail of
   // DepthAttention stages, dead Slice/Squeeze views, MessageGate
   // PreDown/Post pairs, and trailing RmsNormCast nodes folds into a
-  // single InklingLayerEpilogueSg32 dispatch. Runs ahead of the
-  // channel batch so a fully matched visit supersedes the x3 gate
-  // fold; gates a component leaves unclaimed still batch there.
+  // single InklingLayerEpilogueSg32 dispatch. Runs AFTER the channel
+  // batch: claiming one pair of an x3 triple there orphaned its
+  // siblings into solo dispatches (measured -8% decode, jw16), so
+  // the x3 fold keeps its groups and the epilogue fold sweeps the
+  // remaining gates, stages, and norms.
   {
     auto ep_use_count = [&](const array& value) {
       auto* it = uses.find(value.id());
@@ -8798,163 +8965,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const auto& s : placed.skips) {
         state->inkling_epilogue_skip_roles.emplace(s.id(), ep_idx);
         claimed.put_if_absent(s.id(), 1);
-      }
-    }
-  }
-  // MessageGate channel batch (q/k/v gates): three sibling
-  // InklingMessageGatePreDown -> InklingMessageGatePost pairs sharing
-  // one hidden_states row collapse into PreDownX3 + PostX3 fired at the
-  // first pair's pre eval. The tape interleaves the six nodes
-  // (pre,post,pre,post,pre,post), so every sibling is a skip role whose
-  // buffer the fold dispatch writes ahead of its own eval.
-  {
-    auto mg_use_count = [&](const array& value) {
-      auto* it = uses.find(value.id());
-      return it == nullptr ? size_t{0} : *it;
-    };
-    // eval_impl pops from the back of tape, so any member can reach
-    // eval first: every one carries the role and the first dispatch
-    // writes all six buffers.
-    std::unordered_map<std::uintptr_t, size_t> mg_tape_pos;
-    mg_tape_pos.reserve(tape.size());
-    std::unordered_map<std::uintptr_t, const array*> mg_post_by_states;
-    mg_post_by_states.reserve(tape.size());
-    for (size_t ti = 0; ti < tape.size(); ++ti) {
-      mg_tape_pos.emplace(tape[ti].id(), ti);
-      // eval builds the tape breadth-first from the outputs, so the
-      // posts precede the pres regardless of creation order; index the
-      // post by the pre-states it consumes instead of scanning a window.
-      if (is_op(&tape[ti], typeid(fast::InklingMessageGatePost)) &&
-          tape[ti].inputs().size() == 5) {
-        mg_post_by_states.emplace(tape[ti].inputs()[0].id(), &tape[ti]);
-      }
-    }
-    for (size_t pi = 0; pi < tape.size(); ++pi) {
-      const array& pre0 = tape[pi];
-      if (!is_op(&pre0, typeid(fast::InklingMessageGatePreDown)) ||
-          pre0.inputs().size() != 3 || claimed.count(pre0.id()) ||
-          pre0.dtype() != bfloat16) {
-        continue;
-      }
-      const Device* mg_dev = stream_device(pre0);
-      if (mg_dev == nullptr ||
-          !inkling_mg_batch_enabled(mg_dev->capabilities())) {
-        continue;
-      }
-      const array& h0 = pre0.inputs()[0];
-      const int mg_D = h0.shape(-1);
-      // One token row per gate regardless of leading dims: the decode
-      // tape emits {1,1,D} rows while the MTP tape emits {1,15,D} and
-      // correctly falls through to the solo kernels.
-      if (h0.dtype() != float32 || mg_D <= 0 || (mg_D & 3) != 0 ||
-          mg_D > 3072 || h0.size() != static_cast<size_t>(mg_D) ||
-          h0.shape() != pre0.inputs()[1].shape() ||
-          pre0.inputs()[1].dtype() != float32 ||
-          pre0.inputs()[2].dtype() != bfloat16 ||
-          pre0.inputs()[2].ndim() != 2 ||
-          pre0.inputs()[2].shape(0) != 64 ||
-          pre0.inputs()[2].shape(1) != 2 * mg_D ||
-          pre0.size() != 64 || !h0.flags().row_contiguous ||
-          !pre0.inputs()[1].flags().row_contiguous ||
-          !pre0.inputs()[2].flags().row_contiguous) {
-        continue;
-      }
-      const float mg_eps =
-          static_cast<const fast::InklingMessageGatePreDown&>(
-              pre0.primitive())
-              .eps();
-      std::array<const array*, 3> pres{&pre0, nullptr, nullptr};
-      std::array<const array*, 3> posts{nullptr, nullptr, nullptr};
-      int nch = 1;
-      for (size_t pj = 0; pj < tape.size() && nch < 3; ++pj) {
-        if (pj == pi) {
-          continue;
-        }
-        const array& cand = tape[pj];
-        // The q/k/v gates carry distinct hidden rows (q_states/k_states/
-        // v_states), so siblings match on the structural contract alone:
-        // same states shape, f32 h/msg of matching shape, same
-        // down-weight shape, same eps.
-        if (is_op(&cand, typeid(fast::InklingMessageGatePreDown)) &&
-            cand.inputs().size() == 3 && !claimed.count(cand.id()) &&
-            cand.dtype() == bfloat16 && cand.shape() == pre0.shape() &&
-            cand.inputs()[0].dtype() == float32 &&
-            cand.inputs()[0].shape() == h0.shape() &&
-            cand.inputs()[1].dtype() == float32 &&
-            cand.inputs()[1].shape() == cand.inputs()[0].shape() &&
-            cand.inputs()[2].dtype() == bfloat16 &&
-            cand.inputs()[2].shape() == pre0.inputs()[2].shape() &&
-            cand.inputs()[0].flags().row_contiguous &&
-            cand.inputs()[1].flags().row_contiguous &&
-            cand.inputs()[2].flags().row_contiguous &&
-            static_cast<const fast::InklingMessageGatePreDown&>(
-                cand.primitive())
-                    .eps() == mg_eps) {
-          pres[nch++] = &cand;
-        }
-      }
-      if (nch != 3) {
-        continue;
-      }
-      bool mg_ok = true;
-      for (int ch = 0; ch < 3 && mg_ok; ++ch) {
-        auto pre_pos = mg_tape_pos.find(pres[ch]->id());
-        if (pre_pos == mg_tape_pos.end() ||
-            mg_use_count(*pres[ch]) != 1) {
-          mg_ok = false;
-          break;
-        }
-        auto post_it = mg_post_by_states.find(pres[ch]->id());
-        const array* post =
-            post_it == mg_post_by_states.end() ? nullptr : post_it->second;
-        if (post == nullptr || claimed.count(post->id()) ||
-            post->dtype() != float32 ||
-            post->size() != static_cast<size_t>(mg_D) ||
-            post->inputs()[1].dtype() != float32 ||
-            post->inputs()[1].ndim() != 2 ||
-            post->inputs()[1].shape(0) != mg_D ||
-            post->inputs()[1].shape(1) != 64 ||
-            post->inputs()[2].dtype() != float32 ||
-            post->inputs()[2].shape() != post->inputs()[1].shape() ||
-            !post->inputs()[1].flags().row_contiguous ||
-            !post->inputs()[2].flags().row_contiguous ||
-            post->inputs()[3].id() != pres[ch]->inputs()[0].id() ||
-            post->inputs()[4].id() != pres[ch]->inputs()[1].id() ||
-            post->primitive().stream() != pre0.primitive().stream()) {
-          mg_ok = false;
-          break;
-        }
-        posts[ch] = post;
-      }
-      if (!mg_ok) {
-        continue;
-      }
-      InklingMgBatchPlan mg_plan{
-          {*pres[0], *pres[1], *pres[2]},
-          {*posts[0], *posts[1], *posts[2]}};
-      for (int ch = 0; ch < 3; ++ch) {
-        mg_plan.pre_in[ch] = {
-            pres[ch]->inputs()[0],
-            pres[ch]->inputs()[1],
-            pres[ch]->inputs()[2]};
-        mg_plan.post_in[ch] = {
-            posts[ch]->inputs()[0],
-            posts[ch]->inputs()[1],
-            posts[ch]->inputs()[2],
-            posts[ch]->inputs()[3],
-            posts[ch]->inputs()[4]};
-        mg_plan.pre_prim[ch] = pres[ch]->primitive_ptr();
-        mg_plan.post_prim[ch] = posts[ch]->primitive_ptr();
-      }
-      mg_plan.eps = mg_eps;
-      const size_t mg_idx = state->inkling_mg_batch_folds.size();
-      state->inkling_mg_batch_folds.push_back(InklingMgBatchFold{
-          std::move(mg_plan), InklingMgBatchFold::State::pending});
-      for (int ch = 0; ch < 3; ++ch) {
-        state->inkling_mg_batch_roles.emplace(pres[ch]->id(), mg_idx);
-        claimed.put_if_absent(pres[ch]->id(), 1);
-        state->inkling_mg_batch_roles.emplace(posts[ch]->id(), mg_idx);
-        claimed.put_if_absent(posts[ch]->id(), 1);
       }
     }
   }
@@ -13769,7 +13779,7 @@ std::function<bool(const array&)> fold_settle_ritual(
           stack.emplace_back(std::move(in), 0);
           continue;
         }
-        if (cur.has_primitive() && !skip_claimed(cur.id())) {
+        if (cur.has_primitive()) {
           if (cur.primitive().stream() != stream) {
             return false;
           }
@@ -13778,9 +13788,11 @@ std::function<bool(const array&)> fold_settle_ritual(
         stack.pop_back();
       }
     }
-    // A skip-claimed ancestor only gains data when its owner fold
-    // fires, and the owner member may sit later in order; run the
-    // loop to a fixpoint so dead nodes retry once their owners land.
+    // A skip-claimed ancestor sits in order after its owner member
+    // (the owner is upstream in the post-order), so when the owner
+    // fires the tail arrives already written; when the owner declined
+    // the tail evaluates ordinarily here instead of dead-ending. Run
+    // the loop to a fixpoint so dead nodes retry once owners land.
     std::vector<array> todo = order;
     for (int pass = 0; !todo.empty() && pass < 8; ++pass) {
       std::vector<array> pending;
@@ -13898,10 +13910,43 @@ std::function<bool(const array&)> fold_settle_ritual(
                 static_cast<int>(member_claimed(in.id())),
                 static_cast<int>(skip_claimed(in.id())),
                 static_cast<int>(in.status()));
+            // When the dead input is skip-claimed by the SDPA-outgate
+            // fold, its buffer only appears when that fold's SDPA
+            // member evals; name the member and its status so the
+            // wedge is attributable (owner unfired vs owner missing).
+            if (auto sit = es.sdpa_outgate_skip_roles.find(in.id());
+                sit != es.sdpa_outgate_skip_roles.end()) {
+              const size_t fi = sit->second;
+              for (const auto& [mid, mi] : es.sdpa_outgate_plans) {
+                if (mi != fi) {
+                  continue;
+                }
+                fprintf(
+                    stderr,
+                    "EPILOGUE-SETTLE   outgate-owner fold=%zu fired=%d member_id=%llu\n",
+                    fi,
+                    static_cast<int>(es.sdpa_outgate_folds[fi].fired),
+                    static_cast<unsigned long long>(mid));
+              }
+            }
           }
         }
       }
       return false;
+    }
+    if (x.data_shared_ptr() == nullptr &&
+        getenv("MLX_OMARCHY_EPILOGUE_SCAN") != nullptr) {
+      // x died outside the retry loop: the per-node gate dropped it
+      // (already scheduled, primitive-less, or otherwise skipped), so
+      // the dead-node dump above never saw it. Name it here.
+      fprintf(
+          stderr,
+          "EPILOGUE-SETTLE dead-root prim=%s id=%llu member=%d skip=%d status=%d\n",
+          x.has_primitive() ? x.primitive().name() : "<none>",
+          static_cast<unsigned long long>(x.id()),
+          static_cast<int>(member_claimed(x.id())),
+          static_cast<int>(skip_claimed(x.id())),
+          static_cast<int>(x.status()));
     }
     return x.data_shared_ptr() != nullptr;
     };
@@ -14126,24 +14171,9 @@ bool dispatch_inkling_epilogue(
       H > 4u || plan.das.size() > 8) {
     EP_FAIL("l14081");
   }
-  // No member may already carry data: a nested settle that ran one
-  // would leave its consumers reading solo-dispatch output.
-  for (const auto& d : plan.das) {
-    if (d.node.data_shared_ptr() != nullptr) {
-      EP_FAIL("l14087");
-    }
-  }
-  for (const auto& g : plan.gates) {
-    if (g.pre.data_shared_ptr() != nullptr ||
-        g.post.data_shared_ptr() != nullptr) {
-      EP_FAIL("l14093");
-    }
-  }
-  for (const auto& n : plan.norms) {
-    if (n.node.data_shared_ptr() != nullptr) {
-      EP_FAIL("l14098");
-    }
-  }
+  // Members may already carry solo-dispatch data: a deferred retry
+  // (or a nested settle that ran one ordinarily) leaves them
+  // materialized, and the fused kernel rewrites identical rows.
   auto& es = *eager_state;
   auto settle = fold_settle_ritual(es, stream);
   const auto u32 = [](const array& x) -> std::optional<uint32_t> {
@@ -14170,6 +14200,7 @@ bool dispatch_inkling_epilogue(
   for (const auto& d : plan.das) {
     for (const array& x : d.in) {
       if (!settle(x)) {
+        fold.deferred = true;
         EP_FAIL("l14127");
       }
       auto off = u32(x);
@@ -14183,6 +14214,7 @@ bool dispatch_inkling_epilogue(
     const auto& g = plan.gates[gi];
     for (int wi = 0; wi < 3; ++wi) {
       if (!settle(g.w[wi])) {
+        fold.deferred = true;
         EP_FAIL("l14140");
       }
       auto off = u32(g.w[wi]);
@@ -14201,6 +14233,7 @@ bool dispatch_inkling_epilogue(
         continue;
       }
       if (!settle(*ext)) {
+        fold.deferred = true;
         EP_FAIL("l14158");
       }
       auto off = u32(*ext);
@@ -14219,6 +14252,7 @@ bool dispatch_inkling_epilogue(
       continue;
     }
     if (!settle(*n.w)) {
+      fold.deferred = true;
       EP_FAIL("l14176");
     }
     auto off = u32(*n.w);
@@ -15137,8 +15171,10 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       role != eager_state->inkling_epilogue_roles.end()) {
     auto& fold = eager_state->inkling_epilogue_folds[role->second];
     // Whichever member evals first fires the single dispatch; a
-    // dispatching marker stops a nested settle from re-entering, and a
-    // failed dispatch leaves every member on the ordinary path.
+    // dispatching marker stops a nested settle from re-entering, a
+    // deferred dispatch sends this member down the ordinary path and
+    // lets the next member retry, and a failed dispatch leaves every
+    // member on the ordinary path.
     if (fold.state == InklingEpilogueFold::State::done) {
       return true;
     }
@@ -15148,7 +15184,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.state = InklingEpilogueFold::State::dispatching;
     const bool fired = dispatch_inkling_epilogue(node, fold, stream);
     fold.state = fired ? InklingEpilogueFold::State::done
-                       : InklingEpilogueFold::State::failed;
+        : fold.deferred ? InklingEpilogueFold::State::pending
+                        : InklingEpilogueFold::State::failed;
     return fired;
   }
   if (auto skip = eager_state->inkling_epilogue_skip_roles.find(node.id());

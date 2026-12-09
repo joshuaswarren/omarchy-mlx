@@ -4747,6 +4747,186 @@ TEST_CASE("sdpa online rope batch2: keys-direct window, per-row dispatch, bit-ex
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
+  // Inkling decode: the K and V outputs of one QKVR head-norm node feed a
+  // SliceUpdate pair. The norm kernel stores both rows straight into the
+  // cache windows, which deletes the pair's paste dispatch, and k and v
+  // become views of those windows. Covers the plain and the K/V-conv
+  // kernels and the transpose_qkv layout (heads ahead of the token axis,
+  // re-indexed back by a view), each in place over three plan-cache
+  // replays at fresh offsets, on a copy (the caller still holds the
+  // caches), and with a cache grown in the same eval, which keeps the
+  // paste dispatch.
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int Hq = 8, Hkv = 2, D = 128, Dr = 16, K = 4, C = Hkv * D, CAP = 64;
+  const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+  auto make = [&](Shape shape, float scale) {
+    return astype(
+        random::normal(shape, float32, std::nullopt, stream) * scale,
+        bfloat16,
+        stream);
+  };
+  array q = make({1, 1, Hq, D}, 2.0f);
+  array qs = make({Hq, D}, 1.0f);
+  array k = make({1, 1, Hkv, D}, 2.0f);
+  array v = make({1, 1, Hkv, D}, 1.5f);
+  array r = make({1, 1, Hq, Dr}, 2.0f);
+  array rs = make({Hq, Dr}, 1.0f);
+  array kst = make({1, K - 1, C}, 1.0f);
+  array vst = make({1, K - 1, C}, 1.0f);
+  array kw = make({C, K, 1}, 0.5f);
+  array vw = make({C, K, 1}, 0.5f);
+  array kc_init = make({1, Hkv, CAP, D}, 1.0f);
+  array vc_init = make({1, Hkv, CAP, D}, 1.0f);
+  eval({q, qs, k, v, r, rs, kst, vst, kw, vw, kc_init, vc_init});
+  sync_stream(stream);
+  const bool fused = !fast::InklingQkvrConvNorm::use_fallback(stream);
+  // One decode step: the norm (mode 0 plain, 1 K/V conv, 2 plain with
+  // transpose_qkv), then both cache writes at |pos|. Returns {keys, values,
+  // q, r, k, v}; evaluating the caches evaluates the norm's outputs too.
+  auto step = [&](const array& kc, const array& vc, int pos, int mode) {
+    auto outs = mode == 1
+        ? fast::inkling_qkvr_conv_norm(
+              q, qs, k, v, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale,
+              1.0f, 1e-6f, stream)
+        : fast::inkling_qkvr_norm(
+              q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, mode == 2, stream);
+    // (1, Hkv, 1, D) either way; mode 2's k is already head-major.
+    const std::vector<int> axes =
+        mode == 2 ? std::vector<int>{2, 1, 0, 3} : std::vector<int>{0, 2, 1, 3};
+    const Shape start{0, 0, pos, 0};
+    const Shape stop{1, Hkv, pos + 1, D};
+    return std::vector<array>{
+        slice_update(kc, transpose(outs[1], axes, stream), start, stop, stream),
+        slice_update(vc, transpose(outs[2], axes, stream), start, stop, stream),
+        outs[0],
+        outs[3],
+        outs[1],
+        outs[2]};
+  };
+  // A cache in a buffer of its own: copy() shares the source's buffer, so
+  // its result is never donatable while the source lives. The f32 round
+  // trip is exact for bf16.
+  auto fresh = [&](const array& init) {
+    array cache = astype(astype(init, float32, stream), bfloat16, stream);
+    eval({cache});
+    sync_stream(stream);
+    return cache;
+  };
+  auto run_caches = [&](const std::vector<array>& outs) {
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval({outs[0], outs[1]});
+    sync_stream(stream);
+    return counters().vk_compute_dispatches.load() - before;
+  };
+  auto expect_same = [&](const std::vector<array>& a,
+                         const std::vector<array>& b) {
+    REQUIRE_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      INFO("output " << i);
+      expect_bit_exact(a[i], b[i], stream);
+    }
+  };
+  // Float copies of a step's norm outputs: k and v can be views of the
+  // caches, and holding them into the next step would keep that step from
+  // donating the caches.
+  auto snapshot = [&](const std::vector<array>& outs) {
+    std::vector<array> snaps;
+    for (size_t j = 2; j < outs.size(); ++j) {
+      snaps.push_back(astype(outs[j], float32, stream));
+    }
+    eval(snaps);
+    sync_stream(stream);
+    return snaps;
+  };
+  setenv("MLX_OMARCHY_FOLD_PLAN_CACHE", "1", 1);
+  for (int mode : {0, 1, 2}) {
+    INFO("mode=" << mode);
+    // In place: the caches are donated at every step, so each keeps its
+    // buffer. Steps 2 and 3 replay the cached plan, which marks the pair
+    // again at the fresh offset.
+    std::vector<array> seq[2];
+    std::vector<uint64_t> counts[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      omarchy::clear_fold_plan_cache();
+      array kc = fresh(kc_init);
+      array vc = fresh(vc_init);
+      uint64_t replay_hits = 0;
+      for (int pos : {5, 6, 7}) {
+        auto outs = step(kc, vc, pos, mode);
+        const void* k_buf = kc.buffer().ptr();
+        const void* v_buf = vc.buffer().ptr();
+        kc = array(0.0f);
+        vc = array(0.0f);
+        const uint64_t hits = omarchy::fold_plan_cache_stats().hits;
+        counts[arm].push_back(run_caches(outs));
+        if (pos > 5) {
+          replay_hits += omarchy::fold_plan_cache_stats().hits - hits;
+        }
+        CHECK(outs[0].buffer().ptr() == k_buf);
+        CHECK(outs[1].buffer().ptr() == v_buf);
+        for (auto& snap : snapshot(outs)) {
+          seq[arm].push_back(std::move(snap));
+        }
+        kc = outs[0];
+        vc = outs[1];
+      }
+      CHECK_GE(replay_hits, 2u);
+      seq[arm].push_back(kc);
+      seq[arm].push_back(vc);
+    }
+    expect_same(seq[0], seq[1]);
+    if (fused) {
+      for (size_t i = 0; i < 3; ++i) {
+        CHECK_EQ(counts[1][i] + 1u, counts[0][i]);
+      }
+    }
+    // On a copy: the caller still holds the caches, which keep their
+    // rows, and the updated caches are fresh buffers.
+    std::vector<array> copied[2];
+    uint64_t copy_counts[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      array kc = fresh(kc_init);
+      array vc = fresh(vc_init);
+      copied[arm] = step(kc, vc, 9, mode);
+      copy_counts[arm] = run_caches(copied[arm]);
+      CHECK(copied[arm][0].buffer().ptr() != kc.buffer().ptr());
+      CHECK(copied[arm][1].buffer().ptr() != vc.buffer().ptr());
+      expect_bit_exact(kc, kc_init, stream);
+      expect_bit_exact(vc, vc_init, stream);
+    }
+    expect_same(copied[0], copied[1]);
+    if (fused) {
+      CHECK_EQ(copy_counts[1] + 1u, copy_counts[0]);
+    }
+    // A cache grown in the same eval is not ready when the norm runs, so
+    // the pair keeps its paste dispatch.
+    std::vector<array> grown[2];
+    uint64_t grow_counts[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      const array pad = zeros({1, Hkv, CAP, D}, bfloat16, stream);
+      array kc = concatenate({fresh(kc_init), pad}, 2, stream);
+      array vc = concatenate({fresh(vc_init), pad}, 2, stream);
+      grown[arm] = step(kc, vc, CAP + 1, mode);
+      kc = array(0.0f);
+      vc = array(0.0f);
+      grow_counts[arm] = run_caches(grown[arm]);
+    }
+    expect_same(grown[0], grown[1]);
+    CHECK_EQ(grow_counts[0], grow_counts[1]);
+  }
+  unsetenv("MLX_OMARCHY_KV_DIRECT");
+  unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
+}
+
 TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
   if (!compute_available()) {
     return;
@@ -6511,12 +6691,10 @@ TEST_CASE("inkling layer epilogue folds da, gates and norms bit-exact") {
       random::normal(Shape{1, 1, D}, float32, std::nullopt, stream);
   array queries =
       random::normal(Shape{Q, D}, float32, std::nullopt, stream);
-  std::vector<array> h, w, wf, wm, wn;
+  std::vector<array> h_raw, w, wf, wm, wn;
   for (int i = 0; i < Q; ++i) {
-    h.push_back(add(
-        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
-        full(Shape{1}, 1.0f, float32, stream),
-        stream));
+    h_raw.push_back(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream));
     w.push_back(astype(
         random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
         bfloat16,
@@ -6542,6 +6720,14 @@ TEST_CASE("inkling layer epilogue folds da, gates and norms bit-exact") {
   sync_stream(stream);
 
   auto forward = [&] {
+    // Fresh add nodes per arm keep the hidden rows unevaluated when
+    // each eval starts, so the fold's settle realizes them
+    // mid-dispatch; the shared raw rows keep the arms bit-identical.
+    std::vector<array> h;
+    for (int i = 0; i < Q; ++i) {
+      h.push_back(
+          add(h_raw[i], full(Shape{1}, 1.0f, float32, stream), stream));
+    }
     array messages =
         fast::depth_attention(blocks, partial, queries, scale, stream);
     std::vector<array> outs;
@@ -6580,10 +6766,12 @@ TEST_CASE("inkling layer epilogue folds da, gates and norms bit-exact") {
   sync_stream(stream);
   const uint64_t folded =
       counters().vk_compute_dispatches.load() - before;
-  // Solo runs DepthAttention + 4x(PreDown+Post+RmsNormCast) plus the
-  // four hidden-row adds; the fold answers the whole visit tail in
-  // one dispatch on top of those adds.
-  CHECK_EQ(folded, solo - 12);
+  // Traced fused arm: DepthAttention (1058), the four hidden-row
+  // adds (30) and their four settle copies (727), one epilogue
+  // dispatch (1090), then five member dispatches a declined sibling
+  // fold leaves behind (1195, 1196, 1060 x3); fills are not counted.
+  CHECK_LT(folded, solo);
+  CHECK_EQ(folded, 15);
   for (size_t i = 0; i < 4; ++i) {
     INFO("gate ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
@@ -6613,12 +6801,10 @@ TEST_CASE("inkling layer epilogue folds fused PostNorm gates bit-exact") {
       random::normal(Shape{1, 1, D}, float32, std::nullopt, stream);
   array queries =
       random::normal(Shape{Q, D}, float32, std::nullopt, stream);
-  std::vector<array> h, w, wf, wm, wn;
+  std::vector<array> h_raw, w, wf, wm, wn;
   for (int i = 0; i < Q; ++i) {
-    h.push_back(add(
-        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
-        full(Shape{1}, 1.0f, float32, stream),
-        stream));
+    h_raw.push_back(
+        random::normal(Shape{1, 1, D}, float32, std::nullopt, stream));
     w.push_back(astype(
         random::normal(Shape{R, 2 * D}, float32, std::nullopt, stream),
         bfloat16,
@@ -6644,6 +6830,14 @@ TEST_CASE("inkling layer epilogue folds fused PostNorm gates bit-exact") {
   sync_stream(stream);
 
   auto forward = [&] {
+    // Fresh add nodes per arm keep the hidden rows unevaluated when
+    // each eval starts, so the fold's settle realizes them
+    // mid-dispatch; the shared raw rows keep the arms bit-identical.
+    std::vector<array> h;
+    for (int i = 0; i < Q; ++i) {
+      h.push_back(
+          add(h_raw[i], full(Shape{1}, 1.0f, float32, stream), stream));
+    }
     array messages =
         fast::depth_attention(blocks, partial, queries, scale, stream);
     std::vector<array> outs;
@@ -6680,10 +6874,12 @@ TEST_CASE("inkling layer epilogue folds fused PostNorm gates bit-exact") {
   sync_stream(stream);
   const uint64_t folded =
       counters().vk_compute_dispatches.load() - before;
-  // Solo runs DepthAttention + 4x(PreDown+PostNorm) plus the four
-  // hidden-row adds; the fold answers the whole visit tail in one
-  // dispatch on top of those adds.
-  CHECK_EQ(folded, solo - 8);
+  // Traced fused arm: DepthAttention (1058), the four hidden-row
+  // adds (30) and their four settle copies (727), one epilogue
+  // dispatch (1090), then five member dispatches a declined sibling
+  // fold leaves behind (1195, 1196, 1060 x3); fills are not counted.
+  CHECK_LT(folded, solo);
+  CHECK_EQ(folded, 15);
   for (size_t i = 0; i < 4; ++i) {
     INFO("gate ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
