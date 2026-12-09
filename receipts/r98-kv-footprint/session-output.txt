@@ -1,0 +1,190 @@
+== source/hardware/model identity ==
+$ mlx-omarchy-info --json
+{
+  "tool": "mlx-omarchy-info",
+  "device_name": "Apple M1 (G13G B1)",
+  "driver_name": "Borealis",
+  "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+  "driver_sha": "",
+  "icd_path": "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
+  "icd_source": "search",
+  "icd_fallback_from": "/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json",
+  "expected_sha": "",
+  "expected_sha_source": "",
+  "stock_driver_warning": "",
+  "api_version": "1.4.363",
+  "driver_version_raw": "109060195",
+  "vendor_id": 65541,
+  "device_id": 33027,
+  "queue_family_index": 0,
+  "queue_count": 1,
+  "total_memory_bytes": 8105492480,
+  "max_allocation_bytes": 0,
+  "max_buffer_bytes": 0,
+  "max_storage_buffer_range_bytes": 4294967295,
+  "max_compute_shared_memory_bytes": 32768,
+  "max_compute_work_group_invocations": 1024,
+  "max_compute_work_group_size_x": 1024,
+  "unified_memory": 1,
+  "host_visible_coherent": 1,
+  "timeline_semaphore": 1,
+  "shader_float16": 1,
+  "shader_int16": 1,
+  "storage_buffer_16bit_access": 1,
+  "max_per_stage_descriptor_storage_buffers": 1048576,
+  "max_descriptor_set_storage_buffers": 1048576,
+  "non_apple_dev_override": 0
+}
+$ for f in /proc/device-tree/chosen/asahi,* /proc/device-tree/chosen/u-boot,version /proc/device-tree/compatible /proc/device-tree/model; do printf '%s=' "$f"; tr -d '\0' < "$f"; echo; done
+/proc/device-tree/chosen/asahi,efi-system-partition=c4a4a1c1-6ba4-4d82-8a71-961fe725252b
+/proc/device-tree/chosen/asahi,iboot1-version=mBoot-20457.1.29
+/proc/device-tree/chosen/asahi,iboot2-version=iBoot-8422.141.2
+/proc/device-tree/chosen/asahi,m1n1-stage1-version=v1.6.1-dirty
+/proc/device-tree/chosen/asahi,m1n1-stage2-version=1.0.0b18-g3f0fcc9d
+/proc/device-tree/chosen/asahi,os-fw-version=13.5
+/proc/device-tree/chosen/asahi,system-fw-version=27.0
+/proc/device-tree/chosen/u-boot,version=2026.07-g84382f65f672-dirty
+/proc/device-tree/compatible=apple,j293 apple,t8103 apple,arm-platform
+/proc/device-tree/model=Apple MacBook Pro (13-inch, M1, 2020)
+Model snapshot directory: 50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b
+$ sha256sum config.json model.safetensors model.safetensors.index.json tokenizer.json tokenizer_config.json
+574349e5a343236546fda55e4744a76e181f534182d7dc60ff1bad7e7a502849  config.json
+2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f  model.safetensors
+388d811b8b7c2608dd04cce1bcb04a8bf715d19b42790894e6d3427ff429a777  model.safetensors.index.json
+aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4  tokenizer.json
+4397cc477eb6d79715ccd2000accd6b3531928f30029665832fa1b255f24d2b9  tokenizer_config.json
+quantization_config={"bits":4,"group_size":64}
+quantization_config_sha256=4952fcd6b27eda69be81c1a695ca32544e62b6b6edc197d191ea132c0afc314b
+
+== environment ==
+$ uname -r
+7.3.0-6-1-ARCH
+$ uname -m
+aarch64
+$ pacman -Q mesa-aurora vulkan-aurora omarchy-mlx omarchy-mlx-vulkan
+mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+omarchy-mlx 0.7.54rc4-2
+omarchy-mlx-vulkan 0.7.54rc4-1
+$ python3 scripts/mlx_provenance.py
+[omarchy] warning: The mlx-lm in this environment has no omarchy serve patches. Hybrid models (Qwen3.5, Qwen3.6, Qwen3.8 and others) prefill several times slower on stock mlx-lm (measured 4.1x on Qwen3.6-35B-A3B prefill). Fix: install.sh --patch-venv <this venv>. Silence with MLX_OMARCHY_NO_MLXLM_WARNING=1.
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "4a103f8fda3d9dbfa6741fac636b8de345304190f74f436808a58906afeb36a8",
+      "record_sha256": "4a103f8fda3d9dbfa6741fac636b8de345304190f74f436808a58906afeb36a8",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "f9d9ea8a9d2cbf6b6d7f8d1c6ed5a2f6148a19b950ed0b6a4eebd18d7a6c42e5",
+      "record_sha256": "f9d9ea8a9d2cbf6b6d7f8d1c6ed5a2f6148a19b950ed0b6a4eebd18d7a6c42e5",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4.dev202612051204+6313140cd",
+  "mx_version": "0.32.4.dev202612051204+6313140cd",
+  "version_match": true
+}
+
+== first probe: unchunked prefill ==
+$ flock /tmp/m1-gpu.lock -c 'python3 /tmp/r98_probe.py'
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+BASE model-resident: peak=2513 MiB rss=2515 MiB
+CTX 512: peak=3632 MiB rss=3634 MiB delta-peak=1120 MiB delta-rss=1119 MiB
+CTX 2048: peak=7296 MiB rss=7298 MiB delta-peak=4784 MiB delta-rss=4783 MiB
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+BO creation failed: size=0x5000000 align=0x10000 flags=0x8 label=App memory; free USC window 0xffe28000 of 0x100000000, free user heap 0x52ed2d8000 of 0x55ffff8000
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+BO creation failed: size=0x5000000 align=0x10000 flags=0x8 label=App memory; free USC window 0xffe28000 of 0x100000000, free user heap 0x52ed2d8000 of 0x55ffff8000
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+BO creation failed: size=0x5000000 align=0x10000 flags=0x8 label=App memory; free USC window 0xffe28000 of 0x100000000, free user heap 0x52ed2d8000 of 0x55ffff8000
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+DRM_IOCTL_ASAHI_GEM_CREATE failed: Cannot allocate memory
+BO creation failed: size=0x5000000 align=0x10000 flags=0x8 label=App memory; free USC window 0xffe28000 of 0x100000000, free user heap 0x52ed2d8000 of 0x55ffff8000
+Traceback (most recent call last):
+  File "/tmp/r98_probe.py", line 25, in <module>
+    mx.eval(logits)
+    ~~~~~~~^^^^^^^^
+RuntimeError: [omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=83886080 bytes; active=4458213376 quarantined=0 bytes; cache released)
+
+== original chunked probe ==
+$ flock /tmp/m1-gpu.lock -c 'python3 /tmp/r98_probe2.py'
+BASE model-resident: peak=2509 MiB rss=2512 MiB
+CTX 512: kv-bytes=75497472 (72.0 MiB, 147456 B/tok) peak=3628 MiB rss=3630 MiB delta-peak=1119 MiB
+CTX 2048: kv-bytes=301989888 (288.0 MiB, 147456 B/tok) peak=4303 MiB rss=4306 MiB delta-peak=1795 MiB
+CTX 8192: kv-bytes=1207959552 (1152.0 MiB, 147456 B/tok) peak=6968 MiB rss=6971 MiB delta-peak=4460 MiB
+
+== receipt respin rerun ==
+$ flock -w 300 /tmp/m1-gpu.lock -c 'timeout 240s env HF_HUB_OFFLINE=1 python3 /tmp/r98_receipt_probe.py'
+[omarchy] warning: The mlx-lm in this environment has no omarchy serve patches. Hybrid models (Qwen3.5, Qwen3.6, Qwen3.8 and others) prefill several times slower on stock mlx-lm (measured 4.1x on Qwen3.6-35B-A3B prefill). Fix: install.sh --patch-venv <this venv>. Silence with MLX_OMARCHY_NO_MLXLM_WARNING=1.
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+BASE model-resident: peak=2507 MiB rss=2510 MiB
+CTX 512: kv-bytes=75497472 (72.0 MiB, 147456 B/tok) peak=3626 MiB rss=3629 MiB delta-peak=1119 MiB
+CTX 2048: kv-bytes=301989888 (288.0 MiB, 147456 B/tok) peak=4301 MiB rss=4304 MiB delta-peak=1794 MiB
+CTX 8192: kv-bytes=1207959552 (1152.0 MiB, 147456 B/tok) peak=6966 MiB rss=6969 MiB delta-peak=4459 MiB
+
+== backend dispatch trace ==
+$ flock /tmp/m1-gpu.lock -c 'HF_HUB_OFFLINE=1 MLX_OMARCHY_TRACE_DISPATCH=1 python3 /tmp/r98_trace_probe.py'
+stdout:
+device: Device(gpu, 0)
+TRACE_PREFILL_OK ctx=32 logits= (1, 32, 151936)
+stderr: 4461 lines in dispatch-trace.log
+summary: 833 DISPATCH kernel= lines, 32 SUBMIT/SUBMIT-ENTER lines
+top kernel counts:
+181 kernel=448
+145 kernel=9
+72 kernel=770
+72 kernel=769
+72 kernel=58
+72 kernel=449
+36 kernel=478
+36 kernel=477
+36 kernel=419
+36 kernel=33
+36 kernel=1108
+36 kernel=1107
+head:
+[omarchy] warning: The mlx-lm in this environment has no omarchy serve patches. Hybrid models (Qwen3.5, Qwen3.6, Qwen3.8 and others) prefill several times slower on stock mlx-lm (measured 4.1x on Qwen3.6-35B-A3B prefill). Fix: install.sh --patch-venv <this venv>. Silence with MLX_OMARCHY_NO_MLXLM_WARNING=1.
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=16 alloc=4096
+[rtmod]   bind[1] off=0 range=16 alloc=4096
+[rtmod]   bind[2] off=0 range=16 alloc=4096
+[rtmod]   bind[3] off=0 range=16 alloc=4096
+[rtmod] SUBMIT-ENTER tid=1853800
+[rtmod] SUBMIT t=15643092693509 tid=1853800 cv=1 waits=0 sigs=1 cmds=1 reason=float power startup probe
+[rtmod] JOIN tid=1853800 reason=float power startup probe last=1
+[rtmod] EV-SIGNAL tid=1853800 ev=0xaaab09cb0af0 val=1 st=0 host=0
+tail:
+[rtmod]   bind[0] off=0 range=327680 alloc=327680
+[rtmod]   bind[1] off=0 range=201326592 alloc=201326592
+[rtmod]   bind[2] off=0 range=12582912 alloc=12582912
+[rtmod]   bind[3] off=0 range=12582912 alloc=12582912
+[rtmod]   bind[4] off=0 range=10485760 alloc=10485760
+[rtmod] EV-SIGNAL tid=1853800 ev=0xaaab0b557da0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=1853800
+[rtmod] SUBMIT t=15645163745581 tid=1853800 cv=16 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=1853800 ev=0xaaab0b557da0 val=1 cnt=0 resv=16
+[rtmod] COMMIT-NOOP
+[rtmod] JOIN tid=1853800 reason=explicit last=16
+
+== Vulkan device reopen after OOM ==
+$ flock /tmp/m1-gpu.lock -c 'python3 /tmp/r98_reopen.py'
+[omarchy] warning: The mlx-lm in this environment has no omarchy serve patches. Hybrid models (Qwen3.5, Qwen3.6, Qwen3.8 and others) prefill several times slower on stock mlx-lm (measured 4.1x on Qwen3.6-35B-A3B prefill). Fix: install.sh --patch-venv <this venv>. Silence with MLX_OMARCHY_NO_MLXLM_WARNING=1.
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+device: Device(gpu, 0)
+device_name: Apple M1 (G13G B1)
+matmul finite: True shape: (64, 128)
+REOPEN_OK

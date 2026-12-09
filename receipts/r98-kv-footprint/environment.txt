@@ -1,0 +1,97 @@
+== kernel ==
+7.3.0-6-1-ARCH
+aarch64
+
+== packages ==
+mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+omarchy-mlx 0.7.54rc4-2
+omarchy-mlx-vulkan 0.7.54rc4-1
+
+== wheel provenance ==
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "4a103f8fda3d9dbfa6741fac636b8de345304190f74f436808a58906afeb36a8",
+      "record_sha256": "4a103f8fda3d9dbfa6741fac636b8de345304190f74f436808a58906afeb36a8",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "f9d9ea8a9d2cbf6b6d7f8d1c6ed5a2f6148a19b950ed0b6a4eebd18d7a6c42e5",
+      "record_sha256": "f9d9ea8a9d2cbf6b6d7f8d1c6ed5a2f6148a19b950ed0b6a4eebd18d7a6c42e5",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4.dev202612051204+6313140cd",
+  "mx_version": "0.32.4.dev202612051204+6313140cd",
+  "version_match": true
+}
+
+== Vulkan device ==
+{
+  "tool": "mlx-omarchy-info",
+  "device_name": "Apple M1 (G13G B1)",
+  "driver_name": "Borealis",
+  "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+  "driver_sha": "",
+  "icd_path": "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
+  "icd_source": "search",
+  "icd_fallback_from": "/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json",
+  "expected_sha": "",
+  "expected_sha_source": "",
+  "stock_driver_warning": "",
+  "api_version": "1.4.363",
+  "driver_version_raw": "109060195",
+  "vendor_id": 65541,
+  "device_id": 33027,
+  "queue_family_index": 0,
+  "queue_count": 1,
+  "total_memory_bytes": 8105492480,
+  "max_allocation_bytes": 0,
+  "max_buffer_bytes": 0,
+  "max_storage_buffer_range_bytes": 4294967295,
+  "max_compute_shared_memory_bytes": 32768,
+  "max_compute_work_group_invocations": 1024,
+  "max_compute_work_group_size_x": 1024,
+  "unified_memory": 1,
+  "host_visible_coherent": 1,
+  "timeline_semaphore": 1,
+  "shader_float16": 1,
+  "shader_int16": 1,
+  "storage_buffer_16bit_access": 1,
+  "max_per_stage_descriptor_storage_buffers": 1048576,
+  "max_descriptor_set_storage_buffers": 1048576,
+  "non_apple_dev_override": 0
+}
+
+== firmware/device tree ==
+asahi,efi-system-partition=c4a4a1c1-6ba4-4d82-8a71-961fe725252b
+asahi,iboot1-version=mBoot-20457.1.29
+asahi,iboot2-version=iBoot-8422.141.2
+asahi,m1n1-stage1-version=v1.6.1-dirty
+asahi,m1n1-stage2-version=1.0.0b18-g3f0fcc9d
+asahi,os-fw-version=13.5
+asahi,system-fw-version=27.0
+u-boot,version=2026.07-g84382f65f672-dirty
+/proc/device-tree/compatible=apple,j293 apple,t8103 apple,arm-platform
+/proc/device-tree/model=Apple MacBook Pro (13-inch, M1, 2020)
+MemTotal=15831424 kB
+
+== model snapshot ==
+50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b
+
+== model and quantization hashes ==
+574349e5a343236546fda55e4744a76e181f534182d7dc60ff1bad7e7a502849  config.json
+2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f  model.safetensors
+388d811b8b7c2608dd04cce1bcb04a8bf715d19b42790894e6d3427ff429a777  model.safetensors.index.json
+aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4  tokenizer.json
+4397cc477eb6d79715ccd2000accd6b3531928f30029665832fa1b255f24d2b9  tokenizer_config.json
+quantization_config={"bits":4,"group_size":64}
+quantization_config_sha256=4952fcd6b27eda69be81c1a695ca32544e62b6b6edc197d191ea132c0afc314b

@@ -1,0 +1,2 @@
+device: Device(gpu, 0)
+TRACE_PREFILL_OK ctx=32 logits= (1, 32, 151936)
