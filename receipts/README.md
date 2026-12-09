@@ -312,5 +312,6 @@ receipt standard.
 - [2026-12-08-single-ms-warp-split](2026-12-08-single-ms-warp-split/) — Single-ms and split-ms P1 decode SDPA split by warp: correct on lavapipe, same bits and speed on the M1 Max
 - [2026-12-09-g13c-add-rmsnorm-sg-bf16](2026-12-09-g13c-add-rmsnorm-sg-bf16/) — Apple M1 Max G13C: FastAddRmsNormBF16Sg — fused residual-add + bf16 RMSNorm
 - [2026-12-09-g13c-addln-sg-f32](2026-12-09-g13c-addln-sg-f32/) — FastAddLayerNormF32Sg — fused residual Add + LayerNorm (float32)
+- [2026-12-08-mflashkv-uring](2026-12-08-mflashkv-uring/) — MFlashKV io_uring expert reads ported into omarchy-mlx — default-on ring + pread fallback (2026-12-08)
 - [2026-12-09-m1max-g13c-gdn-recur8-staged](2026-12-09-m1max-g13c-gdn-recur8-staged/) — GDN prefill recur8 staged (TBLK=16 shared K/Q/V) — ABBA receipt
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05

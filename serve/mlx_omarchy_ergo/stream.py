@@ -11,9 +11,15 @@ A step through a streamed layer synchronizes once, to read the router's picks. A
 
 import json
 import os
+import sys
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+# omarchy_mlx/ lives one level above serve/; `python -m mlx_omarchy_ergo.run` puts serve/ on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from omarchy_mlx import mflashkv_io  # noqa: E402
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -35,6 +41,12 @@ class ExpertStore:
         self.cache = OrderedDict()
         self.held = 0
         self.hits = self.misses = self.read_bytes = 0
+        # MFlashKV-shaped Linux io_uring reader by default (omarchy_mlx/mflashkv_io); OMARCHY_EXPERT_IO=0
+        # forces the pread threads. The ring needs liburing on Linux; elsewhere the reader IS the pread pool.
+        self._io = mflashkv_io.ExpertReader(
+            force_pread=os.environ.get("OMARCHY_EXPERT_IO", "1") == "0"
+        )
+
         self._files = {}
         self._pool = None
 
@@ -83,11 +95,36 @@ class ExpertStore:
         for fc in {fc for fc, _ in missing}:  # open shards and parse headers before the threads share them
             stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
             self._tensor(stem), self._tensor(stem + "_scale")
-        if len(missing) > 1 and self._pool is None:
+        io = getattr(self, "_io", None)  # a __new__-built store (the get_many bounds fixture) has no reader
+        if len(missing) > 1 and self._pool is None and (io is None or io._ring is None):
             self._pool = ThreadPoolExecutor(READERS)
         for i in range(0, len(missing), READ_BATCH):  # bound the numpy bytes in flight
             chunk = missing[i : i + READ_BATCH]
-            if len(chunk) > 1:
+            if io is not None and io._ring is not None:
+                wants = []
+                for k in chunk:
+                    stem = f"layers.{layer}.feed_forward.{_PROJ[k[0]]}"
+                    for name, words in ((stem, True), (stem + "_scale", False)):
+                        fd, offset, shape = self._tensor(name)
+                        wants.append(
+                            (str(self.path / self.weight_map[name]),
+                             offset + k[1] * int(np.prod(shape[1:])),
+                             int(np.prod(shape[1:]))))
+                got = io.read_slices(wants)
+                raw = {}
+                at = 0
+                for k in chunk:
+                    stem = f"layers.{layer}.feed_forward.{_PROJ[k[0]]}"
+                    w_shape = self._tensor(stem)[2]
+                    s_shape = self._tensor(stem + "_scale")[2]
+                    w_bytes = int(np.prod(w_shape[1:]))
+                    s_bytes = int(np.prod(s_shape[1:]))
+                    raw[k] = (
+                        np.frombuffer(got[at], np.uint8).reshape(w_shape[1], -1).view(np.uint32),
+                        np.frombuffer(got[at + 1], np.uint8).reshape(s_shape[1], -1),
+                    )
+                    at += 2
+            elif len(chunk) > 1:
                 raw = dict(zip(chunk, self._pool.map(lambda k: self._read(layer, *k), chunk)))
             else:
                 raw = {chunk[0]: self._read(layer, *chunk[0])}
@@ -111,6 +148,8 @@ class ExpertStore:
         if self._pool is not None:
             self._pool.shutdown()
             self._pool = None
+        if getattr(self, "_io", None) is not None:
+            self._io.close()
         for fd in {f[0] for f in self._files.values()}:
             os.close(fd)
         self._files.clear()
