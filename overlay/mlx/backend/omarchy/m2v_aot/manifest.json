@@ -177,7 +177,8 @@
   "base": "qwen35_gated_delta_step",
   "entry": "custom_kernel_qwen35_gated_delta_step__bfloat16_t_float_128_128_16_32_bfloat16_t_bfloat16_t_bfloat16_t_float_bfloat16_t_float_int32_tc_bfloat16_t_float",
   "key": "ff74ca8fae54f531fc915468dff7aae69eff152140a7c5113908f7d6a0b0db3c",
-  "state": "invalid"
+  "state": "verified",
+  "evidence": "w9C 2026-12-09 jwm2 Vulkan parity: composed vs fused route digests identical on Qwen3.5-9B ctx512 gen128 (bd7fd74a...), CastBoolF32 9,710 -> 1 per 40-token run"
  },
  "qwen35_ragged_sdpa_1p": {
   "base": "qwen35_ragged_sdpa_1p",
