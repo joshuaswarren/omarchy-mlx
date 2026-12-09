@@ -49,13 +49,45 @@ token with the same token ids. The router top-k fold in the same run (`MLX_OMARC
 pass on both trees. The test helper `convres_apply_fused` follows the same default, so the dispatch-count checks
 expect two dispatches on G13C. The one failure is the same on both trees and both drivers:
 `inkling_relative_attention prefill matches the composed float32 reference`, six `CHECK(md == 0.0)` failures with
-md from 0.00195 to 0.0078 (`doctest-head-asahi_icd.aarch64.log`, `doctest-base-asahi_icd.aarch64.log`).
+md from 0.00195 to 0.0078 (`doctest-head-asahi_icd.aarch64.log`, `doctest-base-asahi_icd.aarch64.log`). Since
+#1830 that test runs the 8x8x8 relative-attention kernel on this part but still expects the composed route's exact
+bits; branch `wFK/relattn-test-cm8` (d9d174b) fixes the test, and it passes 37 of 37 on both drivers
+(`rec-test.log`).
+
+## Rejected variant: the fold recomputes the row
+
+Commit 22464dc (branch `wFK/convres-recompute`) changed both fold kernels: the split workgroups write only the
+residual, the new conv state and their sum-of-squares partial, and the last workgroup recomputes the row from the
+read-only inputs and writes the scaled row once. Only the partials and the ticket stay coherent. Its doctest
+(the fold and the pair write the same bits on every output, at L = 1 and L = 3) passed on both drivers.
+
+`rec-test.sh` on the 22464dc wheel (`0.32.4.dev202612091451+22464dc`, libmlx.so `8b4124e19f3cb807`), same
+harness and arms as above. Arm B is now the recomputing fold. Median ms/token:
+
+| Driver | Prompt | A: two dispatches | B: recomputing fold | B / A | Tokens match A |
+|---|---|---|---|---|---|
+| system | chat | 21.149 | 22.765 | 1.0764 | yes |
+| system | code | 21.138 | 22.670 | 1.0725 | yes |
+| system | eng | 21.143 | 22.662 | 1.0719 | yes |
+| packaged | chat | 21.033 | 22.542 | 1.0718 | yes |
+| packaged | code | 21.036 | 22.523 | 1.0707 | yes |
+| packaged | eng | 21.058 | 22.559 | 1.0713 | yes |
+
+The recomputing fold costs 7.1-7.6% against 2.0-2.3% for the coherent fold. One workgroup recomputing the
+2304-channel row costs more than reading the row back through the coherent buffer.
+
+The same run had a third arm, `MLX_OMARCHY_GATHER_FP_COMBINE=1` (default off). It replaces 44 expert
+down-projection gathers and 44 combines per token with 44 fused dispatches of 72 workgroups each
+(`GatherQmmNvfp4L8S8CmbBF16`), and the 16 message-gate X3 dispatches per token fall back to 24 R2 and 16 R64
+dispatches: 1090 dispatches per token, 1.019-1.025 of the default's time on both drivers, with the same token ids.
 
 ## Files
 
 - `cra-build.sh`, `cra-build.log`: the build of both trees, the wheel, and the venv.
 - `cra-test.sh`, `cra-test.log`: the doctests and the decode A/B on both drivers.
 - `fold-ab.sh`, `fold-ab.log`: the A/B on main's diagnostics wheel.
+- `rec-build.sh`, `rec-build.log`, `rec-test.sh`, `rec-test.log`: the recomputing fold, the test fix, and the
+  combine-fold arm.
 - `decode_steady.py`: the decode harness (sha256 `039ff6c0...`).
 
 Driver files:
