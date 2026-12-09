@@ -2475,6 +2475,10 @@ enum class ComputeKernel : uint16_t {
   ScanRowsMinMaxF32,
   ScanRowsMinMaxF16,
   ScanRowsMinMaxBF16,
+  // Native 8x16x32 SINT8xSINT8->SINT32 cooperative-matrix route
+  // (Intel Battlemage DPAS via ANV's VK_KHR_cooperative_matrix shape
+  // list; shaders/int8_matmul_coop_i8.comp).
+  Int8MatmulCoopI8Op,
   Count,
 };
 

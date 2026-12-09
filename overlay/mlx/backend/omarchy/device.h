@@ -188,6 +188,9 @@ struct CapabilityReport {
   // device advertises a 16x16x16 SINT8xSINT8->SINT32 subgroup non-saturating
   // shape (e.g. Apple M5 G17C NAX AGX3_MN_iGeMM16x16x16).
   bool cooperative_matrix_s8_16{false};
+  // True when the device advertises an 8x16x32 SINT8xSINT8->SINT32 subgroup
+  // non-saturating shape (Intel Battlemage DPAS via ANV).
+  bool cooperative_matrix_s8_m8n16k32{false};
   // Every cooperative-matrix shape the device advertised, recorded verbatim
   // (including mixed-operand shapes where AType != BType, which the booleans
   // above cannot express). Kernel selection confirms the exact shape a
