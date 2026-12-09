@@ -594,6 +594,14 @@ class DenseAdmissionTests(unittest.TestCase):
         head = _eval_head_on_model(src, model)
         self.assertIsNone(head, "an untied head has no greedy-argmax contract")
 
+    def test_model_without_text_body_is_not_admitted(self):
+        # mtp_generate_step asks for the head of any target, test stubs included.
+        for path in PATCH_PATHS:
+            with self.subTest(patch=path.parent.name):
+                src = _extract_greedy_head_source(path)
+                head = _eval_head_on_model(src, types.SimpleNamespace(lm_head=object()))
+                self.assertIsNone(head, "a model without .model and .args has no tied embedding head")
+
 
 if __name__ == "__main__":
     unittest.main()

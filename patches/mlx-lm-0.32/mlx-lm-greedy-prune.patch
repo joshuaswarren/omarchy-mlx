@@ -85,8 +85,8 @@
 +    # The structural guards are the contract: a TIED 4-bit group-64 affine
 +    # embedding head, any model class (the dense Qwen3-4B qualifies the same
 +    # way the qwen3_5 line does - the fast op is model-agnostic).
-+    emb = getattr(text.model, "embed_tokens", None)
-+    tied = bool(getattr(text.args, "tie_word_embeddings", False))
++    emb = getattr(getattr(text, "model", None), "embed_tokens", None)
++    tied = bool(getattr(getattr(text, "args", None), "tie_word_embeddings", False))
 +    if not (
 +        tied
 +        and isinstance(emb, nn.QuantizedEmbedding)
