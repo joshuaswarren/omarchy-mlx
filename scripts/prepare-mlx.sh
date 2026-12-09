@@ -417,6 +417,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # against the tree after greedy_high_bits inserts ahead of Int8Matmul.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-int8-wscale-groups.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-export-omarchy-gdn.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

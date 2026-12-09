@@ -1,9 +1,10 @@
-// C++ step runner — drives an imported .mlxfn step graph with zero Python.
-// Usage: step_cpp <step.mlxfn> <n_tokens> <out.ndjson> [first_token]
+// C++ step runner — drives imported prefill+step .mlxfn graphs, zero Python.
+// Usage: step_cpp <prefill.mlxfn> <step.mlxfn> <prompt_ids.txt> <n> <out.ndjson>
 #include <mlx/mlx.h>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -15,40 +16,56 @@ static double ms(clk::time_point a, clk::time_point b) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
-    std::fprintf(stderr, "usage: step_cpp <step.mlxfn> <n> <out.ndjson> [first_token]\n");
+  if (argc < 5) {
+    std::fprintf(stderr, "usage: step_cpp <prefill> <step> <ids.txt> <n> [out.ndjson]\n");
     return 2;
   }
-  const char* path = argv[1];
-  int n = std::atoi(argv[2]);
-  std::ofstream out(argv[3]);
-  int32_t tok = argc > 4 ? std::atoi(argv[4]) : 0;
+  int n = std::atoi(argv[4]);
+  std::ofstream out(argc > 5 ? argv[5] : "/dev/null");
+
+  std::vector<int> ids;
+  { std::ifstream f(argv[3]); int x; while (f >> x) ids.push_back(x); }
 
   auto t0 = clk::now();
-  auto fn = mx::import_function(path);
+  auto prefill = mx::import_function(argv[1]);
+  auto step = mx::import_function(argv[2]);
   double load_ms = ms(t0, clk::now());
 
-  std::vector<int32_t> ids;
-  ids.reserve(n);
-  double wall = 0.0, host = 0.0;  // host = eval+argmax readback slice
+  auto p0 = clk::now();
+  auto outs = prefill({mx::array(ids.data(), {1, (int)ids.size()}, mx::int32)});
+  auto logits = outs.at(0);
+  std::vector<mx::array> state(outs.begin() + 1, outs.end());
+  { std::vector<mx::array> ev(state); ev.push_back(logits); mx::eval(std::move(ev)); }
+  double prefill_ms = ms(p0, clk::now());
+
+  std::vector<int32_t> gen;
+  gen.reserve(n);
+  double wall = 0.0, host = 0.0;
+  int32_t next = -1;
   for (int i = 0; i < n; i++) {
     auto a = clk::now();
-    auto outs = fn({mx::array(tok, mx::int32), mx::array((int64_t)i, mx::int64)});
-    auto logits = outs.at(0);
+    if (next >= 0) {
+      mx::Args args;
+      args.push_back(mx::array(next, mx::int32));
+      args.insert(args.end(), state.begin(), state.end());
+      auto o = step(args);
+      logits = o.at(0);
+      state.assign(o.begin() + 1, o.end());
+    }
     auto nxt = mx::argmax(logits, -1);
     auto b = clk::now();
-    mx::eval(nxt);              // force: includes any lazy tail work
-    tok = nxt.item<int32_t>();  // sync readback
+    mx::eval(nxt);
+    next = nxt.item<int32_t>();
     auto c = clk::now();
-    ids.push_back(tok);
+    gen.push_back(next);
     wall += ms(a, c);
     host += ms(b, c);
-    out << "{\"runner\":\"cpp\",\"i\":" << i << ",\"id\":" << tok
+    out << "{\"runner\":\"cpp\",\"i\":" << i << ",\"id\":" << next
         << ",\"wall_ms\":" << ms(a, c) << ",\"host_ms\":" << ms(b, c) << "}\n";
   }
   std::fprintf(stderr,
-      "cpp: load=%.2fms n=%d wall=%.3fms/tok host=%.3fms/tok tok/s=%.1f\n",
-      load_ms, n, wall / n, host / n, 1000.0 * n / wall);
-  out.flush();
+      "cpp: load=%.1fms prefill=%.1fms(%zu) n=%d wall=%.3fms/tok host=%.3fms/tok tok/s=%.1f\n",
+      load_ms, prefill_ms, ids.size(), n, wall / n, host / n,
+      1000.0 * n / wall);
   return 0;
 }

@@ -1,24 +1,51 @@
 #!/usr/bin/env python3
-"""Stock-Python reference leg + .mlxfn step exporter for step-shootout.
+"""Stock-Python reference leg + .mlxfn exporter for step-shootout.
+
+Model: parity contract's SiddhJagani/Qwen3.8-2B-mlx-4Bit (hybrid:
+linear-attention conv+recurrent state + full-attention KV every 4th layer).
+
+Graphs (shapeless => KV growth replays):
+  prefill(ids[1,L]) -> (logits_last, *state)   fresh cache; self-contained
+  step(tok, *state) -> (logits, *state)        recurrent threading
 
 Modes:
-  smoke-export <out.mlxfn>          trivial step fn for build/bring-up proof
-  smoke-run <out.mlxfn> <n> <ndjson> stock-Python greedy loop over same fn
-  export <model_dir> <out.mlxfn>    real plan-Qwen decode step (M2)
-  run <model_dir> <n> <ndjson>      stock-Python decode leg, the A side (M2)
+  smoke-export <out.mlxfn>
+  smoke-run <out.mlxfn> <n> <ndjson>
+  export <model_dir> <prefill.mlxfn> <step.mlxfn> [prompt_ids.txt]
+  run <model_dir> <n> <ndjson> [prompt_ids.txt]   stock mlx_lm greedy leg
+  verify <prefill> <step> <ids.txt> <n>           imported graphs via Python
 """
-import json, sys, time
+import json, os, sys, time
 import mlx.core as mx
+
+DEFAULT_PROMPT = "The quick brown fox jumps over the lazy dog."
+
+def _flat(cache):
+    return [x for c in cache for x in c.state]
+
+
+def _assign(cache, st):
+    i = 0
+    for c in cache:
+        n = len(c.state)
+        c.state = list(st[i:i + n])
+        i += n
+
+
+def _load(model_dir):
+    from mlx_lm import load
+    from mlx_lm.models.cache import make_prompt_cache
+    model, tok = load(model_dir)
+    mx.eval(model.parameters())
+    return model, tok, make_prompt_cache
 
 
 def smoke_export(path):
-    """Step(token, pos) -> logits. Deterministic argmax: id = (tok+pos) % 8."""
-    w = mx.zeros((8,), dtype=mx.float32)
     def step(tok, pos):
         return [mx.arange(8, dtype=mx.float32) * 0 +
                 (tok.astype(mx.float32) + pos.astype(mx.float32))]
-    mx.eval(w)
-    mx.export_function(path, step, (mx.array(0, mx.int32), mx.array(0, mx.int64)))
+    mx.export_function(path, step,
+                       (mx.array(0, mx.int32), mx.array(0, mx.int64)))
 
 
 def smoke_run(path, n, ndjson):
@@ -45,15 +72,80 @@ def smoke_run(path, n, ndjson):
           file=sys.stderr)
 
 
-def export(model_dir, path):
-    # M2: load plan's Qwen reference weights, wrap one-token decode step in
-    # mx.compile, export with captured constants. KV state becomes explicit
-    # input/output arrays so the imported graph is a pure per-token function.
-    raise NotImplementedError("M2: real-model step export")
+def export(model_dir, prefill_path, step_path, ids_out=None):
+    model, tok, make_prompt_cache = _load(model_dir)
+    prompt = tok.encode(DEFAULT_PROMPT)
+    if ids_out:
+        with open(ids_out, "w") as f:
+            f.write(" ".join(map(str, prompt)))
+
+    cache_p = make_prompt_cache(model)
+
+    def prefill(ids):
+        logits = model(ids, cache=cache_p)
+        return [logits[0, -1]] + _flat(cache_p)
+
+    mx.export_function(prefill_path, prefill,
+                       (mx.array(prompt, mx.int32)[None],), shapeless=True)
+
+    cache_s = make_prompt_cache(model)
+    l0 = model(mx.array(prompt)[None], cache=cache_s)
+    mx.eval(l0, *_flat(cache_s))
+    seeded = _flat(cache_s)
+
+    def step(t, *st):
+        _assign(cache_s, st)
+        logits = model(mx.array([[t]]), cache=cache_s)
+        return [logits[0, -1]] + _flat(cache_s)
+
+    mx.export_function(step_path, step,
+                       (mx.array(0, mx.int32), *seeded), shapeless=True)
+    print(f"exported prefill={prefill_path} step={step_path} "
+          f"state_arrays={len(seeded)}", file=sys.stderr)
 
 
-def run(model_dir, n, ndjson):
-    raise NotImplementedError("M2: stock-Python decode leg")
+def run(model_dir, n, ndjson, ids_file=None):
+    """Stock-Python greedy leg: mlx_lm generate_step (the A side)."""
+    from mlx_lm.generate import generate_step
+    n = int(n)
+    model, tok, _ = _load(model_dir)
+    prompt = [int(x) for x in open(ids_file).read().split()] if ids_file \
+        else tok.encode(DEFAULT_PROMPT)
+    ids = []
+    wall = 0.0
+    gen = generate_step(mx.array(prompt), model)
+    with open(ndjson, "w") as f:
+        for i in range(n):
+            a = time.perf_counter()
+            t, _lp = next(gen)
+            c = time.perf_counter()
+            ids.append(t)
+            wall += c - a
+            f.write(json.dumps({"runner": "python", "i": i, "id": t,
+                                "wall_ms": (c - a) * 1e3}) + "\n")
+    print(f"python-stock: n={n} wall={wall * 1e3 / n:.3f}ms/tok "
+          f"tok/s={n / wall:.1f}", file=sys.stderr)
+
+
+def verify(prefill_path, step_path, ids_file, n):
+    """Drive imported graphs from Python; print token ids (bitwise check)."""
+    n = int(n)
+    pf = mx.import_function(prefill_path)
+    st_fn = mx.import_function(step_path)
+    prompt = [int(x) for x in open(ids_file).read().split()]
+    out = pf(mx.array(prompt, mx.int32)[None])
+    logits = out[0]
+    state = list(out[1:])
+    ids = []
+    nxt = -1
+    for i in range(n):
+        if nxt >= 0:
+            o = st_fn(mx.array(nxt, mx.int32), *state)
+            logits = o[0]
+            state = list(o[1:])
+        nxt = mx.argmax(logits, -1).item()
+        ids.append(nxt)
+    print(" ".join(map(str, ids)))
 
 
 if __name__ == "__main__":
