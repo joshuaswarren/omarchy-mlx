@@ -2373,9 +2373,17 @@ TEST_CASE("token-multi q4 gemv kill switch restores the single-row fence") {
 TEST_CASE("fused gemv default: the part rule") {
   CHECK(omarchy::fused_gemv_off_default_part("Apple M4 (G16G B1)"));
   CHECK(omarchy::fused_gemv_off_default_part("Apple M2 Max (G14C B1)"));
+  CHECK(omarchy::fused_gemv_off_default_part(
+      "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
   CHECK_FALSE(omarchy::fused_gemv_off_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::fused_gemv_off_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::fused_gemv_off_default_part(""));
+  // BMG also keeps the epilogue-only route off: on ANV the residual-norm
+  // epilogue's ticket costs more than the composed fallback (measured
+  // 35.3 vs 44.6 tok/s on Qwen3.8-9B ctx512).
+  CHECK(omarchy::gemv_epilogue_only_part("Apple M2 Max (G14C B1)"));
+  CHECK_FALSE(omarchy::gemv_epilogue_only_part(
+      "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
 }
 
 TEST_CASE("sdpa online rope default: G13G is off") {
