@@ -1,0 +1,18 @@
+--- a/mlx/backend/gpu/primitives.cpp	2026-12-09 16:37:26.832409086 -0600
++++ b/mlx/backend/gpu/primitives.cpp	2026-12-09 16:37:19.711470483 -0600
+@@ -107,6 +107,7 @@
+       /* std::optional<array> dynamic_o_offset = */ std::nullopt);
+ }
+ 
++#if !defined(MLX_OMARCHY_BACKEND)
+ void DynamicSliceUpdate::eval_gpu(
+     const std::vector<array>& inputs,
+     array& out) {
+@@ -147,6 +148,7 @@
+       /* std::optional<array> dynamic_i_offset = */ std::nullopt,
+       /* std::optional<array> dynamic_o_offset = */ std::move(out_offset));
+ }
++#endif // !MLX_OMARCHY_BACKEND
+ 
+ void ExpandDims::eval_gpu(const std::vector<array>& inputs, array& out) {
+   MLX_PROFILER_RANGE("ExpandDims::eval_gpu");

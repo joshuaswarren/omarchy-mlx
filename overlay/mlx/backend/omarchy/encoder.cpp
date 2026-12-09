@@ -563,6 +563,7 @@ void CommandEncoder::upload_device_local_if_needed(
       if (auto* noted = omarchy::allocator().note_buffer_handle(vb->buffer)) {
         batch_buffers_.insert(noted);
       }
+      pending_write_bufs_.insert(vb->buffer);
       if (wave_sched()) {
         PendingNode& node = pending_.emplace_back();
         node.kind = PendingNode::Kind::Update;
@@ -644,6 +645,7 @@ void CommandEncoder::copy_buffer(
   if (auto* vb = omarchy::allocator().note_buffer_handle(dst)) {
     batch_buffers_.insert(vb);
   }
+  pending_write_bufs_.insert(dst);
   if (wave_sched()) {
     PendingNode& node = pending_.emplace_back();
     node.kind = PendingNode::Kind::Copy;
@@ -705,6 +707,7 @@ void CommandEncoder::fill_buffer(
   if (auto* vb = omarchy::allocator().note_buffer_handle(dst)) {
     batch_buffers_.insert(vb);
   }
+  pending_write_bufs_.insert(dst);
   if (wave_sched()) {
     PendingNode& node = pending_.emplace_back();
     node.kind = PendingNode::Kind::Fill;
@@ -1043,6 +1046,18 @@ void CommandEncoder::dispatch_compute_pipeline(
           "; this device's maxStorageBufferRange is " +
           std::to_string(range_limit) +
           " bytes. One binding cannot address that much memory.");
+    }
+  }
+  // Write bindings join the open batch's write set so a host read of a
+  // read-only-bound buffer (DynamicSliceUpdate's start indices) can
+  // skip the drain safely. SPIR-V reflected like the wave/gated paths;
+  // unknown bindings stay read+write. Cleared at the batch boundary.
+  {
+    const auto access = compute.binding_access(pipeline);
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (((access.write_mask >> i) & 1u) != 0u) {
+        pending_write_bufs_.insert(bindings[i].buffer);
+      }
     }
   }
   // Flush the open batch before this dispatch if appending it would push
@@ -2031,6 +2046,7 @@ void CommandEncoder::submit(const char* reason) {
       omarchy::allocator().stamp_batch(batch_buffers_, completion_value);
     }
     batch_buffers_.clear();
+    pending_write_bufs_.clear();
     VkSemaphore completion_sem = device_.completions().semaphore();
     signal_sems.push_back(completion_sem);
     signal_values.push_back(completion_value);
@@ -2150,6 +2166,7 @@ void CommandEncoder::submit(const char* reason) {
       // their arrays or the quarantine.
       batch_buffers_.clear();
       pending_.clear();
+      pending_write_bufs_.clear();
       dep_records_.clear();
       recording_ = false;
       resnorm_ticket_slot_ = -1;
@@ -2239,6 +2256,7 @@ void CommandEncoder::submit(const char* reason) {
   batch_has_moe_gather_ = false;
   batch_has_moe_gather_q4_ = false;
   pending_.clear();
+  pending_write_bufs_.clear();
   // Phase-1 records have no consumer yet; bound the vector at the batch
   // boundary like every other per-batch list.
   dep_records_.clear();

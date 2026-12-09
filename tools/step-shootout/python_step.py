@@ -38,12 +38,17 @@ def _assign(cache, st):
 class _StepKV:
     """KVCache-shaped wrapper whose offset is a graph input and whose
     keys/values grow by concatenate, so the exported step graph bakes no
-    positions or slice bounds."""
+    positions or slice bounds. With cap > 0 the state is a fixed-capacity
+    [B,H,CAP,D] buffer: update_and_fetch pastes one row via
+    mx.slice_update (DynamicSliceUpdate — in-place under donation) and
+    attention runs over the full window behind a pos-keyed mask, so every
+    step replays one fixed-shape plan."""
 
-    def __init__(self, pos):
+    def __init__(self, pos, cap=0):
         self._pos = pos
         self.keys = None
         self.values = None
+        self._cap = cap
 
     @property
     def offset(self):
@@ -58,7 +63,12 @@ class _StepKV:
         return ()
 
     def make_mask(self, N, **kw):
-        return None
+        if not self._cap:
+            return None
+        # Decode writes at index pos and attends [0, pos]: bool mask over
+        # the fixed window, broadcastable to [B,H,N,CAP].
+        return (self._pos >= mx.arange(self._cap, dtype=mx.int32))[
+            None, None, None]
 
     def is_trimmable(self):
         return False
@@ -67,7 +77,11 @@ class _StepKV:
         pass
 
     def update_and_fetch(self, keys, values):
-        if self.keys is None:
+        if self._cap:
+            st = self._pos.reshape(1)
+            self.keys = mx.slice_update(self.keys, keys, st, axes=(2,))
+            self.values = mx.slice_update(self.values, values, st, axes=(2,))
+        elif self.keys is None:
             self.keys, self.values = keys, values
         else:
             self.keys = mx.concatenate([self.keys, keys], axis=2)
@@ -166,7 +180,34 @@ def smoke_run(path, n, ndjson):
           file=sys.stderr)
 
 
-def export(model_dir, prefill_path, step_path, ids_out=None):
+def _cap_state(caches, flat, cap):
+    """Embed each KVCache k/v into a fixed [B,H,cap,D] buffer via
+    slice_update; non-KV state passes through. Order matches _flat."""
+    st = []
+    it = iter(flat)
+    for c in caches:
+        n = len(c.state)
+        if n == 2 and c.state[0] is not None and c.state[0].ndim == 4 \
+                and _is_kvcache(c):
+            for _ in range(2):
+                x = next(it)
+                sh = list(x.shape)
+                sh[2] = cap
+                z = mx.zeros(sh, x.dtype)
+                st.append(mx.slice_update(
+                    z, x, mx.array([0], mx.int32), axes=(2,)))
+        else:
+            st.extend(next(it) for _ in range(n))
+    return st
+
+
+def _is_kvcache(c):
+    from mlx_lm.models.cache import KVCache
+    return isinstance(c, KVCache)
+
+
+def export(model_dir, prefill_path, step_path, ids_out=None, cap=None):
+    cap = int(cap or os.environ.get("STEP_CAP", 0))
     model, tok, make_prompt_cache = _load(model_dir)
     prompt = tok.encode(DEFAULT_PROMPT)
     if ids_out:
@@ -177,7 +218,10 @@ def export(model_dir, prefill_path, step_path, ids_out=None):
 
     def prefill(ids):
         logits = model(ids, cache=cache_p)
-        return [logits[0, -1]] + _flat(cache_p)
+        flat = _flat(cache_p)
+        if cap:
+            flat = _cap_state(cache_p, flat, cap)
+        return [logits[0, -1]] + flat
 
     mx.export_function(prefill_path, prefill,
                        (mx.array(prompt, mx.int32)[None],), shapeless=True)
@@ -186,6 +230,9 @@ def export(model_dir, prefill_path, step_path, ids_out=None):
     l0 = model(mx.array(prompt)[None], cache=cache_s)
     mx.eval(l0, *_flat(cache_s))
     seeded = _flat(cache_s)
+    if cap:
+        seeded = _cap_state(cache_s, seeded, cap)
+        mx.eval(*seeded)
     proto = cache_s
     from mlx_lm.models.cache import KVCache
 
@@ -194,7 +241,7 @@ def export(model_dir, prefill_path, step_path, ids_out=None):
         it = iter(st)
         for c in proto:
             if isinstance(c, KVCache):
-                nc = _StepKV(pos)
+                nc = _StepKV(pos, cap)
                 nc.keys, nc.values = next(it), next(it)
             else:
                 nc = _StepArrays(len(c.state))
@@ -207,7 +254,7 @@ def export(model_dir, prefill_path, step_path, ids_out=None):
                        (mx.array(0, mx.int32),
                         mx.array(len(prompt), mx.int32), *seeded),
                        shapeless=True)
-    print(f"exported prefill={prefill_path} step={step_path} "
+    print(f"exported prefill={prefill_path} step={step_path} cap={cap} "
           f"state_arrays={len(seeded)}", file=sys.stderr)
 
 
