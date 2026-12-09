@@ -1,0 +1,13 @@
+disk avail 22 GiB
+source 1035e2342b597efb311a1f5cb4b306458bedca7b omarchy: the nvfp4 lanes-8 gather takes 2 rows per lane from 6 index rows
+8e89cdf366e84ac7bcb109d364ea28b91e02b34942d97f10e32cd9c5260e71f0  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_matmul_family_tests
+14de68e08714f391d9680bd756ec6efd4a9b9f29554aa16d50250b50d3ccc38d  <work>/g2-wheels/mlx-0.32.4.dev202612092157+1035e23-py3-none-any.whl
+e7a0bffffe26b13a10b6444068105b065d73e96095610208400fd9888b3f1847  <work>/g2-wheels/mlx_omarchy-0.32.4.dev202612092157+1035e23-cp314-cp314-linux_aarch64.whl
+780f5de3be9f6b63903c35d9a1a09237edc2f1039aeee77bbe14117b5cc4e64d  <work>/rm-wheels/mlx-0.32.4.dev202612092129+6ae77c7-py3-none-any.whl
+b6e2d10261dbc8e5043afc748eed6c1d1e6c7b5414f340ddaa195d12417ade2f  <work>/rm-wheels/mlx_omarchy-0.32.4.dev202612092129+6ae77c7-cp314-cp314-linux_aarch64.whl
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-g2h/lib/python3.14/site-packages/mlx_lm/server.py
+7.3G	<work>/cra
+/dev/nvme0n1p6    483349 460153     20626  96% /
+== build done

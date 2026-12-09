@@ -1,0 +1,61 @@
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[gather-qmm-sub] dtype=bf16 transpose=1 k=128 experts=3 index_count=2 n=64 scalar: relL2=0.00272498 maxabs/ref=0.00236842 | sub: relL2=0.00272498 maxabs/ref=0.00236842 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=bf16 transpose=1 k=192 experts=3 index_count=2 n=64 scalar: relL2=0.00248547 maxabs/ref=0.00435064 | sub: relL2=0.00248547 maxabs/ref=0.00435064 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=bf16 transpose=1 k=128 experts=3 index_count=8 n=1408 scalar: relL2=0.00250937 maxabs/ref=0.003215 | sub: relL2=0.00250937 maxabs/ref=0.003215 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=bf16 transpose=1 k=2048 experts=3 index_count=8 n=1408 scalar: relL2=0.00251218 maxabs/ref=0.00304939 | sub: relL2=0.00251218 maxabs/ref=0.00304939 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 1.68824e-05
+[gather-qmm-sub] dtype=bf16 transpose=1 k=128 experts=48 index_count=48 n=1408 scalar: relL2=0.00245042 maxabs/ref=0.00379938 | sub: relL2=0.00245042 maxabs/ref=0.00379938 | count=67584
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 3.63815e-05
+[gather-qmm-sub] z-chunk tail relL2=0.00240393
+[gather-qmm-sub] dtype=f16 transpose=1 k=128 experts=3 index_count=2 n=64 scalar: relL2=0.000310165 maxabs/ref=0.000516028 | sub: relL2=0.000310165 maxabs/ref=0.000516028 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=f16 transpose=1 k=192 experts=3 index_count=2 n=64 scalar: relL2=0.000290177 maxabs/ref=0.000378226 | sub: relL2=0.000290177 maxabs/ref=0.000378226 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=f16 transpose=1 k=128 experts=3 index_count=8 n=1408 scalar: relL2=0.000312888 maxabs/ref=0.000393758 | sub: relL2=0.000312801 maxabs/ref=0.000393758 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 0.999822 max abs diff / ref max 0.000247519
+[gather-qmm-sub] dtype=f16 transpose=1 k=2048 experts=3 index_count=8 n=1408 scalar: relL2=0.000310803 maxabs/ref=0.000344667 | sub: relL2=0.00031071 maxabs/ref=0.000344667 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 0.999467 max abs diff / ref max 0.000120231
+[gather-qmm-sub] dtype=f16 transpose=1 k=128 experts=48 index_count=48 n=1408 scalar: relL2=0.000316504 maxabs/ref=0.000415392 | sub: relL2=0.000316608 maxabs/ref=0.000415392 | count=67584
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0.000255166
+[gather-qmm-sub] z-chunk tail relL2=0.000314901
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3542:
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3630: MESSAGE: 2-bit bf16 g64: default max abs 0.113613 scalar max abs 0.113613 gap 0 ref max 56.7694
+  logged: group_size := 64
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3630: MESSAGE: 2-bit bf16 g128: default max abs 0.123791 scalar max abs 0.123791 gap 0 ref max 54.6934
+  logged: group_size := 128
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3637:
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3729: MESSAGE: 3-bit f16 k=192 n=64: scalar max abs 0.0145416 sub max abs 0.0145416 ref max 61.2131
+  logged: k := 192
+          n := 64
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3729: MESSAGE: 3-bit f16 k=256 n=40: scalar max abs 0.0153847 sub max abs 0.0153847 ref max 58.3207
+  logged: k := 256
+          n := 40
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3729: MESSAGE: 3-bit f16 k=4096 n=128: scalar max abs 0.118439 sub max abs 0.118439 ref max 269.952
+  logged: k := 4096
+          n := 128
+
+[gather_qmm_tile] rows=200 E=6 N=128 K=128 bf16 tile-vs-f32-ref 0.00219304 tile-vs-cpu-ref 0.00166258 tile-vs-per-row 8.32125e-09 bit-identical 25598/25600
+[gather_qmm_tile] rows=96 E=2 N=64 K=192 bf16 tile-vs-f32-ref 0.0021543 tile-vs-cpu-ref 0.00164037 tile-vs-per-row 0 bit-identical 6144/6144
+[gather_qmm_tile] rows=200 E=6 N=128 K=128 bf16 shuffled tile-vs-f32-ref 0.00216269 tile-vs-cpu-ref 0.00165421 tile-vs-per-row 1.67813e-08 bit-identical 25599/25600
+[gather_qmm_tile] rows=92 E=10 N=128 K=128 bf16 tile-vs-f32-ref 0.00216414 tile-vs-cpu-ref 0.00166997 tile-vs-per-row 1.00466e-07 bit-identical 11775/11776
+[gather_qmm_tile] rows=96 E=18 N=64 K=128 bf16 tile-vs-f32-ref 0.0022089 tile-vs-cpu-ref 0.0016919 tile-vs-per-row 0 bit-identical 6144/6144
+[gather_qmm_tile] rows=120 E=3 N=192 K=64 f16 tile-vs-f32-ref 0.000273003 tile-vs-cpu-ref 0.000208787 tile-vs-per-row 8.07086e-06 bit-identical 23019/23040
+[gather_qmm_tile] rows=120 E=14 N=128 K=64 f16 tile-vs-f32-ref 0.000269575 tile-vs-cpu-ref 0.000206649 tile-vs-per-row 1.68556e-05 bit-identical 15344/15360
+===============================================================================
+[doctest] test cases:     32 |     32 passed | 0 failed | 88 skipped
+[doctest] assertions: 112607 | 112607 passed | 0 failed |
+[doctest] Status: SUCCESS!

@@ -1,0 +1,10 @@
+disk avail 22 GiB
+source 4bc7a9225538f6f071a1dceec89e48ab4d1fec61 omarchy experiment: nvfp4 lanes-8 gather with 2 or 4 rows per lane (MLX_OMARCHY_GATHER_NVFP4_RPL)
+403441d1c53e5b6871b7cd5c512ee4beab91945536c115e5b8463a5b12f5e004  <work>/gr-wheels/mlx-0.32.4.dev202612092136+4bc7a92-py3-none-any.whl
+9e655a0ad54a67892268aee58fff52913950ca4c4478203a80327583bd06306f  <work>/gr-wheels/mlx_omarchy-0.32.4.dev202612092136+4bc7a92-cp314-cp314-linux_aarch64.whl
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-g/lib/python3.14/site-packages/mlx_lm/server.py
+6.8G	<work>/cra
+/dev/nvme0n1p6    483349 459232     21543  96% /
+== build done
