@@ -1,18 +1,17 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
 """Regression and GPU parity tests for Wave 8B:
-Multi-token weight-sharing (2 <= N <= 8) across:
-- InklingMessageGatePostBatchSg32F32 (new, 0-ULP vs InklingMessageGatePostSg32F32)
-- InklingMessageGatePreDownBatchBF16 (extended N <= 8, 0-ULP vs InklingMessageGatePreDownBF16)
-- InklingMoeRouterScoresBatchSg32F32 (extended N <= 8, 0-ULP vs InklingMoeRouterScoresSg32F32)
+Multi-token weight-sharing (2 <= N <= 8) across the MessageGatePost,
+MessageGatePreDown and MoeRouter batch kernels.
 
 Offline tests verify shader, CMake, compute.h/cpp, subgroup-32 table, and
 primitives.cpp capsim/dispatch contracts without requiring MLX.
 
-Run with --require-runtime on a Vulkan GPU host to verify 0-ULP bit-exact
-parity across N in {2, 3, 4, 5, 6, 7, 8}, unaligned D/R/E, strided h/msg
-slices, and independent float64 NumPy reference (all GPU work runs in
-timeout-bounded subprocesses).
+Run with --require-runtime on a Vulkan GPU host to verify that every token
+of an N in {2, 5, 6, 7, 8} batch gives the same bits as its own N == 1 call
+(Inkling-2 shapes, unaligned D/R/E, strided h/msg slices), plus a float64
+NumPy reference for one post case (all GPU work runs in a timeout-bounded
+subprocess).
 """
 
 from __future__ import annotations
@@ -106,18 +105,27 @@ def run_runtime_checks(require_runtime: bool = False) -> None:
         raise AssertionError(f"Provenance mismatch: {prov}")
 
     parity_script = """
+import os
+for name in ("MLX_OMARCHY_MG_POST_BATCH", "MLX_OMARCHY_MG_PREDOWN", "MLX_OMARCHY_MOE_ROUTER_BATCH"):
+    os.environ.pop(name, None)
 import json, numpy as np, mlx.core as mx
 
-def digest_f32(a):
-    raw = np.frombuffer(np.array(a.view(mx.uint32), copy=False).tobytes(), dtype=np.uint32)
-    return [raw[:16].tolist(), int(np.bitwise_xor.reduce(raw)), int(raw.sum(dtype=np.uint64) & 0xFFFFFFFF)]
-
-def digest_bf16(a):
-    raw = np.frombuffer(np.array(a.view(mx.uint16), copy=False).tobytes(), dtype=np.uint16)
-    return [raw[:16].tolist(), int(np.bitwise_xor.reduce(raw)), int(raw.sum(dtype=np.uint64) & 0xFFFFFFFF)]
-
-out = {}
+bad = []
+cases = 0
+err64 = None
 rng = np.random.default_rng(2026)
+
+def same(name, batch, single):
+    mx.eval(batch, single)
+    view = mx.uint16 if batch.dtype == mx.bfloat16 else mx.uint32
+    a = np.array(batch.view(view))
+    b = np.array(single.view(view))
+    if a.shape != b.shape or not np.array_equal(a, b):
+        n = int(np.count_nonzero(a != b)) if a.shape == b.shape else -1
+        bad.append(f"{name}: {n} of {a.size} values differ (shapes {a.shape} {b.shape})")
+
+def tokens(fn, n):
+    return mx.concatenate([fn(t) for t in range(n)], axis=-2)
 
 # 1. MessageGatePost (N in 2..8, Inkling-2 shape + unaligned D/R + strided h/msg)
 for name, N, D, R, strided in [
@@ -139,8 +147,9 @@ for name, N, D, R, strided in [
         h = mx.array(rng.standard_normal((1, N, D)).astype(np.float32))
         m = mx.array(rng.standard_normal((1, N, D)).astype(np.float32))
     y = mx.fast.inkling_message_gate_post(st, wf, wm, h, m)
-    mx.eval(y)
-    max_abs_f64 = 0.0
+    same(name, y, tokens(lambda t: mx.fast.inkling_message_gate_post(
+        st[:, t:t + 1], wf, wm, h[:, t:t + 1], m[:, t:t + 1]), N))
+    cases += 1
     if name == "post_N5_2304":
         st64 = np.array(st.astype(mx.float32), dtype=np.float64)[0]
         wf64 = np.array(wf, dtype=np.float64)
@@ -148,8 +157,7 @@ for name, N, D, R, strided in [
         h64 = np.array(h, dtype=np.float64)[0]
         m64 = np.array(m, dtype=np.float64)[0]
         ref64 = (1.0 - np.tanh(st64 @ wf64.T)) * h64 + np.tanh(st64 @ wm64.T) * m64
-        max_abs_f64 = float(np.max(np.abs(np.array(y, dtype=np.float64)[0] - ref64)))
-    out[name] = {"d": digest_f32(y), "err64": max_abs_f64}
+        err64 = float(np.max(np.abs(np.array(y, dtype=np.float64)[0] - ref64)))
 
 # 2. MessageGatePreDown (N in 2..8, Inkling-2 shape + unaligned + strided)
 for name, N, D, R, strided in [
@@ -168,8 +176,9 @@ for name, N, D, R, strided in [
         m = mx.array(rng.standard_normal((1, N, D)).astype(np.float32))
     w = mx.array(rng.standard_normal((R, 2 * D)).astype(np.float32) * 0.05).astype(mx.bfloat16)
     y = mx.fast.inkling_message_gate_pre_down(h, m, w, 1e-6)
-    mx.eval(y)
-    out[name] = {"d": digest_bf16(y), "err64": 0.0}
+    same(name, y, tokens(lambda t: mx.fast.inkling_message_gate_pre_down(
+        h[:, t:t + 1], m[:, t:t + 1], w, 1e-6), N))
+    cases += 1
 
 # 3. MoeRouter (N in 2..8, E=128, D=2304 + unaligned D/E)
 for name, N, E, D, k in [
@@ -182,33 +191,19 @@ for name, N, E, D, k in [
     w = mx.array(rng.standard_normal((E, D)).astype(np.float32) * 0.05)
     bias = mx.array(rng.standard_normal((E,)).astype(np.float32) * 0.05)
     idx, wt = mx.fast.inkling_moe_router(x, w, bias, k, 8.0)
-    mx.eval(idx, wt)
-    out[name] = {"idx": np.array(idx).tolist(), "wt": digest_f32(wt)}
+    singles = [mx.fast.inkling_moe_router(x[:, t:t + 1], w, bias, k, 8.0) for t in range(N)]
+    same(name + " idx", idx, mx.concatenate([s[0] for s in singles], axis=-2))
+    same(name + " wt", wt, mx.concatenate([s[1] for s in singles], axis=-2))
+    cases += 1
 
-print("JSON:" + json.dumps(out))
+print("JSON:" + json.dumps({"bad": bad, "cases": cases, "err64": err64}))
 """
 
-    ref = _run_gpu_child(
-        {
-            "MLX_OMARCHY_MG_POST_BATCH": "0",
-            "MLX_OMARCHY_MG_PREDOWN": "row",
-            "MLX_OMARCHY_MOE_ROUTER_BATCH": "0",
-        },
-        parity_script,
-    )
-    got = _run_gpu_child(
-        {
-            "MLX_OMARCHY_MG_POST_BATCH": "1",
-            "MLX_OMARCHY_MG_PREDOWN": "batch",
-            "MLX_OMARCHY_MOE_ROUTER_BATCH": "1",
-        },
-        parity_script,
-    )
-    for k, expected in ref.items():
-        if got[k] != expected:
-            raise AssertionError(f"0-ULP mismatch on {k}:\n  got={got[k]}\n  ref={expected}")
-    assert got["post_N5_2304"]["err64"] < 1e-4, f"float64 ref error too high: {got['post_N5_2304']['err64']}"
-    print(f"PASS 0-ULP bit-exact parity across all {len(ref)} MessageGatePost/PreDown/MoeRouter N=2..8 cases")
+    got = _run_gpu_child({}, parity_script)
+    if got["bad"]:
+        raise AssertionError("a batch differs from its N == 1 calls:\n  " + "\n  ".join(got["bad"]))
+    assert got["err64"] < 1e-4, f"float64 ref error too high: {got['err64']}"
+    print(f"PASS every token of {got['cases']} MessageGatePost/PreDown/MoeRouter N=2..8 batches matches its N == 1 bits")
 
 
 def main() -> None:

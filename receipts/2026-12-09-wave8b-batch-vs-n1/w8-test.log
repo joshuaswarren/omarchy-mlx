@@ -1,0 +1,26 @@
+50117f9f4bdfadfa9ea2aa865f2cd6d082d72127700eb669ee4521b0b50848ad  tests/test_wave8b_mg_router_batch8.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  scripts/mlx_provenance.py
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== as written
+test_shaders_and_wiring_present (__main__.Wave8BMgRouterBatch8ContractTests.test_shaders_and_wiring_present) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.004s
+
+OK
+provenance: mlx-omarchy 0.32.4.dev202612092129+6ae77c7 mx=0.32.4.dev202612092129+6ae77c7 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:825002be527d9381
+PASS every token of 13 MessageGatePost/PreDown/MoeRouter N=2..8 batches matches its N == 1 bits
+exit 0
+== MLX_OMARCHY_MG_POST_BATCH=0 kept in the child (expected to fail)
+1
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<work>/w8b/tests/test_wave8b_keep_post_batch.py", line 204, in run_runtime_checks
+    raise AssertionError("a batch differs from its N == 1 calls:\n  " + "\n  ".join(got["bad"]))
+AssertionError: a batch differs from its N == 1 calls:
+  post_N2_2304: 818 of 4608 values differ (shapes (1, 2, 2304) (1, 2, 2304))
+  post_N5_2304: 1918 of 11520 values differ (shapes (1, 5, 2304) (1, 5, 2304))
+  post_N6_2304: 2477 of 13824 values differ (shapes (1, 6, 2304) (1, 6, 2304))
+  post_N8_2304: 2893 of 18432 values differ (shapes (1, 8, 2304) (1, 8, 2304))
+exit 1
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
