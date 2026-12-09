@@ -1,0 +1,51 @@
+# Maintainer: Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
+# Omarchy offline voice assistant split package (VXP-3, #13362 ML packaging
+# plan): opt-in, never in the default image. Ships three staged files and no
+# models - `omarchy-voice-setup` is the only step that ever needs a network.
+#
+# Layout (name table of record: packaging/paths.sh, SYSTEM_PREFIX/VENV_DIR;
+# staged file map: packaging/voice/README.md):
+#   /usr/bin/omarchy-voice                       755  launcher, system venv
+#   /usr/bin/omarchy-voice-setup                 755  model download step
+#   /usr/lib/systemd/user/omarchy-voice.service  644  staged, never enabled
+#
+# The runtime runs `mlx_omarchy_assistant` from the omarchy-mlx system venv
+# at /usr/lib/omarchy-mlx/venv - the same venv every mlx-omarchy-* launcher
+# uses (name table SYSTEM_PREFIX + VENV_DIR). No second venv is created and
+# nothing is vendored here: wheels and the patch series belong to omarchy-mlx.
+
+pkgname=omarchy-mac-ml-voice
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Omarchy offline voice assistant (wake word -> STT -> local model -> TTS), opt-in"
+arch=(aarch64)
+url="https://github.com/joshuaswarren/omarchy-mlx"
+license=(MIT)
+# omarchy-mlx provides the private venv (/usr/lib/omarchy-mlx/venv) the
+# launchers exec against, and speaks volumes' pinning conventions.
+depends=("omarchy-mlx>=0.32.4" "speakerguardd" "pipewire")
+# speakerguardd (aurora-silicon) is the only speaker-protection daemon on
+# Aurora Macs and the only program allowed to take the kernel speaker
+# interlock; the voice pipeline's TTS playback must run under it.
+optdepends=()
+makedepends=()
+checkdepends=()
+install=
+changelog=
+source=("omarchy-voice"
+        "omarchy-voice-setup"
+        "omarchy-voice.service")
+sha256sums=('SKIP' 'SKIP' 'SKIP')  # pins set at publish time by omarchy-pkgs,
+                                   # like PKGBUILD.example's three-source shape
+noextract=()
+backup=()
+
+package() {
+  install -Dm755 omarchy-voice       "$pkgdir/usr/bin/omarchy-voice"
+  install -Dm755 omarchy-voice-setup "$pkgdir/usr/bin/omarchy-voice-setup"
+  # Staged, never enabled: the user opts in with
+  #   systemctl --user enable --now omarchy-voice.service
+  # after omarchy-voice-setup has fetched the pair.
+  install -Dm644 omarchy-voice.service \
+    "$pkgdir/usr/lib/systemd/user/omarchy-voice.service"
+}
