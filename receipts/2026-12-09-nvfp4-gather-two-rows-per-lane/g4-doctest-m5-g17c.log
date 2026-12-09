@@ -1,0 +1,120 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'm5-g17c' (stands in for driver_variant honeykrisp_fork)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'Apple M5 Max (G17C B1)' (Borealis) as subgroup_size=32 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=1 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[gather-qmm-sub] dtype=bf16 transpose=1 k=128 experts=3 index_count=2 n=64 scalar: relL2=0.00272498 maxabs/ref=0.00236842 | sub: relL2=0.00272498 maxabs/ref=0.00236842 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=bf16 transpose=1 k=192 experts=3 index_count=2 n=64 scalar: relL2=0.00248547 maxabs/ref=0.00435064 | sub: relL2=0.00248547 maxabs/ref=0.00435064 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=bf16 transpose=1 k=128 experts=3 index_count=8 n=1408 scalar: relL2=0.00250937 maxabs/ref=0.003215 | sub: relL2=0.00250937 maxabs/ref=0.003215 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=bf16 transpose=1 k=2048 experts=3 index_count=8 n=1408 scalar: relL2=0.00251218 maxabs/ref=0.00304939 | sub: relL2=0.00251218 maxabs/ref=0.00304939 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 1.68824e-05
+[gather-qmm-sub] dtype=bf16 transpose=1 k=128 experts=48 index_count=48 n=1408 scalar: relL2=0.00245042 maxabs/ref=0.00379938 | sub: relL2=0.00245042 maxabs/ref=0.00379938 | count=67584
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 3.63815e-05
+[gather-qmm-sub] z-chunk tail relL2=0.00240393
+[gather-qmm-sub] dtype=f16 transpose=1 k=128 experts=3 index_count=2 n=64 scalar: relL2=0.000310165 maxabs/ref=0.000516028 | sub: relL2=0.000310165 maxabs/ref=0.000516028 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=f16 transpose=1 k=192 experts=3 index_count=2 n=64 scalar: relL2=0.000290177 maxabs/ref=0.000378226 | sub: relL2=0.000290177 maxabs/ref=0.000378226 | count=128
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0
+[gather-qmm-sub] dtype=f16 transpose=1 k=128 experts=3 index_count=8 n=1408 scalar: relL2=0.000312888 maxabs/ref=0.000393758 | sub: relL2=0.000312801 maxabs/ref=0.000393758 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 0.999822 max abs diff / ref max 0.000247519
+[gather-qmm-sub] dtype=f16 transpose=1 k=2048 experts=3 index_count=8 n=1408 scalar: relL2=0.000310803 maxabs/ref=0.000344667 | sub: relL2=0.00031071 maxabs/ref=0.000344667 | count=11264
+[gather-qmm-sub] sub vs scalar: within 1 ulp 0.999467 max abs diff / ref max 0.000120231
+[gather-qmm-sub] dtype=f16 transpose=1 k=128 experts=48 index_count=48 n=1408 scalar: relL2=0.000316504 maxabs/ref=0.000415392 | sub: relL2=0.000316608 maxabs/ref=0.000415392 | count=67584
+[gather-qmm-sub] sub vs scalar: within 1 ulp 1 max abs diff / ref max 0.000255166
+[gather-qmm-sub] z-chunk tail relL2=0.000314901
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3548:
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3636: MESSAGE: 2-bit bf16 g64: default max abs 0.113613 scalar max abs 0.113613 gap 0 ref max 56.7694
+  logged: group_size := 64
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3636: MESSAGE: 2-bit bf16 g128: default max abs 0.123791 scalar max abs 0.123791 gap 0 ref max 54.6934
+  logged: group_size := 128
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3643:
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3735: MESSAGE: 3-bit f16 k=192 n=64: scalar max abs 0.0145416 sub max abs 0.0145416 ref max 61.2131
+  logged: k := 192
+          n := 64
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3735: MESSAGE: 3-bit f16 k=256 n=40: scalar max abs 0.0153847 sub max abs 0.0153847 ref max 58.3207
+  logged: k := 256
+          n := 40
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:3735: MESSAGE: 3-bit f16 k=4096 n=128: scalar max abs 0.118439 sub max abs 0.118439 ref max 269.952
+  logged: k := 4096
+          n := 128
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:9561:
+TEST CASE:  gather_qmm tile route is opt-in at tile-eligible shapes
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:9593: FATAL ERROR: REQUIRE( evaluation_error(out_default).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:9612:
+TEST CASE:  gather_qmm sorted-expert tile route matches the f32 reference and the per-row route
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:9721: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:10086:
+TEST CASE:  gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:10179: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:10388:
+TEST CASE:  gather_qmm_tile_affine_coopmat16 5-bit equals the bf16 gather_mm tile bit for bit
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:10347: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:13138:
+TEST CASE:  GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in both B layouts
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:13194: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14142:
+TEST CASE:  gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine prefill accurately
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14246: FATAL ERROR: REQUIRE_EQ( coop.second, coop_kernel ) is NOT correct!
+  values: REQUIRE_EQ( 990, 950 )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14470:
+TEST CASE:  GatherMmTileCoopmat16F16 matches reference for sorted FP16 MoE in both B layouts
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14525: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14563:
+TEST CASE:  GatherQmmTileFpCoopmat16F16 handles nvfp4 mxfp4 and mxfp8 sorted MoE accurately
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14651: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14697:
+TEST CASE:  GatherQmmTileAffineCoopmat16F16 handles sorted q4 and q8 affine MoE accurately
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14767: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+[doctest] test cases:     32 |     23 passed | 9 failed | 88 skipped
+[doctest] assertions: 112590 | 112581 passed | 9 failed |
+[doctest] Status: FAILURE!

@@ -100,11 +100,27 @@ At 1035e23 on the 16-inch M1 Max (`g2-test.log`):
 - `pytest tests/test_gather_fp_swiglu.py tests/test_gather_nvfp4_lanes_default.py`: 9 passed, including the
   lanes-8 fused SwiGLU gather (top-k 8) at 0 ULP against the unfused path (`g2-pytest.log`).
 
+The test helpers that name the kernel a decode-band gather dispatches (`expected_fp4_word_kernel`) and the Group4
+default guard still listed nvfp4 lanes-8 on G17C, which takes the W2 path since the 2026-12-08 M5 Max A/B, and missed
+G13D. They now follow the direct site: nvfp4 lanes-8 on G13C and G13D (the new kernel from 6 index rows), mxfp4
+lanes-16 on G17C, G13C, G13D and G13G, the W2 R2S8 build for aligned nvfp4 on the other fast parts, and W2 R4S8 on
+G17C and G13G; the Group4 nvfp4 default is lanes-8 on G13G, G13C and G13D. Test binary at 78b8fa7
+(`g4-test.log`):
+
+- On the M1 Max's own admissions: 32 cases, 112607 assertions pass.
+- With `MLX_OMARCHY_CAPS_SIM=m5-g17c` (the M5 Max device name and capabilities on this GPU): every decode and
+  Group4 case passes. The 9 failures are tile-route cases built on 16x16x16 cooperative matrices, which this GPU
+  does not have: 8 fail on evaluation and 1 on its cooperative-matrix kernel choice (`g4-doctest-m5-g17c.log`).
+  None of them uses the expectations this change edits. Without the tile cases: 19 cases, 112444 assertions pass
+  (`g4-doctest-m5-notile.log`).
+
 ## Files
 
 - `g2-build.sh`, `g2-build.log`: the head wheel, its venv and the test binary; the main side is the main 6ae77c7
   wheel from an earlier row. `g2-test.sh`, `g2-test.log`, `g2-[1-4]-*.log`, `g2-doctest.log`, `g2-pytest.log`,
   `g2-bits-*.json`, `g2-reopen.log`: identity, tests, bits, speed, temperatures and the device reopen.
+- `g4-build.sh`, `g4-build.log`, `g4-test.sh`, `g4-test.log`, `g4-doctest-m5-*.log`: the test binary at 78b8fa7 on
+  the M1 Max's own admissions and under the M5 Max simulation.
 - `gr-build.sh`, `gr-build.log`, `gr-test.sh`, `gr-test.log`, `gr-decode.log`, `gr2-test.sh`, `gr2-test.log`,
   `gqmm_arms.py`, `probe_flag.py`: the experiment wheel's chains, sweep, bits and A/B.
 - `probe_gbits.py`, `decode_steady.py`, `check_digests.py`. The runners read the work directory from `WORK`; the
