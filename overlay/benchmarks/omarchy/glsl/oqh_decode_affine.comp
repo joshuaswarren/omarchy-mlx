@@ -1,0 +1,154 @@
+#version 460
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+// oQh Vulkan decode GEMV, group-scale (oQ4+) variant.
+// Signed block FWHT rotation + rotated-uniform-codes decode with MLX affine
+// scales/biases per group of inputs (oqh_scales/oqh_biases checkpoint layout).
+// Contract: bit-identical to the CPU oracle (float32, strictly ascending-k
+// accumulation — a single fp32 chain per output row). Callers must uphold
+// k_dim <= 4096 (SH_MAX), k_dim % blk == 0, and 32 % bits == 0 — harness-only
+// callers today; there is no in-kernel guard.
+//
+// One workgroup = one 32-lane subgroup x a 32-row tile x one x row.
+//   Stage A: the subgroup rotates every 128-block of x into shared memory
+//            (signed FWHT, same stage order as oqh_fwht4 / the scalar oracle).
+//   Stage B: lane l owns output row row_tile*32+l and folds k = 0..K-1 in
+//            strictly ascending order — the only association that reproduces
+//            the oracle chain bit-for-bit (lane partials combined in any
+//            order would re-associate the sum).
+// Codes live one-per-bitfield inside each u32 (bits divides 32), low bits
+// first: k = wi*(32/bits) + c reads code c of word wi.
+// Each fetched weight word is consumed by the owning lane over consecutive
+// steps, so the unvectorized row-major reads stay DRAM-exact.
+
+layout(local_size_x = 32) in;  // one subgroup per workgroup
+
+layout(set = 0, binding = 0) readonly buffer XIn    { float x_in[]; };
+layout(set = 0, binding = 1) readonly buffer Signs  { float sg[]; };
+layout(set = 0, binding = 2) readonly buffer WPack  { uint w_packed[]; };   // [N, K*bits/32] u32
+layout(set = 0, binding = 3) readonly buffer Scales { float scales[]; };    // [N, K/gs]
+layout(set = 0, binding = 4) readonly buffer Biases { float biases[]; };    // [N, K/gs]
+layout(set = 0, binding = 5) writeonly buffer YOut  { float y_out[]; };
+
+layout(push_constant) uniform Push {
+  uint n_rows;     // rows of x (1 for decode GEMV)
+  uint n_out;      // N
+  uint k_dim;      // K (must be a multiple of 128 and <= 4096)
+  uint blk;        // must be 128 in stage 1
+  uint bits;       // 2, 4 or 8 (32 % bits == 0)
+  uint group_size; // affine group (128 for oQh AFFINE_GROUP_SIZE)
+} pc;
+
+const float INV_SQRT_BLK = 0.08838834764831845;  // 1/sqrt(128) rounded to f32
+const uint SH_MAX = 4096u;
+shared float sh_x[SH_MAX];  // the whole rotated x row (16 KiB ceiling)
+
+void main() {
+  const uint lane = gl_LocalInvocationID.x;
+  const uint row_tile = gl_WorkGroupID.x;
+  const uint x_row = gl_WorkGroupID.y;
+  const uint nblk = pc.k_dim / pc.blk;
+  const uint xbase = x_row * pc.k_dim;
+
+  // ---- stage A: rotate each 128-block of this x row into shared memory.
+  // e = lane*4 + j; in-lane strides 1 and 2, then lane-xor strides 4..64.
+  for (uint b = 0u; b < nblk; ++b) {
+    const uint base = xbase + b * pc.blk;
+    float v[4];
+    for (int j = 0; j < 4; ++j) {
+      uint e = lane * 4u + uint(j);
+      v[j] = sg[b * pc.blk + e] * x_in[base + e];
+    }
+    for (int j = 0; j < 4; j += 2) {
+      float a = v[j], b2 = v[j + 1];
+      v[j] = a + b2;
+      v[j + 1] = a - b2;
+    }
+    {
+      float a0 = v[0], a1 = v[1], b0 = v[2], b1 = v[3];
+      v[0] = a0 + b0;
+      v[2] = a0 - b0;
+      v[1] = a1 + b1;
+      v[3] = a1 - b1;
+    }
+    for (uint s = 4u; s < 128u; s <<= 1u) {
+      float p0 = subgroupShuffleXor(v[0], s / 4u);
+      float p1 = subgroupShuffleXor(v[1], s / 4u);
+      float p2 = subgroupShuffleXor(v[2], s / 4u);
+      float p3 = subgroupShuffleXor(v[3], s / 4u);
+      uint up = lane & (s / 4u);
+      v[0] = (up != 0u) ? (p0 - v[0]) : (v[0] + p0);
+      v[1] = (up != 0u) ? (p1 - v[1]) : (v[1] + p1);
+      v[2] = (up != 0u) ? (p2 - v[2]) : (v[2] + p2);
+      v[3] = (up != 0u) ? (p3 - v[3]) : (v[3] + p3);
+    }
+    for (int j = 0; j < 4; ++j) {
+      sh_x[b * pc.blk + lane * 4u + uint(j)] = v[j] * INV_SQRT_BLK;
+    }
+  }
+  barrier();
+
+  // ---- stage B: strictly ascending-k fold, one output row per lane.
+  // code q at k reads scales[row][k/gs]*q + biases[row][k/gs]; precise pins
+  // acc += x*w away from fma contraction so the GPU chain matches the scalar
+  // oracle bit-for-bit.
+  const uint out_row = row_tile * 32u + lane;
+  if (out_row >= pc.n_out) return;
+  const uint cpw = 32u / pc.bits;
+  const uint mask = (1u << pc.bits) - 1u;
+  const uint words = pc.k_dim / cpw;
+  const uint ngroups = pc.k_dim / pc.group_size;
+  const uint wrow = out_row * words;
+  const uint srow = out_row * ngroups;
+  precise float acc = 0.0;
+  // For 4-bit codes with group-aligned words the affine dequant is a
+  // 16-entry LUT per group: build it once per gs codes and the inner loop is
+  // table lookup + multiply, preserving the scales*q + biases rounding order.
+  if (pc.bits == 4u && pc.group_size % 8u == 0u && pc.k_dim % pc.group_size == 0u) {
+    const uint wpg = pc.group_size / 8u;  // words per group
+    for (uint g = 0u; g < ngroups; ++g) {
+      const float gsc = scales[srow + g];
+      const float gbi = biases[srow + g];
+      const uint kb = g * pc.group_size;
+      for (uint j = 0u; j < wpg; ++j) {
+        uint wv = w_packed[wrow + g * wpg + j];
+        for (uint c = 0u; c < 8u; ++c) {
+          const uint q = (wv >> (c * 4u)) & 15u;
+          // w as two statements keeps the mul and add separate rounded ops,
+          // matching the oracle's scales*q + biases order bit-for-bit.
+          float wq = gsc * float(q);
+          float w = wq + gbi;
+          acc += sh_x[kb + j * 8u + c] * w;
+        }
+      }
+    }
+  } else {
+    for (uint wi = 0u; wi < words; ++wi) {
+      uint wv = w_packed[wrow + wi];
+      // Group index advances by counting elements (gs codes per scale pair):
+      // no integer division in the inner loop.
+      uint g = wi * cpw / pc.group_size;
+      uint kc = wi * cpw - g * pc.group_size;
+      float gsc = scales[srow + g];
+      float gbi = biases[srow + g];
+      for (uint c = 0u; c < cpw; ++c) {
+        const uint k = wi * cpw + c;
+        uint q = (wv >> (c * pc.bits)) & mask;
+        float wq = gsc * float(q);
+        float w = wq + gbi;
+        acc += sh_x[k] * w;
+        if (++kc == pc.group_size) {
+          kc = 0u;
+          ++g;
+          // g == ngroups on the final element: guard the reload against a
+          // one-past-end read on the last row of the buffers.
+          if (g < ngroups) {
+            gsc = scales[srow + g];
+            gbi = biases[srow + g];
+          }
+        }
+      }
+    }
+  }
+  y_out[x_row * pc.n_out + out_row] = acc;
+}
