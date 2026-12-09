@@ -1,0 +1,62 @@
+eca4421772f32dab56faa01db8f573fc69718120db9f345a100fa11381d5786e  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+5a225d87993fc791866070e0d0b779fa8b5f85a438fa81443e8117161e3e165b  probe_bits.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+c682884d957ecd6f60b2cd6152e0befb07519acaf331407e0789925dbf55ebdb  dhd-wheels/mlx-0.32.4.dev202612091948+4035d3d-py3-none-any.whl
+071402d29b888e4616dadfd5eef678e1e83b296cb247f761addca796e4c9245a  dhd-wheels/mlx-0.32.4.dev202612091952+3accd06-py3-none-any.whl
+361e41131469c0fc70d9cd22e9e29446b372544424ac18d62726502afe127065  dhd-wheels/mlx_omarchy-0.32.4.dev202612091948+4035d3d-cp314-cp314-linux_aarch64.whl
+5efdfd4e4c10468a35b331bf3a15a2618c59b4ebd8a921eaa2458b84cf683717  dhd-wheels/mlx_omarchy-0.32.4.dev202612091952+3accd06-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+
+venv-m: "verified":"match","dist_version":"0.32.4.dev202612091952+3accd06",
+
+venv-h: "verified":"match","dist_version":"0.32.4.dev202612091948+4035d3d",
+== sdpa_split tests at 4035d3d
+05167a74286b7a3aa8c5a794e9ecb50c4b8e6e61682449cd15a24cc648266448  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+exit 0
+[doctest] test cases:     37 |     37 passed | 0 failed | 0 skipped
+[doctest] assertions: 379370 | 379370 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== bits
+dumped 432 op cases and 25 logits steps
+dump m exit 0
+dumped 432 op cases and 25 logits steps
+dump h exit 0
+ops: 0 of 432 cases differ
+model tokens equal: True
+model: 0 of 25 logits steps differ (prefill + 24 decode steps)
+bits compare exit 0
+== decode 1 venv-m load 5.86 7.96 6.92
+provenance: mlx-omarchy 0.32.4.dev202612091952+3accd06 mx=0.32.4.dev202612091952+3accd06 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3e668c1b4bd11f26
+chat | A | 20.691 | 1.0000 | True
+code | A | 20.682 | 1.0000 | True
+eng | A | 20.693 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== decode 2 venv-h load 5.35 7.60 6.84
+provenance: mlx-omarchy 0.32.4.dev202612091948+4035d3d mx=0.32.4.dev202612091948+4035d3d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:6c602c0772da3a13
+chat | A | 20.463 | 1.0000 | True
+code | A | 20.463 | 1.0000 | True
+eng | A | 20.476 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== decode 3 venv-h load 5.22 7.27 6.76
+provenance: mlx-omarchy 0.32.4.dev202612091948+4035d3d mx=0.32.4.dev202612091948+4035d3d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:6c602c0772da3a13
+chat | A | 20.440 | 1.0000 | True
+code | A | 20.423 | 1.0000 | True
+eng | A | 20.457 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+== decode 4 venv-m load 5.49 7.10 6.72
+provenance: mlx-omarchy 0.32.4.dev202612091952+3accd06 mx=0.32.4.dev202612091952+3accd06 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3e668c1b4bd11f26
+chat | A | 20.729 | 1.0000 | True
+code | A | 20.695 | 1.0000 | True
+eng | A | 20.767 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 3.00 submissions per decode token
+decode exit 0
+<work>/dhd-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dhd-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dhd-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dhd-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== done load 5.56 6.96 6.69

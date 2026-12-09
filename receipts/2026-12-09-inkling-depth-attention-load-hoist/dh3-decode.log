@@ -1,0 +1,100 @@
+provenance: mlx-omarchy 0.32.4.dev202612091919+fddf786 mx=0.32.4.dev202612091919+fddf786 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:cae6aa5b405ecb35
+{"mlx": "0.32.4.dev202612091919+fddf786", "mlx_lm": "<work>/cra/venv-d/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_DEPTH_HOIST": "1"}}, "tokens": 64, "warm": 8, "rounds": 5, "prompts": ["chat", "code", "eng"]}
+{"round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 20.888, "digest": "5b7cd87b36ab6458"}
+{"round": 1, "arm": "B", "prompt": "code", "ms_per_token": 20.892, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 20.841, "digest": "562158fd0c94d9c1"}
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 21.135, "digest": "5b7cd87b36ab6458"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 21.19, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 21.193, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 21.184, "digest": "5b7cd87b36ab6458"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 21.178, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 21.159, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "B", "prompt": "chat", "ms_per_token": 20.864, "digest": "5b7cd87b36ab6458"}
+{"round": 2, "arm": "B", "prompt": "code", "ms_per_token": 20.911, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "B", "prompt": "eng", "ms_per_token": 20.903, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "B", "prompt": "chat", "ms_per_token": 20.911, "digest": "5b7cd87b36ab6458"}
+{"round": 3, "arm": "B", "prompt": "code", "ms_per_token": 20.882, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "B", "prompt": "eng", "ms_per_token": 20.858, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 21.11, "digest": "5b7cd87b36ab6458"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 21.273, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 21.168, "digest": "562158fd0c94d9c1"}
+{"round": 4, "arm": "A", "prompt": "chat", "ms_per_token": 21.158, "digest": "5b7cd87b36ab6458"}
+{"round": 4, "arm": "A", "prompt": "code", "ms_per_token": 21.166, "digest": "0e200c619aa46e3f"}
+{"round": 4, "arm": "A", "prompt": "eng", "ms_per_token": 21.11, "digest": "562158fd0c94d9c1"}
+{"round": 4, "arm": "B", "prompt": "chat", "ms_per_token": 20.885, "digest": "5b7cd87b36ab6458"}
+{"round": 4, "arm": "B", "prompt": "code", "ms_per_token": 20.866, "digest": "0e200c619aa46e3f"}
+{"round": 4, "arm": "B", "prompt": "eng", "ms_per_token": 21.004, "digest": "562158fd0c94d9c1"}
+{"round": 5, "arm": "B", "prompt": "chat", "ms_per_token": 20.836, "digest": "5b7cd87b36ab6458"}
+{"round": 5, "arm": "B", "prompt": "code", "ms_per_token": 20.855, "digest": "0e200c619aa46e3f"}
+{"round": 5, "arm": "B", "prompt": "eng", "ms_per_token": 20.927, "digest": "562158fd0c94d9c1"}
+{"round": 5, "arm": "A", "prompt": "chat", "ms_per_token": 21.167, "digest": "5b7cd87b36ab6458"}
+{"round": 5, "arm": "A", "prompt": "code", "ms_per_token": 21.173, "digest": "0e200c619aa46e3f"}
+{"round": 5, "arm": "A", "prompt": "eng", "ms_per_token": 21.172, "digest": "562158fd0c94d9c1"}
+prompt | arm | median ms/token | B/A | tokens match arm A
+chat | A | 21.158 | 1.0000 | True
+chat | B | 20.885 | 0.9871 | True
+code | A | 21.178 | 1.0000 | True
+code | B | 20.882 | 0.9860 | True
+eng | A | 21.168 | 1.0000 | True
+eng | B | 20.903 | 0.9874 | True
+trace arm A: 1110.0 dispatches, 3.00 submissions per decode token
+  kernel 735: 121.00 per token
+  kernel 1066: 96.00 per token
+  kernel 1060: 96.00 per token
+  kernel 1100: 88.00 per token
+  kernel 1058: 72.00 per token
+  kernel 1075: 72.00 per token
+  kernel 1077: 56.00 per token
+  kernel 1068: 48.00 per token
+  kernel 1070: 48.00 per token
+  kernel 798: 48.00 per token
+  kernel 970: 48.00 per token
+  kernel 1059: 48.00 per token
+  kernel 1182: 48.00 per token
+  kernel 881: 48.00 per token
+  kernel 971: 48.00 per token
+  kernel 1244: 40.00 per token
+  kernel 883: 16.00 per token
+  kernel 1195: 16.00 per token
+  kernel 1196: 16.00 per token
+  kernel 1067: 8.00 per token
+  kernel 1042: 8.00 per token
+  kernel 9: 7.00 per token
+  kernel 997: 6.00 per token
+  kernel 235: 2.00 per token
+  kernel 727: 2.00 per token
+  kernel 724: 1.00 per token
+  kernel 0: 1.00 per token
+  kernel 631: 1.00 per token
+  kernel 634: 1.00 per token
+trace arm B: 1110.0 dispatches, 3.00 submissions per decode token
+  kernel 735: 121.00 per token
+  kernel 1066: 96.00 per token
+  kernel 1060: 96.00 per token
+  kernel 1100: 88.00 per token
+  kernel 1058: 72.00 per token
+  kernel 1075: 72.00 per token
+  kernel 1077: 56.00 per token
+  kernel 1068: 48.00 per token
+  kernel 1070: 48.00 per token
+  kernel 798: 48.00 per token
+  kernel 970: 48.00 per token
+  kernel 1059: 48.00 per token
+  kernel 1182: 48.00 per token
+  kernel 881: 48.00 per token
+  kernel 971: 48.00 per token
+  kernel 1244: 40.00 per token
+  kernel 883: 16.00 per token
+  kernel 1195: 16.00 per token
+  kernel 1196: 16.00 per token
+  kernel 1067: 8.00 per token
+  kernel 1042: 8.00 per token
+  kernel 9: 7.00 per token
+  kernel 997: 6.00 per token
+  kernel 235: 2.00 per token
+  kernel 727: 2.00 per token
+  kernel 724: 1.00 per token
+  kernel 0: 1.00 per token
+  kernel 631: 1.00 per token
+  kernel 634: 1.00 per token
+decode exit 0

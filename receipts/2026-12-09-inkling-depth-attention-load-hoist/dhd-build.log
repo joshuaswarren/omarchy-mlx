@@ -1,0 +1,11 @@
+disk avail 22 GiB
+source <work>/cra/head 4035d3d390d2dafb21a057424ed281779e5dc30b omarchy: issue the depth attention vec4 loads before their first use
+05167a74286b7a3aa8c5a794e9ecb50c4b8e6e61682449cd15a24cc648266448  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+source <work>/cra/base 3accd062c7c9d0e399207353542960b7418a0696 omarchy: gate inkling x3 message-gate batch to measured-fast parts (BMG +3.2% decode) (#2000)
+c682884d957ecd6f60b2cd6152e0befb07519acaf331407e0789925dbf55ebdb  <work>/dhd-wheels/mlx-0.32.4.dev202612091948+4035d3d-py3-none-any.whl
+071402d29b888e4616dadfd5eef678e1e83b296cb247f761addca796e4c9245a  <work>/dhd-wheels/mlx-0.32.4.dev202612091952+3accd06-py3-none-any.whl
+361e41131469c0fc70d9cd22e9e29446b372544424ac18d62726502afe127065  <work>/dhd-wheels/mlx_omarchy-0.32.4.dev202612091948+4035d3d-cp314-cp314-linux_aarch64.whl
+5efdfd4e4c10468a35b331bf3a15a2618c59b4ebd8a921eaa2458b84cf683717  <work>/dhd-wheels/mlx_omarchy-0.32.4.dev202612091952+3accd06-cp314-cp314-linux_aarch64.whl
+7.2G	<work>/cra
+/dev/nvme0n1p6    483349 460478     20294  96% /
+== build done
