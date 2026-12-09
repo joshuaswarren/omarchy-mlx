@@ -650,7 +650,7 @@ def test_mtp_draft_length_policy():
 
 def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
     """Default-on adaptive draft length changes the draft size, never the tokens;
-    MLX_OMARCHY_MTP_ADAPT=0 drafts the full gamma every round."""
+    MLX_OMARCHY_MTP_ADAPT=0 drafts the full cap (gamma, at most MAX_VERIFY_ROWS - 1) every round."""
     from mlx_lm.models.inkling2 import mtp as mtp_mod
 
     model, args = _micro_model()
@@ -669,12 +669,13 @@ def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
     toks, _ = _mtp_ids(model, MAX_TOKENS)
     assert toks == greedy
     adaptive_sizes = list(sizes)
-    # first round already drafts fewer than gamma with tokens to spare
-    assert adaptive_sizes[0] < mtp.gamma, adaptive_sizes
+    cap = min(mtp.gamma, mtp_mod.MAX_VERIFY_ROWS - 1)
+    # first round already drafts fewer than the cap with tokens to spare
+    assert adaptive_sizes[0] < cap, adaptive_sizes
 
     sizes.clear()
     monkeypatch.setenv("MLX_OMARCHY_MTP_ADAPT", "0")
     toks, _ = _mtp_ids(model, MAX_TOKENS)
     assert toks == greedy
-    # fixed gamma, shortened only by the tokens left at the end
-    assert sizes[0] == mtp.gamma and sizes == sorted(sizes, reverse=True), sizes
+    # the full cap, shortened only by the tokens left at the end
+    assert sizes[0] == cap and sizes == sorted(sizes, reverse=True), sizes
