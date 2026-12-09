@@ -19,6 +19,9 @@
 // With flags bit0 (swiglu) W is the fused [gate; value] fc1 of 2N rows; both
 // row dots are computed per output element from the one staged X tile, and the
 // store is bf16(silu(gate_total) * value_total) with no intermediate rounding.
+// With flags bit2 (per-group wscale, WS [NOUT, K / group]) each group flush
+// forms the scale product XS[m,g] * WS[r,g] before multiplying float(acc_g)
+// (ascending g), and the epilogue drops the WS multiply: OUT = bf16(B + total).
 //
 // Push-constant routing is unchanged from the naive kernel: shape[0..2] carry
 // the XS / WS / B element offsets; lhs_offset / rhs_offset / output_offset the
@@ -155,6 +158,7 @@ void main() {
   const uint groups = k_total / group;
   const uint k_eff = groups * group;
   const bool swiglu = (params.flags & 1u) != 0u;
+  const bool ws_group = (params.flags & 4u) != 0u;
   const bool aligned = (k_total % 4u) == 0u;
 
   const uint n_tiles = (n + TILE - 1u) / TILE;
@@ -211,9 +215,24 @@ void main() {
               uint xs_idx = in_tile ? params.shape[0] + row * groups + g
                                     : params.shape[0];
               float xs = in_xs.values[xs_idx];
-              gate_total += float(acc_g) * xs;
-              if (swiglu) {
-                value_total += float(acc_v) * xs;
+              if (ws_group) {
+                // WS[r, g]: scale product first, then the exact int32 dot;
+                // pad columns clamp the WS read and are never stored.
+                const uint colc = min(col, n - 1u);
+                gate_total +=
+                    (xs * in_ws.values[params.shape[1] + colc * groups + g]) *
+                    float(acc_g);
+                if (swiglu) {
+                  value_total +=
+                      (xs *
+                       in_ws.values[params.shape[1] + (n + colc) * groups + g]) *
+                      float(acc_v);
+                }
+              } else {
+                gate_total += float(acc_g) * xs;
+                if (swiglu) {
+                  value_total += float(acc_v) * xs;
+                }
               }
               acc_g = 0;
               acc_v = 0;
@@ -228,12 +247,22 @@ void main() {
         const uint ws_base = params.shape[1];
         const uint b_base = params.shape[2];
         if (swiglu) {
-          float gate = gate_total * in_ws.values[ws_base + col] +
-              in_b.values[b_base + col];
-          float value = value_total * in_ws.values[ws_base + n + col] +
-              in_b.values[b_base + n + col];
+          float gate;
+          float value;
+          if (ws_group) {
+            gate = in_b.values[b_base + col] + gate_total;
+            value = in_b.values[b_base + n + col] + value_total;
+          } else {
+            gate = gate_total * in_ws.values[ws_base + col] +
+                in_b.values[b_base + col];
+            value = value_total * in_ws.values[ws_base + n + col] +
+                in_b.values[b_base + n + col];
+          }
           out_bf16.values[params.output_offset + row * n + col] =
               bf16_store(gate / (1.0f + exp(-gate)) * value);
+        } else if (ws_group) {
+          out_bf16.values[params.output_offset + row * n + col] =
+              bf16_store(in_b.values[b_base + col] + gate_total);
         } else {
           out_bf16.values[params.output_offset + row * n + col] = bf16_store(
               gate_total * in_ws.values[ws_base + col] +

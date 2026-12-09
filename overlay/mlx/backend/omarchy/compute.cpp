@@ -696,6 +696,7 @@
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms.h"
 #include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1.h"
@@ -1082,6 +1083,7 @@
 #include "ergo_moe_combine_f16.h"
 #include "moe_weighted_sum_bf16.h"
 #include "moe_softmax_topk_renorm_bf16.h"
+#include "moe_reg_topk_renorm_bf16.h"
 #include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
 #include "fast_rms_norm_f16.h"
@@ -1273,6 +1275,7 @@ namespace mlx::core::omarchy {
 uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
   switch (kernel) {
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM:
       return 256u;
 
     // 32-lane workgroups: a single subgroup per workgroup.
@@ -1290,6 +1293,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::InklingQkvrNormSg32BF16:
     case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
+    case ComputeKernel::MoeRegTopkRenormBF16:
       return 32u;
 
     // 64-lane workgroup (qmm_coopmat16_bf16.comp, router vec4 sg32).
@@ -4165,6 +4169,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {moe_weighted_sum_bf16, moe_weighted_sum_bf16_size};
     case ComputeKernel::MoeSoftmaxTopkRenormBF16:
       return {moe_softmax_topk_renorm_bf16, moe_softmax_topk_renorm_bf16_size};
+    case ComputeKernel::MoeRegTopkRenormBF16:
+      return {moe_reg_topk_renorm_bf16, moe_reg_topk_renorm_bf16_size};
     case ComputeKernel::GegluBF16:
       return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:
@@ -4586,6 +4592,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu,
               qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms,
+              qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_size};
     case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM:
       return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:

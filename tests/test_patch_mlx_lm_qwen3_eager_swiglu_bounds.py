@@ -177,40 +177,64 @@ class PatchQwen3SourceTests(unittest.TestCase):
             if isinstance(constant, CodeType) and constant.co_name == "__call__"
         )
         call_route = FunctionType(call_code, namespace)
-        model = SimpleNamespace(
-            gate_proj=mock.Mock(return_value=2, weight=SimpleNamespace(shape=(9728, 320))),
-            up_proj=mock.Mock(return_value=3, weight=SimpleNamespace(shape=(9728, 320))),
-            down_proj=lambda value: value,
-        )
+        def mlp(weight_shape, bits=4, group_size=64):
+            def proj(value):
+                return mock.Mock(return_value=value, bits=bits, group_size=group_size,
+                                 weight=SimpleNamespace(shape=weight_shape))
+            return SimpleNamespace(gate_proj=proj(2), up_proj=proj(3), down_proj=lambda value: value)
+
+        models = {"4b": mlp((9728, 320)), "2b": mlp((6144, 256)), "2b-q8": mlp((6144, 256), bits=8),
+                  "k2016": mlp((6144, 252))}
         cases = (
             (None, "G14C", (1, 2048, 2560), "eager"),
             (None, "G14C", (1, 4096, 2560), "eager"),
             (None, "G14C", (1, 1024, 2560), "compiled"),
-            (None, "G13G", (1, 2048, 2560), "compiled"),
-            ("1", "G13G", (1, 2048, 2560), "compiled"),
+            (None, "G13G", (1, 2048, 2560), "eager"),
+            (None, "G13G", (1, 1023, 2560), "eager"),
+            (None, "G13G", (1, 128, 2560), "eager"),
+            (None, "G13G", (1, 127, 2560), "compiled"),
+            ("1", "G13G", (1, 2048, 2560), "eager"),
+            ("0", "G13G", (1, 2048, 2560), "compiled"),
+            (None, "G13C", (1, 2048, 2560), "compiled"),
+            ("1", "G13C", (1, 2048, 2560), "compiled"),
             ("1", "G14C", (1, 1024, 2560), "eager"),
             ("0", "G14C", (1, 2048, 2560), "compiled"),
-            ("1", "G14C", (1, 2049, 2560), "compiled"),
+            ("1", "G14C", (1, 2049, 2560), "eager"),
+            ("1", "G14C", (1, 2047, 2560), "eager"),
+            (None, "G14C", (1, 2047, 2560), "compiled"),
+            ("1", "G14C", (1, 1023, 2560), "eager"),
+            ("1", "G14C", (1, 128, 2560), "eager"),
+            ("1", "G14C", (1, 127, 2560), "compiled"),
             ("1", "G14C", (2, 2048, 2560), "compiled"),
             ("1", "G14C", (1, 2048, 2048), "compiled"),
             ("0", "G13G", (1, 1, 2560), "eager"),
+            # Other shapes: the M1 default and the forced fold take any Q4 group-64 shape with whole
+            # 32-column and 64-deep tiles; the M2 Max default stays on the Qwen3-4B FFN.
+            (None, "G13G", (1, 2047, 2048), "eager", "2b"),
+            (None, "G14C", (1, 2048, 2048), "compiled", "2b"),
+            ("1", "G14C", (1, 2048, 2048), "eager", "2b"),
+            (None, "G13G", (1, 2047, 2048), "compiled", "2b-q8"),
+            ("1", "G13G", (1, 2047, 2016), "compiled", "k2016"),
         )
         flag_name = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU"
-        for flag, gpu, shape, route in cases:
-            with self.subTest(flag=flag, gpu=gpu, shape=shape), mock.patch.dict(os.environ):
+        for flag, gpu, shape, route, *model_key in cases:
+            model = models[model_key[0] if model_key else "4b"]
+            with self.subTest(flag=flag, gpu=gpu, shape=shape, model=model_key), mock.patch.dict(os.environ):
                 if flag is None:
                     os.environ.pop(flag_name, None)
                 else:
                     os.environ[flag_name] = flag
                 namespace["mx"].device_info.return_value = {
-                    "device_name": "Apple M2 Max (G14C B1)" if gpu == "G14C" else "Apple M1 (G13G B1)"
+                    "device_name": {"G14C": "Apple M2 Max (G14C B1)", "G13G": "Apple M1 (G13G B1)",
+                                    "G13C": "Apple M1 Max (G13C C0)"}[gpu]
                 }
                 routes.clear()
                 call_route(model, SimpleNamespace(shape=shape, ndim=len(shape)))
                 self.assertEqual(routes, [route])
 
     def test_repatch_from_previous_routes(self):
-        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW):
+        for prev_body in (MOD.PREV_NEW, MOD.PREV8_NEW, MOD.PREV_BOUNDED_NEW, MOD.PREV_PREFILL512_NEW,
+                          MOD.PREV_M2MAX_NEW, MOD.PREV_M1_NEW):
             name = prev_body.splitlines()[1]
             for has_rows in (False, True):
                 with self.subTest(prev=name, has_rows=has_rows):

@@ -581,15 +581,44 @@ def _linux_ane_soc():
             return match.group(1).decode("ascii")
     return None
 
+ANE_MODULE_MAX_READS = 16
+
+
+def _ane_module_has_driver(name):
+    """True when /sys/module/<name>/drivers lists at least one driver."""
+    try:
+        return bool(os.listdir(os.path.join("/sys/module", name, "drivers")))
+    except OSError:
+        return False
+
+
 def _omarchy_ane_module(redactor):
     """The bound ane* module: version, srcversion, params; loaded flag."""
-    modules = []
     try:
         names = sorted(d for d in os.listdir("/sys/module")
                        if d.startswith("ane"))
     except OSError:
         names = []
-    for name in names[:4]:
+    soc = _linux_ane_soc()
+    expected = "ane_t6021" if soc in {"t6020", "t6021", "t6022", "t8112"} else "ane"
+    selected_name = None
+    if expected in names:
+        selected_name = expected
+    elif names:
+        selected_name = next(
+            (name for name in names[:64] if _ane_module_has_driver(name)),
+            names[0],
+        )
+
+    # Select from the full sorted list before capping sysfs reads so helper
+    # modules (ane_fw_pages, ane_v3, ...) never hide the real bound driver.
+    inspect_names = list(names[:ANE_MODULE_MAX_READS])
+    if selected_name and selected_name not in inspect_names:
+        inspect_names = inspect_names[:ANE_MODULE_MAX_READS - 1] + [selected_name]
+        inspect_names.sort()
+
+    modules = []
+    for name in inspect_names:
         base = os.path.join("/sys/module", name)
 
         def _prop(prop):
@@ -617,17 +646,23 @@ def _omarchy_ane_module(redactor):
                         "srcversion": _prop("srcversion"),
                         "params": params or None})
     loaded = None
+    loaded_fallback = None
     try:
         with open("/proc/modules", "r", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("ane"):
-                    loaded = redactor.apply(line.strip()[:256])
-                    break
+                    stripped = redactor.apply(line.strip()[:256])
+                    if loaded_fallback is None:
+                        loaded_fallback = stripped
+                    mod_name = line.split(None, 1)[0]
+                    if selected_name and mod_name == selected_name:
+                        loaded = stripped
+                        break
     except OSError:
         pass
-    soc = _linux_ane_soc()
-    expected = "ane_t6021" if soc in {"t6020", "t6021", "t6022", "t8112"} else "ane"
-    selected = next((item for item in modules if item["name"] == expected),
+    if loaded is None:
+        loaded = loaded_fallback
+    selected = next((item for item in modules if item["name"] == selected_name),
                     modules[0] if modules else None)
     module = dict(selected) if selected else {
         "available": False, "unavailable": "no /sys/module/ane* module"}

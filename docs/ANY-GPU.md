@@ -95,6 +95,55 @@ MLX_OMARCHY_ALLOW_NON_APPLE=1 \
   ctest --test-dir .work/mlx/build-omarchy --output-on-failure
 ```
 
+## Editable wheel on Ubuntu + NVIDIA
+
+The builds above cover the C++ gates. To get `import mlx` and the
+`mlx_vulkan` `torch.compile` backend in a Python venv, install the
+editable wheel with the release flags:
+
+```bash
+sudo apt install libvulkan-dev liblapacke-dev libopenblas-dev glslang-tools
+./scripts/prepare-mlx.sh
+source scripts/wheel-cmake-args.sh   # sets CMAKE_ARGS, incl. -DMLX_BUILD_OMARCHY=ON
+export CMAKE_ARGS                    # the script does not export it; pip subprocesses need it
+rm -rf .work/mlx/build               # a stale cache keeps OMARCHY off silently
+python3 -m venv ~/vemlx && ~/vemlx/bin/pip install -e .work/mlx
+```
+
+`pip install -e .` from the repository root fails: the root has no
+`pyproject.toml`; the buildable tree is the staged `.work/mlx`. A bare
+`pip install -e .work/mlx` without `wheel-cmake-args.sh` configures
+`MLX_BUILD_OMARCHY=OFF` and the backend sources do not compile. The
+script assigns `CMAKE_ARGS` without exporting it, so the
+`export CMAKE_ARGS` line is required — without it `pip` subprocesses
+silently compile with `MLX_BUILD_OMARCHY=OFF` anyway. The
+NVIDIA runtime ICD ships with the driver; `libvulkan-dev` supplies the
+headers and loader the build links against.
+
+**Shader compiler on Ubuntu 24.04:** use `glslang-tools`
+(glslangValidator 15.1.0), not `shaderc`. The distro `glslc` 2023.8
+segfaults (cmake `Error 139`) on the
+`gated_delta_prefill_coopmat*_bf16` shaders. CMake prefers `glslc` when
+both are installed (`overlay/mlx/backend/omarchy/CMakeLists.txt`), so
+`sudo apt remove shaderc` if it is present. On the glslangValidator
+path the `GL_EXT_bfloat16` probe fails, so the bf16 direct-GEMM
+shaders are skipped and matmul takes the staged `MatmulBF16Coopmat`
+route — correct, and what the RTX 5090 build below ran.
+
+Run probes and benches with the driver pinned:
+
+```bash
+MLX_OMARCHY_ALLOW_NON_APPLE=1 \
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json \
+~/vemlx/bin/python -c "import mlx.core as mx; print(mx.default_device())"
+```
+
+Verified on Ubuntu 24.04, RTX 5090 (sm_120, driver 580, CUDA 13.2):
+wheel `0.32.4.dev<timestamp>+49409e40b`, `torch.compile`
+`backend="mlx_vulkan"` runs a quantized GEMV correctly
+(`max_abs_err 5.04e-4` against eager). Full receipt:
+[`receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md`](../receipts/2026-12-08-rtx5090-vulkan-gemv-qmm.md).
+
 ## Run the test suite
 
 ```bash

@@ -1,0 +1,175 @@
+diff --git a/overlay/mlx/backend/omarchy/fused_chain.cpp b/overlay/mlx/backend/omarchy/fused_chain.cpp
+index 3ca561cf358..d38c60cf2d7 100644
+--- a/overlay/mlx/backend/omarchy/fused_chain.cpp
++++ b/overlay/mlx/backend/omarchy/fused_chain.cpp
+@@ -7879,18 +7879,29 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
+     // (gate)) with (1,H,1,D) bf16 operands — so claim tail plus the gate
+     // view and let the SDPA dispatch write the gated row straight into
+     // tail's buffer (same plan type, same kernel-side arithmetic).
++    static const bool og_diag = std::getenv("MLX_OMARCHY_OUTGATE_DIAG") != nullptr;
++    auto og_skip = [&](const array& t, const char* why) {
++      if (og_diag) {
++        std::fprintf(stderr, "[og-diag] tail=%zu pos=%zu skip: %s\n",
++                      static_cast<size_t>(t.id()), tape_pos[t.id()], why);
++      }
++    };
+     for (const auto& tail : tape) {
+-      if (!is_op(&tail, typeid(fast::InklingGatedMul)) ||
+-          tail.inputs().size() != 2 || tail.dtype() != bfloat16 ||
++      if (!is_op(&tail, typeid(fast::InklingGatedMul))) {
++        continue;
++      }
++      if (tail.inputs().size() != 2 || tail.dtype() != bfloat16 ||
+           claimed.count(tail.id()) || tail.ndim() != 4 ||
+           tail.shape(0) != 1 ||
+           (tail.shape(1) != 1 && tail.shape(2) != 1) ||
+           (tail.shape(3) != 128 && tail.shape(3) != 256)) {
++        og_skip(tail, claimed.count(tail.id()) ? "tail claimed" : "tail shape/dtype");
+         continue;
+       }
+       const Device* tail_dev = stream_device(tail);
+       if (tail_dev == nullptr ||
+           !sdpa_outgate_enabled(tail_dev->capabilities())) {
++        og_skip(tail, "outgate disabled");
+         continue;
+       }
+       const array& x_in = tail.inputs()[0];
+@@ -7920,6 +7931,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
+           use_count(*sdpa_node) != 1 ||
+           claimed.count(sdpa_node->id()) ||
+           sdpa_node->primitive().stream() != tail.primitive().stream()) {
++        if (og_diag) {
++          const char* why = sdpa_node == nullptr ? "no sdpa node (view chain)"
++              : !is_op(sdpa_node, typeid(fast::ScaledDotProductAttention)) ? "chain does not end at sdpa"
++              : use_count(*sdpa_node) != 1 ? "sdpa use_count != 1"
++              : claimed.count(sdpa_node->id()) ? "sdpa claimed"
++              : "sdpa shape/dtype/stream";
++          std::fprintf(stderr, "[og-diag] tail=%zu pos=%zu skip: %s (hops=%d sdpa_uses=%zu)\n",
++                        static_cast<size_t>(tail.id()), tape_pos[tail.id()], why, x_hops,
++                        sdpa_node != nullptr ? use_count(*sdpa_node) : size_t{0});
++        }
+         continue;
+       }
+       const int heads = sdpa_node->shape(1);
+@@ -7973,14 +7994,17 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
+           map_shape[h_ax] != heads || map_shape[3] != head_dim ||
+           map_strides[h_ax] != static_cast<ptrdiff_t>(head_dim) ||
+           map_strides[3] != 1) {
++        og_skip(tail, "view map does not compose");
+         continue;
+       }
+       if (gate_flat.id() == x_in.id() || gate_flat.dtype() != bfloat16 ||
+           gate_flat.shape() != tail.shape()) {
++        og_skip(tail, "gate shape/dtype");
+         continue;
+       }
+       const size_t sdpa_pos = tape_pos[sdpa_node->id()];
+       if (tape_pos[tail.id()] >= sdpa_pos) {
++        og_skip(tail, "tail not after sdpa");
+         continue;
+       }
+       const array* gate_node = lookup(gate_flat);
+@@ -8003,9 +8027,24 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
+         if (gf_pos == tape_pos.end() || gf_pos->second > sdpa_pos) {
+           gate_src = gate_flat;
+         } else {
++          if (og_diag) {
++            const array* gn = lookup(gate_flat);
++            auto gs = gn != nullptr && !gn->inputs().empty() ? tape_pos.find(gn->inputs()[0].id()) : tape_pos.end();
++            std::fprintf(stderr,
++                          "[og-diag] tail=%zu pos=%zu skip: gate runs after sdpa (sdpa_pos=%zu gate_pos=%zu "
++                          "gate_op=%s gate_uses=%zu gsrc_pos=%zd)\n",
++                          static_cast<size_t>(tail.id()), tape_pos[tail.id()], sdpa_pos, gf_pos->second,
++                          gn != nullptr && gn->has_primitive() ? gn->primitive().name() : "leaf",
++                          gn != nullptr ? use_count(*gn) : size_t{0},
++                          gs == tape_pos.end() ? static_cast<ptrdiff_t>(-1) : static_cast<ptrdiff_t>(gs->second));
++          }
+           continue;
+         }
+       }
++      if (og_diag) {
++        std::fprintf(stderr, "[og-diag] tail=%zu pos=%zu planned sdpa_pos=%zu\n",
++                      static_cast<size_t>(tail.id()), tape_pos[tail.id()], sdpa_pos);
++      }
+       const size_t index = state->sdpa_outgate_folds.size();
+       state->sdpa_outgate_folds.push_back(
+           SdpaOutgateFold{SdpaOutgatePlan{tail, *gate_src}, false});
+diff --git a/overlay/mlx/backend/omarchy/primitives.cpp b/overlay/mlx/backend/omarchy/primitives.cpp
+index 3d977aad92b..25222973f17 100644
+--- a/overlay/mlx/backend/omarchy/primitives.cpp
++++ b/overlay/mlx/backend/omarchy/primitives.cpp
+@@ -27261,13 +27261,21 @@ void ScaledDotProductAttention::eval_gpu(
+     bool gatedmul_tail{false};
+   };
+   auto resolve_sdpa_outgate = [&]() -> std::optional<ResolvedSdpaOutgate> {
++    static const bool og_diag = std::getenv("MLX_OMARCHY_OUTGATE_DIAG") != nullptr;
++    auto decline = [&](const char* why) -> std::optional<ResolvedSdpaOutgate> {
++      if (og_diag) {
++        std::fprintf(stderr, "[og-dispatch] out=%zu k_len=%d declined: %s\n",
++                      static_cast<size_t>(out.id()), static_cast<int>(k.shape(2)), why);
++      }
++      return std::nullopt;
++    };
+     if (batch != 1 || q_len != 1 || out.dtype() != bfloat16) {
+       return std::nullopt;
+     }
+     const omarchy::SdpaOutgatePlan* plan = omarchy::find_sdpa_outgate(out);
+     if (plan == nullptr ||
+         !omarchy::sdpa_outgate_enabled(encoder.device().capabilities())) {
+-      return std::nullopt;
++      return plan == nullptr ? std::nullopt : decline("outgate disabled");
+     }
+     const bool tail_flat_ok =
+         plan->tail.shape() == Shape{1, 1, heads * head_dim} ||
+@@ -27276,14 +27284,23 @@ void ScaledDotProductAttention::eval_gpu(
+     if (plan->tail.dtype() != bfloat16 ||
+         plan->tail.data_shared_ptr() != nullptr || !tail_flat_ok ||
+         plan->tail.primitive().stream() != s) {
+-      return std::nullopt;
++      return decline(plan->tail.data_shared_ptr() != nullptr ? "tail already has data"
++                         : !tail_flat_ok ? "tail shape" : "tail dtype/stream");
+     }
+     const array& g = plan->gate_src;
+     if (g.dtype() != bfloat16 || g.data_shared_ptr() == nullptr ||
+         g.status() == array::Status::unscheduled ||
+         (g.event().valid() && !g.event().is_signaled() &&
+          g.event().stream() != s)) {
+-      return std::nullopt;
++      if (og_diag) {
++        std::fprintf(stderr, "[og-dispatch] out=%zu gate=%zu gate_prim=%s gate_status=%d tail=%zu sdpa_in0=%zu\n",
++                      static_cast<size_t>(out.id()), static_cast<size_t>(g.id()),
++                      g.has_primitive() ? g.primitive().name() : "leaf", static_cast<int>(g.status()),
++                      static_cast<size_t>(plan->tail.id()), static_cast<size_t>(q.id()));
++      }
++      return decline(g.data_shared_ptr() == nullptr ? "gate has no data yet"
++                         : g.status() == array::Status::unscheduled ? "gate unscheduled"
++                         : g.dtype() != bfloat16 ? "gate dtype" : "gate event on another stream");
+     }
+     uint32_t g_head_stride = 0u;
+     if (g.ndim() == 4 && g.shape() == Shape{1, 1, heads, head_dim} &&
+@@ -27294,8 +27311,25 @@ void ScaledDotProductAttention::eval_gpu(
+         g.flags().row_contiguous) {
+       g_head_stride = checked_u32(head_dim, tag, out);
+     } else {
++      if (og_diag) {
++        std::fprintf(stderr, "[og-dispatch] out=%zu declined: gate layout ndim=%d size=%zu row_contig=%d strides=",
++                      static_cast<size_t>(out.id()), static_cast<int>(g.ndim()), g.size(),
++                      static_cast<int>(g.flags().row_contiguous));
++        for (auto st : g.strides()) {
++          std::fprintf(stderr, "%lld,", static_cast<long long>(st));
++        }
++        std::fprintf(stderr, " shape=");
++        for (auto sh : g.shape()) {
++          std::fprintf(stderr, "%d,", static_cast<int>(sh));
++        }
++        std::fprintf(stderr, "\n");
++      }
+       return std::nullopt;
+     }
++    if (og_diag) {
++      std::fprintf(stderr, "[og-dispatch] out=%zu k_len=%d resolved\n", static_cast<size_t>(out.id()),
++                    static_cast<int>(k.shape(2)));
++    }
+     ResolvedSdpaOutgate r;
+     r.tail = const_cast<array*>(&plan->tail);
+     r.gate = &g;

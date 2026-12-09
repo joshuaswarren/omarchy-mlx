@@ -76,7 +76,9 @@
       "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
       "kernels": [
         "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM",
         "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM",
         "SwigluBF16"
       ],
       "runner": "g14c-fp32-coopmat",
@@ -95,7 +97,7 @@
       "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
     }
   },
-  "unverified_cap": 149,
+  "unverified_cap": 150,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -143,6 +145,7 @@
     "LogSumExpCombineF16",
     "LogSumExpCombineF32",
     "MatmulVecMultiBF16",
+    "MoeRegTopkRenormBF16",
     "MoeSoftmaxTopkRenormBF16",
     "QmmVecQ4MultiBF16",
     "QmmVecQ4MultiF16",

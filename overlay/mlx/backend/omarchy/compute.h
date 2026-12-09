@@ -2133,6 +2133,7 @@ enum class ComputeKernel : uint16_t {
   FastRopeNormPairSg128BF16,
   MoeWeightedSumBF16,
   MoeSoftmaxTopkRenormBF16,
+  MoeRegTopkRenormBF16,
   // Fused vectorized uvec4 residual Add + subgroup-reduced bf16 RMSNorm for
   // prefill shapes (shaders/fast_add_rms_norm_bf16_vec4.comp, 256 threads,
   // single-pass register cache up to row_length == 8192).
@@ -2463,6 +2464,8 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count.
   InklingQkvrNormSg32KvConvBF16,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
+  // The fused SwiGLU tile with a shifted last row tile for M % 128 != 0 (-DSHIFT_M).
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
   // Workgroup-per-row long-axis scans (shaders/scan_suffix_rows_ops.comp):
   // int32/uint32 (Sum/Min/Max), bool->int32 (Sum), and float (Min/Max).
   // Appended before Count so earlier profile ids do not move.

@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include "mlx/backend/omarchy/device.h"
 
@@ -348,8 +349,10 @@ inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {
 // per workgroup wave (4 * TILE_M * matrix_k * 4 bytes); at matrix_k
 // 9728 that is ~20 MB and the streamed A panel thrashes, costing the
 // down-projection ~25% vs its siblings. GM=1 confines a wave to ~1.6
-// bands. Bit-identical per-output ascending-k chain. Gated to G13C
-// (the measured part) at matrix_k >= 8192;
+// bands. Bit-identical per-output ascending-k chain. On by default at
+// matrix_k >= 8192 on G13C and G13G (13-inch M1: Qwen3-4B prefill +6.5% at
+// 2048 tokens, receipts/2026-12-08-g13g-qmm-n1.json); shallower K and
+// other parts keep GM=4.
 // MLX_OMARCHY_QMM_N1=1/0 overrides. Pure.
 inline bool qmm_k64_n1_requested(
     const std::string& device_name,
@@ -357,7 +360,9 @@ inline bool qmm_k64_n1_requested(
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_N1")) {
     return env[0] == '1';
   }
-  return device_name.find("G13C") != std::string::npos && matrix_k >= 8192u;
+  return matrix_k >= 8192u &&
+      (device_name.find("G13C") != std::string::npos ||
+       device_name.find("G13G") != std::string::npos);
 }
 
 inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
@@ -467,6 +472,25 @@ inline uint32_t qmm_coopmat_pref64_m(const std::string& device_name) {
   return 0u;
 }
 
+// Smallest M the 128-row SG8 tile takes; 256 is the shipped value. On the
+// 13-inch M1 (G13G) it takes 128 <= M < 256 too, except where M is a whole
+// number of 64-row tiles (the exact 64-row FullM grid wins there): the Q4
+// GEMM at M 129-255 runs 10-34% faster and M 192 16% slower with the 128-row
+// tile, outputs bit-identical (receipts/2026-12-08-g13g-rows128-short-m.md).
+// MLX_OMARCHY_QMM_ROWS128_MIN_M (at least 128: a smaller M has no whole row
+// tile) overrides on every part.
+inline uint32_t qmm_rows128_min_m(
+    const std::string& device_name,
+    uint32_t matrix_m) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_ROWS128_MIN_M")) {
+    return std::max(128u, static_cast<uint32_t>(std::strtoul(env, nullptr, 10)));
+  }
+  if (device_name.find("G13G") != std::string::npos && matrix_m % 64u != 0u) {
+    return 128u;
+  }
+  return 256u;
+}
+
 inline uint32_t coopmat_tile_rows(
     uint32_t matrix_m,
     uint32_t n_groups,
@@ -479,11 +503,13 @@ inline uint32_t coopmat_tile_rows(
   const std::string& device_name = caps.device_name;
   uint32_t cores = apple_gpu_cores(device_name);
   uint32_t per_core = coopmat_workgroups_per_core();
-  // 128-row SG8 K=64 (256 threads/WG): take it when M >= 256 and the
-  // 128-row grid provides at least 4 workgroups per core (1024 threads/core).
-  // The prefer-64 gate skips it entirely below the measured crossover.
+  // 128-row SG8 K=64 (256 threads/WG): take it when M reaches
+  // qmm_rows128_min_m and the 128-row grid provides at least 4 workgroups
+  // per core (1024 threads/core). The prefer-64 gate skips it entirely
+  // below the measured crossover.
   if (allow_rows64 && allow_rows128 &&
-      qmm_coopmat_rows128_requested(caps) && matrix_m >= 256u &&
+      qmm_coopmat_rows128_requested(caps) &&
+      matrix_m >= qmm_rows128_min_m(device_name, matrix_m) &&
       matrix_m >= qmm_coopmat_pref64_m(device_name)) {
     uint32_t m_groups_128 = (matrix_m + 127u) / 128u;
     uint32_t sg8_per_core = per_core == 0u ? 0u : std::min(per_core, 4u);
@@ -640,6 +666,40 @@ inline omarchy::ComputeKernel qmm_cmat16_kernel(
   return step_k == 64u ? K::QmmPrefillCoopmat16BF16K64
       : step_k == 32u  ? K::QmmPrefillCoopmat16BF16K32
                        : K::QmmPrefillCoopmat16BF16;
+}
+
+constexpr uint32_t kSg8SwigluTileRows = 128;
+constexpr uint32_t kSg8SwigluTileCols = 32;
+constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
+constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
+constexpr char kSg8SwigluM2Max[] = "Apple M2 Max (G14C B1)";
+constexpr char kSg8SwigluM1[] = "Apple M1 (G13G B1)";
+
+// The tile needs whole 32-column tiles (FULL_N) and whole 64-deep K steps (STEP_K 64, Q4 group 64).
+// Defaults are the measured ones: the M2 Max at every eligible ragged row count from 1023 through
+// 4096 except 4095 of the Qwen3-4B FFN (K 2560, N 9728), the M1 at every eligible row count and
+// shape. "=1" admits any eligible rows and shape on both devices, "=0" (or any other value) turns
+// the fold off.
+inline bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, int k) {
+  const bool m2_max = device_name == kSg8SwigluM2Max;
+  if ((!m2_max && device_name != kSg8SwigluM1) || rows < static_cast<int>(kSg8SwigluTileRows) ||
+      n <= 0 || k <= 0 || n % static_cast<int>(kSg8SwigluTileCols) != 0 || k % 64 != 0) {
+    return false;
+  }
+  const char* flag = omarchy::env_str(kSg8SwigluFlag);
+  if (flag != nullptr) {
+    return std::strcmp(flag, "1") == 0;
+  }
+  // G14C ragged default widened on matched TTFT evidence (5 ABBA pairs x 3
+  // samples, 16 identical greedy IDs, wheel diag.3dc5056): 1023 rows +5.94%
+  // and +5.41% on an independent repeat, 2047 rows +2.96%, all wins positive.
+  // The lower bound is 1023, not 1024: generate_step forwards prompt_len - 1
+  // tokens, so a 1K prompt's FFN M is 1023. Ragged 4095 stays opt-in: median
+  // +3.30% but one pair regressed 4.46%, so the band has no stable win yet.
+  // Exact 4096 stays default-on from #1948.
+  return !m2_max ||
+         ((rows >= 1023 && rows <= 4096 && rows != 4095) && n == 9728 &&
+          k == 2560);
 }
 
 } // namespace mlx::core::omarchy

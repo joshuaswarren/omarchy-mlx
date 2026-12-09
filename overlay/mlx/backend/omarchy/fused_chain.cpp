@@ -42,19 +42,11 @@ bool fused_chain_enabled() {
 }
 namespace {
 
-constexpr int kSg8SwigluK = 2560;
-constexpr int kSg8SwigluN = 9728;
-constexpr uint32_t kSg8SwigluTileRows = 128;
-constexpr uint32_t kSg8SwigluTileCols = 32;
-constexpr uint32_t kSg8SwigluSharedBytes = 2 * 64 * 36 * sizeof(float);
-constexpr char kSg8SwigluFlag[] = "MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU";
-constexpr char kSg8SwigluDevice[] = "Apple M2 Max (G14C B1)";
-
-bool sg8_swiglu_enabled(int rows) {
-  const char* flag = omarchy::env_str(kSg8SwigluFlag);
-  return flag == nullptr ? rows == 2048 || rows == 4096
-                         : std::strcmp(flag, "1") == 0;
-}
+using omarchy::sg8_swiglu_enabled;
+using omarchy::kSg8SwigluFlag;
+using omarchy::kSg8SwigluSharedBytes;
+using omarchy::kSg8SwigluTileCols;
+using omarchy::kSg8SwigluTileRows;
 
 // Op codes: lockstep with the switch in shaders/fused_chain.comp. This
 // is the chain's own packed-program space, mapped from primitives by
@@ -5964,10 +5956,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     if (up != nullptr && dev != nullptr && tail.dtype() != float32 &&
         (fused_gemv_swiglu_enabled(*dev) ||
          (tail.dtype() == bfloat16 && tail.ndim() >= 2 &&
-          tail.shape(-1) == kSg8SwigluN &&
-          dev->hardware_capabilities().device_name == kSg8SwigluDevice &&
-          sg8_swiglu_enabled(tail.shape(-2)) &&
-          is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul))))) {
+          is_op(&gate, typeid(QuantizedMatmul)) && is_op(up, typeid(QuantizedMatmul)) &&
+          sg8_swiglu_enabled(dev->hardware_capabilities().device_name, tail.shape(-2),
+                             tail.shape(-1), gate.inputs()[0].shape(-1))))) {
       swiglu_plans.push_back(SwigluPlan{
           gate.id(), up->id(), sigmoid->id(), inner->id(), tail});
     }
@@ -6581,8 +6572,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       for (const auto& plan : swiglu_plans) {
         const Device* dev = stream_device(plan.out);
         if (plan.out.dtype() != bfloat16 || plan.out.ndim() < 2 || dev == nullptr ||
-            dev->hardware_capabilities().device_name != kSg8SwigluDevice ||
-            !sg8_swiglu_enabled(plan.out.shape(-2)) ||
             state->gemv_roles.find(plan.out.id()) != nullptr) {
           continue;
         }
@@ -6598,8 +6587,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
               static_cast<const QuantizedMatmul&>(node->primitive()).state();
           const auto& in = node->inputs();
           return group == 64 && bits == 4 && mode == QuantizationMode::Affine && transpose &&
-              in[1].dtype() == uint32 && in[1].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 8} &&
-              in[2].dtype() == bfloat16 && in[2].shape() == Shape{kSg8SwigluN, kSg8SwigluK / 64} &&
+              in[1].dtype() == uint32 &&
+              in[1].shape() == Shape{plan.out.shape(-1), in[0].shape(-1) / 8} &&
+              in[2].dtype() == bfloat16 &&
+              in[2].shape() == Shape{plan.out.shape(-1), in[0].shape(-1) / 64} &&
               in[3].dtype() == bfloat16 && in[3].shape() == in[2].shape() &&
               !lookup(in[1]) && !lookup(in[2]) && !lookup(in[3]);
         };
@@ -6617,8 +6608,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array& x = gate->inputs()[0];
         if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
             !(x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) ||
-            x.shape(-1) != kSg8SwigluK || x.shape(-2) < 1024 ||
-            x.shape(-2) % (4 * kSg8SwigluTileRows) != 0 ||
+            !sg8_swiglu_enabled(dev->hardware_capabilities().device_name, x.shape(-2),
+                                plan.out.shape(-1), x.shape(-1)) ||
             plan.out.size() > std::numeric_limits<uint32_t>::max()) {
           continue;
         }
@@ -6636,7 +6627,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         state->gather_swiglu_folds.push_back(GatherQmmSwigluFold{
             plan.out, x, gate->inputs()[1], gate->inputs()[2], gate->inputs()[3],
             up->inputs()[1], up->inputs()[2], up->inputs()[3], std::nullopt, std::nullopt,
-            0, kSg8SwigluN, kSg8SwigluK, false, std::move(replay)});
+            0, static_cast<uint32_t>(plan.out.shape(-1)), static_cast<uint32_t>(x.shape(-1)),
+            false, std::move(replay)});
       }
     }
     const bool swiglu_trace =
@@ -7973,6 +7965,24 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (tape_pos[tail.id()] >= sdpa_pos) {
         continue;
       }
+      // The gate must exist before the sdpa dispatches: evaluated before
+      // this eval or earlier in the tape. A Slice gate (the Inkling
+      // packed q/r/gate/sink row) qualifies by its input, wherever the
+      // view itself sits: resolve_sdpa_outgate materializes it.
+      auto runs_before_sdpa = [&](const array& a) {
+        auto pos = tape_pos.find(a.id());
+        return pos == tape_pos.end() || pos->second > sdpa_pos;
+      };
+      auto gate_ready = [&](const array& a) {
+        if (runs_before_sdpa(a)) {
+          return true;
+        }
+        const array* view = lookup(a);
+        return view != nullptr && is_op(view, typeid(Slice)) &&
+            view->inputs().size() == 1 &&
+            view->primitive().stream() == tail.primitive().stream() &&
+            runs_before_sdpa(view->inputs()[0]);
+      };
       const array* gate_node = lookup(gate_flat);
       const array* skip_gate_reshape = nullptr;
       std::optional<array> gate_src;
@@ -7981,16 +7991,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           gate_node->inputs().size() == 1 &&
           gate_node->primitive().stream() == tail.primitive().stream()) {
         const array& gsrc = gate_node->inputs()[0];
-        auto gsrc_pos = tape_pos.find(gsrc.id());
-        if (gsrc.dtype() == bfloat16 &&
-            (gsrc_pos == tape_pos.end() || gsrc_pos->second > sdpa_pos)) {
+        if (gsrc.dtype() == bfloat16 && gate_ready(gsrc)) {
           gate_src = gsrc;
           skip_gate_reshape = gate_node;
         }
       }
       if (!gate_src.has_value()) {
-        auto gf_pos = tape_pos.find(gate_flat.id());
-        if (gf_pos == tape_pos.end() || gf_pos->second > sdpa_pos) {
+        if (gate_ready(gate_flat)) {
           gate_src = gate_flat;
         } else {
           continue;
@@ -12473,8 +12480,20 @@ bool dispatch_moe_router_fold(
       binding(logits),
       binding(node),
       binding(scores)};
+  // Register-resident variant (moe_reg_topk_renorm_bf16.comp): one 32-lane
+  // workgroup per row, no shared memory or barriers; bit-identical to the
+  // 256-thread kernel. Default ON wherever a 32-lane subgroup-32
+  // workgroup is native or the 32-pin is admitted for a 32-lane group;
+  // MLX_OMARCHY_MOE_ROUTER_REG=0 keeps the 256-thread kernel.
+  const char* rr_env = omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_REG");
+  const bool reg_kernel =
+      (rr_env == nullptr || rr_env[0] == '\0' ||
+       std::strcmp(rr_env, "0") != 0) &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 32u);
   encoder.dispatch_compute(
-      ComputeKernel::MoeSoftmaxTopkRenormBF16,
+      reg_kernel ? ComputeKernel::MoeRegTopkRenormBF16
+                 : ComputeKernel::MoeSoftmaxTopkRenormBF16,
       bindings,
       params,
       fold.n_rows,
@@ -12593,17 +12612,20 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
   ComputeParams params{};
   params.count = static_cast<uint32_t>(node.size());
   params.matrix_m = static_cast<uint32_t>(x.shape(-2));
-  params.matrix_n = kSg8SwigluN;
-  params.matrix_k = kSg8SwigluK;
+  params.matrix_n = fold.n_dim;
+  params.matrix_k = fold.k_dim;
   params.shape[0] = 1u;
   const std::array<ComputeBinding, 8> buffers{
       binding(x_f32), binding(fold.gate_w), binding(fold.gate_s), binding(fold.gate_b),
       binding(node), binding(fold.up_w), binding(fold.up_s), binding(fold.up_b)};
-  const uint32_t groups =
-      (params.matrix_m / kSg8SwigluTileRows) * (params.matrix_n / kSg8SwigluTileCols);
+  // RASTER_GM=4 walks row tiles in groups of 4; a ragged M runs the shifted-last-tile twin.
+  const uint32_t m_tiles = (params.matrix_m + kSg8SwigluTileRows - 1u) / kSg8SwigluTileRows;
+  const uint32_t groups = (m_tiles + 3u) / 4u * 4u * (params.matrix_n / kSg8SwigluTileCols);
   encoder.dispatch_compute(
-      ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu, buffers, params,
-      std::min(groups, kMaxComputeGroupCountX));
+      params.matrix_m % kSg8SwigluTileRows == 0
+          ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+          : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+      buffers, params, std::min(groups, kMaxComputeGroupCountX));
   return true;
 }
 
@@ -13200,7 +13222,13 @@ bool dispatch_inkling_mg_batch(
             }
           }
         }
-        if (n.data_shared_ptr() == nullptr) {
+        // A fired SDPA out-gate wrote its tail and leaves the SDPA output
+        // unmaterialized by design: a retry would dispatch the plain
+        // kernel a second time.
+        const auto og = es.sdpa_outgate_plans.find(n.id());
+        const bool outgate_fired = og != es.sdpa_outgate_plans.end() &&
+            es.sdpa_outgate_folds[og->second].fired;
+        if (n.data_shared_ptr() == nullptr && !outgate_fired) {
           pending.push_back(std::move(n));
           continue;
         }

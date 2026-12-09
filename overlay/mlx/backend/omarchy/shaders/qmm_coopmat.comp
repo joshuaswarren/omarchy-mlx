@@ -470,7 +470,14 @@ float swiglu_round(float value) {
 }
 
 void qmm_tile(uint tile_row, uint tile_col, uint b) {
+#ifdef SHIFT_M
+  // Ragged M (matrix_m >= TILE_M): the last row tile shifts back to end at matrix_m;
+  // its drain skips the rows tile_row - 1 already wrote.
+  const uint row_base = min(tile_row * TILE_M, params.matrix_m - TILE_M);
+  const uint min_row = tile_row * TILE_M;
+#else
   const uint row_base = tile_row * TILE_M;
+#endif
   const uint col_base = tile_col * TILE_N;
   const uint weight_row = col_base + g_wcol;
   const uint x_slice = b * params.shape[2];
@@ -533,12 +540,17 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
     subgroupMemoryBarrierShared();
     subgroupBarrier();
     for (uint r = 0u; r < MAT; ++r) {
+      const uint row = row_base + (g_sub_rb + rb) * MAT + r;
+#ifdef SHIFT_M
+      if (row < min_row) {
+        continue;
+      }
+#endif
       const uint offset = blk_off + r * MAT;
       const float gate = swiglu_round(w_s[offset]);
       const float up = swiglu_round(up_s[offset]);
       const float sig = swiglu_round(1.0f / (1.0f + exp(-gate)));
       const float silu = swiglu_round(gate * sig);
-      const uint row = row_base + (g_sub_rb + rb) * MAT + r;
       output_data.values[out_slice + row * params.matrix_n + col] = OUT_STORE(silu * up);
     }
     if (rb + 1u < SUBGROUP_ROW_BLOCKS) {

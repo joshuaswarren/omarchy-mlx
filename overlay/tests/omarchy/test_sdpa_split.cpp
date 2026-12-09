@@ -2320,6 +2320,49 @@ TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contrac
     CHECK(dispatches() - d0 >= 2u);
     CHECK(last_kernel() == kUnfusedTail);
   }
+
+  // Arm D: the Inkling gate is a Slice of the packed q/r/gate/sink
+  // projection row. Two views between the sdpa and the tail put that
+  // Slice after the sdpa in the tape; the sdpa dispatch materializes
+  // the view, so the fold still fires.
+  if (blimit >= 6u) {
+    array sinks = make_arr({H}, bfloat16, 0.3f);
+    array row = make_arr({1, 1, 2 * H * D}, bfloat16);
+    auto run_sliced = [&]() {
+      const uint64_t d0 = dispatches();
+      array sdpa = fast::scaled_dot_product_attention(
+          q, k, v, scale, "", {}, sinks, false, stream);
+      array att = transpose(
+          transpose(sdpa, {0, 2, 1, 3}, stream), {0, 2, 1, 3}, stream);
+      array gate_view =
+          slice(row, {0, 0, H * D}, {1, 1, 2 * H * D}, stream);
+      array tail = fast::inkling_gated_mul(
+          att, reshape(gate_view, att.shape(), stream), stream);
+      eval(tail);
+      omarchy::get_command_encoder(stream).synchronize();
+      return std::tuple<uint64_t, int64_t, array>{
+          dispatches() - d0, last_kernel(), tail};
+    };
+    const int64_t kFusedMs = static_cast<int64_t>(
+        omarchy::ComputeKernel::SdpaDecodeSingleMsOutgateBF16Hd128);
+    const auto [dc_def, last_def, out_def] = run_sliced();
+    const bool fused_route = outgate_on && blimit >= 7u;
+    if (fused_route) {
+      CHECK(dc_def == 1u);
+      CHECK(last_def == kFusedMs);
+    } else {
+      CHECK(dc_def == 2u);
+      CHECK(last_def == kUnfusedTail);
+    }
+    setenv("MLX_OMARCHY_SDPA_OUTGATE", "0", 1);
+    const auto [dc_veto, last_veto, out_veto] = run_sliced();
+    unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+    CHECK(dc_veto == 2u);
+    CHECK(last_veto == kUnfusedTail);
+    if (fused_route) {
+      check_bit_parity(out_def, out_veto);
+    }
+  }
 }
 
 

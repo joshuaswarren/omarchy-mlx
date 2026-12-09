@@ -1010,6 +1010,8 @@ omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64 ${_QDQ_BASE} -DTILE_ROWS=128 -D
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu ${_QDQ_BASE}
   -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DFUSED_SWIGLU=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms ${_QDQ_BASE}
+  -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DFUSED_SWIGLU=1)
 omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
 # RASTER_GM=1 twins: consecutive flattened workgroups share one row band
@@ -1369,6 +1371,7 @@ omarchy_shader(ergo_moe_combine_bf16 shaders/ergo_moe_combine.comp -DIN_BF16=1)
 omarchy_shader(ergo_moe_combine_f16 shaders/ergo_moe_combine.comp -DIN_BF16=0)
 omarchy_shader(moe_weighted_sum_bf16 shaders/moe_weighted_sum_bf16.comp)
 omarchy_shader(moe_softmax_topk_renorm_bf16 shaders/moe_softmax_topk_renorm_bf16.comp)
+omarchy_shader(moe_reg_topk_renorm_bf16 shaders/moe_reg_topk_renorm_bf16.comp)
 omarchy_shader(geglu_bf16 shaders/geglu_bf16.comp)
 omarchy_shader(ergo_post_res_norm_bf16 shaders/ergo_post_res_norm.comp)
 omarchy_shader(inkling_rel_mask_bf16 shaders/inkling_rel_mask.comp)

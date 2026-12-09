@@ -5797,16 +5797,19 @@ void dispatch_gather_qmm(
         is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
     const char* fp4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
-    // Default on on Apple G17C (M5 Max) and G13C (M1 Max): the low-register
+    // Default on on Apple G13C (M1 Max) and G13D: the low-register
     // lanes-per-row layout targets Group4 register pressure, and the
     // 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
     // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
     // slower" sweep predates the Group4 split and used different shapes).
-    // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32 keeps
-    // the W2 kernels, on any part.
-    int fp4_lanes_mode = (fp_caps.device_name.find("G17C") !=
-                                std::string::npos ||
-                            fp_caps.device_name.find("G13C") !=
+    // Apple G17C (M5 Max) keeps the W2 path: the 2026-12-08 M5 Max lanes
+    // A/B (Inkling-2-Mini-4bit, 6 rounds x 3 prompts, rotated arms in one
+    // process) measured lanes-8 as the device default and the W2 path
+    // 1.5-1.8% faster, with lanes-16 1.4-1.6% slower, so a wider fetch is
+    // not the limiter on that part and the M1 Max number does not carry
+    // over. MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
+    // keeps the W2 kernels, on any part.
+    int fp4_lanes_mode = (fp_caps.device_name.find("G13C") !=
                                 std::string::npos ||
                             fp_caps.device_name.find("G13D") !=
                                 std::string::npos)
@@ -18542,11 +18545,10 @@ bool dispatch_gather_qmm_fp_swiglu(
     const bool aligned_scales = is_nvfp4 ? ((k % 64) == 0) : ((k % 128) == 0);
     const bool fp4_shuffle_ok =
         (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+    // The M1 Max (G13C) keeps the lanes-8 default; the M5 Max (G17C) takes
+    // the W2 path, measured 1.5-1.8% faster there on 2026-12-08.
     int fp4_lanes_mode =
-        (fp_caps.device_name.find("G17C") != std::string::npos ||
-         fp_caps.device_name.find("G13C") != std::string::npos)
-            ? 8
-            : 32;
+        (fp_caps.device_name.find("G13C") != std::string::npos) ? 8 : 32;
     if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
         s != nullptr && s[0] != '\0') {
       if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
@@ -18818,11 +18820,12 @@ bool dispatch_gather_qmm_fp_combine(
     return false;
   }
 
+  // Same default as the other two dispatch sites: the M1 Max (G13C) keeps
+  // lanes-8, the M5 Max (G17C) takes the W2 path (measured 1.5-1.8% faster
+  // there on 2026-12-08), so the Group4 combined shader is not admitted
+  // there.
   int fp4_lanes_mode =
-      (fp_caps.device_name.find("G17C") != std::string::npos ||
-       fp_caps.device_name.find("G13C") != std::string::npos)
-          ? 8
-          : 32;
+      (fp_caps.device_name.find("G13C") != std::string::npos) ? 8 : 32;
   if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
       s != nullptr && s[0] != '\0') {
     if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
@@ -23160,6 +23163,10 @@ void Int8Matmul::eval_gpu(
     omarchy::unsupported(tag + " int8 word alignment", out);
   }
   const bool fused = swiglu();
+  // wscale [N] (per channel) or [N, K / group] (per group); the shader flag
+  // picks the indexing and epilogue form (bit2, alongside bit0 swiglu and
+  // bit1 f32coop raw totals).
+  const bool ws_group = wsd.ndim() == 2;
   const uint32_t k_dim = checked_u32(static_cast<uint64_t>(xd.shape(-1)), tag, out);
   const uint32_t rows = checked_u32(static_cast<uint64_t>(xd.size()) / k_dim, tag, out);
   const uint32_t n =
@@ -23174,7 +23181,7 @@ void Int8Matmul::eval_gpu(
   params.matrix_m = rows;
   params.matrix_n = n;
   params.matrix_k = k_dim;
-  params.flags = fused ? 1u : 0u;
+  params.flags = (fused ? 1u : 0u) | (ws_group ? 4u : 0u);
   params.shape[0] = checked_item_offset(xsd, xsd.size(), tag, out);
   params.shape[1] = checked_item_offset(wsd, wsd.size(), tag, out);
   params.shape[2] = checked_item_offset(bd, bd.size(), tag, out);
@@ -23371,7 +23378,7 @@ void Int8Matmul::eval_gpu(
         // Raw f32 totals into the half's temp: no WS/B, no bf16 store.
         coop_params.count = checked_u32(
             static_cast<uint64_t>(rows) * n, tag, out);
-        coop_params.flags = 2u;
+        coop_params.flags = ws_group ? 6u : 2u;
         coop_params.output_offset = 0u;
         if (half == 1u) {
           const uint64_t value_base =
@@ -23380,6 +23387,17 @@ void Int8Matmul::eval_gpu(
             omarchy::unsupported(tag + " value-half weight offset", out);
           }
           coop_params.rhs_offset = static_cast<uint32_t>(value_base);
+          if (ws_group) {
+            // The flush folds WS per group inside the kernel: point the
+            // value pass at the value-half WS rows, n rows of K / group.
+            const uint64_t ws_value =
+                params.shape[1] + static_cast<uint64_t>(n) *
+                    (params.matrix_k / params.reduce_size);
+            if (ws_value > 0xffffffffu) {
+              omarchy::unsupported(tag + " value-half wscale offset", out);
+            }
+            coop_params.shape[1] = static_cast<uint32_t>(ws_value);
+          }
         }
       }
       array& half_out =
@@ -23403,6 +23421,8 @@ void Int8Matmul::eval_gpu(
       epi_params.output_offset = params.output_offset;
       epi_params.shape[1] = params.shape[1];
       epi_params.shape[2] = params.shape[2];
+      // bit0: WS already folded per group by the coop passes.
+      epi_params.flags = ws_group ? 1u : 0u;
       std::array<omarchy::ComputeBinding, 5> epi_bindings{
           binding(*gt_temp), binding(*vt_temp), binding(wsd), binding(bd),
           binding(out)};
@@ -23501,7 +23521,30 @@ void QuantizeInt8Act::eval_gpu(
     params.matrix_m = rows;
     params.matrix_n = blocks_per_row;
     params.matrix_k = k_dim;
-    params.flags = hadamard_signs() ? 1u : 0u;
+    // inputs[1] is an explicit float32 sign vector [K]; the built-in
+    // SplitMix32 path keeps inputs[1] absent. The RHT shader statically
+    // declares binding 3, so unused paths still bind a placeholder.
+    std::optional<array> signs_temp;
+    std::optional<array> placeholder;
+    const array* signs_ptr = nullptr;
+    if (inputs.size() > 1) {
+      signs_ptr = &ensure_dense(
+          inputs.at(1), inputs.at(1).flags().row_contiguous, signs_temp, encoder, s);
+      if (signs_ptr->size() != static_cast<size_t>(k_dim) ||
+          signs_ptr->dtype() != float32) {
+        throw std::invalid_argument(
+            tag + " expects float32 signs of length K.");
+      }
+      params.rhs_offset =
+          checked_item_offset(*signs_ptr, signs_ptr->size(), tag, out_q);
+      params.flags = 2u;
+    } else {
+      placeholder.emplace(0.0f, float32);
+      placeholder->set_data(allocate_omarchy(placeholder->nbytes()));
+      encoder.add_temporary(*placeholder);
+      params.rhs_offset = 0;
+    }
+    params.flags |= hadamard_signs() ? 1u : 0u;
     params.alpha = 1.0f / std::sqrt(static_cast<float>(blk));
     omarchy::ComputeKernel kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtF32Op;
     if (xd.dtype() == float16) {
@@ -23509,9 +23552,14 @@ void QuantizeInt8Act::eval_gpu(
     } else if (xd.dtype() == bfloat16) {
       kernel = omarchy::ComputeKernel::QuantizeInt8ActRhtBF16Op;
     }
+    std::array<omarchy::ComputeBinding, 4> rht_bindings{
+        binding(xd),
+        binding(out_q),
+        binding(out_scale),
+        signs_ptr ? binding(*signs_ptr) : binding(*placeholder)};
     encoder.dispatch_compute(
         kernel,
-        bindings,
+        rht_bindings,
         params,
         std::min(total_blocks, omarchy::kMaxComputeGroupCountX),
         1u,
@@ -23600,6 +23648,9 @@ void GatherInt8Matmul::eval_gpu(
   params.shape[1] = checked_item_offset(wsd, wsd.size(), tag, out);
   params.shape[2] = checked_item_offset(idxd, idxd.size(), tag, out);
   params.shape[3] = expert_w_words;
+  // wscale [E, N] (per channel) or [E, N, K / group] (per group); bit0
+  // selects the per-expert WS stride (N vs N * groups) and the flush form.
+  params.flags = wsd.ndim() == 3 ? 1u : 0u;
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(xd), binding(xsd), binding(wd), binding(wsd), binding(idxd),
@@ -27368,6 +27419,20 @@ void ScaledDotProductAttention::eval_gpu(
       return std::nullopt;
     }
     const array& g = plan->gate_src;
+    // The planner admits a Slice gate whose input runs before this sdpa,
+    // wherever the view sits (fused_chain.cpp). A slice records no
+    // dispatch, so materialize a pending one here.
+    if (g.data_shared_ptr() == nullptr &&
+        g.status() == array::Status::unscheduled && g.has_primitive() &&
+        typeid(g.primitive()) == typeid(Slice) && g.inputs().size() == 1 &&
+        g.primitive().stream() == s &&
+        g.inputs()[0].data_shared_ptr() != nullptr &&
+        omarchy::input_ready(g.inputs()[0], s)) {
+      array view = g;
+      std::vector<array> outputs{view};
+      view.primitive().eval_gpu(view.inputs(), outputs);
+      view.set_status(array::Status::evaluated);
+    }
     if (g.dtype() != bfloat16 || g.data_shared_ptr() == nullptr ||
         g.status() == array::Status::unscheduled ||
         (g.event().valid() && !g.event().is_signaled() &&
