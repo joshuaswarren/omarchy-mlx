@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
 new file mode 100644
-index 00000000..3dfdf29
+index 00000000..85ed15d
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,1125 @@
+@@ -0,0 +1,1127 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -899,10 +899,12 @@ index 00000000..3dfdf29
 +    draft_min_p: float | None = None,
 +    num_draft_tokens: int | None = None,
 +    **kwargs,
-+) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
++) -> Generator[Tuple[int, mx.array, bool], None, None]:
 +    """Draft + verify generator for an Inkling2 model with an MTP head.
 +
-+    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``.
++    Yields ``(token, logprobs, from_draft)`` like ``speculative_generate_step``,
++    the token as a Python int: indexing a yielded array would put an eval
++    behind the plain step already in flight and serialize plain decode.
 +    With a greedy sampler the emitted tokens are identical to ``generate_step``'s
 +    for the same arguments: the prompt is prefilled the way ``generate_step``
 +    prefills it, and a verify round has at most ``MAX_VERIFY_ROWS`` rows. When a
@@ -1013,7 +1015,7 @@ index 00000000..3dfdf29
 +            anchor = int(anchor_arr.item()) if hasattr(anchor_arr, "item") else int(anchor_arr)
 +        mtp.stage_f_rnn(taps[-1])
 +        anchor_pos = int(y.size)
-+        yield mx.array([anchor], mx.uint32), logprobs, False
++        yield anchor, logprobs, False
 +
 +        ntoks = 1
 +        # Early first-batch flush around synchronous MTP verify rounds so the
@@ -1044,7 +1046,7 @@ index 00000000..3dfdf29
 +                        if i == 0:
 +                            t_plain = time.perf_counter()
 +                        fed.append(tp)
-+                        yield mx.array([anchor], mx.uint32), lp, False
++                        yield anchor, lp, False
 +                        ntoks += 1
 +                        if nxt is not None:
 +                            tok, lp, tp = nxt
@@ -1083,13 +1085,13 @@ index 00000000..3dfdf29
 +                drafts = draft_arr.tolist()
 +                n = 0
 +                while n < num_draft and toks[n] == drafts[n]:
-+                    yield mx.array([toks[n]], mx.uint32), logprobs[n], True
++                    yield toks[n], logprobs[n], True
 +                    ntoks += 1
 +                    n += 1
 +                    if ntoks >= max_tokens:
 +                        break
 +                if ntoks < max_tokens:
-+                    yield mx.array([toks[n]], mx.uint32), logprobs[n], False
++                    yield toks[n], logprobs[n], False
 +                    ntoks += 1
 +                keep = n + 1
 +                if draft_len is not None:
