@@ -1,0 +1,65 @@
+039ff6c0a8a6d5c8b0177560c6a08c3ca19a388c7a48d71d6b47fd69763141d9  decode_steady.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+venv: "verified":"match","dist_version":"0.32.4.dev202612091440+ffc7a50",
+== arm default load 1.39 1.87 4.24
+chat | A | 21.114 | 1.0000 | True
+code | A | 21.159 | 1.0000 | True
+eng | A | 21.167 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=40000 load 1.56 1.88 4.16
+chat | A | 21.240 | 1.0000 | True
+code | A | 21.291 | 1.0000 | True
+eng | A | 21.289 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=80000 load 1.77 1.90 4.10
+chat | A | 20.961 | 1.0000 | True
+code | A | 20.980 | 1.0000 | True
+eng | A | 20.986 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=120000 load 1.77 1.91 4.03
+chat | A | 20.911 | 1.0000 | True
+code | A | 20.939 | 1.0000 | True
+eng | A | 20.925 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=0 load 1.66 1.88 3.95
+chat | A | 20.733 | 1.0000 | True
+code | A | 20.714 | 1.0000 | True
+eng | A | 20.749 | 1.0000 | True
+decode exit 0
+== arm WAVE_SCHED=0 load 1.34 1.77 3.83
+chat | A | 21.548 | 1.0000 | True
+code | A | 21.576 | 1.0000 | True
+eng | A | 21.503 | 1.0000 | True
+decode exit 0
+== arm WAVE_SCHED=0 load 2.01 1.89 3.81
+chat | A | 21.531 | 1.0000 | True
+code | A | 21.547 | 1.0000 | True
+eng | A | 21.581 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=0 load 1.61 1.80 3.72
+chat | A | 20.761 | 1.0000 | True
+code | A | 20.727 | 1.0000 | True
+eng | A | 20.764 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=120000 load 1.67 1.79 3.64
+chat | A | 20.903 | 1.0000 | True
+code | A | 20.938 | 1.0000 | True
+eng | A | 20.957 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=80000 load 1.20 1.67 3.54
+chat | A | 20.905 | 1.0000 | True
+code | A | 20.916 | 1.0000 | True
+eng | A | 20.896 | 1.0000 | True
+decode exit 0
+== arm BATCH_WORK=40000 load 1.45 1.68 3.48
+chat | A | 21.292 | 1.0000 | True
+code | A | 21.301 | 1.0000 | True
+eng | A | 21.321 | 1.0000 | True
+decode exit 0
+== arm default load 1.74 1.73 3.44
+chat | A | 21.154 | 1.0000 | True
+code | A | 21.122 | 1.0000 | True
+eng | A | 21.150 | 1.0000 | True
+decode exit 0
+== done load 1.41 1.65 3.37
