@@ -13102,7 +13102,7 @@ bool dispatch_inkling_mg_batch(
     if (x.data_shared_ptr() != nullptr) {
       return true;
     }
-    std::vector<array> order;
+    std::vector<array> order, deferred;
     {
       std::unordered_set<uintptr_t> seen;
       std::vector<std::pair<array, size_t>> stack;
@@ -13122,11 +13122,12 @@ bool dispatch_inkling_mg_batch(
           stack.emplace_back(std::move(in), 0);
           continue;
         }
-        if (cur.has_primitive() && !skip_claimed(cur.id())) {
+        if (cur.has_primitive()) {
           if (cur.primitive().stream() != stream) {
             return false;
           }
-          order.push_back(std::move(cur));
+          (skip_claimed(cur.id()) ? deferred : order)
+              .push_back(std::move(cur));
         }
         stack.pop_back();
       }
@@ -13134,8 +13135,13 @@ bool dispatch_inkling_mg_batch(
     // A skip-claimed ancestor only gains data when its owner fold
     // fires, and the owner member may sit later in order; run the
     // loop to a fixpoint so dead nodes retry once their owners land.
+    // When the owner declined at eval the fixpoint leaves dead
+    // members behind, so the deferred nodes get a second fixpoint of
+    // ordinary evaluation — the same fallback the folds' own replays
+    // use for their claimed sets — before the settle gives up.
     std::vector<array> todo = order;
-    for (int pass = 0; !todo.empty() && pass < 8; ++pass) {
+    for (int round = 0; round < 2; ++round) {
+      for (int pass = 0; !todo.empty() && pass < 8; ++pass) {
       std::vector<array> pending;
       pending.reserve(todo.size());
       for (auto& n : todo) {
@@ -13221,6 +13227,17 @@ bool dispatch_inkling_mg_batch(
         }
       }
       todo = std::move(pending);
+      }
+      if (round == 0 && !deferred.empty() &&
+          std::any_of(todo.begin(), todo.end(), [](const array& n) {
+            return n.data_shared_ptr() == nullptr;
+          })) {
+        for (auto& d : deferred) {
+          todo.push_back(d);
+        }
+        continue;
+      }
+      break;
     }
     if (std::any_of(todo.begin(), todo.end(), [](const array& n) {
           return n.data_shared_ptr() == nullptr;
