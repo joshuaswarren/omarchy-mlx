@@ -42,11 +42,13 @@ int main(int argc, char** argv) {
   gen.reserve(n);
   double wall = 0.0, host = 0.0;
   int32_t next = -1;
+  int32_t pos = (int32_t)ids.size();
   for (int i = 0; i < n; i++) {
     auto a = clk::now();
     if (next >= 0) {
       mx::Args args;
       args.push_back(mx::array(next, mx::int32));
+      args.push_back(mx::array(pos++, mx::int32));
       args.insert(args.end(), state.begin(), state.end());
       auto o = step(args);
       logits = o.at(0);

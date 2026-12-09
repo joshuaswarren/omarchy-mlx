@@ -16,6 +16,7 @@ struct mlx_step {
   std::vector<mx::array> state;  // recurrent state arrays, updated per token
   std::optional<mx::array> logits;
   int32_t next = -1;
+  int32_t pos = 0;
   bool seeded = false;
 };
 
@@ -28,6 +29,7 @@ mlx_step_t* mlx_step_open(const char* prefill_path, const char* step_path,
     auto* s = new mlx_step;
     auto prefill = mx::import_function(prefill_path);
     s->step.emplace(mx::import_function(step_path));
+    s->pos = (int32_t)ids.size();
     auto out = prefill({mx::array(ids.data(), {1, (int)ids.size()}, mx::int32)});
     s->logits.emplace(out.at(0));
     s->state.assign(out.begin() + 1, out.end());
@@ -52,8 +54,10 @@ int mlx_step_token(mlx_step_t* s, int32_t* next_id) {
     if (s->next >= 0) {
       mx::Args args;
       args.push_back(mx::array(s->next, mx::int32));
+      args.push_back(mx::array(s->pos, mx::int32));
       args.insert(args.end(), s->state.begin(), s->state.end());
       auto outs = (*s->step)(args);
+      s->pos++;
       s->logits.emplace(outs.at(0));
       s->state.assign(outs.begin() + 1, outs.end());
     }

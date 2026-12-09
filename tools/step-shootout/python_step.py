@@ -6,7 +6,10 @@ linear-attention conv+recurrent state + full-attention KV every 4th layer).
 
 Graphs (shapeless => KV growth replays):
   prefill(ids[1,L]) -> (logits_last, *state)   fresh cache; self-contained
-  step(tok, *state) -> (logits, *state)        recurrent threading
+  step(tok, pos, *state) -> (logits, *state)   recurrent threading; pos is
+                                             the token position as an array
+                                             input (stock KVCache.offset is
+                                             a python int and would bake in)
 
 Modes:
   smoke-export <out.mlxfn>
@@ -30,6 +33,97 @@ def _assign(cache, st):
         n = len(c.state)
         c.state = list(st[i:i + n])
         i += n
+
+
+class _StepKV:
+    """KVCache-shaped wrapper whose offset is a graph input and whose
+    keys/values grow by concatenate, so the exported step graph bakes no
+    positions or slice bounds."""
+
+    def __init__(self, pos):
+        self._pos = pos
+        self.keys = None
+        self.values = None
+
+    @property
+    def offset(self):
+        return self._pos
+
+    @property
+    def lengths(self):
+        return None
+
+    @property
+    def meta_state(self):
+        return ()
+
+    def make_mask(self, N, **kw):
+        return None
+
+    def is_trimmable(self):
+        return False
+
+    def advance(self, n):
+        pass
+
+    def update_and_fetch(self, keys, values):
+        if self.keys is None:
+            self.keys, self.values = keys, values
+        else:
+            self.keys = mx.concatenate([self.keys, keys], axis=2)
+            self.values = mx.concatenate([self.values, values], axis=2)
+        return self.keys, self.values
+
+    @property
+    def state(self):
+        return [self.keys, self.values]
+
+    @state.setter
+    def state(self, v):
+        self.keys, self.values = v
+
+    @state.deleter
+    def state(self):
+        self.keys = self.values = None
+
+
+class _StepArrays:
+    """ArraysCache-shaped wrapper; state arrays thread through the graph."""
+
+    def __init__(self, n):
+        self._s = [None] * n
+
+    def __getitem__(self, i):
+        return self._s[i]
+
+    def __setitem__(self, i, v):
+        self._s[i] = v
+
+    @property
+    def state(self):
+        return self._s
+
+    @state.setter
+    def state(self, v):
+        self._s = list(v)
+
+    @state.deleter
+    def state(self):
+        self._s = [None] * len(self._s)
+
+    @property
+    def lengths(self):
+        return None
+
+    @property
+    def offset(self):
+        return 0
+
+    def advance(self, n):
+        pass
+
+    def make_mask(self, N, **kw):
+        return None
 
 
 def _load(model_dir):
@@ -92,14 +186,27 @@ def export(model_dir, prefill_path, step_path, ids_out=None):
     l0 = model(mx.array(prompt)[None], cache=cache_s)
     mx.eval(l0, *_flat(cache_s))
     seeded = _flat(cache_s)
+    proto = cache_s
+    from mlx_lm.models.cache import KVCache
 
-    def step(t, *st):
-        _assign(cache_s, st)
-        logits = model(mx.array([[t]]), cache=cache_s)
-        return [logits[0, -1]] + _flat(cache_s)
+    def step(t, pos, *st):
+        caches = []
+        it = iter(st)
+        for c in proto:
+            if isinstance(c, KVCache):
+                nc = _StepKV(pos)
+                nc.keys, nc.values = next(it), next(it)
+            else:
+                nc = _StepArrays(len(c.state))
+                nc.state = [next(it) for _ in nc.state]
+            caches.append(nc)
+        logits = model(t.reshape(1, 1), cache=caches)
+        return [logits[0, -1]] + _flat(caches)
 
     mx.export_function(step_path, step,
-                       (mx.array(0, mx.int32), *seeded), shapeless=True)
+                       (mx.array(0, mx.int32),
+                        mx.array(len(prompt), mx.int32), *seeded),
+                       shapeless=True)
     print(f"exported prefill={prefill_path} step={step_path} "
           f"state_arrays={len(seeded)}", file=sys.stderr)
 
@@ -138,11 +245,14 @@ def verify(prefill_path, step_path, ids_file, n):
     state = list(out[1:])
     ids = []
     nxt = -1
+    pos = len(prompt)
     for i in range(n):
         if nxt >= 0:
-            o = st_fn(mx.array(nxt, mx.int32), *state)
+            o = st_fn(mx.array(nxt, mx.int32), mx.array(pos, mx.int32),
+                      *state)
             logits = o[0]
             state = list(o[1:])
+            pos += 1
         nxt = mx.argmax(logits, -1).item()
         ids.append(nxt)
     print(" ".join(map(str, ids)))
