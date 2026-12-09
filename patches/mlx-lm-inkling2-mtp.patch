@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/mtp.py b/mlx_lm/models/inkling2/mtp.py
 new file mode 100644
-index 00000000..4d592d5
+index 00000000..19bd1cb
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1015 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -18,6 +18,7 @@ index 00000000..4d592d5
 +
 +from __future__ import annotations
 +
++import importlib
 +import json
 +import math
 +import os
@@ -894,7 +895,9 @@ index 00000000..4d592d5
 +        # first logits carry plain decode's bits. Taps of every committed
 +        # position go into the draft context KV ring (kept to the sliding
 +        # window).
-+        from mlx_lm import generate
++        # mlx_lm/__init__.py rebinds mlx_lm.generate to the generate function; the
++        # chunk-size helpers live on the module.
++        generate = importlib.import_module("mlx_lm.generate")
 +
 +        auto = reserved = False
 +        if hasattr(generate, "_omarchy_prefill_step"):

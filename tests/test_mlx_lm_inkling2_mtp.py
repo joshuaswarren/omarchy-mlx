@@ -120,6 +120,33 @@ def test_mtp_generate_identical_to_greedy():
     assert toks == greedy
 
 
+def test_mtp_prefill_splits_the_prompt_where_generate_step_does(monkeypatch):
+    """With an automatic chunk size, MTP prefill takes generate_step's chunk schedule, so both caches carry the
+    same bits; the CPU backend picks 2048 either way, so the test forces a small automatic chunk."""
+    import importlib
+
+    from mlx_lm.models.inkling2.mtp import mtp_generate_step
+
+    gen = importlib.import_module("mlx_lm.generate")
+    monkeypatch.setattr(gen, "_omarchy_prefill_step", lambda requested, context, headroom: requested or 3)
+    model, args = _micro_model()
+    _attach_micro_mtp(model, args)
+    rows = []
+    forward = type(model).__call__
+
+    def counted(self, inputs, *a, **k):
+        rows.append(int(inputs.shape[1]))
+        return forward(self, inputs, *a, **k)
+
+    monkeypatch.setattr(type(model), "__call__", counted)
+    prompt = mx.array(PROMPT, dtype=mx.uint32)
+    next(gen.generate_step(prompt, model, max_tokens=1))
+    plain = [n for n in rows if n > 1]
+    rows.clear()
+    next(mtp_generate_step(prompt, model, max_tokens=1))
+    assert [n for n in rows if n > 1] == plain == [3, 3]
+
+
 def test_mtp_oracle_draft_accept_path():
     model, args = _micro_model()
     mtp = _attach_micro_mtp(model, args)
