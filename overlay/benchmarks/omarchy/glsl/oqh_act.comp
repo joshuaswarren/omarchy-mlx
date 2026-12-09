@@ -1,0 +1,70 @@
+// HINT8-oQh activation rotation (oqh_act MODE 3): sign-multiply by the
+// shared per-column sign vector, signed block Walsh-Hadamard transform,
+// rsqrt(BLK) scale. Matches oqh.metal's oqh_act<T, BLK, 3, false> exactly:
+// one thread handles 4 consecutive elements (radix-4 butterfly in-registers,
+// shuffle-xor stages at distances 4..64, one shared-mem stage at 128 for
+// BLK=256).
+//
+// One workgroup rotates one BLK block; specialization constant 0 sets
+// local_size_x = BLK/4 (32 for BLK=128, 64 for BLK=256). Requires a 32-lane
+// subgroup.
+//
+// Layout: a [rows*L] f32 in, sg [L] f32 signs indexed by column, out
+// [rows*L] f32. Push constants: L, BLK.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer SG { float sg[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform PC { uint L; uint BLK; } pc;
+
+shared float sh[256];
+
+void bfly4(inout float v[4]) {
+  float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+  v[0] = a0 + a2;
+  v[1] = a1 + a3;
+  v[2] = a0 - a2;
+  v[3] = a1 - a3;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint tg = gl_WorkGroupID.x;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint BLK = pc.BLK;
+
+  const uint base = tg * BLK + tid * 4;
+  const uint col = (tg % (pc.L / BLK)) * BLK + tid * 4;
+
+  float v[4];
+  for (int j = 0; j < 4; ++j) v[j] = a[base + j] * sg[col + j];
+
+  bfly4(v);
+  for (uint s = 1; s < 32 && s * 4 < BLK; s <<= 1) {
+    bool up = (lane & s) != 0;
+    for (int j = 0; j < 4; ++j) {
+      float p = subgroupShuffleXor(v[j], s);
+      v[j] = up ? (p - v[j]) : (v[j] + p);
+    }
+  }
+  if (BLK == 256) {
+    for (int j = 0; j < 4; ++j) sh[tid * 4 + j] = v[j];
+    barrier();
+    for (int j = 0; j < 4; ++j) {
+      uint e = tid * 4 + j;
+      float p = sh[e ^ 128u];
+      v[j] = (e & 128u) != 0 ? (p - v[j]) : (v[j] + p);
+    }
+  }
+  // metal::precise::rsqrt(BLK): BLK=256 is exact (1/16); BLK=128 uses the
+  // correctly rounded constant (verified bit-exact on the decode path).
+  const float scale = (BLK == 256) ? 0.0625f : 0.08838834764831845f;
+  for (int j = 0; j < 4; ++j) outv[base + j] = v[j] * scale;
+}
