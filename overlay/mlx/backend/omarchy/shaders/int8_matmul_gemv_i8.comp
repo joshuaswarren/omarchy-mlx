@@ -1,0 +1,136 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Streaming int8 GEMV variant of fast::Int8Matmul for matrix_m == 1
+// (shaders/int8_matmul_gemv_i8.comp). Default route for rows==1 on the
+// parts it was measured on (device.h int8_gemv_i8_default_part);
+// MLX_OMARCHY_INT8_GEMV_I8=0 switches off, and
+// MLX_OMARCHY_INT8_COOP_I8=1/2 picks a coopmat arm for A/B.
+//
+// The cooperative-matrix routes serialize on shared-stage barriers and the
+// per-group accumulator drain: at rows=1 the 16x16 tile spends all but one
+// row on padding, so v1 reaches only ~37 GB/s wall on B60 (~135 GB/s
+// kernel-marginal) against a ~288 GB/s streaming roofline. This kernel
+// drops tiles, barriers, cooperative matrices, and subgroup ops: one lane
+// per output column streams its W column once from the SSBO as uvec4
+// words - one independent sequential stream per lane, the same access
+// shape a memcpy kernel uses, so DRAM stays saturated. Measured
+// kernel-marginal on B60 (k-sweep, subtracting the ~0.3ms dispatch
+// floor): ~224 GB/s vs v1's ~135 GB/s. A subgroup-broadcast-X variant
+// and an ordered subgroup-cooperative variant both regressed (~190 and
+// ~26 GB/s); the plain per-lane loop is the fastest of the four.
+//
+// Per quantization group the lane accumulates the exact int32 dot of the
+// group-sized K chunk (|x*w| <= 16129 times at most `group` terms, far
+// under the int32 bound, so any per-lane summation order is exact) and
+// folds it into the f32 total as float(acc) * XS[0, g] in strictly
+// ascending group order - the same op sequence the tiled and coop
+// kernels emit per output element, so bf16-RNE stores are bit-identical.
+//
+// The SwiGLU and per-group-wscale payloads are not routed here (host
+// gate). Dispatch: ceil(n/256) workgroups on X, grid-strided over columns
+// so every output is written under any clamp. Host gate: matrix_m == 1,
+// reduce_size == 64, matrix_k % 64 == 0, subgroup size 32, and 16-byte
+// aligned lhs/rhs offsets (the uvec4 view).
+//
+// GL_EXT_shader_integer_dot_product is deliberately not used: ANV
+// advertises the feature bit but has no sdot lowering (see the note in
+// int8_matmul.comp), so bytes are unpacked with the same sign_byte idiom.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uvec4 vecs[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uvec4 vecs[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer InB {
+  float values[];
+} in_b;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+int sign_byte(uint word, uint lane) {
+  return (int((word >> (lane * 8u)) & 0xffu) << 24) >> 24;
+}
+
+void main() {
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint b_base = params.shape[2];
+
+  const uint x_vec0 = params.lhs_offset >> 4u;
+  const uint w_vec0 = params.rhs_offset >> 4u;
+  const uint kw = k_total >> 4u;   // uvec4 words per row / column
+
+  for (uint c = gl_GlobalInvocationID.x; c < n;
+       c += gl_NumWorkGroups.x * 256u) {
+    const uint w_col = w_vec0 + c * kw;
+    float t = 0.0f;
+    uint g = 0u;
+    for (uint k0 = 0u; k0 < k_total; k0 += 64u, ++g) {
+      const uint xw = x_vec0 + (k0 >> 4u);
+      const uint wb = w_col + (k0 >> 4u);
+      int acc = 0;
+      for (uint e = 0u; e < 4u; ++e) {
+        const uvec4 wv = in_w.vecs[wb + e];
+        const uvec4 xv = in_x.vecs[xw + e];
+        for (uint b = 0u; b < 4u; ++b) {
+          acc += sign_byte(wv.x, b) * sign_byte(xv.x, b);
+          acc += sign_byte(wv.y, b) * sign_byte(xv.y, b);
+          acc += sign_byte(wv.z, b) * sign_byte(xv.z, b);
+          acc += sign_byte(wv.w, b) * sign_byte(xv.w, b);
+        }
+      }
+      t += float(acc) * in_xs.values[xs_base + g];
+    }
+    out_bf16.values[params.output_offset + c] = bf16_store(
+        t * in_ws.values[ws_base + c] + in_b.values[b_base + c]);
+  }
+}

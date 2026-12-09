@@ -2486,6 +2486,20 @@ enum class ComputeKernel : uint16_t {
   ConvTranspose1dOlaF32,
   ConvTranspose1dOlaF16,
   ConvTranspose1dOlaBF16,
+  // v2 of the 8x16x32 SINT8 coop-mat route: same 64-lane 16x16 tile
+  // geometry as v1, but the accumulator drains through registers using
+  // ANV's measured fragment layout (lane owns column lane&15, rows
+  // ((lane>>4)&1)+2*e) instead of the shared-memory drain
+  // (shaders/int8_matmul_coop_i8_v2.comp). Opt-in via
+  // MLX_OMARCHY_INT8_COOP_I8=2; appended before Count so earlier ids
+  // do not move.
+  Int8MatmulCoopI8V2Op,
+  // Streaming GEMV route for matrix_m == 1: 256-lane workgroup, one lane
+  // per output column, uvec4 SSBO streams, no shared memory or barriers
+  // (shaders/int8_matmul_gemv_i8.comp). Opt-in via
+  // MLX_OMARCHY_INT8_COOP_I8=3; appended before Count so earlier ids do
+  // not move.
+  Int8MatmulGemvI8Op,
   Count,
 };
 
