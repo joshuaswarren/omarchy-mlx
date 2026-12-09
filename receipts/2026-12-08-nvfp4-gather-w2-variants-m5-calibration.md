@@ -19,6 +19,11 @@ Both are 0-ULP vs `GatherQmmFpWordBF16` by construction (identical per-row
 fma order; DUAL_H clamps tail loads in-bounds and skips slot-2 accum).
 Verified: pytest 3/3 (subprocess-env bit-exact across 7 shapes) and
 in-model token-digest equality across all W2 arms on both parts.
+Caveat: lanes8 and W2 produce **different chat-prompt tokens** on both
+parts (G13C arm A `5b7cd87b` vs W2 family `2b2603e9`; G17C forced
+LANES=8 `5b7cd87b` vs W2 `2138290c`; code/eng digests match). So the
+W2-on-G17C default is faster but **not output-neutral** vs lanes8 on
+the chat prompt — expected accumulation-order difference, not a bug.
 
 ## Decode medians (6 rounds × 3 prompts × 64 tok, ms/token)
 
@@ -46,8 +51,8 @@ iteration, shorter serial chain) blind.**
 ## G17C batch-work calibration (7 budgets × 3 rounds × 3 prompts)
 
 5000 → ~52.9 ms/tok (−14%, clearly harmful; splits every token into many
-short submits). 40000/80000/100000/150000/200000/uncapped → 46.4–47.0
-(all within ~1%, noise). **No knee: the row is not load-bearing on G17C
+short submits). 40000/80000/100000/150000/200000/uncapped → 46.37–47.10
+(1.6% spread, noise-level). **No knee: the row is not load-bearing on G17C
 at this dispatch size.** The current 100000 guess is fine; only a floor
 note (≥40000) is defensible — reflected in the encoder.h comment.
 
@@ -84,7 +89,7 @@ Provenance:
   0-ULP parity pytest 3/3.
 - **G17C (the M5 Max):** wheel `0.32.4.dev202612090042+7866bfd58`
   (same branch built natively on the M5 Max, commit `7866bfd58`),
-  system `asahi_icd.aarch64.json` (the packaged Honeykrisp ICD declined
+  system Mesa Vulkan ICD (the packaged Honeykrisp ICD declined
   the device and fell back). Suite: `decode_steady_multi` 6 rounds ×
   3 prompts × 64 tokens per arm; gqmm_bank 15 runs; batch-work sweep
   3 rounds × 3 prompts × 64 tokens at 7 budgets.

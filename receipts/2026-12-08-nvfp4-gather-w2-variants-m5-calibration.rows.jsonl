@@ -1,5 +1,5 @@
 {"part": "G13C", "machine": "16-inch M1 Max", "wheel_commit": "ed03e6ed9e", "mlx": "0.32.4.dev202612082328+ed03e6ed9e", "driver": "packaged Honeykrisp ICD (mesa honeykrisp), kernel 7.3.0-2-20261110.1", "kind": "meta"}
-{"part": "G17C", "machine": "M5 Max", "wheel_commit": "7866bfd58", "mlx": "0.32.4.dev202612090042+7866bfd58", "driver": "system asahi_icd.aarch64.json (packaged Honeykrisp ICD declined device)", "kind": "meta"}
+{"part": "G17C", "machine": "M5 Max", "wheel_commit": "7866bfd58", "mlx": "0.32.4.dev202612090042+7866bfd58", "driver": "system Mesa Vulkan ICD (packaged Honeykrisp ICD declined device)", "kind": "meta"}
 {"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 22.642, "digest": "2b2603e91e6a3f46"}
 {"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "code", "ms_per_token": 22.584, "digest": "0e200c619aa46e3f"}
 {"part": "G13C", "bench": "decode_steady_multi", "round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 22.612, "digest": "562158fd0c94d9c1"}
