@@ -8457,9 +8457,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       if (!is_op(&pre, typeid(fast::InklingMessageGatePreDown))) {
         continue;
       }
-      if (pre.inputs().size() != 3 || claimed.count(pre.id()) ||
-          pre.dtype() != bfloat16) {
-        ep_reject(pre, "pre-shape-or-claimed-or-dtype");
+      if (pre.inputs().size() != 3) {
+        ep_reject(pre, "pre-arity");
+        continue;
+      }
+      if (claimed.count(pre.id())) {
+        ep_reject(pre, "pre-claimed");
+        continue;
+      }
+      if (pre.dtype() != bfloat16) {
+        ep_reject(pre, "pre-dtype");
         continue;
       }
       const Device* ep_dev = stream_device(pre);
@@ -12755,7 +12762,11 @@ bool inkling_epilogue_enabled(const CapabilityReport& caps) {
   if (v != nullptr && *v != '\0') {
     return !(v[0] == '0' && v[1] == '\0');
   }
-  return true;
+  // Descoped: the single-workgroup dispatch serializes ~12 ops that
+  // parallel specialized kernels run faster — measured -21% decode on
+  // Inkling-2-Mini-4bit (jw16, 36.5 vs 46.2 tok/s n=32). Kept behind
+  // the env opt-in pending a multi-workgroup shader redesign.
+  return false;
 }
 
 bool sdpa_transpose_enabled(const CapabilityReport& caps) {
