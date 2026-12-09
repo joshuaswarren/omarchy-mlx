@@ -16985,7 +16985,7 @@ bool dispatch_quantized_gemv_group(
   const char* mm_env = omarchy::env_str("MLX_OMARCHY_QMM_MULTI_MEMBER");
   const bool member_want =
       (mm_env != nullptr && mm_env[0] != '\0') ? std::strcmp(mm_env, "0") != 0
-                                               : false;
+                                               : true;
   if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2 &&
       !swiglu_out && outgate == nullptr && !token_route &&
       (params.flags & 524288u) == 0u && !res_norm_active && member_want) {
@@ -16994,8 +16994,11 @@ bool dispatch_quantized_gemv_group(
     // body instead of four and the runtime `which` switch folds away.
     // Bit-identical: the live loop is the shared kernel's member body,
     // and the per-member grid covers exactly that member's columns.
-    // Opt-in (MLX_OMARCHY_QMM_MULTI_MEMBER) until the base R2S8W2 route
-    // has a matched A/B; wB4 2026-12-08 review finding.
+    // On by default; MLX_OMARCHY_QMM_MULTI_MEMBER=0 restores the shared
+    // four-body build. The M5 shaderdb capture showed the shared build
+    // spilling 161:159 at 239 gprs / 384 threads because the register
+    // allocator prices all four mutually-exclusive member bodies; the
+    // per-member builds keep one body live.
     uint32_t member_dispatched_mask = 0u;
     for (uint32_t m = 0u; m < 4u; ++m) {
       const uint32_t member_groups =
