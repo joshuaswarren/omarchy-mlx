@@ -36799,7 +36799,7 @@ void QuantizedSdpaDecode::eval_gpu(
   const bool split_q8_wanted =
       split_q8_env > 0 || (split_q8_env < 0 && k_len >= 1024) || q_len >= 2;
   const auto& q8_caps = encoder.device().capabilities();
-  if (split_q8_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
+  if (bits_ == 8 && split_q8_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
       k_len > 0 && k_len < 1048577 &&
       out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
       kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
@@ -36880,9 +36880,9 @@ void QuantizedSdpaDecode::eval_gpu(
     return;
   }
 
-  // SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128 strictly supports q_len == 1;
-  // fail closed rather than leaving rows 1..q_len-1 uninitialized if a
-  // multi-row call somehow misses the Split-K admission gate above.
+  // The single-dispatch online kernels strictly support q_len == 1; fail
+  // closed rather than leaving rows 1..q_len-1 uninitialized if a multi-row
+  // call somehow misses the Split-K admission gate above.
   if (q_len != 1) {
     omarchy::unsupported(
         tag + " multi-row requires Split-K q8 capabilities", out);
@@ -36900,7 +36900,9 @@ void QuantizedSdpaDecode::eval_gpu(
       mask != nullptr ? binding(*mask) : binding(q),
       sinks != nullptr ? binding(*sinks) : binding(q)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128,
+      bits_ == 4
+          ? omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128
+          : omarchy::ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128,
       bindings,
       p,
       p.matrix_m);

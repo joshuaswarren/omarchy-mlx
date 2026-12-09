@@ -2704,6 +2704,10 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count to keep earlier profile IDs stable.
   InklingMessageGatePostNormR64Vec2Sg32BF16,
   InklingMessageGatePostNormBatch4R64Vec2Sg32BF16,
+  // Single-dispatch online-softmax affine-q4 KV decode SDPA (HD=128,
+  // SUBGROUPS=32, group_size 64) with optional additive bf16 mask and/or
+  // attention sinks (sdpa_decode_online_q4.comp). Appended before Count.
+  SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128,gle-dispatch affine-q4 KV online decode SDPA (KV-Q4-1))
   Count,
 };
 
