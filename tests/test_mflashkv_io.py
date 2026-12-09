@@ -68,12 +68,15 @@ class TestExpertReaderRing(unittest.TestCase):
         self.assertIsNotNone(self.reader._ring)
 
     def test_reads_match_file_bytes_chunked(self):
+        # Directly on the ring: read_slices routes a local file to preads by the per-file rule.
+        ring = self.reader._ring
+        assert ring is not None  # skipUnless guarantees it; narrows for type checkers
         wants = [
             (self.path, 0, mflashkv_io.CHUNK * 2 + 777),  # three chunks
             (self.path, 511, 4096),  # O_DIRECT alignment span
             (self.path, BIG // 2, BIG - BIG // 2 - 1),
         ]
-        got = self.reader.read_slices(wants)
+        got = [bytes(r.result()) for r in (ring.read(p, o, n) for p, o, n in wants)]
         for (p, off, n), b in zip(wants, got):
             self.assertEqual(b, self.data[off : off + n])
 
@@ -100,6 +103,46 @@ class TestExpertReaderRing(unittest.TestCase):
         self.assertTrue(len(ring._fds) == 1)
         (_, direct), = ring._fds.values()
         self.assertIsInstance(direct, bool)
+
+    def test_local_file_reads_go_through_pread(self):
+        """The merge bar allows no local-NVMe regression: a local file must use the pread threads even on a ring host."""
+        self.reader.read_slices([(self.path, 0, 4096)])
+        self.assertEqual(self.reader.ring_bytes, 0)
+        self.assertEqual(self.reader.pread_bytes, 4096)
+
+    def test_is_network_fs_classifies_local_tmp(self):
+        got = mflashkv_io.is_network_fs(self.path)
+        if got is not None:
+            self.assertFalse(got)
+
+
+class TestPerFileSelection(unittest.TestCase):
+    """Explicitly non-network paths take preads; a network-magic statfs would take the ring."""
+
+    def setUp(self):
+        import tempfile
+
+        self.tmp = tempfile.mkdtemp()
+        self.path, self.data = make_file(self.tmp)
+        self.reader = mflashkv_io.ExpertReader()
+
+    def tearDown(self):
+        self.reader.close()
+
+    def test_mixed_wants_stay_ordered_and_exact(self):
+        # In one call: the same file twice — both go through whichever mode statfs picks, order preserved.
+        wants = [(self.path, 0, 4096), (self.path, 4096, 4096), (self.path, 8192, 16)]
+        got = self.reader.read_slices(wants)
+        for (p, off, n), b in zip(wants, got):
+            self.assertEqual(b, self.data[off : off + n])
+
+    def test_use_ring_false_for_local(self):
+        got = mflashkv_io.is_network_fs(self.path)
+        if got is None:
+            self.skipTest("statfs unavailable")
+        self.assertFalse(got)
+        if self.reader._ring is not None:
+            self.assertFalse(self.reader._use_ring(self.path))
 
 
 if __name__ == "__main__":

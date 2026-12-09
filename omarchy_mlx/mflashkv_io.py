@@ -11,8 +11,9 @@ size (a stream-mode layer reads the same few expert part sizes again and again) 
 refuses is read the plain way.
 
 `available()` says whether the module's ring path can run (Linux with liburing's FFI library, 2.4 or newer).
-`ExpertReader` picks the ring when `available()` and falls back to parallel `os.pread` threads otherwise — the same
-shape as the previous stream reader, kept byte-compatible.
+`ExpertReader` picks the ring per file — ring reads only on network filesystems, where the matched bench measured
+them winning; local block devices keep parallel `os.pread` threads, so default-on never regresses a local read —
+and the pread threads are also the whole reader when `available()` is false.
 """
 import ctypes
 import ctypes.util
@@ -93,6 +94,24 @@ class Status:
     SUCCESS = "success"
     IO_ERROR = "io_error"
     NOT_COMPLETED = "not_completed"
+
+
+# Filesystem magics (linux/magic.h) whose reads the ring has been measured to win on: a network share's latency
+# hides the Python per-chunk cost that loses to plain preads on local NVMe (receipt README, matched ABBA bench).
+NETWORK_FS_MAGICS = {0x6969}  # NFS_SUPER_MAGIC
+_STATFS_BUF = ctypes.create_string_buffer(1024)
+
+
+def is_network_fs(path):
+    """True for a known network filesystem (NFS today), False for everything else, None if statfs is unavailable."""
+    statfs = getattr(ctypes.CDLL(None, use_errno=True), "statfs", None)
+    if statfs is None or platform.system() != "Linux":
+        return None
+    statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+    rc = statfs(os.fspath(path).encode(), _STATFS_BUF)
+    if rc != 0:
+        return None
+    return int.from_bytes(bytes(_STATFS_BUF.raw[0:8]), "little", signed=True) in NETWORK_FS_MAGICS
 
 
 class _Cqe(ctypes.Structure):
@@ -375,25 +394,41 @@ class ExpertReader:
         self._fallback = None
         if available() and not force_pread:
             self._ring = IoRing(chunk=chunk, direct=direct)
-        else:
+        if self._fallback is None:
             self._fallback = ThreadPoolExecutor(READERS)
         self.ring_bytes = 0
         self.pread_bytes = 0
 
+    def _use_ring(self, path):
+        """Ring reads only where they have been measured to win: a network share. Local block devices keep preads
+        (the matched bench measured -31% for the ring on local NVMe at expert-read size), so default-on never
+        regresses a local read."""
+        return self._ring is not None and is_network_fs(path) is True
+
     def read_slices(self, wants):
         """[(path, offset, size)] -> [bytes], in order. One method for both paths, so callers never branch."""
         if self._ring is not None:
-            reads = [self._ring.read(p, o, n) for p, o, n in wants]
-            out = [bytes(r.result()) for r in reads]
-            for r in reads:
-                r.release()
-            self.ring_bytes += sum(len(b) for b in out)
-            return out
+            ring_wants = [w for w in wants if self._use_ring(w[0])]
+            pread_wants = [w for w in wants if not self._use_ring(w[0])]
+            out = {}
+            if ring_wants:
+                reads = [self._ring.read(p, o, n) for p, o, n in ring_wants]
+                for w, r in zip(ring_wants, reads):
+                    out[w] = bytes(r.result())
+                    r.release()
+                self.ring_bytes += sum(len(b) for b in out.values())
+            if pread_wants:
+                for w, b in zip(pread_wants, self._pread_slices(pread_wants)):
+                    out[w] = b
+            return [out[w] for w in wants]
+        return self._pread_slices(wants)
+
+    def _pread_slices(self, wants):
         fds = {}
         for p, _, _ in wants:
             fds.setdefault(p, os.open(p, os.O_RDONLY))
         pool = self._fallback
-        assert pool is not None  # ring path taken otherwise
+        assert pool is not None
         out = list(pool.map(lambda w: os.pread(fds[w[0]], w[2], w[1]), wants))
         for (p, off, n), b in zip(wants, out):  # the ring path raises at EOF; the fallback must match
             if len(b) != n:

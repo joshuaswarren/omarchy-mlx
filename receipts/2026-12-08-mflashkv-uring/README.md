@@ -29,12 +29,11 @@ the same shape (many 5-17 MiB safetensors slice reads per step).
   fixed to match the ring path's contract.
 - Matched before/after bench (`scripts/mflashkv_read_bench.py`, same ABBA
   methodology as the cluster receipt; both arms through `read_slices()`), on
-  jw16 (16-inch M1 Max, Aurora):
-  - Production shard over NFS (`/mnt/ergo-weights/models/Amazon-FMR-Ergo/
-    model-00001-of-00065.safetensors`, 12.9 GB): MEDIAN pread x4 281 MB/s vs
+  the 16-inch M1 Max (Aurora Linux):
+  - The production Ergo shard on a network-filesystem share (12.9 GB): MEDIAN pread x4 281 MB/s vs
     uring pooled 291 MB/s (n=10 rounds each), +3.6%. O_DIRECT does not apply
     on NFS; the ring reads buffered there.
-  - Local NVMe (`~/models/Qwen3.8-27B-DFlash2/model.safetensors`, 3.8 GB):
+  - Local NVMe (a 3.8 GB release shard):
     MEDIAN pread x4 5966 MB/s vs uring pooled 4092 MB/s (n=12), -31% — the
     Python per-chunk submit + copy-out cost dominates at local-NVMe speed for
     this read size. NOT a win; recorded as-is. The cluster receipt's wins were
@@ -49,8 +48,17 @@ the same shape (many 5-17 MiB safetensors slice reads per step).
 - A full streamed Ergo decode before/after on the 16-inch (the shard path is
   NFS there; decode-rate comparison is CI/w7Z territory).
 
+## Per-file selection (wFQ review)
+
+`ExpertReader` picks the ring per file via statfs: reads on a network
+filesystem (NFS magic 0x6969 in the known set) take the ring — the arm the
+bench measured winning on the share — and local block devices keep preads, so
+default-on never regresses a local read. A 12/12 suite pass on the 16-inch
+(including "a local file must use the pread threads even on a ring host") and
+8-run/5-skipped on the no-liburing x86-64 host.
+
 ## Wiring smoke
 
 A minimal two-tensor safetensors fixture through the wired `ExpertStore.get_many`/
-`_read`: byte-exact on the pread path (x86-64 lab host, no liburing) and on the
-ring path (jw16), and ring vs force_pread produce identical bytes.
+`_read`: byte-exact on the pread path (an x86-64 host without liburing) and on the
+ring path (the 16-inch M1 Max), and ring vs force_pread produce identical bytes.
