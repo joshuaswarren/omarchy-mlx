@@ -77,13 +77,24 @@ add_custom_target(omarchy_spike_shaders DEPENDS ${OMARCHY_SPIKE_SHADER_OUTPUTS})
 
 # HINT8-oQh decode GEMV: bit-exact parity vs the float32 oracle + GPU timing.
 # Vulkan-only; the SPIR-V lands beside the binary.
+execute_process(
+  COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=12 HEAD
+  OUTPUT_VARIABLE OQH_BUILD_ID
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+  RESULT_VARIABLE OQH_GIT_RC)
+if(NOT OQH_GIT_RC EQUAL 0 OR OQH_BUILD_ID STREQUAL "")
+  set(OQH_BUILD_ID "unknown")
+endif()
+
 add_executable(oqh_decode_parity oqh_decode_parity.cpp)
 add_dependencies(oqh_decode_parity omarchy_spike_shaders)
 target_link_libraries(oqh_decode_parity PRIVATE Vulkan::Vulkan)
 target_compile_options(oqh_decode_parity PRIVATE -ffp-contract=off)
 target_compile_definitions(
   oqh_decode_parity
-  PRIVATE OQH_DECODE_SPIRV="${CMAKE_CURRENT_BINARY_DIR}/oqh_decode.spv")
+  PRIVATE OQH_DECODE_SPIRV="${CMAKE_CURRENT_BINARY_DIR}/oqh_decode.spv"
+          OQH_BUILD_ID="${OQH_BUILD_ID}")
 
 if(MLX_ROOT AND MLX_BUILD_DIR)
   find_library(
