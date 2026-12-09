@@ -2169,6 +2169,41 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
     }
   }
 
+  // 15b. The last-workgroup NormApply fold and the split + NormApply pair
+  // write the same bits on every output (post-attention and post-MLP,
+  // L = 1 and a 3-row verify).
+  if (convres_split && dev.compute().binding_limit() >= 9u) {
+    const int B = 1, C = 2304, K = 4;
+    const float inv_scale = 1.0f / std::sqrt(static_cast<float>(K + 1));
+    for (int L : {1, 3}) {
+      array st = make_arr({B, K - 1, C}, bfloat16);
+      array x = make_arr({B, L, C}, bfloat16);
+      array w = make_arr({C, K, 1}, bfloat16, 0.5f);
+      array br = make_arr({B, L, C}, bfloat16);
+      array res = make_arr({B, L, C}, float32);
+      auto run = [&](const char* fused, uint64_t want_dispatches) {
+        setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", fused, 1);
+        const uint64_t d0 = dispatches();
+        auto pa = fast::inkling_post_attn_conv_norm(st, x, w, br, inv_scale, 1e-6f, true, stream);
+        auto pm = fast::inkling_post_mlp_conv_res(st, x, w, res, inv_scale, 1e-6f, stream);
+        eval(pa);
+        eval(pm);
+        omarchy::get_command_encoder(stream).synchronize();
+        unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+        CHECK(dispatches() - d0 == want_dispatches);
+        pa.insert(pa.end(), pm.begin(), pm.end());
+        return pa;
+      };
+      auto folded = run("1", 2u);
+      auto pair = run("0", 4u);
+      for (size_t j = 0; j < folded.size(); ++j) {
+        CAPTURE(L);
+        CAPTURE(j);
+        CHECK(array_equal(folded[j], pair[j], stream).item<bool>());
+      }
+    }
+  }
+
   // 16. inkling_rel_logits_mask (L=1 full + rotating sliding + L=4 verify)
   {
     struct RlmCase { int L, Hq, Dr, R, q_start, key_end, rot_idx, S, win; bool rot; };

@@ -16,11 +16,7 @@ layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values
 layout(set = 0, binding = 3, std430) readonly buffer ResBuf { float values[]; } res_data;
 layout(set = 0, binding = 4, std430) writeonly buffer NextHBuf { uint16_t values[]; } nh_data;
 layout(set = 0, binding = 5, std430) writeonly buffer NewStateBuf { uint16_t values[]; } nst_data;
-#ifdef USE_LASTWG_APPLY
-layout(set = 0, binding = 6, std430) coherent buffer NextNormBuf { float values[]; } nn_data;
-#else
 layout(set = 0, binding = 6, std430) writeonly buffer NextNormBuf { float values[]; } nn_data;
-#endif
 #ifdef USE_SPLIT
 layout(set = 0, binding = 7, std430) coherent buffer PartBuf { float values[]; } part_data;
 #ifdef USE_LASTWG_APPLY
@@ -129,7 +125,9 @@ void main() {
     }
     nh_data.values[nh_b + c] = out_raw;
     float out_f = bf16_load(out_raw);
+#ifndef USE_LASTWG_APPLY
     nn_data.values[params.shape[1] + bl * C + c] = out_f;
+#endif
     sum_sq = fma(out_f, out_f, sum_sq);
   }
 #ifdef USE_SG32
@@ -151,8 +149,10 @@ void main() {
   }
 #ifdef USE_LASTWG_APPLY
   // Last finishing chunk for this (b, l) row folds the NormApply tail
-  // dispatch into this kernel: same ascending partial sum, same
-  // in-place elementwise multiply as InklingNormApplyF32 (0-ULP).
+  // dispatch into this kernel: same ascending partial sum and the same
+  // elementwise multiply as InklingNormApplyF32 (0-ULP). It recomputes the
+  // row from the read-only inputs, so only the partials and the ticket are
+  // shared between workgroups.
   memoryBarrierBuffer();
   barrier();
   if (tid == 0u) {
@@ -174,7 +174,8 @@ void main() {
   barrier();
   float inv = s_inv;
   for (uint c = tid; c < C; c += 256u) {
-    nn_data.values[params.shape[1] + bl * C + c] *= inv;
+    float out_f = bf16_load(compute_out_raw(b, l, L, Km1, K, C, c, x_b, r_b));
+    nn_data.values[params.shape[1] + bl * C + c] = out_f * inv;
   }
 #endif
 }
