@@ -319,16 +319,16 @@ TEST_CASE("conv_transpose1d single-gemm ola keeps strided inputs correct") {
   std::vector<float> wd(co * k * ci);
   for (auto& v : xd) v = dist(rng);
   for (auto& v : wd) v = 0.1f * dist(rng);
-  array x_buf(xd.begin(), Shape{L_buf, ci}, float32);
+  array x_buf(xd.begin(), Shape{1, L_buf, ci}, float32);
   array w(wd.begin(), Shape{co, k, ci}, float32);
   // Offsets keep the view non-row-contiguous for its own shape but readable
   // via checked_item_offset.
   for (int off : {4, 12}) {
-    array x_view = slice(x_buf, {off, 0}, {off + L, ci}, Stream(gpu));
+    array x_view = slice(x_buf, {0, off, 0}, {1, off + L, ci}, Stream(gpu));
     array got = conv_transpose1d(
         x_view, w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
         /*groups=*/1, Stream(gpu));
-    array x_dense = slice(x_buf, {off, 0}, {off + L, ci}, Stream(cpu));
+    array x_dense = slice(x_buf, {0, off, 0}, {1, off + L, ci}, Stream(cpu));
     array want = conv_transpose1d(
         x_dense, w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
         /*groups=*/1, Stream(cpu));
