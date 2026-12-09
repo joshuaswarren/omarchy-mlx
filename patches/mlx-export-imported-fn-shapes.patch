@@ -132,9 +132,9 @@
    }
 --- a/mlx/primitives.cpp
 +++ b/mlx/primitives.cpp
-@@ -3420,6 +3420,13 @@
+@@ -3419,6 +3419,14 @@
+       {ax}};
  }
- 
  
 +std::vector<Shape> Pad::output_shapes(const std::vector<array>& inputs) {
 +  auto out_shape = inputs[0].shape();
@@ -143,12 +143,13 @@
 +  }
 +  return {out_shape};
 +}
- 
++
  bool Pad::is_equivalent(const Primitive& other) const {
    const Pad& p_other = static_cast<const Pad&>(other);
-@@ -5069,6 +5076,28 @@
+   return (
+@@ -5066,6 +5074,29 @@
+   return {slice(tangents[0], start_indices_, end_indices_, strides_, stream())};
  }
- 
  
 +std::vector<Shape> Slice::output_shapes(const std::vector<array>& inputs) {
 +  // Same clamping as ops.cpp slice(): stored start/end are already
@@ -172,12 +173,13 @@
 +  }
 +  return {out_shape};
 +}
- 
++
  bool Slice::is_equivalent(const Primitive& other) const {
    const Slice& s_other = static_cast<const Slice&>(other);
-@@ -5593,6 +5622,17 @@
+   return (
+@@ -5588,6 +5619,18 @@
+   return split(tangents[0], indices_, axis_, stream());
  }
- 
  
 +std::vector<Shape> Split::output_shapes(const std::vector<array>& inputs) {
 +  // Same boundary-diff as ops.cpp split().
@@ -190,12 +192,13 @@
 +  shapes.back()[axis_] = shape[axis_] - indices_.back();
 +  return shapes;
 +}
- 
++
  bool Split::is_equivalent(const Primitive& other) const {
    const Split& s_other = static_cast<const Split&>(other);
-@@ -6319,6 +6359,19 @@
+   return axis_ == s_other.axis_ && indices_ == s_other.indices_;
+@@ -6312,6 +6355,20 @@
+   return name_.c_str();
  }
- 
  
 +std::vector<Shape> View::output_shapes(const std::vector<array>& inputs) {
 +  // Same rule as ops.cpp view(): only the last axis rescales by the
@@ -210,6 +213,7 @@
 +  }
 +  return {out_shape};
 +}
- 
++
  bool View::is_equivalent(const Primitive& other) const {
    const View& a_other = static_cast<const View&>(other);
+   return (dtype_ == a_other.dtype_);
