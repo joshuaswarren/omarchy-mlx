@@ -826,6 +826,14 @@
 #include "qmm_vec_mxfp8_batch6_bf16.h"
 #include "qmm_vec_mxfp8_batch7_bf16.h"
 #include "qmm_vec_mxfp8_batch8_bf16.h"
+#include "qmm_vec_nvfp4_batch1_bf16.h"
+#include "qmm_vec_nvfp4_batch2_bf16.h"
+#include "qmm_vec_nvfp4_batch3_bf16.h"
+#include "qmm_vec_nvfp4_batch4_bf16.h"
+#include "qmm_vec_nvfp4_batch5_bf16.h"
+#include "qmm_vec_nvfp4_batch6_bf16.h"
+#include "qmm_vec_nvfp4_batch7_bf16.h"
+#include "qmm_vec_nvfp4_batch8_bf16.h"
 #include "qmm_tile_fp_f32.h"
 #include "qmm_tile_fp_f16.h"
 #include "qmm_tile_fp_bf16.h"
@@ -1598,6 +1606,14 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecMxfp8Batch6BF16:
     case ComputeKernel::QmmVecMxfp8Batch7BF16:
     case ComputeKernel::QmmVecMxfp8Batch8BF16:
+    case ComputeKernel::QmmVecNvfp4Batch1BF16:
+    case ComputeKernel::QmmVecNvfp4Batch2BF16:
+    case ComputeKernel::QmmVecNvfp4Batch3BF16:
+    case ComputeKernel::QmmVecNvfp4Batch4BF16:
+    case ComputeKernel::QmmVecNvfp4Batch5BF16:
+    case ComputeKernel::QmmVecNvfp4Batch6BF16:
+    case ComputeKernel::QmmVecNvfp4Batch7BF16:
+    case ComputeKernel::QmmVecNvfp4Batch8BF16:
     case ComputeKernel::QmmVecQ2WordSubgroupF32:
     case ComputeKernel::QmmVecQ2WordSubgroupF16:
     case ComputeKernel::QmmVecQ2WordSubgroupBF16:
@@ -3718,6 +3734,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_mxfp8_batch7_bf16, qmm_vec_mxfp8_batch7_bf16_size};
     case ComputeKernel::QmmVecMxfp8Batch8BF16:
       return {qmm_vec_mxfp8_batch8_bf16, qmm_vec_mxfp8_batch8_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch1BF16:
+      return {qmm_vec_nvfp4_batch1_bf16, qmm_vec_nvfp4_batch1_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch2BF16:
+      return {qmm_vec_nvfp4_batch2_bf16, qmm_vec_nvfp4_batch2_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch3BF16:
+      return {qmm_vec_nvfp4_batch3_bf16, qmm_vec_nvfp4_batch3_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch4BF16:
+      return {qmm_vec_nvfp4_batch4_bf16, qmm_vec_nvfp4_batch4_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch5BF16:
+      return {qmm_vec_nvfp4_batch5_bf16, qmm_vec_nvfp4_batch5_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch6BF16:
+      return {qmm_vec_nvfp4_batch6_bf16, qmm_vec_nvfp4_batch6_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch7BF16:
+      return {qmm_vec_nvfp4_batch7_bf16, qmm_vec_nvfp4_batch7_bf16_size};
+    case ComputeKernel::QmmVecNvfp4Batch8BF16:
+      return {qmm_vec_nvfp4_batch8_bf16, qmm_vec_nvfp4_batch8_bf16_size};
     case ComputeKernel::QmmTileFpF32:
       return {qmm_tile_fp_f32, qmm_tile_fp_f32_size};
     case ComputeKernel::QmmTileFpF16:

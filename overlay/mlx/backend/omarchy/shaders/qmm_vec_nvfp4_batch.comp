@@ -1,0 +1,283 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Exact-row pre-unpacked batch-shared NVFP4 (4-bit e2m1, group-16 e4m3 scale)
+// bf16 decode GEMV for 1 <= BATCH_ROWS <= 8:
+//   x:      (B, K) bf16   (binding 0, uvec4 packed, 16-byte aligned, K % 16 == 0)
+//   w:      (N, K/8) u32  (binding 1, uvec2 packed, 8-byte aligned, transposed)
+//   scales: (N, K/16) u8  (binding 2, packed uint32 words, aux_offset = byte offset)
+//   out:    (B, N) bf16   (binding 3)
+//
+// Replaces scalar 1-nibble-per-iter QmmVecSubgroupFpBF16 at M == 1 and scalar
+// 16x16 QmmTileFpBF16 at 2 <= M <= 8 with a 256-lane (8 subgroups x 32 lanes,
+// 2 output columns/subgroup = 16 cols/WG) GEMV using the 256-entry e2m1
+// byte-pair LUT in workgroup memory (2 KiB, one write per lane + one barrier).
+// Each K-step streams one uvec2 weight pair (16 e2m1 nibbles = exactly one
+// group-16 e4m3 scale byte) per column ONCE and splits into two 8-element
+// half-steps (lo word then hi word), decoding 16 weight floats at a time and
+// reusing them across all BATCH_ROWS token rows with optional strided x via
+// params.in_strides[0]. Every row of BATCH_ROWS = 2..8 is 0-ULP bit-identical
+// to BATCH_ROWS = 1.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // bf16 element offset (multiple of 8)
+  uint rhs_offset;     // u32 word offset (even)
+  uint output_offset;  // bf16 element offset
+  uint aux_size;
+  uint aux_offset;     // scales byte offset
+  uint matrix_m;
+  uint matrix_n;       // N
+  uint matrix_k;       // K (multiple of 16)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];  // in_strides[0] = optional element row stride (0 = K)
+  uint out_strides[4];
+} params;
+
+shared vec2 s_fp4_lut[256];
+
+uint byte_at(uint word, uint lane) {
+  return (lane == 0u)
+      ? (word & 0xFFu)
+      : (lane == 1u)
+      ? ((word >> 8u) & 0xFFu)
+      : (lane == 2u)
+      ? ((word >> 16u) & 0xFFu)
+      : ((word >> 24u) & 0xFFu);
+}
+
+float fp8_decode(uint bits) {
+  float magnitude = unpackHalf2x16((bits & 127u) << 7u).x * 256.0;
+  return ((bits & 128u) != 0u) ? -magnitude : magnitude;
+}
+
+float fp4_decode(uint code) {
+  float magnitude = unpackHalf2x16((code & 7u) << 9u).x * 16384.0;
+  return ((code & 8u) != 0u) ? -magnitude : magnitude;
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if (isnan(v)) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+#define NVFP4_HALF_ROW(BT, XOFF, A0, A1) { \
+  uvec4 xv = input_x.values[x_vec_base + (BT) * x_row_vecs + (XOFF)]; \
+  float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+  precise float d0 = fma(x7, p3.y, fma(x6, p3.x, fma(x5, p2.y, \
+      fma(x4, p2.x, fma(x3, p1.y, fma(x2, p1.x, \
+      fma(x1, p0.y, x0 * p0.x))))))); \
+  precise float d1 = fma(x7, q3.y, fma(x6, q3.x, fma(x5, q2.y, \
+      fma(x4, q2.x, fma(x3, q1.y, fma(x2, q1.x, \
+      fma(x1, q0.y, x0 * q0.x))))))); \
+  (A0) += scale0 * d0; \
+  (A1) += scale1 * d1; \
+}
+
+#define NVFP4_BATCH_STORE(BT, A0, A1) { \
+  float t0_ = subgroupAdd(A0); \
+  float t1_ = subgroupAdd(A1); \
+  if (lane_in_slot == 0u && column < N) { \
+    output_data.values[params.output_offset + (BT) * N + column] = bf16_store(t0_); \
+  } \
+  if (lane_in_slot == 0u && column + 1u < N) { \
+    output_data.values[params.output_offset + (BT) * N + column + 1u] = bf16_store(t1_); \
+  } \
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  s_fp4_lut[tid] = vec2(fp4_decode(tid & 0xFu), fp4_decode(tid >> 4u));
+  barrier();
+
+  uint slot = tid >> 5u;
+  uint lane_in_slot = tid & 31u;
+  uint N = params.matrix_n;
+  uint K = params.matrix_k;
+  uint column = gl_WorkGroupID.x * 16u + slot * 2u;
+
+  uint steps_per_row = K >> 4u;   // 16 nibbles (1 uvec2 = 1 group-16 e4m3 scale) per step
+  uint x_vec_base = params.lhs_offset >> 3u;
+  uint x_row_vecs =
+      params.in_strides[0] != 0u ? (params.in_strides[0] >> 3u) : (K >> 3u);
+
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+#if BATCH_ROWS >= 2
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 3
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
+
+  if (column < N) {
+    uint r0 = column;
+    uint r1 = min(column + 1u, N - 1u);
+    uint w_off0 = (params.rhs_offset >> 1u) + r0 * steps_per_row;
+    uint w_off1 = (params.rhs_offset >> 1u) + r1 * steps_per_row;
+    uint s_off0 = params.aux_offset + r0 * steps_per_row;
+    uint s_off1 = params.aux_offset + r1 * steps_per_row;
+
+    for (uint wp = lane_in_slot; wp < steps_per_row; wp += 32u) {
+      uvec2 wv0 = input_w.values[w_off0 + wp];
+      uvec2 wv1 = input_w.values[w_off1 + wp];
+      uint sa0 = s_off0 + wp;
+      uint sa1 = s_off1 + wp;
+      float scale0 = fp8_decode(byte_at(scales.values[sa0 >> 2u], sa0 & 3u));
+      float scale1 = fp8_decode(byte_at(scales.values[sa1 >> 2u], sa1 & 3u));
+      uint x_off = wp << 1u;
+
+      // Half-step A: low uint32 word (elements 0..7)
+      {
+        vec2 p0 = s_fp4_lut[wv0.x & 0xFFu];
+        vec2 p1 = s_fp4_lut[(wv0.x >> 8u) & 0xFFu];
+        vec2 p2 = s_fp4_lut[(wv0.x >> 16u) & 0xFFu];
+        vec2 p3 = s_fp4_lut[wv0.x >> 24u];
+        vec2 q0 = s_fp4_lut[wv1.x & 0xFFu];
+        vec2 q1 = s_fp4_lut[(wv1.x >> 8u) & 0xFFu];
+        vec2 q2 = s_fp4_lut[(wv1.x >> 16u) & 0xFFu];
+        vec2 q3 = s_fp4_lut[wv1.x >> 24u];
+
+        NVFP4_HALF_ROW(0u, x_off, a0_0, a0_1)
+#if BATCH_ROWS >= 2
+        NVFP4_HALF_ROW(1u, x_off, a1_0, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+        NVFP4_HALF_ROW(2u, x_off, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+        NVFP4_HALF_ROW(3u, x_off, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+        NVFP4_HALF_ROW(4u, x_off, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+        NVFP4_HALF_ROW(5u, x_off, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+        NVFP4_HALF_ROW(6u, x_off, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+        NVFP4_HALF_ROW(7u, x_off, a7_0, a7_1)
+#endif
+      }
+
+      // Half-step B: high uint32 word (elements 8..15)
+      {
+        vec2 p0 = s_fp4_lut[wv0.y & 0xFFu];
+        vec2 p1 = s_fp4_lut[(wv0.y >> 8u) & 0xFFu];
+        vec2 p2 = s_fp4_lut[(wv0.y >> 16u) & 0xFFu];
+        vec2 p3 = s_fp4_lut[wv0.y >> 24u];
+        vec2 q0 = s_fp4_lut[wv1.y & 0xFFu];
+        vec2 q1 = s_fp4_lut[(wv1.y >> 8u) & 0xFFu];
+        vec2 q2 = s_fp4_lut[(wv1.y >> 16u) & 0xFFu];
+        vec2 q3 = s_fp4_lut[wv1.y >> 24u];
+
+        NVFP4_HALF_ROW(0u, x_off + 1u, a0_0, a0_1)
+#if BATCH_ROWS >= 2
+        NVFP4_HALF_ROW(1u, x_off + 1u, a1_0, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+        NVFP4_HALF_ROW(2u, x_off + 1u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+        NVFP4_HALF_ROW(3u, x_off + 1u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+        NVFP4_HALF_ROW(4u, x_off + 1u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+        NVFP4_HALF_ROW(5u, x_off + 1u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+        NVFP4_HALF_ROW(6u, x_off + 1u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+        NVFP4_HALF_ROW(7u, x_off + 1u, a7_0, a7_1)
+#endif
+      }
+    }
+  }
+
+  NVFP4_BATCH_STORE(0u, a0_0, a0_1)
+#if BATCH_ROWS >= 2
+  NVFP4_BATCH_STORE(1u, a1_0, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+  NVFP4_BATCH_STORE(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+  NVFP4_BATCH_STORE(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  NVFP4_BATCH_STORE(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  NVFP4_BATCH_STORE(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  NVFP4_BATCH_STORE(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  NVFP4_BATCH_STORE(7u, a7_0, a7_1)
+#endif
+}
