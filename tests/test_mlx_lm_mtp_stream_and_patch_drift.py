@@ -534,7 +534,7 @@ def run_runtime_nvfp4_mtp_check(require_runtime: bool = False) -> None:
         ("explicit(default_stream)", mx.default_stream(mx.default_device())),
     ):
         got = [
-            int(y[0].item())
+            y
             for y, _lp, _fd in mtp_mod.mtp_generate_step(
                 prompt, model, stream=stream_arg, max_tokens=10
             )

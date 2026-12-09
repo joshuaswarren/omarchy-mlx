@@ -717,34 +717,47 @@ def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
 
 
 def test_mtp_gate_decodes_plain_while_rounds_lose():
-    """With the gate on, plain steps are timed first; while a round's tokens per second lose to plain
-    decode the caller decodes plain, one round probes after each stretch, and the stretch doubles up to
-    its cap. Rounds that win keep drafting and restart the stretch at its minimum."""
+    """With the gate on, plain steps are timed first. The round after each plain stretch starts a run;
+    that round is untimed, and the run ends once MIN_RUN timed rounds lose to plain decode over the
+    window. The stretch doubles up to its cap after runs that end at once, and restarts at its minimum
+    after a run that lasted."""
     from mlx_lm.models.inkling2.mtp import _DraftLength
+
+    def losing_run(gate):
+        k = gate.choose(7)
+        assert k >= 1
+        gate.update(k, 0)
+        gate.time_round(k, 1e4, 1)  # the round that starts a run is not a sample: this outlier must not count
+        rounds = 0
+        while k := gate.choose(7):
+            gate.update(k, 0)
+            gate.time_round(k, 40.0 + 8.0 * k, 1)
+            rounds += 1
+        return rounds
 
     gate = _DraftLength(7)
     assert gate.choose(7) == 0
     assert gate.stretch() == 8
     gate.time_plain(20.0)
-    k = gate.choose(7)
-    assert k >= 1  # the probe drafts although the anchor line loses at the prior acceptance
+    assert losing_run(gate) == gate.MIN_RUN
     for want in (16, 32, 64, 64):
-        gate.update(k, 0)
-        gate.time_round(k, 45.0 + 8.0 * k)
-        assert gate.choose(7) == 0
         assert gate.stretch() == want
+        assert losing_run(gate) == gate.MIN_RUN
+    gate.stretch()
+    k = gate.choose(7)
+    for _ in range(40):
+        gate.update(k, k)
+        gate.time_round(k, 22.0 + 4.0 * k, k + 1)
         k = gate.choose(7)
         assert k >= 1
-    for _ in range(40):
-        if k == 0:
-            gate.stretch()
-            k = gate.choose(7)
-        gate.update(k, k)
-        gate.time_round(k, 22.0 + 4.0 * k)
-        k = gate.choose(7)
     assert k == 7
-    gate.p = [0.0] * 7
-    assert gate.choose(7) == 0
+    rounds = 0
+    while k:
+        gate.update(k, 0)
+        gate.time_round(k, 22.0 + 4.0 * k, 1)
+        k = gate.choose(7)
+        rounds += 1
+    assert rounds <= gate.WINDOW
     assert gate.stretch() == 8
 
 
