@@ -60,12 +60,27 @@ scenario = sys.argv[2]
 
 if scenario == "batch_order":
     wanted = [("fc1", e) for e in range(40)]
+    events = []
+    def seq_read(layer, fc, expert):
+        with lock:
+            events.append(("read", expert))
+        return np.full((4, 4), expert, np.uint32), np.zeros((4, 4), np.uint8)
+    store._read = seq_read
+    orig = core.array
+    def tracked_array(a):
+        events.append(("convert",))
+        return orig(a)
+    core.array = tracked_array  # stream.py looks mx.array up at call time
     out = store.get_many(3, wanted)
+    core.array = orig
     assert len(out) == 40, len(out)
     assert store.misses == 40 and store.hits == 0
-    assert state["max_in_flight"] <= READ_BATCH, state["max_in_flight"]
-    assert {c[2] for c in state["calls"]} == set(range(40))
-    assert all(isinstance(p, tuple) and len(p) == 2 for p in out)
+    # pairs come back in request order across batches (each pair's weight codes its expert)
+    assert [int(p[0][0, 0]) for p in out] == list(range(40))
+    # batch k+1's reads start only after batch k's 16 pairs (32 arrays) are converted
+    first_late_read = next(i for i, e in enumerate(events) if e[0] == "read" and e[1] >= READ_BATCH)
+    converts_before = sum(1 for e in events[:first_late_read] if e[0] == "convert")
+    assert converts_before == 2 * READ_BATCH, converts_before
 
 elif scenario == "hit_first":
     pair_bytes = (store._read(0, "fc1", 0)[0].nbytes + store._read(0, "fc1", 0)[1].nbytes)
