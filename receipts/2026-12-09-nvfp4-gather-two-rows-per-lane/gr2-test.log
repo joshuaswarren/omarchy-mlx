@@ -1,0 +1,25 @@
+e9ac37894aa063b31160df0e484c120e49dc4f8e9e3f0a43a276a96aee57cbeb  gqmm_arms.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+403441d1c53e5b6871b7cd5c512ee4beab91945536c115e5b8463a5b12f5e004  gr-wheels/mlx-0.32.4.dev202612092136+4bc7a92-py3-none-any.whl
+9e655a0ad54a67892268aee58fff52913950ca4c4478203a80327583bd06306f  gr-wheels/mlx_omarchy-0.32.4.dev202612092136+4bc7a92-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+venv-g: "verified":"match","dist_version":"0.32.4.dev202612092136+4bc7a92",
+== gather chains load 0.76 1.56 2.92
+gate_up k=1 us/gather: off 24.5, 2s8 26.5 (1.0836, same bits True), 2s4 26.9 (1.0995, same bits True)
+gate_up k=2 us/gather: off 35.6, 2s8 35.6 (0.9994, same bits True), 2s4 31.6 (0.8878, same bits True)
+gate_up k=3 us/gather: off 43.7, 2s8 43.5 (0.9958, same bits True), 2s4 40.5 (0.9261, same bits True)
+gate_up k=4 us/gather: off 53.7, 2s8 55.2 (1.0292, same bits True), 2s4 49.4 (0.9197, same bits True)
+gate_up k=6 us/gather: off 75.8, 2s8 67.3 (0.8874, same bits True), 2s4 67.7 (0.8926, same bits True)
+gate_up k=8 us/gather: off 93.8, 2s8 84.7 (0.9025, same bits True), 2s4 88.6 (0.9449, same bits True)
+gate_up k=12 us/gather: off 133.4, 2s8 124.5 (0.9332, same bits True), 2s4 121.6 (0.9116, same bits True)
+gate_up k=16 us/gather: off 185.8, 2s8 185.8 (0.9999, same bits True), 2s4 186.0 (1.0009, same bits True)
+down k=1 us/gather: off 19.0, 2s8 19.9 (1.0467, same bits True), 2s4 19.6 (1.0312, same bits True)
+down k=2 us/gather: off 24.8, 2s8 23.8 (0.9594, same bits True), 2s4 22.5 (0.9099, same bits True)
+down k=3 us/gather: off 28.9, 2s8 27.9 (0.9645, same bits True), 2s4 26.4 (0.9118, same bits True)
+down k=4 us/gather: off 35.2, 2s8 34.9 (0.9916, same bits True), 2s4 30.8 (0.8736, same bits True)
+down k=6 us/gather: off 49.1, 2s8 41.5 (0.8452, same bits True), 2s4 42.7 (0.8693, same bits True)
+down k=8 us/gather: off 55.9, 2s8 49.6 (0.8873, same bits True), 2s4 51.0 (0.9125, same bits True)
+down k=12 us/gather: off 76.1, 2s8 67.6 (0.8890, same bits True), 2s4 66.9 (0.8795, same bits True)
+down k=16 us/gather: off 100.6, 2s8 100.6 (1.0002, same bits True), 2s4 100.7 (1.0016, same bits True)
+gqmm exit 0
+== done load 0.86 1.56 2.92

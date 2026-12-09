@@ -1,0 +1,43 @@
+9f8cf035152d78e254ea58e2ddecec57739ff44f4239eae1553b26f97d7d785a  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_matmul_family_tests
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== gather* with MLX_OMARCHY_CAPS_SIM=unset
+exit 0
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+[doctest] test cases:     32 |     32 passed | 0 failed | 88 skipped
+[doctest] assertions: 112607 | 112607 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== gather* with MLX_OMARCHY_CAPS_SIM=m5-g17c
+exit 1
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+TEST CASE:  gather_qmm tile route is opt-in at tile-eligible shapes
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:9593: FATAL ERROR: REQUIRE( evaluation_error(out_default).empty() ) is NOT correct!
+TEST CASE:  gather_qmm sorted-expert tile route matches the f32 reference and the per-row route
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:9721: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+TEST CASE:  gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:10179: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+TEST CASE:  gather_qmm_tile_affine_coopmat16 5-bit equals the bf16 gather_mm tile bit for bit
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:10347: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+TEST CASE:  GatherMmTileCoopmat16BF16 matches reference for sorted BF16 MoE in both B layouts
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:13194: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+TEST CASE:  gather_qmm_tile_affine_coopmat16 handles sorted q4 and q8 affine prefill accurately
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14246: FATAL ERROR: REQUIRE_EQ( coop.second, coop_kernel ) is NOT correct!
+TEST CASE:  GatherMmTileCoopmat16F16 matches reference for sorted FP16 MoE in both B layouts
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14525: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+TEST CASE:  GatherQmmTileFpCoopmat16F16 handles nvfp4 mxfp4 and mxfp8 sorted MoE accurately
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14651: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+TEST CASE:  GatherQmmTileAffineCoopmat16F16 handles sorted q4 and q8 affine MoE accurately
+<work>/cra/head/.work/mlx/tests/omarchy/test_matmul_family.cpp:14767: FATAL ERROR: REQUIRE( evaluation_error(out).empty() ) is NOT correct!
+[doctest] test cases:     32 |     23 passed | 9 failed | 88 skipped
+[doctest] assertions: 112590 | 112581 passed | 9 failed |
+[doctest] Status: FAILURE!
+== gather* without *tile* with MLX_OMARCHY_CAPS_SIM=m5-g17c
+exit 0
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+[doctest] test cases:     19 |     19 passed | 0 failed | 101 skipped
+[doctest] assertions: 112444 | 112444 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)

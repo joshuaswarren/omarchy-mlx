@@ -1,0 +1,84 @@
+eca4421772f32dab56faa01db8f573fc69718120db9f345a100fa11381d5786e  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+71971e93b96685dc26b25d97a00a0186033b2acba604caffd0944e2cdc551452  probe_gbits.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+14de68e08714f391d9680bd756ec6efd4a9b9f29554aa16d50250b50d3ccc38d  g2-wheels/mlx-0.32.4.dev202612092157+1035e23-py3-none-any.whl
+e7a0bffffe26b13a10b6444068105b065d73e96095610208400fd9888b3f1847  g2-wheels/mlx_omarchy-0.32.4.dev202612092157+1035e23-cp314-cp314-linux_aarch64.whl
+780f5de3be9f6b63903c35d9a1a09237edc2f1039aeee77bbe14117b5cc4e64d  rm-wheels/mlx-0.32.4.dev202612092129+6ae77c7-py3-none-any.whl
+b6e2d10261dbc8e5043afc748eed6c1d1e6c7b5414f340ddaa195d12417ade2f  rm-wheels/mlx_omarchy-0.32.4.dev202612092129+6ae77c7-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-rm: "verified":"match","dist_version":"0.32.4.dev202612092129+6ae77c7",
+venv-g2h: "verified":"match","dist_version":"0.32.4.dev202612092157+1035e23",
+== matmul_family gather cases at 1035e23
+8e89cdf366e84ac7bcb109d364ea28b91e02b34942d97f10e32cd9c5260e71f0  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_matmul_family_tests
+exit 0
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+[doctest] test cases:     32 |     32 passed | 0 failed | 88 skipped
+[doctest] assertions: 112607 | 112607 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== pytest at 1035e23
+exit 0
+.........                                                                [100%]
+9 passed in 1.63s
+== bits
+dumped 24 op cases and 25 logits steps
+dump m exit 0
+dumped 24 op cases and 25 logits steps
+dump h exit 0
+ops: 0 of 24 cases differ
+model tokens equal: True
+model: 0 of 25 logits steps differ (prefill + 24 decode steps)
+bits compare exit 0
+== decode 1 venv-rm load 2.94 4.39 3.63; before: soc_die 74.6 C, max sensor 74.6 C
+after: soc_die 88.4 C, max sensor 88.4 C
+provenance: mlx-omarchy 0.32.4.dev202612092129+6ae77c7 mx=0.32.4.dev202612092129+6ae77c7 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:825002be527d9381
+chat | A | 19.943 | 1.0000 | True
+code | A | 19.946 | 1.0000 | True
+eng | A | 19.946 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 2 venv-g2h load 2.79 4.18 3.60; before: soc_die 88.4 C, max sensor 88.4 C
+after: soc_die 93.8 C, max sensor 93.8 C
+provenance: mlx-omarchy 0.32.4.dev202612092157+1035e23 mx=0.32.4.dev202612092157+1035e23 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:db6b074d66ba606c
+chat | A | 19.365 | 1.0000 | True
+code | A | 19.339 | 1.0000 | True
+eng | A | 19.361 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 3 venv-g2h load 2.96 4.05 3.57; before: soc_die 93.8 C, max sensor 93.8 C
+after: soc_die 98.0 C, max sensor 98.0 C
+provenance: mlx-omarchy 0.32.4.dev202612092157+1035e23 mx=0.32.4.dev202612092157+1035e23 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:db6b074d66ba606c
+chat | A | 19.366 | 1.0000 | True
+code | A | 19.364 | 1.0000 | True
+eng | A | 19.393 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 4 venv-rm load 2.10 3.70 3.47; before: soc_die 98.0 C, max sensor 98.0 C
+after: soc_die 96.1 C, max sensor 96.1 C
+provenance: mlx-omarchy 0.32.4.dev202612092129+6ae77c7 mx=0.32.4.dev202612092129+6ae77c7 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:825002be527d9381
+chat | A | 19.921 | 1.0000 | True
+code | A | 19.937 | 1.0000 | True
+eng | A | 19.946 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+<work>/g2-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/g2-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/g2-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/g2-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 2.28 3.54 3.43; soc_die 96.1 C, max sensor 96.1 C
