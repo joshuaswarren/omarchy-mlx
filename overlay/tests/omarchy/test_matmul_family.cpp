@@ -114,12 +114,12 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
 }
 
 // The bf16 fp gather kernel a dispatch picks on device 0 at decode-band
-// index counts (below the 16-128 Group4 window), in primitives.cpp order:
-// the lanes routes where a part pins lanes on by default (nvfp4 lanes-8 on
-// G13C/G17C, with 2 rows per lane from 6 index rows; mxfp4 lanes-16 on
-// G13C/G17C/G13G), else the zero-shmem 256t R4S8 W2 builds on their part pin
-// (G17C/G13G; specialized NVFP4/MXFP4 build when groups_per_row % 4 == 0,
-// else general), else the mxfp8 W4 build for aligned 8-bit, else the
+// index counts (below the 16-128 Group4 window), in the order of the direct
+// site in primitives.cpp: nvfp4 lanes-8 on G13C/G13D (2 rows per lane from 6
+// index rows), mxfp4 lanes-16 on G17C/G13C/G13D/G13G, then the zero-shmem
+// 256t W2 builds: R2S8 for aligned nvfp4 off the R4 parts, R4S8 on the R4
+// parts (G17C/G13G; specialized NVFP4/MXFP4 build when groups_per_row % 4 ==
+// 0, else general), else the mxfp8 W4 build for aligned 8-bit, else the
 // ROWS_PER_SG=2/4 LUT builds on capable shared memory, else the generic
 // FpWord fallback.
 omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k, int index_count) {
@@ -131,22 +131,28 @@ omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k,
       caps.max_compute_work_group_size[0] >= 256u;
   const bool shuffle_ok =
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const bool arithmetic_ok =
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+  const bool w2_r4_part = omarchy::gather_qmm_fp4_w2_default_part(caps.device_name);
   const auto& dev = caps.device_name;
   const auto is = [&dev](const char* part) {
     return dev.find(part) != std::string::npos;
   };
   if (bits == 4 && fast_part && shuffle_ok) {
-    if (group_size == 16 && (k % 64) == 0 && (is("G13C") || is("G17C"))) {
+    if (group_size == 16 && (k % 64) == 0 && (is("G13C") || is("G13D"))) {
       return index_count >= 6 ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8R2BF16
                               : omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16;
     }
     if (group_size == 32 && (k % 128) == 0 &&
-        (is("G13C") || is("G17C") || is("G13G"))) {
+        (is("G17C") || is("G13C") || is("G13D") || is("G13G"))) {
       return omarchy::ComputeKernel::GatherQmmMxfp4L16S8BF16;
     }
   }
-  if (bits == 4 && fast_part &&
-      omarchy::gather_qmm_fp4_w2_default_part(caps.device_name)) {
+  if (bits == 4 && fast_part && arithmetic_ok && !w2_r4_part &&
+      group_size == 16 && (k % 64) == 0) {
+    return omarchy::ComputeKernel::GatherQmmNvfp4W2R2S8BF16;
+  }
+  if (bits == 4 && fast_part && w2_r4_part) {
     if (group_size == 16 && (k % 64) == 0) {
       return omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16;
     }
