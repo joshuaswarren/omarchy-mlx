@@ -8369,41 +8369,163 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  // 1-D transposed convolution single-GEMM + overlap-add:
+  //   Y[b * L_in + t, o * K + j] = float(X[b, t, :]) @ float(W[o, j, :])^T
+  //   out[b, p, o] = sum_{t, j: t*s + j = p + K - 1 - pad} Y[b * L_in + t, o * K + j]
+  // Replaces the im2col route (~s x redundant MACs on off-grid zero taps)
+  // and the old fp32/batch=1 per-tap loop (k matmuls + k scatters + k-1 adds)
+  // with one full-width float32 dispatch_matmul plus one linear overlap-add
+  // pass. Keeping Y in float32 through overlap-add matches direct conv.comp's
+  // float accumulation semantics and prevents fp16/bf16 intermediate tap
+  // overflow or precision loss before taps cancel.
+  if (spatial == 1 && groups_ == 1 && flip_ &&
+      axis_or_one(kernel_strides_, 0) == 1u &&
+      axis_or_one(kernel_dilation_, 0) == 1u &&
+      axis_or_one(input_dilation_, 0) > 1u &&
+      kern_ext[0] >= 2 && in_ext[0] > 0 &&
+      in_channels > 0 && out_channels > 0 &&
+      padding_lo_[0] >= 0 &&
+      // The GEMM packs x and w as dense row-major (Strides{ci, 1} and
+      // {1, ci}) and cast_to_f32 reads flat elements, so strided or
+      // broadcast views must fall back to the direct/im2col routes, same
+      // gate as the dw2d route below.
+      x.flags().row_contiguous && w.flags().row_contiguous) {
+    const int L_in = in_ext[0];
+    const int L_out = out.shape(1);
+    const int k = kern_ext[0];
+    const int pad = padding_lo_[0];
+    const int ci = in_channels;
+    const int co = out_channels;
+    const int s = static_cast<int>(axis_or_one(input_dilation_, 0));
+    const bool widen_f32 = out.dtype() != float32;
+    const int64_t M = static_cast<int64_t>(batch) * L_in;
+    const int64_t N = static_cast<int64_t>(co) * k;
+    const int64_t y_elems = M * N;
+    int64_t cap = 1ll << 30;
+    if (const char* v =
+            omarchy::env_str("MLX_OMARCHY_CONV_GEMM_MAX_SCRATCH_BYTES")) {
+      cap = std::atoll(v);
+    }
+    const bool fits_dims =
+        M <= std::numeric_limits<int>::max() &&
+        N <= std::numeric_limits<int>::max() &&
+        y_elems <= std::numeric_limits<uint32_t>::max() &&
+        (!widen_f32 ||
+         (x.size() <= std::numeric_limits<uint32_t>::max() &&
+          w.size() <= std::numeric_limits<uint32_t>::max())) &&
+        static_cast<int64_t>(L_out) + k + s <= std::numeric_limits<int>::max();
+    const int64_t scratch_bytes = fits_dims
+        ? (y_elems +
+           (widen_f32 ? static_cast<int64_t>(x.size()) +
+                            static_cast<int64_t>(w.size())
+                      : 0ll)) *
+              static_cast<int64_t>(sizeof(float))
+        : std::numeric_limits<int64_t>::max();
+    if (fits_dims && scratch_bytes <= cap) {
+      auto cast_to_f32 = [&](const array& src, Shape shape) {
+        array dst(std::move(shape), float32, nullptr, {});
+        dst.set_data(allocate_omarchy(dst.nbytes()));
+        encoder.add_temporary(dst);
+        omarchy::ComputeParams cparams;
+        cparams.count = checked_u32(src.size(), "Convolution", out);
+        cparams.lhs_offset =
+            checked_item_offset(src, src.size(), "Convolution", out);
+        cparams.output_offset = 0u;
+        std::array<omarchy::ComputeBinding, 3> cbindings{
+            binding(src), binding(src), binding(dst)};
+        encoder.dispatch_compute(
+            src.dtype() == float16 ? omarchy::ComputeKernel::CastF16F32
+                                   : omarchy::ComputeKernel::CastBF16F32,
+            cbindings,
+            cparams,
+            omarchy::compute_dispatch_group_count(cparams.count));
+        return dst;
+      };
+      array x_2d = widen_f32
+          ? cast_to_f32(x, Shape{static_cast<int>(M), ci})
+          : [&]() {
+              array v(Shape{static_cast<int>(M), ci}, float32, nullptr, {});
+              v.copy_shared_buffer(
+                  x,
+                  Strides{ci, 1},
+                  {true, true, ci == 1 || M == 1},
+                  x.size(),
+                  0);
+              encoder.add_temporary(v);
+              return v;
+            }();
+      array w_2d_t = [&]() {
+        array w_src = widen_f32
+            ? cast_to_f32(w, Shape{static_cast<int>(N), ci})
+            : w;
+        array v(Shape{ci, static_cast<int>(N)}, float32, nullptr, {});
+        v.copy_shared_buffer(
+            w_src,
+            Strides{1, ci},
+            {true, ci == 1 || N == 1, true},
+            w_src.size(),
+            0);
+        encoder.add_temporary(v);
+        return v;
+      }();
+      array y(
+          Shape{static_cast<int>(M), static_cast<int>(N)},
+          float32,
+          nullptr,
+          {});
+      y.set_data(allocate_omarchy(y.nbytes()));
+      encoder.add_temporary(y);
+      dispatch_matmul(
+          name(),
+          {x_2d, w_2d_t},
+          y,
+          1.0f,
+          0.0f,
+          false,
+          out.primitive().stream());
+      omarchy::ComputeParams ola;
+      ola.count = total;
+      ola.operation = checked_u32(k, "Convolution", out);
+      ola.lhs_size = checked_u32(L_in, "Convolution", out);
+      ola.rhs_size = checked_u32(L_out, "Convolution", out);
+      ola.reduce_size = checked_u32(co, "Convolution", out);
+      ola.output_size = checked_u32(s, "Convolution", out);
+      ola.lhs_offset = checked_item_offset(y, y.size(), "Convolution", out);
+      ola.rhs_offset = checked_u32(pad, "Convolution", out);
+      ola.output_offset =
+          checked_item_offset(out, out.size(), "Convolution", out);
+      std::array<omarchy::ComputeBinding, 3> ola_bindings{
+          binding(y), binding(y), binding(out)};
+      encoder.dispatch_compute(
+          select_float_kernel(
+              out.dtype(),
+              omarchy::ComputeKernel::ConvTranspose1dOlaF32,
+              omarchy::ComputeKernel::ConvTranspose1dOlaF16,
+              omarchy::ComputeKernel::ConvTranspose1dOlaBF16),
+          ola_bindings,
+          ola,
+          omarchy::compute_dispatch_group_count(total));
+      return;
+    }
+  }
+
   // 1-D k-tap GEMM decomposition (2026-10-01 OpCost receipt): the direct
   // conv.comp kernel is memory-bound per output element and measured
   // 22-121 ms on the Kokoro vocoder shapes while the same convolution as
-  // k shifted (L_in/L_out x C_in) @ (C_in x C_out) matmuls measures
+  // k shifted (L_out x C_in) @ (C_in x C_out) matmuls measures
   // 1.7-9.3 ms (13x) with max_abs_err ~1e-5 at fp32. Rank-1, groups=1,
-  // unit stride, fp32, batch 1, in two modes:
+  // unit stride, fp32, batch 1, non-flipped (dilated or undilated):
   //
-  //   conv (no flip, kernel dilation kd):
-  //     out[l, o] = sum_j x[l + j*kd - pad, :] @ w[:, j, :]^T
-  //     — tap j's lhs rows stay contiguous in x (the dilation only shifts
-  //     each tap's window start), so the same per-tap matmul carries
-  //     dilated convs that otherwise take the direct kernel.
+  //   out[l, o] = sum_j x[l + j*kd - pad, :] @ w[:, j, :]^T
+  //   — tap j's lhs rows stay contiguous in x (the dilation only shifts
+  //   each tap's window start), so the same per-tap matmul carries
+  //   dilated convs that otherwise take the direct kernel.
   //
-  //   conv_transpose1d (flip, input dilation s > 1, kd = 1):
-  //     out[t*s + j + pad - (k-1), o] += x[t, :] @ w[:, j, :]^T
-  //     — the index the flag-16 gather computes with k_window = k-1-j on
-  //     the s-dilated grid. The im2col route gathers k*ci columns per
-  //     output row and ~1 - ceil(k/s)/k of the taps land off-grid, so it
-  //     does ~s times the real MAC work; per-tap does each input row's k
-  //     real contributions once and scatters them at stride s.
-  //
-  // Built as plain graph ops (slice/reshape/transpose/matmul/
-  // concatenate/add — the validated python prototype's graph) and driven
-  // with a host join per conv, so the per-tap matmuls ride the standard
-  // dispatch_matmul path instead of hand-set params. Edge rows keep
-  // fewer taps via per-tap slice bounds; the zero pads are raw
-  // allocate+fill_buffer because mx::zeros inside eval_gpu hits the
-  // GPU-in-flight scalar-fill guard. Anything else (2-D/3-D, strides,
-  // non-f32, grouped) takes the im2col or direct route below.
+  // Anything else (2-D/3-D, strides, non-f32, grouped) takes the im2col
+  // or direct route below.
   if (spatial == 1 && groups_ == 1 && out.dtype() == float32 &&
       batch == 1 && axis_or_one(kernel_strides_, 0) == 1u &&
-      kern_ext[0] >= 2 &&
-      ((!flip_ && axis_or_one(input_dilation_, 0) == 1u) ||
-       (flip_ && axis_or_one(kernel_dilation_, 0) == 1u &&
-        axis_or_one(input_dilation_, 0) > 1u))) {
+      kern_ext[0] >= 2 && !flip_ && axis_or_one(input_dilation_, 0) == 1u) {
     const int L_in = in_ext[0];
     const int L_out = out.shape(1);
     const int k = kern_ext[0];
@@ -8411,7 +8533,6 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int ci = in_channels;
     const int co = out_channels;
     const int kd = axis_or_one(kernel_dilation_, 0);
-    const int s = axis_or_one(input_dilation_, 0);
     // Scratch cap: the k planes cost k * L_out * co * 4 bytes live at
     // once. Above the cap (MLX_OMARCHY_CONV_GEMM_MAX_SCRATCH_BYTES,
     // default 1 GiB) fall back to the im2col route instead of
@@ -8442,38 +8563,15 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     static const bool conv_rb_f32_disabled =
         omarchy::env_flag("MLX_OMARCHY_NO_MATMUL_RB_F32");
     for (int j = 0; j < k; ++j) {
-      int rows;
-      int x_lo;    // input row start for the tap's lhs slice
-      int row_lo;  // output row start inside the plane
-      int dst_row_stride;  // output row step between consecutive lhs rows
-      if (flip_) {
-        // Transposed: input row t lands at output row t*s + off.
-        const int off = j + pad - (k - 1);
-        const int t_lo = off < 0 ? (-off + s - 1) / s : 0;
-        const int last_row = L_out - 1 - off;
-        if (last_row < 0 || t_lo >= L_in) {
-          continue;
-        }
-        const int t_hi = std::min(L_in, last_row / s + 1);
-        rows = t_hi - t_lo;
-        if (rows <= 0) {
-          continue;
-        }
-        x_lo = t_lo;
-        row_lo = t_lo * s + off;
-        dst_row_stride = s;
-      } else {
-        const int off = j * kd - pad;
-        const int lo = std::max(-off, 0);
-        const int hi = std::min(L_out, L_in - off);
-        rows = hi - lo;
-        if (rows <= 0) {
-          continue;
-        }
-        x_lo = lo + off;
-        row_lo = lo;
-        dst_row_stride = 1;
+      const int off = j * kd - pad;
+      const int lo = std::max(-off, 0);
+      const int hi = std::min(L_out, L_in - off);
+      const int rows = hi - lo;
+      if (rows <= 0) {
+        continue;
       }
+      const int x_lo = lo + off;
+      const int row_lo = lo;
       array tmp(
           Shape{rows, co}, float32, nullptr, {});
       tmp.set_data(allocate_omarchy(tmp.nbytes()));
@@ -8517,14 +8615,13 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
           matrix_group_count(mm.matrix_n, tap_tile),
           matrix_group_count(mm.matrix_m, tap_tile),
           1u);
-      // Move the compact result into its plane rows. Transposed convs
-      // scatter at row stride s (contiguous dst otherwise).
+      // Move the compact result into its plane rows.
       copy_gpu_inplace(
           tmp,
           scratch,
           Shape{rows, co},
           Strides{co, 1},
-          Strides{dst_row_stride * co, 1},
+          Strides{co, 1},
           0,
           static_cast<int64_t>(j) * plane +
               static_cast<int64_t>(row_lo) * co,

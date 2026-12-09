@@ -2479,6 +2479,13 @@ enum class ComputeKernel : uint16_t {
   // (Intel Battlemage DPAS via ANV's VK_KHR_cooperative_matrix shape
   // list; shaders/int8_matmul_coop_i8.comp).
   Int8MatmulCoopI8Op,
+  // 1-D transposed convolution overlap-add gather
+  // (shaders/conv_transpose1d_ola.comp): follows a single
+  // [B * L_in, C_in] @ [C_in, C_out * K] GEMM across f32/f16/bf16 and
+  // any batch size. Appended before Count so earlier profile ids do not move.
+  ConvTranspose1dOlaF32,
+  ConvTranspose1dOlaF16,
+  ConvTranspose1dOlaBF16,
   Count,
 };
 

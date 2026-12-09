@@ -299,3 +299,215 @@ TEST_CASE("conv_transpose1d gemm decomposition matches cpu reference") {
         c.pad);
   }
 }
+
+TEST_CASE("conv_transpose1d single-gemm ola keeps strided inputs correct") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  // The OLA route reads x and w as dense row-major, so genuinely
+  // non-row-contiguous views (channel windows whose rows overlap in the
+  // parent buffer) must fall back to the direct/im2col routes and still
+  // match the CPU reference. Before the row-contiguity gate (PR 1947
+  // review) the route read the view flat and returned wrong values. The
+  // scenario matrix makes each single-half gate mutation observable even
+  // under llvmpipe (wFQ review, comment 7541153702): "x-window +
+  // dense-w" kills a forced-true x-side gate, "dense-x + w-window" kills
+  // a forced-true w-side gate, and "x-window + w-window" checks the
+  // fallback with both operands strided.
+  std::mt19937 rng(1947);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  const int ci_buf = 8, ci = 4, co = 12, k = 4, stride = 2, pad = 1;
+  const int L = 16;
+  std::vector<float> xd(L * ci_buf);
+  std::vector<float> wd(co * k * ci_buf);
+  for (auto& v : xd) v = dist(rng);
+  for (auto& v : wd) v = 0.1f * dist(rng);
+  array x_buf(xd.begin(), Shape{1, L, ci_buf}, float32);
+  array w_buf(wd.begin(), Shape{co, k, ci_buf}, float32);
+  // Channel windows: each row of the view overlaps its neighbours in the
+  // parent buffer, so the views are NOT row-contiguous (own last-axis
+  // extent ci < parent ci_buf).
+  array x_win = slice(x_buf, {0, 0, 2}, {1, L, 2 + ci}, Stream(gpu));
+  array w_win = slice(w_buf, {0, 0, 2}, {co, k, 2 + ci}, Stream(gpu));
+  // Dense equivalents carrying identical values.
+  std::vector<float> xd_w(L * ci);
+  std::vector<float> wd_w(co * k * ci);
+  for (int l = 0; l < L; ++l) {
+    for (int c = 0; c < ci; ++c) {
+      xd_w[l * ci + c] = xd[l * ci_buf + 2 + c];
+    }
+  }
+  for (int o = 0; o < co; ++o) {
+    for (int j = 0; j < k; ++j) {
+      for (int c = 0; c < ci; ++c) {
+        wd_w[(o * k + j) * ci + c] = wd[(o * k + j) * ci_buf + 2 + c];
+      }
+    }
+  }
+  array x_dense(xd_w.begin(), Shape{1, L, ci}, float32);
+  array w_dense(wd_w.begin(), Shape{co, k, ci}, float32);
+  array want = conv_transpose1d(
+      x_dense, w_dense, stride, pad, /*dilation=*/1, /*output_padding=*/0,
+      /*groups=*/1, Stream(cpu));
+  auto want_v = flat(want, Stream(cpu));
+  struct Scenario {
+    const char* name;
+    const array& x;
+    const array& w;
+  };
+  std::vector<Scenario> scenarios{
+      {"x-window + dense-w", x_win, w_dense},
+      {"dense-x + w-window", x_dense, w_win},
+      {"x-window + w-window", x_win, w_win},
+  };
+  for (const auto& sc : scenarios) {
+    array got = conv_transpose1d(
+        sc.x, sc.w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
+        /*groups=*/1, Stream(gpu));
+    auto got_v = flat(got, Stream(gpu));
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size(); ++i) {
+      max_err = std::max(
+          max_err, static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(
+        max_err < 1e-3,
+        sc.name,
+        ": strided-view conv_transpose1d max_err ",
+        max_err);
+  }
+}
+
+TEST_CASE("conv_transpose1d single-gemm ola covers f16 bf16 batch and edge cases") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = new_stream(Device::gpu);
+  Stream cpu = new_stream(Device::cpu);
+  struct Case {
+    int B, L, ci, co, k, stride, pad, out_pad;
+  };
+  std::vector<Case> cases{
+      {2, 24, 32, 16, 16, 8, 4, 0},   // TTS upsampler, batch > 1
+      {3, 18, 17, 13, 7, 3, 2, 0},    // odd dims, batch = 3
+      {2, 11, 9, 7, 4, 8, 0, 0},      // stride > k (zero holes)
+      {2, 13, 16, 12, 3, 3, 4, 0},    // pad > k
+      {2, 13, 16, 12, 6, 4, 1, 3},    // non-zero output_padding
+      {2, 15, 1, 11, 5, 3, 2, 0},     // ci == 1
+      {2, 15, 11, 1, 5, 3, 2, 0},     // co == 1
+      {2, 1, 8, 4, 4, 2, 1, 0},       // L == 1
+  };
+  struct DtypeSpec {
+    Dtype dtype;
+    double tol;
+    const char* label;
+  };
+  std::vector<DtypeSpec> dtypes{
+      {float32, 1e-3, "f32"},
+      {float16, 2e-2, "f16"},
+      {bfloat16, 6e-2, "bf16"},
+  };
+  std::mt19937 rng(20261208);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (const auto& ds : dtypes) {
+    for (const auto& c : cases) {
+      std::vector<float> xd(c.B * c.L * c.ci);
+      std::vector<float> wd(c.co * c.k * c.ci);
+      const float scale = 1.0f / std::sqrt(static_cast<float>(c.ci));
+      for (auto& v : xd) v = scale * dist(rng);
+      for (auto& v : wd) v = scale * dist(rng);
+      array x = astype(array(xd.begin(), Shape{c.B, c.L, c.ci}, float32), ds.dtype, cpu);
+      array w = astype(array(wd.begin(), Shape{c.co, c.k, c.ci}, float32), ds.dtype, cpu);
+      x.eval();
+      w.eval();
+      array got = conv_transpose1d(
+          x, w, c.stride, c.pad, /*dilation=*/1, c.out_pad, /*groups=*/1, gpu);
+      array want = conv_transpose1d(
+          x, w, c.stride, c.pad, /*dilation=*/1, c.out_pad, /*groups=*/1, cpu);
+      auto got_v = flat(got, gpu);
+      auto want_v = flat(want, cpu);
+      CHECK_EQ(got_v.size(), want_v.size());
+      double max_err = 0.0;
+      for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+        max_err = std::max(
+            max_err,
+            static_cast<double>(std::abs(got_v[i] - want_v[i])));
+      }
+      CHECK_MESSAGE(
+          max_err < ds.tol,
+          "conv_transpose1d ", ds.label, " max_err ", max_err,
+          " for B=", c.B, " L=", c.L, " ci=", c.ci, " co=", c.co,
+          " k=", c.k, " stride=", c.stride, " pad=", c.pad,
+          " out_pad=", c.out_pad);
+    }
+
+    // Contiguous sliced inputs with non-zero byte offsets.
+    std::vector<float> xb(4 * 16 * 16);
+    std::vector<float> wb(12 * 6 * 16);
+    for (auto& v : xb) v = 0.2f * dist(rng);
+    for (auto& v : wb) v = 0.2f * dist(rng);
+    array x_full = astype(array(xb.begin(), Shape{4, 16, 16}, float32), ds.dtype, cpu);
+    array w_full = astype(array(wb.begin(), Shape{12, 6, 16}, float32), ds.dtype, cpu);
+    x_full.eval();
+    w_full.eval();
+    array x_sl = slice(x_full, {1, 0, 0}, {3, 16, 16}, cpu);
+    array w_sl = slice(w_full, {2, 0, 0}, {10, 6, 16}, cpu);
+    array got = conv_transpose1d(x_sl, w_sl, 3, 2, 1, 0, 1, gpu);
+    array want = conv_transpose1d(x_sl, w_sl, 3, 2, 1, 0, 1, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), want_v.size());
+    double max_err = 0.0;
+    for (size_t i = 0; i < want_v.size() && i < got_v.size(); ++i) {
+      max_err = std::max(
+          max_err,
+          static_cast<double>(std::abs(got_v[i] - want_v[i])));
+    }
+    CHECK_MESSAGE(max_err < ds.tol, "sliced conv_transpose1d ", ds.label, " max_err ", max_err);
+  }
+
+  // Regression gate (wB4 review on PR #1947): intermediate GEMM taps must stay
+  // in float32 through overlap-add so fp16 taps > 65504 cancel cleanly instead
+  // of overflowing to +Inf / -Inf -> NaN, and bf16 taps retain precision until
+  // the final store.
+  {
+    array x_f16 = astype(
+        array({300.0f, 300.0f}, Shape{1, 2, 1}, float32), float16, cpu);
+    array w_f16 = astype(
+        array({300.0f, 0.0f, -300.0f}, Shape{1, 3, 1}, float32), float16, cpu);
+    x_f16.eval();
+    w_f16.eval();
+    array got = conv_transpose1d(x_f16, w_f16, 2, 1, 1, 0, 1, gpu);
+    array want = conv_transpose1d(x_f16, w_f16, 2, 1, 1, 0, 1, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), 3u);
+    CHECK_EQ(want_v.size(), 3u);
+    CHECK(std::isfinite(got_v[1]));
+    CHECK_EQ(got_v[1], 0.0f);
+    CHECK_EQ(want_v[1], 0.0f);
+  }
+  {
+    array x_bf16 = astype(
+        array({1024.0f, 1.0f, 1024.0f, 1.0f}, Shape{1, 2, 2}, float32),
+        bfloat16,
+        cpu);
+    array w_bf16 = astype(
+        array({1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 0.5f}, Shape{1, 3, 2}, float32),
+        bfloat16,
+        cpu);
+    x_bf16.eval();
+    w_bf16.eval();
+    array got = conv_transpose1d(x_bf16, w_bf16, 2, 1, 1, 0, 1, gpu);
+    array want = conv_transpose1d(x_bf16, w_bf16, 2, 1, 1, 0, 1, cpu);
+    auto got_v = flat(got, gpu);
+    auto want_v = flat(want, cpu);
+    CHECK_EQ(got_v.size(), 3u);
+    CHECK_EQ(want_v.size(), 3u);
+    CHECK_EQ(got_v[1], 1.0f);
+    CHECK_EQ(want_v[1], 1.0f);
+  }
+}
