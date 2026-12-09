@@ -885,6 +885,80 @@ TEST_CASE("split-K verify rows: each causal row equals the same token decoded al
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
 }
 
+// An MTP verify round decodes its rows in one call: row r sees the keys up to its own position, and an additive -inf
+// mask hides the later rows' keys. Greedy MTP emits plain decode's tokens only if every row's bits equal the same
+// token decoded alone over its visible keys, whichever route each call takes: the one-dispatch kernel serves k_len <=
+// 128, or q_len <= 2 up to 256 keys, and split-ms serves the rest. Inkling-2's shape: 24 query heads over 8 KV heads,
+// per-row sinks.
+TEST_CASE("masked verify rows: each row of a multi-row masked decode SDPA equals the token decoded alone") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags kMsFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool ms_ready = (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      caps.max_compute_work_group_invocations >= 1024u && caps.max_compute_work_group_size[0] >= 1024u &&
+      caps.max_compute_shared_memory_size >= 16640u && (caps.subgroup_operations & kMsFeatures) == kMsFeatures &&
+      omarchy::device(0).compute().binding_limit() >= 6u;
+  if (!ms_ready) {
+    printf("Skipping: the decode SDPA mask and sinks routes are not available on this device\n");
+    return;
+  }
+  constexpr int heads = 24;
+  constexpr int kv_heads = 8;
+  constexpr int width = 128;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(width));
+  auto bits = [](float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof u);
+    return u;
+  };
+  struct Case {
+    int keys, rows;
+  };
+  for (const Case& c : {Case{130, 8}, Case{140, 2}, Case{200, 3}, Case{256, 8}, Case{300, 8}}) {
+    Stream stream = gpu_stream();
+    Stored q = make_bf16(pattern(static_cast<size_t>(heads) * c.rows * width, 31, 1.0f),
+                         Shape{1, heads, c.rows, width}, stream);
+    Stored k = make_bf16(pattern(static_cast<size_t>(kv_heads) * c.keys * width, 37, 1.0f),
+                         Shape{1, kv_heads, c.keys, width}, stream);
+    Stored v = make_bf16(pattern(static_cast<size_t>(kv_heads) * c.keys * width, 41, 1.0f),
+                         Shape{1, kv_heads, c.keys, width}, stream);
+    std::vector<float> bias = pattern(static_cast<size_t>(heads) * c.rows * c.keys, 43, 4.0f);
+    for (int h = 0; h < heads; ++h) {
+      for (int r = 0; r < c.rows; ++r) {
+        for (int j = c.keys - c.rows + 1 + r; j < c.keys; ++j) {
+          bias[(static_cast<size_t>(h) * c.rows + r) * c.keys + j] = -std::numeric_limits<float>::infinity();
+        }
+      }
+    }
+    Stored mask = make_bf16(bias, Shape{1, heads, c.rows, c.keys}, stream);
+    Stored sinks = make_bf16(pattern(static_cast<size_t>(c.rows) * heads, 47, 2.0f), Shape{c.rows, heads}, stream);
+    std::vector<float> got =
+        flat(fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, "", mask.x, sinks.x, false, stream), stream);
+    for (int r = 0; r < c.rows; ++r) {
+      const int visible = c.keys - c.rows + 1 + r;
+      array qr = slice(q.x, Shape{0, 0, r, 0}, Shape{1, heads, r + 1, width}, stream);
+      array kr = slice(k.x, Shape{0, 0, 0, 0}, Shape{1, kv_heads, visible, width}, stream);
+      array vr = slice(v.x, Shape{0, 0, 0, 0}, Shape{1, kv_heads, visible, width}, stream);
+      array mr = slice(mask.x, Shape{0, 0, r, 0}, Shape{1, heads, r + 1, visible}, stream);
+      array sr = reshape(slice(sinks.x, Shape{r, 0}, Shape{r + 1, heads}, stream), Shape{heads}, stream);
+      std::vector<float> want =
+          flat(fast::scaled_dot_product_attention(qr, kr, vr, scale, "", mr, sr, false, stream), stream);
+      size_t mismatches = 0;
+      for (int h = 0; h < heads; ++h) {
+        for (int d = 0; d < width; ++d) {
+          mismatches += bits(got[(static_cast<size_t>(h) * c.rows + r) * width + d]) !=
+              bits(want[static_cast<size_t>(h) * width + d]);
+        }
+      }
+      INFO("keys " << c.keys << " rows " << c.rows << " row " << r << " visible " << visible);
+      CHECK(mismatches == 0u);
+    }
+  }
+}
+
 TEST_CASE("split-K P1KV: float64 accuracy gate and two-dispatch count across HD=128/256 and BK=32/64/128") {
   if (!compute_available()) {
     return;

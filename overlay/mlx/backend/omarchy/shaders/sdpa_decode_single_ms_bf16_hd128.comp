@@ -11,9 +11,12 @@
 //   K/V L2-hot.
 // - Eliminates per-layer scratch allocation, P1->P2 pipeline barrier, and P2
 //   dispatch (48 dispatches + 48 barriers removed per Inkling-2 forward pass).
-// - For k_len <= 128 (1 block): 0-ULP bit-exact to SdpaDecodeSplitMsP1 + P2.
-// - For 129 <= k_len <= 256 (2 blocks): online-softmax merge in float32 with
-//   exact sink folding and all-masked (-inf / sum==0) NaN protection.
+// - 0-ULP bit-exact to SdpaDecodeSplitMsP1 + P2 for every k_len it serves:
+//   each 128-key block's max, exp-sum and warp-folded values are pass 1's
+//   chunk values, and the blocks fold in pass 2's order and arithmetic, with
+//   its sink folding and all-masked (-inf / sum==0) NaN protection. An MTP
+//   verify round (q_len > 2, k_len > 128) runs split-ms while the same tokens
+//   decode one at a time here, so the two must agree bit for bit.
 // - Warps are slices of the invocation index, not subgroups: the block max
 //   and sum fold gl_NumSubgroups partials, because llvmpipe runs this
 //   workgroup as eight 16-lane subgroups while it reports 32-lane ones.
@@ -143,9 +146,14 @@ void main() {
   uint v_stride4 = params.in_strides[2] >> 2u;
   uint mk_head_base = params.aux_size + q_row * params.out_strides[1] + head * params.shape[3];
 
-  float g_max = NEGINF;
-  float g_sum = 0.0;
-  vec4 g_o = vec4(0.0);
+  // Per-block max, exp-sum and this thread's dim of the warp-folded values:
+  // exactly what split-ms pass 1 writes for the same 128-key chunk.
+  float m0 = NEGINF;
+  float l0 = 0.0;
+  float o0 = 0.0;
+  float m1 = NEGINF;
+  float l1 = 0.0;
+  float o1 = 0.0;
 
   for (uint block = 0u; block < nblocks; ++block) {
     if (block > 0u) {
@@ -217,48 +225,54 @@ void main() {
       o_blk = fma(vec4(s_p[kk]), vv, o_blk);
     }
 
+    // Fold the 4 warp partials into this thread's dim, as pass 1 does.
+    uint dst = warp * D + wlane * 4u;
+    s_vred[dst + 0u] = o_blk.x;
+    s_vred[dst + 1u] = o_blk.y;
+    s_vred[dst + 2u] = o_blk.z;
+    s_vred[dst + 3u] = o_blk.w;
+    barrier();
+    float o_t = s_vred[0u * D + t] + s_vred[1u * D + t] +
+                s_vred[2u * D + t] + s_vred[3u * D + t];
     if (block == 0u) {
-      g_max = b_max;
-      g_sum = b_sum;
-      g_o = o_blk;
+      m0 = b_max;
+      l0 = b_sum;
+      o0 = o_t;
     } else {
-      float m_old = isnan(g_max) ? POSINF : g_max;
-      float m_cur = isnan(b_max) ? POSINF : b_max;
-      float m_new = max(m_old, m_cur);
-      float sc_old = (g_sum > 0.0 && m_new > NEGINF) ? exp(g_max - m_new) : 0.0;
-      float sc_cur = (b_sum > 0.0 && m_new > NEGINF) ? exp(b_max - m_new) : 0.0;
-      g_o = g_o * sc_old + o_blk * sc_cur;
-      g_sum = g_sum * sc_old + b_sum * sc_cur;
-      g_max = m_new;
+      m1 = b_max;
+      l1 = b_sum;
+      o1 = o_t;
     }
   }
 
-  // 5. Fold 4 warp partials, apply optional sink, normalize, and store bf16.
-  uint dst = warp * D + wlane * 4u;
-  s_vred[dst + 0u] = g_o.x;
-  s_vred[dst + 1u] = g_o.y;
-  s_vred[dst + 2u] = g_o.z;
-  s_vred[dst + 3u] = g_o.w;
-  barrier();
-
-  float val = s_vred[0u * D + t] + s_vred[1u * D + t] +
-              s_vred[2u * D + t] + s_vred[3u * D + t];
-
-  float final_max = isnan(g_max) ? POSINF : g_max;
+  // 5. Fold the blocks as pass 2 does: the global max over the blocks and the
+  // sink, then each non-empty block scaled by exp(max_b - global max). Pass 2
+  // forms each block's products on its own lane and adds them across lanes,
+  // so `precise` keeps every product rounded before the add.
   float sink = NEGINF;
   if (has_sinks) {
     sink = bf16_load(
         sinks_data.values[params.lhs_size + q_row * params.reduce_size + head * params.dims]);
-    final_max = isnan(sink) ? POSINF : max(final_max, sink);
   }
-  float sc_val = (g_sum > 0.0) ? exp(g_max - final_max) : 0.0;
-  precise float gden = (g_sum > 0.0) ? (g_sum * sc_val) : 0.0;
-  if (has_sinks && sink > NEGINF && final_max > NEGINF) {
-    gden = gden + exp(sink - final_max);
+  float gmax = isnan(m0) ? POSINF : m0;
+  if (nblocks > 1u) {
+    gmax = isnan(m1) ? POSINF : max(gmax, m1);
+  }
+  if (has_sinks) {
+    gmax = isnan(sink) ? POSINF : max(gmax, sink);
+  }
+  bool use1 = nblocks > 1u && l1 > 0.0;
+  precise float d0 = l0 > 0.0 ? l0 * exp(m0 - gmax) : 0.0;
+  precise float d1 = use1 ? l1 * exp(m1 - gmax) : 0.0;
+  precise float gden = d0 + d1;
+  if (has_sinks && sink > NEGINF && gmax > NEGINF) {
+    gden = gden + exp(sink - gmax);
   }
   float inv_den = gden > 0.0 ? (1.0 / gden) : 0.0;
-  precise float scaled_val = (g_sum > 0.0) ? (val * sc_val) : 0.0;
-  float out_val = scaled_val * inv_den;
+  precise float a0 = l0 > 0.0 ? o0 * exp(m0 - gmax) : 0.0;
+  precise float a1 = use1 ? o1 * exp(m1 - gmax) : 0.0;
+  precise float total = a0 + a1;
+  float out_val = total * inv_den;
 
   uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
   uint out_q_stride = params.out_strides[2] != 0u ? params.out_strides[2] : D;
