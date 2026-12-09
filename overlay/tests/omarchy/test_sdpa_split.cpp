@@ -889,7 +889,8 @@ TEST_CASE("split-K verify rows: each causal row equals the same token decoded al
 // mask hides the later rows' keys. Greedy MTP emits plain decode's tokens only if every row's bits equal the same
 // token decoded alone over its visible keys, whichever route each call takes: the one-dispatch kernel serves k_len <=
 // 128, or q_len <= 2 up to 256 keys, and split-ms serves the rest. Inkling-2's shape: 24 query heads over 8 KV heads,
-// per-row sinks.
+// per-row sinks. Two fold orders differ in a bf16 output only where their f32 values straddle a rounding step, so
+// the cases sweep 1-, 2- and 3-block key counts with fresh data each (432 rows, 1.3 M outputs).
 TEST_CASE("masked verify rows: each row of a multi-row masked decode SDPA equals the token decoded alone") {
   if (!compute_available()) {
     return;
@@ -916,16 +917,24 @@ TEST_CASE("masked verify rows: each row of a multi-row masked decode SDPA equals
   };
   struct Case {
     int keys, rows;
+    uint32_t seed;
   };
-  for (const Case& c : {Case{130, 8}, Case{140, 2}, Case{200, 3}, Case{256, 8}, Case{300, 8}}) {
+  std::vector<Case> cases;
+  for (int keys : {129, 130, 135, 140, 150, 160, 170, 176, 180, 192, 200, 208, 216, 224, 232, 240, 248, 250, 254,
+                   255, 256, 257, 260, 300}) {
+    for (int rows : {2, 3, 5, 8}) {
+      cases.push_back(Case{keys, rows, static_cast<uint32_t>(31 + 8 * cases.size())});
+    }
+  }
+  for (const Case& c : cases) {
     Stream stream = gpu_stream();
-    Stored q = make_bf16(pattern(static_cast<size_t>(heads) * c.rows * width, 31, 1.0f),
+    Stored q = make_bf16(pattern(static_cast<size_t>(heads) * c.rows * width, c.seed, 1.0f),
                          Shape{1, heads, c.rows, width}, stream);
-    Stored k = make_bf16(pattern(static_cast<size_t>(kv_heads) * c.keys * width, 37, 1.0f),
+    Stored k = make_bf16(pattern(static_cast<size_t>(kv_heads) * c.keys * width, c.seed + 1, 1.0f),
                          Shape{1, kv_heads, c.keys, width}, stream);
-    Stored v = make_bf16(pattern(static_cast<size_t>(kv_heads) * c.keys * width, 41, 1.0f),
+    Stored v = make_bf16(pattern(static_cast<size_t>(kv_heads) * c.keys * width, c.seed + 2, 1.0f),
                          Shape{1, kv_heads, c.keys, width}, stream);
-    std::vector<float> bias = pattern(static_cast<size_t>(heads) * c.rows * c.keys, 43, 4.0f);
+    std::vector<float> bias = pattern(static_cast<size_t>(heads) * c.rows * c.keys, c.seed + 3, 4.0f);
     for (int h = 0; h < heads; ++h) {
       for (int r = 0; r < c.rows; ++r) {
         for (int j = c.keys - c.rows + 1 + r; j < c.keys; ++j) {
@@ -934,7 +943,8 @@ TEST_CASE("masked verify rows: each row of a multi-row masked decode SDPA equals
       }
     }
     Stored mask = make_bf16(bias, Shape{1, heads, c.rows, c.keys}, stream);
-    Stored sinks = make_bf16(pattern(static_cast<size_t>(c.rows) * heads, 47, 2.0f), Shape{c.rows, heads}, stream);
+    Stored sinks =
+        make_bf16(pattern(static_cast<size_t>(c.rows) * heads, c.seed + 4, 2.0f), Shape{c.rows, heads}, stream);
     std::vector<float> got =
         flat(fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, "", mask.x, sinks.x, false, stream), stream);
     for (int r = 0; r < c.rows; ++r) {
