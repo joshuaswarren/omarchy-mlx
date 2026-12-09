@@ -165,12 +165,10 @@ int main(int argc, char** argv) {
   app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   app.pApplicationName = "oqh-act-parity";
   app.apiVersion = VK_API_VERSION_1_1;
-  if (vkEnumerateInstanceVersion) {
-    uint32_t avail = VK_API_VERSION_1_1;
-    if (vkEnumerateInstanceVersion(&avail) == VK_SUCCESS &&
-        avail >= VK_API_VERSION_1_3)
-      app.apiVersion = VK_API_VERSION_1_3;
-  }
+  uint32_t avail = VK_API_VERSION_1_1;
+  if (vkEnumerateInstanceVersion(&avail) == VK_SUCCESS &&
+      avail >= VK_API_VERSION_1_3)
+    app.apiVersion = VK_API_VERSION_1_3;
   VkInstanceCreateInfo ici{};
   ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   ici.pApplicationInfo = &app;
