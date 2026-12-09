@@ -1,0 +1,4 @@
+BASE model-resident: peak=2509 MiB rss=2512 MiB
+CTX 512: kv-bytes=75497472 (72.0 MiB, 147456 B/tok) peak=3628 MiB rss=3630 MiB delta-peak=1119 MiB
+CTX 2048: kv-bytes=301989888 (288.0 MiB, 147456 B/tok) peak=4303 MiB rss=4306 MiB delta-peak=1795 MiB
+CTX 8192: kv-bytes=1207959552 (1152.0 MiB, 147456 B/tok) peak=6968 MiB rss=6971 MiB delta-peak=4460 MiB

@@ -1,0 +1,6 @@
+[omarchy] warning: The mlx-lm in this environment has no omarchy serve patches. Hybrid models (Qwen3.5, Qwen3.6, Qwen3.8 and others) prefill several times slower on stock mlx-lm (measured 4.1x on Qwen3.6-35B-A3B prefill). Fix: install.sh --patch-venv <this venv>. Silence with MLX_OMARCHY_NO_MLXLM_WARNING=1.
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+device: Device(gpu, 0)
+device_name: Apple M1 (G13G B1)
+matmul finite: True shape: (64, 128)
+REOPEN_OK
