@@ -27327,6 +27327,20 @@ void ScaledDotProductAttention::eval_gpu(
       return std::nullopt;
     }
     const array& g = plan->gate_src;
+    // The planner admits a Slice gate whose input runs before this sdpa,
+    // wherever the view sits (fused_chain.cpp). A slice records no
+    // dispatch, so materialize a pending one here.
+    if (g.data_shared_ptr() == nullptr &&
+        g.status() == array::Status::unscheduled && g.has_primitive() &&
+        typeid(g.primitive()) == typeid(Slice) && g.inputs().size() == 1 &&
+        g.primitive().stream() == s &&
+        g.inputs()[0].data_shared_ptr() != nullptr &&
+        omarchy::input_ready(g.inputs()[0], s)) {
+      array view = g;
+      std::vector<array> outputs{view};
+      view.primitive().eval_gpu(view.inputs(), outputs);
+      view.set_status(array::Status::evaluated);
+    }
     if (g.dtype() != bfloat16 || g.data_shared_ptr() == nullptr ||
         g.status() == array::Status::unscheduled ||
         (g.event().valid() && !g.event().is_signaled() &&

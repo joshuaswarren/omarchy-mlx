@@ -307,6 +307,7 @@ receipt standard.
 - [2026-12-08-gdn-recur8](2026-12-08-gdn-recur8/) — GDN prefill recur8 (8-lane SIMD) — ABBA receipt
 - [2026-12-08-inkling-kv-conv-norm](2026-12-08-inkling-kv-conv-norm/) — Inkling-2-Mini steady decode on the 16-inch M1 Max: the K and V short convs run inside the head norm
 - [2026-12-08-inkling-kv-direct](2026-12-08-inkling-kv-direct/) — Inkling-2-Mini steady decode on the 16-inch M1 Max: the head norm stores K and V into the cache
+- [2026-12-08-inkling-outgate-slice-gate](2026-12-08-inkling-outgate-slice-gate/) — Inkling-2-Mini: all 48 decode SDPA visits take the out-gate kernel
 - [2026-12-08-inkling-rel-view](2026-12-08-inkling-rel-view/) — Inkling-2-Mini steady decode on the 16-inch M1 Max: one dependent dispatch per visit removed
 - [2026-12-08-single-ms-warp-split](2026-12-08-single-ms-warp-split/) — Single-ms and split-ms P1 decode SDPA split by warp: correct on lavapipe, same bits and speed on the M1 Max
 - [2026-12-09-g13c-add-rmsnorm-sg-bf16](2026-12-09-g13c-add-rmsnorm-sg-bf16/) — Apple M1 Max G13C: FastAddRmsNormBF16Sg — fused residual-add + bf16 RMSNorm
