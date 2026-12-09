@@ -9,7 +9,14 @@ rows 64..127 unchanged. This test pins the full state tensor, with
 random inputs, against the eager reference so a partial-coverage
 dispatch cannot pass.
 """
+import os
 import unittest
+
+# The tiled decode route must be forced explicitly: on G13-legacy parts
+# (and at this geometry on some dispatch paths) the default resolves to
+# the untiled prefetch kernel, which would make this grid-coverage test
+# pass vacuously. The override is read at dispatch time.
+os.environ["MLX_OMARCHY_GDN_DECODE_TILE"] = "1"
 
 try:
     import mlx.core as mx

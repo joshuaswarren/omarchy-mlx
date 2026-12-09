@@ -93,14 +93,17 @@ const uint TM = 8u;      // coopmat M: rows per subgroup
 const uint TN = 16u;     // coopmat N: cols per subgroup
 const uint TK = 32u;     // coopmat K: bytes per muladd step
 const uint GROUP_BYTES = 64u;
-const uint K_WORDS = TK / 4u;   // 8 uint words per K step row
+const uint GPD = 2u;     // reduction groups staged per pass / per drain
+const uint WIN_BYTES = GPD * GROUP_BYTES;  // 128 bytes per row per window
+const uint WIN_WORDS = WIN_BYTES / 4u;     // 32 uint words per row
 
-// Staging: X rows [16][32] bytes and W cols [16][32] bytes. Byte view only:
-// coopMatLoad requires the pointer element type to match the coopmat element
-// type (int8_t here), so the uint word view is unpacked to bytes on store.
-shared int8_t As_b[TILE * TK];
-shared int8_t Bs_b[TILE * TK];
-shared int32_t Drain[2u * TM * TN];  // one 8x16 i32 tile per subgroup
+// Staging: one two-group window per pass. X rows [16][128 bytes] and W
+// cols [16][128 bytes]. Byte view only: coopMatLoad requires the pointer
+// element type to match the coopmat element type (int8_t here), so the
+// uint word view is unpacked to bytes on store.
+shared int8_t As_b[TILE * WIN_BYTES];
+shared int8_t Bs_b[TILE * WIN_BYTES];
+shared int32_t Drain[NSG_GPD * TM * TN];  // per subgroup per group
 
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
