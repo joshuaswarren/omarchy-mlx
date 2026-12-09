@@ -2716,13 +2716,20 @@ inline bool sdpa_split_pv_wide(int head_dim, uint32_t group, uint32_t kv_heads, 
 //   G16G (Apple M4, Honeykrisp Apple9 port): 2026-11-01 calibration.
 //   G14C (14-inch Apple M2 Max): Qwen3.8-2B 4-bit decode (5-pair ABBA, bit-identical tokens, FUSED_GEMV=0 vs unset):
 //     ctx128 +3.51% (7.8867 -> 7.6186 ms/tok, 5/5), ctx512 +1.98% (7.9255 -> 7.7665 ms/tok, 5/5), ctx2048 +0.41% (8.1436 -> 8.1300 ms/tok, 5/5).
+//   BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe): Qwen3.8-9B 4-bit decode ctx512,
+//     FUSED_GEMV=0 vs unset, bit-identical tokens: +53% (44.55 vs 29.15 tok/s).
+//     Every fused Q4 dispatch pays the cross-workgroup ticket
+//     (memoryBarrierBuffer + single-counter atomicAdd + last-WG serial
+//     epilogue), which costs ~150-200us per dispatch on ANV while the same
+//     R2S8W2 inner loop unfused streams at ~370 GB/s.
 // The trio (MLX_OMARCHY_FUSED_TRIO) keeps its default on every part: on G16G the numerics gate found that the
 // standalone trio kernels move Qwen2.5-0.5B perplexity away from the reference.
 // Keyed on the device name so an unmeasured part keeps the route on; callers pass the executing device's name
 // (fused_route_enabled). An explicit setting wins. Pure.
 inline bool fused_gemv_off_default_part(const std::string& device_name) {
   return device_name.find("G16G") != std::string::npos ||
-      device_name.find("G14C") != std::string::npos;
+      device_name.find("G14C") != std::string::npos ||
+      device_name.find("BMG") != std::string::npos;
 }
 
 // Single-member residual-Add epilogue GEMV groups
@@ -2731,8 +2738,13 @@ inline bool fused_gemv_off_default_part(const std::string& device_name) {
 // multi-weight x-sharing fold; a single-member group carrying an Add
 // epilogue only ever removes dispatches, so those plan on their own
 // route. MLX_OMARCHY_QMM_EPILOGUE_GEMV=0/1 overrides. Pure.
+// BMG exception: on ANV/xe the residual-norm epilogue's ticket costs
+// more than the composed fallback — Qwen3.8-9B ctx512 epilogue-only
+// (FUSED_GEMV=0 + QMM_EPILOGUE_GEMV=1) measured 35.3 tok/s vs 44.6
+// fully unfused, so BMG keeps epilogue groups off too.
 inline bool gemv_epilogue_only_part(const std::string& device_name) {
-  return fused_gemv_off_default_part(device_name);
+  return fused_gemv_off_default_part(device_name) &&
+      device_name.find("BMG") == std::string::npos;
 }
 
 // Balanced multi-member GEMV groups on parts where general
