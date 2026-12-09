@@ -11,11 +11,16 @@ without its reasoning, goes back into the next prompt.
 """
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
 
 from . import CHAT_TEMPLATE_KWARGS, REASONING_END, SAMPLING
+
+# A streamed run's expert cache lives in the same unified memory as the resident weights; past ~20 GiB the Spark and
+# the Mac Studio both OOM under load (one-shot eval's transient on top of cache + resident).
+STREAM_GB_CAP = float(os.environ.get("ERGO_STREAM_GB_MAX", "20"))
 
 
 def load(path, stream="all", cache_gb=8.0):
@@ -31,8 +36,15 @@ def load(path, stream="all", cache_gb=8.0):
     model, config = load_model(path, lazy=True, strict=True)  # a missing shard must fail, not run initial values
     store = None
     if stream == "all":
+        if cache_gb > STREAM_GB_CAP:
+            print(f"streaming: expert cache clamped to {STREAM_GB_CAP:.0f} GiB (ERGO_STREAM_GB_MAX)", file=sys.stderr)
+            cache_gb = STREAM_GB_CAP
         moe = {i for i, layer in enumerate(model.model.layers) if hasattr(layer.mlp, "switch_mlp")}
         store = stream_experts(model, path, moe, int(cache_gb * 2**30))
+    # One mx.eval of ~47 GiB trips the Metal command-buffer watchdog on macOS; staged per-layer eval stays under it.
+    for layer in model.model.layers:
+        if layer is not None:
+            mx.eval(layer.parameters())
     mx.eval(model.parameters())
     tokenizer = load_tokenizer(path, {"trust_remote_code": True}, eos_token_ids=config.get("eos_token_id"))
     return model, tokenizer, store
@@ -53,13 +65,14 @@ def _provenance():
     return f"provenance: unresolved ({error})"
 
 
-def reply(model, tokenizer, prompt, max_tokens, sampler, write):
+def reply(model, tokenizer, prompt, max_tokens, sampler, write, prefill_step=0):
     """Stream one completion through `write`, the answer on its own line after the reasoning. Returns (the answer, the
     last response); the answer is empty when the reasoning did not end within max_tokens."""
     from mlx_lm.generate import stream_generate
 
+    kwargs = {"prefill_step_size": prefill_step} if prefill_step else {}
     pieces, last = [], None
-    for last in stream_generate(model, tokenizer, prompt, max_tokens=max_tokens, sampler=sampler):
+    for last in stream_generate(model, tokenizer, prompt, max_tokens=max_tokens, sampler=sampler, **kwargs):
         pieces.append(last.text)
         write(last.text.replace(REASONING_END, "\n\n"))
     return "".join(pieces).partition(REASONING_END)[2], last
@@ -86,6 +99,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int)
     p.add_argument("--stream", choices=["all", "none"], default="all")
     p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
+    p.add_argument("--prefill-step", type=int, default=0,
+                   help="prompt chunk size; 0 = 8 positions when streaming, library default otherwise")
     p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
     a = p.parse_args(argv)
     if a.raw and a.chat:
@@ -111,7 +126,9 @@ def main(argv=None):
         messages.append({"role": "user", "content": text})
         prompt = text if a.raw else tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                                                   **CHAT_TEMPLATE_KWARGS)
-        answer, last = reply(model, tokenizer, prompt, a.max_tokens, sampler, write)
+        # Small prefill chunks bound each MoE layer's router union (~8 picks not ~250) and its fetch/stack transient.
+        prefill_step = a.prefill_step or (8 if a.stream == "all" else 0)
+        answer, last = reply(model, tokenizer, prompt, a.max_tokens, sampler, write, prefill_step)
         messages.append({"role": "assistant", "content": answer})
         print()
         if last is not None:
