@@ -1,0 +1,46 @@
+93375c059c92959dfc660ebbb55fba285186f99ccd61661fae5bd8a9ec63bf00  ~/scratch/wfk-p2/cra/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+source d9d174b9694e4007b284ece26bd6bdc74966145d test: inkling_relative_attention prefill expects the 8x8x8 kernel where it runs
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+omarchy-mlx-vulkan 0.7.54rc3-1
+linux-aurora 7.3.0.aurora6-1
+== icd /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+test exit 0
+[doctest] test cases:  1 |  1 passed | 0 failed | 36 skipped
+[doctest] assertions: 36 | 36 passed | 0 failed |
+[doctest] Status: SUCCESS!
+dispatches kernel=1197 (8x8x8): 6
+dispatches kernel=936 (16x16x16): 0
+[rtmod] DISPATCH kernel=1197 count=960 gx=5 gy=8 gz=1
+[rtmod] DISPATCH kernel=1197 count=2400 gx=13 gy=8 gz=1
+== reopen icd /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== icd /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel (git-a47a8a6766), Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+test exit 0
+[doctest] test cases:  1 |  1 passed | 0 failed | 36 skipped
+[doctest] assertions: 36 | 36 passed | 0 failed |
+[doctest] Status: SUCCESS!
+dispatches kernel=1197 (8x8x8): 6
+dispatches kernel=936 (16x16x16): 0
+[rtmod] DISPATCH kernel=1197 count=960 gx=5 gy=8 gz=1
+[rtmod] DISPATCH kernel=1197 count=2400 gx=13 gy=8 gz=1
+== reopen icd /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done
