@@ -16,14 +16,14 @@ project(omarchy_matmul_attention_spike CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(NOT MLX_ROOT)
-  message(FATAL_ERROR "Set MLX_ROOT to the prepared MLX source root.")
-endif()
-if(NOT MLX_BUILD_DIR)
+# MLX_ROOT/MLX_BUILD_DIR are needed only for the mlx-linked spike binary; the
+# oqh_decode parity harness is Vulkan-only and builds without them.
+if(NOT MLX_ROOT OR NOT MLX_BUILD_DIR)
   message(
-    FATAL_ERROR
-      "Set MLX_BUILD_DIR to a configured mlx-omarchy build directory with "
-      "MLX_BUILD_OMARCHY=ON (tools/ci/run-omarchy-runtime.sh creates one).")
+    STATUS
+      "MLX_ROOT/MLX_BUILD_DIR unset: building the Vulkan-only oqh_decode_parity "
+      "target and skipping the mlx-linked omarchy_matmul_attention spike. "
+      "Set both to build it (tools/ci/run-omarchy-runtime.sh creates a build dir).")
 endif()
 
 find_package(Vulkan REQUIRED)
@@ -68,22 +68,35 @@ omarchy_spike_shader(sdpa_prefill_f16 glsl/sdpa_prefill.comp -DFP16=1)
 omarchy_spike_shader(sdpa_prefill_f32 glsl/sdpa_prefill.comp)
 omarchy_spike_shader(sdpa_decode_split glsl/sdpa_decode_split.comp)
 omarchy_spike_shader(sdpa_decode_merge glsl/sdpa_decode_merge.comp)
+omarchy_spike_shader(oqh_decode glsl/oqh_decode.comp)
 
 get_property(OMARCHY_SPIKE_SHADER_OUTPUTS GLOBAL
              PROPERTY OMARCHY_SPIKE_SHADER_OUTPUTS)
 
 add_custom_target(omarchy_spike_shaders DEPENDS ${OMARCHY_SPIKE_SHADER_OUTPUTS})
 
-find_library(
-  MLX_LIBRARY mlx
-  PATHS "${MLX_BUILD_DIR}"
-  NO_DEFAULT_PATH REQUIRED)
-
-add_executable(omarchy_matmul_attention matmul_attention.cpp)
-add_dependencies(omarchy_matmul_attention omarchy_spike_shaders)
-target_include_directories(omarchy_matmul_attention PRIVATE "${MLX_ROOT}")
-target_link_libraries(omarchy_matmul_attention
-                      PRIVATE "${MLX_LIBRARY}" Vulkan::Vulkan dl pthread)
+# HINT8-oQh decode GEMV: bit-exact parity vs the float32 oracle + GPU timing.
+# Vulkan-only; the SPIR-V lands beside the binary.
+add_executable(oqh_decode_parity oqh_decode_parity.cpp)
+add_dependencies(oqh_decode_parity omarchy_spike_shaders)
+target_link_libraries(oqh_decode_parity PRIVATE Vulkan::Vulkan)
+target_compile_options(oqh_decode_parity PRIVATE -ffp-contract=off)
 target_compile_definitions(
-  omarchy_matmul_attention
-  PRIVATE OMARCHY_SPIKE_SPIRV_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+  oqh_decode_parity
+  PRIVATE OQH_DECODE_SPIRV="${CMAKE_CURRENT_BINARY_DIR}/oqh_decode.spv")
+
+if(MLX_ROOT AND MLX_BUILD_DIR)
+  find_library(
+    MLX_LIBRARY mlx
+    PATHS "${MLX_BUILD_DIR}"
+    NO_DEFAULT_PATH REQUIRED)
+
+  add_executable(omarchy_matmul_attention matmul_attention.cpp)
+  add_dependencies(omarchy_matmul_attention omarchy_spike_shaders)
+  target_include_directories(omarchy_matmul_attention PRIVATE "${MLX_ROOT}")
+  target_link_libraries(omarchy_matmul_attention
+                        PRIVATE "${MLX_LIBRARY}" Vulkan::Vulkan dl pthread)
+  target_compile_definitions(
+    omarchy_matmul_attention
+    PRIVATE OMARCHY_SPIKE_SPIRV_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+endif()
