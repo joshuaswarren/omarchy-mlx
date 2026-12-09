@@ -1,0 +1,19 @@
+test_shaders_and_wiring_present (__main__.Wave8BMgRouterBatch8ContractTests.test_shaders_and_wiring_present) ... ok
+
+----------------------------------------------------------------------
+Ran 1 test in 0.002s
+
+OK
+provenance: mlx-omarchy 0.32.4.dev202612092129+6ae77c7 mx=0.32.4.dev202612092129+6ae77c7 verified=match harness=8f0db7c core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:825002be527d9381
+Traceback (most recent call last):
+  File "<work>/cra/head/tests/test_wave8b_mg_router_batch8.py", line 226, in <module>
+    main()
+    ~~~~^^
+  File "<work>/cra/head/tests/test_wave8b_mg_router_batch8.py", line 222, in main
+    run_runtime_checks(require_runtime=args.require_runtime)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<work>/cra/head/tests/test_wave8b_mg_router_batch8.py", line 209, in run_runtime_checks
+    raise AssertionError(f"0-ULP mismatch on {k}:\n  got={got[k]}\n  ref={expected}")
+AssertionError: 0-ULP mismatch on post_N2_2304:
+  got={'d': [[3188916479, 1065405015, 1065723597, 1063271724, 1065419400, 1067384303, 1061996095, 1070046349, 3207169937, 3201755290, 3215221621, 1020959671, 1050468283, 3188502865, 3216661404, 3213680331], 2129013458, 1716874732], 'err64': 0.0}
+  ref={'d': [[3188916479, 1065405015, 1065723597, 1063271724, 1065419400, 1067384302, 1061996095, 1070046349, 3207169937, 3201755290, 3215221621, 1020959671, 1050468283, 3188502864, 3216661405, 3213680331], 2129079873, 1716874517], 'err64': 0.0}
