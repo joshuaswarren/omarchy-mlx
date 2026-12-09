@@ -1,0 +1,58 @@
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3786:
+TEST CASE:  inkling_relative_attention prefill matches the composed float32 reference
+
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+  values: CHECK( 0.0078125 == 0 )
+  logged: c.L := 40
+          c.S := 40
+          c.window := 0
+          rel_l2 := 0.00265231
+          md := 0.0078125
+
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+  values: CHECK( 0.00390625 == 0 )
+  logged: c.L := 100
+          c.S := 130
+          c.window := 48
+          rel_l2 := 0.00260753
+          md := 0.00390625
+
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+  values: CHECK( 0.0078125 == 0 )
+  logged: c.L := 17
+          c.S := 17
+          c.window := 0
+          rel_l2 := 0.00279764
+          md := 0.0078125
+
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+  values: CHECK( 0.00195312 == 0 )
+  logged: c.L := 77
+          c.S := 200
+          c.window := 64
+          rel_l2 := 0.0025501
+          md := 0.00195312
+
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+  values: CHECK( 0.0078125 == 0 )
+  logged: c.L := 33
+          c.S := 33
+          c.window := 0
+          rel_l2 := 0.00257113
+          md := 0.0078125
+
+~/scratch/wfk-p2/cra/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3859: ERROR: CHECK( md == 0.0 ) is NOT correct!
+  values: CHECK( 0.00390625 == 0 )
+  logged: c.L := 48
+          c.S := 80
+          c.window := 32
+          rel_l2 := 0.00261046
+          md := 0.00390625
+
+===============================================================================
+[doctest] test cases:     37 |     36 passed | 1 failed | 0 skipped
+[doctest] assertions: 379364 | 379358 passed | 6 failed |
+[doctest] Status: FAILURE!
