@@ -1,0 +1,81 @@
+# Serialize the omarchy fast primitives used by hybrid GDN decode steps so
+# mx.export_function/import_function can carry the whole step graph
+# (issue #10749: zero-Python step runners replay the same serialized graph).
+#
+# Conventions follow upstream Custom classes (ScaledDotProductAttention):
+# state() returns a FLAT tuple whose first element is nullptr standing in for
+# the std::function fallback slot; deserialization reconstructs
+# T(stream, nullptr-as-function, state...) with an empty fallback, which the
+# fused eval_gpu path never calls. Fixes two classes whose state() could not
+# round-trip (GatedDeltaUpdate dropped raw_gates_; RMSNormScaled nested a pair
+# that did not match its ctor arity) and adds state() to the two GdnConvUpdate
+# classes that had none.
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -124,7 +124,7 @@
+   DEFINE_INPUT_OUTPUT_SHAPE()
+ 
+   auto state() const {
+-    return std::make_pair(nullptr, std::make_pair(eps_, scale_));
++    return std::make_tuple(nullptr, eps_, scale_);
+   }
+ 
+  private:
+@@ -752,7 +752,7 @@
+   DEFINE_NAME(GatedDeltaUpdate);
+   DEFINE_INPUT_OUTPUT_SHAPE()
+   auto state() const {
+-    return std::make_tuple(nullptr); /* TODO */
++    return std::make_tuple(nullptr, raw_gates_);
+   }
+ 
+  private:
+@@ -821,6 +821,10 @@
+   }
+   DEFINE_NAME(GdnConvUpdate)
+   DEFINE_INPUT_OUTPUT_SHAPE()
++  auto state() const {
++    return std::make_tuple(
++        nullptr, activate_, qk_key_dim_, qk_scale_q_, qk_scale_k_, qk_eps_);
++  }
+ 
+  private:
+   bool activate_{false};
+@@ -920,6 +924,10 @@
+   }
+   DEFINE_NAME(GdnConvDeltaUpdate)
+   DEFINE_INPUT_OUTPUT_SHAPE()
++  auto state() const {
++    return std::make_tuple(
++        nullptr, key_dim_, qk_scale_q_, qk_scale_k_, qk_eps_, norm_eps_);
++  }
+ 
+  private:
+   int key_dim_;
+--- a/mlx/export.cpp
++++ b/mlx/export.cpp
+@@ -465,6 +465,12 @@
+       SERIALIZE_PRIMITIVE(LayerNorm),
+       SERIALIZE_PRIMITIVE(LayerNormVJP),
+       SERIALIZE_PRIMITIVE(RoPE),
++      SERIALIZE_PRIMITIVE(Contiguous),
++      SERIALIZE_PRIMITIVE(RMSNormScaled),
++      SERIALIZE_PRIMITIVE(RMSNormGated),
++      SERIALIZE_PRIMITIVE(GdnConvUpdate),
++      SERIALIZE_PRIMITIVE(GdnConvDeltaUpdate),
++      SERIALIZE_PRIMITIVE(GatedDeltaUpdate),
+       SERIALIZE_PRIMITIVE(ScaledDotProductAttention),
+       SERIALIZE_PRIMITIVE(CustomKernel)};
+   std::unordered_map<std::string, std::string> name_remap;
+--- a/mlx/primitives.h
++++ b/mlx/primitives.h
+@@ -719,6 +719,9 @@
+   DEFINE_INPUT_OUTPUT_SHAPE()
+ 
+   bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(allow_col_major_);
++  }
+ 
+  private:
+   bool allow_col_major_;

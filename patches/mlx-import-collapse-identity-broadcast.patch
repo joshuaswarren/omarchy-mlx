@@ -1,0 +1,20 @@
+--- a/mlx/compile.cpp
++++ b/mlx/compile.cpp
+@@ -1070,6 +1070,17 @@
+       if (a.siblings().empty()) {
+         auto shape =
+             shapeless ? a.primitive().output_shapes(real_inputs)[0] : a.shape();
++        // Shapeless export materializes Broadcast nodes on edges whose
++        // symbolic dims compared unequal but are statically equal at replay.
++        // Collapse an identity broadcast to its source so consumers see the
++        // real producer (the eager-fusion scanners match on adjacency).
++        const auto& prim_t = typeid(a.primitive());
++        if ((prim_t == typeid(Broadcast) ||
++             prim_t == typeid(BroadcastAxes)) &&
++            real_inputs[0].shape() == shape) {
++          trace_to_real.insert({a.id(), real_inputs[0]});
++          continue;
++        }
+         auto real_a = array(
+             std::move(shape),
+             a.dtype(),

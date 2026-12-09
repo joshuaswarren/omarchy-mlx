@@ -16,6 +16,7 @@
 #include <typeinfo>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2116,6 +2117,21 @@ FoldPlanKey compute_fold_plan_key_impl(
   hash_fold_config(h);
   h.mix(static_cast<uint64_t>(n));
 
+  // Imported step graphs thread KV state as external inputs a concatenate
+  // appends to each decode step — the concat-grown sibling of the
+  // Slice(SliceUpdate) pattern masked below. Collect their leaf ids first so
+  // the leaf's sequence axis also hashes length-agnostic.
+  std::unordered_set<std::uintptr_t> kv_concat_leaves;
+  for (const auto& node : tape) {
+    if (node.has_primitive() &&
+        typeid(node.primitive()) == typeid(Concatenate) && node.ndim() == 4 &&
+        static_cast<const Concatenate&>(node.primitive()).state() == 2) {
+      for (const auto& inp : node.inputs()) {
+        kv_concat_leaves.insert(inp.id());
+      }
+    }
+  }
+
   uint32_t next_ext = 0;
   for (uint32_t i = 0; i < n; ++i) {
     const array& node = tape[i];
@@ -2176,6 +2192,12 @@ FoldPlanKey compute_fold_plan_key_impl(
       // planner pass reads this node, so the key would otherwise miss on
       // every decode step past the longest earlier generation.
       masked_kv_axis = 3;
+    } else if (
+        ti != nullptr && *ti == typeid(Concatenate) && node.ndim() == 4 &&
+        static_cast<const Concatenate&>(node.primitive()).state() == 2) {
+      // Concatenate-grown KV state [B, H, T, D]: the sequence axis grows
+      // by +1 per decode token like the KV slice above.
+      masked_kv_axis = 2;
     }
     h.mix(
         masked_kv_axis == 2
@@ -2202,8 +2224,12 @@ FoldPlanKey compute_fold_plan_key_impl(
         h.mix(static_cast<uint64_t>(ext_slot));
         h.mix(static_cast<uint64_t>(inp.dtype().val()));
         h.mix(static_cast<uint64_t>(inp.ndim()));
+        const bool kv_leaf = kv_concat_leaves.count(inp.id()) != 0;
         for (int ax = 0; ax < inp.ndim(); ++ax) {
-          h.mix(static_cast<uint64_t>(inp.shape(ax)));
+          h.mix(
+              kv_leaf && ax == 2
+                  ? (inp.shape(ax) > 0 ? 1ull : 0ull)
+                  : static_cast<uint64_t>(inp.shape(ax)));
         }
         if (inp.data_size() == 1 && !inp.has_primitive() &&
             inp.data_shared_ptr() != nullptr) {

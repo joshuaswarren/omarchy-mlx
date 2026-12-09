@@ -1,0 +1,219 @@
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -363,7 +363,14 @@
+   DEFINE_INPUT_OUTPUT_SHAPE()
+   auto state() const {
+     return std::make_tuple(
+-        nullptr, dims_, traditional_, base_, scale_, forward_);
++        nullptr,
++        dims_,
++        traditional_,
++        base_,
++        scale_,
++        forward_,
++        has_norm_,
++        norm_eps_);
+   }
+   // The fused row RMS norm (rope_rms_norm): inputs[2] carries the weight.
+   bool has_norm() const {
+@@ -431,7 +438,15 @@
+   bool is_equivalent(const Primitive& other) const override;
+ 
+   DEFINE_NAME(ScaledDotProductAttention);
+-  DEFINE_INPUT_OUTPUT_SHAPE()
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    const auto& q = inputs[0].shape();
++    Shape out{q[0], q[1], q[2], inputs[2].shape(-1)};
++    if (output_logsumexp_) {
++      return {out, {q[0], q[1], q[2], 1}};
++    }
++    return {out};
++  }
+   auto state() const {
+     return std::make_tuple(
+         nullptr,
+@@ -750,7 +765,19 @@
+       const std::vector<array>& outputs) override;
+ 
+   DEFINE_NAME(GatedDeltaUpdate);
+-  DEFINE_INPUT_OUTPUT_SHAPE()
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    // Inputs end with the 4-D recurrent state; q/k/v are 4-D too, so
++    // scan from the back for the state.
++    Shape st;
++    for (auto it = inputs.rbegin(); it != inputs.rend(); ++it) {
++      if (it->ndim() == 4) {
++        st = it->shape();
++        break;
++      }
++    }
++    return {inputs[2].shape(), st};
++  }
+   auto state() const {
+     return std::make_tuple(nullptr, raw_gates_);
+   }
+@@ -820,7 +847,12 @@
+     return qk_eps_;
+   }
+   DEFINE_NAME(GdnConvUpdate)
+-  DEFINE_INPUT_OUTPUT_SHAPE()
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    const auto& x = inputs[1].shape();    // [B, 1, C]
++    const auto& w = inputs[2].shape();    // [C, K, 1]
++    return {x, {x[0], w[1] - 1, x[2]}};
++  }
+   auto state() const {
+     return std::make_tuple(
+         nullptr, activate_, qk_key_dim_, qk_scale_q_, qk_scale_k_, qk_eps_);
+@@ -923,7 +955,15 @@
+     return norm_eps_;
+   }
+   DEFINE_NAME(GdnConvDeltaUpdate)
+-  DEFINE_INPUT_OUTPUT_SHAPE()
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    const int C = inputs[1].shape(2);
++    const int Hv = (C - 2 * key_dim_) / 128;
++    return {
++        {inputs[1].shape(0), inputs[1].shape(1), Hv, 128},
++        inputs[7].shape(),
++        inputs[0].shape()};
++  }
+   auto state() const {
+     return std::make_tuple(
+         nullptr, key_dim_, qk_scale_q_, qk_scale_k_, qk_eps_, norm_eps_);
+--- a/mlx/primitives.h
++++ b/mlx/primitives.h
+@@ -434,6 +434,10 @@
+   DEFINE_GRADS()
+   DEFINE_NAME(AsStrided)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    return {shape_};
++  }
+   auto state() const {
+     return std::make_tuple(shape_, strides_, offset_);
+   }
+@@ -1595,6 +1599,7 @@
+   DEFINE_GRADS()
+   DEFINE_NAME(Pad)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+     return std::make_tuple(axes_, low_pad_size_, high_pad_size_);
+   }
+@@ -2111,6 +2116,7 @@
+   DEFINE_GRADS()
+   DEFINE_NAME(Slice)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+     return std::make_tuple(start_indices_, end_indices_, strides_);
+   }
+@@ -2296,6 +2302,7 @@
+   DEFINE_GRADS()
+   DEFINE_NAME(Split)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   std::pair<Shape, int> state() const {
+     return {indices_, axis_};
+   };
+@@ -2468,6 +2475,7 @@
+   DEFINE_VMAP()
+   const char* name() const override;
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+     return dtype_;
+   }
+--- a/mlx/primitives.cpp
++++ b/mlx/primitives.cpp
+@@ -3419,6 +3419,14 @@
+       {ax}};
+ }
+ 
++std::vector<Shape> Pad::output_shapes(const std::vector<array>& inputs) {
++  auto out_shape = inputs[0].shape();
++  for (int i = 0; i < axes_.size(); ++i) {
++    out_shape[axes_[i]] += low_pad_size_[i] + high_pad_size_[i];
++  }
++  return {out_shape};
++}
++
+ bool Pad::is_equivalent(const Primitive& other) const {
+   const Pad& p_other = static_cast<const Pad&>(other);
+   return (
+@@ -5066,6 +5074,29 @@
+   return {slice(tangents[0], start_indices_, end_indices_, strides_, stream())};
+ }
+ 
++std::vector<Shape> Slice::output_shapes(const std::vector<array>& inputs) {
++  // Same clamping as ops.cpp slice(): stored start/end are already
++  // normalized, only negative strides still need bounds handling.
++  const auto& in = inputs[0];
++  auto out_shape = in.shape();
++  for (int i = 0; i < in.ndim(); ++i) {
++    auto n = in.shape(i);
++    if (strides_[i] < 0) {
++      auto st = std::min(start_indices_[i], n - 1);
++      auto ed = end_indices_[i] > -1 ? end_indices_[i] : -1;
++      ed = ed > st ? st : ed;
++      auto str = -strides_[i];
++      out_shape[i] = (st - ed + str - 1) / str;
++    } else {
++      auto st = std::max(static_cast<ShapeElem>(0), std::min(start_indices_[i], n));
++      auto ed = std::max(static_cast<ShapeElem>(0), std::min(end_indices_[i], n));
++      ed = ed < st ? st : ed;
++      out_shape[i] = (ed - st + strides_[i] - 1) / strides_[i];
++    }
++  }
++  return {out_shape};
++}
++
+ bool Slice::is_equivalent(const Primitive& other) const {
+   const Slice& s_other = static_cast<const Slice&>(other);
+   return (
+@@ -5588,6 +5619,18 @@
+   return split(tangents[0], indices_, axis_, stream());
+ }
+ 
++std::vector<Shape> Split::output_shapes(const std::vector<array>& inputs) {
++  // Same boundary-diff as ops.cpp split().
++  auto shape = inputs[0].shape();
++  std::vector<Shape> shapes(indices_.size() + 1, shape);
++  shapes[0][axis_] = indices_[0];
++  for (int i = 1; i < indices_.size(); ++i) {
++    shapes[i][axis_] = indices_[i] - indices_[i - 1];
++  }
++  shapes.back()[axis_] = shape[axis_] - indices_.back();
++  return shapes;
++}
++
+ bool Split::is_equivalent(const Primitive& other) const {
+   const Split& s_other = static_cast<const Split&>(other);
+   return axis_ == s_other.axis_ && indices_ == s_other.indices_;
+@@ -6312,6 +6355,20 @@
+   return name_.c_str();
+ }
+ 
++std::vector<Shape> View::output_shapes(const std::vector<array>& inputs) {
++  // Same rule as ops.cpp view(): only the last axis rescales by the
++  // itemsize ratio.
++  auto out_shape = inputs[0].shape();
++  auto ibytes = size_of(inputs[0].dtype());
++  auto obytes = size_of(dtype_);
++  if (ibytes < obytes) {
++    out_shape.back() /= (obytes / ibytes);
++  } else if (ibytes > obytes) {
++    out_shape.back() *= (ibytes / obytes);
++  }
++  return {out_shape};
++}
++
+ bool View::is_equivalent(const Primitive& other) const {
+   const View& a_other = static_cast<const View&>(other);
+   return (dtype_ == a_other.dtype_);
