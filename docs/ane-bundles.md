@@ -274,6 +274,23 @@ the compiled cache, and `--check` runs it once through
 under the lock's numerical contract (max_abs 0.3, mean_abs 0.02,
 rel_l2 0.1).
 
+The capture run's input MIL is produced by Apple's own compiler:
+`xcrun coremlc compile encoder.mlpackage OUT` emits
+`OUT/encoder.mlmodelc/model.mil` in the ios18 text dialect that
+`h16_encoder_mil.py` accepts (`program(1.3)` header, `name = string("...")`
+args, scalar `int32`/`bool`/`string` consts). `mil_adapter.py emit` is not a
+substitute — it writes the CoreML8 dialect (tuple multi-result `split`,
+`name = tensor<string, []>(...)`, string-typed data tensors), which both the
+rewriter and ANECCompile's text parser refuse. ANECCompile's parser also
+rejects dead tensor-producing statements (dead consts and dead inputs are
+fine, so prefix bisection must DCE first), and `weights.bin` without the
+`0xdeadbeef` blob-file header. On macOS 26+ `ANECompiler.framework` is
+dyld-cache-only, so `ane-compile-hwx` resolves `ANECCompile` with
+`dlopen`/`dlsym` rather than a `-framework` link. `TargetArchitecture h16`
+accepts the rewritten encoder: the compile returns `ANECCompile=0` and emits a
+subtype-7 (H16G) HWX in roughly 13–15 s
+(`receipts/2026-12-09-anec-h16-encoder-compile/`).
+
 H16_LOAD reports each surface's tensor span, which can be shorter than the
 surface allocation (the mask: 6016 of 16384 bytes); the worker stages the
 allocation and hands EXEC the span.
