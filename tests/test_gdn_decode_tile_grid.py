@@ -64,10 +64,10 @@ class TestGdnDecodeTileGridCoverage(unittest.TestCase):
         # INPUT values there, which this random-state test cannot mistake for
         # a pass.
         self.assertLess(
-            float(np.max(np.abs(s_k[:, :64] - s_e[:, :64]))), 1e-4,
+            float(np.max(np.abs(s_k[..., :64] - s_e[..., :64]))), 1e-4,
             "kernel state rows 0-63 diverge from eager")
         self.assertLess(
-            float(np.max(np.abs(s_k[:, 64:] - s_e[:, 64:]))), 1e-4,
+            float(np.max(np.abs(s_k[..., 64:] - s_e[..., 64:]))), 1e-4,
             "kernel state rows 64-127 diverge from eager (grid undercoverage)")
 
 
