@@ -67,6 +67,40 @@ inline std::string packaged_mesa_git_sha_path(const std::string& prefix) {
   return prefix + "/vulkan/mesa-git-sha";
 }
 
+// Standard system Vulkan ICD directories, in search order. Includes NixOS's
+// /run/opengl-driver/share/vulkan/icd.d where nixos-aurora installs the
+// system Borealis/Honeykrisp ICD JSON.
+inline const std::vector<std::string>& default_system_icd_dirs() {
+  static const std::vector<std::string> dirs = {
+      "/etc/vulkan/icd.d",
+      "/usr/local/share/vulkan/icd.d",
+      "/usr/share/vulkan/icd.d",
+      "/run/opengl-driver/share/vulkan/icd.d"};
+  return dirs;
+}
+
+// Collect .json manifests from each search directory in order, sorting
+// entries within each directory for deterministic selection across
+// filesystems. Missing or unreadable directories are silently skipped.
+inline std::vector<std::string> collect_system_icd_candidates(
+    const std::vector<std::string>& directories) {
+  std::vector<std::string> candidates;
+  for (const auto& directory : directories) {
+    std::vector<std::string> dir_entries;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(directory, error), end;
+         !error && it != end; it.increment(error)) {
+      if (it->path().extension() == ".json") {
+        dir_entries.push_back(it->path().string());
+      }
+    }
+    std::sort(dir_entries.begin(), dir_entries.end());
+    candidates.insert(
+        candidates.end(), dir_entries.begin(), dir_entries.end());
+  }
+  return candidates;
+}
+
 // Matches the manifest or library file name only, never parent directories,
 // so a foreign ICD placed under a directory containing a driver token is
 // still refused.

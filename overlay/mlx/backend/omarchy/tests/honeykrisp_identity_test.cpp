@@ -197,6 +197,48 @@ int main() {
                    false);
   }
 
+  // System ICD search directories include NixOS's /run/opengl-driver path
+  // and collect_system_icd_candidates sorts entries deterministically per dir.
+  {
+    const auto& dirs = mlx::core::omarchy::default_system_icd_dirs();
+    if (dirs.size() < 4 ||
+        dirs[0] != "/etc/vulkan/icd.d" ||
+        dirs[1] != "/usr/local/share/vulkan/icd.d" ||
+        dirs[2] != "/usr/share/vulkan/icd.d" ||
+        dirs[3] != "/run/opengl-driver/share/vulkan/icd.d") {
+      std::cout << "FAIL default-system-icd-dirs\n";
+      failures++;
+    } else {
+      std::cout << "ok default-system-icd-dirs\n";
+    }
+    const auto nix_dir = dir / "run-opengl-driver";
+    const auto radeon = write_json(nix_dir, "radeon_icd.aarch64.json",
+                                   "/run/opengl-driver/lib/libvulkan_radeon.so");
+    const auto asahi = write_json(nix_dir, "asahi_icd.aarch64.json",
+                                  "/run/opengl-driver/lib/libvulkan_asahi.so");
+    const auto candidates = mlx::core::omarchy::collect_system_icd_candidates(
+        {(dir / "missing").string(), nix_dir.string()});
+    if (candidates.size() != 2 || candidates[0] != asahi ||
+        candidates[1] != radeon) {
+      std::cout << "FAIL collect-system-icd-candidates-sorted\n";
+      failures++;
+    } else {
+      std::cout << "ok collect-system-icd-candidates-sorted\n";
+    }
+    const auto sel = resolve_honeykrisp_icd_detail(candidates, nullptr, "", nullptr);
+    expect_selects("nixos-system-icd-direct-discovery", sel, asahi, false, false);
+    const std::string packaged =
+        "/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json";
+    const auto fb = mlx::core::omarchy::system_icd_fallback(
+        candidates, {packaged, true, false, false});
+    if (fb != asahi) {
+      std::cout << "FAIL nixos-system-icd-fallback\n";
+      failures++;
+    } else {
+      std::cout << "ok nixos-system-icd-fallback\n";
+    }
+  }
+
   std::filesystem::remove_all(dir);
   if (failures != 0) {
     std::cout << failures << " failure(s)\n";

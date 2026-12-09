@@ -1014,3 +1014,54 @@ TEST_CASE("the stock-driver warning is decided and recorded once per process") {
   CHECK(&first == &second);
   CHECK(second == first);
 }
+
+TEST_CASE("system ICD discovery includes NixOS opengl-driver path and sorts deterministically") {
+  using namespace mlx::core::omarchy;
+  const auto& dirs = default_system_icd_dirs();
+  REQUIRE(dirs.size() >= 4);
+  CHECK(dirs[0] == "/etc/vulkan/icd.d");
+  CHECK(dirs[1] == "/usr/local/share/vulkan/icd.d");
+  CHECK(dirs[2] == "/usr/share/vulkan/icd.d");
+  CHECK(dirs[3] == "/run/opengl-driver/share/vulkan/icd.d");
+
+  const auto root = std::filesystem::temp_directory_path() /
+      ("runtimegate-sysicd-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(root);
+  const auto missing_dir = root / "missing";
+  const auto usr_dir = root / "usr-icd";
+  const auto nix_dir = root / "run-opengl-driver-icd";
+  REQUIRE(std::filesystem::create_directories(usr_dir));
+  REQUIRE(std::filesystem::create_directories(nix_dir));
+
+  auto touch = [](const std::filesystem::path& p) {
+    const int fd = ::open(p.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+    REQUIRE(fd >= 0);
+    REQUIRE(::close(fd) == 0);
+  };
+  touch(usr_dir / "radeon_icd.aarch64.json");
+  touch(usr_dir / "README.txt");
+  touch(nix_dir / "radeon_icd.aarch64.json");
+  touch(nix_dir / "asahi_icd.aarch64.json");
+  touch(nix_dir / "intel_icd.aarch64.json");
+
+  const auto candidates = collect_system_icd_candidates(
+      {missing_dir.string(), usr_dir.string(), nix_dir.string()});
+  REQUIRE(candidates.size() == 4);
+  CHECK(candidates[0] == (usr_dir / "radeon_icd.aarch64.json").string());
+  CHECK(candidates[1] == (nix_dir / "asahi_icd.aarch64.json").string());
+  CHECK(candidates[2] == (nix_dir / "intel_icd.aarch64.json").string());
+  CHECK(candidates[3] == (nix_dir / "radeon_icd.aarch64.json").string());
+
+  // Direct discovery and packaged-ICD fallback both resolve the NixOS-dir
+  // Borealis/Honeykrisp ICD when /usr/share has none.
+  const std::string packaged = "/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json";
+  const auto selected = resolve_honeykrisp_icd_detail(candidates, nullptr, {});
+  CHECK(selected.path == (nix_dir / "asahi_icd.aarch64.json").string());
+  CHECK_FALSE(selected.packaged);
+  CHECK_FALSE(selected.user_override);
+  CHECK(system_icd_fallback(candidates, {packaged, true, false}) ==
+        (nix_dir / "asahi_icd.aarch64.json").string());
+
+  std::filesystem::remove_all(root);
+}
+
