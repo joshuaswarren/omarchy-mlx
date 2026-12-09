@@ -140,8 +140,12 @@ void main() {
         if (++kc == pc.group_size) {
           kc = 0u;
           ++g;
-          gsc = scales[srow + g];
-          gbi = biases[srow + g];
+          // g == ngroups on the final element: guard the reload against a
+          // one-past-end read on the last row of the buffers.
+          if (g < ngroups) {
+            gsc = scales[srow + g];
+            gbi = biases[srow + g];
+          }
         }
       }
     }
