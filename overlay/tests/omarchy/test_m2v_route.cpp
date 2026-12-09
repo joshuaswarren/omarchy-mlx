@@ -226,7 +226,7 @@ TEST_CASE("gate table parsing") {
   const auto& topk = table.at("omlx_qwen35_moe_router_topk");
   CHECK(topk.state == "verified");
   CHECK_FALSE(topk.evidence.empty());
-  CHECK(table.at("qwen3_5_ragged_sdpa_2p2_bf16_v256_b4").state == "unverified");
+  CHECK(table.at("qwen3_5_ragged_sdpa_2p2_bf16_v256_b4").state == "verified");
   CHECK(table.at("omlx_verify_attn_wide_partial").state == "verified");
   CHECK(table.at("omlx_verify_attn_gqa_partial").state == "failed");
 
