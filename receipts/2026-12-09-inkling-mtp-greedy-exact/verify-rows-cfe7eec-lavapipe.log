@@ -1,0 +1,7 @@
+[omarchy] warning: the GPU heap is 66956230656 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+[doctest] test cases:   1 |   1 passed | 0 failed | 35 skipped
+[doctest] assertions: 432 | 432 passed | 0 failed |
+[doctest] Status: SUCCESS!

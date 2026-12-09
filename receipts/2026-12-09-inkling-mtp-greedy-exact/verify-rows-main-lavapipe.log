@@ -1,0 +1,263 @@
+[omarchy] warning: the GPU heap is 66956230656 bytes, above the 33478115328 bytes the kernel lets one process hold (client_limit in gpu_memory). An allocation past that limit fails with VK_ERROR_OUT_OF_DEVICE_MEMORY. Lower HK_SYSMEM or heap_memory_percent to the limit, or raise the kernel limit.
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:894:
+TEST CASE:  masked verify rows: each row of a multi-row masked decode SDPA equals the token decoded alone
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 130 rows 8 row 6 visible 129
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 135 rows 5 row 1 visible 132
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 150 rows 3 row 0 visible 148
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 150 rows 5 row 3 visible 149
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 160 rows 8 row 0 visible 153
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 160 rows 8 row 3 visible 156
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 170 rows 3 row 2 visible 170
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 170 rows 5 row 0 visible 166
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 170 rows 8 row 2 visible 165
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 176 rows 8 row 2 visible 171
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 176 rows 8 row 3 visible 172
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 176 rows 8 row 4 visible 173
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 192 rows 5 row 0 visible 188
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 192 rows 5 row 1 visible 189
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 192 rows 8 row 5 visible 190
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 200 rows 5 row 0 visible 196
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 200 rows 5 row 2 visible 198
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 200 rows 5 row 3 visible 199
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 208 rows 5 row 3 visible 207
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 208 rows 8 row 0 visible 201
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 208 rows 8 row 7 visible 208
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 216 rows 5 row 2 visible 214
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 2 == 0 )
+  logged: keys 216 rows 8 row 3 visible 212
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 216 rows 8 row 4 visible 213
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 216 rows 8 row 5 visible 214
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 224 rows 3 row 0 visible 222
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 2 == 0 )
+  logged: keys 224 rows 3 row 1 visible 223
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 224 rows 5 row 0 visible 220
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 224 rows 8 row 5 visible 222
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 224 rows 8 row 6 visible 223
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 2 == 0 )
+  logged: keys 232 rows 3 row 0 visible 230
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 232 rows 5 row 3 visible 231
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 232 rows 8 row 1 visible 226
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 2 == 0 )
+  logged: keys 232 rows 8 row 2 visible 227
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 240 rows 3 row 0 visible 238
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 240 rows 5 row 2 visible 238
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 240 rows 5 row 3 visible 239
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 240 rows 8 row 1 visible 234
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 240 rows 8 row 5 visible 238
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 248 rows 8 row 6 visible 247
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 250 rows 5 row 3 visible 249
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 250 rows 8 row 1 visible 244
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 250 rows 8 row 7 visible 250
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 3 row 0 visible 252
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 5 row 0 visible 250
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 5 row 1 visible 251
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 5 row 4 visible 254
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 8 row 0 visible 247
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 8 row 1 visible 248
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 8 row 2 visible 249
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 254 rows 8 row 7 visible 254
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 255 rows 5 row 0 visible 251
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 255 rows 5 row 3 visible 254
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 255 rows 8 row 0 visible 248
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 255 rows 8 row 1 visible 249
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 2 == 0 )
+  logged: keys 255 rows 8 row 3 visible 251
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 255 rows 8 row 4 visible 252
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 255 rows 8 row 7 visible 255
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 256 rows 5 row 2 visible 254
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 257 rows 3 row 0 visible 255
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 257 rows 8 row 5 visible 255
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 260 rows 8 row 1 visible 254
+
+~/scratch/wfk-p2/mtpx/base/.work/mlx/tests/omarchy/test_sdpa_split.cpp:967: ERROR: CHECK( mismatches == 0u ) is NOT correct!
+  values: CHECK( 1 == 0 )
+  logged: keys 260 rows 8 row 2 visible 255
+
+===============================================================================
+[doctest] test cases:   1 |   0 passed |  1 failed | 35 skipped
+[doctest] assertions: 432 | 369 passed | 63 failed |
+[doctest] Status: FAILURE!

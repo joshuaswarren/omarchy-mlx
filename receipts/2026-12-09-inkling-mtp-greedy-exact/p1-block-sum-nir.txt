@@ -1,0 +1,37 @@
+                  @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    32    %1521 = imul %10, %1365.y
+    32    %1522 = iadd %1521, %14
+    32    %1523 = @load_preamble (base=80)
+    32    %1524 = imadshl_agx %1522, %1523, %42, %9 (0x0)
+    32    %1525 = load_const (0x00000084 = 132)
+    32    %1526 = imul %1524, %1525 (0x84)
+    32    %1527 = iadd %1526, %0.x
+    32    %1528 = @load_shared (%21) (base=3264, access=speculatable, align_mul=4, align_offset=0)
+    32    %1529 = @load_shared (%21) (base=3776, access=speculatable, align_mul=4, align_offset=0)
+    32    %1530 = fadd %1528, %1529
+    32    %1531 = @load_shared (%21) (base=4288, access=speculatable, align_mul=4, align_offset=0)
+    32    %1532 = fadd %1530, %1531
+    32    %1533 = @load_shared (%21) (base=4800, access=speculatable, align_mul=4, align_offset=0)
+    32    %1534 = fadd %1533, %1532
+    64    %1535 = @load_preamble (base=84)
+                  @store_agx (%1534, %1535, %1527) (access=writeonly|speculatable, base=0, format=r32_uint, sign_extend=0)
+    1     %1536 = ieq %0.x, %9 (0x0)
+                  // succs: b44 b45
+    if %1536 {
+        block b44:    // preds: b43
+        32    %1537 = iadd %1526, %1360 (0x80)
+                      @store_agx (%1305, %1535, %1537) (access=writeonly|speculatable, base=0, format=r32_uint, sign_extend=0)
+        32x4  %1538 = @load_shared (%1301 (0x0)) (base=3168, access=speculatable, align_mul=1073741824, align_offset=3168)
+        32    %1539 = fadd %1538.w, %1538.x
+        32    %1540 = fadd %1539, %1538.y
+        32    %1541 = fadd %1538.z, %1540
+        32    %1542 = load_const (0x00000081 = 129)
+        32    %1543 = iadd %1526, %1542 (0x81)
+                      @store_agx (%1541, %1535, %1543) (access=writeonly|speculatable, base=0, format=r32_uint, sign_extend=0)
+                      // succs: b46
+    } else {
+        block b45:  // preds: b43, succs: b46
+    }
+    block b46:    // preds: b44 b45
+                  @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    32x4  %1544 = vec4 %1479, %1480, %1481, %1482

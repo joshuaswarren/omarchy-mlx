@@ -1,0 +1,66 @@
+fe0438ebcb9a9860376bdea08109fc1ff8ffebb238bfc42750bbfe64f74141ec  decode_steady.py
+fad279a76de03e275db28b797791d83c01afa715caf363a2b08714d9cceac7e0  mtp_rounds.py
+  "verified": "match",
+  "dist_version": "0.32.4.dev202612090317+877e8bc",
+  "verified": "match",
+  "dist_version": "0.32.4.dev202612090442+6165d02",
+load before 1.26 2.65 3.57
+== leg 1 arm A (base) load 1.26
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 22.097, "digest": "98cdfa2b01f4f57f"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 22.093, "digest": "3f6e86b66d176d3a"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 22.145, "digest": "8c5bd7886e7af1bc"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.134, "digest": "98cdfa2b01f4f57f"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 22.133, "digest": "3f6e86b66d176d3a"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 22.093, "digest": "8c5bd7886e7af1bc"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 22.119, "digest": "98cdfa2b01f4f57f"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 22.125, "digest": "3f6e86b66d176d3a"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 22.152, "digest": "8c5bd7886e7af1bc"}
+chat | A | 22.119 | 1.0000 | True
+code | A | 22.125 | 1.0000 | True
+eng | A | 22.145 | 1.0000 | True
+== leg 2 arm B (head) load 1.33
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 22.055, "digest": "237affc337a5034d"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 22.081, "digest": "3f6e86b66d176d3a"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 22.127, "digest": "310f5ba8139bdbd2"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.071, "digest": "237affc337a5034d"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 22.072, "digest": "3f6e86b66d176d3a"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 22.106, "digest": "310f5ba8139bdbd2"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 22.1, "digest": "237affc337a5034d"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 22.103, "digest": "3f6e86b66d176d3a"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 22.099, "digest": "310f5ba8139bdbd2"}
+chat | A | 22.071 | 1.0000 | True
+code | A | 22.081 | 1.0000 | True
+eng | A | 22.106 | 1.0000 | True
+== leg 3 arm B (head) load 1.32
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 22.034, "digest": "237affc337a5034d"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 22.073, "digest": "3f6e86b66d176d3a"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 22.108, "digest": "310f5ba8139bdbd2"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.058, "digest": "237affc337a5034d"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 22.081, "digest": "3f6e86b66d176d3a"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 22.061, "digest": "310f5ba8139bdbd2"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 22.115, "digest": "237affc337a5034d"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 22.051, "digest": "3f6e86b66d176d3a"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 22.108, "digest": "310f5ba8139bdbd2"}
+chat | A | 22.058 | 1.0000 | True
+code | A | 22.073 | 1.0000 | True
+eng | A | 22.108 | 1.0000 | True
+== leg 4 arm A (base) load 1.07
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 22.107, "digest": "98cdfa2b01f4f57f"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 22.104, "digest": "3f6e86b66d176d3a"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 22.141, "digest": "8c5bd7886e7af1bc"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.157, "digest": "98cdfa2b01f4f57f"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 21.998, "digest": "3f6e86b66d176d3a"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 21.648, "digest": "8c5bd7886e7af1bc"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 21.615, "digest": "98cdfa2b01f4f57f"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 21.61, "digest": "3f6e86b66d176d3a"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 21.667, "digest": "8c5bd7886e7af1bc"}
+chat | A | 22.107 | 1.0000 | True
+code | A | 21.998 | 1.0000 | True
+eng | A | 21.667 | 1.0000 | True
+== mtp_rounds (base) load 1.30
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "plain_ms_per_tok": [23.283, 21.518], "plain_step_median_ms": [21.223, 21.2], "mtp_ms_per_tok": [26.959, 23.725], "plain_ids_equal": true, "mtp_ids_equal": true, "first_divergence": null, "plain_top2_gap_at_div": null, "rounds": 48, "tokens_per_round": 2.646, "round_ms_median": 63.24, "k_hist": {"1": 2, "2": 17, "3": 4, "4": 
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "plain_ms_per_tok": [21.4, 21.5], "plain_step_median_ms": [21.172, 21.199], "mtp_ms_per_tok": [23.324, 23.27], "plain_ids_equal": true, "mtp_ids_equal": true, "first_divergence": 112, "plain_top2_gap_at_div": 0.31498, "rounds": 45, "tokens_per_round": 2.822, "round_ms_median": 66.36, "k_hist": {"1": 2, "2": 9, "3": 7, "4": 7,
+== mtp_rounds (head) load 1.65
+{"prompt": "Explain in clear technical detail how Ap", "prompt_len": 52, "plain_ms_per_tok": [23.203, 21.461], "plain_step_median_ms": [21.163, 21.209], "mtp_ms_per_tok": [31.093, 27.897], "plain_ids_equal": true, "mtp_ids_equal": true, "first_divergence": null, "plain_top2_gap_at_div": null, "rounds": 65, "tokens_per_round": 1.954, "round_ms_median": 49.44, "k_hist": {"1": 19, "2": 24, "3": 4, "4
+{"prompt": "Write a Python function that merges two ", "prompt_len": 50, "plain_ms_per_tok": [21.413, 21.419], "plain_step_median_ms": [21.213, 21.183], "mtp_ms_per_tok": [20.391, 20.351], "plain_ids_equal": true, "mtp_ids_equal": true, "first_divergence": null, "plain_top2_gap_at_div": null, "rounds": 38, "tokens_per_round": 3.342, "round_ms_median": 66.84, "k_hist": {"1": 1, "2": 1, "3": 6, "4":
+== exit load after 1.97 1.74 2.69
