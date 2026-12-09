@@ -306,40 +306,78 @@ TEST_CASE("conv_transpose1d single-gemm ola keeps strided inputs correct") {
   }
   Stream gpu = new_stream(Device::gpu);
   Stream cpu = new_stream(Device::cpu);
-  // The OLA route reads x and w as dense row-major, so a strided view of a
-  // larger buffer must either pass the row_contiguous gate or fall back to
-  // the direct route; either way the result must match the CPU reference.
-  // Before the row-contiguity gate (issue in PR 1947 review) the route read
-  // the whole backing buffer flat and returned wrong values.
+  // The OLA route reads x and w as dense row-major, so genuinely
+  // non-row-contiguous views (channel windows whose rows overlap in the
+  // parent buffer) must fall back to the direct/im2col routes and still
+  // match the CPU reference. Before the row-contiguity gate (PR 1947
+  // review) the route read the view flat and returned wrong values. The
+  // scenario matrix makes each single-half gate mutation observable even
+  // under llvmpipe (wFQ review, comment 7541153702): "x-window +
+  // dense-w" kills a forced-true x-side gate, "dense-x + w-window" kills
+  // a forced-true w-side gate, and "x-window + w-window" checks the
+  // fallback with both operands strided.
   std::mt19937 rng(1947);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-  const int L_buf = 48, ci = 8, co = 12, k = 4, stride = 2, pad = 1;
+  const int ci_buf = 8, ci = 4, co = 12, k = 4, stride = 2, pad = 1;
   const int L = 16;
-  std::vector<float> xd(L_buf * ci);
-  std::vector<float> wd(co * k * ci);
+  std::vector<float> xd(L * ci_buf);
+  std::vector<float> wd(co * k * ci_buf);
   for (auto& v : xd) v = dist(rng);
   for (auto& v : wd) v = 0.1f * dist(rng);
-  array x_buf(xd.begin(), Shape{1, L_buf, ci}, float32);
-  array w(wd.begin(), Shape{co, k, ci}, float32);
-  // Offsets keep the view non-row-contiguous for its own shape but readable
-  // via checked_item_offset.
-  for (int off : {4, 12}) {
-    array x_view = slice(x_buf, {0, off, 0}, {1, off + L, ci}, Stream(gpu));
+  array x_buf(xd.begin(), Shape{1, L, ci_buf}, float32);
+  array w_buf(wd.begin(), Shape{co, k, ci_buf}, float32);
+  // Channel windows: each row of the view overlaps its neighbours in the
+  // parent buffer, so the views are NOT row-contiguous (own last-axis
+  // extent ci < parent ci_buf).
+  array x_win = slice(x_buf, {0, 0, 2}, {1, L, 2 + ci}, Stream(gpu));
+  array w_win = slice(w_buf, {0, 0, 2}, {co, k, 2 + ci}, Stream(gpu));
+  // Dense equivalents carrying identical values.
+  std::vector<float> xd_w(L * ci);
+  std::vector<float> wd_w(co * k * ci);
+  for (int l = 0; l < L; ++l) {
+    for (int c = 0; c < ci; ++c) {
+      xd_w[l * ci + c] = xd[l * ci_buf + 2 + c];
+    }
+  }
+  for (int o = 0; o < co; ++o) {
+    for (int j = 0; j < k; ++j) {
+      for (int c = 0; c < ci; ++c) {
+        wd_w[(o * k + j) * ci + c] = wd[(o * k + j) * ci_buf + 2 + c];
+      }
+    }
+  }
+  array x_dense(xd_w.begin(), Shape{1, L, ci}, float32);
+  array w_dense(wd_w.begin(), Shape{co, k, ci}, float32);
+  array want = conv_transpose1d(
+      x_dense, w_dense, stride, pad, /*dilation=*/1, /*output_padding=*/0,
+      /*groups=*/1, Stream(cpu));
+  auto want_v = flat(want, Stream(cpu));
+  struct Scenario {
+    const char* name;
+    const array& x;
+    const array& w;
+  };
+  std::vector<Scenario> scenarios{
+      {"x-window + dense-w", x_win, w_dense},
+      {"dense-x + w-window", x_dense, w_win},
+      {"x-window + w-window", x_win, w_win},
+  };
+  for (const auto& sc : scenarios) {
     array got = conv_transpose1d(
-        x_view, w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
+        sc.x, sc.w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
         /*groups=*/1, Stream(gpu));
-    array x_dense = slice(x_buf, {0, off, 0}, {1, off + L, ci}, Stream(cpu));
-    array want = conv_transpose1d(
-        x_dense, w, stride, pad, /*dilation=*/1, /*output_padding=*/0,
-        /*groups=*/1, Stream(cpu));
     auto got_v = flat(got, Stream(gpu));
-    auto want_v = flat(want, Stream(cpu));
     CHECK_EQ(got_v.size(), want_v.size());
     double max_err = 0.0;
     for (size_t i = 0; i < want_v.size(); ++i) {
-      max_err = std::max(max_err, static_cast<double>(std::abs(got_v[i] - want_v[i])));
+      max_err = std::max(
+          max_err, static_cast<double>(std::abs(got_v[i] - want_v[i])));
     }
-    CHECK_MESSAGE(max_err < 1e-3, "strided-view conv_transpose1d max_err ", max_err, " at offset ", off);
+    CHECK_MESSAGE(
+        max_err < 1e-3,
+        sc.name,
+        ": strided-view conv_transpose1d max_err ",
+        max_err);
   }
 }
 
