@@ -1,0 +1,17 @@
++ ~/src/metal2vk/sweep/mlx-batch/m2v-run ~/scratch/wp-verify/mod.spv custom_kernel_omlx_verify_attn_wide_partial__bfloat16_t_8_16_bfloat16_t_bfloat16_t_bfloat16_t_uint32_tc_float_float 16 4 1 --iters 1 --local 128 1 1 --push ~/scratch/wp-verify/work/push.bin --buf ~/scratch/wp-verify/work/b0.bin --buf ~/scratch/wp-verify/work/b1.bin --buf ~/scratch/wp-verify/work/b2.bin --buf ~/scratch/wp-verify/work/b3.bin --buf ~/scratch/wp-verify/work/b4.bin --buf ~/scratch/wp-verify/work/b5.bin --buf ~/scratch/wp-verify/work/b6.bin --buf ~/scratch/wp-verify/work/b7.bin --dump 6:~/scratch/wp-verify/work/dump_o_part.bin --dump 7:~/scratch/wp-verify/work/dump_ml_part.bin --timeout-ms 15000
+~/scratch/wp-verify/run_wp.py:66: RuntimeWarning: invalid value encountered in divide
+  ratios = err / scale
+rc: 0
+"driver_name":"Borealis","driver_info":"Mesa 26.3.0-devel, Borealis, derived from Honeykrisp"},"float_controls":{"denorm_independence":1,"rounding_independence":1,"denorm_preserve_f16":1,"denorm_preserve_f32":0,"denorm_flush_f16":0,"denorm_flush_f32":1,"rte_f16":1,"rte_f32":1,"rtz_f16":0,"rtz_f32":0,"signed_zero_inf_nan_f16":1,"signed_zero_inf_nan_f32":1},"required_features":["shaderInt64","shaderInt16","vulkanMemoryModel","cooperativeMatrix"],"validation":{"requested":false,"layer_loaded":false,"errors":0,"warnings":0},"timing":{"timestamps":true,"iters":1,"warmup":0,"wall_us":11444.4,"gpu_us":0.0},"inject":null,"libraries":["/usr/lib/libvulkan_asahi.so","/usr/lib/libvulkan_intel.so","/usr/lib/libVkLayer_MESA_device_select.so","/usr/lib/libvulkan_lvp.so","/usr/lib/libvulkan.so.1.4.363"]}
+
+device: Apple M1 Max (G13C C0) subgroup=32 ts_period_ns=1.000
+cooperativeMatrix feature: 1
+
+o_part rows=1024 pass(<=5e-4)=512 max=nan argmax_row=8
+  row 1023: err=0.0000e+00 scale=0.0000e+00 ratio=nan
+  row 446: err=0.0000e+00 scale=0.0000e+00 ratio=nan
+  row 462: err=0.0000e+00 scale=0.0000e+00 ratio=nan
+  row 461: err=0.0000e+00 scale=0.0000e+00 ratio=nan
+  row 460: err=0.0000e+00 scale=0.0000e+00 ratio=nan
+judge_o_part: True
+self_check: {"pass_real": true, "controls_fail": true, "ml_match": true}

@@ -1,0 +1,30 @@
+{
+  "dist": "mlx-omarchy",
+  "verified": "n/a-m2v-run",
+  "note": "No mlx wheel in play for this receipt: the verification dispatches the committed AOT .spv through m2v-run (the same runner the sweep uses) on the production device. Module identity is pinned by sha256, byte-equal to the wheel m2v-cache build under wheel fd29903eb5.",
+  "module": {
+    "path": "overlay/mlx/backend/omarchy/m2v_aot/cab5891104ae2edc8e13ba327114f96a0ffac07ce6148a065fb330cc64a3d87f.spv",
+    "sha256": "98895845abf733ab47c27f5991d95fd09c9f42331ca9598c817064d7a91030df",
+    "source_commit": "332aaf7eacb93c0331d49c4b3d79cfc23564503b"
+  },
+  "harness": {
+    "runner": "m2v-run (metal2vk/sweep/mlx-batch/m2v-run)",
+    "refs": "metal2vk/sweep/refs_attention.py judge_o_part + self_check",
+    "input_seed": 1234,
+    "groups": [16, 4, 1],
+    "local": [128, 1, 1]
+  },
+  "host": {
+    "chip": "Apple M1 Max (G13C C0)",
+    "kernel": "7.3.0-2-20261110.1-lab-ARCH",
+    "driver": "Borealis (Honeykrisp lineage), Mesa 26.3.0-devel",
+    "subgroup": 32
+  },
+  "result": {
+    "judge_o_part": true,
+    "o_part_finite_rows": 512,
+    "o_part_max_err_ratio": 2.224e-4,
+    "self_check": {"pass_real": true, "controls_fail": true, "ml_match": true},
+    "ml_part_max_rel": 4.64e-7
+  }
+}

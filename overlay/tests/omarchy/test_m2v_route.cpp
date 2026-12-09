@@ -227,7 +227,7 @@ TEST_CASE("gate table parsing") {
   CHECK(topk.state == "verified");
   CHECK_FALSE(topk.evidence.empty());
   CHECK(table.at("qwen3_5_ragged_sdpa_2p2_bf16_v256_b4").state == "unverified");
-  CHECK(table.at("omlx_verify_attn_wide_partial").state == "failed");
+  CHECK(table.at("omlx_verify_attn_wide_partial").state == "verified");
   CHECK(table.at("omlx_verify_attn_gqa_partial").state == "failed");
 
   SUBCASE("an override file replaces the table") {
