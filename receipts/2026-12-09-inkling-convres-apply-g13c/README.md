@@ -51,12 +51,11 @@ expect two dispatches on G13C. The one failure is the same on both trees and bot
 `inkling_relative_attention prefill matches the composed float32 reference`, six `CHECK(md == 0.0)` failures with
 md from 0.00195 to 0.0078 (`doctest-head-asahi_icd.aarch64.log`, `doctest-base-asahi_icd.aarch64.log`). Since
 #1830 that test runs the 8x8x8 relative-attention kernel on this part but still expects the composed route's exact
-bits; branch `wFK/relattn-test-cm8` (d9d174b) fixes the test, and it passes 37 of 37 on both drivers
-(`rec-test.log`).
+bits; commit d9d174b (#1996) fixes the test, and it passes 37 of 37 on both drivers (`rec-test.log`).
 
 ## Rejected variant: the fold recomputes the row
 
-Commit 22464dc (branch `wFK/convres-recompute`) changed both fold kernels: the split workgroups write only the
+Commit 22464dc changed both fold kernels: the split workgroups write only the
 residual, the new conv state and their sum-of-squares partial, and the last workgroup recomputes the row from the
 read-only inputs and writes the scaled row once. Only the partials and the ticket stay coherent. Its doctest
 (the fold and the pair write the same bits on every output, at L = 1 and L = 3) passed on both drivers.
@@ -88,7 +87,13 @@ dispatches: 1090 dispatches per token, 1.019-1.025 of the default's time on both
 - `fold-ab.sh`, `fold-ab.log`: the A/B on main's diagnostics wheel.
 - `rec-build.sh`, `rec-build.log`, `rec-test.sh`, `rec-test.log`: the recomputing fold, the test fix, and the
   combine-fold arm.
-- `decode_steady.py`: the decode harness (sha256 `039ff6c0...`).
+- `decode_steady.py`: the decode harness (sha256 `039ff6c0...`). It prints whether each arm's tokens match arm A
+  and exits 0 either way.
+- `check_digests.py`: exits 1 unless every run in the given logs emitted one token digest per prompt across all
+  arms and rounds (`--allow ARM` exempts an arm that is expected to change tokens).
+  `python3 check_digests.py cra-test.log rec-test.log fold-ab.log` prints OK for all five runs and exits 0.
+
+The runners read the work directory from `WORK`; the logs show it as `<work>`.
 
 Driver files:
 

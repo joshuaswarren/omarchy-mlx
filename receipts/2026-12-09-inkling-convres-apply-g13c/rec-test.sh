@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# wFK: validate wFK/convres-recompute 22464dc on the 16-inch M1 Max.
+# validate 22464dc on the 16-inch M1 Max.
 #   1. omarchy_sdpa_split_tests at 22464dc (main 4f413ce logs come from the ffc7a50 row).
-#   2. wFK/relattn-test-cm8 d9d174b (test-only, parent 4f413ce) in cra/base: rebuild omarchy_sdpa_split_tests and
+#   2. d9d174b (test-only, parent 4f413ce) in cra/base: rebuild omarchy_sdpa_split_tests and
 #      run it on both ICDs.
 #   3. Inkling-2-Mini plain decode on the 22464dc wheel (cra/venv-b): arm A = default (G13C runs the conv-norm
 #      split + NormApply as two dispatches), arm B = MLX_OMARCHY_INKLING_CONVRES_FUSED=1 (the last-WG fold, which
@@ -12,14 +12,15 @@
 #      packaged ICD.
 # The guard row holds /tmp/m1-gpu.lock.
 set -uo pipefail
+: "${WORK:?set WORK to the work directory}"
 HEAD_SHA=22464dc3e142fd46de63f27c19dca7c94b80dcd2
 RAT_SHA=d9d174b9694e4007b284ece26bd6bdc74966145d
-B=$HOME/scratch/wfk-p2/cra
+B=$WORK/cra
 V=$B/venv-b
 T=.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
 export HF_HUB_OFFLINE=1
 [ "$(cat "$B/build-b.done" 2>/dev/null)" = "$HEAD_SHA" ] || { echo "refuse: build not done"; exit 1; }
-cd "$HOME/scratch/wfk-p2" || exit 1
+cd "$WORK" || exit 1
 sha256sum decode_steady.py mlx_provenance.py "$B/head/$T"
 echo "kernel $(uname -r) boot $(cat /proc/sys/kernel/random/boot_id)"
 echo "head $(git -C "$B/head" rev-parse HEAD)"
@@ -63,7 +64,7 @@ for icd in /usr/share/vulkan/icd.d/asahi_icd.aarch64.json /usr/lib/omarchy-mlx/v
   echo "== decode icd $icd load $(cut -d' ' -f1-3 /proc/loadavg)"
   VK_ICD_FILENAMES=$icd timeout 1200 "$V/bin/python" -u decode_steady.py --rounds 5 --tokens 64 --warm 8 --trace \
     --ab MLX_OMARCHY_INKLING_CONVRES_FUSED=1 --ab MLX_OMARCHY_GATHER_FP_COMBINE=1 \
-    --provenance "$HOME/scratch/wfk-p2/mlx_provenance.py" 2>&1 \
+    --provenance "$WORK/mlx_provenance.py" 2>&1 \
     | grep -vE '^\[notice\]|^\[transformers\]'
   echo "decode exit ${PIPESTATUS[0]}"
 done

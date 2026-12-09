@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# wFK: build wFK/convres-apply-g13c ffc7a50 (the Inkling conv-norm split + NormApply as two dispatches on G13C;
-# parent main 4f413ce) on the 16-inch M1 Max under ~/scratch/wfk-p2/cra, on disk.
+# build ffc7a50 (the Inkling conv-norm split + NormApply as two dispatches on G13C;
+# parent main 4f413ce) on the 16-inch M1 Max under $WORK/cra, on disk.
 #   head/  omarchy_sdpa_split_tests, the release wheel, and a venv (system site packages plus
 #          omarchy-system-deps.pth for mlx-lm's dependencies) with that wheel and mlx-lm 0.32.0 patched by the
 #          branch's series;
 #   base/  omarchy_sdpa_split_tests at main 4f413ce, to classify head failures against main.
 # The wheel stages the system install's whole-encoder bundle. ccache stays off. A class=build row: no GPU work.
 set -euo pipefail
+: "${WORK:?set WORK to the work directory}"
 HEAD_SHA=ffc7a501bdea665fdaa69bd02d467311ad1ea7cb
 BASE_SHA=4f413ce5597078a71e1fdda7b4c9ceb6e03d2cea
 SHORT=${HEAD_SHA:0:7}
 REPO=https://github.com/joshuaswarren/omarchy-mlx.git
-B=$HOME/scratch/wfk-p2/cra
+B=$WORK/cra
 SITE=$B/venv/lib/python3.14/site-packages
-LMWHL=$HOME/scratch/wfk-p2/wheels/mlx_lm-0.32.0-py3-none-any.whl
+LMWHL=$WORK/wheels/mlx_lm-0.32.0-py3-none-any.whl
 export CCACHE_DISABLE=1
 export MLX_OMARCHY_WHOLE_BUNDLE_DIR=/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/mlx/share/mlx-omarchy/parakeet-1/bundles/parakeet-encoder-whole
 avail=$(df -B1G --output=avail / | tail -1 | tr -d ' ')
@@ -58,7 +59,7 @@ printf '%s\n' /usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages > "$SITE/om
 (cd "$B/head" && bash scripts/apply-mlx-lm-patches.sh "$B/venv") > "$B/apply.log" 2>&1
 tail -2 "$B/apply.log"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
-out=$("$B/venv/bin/python" "$HOME/scratch/wfk-p2/mlx_provenance.py" --expect-wheel "$W")
+out=$("$B/venv/bin/python" "$WORK/mlx_provenance.py" --expect-wheel "$W")
 printf '%s\n' "$out" | grep -E '"(verified|dist_version|mx_version|mismatch)"'
 printf '%s\n' "$out" | grep -q '"verified": "match"'
 printf '%s\n' "$out" | grep -q "+$SHORT"

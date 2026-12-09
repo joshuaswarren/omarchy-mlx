@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wFK: validate wFK/convres-apply-g13c ffc7a50 on the 16-inch M1 Max.
+# validate ffc7a50 on the 16-inch M1 Max.
 #   1. omarchy_sdpa_split_tests at head and at main 4f413ce (classify head failures against main).
 #   2. Inkling-2-Mini plain decode on the head wheel (cra/venv): arm A = default (G13C now runs the conv-norm
 #      split + NormApply as two dispatches), arm B = MLX_OMARCHY_INKLING_CONVRES_FUSED=1 (the last-WG fold).
@@ -7,13 +7,14 @@
 #      --trace counts dispatches per token per arm. Once on the system Vulkan ICD, once on the packaged ICD.
 # The guard row holds /tmp/m1-gpu.lock.
 set -uo pipefail
+: "${WORK:?set WORK to the work directory}"
 HEAD_SHA=ffc7a501bdea665fdaa69bd02d467311ad1ea7cb
-B=$HOME/scratch/wfk-p2/cra
+B=$WORK/cra
 V=$B/venv
 T=.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
 export HF_HUB_OFFLINE=1
 [ "$(cat "$B/build.done" 2>/dev/null)" = "$HEAD_SHA" ] || { echo "refuse: build not done"; exit 1; }
-cd "$HOME/scratch/wfk-p2" || exit 1
+cd "$WORK" || exit 1
 sha256sum decode_steady.py mlx_provenance.py "$B/head/$T" "$B/base/$T"
 echo "kernel $(uname -r) boot $(cat /proc/sys/kernel/random/boot_id)"
 echo "head $(git -C "$B/head" rev-parse HEAD) base $(git -C "$B/base" rev-parse HEAD)"
@@ -37,7 +38,7 @@ fi
 for icd in /usr/share/vulkan/icd.d/asahi_icd.aarch64.json /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json; do
   echo "== decode icd $icd load $(cut -d' ' -f1-3 /proc/loadavg)"
   VK_ICD_FILENAMES=$icd timeout 1200 "$V/bin/python" -u decode_steady.py --rounds 5 --tokens 64 --warm 8 --trace \
-    --ab MLX_OMARCHY_INKLING_CONVRES_FUSED=1 --provenance "$HOME/scratch/wfk-p2/mlx_provenance.py" 2>&1 \
+    --ab MLX_OMARCHY_INKLING_CONVRES_FUSED=1 --provenance "$WORK/mlx_provenance.py" 2>&1 \
     | grep -vE '^\[notice\]|^\[transformers\]'
   echo "decode exit ${PIPESTATUS[0]}"
 done

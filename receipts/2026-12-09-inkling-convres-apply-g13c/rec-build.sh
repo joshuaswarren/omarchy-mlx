@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# wFK: build wFK/convres-recompute 22464dc (the conv-norm NormApply fold recomputes its row; parent ffc7a50) on the
+# build 22464dc (the conv-norm NormApply fold recomputes its row; parent ffc7a50) on the
 # 16-inch M1 Max, in the cra/head checkout after the ffc7a50 row has run:
 #   cra/head  omarchy_sdpa_split_tests and the release wheel at 22464dc;
 #   cra/venv-b  system site packages plus omarchy-system-deps.pth, that wheel, mlx-lm 0.32.0 patched by the series.
 # cra/venv keeps the ffc7a50 wheel. The wheel stages the system install's whole-encoder bundle. ccache stays off.
 # A class=build row: no GPU work.
 set -euo pipefail
+: "${WORK:?set WORK to the work directory}"
 HEAD_SHA=22464dc3e142fd46de63f27c19dca7c94b80dcd2
 SHORT=${HEAD_SHA:0:7}
 REPO=https://github.com/joshuaswarren/omarchy-mlx.git
-B=$HOME/scratch/wfk-p2/cra
+B=$WORK/cra
 D=$B/head
 VB=$B/venv-b
 SITE=$VB/lib/python3.14/site-packages
-LMWHL=$HOME/scratch/wfk-p2/wheels/mlx_lm-0.32.0-py3-none-any.whl
+LMWHL=$WORK/wheels/mlx_lm-0.32.0-py3-none-any.whl
 export CCACHE_DISABLE=1
 export MLX_OMARCHY_WHOLE_BUNDLE_DIR=/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/mlx/share/mlx-omarchy/parakeet-1/bundles/parakeet-encoder-whole
 [ -f "$B/test-a.done" ] || { echo "refuse: the ffc7a50 test row has not run"; exit 1; }
@@ -37,7 +38,7 @@ printf '%s\n' /usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages > "$SITE/om
 (cd "$D" && bash scripts/apply-mlx-lm-patches.sh "$VB") > "$B/b-apply.log" 2>&1
 tail -2 "$B/b-apply.log"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
-out=$("$VB/bin/python" "$HOME/scratch/wfk-p2/mlx_provenance.py" --expect-wheel "$W")
+out=$("$VB/bin/python" "$WORK/mlx_provenance.py" --expect-wheel "$W")
 printf '%s\n' "$out" | grep -E '"(verified|dist_version|mx_version|mismatch)"'
 printf '%s\n' "$out" | grep -q '"verified": "match"'
 printf '%s\n' "$out" | grep -q "+$SHORT"

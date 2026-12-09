@@ -1,6 +1,6 @@
 039ff6c0a8a6d5c8b0177560c6a08c3ca19a388c7a48d71d6b47fd69763141d9  decode_steady.py
 dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
-2e72f2125753f3ad864032958bbafafbf4685ea746abe5380693ebc3fee163c6  ~/scratch/wfk-p2/cra/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+2e72f2125753f3ad864032958bbafafbf4685ea746abe5380693ebc3fee163c6  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
 kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
 head 22464dc3e142fd46de63f27c19dca7c94b80dcd2
 == doctest b icd /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
@@ -8,15 +8,15 @@ exit 1
 [doctest] test cases:     37 |     36 passed | 1 failed | 0 skipped
 [doctest] assertions: 379380 | 379374 passed | 6 failed |
 [doctest] Status: FAILURE!
-      6 ~/scratch/wfk-p2/cra/head/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3896: ERROR: CHECK( md == 0.0 ) is NOT correct!
+      6 <work>/cra/head/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3896: ERROR: CHECK( md == 0.0 ) is NOT correct!
 == doctest b icd /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
 exit 1
 [doctest] test cases:     37 |     36 passed | 1 failed | 0 skipped
 [doctest] assertions: 379380 | 379374 passed | 6 failed |
 [doctest] Status: FAILURE!
-      6 ~/scratch/wfk-p2/cra/head/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3896: ERROR: CHECK( md == 0.0 ) is NOT correct!
+      6 <work>/cra/head/.work/mlx/tests/omarchy/test_sdpa_split.cpp:3896: ERROR: CHECK( md == 0.0 ) is NOT correct!
 base d9d174b9694e4007b284ece26bd6bdc74966145d test: inkling_relative_attention prefill expects the 8x8x8 kernel where it runs
-93375c059c92959dfc660ebbb55fba285186f99ccd61661fae5bd8a9ec63bf00  ~/scratch/wfk-p2/cra/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+93375c059c92959dfc660ebbb55fba285186f99ccd61661fae5bd8a9ec63bf00  <work>/cra/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
 == doctest rat icd /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
 exit 0
 [doctest] test cases:     37 |     37 passed | 0 failed | 0 skipped
@@ -30,7 +30,7 @@ exit 0
 venv-b: "verified":"match","dist_version":"0.32.4.dev202612091451+22464dc",
 == decode icd /usr/share/vulkan/icd.d/asahi_icd.aarch64.json load 6.90 8.16 7.48
 provenance: mlx-omarchy 0.32.4.dev202612091451+22464dc mx=0.32.4.dev202612091451+22464dc verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:8b4124e19f3cb807
-{"mlx": "0.32.4.dev202612091451+22464dc", "mlx_lm": "~/scratch/wfk-p2/cra/venv-b/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "1"}, "C": {"MLX_OMARCHY_GATHER_FP_COMBINE": "1"}}, "tokens": 64, "warm": 8, "rounds": 5}
+{"mlx": "0.32.4.dev202612091451+22464dc", "mlx_lm": "<work>/cra/venv-b/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "1"}, "C": {"MLX_OMARCHY_GATHER_FP_COMBINE": "1"}}, "tokens": 64, "warm": 8, "rounds": 5}
 {"round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 22.827, "digest": "5b7cd87b36ab6458"}
 {"round": 1, "arm": "B", "prompt": "code", "ms_per_token": 22.671, "digest": "0e200c619aa46e3f"}
 {"round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 22.651, "digest": "562158fd0c94d9c1"}
@@ -179,7 +179,7 @@ trace arm C: 1090.0 dispatches per decode token
 decode exit 0
 == decode icd /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json load 2.96 6.14 6.83
 provenance: mlx-omarchy 0.32.4.dev202612091451+22464dc mx=0.32.4.dev202612091451+22464dc verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:8b4124e19f3cb807
-{"mlx": "0.32.4.dev202612091451+22464dc", "mlx_lm": "~/scratch/wfk-p2/cra/venv-b/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "1"}, "C": {"MLX_OMARCHY_GATHER_FP_COMBINE": "1"}}, "tokens": 64, "warm": 8, "rounds": 5}
+{"mlx": "0.32.4.dev202612091451+22464dc", "mlx_lm": "<work>/cra/venv-b/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "1"}, "C": {"MLX_OMARCHY_GATHER_FP_COMBINE": "1"}}, "tokens": 64, "warm": 8, "rounds": 5}
 {"round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 22.605, "digest": "5b7cd87b36ab6458"}
 {"round": 1, "arm": "B", "prompt": "code", "ms_per_token": 22.51, "digest": "0e200c619aa46e3f"}
 {"round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 22.559, "digest": "562158fd0c94d9c1"}

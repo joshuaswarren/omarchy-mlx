@@ -1,19 +1,19 @@
 disk avail 29 GiB
-source ~/scratch/wfk-p2/cra/head ffc7a501bdea665fdaa69bd02d467311ad1ea7cb omarchy: run the Inkling conv-norm split + NormApply as two dispatches on G13C
-source ~/scratch/wfk-p2/cra/base 4f413ce5597078a71e1fdda7b4c9ceb6e03d2cea m2v gate: verify five AOT modules on G13C (#1987)
+source <work>/cra/head ffc7a501bdea665fdaa69bd02d467311ad1ea7cb omarchy: run the Inkling conv-norm split + NormApply as two dispatches on G13C
+source <work>/cra/base 4f413ce5597078a71e1fdda7b4c9ceb6e03d2cea m2v gate: verify five AOT modules on G13C (#1987)
 head doctest binaries built: omarchy_sdpa_split_tests
 base doctest binaries built: omarchy_sdpa_split_tests
 
 [notice] A new release of pip is available: 26.2.2 -> 26.3
-[notice] To update, run: ~/scratch/wfk-p2/cra/venv/bin/python -m pip install --upgrade pip
+[notice] To update, run: <work>/cra/venv/bin/python -m pip install --upgrade pip
 deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
-patched: ~/scratch/wfk-p2/cra/venv/lib/python3.14/site-packages/mlx_lm/server.py
+patched: <work>/cra/venv/lib/python3.14/site-packages/mlx_lm/server.py
   "verified": "match",
   "mismatch": null,
   "dist_version": "0.32.4.dev202612091440+ffc7a50",
   "mx_version": "0.32.4.dev202612091440+ffc7a50",
-a1c0f8ea13c7aee879cfa09a8c51bef51680111ad6e94c72dfe30a49b1b554a7  ~/scratch/wfk-p2/cra/head/dist/mlx_omarchy-0.32.4.dev202612091440+ffc7a50-cp314-cp314-linux_aarch64.whl
-952461069560c65f2f752e290b76459529220df9c84dc29fa36d20db3f0c9b79  ~/scratch/wfk-p2/cra/head/dist/mlx-0.32.4.dev202612091440+ffc7a50-py3-none-any.whl
-3.6G	~/scratch/wfk-p2/cra
+a1c0f8ea13c7aee879cfa09a8c51bef51680111ad6e94c72dfe30a49b1b554a7  <work>/cra/head/dist/mlx_omarchy-0.32.4.dev202612091440+ffc7a50-cp314-cp314-linux_aarch64.whl
+952461069560c65f2f752e290b76459529220df9c84dc29fa36d20db3f0c9b79  <work>/cra/head/dist/mlx-0.32.4.dev202612091440+ffc7a50-py3-none-any.whl
+3.6G	<work>/cra
 /dev/nvme0n1p6    483349 453165     27785  95% /
 == build done

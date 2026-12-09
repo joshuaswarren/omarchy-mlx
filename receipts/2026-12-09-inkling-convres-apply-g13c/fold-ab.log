@@ -4,7 +4,7 @@ kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
 venv-diag: "verified":"match","dist_version":"0.32.4.dev202612090843+diag.ea2f98a",
 load before 0.60 0.82 1.02
 provenance: mlx-omarchy 0.32.4.dev202612090843+diag.ea2f98a mx=0.32.4.dev202612090843+diag.ea2f98a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:bb89f9ca1584683f
-{"mlx": "0.32.4.dev202612090843+diag.ea2f98a", "mlx_lm": "~/scratch/wfk-p2/mtpx/venv-diag/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "0"}, "C": {"MLX_OMARCHY_INKLING_ROUTER_FUSED": "0"}, "D": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "0", "MLX_OMARCHY_INKLING_ROUTER_FUSED": "0"}}, "tokens": 64, "warm": 8, "rounds": 5}
+{"mlx": "0.32.4.dev202612090843+diag.ea2f98a", "mlx_lm": "<work>/mtpx/venv-diag/lib/python3.14/site-packages/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "0"}, "C": {"MLX_OMARCHY_INKLING_ROUTER_FUSED": "0"}, "D": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "0", "MLX_OMARCHY_INKLING_ROUTER_FUSED": "0"}}, "tokens": 64, "warm": 8, "rounds": 5}
 {"round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 21.09, "digest": "5b7cd87b36ab6458"}
 {"round": 1, "arm": "B", "prompt": "code", "ms_per_token": 21.107, "digest": "0e200c619aa46e3f"}
 {"round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 21.254, "digest": "562158fd0c94d9c1"}
