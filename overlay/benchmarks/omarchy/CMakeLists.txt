@@ -69,6 +69,7 @@ omarchy_spike_shader(sdpa_prefill_f32 glsl/sdpa_prefill.comp)
 omarchy_spike_shader(sdpa_decode_split glsl/sdpa_decode_split.comp)
 omarchy_spike_shader(sdpa_decode_merge glsl/sdpa_decode_merge.comp)
 omarchy_spike_shader(oqh_decode glsl/oqh_decode.comp)
+omarchy_spike_shader(oqh_act glsl/oqh_act.comp)
 
 get_property(OMARCHY_SPIKE_SHADER_OUTPUTS GLOBAL
              PROPERTY OMARCHY_SPIKE_SHADER_OUTPUTS)
@@ -94,6 +95,16 @@ target_compile_options(oqh_decode_parity PRIVATE -ffp-contract=off)
 target_compile_definitions(
   oqh_decode_parity
   PRIVATE OQH_DECODE_SPIRV="${CMAKE_CURRENT_BINARY_DIR}/oqh_decode.spv"
+          OQH_BUILD_ID="${OQH_BUILD_ID}")
+
+# oqh_act (MODE 3 activation rotation): bit-exact parity vs the same oracle.
+add_executable(oqh_act_parity oqh_act_parity.cpp)
+add_dependencies(oqh_act_parity omarchy_spike_shaders)
+target_link_libraries(oqh_act_parity PRIVATE Vulkan::Vulkan)
+target_compile_options(oqh_act_parity PRIVATE -ffp-contract=off)
+target_compile_definitions(
+  oqh_act_parity
+  PRIVATE OQH_ACT_SPIRV="${CMAKE_CURRENT_BINARY_DIR}/oqh_act.spv"
           OQH_BUILD_ID="${OQH_BUILD_ID}")
 
 if(MLX_ROOT AND MLX_BUILD_DIR)
