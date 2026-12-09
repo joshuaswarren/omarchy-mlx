@@ -19,6 +19,13 @@ PROMPT = [1, 5, 9, 13, 42, 7, 3]
 MAX_TOKENS = 32
 
 
+@pytest.fixture(autouse=True)
+def _rounds_only(monkeypatch):
+    """The plain-decode gate decides from wall time; these tests check the draft and verify path, so it is
+    off unless a test turns it on."""
+    monkeypatch.setenv("MLX_OMARCHY_MTP_GATE", "0")
+
+
 def _micro_model():
     from mlx_lm.models.inkling2.config import ModelArgs
     from mlx_lm.models.inkling2.model import Model
@@ -190,6 +197,7 @@ def test_mtp_cached_ctx_kv_matches_uncached():
         blk_positions=blk_pos,
         window=mtp.args.sliding_window_size,
         cached_kv=(mtp._ctx_k[0], mtp._ctx_v[0]),
+        ctx_len=mtp._ctx_len,  # the ring buffers carry spare capacity past the context
         anchor_pos=10,
     )
     ctx_raw = _mix_rmsnorm(
@@ -655,20 +663,20 @@ def test_mtp_draft_length_policy():
     """The per-round draft length grows on accepted text and shrinks on rejected text."""
     from mlx_lm.models.inkling2.mtp import _DraftLength
 
-    easy = _DraftLength(7)
+    easy = _DraftLength(7, gate=False)
     for _ in range(40):
         k = easy.choose(7)
         easy.update(k, k)
     assert easy.choose(7) == 7
     assert easy.choose(3) == 3
 
-    hard = _DraftLength(7)
+    hard = _DraftLength(7, gate=False)
     for _ in range(40):
         hard.update(hard.choose(7), 0)
     assert hard.choose(7) == 1
 
     # One accepted then a reject every round: drafting past the reject only costs.
-    half = _DraftLength(7)
+    half = _DraftLength(7, gate=False)
     for _ in range(40):
         k = half.choose(7)
         half.update(k, min(k, 1))
@@ -706,3 +714,62 @@ def test_mtp_adaptive_draft_length_identity_and_kill_switch(monkeypatch):
     assert toks == greedy
     # the full cap, shortened only by the tokens left at the end
     assert sizes[0] == cap and sizes == sorted(sizes, reverse=True), sizes
+
+
+def test_mtp_gate_decodes_plain_while_rounds_lose():
+    """With the gate on, plain steps are timed first; while a round's tokens per second lose to plain
+    decode the caller decodes plain, one round probes after each stretch, and the stretch doubles up to
+    its cap. Rounds that win keep drafting and restart the stretch at its minimum."""
+    from mlx_lm.models.inkling2.mtp import _DraftLength
+
+    gate = _DraftLength(7)
+    assert gate.choose(7) == 0
+    assert gate.stretch() == 8
+    gate.time_plain(20.0)
+    k = gate.choose(7)
+    assert k >= 1  # the probe drafts although the anchor line loses at the prior acceptance
+    for want in (16, 32, 64, 64):
+        gate.update(k, 0)
+        gate.time_round(k, 45.0 + 8.0 * k)
+        assert gate.choose(7) == 0
+        assert gate.stretch() == want
+        k = gate.choose(7)
+        assert k >= 1
+    for _ in range(40):
+        if k == 0:
+            gate.stretch()
+            k = gate.choose(7)
+        gate.update(k, k)
+        gate.time_round(k, 22.0 + 4.0 * k)
+        k = gate.choose(7)
+    assert k == 7
+    gate.p = [0.0] * 7
+    assert gate.choose(7) == 0
+    assert gate.stretch() == 8
+
+
+def test_mtp_gate_plain_stretches_keep_greedy_tokens(monkeypatch):
+    """Plain stretches between rounds keep plain greedy decode's tokens, and the draft context sees every
+    fed position once, in order."""
+    from mlx_lm.models.inkling2 import mtp as mtp_mod
+
+    monkeypatch.setenv("MLX_OMARCHY_MTP_GATE", "1")
+    model, args = _micro_model()
+    mtp = _attach_micro_mtp(model, args)
+    greedy = _greedy_ids(model, MAX_TOKENS)
+    plan = iter([0, 2, 0, 3, 1])
+    real = mtp_mod._DraftLength.choose
+    chosen = []
+
+    def scripted(self, limit):
+        k = next(plan, None)
+        k = real(self, limit) if k is None else min(k, limit)
+        chosen.append(k)
+        return k
+
+    monkeypatch.setattr(mtp_mod._DraftLength, "choose", scripted)
+    toks, _ = _mtp_ids(model, MAX_TOKENS)
+    assert toks == greedy
+    assert chosen[:2] == [0, 2] and 0 in chosen[2:], chosen
+    ctx = mtp._ctx_pos.tolist()
+    assert ctx == list(range(len(ctx))) and len(ctx) >= len(PROMPT) + 8, ctx
