@@ -22645,7 +22645,13 @@ void GatedDeltaUpdate::eval_gpu(
           break;
       }
     }
-    uint32_t gdn_grid_y = decode_tile ? static_cast<uint32_t>(Dv / 32) : 1u;
+    // Must mirror `ROWS` in shaders/gated_delta_decode.comp: the tiled
+    // decode covers Dv rows with grid_y workgroups of ROWS rows each. A
+    // mismatch here leaves the upper rows of the state and output
+    // untouched (tests/test_gdn_decode_tile_grid.py pins this).
+    constexpr uint32_t kGdnDecodeTileRows = 16u;
+    uint32_t gdn_grid_y =
+        decode_tile ? static_cast<uint32_t>(Dv / kGdnDecodeTileRows) : 1u;
     if (use_gdn_dec_coal) {
       assert((params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u);
       constexpr uint32_t kGdnCoalRowsPerWg = 32u;
