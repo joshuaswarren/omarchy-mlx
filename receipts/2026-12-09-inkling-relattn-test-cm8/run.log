@@ -1,0 +1,13 @@
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+base d9d174b9694e4007b284ece26bd6bdc74966145d test: inkling_relative_attention prefill expects the 8x8x8 kernel where it runs
+93375c059c92959dfc660ebbb55fba285186f99ccd61661fae5bd8a9ec63bf00  <work>/cra/base/.work/build-doctest/tests/omarchy/omarchy_sdpa_split_tests
+== doctest rat icd /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+exit 0
+[doctest] test cases:     37 |     37 passed | 0 failed | 0 skipped
+[doctest] assertions: 379370 | 379370 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== doctest rat icd /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+exit 0
+[doctest] test cases:     37 |     37 passed | 0 failed | 0 skipped
+[doctest] assertions: 379370 | 379370 passed | 0 failed |
+[doctest] Status: SUCCESS!

@@ -3789,15 +3789,19 @@ TEST_CASE("inkling_relative_attention prefill matches the composed float32 refer
   }
   Stream stream = gpu_stream();
   const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
-  const bool fused_capable = caps.storage_buffer_16bit_access &&
-      caps.cooperative_matrix_bf16 &&
-      omarchy::cooperative_matrix_advertises(
-          caps.cooperative_matrix_shapes, omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+  // MLX_OMARCHY_INKLING_REL_ATTN=1 takes the 16x16x16 kernel where the part advertises
+  // that shape, else the 8x8x8 kernel where it has bf16 8x8x8 cooperative matrices.
+  const bool route_ok = caps.storage_buffer_16bit_access &&
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
       split_binding_limit(stream) >= 6u;
-  const int64_t fused_kid =
-      static_cast<int64_t>(omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16);
+  const bool cm16 = route_ok && caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes, omarchy::qmm_prefill_coopmat16_bf16_shape());
+  const bool fused_capable = cm16 || (route_ok && caps.cooperative_matrix_bf16_8);
+  const int64_t fused_kid = static_cast<int64_t>(
+      cm16 ? omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16
+           : omarchy::ComputeKernel::InklingRelAttentionPrefillCoopmat8BF16);
 
   struct Case { int Hq, Hkv, L, S, R, window, key_start; bool strided_q; };
   const std::vector<Case> cases{
