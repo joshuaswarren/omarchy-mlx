@@ -84,7 +84,7 @@ Provenance:
   0-ULP parity pytest 3/3.
 - **G17C (the M5 Max):** wheel `0.32.4.dev202612090042+7866bfd58`
   (same branch built natively on the M5 Max, commit `7866bfd58`),
-  system asahi_icd.aarch64.json (the packaged Honeykrisp ICD declined
+  system `asahi_icd.aarch64.json` (the packaged Honeykrisp ICD declined
   the device and fell back). Suite: `decode_steady_multi` 6 rounds ×
   3 prompts × 64 tokens per arm; gqmm_bank 15 runs; batch-work sweep
   3 rounds × 3 prompts × 64 tokens at 7 budgets.
