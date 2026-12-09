@@ -56,10 +56,23 @@ decode tokens) and `buf_spans.py` reads the GPU span of each command buffer in t
 
 At 160000 the longest submission took 22.21 ms, under the 33.3 ms cap.
 
+## Tests
+
+`rt-test.sh` runs `omarchy_runtime_tests`, built at 3594509 (this change), on the 16-inch M1 Max with the system
+driver. `rt-test.log` is its output and `rt-all.log` is the whole-binary output:
+
+- The two cases that pin the budgets (`submission-cap default resolves per calibrated board` and `work budget
+  resolves per device name*`) pass: 2 cases, 104 assertions.
+- In the whole binary, 87 of 88 cases pass. The failing case is `dependency-gated barriers keep hazard chains
+  correct`, with 5 `barriers_skipped` CHECKs. That case records only fills, copies and `FillF32` dispatches, so the
+  MoE decode budget does not apply to it. The same 5 CHECKs failed on main before this change, in the receipts
+  `2026-12-05-g13c-moe-decode-budget-60000` and `2026-12-06-g13c-moe-q4-decode-budget-20000`.
+
 ## Files
 
 - `bw-sweep.sh`, `bw-sweep.log`: sweep 1. `bw-sweep2.sh`, `bw-sweep2.log`, `bw2-*.log`: sweep 2.
 - `bw-anat.sh`, `bw-anat.log`, `buf_spans.py`: the command-buffer spans.
+- `rt-test.sh`, `rt-test.log`, `rt-all.log`: the runtime tests.
 - `decode_steady.py` (sweep 2's harness), `check_digests.py`. The runners read the work directory from `WORK`; the
   logs show it as `<work>`. `bw-sweep2.sh` as committed stops on a failed decode and ends with the `--across`
   check; the run that produced the logs printed the cross-process digest count instead (last line of
