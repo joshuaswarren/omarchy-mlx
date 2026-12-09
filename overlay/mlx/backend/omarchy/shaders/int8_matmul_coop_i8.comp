@@ -247,8 +247,6 @@ void main() {
         controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
       }
-                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-      }
 
       if (swiglu) {
         // Not routed here; the host gate excludes swiglu. Keep the store

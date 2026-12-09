@@ -776,6 +776,12 @@ add_test(NAME omarchy_eq_math_tests COMMAND omarchy_eq_math_tests)
 add_executable(omarchy_decode_dispatch_count
                ${CMAKE_CURRENT_SOURCE_DIR}/decode_dispatch_count.cpp)
 target_link_libraries(omarchy_decode_dispatch_count PRIVATE mlx doctest)
+
+add_executable(omarchy_gdn_tile_grid_coverage
+               ${CMAKE_CURRENT_SOURCE_DIR}/gdn_tile_grid_coverage.cpp)
+target_link_libraries(omarchy_gdn_tile_grid_coverage PRIVATE mlx doctest)
+add_test(NAME omarchy_gdn_tile_grid_coverage_tests
+         COMMAND omarchy_gdn_tile_grid_coverage)
 target_compile_options(omarchy_decode_dispatch_count
                        PRIVATE ${SANITIZER_COMPILE_FLAGS})
 target_link_options(omarchy_decode_dispatch_count
