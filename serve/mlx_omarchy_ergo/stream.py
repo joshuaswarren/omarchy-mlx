@@ -22,6 +22,7 @@ import numpy as np
 _PROJ = {"fc1": "up_proj", "fc2": "down_proj"}
 _ONE_BYTE = {"U8", "F8_E4M3", "F8_E5M2"}
 READERS = 4
+READ_BATCH = 16  # bound in-flight pread results per step (~16 x 5.7 MiB numpy)
 
 
 class ExpertStore:
@@ -82,26 +83,37 @@ class ExpertStore:
         for fc in {fc for fc, _ in missing}:  # open shards and parse headers before the threads share them
             stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
             self._tensor(stem), self._tensor(stem + "_scale")
-        if len(missing) > 1:
-            if self._pool is None:
-                self._pool = ThreadPoolExecutor(READERS)
-            raw = dict(zip(missing, self._pool.map(lambda k: self._read(layer, *k), missing)))
-        else:
-            raw = {k: self._read(layer, *k) for k in missing}
-        for k in missing:
-            pair = tuple(mx.array(a) for a in raw[k])
-            size = pair[0].nbytes + pair[1].nbytes
-            self.read_bytes += size
-            if size <= self.cache_bytes:
-                while self.held + size > self.cache_bytes:
-                    _, old = self.cache.popitem(last=False)
-                    self.held -= old[0].nbytes + old[1].nbytes
-                self.cache[(layer, *k)] = pair
-                self.held += size
-            pairs[k] = pair
+        if len(missing) > 1 and self._pool is None:
+            self._pool = ThreadPoolExecutor(READERS)
+        for i in range(0, len(missing), READ_BATCH):  # bound the numpy bytes in flight
+            chunk = missing[i : i + READ_BATCH]
+            if len(chunk) > 1:
+                raw = dict(zip(chunk, self._pool.map(lambda k: self._read(layer, *k), chunk)))
+            else:
+                raw = {chunk[0]: self._read(layer, *chunk[0])}
+            for k in chunk:
+                pair = tuple(mx.array(a) for a in raw[k])
+                size = pair[0].nbytes + pair[1].nbytes
+                self.read_bytes += size
+                if size <= self.cache_bytes:
+                    while self.cache and self.held + size > self.cache_bytes:
+                        _, old = self.cache.popitem(last=False)
+                        self.held -= old[0].nbytes + old[1].nbytes
+                    self.cache[(layer, *k)] = pair
+                    self.held += size
+                pairs[k] = pair
         self.misses += len(missing)
-        self.hits += len(wanted) - len(missing)
+        self.hits += len(dict.fromkeys(wanted)) - len(missing)
         return [pairs[k] for k in wanted]
+
+    def close(self):
+        """Shut the reader pool and drop the shard descriptors."""
+        if self._pool is not None:
+            self._pool.shutdown()
+            self._pool = None
+        for fd in {f[0] for f in self._files.values()}:
+            os.close(fd)
+        self._files.clear()
 
 
 class StreamedSwitchMLP(nn.Module):
