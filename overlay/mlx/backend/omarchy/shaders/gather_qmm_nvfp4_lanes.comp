@@ -1,12 +1,12 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Low-register, zero-tail-waste 1-row/lane NVFP4 gathered matvec (m == 1,
-// transpose, bf16 activations/output, group_size == 16, K % 64 == 0, any N).
+// Low-register, zero-tail-waste NVFP4 gathered matvec (m == 1, transpose,
+// bf16 activations/output, group_size == 16, K % 64 == 0, any N).
 //
-// Assigns LANES_PER_ROW (8 or 16) lanes per output row so every lane owns
-// exactly 1 row (ROWS_PER_SG = 32 / LANES_PER_ROW distinct rows per 32-lane
-// subgroup):
+// Assigns LANES_PER_ROW (8 or 16) lanes per output row; every lane owns
+// ROWS_PER_LANE (1 or 2) rows (ROWS_PER_SG = 32 / LANES_PER_ROW *
+// ROWS_PER_LANE distinct rows per 32-lane subgroup):
 // - LANES_PER_ROW=8 advances 128 elements/iter (exact divisor of K=1152 and
 //   K=2304, eliminating the 25% / 10% tail-lane idle waste of 32-lane rows),
 //   coalesces 8 x 8B = 64B weight cache lines, broadcasts input_x 4x across
@@ -14,6 +14,10 @@
 // - Loads the next iteration's weight and scale words before the current
 //   iteration's math, so their latency overlaps that math; the last iteration
 //   reloads its own words.
+// - ROWS_PER_LANE=2 gives a lane two adjacent rows (a gate/up pair stays in
+//   one lane): one x load per iteration feeds both rows, and each row keeps
+//   the one-row path's per-lane order, reduction and stores, so its bits do
+//   not change.
 // - Reduction uses intra-row subgroupShuffleXor (no shared memory, no barriers).
 
 #version 460
@@ -29,8 +33,12 @@
 #ifndef SUBGROUPS
 #define SUBGROUPS 8
 #endif
+#ifndef ROWS_PER_LANE
+#define ROWS_PER_LANE 1
+#endif
 const uint kLanesPerRow = uint(LANES_PER_ROW);
-const uint ROWS_PER_SG = 32u / kLanesPerRow;
+const uint kRowsPerLane = uint(ROWS_PER_LANE);
+const uint ROWS_PER_SG = 32u / kLanesPerRow * kRowsPerLane;
 const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
 layout(local_size_x = SUBGROUPS * 32) in;
 
@@ -149,6 +157,118 @@ void main() {
     return;
   }
 
+#if ROWS_PER_LANE > 1
+  uint col0 = sg_col0 + row_in_sg * kRowsPerLane;
+  uint lhs = lhs_index.values[params.in_strides[0] + batch];
+  uint rhs = rhs_index.values[params.out_strides[0] + batch];
+  uint half_groups = k >> 4u;
+  uint s_words_per_row = k >> 6u;
+  const uint s_word_step = kLanesPerRow >> 2u;
+  const uint xp_step = kLanesPerRow << 1u;
+  uint s_shift = (lane_r & 3u) << 3u;
+  uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
+  uint iters = lane_r < half_groups
+      ? (half_groups - lane_r + kLanesPerRow - 1u) / kLanesPerRow
+      : 0u;
+
+  uint wp[ROWS_PER_LANE];
+  uint sw[ROWS_PER_LANE];
+  uvec2 ww[ROWS_PER_LANE];
+  uint sw_val[ROWS_PER_LANE];
+  float acc[ROWS_PER_LANE];
+  [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+    uint row_id = rhs * n + min(col0 + j, n - 1u);
+    wp[j] = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r;
+    sw[j] = params.shape[2] + row_id * s_words_per_row + (lane_r >> 2u);
+    ww[j] = iters > 0u ? input_w.values[wp[j]] : uvec2(0u);
+    sw_val[j] = iters > 0u ? scales.values[sw[j]] : 0u;
+    acc[j] = 0.0;
+  }
+  for (uint it = 0u; it < iters; ++it) {
+    uvec4 xb = input_x.values[xp + 1u];
+    uvec4 xa = input_x.values[xp];
+    xp += xp_step;
+    bool more = it + 1u < iters;
+    uvec2 ww_n[ROWS_PER_LANE];
+    uint sw_n[ROWS_PER_LANE];
+    [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+      wp[j] += more ? kLanesPerRow : 0u;
+      sw[j] += more ? s_word_step : 0u;
+      ww_n[j] = input_w.values[wp[j]];
+      sw_n[j] = scales.values[sw[j]];
+    }
+
+    float d[ROWS_PER_LANE];
+    {
+      UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
+      [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+        FP4_DOT8_INIT(ww[j].y, x0, x1, x2, x3, x4, x5, x6, x7, d[j])
+      }
+    }
+    {
+      UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
+      [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+        float dr;
+        FP4_DOT8_CHAIN(ww[j].x, x0, x1, x2, x3, x4, x5, x6, x7, d[j], dr)
+        uint sb = (sw_val[j] >> s_shift) & 0xFFu;
+        acc[j] = fma(fp8_decode_scaled(sb), dr, acc[j]);
+      }
+    }
+    [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+      ww[j] = ww_n[j];
+      sw_val[j] = sw_n[j];
+    }
+  }
+
+  [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+#if LANES_PER_ROW >= 16
+    acc[j] += subgroupShuffleXor(acc[j], 8u);
+#endif
+    acc[j] += subgroupShuffleXor(acc[j], 4u);
+    acc[j] += subgroupShuffleXor(acc[j], 2u);
+    acc[j] += subgroupShuffleXor(acc[j], 1u);
+  }
+  if (lane_r != 0u) {
+    return;
+  }
+  float gs_factor = 1.0;
+  if ((params.flags & 4u) != 0u) {
+    uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+    gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+  }
+  if ((params.flags & 8u) != 0u) {
+    [[unroll]] for (uint j = 0u; j < kRowsPerLane; j += 2u) {
+      uint col = col0 + j;
+      if ((col + 1u) < n) {
+        float tg = acc[j];
+        float tu = acc[j + 1u];
+        if ((params.flags & 4u) != 0u) {
+          tg *= gs_factor;
+          tu *= gs_factor;
+        }
+        float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u);
+        float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u);
+        float g_cap = tanh(g / params.alpha) * params.alpha;
+        float u_cap = tanh(u / params.beta) * params.beta;
+        float sig = 1.0 / (1.0 + exp(-g));
+        output_data.values[params.output_offset + batch * (n >> 1u) + (col >> 1u)] =
+            bf16_store(g_cap * sig * u_cap);
+      }
+    }
+    return;
+  }
+  [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+    uint col = col0 + j;
+    if (col < n) {
+      float v = acc[j];
+      if ((params.flags & 4u) != 0u) {
+        v *= gs_factor;
+      }
+      output_data.values[params.output_offset + batch * n + col] = bf16_store(v);
+    }
+  }
+#else
+
   uint col = sg_col0 + row_in_sg;
   uint c_r = min(col, n - 1u);
 
@@ -235,4 +355,5 @@ void main() {
     }
     output_data.values[params.output_offset + batch * n + col] = bf16_store(acc);
   }
+#endif
 }

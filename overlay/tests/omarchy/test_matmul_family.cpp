@@ -116,12 +116,13 @@ omarchy::CapabilityReport named_caps(const std::string& device_name) {
 // The bf16 fp gather kernel a dispatch picks on device 0 at decode-band
 // index counts (below the 16-128 Group4 window), in primitives.cpp order:
 // the lanes routes where a part pins lanes on by default (nvfp4 lanes-8 on
-// G13C/G17C, mxfp4 lanes-16 on G13C/G17C/G13G), else the zero-shmem 256t
-// R4S8 W2 builds on their part pin (G17C/G13G; specialized NVFP4/MXFP4
-// build when groups_per_row % 4 == 0, else general), else the mxfp8 W4
-// build for aligned 8-bit, else the ROWS_PER_SG=2/4 LUT builds on capable
-// shared memory, else the generic FpWord fallback.
-omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k) {
+// G13C/G17C, with 2 rows per lane from 6 index rows; mxfp4 lanes-16 on
+// G13C/G17C/G13G), else the zero-shmem 256t R4S8 W2 builds on their part pin
+// (G17C/G13G; specialized NVFP4/MXFP4 build when groups_per_row % 4 == 0,
+// else general), else the mxfp8 W4 build for aligned 8-bit, else the
+// ROWS_PER_SG=2/4 LUT builds on capable shared memory, else the generic
+// FpWord fallback.
+omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k, int index_count) {
   const auto& caps = omarchy::device(0).capabilities();
   const bool fast_part =
       (caps.subgroup_size == 32u ||
@@ -136,7 +137,8 @@ omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k)
   };
   if (bits == 4 && fast_part && shuffle_ok) {
     if (group_size == 16 && (k % 64) == 0 && (is("G13C") || is("G17C"))) {
-      return omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16;
+      return index_count >= 6 ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8R2BF16
+                              : omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16;
     }
     if (group_size == 32 && (k % 128) == 0 &&
         (is("G13C") || is("G17C") || is("G13G"))) {
@@ -8746,7 +8748,7 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
             : run(nullptr, "0", static_cast<int64_t>(c.scalar_kernel));
         const auto expected_word =
             (c.dtype == bfloat16)
-            ? expected_fp4_word_kernel(4, 32, k)
+            ? expected_fp4_word_kernel(4, 32, k, index_count)
             : c.word_kernel;
         const std::vector<float> word = has_direct_word
             ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -8946,7 +8948,7 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
               : run(nullptr, "0", static_cast<int64_t>(scalar_kernel));
           const auto expected_word =
               (c.dtype == bfloat16)
-              ? expected_fp4_word_kernel(layout.bits, layout.group, k)
+              ? expected_fp4_word_kernel(layout.bits, layout.group, k, index_count)
               : c.word_kernel;
           const std::vector<float> word = has_direct_word
               ? run(nullptr, nullptr, static_cast<int64_t>(expected_word))
@@ -9283,7 +9285,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
       const auto expected_kernel =
-          expected_fp4_word_kernel(sc.bits, sc.group, sc.k);
+          expected_fp4_word_kernel(sc.bits, sc.group, sc.k, index_count);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -9355,7 +9357,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
     const int64_t kernel = omarchy::trace::counters().last_dispatched_kernel.load();
     std::vector<float> got = readback_f32(stream, out_word);
     if (has_direct_word) {
-      const auto expected_kernel = expected_fp4_word_kernel(4, 16, k);
+      const auto expected_kernel = expected_fp4_word_kernel(4, 16, k, index_count);
       CHECK_EQ(kernel, static_cast<int64_t>(expected_kernel));
     }
     REQUIRE_EQ(got.size(), ref.size());
@@ -9420,7 +9422,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(4, 32, k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 32, k, index_count)));
       }
       std::vector<float> big_got = readback_f32(stream, big_got_arr);
       REQUIRE_EQ(big_got.size(), big_ref.size());
@@ -9468,7 +9470,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
       if (has_fp4_lut) {
         CHECK_EQ(
             omarchy::trace::counters().last_dispatched_kernel.load(),
-            static_cast<int64_t>(expected_fp4_word_kernel(4, 16, ext_k)));
+            static_cast<int64_t>(expected_fp4_word_kernel(4, 16, ext_k, 1)));
       }
       std::vector<float> ext_got = readback_f32(stream, ext_got_arr);
       REQUIRE_EQ(ext_got.size(), ext_leg.size());

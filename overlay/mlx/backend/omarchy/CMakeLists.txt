@@ -1468,6 +1468,7 @@ omarchy_shader(sdpa_decode_single_ms_outgate_bf16_hd128 shaders/sdpa_decode_sing
 omarchy_shader(gather_qmm_nvfp4_w2_r2s8_bf16 shaders/gather_qmm_fp4_w2.comp -DROWS_PER_SG=2u -DSUBGROUPS=8u -DIS_NVFP4=1)
 omarchy_shader(gather_qmm_nvfp4_l8s8_bf16 shaders/gather_qmm_nvfp4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_nvfp4_l16s8_bf16 shaders/gather_qmm_nvfp4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
+omarchy_shader(gather_qmm_nvfp4_l8s8r2_bf16 shaders/gather_qmm_nvfp4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8 -DROWS_PER_LANE=2)
 omarchy_shader(gather_qmm_nvfp4_combine_l8s8_bf16 shaders/gather_qmm_nvfp4_combine_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_nvfp4_combine_l16s8_bf16 shaders/gather_qmm_nvfp4_combine_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_mxfp4_l8s8_bf16 shaders/gather_qmm_mxfp4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)

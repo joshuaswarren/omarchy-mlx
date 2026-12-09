@@ -4694,6 +4694,20 @@ array fake_quantize_fp_activation(
   return x_hat;
 }
 
+// The lanes-8 nvfp4 gather takes 2 rows per lane from 6 index rows up: one
+// x load feeds both rows, and the workgroups halve. On the 16-inch M1 Max
+// (G13C), chains of Inkling-2-Mini expert gathers ran 0.85-0.93x of the
+// one-row kernel at 6-12 index rows, about even at 2-4 and 1.05-1.08x at 1
+// (receipts/2026-12-09-nvfp4-gather-two-rows-per-lane). Returns the kernel
+// and its rows per workgroup.
+std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
+    size_t index_count) {
+  if (index_count >= 6u) {
+    return {omarchy::ComputeKernel::GatherQmmNvfp4L8S8R2BF16, 64u};
+  }
+  return {omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16, 32u};
+}
+
 // Shared body for the gathered quantized matmuls: GatherQMM (scale +
 // bias), GatherQQMM and the quantized-weight QQMatmul path (scale
 // only, no_bias) in the affine modes, and GatherQMM / GatherQQMM in
@@ -6113,10 +6127,11 @@ void dispatch_gather_qmm(
                VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
               fp_hw.max_compute_work_group_invocations >= 256u &&
               fp_hw.max_compute_work_group_size[0] >= 256u);
+      const auto lanes8 = nvfp4_lanes8_kernel(index_count);
       const omarchy::ComputeKernel lanes_kernel = (fp4_lanes_mode == 8)
-          ? omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16
+          ? lanes8.first
           : omarchy::ComputeKernel::GatherQmmNvfp4L16S8BF16;
-      const uint64_t l1_cols = (fp4_lanes_mode == 8) ? 32u : 16u;
+      const uint64_t l1_cols = (fp4_lanes_mode == 8) ? lanes8.second : 16u;
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + l1_cols - 1u) / l1_cols;
       const uint32_t total_wgs = checked_u32(
@@ -18728,9 +18743,10 @@ bool dispatch_gather_qmm_fp_swiglu(
     }
     if (is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
         (fp4_lanes_mode == 8 || fp4_lanes_mode == 16)) {
-      kernel = (fp4_lanes_mode == 8) ? ComputeKernel::GatherQmmNvfp4L8S8BF16
+      const auto lanes8 = nvfp4_lanes8_kernel(index_count);
+      kernel = (fp4_lanes_mode == 8) ? lanes8.first
                                      : ComputeKernel::GatherQmmNvfp4L16S8BF16;
-      cols_per_wg = (fp4_lanes_mode == 8) ? 32u : 16u;
+      cols_per_wg = (fp4_lanes_mode == 8) ? lanes8.second : 16u;
       needs_shuffle = true;
     } else if (!is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
                (fp4_mx_lanes_mode == 8 || fp4_mx_lanes_mode == 16)) {
