@@ -376,7 +376,13 @@
 #include "qmm_vec_q4_word_subgroup_rows8_rope_epi_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch8_w1_bf16.h"
+#include "qmm_vec_q8_g64_batch2_bf16.h"
+#include "qmm_vec_q8_g64_batch3_bf16.h"
 #include "qmm_vec_q8_g64_batch4_bf16.h"
+#include "qmm_vec_q8_g64_batch5_bf16.h"
+#include "qmm_vec_q8_g64_batch6_bf16.h"
+#include "qmm_vec_q8_g64_batch7_bf16.h"
+#include "qmm_vec_q8_g64_batch8_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch5_r2s8_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch5_r2s8_w1_bf16.h"
 #include "qmm_vec_q4_word_subgroup_batch6_r2s8_bf16.h"
@@ -1561,7 +1567,13 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
+    case ComputeKernel::QmmVecQ8G64Batch2BF16:
+    case ComputeKernel::QmmVecQ8G64Batch3BF16:
     case ComputeKernel::QmmVecQ8G64Batch4BF16:
+    case ComputeKernel::QmmVecQ8G64Batch5BF16:
+    case ComputeKernel::QmmVecQ8G64Batch6BF16:
+    case ComputeKernel::QmmVecQ8G64Batch7BF16:
+    case ComputeKernel::QmmVecQ8G64Batch8BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8W1BF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBatch6R2S8BF16:
@@ -3956,8 +3968,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_batch8_w1_bf16,
           qmm_vec_q4_word_subgroup_batch8_w1_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch2BF16:
+      return {qmm_vec_q8_g64_batch2_bf16, qmm_vec_q8_g64_batch2_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch3BF16:
+      return {qmm_vec_q8_g64_batch3_bf16, qmm_vec_q8_g64_batch3_bf16_size};
     case ComputeKernel::QmmVecQ8G64Batch4BF16:
       return {qmm_vec_q8_g64_batch4_bf16, qmm_vec_q8_g64_batch4_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch5BF16:
+      return {qmm_vec_q8_g64_batch5_bf16, qmm_vec_q8_g64_batch5_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch6BF16:
+      return {qmm_vec_q8_g64_batch6_bf16, qmm_vec_q8_g64_batch6_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch7BF16:
+      return {qmm_vec_q8_g64_batch7_bf16, qmm_vec_q8_g64_batch7_bf16_size};
+    case ComputeKernel::QmmVecQ8G64Batch8BF16:
+      return {qmm_vec_q8_g64_batch8_bf16, qmm_vec_q8_g64_batch8_bf16_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBatch5R2S8BF16:
       return {
           qmm_vec_q4_word_subgroup_batch5_r2s8_bf16,

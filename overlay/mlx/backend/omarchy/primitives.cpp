@@ -7081,6 +7081,38 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   }
 }
 
+static omarchy::ComputeKernel select_qmv_q8_batch_kernel(uint32_t rows) {
+  switch (rows) {
+    case 2u:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch2BF16;
+    case 3u:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch3BF16;
+    case 4u:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch4BF16;
+    case 5u:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch5BF16;
+    case 6u:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch6BF16;
+    case 7u:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch7BF16;
+    default:
+      return omarchy::ComputeKernel::QmmVecQ8G64Batch8BF16;
+  }
+}
+
+static bool q8_batch_device_ready(
+    const omarchy::CapabilityReport& caps,
+    uint64_t matrix_n) {
+  const uint64_t q8_groups = (matrix_n + 15u) / 16u;
+  return (caps.subgroup_size == 32u ||
+          caps.subgroup_size_32_wide_admitted ||
+          caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      q8_groups <= omarchy::kMaxComputeGroupCountX;
+}
+
 // Four-column exact batch GEMV for 2-3 rows (QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16):
 // each 32-lane slot owns four output columns, so one x load and bf16 unpack
 // serve four columns, and every row stays bit-identical to the single-row
@@ -12751,13 +12783,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       decode_path_override("MLX_OMARCHY_QMV_BATCH") != 0;
-  // Short-pass 8-bit group-64 GEMV (2 <= T <= 4, bf16): replaces the padded
-  // prefill coopmat tile (~2.4x-2.66x slower at T=2..4 on Apple GPU) with a
-  // 256-lane uvec2 batch-shared GEMV that is 0-ULP bit-identical per row to
-  // single-row QmmVecWordSubgroupBF16Q8G64. MLX_OMARCHY_QMV_Q8_BATCH=0 disables.
+  // Short-pass 8-bit group-64 GEMV (2 <= T <= 8, bf16): replaces the padded
+  // prefill coopmat tile (~2.4x-2.66x slower at small T on Apple GPU) with an
+  // exact-row pre-unpacked 256-lane uvec2 batch-shared GEMV that is 0-ULP
+  // bit-identical per row to single-row QmmVecWordSubgroupBF16Q8G64.
+  // MLX_OMARCHY_QMV_Q8_BATCH=0 disables.
   const bool q8_small_t_candidate = use_word_format && bits_ == 8 &&
       group_size_ == 64 && transpose_ && out.dtype() == bfloat16 &&
-      small_t_rows >= 2 && small_t_rows <= 4 &&
+      small_t_rows >= 2 && small_t_rows <= 8 &&
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       decode_path_override("MLX_OMARCHY_QMV_Q8_BATCH") != 0;
@@ -12919,6 +12952,34 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x_b8_row_stride = static_cast<uint32_t>(b24_gap);
       x_dense = true;
     }
+  }
+  // Strided-x bypass for Q8 group-64 small-batch GEMV (2 <= rows <= 8):
+  // qmm_vec_q8_batch.comp reads each row through params.in_strides[0], so an
+  // aligned strided [1, T, K], [T, K], or [B, 1, K] view skips the dense
+  // CopyGeneral repack when the Q8 batch kernel is guaranteed to fire.
+  const bool q8_strided_rows =
+      (x.ndim() == 3 && x.shape(0) == 1 && x.shape(-2) >= 2 && x.shape(-2) <= 8) ||
+      (x.ndim() == 2 && x.shape(0) >= 2 && x.shape(0) <= 8);
+  const bool q8_strided_batch =
+      x.ndim() == 3 && x.shape(0) >= 2 && x.shape(0) <= 8 && x.shape(1) == 1;
+  const int64_t q8_gap = q8_strided_rows ? x.strides(-2)
+      : q8_strided_batch                 ? x.strides(0)
+                                         : 0;
+  if (x_b8_row_stride == 0u && !x_dense && use_word_format && bits_ == 8 &&
+      group_size_ == 64 && transpose_ && out.dtype() == bfloat16 &&
+      (q8_strided_rows || q8_strided_batch) && x.strides(-1) == 1 &&
+      q8_gap >= x.shape(-1) && q8_gap % 8 == 0 &&
+      x.offset() % (8 * x.itemsize()) == 0 &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      x.shape(-1) % 64 == 0 && w.offset() % (2 * w.itemsize()) == 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_Q8_BATCH") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+      q8_batch_device_ready(
+          encoder.device().capabilities(),
+          static_cast<uint64_t>(out.shape(-1))) &&
+      q8_gap <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    x_b8_row_stride = static_cast<uint32_t>(q8_gap);
+    x_dense = true;
   }
   std::optional<array> x_temp;
   std::optional<array> w_temp;
@@ -13639,6 +13700,29 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         }
       }
     }
+    // Batch-shared 8-bit group-64 decode GEMV for [B, 1, K] (2 <= B <= 8,
+    // bf16): streams each uvec2 weight pair and unpacks its 16 uint8 codes
+    // once across all B slices instead of re-reading the weights B times.
+    // 0-ULP bit-identical per slice to single-row QmmVecWordSubgroupBF16Q8G64.
+    // MLX_OMARCHY_QMV_Q8_BATCH=0 restores the per-slice kernel.
+    if (vec_kernel == omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G64 &&
+        decode_path_override("MLX_OMARCHY_QMV_Q8_BATCH") != 0 &&
+        batch >= 2u && batch <= 8u && transpose_ &&
+        w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+        (params.matrix_k % 64u) == 0u &&
+        (params.rhs_offset & 1u) == 0u && (params.lhs_offset & 7u) == 0u &&
+        q8_batch_device_ready(caps, params.matrix_n)) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "QmmVecQ8G64Batch{2..8}BF16",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+          q8_batch_device_ready(hw, params.matrix_n));
+      vec_kernel = select_qmv_q8_batch_kernel(static_cast<uint32_t>(batch));
+      qmm_groups = (params.matrix_n + 15u) / 16u;
+    }
     // Wide 512-thread (16 subgroups, 32 cols/WG) uvec2 Q8 decode GEMV for
     // large-N / lm_head projections (N >= 1024): cuts N=248320 workgroups from
     // 31,040 (2x4, 8 cols/WG) to 7,760 for 4x better x L1 reuse and coalesced
@@ -14054,44 +14138,31 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       return;
     }
   }
-  // Wave 6C: Short-pass 8-bit group-64 batch-shared GEMV (2 <= T <= 4, bf16):
-  // streams each uvec2 weight pair once across all T rows (0-ULP bit-identical
-  // per row to QmmVecWordSubgroupBF16Q8G64).
+  // Short-pass 8-bit group-64 batch-shared GEMV (2 <= T <= 8, bf16):
+  // streams each uvec2 weight pair and unpacks its 16 uint8 codes once across
+  // all T rows (0-ULP bit-identical per row to QmmVecWordSubgroupBF16Q8G64).
   if (!qmm_mma_rows && q8_small_t_candidate && batch == 1u &&
       (params.matrix_k % 64u) == 0u &&
       (params.rhs_offset & 1u) == 0u && (params.lhs_offset & 7u) == 0u) {
     const auto& caps = encoder.device().capabilities();
-    const uint32_t q8_groups = (params.matrix_n + 15u) / 16u;
-    const bool q8_ready =
-        (caps.subgroup_size == 32u ||
-         caps.subgroup_size_32_wide_admitted ||
-         caps.subgroup_size_32_admitted_max_wg >= 256u) &&
-        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
-        caps.max_compute_work_group_invocations >= 256u &&
-        caps.max_compute_work_group_size[0] >= 256u &&
-        q8_groups <= omarchy::kMaxComputeGroupCountX;
-    if (q8_ready) {
+    if (q8_batch_device_ready(caps, params.matrix_n)) {
       const auto& hw = encoder.device().hardware_capabilities();
       omarchy::capsim::require_backed(
           encoder.device(),
           caps,
           true,
-          "QmmVecQ8G64Batch4BF16",
+          "QmmVecQ8G64Batch{2..8}BF16",
           "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
-          (hw.subgroup_size == 32u || hw.subgroup_size_32_wide_admitted ||
-           hw.subgroup_size_32_admitted_max_wg >= 256u) &&
-              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
-              hw.max_compute_work_group_invocations >= 256u &&
-              hw.max_compute_work_group_size[0] >= 256u);
+          q8_batch_device_ready(hw, params.matrix_n));
       omarchy::ComputeParams block = params;
       block.count = params.matrix_m * params.matrix_n;
       block.shape[0] = params.matrix_m;
       block.matrix_m = 1u;
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::QmmVecQ8G64Batch4BF16,
+          select_qmv_q8_batch_kernel(params.matrix_m),
           bindings,
           block,
-          q8_groups,
+          (params.matrix_n + 15u) / 16u,
           1u,
           1u);
       return;

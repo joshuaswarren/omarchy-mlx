@@ -1,24 +1,32 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Batch-shared affine 8-bit group-64 bf16 decode GEMV for small M (2 <= B <= 4):
+// Exact-row pre-unpacked batch-shared affine 8-bit group-64 bf16 decode GEMV
+// for small batches (2 <= BATCH_ROWS <= 8):
 //   x:      (B, K) bf16  (binding 0, uvec4 packed, 16-byte aligned, K % 64 == 0)
 //   w:      (N, K/4) u32 (binding 1, uvec2 packed, 8-byte aligned, transposed)
 //   scales: (N, K/64) bf16 (binding 2)
 //   biases: (N, K/64) bf16 (binding 3)
 //   out:    (B, N) bf16  (binding 4)
 //
-// Streams each uvec2 weight pair (8 uint8 codes) + scale/bias ONCE across all
-// B activation rows (2x-4x less weight DRAM traffic vs falling back to the
-// prefill coopmat tile), using 256 threads (8 subgroups x 32 lanes, 2 rows per
-// subgroup = 16 output columns/WG) and the exact Q8_X8 + Q8_BYTE FMA chain of
-// QmmVecWordSubgroupBF16Q8G64 -> 0-ULP bit-identical per row to M=1 decode.
+// Streams each uvec2 weight pair (8 uint8 codes) + scale/bias ONCE and decodes
+// its 16 uint8 codes into floats ONCE per K-step across all BATCH_ROWS token
+// rows (2x-8x less weight DRAM traffic and 2x-8x less weight-unpack ALU), using
+// 256 threads (8 subgroups x 32 lanes, 2 rows/subgroup = 16 cols/WG), exact
+// compile-time BATCH_ROWS (zero inner-loop batch branches or dead accumulators),
+// optional strided activation rows via params.in_strides[0], and the exact
+// Q8_X8 + Q8_BYTE FMA chain of QmmVecWordSubgroupBF16Q8G64 -> 0-ULP
+// bit-identical per row to M=1 decode.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -57,8 +65,8 @@ layout(push_constant) uniform Params {
   float alpha;
   float beta;
   uint dims;
-  uint shape[4];       // shape[0] = B in [2, 4]
-  uint in_strides[4];
+  uint shape[4];       // shape[0] = B == BATCH_ROWS
+  uint in_strides[4];  // in_strides[0] = optional element row stride (0 = K)
   uint out_strides[4];
 } params;
 
@@ -79,36 +87,45 @@ uint16_t bf16_store(float v) {
 #define Q8_BYTE_LOW(p, shift) \
   (uintBitsToFloat(((p) & (0xffu << (shift))) + ((150u - (shift)) << 23u)) - \
    FIELD_UNIT(shift))
-#define Q8_BYTE(p, shift) \
-  ((shift) < 16u ? Q8_BYTE_LOW(p, shift) : Q8_BYTE_LOW((p) >> 16u, (shift) - 16u))
+
+vec4 q8_unpack4(uint p) {
+  uint hi = p >> 16u;
+  return vec4(
+      Q8_BYTE_LOW(p, 0u),
+      Q8_BYTE_LOW(p, 8u),
+      Q8_BYTE_LOW(hi, 0u),
+      Q8_BYTE_LOW(hi, 8u));
+}
 
 #define Q8_BATCH_ROW(BT, A0, A1) { \
-  uvec4 xa = input_x.values[(params.lhs_offset + (BT) * K + w * 8u) >> 3u]; \
-  float x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u); \
-  float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u); \
-  float x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u); \
-  float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u); \
-  float x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u); \
-  float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u); \
-  float x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u); \
-  float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u); \
+  uvec4 xa = input_x.values[x_vec_base + (BT) * x_row_vecs + w]; \
   precise float input_sum = 0.0; \
-  input_sum += x0; \
-  input_sum += x1; \
-  input_sum += x2; \
-  input_sum += x3; \
-  input_sum += x4; \
-  input_sum += x5; \
-  input_sum += x6; \
-  input_sum += x7; \
-  precise float dot0 = fma(x7, Q8_BYTE(w0.y, 24u), fma(x6, Q8_BYTE(w0.y, 16u), \
-      fma(x5, Q8_BYTE(w0.y, 8u), fma(x4, Q8_BYTE(w0.y, 0u), \
-      fma(x3, Q8_BYTE(w0.x, 24u), fma(x2, Q8_BYTE(w0.x, 16u), \
-      fma(x1, Q8_BYTE(w0.x, 8u), x0 * Q8_BYTE(w0.x, 0u)))))))); \
-  precise float dot1 = fma(x7, Q8_BYTE(w1.y, 24u), fma(x6, Q8_BYTE(w1.y, 16u), \
-      fma(x5, Q8_BYTE(w1.y, 8u), fma(x4, Q8_BYTE(w1.y, 0u), \
-      fma(x3, Q8_BYTE(w1.x, 24u), fma(x2, Q8_BYTE(w1.x, 16u), \
-      fma(x1, Q8_BYTE(w1.x, 8u), x0 * Q8_BYTE(w1.x, 0u)))))))); \
+  precise float dot0; \
+  precise float dot1; \
+  { \
+    float x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u); \
+    float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u); \
+    float x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u); \
+    float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u); \
+    input_sum += x0; \
+    input_sum += x1; \
+    input_sum += x2; \
+    input_sum += x3; \
+    dot0 = fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, x0 * w0_lo.x))); \
+    dot1 = fma(x3, w1_lo.w, fma(x2, w1_lo.z, fma(x1, w1_lo.y, x0 * w1_lo.x))); \
+  } \
+  { \
+    float x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u); \
+    float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u); \
+    float x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u); \
+    float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u); \
+    input_sum += x4; \
+    input_sum += x5; \
+    input_sum += x6; \
+    input_sum += x7; \
+    dot0 = fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, fma(x4, w0_hi.x, dot0)))); \
+    dot1 = fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, fma(x4, w1_hi.x, dot1)))); \
+  } \
   precise float bt0 = input_sum * bias0; \
   precise float bt1 = input_sum * bias1; \
   (A0) += fma(scale0, dot0, bt0); \
@@ -130,21 +147,38 @@ void main() {
   uint tid = gl_LocalInvocationID.x;
   uint slot = tid >> 5u;
   uint lane_in_slot = tid & 31u;
-  uint B = min(params.shape[0], 4u);
   uint N = params.matrix_n;
   uint K = params.matrix_k;
   uint column = gl_WorkGroupID.x * 16u + slot * 2u;
-  bool column_active = column < N && B > 0u;
 
   uint steps_per_row = K >> 3u;   // 8 values (1 uvec2 = 2 u32 words) per step
   uint groups_per_row = K >> 6u;  // 64 values per group
+  uint x_vec_base = params.lhs_offset >> 3u;
+  uint x_row_vecs =
+      params.in_strides[0] != 0u ? (params.in_strides[0] >> 3u) : steps_per_row;
 
   precise float a0_0 = 0.0, a0_1 = 0.0;
   precise float a1_0 = 0.0, a1_1 = 0.0;
+#if BATCH_ROWS >= 3
   precise float a2_0 = 0.0, a2_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
   precise float a3_0 = 0.0, a3_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
 
-  if (column_active) {
+  if (column < N) {
     uint r0 = column;
     uint r1 = min(column + 1u, N - 1u);
     uint w_off0 = (params.rhs_offset >> 1u) + r0 * steps_per_row;
@@ -162,27 +196,52 @@ void main() {
       float bias0 = bf16_load(biases.values[b_off0 + g]);
       float scale1 = bf16_load(scales.values[s_off1 + g]);
       float bias1 = bf16_load(biases.values[b_off1 + g]);
+      vec4 w0_lo = q8_unpack4(w0.x);
+      vec4 w0_hi = q8_unpack4(w0.y);
+      vec4 w1_lo = q8_unpack4(w1.x);
+      vec4 w1_hi = q8_unpack4(w1.y);
+
       Q8_BATCH_ROW(0u, a0_0, a0_1)
-      if (B >= 2u) {
-        Q8_BATCH_ROW(1u, a1_0, a1_1)
-      }
-      if (B >= 3u) {
-        Q8_BATCH_ROW(2u, a2_0, a2_1)
-      }
-      if (B >= 4u) {
-        Q8_BATCH_ROW(3u, a3_0, a3_1)
-      }
+      Q8_BATCH_ROW(1u, a1_0, a1_1)
+#if BATCH_ROWS >= 3
+      Q8_BATCH_ROW(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+      Q8_BATCH_ROW(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+      Q8_BATCH_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      Q8_BATCH_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      Q8_BATCH_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      Q8_BATCH_ROW(7u, a7_0, a7_1)
+#endif
     }
   }
 
   Q8_BATCH_STORE(0u, a0_0, a0_1)
-  if (B >= 2u) {
-    Q8_BATCH_STORE(1u, a1_0, a1_1)
-  }
-  if (B >= 3u) {
-    Q8_BATCH_STORE(2u, a2_0, a2_1)
-  }
-  if (B >= 4u) {
-    Q8_BATCH_STORE(3u, a3_0, a3_1)
-  }
+  Q8_BATCH_STORE(1u, a1_0, a1_1)
+#if BATCH_ROWS >= 3
+  Q8_BATCH_STORE(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+  Q8_BATCH_STORE(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  Q8_BATCH_STORE(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  Q8_BATCH_STORE(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  Q8_BATCH_STORE(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  Q8_BATCH_STORE(7u, a7_0, a7_1)
+#endif
 }
