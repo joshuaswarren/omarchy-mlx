@@ -12,7 +12,9 @@
 // 64 workgroups at E=128 (2 WGs/core on 32-core GPUs) with 0 shmem and 0
 // barriers. All three specializations execute the exact same ascending
 // d4 = lane, lane + 32, ... vec4 dot + subgroupAdd order -> 0.0 float32 diff
-// between multi-token (N=2..8) and single-token (N=1) execution.
+// between multi-token (N=2..8) and single-token (N=1) execution. The N=1
+// path loads 8 vec4 pairs per lane before their dots (indices clamped to the
+// last one), so a block waits on memory once.
 //
 // Preconditions (enforced by host dispatch):
 //   D > 0, D % 4 == 0, (lhs_offset & 3) == 0, (rhs_offset & 3) == 0,
@@ -106,24 +108,20 @@ void main() {
   }
   uint x4_base = (params.lhs_offset >> 2u) + t * D4;
   float acc = 0.0;
-  uint d4 = lane;
-  for (; d4 + 3u * 32u < D4; d4 += 4u * 32u) {
-    vec4 w0 = w_data.values[w4_base + d4];
-    vec4 w1 = w_data.values[w4_base + d4 + 32u];
-    vec4 w2 = w_data.values[w4_base + d4 + 64u];
-    vec4 w3 = w_data.values[w4_base + d4 + 96u];
-    vec4 x0 = unpack_bf16_vec4(x_data.values[x4_base + d4]);
-    vec4 x1 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 32u]);
-    vec4 x2 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 64u]);
-    vec4 x3 = unpack_bf16_vec4(x_data.values[x4_base + d4 + 96u]);
-    acc += dot(x0, w0);
-    acc += dot(x1, w1);
-    acc += dot(x2, w2);
-    acc += dot(x3, w3);
-  }
-  for (; d4 < D4; d4 += 32u) {
-    acc += dot(unpack_bf16_vec4(x_data.values[x4_base + d4]),
-               w_data.values[w4_base + d4]);
+  uint last = D4 - 1u;
+  for (uint base = lane; base < D4; base += 8u * 32u) {
+    vec4 wv[8];
+    uvec2 xv[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      uint i = min(base + j * 32u, last);
+      wv[j] = w_data.values[w4_base + i];
+      xv[j] = x_data.values[x4_base + i];
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      if (base + j * 32u < D4) {
+        acc += dot(unpack_bf16_vec4(xv[j]), wv[j]);
+      }
+    }
   }
   float s = subgroupAdd(acc);
   if (lane == 0u) {

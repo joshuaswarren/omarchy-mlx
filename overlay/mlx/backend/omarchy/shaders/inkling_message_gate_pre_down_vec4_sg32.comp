@@ -14,7 +14,9 @@
 //                   the cache), register-caches <= 3 vec4s of h & msg per
 //                   thread (single DRAM pass over h & msg), 96 B (R1) /
 //                   128 B (R2) shmem, 2 barriers. Every token runs the same
-//                   code, so a token's bits do not depend on N.
+//                   code, so a token's bits do not depend on N. The down_w
+//                   words load before the RMS reduction (indices clamped to
+//                   the last vec4), so their latency overlaps it.
 //   -DBATCH_MODE=1 (-DROWS_PER_WG=1|2): 2 <= N <= 4, any D % 4 == 0, streams
 //                   down_w ONCE across all N tokens with 16-byte vec4 h/msg
 //                   loads and 8-byte uvec2 down_w loads, 384 B (R1) / 512 B (R2)
@@ -199,6 +201,26 @@ void main() {
   vec4 hv2 = a2 ? h_data.values[h4_base + i2] : vec4(0.0);
   vec4 mv2 = a2 ? msg_data.values[m4_base + i2] : vec4(0.0);
 
+  uint j0 = min(i0, D4 - 1u);
+  uint j1 = min(i1, D4 - 1u);
+  uint j2 = min(i2, D4 - 1u);
+  uvec2 pwh0 = w_data.values[wh4_base + j0];
+  uvec2 pwm0 = w_data.values[wm4_base + j0];
+  uvec2 pwh1 = w_data.values[wh4_base + j1];
+  uvec2 pwm1 = w_data.values[wm4_base + j1];
+  uvec2 pwh2 = w_data.values[wh4_base + j2];
+  uvec2 pwm2 = w_data.values[wm4_base + j2];
+#if ROWS_PER_WG == 2
+  uint qh4 = has_r1 ? wh4_base1 : wh4_base;
+  uint qm4 = has_r1 ? wm4_base1 : wm4_base;
+  uvec2 qwh0 = w_data.values[qh4 + j0];
+  uvec2 qwm0 = w_data.values[qm4 + j0];
+  uvec2 qwh1 = w_data.values[qh4 + j1];
+  uvec2 qwm1 = w_data.values[qm4 + j1];
+  uvec2 qwh2 = w_data.values[qh4 + j2];
+  uvec2 qwm2 = w_data.values[qm4 + j2];
+#endif
+
   float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
   float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
   float sg_h = subgroupAdd(sq_h);
@@ -225,13 +247,13 @@ void main() {
   if (a0) {
     vec4 rh = bf16_round_vec4(hv0 * inv_h);
     vec4 rm = bf16_round_vec4(mv0 * inv_m);
-    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i0]);
-    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i0]);
+    vec4 wh = unpack_bf16_vec4(pwh0);
+    vec4 wm = unpack_bf16_vec4(pwm0);
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
-      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i0]);
-      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i0]);
+      vec4 wh1 = unpack_bf16_vec4(qwh0);
+      vec4 wm1 = unpack_bf16_vec4(qwm0);
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
@@ -239,13 +261,13 @@ void main() {
   if (a1) {
     vec4 rh = bf16_round_vec4(hv1 * inv_h);
     vec4 rm = bf16_round_vec4(mv1 * inv_m);
-    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i1]);
-    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i1]);
+    vec4 wh = unpack_bf16_vec4(pwh1);
+    vec4 wm = unpack_bf16_vec4(pwm1);
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
-      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i1]);
-      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i1]);
+      vec4 wh1 = unpack_bf16_vec4(qwh1);
+      vec4 wm1 = unpack_bf16_vec4(qwm1);
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
@@ -253,13 +275,13 @@ void main() {
   if (a2) {
     vec4 rh = bf16_round_vec4(hv2 * inv_h);
     vec4 rm = bf16_round_vec4(mv2 * inv_m);
-    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i2]);
-    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i2]);
+    vec4 wh = unpack_bf16_vec4(pwh2);
+    vec4 wm = unpack_bf16_vec4(pwm2);
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
-      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i2]);
-      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i2]);
+      vec4 wh1 = unpack_bf16_vec4(qwh2);
+      vec4 wm1 = unpack_bf16_vec4(qwm2);
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
