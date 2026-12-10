@@ -896,7 +896,9 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   // the last workgroup up a full tile). Eligibility is per-route so the
   // dispatch checks below hold on either part.
   const bool cf8 = cf_caps.cooperative_matrix_bf16_8 &&
-      cf_caps.subgroup_size == 32u;
+      cf_caps.subgroup_size == 32u &&
+      cf_caps.max_compute_work_group_invocations >= 128u &&
+      cf_caps.max_compute_shared_memory_size >= 9216u;
   // Mirror the runtime's rule in primitives.cpp: the 16x16x16 route
   // engages on the advertised shape AND cf16_wave64 (native-or-pinnable
   // 64-lane subgroup with 64-invocation workgroups) AND >=6144 B of
@@ -913,12 +915,30 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       cf_caps.max_compute_work_group_size[0] >= 64u &&
       cf_caps.max_compute_shared_memory_size >= 6144u;
   const bool flash_engages = cf8 || cf16;
-  // The hoisted-tail twins (k_len % 8 != 0) default on only where measured:
-  // G13C and G16S (any k_len there). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1
-  // forces them on any 8x8 part.
-  const bool cf_tail = cf_caps.device_name.find("G13C") != std::string::npos ||
-      cf_caps.device_name.find("G13D") != std::string::npos ||
-      cf_caps.device_name.find("G16S") != std::string::npos;
+  // The hoisted-tail twins (k_len % 8 != 0) and the steel twin share the
+  // dispatch site's admission helpers — call the production functions so
+  // the mirror cannot drift (G13G admits ragged tails at any k_len,
+  // G13D/G14C only for k_len <= 1024, env forces either way).
+  const char* cf_tail_env =
+      std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
+  const char* steel_env = std::getenv("MLX_OMARCHY_SDPA_FLASH_STEEL");
+  const bool legacy_override =
+      std::getenv("MLX_OMARCHY_SDPA_FLASH_QCHUNK") != nullptr ||
+      std::getenv("MLX_OMARCHY_SDPA_FLASH_KV") != nullptr ||
+      std::getenv("MLX_OMARCHY_SDPA_FLASH_REGSM") != nullptr;
+  const bool steel_selected =
+      (steel_env != nullptr || !legacy_override) &&
+      omarchy::sdpa_causal_flash_steel_requested(
+          steel_env,
+          cf_caps.device_name.c_str(),
+          cf_caps.cooperative_matrix_f32_8,
+          cf_caps.max_compute_work_group_invocations,
+          cf_caps.max_compute_work_group_size[0],
+          cf_caps.max_compute_shared_memory_size);
+  auto cf_tail_ok = [&](int lk) {
+    return omarchy::sdpa_causal_flash_tail_default(
+        cf_tail_env, cf_caps.device_name.c_str(), static_cast<uint32_t>(lk));
+  };
   struct Case {
     int heads;
     int kv_heads;
@@ -960,6 +980,33 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       CHECK(staged % 16 == 0);
     }
   }
+  // Save the inherited env state: the per-case probes below set and
+  // clear both vars, so they must restore — not erase — an inherited
+  // value. Unconditional unsetenv would let the eligible mirror
+  // re-read default-on where the flash arm ran under an inherited
+  // PAD=0.
+  const char* flash_env_orig =
+      std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+  const char* pad_env_orig =
+      std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
+  const std::string flash_env_saved =
+      flash_env_orig != nullptr ? flash_env_orig : "";
+  const std::string pad_env_saved =
+      pad_env_orig != nullptr ? pad_env_orig : "";
+  auto restore_env = [&] {
+    if (flash_env_orig != nullptr) {
+      setenv(
+          "MLX_OMARCHY_SDPA_CAUSAL_FLASH", flash_env_saved.c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+    }
+    if (pad_env_orig != nullptr) {
+      setenv(
+          "MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD", pad_env_saved.c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
+    }
+  };
   for (bool outlier : {false, true}) {
     for (const auto& c : cases) {
       auto make = outlier ? make_bf16_outlier : make_bf16;
@@ -989,7 +1036,7 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       std::vector<float> run1 = flat(sdpa_causal(q, k, v, stream), stream);
       std::vector<float> run2 = flat(sdpa_causal(q, k, v, stream), stream);
       std::vector<float> run3 = flat(sdpa_causal(q, k, v, stream), stream);
-      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+      restore_env();
 
       // MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD=0 must refuse the pad route:
       // a ragged case falls back to the composed arm (same dispatch
@@ -999,10 +1046,10 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD", "0", 1);
       const uint64_t pad_refused_dispatches = dispatches_for(
           [&] { return sdpa_causal(q, k, v, stream); }, stream);
-      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
-      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+      restore_env();
       const bool eligible_no_pad =
-          (cf8 && (c.lk % 8 == 0 || cf_tail) && c.lq >= 64) ||
+          (cf8 && (c.lk % 8 == 0 || cf_tail_ok(c.lk) || steel_selected) &&
+           c.lq >= 64 && c.lk >= c.lq) ||
           (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0);
       if (eligible_no_pad && flash_engages) {
         CHECK_EQ(pad_refused_dispatches, 1u);
@@ -1018,7 +1065,8 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       const bool cf16_pad_env =
           cf_pad_env == nullptr || cf_pad_env[0] != '0';
       const bool eligible =
-          (cf8 && (c.lk % 8 == 0 || cf_tail) && c.lq >= 64) ||
+          (cf8 && (c.lk % 8 == 0 || cf_tail_ok(c.lk) || steel_selected) &&
+           c.lq >= 64 && c.lk >= c.lq) ||
           (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0) ||
           // Padded coopmat16 admission (MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD
           // default-on, pinned by the probe above): ragged q/k stages
