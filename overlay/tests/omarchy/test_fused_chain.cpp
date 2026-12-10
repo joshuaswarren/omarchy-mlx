@@ -4830,7 +4830,7 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
     auto outs = mode == 1
         ? fast::inkling_qkvr_conv_norm(
               q, qs, k, v, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale,
-              1.0f, 1e-6f, stream)
+              1.0f, 1e-6f, false, stream)
         : fast::inkling_qkvr_norm(
               q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, mode == 2, stream);
     // (1, Hkv, 1, D) either way; mode 2's k is already head-major.
