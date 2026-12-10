@@ -1275,7 +1275,8 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
       cmat16_subgroup_ok &&
       (16u * 32u * 2u + 16u * 16u * 4u) <=
           c.max_compute_shared_memory_size &&
-      33 >= static_cast<int>(cmat16_min_m);
+      (23 >= static_cast<int>(cmat16_min_m) ||
+       33 >= static_cast<int>(cmat16_min_m));
   const bool coopmat16_wave64_arm = !coopmat_reachable &&
       !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
       omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
