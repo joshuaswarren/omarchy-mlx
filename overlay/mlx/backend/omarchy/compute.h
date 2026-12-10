@@ -2732,6 +2732,9 @@ enum class ComputeKernel : uint16_t {
   // QmmQ4Top1's GEMV route: the softcap and top-1 pass over the bf16 logits
   // row the head GEMV wrote. Appended before Count.
   QmmVecQ4Top1LogitsBF16,
+  // 2-rows/lane next-weight/scale-prefetched NVFP4 Group4 lanes-8 gather
+  // (0-ULP bit-identical to GatherQmmNvfp4Group4L8S8BF16). Appended before Count.
+  GatherQmmNvfp4Group4L8S8R2BF16,
   Count,
 };
 

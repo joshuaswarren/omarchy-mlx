@@ -27,8 +27,12 @@
 #ifndef SUBGROUPS
 #define SUBGROUPS 8
 #endif
+#ifndef ROWS_PER_LANE
+#define ROWS_PER_LANE 1
+#endif
 const uint kLanesPerRow = uint(LANES_PER_ROW);
-const uint ROWS_PER_SG = 32u / kLanesPerRow;
+const uint kRowsPerLane = uint(ROWS_PER_LANE);
+const uint ROWS_PER_SG = (32u / kLanesPerRow) * kRowsPerLane;
 const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
 layout(local_size_x = SUBGROUPS * 32) in;
 
@@ -101,6 +105,208 @@ float fp8_decode_scaled(uint bits) {
   (V) += subgroupShuffleXor((V), 1u); \
 }
 #endif
+#if ROWS_PER_LANE > 1
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+  float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+  float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+  float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+  float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+  float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+  float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+  float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+  float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+  uint _w = (W); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define RUN_SINGLE_LOOP_R2() { \
+  uint lhs0 = group_table.values[base + 2u]; \
+  uint out_batch0 = group_table.values[base + 6u]; \
+  uint xp = ((params.lhs_offset + lhs0 * k) >> 3u) + (lane_r << 1u); \
+  float acc0 = 0.0; \
+  float acc1 = 0.0; \
+  for (uint it = 0u; it < iters; ++it) { \
+    uvec4 xb = input_x.values[xp + 1u]; \
+    uvec4 xa = input_x.values[xp]; \
+    xp += xp_step; \
+    bool more = it + 1u < iters; \
+    wp0 += more ? kLanesPerRow : 0u; \
+    wp1 += more ? kLanesPerRow : 0u; \
+    sw0 += more ? s_word_step : 0u; \
+    sw1 += more ? s_word_step : 0u; \
+    uvec2 ww_n0 = input_w.values[wp0]; \
+    uvec2 ww_n1 = input_w.values[wp1]; \
+    uint sw_n0 = scales.values[sw0]; \
+    uint sw_n1 = scales.values[sw1]; \
+    float d0, d1; \
+    { \
+      UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7) \
+      FP4_DOT8_INIT(ww0.y, x0, x1, x2, x3, x4, x5, x6, x7, d0) \
+      FP4_DOT8_INIT(ww1.y, x0, x1, x2, x3, x4, x5, x6, x7, d1) \
+    } \
+    { \
+      UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7) \
+      float dr0, dr1; \
+      FP4_DOT8_CHAIN(ww0.x, x0, x1, x2, x3, x4, x5, x6, x7, d0, dr0) \
+      acc0 = fma(fp8_decode_scaled((sw_val0 >> s_shift) & 0xFFu), dr0, acc0); \
+      FP4_DOT8_CHAIN(ww1.x, x0, x1, x2, x3, x4, x5, x6, x7, d1, dr1) \
+      acc1 = fma(fp8_decode_scaled((sw_val1 >> s_shift) & 0xFFu), dr1, acc1); \
+    } \
+    ww0 = ww_n0; \
+    ww1 = ww_n1; \
+    sw_val0 = sw_n0; \
+    sw_val1 = sw_n1; \
+  } \
+  REDUCE_ROW(acc0) \
+  REDUCE_ROW(acc1) \
+  if (lane_r == 0u) { \
+    float gs_factor = 1.0; \
+    if ((params.flags & 4u) != 0u) { \
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
+      gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
+    } \
+    if ((params.flags & 8u) != 0u) { \
+      if ((col0 + 1u) < n) { \
+        float tg = acc0; \
+        float tu = acc1; \
+        if ((params.flags & 4u) != 0u) { \
+          tg *= gs_factor; \
+          tu *= gs_factor; \
+        } \
+        float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u); \
+        float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u); \
+        float g_cap = tanh(g / params.alpha) * params.alpha; \
+        float u_cap = tanh(u / params.beta) * params.beta; \
+        float sig = 1.0 / (1.0 + exp(-g)); \
+        output_data.values[params.output_offset + out_batch0 * (n >> 1u) + (col0 >> 1u)] = \
+            bf16_store(g_cap * sig * u_cap); \
+      } \
+    } else { \
+      if (col0 < n) { \
+        float v0 = ((params.flags & 4u) != 0u) ? (acc0 * gs_factor) : acc0; \
+        output_data.values[params.output_offset + out_batch0 * n + col0] = bf16_store(v0); \
+      } \
+      if ((col0 + 1u) < n) { \
+        float v1 = ((params.flags & 4u) != 0u) ? (acc1 * gs_factor) : acc1; \
+        output_data.values[params.output_offset + out_batch0 * n + col0 + 1u] = bf16_store(v1); \
+      } \
+    } \
+  } \
+}
+
+#define RUN_GROUPED_LOOP_R2(CNT) { \
+  uvec4 xp = uvec4(0u); \
+  [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+    uint lhs_t = group_table.values[base + 2u + t]; \
+    xp[t] = ((params.lhs_offset + lhs_t * k) >> 3u) + (lane_r << 1u); \
+  } \
+  vec4 acc0 = vec4(0.0); \
+  vec4 acc1 = vec4(0.0); \
+  for (uint it = 0u; it < iters; ++it) { \
+    bool more = it + 1u < iters; \
+    wp0 += more ? kLanesPerRow : 0u; \
+    wp1 += more ? kLanesPerRow : 0u; \
+    sw0 += more ? s_word_step : 0u; \
+    sw1 += more ? s_word_step : 0u; \
+    uvec2 ww_n0 = input_w.values[wp0]; \
+    uvec2 ww_n1 = input_w.values[wp1]; \
+    uint sw_n0 = scales.values[sw0]; \
+    uint sw_n1 = scales.values[sw1]; \
+    float sc0 = fp8_decode_scaled((sw_val0 >> s_shift) & 0xFFu); \
+    float sc1 = fp8_decode_scaled((sw_val1 >> s_shift) & 0xFFu); \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      uvec4 xb = input_x.values[xp[t] + 1u]; \
+      uvec4 xa = input_x.values[xp[t]]; \
+      xp[t] += xp_step; \
+      float d0, d1; \
+      { \
+        UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7) \
+        FP4_DOT8_INIT(ww0.y, x0, x1, x2, x3, x4, x5, x6, x7, d0) \
+        FP4_DOT8_INIT(ww1.y, x0, x1, x2, x3, x4, x5, x6, x7, d1) \
+      } \
+      { \
+        UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7) \
+        float dr0, dr1; \
+        FP4_DOT8_CHAIN(ww0.x, x0, x1, x2, x3, x4, x5, x6, x7, d0, dr0) \
+        acc0[t] = fma(sc0, dr0, acc0[t]); \
+        FP4_DOT8_CHAIN(ww1.x, x0, x1, x2, x3, x4, x5, x6, x7, d1, dr1) \
+        acc1[t] = fma(sc1, dr1, acc1[t]); \
+      } \
+    } \
+    ww0 = ww_n0; \
+    ww1 = ww_n1; \
+    sw_val0 = sw_n0; \
+    sw_val1 = sw_n1; \
+  } \
+  float gs_factor = 1.0; \
+  if (lane_r == 0u && (params.flags & 4u) != 0u) { \
+    uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
+    gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
+  } \
+  if ((params.flags & 8u) != 0u) { \
+    uint half_n = n >> 1u; \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      float tg = acc0[t]; \
+      float tu = acc1[t]; \
+      REDUCE_ROW(tg) \
+      REDUCE_ROW(tu) \
+      if (lane_r == 0u && (col0 + 1u) < n) { \
+        if ((params.flags & 4u) != 0u) { \
+          tg *= gs_factor; \
+          tu *= gs_factor; \
+        } \
+        float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u); \
+        float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u); \
+        float g_cap = tanh(g / params.alpha) * params.alpha; \
+        float u_cap = tanh(u / params.beta) * params.beta; \
+        float sig = 1.0 / (1.0 + exp(-g)); \
+        uint out_batch = group_table.values[base + 6u + t]; \
+        output_data.values[params.output_offset + out_batch * half_n + (col0 >> 1u)] = \
+            bf16_store(g_cap * sig * u_cap); \
+      } \
+    } \
+  } else { \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      float t0 = acc0[t]; \
+      float t1 = acc1[t]; \
+      REDUCE_ROW(t0) \
+      REDUCE_ROW(t1) \
+      if (lane_r == 0u) { \
+        uint out_batch = group_table.values[base + 6u + t]; \
+        if (col0 < n) { \
+          float v0 = ((params.flags & 4u) != 0u) ? (t0 * gs_factor) : t0; \
+          output_data.values[params.output_offset + out_batch * n + col0] = bf16_store(v0); \
+        } \
+        if ((col0 + 1u) < n) { \
+          float v1 = ((params.flags & 4u) != 0u) ? (t1 * gs_factor) : t1; \
+          output_data.values[params.output_offset + out_batch * n + col0 + 1u] = bf16_store(v1); \
+        } \
+      } \
+    } \
+  } \
+}
+#else
 
 #define RUN_SINGLE_LOOP() { \
   uint lhs0 = group_table.values[base + 2u]; \
@@ -289,6 +495,7 @@ float fp8_decode_scaled(uint bits) {
     } \
   } \
 }
+#endif
 
 void main() {
   uint lid = gl_LocalInvocationID.x;
@@ -311,7 +518,42 @@ void main() {
   if (sg_col0 >= n) {
     return;
   }
+#if ROWS_PER_LANE > 1
+  uint col0 = sg_col0 + row_in_sg * kRowsPerLane;
+  uint base = 1u + group_idx * 10u;
+  uint rhs = group_table.values[base + 0u];
+  uint cnt = group_table.values[base + 1u];
 
+  uint half_groups = k >> 4u;
+  uint s_words_per_row = k >> 6u;
+  const uint s_word_step = kLanesPerRow >> 2u;
+  const uint xp_step = kLanesPerRow << 1u;
+  uint s_shift = (lane_r & 3u) << 3u;
+  uint iters = lane_r < half_groups
+      ? (half_groups - lane_r + kLanesPerRow - 1u) / kLanesPerRow
+      : 0u;
+
+  uint row_id0 = rhs * n + min(col0, n - 1u);
+  uint row_id1 = rhs * n + min(col0 + 1u, n - 1u);
+  uint wp0 = (params.rhs_offset >> 1u) + row_id0 * half_groups + lane_r;
+  uint wp1 = (params.rhs_offset >> 1u) + row_id1 * half_groups + lane_r;
+  uint sw0 = params.shape[2] + row_id0 * s_words_per_row + (lane_r >> 2u);
+  uint sw1 = params.shape[2] + row_id1 * s_words_per_row + (lane_r >> 2u);
+  uvec2 ww0 = iters > 0u ? input_w.values[wp0] : uvec2(0u);
+  uvec2 ww1 = iters > 0u ? input_w.values[wp1] : uvec2(0u);
+  uint sw_val0 = iters > 0u ? scales.values[sw0] : 0u;
+  uint sw_val1 = iters > 0u ? scales.values[sw1] : 0u;
+
+  if (cnt == 1u) {
+    RUN_SINGLE_LOOP_R2()
+  } else if (cnt == 2u) {
+    RUN_GROUPED_LOOP_R2(2u)
+  } else if (cnt == 3u) {
+    RUN_GROUPED_LOOP_R2(3u)
+  } else {
+    RUN_GROUPED_LOOP_R2(4u)
+  }
+#else
   uint col = sg_col0 + row_in_sg;
   uint c_r = min(col, n - 1u);
 
@@ -338,4 +580,5 @@ void main() {
   } else {
     RUN_GROUPED_LOOP(4u)
   }
+#endif
 }
