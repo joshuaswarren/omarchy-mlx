@@ -9152,8 +9152,9 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
                   serial_out.data<void>(),
                   fast_out.nbytes()),
               0);
-          CHECK(fast_count >= 1u);
-          CHECK(fast_count <= serial_count);
+          // Rows > 16384 split across two dispatches (chunk + combine);
+          // shorter rows keep a single ReduceRowExtreme dispatch.
+          CHECK_EQ(fast_count, n > 16384 ? 2u : 1u);
         }
       }
     }
