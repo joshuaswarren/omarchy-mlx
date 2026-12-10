@@ -740,6 +740,28 @@ class MLX_API CommandEncoder
          device_.completions().drained_value() >= last_completion_);
   }
 
+  // True when any recorded-but-unsubmitted work of the open batch writes
+  // buf (buffer-level, conservative: any byte counts). A buffer stamped
+  // kPendingCompletion by read-only bindings only has no pending
+  // mutation, so a host read of its mapped storage is safe. Unlike
+  // tracker_ this set never forgets a write mid-batch: barriers order
+  // earlier work but do not drain it. Cleared at the batch boundary.
+  bool pending_write_touches(VkBuffer buf) const {
+    return pending_write_bufs_.count(buf) != 0;
+  }
+  void note_pending_write(VkBuffer buf) {
+    pending_write_bufs_.insert(buf);
+  }
+
+  // True when vb was noted into this encoder's open batch, for any
+  // access. A kPendingCompletion stamp on a buffer this encoder does not
+  // hold means another encoder's batch (or a stale stamp) — its writes
+  // are invisible to pending_write_touches().
+  bool batch_holds(const VulkanBuffer* vb) const {
+    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    return batch_buffers_.count(const_cast<VulkanBuffer*>(vb)) != 0;
+  }
+
   Device& device() {
     return device_;
   }
@@ -981,6 +1003,11 @@ class MLX_API CommandEncoder
   // quarantine; the set only carries the completion stamp at submit
   // time.
   std::unordered_set<VulkanBuffer*> batch_buffers_;
+  // VkBuffers written by recorded-but-unsubmitted work of the open
+  // batch: dispatch write bindings, copy/fill/update destinations in
+  // every mode (wave and straight-record). Backs
+  // pending_write_touches(); cleared at the batch boundary.
+  std::unordered_set<VkBuffer> pending_write_bufs_;
   mlx::core::allocator::Buffer sdpa_counter_buf_{nullptr};
   uint32_t sdpa_counter_words_{0};
   // Descriptor pools retired during recording. They ride the dispatcher

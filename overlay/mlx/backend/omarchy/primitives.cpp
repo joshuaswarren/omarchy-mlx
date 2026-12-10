@@ -27,6 +27,7 @@
 #include "mlx/backend/common/binary.h"
 #include "mlx/backend/common/matmul.h"
 #include "mlx/backend/common/slicing.h"
+#include "mlx/backend/gpu/slicing.h"
 #include "mlx/backend/common/unary.h"
 #include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/capability_sim.h"
@@ -21900,6 +21901,121 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
       /* o_offset = */ data_offset,
       CopyType::GeneralGeneral,
       stream());
+}
+void DynamicSliceUpdate::eval_gpu(
+    const std::vector<array>& inputs,
+    array& out) {
+  if (out.size() == 0) {
+    return;
+  }
+
+  const auto& in = inputs[0];
+  const auto& upd = inputs[1];
+  const auto& start_indices = inputs[2];
+
+  if (upd.size() == 0) {
+    out.copy_shared_buffer(in);
+    return;
+  }
+
+  auto s = stream();
+
+  // The shared GPU eval drains the stream to host-read the start
+  // indices (compute_dynamic_offset), which serializes a per-step
+  // in-place cache write behind every pending dispatch. When the
+  // index array is already resident — a host-written step input or a
+  // producer whose submission drained — the words are readable now,
+  // so the offset computes without eval() and without synchronize().
+  bool idx_host_ready = start_indices.data_shared_ptr() != nullptr &&
+      start_indices.dtype() == int32;
+  if (idx_host_ready) {
+    const auto* idx_buf = static_cast<const omarchy::VulkanBuffer*>(
+        start_indices.buffer().ptr());
+    if (idx_buf != nullptr && idx_buf->completion != 0) {
+      auto& enc = omarchy::get_command_encoder(s);
+      if (idx_buf->completion == omarchy::kPendingCompletion) {
+        // Bound in the open batch. A host read is unsafe when a buffered
+        // node writes the buffer, when the pending use lives on another
+        // encoder (not in this batch's set), or when the mapped bytes can
+        // lag (non-coherent memory, device-local shadow, staging
+        // transfer in flight). Read-only bindings (the pos scalar
+        // feeding RoPE/mask) cannot mutate it under us.
+        if (!enc.batch_holds(idx_buf) ||
+            enc.pending_write_touches(idx_buf->buffer) ||
+            !idx_buf->coherent || idx_buf->device_local ||
+            idx_buf->transfer_in_flight) {
+          idx_host_ready = false;
+        }
+      } else if (
+          idx_buf->completion >
+          enc.device().completions().drained_value()) {
+        idx_host_ready = false;
+      }
+    }
+  }
+  if (idx_host_ready) {
+    const int32_t* words = start_indices.data<int32_t>();
+    int64_t data_offset = 0;
+    for (size_t i = 0; i < axes_.size(); ++i) {
+      data_offset += static_cast<int64_t>(words[i]) * out.strides()[axes_[i]];
+    }
+    // Same donation contract as SliceUpdate::eval_gpu's in-place arm:
+    // the last handle to a dense base takes the update rows without
+    // copying the cache. MLX_OMARCHY_KV_INPLACE=0 forces the copy.
+    if (in.is_donatable() && in.flags().row_contiguous &&
+        in.size() == in.data_size() && in.offset() % in.itemsize() == 0 &&
+        upd.data_shared_ptr() != in.data_shared_ptr() &&
+        (std::getenv("MLX_OMARCHY_KV_INPLACE") == nullptr ||
+         omarchy::env_flag("MLX_OMARCHY_KV_INPLACE"))) {
+      out.copy_shared_buffer(in);
+      copy_gpu_inplace(
+          upd,
+          out,
+          upd.shape(),
+          upd.strides(),
+          out.strides(),
+          /* i_offset = */ 0,
+          /* o_offset = */ data_offset,
+          CopyType::GeneralGeneral,
+          s);
+      return;
+    }
+    auto ctype = in.flags().contiguous && in.size() == in.data_size()
+        ? CopyType::Vector
+        : CopyType::General;
+    copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
+    copy_gpu_inplace(
+        upd,
+        out,
+        upd.shape(),
+        upd.strides(),
+        out.strides(),
+        /* i_offset = */ 0,
+        /* o_offset = */ data_offset,
+        CopyType::GeneralGeneral,
+        s);
+    return;
+  }
+
+  // GPU-produced indices keep the shared path: sync, then copy+paste.
+  auto ctype = in.flags().contiguous && in.size() == in.data_size()
+      ? CopyType::Vector
+      : CopyType::General;
+  copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
+  auto out_offset =
+      compute_dynamic_offset(start_indices, out.strides(), axes_, s);
+  copy_gpu_inplace(
+      upd,
+      out,
+      upd.shape(),
+      upd.strides(),
+      out.strides(),
+      /* i_offset = */ 0,
+      /* o_offset = */ 0,
+      CopyType::GeneralGeneral,
+      s,
+      /* dynamic_i_offset = */ std::nullopt,
+      /* dynamic_o_offset = */ std::move(out_offset));
 }
 void Sort::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& input = inputs.at(0);

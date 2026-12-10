@@ -5452,6 +5452,7 @@ static ComputeRuntime::BindingAccess reflect_binding_access(
   std::unordered_map<uint32_t, uint32_t> var_pointer;   // var id -> pointer type id
   std::unordered_map<uint32_t, uint32_t> pointer_pointee;
   std::unordered_map<uint32_t, uint32_t> struct_flags;  // bit0 NonWritable, bit1 NonReadable
+  uint32_t declared_mask = 0;
   size_t i = 5;
   while (i < spirv.size()) {
     uint32_t word = spirv[i];
@@ -5479,6 +5480,7 @@ static ComputeRuntime::BindingAccess reflect_binding_access(
     if (binding >= 32) {
       continue;
     }
+    declared_mask |= 1u << binding;
     auto vp = var_pointer.find(var);
     if (vp == var_pointer.end()) {
       continue;
@@ -5497,6 +5499,12 @@ static ComputeRuntime::BindingAccess reflect_binding_access(
       out.read_mask &= ~(1u << binding);   // writeonly
     }
   }
+  // A binding index the SPIR-V never declares cannot be touched at all.
+  // Kernels pad the dispatch table with duplicate bindings (the no-freqs
+  // rope kernels repeat the offset buffer in the freqs slot); the default
+  // all-ones mask would mark those read+write and force phantom hazards.
+  out.read_mask &= declared_mask;
+  out.write_mask &= declared_mask;
   return out;
 }
 
