@@ -2732,6 +2732,12 @@ enum class ComputeKernel : uint16_t {
   // QmmQ4Top1's GEMV route: the softcap and top-1 pass over the bf16 logits
   // row the head GEMV wrote. Appended before Count.
   QmmVecQ4Top1LogitsBF16,
+  // Single-dispatch bf16 decode SDPA (head_dim=128, k_len<=256) with
+  // InklingRelLogitsMask fused into the score phase (0-ULP bit-identical to
+  // InklingRelLogitsMask2DBF16 + SdpaDecodeSingleMs(Outgate)BF16Hd128).
+  // Appended before Count to keep earlier profile IDs stable.
+  SdpaDecodeSingleMsRelMaskBF16Hd128,
+  SdpaDecodeSingleMsRelMaskOutgateBF16Hd128,
   Count,
 };
 

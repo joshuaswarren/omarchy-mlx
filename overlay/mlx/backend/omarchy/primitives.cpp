@@ -30437,11 +30437,20 @@ void ScaledDotProductAttention::eval_gpu(
           decode_caps.max_compute_work_group_size[0] >= kMsThreads &&
           decode_caps.max_compute_shared_memory_size >= kMsShared &&
           (decode_caps.subgroup_operations & kMsFeatures) == kMsFeatures;
+      const omarchy::SdpaRelMaskPlan* rel_mask_plan =
+          has_arr_mask ? omarchy::find_sdpa_rel_mask(out) : nullptr;
+      if (has_arr_mask && rel_mask_plan == nullptr) {
+        // If MLX_OMARCHY_SDPA_REL_MASK=0 vetoed a cached plan at dispatch time,
+        // materialize the skipped mask node before reading mask_arr.
+        omarchy::abort_sdpa_rel_mask(out, s);
+      }
       const array* mask_arr =
-          has_arr_mask ? &get_additive_mask(bfloat16) : nullptr;
+          (has_arr_mask && rel_mask_plan == nullptr)
+              ? &get_additive_mask(bfloat16)
+              : nullptr;
       const array* sinks_arr =
           has_sinks_ ? &inputs.at(inputs.size() - 1) : nullptr;
-      const bool mask_ok = mask_arr == nullptr ||
+      const bool mask_ok = rel_mask_plan != nullptr || mask_arr == nullptr ||
           (mask_arr->dtype() == bfloat16 && mask_arr->ndim() == 4 &&
            mask_arr->shape(0) == 1 &&
            (mask_arr->shape(1) == 1 || mask_arr->shape(1) == heads) &&
@@ -30520,6 +30529,166 @@ void ScaledDotProductAttention::eval_gpu(
                   decode_hw.max_compute_work_group_invocations >= 128u &&
                   decode_hw.max_compute_work_group_size[0] >= 128u &&
                   decode_hw.max_compute_shared_memory_size >= 4096u);
+          auto try_single_ms_rel_mask = [&]() -> bool {
+            if (rel_mask_plan == nullptr ||
+                rel_mask_plan->mask_inputs.size() != 2 ||
+                decode_caps.max_compute_shared_memory_size < 4224u) {
+              return false;
+            }
+            const array& rs_in = rel_mask_plan->mask_inputs[0];
+            const array& pr_in = rel_mask_plan->mask_inputs[1];
+            if (rs_in.dtype() != bfloat16 || pr_in.dtype() != bfloat16 ||
+                rs_in.data_shared_ptr() == nullptr ||
+                pr_in.data_shared_ptr() == nullptr ||
+                rs_in.ndim() != 3 || pr_in.ndim() != 2 ||
+                rs_in.shape(0) != q_len || rs_in.shape(1) != heads ||
+                rs_in.shape(2) < 1 || rs_in.shape(2) > 32 ||
+                pr_in.shape(0) != rs_in.shape(2) || pr_in.shape(1) <= 0 ||
+                rel_mask_plan->num_keys != k_len) {
+              return false;
+            }
+            std::optional<ResolvedSdpaOutgate> og;
+            if (encoder.device().compute().binding_limit() >= 8u) {
+              og = resolve_sdpa_outgate(true);
+            }
+            const uint32_t need_bindings = og.has_value() ? 8u : 7u;
+            if (encoder.device().compute().binding_limit() < need_bindings) {
+              return false;
+            }
+            omarchy::capsim::require_backed(
+                encoder.device(),
+                decode_caps,
+                true,
+                og.has_value() ? "SdpaDecodeSingleMsRelMaskOutgateBF16Hd128"
+                               : "SdpaDecodeSingleMsRelMaskBF16Hd128",
+                "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]+max_wg>=128+shared_memory>=4224",
+                (decode_hw.subgroup_size == 32u ||
+                 decode_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                    (decode_hw.subgroup_operations &
+                     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                    decode_hw.max_compute_work_group_invocations >= 128u &&
+                    decode_hw.max_compute_work_group_size[0] >= 128u &&
+                    decode_hw.max_compute_shared_memory_size >= 4224u);
+            std::optional<array> rs_m, pr_m;
+            if (!rs_in.flags().row_contiguous) {
+              rs_m = materialize_batched_matrix(rs_in, tag, out, s);
+            }
+            if (!pr_in.flags().row_contiguous) {
+              pr_m = materialize_batched_matrix(pr_in, tag, out, s);
+            }
+            const array& rs = rs_m ? *rs_m : rs_in;
+            const array& pr = pr_m ? *pr_m : pr_in;
+            array& dst_out = og.has_value() ? *og->tail : out;
+            dst_out.set_data(allocate_omarchy(dst_out.nbytes()));
+            if (og.has_value()) {
+              encoder.add_temporary(dst_out);
+              encoder.add_temporary(*og->gate);
+            }
+            encoder.add_temporary(rs);
+            encoder.add_temporary(pr);
+            omarchy::ComputeParams sp;
+            sp.count = checked_u32(dst_out.size(), tag, out);
+            sp.matrix_m = checked_u32(heads, tag, out);
+            sp.matrix_n = checked_u32(kv_heads, tag, out);
+            sp.matrix_k = checked_u32(k_len, tag, out);
+            sp.alpha = scale_;
+            sp.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+            sp.rhs_offset = ms_params.rhs_offset;
+            sp.aux_offset = ms_params.aux_offset;
+            sp.output_offset =
+                checked_item_offset(dst_out, dst_out.size(), tag, out);
+            sp.shape[0] = checked_u32(q.strides()[1], tag, out);
+            sp.shape[1] = checked_u32(k.strides()[1], tag, out);
+            sp.shape[2] = checked_u32(k.strides()[2], tag, out);
+            sp.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+            sp.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+            sp.in_strides[3] = checked_u32(q.strides()[2], tag, out);
+            sp.out_strides[0] = og.has_value()
+                ? og->out_head_stride
+                : checked_u32(out.strides()[1], tag, out);
+            sp.out_strides[2] = og.has_value()
+                ? og->out_q_stride
+                : checked_u32(out.strides()[2], tag, out);
+            sp.out_strides[3] = checked_u32(heads / kv_heads, tag, out);
+            // RelMask parameters: aux_size=rel_off, shape[3]=proj_off,
+            // in_strides[0]=Dr, out_strides[1]=R,
+            // q/k/v/o_rowstride = q_start/key_end/rot_idx/sliding_window.
+            sp.aux_size = checked_item_offset(rs, rs.size(), tag, out);
+            sp.shape[3] = checked_item_offset(pr, pr.size(), tag, out);
+            sp.in_strides[0] = checked_u32(rs.shape(2), tag, out);
+            sp.out_strides[1] = checked_u32(pr.shape(1), tag, out);
+            sp.q_rowstride = static_cast<uint32_t>(rel_mask_plan->q_start);
+            sp.k_rowstride = static_cast<uint32_t>(rel_mask_plan->key_end);
+            const int64_t rot_norm =
+                ((static_cast<int64_t>(rel_mask_plan->rot_idx) % k_len) +
+                 k_len) %
+                k_len;
+            sp.v_rowstride = static_cast<uint32_t>(rot_norm);
+            sp.o_rowstride = static_cast<uint32_t>(rel_mask_plan->sliding_window);
+            sp.flags = 1u |
+                (sinks_arr != nullptr ? 2u : 0u) |
+                (rel_mask_plan->is_rotating ? 8u : 0u);
+            if (og.has_value()) {
+              sp.rhs_size = og->gate_offset;
+              sp.output_size = og->gate_head_stride;
+              sp.operation = og->gate_q_stride;
+              sp.flags |= og->gatedmul_tail ? 4u : 0u;
+            }
+            if (sinks_arr != nullptr) {
+              sp.lhs_size = checked_u32(sinks_arr->offset() / 2, tag, out);
+              sp.dims = sinks_2d
+                  ? checked_u32(sinks_arr->strides()[1], tag, out)
+                  : checked_u32(sinks_arr->strides()[0], tag, out);
+              sp.reduce_size = sinks_2d
+                  ? checked_u32(sinks_arr->strides()[0], tag, out)
+                  : 0u;
+            }
+            if (og.has_value()) {
+              std::array<omarchy::ComputeBinding, 8> sb{
+                  binding(q),
+                  binding(k),
+                  binding(v),
+                  binding(dst_out),
+                  binding(rs),
+                  sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
+                  binding(*og->gate),
+                  binding(pr)};
+              encoder.dispatch_compute(
+                  omarchy::ComputeKernel::
+                      SdpaDecodeSingleMsRelMaskOutgateBF16Hd128,
+                  sb,
+                  sp,
+                  checked_u32(heads, tag, out),
+                  checked_u32(q_len, tag, out),
+                  1u);
+              omarchy::commit_sdpa_outgate(out);
+            } else {
+              std::array<omarchy::ComputeBinding, 7> sb{
+                  binding(q),
+                  binding(k),
+                  binding(v),
+                  binding(dst_out),
+                  binding(rs),
+                  sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
+                  binding(pr)};
+              encoder.dispatch_compute(
+                  omarchy::ComputeKernel::SdpaDecodeSingleMsRelMaskBF16Hd128,
+                  sb,
+                  sp,
+                  checked_u32(heads, tag, out),
+                  checked_u32(q_len, tag, out),
+                  1u);
+            }
+            omarchy::commit_sdpa_rel_mask(out);
+            return true;
+          };
+          if (try_single_ms_rel_mask()) {
+            return;
+          }
+          if (rel_mask_plan != nullptr) {
+            omarchy::abort_sdpa_rel_mask(out, s);
+            mask_arr = &get_additive_mask(bfloat16);
+          }
           if (encoder.device().compute().binding_limit() >= 7u) {
             if (auto og = resolve_sdpa_outgate(true); og.has_value()) {
               array& tail_out = *og->tail;
@@ -30651,6 +30820,10 @@ void ScaledDotProductAttention::eval_gpu(
               checked_u32(q_len, tag, out),
               1u);
           return;
+        }
+        if (rel_mask_plan != nullptr) {
+          omarchy::abort_sdpa_rel_mask(out, s);
+          mask_arr = &get_additive_mask(bfloat16);
         }
         if (split_ms_wanted && q_len >= 1 && q_len <= 8 && ms_group_ok &&
             k_len > 0 && k_len < 1048577 &&
@@ -30840,8 +31013,10 @@ void ScaledDotProductAttention::eval_gpu(
         }
       }
     }
+    // Ensure any skipped InklingRelLogitsMask node is materialized before any
+    // later non-SingleMs SDPA fallback route reads inputs.at(3).
+    omarchy::abort_sdpa_rel_mask(out, s);
   }
-  // Split-K decode route (bf16, head width 128 or 256, one query token, batch 1): pass 1 per (key-value head, block of 128 keys) for the
   // query heads that share the key-value head, pass 2 per query head (sdpa_decode_split_p1.comp, sdpa_decode_split_p2.comp). The
   // fused kernel above is one 256-thread workgroup per query head, a serial chain at decode lengths; this route spreads the keys over
   // blocks and reads each K and V row once per group. Float32 arithmetic in a different order, so the result is not bit-equal to the

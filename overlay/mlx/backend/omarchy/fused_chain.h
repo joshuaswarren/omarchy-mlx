@@ -517,6 +517,21 @@ struct SdpaOutgatePlan {
   // True when tail layout is (1, L, H, D); false for (1, H, L, D) or flat L==1.
   bool tail_token_major{false};
 };
+
+// Fused InklingRelLogitsMask -> SdpaDecodeSingleMs(Outgate)BF16Hd128 fold:
+// skips the private InklingRelLogitsMask node so SingleMs computes the exact
+// relative-position bias and causal/sliding visibility in-kernel (0-ULP).
+struct SdpaRelMaskPlan {
+  array mask;
+  std::shared_ptr<Primitive> mask_prim;
+  std::vector<array> mask_inputs;
+  int q_start{0};
+  int key_end{0};
+  int rot_idx{0};
+  int num_keys{0};
+  int sliding_window{0};
+  bool is_rotating{false};
+};
 // MessageGate channel batch (q/k/v gates): three sibling
 // InklingMessageGatePreDown -> InklingMessageGatePost pairs that share
 // one hidden_states row collapse into one PreDownX3 + one PostX3
@@ -540,6 +555,9 @@ bool sdpa_outgate_route_enabled(const CapabilityReport& caps, int head_dim);
 bool inkling_mg_batch_enabled(const CapabilityReport& caps);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
+const SdpaRelMaskPlan* find_sdpa_rel_mask(const array& out);
+void commit_sdpa_rel_mask(const array& out);
+void abort_sdpa_rel_mask(const array& out, const Stream& stream);
 bool sdpa_transpose_enabled(const CapabilityReport& caps);
 
 class Device;

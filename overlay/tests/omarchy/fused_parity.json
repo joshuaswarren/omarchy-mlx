@@ -80,6 +80,14 @@
         "DepthAttentionNormVec4ApplyFoldSg32BF16"
       ]
     },
+    "sdpa-single-ms-rel-mask": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "sdpa single_ms rel_logits_mask fold matches unfused bitwise",
+      "kernels": [
+        "SdpaDecodeSingleMsRelMaskBF16Hd128",
+        "SdpaDecodeSingleMsRelMaskOutgateBF16Hd128"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",

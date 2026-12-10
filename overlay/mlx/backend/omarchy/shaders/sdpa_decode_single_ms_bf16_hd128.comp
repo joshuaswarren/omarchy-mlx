@@ -42,9 +42,15 @@ layout(set = 0, binding = 2, std430) readonly buffer Value {
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   uint16_t values[];
 } output_data;
+#ifdef SDPA_REL_MASK
+layout(set = 0, binding = 4, std430) readonly buffer RelStates {
+  uint16_t values[];
+} rel_data;
+#else
 layout(set = 0, binding = 4, std430) readonly buffer Mask {
   uint16_t values[];
 } mask_data;
+#endif
 layout(set = 0, binding = 5, std430) readonly buffer Sinks {
   uint16_t values[];
 } sinks_data;
@@ -52,8 +58,15 @@ layout(set = 0, binding = 5, std430) readonly buffer Sinks {
 layout(set = 0, binding = 6, std430) readonly buffer Gate {
   uint16_t values[];
 } gate_data;
+#define REL_PROJ_BINDING 7
+#else
+#define REL_PROJ_BINDING 6
 #endif
-
+#ifdef SDPA_REL_MASK
+layout(set = 0, binding = REL_PROJ_BINDING, std430) readonly buffer RelProj {
+  uint16_t values[];
+} proj_data;
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -74,9 +87,17 @@ layout(push_constant) uniform Params {
   float alpha;         // scale
   float beta;
   uint dims;           // sinks head stride
-  uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride
-  uint in_strides[4];  // [0]=mask_key_stride, [1]=v_head_stride, [2]=v_key_stride, [3]=q_row_stride
-  uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride, [2]=out_q_stride, [3]=gqa_group
+  uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride (or proj_off)
+  uint in_strides[4];  // [0]=mask_key_stride (or Dr), [1]=v_head_stride, [2]=v_key_stride, [3]=q_row_stride
+  uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride (or R), [2]=out_q_stride, [3]=gqa_group
+#ifdef SDPA_REL_MASK
+  uint lhs_gap;
+  uint rhs_gap;
+  uint q_rowstride;    // q_start (int)
+  uint k_rowstride;    // key_end (int)
+  uint v_rowstride;    // rot_idx (int)
+  uint o_rowstride;    // sliding_window (int)
+#endif
 } params;
 
 const uint D = 128u;
@@ -89,6 +110,9 @@ shared float s_p[BK];
 shared float s_max[MAX_SUBGROUPS];
 shared float s_sum[MAX_SUBGROUPS];
 shared float s_vred[WARPS * D];
+#ifdef SDPA_REL_MASK
+shared float s_rel[32];
+#endif
 
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
@@ -137,6 +161,13 @@ void main() {
   s_q[t] = params.alpha * bf16_load(
       query_data.values[params.lhs_offset + head * params.shape[0] +
                         q_row * params.in_strides[3] + t]);
+#ifdef SDPA_REL_MASK
+  uint rel_dr = params.in_strides[0];
+  if (t < rel_dr) {
+    s_rel[t] = bf16_load(
+        rel_data.values[params.aux_size + (q_row * params.matrix_m + head) * rel_dr + t]);
+  }
+#endif
   barrier();
 
   bool has_mask = (params.flags & 1u) != 0u;
@@ -144,8 +175,9 @@ void main() {
   uint k_head_off = params.rhs_offset + kv_head * params.shape[1];
   uint v_head_off = params.aux_offset + kv_head * params.in_strides[1];
   uint v_stride4 = params.in_strides[2] >> 2u;
+#ifndef SDPA_REL_MASK
   uint mk_head_base = params.aux_size + q_row * params.out_strides[1] + head * params.shape[3];
-
+#endif
   // Per-block max, exp-sum and this thread's dim of the warp-folded values:
   // exactly what split-ms pass 1 writes for the same 128-key chunk.
   float m0 = NEGINF;
@@ -178,9 +210,41 @@ void main() {
         score = fma(s_q[qb + 6u], uintBitsToFloat(w.w << 16u), score);
         score = fma(s_q[qb + 7u], uintBitsToFloat(w.w & 0xffff0000u), score);
       }
+#ifdef SDPA_REL_MASK
+      if (has_mask) {
+        int Si = int(k_len);
+        int k_idx = int(key);
+        if ((params.flags & 8u) != 0u && gl_NumWorkGroups.y == 1u) {
+          // Host pre-reduces rot_idx into [0, Si), eliminating software % Si.
+          k_idx -= int(params.v_rowstride);
+          if (k_idx < 0) k_idx += Si;
+        }
+        int kpos = k_idx + (int(params.k_rowstride) - Si);
+        int dist = (int(params.q_rowstride) + int(q_row)) - kpos;
+        int window = int(params.o_rowstride);
+        bool vis = (dist >= 0) && (kpos >= 0) && (window == 0 || dist < window);
+        uint16_t m_bits;
+        if (!vis) {
+          m_bits = uint16_t(0xff80u);
+        } else if (dist < int(params.out_strides[1])) {
+          uint R = params.out_strides[1];
+          uint p_idx = params.shape[3] + uint(dist);
+          float acc = 0.0;
+          [[dont_unroll]] for (uint d = 0u; d < rel_dr; ++d) {
+            acc = fma(s_rel[d], bf16_load(proj_data.values[p_idx]), acc);
+            p_idx += R;
+          }
+          m_bits = bf16_store(acc);
+        } else {
+          m_bits = uint16_t(0x0000u);
+        }
+        score += bf16_load(m_bits);
+      }
+#else
       if (has_mask) {
         score += bf16_load(mask_data.values[mk_head_base + key * params.in_strides[0]]);
       }
+#endif
     } else {
       score = NEGINF;
     }

@@ -2591,6 +2591,90 @@ TEST_CASE("multi-token sdpa + inkling_gated_mul outgate fold matches unfused bit
   }
 }
 
+TEST_CASE("sdpa single_ms rel_logits_mask fold matches unfused bitwise") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::device(stream.device.index);
+  const auto& caps = dev.capabilities();
+  const uint32_t blimit = dev.compute().binding_limit();
+  const bool ready =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u &&
+      caps.max_compute_shared_memory_size >= 4224u &&
+      blimit >= 8u;
+  if (!ready) {
+    return;
+  }
+  uint64_t seed = 20261211u;
+  auto next_val = [&](float amp) {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 0.6f) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> buf(n);
+    for (float& v : buf) v = next_val(amp);
+    array a(buf.data(), shape, float32);
+    if (dt != float32) a = astype(a, dt, stream);
+    a.eval();
+    return a;
+  };
+  const float scale = 1.0f / std::sqrt(128.0f);
+  struct Case { int H, KVH, L, KL, Dr, R, qs, ke, rot, win; bool is_rot, og; };
+  for (const auto& c : std::vector<Case>{
+           {24, 8, 1, 256, 16, 256, 499, 500, 73, 256, true, true},
+           {24, 8, 1, 256, 16, 256, 499, 500, 73, 256, true, false},
+           {24, 8, 2, 256, 16, 256, 254, 256, 0, 256, false, true},
+           {24, 8, 5, 96, 16, 256, 91, 96, 0, 0, false, true}}) {
+    array q = make_arr({1, c.H, c.L, 128}, bfloat16);
+    array k = make_arr({1, c.KVH, c.KL, 128}, bfloat16);
+    array v = make_arr({1, c.KVH, c.KL, 128}, bfloat16);
+    array rel = make_arr({c.L, c.H, c.Dr}, bfloat16, 0.4f);
+    array proj = make_arr({c.Dr, c.R}, bfloat16, 0.25f);
+    array sinks = make_arr(c.L == 1 ? Shape{c.H} : Shape{c.L, c.H}, bfloat16, 0.3f);
+    array packed = make_arr({1, c.L, c.H * 128 + 512}, bfloat16);
+    auto run_arm = [&](const char* rm_val) {
+      setenv("MLX_OMARCHY_SDPA_REL_MASK", rm_val, 1);
+      setenv("MLX_OMARCHY_SDPA_OUTGATE", "1", 1);
+      const uint64_t d0 = dispatches();
+      auto build_out = [&]() -> array {
+        array mask = fast::inkling_rel_logits_mask(
+            rel, proj, c.qs, c.ke, c.rot, c.KL, c.win, c.is_rot, stream);
+        array att = fast::scaled_dot_product_attention(
+            q, k, v, scale, "", {mask}, sinks, false, stream);
+        if (!c.og) {
+          return att;
+        }
+        return fast::inkling_gated_mul(
+            transpose(att, {0, 2, 1, 3}, stream),
+            reshape(
+                slice(packed, Shape{0, 0, 256}, Shape{1, c.L, 256 + c.H * 128}, stream),
+                Shape{1, c.L, c.H, 128},
+                stream),
+            stream);
+      };
+      array out = build_out();
+      eval(out);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+      unsetenv("MLX_OMARCHY_SDPA_REL_MASK");
+      unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+      return std::pair<uint64_t, array>{dc, out};
+    };
+    const auto [dc_on, y_on] = run_arm("1");
+    const auto [dc_off, y_off] = run_arm("0");
+    INFO("L=" << c.L << " KL=" << c.KL << " rot=" << c.is_rot << " og=" << c.og);
+    CHECK(array_equal(y_on, y_off, stream).item<bool>());
+    CHECK(dc_on == 1u);
+    CHECK(dc_off >= 2u);
+  }
+}
 TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") {
   if (!gpu::is_available()) {
     return;
