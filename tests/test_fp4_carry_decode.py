@@ -411,7 +411,7 @@ def _route_env(mode: str) -> dict[str, str]:
     return {}
 
 
-def _route_want_ids(mode: str, dev_name: str, extra_ids: set[int] | None = None) -> set[int]:
+def _route_want_ids(mode: str, dev_name: str, base_rev: str = "origin/main") -> set[int]:
     ids = parse_compute_kernel_ids()
     union = extra_ids or set()
 
@@ -419,7 +419,7 @@ def _route_want_ids(mode: str, dev_name: str, extra_ids: set[int] | None = None)
         got = {ids[name]} if name in ids else set()
         # The base wheel may carry a different enum id for the same kernel
         # name (additive enum shifts from merged PRs); accept its id too.
-        base_ids = _base_enum_ids()
+        base_ids = _base_enum_ids(base_rev)
         if name in base_ids:
             got.add(base_ids[name])
         return got | union
@@ -457,7 +457,7 @@ def run_two_wheel_abba(
         dev_name = str(json.loads(dev_s).get("device_name", ""))
         if expect_device:
             assert expect_device in dev_name, f"{arm} arm on unexpected device {dev_name!r}"
-        want_ids = _route_want_ids(probe_mode, dev_name)
+        want_ids = _route_want_ids(probe_mode, dev_name, base_rev)
         missing = want_ids - set(kids)
         assert not missing, (
             f"{arm} arm preflight route missing expected kernel ids {sorted(missing)} "
