@@ -1,0 +1,87 @@
+child threw: [mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16
+device Apple M1 Max (G13C C0) subgroup 32
+ok: 2x8w2 single identical
+ok: 2x8w2 group identical
+ok: 2x8w2 swiglu identical
+ok: 2x8w2 k512 identical
+ok: 2x8w2 k768 identical
+ok: 2x8w2 k1024 identical
+ok: 1x8w2 single identical
+ok: 1x8w2 group identical
+ok: 1x8w2 swiglu identical
+ok: 1x8w2 k512 identical
+ok: 1x8w2 k768 identical
+ok: 1x8w2 k1024 identical
+ok: 2x16 single identical
+ok: 2x16 group identical
+ok: 2x16 swiglu identical
+ok: 2x16 k512 identical
+ok: 2x16 k768 identical
+ok: 2x16 k1024 identical
+ok: 2x16w2 single identical
+ok: 2x16w2 group identical
+ok: 2x16w2 swiglu identical
+ok: 2x16w2 k512 identical
+ok: 2x16w2 k768 identical
+ok: 2x16w2 k1024 identical
+ok: 2x4w2 single identical
+ok: 2x4w2 group identical
+ok: 2x4w2 swiglu identical
+ok: 2x4w2 k512 identical
+ok: 2x4w2 k768 identical
+ok: 2x4w2 k1024 identical
+ok: 2x4 single identical
+ok: 2x4 group identical
+ok: 2x4 swiglu identical
+ok: 2x4 k512 identical
+ok: 2x4 k768 identical
+ok: 2x4 k1024 identical
+ok: 2x16kcont k512 identical
+FAIL: 2x16kcont k768 differed from 2x4 where strided/fallback must match (diffs=10 max_ulp=19)
+ok: 2x16kcont k1024 marked non-bit-identical (diffs=0 max_ulp=0)
+ok: swiglu R1S8W2 identical
+ok: swiglu R1S4W2 identical
+ok: word R2S4W2 identical
+ok: multi R2S8W2Upfront identical
+ok: resnorm2048 ResNormVec4 R2S16W2 identical
+ok: resnorm2048 ResNormVec4 R2S32W2 identical
+ok: resnorm4096 ResNormVec4 R2S16W2 identical
+ok: resnorm4096 ResNormVec4 R2S32W2 identical
+ok: resnorm1024 fn-tree epilogue identical
+ok: word_r2s4_fast identical
+ok: multi_up_fast identical
+ok: swiglu_r1s4_fast identical
+ok: swiglu_r1s8_fast identical
+ok: resnorm2048_fast identical
+ok: resnorm2048_liveqmm_fast identical
+ok: resnorm4096_fast identical
+ok: resnorm2048_r2s16_fast identical
+ok: resnorm2048_r2s16_liveqmm_fast identical
+ok: resnorm4096_r2s16_fast identical
+ok: multi_r2s16_up_fast identical
+ok: multi_r2s16_up_fast_3m identical
+ok: resnorm2048_spec identical
+ok: resnorm4096_spec identical
+ok: word_r2s4_fast_b1 identical
+ok: resnorm2048_g13c_resnorm_vec_fast identical
+ok: resnorm2048_liveqmm_g13c_resnorm_vec_fast identical
+ok: resnorm4096_g13c_resnorm_vec_fast identical
+ok: order single identical
+ok: order group identical
+ok: order swiglu identical
+ok: order swiglu-2x8w2 identical
+ok: resnorm2048_r2s16_spec identical
+ok: resnorm2048_liveqmm_r2s16_spec identical
+ok: resnorm4096_r2s16_spec identical
+ok: multi_r2s8_up_fast_3m_k512 identical
+ok: multi_r2s8_up_fast_3m_qkv3m identical
+ok: resnorm4096_g13c_r2s32_d4096_midsb identical
+ok: swiglu_g13c_r2s16_fast identical
+ok: lm_g13c_r2s16_midsb_b1 identical
+ok: lm_non_greedy_r2s32_fast_b1 identical
+ok: resnorm2560_g13c_r2s10_fast identical
+ok: multi_3m_r2s32_up_fast_3m identical
+ok: multi_3m_r4s8_up_fast_3m identical
+ok: multi_4m_r2s15_up_fast_4m identical
+ok: swiglu_g13c_r2s19_fast identical
+GEOM-TEST-FAIL failures 1

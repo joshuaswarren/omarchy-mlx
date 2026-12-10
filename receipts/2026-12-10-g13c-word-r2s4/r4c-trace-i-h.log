@@ -1,0 +1,31 @@
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+  kernel 795: 96.00 per token
+  kernel 1066: 96.00 per token
+  kernel 1075: 96.00 per token
+  kernel 1077: 96.00 per token
+  kernel 1060: 96.00 per token
+  kernel 1271: 88.00 per token
+  kernel 735: 72.00 per token
+  kernel 1058: 72.00 per token
+  kernel 1068: 48.00 per token
+  kernel 1070: 48.00 per token
+  kernel 970: 48.00 per token
+  kernel 1059: 48.00 per token
+  kernel 1182: 48.00 per token
+  kernel 881: 48.00 per token
+  kernel 971: 48.00 per token
+  kernel 1244: 40.00 per token
+  kernel 883: 16.00 per token
+  kernel 1067: 8.00 per token
+  kernel 1042: 8.00 per token
+  kernel 9: 7.00 per token
+  kernel 997: 6.00 per token
+  kernel 235: 2.00 per token
+  kernel 727: 2.00 per token
+  kernel 724: 1.00 per token
+  kernel 793: 1.00 per token
+  kernel 0: 1.00 per token
+  kernel 631: 1.00 per token
+  kernel 634: 1.00 per token

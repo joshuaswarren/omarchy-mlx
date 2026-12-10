@@ -1,0 +1,9 @@
+disk avail 32 GiB
+source base 1337b7d041f1d4a798f4555e9b3b12b963859f68 omarchy: G13C takes Word R2S4W2 decode GEMVs and the R2S32W2 vocabulary head at both lm_head sites
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-r4b/lib/python3.14/site-packages/mlx_lm/server.py
+1b9267c50b26027317460a0e4411414bff12a5900ba1766c183a9c3c4378f96f  <work>/r4b-wheels/mlx-0.32.4.dev202612100047+1337b7d-py3-none-any.whl
+bd45ebebe94b934e6debf6490edf2896f851c73d9c891c2beda85cd3199ac9df  <work>/r4b-wheels/mlx_omarchy-0.32.4.dev202612100047+1337b7d-cp314-cp314-linux_aarch64.whl
+/dev/nvme0n1p6    483349 448214     31591  94% /
+== build done

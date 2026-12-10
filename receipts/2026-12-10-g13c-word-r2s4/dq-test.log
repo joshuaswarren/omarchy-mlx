@@ -1,0 +1,105 @@
+4a2a8a7b455b59916d175b7aeaaddf765eda0863980e27dc22cecf3cf7abe09f  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+91ebdb3d60acd6ccc597405fa86ebc1f479b7e968fc118af3f03bdb7a0f1a16b  grid_census.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+14de68e08714f391d9680bd756ec6efd4a9b9f29554aa16d50250b50d3ccc38d  g2-wheels/mlx-0.32.4.dev202612092157+1035e23-py3-none-any.whl
+e7a0bffffe26b13a10b6444068105b065d73e96095610208400fd9888b3f1847  g2-wheels/mlx_omarchy-0.32.4.dev202612092157+1035e23-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	deviceName         = Apple M1 Max (G13C C0)
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+venv-g2h: "verified":"match","dist_version":"0.32.4.dev202612092157+1035e23",
+== decode q 1 arm A (default) load 4.38 3.41 2.93; before: soc_die 78.5 C, max sensor 78.5 C
+after: soc_die 100.0 C, max sensor 100.0 C
+chat | A | 10.004 | 1.0000 | True
+code | A | 9.997 | 1.0000 | True
+eng | A | 10.002 | 1.0000 | True
+trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode q 2 arm D (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1) load 4.14 3.41 2.94; before: soc_die 95.9 C, max sensor 99.5 C
+after: soc_die 87.1 C, max sensor 87.1 C
+chat | A | 10.010 | 1.0000 | True
+code | A | 9.988 | 1.0000 | True
+eng | A | 10.007 | 1.0000 | True
+trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode q 3 arm D (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1) load 3.72 3.35 2.93; before: soc_die 87.1 C, max sensor 87.1 C
+after: soc_die 90.5 C, max sensor 90.5 C
+chat | A | 10.006 | 1.0000 | True
+code | A | 10.012 | 1.0000 | True
+eng | A | 10.016 | 1.0000 | True
+trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode q 4 arm A (default) load 2.98 3.20 2.88; before: soc_die 90.5 C, max sensor 90.5 C
+after: soc_die 89.8 C, max sensor 89.8 C
+chat | A | 10.021 | 1.0000 | True
+code | A | 10.002 | 1.0000 | True
+eng | A | 10.021 | 1.0000 | True
+trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+<work>/dq-q-1-A.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-q-2-D.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-q-3-D.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-q-4-A.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== Inkling kernels under arm E (grid_census.py: dispatches per token | workgroups | kernel)
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+  28.0 |    819 (819 x 1 x 1) |     22932 | QmmVecQ4WordSubgroupBF16R2S4W2
+  20.0 |   1075 (1075 x 1 x 1) |     21500 | QmmVecQ4WordSubgroupBF16R2S4W2
+  48.0 |    288 (288 x 1 x 1) |     13824 | QmmVecQ4WordSubgroupBF16R2S4W2FastB1
+  56.0 |     64 (64 x 1 x 1) |      3584 | QmmVecQ4WordSubgroupBF16R2S8W2
+   1.0 |   3141 (3141 x 1 x 1) |      3141 | QmmVecQ4WordSubgroupBF16R2S32W2
+  16.0 |      2 (2 x 1 x 1) |        32 | QmmVecQ4WordSubgroupBF16R2S8W2
+== decode i 1 arm A (default) load 2.82 3.14 2.87; before: soc_die 84.9 C, max sensor 84.9 C
+after: soc_die 86.2 C, max sensor 86.2 C
+chat | A | 19.324 | 1.0000 | True
+code | A | 19.343 | 1.0000 | True
+eng | A | 19.353 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode i 2 arm D (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1) load 2.24 2.94 2.81; before: soc_die 86.2 C, max sensor 86.2 C
+after: soc_die 85.8 C, max sensor 85.8 C
+chat | A | 19.012 | 1.0000 | True
+code | A | 19.038 | 1.0000 | True
+eng | A | 19.042 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode i 3 arm E (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1 MLX_OMARCHY_G14C_FAST_ONLY=1) load 3.76 3.24 2.92; before: soc_die 85.8 C, max sensor 86.7 C
+after: soc_die 98.9 C, max sensor 99.4 C
+chat | A | 21.126 | 1.0000 | True
+code | A | 19.356 | 1.0000 | True
+eng | A | 20.882 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode i 4 arm E (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1 MLX_OMARCHY_G14C_FAST_ONLY=1) load 6.17 4.00 3.20; before: soc_die 98.9 C, max sensor 98.9 C
+after: soc_die 89.0 C, max sensor 89.0 C
+chat | A | 21.475 | 1.0000 | True
+code | A | 22.175 | 1.0000 | True
+eng | A | 19.210 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode i 5 arm D (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1) load 7.81 4.91 3.55; before: soc_die 89.0 C, max sensor 89.0 C
+after: soc_die 88.9 C, max sensor 88.9 C
+chat | A | 19.037 | 1.0000 | True
+code | A | 19.030 | 1.0000 | True
+eng | A | 19.049 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode i 6 arm A (default) load 4.76 4.48 3.47; before: soc_die 88.9 C, max sensor 88.9 C
+after: soc_die 90.6 C, max sensor 90.6 C
+chat | A | 19.372 | 1.0000 | True
+code | A | 19.377 | 1.0000 | True
+eng | A | 19.500 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+<work>/dq-i-1-A.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-i-2-D.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-i-3-E.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-i-4-E.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-i-5-D.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/dq-i-6-A.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 3.75 4.25 3.43; soc_die 90.6 C, max sensor 90.6 C

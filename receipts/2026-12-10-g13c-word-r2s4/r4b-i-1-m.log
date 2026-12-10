@@ -1,0 +1,35 @@
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+{"mlx": "0.32.4.dev202612100034+07508f3", "mlx_lm": "<work>/cra/venv-cbm/lib/python3.14/site-packages/mlx_lm/utils.py", "repo": "mlx-community/Inkling-2-Mini-4bit", "arms": {"A": {}}, "tokens": 64, "warm": 8, "rounds": 3, "prompts": ["chat", "code", "eng"]}
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 19.488, "digest": "5b7cd87b36ab6458"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 19.43, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 22.5, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.866, "digest": "5b7cd87b36ab6458"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 23.964, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 24.196, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 23.443, "digest": "5b7cd87b36ab6458"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 23.851, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 23.597, "digest": "562158fd0c94d9c1"}
+prompt | arm | median ms/token | B/A | tokens match arm A
+chat | A | 22.866 | 1.0000 | True
+code | A | 23.851 | 1.0000 | True
+eng | A | 23.597 | 1.0000 | True
+trace child failed: rc=1 MARK-DECODE-START@-1 MARK-DECODE-END@-1
+/work/decode_steady.py", line 70, in trace_child
+    model, _ = load(repo)
+               ~~~~^^^^^^
+  File "<work>/cra/venv-cbm/lib/python3.14/site-packages/mlx_lm/utils.py", line 663, in load
+    model, config = load_model(
+                    ~~~~~~~~~~^
+        model_path,
+        ^^^^^^^^^^^
+    ...<2 lines>...
+        trust_remote_code=trust_remote_code,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "<work>/cra/venv-cbm/lib/python3.14/site-packages/mlx_lm/utils.py", line 586, in load_model
+    mx.eval(model.parameters())
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^
+RuntimeError: [omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=369098752 bytes; active=10327085056 quarantined=0 bytes; cache released)
+
+decode exit 1

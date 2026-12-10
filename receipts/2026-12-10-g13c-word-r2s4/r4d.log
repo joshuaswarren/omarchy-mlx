@@ -1,0 +1,128 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+5a6fdaf7ac8fb16dc6db51604c11ce0d254a57743f11c383c0f159436e1982cb  cb-wheels/mlx-0.32.4.dev202612100034+07508f3-py3-none-any.whl
+fc7e925f18d865367f13efb57c83e10ed5af9770ede44b01430e40ab060a3bdc  cb-wheels/mlx_omarchy-0.32.4.dev202612100034+07508f3-cp314-cp314-linux_aarch64.whl
+1b9267c50b26027317460a0e4411414bff12a5900ba1766c183a9c3c4378f96f  r4b-wheels/mlx-0.32.4.dev202612100047+1337b7d-py3-none-any.whl
+bd45ebebe94b934e6debf6490edf2896f851c73d9c891c2beda85cd3199ac9df  r4b-wheels/mlx_omarchy-0.32.4.dev202612100047+1337b7d-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-cbm: "verified":"match","dist_version":"0.32.4.dev202612100034+07508f3",
+venv-r4b: "verified":"match","dist_version":"0.32.4.dev202612100047+1337b7d",
+cc1plus processes: 0
+trace i m exit 0: trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+trace i h exit 0: trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+trace q m exit 0: trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+trace q h exit 0: trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+== decode mlx-community/Inkling-2-Mini-4bit 1 venv-cbm load 1.30 1.32 1.95; cool: waited 0 s; before: soc_die 74.6 C, max sensor 74.6 C
+after: soc_die 89.9 C, max sensor 89.9 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 19.369 | 1.0000 | True
+code | A | 19.370 | 1.0000 | True
+eng | A | 19.410 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 2 venv-r4b load 1.55 1.39 1.96; cool: waited 10 s; before: soc_die 76.1 C, max sensor 76.1 C
+after: soc_die 90.6 C, max sensor 90.6 C
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+chat | A | 18.990 | 1.0000 | True
+code | A | 18.995 | 1.0000 | True
+eng | A | 19.013 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 3 venv-r4b load 1.73 1.45 1.96; cool: waited 10 s; before: soc_die 78.0 C, max sensor 78.0 C
+after: soc_die 91.1 C, max sensor 91.1 C
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+chat | A | 19.007 | 1.0000 | True
+code | A | 19.024 | 1.0000 | True
+eng | A | 19.034 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 4 venv-cbm load 1.42 1.41 1.92; cool: waited 20 s; before: soc_die 76.6 C, max sensor 76.6 C
+after: soc_die 97.2 C, max sensor 97.2 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 19.326 | 1.0000 | True
+code | A | 19.322 | 1.0000 | True
+eng | A | 19.324 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 5 venv-cbm load 1.57 1.45 1.91; cool: waited 30 s; before: soc_die 75.1 C, max sensor 75.1 C
+after: soc_die 90.8 C, max sensor 90.8 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 19.292 | 1.0000 | True
+code | A | 19.321 | 1.0000 | True
+eng | A | 19.311 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 6 venv-r4b load 1.08 1.33 1.83; cool: waited 10 s; before: soc_die 79.5 C, max sensor 79.5 C
+after: soc_die 100.1 C, max sensor 100.1 C
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+chat | A | 19.030 | 1.0000 | True
+code | A | 19.061 | 1.0000 | True
+eng | A | 19.042 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 7 venv-r4b load 1.67 1.43 1.84; cool: waited 30 s; before: soc_die 76.7 C, max sensor 76.7 C
+after: soc_die 90.5 C, max sensor 96.8 C
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+chat | A | 19.014 | 1.0000 | True
+code | A | 19.006 | 1.0000 | True
+eng | A | 19.021 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 8 venv-cbm load 1.56 1.43 1.81; cool: waited 60 s; before: soc_die 78.5 C, max sensor 78.5 C
+after: soc_die 95.1 C, max sensor 95.1 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 19.420 | 1.0000 | True
+code | A | 19.500 | 1.0000 | True
+eng | A | 19.441 | 1.0000 | True
+decode exit 0
+<work>/r4c-i-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-5-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-6-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-7-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-i-8-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== decode mlx-community/Qwen3-4B-Instruct-2507-4bit 1 venv-cbm load 1.92 1.54 1.82; cool: waited 50 s; before: soc_die 79.2 C, max sensor 79.2 C
+after: soc_die 83.9 C, max sensor 85.7 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 9.984 | 1.0000 | True
+code | A | 10.000 | 1.0000 | True
+eng | A | 10.008 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Qwen3-4B-Instruct-2507-4bit 2 venv-r4b load 2.20 1.76 1.88; cool: waited 10 s; before: soc_die 77.6 C, max sensor 77.6 C
+after: soc_die 94.8 C, max sensor 94.8 C
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+chat | A | 10.016 | 1.0000 | True
+code | A | 9.997 | 1.0000 | True
+eng | A | 10.009 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Qwen3-4B-Instruct-2507-4bit 3 venv-r4b load 2.27 1.81 1.90; cool: waited 40 s; before: soc_die 74.1 C, max sensor 74.1 C
+after: soc_die 88.4 C, max sensor 88.4 C
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+chat | A | 10.015 | 1.0000 | True
+code | A | 10.011 | 1.0000 | True
+eng | A | 10.014 | 1.0000 | True
+decode exit 0
+== decode mlx-community/Qwen3-4B-Instruct-2507-4bit 4 venv-cbm load 1.80 1.76 1.88; cool: waited 10 s; before: soc_die 78.0 C, max sensor 78.0 C
+after: soc_die 95.9 C, max sensor 95.9 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 10.023 | 1.0000 | True
+code | A | 10.011 | 1.0000 | True
+eng | A | 10.016 | 1.0000 | True
+decode exit 0
+<work>/r4c-q-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-q-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-q-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/r4c-q-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 1.65 1.72 1.86; soc_die 95.9 C, max sensor 95.9 C

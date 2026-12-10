@@ -1,0 +1,188 @@
+eca4421772f32dab56faa01db8f573fc69718120db9f345a100fa11381d5786e  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+cb8c291a784cb58d8416992bcda8754c5e72af3035d0f50ac7f36bb8f4a96e35  probe_flag.py
+91ebdb3d60acd6ccc597405fa86ebc1f479b7e968fc118af3f03bdb7a0f1a16b  grid_census.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+14de68e08714f391d9680bd756ec6efd4a9b9f29554aa16d50250b50d3ccc38d  g2-wheels/mlx-0.32.4.dev202612092157+1035e23-py3-none-any.whl
+e7a0bffffe26b13a10b6444068105b065d73e96095610208400fd9888b3f1847  g2-wheels/mlx_omarchy-0.32.4.dev202612092157+1035e23-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-g2h: "verified":"match","dist_version":"0.32.4.dev202612092157+1035e23",
+== kernels per arm (grid_census.py: dispatches per token | workgroups | kernel)
+-- arm B: MLX_OMARCHY_LM_R2S32=1
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+  28.0 |    410 (410 x 1 x 1) |     11480 | QmmVecQ4WordSubgroupBF16R2S8W2
+  20.0 |    538 (538 x 1 x 1) |     10760 | QmmVecQ4WordSubgroupBF16R2S8W2
+  48.0 |    144 (144 x 1 x 1) |      6912 | QmmVecQ4WordSubgroupBF16R2S8W2Fast
+  56.0 |     64 (64 x 1 x 1) |      3584 | QmmVecQ4WordSubgroupBF16R2S8W2
+   1.0 |   3141 (3141 x 1 x 1) |      3141 | QmmVecQ4WordSubgroupBF16R2S32W2
+  16.0 |      2 (2 x 1 x 1) |        32 | QmmVecQ4WordSubgroupBF16R2S8W2
+-- arm C: MLX_OMARCHY_WORD_R2S4=1
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+   1.0 |  25128 (25128 x 1 x 1) |     25128 | QmmVecQ4WordSubgroupBF16R2S4W2
+  28.0 |    819 (819 x 1 x 1) |     22932 | QmmVecQ4WordSubgroupBF16R2S4W2
+  20.0 |   1075 (1075 x 1 x 1) |     21500 | QmmVecQ4WordSubgroupBF16R2S4W2
+  48.0 |    288 (288 x 1 x 1) |     13824 | QmmVecQ4WordSubgroupBF16R2S4W2
+  56.0 |     64 (64 x 1 x 1) |      3584 | QmmVecQ4WordSubgroupBF16R2S8W2
+  16.0 |      2 (2 x 1 x 1) |        32 | QmmVecQ4WordSubgroupBF16R2S8W2
+== bits
+-- arm B: MLX_OMARCHY_LM_R2S32=1
+model prefill: 0 logits differ
+model decode step 1: 0 logits differ
+model decode step 2: 0 logits differ
+model decode step 3: 0 logits differ
+model decode step 4: 0 logits differ
+model decode step 5: 0 logits differ
+model decode step 6: 0 logits differ
+model decode step 7: 0 logits differ
+model decode step 8: 0 logits differ
+model decode step 9: 0 logits differ
+model decode step 10: 0 logits differ
+model decode step 11: 0 logits differ
+model decode step 12: 0 logits differ
+model decode step 13: 0 logits differ
+model decode step 14: 0 logits differ
+model decode step 15: 0 logits differ
+model decode step 16: 0 logits differ
+model decode step 17: 0 logits differ
+model decode step 18: 0 logits differ
+model decode step 19: 0 logits differ
+model decode step 20: 0 logits differ
+model decode step 21: 0 logits differ
+model decode step 22: 0 logits differ
+model decode step 23: 0 logits differ
+model decode step 24: 0 logits differ
+probe B exit 0
+-- arm C: MLX_OMARCHY_WORD_R2S4=1
+model prefill: 0 logits differ
+model decode step 1: 0 logits differ
+model decode step 2: 0 logits differ
+model decode step 3: 0 logits differ
+model decode step 4: 0 logits differ
+model decode step 5: 0 logits differ
+model decode step 6: 0 logits differ
+model decode step 7: 0 logits differ
+model decode step 8: 0 logits differ
+model decode step 9: 0 logits differ
+model decode step 10: 0 logits differ
+model decode step 11: 0 logits differ
+model decode step 12: 0 logits differ
+model decode step 13: 0 logits differ
+model decode step 14: 0 logits differ
+model decode step 15: 0 logits differ
+model decode step 16: 0 logits differ
+model decode step 17: 0 logits differ
+model decode step 18: 0 logits differ
+model decode step 19: 0 logits differ
+model decode step 20: 0 logits differ
+model decode step 21: 0 logits differ
+model decode step 22: 0 logits differ
+model decode step 23: 0 logits differ
+model decode step 24: 0 logits differ
+probe C exit 0
+-- arm D: MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1
+model prefill: 0 logits differ
+model decode step 1: 0 logits differ
+model decode step 2: 0 logits differ
+model decode step 3: 0 logits differ
+model decode step 4: 0 logits differ
+model decode step 5: 0 logits differ
+model decode step 6: 0 logits differ
+model decode step 7: 0 logits differ
+model decode step 8: 0 logits differ
+model decode step 9: 0 logits differ
+model decode step 10: 0 logits differ
+model decode step 11: 0 logits differ
+model decode step 12: 0 logits differ
+model decode step 13: 0 logits differ
+model decode step 14: 0 logits differ
+model decode step 15: 0 logits differ
+model decode step 16: 0 logits differ
+model decode step 17: 0 logits differ
+model decode step 18: 0 logits differ
+model decode step 19: 0 logits differ
+model decode step 20: 0 logits differ
+model decode step 21: 0 logits differ
+model decode step 22: 0 logits differ
+model decode step 23: 0 logits differ
+model decode step 24: 0 logits differ
+probe D exit 0
+== decode 1 arm A (default) load 2.14 2.87 3.57; before: soc_die 88.4 C, max sensor 88.4 C
+after: soc_die 89.8 C, max sensor 89.8 C
+chat | A | 19.379 | 1.0000 | True
+code | A | 19.400 | 1.0000 | True
+eng | A | 19.357 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 2 arm B (MLX_OMARCHY_LM_R2S32=1) load 1.97 2.75 3.50; before: soc_die 89.8 C, max sensor 89.8 C
+after: soc_die 96.7 C, max sensor 96.7 C
+chat | A | 19.348 | 1.0000 | True
+code | A | 19.426 | 1.0000 | True
+eng | A | 19.386 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 3 arm C (MLX_OMARCHY_WORD_R2S4=1) load 2.52 2.79 3.48; before: soc_die 100.7 C, max sensor 100.7 C
+after: soc_die 98.5 C, max sensor 98.5 C
+chat | A | 19.055 | 1.0000 | True
+code | A | 19.224 | 1.0000 | True
+eng | A | 19.396 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 2.00 submissions per decode token
+decode exit 0
+== decode 4 arm D (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1) load 2.24 2.68 3.41; before: soc_die 98.5 C, max sensor 98.5 C
+after: soc_die 100.0 C, max sensor 100.0 C
+chat | A | 18.988 | 1.0000 | True
+code | A | 18.991 | 1.0000 | True
+eng | A | 19.013 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 5 arm D (MLX_OMARCHY_LM_R2S32=1 MLX_OMARCHY_WORD_R2S4=1) load 2.69 2.75 3.40; before: soc_die 100.0 C, max sensor 100.0 C
+after: soc_die 94.3 C, max sensor 94.3 C
+chat | A | 19.003 | 1.0000 | True
+code | A | 19.093 | 1.0000 | True
+eng | A | 19.026 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 6 arm C (MLX_OMARCHY_WORD_R2S4=1) load 2.48 2.70 3.35; before: soc_die 94.3 C, max sensor 94.3 C
+after: soc_die 101.4 C, max sensor 101.4 C
+chat | A | 19.149 | 1.0000 | True
+code | A | 19.024 | 1.0000 | True
+eng | A | 19.356 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 2.00 submissions per decode token
+decode exit 0
+== decode 7 arm B (MLX_OMARCHY_LM_R2S32=1) load 4.01 3.00 3.42; before: soc_die 101.4 C, max sensor 101.4 C
+after: soc_die 100.7 C, max sensor 100.7 C
+chat | A | 19.591 | 1.0000 | True
+code | A | 19.495 | 1.0000 | True
+eng | A | 19.455 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+== decode 8 arm A (default) load 4.96 3.42 3.55; before: soc_die 100.7 C, max sensor 100.7 C
+after: soc_die 86.8 C, max sensor 86.8 C
+chat | A | 19.341 | 1.0000 | True
+code | A | 19.329 | 1.0000 | True
+eng | A | 19.354 | 1.0000 | True
+trace arm A: 1142.0 dispatches, 1.00 submissions per decode token
+decode exit 0
+<work>/ev-1-A.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-2-B.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-3-C.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-4-D.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-5-D.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-6-C.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-7-B.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/ev-8-A.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 4.18 3.47 3.57; soc_die 86.8 C, max sensor 86.8 C

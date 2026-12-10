@@ -1,0 +1,36 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'nvidia-c16-coopmat' (stands in for driver_variant nvidia_proprietary)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'NVIDIA GeForce RTX 5060 Ti' (Borealis) as subgroup_size=32 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=0 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+unit: profile registry + apply() deltas OK
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[capsim q4-gemv] profile=nvidia-c16-coopmat subgroup_gate=1 bound=0.0462067
+[capsim fp4-word] profile=nvidia-c16-coopmat subgroup_gate=1 bound=0.00748028
+[capsim q2-word] profile=nvidia-c16-coopmat subgroup_gate=1 bound=0.229483
+[capsim q3-word] profile=nvidia-c16-coopmat subgroup_gate=1 bound=0.240326
+[capsim bf16-gemv] profile=nvidia-c16-coopmat gemv_gate=1 hw32=1 max_abs_err=0.0366859 bound=0.163149
+[capsim f32-coopmat] profile=nvidia-c16-coopmat -> 16x16 tile (backed=1)
+[capsim cmat16-dense] profile=nvidia-c16-coopmat f16 -> named refusal
+[capsim cmat16-dense] profile=nvidia-c16-coopmat bf16 -> named refusal
+[capsim q4-prefill] profile=nvidia-c16-coopmat -> QmmTileRbF16 (backed=1)
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1070:
+TEST CASE:  bf16 q4 g64 prefill routes per the profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:313: FATAL ERROR: REQUIRE( message.find("capability simulation") != std::string::npos ) is NOT correct!
+  values: REQUIRE( 18446744073709551615 != 18446744073709551615 )
+  logged: refusal message: 
+
+Skipping: profile reaches a cooperative-matrix prefill arm; FMA not picked
+[capsim sdpa] profile=nvidia-c16-coopmat -> SdpaDecodeNativeF16 (backed=1)
+[capsim bf16-sdpa] profile=nvidia-c16-coopmat leg=decode arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=nvidia-c16-coopmat leg=batch2 arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=nvidia-c16-coopmat leg=rows4 arm_ready=0 kernel=26
+[capsim bf16-sdpa] profile=nvidia-c16-coopmat leg=keys7100 arm_ready=1 kernel=488
+[capsim onedisp] profile=nvidia-c16-coopmat gate_ready=1 kernel=663
+[capsim w8a8] profile=nvidia-c16-coopmat smem=32768 dense=574 gather=917 rht_error=0
+[capsim mg-predown] profile=nvidia-c16-coopmat smem=32768 -> vec4_r2
+===============================================================================
+[doctest] test cases:   24 |   23 passed | 1 failed | 0 skipped
+[doctest] assertions: 2855 | 2854 passed | 1 failed |
+[doctest] Status: FAILURE!

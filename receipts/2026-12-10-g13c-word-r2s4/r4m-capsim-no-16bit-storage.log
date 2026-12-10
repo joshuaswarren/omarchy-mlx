@@ -1,0 +1,35 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'no-16bit-storage' (stands in for driver_variant other)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'Apple M1 Max (G13C C0)' (Borealis) as subgroup_size=32 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=1 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+unit: profile registry + apply() deltas OK
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[capsim fp4-word] profile=no-16bit-storage subgroup_gate=1 bound=0.00748028
+[capsim q2-word] profile=no-16bit-storage subgroup_gate=1 bound=0.229592
+[capsim q3-word] profile=no-16bit-storage subgroup_gate=1 bound=0.240341
+[capsim bf16-gemv] profile=no-16bit-storage no 16-bit storage, composed route only
+[capsim f32-coopmat] profile=no-16bit-storage -> MatmulF32Coopmat (backed=1)
+[capsim bf16-q4-prefill] profile=no-16bit-storage drops the 16-bit path; not runnable
+[capsim fma-smallm] profile=no-16bit-storage drops the 16-bit path; not runnable
+[capsim bf16-sdpa] profile=no-16bit-storage no 16-bit storage, composed route only
+[capsim onedisp] profile=no-16bit-storage drops the 16-bit path; engage leg not runnable
+[capsim split-p2] profile=no-16bit-storage no 16-bit storage, composed route only
+[capsim w8a8] profile=no-16bit-storage smem=32768 dense=915 gather=916 rht_error=0
+[capsim apple-norm] profile=no-16bit-storage no 16-bit storage, composed route only
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1963:
+TEST CASE:  apple norm width 2560 selection and fused-vs-composed bits
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1963: ERROR: test case THREW exception: [omarchy] dtype converting copy bfloat16 capability is not implemented for the Omarchy Vulkan backend (dtype=bfloat16, shape=[2560]). No GPU kernel exists for it; no silent CPU fallback occurs. Run it on an explicit CPU stream to use the CPU implementation.
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:2106:
+TEST CASE:  apple norm width 4096 selection and fused-vs-composed bits
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:2106: ERROR: test case THREW exception: [omarchy] dtype converting copy bfloat16 capability is not implemented for the Omarchy Vulkan backend (dtype=bfloat16, shape=[4096]). No GPU kernel exists for it; no silent CPU fallback occurs. Run it on an explicit CPU stream to use the CPU implementation.
+
+[capsim mg-predown] profile=no-16bit-storage no 16-bit storage, composed route only
+===============================================================================
+[doctest] test cases:  24 |  22 passed | 2 failed | 0 skipped
+[doctest] assertions: 555 | 555 passed | 0 failed |
+[doctest] Status: FAILURE!

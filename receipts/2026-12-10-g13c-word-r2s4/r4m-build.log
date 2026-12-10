@@ -1,0 +1,6 @@
+disk avail 25 GiB
+source head 378d19401488475b61f428be819484c2eb32895b omarchy: the nvfp4 lanes-8 gather takes 2 rows per lane from 6 index rows (Inkling-2 decode 0.970-0.972x on G13C) (#2013)
+f2d0ec2748788c9e300a86e08d9cbd996b0efeaabb447ac40dfd78fc8d815853  .work/build-doctest/tests/omarchy/omarchy_qmm_geometry_tests
+5496c52ec115d02490cc7a76211e071e2686047cd2b2ad9197ae00619d0e32e3  .work/build-doctest/tests/omarchy/omarchy_capability_sim_tests
+/dev/nvme0n1p6    483349 454688     25158  95% /
+== build done

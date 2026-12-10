@@ -1,0 +1,27 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'subgroup-size-64' (stands in for driver_variant other)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'Apple M1 Max (G13C C0)' (Borealis) as subgroup_size=64 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=0 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+unit: profile registry + apply() deltas OK
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[capsim q4-gemv] profile=subgroup-size-64 subgroup_gate=0 bound=0.0462067
+[capsim fp4-word] profile=subgroup-size-64 subgroup_gate=0 bound=0.00748028
+[capsim q2-word] profile=subgroup-size-64 subgroup_gate=0 bound=0.229483
+[capsim q3-word] profile=subgroup-size-64 subgroup_gate=0 bound=0.240326
+[capsim bf16-gemv] profile=subgroup-size-64 gemv_gate=0 max_abs_err=0.0366859 bound=0.163149
+[capsim f32-coopmat] profile=subgroup-size-64 -> 16x16 tile (backed=1)
+[capsim q4-prefill] profile=subgroup-size-64 -> QmmTileRbF16 (backed=1)
+[capsim bf16-q4-prefill] profile=subgroup-size-64 rb=unset kernel=664 max_diff=0.124687 bound=0.365573
+[capsim bf16-q4-prefill] profile=subgroup-size-64 rb=0 kernel=324 max_diff=0.124687 bound=0.365573
+[capsim sdpa] profile=subgroup-size-64 -> composed f16 SDPA (backed=1)
+[capsim bf16-sdpa] profile=subgroup-size-64 leg=decode arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=subgroup-size-64 leg=batch2 arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=subgroup-size-64 leg=rows4 arm_ready=0 kernel=26
+[capsim bf16-sdpa] profile=subgroup-size-64 leg=keys7100 arm_ready=1 kernel=488
+[capsim onedisp] profile=subgroup-size-64 gate_ready=0 kernel=488
+[capsim w8a8] profile=subgroup-size-64 smem=32768 dense=574 gather=917 rht_error=0
+[capsim mg-predown] profile=subgroup-size-64 smem=32768 -> batch
+===============================================================================
+[doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped
+[doctest] assertions: 7658 | 7658 passed | 0 failed |
+[doctest] Status: SUCCESS!
