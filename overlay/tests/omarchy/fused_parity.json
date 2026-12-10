@@ -71,6 +71,14 @@
         "QmmVecQ4MultiToken4RopeEpiSubgroupBF16"
       ]
     },
+    "add-rms-norm-sg": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "FastRmsNormSg and FastAddRmsNormSg write all lanes bit-exact under buffer reuse",
+      "kernels": [
+        "FastAddRmsNormBF16Sg",
+        "FastAddRmsNormF16Sg"
+      ]
+    },
     "sg8-prefill-q4-swiglu": {
       "binary": "omarchy_sg8_prefill_swiglu_tests",
       "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
@@ -97,7 +105,7 @@
       "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
     }
   },
-  "unverified_cap": 150,
+  "unverified_cap": 148,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -106,9 +114,7 @@
     "Exl3SlcCombine",
     "FastAddLayerNormF32Sg",
     "FastAddRmsNormAppleBF16",
-    "FastAddRmsNormBF16Sg",
     "FastAddRmsNormBF16Vec4",
-    "FastAddRmsNormF16Sg",
     "FastAddRmsNormF32Sg",
     "FastRmsNormPair128BF16",
     "FastRopeNormAppleBF16",

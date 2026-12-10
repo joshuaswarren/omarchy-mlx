@@ -54,6 +54,10 @@ layout(push_constant) uniform Params {
   float beta;
 } params;
 
+// Only touched when gl_NumSubgroups != 4 (e.g. 16-lane llvmpipe under
+// LP_NATIVE_VECTOR_WIDTH=1024); 32-lane hardware takes the zero-barrier path.
+shared float s_warp[128];
+
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
 }
@@ -67,69 +71,103 @@ uint16_t bf16_store(float value) {
 }
 
 void main() {
-  const uint lane = gl_SubgroupInvocationID;
-  const uint sg = gl_SubgroupID;
+  const uint tid = gl_LocalInvocationID.x;
+  const uint lane = tid & 31u;
+  const uint sg = tid >> 5u;
   const uint row_length = params.reduce_size;
   const float eps = params.alpha;
 
-  for (uint row = gl_WorkGroupID.x * 4u + sg; row < params.output_size;
-       row += gl_NumWorkGroups.x * 4u) {
+  for (uint row_base = gl_WorkGroupID.x * 4u; row_base < params.output_size;
+       row_base += gl_NumWorkGroups.x * 4u) {
+    const uint row = row_base + sg;
+    const bool row_active = row < params.output_size;
     const uint start = params.lhs_offset + row * row_length;
 
-    // Per virtual lane vt = lane + 32*k: the scalar kernel's strided
-    // accumulation, block_values[vt] = sum_j x[vt + 256*j]^2.
-    float acc[8];
-    for (uint k = 0u; k < 8u; ++k) {
-      float s = 0.0;
-      for (uint index = lane + 32u * k; index < row_length; index += 256u) {
-        float value = bf16_load(input_data.values[start + index]);
-        s += value * value;
+    float s = 0.0;
+    if (row_active) {
+      // Per virtual lane vt = lane + 32*k: the scalar kernel's strided
+      // accumulation, block_values[vt] = sum_j x[vt + 256*j]^2.
+      float acc[8];
+      for (uint k = 0u; k < 8u; ++k) {
+        float lane_sum = 0.0;
+        for (uint index = lane + 32u * k; index < row_length; index += 256u) {
+          float value = bf16_load(input_data.values[start + index]);
+          lane_sum += value * value;
+        }
+        acc[k] = lane_sum;
       }
-      acc[k] = s;
+
+      // Shared-memory tree of the 256-thread kernel, kept lane-local:
+      //   stride 128: block[t] += block[t+128]  -> acc[k] += acc[k+4]
+      //   stride  64: block[t] += block[t+64]   -> acc[k] += acc[k+2]
+      //   stride  32: block[t] += block[t+32]   -> acc[0] += acc[1]
+      acc[0] += acc[4];
+      acc[1] += acc[5];
+      acc[2] += acc[6];
+      acc[3] += acc[7];
+      acc[0] += acc[2];
+      acc[1] += acc[3];
+      s = acc[0] + acc[1];
     }
 
-    // Shared-memory tree of the 256-thread kernel, kept lane-local:
-    //   stride 128: block[t] += block[t+128]  -> acc[k] += acc[k+4]
-    //   stride  64: block[t] += block[t+64]   -> acc[k] += acc[k+2]
-    //   stride  32: block[t] += block[t+32]   -> acc[0] += acc[1]
-    acc[0] += acc[4];
-    acc[1] += acc[5];
-    acc[2] += acc[6];
-    acc[3] += acc[7];
-    acc[0] += acc[2];
-    acc[1] += acc[3];
-    float s = acc[0] + acc[1];
     // Strides 16..1 across the 32 lanes; every lane ends with the total.
-    s += subgroupShuffleXor(s, 16u);
-    s += subgroupShuffleXor(s, 8u);
-    s += subgroupShuffleXor(s, 4u);
-    s += subgroupShuffleXor(s, 2u);
-    s += subgroupShuffleXor(s, 1u);
+    if (gl_NumSubgroups == 4u) {
+      if (row_active) {
+        s += subgroupShuffleXor(s, 16u);
+        s += subgroupShuffleXor(s, 8u);
+        s += subgroupShuffleXor(s, 4u);
+        s += subgroupShuffleXor(s, 2u);
+        s += subgroupShuffleXor(s, 1u);
+      }
+    } else {
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 16u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 8u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 4u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 2u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 1u];
+      barrier();
+    }
 
-    const float norm = inversesqrt(s / float(row_length) + eps);
-    const uint group_w_off =
-        (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
+    if (row_active) {
+      const float norm = inversesqrt(s / float(row_length) + eps);
+      const uint group_w_off =
+          (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
 
-    for (uint k = 0u; k < 8u; ++k) {
-      for (uint index = lane + 32u * k; index < row_length; index += 256u) {
-        float value = bf16_load(input_data.values[start + index]);
-        float weight =
-            (params.lhs_size == 1u)
-                ? bf16_load(weight_data.values[params.rhs_offset])
-                : bf16_load(weight_data
-                                .values[params.rhs_offset + group_w_off + index]);
-        if ((params.flags & 16u) != 0u) {
-          weight = uintBitsToFloat(uint(bf16_store(weight + 1.0)) << 16u);
+      for (uint k = 0u; k < 8u; ++k) {
+        for (uint index = lane + 32u * k; index < row_length; index += 256u) {
+          float value = bf16_load(input_data.values[start + index]);
+          float weight =
+              (params.lhs_size == 1u)
+                  ? bf16_load(weight_data.values[params.rhs_offset])
+                  : bf16_load(weight_data
+                                  .values[params.rhs_offset + group_w_off + index]);
+          if ((params.flags & 16u) != 0u) {
+            weight = uintBitsToFloat(uint(bf16_store(weight + 1.0)) << 16u);
+          }
+          float result;
+          if ((params.flags & 2u) != 0u) {
+            float rn = bf16_load(bf16_store(value * norm));
+            result = rn * weight;
+          } else {
+            result = value * norm * weight;
+          }
+          output_data.values[params.output_offset + row * row_length + index] =
+              bf16_store(result);
         }
-        float result;
-        if ((params.flags & 2u) != 0u) {
-          float rn = bf16_load(bf16_store(value * norm));
-          result = rn * weight;
-        } else {
-          result = value * norm * weight;
-        }
-        output_data.values[params.output_offset + row * row_length + index] =
-            bf16_store(result);
       }
     }
   }
