@@ -413,7 +413,6 @@ def _route_env(mode: str) -> dict[str, str]:
 
 def _route_want_ids(mode: str, dev_name: str, base_rev: str = "origin/main") -> set[int]:
     ids = parse_compute_kernel_ids()
-    union = extra_ids or set()
 
     def kid(name: str) -> set[int]:
         got = {ids[name]} if name in ids else set()
@@ -422,7 +421,7 @@ def _route_want_ids(mode: str, dev_name: str, base_rev: str = "origin/main") -> 
         base_ids = _base_enum_ids(base_rev)
         if name in base_ids:
             got.add(base_ids[name])
-        return got | union
+        return got
 
     if mode == "w2":
         return kid("GatherQmmNvfp4W2R4S8BF16") | kid("GatherQmmMxfp4W2R4S8BF16")
