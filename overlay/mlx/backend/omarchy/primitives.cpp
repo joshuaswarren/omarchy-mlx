@@ -39,6 +39,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/inference_weights.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
+#include "mlx/backend/omarchy/slicing.h"
 // Per-operation i64/u64 elementwise blobs for the G18G packer
 // fallback in dispatch_int_elementwise_to (aurora-silicon/mesa#739).
 #include "elementwise_i64_g18_op0.h"
@@ -23023,10 +23024,34 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
       CopyType::GeneralGeneral,
       stream());
 }
+void DynamicSlice::eval_gpu(const std::vector<array>& inputs, array& out) {
+  if (out.size() == 0) {
+    out.set_data(allocate_omarchy(0));
+    return;
+  }
+
+  const auto& in = inputs[0];
+  const auto& start = inputs[1];
+  auto s = stream();
+  const int64_t data_offset = omarchy::compute_dynamic_offset_sync(
+      start, in.strides(), axes_, s, &in.shape(), &out.shape());
+  out.set_data(allocate_omarchy(out.nbytes()));
+  copy_gpu_inplace(
+      in,
+      out,
+      out.shape(),
+      in.strides(),
+      out.strides(),
+      /* i_offset = */ data_offset,
+      /* o_offset = */ 0,
+      CopyType::GeneralGeneral,
+      s);
+}
 void DynamicSliceUpdate::eval_gpu(
     const std::vector<array>& inputs,
     array& out) {
   if (out.size() == 0) {
+    out.set_data(allocate_omarchy(0));
     return;
   }
 
@@ -23048,63 +23073,56 @@ void DynamicSliceUpdate::eval_gpu(
   // producer whose submission drained — the words are readable now,
   // so the offset computes without eval() and without synchronize().
   bool idx_host_ready = start_indices.data_shared_ptr() != nullptr &&
-      start_indices.dtype() == int32;
+      omarchy::is_dynamic_offset_index_dtype(start_indices.dtype()) &&
+      start_indices.ndim() <= 1 && start_indices.size() >= axes_.size();
   if (idx_host_ready) {
     const auto* idx_buf = static_cast<const omarchy::VulkanBuffer*>(
         start_indices.buffer().ptr());
-    if (idx_buf != nullptr && idx_buf->completion != 0) {
-      auto& enc = omarchy::get_command_encoder(s);
-      if (idx_buf->completion == omarchy::kPendingCompletion) {
-        // Bound in the open batch. A host read is unsafe when a buffered
-        // node writes the buffer, when the pending use lives on another
-        // encoder (not in this batch's set), or when the mapped bytes can
-        // lag (non-coherent memory, device-local shadow, staging
-        // transfer in flight). Read-only bindings (the pos scalar
-        // feeding RoPE/mask) cannot mutate it under us.
-        if (!enc.batch_holds(idx_buf) ||
-            enc.pending_write_touches(idx_buf->buffer) ||
-            !idx_buf->coherent || idx_buf->device_local ||
-            idx_buf->transfer_in_flight) {
+    if (idx_buf != nullptr) {
+      if (!idx_buf->coherent || idx_buf->device_local ||
+          idx_buf->transfer_in_flight) {
+        // Non-coherent, device-local, or transfer-in-flight buffers need
+        // the synchronized host-readback path regardless of completion.
+        idx_host_ready = false;
+      } else if (idx_buf->completion != 0) {
+        auto& enc = omarchy::get_command_encoder(s);
+        if (idx_buf->completion == omarchy::kPendingCompletion) {
+          // Bound in the open batch. A host read is unsafe when a buffered
+          // node writes the buffer or when the pending use lives on another
+          // encoder (not in this batch's set). Read-only bindings (the pos
+          // scalar feeding RoPE/mask) cannot mutate it under us.
+          if (!enc.batch_holds(idx_buf) ||
+              enc.pending_write_touches(idx_buf->buffer)) {
+            idx_host_ready = false;
+          }
+        } else if (
+            idx_buf->completion >
+            enc.device().completions().drained_value()) {
           idx_host_ready = false;
         }
-      } else if (
-          idx_buf->completion >
-          enc.device().completions().drained_value()) {
-        idx_host_ready = false;
       }
     }
   }
   if (idx_host_ready) {
-    const int32_t* words = start_indices.data<int32_t>();
-    int64_t data_offset = 0;
-    for (size_t i = 0; i < axes_.size(); ++i) {
-      data_offset += static_cast<int64_t>(words[i]) * out.strides()[axes_[i]];
-    }
     // Same donation contract as SliceUpdate::eval_gpu's in-place arm:
     // the last handle to a dense base takes the update rows without
     // copying the cache. MLX_OMARCHY_KV_INPLACE=0 forces the copy.
+    // Materialize/donate |out| before computing data_offset so out.strides()
+    // reflects the final destination layout.
     if (in.is_donatable() && in.flags().row_contiguous &&
         in.size() == in.data_size() && in.offset() % in.itemsize() == 0 &&
         upd.data_shared_ptr() != in.data_shared_ptr() &&
         (std::getenv("MLX_OMARCHY_KV_INPLACE") == nullptr ||
          omarchy::env_flag("MLX_OMARCHY_KV_INPLACE"))) {
       out.copy_shared_buffer(in);
-      copy_gpu_inplace(
-          upd,
-          out,
-          upd.shape(),
-          upd.strides(),
-          out.strides(),
-          /* i_offset = */ 0,
-          /* o_offset = */ data_offset,
-          CopyType::GeneralGeneral,
-          s);
-      return;
+    } else {
+      auto ctype = in.flags().contiguous && in.size() == in.data_size()
+          ? CopyType::Vector
+          : CopyType::General;
+      copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
     }
-    auto ctype = in.flags().contiguous && in.size() == in.data_size()
-        ? CopyType::Vector
-        : CopyType::General;
-    copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
+    const int64_t data_offset = omarchy::compute_dynamic_offset_host(
+        start_indices, out.strides(), axes_, &out.shape(), &upd.shape());
     copy_gpu_inplace(
         upd,
         out,
@@ -23123,8 +23141,8 @@ void DynamicSliceUpdate::eval_gpu(
       ? CopyType::Vector
       : CopyType::General;
   copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
-  auto out_offset =
-      compute_dynamic_offset(start_indices, out.strides(), axes_, s);
+  const int64_t data_offset = omarchy::compute_dynamic_offset_sync(
+      start_indices, out.strides(), axes_, s, &out.shape(), &upd.shape());
   copy_gpu_inplace(
       upd,
       out,
@@ -23132,11 +23150,9 @@ void DynamicSliceUpdate::eval_gpu(
       upd.strides(),
       out.strides(),
       /* i_offset = */ 0,
-      /* o_offset = */ 0,
+      /* o_offset = */ data_offset,
       CopyType::GeneralGeneral,
-      s,
-      /* dynamic_i_offset = */ std::nullopt,
-      /* dynamic_o_offset = */ std::move(out_offset));
+      s);
 }
 void Sort::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& input = inputs.at(0);

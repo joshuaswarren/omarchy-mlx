@@ -425,14 +425,77 @@ void copy_gpu_inplace(
   // the offset folds into the item offset and the copy takes the same
   // strided path as any other slice.
   if (dynamic_i_offset) {
-    i_offset += *dynamic_i_offset->data<int64_t>();
+    const __int128 sum = static_cast<__int128>(i_offset) +
+        static_cast<__int128>(*dynamic_i_offset->data<int64_t>());
+    if (sum < std::numeric_limits<int64_t>::min() ||
+        sum > std::numeric_limits<int64_t>::max()) {
+      omarchy::unsupported("dynamic slice input offset overflow", out);
+    }
+    i_offset = static_cast<int64_t>(sum);
   }
   if (dynamic_o_offset) {
-    o_offset += *dynamic_o_offset->data<int64_t>();
+    const __int128 sum = static_cast<__int128>(o_offset) +
+        static_cast<__int128>(*dynamic_o_offset->data<int64_t>());
+    if (sum < std::numeric_limits<int64_t>::min() ||
+        sum > std::numeric_limits<int64_t>::max()) {
+      omarchy::unsupported("dynamic slice output offset overflow", out);
+    }
+    o_offset = static_cast<int64_t>(sum);
   }
 
   if (out.nbytes() == 0) {
     return;
+  }
+
+  auto check_dynamic_copy_extent = [&](const array& arr,
+                                       int64_t item_offset,
+                                       const Strides& strides,
+                                       const char* tag) {
+    if (arr.size() == 0 || arr.itemsize() == 0 ||
+        arr.offset() % arr.itemsize() != 0) {
+      omarchy::unsupported(std::string(tag) + " byte offset", out);
+    }
+    const __int128 arr_base =
+        static_cast<__int128>(arr.offset() / arr.itemsize());
+    __int128 arr_min_elem = arr_base;
+    __int128 arr_max_elem = arr_base;
+    for (int d = 0; d < arr.ndim(); ++d) {
+      if (arr.shape(d) > 1) {
+        const __int128 span = static_cast<__int128>(arr.shape(d) - 1) *
+            static_cast<__int128>(arr.strides()[d]);
+        if (span >= 0) {
+          arr_max_elem += span;
+        } else {
+          arr_min_elem += span;
+        }
+      }
+    }
+    const __int128 base_elem = arr_base + static_cast<__int128>(item_offset);
+    __int128 min_elem = base_elem;
+    __int128 max_elem = base_elem;
+    for (size_t d = 0; d < data_shape.size(); ++d) {
+      if (data_shape[d] > 1) {
+        const __int128 span = static_cast<__int128>(data_shape[d] - 1) *
+            static_cast<__int128>(strides[d]);
+        if (span >= 0) {
+          max_elem += span;
+        } else {
+          min_elem += span;
+        }
+      }
+    }
+    const __int128 buf_elems =
+        static_cast<__int128>(arr.buffer_size() / arr.itemsize());
+    if (min_elem < 0 || max_elem >= buf_elems ||
+        min_elem < arr_min_elem || max_elem > arr_max_elem) {
+      omarchy::unsupported(std::string(tag) + " extent out of bounds", out);
+    }
+  };
+  if (dynamic_i_offset) {
+    check_dynamic_copy_extent(in, i_offset, i_strides, "dynamic slice input");
+  }
+  if (dynamic_o_offset) {
+    check_dynamic_copy_extent(out, o_offset, o_strides, "dynamic slice output");
   }
 
   auto& encoder = omarchy::get_command_encoder(s);

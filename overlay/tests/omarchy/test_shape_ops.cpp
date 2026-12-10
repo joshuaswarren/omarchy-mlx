@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -652,5 +654,249 @@ TEST_CASE("View reinterprets the buffer with exact bit patterns") {
     array round_trip = view(view(repeated, dtype, stream), int32, stream);
     CHECK_EQ(round_trip.shape(), repeated.shape());
     check_exact<int32_t>(round_trip, expected);
+  }
+}
+
+TEST_CASE("DynamicSliceUpdate and DynamicSlice handle multi-D strides, empty outputs, strided indices, and all integer index dtypes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = default_stream(Device::cpu);
+
+  auto check_eq_cpu = [&](const std::string& label, array got, array ref) {
+    eval({got, ref});
+    omarchy::get_command_encoder(gpu).synchronize();
+    REQUIRE_EQ(got.shape(), ref.shape());
+    REQUIRE(got.data_shared_ptr() != nullptr);
+    array g = contiguous(got, false, cpu);
+    array r = contiguous(ref, false, cpu);
+    eval({g, r});
+    const float* gp = g.data<float>();
+    const float* rp = r.data<float>();
+    for (size_t i = 0; i < r.size(); ++i) {
+      CAPTURE(label);
+      CAPTURE(i);
+      CHECK_EQ(gp[i], rp[i]);
+    }
+  };
+
+  // 1. Host-ready start_indices on a 2D array (non-unit outer stride = 3)
+  //    exercises out.strides()[axes_[i]] before/after output allocation,
+  //    for both non-donatable, donatable, and transposed inputs.
+  {
+    array src2d = reshape(arange(0, 12, float32, cpu), Shape{4, 3}, cpu);
+    array upd2d = array({90.0f, 91.0f, 92.0f}, Shape{1, 3}, float32);
+    array start = array({2}, int32);
+    eval({src2d, upd2d, start});
+
+    array ref = slice_update(src2d, upd2d, start, {0}, cpu);
+    // Non-donatable src2d
+    check_eq_cpu(
+        "2d-nondonatable-host-idx",
+        slice_update(src2d, upd2d, start, {0}, gpu),
+        ref);
+    // Donatable src2d (temporary from add)
+    array zero2d = zeros(Shape{4, 3}, float32, cpu);
+    eval(zero2d);
+    check_eq_cpu(
+        "2d-donatable-host-idx",
+        slice_update(add(src2d, zero2d, gpu), upd2d, start, {0}, gpu),
+        ref);
+    // Transposed (col-contiguous) input
+    array src_t = transpose(src2d, {1, 0}, cpu);
+    array upd_t = array({80.0f, 81.0f, 82.0f, 83.0f}, Shape{4, 1}, float32);
+    array start_t = array({1}, int32);
+    eval({src_t, upd_t, start_t});
+    // src_t has shape {3, 4}, update column 1 via axis 1:
+    array upd_col = array({80.0f, 81.0f, 82.0f}, Shape{3, 1}, float32);
+    eval(upd_col);
+    check_eq_cpu(
+        "2d-transposed-host-idx",
+        slice_update(src_t, upd_col, start_t, {1}, gpu),
+        slice_update(src_t, upd_col, start_t, {1}, cpu));
+    // 0D scalar start_indices (ndim == 0)
+    array scalar_start = array(2, int32);
+    eval(scalar_start);
+    check_eq_cpu(
+        "2d-scalar-0d-dsu",
+        slice_update(src2d, upd2d, scalar_start, {0}, gpu),
+        slice_update(src2d, upd2d, scalar_start, {0}, cpu));
+    check_eq_cpu(
+        "2d-scalar-0d-ds",
+        slice(src2d, scalar_start, {0}, Shape{1, 3}, gpu),
+        slice(src2d, scalar_start, {0}, Shape{1, 3}, cpu));
+  }
+
+  // 2. Empty output (out.size() == 0) must still attach a valid zero-byte buffer.
+  {
+    array empty_src = zeros(Shape{0, 4}, float32, cpu);
+    array empty_upd = zeros(Shape{0, 4}, float32, cpu);
+    array start = array({0}, int32);
+    eval({empty_src, empty_upd, start});
+    array got = slice_update(empty_src, empty_upd, start, {0}, gpu);
+    eval(got);
+    omarchy::get_command_encoder(gpu).synchronize();
+    CHECK_EQ(got.size(), 0u);
+    CHECK(got.data_shared_ptr() != nullptr);
+  }
+
+  // 3. Non-contiguous / broadcast / strided / reversed start_indices on BOTH
+  //    host-ready and GPU-produced paths (DynamicSliceUpdate and DynamicSlice).
+  {
+    array src2d = reshape(arange(0, 16, float32, cpu), Shape{4, 4}, cpu);
+    array upd = array({99.0f}, Shape{1, 1}, float32);
+    array idx_table = array({1, 0, 2, 3}, int32);
+    eval({src2d, upd, idx_table});
+
+    // Stride-2 view: {1, 2}
+    array idx_strided = slice(idx_table, {0}, {4}, {2}, cpu);
+    // Reversed view: {3, 2, 0, 1} -> take first 2: {3, 2}
+    array idx_rev = slice(slice(idx_table, {3}, {-5}, {-1}, cpu), {0}, {2}, cpu);
+    // Broadcast view (stride 0): {1, 1}
+    array idx_bcast = broadcast_to(array({1}, int32), Shape{2}, cpu);
+    eval({idx_strided, idx_rev, idx_bcast});
+
+    for (const auto& [name, idx] : std::vector<std::pair<const char*, array>>{
+             {"strided", idx_strided},
+             {"reversed", idx_rev},
+             {"broadcast", idx_bcast}}) {
+      // Host-ready indices
+      check_eq_cpu(
+          name,
+          slice_update(src2d, upd, idx, {0, 1}, gpu),
+          slice_update(src2d, upd, idx, {0, 1}, cpu));
+      check_eq_cpu(
+          name,
+          slice(src2d, idx, {0, 1}, Shape{1, 2}, gpu),
+          slice(src2d, idx, {0, 1}, Shape{1, 2}, cpu));
+
+      // GPU-produced indices (forces compute_dynamic_offset path)
+      array idx_gpu = slice(add(idx_table, zeros(Shape{4}, int32, gpu), gpu), {0}, {4}, {2}, gpu);
+      check_eq_cpu(
+          "gpu-strided-dsu",
+          slice_update(src2d, upd, idx_gpu, {0, 1}, gpu),
+          slice_update(src2d, upd, idx_strided, {0, 1}, cpu));
+      check_eq_cpu(
+          "gpu-strided-ds",
+          slice(src2d, idx_gpu, {0, 1}, Shape{1, 2}, gpu),
+          slice(src2d, idx_strided, {0, 1}, Shape{1, 2}, cpu));
+    }
+  }
+
+  // 4. All integer index dtypes (int8, uint8, int16, uint16, int32, uint32,
+  //    int64, uint64) in both DynamicSliceUpdate and DynamicSlice (both
+  //    host-ready and GPU-produced paths).
+  {
+    array src2d = reshape(arange(0, 12, float32, cpu), Shape{4, 3}, cpu);
+    array upd = array({77.0f, 78.0f}, Shape{1, 2}, float32);
+    eval({src2d, upd});
+    for (Dtype idt : {int8, uint8, int16, uint16, int32, uint32, int64, uint64}) {
+      array idx_cpu = astype(array({2, 1}, int32), idt, cpu);
+      eval(idx_cpu);
+      check_eq_cpu(
+          "dtype-host-dsu",
+          slice_update(src2d, upd, idx_cpu, {0, 1}, gpu),
+          slice_update(src2d, upd, idx_cpu, {0, 1}, cpu));
+      check_eq_cpu(
+          "dtype-host-ds",
+          slice(src2d, idx_cpu, {0, 1}, Shape{2, 2}, gpu),
+          slice(src2d, idx_cpu, {0, 1}, Shape{2, 2}, cpu));
+      array idx_gpu = add(idx_cpu, zeros(Shape{2}, idt, gpu), gpu);
+      check_eq_cpu(
+          "dtype-gpu-dsu",
+          slice_update(src2d, upd, idx_gpu, {0, 1}, gpu),
+          slice_update(src2d, upd, idx_cpu, {0, 1}, cpu));
+      array idx_gpu_ds = add(idx_cpu, zeros(Shape{2}, idt, gpu), gpu);
+      check_eq_cpu(
+          "dtype-gpu-ds",
+          slice(src2d, idx_gpu_ds, {0, 1}, Shape{2, 2}, gpu),
+          slice(src2d, idx_cpu, {0, 1}, Shape{2, 2}, cpu));
+    }
+  }
+
+  // 5. Out-of-range signed and unsigned 64-bit start indices must be rejected
+  //    before signed overflow or unsigned-to-signed wraparound on BOTH
+  //    DynamicSliceUpdate (host-ready and GPU-produced) and DynamicSlice.
+  {
+    array src2d = reshape(arange(0, 12, float32, cpu), Shape{4, 3}, cpu);
+    array upd2d = array({10.0f, 11.0f, 12.0f, 13.0f}, Shape{2, 2}, float32);
+    eval({src2d, upd2d});
+
+    const std::vector<int64_t> bad_i64 = {
+        -1,
+        std::numeric_limits<int64_t>::min(),
+        std::numeric_limits<int64_t>::max(),
+        std::numeric_limits<int64_t>::max() / 2,
+        3, // start=3 + win=2 > dim=4
+    };
+    for (int64_t bad : bad_i64) {
+      CAPTURE(bad);
+      array idx_host = array({bad, int64_t{0}}, Shape{2}, int64);
+      eval(idx_host);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_host, {0, 1}, gpu)),
+          std::runtime_error);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_host, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+
+      array idx_gpu_dsu = add(idx_host, zeros(Shape{2}, int64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_gpu_dsu, {0, 1}, gpu)),
+          std::runtime_error);
+      array idx_gpu_ds = add(idx_host, zeros(Shape{2}, int64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_gpu_ds, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+    }
+
+    const std::vector<uint64_t> bad_u64 = {
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1u,
+        std::numeric_limits<uint64_t>::max(),
+        uint64_t{3}, // start=3 + win=2 > dim=4
+    };
+    for (uint64_t bad : bad_u64) {
+      CAPTURE(bad);
+      array idx_host = array({bad, uint64_t{0}}, Shape{2}, uint64);
+      eval(idx_host);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_host, {0, 1}, gpu)),
+          std::runtime_error);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_host, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+
+      array idx_gpu_dsu = add(idx_host, zeros(Shape{2}, uint64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_gpu_dsu, {0, 1}, gpu)),
+          std::runtime_error);
+      array idx_gpu_ds = add(idx_host, zeros(Shape{2}, uint64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_gpu_ds, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+    }
+
+    // Inner-axis extent overflow (start=2 + win=2 > dim=3) on BOTH
+    // DynamicSliceUpdate and DynamicSlice even though the flat offset fits
+    // inside the 12-element buffer.
+    array idx_inner_host = array({int64_t{0}, int64_t{2}}, Shape{2}, int64);
+    eval(idx_inner_host);
+    CHECK_THROWS_AS(
+        eval(slice_update(src2d, upd2d, idx_inner_host, {0, 1}, gpu)),
+        std::runtime_error);
+    CHECK_THROWS_AS(
+        eval(slice(src2d, idx_inner_host, {0, 1}, Shape{2, 2}, gpu)),
+        std::runtime_error);
+    array idx_inner_gpu_dsu =
+        add(idx_inner_host, zeros(Shape{2}, int64, gpu), gpu);
+    CHECK_THROWS_AS(
+        eval(slice_update(src2d, upd2d, idx_inner_gpu_dsu, {0, 1}, gpu)),
+        std::runtime_error);
+    array idx_inner_gpu_ds =
+        add(idx_inner_host, zeros(Shape{2}, int64, gpu), gpu);
+    CHECK_THROWS_AS(
+        eval(slice(src2d, idx_inner_gpu_ds, {0, 1}, Shape{2, 2}, gpu)),
+        std::runtime_error);
   }
 }
