@@ -191,7 +191,11 @@ print("DEVICE=" + name)
         if line.startswith("DEVICE="):
             dev_name = line.split("=", 1)[1]
     if "G17C" not in dev_name and os.environ.get("MLX_OMARCHY_QMM_NAX_BF16") != "1":
-        print(f"SKIP: device {dev_name!r} is not G17C (set MLX_OMARCHY_QMM_NAX_BF16=1 on BF16-coopmat hardware)")
+        msg = f"device {dev_name!r} is not G17C (set MLX_OMARCHY_QMM_NAX_BF16=1 on BF16-coopmat hardware)"
+        if require_runtime:
+            print(f"FAIL: {msg}", file=sys.stderr)
+            return 1
+        print(f"SKIP: {msg}")
         return 0
 
     child_code = f"""
@@ -293,8 +297,11 @@ run_cases()
             b = d_on[key].astype(np.uint32) << 16
             fa = a.view(np.float32)
             fb = b.view(np.float32)
+            if not (np.all(np.isfinite(fa)) and np.all(np.isfinite(fb))):
+                print(f"FAIL {key}: non-finite values detected", file=sys.stderr)
+                return 1
             max_abs = float(np.max(np.abs(fa - fb)))
-            if max_abs > 0.25:
+            if not np.isfinite(max_abs) or max_abs > 0.25:
                 print(f"FAIL {key}: max_abs={max_abs}", file=sys.stderr)
                 return 1
         print(f"PASS runtime parity ({len(d_off.files)} cases, M=16 0-ULP vs NaxBF16, zero CopyGeneral on strided, kernel={m16_id})")
