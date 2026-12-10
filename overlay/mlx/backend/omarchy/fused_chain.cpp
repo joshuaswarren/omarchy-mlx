@@ -1307,6 +1307,14 @@ struct NormGatedFold {
 };
 
 
+// MLX_OMARCHY_ROLE_PREFILTER=0 disables the union-membership index end
+// to end: prepare() neither allocates it nor wires the insert marks,
+// and the role walk probes every table as it did before the index.
+const bool role_prefilter_on = [] {
+  const char* env = std::getenv("MLX_OMARCHY_ROLE_PREFILTER");
+  return env == nullptr || std::string(env) != "0";
+}();
+
 // unordered_map subclass that marks every newly inserted key in a shared
 // flat membership index (track_). try_eval_eager_fusion probes ~40 role
 // tables per tape node; one membership lookup replaces ~45 misses for
@@ -1487,58 +1495,60 @@ struct EagerFusionState {
   TapeIndex<std::uint8_t> role_members;
 
   void prepare(std::size_t tape_size) {
-    role_members.prepare(tape_size);
-    roles.track_ = &role_members;
-    gemv_roles.track_ = &role_members;
-    res_norm_skip_roles.track_ = &role_members;
-    sdpa_transpose_plans.track_ = &role_members;
-    sdpa_transpose_skip_roles.track_ = &role_members;
-    sdpa_outgate_plans.track_ = &role_members;
-    sdpa_outgate_skip_roles.track_ = &role_members;
-    inkling_mg_batch_roles.track_ = &role_members;
-    sdpa_online_rope_skip_roles.track_ = &role_members;
-    sdpa_online_rope_su_roles.track_ = &role_members;
-    sdpa_online_rope_roles.track_ = &role_members;
-    dense_gemv_roles.track_ = &role_members;
-    slice_update_roles.track_ = &role_members;
-    rope_redirect_roles.track_ = &role_members;
-    reshape_redirect_roles.track_ = &role_members;
-    qkvr_redirect_roles.track_ = &role_members;
-    rope_pair_roles.track_ = &role_members;
-    add_norm_roles.track_ = &role_members;
-    norm_norm_roles.track_ = &role_members;
-    rope_norm_skip_roles.track_ = &role_members;
-    rope_norm_roles.track_ = &role_members;
-    prologue_skip_roles.track_ = &role_members;
-    prologue_fold_roles.track_ = &role_members;
-    prologue_norm_skip_roles.track_ = &role_members;
-    gdn_ba_skip_roles.track_ = &role_members;
-    gdn_ba_roles.track_ = &role_members;
-    moe_wsum_skip_roles.track_ = &role_members;
-    moe_wsum_roles.track_ = &role_members;
-    moe_router_skip_roles.track_ = &role_members;
-    moe_router_roles.track_ = &role_members;
-    geglu_skip_roles.track_ = &role_members;
-    geglu_roles.track_ = &role_members;
-    unit_weight_skip_roles.track_ = &role_members;
-    test_skip_roles.track_ = &role_members;
-    gather_swiglu_skip_roles.track_ = &role_members;
-    gather_swiglu_roles.track_ = &role_members;
-    router_bf16w_roles.track_ = &role_members;
-    gather_fp_swiglu_skip_roles.track_ = &role_members;
-    gather_fp_swiglu_roles.track_ = &role_members;
-    gather_fp_combine_skip_roles.track_ = &role_members;
-    gather_fp_combine_roles.track_ = &role_members;
-    moe_combine_convres_skip_roles.track_ = &role_members;
-    moe_combine_convres_roles.track_ = &role_members;
-    norm_apply_producer_roles.track_ = &role_members;
-    norm_apply_consumer_roles.track_ = &role_members;
-    grouped_rms_roles.track_ = &role_members;
-    norm_gated_skip_roles.track_ = &role_members;
-    norm_gated_roles.track_ = &role_members;
-    gather_wsum_roles.track_ = &role_members;
-    gdn_conv_skip_roles.track_ = &role_members;
-    gdn_conv_roles.track_ = &role_members;
+    if (role_prefilter_on) {
+      role_members.prepare(tape_size);
+      roles.track_ = &role_members;
+      gemv_roles.track_ = &role_members;
+      res_norm_skip_roles.track_ = &role_members;
+      sdpa_transpose_plans.track_ = &role_members;
+      sdpa_transpose_skip_roles.track_ = &role_members;
+      sdpa_outgate_plans.track_ = &role_members;
+      sdpa_outgate_skip_roles.track_ = &role_members;
+      inkling_mg_batch_roles.track_ = &role_members;
+      sdpa_online_rope_skip_roles.track_ = &role_members;
+      sdpa_online_rope_su_roles.track_ = &role_members;
+      sdpa_online_rope_roles.track_ = &role_members;
+      dense_gemv_roles.track_ = &role_members;
+      slice_update_roles.track_ = &role_members;
+      rope_redirect_roles.track_ = &role_members;
+      reshape_redirect_roles.track_ = &role_members;
+      qkvr_redirect_roles.track_ = &role_members;
+      rope_pair_roles.track_ = &role_members;
+      add_norm_roles.track_ = &role_members;
+      norm_norm_roles.track_ = &role_members;
+      rope_norm_skip_roles.track_ = &role_members;
+      rope_norm_roles.track_ = &role_members;
+      prologue_skip_roles.track_ = &role_members;
+      prologue_fold_roles.track_ = &role_members;
+      prologue_norm_skip_roles.track_ = &role_members;
+      gdn_ba_skip_roles.track_ = &role_members;
+      gdn_ba_roles.track_ = &role_members;
+      moe_wsum_skip_roles.track_ = &role_members;
+      moe_wsum_roles.track_ = &role_members;
+      moe_router_skip_roles.track_ = &role_members;
+      moe_router_roles.track_ = &role_members;
+      geglu_skip_roles.track_ = &role_members;
+      geglu_roles.track_ = &role_members;
+      unit_weight_skip_roles.track_ = &role_members;
+      test_skip_roles.track_ = &role_members;
+      gather_swiglu_skip_roles.track_ = &role_members;
+      gather_swiglu_roles.track_ = &role_members;
+      router_bf16w_roles.track_ = &role_members;
+      gather_fp_swiglu_skip_roles.track_ = &role_members;
+      gather_fp_swiglu_roles.track_ = &role_members;
+      gather_fp_combine_skip_roles.track_ = &role_members;
+      gather_fp_combine_roles.track_ = &role_members;
+      moe_combine_convres_skip_roles.track_ = &role_members;
+      moe_combine_convres_roles.track_ = &role_members;
+      norm_apply_producer_roles.track_ = &role_members;
+      norm_apply_consumer_roles.track_ = &role_members;
+      grouped_rms_roles.track_ = &role_members;
+      norm_gated_skip_roles.track_ = &role_members;
+      norm_gated_roles.track_ = &role_members;
+      gather_wsum_roles.track_ = &role_members;
+      gdn_conv_skip_roles.track_ = &role_members;
+      gdn_conv_roles.track_ = &role_members;
+    }
 
     gemv_roles.prepare(tape_size);
     res_norm_skip_roles.prepare(tape_size);
@@ -14149,10 +14159,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (!eager_state) {
     return false;
   }
-  static const bool role_prefilter =
-      std::getenv("MLX_OMARCHY_ROLE_PREFILTER") == nullptr ||
-      std::string(std::getenv("MLX_OMARCHY_ROLE_PREFILTER")) != "0";
-  if (role_prefilter &&
+  if (role_prefilter_on &&
       eager_state->role_members.find(node.id()) == nullptr) {
     return false;
   }
