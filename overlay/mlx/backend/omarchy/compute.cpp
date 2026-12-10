@@ -1188,6 +1188,7 @@
 #include "inkling_rel_logits_mask_2d_norm_bf16.h"
 #include "sdpa_decode_single_ms_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_bf16_hd128.h"
+#include "sdpa_decode_single_ms_selfnorm_bf16_hd128.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
 #include "gather_qmm_nvfp4_l8s8_bf16.h"
 #include "gather_qmm_nvfp4_combine_l8s8_bf16.h"
@@ -1674,6 +1675,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitMsP1R3BF16Hd128:
     case ComputeKernel::SdpaDecodeSingleMsBF16Hd128:
     case ComputeKernel::SdpaDecodeSingleMsOutgateBF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsSelfNormBF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
@@ -5062,6 +5064,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_decode_single_ms_outgate_bf16_hd128,
           sdpa_decode_single_ms_outgate_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSingleMsSelfNormBF16Hd128:
+      return {
+          sdpa_decode_single_ms_selfnorm_bf16_hd128,
+          sdpa_decode_single_ms_selfnorm_bf16_hd128_size};
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
       return {
           gather_qmm_nvfp4_w2_r2s8_bf16,

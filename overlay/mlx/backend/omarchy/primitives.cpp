@@ -37669,6 +37669,142 @@ void InklingRelLogitsMaskNorm::eval_gpu(
       1u);
 }
 
+// The kernel is SdpaDecodeSingleMsOutgateBF16Hd128 with InklingQkvrNormSg32's
+// head norms in front, so it runs only where the model's unfused step takes
+// those two kernels: the sg32 norm, single-ms decode SDPA and 32-lane
+// subgroups. MLX_OMARCHY_INKLING_CONV_SDPA=0 composes the unfused ops.
+bool InklingConvSdpaDecode::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 16u, 128u, 4096u) ||
+      decode_path_override("MLX_OMARCHY_INKLING_CONV_SDPA") == 0 ||
+      decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") == 0 ||
+      decode_path_override("MLX_OMARCHY_SDPA_SINGLE_MS") == 0 ||
+      decode_path_override("MLX_OMARCHY_SDPA_SPLIT_MS") > 0 ||
+      !inkling_sg32_ok(omarchy::device(s.device.index), 128u);
+}
+
+void InklingConvSdpaDecode::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  // Operands the kernel cannot index in place are copied first: dense rows
+  // for q, k, v, r, the scales, proj and gate; dense 4-aligned rows for the
+  // conv states and weights; the single-ms SDPA alignment for the cache views.
+  std::array<std::optional<array>, 15> copies;
+  auto dense = [&](int i, uint32_t align) -> const array& {
+    const array& a = inputs.at(i);
+    if (a.flags().row_contiguous &&
+        checked_item_offset(a, a.size(), tag, out) % align == 0u) {
+      return a;
+    }
+    copies[i] = materialize_batched_matrix(a, tag, out, s);
+    return *copies[i];
+  };
+  auto cache_view = [&](int i, int64_t align) -> const array& {
+    const array& a = inputs.at(i);
+    if (a.strides()[3] == 1 && a.strides()[1] >= 0 && a.strides()[2] >= 0 &&
+        a.strides()[1] % align == 0 && a.strides()[2] % align == 0 &&
+        checked_item_offset(a, a.size(), tag, out) % align == 0u) {
+      return a;
+    }
+    copies[i] = materialize_batched_matrix(a, tag, out, s);
+    return *copies[i];
+  };
+  const array& q = dense(0, 1u);
+  const array& qs = dense(1, 1u);
+  const array& kr = dense(2, 1u);
+  const array& vr = dense(3, 1u);
+  const array& r = dense(4, 1u);
+  const array& rs = dense(5, 1u);
+  const array& kst = dense(6, 4u);
+  const array& kw = dense(7, 4u);
+  const array& vst = dense(8, 4u);
+  const array& vw = dense(9, 4u);
+  const array& pk = cache_view(10, 8);
+  const array& pv = cache_view(11, 4);
+  const array& proj = dense(12, 1u);
+  const array& sinks = inputs.at(13).strides()[0] >= 0 ? inputs.at(13) : dense(13, 1u);
+  const array& gate = dense(14, 1u);
+
+  const size_t Hq = static_cast<size_t>(q.shape(2));
+  const size_t Hkv = static_cast<size_t>(kr.shape(2));
+  const size_t D = static_cast<size_t>(q.shape(3));
+  const size_t Dr = static_cast<size_t>(r.shape(3));
+  const size_t S = static_cast<size_t>(pk.shape(2)) + 1u;
+  const auto bits = [](float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+  };
+
+  omarchy::ComputeParams p;
+  p.count = checked_item_offset(qs, qs.size(), tag, out);
+  p.lhs_size = checked_item_offset(sinks, sinks.size(), tag, out);
+  p.dims = checked_u32(sinks.strides()[0], tag, out);
+  p.rhs_size = checked_item_offset(gate, gate.size(), tag, out);
+  p.output_size = checked_u32(D, tag, out);
+  p.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+  p.rhs_offset = checked_item_offset(pk, pk.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+  p.aux_size = checked_item_offset(kr, kr.size(), tag, out);
+  p.aux_offset = checked_item_offset(pv, pv.size(), tag, out);
+  p.matrix_m = checked_u32(Hq, tag, out);
+  p.matrix_n = checked_u32(Hkv, tag, out);
+  p.matrix_k = checked_u32(S, tag, out);
+  p.flags = 2u | 4u;  // sinks, InklingGatedMul tail
+  p.alpha = scale_;
+  p.beta = qk_threshold_;
+  p.shape[1] = checked_u32(pk.strides()[1], tag, out);
+  p.shape[2] = checked_u32(pk.strides()[2], tag, out);
+  p.shape[3] = checked_item_offset(vr, vr.size(), tag, out);
+  p.in_strides[0] = checked_item_offset(r, r.size(), tag, out);
+  p.in_strides[1] = checked_u32(pv.strides()[1], tag, out);
+  p.in_strides[2] = checked_u32(pv.strides()[2], tag, out);
+  p.in_strides[3] = checked_item_offset(rs, rs.size(), tag, out);
+  p.out_strides[0] = checked_u32(D, tag, out);
+  p.out_strides[1] = checked_item_offset(proj, proj.size(), tag, out);
+  p.out_strides[2] = checked_u32(Hq * D, tag, out);
+  p.out_strides[3] = checked_u32(Hq / Hkv, tag, out);
+  p.lhs_gap = checked_item_offset(kst, kst.size(), tag, out);
+  p.rhs_gap = checked_item_offset(vst, vst.size(), tag, out);
+  p.q_rowstride = checked_item_offset(kw, kw.size(), tag, out);
+  p.k_rowstride = checked_item_offset(vw, vw.size(), tag, out);
+  p.v_rowstride = checked_u32(Dr, tag, out);
+  p.o_rowstride = checked_u32(proj.shape(1), tag, out);
+  p.q_headstride = static_cast<uint32_t>(std::max(sliding_window_, 0));
+  p.k_headstride = bits(conv_inv_scale_);
+  p.v_headstride = bits(eps_);
+  p.q_batchstride = bits(rel_threshold_);
+  p.k_batchstride = checked_u32(D, tag, out);
+
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      encoder.device().capabilities(),
+      true,
+      "SdpaDecodeSingleMsSelfNormBF16Hd128",
+      "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]+max_wg>=128+shared_memory>=4096",
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          hw.max_compute_work_group_invocations >= 128u &&
+          hw.max_compute_work_group_size[0] >= 128u &&
+          hw.max_compute_shared_memory_size >= 4096u);
+  std::array<omarchy::ComputeBinding, 16> bindings{
+      binding(q), binding(pk), binding(pv), binding(out), binding(qs), binding(sinks),
+      binding(gate), binding(kr), binding(vr), binding(r), binding(rs), binding(kst),
+      binding(vst), binding(kw), binding(vw), binding(proj)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SdpaDecodeSingleMsSelfNormBF16Hd128,
+      bindings,
+      p,
+      checked_u32(Hq, tag, out),
+      1u,
+      1u);
+}
+
 bool InklingMessageGatePreDown::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 4u, 256u, 2048u);
 }
