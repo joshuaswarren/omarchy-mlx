@@ -2648,6 +2648,14 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G64Batch6F16,
   QmmVecQ8G64Batch7F16,
   QmmVecQ8G64Batch8F16,
+  // Integer small-k wide-row Partition and ArgPartition
+  // (shaders/partition_smallk.comp, partition_smallk_arg.comp with
+  // -DI32_IO=1 / -DU32_IO=1). Appended before Count so earlier ComputeKernel
+  // profile ids stay stable.
+  PartitionSmallKI32,
+  PartitionSmallKU32,
+  PartitionSmallKArgI32,
+  PartitionSmallKArgU32,
   Count,
 };
 
