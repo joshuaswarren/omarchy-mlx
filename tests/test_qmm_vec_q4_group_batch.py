@@ -367,7 +367,7 @@ def run_runtime_parity(require_runtime: bool) -> int:
         import importlib
 
         prov_mod = importlib.import_module("mlx_provenance")
-        prov = prov_mod.installed_provenance(REPO_ROOT)
+        prov = prov_mod.installed_provenance()
         libs = " ".join(
             f"{Path(k).name}=sha256:{v[:16]}"
             for k, v in prov.get("loaded_sha256", {}).items()
