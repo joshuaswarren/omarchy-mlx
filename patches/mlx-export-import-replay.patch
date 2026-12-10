@@ -10,27 +10,6 @@
  #include "mlx/utils.h"
  #include "mlx/version.h"
  
-@@ -385,6 +388,7 @@
-       SERIALIZE_PRIMITIVE(FFT),
-       SERIALIZE_PRIMITIVE(Flatten),
-       SERIALIZE_PRIMITIVE(Floor),
-+      SERIALIZE_PRIMITIVE(FloorDivide),
-       SERIALIZE_PRIMITIVE(Full),
-       SERIALIZE_PRIMITIVE(Gather),
-       SERIALIZE_PRIMITIVE(GatherAxis),
-@@ -464,6 +468,12 @@
-       SERIALIZE_PRIMITIVE(LayerNorm),
-       SERIALIZE_PRIMITIVE(LayerNormVJP),
-       SERIALIZE_PRIMITIVE(RoPE),
-+      SERIALIZE_PRIMITIVE(Contiguous),
-+      SERIALIZE_PRIMITIVE(RMSNormScaled),
-+      SERIALIZE_PRIMITIVE(RMSNormGated),
-+      SERIALIZE_PRIMITIVE(GdnConvUpdate),
-+      SERIALIZE_PRIMITIVE(GdnConvDeltaUpdate),
-+      SERIALIZE_PRIMITIVE(GatedDeltaUpdate),
-       SERIALIZE_PRIMITIVE(ScaledDotProductAttention),
-       SERIALIZE_PRIMITIVE(CustomKernel)};
-   std::unordered_map<std::string, std::string> name_remap;
 @@ -1075,8 +1085,22 @@
    for (auto& [_, v] : sorted_kwargs) {
      inputs.push_back(v);
