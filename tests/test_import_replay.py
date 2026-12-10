@@ -231,3 +231,44 @@ def test_one_call_imports_do_not_leak_tables(tmp_path):
         del f
         gc.collect()
     assert (rss() - base) < 8 * 1024, "one-call imports leaked tables"
+
+
+def test_expired_keys_do_not_starve_hot_graph(tmp_path):
+    """64 dead one-call keys must not fill the sightings table and
+    starve a live hot key — expired weak refs are pruned before the
+    capacity check, and expired captured entries are reclaimed with
+    their held buffers (wB4 starvation finding)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import gc\n"
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "w = mx.array(np.ones((64, 64), dtype=np.float32))\n"
+        "x = mx.array(np.ones((4, 64), dtype=np.float32))\n"
+        "def fn(a, b):\n"
+        "    return mx.matmul(a, b)\n"
+        "p = sys.argv[1]\n"
+        "mx.export_function(p, fn, x, w)\n"
+        "imports = [mx.import_function(p) for _ in range(64)]\n"
+        "for f in imports:\n"
+        "    mx.eval(*f([x, w]))\n"
+        "del imports, f\n"
+        "gc.collect()\n"
+        "hot = mx.import_function(p)\n"
+        "for _ in range(3):\n"
+        "    mx.eval(*hot([x, w]))\n"
+    )
+    path = str(tmp_path / "g.mlxfn")
+    r = subprocess.run(
+        [sys.executable, str(probe), path],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "ok=1" in r.stderr, "dead keys starved the hot graph's capture"

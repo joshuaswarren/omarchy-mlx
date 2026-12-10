@@ -15075,12 +15075,25 @@ void maybe_capture(
   const uint64_t key = signature(fun, inputs);
   {
     std::lock_guard<std::mutex> lk(g_mu);
+    // Reclaim dead keys before enforcing capacity: an expired owner
+    // means the graph is gone, so its sighting slot — or captured
+    // entry, with its held output buffers — is free.
+    for (auto it = g_seen.begin(); it != g_seen.end();) {
+      if (it->second.second.expired()) {
+        it = g_seen.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = g_entries.begin(); it != g_entries.end();) {
+      if (it->second.owner.expired()) {
+        it = g_entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
     if (g_entries.count(key) || g_seen.size() >= kMaxKeys) {
       return;
-    }
-    auto existing = g_seen.find(key);
-    if (existing != g_seen.end() && existing->second.second.expired()) {
-      g_seen.erase(existing);
     }
     auto& sight = g_seen.emplace(key, std::make_pair(0, owner)).first->second;
     sight.second = owner;
