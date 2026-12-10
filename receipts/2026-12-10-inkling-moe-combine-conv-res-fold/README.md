@@ -70,3 +70,9 @@ GPU memory (`cb-i-1-m.log`).
 ## Helpers
 
 `decode_steady.py`, `probe_gbits.py`, `seq_census.py`, `grid_census.py`, `mlx_provenance.py`, `check_digests.py`.
+
+`probe_gbits.py` here writes the loaded build (`mx.__version__` and the `libmlx.so` sha256) into each dump, and
+`compare` exits 2 without comparing when both arguments name one file, a dump has no build, or both dumps hold the
+same `libmlx.so`. `cb-test.sh` and `cb3-val.sh` ran the revision before that check (`71971e93`, the copy in
+`receipts/2026-12-09-nvfp4-gather-two-rows-per-lane/`), whose dumps carry no build. `cb3-val.sh` dumps arm m in
+`venv-cbm` and arm h in `venv-cbh2`, and `cb3-val.log` shows their wheels: `+07508f3` and `+f097d97`.
