@@ -518,6 +518,13 @@ void copy_gpu_inplace(
     // (completion == 0) take the fast paths below with no extra work.
     const auto* in_buffer =
         static_cast<const omarchy::VulkanBuffer*>(in.buffer().ptr());
+    // A scalar read from a caller input is baked into the Fill or
+    // fill-kernel node below — and the scalar_is_zero branch picks a
+    // different node shape on top of it. Replay would rerun the capture
+    // step's value, not the current call's: refuse capture (w7H).
+    if (encoder.capture_leaf_matches(in)) {
+      encoder.capture_mark_dirty();
+    }
     if (in_buffer->completion != 0 &&
         in_buffer->completion >
             encoder.device().completions().drained_value()) {

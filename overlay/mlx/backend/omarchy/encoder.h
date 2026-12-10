@@ -991,6 +991,11 @@ class MLX_API CommandEncoder
   // Pin one array's buffer for the cache's lifetime; called from
   // add_temporary and the eval loop while capturing.
   void capture_hold(const array& arr);
+  // True while capturing when |a|'s tracked byte window equals a caller
+  // input's — host-read bytes from it must not be baked into a recipe.
+  bool capture_leaf_matches(const array& a) const;
+  // Mark the in-flight capture unusable; end_capture then drops it.
+  void capture_mark_dirty();
   // Rebind leaf slots to |inputs|, re-derive patched offsets from the
   // current index words, push every node into pending_, and emit.
   // Returns false when an index input's host words are not readable

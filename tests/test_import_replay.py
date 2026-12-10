@@ -429,3 +429,39 @@ def test_shifted_index_view_rejects_capture(tmp_path):
     assert "shifted-ok" in r.stdout
     assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
         "shifted index view must abort the capture")
+
+
+def test_input_scalar_fill_rejects_capture(tmp_path):
+    """A fill scalar read from a caller input is baked into the
+    captured Fill node — replay would reuse the capture step's value.
+    Capture must refuse and stay eager-correct (w7H)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "def fn(s):\n"
+        "    return mx.full([4], s)\n"
+        "mx.export_function(sys.argv[1], fn, mx.array(0, dtype=mx.int32))\n"
+        "f = mx.import_function(sys.argv[1])\n"
+        "for v in (0, 0, 0):\n"
+        "    mx.eval(f([mx.array(v, dtype=mx.int32)]))\n"
+        "out = f([mx.array(7, dtype=mx.int32)])\n"
+        "mx.eval(out)\n"
+        "np.testing.assert_array_equal(np.asarray(out[0]), [7, 7, 7, 7])\n"
+        "print('scalar-ok')\n"
+    )
+    r = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "g.mlxfn")],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "scalar-ok" in r.stdout
+    assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
+        "input-derived scalar fill must abort the capture")

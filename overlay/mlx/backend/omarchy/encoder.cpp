@@ -2388,6 +2388,29 @@ void flush_deferred_signal_encoders() {
 
 // --- Imported-graph dispatch replay (M4 Arm 2) ---
 
+bool CommandEncoder::capture_leaf_matches(const array& a) const {
+  if (!capture_) {
+    return false;
+  }
+  const auto* vb = static_cast<const VulkanBuffer*>(a.buffer().ptr());
+  if (vb == nullptr) {
+    return false;
+  }
+  auto it = capture_->leaf_map.find(vb->buffer);
+  if (it == capture_->leaf_map.end()) {
+    return false;
+  }
+  const auto r = binding_tracked_range(binding(a));
+  return it->second.offset == r.offset && it->second.end == r.end;
+}
+
+void CommandEncoder::capture_mark_dirty() {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  if (capture_) {
+    capture_->dirty = true;
+  }
+}
+
 void CommandEncoder::capture_note(const PendingNode& node) {
   if (!capture_) {
     return;
