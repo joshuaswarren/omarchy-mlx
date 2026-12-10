@@ -1,0 +1,84 @@
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=16 alloc=4096
+[rtmod]   bind[1] off=0 range=16 alloc=4096
+[rtmod]   bind[2] off=0 range=16 alloc=4096
+[rtmod]   bind[3] off=0 range=16 alloc=4096
+[rtmod] SUBMIT-ENTER tid=1094542
+[rtmod] SUBMIT t=126499408353702 tid=1094542 cv=1 waits=0 sigs=1 cmds=1 reason=float power startup probe
+[rtmod] JOIN tid=1094542 reason=float power startup probe last=1
+[rtmod] DISPATCH kernel=32 count=64 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod] DISPATCH kernel=10 count=600000 gx=2344 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=2621440 alloc=2621440
+[rtmod]   bind[1] off=0 range=2621440 alloc=2621440
+[rtmod]   bind[2] off=0 range=1310720 alloc=1310720
+[rtmod] DISPATCH kernel=10 count=600000 gx=2344 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=2621440 alloc=2621440
+[rtmod]   bind[1] off=0 range=2621440 alloc=2621440
+[rtmod]   bind[2] off=0 range=1310720 alloc=1310720
+[rtmod] EV-SIGNAL tid=1094542 ev=0xaaab09dc8c40 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=1094542
+[rtmod] SUBMIT t=126499413416253 tid=1094542 cv=2 waits=0 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=1094542 ev=0xaaab09dc8c40 val=1 cnt=0 resv=2
+[rtmod] COMMIT-NOOP
+[rtmod] JOIN tid=1094542 reason=explicit last=2
+MARK-START softcap=0.0
+[rtmod] DISPATCH kernel=1050 count=1 gx=18750 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=20971520 alloc=20971520
+[rtmod]   bind[2] off=0 range=1310720 alloc=1310720
+[rtmod]   bind[3] off=0 range=1310720 alloc=1310720
+[rtmod]   bind[4] off=0 range=77824 alloc=77824
+[rtmod]   bind[5] off=0 range=77824 alloc=77824
+[rtmod] DISPATCH kernel=1051 count=1 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=77824 alloc=77824
+[rtmod]   bind[1] off=0 range=77824 alloc=77824
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=1094542 ev=0xaaab09dbd020 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=1094542
+[rtmod] SUBMIT t=126499413958963 tid=1094542 cv=3 waits=0 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=1094542 ev=0xaaab09dbd020 val=1 cnt=0 resv=3
+[rtmod] COMMIT-NOOP
+[rtmod] JOIN tid=1094542 reason=explicit last=3
+MARK-END softcap=0.0
+[rtmod] DISPATCH kernel=196 count=1 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=1094542 ev=0xaaab09dc8c40 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=1094542
+[rtmod] SUBMIT t=126499424539484 tid=1094542 cv=4 waits=0 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=1094542 ev=0xaaab09dc8c40 val=1 cnt=0 resv=4
+MARK-START softcap=30.0
+[rtmod] DISPATCH kernel=1050 count=1 gx=18750 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=20971520 alloc=20971520
+[rtmod]   bind[2] off=0 range=1310720 alloc=1310720
+[rtmod]   bind[3] off=0 range=1310720 alloc=1310720
+[rtmod]   bind[4] off=0 range=77824 alloc=77824
+[rtmod]   bind[5] off=0 range=77824 alloc=77824
+[rtmod] DISPATCH kernel=1051 count=1 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=77824 alloc=77824
+[rtmod]   bind[1] off=0 range=77824 alloc=77824
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=1094542 ev=0xaaab09dbd020 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=1094542
+[rtmod] SUBMIT t=126499424726817 tid=1094542 cv=5 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=1094542 ev=0xaaab09dbd020 val=1 cnt=0 resv=5
+[rtmod] COMMIT-NOOP
+[rtmod] JOIN tid=1094542 reason=explicit last=5
+MARK-END softcap=30.0
+[rtmod] DISPATCH kernel=196 count=1 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=1094542 ev=0xaaab09dc8c40 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=1094542
+[rtmod] SUBMIT t=126499429479243 tid=1094542 cv=6 waits=0 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=1094542 ev=0xaaab09dc8c40 val=1 cnt=0 resv=6
+JSON:{"0.0": 599000, "30.0": 599000}
