@@ -12748,7 +12748,7 @@ int qmm_nax_verify_min_m() {
 }
 
 bool qmm_nax_m16_device_ready(
-    const omarchy::DeviceCapabilities& caps,
+    const omarchy::CapabilityReport& caps,
     uint32_t binding_limit) {
   constexpr uint32_t kQmmNaxM16SharedBytes =
       (16u * 32u + 32u * 32u) * 2u + 2u * 16u * 16u * 4u;  // 5,120 B
@@ -35631,8 +35631,8 @@ void dispatch_qkvr_norm(
             qk_hw.max_compute_work_group_size[0] >= 32u);
   };
   if (conv != nullptr) {
-    if (!use_qkvr_sg32 || N != 1u || transpose_qkv) {
-      omarchy::unsupported(tag + " sg32 single-token kernel", qo);
+    if (!use_qkvr_sg32 || N == 0u || N > 16u) {
+      omarchy::unsupported(tag + " sg32 kv-conv kernel", qo);
     }
     require_sg32_backed("InklingQkvrNormSg32KvConvBF16");
     uint32_t conv_bits = 0u;
@@ -35655,7 +35655,7 @@ void dispatch_qkvr_norm(
         omarchy::ComputeKernel::InklingQkvrNormSg32KvConvBF16,
         conv_bindings,
         params,
-        1u,
+        checked_u32(N, tag, qo),
         total_heads,
         1u);
     if (kv_windows != nullptr) {
@@ -35727,7 +35727,7 @@ void InklingQkvrConvNorm::eval_gpu(
       k_new, v_new, conv_inv_scale_};
   dispatch_qkvr_norm(
       tag, s, inputs, outputs, qk_threshold_, rel_threshold_, tau_, eps_,
-      false, &conv);
+      transpose_qkv_, &conv);
 }
 
 // The conv-norm split's NormApply tail folded into the split dispatch: the last

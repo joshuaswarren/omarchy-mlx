@@ -2261,7 +2261,7 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
 
     const uint64_t d0 = dispatches();
     auto fused = fast::inkling_qkvr_conv_norm(
-        q, qs, kx, vx, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale, 1.0f, 1e-6f, stream);
+        q, qs, kx, vx, r, rs, kst, kw, vst, vw, 10.0f, 8.0f, inv_scale, 1.0f, 1e-6f, false, stream);
     eval(fused);
     omarchy::get_command_encoder(stream).synchronize();
     const uint64_t dc = dispatches() - d0;
@@ -2292,7 +2292,7 @@ TEST_CASE("omarchy fast::inkling_* Track A fused shaders match fallback") {
       CHECK_THROWS_AS(
           fast::inkling_qkvr_conv_norm(
               z({1, 1, hq, d}), z({hq, d}), z({1, 1, hkv, d}), z({1, 1, hkv, d}), z({1, 1, hq, dr}),
-              z({hq, dr}), kst, kw, kst, kw, 10.0f, 8.0f, 0.5f, 1.0f, 1e-6f, stream),
+              z({hq, dr}), kst, kw, kst, kw, 10.0f, 8.0f, 0.5f, 1.0f, 1e-6f, false, stream),
           std::invalid_argument);
     };
     refuses(0, Hkv, D, Dr);

@@ -31,8 +31,9 @@ calls = []
 
 
 def qkvr_conv_norm(q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight, v_state,
-                   v_weight, qk_threshold, rel_threshold, conv_inv_scale, tau=1.0, eps=1e-6):
-    calls.append(k_raw.shape)
+                   v_weight, qk_threshold, rel_threshold, conv_inv_scale, tau=1.0, eps=1e-6,
+                   transpose_qkv=False):
+    calls.append((k_raw.shape, transpose_qkv))
     B, L, _, _ = k_raw.shape
     K = k_weight.shape[1]
     assert conv_inv_scale == 1.0 / math.sqrt(K + 1)
@@ -50,9 +51,14 @@ def qkvr_conv_norm(q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight, v_st
     r_clip = layers.ScaledL2Clip(r.shape[2], r.shape[3], rel_threshold)
     r_clip.scale = r_scale
     k = layers.L2Clip(qk_threshold)(k.reshape(k_raw.shape))
-    v = layers.unweighted_rms_norm(v.reshape(v_raw.shape).astype(mx.float32), eps)
-    return q_clip(q, tau=tau), k, v.astype(v_raw.dtype), r_clip(r, tau=tau), k_new, v_new
-
+    v = layers.unweighted_rms_norm(v.reshape(v_raw.shape).astype(mx.float32), eps).astype(v_raw.dtype)
+    q_out = q_clip(q, tau=tau)
+    r_out = r_clip(r, tau=tau)
+    if transpose_qkv:
+        q_out = q_out.transpose(0, 2, 1, 3)
+        k = k.transpose(0, 2, 1, 3)
+        v = v.transpose(0, 2, 1, 3)
+    return q_out, k, v, r_out, k_new, v_new
 
 mx.fast.inkling_qkvr_conv_norm = qkvr_conv_norm
 
@@ -103,8 +109,19 @@ def arm(fused):
     mtp._rewind_conv_states(cache, 0)
     rewound = [[entry[1][i] for i in range(4)] for entry in cache]
     mx.eval(logits, before, after, rewound)
-    return tokens, decode_calls, logits, windows, before, after, rewound
 
+    # Multi-token MTP verify step (L=5) with transpose_qkv=True, then partial rollback (accepted=2).
+    verify_calls_before = len(calls)
+    cache5 = model.make_cache()
+    model(mx.array([PROMPT], dtype=mx.uint32), cache=cache5)
+    mtp._set_conv_capture(cache5, True)
+    logits5 = model(mx.array([tokens[:5]], dtype=mx.uint32), cache=cache5)
+    verify_calls = calls[verify_calls_before:]
+    after5 = [[entry[1][i] for i in range(4)] for entry in cache5]
+    mtp._rewind_conv_states(cache5, 2)
+    rewound5 = [[entry[1][i] for i in range(4)] for entry in cache5]
+    mx.eval(logits5, after5, rewound5)
+    return tokens, decode_calls, logits, windows, before, after, rewound, verify_calls, logits5, after5, rewound5
 
 # Sliding-attention visits per forward: the 3-pass core runs its sliding layers 3 times.
 CORE = range(TEXT["loop_config"]["core_start"], TEXT["loop_config"]["core_end"])
@@ -128,10 +145,18 @@ fused_tuples = sum(
     if isinstance(w[i], tuple) and w[i][1].shape == (1, 1, TEXT["swa_num_key_value_heads"] * 16)
 )
 assert fused_tuples == 2 * VISITS, (fused_tuples, VISITS)
+assert len(got[7]) == VISITS, (len(got[7]), VISITS)
+assert all(shape[1] == 5 and tqkv is True for shape, tqkv in got[7]), got[7][:3]
+assert len(ref[7]) == 0, ref[7]
+assert mx.array_equal(got[8], ref[8]).item(), "L=5 MTP verify logits mismatch"
+for name, a, b in (("after5", got[9], ref[9]), ("rewound5", got[10], ref[10])):
+    for v, (sa, sb) in enumerate(zip(a, b)):
+        for i in range(4):
+            assert mx.array_equal(sa[i], sb[i]).item(), (name, v, i)
 packed = sum(1 for _, m in model.named_modules()
              if isinstance(m, layers.SlidingAttention) and getattr(m, "_packed_qkvrg_sig", None))
 assert packed == len(TEXT["local_layer_ids"]), packed
-print("kv-conv-norm: tokens", got[0], "fused calls", got[1], flush=True)
+print("kv-conv-norm: tokens", got[0], "fused calls", got[1], "verify L=5 calls", len(got[7]), flush=True)
 """
 
 

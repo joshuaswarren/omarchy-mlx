@@ -1,14 +1,15 @@
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -635,6 +635,29 @@
+@@ -635,6 +635,31 @@
      bool transpose_qkv = false,
      StreamOrDevice s = {});
  
-+// inkling_qkvr_norm with the decode K and V short convolutions folded in.
-+// k_raw and v_raw are the [B, L, Hkv, D] projection rows; the conv states are
-+// [B, K - 1, Hkv * D] and the weights [Hkv * D, K, 1]. Returns {q, k, v, r,
-+// k_new_state, v_new_state}, equal op for op to inkling_short_conv on each of
-+// k_raw and v_raw (flattened to [B, L, Hkv * D]) followed by inkling_qkvr_norm.
++// inkling_qkvr_norm with the decode/MTP-verify K and V short convolutions folded
++// in (1 <= L <= 16, K == 4). k_raw and v_raw are the [B, L, Hkv, D] projection
++// rows; the conv states are [B, K - 1, Hkv * D] and the weights [Hkv * D, K, 1].
++// Returns {q, k, v, r, k_new_state, v_new_state}, equal op for op to
++// inkling_short_conv on each of k_raw and v_raw (flattened to [B, L, Hkv * D])
++// followed by inkling_qkvr_norm(..., transpose_qkv).
 +MLX_API std::vector<array> inkling_qkvr_conv_norm(
 +    const array& q,
 +    const array& q_scale,
@@ -25,6 +26,7 @@
 +    float conv_inv_scale,
 +    float tau = 1.0f,
 +    float eps = 1e-6f,
++    bool transpose_qkv = false,
 +    StreamOrDevice s = {});
 +
  MLX_API std::vector<array> inkling_post_attn_conv_norm(
@@ -32,19 +34,20 @@
      const array& x,
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -4018,6 +4018,11 @@
+@@ -4018,6 +4018,12 @@
    return p.qk_threshold_ == qk_threshold_ && p.rel_threshold_ == rel_threshold_ &&
        p.tau_ == tau_ && p.eps_ == eps_ && p.transpose_qkv_ == transpose_qkv_;
  }
 +bool InklingQkvrConvNorm::is_equivalent(const Primitive& other) const {
 +  const auto& p = static_cast<const InklingQkvrConvNorm&>(other);
 +  return p.qk_threshold_ == qk_threshold_ && p.rel_threshold_ == rel_threshold_ &&
-+      p.conv_inv_scale_ == conv_inv_scale_ && p.tau_ == tau_ && p.eps_ == eps_;
++      p.conv_inv_scale_ == conv_inv_scale_ && p.tau_ == tau_ && p.eps_ == eps_ &&
++      p.transpose_qkv_ == transpose_qkv_;
 +}
  bool InklingPostAttnConvNorm::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const InklingPostAttnConvNorm&>(other);
    return p.inv_scale_ == inv_scale_ && p.eps_ == eps_ && p.add_res_ == add_res_;
-@@ -4113,6 +4118,63 @@
+@@ -4113,6 +4119,66 @@
        {q, q_scale, k, v, r, r_scale});
  }
  
@@ -52,11 +55,11 @@
 +    const array& q, const array& q_scale, const array& k_raw, const array& v_raw,
 +    const array& r, const array& r_scale, const array& k_state, const array& k_weight,
 +    const array& v_state, const array& v_weight, float qk_threshold, float rel_threshold,
-+    float conv_inv_scale, float tau, float eps, StreamOrDevice s_) {
++    float conv_inv_scale, float tau, float eps, bool transpose_qkv, StreamOrDevice s_) {
 +  auto s = to_stream(s_);
 +  // The composition the model runs unfused: each conv on the flattened
 +  // [B, L, Hkv * D] projection rows, then the Q/K/V/R norm.
-+  auto fallback = [qk_threshold, rel_threshold, conv_inv_scale, tau, eps, s](std::vector<array> in) {
++  auto fallback = [qk_threshold, rel_threshold, conv_inv_scale, tau, eps, transpose_qkv, s](std::vector<array> in) {
 +    const Shape heads = in[2].shape();
 +    Shape flat = heads;
 +    flat.pop_back();
@@ -65,7 +68,7 @@
 +    auto vc = inkling_short_conv(in[8], reshape(in[3], flat, s), in[9], conv_inv_scale, s);
 +    auto n = inkling_qkvr_norm(
 +        in[0], in[1], reshape(kc[0], heads, s), reshape(vc[0], heads, s), in[4], in[5],
-+        qk_threshold, rel_threshold, tau, eps, false, s);
++        qk_threshold, rel_threshold, tau, eps, transpose_qkv, s);
 +    return std::vector<array>{n[0], n[1], n[2], n[3], kc[1], vc[1]};
 +  };
 +  std::vector<array> inputs{q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight, v_state, v_weight};
@@ -80,12 +83,13 @@
 +  if (v_raw.shape() != k_raw.shape()) {
 +    throw std::invalid_argument("[fast::inkling_qkvr_conv_norm] k_raw and v_raw must have the same shape");
 +  }
-+  // The fused kernel covers one decode token with a 4-tap conv; everything
-+  // else composes the unfused ops.
++  // The fused kernel covers decode and MTP verify (B == 1, 1 <= L <= 16)
++  // with a 4-tap conv; everything else composes the unfused ops.
 +  const int C = k_raw.shape(2) * k_raw.shape(3);
 +  bool fused = !InklingQkvrConvNorm::use_fallback(s) &&
-+      q.shape(0) == 1 && q.shape(1) == 1 && k_raw.shape(0) == 1 && k_raw.shape(1) == 1 &&
-+      r.shape(0) == 1 && r.shape(1) == 1 && q.shape(2) == r.shape(2) &&
++      q.shape(0) == 1 && q.shape(1) >= 1 && q.shape(1) <= 16 &&
++      k_raw.shape(0) == 1 && k_raw.shape(1) == q.shape(1) &&
++      r.shape(0) == 1 && r.shape(1) == q.shape(1) && q.shape(2) == r.shape(2) &&
 +      q.shape(3) == k_raw.shape(3) && q.shape(3) % 4 == 0 && q.shape(3) <= 256 &&
 +      r.shape(3) >= 1 && r.shape(3) <= 32 &&
 +      q_scale.shape() == Shape{q.shape(2), q.shape(3)} &&
@@ -98,10 +102,12 @@
 +  if (!fused) {
 +    return fallback(inputs);
 +  }
++  Shape q_out_shape = transpose_qkv ? Shape{q.shape(0), q.shape(2), q.shape(1), q.shape(3)} : q.shape();
++  Shape kv_out_shape = transpose_qkv ? Shape{k_raw.shape(0), k_raw.shape(2), k_raw.shape(1), k_raw.shape(3)} : k_raw.shape();
 +  return array::make_arrays(
-+      {q.shape(), k_raw.shape(), v_raw.shape(), r.shape(), k_state.shape(), v_state.shape()},
++      {q_out_shape, kv_out_shape, kv_out_shape, r.shape(), k_state.shape(), v_state.shape()},
 +      {bfloat16, bfloat16, bfloat16, bfloat16, bfloat16, bfloat16},
-+      std::make_shared<InklingQkvrConvNorm>(s, fallback, qk_threshold, rel_threshold, conv_inv_scale, tau, eps),
++      std::make_shared<InklingQkvrConvNorm>(s, fallback, qk_threshold, rel_threshold, conv_inv_scale, tau, eps, transpose_qkv),
 +      inputs);
 +}
 +
@@ -110,29 +116,30 @@
      float inv_scale, float eps, bool add_res, StreamOrDevice s_) {
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1778,6 +1778,27 @@
+@@ -1778,6 +1778,28 @@
    bool transpose_qkv_;
  };
  
-+// InklingQkvrNorm with the decode K and V short convolutions folded in. Inputs:
-+// q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight, v_state, v_weight.
++// InklingQkvrNorm with the decode/MTP-verify K and V short convolutions folded in.
++// Inputs: q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight, v_state, v_weight.
 +// Outputs: q, k, v, r (as InklingQkvrNorm), k_new_state, v_new_state.
 +class InklingQkvrConvNorm : public Custom {
 + public:
-+  InklingQkvrConvNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float qk_threshold, float rel_threshold, float conv_inv_scale, float tau, float eps)
-+      : Custom(stream, std::move(fallback)), qk_threshold_(qk_threshold), rel_threshold_(rel_threshold), conv_inv_scale_(conv_inv_scale), tau_(tau), eps_(eps) {}
++  InklingQkvrConvNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float qk_threshold, float rel_threshold, float conv_inv_scale, float tau, float eps, bool transpose_qkv = false)
++      : Custom(stream, std::move(fallback)), qk_threshold_(qk_threshold), rel_threshold_(rel_threshold), conv_inv_scale_(conv_inv_scale), tau_(tau), eps_(eps), transpose_qkv_(transpose_qkv) {}
 +  static bool use_fallback(Stream s);
 +  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
 +  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
 +  DEFINE_NAME(InklingQkvrConvNorm);
 +  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, qk_threshold_, rel_threshold_, conv_inv_scale_, tau_, eps_); }
++  auto state() const { return std::make_tuple(nullptr, qk_threshold_, rel_threshold_, conv_inv_scale_, tau_, eps_, transpose_qkv_); }
 + private:
 +  float qk_threshold_;
 +  float rel_threshold_;
 +  float conv_inv_scale_;
 +  float tau_;
 +  float eps_;
++  bool transpose_qkv_;
 +};
 +
  class InklingPostAttnConvNorm : public Custom {
@@ -145,7 +152,7 @@
    m.def("inkling_qkvr_norm", &mlx::core::fast::inkling_qkvr_norm,
          "q"_a, "q_scale"_a, "k"_a, "v"_a, "r"_a, "r_scale"_a, "qk_threshold"_a, "rel_threshold"_a, "tau"_a = 1.0f, "eps"_a = 1e-6f, "transpose_qkv"_a = false, nb::kw_only(), "stream"_a = nb::none());
 +  m.def("inkling_qkvr_conv_norm", &mlx::core::fast::inkling_qkvr_conv_norm,
-+        "q"_a, "q_scale"_a, "k_raw"_a, "v_raw"_a, "r"_a, "r_scale"_a, "k_state"_a, "k_weight"_a, "v_state"_a, "v_weight"_a, "qk_threshold"_a, "rel_threshold"_a, "conv_inv_scale"_a, "tau"_a = 1.0f, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
++        "q"_a, "q_scale"_a, "k_raw"_a, "v_raw"_a, "r"_a, "r_scale"_a, "k_state"_a, "k_weight"_a, "v_state"_a, "v_weight"_a, "qk_threshold"_a, "rel_threshold"_a, "conv_inv_scale"_a, "tau"_a = 1.0f, "eps"_a = 1e-6f, "transpose_qkv"_a = false, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_post_attn_conv_norm", &mlx::core::fast::inkling_post_attn_conv_norm,
          "state"_a, "x"_a, "weight"_a, "block_res"_a, "inv_scale"_a, "eps"_a = 1e-6f, "add_res"_a = true, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_post_mlp_conv_res", &mlx::core::fast::inkling_post_mlp_conv_res,
