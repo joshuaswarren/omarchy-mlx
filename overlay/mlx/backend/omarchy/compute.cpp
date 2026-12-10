@@ -1149,6 +1149,7 @@
 #include "inkling_message_gate_pre_down_batch4_vec4_sg32_bf16.h"
 #include "inkling_moe_router_scores_vec4_sg32_f32.h"
 #include "inkling_moe_router_scores_batch4_vec4_sg32_f32.h"
+#include "inkling_moe_router_fused_batch4_vec4_sg32_f32.h"
 #include "inkling_moe_router_scores_batch8_vec4_sg32_f32.h"
 #include "inkling_norm_apply_vec4_f32.h"
 #include "inkling_qkvr_norm_sg32_bf16.h"
@@ -1457,6 +1458,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMoeRouterScoresVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
+    case ComputeKernel::InklingMoeRouterFusedBatch4Vec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
     case ComputeKernel::QmmPrefillCoopmat16NaxM16BF16:
       return 64u;
@@ -4932,6 +4934,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_moe_router_scores_batch4_vec4_sg32_f32,
           inkling_moe_router_scores_batch4_vec4_sg32_f32_size};
+    case ComputeKernel::InklingMoeRouterFusedBatch4Vec4Sg32F32:
+      return {
+          inkling_moe_router_fused_batch4_vec4_sg32_f32,
+          inkling_moe_router_fused_batch4_vec4_sg32_f32_size};
     case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
       return {
           inkling_moe_router_scores_batch8_vec4_sg32_f32,
