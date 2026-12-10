@@ -61,8 +61,15 @@ array compute_dynamic_offset(
     const Strides& strides,
     const std::vector<int>& axes,
     const Stream& s) {
-  if (indices.dtype() != int32) {
+  auto is_supported_index_dtype = [](Dtype dt) {
+    return dt == int8 || dt == uint8 || dt == int16 || dt == uint16 ||
+        dt == int32 || dt == uint32 || dt == int64 || dt == uint64;
+  };
+  if (!is_supported_index_dtype(indices.dtype())) {
     omarchy::unsupported("dynamic slice offset dtype", indices);
+  }
+  if (indices.ndim() > 1 || indices.size() < axes.size()) {
+    omarchy::unsupported("dynamic slice offset shape", indices);
   }
   auto& encoder = omarchy::get_command_encoder(s);
   // Drain the stream so the start indices are current in host-visible
@@ -71,10 +78,44 @@ array compute_dynamic_offset(
   array live_indices = indices;
   live_indices.eval();
   encoder.synchronize();
-  const int32_t* words = live_indices.data<int32_t>();
+  const int64_t elem_stride =
+      live_indices.ndim() == 0 ? 0 : live_indices.strides()[0];
   int64_t offset = 0;
-  for (int i = 0; i < axes.size(); ++i) {
-    offset += static_cast<int64_t>(words[i]) * strides[axes[i]];
+  auto accumulate = [&](const auto* words) {
+    for (size_t i = 0; i < axes.size(); ++i) {
+      offset += static_cast<int64_t>(words[static_cast<int64_t>(i) * elem_stride]) *
+          strides[axes[i]];
+    }
+  };
+  if (!axes.empty()) {
+    switch (live_indices.dtype()) {
+      case int8:
+        accumulate(live_indices.data<int8_t>());
+        break;
+      case uint8:
+        accumulate(live_indices.data<uint8_t>());
+        break;
+      case int16:
+        accumulate(live_indices.data<int16_t>());
+        break;
+      case uint16:
+        accumulate(live_indices.data<uint16_t>());
+        break;
+      case int32:
+        accumulate(live_indices.data<int32_t>());
+        break;
+      case uint32:
+        accumulate(live_indices.data<uint32_t>());
+        break;
+      case int64:
+        accumulate(live_indices.data<int64_t>());
+        break;
+      case uint64:
+        accumulate(live_indices.data<uint64_t>());
+        break;
+      default:
+        omarchy::unsupported("dynamic slice offset dtype", live_indices);
+    }
   }
   array result({1}, int64, nullptr, {});
   result.set_data(omarchy::allocator().malloc(result.nbytes()));
