@@ -1,0 +1,18 @@
+
+
+9fb827fd4268d52d8366a6c5621f7ee6392fc01791a1da66cde7ac5a88ce06f8  gg_fits_probe.py
+1f3409557d798b79df97e1bab3b5881b46d182e24ba93501082220a9d4c1d2b9  <build>/rb-gg1/tree/tests/test_greedy_word_grid_limit.py
+c55160cfb26e1f0350be84117f4a106a1e2078962547c36fc735e44ee8d86027  <build>/rb-gg1/tree/tests/test_greedy_fused_identity.py
+1c4199b732218cd3fb2ab6a980c438743aafb8fa13b2b04b7f4a70fcb6ea9638  rb-la1/wheels/mlx-0.32.4.dev202612101021+65f7181-py3-none-any.whl
+f2f3537f9438d775c4482f9b48e58e45da63e0ddd568c6e0d662dd785b068283  rb-la1/wheels/mlx_omarchy-0.32.4.dev202612101021+65f7181-cp314-cp314-linux_aarch64.whl
+588af315b69b6323f3a4de3579dd9820c5c751a03f227b3e6985ba2ba7b1be8a  rb-gg1/wheels/mlx-0.32.4.dev202612101033+ae85dad-py3-none-any.whl
+9fbe3defda9161eb0f43aeebbdde20bf46131106e4d5b15d68cbe507d9130698  rb-gg1/wheels/mlx_omarchy-0.32.4.dev202612101033+ae85dad-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+venv-ggm: "verified":"match","dist_version":"0.32.4.dev202612101021+65f7181",
+venv-ggf: "verified":"match","dist_version":"0.32.4.dev202612101033+ae85dad",
+cc1plus processes: 0
+== test_greedy_word_grid_limit.py
+venv-ggm exit 1:     assert out["token"] == 599000, out AssertionError: {'token': 57186, 'stats': [600000, 0, 1109000192]} 
+venv-ggf exit 1:     assert out["token"] == 599000, out AssertionError: {'token': 57186, 'stats': [600000, 1, 0]} 

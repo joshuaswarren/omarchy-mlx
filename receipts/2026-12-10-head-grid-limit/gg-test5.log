@@ -1,0 +1,50 @@
+
+
+9fb827fd4268d52d8366a6c5621f7ee6392fc01791a1da66cde7ac5a88ce06f8  gg_fits_probe.py
+158df4aa6020eccf50c0d7f28635dc2adaaf6031115f31ca22293ef912e898e4  <build>/rb-gg4/tree/tests/test_greedy_word_grid_limit.py
+c55160cfb26e1f0350be84117f4a106a1e2078962547c36fc735e44ee8d86027  <build>/rb-gg4/tree/tests/test_greedy_fused_identity.py
+93adaf0cd70991ea66e8c8bd10e27a5fe0fb60624f5e77d76275791bb4e34426  rb-eg1/wheels/mlx-0.32.4.dev202612101104+3af3f7f-py3-none-any.whl
+6ab6e9ef58391eb313d1e42a32c81cb72ded18e71b12c6e0d5e57f6f1f807d6a  rb-eg1/wheels/mlx_omarchy-0.32.4.dev202612101104+3af3f7f-cp314-cp314-linux_aarch64.whl
+e2e4642e0571dc088d89e75f1d6c0d641f958edd674448e63fc5d79431f8b2ed  rb-gg4/wheels/mlx-0.32.4.dev202612101403+b921aa6-py3-none-any.whl
+e39b3b21bd3c0044e58d63f3a04ea1b5aeebe17cfd2a3b74f1640f689acded47  rb-gg4/wheels/mlx_omarchy-0.32.4.dev202612101403+b921aa6-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+venv-g4m: "verified":"match","dist_version":"0.32.4.dev202612101104+3af3f7f",
+venv-g4f: "verified":"match","dist_version":"0.32.4.dev202612101403+b921aa6",
+cc1plus processes: 0
+== test_greedy_word_grid_limit.py
+venv-g4m exit 1:
+provenance: mlx-omarchy 0.32.4.dev202612101104+3af3f7f mx=0.32.4.dev202612101104+3af3f7f verified=match harness=b921aa6 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:41ee40e63fc13316
+FAILED rb-gg4/tree/tests/test_greedy_word_grid_limit.py::test_head_past_x_grid_limit_keeps_every_row
+FAILED rb-gg4/tree/tests/test_greedy_word_grid_limit.py::test_head_past_x_grid_limit_without_a_wide_build_is_refused
+2 failed in 1.41s
+venv-g4f exit 0:
+provenance: mlx-omarchy 0.32.4.dev202612101403+b921aa6 mx=0.32.4.dev202612101403+b921aa6 verified=match harness=b921aa6 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:cb13c9f1d6f2288c
+PASSED rb-gg4/tree/tests/test_greedy_word_grid_limit.py::test_head_past_x_grid_limit_keeps_every_row
+PASSED rb-gg4/tree/tests/test_greedy_word_grid_limit.py::test_head_past_x_grid_limit_without_a_wide_build_is_refused
+2 passed in 0.90s
+== gg_fits_probe.py
+PASS {"n": 32768, "k": 2560, "token": 24866, "stats": [32768, 0, 1101856768], "ref": 24866}
+PASS {"n": 151936, "k": 2560, "token": 120221, "stats": [151936, 0, 1114767360], "ref": 120221}
+venv-g4m exit 0
+PASS {"n": 32768, "k": 2560, "token": 24866, "stats": [32768, 0, 1101856768], "ref": 24866}
+PASS {"n": 151936, "k": 2560, "token": 120221, "stats": [151936, 0, 1114767360], "ref": 120221}
+venv-g4f exit 0
+== test_greedy_fused_identity.py under venv-g4f
+PASS test_route_engages
+PASS test_stats_identical_across_flags
+PASS test_ties_keep_first_index_across_flags_and_composed
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+fused identity exit 0
+== reopen
+reopen Device(gpu, 0) 4.0
+reopen exit 0
+== done load 5.68 5.40 4.27

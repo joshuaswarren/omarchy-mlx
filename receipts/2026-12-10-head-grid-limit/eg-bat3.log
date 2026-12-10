@@ -1,0 +1,110 @@
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+cc1plus processes: 0
+f97238719154b138df5a461970ee0cb4fd3834dbcd710a5558c7e007f17cfb72  .work/build-doctest/tests/omarchy/omarchy_runtime_tests
+406342555aa89630cfdd292d5c24b9f24957dd8a6a06ef7d5bf193e465d9676c  .work/build-doctest/tests/omarchy/omarchy_primitive_tests
+7d95330eab472021bbfa30fef774066164d935faae8a8c5160433e2950ef3db5  .work/build-doctest/tests/omarchy/omarchy_matmul_family_tests
+dbf4b202b6b397530578ecd1b2a05d01e0e9cad048363ac258148b3d97fc9d8a  .work/build-doctest/tests/omarchy/omarchy_fast_ops_tests
+39dec88e27146bf2a805b6db28322b81f55ebae1f2e8f083320687f84a56c4c0  .work/build-doctest/tests/omarchy/omarchy_kv_ops_tests
+aa88a7e6091a4fb4b1e14ffd8023f4619ba741925ed3495717d32c67409d362f  .work/build-doctest/tests/omarchy/omarchy_indexing_ops_tests
+81a27149a2eea45eb05e1cd3d61005385d48fef981c9be445e4d3eb6b29f053b  .work/build-doctest/tests/omarchy/omarchy_reduce_ops_tests
+74d3af5c8b1f6cc2d42530af55ccb81311a78b6c0dbf667ec891f855698c0dc6  .work/build-doctest/tests/omarchy/omarchy_shape_ops_tests
+65ae7dfdbb321413837ad3ef81d9dda8f704a2afd7dd1c8db4d47bb7d68e712f  .work/build-doctest/tests/omarchy/omarchy_linalg_ops_tests
+8ddc02dd2b898e11204c03455148acb2c5ed29ec6ffe56f10daf8b909af94a8b  .work/build-doctest/tests/omarchy/omarchy_copy_offset_tests
+e3e9cc0c8c8064719d59e4b17510b16a5c3bdae627559ed8f8e619fd5b9782c0  .work/build-doctest/tests/omarchy/omarchy_distributed_tests
+23835d90437ab611a312c173bc5fd774773556ac33bf26448121b6cf7288dee2  .work/build-doctest/tests/omarchy/omarchy_compiled_tape_tests
+ce1aa058335b99642172deac35c3e868e951ec5846ea308208a351cc25600410  .work/build-doctest/tests/omarchy/omarchy_fft_ops_tests
+4b08d01e5b2ed706bc5da0cc9a81074747bc1351513a16b0382fe5e8a08c0326  .work/build-doctest/tests/omarchy/omarchy_fft_general_tests
+65b5b2aa8575809b0708bdeb89569214d0058ba49330e60b38c312a87f5d2fbc  .work/build-doctest/tests/omarchy/omarchy_eig_ops_tests
+b92096e001988c0e2afac56c69dc0c84ad8df174788dd6a33af2e6ba3a083869  .work/build-doctest/tests/omarchy/omarchy_take_fill_tests
+52627449cf9c44e83fe3d737455988973407b531db12d28760d81d9c834f5531  .work/build-doctest/tests/omarchy/omarchy_conv_tests
+fdfaac0cdbac12c6a9dbe7712c659d3e3c058879e982c51cc0f4e6d14b0b1d8d  .work/build-doctest/tests/omarchy/omarchy_complex_ops_tests
+1f5ccdff9037b4eccac97954c80455080980be39b637f0d9294907c382bfab04  .work/build-doctest/tests/omarchy/omarchy_select_layout_tests
+294e67208d55c727fbb66e71f910db9a3709afc214672598a4078b80929a767e  .work/build-doctest/tests/omarchy/omarchy_fast_regression_tests
+117c53d3ad2e651a7946c75251c2e485e3ca376d12dbe175be1e0fd975430dff  .work/build-doctest/tests/omarchy/omarchy_scatter_determinism_tests
+4a3e176de9b3922df96ea3130ec559a86897fcfbcce6c2f3b04a6d1f6c3a54ca  .work/build-doctest/tests/omarchy/omarchy_eq_math_tests
+4dbc1b25453f89f330b20a7ee433d609ec827cb33bab8344ec835ee9120aff29  .work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+2687b57840dc0c3d5176e4a4b042e27ad00af16bf62dbc88a93106861c9009af  .work/build-doctest/tests/omarchy/omarchy_error_contract_tests
+2adb03b2924fca43ea894bc539c7486c71250b9e97f18db4e168e6463cdace05  .work/build-doctest/tests/omarchy/omarchy_ane_bundle_tests
+2e5d72ed502180d9c685ccbefada9c7032da01964842b57933365808c32d4f73  .work/build-doctest/tests/omarchy/omarchy_capability_sim_tests
+omarchy_runtime_tests exit 0: [doctest] test cases:    88 |    88 passed | 0 failed | 0 skipped
+omarchy_primitive_tests exit 0: [doctest] test cases:     122 |     122 passed | 0 failed | 0 skipped
+omarchy_matmul_family_tests exit 1: [doctest] test cases:      121 |      116 passed |  5 failed | 0 skipped
+TEST CASE:  cmat16 tilen selector honors the env pick and stays host-only
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:988: ERROR: CHECK( omarchy::qmm_cmat16_tilen_requested(rdna3) == 64u ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:989: ERROR: CHECK( omarchy::qmm_cmat16_tilen_requested(apple) == 64u ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:991: ERROR: CHECK( omarchy::qmm_cmat16_tilen_requested(rdna4) == 32u ) is NOT correct!
+TEST CASE:  gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+TEST CASE:  gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+TEST CASE:  coopmat prefill Q8 dispatch pins the staged xbf16 builds
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:5472: ERROR: CHECK( dispatches(trace, expected_id) ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:5472: ERROR: CHECK( dispatches(trace, expected_id) ) is NOT correct!
+TEST CASE:  q4g32 and q8 affine formats take the word decode and coopmat prefill routes
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6220: ERROR: CHECK( hit ) is NOT correct!
+TEST CASE:  group-128 affine formats take the coopmat prefill route
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_matmul_family.cpp:6398: ERROR: CHECK( hit ) is NOT correct!
+omarchy_fast_ops_tests exit 0: [doctest] test cases:      69 |      69 passed | 0 failed | 0 skipped
+omarchy_kv_ops_tests exit 1: [doctest] test cases:   17 |   16 passed | 1 failed | 0 skipped
+TEST CASE:  producer-direct KV write is bit-exact against the merged pair
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_kv_ops.cpp:416: ERROR: CHECK_EQ( dispatches_off - dispatches_on, 1 ) is NOT correct!
+omarchy_indexing_ops_tests exit 0: [doctest] test cases:    71 |    71 passed | 0 failed | 0 skipped
+omarchy_reduce_ops_tests exit 0: [doctest] test cases:     42 |     42 passed | 0 failed | 0 skipped
+omarchy_shape_ops_tests exit 0: [doctest] test cases:   27 |   27 passed | 0 failed | 0 skipped
+omarchy_linalg_ops_tests exit 0: [doctest] test cases:     31 |     31 passed | 0 failed | 0 skipped
+omarchy_copy_offset_tests exit 0: [doctest] test cases:     33 |     33 passed | 0 failed | 0 skipped
+omarchy_distributed_tests exit 0: [doctest] test cases: 12 | 12 passed | 0 failed | 0 skipped
+omarchy_compiled_tape_tests exit 1: [doctest] test cases:    15 |    14 passed | 1 failed | 0 skipped
+TEST CASE:  compiled-tape debug switches stay inert by default and correct when set
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_compiled_tape.cpp:793: ERROR: CHECK( delta_off < delta_on ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_compiled_tape.cpp:794: ERROR: CHECK( delta_on >= 3 ) is NOT correct!
+omarchy_fft_ops_tests exit 0: [doctest] test cases:   19 |   19 passed | 0 failed | 0 skipped
+omarchy_fft_general_tests exit 0: [doctest] test cases:   14 |   14 passed | 0 failed | 0 skipped
+omarchy_eig_ops_tests exit 0: [doctest] test cases:   9 |   9 passed | 0 failed | 0 skipped
+omarchy_take_fill_tests exit 0: [doctest] test cases:    9 |    9 passed | 0 failed | 0 skipped
+omarchy_conv_tests exit 0: [doctest] test cases:   19 |   19 passed | 0 failed | 0 skipped
+omarchy_complex_ops_tests exit 0: [doctest] test cases:   34 |   34 passed | 0 failed | 0 skipped
+omarchy_select_layout_tests exit 0: [doctest] test cases:   15 |   15 passed | 0 failed | 0 skipped
+omarchy_fast_regression_tests exit 1: [doctest] test cases:  12 |  11 passed | 1 failed | 0 skipped
+TEST CASE:  FastAddRmsNormBF16Sg is bit-identical to the composed bf16 Add+RMSNorm pair
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_sdpa_norm_regression.cpp:1270: ERROR: 0xaaab3477c820 width=128 rows=4096 idx=118308 got=0.542969 ref=0.546875
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_sdpa_norm_regression.cpp:1270: ERROR: 0xaaab3477c820 width=192 rows=4096 idx=151378 got=-0.172852 ref=-0.171875
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_sdpa_norm_regression.cpp:1270: ERROR: 0xaaab3477c820 width=320 rows=4096 idx=18173 got=0.490234 ref=0.488281
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_sdpa_norm_regression.cpp:1270: ERROR: 0xaaab3477c820 width=384 rows=4096 idx=247133 got=-0.949219 ref=-0.945312
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_sdpa_norm_regression.cpp:1270: ERROR: 0xaaab3477c820 width=512 rows=4096 idx=431894 got=-0.613281 ref=-0.609375
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_sdpa_norm_regression.cpp:1270: ERROR: 0xaaab3477c820 width=896 rows=4096 idx=1869 got=0.462891 ref=0.460938
+omarchy_scatter_determinism_tests exit 0: [doctest] test cases:  21 |  21 passed | 0 failed | 0 skipped
+omarchy_eq_math_tests exit 0: [doctest] test cases:   7 |   7 passed | 0 failed | 0 skipped
+omarchy_fused_chain_tests exit 1: [doctest] test cases:      114 |      102 passed | 12 failed | 0 skipped
+TEST CASE:  broadcast identity is reclassified per eval shape
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1355: ERROR: CHECK_EQ( mixed, 2 ) is NOT correct!
+TEST CASE:  identity broadcast as tape output resolves through the alias
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1403: ERROR: CHECK_EQ( eager, 2 ) is NOT correct!
+TEST CASE:  nonidentity broadcast keeps the per-node fallback (shapeless)
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1469: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+TEST CASE:  square row-broadcast leaf fuses and matches eager
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1504: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+TEST CASE:  token-multi q4 gemv group is per-row bit-identical to the single-row route
+TEST CASE:  sdpa online rope default: G13G is off
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2397: ERROR: CHECK_EQ( omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 0u ) is NOT correct!
+TEST CASE:  fused trio override plans the rope pair with the gemv route off
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+TEST CASE:  rope norm pair covers unequal heads and the kv window
+TEST CASE:  sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4495: ERROR: CHECK( !omarchy::sdpa_outgate_default("Apple M4 Pro (G16S B1)") ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<build>/bb-eg3/bbtree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+omarchy_error_contract_tests exit 0: [doctest] test cases:  3 |  3 passed | 0 failed | 0 skipped
+omarchy_ane_bundle_tests exit 0: [doctest] test cases:   56 |   56 passed | 0 failed | 0 skipped
+omarchy_capability_sim_tests exit 2: 
+new case alone exit 0: [doctest] test cases: 1 | 1 passed | 0 failed | 121 skipped [doctest] assertions: 8 | 8 passed | 0 failed | 
+== done battery fail=0

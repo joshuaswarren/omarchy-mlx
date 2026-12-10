@@ -1,0 +1,40 @@
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d build fd21a3a083e7f57a9158c9972fd3524f411acb35
+tree head fd21a3a083e7f57a9158c9972fd3524f411acb35
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+== capability simulation matrix
+sim m1-honeykrisp-fork exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m1-stock-no-coopmat exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim subgroup-size-64 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim small-shared-memory exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim smem-pair-unmet exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim no-cooperative-matrix exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim workgroup-256 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim workgroup-128 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m1-g13-legacy exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m6-g18g exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: capability report is stamped with the active profile
+sim m3-g15g exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m3-pro-g15s exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m3-max-g15c exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim nvidia-c16-coopmat exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: bf16 q4 g64 prefill routes per the profile
+sim rdna4-radv-coopmat16 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim min-storage-buffer-range exit 1: [doctest] test cases:   25 |   23 passed | 2 failed | 0 skipped
+  FAILED: capability report is stamped with the active profile
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim radv-rdna-subgroup64-pin32 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m5-g17c exit 1: [doctest] test cases:  25 |  22 passed | 3 failed | 0 skipped
+  FAILED: bf16 q4 g64 prefill routes per the profile
+  FAILED: cmat16 dense matmul routes per the profile
+  FAILED: f16 q4 g64 prefill routes per the profile
+sim no-16bit-storage exit 1: [doctest] test cases:  25 |  23 passed | 2 failed | 0 skipped
+  FAILED: apple norm width 2560 selection and fused-vs-composed bits
+  FAILED: apple norm width 4096 selection and fused-vs-composed bits
+sim no-shader-int16 exit 1: [doctest] test cases:   25 |   21 passed | 4 failed | 0 skipped
+  FAILED: affine q2/q3 word-decode gemv names its kernel under the subgroup gate
+  FAILED: apple norm width 2560 selection and fused-vs-composed bits
+  FAILED: apple norm width 4096 selection and fused-vs-composed bits
+  FAILED: capability report is stamped with the active profile
+== done guard fail=0

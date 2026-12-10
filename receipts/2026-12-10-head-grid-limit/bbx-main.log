@@ -1,0 +1,99 @@
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d build 3af3f7ffb3c0ec82f9b4f88156fb7f650491c837
+tree head 3af3f7ffb3c0ec82f9b4f88156fb7f650491c837
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+== battery
+omarchy_runtime_tests exit 0: [doctest] test cases:    88 |    88 passed | 0 failed | 0 skipped
+omarchy_primitive_tests exit 0: [doctest] test cases:     121 |     121 passed | 0 failed | 0 skipped
+omarchy_matmul_family_tests exit 1: [doctest] test cases:      121 |      116 passed |  5 failed | 0 skipped
+  FAILED: cmat16 tilen selector honors the env pick and stays host-only
+  FAILED: coopmat prefill Q8 dispatch pins the staged xbf16 builds
+  FAILED: gather qmm 2-bit bf16 decode: the default route and the scalar kernel match the host reference
+  FAILED: gather qmm 3-bit f16 decode: the direct subgroup kernel matches the scalar kernel and the host reference
+  FAILED: group-128 affine formats take the coopmat prefill route
+  FAILED: q4g32 and q8 affine formats take the word decode and coopmat prefill routes
+  FAILED: q8 wide uvec2 and group-128 bf16 decode GEMV match baseline exactly
+omarchy_fast_ops_tests exit 0: [doctest] test cases:      69 |      69 passed | 0 failed | 0 skipped
+  FAILED: rope freqs host read treats a NaN frequency like the nested gate
+  FAILED: sdpa vjp dk dv match finite differences at rep=1 (path per gate)
+omarchy_kv_ops_tests exit 1: [doctest] test cases:   17 |   16 passed | 1 failed | 0 skipped
+  FAILED: producer-direct KV write is bit-exact against the merged pair
+omarchy_indexing_ops_tests exit 0: [doctest] test cases:    71 |    71 passed | 0 failed | 0 skipped
+omarchy_reduce_ops_tests exit 0: [doctest] test cases:     42 |     42 passed | 0 failed | 0 skipped
+omarchy_shape_ops_tests exit 0: [doctest] test cases:   27 |   27 passed | 0 failed | 0 skipped
+omarchy_linalg_ops_tests exit 0: [doctest] test cases:     31 |     31 passed | 0 failed | 0 skipped
+omarchy_copy_offset_tests exit 0: [doctest] test cases:     33 |     33 passed | 0 failed | 0 skipped
+omarchy_distributed_tests exit 0: [doctest] test cases: 12 | 12 passed | 0 failed | 0 skipped
+omarchy_compiled_tape_tests exit 1: [doctest] test cases:    15 |    14 passed | 1 failed | 0 skipped
+  FAILED: compiled-tape debug switches stay inert by default and correct when set
+omarchy_fft_ops_tests exit 0: [doctest] test cases:   19 |   19 passed | 0 failed | 0 skipped
+omarchy_fft_general_tests exit 0: [doctest] test cases:   14 |   14 passed | 0 failed | 0 skipped
+omarchy_eig_ops_tests exit 0: [doctest] test cases:   9 |   9 passed | 0 failed | 0 skipped
+omarchy_take_fill_tests exit 0: [doctest] test cases:    9 |    9 passed | 0 failed | 0 skipped
+omarchy_conv_tests exit 0: [doctest] test cases:   19 |   19 passed | 0 failed | 0 skipped
+omarchy_complex_ops_tests exit 0: [doctest] test cases:   34 |   34 passed | 0 failed | 0 skipped
+omarchy_select_layout_tests exit 0: [doctest] test cases:   15 |   15 passed | 0 failed | 0 skipped
+omarchy_fast_regression_tests exit 1: [doctest] test cases:  12 |  11 passed | 1 failed | 0 skipped
+  FAILED: FastAddRmsNormBF16Sg is bit-identical to the composed bf16 Add+RMSNorm pair
+omarchy_scatter_determinism_tests exit 0: [doctest] test cases:  21 |  21 passed | 0 failed | 0 skipped
+omarchy_eq_math_tests exit 0: [doctest] test cases:   7 |   7 passed | 0 failed | 0 skipped
+omarchy_fused_chain_tests exit 1: [doctest] test cases:      114 |      103 passed | 11 failed | 0 skipped
+  FAILED: FastRmsNormSg and FastAddRmsNormSg write all lanes bit-exact under buffer reuse
+  FAILED: broadcast identity is reclassified per eval shape
+  FAILED: identity broadcast as tape output resolves through the alias
+  FAILED: nonidentity broadcast keeps the per-node fallback (shapeless)
+  FAILED: rope norm fold leaves a caller-held norm view readable
+  FAILED: rope norm pair covers unequal heads and the kv window
+  FAILED: sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact
+  FAILED: sdpa online rope default: G13G is off
+  FAILED: sdpa online rope g13c blocked softmax: b2 (<1024) and b4 (>=1024) match baseline
+  FAILED: sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+  FAILED: sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route
+  FAILED: sdpa outgate and online-rope hd256: bit-exact output and k_cache
+  FAILED: square row-broadcast leaf fuses and matches eager
+  FAILED: token-multi q4 gemv group is per-row bit-identical to the single-row route
+omarchy_error_contract_tests exit 0: [doctest] test cases:  3 |  3 passed | 0 failed | 0 skipped
+omarchy_ane_bundle_tests exit 0: [doctest] test cases:   56 |   56 passed | 0 failed | 0 skipped
+  FAILED: OMARCHY_ANE_SEAL_VERIFY forces the sealed snapshot
+  FAILED: root-owned read-only chain takes the source-fd fast path
+== capability simulation matrix
+sim m1-honeykrisp-fork exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim m1-stock-no-coopmat exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim subgroup-size-64 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim small-shared-memory exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim smem-pair-unmet exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim no-cooperative-matrix exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim workgroup-256 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim workgroup-128 exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim m1-g13-legacy exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim m6-g18g exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: capability report is stamped with the active profile
+sim m3-g15g exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim m3-pro-g15s exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m3-max-g15c exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim nvidia-c16-coopmat exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: bf16 q4 g64 prefill routes per the profile
+sim rdna4-radv-coopmat16 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim min-storage-buffer-range exit 1: [doctest] test cases:   25 |   24 passed | 1 failed | 0 skipped
+  FAILED: capability report is stamped with the active profile
+sim radv-rdna-subgroup64-pin32 exit 0: [doctest] test cases:   25 |   25 passed | 0 failed | 0 skipped
+sim m5-g17c exit 1: [doctest] test cases:  25 |  21 passed | 4 failed | 0 skipped
+  FAILED: bf16 q4 g64 prefill routes per the profile
+  FAILED: cmat16 dense matmul routes per the profile
+  FAILED: f16 q4 g64 prefill routes per the profile
+  FAILED: split-p2 dynamic fold matches the composed route per profile
+sim no-16bit-storage exit 1: [doctest] test cases:  25 |  23 passed | 2 failed | 0 skipped
+  FAILED: apple norm width 2560 selection and fused-vs-composed bits
+  FAILED: apple norm width 4096 selection and fused-vs-composed bits
+sim no-shader-int16 exit 1: [doctest] test cases:   25 |   21 passed | 4 failed | 0 skipped
+  FAILED: affine q2/q3 word-decode gemv names its kernel under the subgroup gate
+  FAILED: apple norm width 2560 selection and fused-vs-composed bits
+  FAILED: apple norm width 4096 selection and fused-vs-composed bits
+  FAILED: capability report is stamped with the active profile
+== done main fail=0

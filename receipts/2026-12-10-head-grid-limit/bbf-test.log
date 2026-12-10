@@ -1,0 +1,8 @@
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d
+bb-main build 3af3f7ffb3c0ec82f9b4f88156fb7f650491c837 660282a80286ab9a
+  values: CHECK_EQ( 0.0253601, 0.0253448 )   logged: mismatch at 487 
+  values: CHECK_EQ( -0.613281, -0.612793 )   logged: mismatch at 366 
+  values: CHECK_EQ( 0.17334, 0.173462 )   logged: mismatch at 71 
+bb-main: 17 passed, 3 failed of 20
+bb-eg3 build fd21a3a083e7f57a9158c9972fd3524f411acb35 4dbc1b25453f89f3
+bb-eg3: 20 passed, 0 failed of 20

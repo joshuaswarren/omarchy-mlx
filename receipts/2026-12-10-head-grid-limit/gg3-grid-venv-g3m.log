@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<build>/rb-gg3/tree/tests/test_greedy_word_grid_limit.py", line 88, in <module>
+    test_head_past_x_grid_limit_keeps_every_row()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "<build>/rb-gg3/tree/tests/test_greedy_word_grid_limit.py", line 80, in test_head_past_x_grid_limit_keeps_every_row
+    assert out["tail_err"] < 0.02, f"QuantizedMatmul dropped or changed rows past 524280: {out}"
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: QuantizedMatmul dropped or changed rows past 524280: {'token': 57186, 'stats': [600000, 0, 1109000192], 'qmm_argmax': 57186, 'tail_err': 0.9989594172736732, 'rows_tail_err': 0.9989594172736732}

@@ -1,0 +1,42 @@
+
+
+9fb827fd4268d52d8366a6c5621f7ee6392fc01791a1da66cde7ac5a88ce06f8  gg_fits_probe.py
+a8e433ed6d176d012be2fdbd8689fa10f2808b7c62c4f4c1e8c2dc7be3a349dc  <build>/rb-gg3/tree/tests/test_greedy_word_grid_limit.py
+c55160cfb26e1f0350be84117f4a106a1e2078962547c36fc735e44ee8d86027  <build>/rb-gg3/tree/tests/test_greedy_fused_identity.py
+93adaf0cd70991ea66e8c8bd10e27a5fe0fb60624f5e77d76275791bb4e34426  rb-eg1/wheels/mlx-0.32.4.dev202612101104+3af3f7f-py3-none-any.whl
+6ab6e9ef58391eb313d1e42a32c81cb72ded18e71b12c6e0d5e57f6f1f807d6a  rb-eg1/wheels/mlx_omarchy-0.32.4.dev202612101104+3af3f7f-cp314-cp314-linux_aarch64.whl
+2cbe4e2c70f4095eaada623a62aee2a0918920e6cbb124979cb403dc9b88237e  rb-gg3/wheels/mlx-0.32.4.dev202612101122+2cae65f-py3-none-any.whl
+42dafbeb1921629ed8e6ee411118bef4a27fee5cc3bc797a4537571828058973  rb-gg3/wheels/mlx_omarchy-0.32.4.dev202612101122+2cae65f-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+venv-g3m: "verified":"match","dist_version":"0.32.4.dev202612101104+3af3f7f",
+venv-g3f: "verified":"match","dist_version":"0.32.4.dev202612101122+2cae65f",
+cc1plus processes: 0
+== test_greedy_word_grid_limit.py
+venv-g3m exit 1: AssertionError: QuantizedMatmul dropped or changed rows past 524280: {'token': 57186, 'stats': [600000, 0, 1109000192], 'qmm_argmax': 57186, 'tail_err': 0.9989594172736732, 'rows_tail_err': 0.9989594172736732} 
+venv-g3f exit 0: PASS test_head_past_x_grid_limit_keeps_every_row 
+== gg_fits_probe.py
+PASS {"n": 32768, "k": 2560, "token": 24866, "stats": [32768, 0, 1101856768], "ref": 24866}
+PASS {"n": 151936, "k": 2560, "token": 120221, "stats": [151936, 0, 1114767360], "ref": 120221}
+venv-g3m exit 0
+PASS {"n": 32768, "k": 2560, "token": 24866, "stats": [32768, 0, 1101856768], "ref": 24866}
+PASS {"n": 151936, "k": 2560, "token": 120221, "stats": [151936, 0, 1114767360], "ref": 120221}
+venv-g3f exit 0
+== test_greedy_fused_identity.py under venv-g3f
+PASS test_route_engages
+PASS test_stats_identical_across_flags
+PASS test_ties_keep_first_index_across_flags_and_composed
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+PASS <lambda>
+fused identity exit 0
+== reopen
+reopen Device(gpu, 0) 4.0
+reopen exit 0
+== done load 4.01 3.55 3.26
