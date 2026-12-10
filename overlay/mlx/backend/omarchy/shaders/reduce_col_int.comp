@@ -1,0 +1,217 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Coalesced 2-D tiled and chunked column reduction for leading-axis and
+// batched middle-axis int32, uint32, and bool reductions:
+//   input shape [B, R, C] (with B >= 1, contiguous innermost C stride == 1,
+//   arbitrary non-negative row_stride and batch_stride)
+//   output shape [B, C]
+//
+// Workgroup geometry: (32, 8, 1) = 256 threads.
+//   gl_LocalInvocationID.x (0..31) selects consecutive columns within a
+//   32-column tile so adjacent lanes issue 100% coalesced cache-line loads.
+//   gl_LocalInvocationID.y (0..7) strides down the row chunk and reduces in
+//   shared memory.
+//
+// Dispatch grid: (ceil(C / 32), chunks, B).
+//   - flags bit 1 set (single pass or Phase-1 combine): writes final output
+//     to binding 2 (`output_data`).
+//   - flags bit 1 clear (Phase-0 chunk pass): writes per-chunk partials to
+//     binding 1 (`scratch_data`) in row-major layout [B, chunks, C], which
+//     Phase-1 then reduces with this exact same shader and chunks = 1.
+//
+// Push constants (fixed omarchy::ComputeParams layout):
+//   operation      ReduceOperation (0 Sum, 1 Prod, 2 Min, 3 Max, 4 Any, 5 All)
+//   lhs_size       B (outer batch count)
+//   rhs_size       C (contiguous column count)
+//   reduce_size    R (rows to reduce)
+//   output_size    row_stride (element stride between consecutive rows)
+//   lhs_offset     input element offset
+//   rhs_offset     batch_stride (element stride between batches)
+//   output_offset  output element offset (must be 4-aligned for BOOL_OUT)
+//   matrix_n       chunks (gl_NumWorkGroups.y)
+//   flags          bit 1 set -> write final output; clear -> write scratch
+
+#version 460
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+#if defined(BOOL_OUT)
+#define ACC_TYPE uint
+#define SCRATCH_TYPE uint
+#define OUTPUT_TYPE uint
+#elif defined(USE_U32)
+#define ACC_TYPE uint
+#define SCRATCH_TYPE uint
+#define OUTPUT_TYPE uint
+#define MIN_SENTINEL 0u
+#define MAX_SENTINEL 0xffffffffu
+#else
+#define ACC_TYPE int
+#define SCRATCH_TYPE int
+#define OUTPUT_TYPE int
+#define MIN_SENTINEL (-2147483647 - 1)
+#define MAX_SENTINEL 2147483647
+#endif
+
+#if defined(USE_BOOL_INPUT)
+#define INPUT_TYPE uint
+#elif defined(USE_U32) || defined(BOOL_OUT)
+#define INPUT_TYPE uint
+#else
+#define INPUT_TYPE int
+#endif
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  INPUT_TYPE values[];
+} input_data;
+
+layout(set = 0, binding = 1, std430) writeonly buffer Scratch {
+  SCRATCH_TYPE values[];
+} scratch_data;
+
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  OUTPUT_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+ACC_TYPE load_elem(uint index) {
+#if defined(USE_BOOL_INPUT)
+  uint word = input_data.values[index >> 2u];
+  uint byte_val = (word >> ((index & 3u) * 8u)) & 0xffu;
+#if defined(BOOL_OUT)
+  return byte_val != 0u ? 1u : 0u;
+#else
+  return byte_val != 0u ? 1 : 0;
+#endif
+#elif defined(BOOL_OUT)
+  return input_data.values[index] != 0u ? 1u : 0u;
+#else
+  return input_data.values[index];
+#endif
+}
+
+ACC_TYPE op_identity(uint op) {
+#if defined(BOOL_OUT)
+  return op == 4u ? 0u : 1u;
+#else
+  if (op == 0u) {
+    return ACC_TYPE(0);
+  }
+  if (op == 1u) {
+    return ACC_TYPE(1);
+  }
+  if (op == 2u) {
+    return MAX_SENTINEL;
+  }
+  return MIN_SENTINEL;
+#endif
+}
+
+ACC_TYPE op_combine(uint op, ACC_TYPE a, ACC_TYPE b) {
+#if defined(BOOL_OUT)
+  return op == 4u ? (a | b) : (a & b);
+#else
+  if (op == 0u) {
+    return a + b;
+  }
+  if (op == 1u) {
+    return a * b;
+  }
+  if (op == 2u) {
+    return min(a, b);
+  }
+  return max(a, b);
+#endif
+}
+
+shared ACC_TYPE s_tile[8][32];
+
+void main() {
+  const uint lx = gl_LocalInvocationID.x;
+  const uint ly = gl_LocalInvocationID.y;
+  const uint tile_col = gl_WorkGroupID.x * 32u;
+  const uint col = tile_col + lx;
+  const uint chunk_id = gl_WorkGroupID.y;
+  const uint b = gl_WorkGroupID.z;
+
+  const uint op = params.operation;
+  const uint C = params.rhs_size;
+  const uint R = params.reduce_size;
+  const uint row_stride = params.output_size;
+  const uint batch_stride = params.rhs_offset;
+  const uint chunks = params.matrix_n;
+  const bool write_final = (params.flags & 2u) != 0u;
+
+  ACC_TYPE acc = op_identity(op);
+  if (col < C) {
+    uint chunk_rows = (R + chunks - 1u) / chunks;
+    uint r_begin = chunk_id * chunk_rows;
+    uint r_end = min(r_begin + chunk_rows, R);
+    uint base = params.lhs_offset + b * batch_stride + col;
+    for (uint r = r_begin + ly; r < r_end; r += 8u) {
+      acc = op_combine(op, acc, load_elem(base + r * row_stride));
+    }
+  }
+
+  s_tile[ly][lx] = acc;
+  barrier();
+
+  if (ly < 4u) {
+    s_tile[ly][lx] = op_combine(op, s_tile[ly][lx], s_tile[ly + 4u][lx]);
+  }
+  barrier();
+  if (ly < 2u) {
+    s_tile[ly][lx] = op_combine(op, s_tile[ly][lx], s_tile[ly + 2u][lx]);
+  }
+  barrier();
+
+  ACC_TYPE res = op_combine(op, s_tile[0][lx], s_tile[1][lx]);
+
+#if defined(BOOL_OUT)
+  if (write_final) {
+    if (ly == 0u) {
+      s_tile[0][lx] = col < C ? res : 0u;
+    }
+    barrier();
+    if (ly == 0u && (lx & 3u) == 0u && (tile_col + lx) < C) {
+      uint b0 = s_tile[0][lx];
+      uint b1 = (tile_col + lx + 1u) < C ? s_tile[0][lx + 1u] : 0u;
+      uint b2 = (tile_col + lx + 2u) < C ? s_tile[0][lx + 2u] : 0u;
+      uint b3 = (tile_col + lx + 3u) < C ? s_tile[0][lx + 3u] : 0u;
+      uint packed = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+      uint out_elem = params.output_offset + b * C + tile_col + lx;
+      output_data.values[out_elem >> 2u] = packed;
+    }
+  } else {
+    if (ly == 0u && col < C) {
+      scratch_data.values[(b * chunks + chunk_id) * C + col] = res;
+    }
+  }
+#else
+  if (ly == 0u && col < C) {
+    if (write_final) {
+      output_data.values[params.output_offset + b * C + col] = res;
+    } else {
+      scratch_data.values[(b * chunks + chunk_id) * C + col] = res;
+    }
+  }
+#endif
+}

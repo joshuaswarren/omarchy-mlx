@@ -1139,6 +1139,11 @@
 #include "reduce_row_extreme_bf16.h"
 #include "reduce_row_extreme_f16.h"
 #include "reduce_row_extreme_f32.h"
+#include "reduce_col_i32.h"
+#include "reduce_col_u32.h"
+#include "reduce_col_bool_sum.h"
+#include "reduce_col_anyall_bool.h"
+#include "reduce_col_anyall_u32.h"
 #include "reduce_row_chunk_f32.h"
 #include "reduce_row_chunk_f16.h"
 #include "reduce_row_chunk_bf16.h"
@@ -5211,6 +5216,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {reduce_row_extreme_f16, reduce_row_extreme_f16_size};
     case ComputeKernel::ReduceRowExtremeBF16:
       return {reduce_row_extreme_bf16, reduce_row_extreme_bf16_size};
+    case ComputeKernel::ReduceColI32:
+      return {reduce_col_i32, reduce_col_i32_size};
+    case ComputeKernel::ReduceColU32:
+      return {reduce_col_u32, reduce_col_u32_size};
+    case ComputeKernel::ReduceColBoolSum:
+      return {reduce_col_bool_sum, reduce_col_bool_sum_size};
+    case ComputeKernel::ReduceColAnyAllBool:
+      return {reduce_col_anyall_bool, reduce_col_anyall_bool_size};
+    case ComputeKernel::ReduceColAnyAllU32:
+      return {reduce_col_anyall_u32, reduce_col_anyall_u32_size};
     case ComputeKernel::ReduceRowF32:
       return {reduce_row_f32, reduce_row_f32_size};
     case ComputeKernel::ReduceRowF16:
