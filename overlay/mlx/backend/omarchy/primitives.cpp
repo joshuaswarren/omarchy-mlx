@@ -15022,16 +15022,25 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           const bool lm_r2s16_want = omarchy::qmm_lm_r2s16_midsb_want(
               caps.device_name, omarchy::env_str("MLX_OMARCHY_LM_R2S16"),
               lm_r2s32_env, lm_r2s32_admitted);
+          // The builds above map each workgroup to fixed columns, so a head
+          // that needs more than kMaxComputeGroupCountX of them would leave
+          // its last rows unwritten: it takes the R2S16 pick only when that
+          // fits, else R2S32W2's 64 columns per workgroup whenever the build
+          // is admitted, whatever the A/B knobs.
+          const bool past_grid = qmm_groups > omarchy::kMaxComputeGroupCountX;
           if (lm_r2s16_want && (params.matrix_k % 512u == 0u) &&
               (params.matrix_n % 8u == 0u) && sg32 &&
+              (params.matrix_n + 31u) / 32u <= omarchy::kMaxComputeGroupCountX &&
               omarchy::qmm_lm_wg_fits(
                   512u, caps.max_compute_work_group_invocations,
                   caps.max_compute_work_group_size[0])) {
             vec_kernel = omarchy::ComputeKernel::
                 QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
             qmm_groups = (params.matrix_n + 31u) / 32u;
-          } else if (!lm_r2s16_want && lm_r2s32_admitted &&
-                     omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env)) {
+          } else if (lm_r2s32_admitted &&
+                     (past_grid ||
+                      (!lm_r2s16_want &&
+                       omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env)))) {
             const bool lm_fo = (params.matrix_k % 512u == 0u) &&
                 (params.matrix_n % 8u == 0u) &&
                 omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
@@ -15052,11 +15061,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         }
       }
     }
+    // Every vec build maps each workgroup to fixed columns. A head that no
+    // admitted build covers within the X limit is refused, not truncated.
+    if (qmm_groups > omarchy::kMaxComputeGroupCountX) {
+      omarchy::unsupported(
+          tag + " one-row matvec past 65535 workgroups (no admitted wide build)",
+          out);
+    }
     encoder.dispatch_compute(
         vec_kernel,
         bindings,
         params,
-        std::min(qmm_groups, omarchy::kMaxComputeGroupCountX),
+        qmm_groups,
         1u,
         1u);
     return;
@@ -15500,13 +15516,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // need a 16-byte-aligned row base, so the base sits on an 8-element
   // boundary and K is a multiple of 8 (the single-row kernel shares the K
   // rule through words_per_row; the base rule is new because rows stride by
-  // K here). Unaligned views fall through to the tile path.
+  // K here). Unaligned views fall through to the tile path, and so does a
+  // head past 65535 eight-column workgroups, whose last rows this
+  // column-mapped kernel would leave unwritten.
   if (!nax_verify_candidate && !qmm_mma_rows &&
       decode_path_override("MLX_OMARCHY_QMM_ROWS") != 0 && use_q4_word &&
       out.dtype() == bfloat16 && transpose_ && batch == 1u &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       params.matrix_m >= 2u && params.matrix_m <= 4u &&
-      (params.matrix_k % 8u) == 0u && (params.lhs_offset % 8u) == 0u) {
+      (params.matrix_k % 8u) == 0u && (params.lhs_offset % 8u) == 0u &&
+      n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
     const auto& caps_rows = encoder.device().capabilities();
     bool sg32_rows =
         (caps_rows.subgroup_size == 32u ||
@@ -15530,7 +15549,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16,
           bindings,
           rows_params,
-          std::min(n_groups_qmm_vec, omarchy::kMaxComputeGroupCountX),
+          n_groups_qmm_vec,
           1u,
           1u);
       return;
@@ -26647,12 +26666,15 @@ void GreedyQuantizedArgmax::eval_gpu(
       // The single-workgroup merge reads at most 256 logsumexp
       // partials, the same bound the chunked route serves.
       n <= 4096u * 256u;
-  if (!subgroup_ok && !word_ok) {
+  auto compose = [&] {
     auto result = fallback_(inputs);
     settle(result);
     encoder.synchronize("greedy_argmax_fallback");
     outputs.at(0).copy_shared_buffer(result.at(0));
     outputs.at(1).copy_shared_buffer(result.at(1));
+  };
+  if (!subgroup_ok && !word_ok) {
+    compose();
     return;
   }
   if (!subgroup_ok) {
@@ -26683,6 +26705,16 @@ void GreedyQuantizedArgmax::eval_gpu(
     const array& biases_d = ensure_dense(
         inputs.at(3), inputs.at(3).flags().row_contiguous, biases_temp,
         encoder, s);
+    // A logits GEMV grid past the X limit composes: QuantizedMatmul gives such
+    // a head R2S32W2's 64 columns per workgroup when that build is admitted.
+    const uint32_t rhs_offset =
+        checked_item_offset(w_d, w_d.size(), tag, outputs.at(0));
+    const auto gemv = lm_head_gemv_pick(
+        encoder, subgroup_ready, n, k_dim, rhs_offset, x_d.size());
+    if (gemv.second > omarchy::kMaxComputeGroupCountX) {
+      compose();
+      return;
+    }
     array& token = outputs.at(0);
     array& stats = outputs.at(1);
     token.set_data(allocate_omarchy(token.nbytes()));
@@ -26709,7 +26741,7 @@ void GreedyQuantizedArgmax::eval_gpu(
     params.matrix_k = static_cast<uint32_t>(x.shape(-1));
     params.output_size = cand_cap;
     params.lhs_offset = checked_item_offset(x_d, x_d.size(), tag, token);
-    params.rhs_offset = checked_item_offset(w_d, w_d.size(), tag, token);
+    params.rhs_offset = rhs_offset;
     params.aux_offset =
         checked_item_offset(scales_d, scales_d.size(), tag, token);
     params.aux_size =
@@ -26732,11 +26764,7 @@ void GreedyQuantizedArgmax::eval_gpu(
     // QuantizedMatmul picks for this contract, so the logits row is bit- and
     // speed-identical; only the binding's output moves to the scratch.
     dispatch_lm_head_gemv(
-        encoder,
-        lm_head_gemv_pick(
-            encoder, subgroup_ready, n, params.matrix_k, params.rhs_offset,
-            x_d.size()),
-        x_d, w_d, scales_d, biases_d, logits, n,
+        encoder, gemv, x_d, w_d, scales_d, biases_d, logits, n,
         params.matrix_k, params.lhs_offset, params.rhs_offset,
         params.aux_offset, params.aux_size);
     params.operation = 1u;
