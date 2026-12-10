@@ -26,7 +26,9 @@ the 16-inch with `t2-venv.sh` and `venv1.sh`.
 
 The first copy of the change wheel on the 16-inch was cut short when that host went down, and `t2-venv.sh` refused it
 (`t2-venv.log`: "is invalid"). The wheel was copied again, its sha256 checked, and `venv1.sh` built that venv
-(`t2xh-venv.log`). The PR head adds only the measured numbers in a `device.h` comment and these receipts to f3208155.
+(`t2xh-venv.log`). The PR head is the change rebased on main a7479495: it adds and removes the same library and test
+lines as f3208155 adds to 9387401b (the new enum entry now follows main's newer entries in `compute.h`), plus the
+measured numbers in a `device.h` comment and these receipts.
 
 ## Results
 
