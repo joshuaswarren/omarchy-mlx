@@ -13,12 +13,12 @@ Drivers:
   (sha256: `8f383705e830d26471285e57187cbdcab39f17e6046f6334ec82b42b63700b7f`, installed in `/var/tmp/wFW-q8batch/venv-base`)
 - **ABBA Candidate (`7a5eac008`, pre-B60-cap full 144-case sweep)**:
   `mlx-omarchy 0.32.4.dev202612100322+7a5eac008` (installed in `/var/tmp/wFW-q8batch/venv-new`)
-- **Final Kernel Build (`1e2416afa`, with non-Apple `M <= 5` cap; shader/CMake/compute/primitives byte-identical to PR head)**:
+- **Recorded Runtime Parity Build (`1e2416afa`, with non-Apple `M <= 5` cap)**:
   `mlx_omarchy-0.32.4.dev202612100329+1e2416afa-cp314-cp314-linux_aarch64.whl`
   (sha256: `08d5165c9f2179ca157953ab25081256879988de701c3974ba8e973be5b9e10c`, installed in `/var/tmp/wFW-q8batch/venv-new`)
+  Note: the live runtime trace below was recorded at `1e2416afa` (covering `r=2..8`/`1..8` on M1 Max, `r=2..5`/`1..5` on B60, `strided_m4`, `b=2..8`, `off`, and `sg64`). Subsequent commits on this PR added only the `strided_m5`/`strided_m6` boundary test harness expansion, hardware-identity `is_apple` check, subprocess timeout, and additive post-`#2067` enum/registration rebase; the Q4 g32/g128 FP16 shader (`qmm_vec_q4_group_batch.comp`) and dispatch logic in `primitives.cpp` are unchanged from `1e2416afa`.
 
-## Exact-Head Runtime Parity & Dispatch Trace (`1e2416afa`, `verified=match`)
-
+## Recorded Runtime Parity & Dispatch Trace (`1e2416afa`, `verified=match`)
 ### Apple M1 Max (G13C C0)
 Command:
 ```bash

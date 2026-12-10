@@ -396,6 +396,7 @@ def run_runtime_parity(require_runtime: bool) -> int:
             capture_output=True,
             text=True,
             env=env,
+            timeout=120,
             check=False,
         )
         if res.returncode != 0:
