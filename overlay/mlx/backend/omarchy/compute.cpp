@@ -1401,6 +1401,7 @@
 #include "gather_mm_tile_coopmat16_bf16.h"
 #include "gated_delta_prefill_coopmat16_nax_bf16.h"
 #include "qmm_prefill_coopmat16_nax_bf16.h"
+#include "qmm_prefill_coopmat16_nax_m16_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16.h"
 #include "inkling_rel_attention_prefill_coopmat16_bf16.h"
@@ -1455,6 +1456,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch4Vec4Sg32F32:
     case ComputeKernel::InklingMoeRouterScoresBatch8Vec4Sg32F32:
+    case ComputeKernel::QmmPrefillCoopmat16NaxM16BF16:
       return 64u;
 
     // int8_matmul_coop_i8_v2.comp: 64 lanes, two 32-lane subgroups,
@@ -4174,6 +4176,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_coopmat16_nax_bf16,
           qmm_prefill_coopmat16_nax_bf16_size};
+    case ComputeKernel::QmmPrefillCoopmat16NaxM16BF16:
+      return {
+          qmm_prefill_coopmat16_nax_m16_bf16,
+          qmm_prefill_coopmat16_nax_m16_bf16_size};
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
       return {
           qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16,
@@ -4246,6 +4252,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::GatherMmTileCoopmat16BF16:
     case ComputeKernel::GatedDeltaPrefillCoopmat16NaxBF16:
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
+    case ComputeKernel::QmmPrefillCoopmat16NaxM16BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
