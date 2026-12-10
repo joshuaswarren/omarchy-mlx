@@ -481,71 +481,73 @@ t_end = time.perf_counter() + 0.35
 while time.perf_counter() < t_end:
     mx.eval(wa @ wb)
 
-E, TK, NL = 64, 6, 4
-ws_gu, ws_dn = [], []
-for _ in range(NL):
-    wf_gu = mx.array(rng.normal(0.0, 0.2, (E, 1536, 2304)).astype(np.float32)).astype(mx.bfloat16)
-    wq_gu, sc_gu = mx.quantize(wf_gu, group_size=32, bits=4, mode="mxfp4")
-    wf_dn = mx.array(rng.normal(0.0, 0.2, (E, 2304, 768)).astype(np.float32)).astype(mx.bfloat16)
-    wq_dn, sc_dn = mx.quantize(wf_dn, group_size=32, bits=4, mode="mxfp4")
-    mx.eval(wq_gu, sc_gu, wq_dn, sc_dn)
-    ws_gu.append((wq_gu, sc_gu))
-    ws_dn.append((wq_dn, sc_dn))
-
 res = {}
 
-def measure_multi(label, fn, iters=14):
-    for _ in range(3):
-        mx.eval(*fn())
-    ts = []
-    for _ in range(iters):
-        mx.eval(wa @ wb)
-        t0 = time.perf_counter()
-        mx.eval(*fn())
-        ts.append((time.perf_counter() - t0) * 1e6 / NL)
-    res[label] = round(float(np.median(ts)), 2)
+if mode != "marginal":
+    E, TK, NL = 64, 6, 4
+    ws_gu, ws_dn = [], []
+    for _ in range(NL):
+        wf_gu = mx.array(rng.normal(0.0, 0.2, (E, 1536, 2304)).astype(np.float32)).astype(mx.bfloat16)
+        wq_gu, sc_gu = mx.quantize(wf_gu, group_size=32, bits=4, mode="mxfp4")
+        wf_dn = mx.array(rng.normal(0.0, 0.2, (E, 2304, 768)).astype(np.float32)).astype(mx.bfloat16)
+        wq_dn, sc_dn = mx.quantize(wf_dn, group_size=32, bits=4, mode="mxfp4")
+        mx.eval(wq_gu, sc_gu, wq_dn, sc_dn)
+        ws_gu.append((wq_gu, sc_gu))
+        ws_dn.append((wq_dn, sc_dn))
 
-for L in (3, 4, 5, 6, 8):
-    xg = [mx.array(rng.normal(0.0, 0.5, (L, 1, 2304)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
-    xd = [mx.array(rng.normal(0.0, 0.5, (L * TK, 1, 768)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
-    lhsg = mx.array(np.repeat(np.arange(L, dtype=np.uint32), TK))
-    lhsd = mx.arange(L * TK, dtype=mx.uint32)
-    rhss = [mx.array(np.concatenate([rng.choice(12, TK, replace=False).astype(np.uint32) for _ in range(L)])) for _ in range(NL)]
-    mx.eval(*xg, *xd, lhsg, lhsd, *rhss)
+    def measure_multi(label, fn, iters=14):
+        for _ in range(3):
+            mx.eval(*fn())
+        ts = []
+        for _ in range(iters):
+            mx.eval(wa @ wb)
+            t0 = time.perf_counter()
+            mx.eval(*fn())
+            ts.append((time.perf_counter() - t0) * 1e6 / NL)
+        res[label] = round(float(np.median(ts)), 2)
 
-    measure_multi(
-        f"g4_L{L}_gu_swiglu",
-        lambda xg=xg, lhsg=lhsg, rhss=rhss: [
-            mx.fast.inkling_swiglu_interleaved(
+    for L in (3, 4, 5, 6, 8):
+        xg = [mx.array(rng.normal(0.0, 0.5, (L, 1, 2304)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
+        xd = [mx.array(rng.normal(0.0, 0.5, (L * TK, 1, 768)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
+        lhsg = mx.array(np.repeat(np.arange(L, dtype=np.uint32), TK))
+        lhsd = mx.arange(L * TK, dtype=mx.uint32)
+        rhss = [mx.array(np.concatenate([rng.choice(12, TK, replace=False).astype(np.uint32) for _ in range(L)])) for _ in range(NL)]
+        mx.eval(*xg, *xd, lhsg, lhsd, *rhss)
+
+        measure_multi(
+            f"g4_L{L}_gu_swiglu",
+            lambda xg=xg, lhsg=lhsg, rhss=rhss: [
+                mx.fast.inkling_swiglu_interleaved(
+                    mx.gather_qmm(xg[i], ws_gu[i][0], ws_gu[i][1], None,
+                                  lhs_indices=lhsg, rhs_indices=rhss[i],
+                                  transpose=True, group_size=32, bits=4, mode="mxfp4"),
+                    7.0, 7.0,
+                )
+                for i in range(NL)
+            ],
+        )
+        measure_multi(
+            f"g4_L{L}_gu_plain",
+            lambda xg=xg, lhsg=lhsg, rhss=rhss: [
                 mx.gather_qmm(xg[i], ws_gu[i][0], ws_gu[i][1], None,
                               lhs_indices=lhsg, rhs_indices=rhss[i],
-                              transpose=True, group_size=32, bits=4, mode="mxfp4"),
-                7.0, 7.0,
-            )
-            for i in range(NL)
-        ],
-    )
-    measure_multi(
-        f"g4_L{L}_gu_plain",
-        lambda xg=xg, lhsg=lhsg, rhss=rhss: [
-            mx.gather_qmm(xg[i], ws_gu[i][0], ws_gu[i][1], None,
-                          lhs_indices=lhsg, rhs_indices=rhss[i],
-                          transpose=True, group_size=32, bits=4, mode="mxfp4")
-            for i in range(NL)
-        ],
-    )
-    measure_multi(
-        f"g4_L{L}_dn_plain",
-        lambda xd=xd, lhsd=lhsd, rhss=rhss: [
-            mx.gather_qmm(xd[i], ws_dn[i][0], ws_dn[i][1], None,
-                          lhs_indices=lhsd, rhs_indices=rhss[i],
-                          transpose=True, group_size=32, bits=4, mode="mxfp4")
-            for i in range(NL)
-        ],
-    )
+                              transpose=True, group_size=32, bits=4, mode="mxfp4")
+                for i in range(NL)
+            ],
+        )
+        measure_multi(
+            f"g4_L{L}_dn_plain",
+            lambda xd=xd, lhsd=lhsd, rhss=rhss: [
+                mx.gather_qmm(xd[i], ws_dn[i][0], ws_dn[i][1], None,
+                              lhs_indices=lhsd, rhs_indices=rhss[i],
+                              transpose=True, group_size=32, bits=4, mode="mxfp4")
+                for i in range(NL)
+            ],
+        )
 
-if mode == "stock":
+if mode in ("stock", "marginal"):
     rng2 = np.random.default_rng(99)
+    iters_g = 24 if mode == "marginal" else 16
     for (tag, EG, N, K, I) in [
         ("I18_K2304_N1536", 64, 1536, 2304, 18),
         ("I32_K2048_N768",  64, 768,  2048, 32),
@@ -566,13 +568,12 @@ if mode == "stock":
         for _ in range(3):
             mx.eval(run_one())
         ts = []
-        for _ in range(16):
+        for _ in range(iters_g):
             mx.eval(wa @ wb)
             t0 = time.perf_counter()
             mx.eval(run_one())
             ts.append((time.perf_counter() - t0) * 1e6)
         res[tag] = round(float(np.median(ts)), 2)
-
 print("BENCH:" + json.dumps(res), flush=True)
 """
 
@@ -669,7 +670,7 @@ def run_benchmark(expected_rev: str, mode: str) -> None:
         if summary:
             print("VULKAN: " + " | ".join(summary[:4]), flush=True)
 
-    if mode == "stock":
+    if mode in ("stock", "marginal"):
         # Stock route comparison on G13C: kill-switch (LANES unset, R2=0 -> W2Group4)
         # vs stock default (LANES unset, R2 unset -> L8S8R2).
         off_lanes, off_r2, off_exp = None, "0", [g4_p1, g4_w2]
@@ -689,7 +690,11 @@ def run_benchmark(expected_rev: str, mode: str) -> None:
     print(f"PROVENANCE={prov_on}", flush=True)
     print(f"PREFLIGHT_OK (mode={mode}): off={tr_off} on={tr_on}", flush=True)
 
-    seq = ["off", "on", "on", "off", "off", "on", "on", "off"]
+    seq = (
+        ["off", "on", "on", "off", "off", "on", "on", "off", "off", "on", "on", "off"]
+        if mode == "marginal"
+        else ["off", "on", "on", "off", "off", "on", "on", "off"]
+    )
     off_samples: dict[str, list[float]] = {}
     on_samples: dict[str, list[float]] = {}
     for arm in seq:
@@ -717,7 +722,7 @@ def run_benchmark(expected_rev: str, mode: str) -> None:
 
     print(
         f"{'Case':<18} {off_hdr:>10} {on_hdr:>11} {'Delta(us)':>10} {'Speedup':>9} "
-        f"{'48x_ms':>8}  Raw off / on legs (us)",
+        f"{'48x_ms':>8} {'Pairs':>6}  Raw off / on legs (us)",
         flush=True,
     )
     wins = 0
@@ -727,12 +732,15 @@ def run_benchmark(expected_rev: str, mode: str) -> None:
         sp = om / nm
         if sp > 1.0:
             wins += 1
+        pw = sum(1 for a, b in zip(off_samples[k], on_samples[k]) if b < a)
+        npairs = len(on_samples[k])
         print(
             f"{k:<18} {om:>10.1f} {nm:>11.1f} {om - nm:>+10.1f} {sp:>8.3f}x "
-            f"{(om - nm) * 48.0 / 1000.0:>+8.2f}  {off_samples[k]} / {on_samples[k]}",
+            f"{(om - nm) * 48.0 / 1000.0:>+8.2f} {pw:>2}/{npairs:<3}  "
+            f"{off_samples[k]} / {on_samples[k]}",
             flush=True,
         )
-    print(f"WINS: {wins}/{len(on_samples)}", flush=True)
+    print(f"MEDIAN_WINS: {wins}/{len(on_samples)}", flush=True)
     run_reopen_check()
 
 
@@ -740,7 +748,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-runtime", action="store_true")
     ap.add_argument("--bench", action="store_true")
-    ap.add_argument("--mode", choices=("stock", "r1"), default="stock")
+    ap.add_argument("--mode", choices=("stock", "r1", "marginal"), default="stock")
     ap.add_argument("--expected-rev", default=None)
     args, rest = ap.parse_known_args()
 
