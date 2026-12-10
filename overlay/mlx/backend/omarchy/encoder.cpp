@@ -2491,27 +2491,19 @@ void CommandEncoder::capture_output_offset_patch(
   }
   patch.base_items = base;
   // The strided copy may divide output_offset by the u128 element
-  // grouping; recover the divisor from the recorded param so a replay
-  // writes the value the captured kernel expects.
-  const uint64_t recorded = node.params.output_offset;
-  if (recorded == captured_items_offset) {
-    patch.divisor = 1;
-  } else if (
-      recorded != 0 && captured_items_offset % recorded == 0 &&
-      captured_items_offset / recorded ==
-          static_cast<uint64_t>(16 / itemsize) &&
-      node.profile_kernel == ComputeKernel::CopyGeneralU128) {
-    patch.divisor = static_cast<uint32_t>(16 / itemsize);
-  } else if (
-      recorded == 0 && captured_items_offset == 0 &&
-      node.profile_kernel == ComputeKernel::CopyGeneralU128) {
-    patch.divisor = static_cast<uint32_t>(16 / itemsize);
-  } else if (recorded == 0 && captured_items_offset == 0) {
-    patch.divisor = 1;
-  } else {
+  // grouping; derive the divisor from the captured kernel first so a
+  // capture at offset zero still selects u128 units.
+  const uint64_t kernel_div =
+      node.profile_kernel == ComputeKernel::CopyGeneralU128 &&
+              itemsize > 0 && itemsize <= 16
+          ? static_cast<uint64_t>(16 / itemsize)
+          : 1;
+  if (captured_items_offset % kernel_div != 0 ||
+      node.params.output_offset != captured_items_offset / kernel_div) {
     capture_->dirty = true;
     return;
   }
+  patch.divisor = static_cast<uint32_t>(kernel_div);
   // Every future offset must stay divisor-aligned: require each stride
   // term divisible, since base was captured aligned.
   for (const auto& d : patch.dims) {

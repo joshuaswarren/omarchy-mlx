@@ -14935,6 +14935,10 @@ struct Entry {
   // nodes refresh it in place.
   std::vector<int> out_src;
   std::vector<array> held_outputs;
+  // Serializes one replay plus its output copies: two callers sharing an
+  // entry write the same held buffers, so a copy recorded after another
+  // call's replay would read that call's values back.
+  std::mutex replay_mu;
 };
 
 std::mutex g_mu;
@@ -15013,6 +15017,10 @@ std::vector<array> call(const void* fun, const std::vector<array>& inputs) {
     }
     std::fprintf(stderr, "\n");
   }
+  // Replay and its output copies are one operation per entry: an
+  // interleaved second replay would overwrite the shared write targets
+  // before this call's copies run.
+  std::lock_guard<std::mutex> replay_lk(entry->replay_mu);
   auto& encoder = get_command_encoder(entry->stream);
   encoder.replay(entry->cap, inputs);
   std::vector<array> outs;
@@ -15211,7 +15219,15 @@ void maybe_capture(
   encoder.commit("import_replay_capture");
   entry.cap = std::move(*cap);
   std::lock_guard<std::mutex> lk(g_mu);
-  g_entries.emplace(key, std::move(entry));
+  // Entry is immovable (replay_mu), so construct in place and move the
+  // captured recipe members over.
+  auto [it, inserted] = g_entries.try_emplace(key);
+  if (inserted) {
+    it->second.cap = std::move(entry.cap);
+    it->second.stream = entry.stream;
+    it->second.out_src = std::move(entry.out_src);
+    it->second.held_outputs = std::move(entry.held_outputs);
+  }
 }
 
 } // namespace import_replay
