@@ -26883,23 +26883,21 @@ void rope_trig_gate(
       // mlx_lm's rope passes every call) has final bytes: the sample
       // reads below are safe without a queue drain. Only an in-flight
       // or recycled-pointer freqs needs settle + synchronize before
-      // any host read. The unconditional drain cost one host join per
-      // decoder layer on recycled stores - every decode step, since
-      // each pass rebuilds freqs into the same recycled address.
+      // a host read - the same places that already paid it.
       const bool bytes_final = freqs->status() == array::Status::available &&
           !freqs->has_primitive();
-      if (!bytes_final) {
-        settle({*freqs});
-        omarchy::get_command_encoder(stream).synchronize(
-            "rope_freqs_host");
-        freqs->detach_event();
-      }
       bool found = false;
       if (store != nullptr) {
         std::lock_guard<std::mutex> g(bound_mu);
         auto it = bound_by_store.find(store);
         if (it != bound_by_store.end()) {
           bool live = it->second.owner.lock().get() == store;
+          if (!live && !bytes_final) {
+            settle({*freqs});
+            omarchy::get_command_encoder(stream).synchronize(
+                "rope_freqs_host");
+            freqs->detach_event();
+          }
           bool hit = it->second.view == values && it->second.n == n_freqs &&
               it->second.first == values[0] &&
               it->second.mid == values[n_freqs / 2] &&
@@ -26927,9 +26925,12 @@ void rope_trig_gate(
         }
       }
       if (!found) {
-        // bytes_final already proved the samples are final when the
-        // array has no in-flight producer; the shared settle +
-        // synchronize above covers every other case.
+        if (!bytes_final) {
+          settle({*freqs});
+          omarchy::get_command_encoder(stream).synchronize(
+              "rope_freqs_host");
+          freqs->detach_event();
+        }
         float smallest = std::abs(values[0]);
         for (size_t i = 0; i < n_freqs; ++i) {
           const float magnitude = std::abs(values[i]);
