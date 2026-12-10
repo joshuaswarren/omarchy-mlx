@@ -1,0 +1,249 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Exact-row low-register batch-shared affine 4-bit group-32 / group-128 bf16
+// decode GEMV for small batches (2 <= BATCH_ROWS <= 8):
+//   x:      (B, K) bf16   (binding 0, uvec4 packed, 16-byte aligned, K % 64 == 0)
+//   w:      (N, K/8) u32  (binding 1, uvec2 packed, 8-byte aligned, transposed)
+//   scales: (N, K/QGROUP) bf16 (binding 2)
+//   biases: (N, K/QGROUP) bf16 (binding 3)
+//   out:    (B, N) bf16   (binding 4)
+//
+// Streams each uvec2 weight pair (16 4-bit codes) + scale/bias ONCE per K-step
+// across all BATCH_ROWS token rows while processing one row's 16-element dot +
+// epilogue at a time (keeping only 2*BATCH_ROWS accumulators + 3 scalar temps
+// live so neither Apple AGX nor Intel Xe2 spills registers at B=5..8). Uses
+// 256 threads (8 subgroups x 32 lanes, 2 cols/subgroup = 16 cols/WG), exact
+// compile-time BATCH_ROWS, optional strided activation rows via
+// params.in_strides[0], and the exact Q4_QUAD_LOAD + Q4_NIB FMA chain of
+// QmmVecWordSubgroupBF16Q4G32 / QmmVecQ4WordSubgroupBF16G128 -> 0-ULP
+// bit-identical per row to M=1 decode.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef QGROUP
+#define QGROUP 32
+#endif
+#if QGROUP != 32 && QGROUP != 128
+#error "QGROUP must be 32 or 128"
+#endif
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+#if BATCH_ROWS < 2 || BATCH_ROWS > 8
+#error "BATCH_ROWS must be in 2..8"
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // bf16 element offset (multiple of 8)
+  uint rhs_offset;     // u32 word offset (even)
+  uint output_offset;  // bf16 element offset
+  uint aux_size;       // biases bf16 element offset
+  uint aux_offset;     // scales bf16 element offset
+  uint matrix_m;
+  uint matrix_n;       // N (multiple of 8)
+  uint matrix_k;       // K (multiple of 64 for G32, 128 for G128)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // shape[0] = B == BATCH_ROWS
+  uint in_strides[4];  // in_strides[0] = optional element row stride (0 = K)
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if (isnan(v)) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+
+#define Q4G_QUAD(LO, HI, P0, P1) { \
+  float x0 = uintBitsToFloat(((LO) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((LO) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((HI) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((HI) & 0xFFFF0000u); \
+  s_sum += ((x0 + x1) + x2) + x3; \
+  d0 += fma(x3, Q4_NIB(P0, 12u), fma(x2, Q4_NIB(P0, 8u), fma(x1, Q4_NIB(P0, 4u), x0 * Q4_NIB(P0, 0u)))); \
+  d1 += fma(x3, Q4_NIB(P1, 12u), fma(x2, Q4_NIB(P1, 8u), fma(x1, Q4_NIB(P1, 4u), x0 * Q4_NIB(P1, 0u)))); \
+}
+
+#define Q4G_ACCUM_ROW(B_IDX, ACC0, ACC1) { \
+  uint x_idx = xb0 + (B_IDX) * row_stride_v4 + xp; \
+  uvec4 xa = input_x.values[x_idx]; \
+  uvec4 xb = input_x.values[x_idx + 1u]; \
+  precise float d0 = 0.0; \
+  precise float d1 = 0.0; \
+  precise float s_sum = 0.0; \
+  Q4G_QUAD(xa.x, xa.y, wv0.x, wv1.x) \
+  Q4G_QUAD(xa.z, xa.w, wv0.x >> 16u, wv1.x >> 16u) \
+  Q4G_QUAD(xb.x, xb.y, wv0.y, wv1.y) \
+  Q4G_QUAD(xb.z, xb.w, wv0.y >> 16u, wv1.y >> 16u) \
+  precise float bt0 = s_sum * bias0; \
+  ACC0 += fma(scale0, d0, bt0); \
+  precise float bt1 = s_sum * bias1; \
+  ACC1 += fma(scale1, d1, bt1); \
+}
+
+#define Q4G_STORE_ROW(B_IDX, ACC0, ACC1) { \
+  float t0 = subgroupAdd(ACC0); \
+  float t1 = subgroupAdd(ACC1); \
+  if (lane == 0u) { \
+    uint out_row = params.output_offset + (B_IDX) * n + col; \
+    if (col < n) { \
+      output_data.values[out_row] = bf16_store(t0); \
+    } \
+    if (col + 1u < n) { \
+      output_data.values[out_row + 1u] = bf16_store(t1); \
+    } \
+  } \
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint n = params.matrix_n;
+  uint col = gl_WorkGroupID.x * 16u + sg * 2u;
+
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+#if BATCH_ROWS >= 3
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
+
+  if (col < n) {
+    uint row0 = col;
+    uint row1 = min(col + 1u, n - 1u);
+    uint pairs_per_row = params.matrix_k >> 4u;
+#if QGROUP == 32
+    uint groups_per_row = params.matrix_k >> 5u;
+#else
+    uint groups_per_row = params.matrix_k >> 7u;
+#endif
+    uint w_base_pair = params.rhs_offset >> 1u;
+    uint w0_base = w_base_pair + row0 * pairs_per_row;
+    uint w1_base = w_base_pair + row1 * pairs_per_row;
+    uint s0_base = params.aux_offset + row0 * groups_per_row;
+    uint s1_base = params.aux_offset + row1 * groups_per_row;
+    uint b0_base = params.aux_size + row0 * groups_per_row;
+    uint b1_base = params.aux_size + row1 * groups_per_row;
+
+    uint row_stride_v4 =
+        ((params.in_strides[0] != 0u) ? params.in_strides[0] : params.matrix_k) >> 3u;
+    uint xb0 = params.lhs_offset >> 3u;
+
+    for (uint p = lane; p < pairs_per_row; p += 32u) {
+      uvec2 wv0 = input_w.values[w0_base + p];
+      uvec2 wv1 = input_w.values[w1_base + p];
+#if QGROUP == 32
+      uint g = p >> 1u;
+#else
+      uint g = p >> 3u;
+#endif
+      float scale0 = bf16_load(scales.values[s0_base + g]);
+      float bias0 = bf16_load(biases.values[b0_base + g]);
+      float scale1 = bf16_load(scales.values[s1_base + g]);
+      float bias1 = bf16_load(biases.values[b1_base + g]);
+      uint xp = p << 1u;
+
+      Q4G_ACCUM_ROW(0u, a0_0, a0_1)
+      Q4G_ACCUM_ROW(1u, a1_0, a1_1)
+#if BATCH_ROWS >= 3
+      Q4G_ACCUM_ROW(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+      Q4G_ACCUM_ROW(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+      Q4G_ACCUM_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      Q4G_ACCUM_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      Q4G_ACCUM_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      Q4G_ACCUM_ROW(7u, a7_0, a7_1)
+#endif
+    }
+  }
+
+  Q4G_STORE_ROW(0u, a0_0, a0_1)
+  Q4G_STORE_ROW(1u, a1_0, a1_1)
+#if BATCH_ROWS >= 3
+  Q4G_STORE_ROW(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+  Q4G_STORE_ROW(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  Q4G_STORE_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  Q4G_STORE_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  Q4G_STORE_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  Q4G_STORE_ROW(7u, a7_0, a7_1)
+#endif
+}
