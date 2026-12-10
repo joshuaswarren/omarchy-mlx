@@ -200,3 +200,34 @@ def test_two_independent_imports_never_share_recipe(tmp_path):
         ra = fa2([x])
         mx.eval(ra)
     np.testing.assert_allclose(np.asarray(ra[0]), np.asarray(want_a))
+
+
+def test_one_call_imports_do_not_leak_tables(tmp_path):
+    """Entries hold the graph weakly — a released one-call import frees
+    its FunctionTable instead of pinning it in the cache (wB4 leak
+    finding)."""
+    import gc
+    import resource
+
+    def rss():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+    def fn(x, w):
+        return mx.matmul(x, w)
+
+    w = mx.array(np.ones((256, 256), dtype=np.float32))
+    x = mx.array(np.ones((4, 256), dtype=np.float32))
+    path = str(tmp_path / "g.mlxfn")
+    mx.export_function(path, fn, x, w)
+    for _ in range(3):  # warm the allocator
+        f = mx.import_function(path)
+        mx.eval(*f([x, w]))
+        del f
+        gc.collect()
+    base = rss()
+    for _ in range(64):  # one-call imports at distinct tables
+        f = mx.import_function(path)
+        mx.eval(*f([x, w]))
+        del f
+        gc.collect()
+    assert (rss() - base) < 8 * 1024, "one-call imports leaked tables"

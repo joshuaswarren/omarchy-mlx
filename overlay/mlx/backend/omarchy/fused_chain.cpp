@@ -14935,10 +14935,12 @@ struct Entry {
   // nodes refresh it in place.
   std::vector<int> out_src;
   std::vector<array> held_outputs;
-  // Retains the graph that owns |fun|: while the entry lives the table
-  // cannot be freed, so its Function* address is never recycled into a
-  // hit for a different graph (pointer-ABA).
-  std::shared_ptr<const void> owner;
+  // Binds the entry to the graph that owns |fun|: a live table keeps
+  // its Function* address unique, and a released table leaves an
+  // expired weak ref whose stale entry is evicted on next lookup — so
+  // a recycled address can never hit a recipe for the wrong graph
+  // (pointer-ABA) and one-call imports do not leak tables.
+  std::weak_ptr<const void> owner;
   // Serializes one replay plus its output copies: two callers sharing an
   // entry write the same held buffers, so a copy recorded after another
   // call's replay would read that call's values back.
@@ -14947,10 +14949,10 @@ struct Entry {
 
 std::mutex g_mu;
 std::unordered_map<uint64_t, Entry> g_entries;
-// Sightings per key with the graph pinned for the same ABA reason — a
-// retained table's addresses stay unique, so the count always belongs
-// to the same graph.
-std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<const void>>>
+// Sightings per key with the graph weakly referenced for the same ABA
+// reason — an expired ref means the address may have been recycled, so
+// the stale sighting is discarded and the count restarts.
+std::unordered_map<uint64_t, std::pair<int, std::weak_ptr<const void>>>
     g_seen;
 constexpr size_t kMaxKeys = 64;
 
@@ -15006,7 +15008,13 @@ std::vector<array> call(
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_entries.find(key);
     if (it != g_entries.end()) {
-      entry = &it->second;
+      if (it->second.owner.expired()) {
+        // The owning graph is gone; this key may name a recycled
+        // address for a different graph — drop the stale recipe.
+        g_entries.erase(it);
+      } else {
+        entry = &it->second;
+      }
     }
   }
   if (entry == nullptr) {
@@ -15069,6 +15077,10 @@ void maybe_capture(
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_entries.count(key) || g_seen.size() >= kMaxKeys) {
       return;
+    }
+    auto existing = g_seen.find(key);
+    if (existing != g_seen.end() && existing->second.second.expired()) {
+      g_seen.erase(existing);
     }
     auto& sight = g_seen.emplace(key, std::make_pair(0, owner)).first->second;
     sight.second = owner;

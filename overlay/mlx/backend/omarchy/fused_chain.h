@@ -755,9 +755,11 @@ namespace import_replay {
 // outputs as fresh device copies of the pinned buffers — or an empty
 // vector on a miss/abort, in which case the caller runs the normal
 // path and invokes maybe_capture() afterwards.
-// |owner| must keep the graph that contains |fun| alive: entries retain
-// it so a destroyed table's Function* address can never be recycled
-// into a stale recipe hit (pointer-ABA).
+// |owner| identifies the graph that contains |fun| and is held weakly:
+// while the table lives its Function* address stays unique to that
+// graph, and once it dies the stale entry's expired ref is evicted on
+// next lookup — a recycled address can never replay a recipe for the
+// wrong graph (pointer-ABA), and the cache never outlives its graphs.
 std::vector<array> call(
     const void* fun,
     const std::shared_ptr<const void>& owner,
