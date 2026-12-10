@@ -2530,6 +2530,16 @@ void CommandEncoder::capture_output_offset_patch(
     capture_->dirty = true;
     return;
   }
+  // The patch re-derives the offset from flat int32 words, matching the
+  // contiguous 1-D int32 index arrays the host path computes from. Wider
+  // index dtypes (is_dynamic_offset_index_dtype admits int8..uint64) and
+  // strided or scalar layouts cannot re-derive correctly from flat words:
+  // refuse instead of patching offsets from the wrong words.
+  if (idx.dtype() != int32 || idx.ndim() != 1 || idx.strides()[0] != 1 ||
+      idx.size() < static_cast<int64_t>(dims.size())) {
+    capture_->dirty = true;
+    return;
+  }
   const auto* words = idx.data<int32_t>();
   ReplayPatch patch;
   patch.node_idx = static_cast<uint32_t>(capture_->nodes.size() - 1);
@@ -2586,7 +2596,8 @@ bool CommandEncoder::replay(
   // a read-only binding in this batch on coherent, non-device-local
   // memory with no transfer in flight — else the words may be stale.
   auto idx_host_ready = [this](const array& idx) {
-    if (idx.data_shared_ptr() == nullptr || idx.dtype() != int32) {
+    if (idx.data_shared_ptr() == nullptr || idx.dtype() != int32 ||
+        idx.ndim() != 1 || idx.strides()[0] != 1) {
       return false;
     }
     auto* buf = static_cast<const VulkanBuffer*>(idx.buffer().ptr());
@@ -2601,7 +2612,9 @@ bool CommandEncoder::replay(
   };
   for (const auto& patch : cap.patches) {
     for (const auto& d : patch.dims) {
-      if (!idx_host_ready(inputs[d.input_idx])) {
+      const auto& idx = inputs[d.input_idx];
+      if (!idx_host_ready(idx) ||
+          idx.size() <= static_cast<int64_t>(d.word_idx)) {
         if (replay_dbg) {
           std::fprintf(
               stderr, "[replay] aborted: index words not host-ready\n");
