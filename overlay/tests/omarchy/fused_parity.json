@@ -57,6 +57,14 @@
         "InklingMoeRouterTopKF32"
       ]
     },
+    "moe-combine-conv-res": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager moe combine folds into the post-mlp conv-res split",
+      "kernels": [
+        "InklingPostMlpConvResSplitCombineSg32BF16",
+        "InklingPostMlpConvResSplitApplyCombineSg32BF16"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",
