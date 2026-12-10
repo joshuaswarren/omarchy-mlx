@@ -1018,6 +1018,10 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 // native GQA decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0
 // disables. G17C (Apple M5 Max) is admitted ahead of its ABBA for the
 // w7C verification pass (G2 dispatch).
+// RADV GFX1201 (RX 9070, Mesa 26.3.1): the coalesced Sg32 decode stacks
+// with word_r2s4 on the same run — +6.4% over word-only (42.38 -> 45.11
+// tok/s, 16-leg interleaved round-robin), identical greedy tokens
+// (receipts/2026-12-10-radv-gfx1201-fast-decode).
 inline bool gdn_decode_coalesced_default(
     const std::string& device_name, int hk, int hv, bool a_log_f32 = true) {
   return (device_name.find("G14C") != std::string::npos ||
@@ -1025,7 +1029,8 @@ inline bool gdn_decode_coalesced_default(
           (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16S") != std::string::npos ||
-          device_name.find("G17C") != std::string::npos) &&
+          device_name.find("G17C") != std::string::npos ||
+          device_name.find("RADV GFX1201") != std::string::npos) &&
       hk != hv;
 }
 
@@ -1057,12 +1062,19 @@ inline bool qmm_swiglu_r1s4_default(const std::string& device_name) {
 // 128-thread (4 subgroups, 8 cols/WG) Q4 word subgroup decode GEMV for
 // single-output projections with N >= 2048 (QmmVecQ4WordSubgroupBF16R2S4W2,
 // bit-identical to R2S8W2). Default on G14C, G13G and G16G; MLX_OMARCHY_WORD_R2S4=0
-// restores geometry.word. Pure.
+// restores geometry.word.
+// RADV GFX1201 (RX 9070, Mesa 26.3.1): Qwen3.8-9B-4bit decode ctx~110,
+// 3-way interleaved round-robin (16 legs/arm) on top of the
+// QMM_FAST_ONLY+SDPA_HD256_FAST stack: 40.89 -> 42.38 tok/s (+3.6%),
+// identical greedy tokens (receipts/2026-12-10-radv-gfx1201-fast-decode).
+// The 4-subgroup geometry beats 8 on RADV's wave64 scheduler for the
+// vocab-head GEMV (~150k N). Pure.
 inline bool qmm_word_r2s4_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
-      device_name.find("G16S") != std::string::npos;
+      device_name.find("G16S") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // Coalesced 128-bit uvec4 ResNorm epilogue with 512-thread workgroups

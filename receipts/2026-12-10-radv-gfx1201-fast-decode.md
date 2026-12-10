@@ -39,6 +39,31 @@ Correctness: greedy token digest identical between all three arms
 SdpaOnlineRope fast path are documented 0-ULP on the parts they were
 measured on, and the digest equality held on this part).
 
+## Stacked rows (added after review, commit c765847+)
+
+3-way interleaved round-robin, 16 legs per arm, medians of 5 x
+96-token rounds, on top of the QMM_FAST_ONLY + SDPA_HD256_FAST stack:
+
+| arm | median tok/s | vs combo |
+|-----|--------------|----------|
+| combo | 40.89 | — |
+| combo + `MLX_OMARCHY_WORD_R2S4=1` | 42.38 | +3.6% |
+| combo + `WORD_R2S4` + `GDN_DECODE_COALESCED` | 45.11 | +10.3% |
+
+Cumulative vs pre-PR RADV defaults: 36.48 -> 45.11 tok/s (+23.7%).
+
+Correctness: 3-prompt x 96-token greedy digest identical between the
+combo and the WORD_R2S4+GDN_DECODE_COALESCED stack
+(`91fb7becb186edf7cc07b76b774fa8b241f3f6d5c84042d480ed721cc893f99d`).
+
+`gdn_decode_coalesced_default` stays ANDed with `hk != hv` (native GQA
+models, e.g. Qwen3.5/3.8 hybrid GDN layers); equal-head models are not
+admitted by this row.
+
+Falsified on this part (not admitted): `SWIGLU_R1` (~0),
+`SWIGLU_R1S4` (-0.1, and degrades the 3-stack below word_r2s4 alone),
+`GDN_DECODE_TILE` (+0.5 noise).
+
 Prefill sanity: 520 tok/s on a ~9.5k-token prompt on the same wheel.
 
 ## Gate scoping note
