@@ -2742,6 +2742,9 @@ enum class ComputeKernel : uint16_t {
   // 2-rows/lane next-weight/scale-prefetched MXFP4 Group4 lanes-8 gather
   // (0-ULP bit-identical to GatherQmmMxfp4Group4L8S8BF16). Appended before Count.
   GatherQmmMxfp4Group4L8S8R2BF16,
+  // RADV-wave64-exact SwiGLU GEMV: SLOTS_PER_GROUP=32 (1024 lanes = 16 wave64s
+  // exactly, no tail waste). Appended before Count.
+  QmmVecQ4SwigluBF16R2S32W2Fast,
   Count,
 };
 

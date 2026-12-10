@@ -17268,7 +17268,19 @@ bool dispatch_quantized_gemv_group(
         encoder.device().capabilities().max_compute_work_group_size[0] >= 512u) {
       const uint32_t sw_n =
           static_cast<uint32_t>(members[0].node.shape(-1));
-      if ((sw_n % 8u) == 0u &&
+      const char* sw_s32_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S32");
+      const bool sw_s32_want = (sw_s32_env != nullptr && sw_s32_env[0] != '\0')
+          ? (std::strcmp(sw_s32_env, "0") != 0)
+          : omarchy::qmm_swiglu_r2s32_default_part(qmm_dev_name, sw_n);
+      if (sw_s32_want && (sw_n % 64u) == 0u &&
+          (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+           encoder.device().hardware_capabilities()
+                   .subgroup_size_32_admitted_max_wg >= 1024u) &&
+          encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
+          encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u) {
+        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast;
+        swiglu_cols = 64u;
+      } else if ((sw_n % 8u) == 0u &&
           omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
         swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
         swiglu_cols = 32u;

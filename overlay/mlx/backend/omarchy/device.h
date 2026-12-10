@@ -1426,6 +1426,19 @@ inline bool qmm_swiglu_r2s19_default_part(
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1216u) == 0u;
 }
 
+// RADV-wave64-exact 1024-thread (64 cols/WG) dedicated SwiGLU decode kernel
+// (QmmVecQ4SwigluBF16R2S32W2Fast): 32 slots x 32 pinned lanes = 16 wave64s
+// exactly, no tail-wave waste. Enabled strictly when N % 64 == 0 so the 64-col
+// tile covers N exactly. Env MLX_OMARCHY_SWIGLU_R2S32=0/1 overrides. Pure.
+inline bool qmm_swiglu_r2s32_default_part(
+    const std::string& device_name,
+    uint32_t n) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos && (n % 64u) == 0u;
+}
+
 // G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
 // (QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1: QMM_Q4_MIDSB + QMM_WORD_BATCH1,
 // dispatched for batch==1, N>=65536, K>=4096 such as Qwen3.5-9B 248320x4096).
