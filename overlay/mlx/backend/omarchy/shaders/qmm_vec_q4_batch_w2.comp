@@ -1,25 +1,21 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Low-register coalesced uvec2/uvec4 exact-row batch-2..4 affine 4-bit/group-64
+// Low-register coalesced uvec2/uvec4 exact-row batch-2..8 affine 4-bit/group-64
 // quantized GEMV (transpose=true, bf16 activations/scales/biases/output,
 // K % 64 == 0, N % 8 == 0, (lhs_offset & 7) == 0, (rhs_offset & 1) == 0).
 //
-// Compared to QmmVecQ4WordSubgroupBatch4BF16:
+// Compared to QmmVecQ4WordSubgroupBatch{4,8}*BF16:
 // - Uses 8-byte coalesced uvec2 weight loads (2 loads/iter vs 4 scalar WLOADs)
 //   and 16-byte coalesced uvec4 activation loads.
-// - For BATCH_ROWS = 2, 3: keeps only uvec2 wv0, wv1 (4 uint32s) live across
-//   token rows and decodes nibbles inline with Q4_NIB instead of holding 32
-//   unpacked nibble floats (64 half-registers), cutting register pressure well
-//   below Apple GPU's 104-half-register occupancy cliff.
-// - For BATCH_ROWS = 4: pre-unpacks Q4_NIB4 once per pair and reuses across
-//   all 4 rows to avoid 4x inline unpack ALU overhead while still keeping
-//   coalesced uvec2/uvec4 loads and branch-free exact-row accumulation.
-// - Exact-row compile-time specialization (BATCH_ROWS = 2, 3, 4) eliminates
-//   inner-loop batch branches and unused accumulators.
+// - With inline Q4_NIB decoding (BATCH_ROWS = 2, 3, or -DINLINE_B4=1 for 4/8),
+//   keeps only uvec2 wv0, wv1 (4 uint32s) live across token rows instead of
+//   holding 32 unpacked nibble floats (64 half-registers), cutting register
+//   pressure well below Apple GPU's spill cliff.
+// - Exact-row compile-time specialization eliminates inner-loop batch branches
+//   and unused accumulators.
 //
-// 0-ULP bit-identical to QmmVecQ4WordSubgroupBF16 / Batch4BF16 for every row.
-
+// 0-ULP bit-identical to QmmVecQ4WordSubgroupBF16 / Batch4BF16 / Batch8R2S8BF16.
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -188,6 +184,18 @@ void main() {
 #if BATCH_ROWS >= 4
   precise float a3_0 = 0.0, a3_1 = 0.0;
 #endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
 
   if (col < n) {
     uint k_vecs = params.matrix_k >> 3u;
@@ -239,6 +247,18 @@ void main() {
 #if BATCH_ROWS >= 4
       Q4_BATCH_W2_ROW(3u, a3_0, a3_1)
 #endif
+#if BATCH_ROWS >= 5
+      Q4_BATCH_W2_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      Q4_BATCH_W2_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      Q4_BATCH_W2_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      Q4_BATCH_W2_ROW(7u, a7_0, a7_1)
+#endif
 #endif
     }
   }
@@ -250,5 +270,17 @@ void main() {
 #endif
 #if BATCH_ROWS >= 4
   Q4_BATCH_W2_STORE(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  Q4_BATCH_W2_STORE(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  Q4_BATCH_W2_STORE(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  Q4_BATCH_W2_STORE(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  Q4_BATCH_W2_STORE(7u, a7_0, a7_1)
 #endif
 }

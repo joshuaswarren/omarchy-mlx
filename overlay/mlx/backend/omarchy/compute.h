@@ -2735,6 +2735,10 @@ enum class ComputeKernel : uint16_t {
   // 2-rows/lane next-weight/scale-prefetched NVFP4 Group4 lanes-8 gather
   // (0-ULP bit-identical to GatherQmmNvfp4Group4L8S8BF16). Appended before Count.
   GatherQmmNvfp4Group4L8S8R2BF16,
+  // Coalesced uvec2/uvec4 inline-decode Q4 group-64 bf16 batch-8 GEMV
+  // (eliminates 32 live nibble registers; 0-ULP bit-identical to
+  // QmmVecQ4WordSubgroupBF16). Appended before Count.
+  QmmVecQ4Batch8W2InlineS8BF16,
   Count,
 };
 
