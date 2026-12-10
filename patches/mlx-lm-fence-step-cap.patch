@@ -1,0 +1,54 @@
+# Fence-time cap on the memory-aware prefill chunk (mlx-omarchy).
+
+# The memory ladder from mlx-lm-prefill-step-memory.patch models heap headroom
+# only; on Linux/Vulkan the drm_sched fence timeout is 1000 ms and the jwm1
+# 13-inch M1 measurement series (scratch/w7p/fence-audit-*.guard.log on jwm1,
+# 2026-12-09) shows submit cost is not linear in chunk size: one whole-ctx512
+# eval submits in 2.87 s, 512-token chunks also 2.87 s each, 160-token chunks
+# 1.30 s - all past the cliff. Fitting the three points gives 4.5 ms/token
+# marginal plus 583 ms fixed, so the fence buys about 93 tokens on G13G-class
+# parts; the 64-token cap keeps real margin (518-869 ms modeled). Applies only
+# where the Honeykrisp heap applies - _omarchy_prefill_headroom_bytes already
+# returns None off the omarchy Vulkan build, and headroom_bytes is None there,
+# so Metal keeps upstream behavior. An explicit prefill_step_size still wins.
+# Kill switch: MLX_OMARCHY_FENCE_CAP=0.
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -61,11 +61,28 @@
+ _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
+ _OMARCHY_PREFILL_MARGIN = 1.15
+ _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
++# drm_sched fence cap (mlx-omarchy): the Linux/Vulkan fence timeout is 1000 ms and
++# submit cost is not linear in chunk size (jwm1 13-inch M1, 2026-12-09: one
++# whole-ctx512 eval submits in 2.87 s, 512-token chunks also 2.87 s each, 160-token
++# chunks 1.30 s - all past the cliff). Fitting the measured points gives 4.5 ms/token
++# marginal plus 583 ms fixed, so the fence buys about 93 tokens on G13G-class parts;
++# 64 keeps real margin. Applies only where the Honeykrisp heap applies (Vulkan);
++# Metal keeps upstream behavior. Kill switch: MLX_OMARCHY_FENCE_CAP=0.
++_OMARCHY_FENCE_STEP_CAP = 64
+ 
+ 
+ def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
+     if requested is not None:
+         return requested
++    fence_cap = None
++    try:
++        import os
++
++        fence_enabled = os.environ.get("MLX_OMARCHY_FENCE_CAP", "1") != "0"
++    except ImportError:
++        fence_enabled = True
++    if fence_enabled and headroom_bytes is not None:
++        fence_cap = _OMARCHY_FENCE_STEP_CAP
+     if headroom_bytes is None:
+         return _OMARCHY_PREFILL_STEPS[0]
+     for step in _OMARCHY_PREFILL_STEPS:
+@@ -78,7 +95,7 @@
+             * _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
+         ) * _OMARCHY_PREFILL_MARGIN
+         if scratch <= headroom_bytes:
+-            return step
++            return min(step, fence_cap) if fence_cap is not None else step
+     return _OMARCHY_PREFILL_STEPS[-1]
+ 
+ 
