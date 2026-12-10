@@ -740,4 +740,26 @@ bool dispatch_norm_gated_bf16(
     float eps,
     bool sigmoid_only,
     const Stream& stream);
+
+namespace import_replay {
+// Static dispatch-replay cache for imported (.mlxfn) graphs: the second
+// call of one (function, input-signature) pair records the tape eval's
+// PendingNode list; later calls rebind the caller's leaf buffers and
+// emit the list directly, skipping tape build, fusion planning, and the
+// per-node eval walk. Only fixed-shape graphs hit — a shape change is a
+// different key. MLX_OMARCHY_IMPORT_REPLAY=0 disables; on any abort the
+// entry is dropped and the call stays eager.
+//
+// call() returns the replayed outputs on a hit — state outputs come
+// back as the input arrays themselves (in-place donation) and other
+// outputs as fresh device copies of the pinned buffers — or an empty
+// vector on a miss/abort, in which case the caller runs the normal
+// path and invokes maybe_capture() afterwards.
+std::vector<array> call(const void* fun, const std::vector<array>& inputs);
+void maybe_capture(
+    const void* fun,
+    const std::vector<array>& inputs,
+    std::vector<array>& outs);
+} // namespace import_replay
+
 } // namespace mlx::core::omarchy

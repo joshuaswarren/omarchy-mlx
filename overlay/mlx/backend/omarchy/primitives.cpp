@@ -23243,6 +23243,29 @@ void DynamicSliceUpdate::eval_gpu(
     }
     const int64_t data_offset = omarchy::compute_dynamic_offset_host(
         start_indices, out.strides(), axes_, &out.shape(), &upd.shape());
+    // Register a replay patch for the strided copy's output_offset:
+    // the dispatch-replay cache re-derives it from the index words on
+    // every replay instead of baking the capture-step position.
+    auto note_copy_patch = [&]() {
+      auto& enc = omarchy::get_command_encoder(s);
+      if (!enc.capturing()) {
+        return;
+      }
+      std::vector<omarchy::CommandEncoder::ReplayPatchDim> dims;
+      for (size_t i = 0; i < axes_.size(); ++i) {
+        dims.push_back(
+            {0,
+             static_cast<uint32_t>(i),
+             out.strides()[axes_[i]]});
+      }
+      enc.capture_output_offset_patch(
+          start_indices,
+          static_cast<uint64_t>(
+              out.offset() / static_cast<int64_t>(out.itemsize()) +
+              data_offset),
+          out.itemsize(),
+          std::move(dims));
+    };
     copy_gpu_inplace(
         upd,
         out,
@@ -23253,6 +23276,7 @@ void DynamicSliceUpdate::eval_gpu(
         /* o_offset = */ data_offset,
         CopyType::GeneralGeneral,
         s);
+    note_copy_patch();
     return;
   }
 

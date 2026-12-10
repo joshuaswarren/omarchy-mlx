@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
 #include "mlx/primitives.h"
+#include "mlx/transforms.h"
 #include "mlx/utils.h"
 
 namespace mlx::core::omarchy {
@@ -14920,4 +14921,229 @@ bool replay_unit_weight(const array& weight, const Stream& stream) {
   fold.inputs.clear();
   return true;
 }
+
+namespace import_replay {
+namespace {
+
+struct Entry {
+  CommandEncoder::Capture cap;
+  Stream stream = mlx::core::default_stream(mlx::core::Device::gpu);
+  // inputs[out_src[j]] is returned directly (donated state); a -1 entry
+  // returns a fresh device copy of held_outputs[j].
+  std::vector<int> out_src;
+  std::vector<array> held_outputs;
+};
+
+std::mutex g_mu;
+std::unordered_map<uint64_t, Entry> g_entries;
+std::unordered_map<uint64_t, int> g_seen;
+constexpr size_t kMaxKeys = 64;
+
+bool enabled() {
+  static const bool en = [] {
+    const char* v = std::getenv("MLX_OMARCHY_IMPORT_REPLAY");
+    return v == nullptr || v[0] != '0';
+  }();
+  return en;
+}
+
+uint64_t signature(const void* fun, const std::vector<array>& inputs) {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+  mix(reinterpret_cast<uintptr_t>(fun));
+  mix(inputs.size());
+  for (const auto& a : inputs) {
+    mix(static_cast<uint64_t>(a.dtype().val()));
+    mix(a.ndim());
+    for (auto d : a.shape()) {
+      mix(static_cast<uint64_t>(d));
+    }
+  }
+  return h;
+}
+
+bool materialized(const array& a) {
+  return a.data_shared_ptr() != nullptr;
+}
+
+} // namespace
+
+std::vector<array> call(const void* fun, const std::vector<array>& inputs) {
+  if (!enabled()) {
+    return {};
+  }
+  const uint64_t key = signature(fun, inputs);
+  Entry* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_entries.find(key);
+    if (it != g_entries.end()) {
+      entry = &it->second;
+    }
+  }
+  if (entry == nullptr) {
+    return {};
+  }
+  for (const auto& a : inputs) {
+    if (!materialized(a)) {
+      return {};
+    }
+  }
+  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  if (replay_dbg) {
+    std::fprintf(
+        stderr,
+        "[import_replay] replay key=%llx out_src=",
+        static_cast<unsigned long long>(key));
+    for (int s : entry->out_src) {
+      std::fprintf(stderr, "%d ", s);
+    }
+    std::fprintf(stderr, "\n");
+  }
+  auto& encoder = get_command_encoder(entry->stream);
+  encoder.replay(entry->cap, inputs);
+  std::vector<array> outs;
+  outs.reserve(entry->out_src.size());
+  for (size_t j = 0; j < entry->out_src.size(); ++j) {
+    if (entry->out_src[j] >= 0) {
+      outs.push_back(inputs[entry->out_src[j]]);
+    } else {
+      const array& src = entry->held_outputs[j];
+      array fresh(
+          allocator().malloc(src.nbytes()), src.shape(), src.dtype());
+      copy_gpu(src, fresh, CopyType::Vector, entry->stream);
+      outs.push_back(std::move(fresh));
+    }
+  }
+  // copy_gpu buffers Copy nodes in pending_ under wave mode; emit them
+  // now so they land in the current batch after the replayed nodes,
+  // ordered before whatever the caller records next. The batch must be
+  // submitted here: the returned outputs are plain leaves (no event), so
+  // a consumer's cross-stream wait would not flush this encoder, and the
+  // replayed work could sit unsubmitted while a later eval reads the
+  // output copies.
+  encoder.emit_pending();
+  encoder.commit("import_replay");
+  return outs;
+}
+
+void maybe_capture(
+    const void* fun,
+    const std::vector<array>& inputs,
+    std::vector<array>& outs) {
+  if (!enabled() || outs.empty()) {
+    return;
+  }
+  const uint64_t key = signature(fun, inputs);
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_entries.count(key) || g_seen.size() >= kMaxKeys) {
+      return;
+    }
+    int& seen = g_seen[key];
+    ++seen;
+    if (seen < 2) {
+      return;
+    }
+    if (seen > 4) {
+      // Capture already failed twice; leave the key eager.
+      return;
+    }
+  }
+  // Leaf buffers must be resident before capture so the binding map
+  // names real VkBuffers.
+  std::vector<array> lazy;
+  for (const auto& in : inputs) {
+    if (!materialized(in)) {
+      lazy.push_back(in);
+    }
+  }
+  if (!lazy.empty()) {
+    eval(std::move(lazy));
+  }
+  std::unordered_map<VkBuffer, uint32_t> leaf_map;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto data = inputs[i].data_shared_ptr();
+    if (!data) {
+      return;
+    }
+    auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
+    if (vb) {
+      leaf_map[vb->buffer] = static_cast<uint32_t>(i);
+    }
+  }
+  Stream stream = mlx::core::default_stream(mlx::core::Device::gpu);
+  for (auto& o : outs) {
+    if (o.has_primitive()) {
+      stream = o.primitive().stream();
+      break;
+    }
+  }
+  auto& encoder = get_command_encoder(stream);
+  encoder.begin_capture(std::move(leaf_map));
+  std::vector<array> to_eval;
+  to_eval.reserve(outs.size());
+  for (auto& o : outs) {
+    if (o.has_primitive()) {
+      to_eval.push_back(o);
+    }
+  }
+  try {
+    eval(std::move(to_eval));
+  } catch (...) {
+    encoder.capture_abort();
+    encoder.end_capture();
+    throw;
+  }
+  auto cap = encoder.end_capture();
+  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  if (replay_dbg) {
+    std::fprintf(
+        stderr,
+        "[import_replay] capture key=%llx ok=%d\n",
+        static_cast<unsigned long long>(key),
+        cap != nullptr);
+  }
+  if (!cap) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_seen[key];
+    return;
+  }
+  Entry entry;
+  entry.stream = stream;
+  entry.out_src.reserve(outs.size());
+  entry.held_outputs.reserve(outs.size());
+  for (size_t j = 0; j < outs.size(); ++j) {
+    auto data = outs[j].data_shared_ptr();
+    int src = -1;
+    if (data) {
+      auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
+      if (vb) {
+        auto it = cap->leaf_map.find(vb->buffer);
+        if (it != cap->leaf_map.end()) {
+          src = static_cast<int>(it->second);
+        }
+      }
+    }
+    if (replay_dbg) {
+      const VkBuffer obuf =
+          data ? static_cast<const VulkanBuffer*>(data->buffer.ptr())->buffer
+               : VK_NULL_HANDLE;
+      std::fprintf(
+          stderr,
+          "[import_replay] out=%zu buf=%p src=%d leaf_map_sz=%zu\n",
+          j,
+          static_cast<void*>(obuf),
+          src,
+          cap->leaf_map.size());
+    }
+    entry.out_src.push_back(src);
+    entry.held_outputs.push_back(outs[j]);
+  }
+  entry.cap = std::move(*cap);
+  std::lock_guard<std::mutex> lk(g_mu);
+  g_entries.emplace(key, std::move(entry));
+}
+
+} // namespace import_replay
 } // namespace mlx::core::omarchy

@@ -425,6 +425,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-import-collapse-identity-broadcast.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-dsu-omarchy-eval.patch"
+# import_replay: ImportedFunction::operator() consults the omarchy
+# PendingNode replay cache (M4 Arm 2) before compile_replace.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-export-import-replay.patch"
 
 # CUDA Quantize::eval_gpu materialized the input only when it was neither
 # row- nor col-contiguous, so a transposed (col-contiguous) weight view
