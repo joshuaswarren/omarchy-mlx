@@ -71,3 +71,44 @@ stream index, but the runner's argmax/`item()` eval submits the *eval
 thread's* encoder for the default stream. Nothing ever submitted the replay
 batch. `emit_pending()` + `commit()` at the end of `call()` closes the loop
 (verified: `match: True`, 24/24).
+
+## Post-review fixes (wB5+w7Z+Codex round) — commit-pending verification
+
+Five capture/replay correctness fixes on top of the original commit:
+
+1. encoder.cpp: `capture_note` now precedes the `wave_sched()` early
+   return at all four record sites (update/copy/fill/dispatch), so
+   wave-mode nodes are never dropped from a recipe.
+2. fused_chain.cpp `signature()`: input strides and the contiguous flag
+   are mixed into the key — a same-shape, different-layout call is a
+   different recipe.
+3. fused_chain.cpp: `held_outputs` stays cache-private; the capture
+   call's returned arrays are replaced by fresh copies before
+   `operator()` returns, so later replays cannot mutate caller-held
+   outputs.
+4. fused_chain.cpp: a leaf-bound output is only donated when it is
+   layout-identical to the input (shape/strides/offset); a view-aliased
+   output rejects the capture.
+5. fused_chain.cpp: `leaf_map` is built with `emplace`; two inputs
+   sharing one VkBuffer (f(a,a) or disjoint views) rejects the capture
+   instead of collapsing to one slot.
+
+Additionally every non-leaf output must have a unique buffer and a
+captured writer node; an output produced host-side (no writer) rejects
+the capture instead of replaying stale content.
+
+Regression tests: `tests/test_import_replay.py` — 4 tests covering
+replay bitwise parity + capture-output privacy, same-shape/different-
+strides signature separation, view-aliased output rejection, and
+aliased-input rejection. 4/4 PASS on B60.
+
+### Re-verification (B60, fixed build 3ffa5a02)
+- cap leg: 24/24 bitwise-match, steady-state median **8.05 ms/tok**
+- concat leg: 0 replays fired (shape-varying keys never capture), ids match
+- 4/4 regression tests pass
+
+### M2 Max (m2-linux-lan, G14C B1, Borealis Mesa 26.3.0-devel)
+- cap replay: **8.01 ms/tok** steady-state median
+- cap eager (MLX_OMARCHY_IMPORT_REPLAY=0): **8.72 ms/tok** steady-state
+- concat: 9.40 ms/tok, ids match prior leg
+- replay vs eager ids: bitwise equal, 24/24 vs the prior receipt leg

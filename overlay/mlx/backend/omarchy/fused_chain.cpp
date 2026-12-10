@@ -14928,8 +14928,11 @@ namespace {
 struct Entry {
   CommandEncoder::Capture cap;
   Stream stream = mlx::core::default_stream(mlx::core::Device::gpu);
-  // inputs[out_src[j]] is returned directly (donated state); a -1 entry
-  // returns a fresh device copy of held_outputs[j].
+  // out_src[j] >= 0: output j is the caller's own input, returned
+  // directly (exact-layout in-place donation). Otherwise output j's
+  // value is copied out of held_outputs[j] after each replay — the
+  // retained array's buffer is the captured write target, so replayed
+  // nodes refresh it in place.
   std::vector<int> out_src;
   std::vector<array> held_outputs;
 };
@@ -14958,6 +14961,12 @@ uint64_t signature(const void* fun, const std::vector<array>& inputs) {
     for (auto d : a.shape()) {
       mix(static_cast<uint64_t>(d));
     }
+    // Strides change how a kernel iterates the input; two calls with the
+    // same shape but different layouts are different recipes.
+    for (auto s : a.strides()) {
+      mix(static_cast<uint64_t>(s));
+    }
+    mix(a.flags().contiguous ? 1 : 0);
   }
   return h;
 }
@@ -15015,13 +15024,10 @@ std::vector<array> call(const void* fun, const std::vector<array>& inputs) {
       outs.push_back(std::move(fresh));
     }
   }
-  // copy_gpu buffers Copy nodes in pending_ under wave mode; emit them
-  // now so they land in the current batch after the replayed nodes,
-  // ordered before whatever the caller records next. The batch must be
-  // submitted here: the returned outputs are plain leaves (no event), so
-  // a consumer's cross-stream wait would not flush this encoder, and the
-  // replayed work could sit unsubmitted while a later eval reads the
-  // output copies.
+  // Emit and submit the batch here: the returned outputs are plain
+  // leaves (no event), so a consumer's cross-stream wait would not
+  // flush this encoder and the replayed work could sit unsubmitted
+  // while a later eval reads the outputs.
   encoder.emit_pending();
   encoder.commit("import_replay");
   return outs;
@@ -15068,8 +15074,14 @@ void maybe_capture(
       return;
     }
     auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
-    if (vb) {
-      leaf_map[vb->buffer] = static_cast<uint32_t>(i);
+    if (!vb) {
+      continue;
+    }
+    // A leaf_map keyed by VkBuffer maps every binding to one input index;
+    // two inputs sharing a buffer (f(a,a) or disjoint views of it) would
+    // rebind both slots to a single arg at replay. Refuse to capture.
+    if (!leaf_map.emplace(vb->buffer, static_cast<uint32_t>(i)).second) {
+      return;
     }
   }
   Stream stream = mlx::core::default_stream(mlx::core::Device::gpu);
@@ -15109,37 +15121,90 @@ void maybe_capture(
     ++g_seen[key];
     return;
   }
+  // Classify each output. A leaf-bound output is a donated input and is
+  // only replayable when the output IS the input (identical layout) — a
+  // view-aliased output would lose its view metadata at replay. Every
+  // other output must have a unique buffer and a captured writer; one
+  // with none was produced host-side and would replay stale content.
   Entry entry;
   entry.stream = stream;
   entry.out_src.reserve(outs.size());
   entry.held_outputs.reserve(outs.size());
-  for (size_t j = 0; j < outs.size(); ++j) {
+  std::unordered_set<VkBuffer> out_seen;
+  bool reject = false;
+  for (size_t j = 0; j < outs.size() && !reject; ++j) {
     auto data = outs[j].data_shared_ptr();
+    auto* vb = data
+        ? static_cast<const VulkanBuffer*>(data->buffer.ptr())
+        : nullptr;
+    const VkBuffer buf = vb ? vb->buffer : VK_NULL_HANDLE;
     int src = -1;
-    if (data) {
-      auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
-      if (vb) {
-        auto it = cap->leaf_map.find(vb->buffer);
-        if (it != cap->leaf_map.end()) {
+    if (buf != VK_NULL_HANDLE) {
+      if (auto it = cap->leaf_map.find(buf); it != cap->leaf_map.end()) {
+        const array& in = inputs[it->second];
+        if (outs[j].shape() != in.shape() ||
+            outs[j].strides() != in.strides() ||
+            outs[j].offset() != in.offset()) {
+          reject = true;
+        } else {
           src = static_cast<int>(it->second);
         }
+      } else if (out_seen.insert(buf).second) {
+        bool written = false;
+        for (const auto& node : cap->nodes) {
+          for (uint32_t w = 0; w < node.nw; ++w) {
+            written |= node.wr[w].buffer == buf;
+          }
+          written |= node.dst == buf;
+          if (written) {
+            break;
+          }
+        }
+        if (!written) {
+          reject = true;
+        }
+      } else {
+        reject = true;
       }
+    } else {
+      reject = true;
     }
     if (replay_dbg) {
-      const VkBuffer obuf =
-          data ? static_cast<const VulkanBuffer*>(data->buffer.ptr())->buffer
-               : VK_NULL_HANDLE;
       std::fprintf(
           stderr,
-          "[import_replay] out=%zu buf=%p src=%d leaf_map_sz=%zu\n",
+          "[import_replay] out=%zu buf=%p src=%d\n",
           j,
-          static_cast<void*>(obuf),
-          src,
-          cap->leaf_map.size());
+          static_cast<void*>(buf),
+          src);
     }
     entry.out_src.push_back(src);
     entry.held_outputs.push_back(outs[j]);
   }
+  if (reject) {
+    if (replay_dbg) {
+      std::fprintf(
+          stderr, "[import_replay] capture key=%llx rejected\n",
+          static_cast<unsigned long long>(key));
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_seen[key];
+    return;
+  }
+  // Replayed nodes refresh the held outputs' buffers on every call, so
+  // the caller must not keep the capture call's own outputs — the next
+  // replay would mutate arrays it still holds. Hand out private copies
+  // instead and submit them before returning.
+  for (size_t j = 0; j < outs.size(); ++j) {
+    if (entry.out_src[j] < 0) {
+      const array& held = entry.held_outputs[j];
+      array fresh(
+          allocator().malloc(held.nbytes()), held.shape(), held.dtype());
+      copy_gpu(held, fresh, CopyType::Vector, stream);
+      outs[j] = std::move(fresh);
+    }
+  }
+  encoder.emit_pending();
+  encoder.commit("import_replay_capture");
   entry.cap = std::move(*cap);
   std::lock_guard<std::mutex> lk(g_mu);
   g_entries.emplace(key, std::move(entry));

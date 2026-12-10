@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 Joshua Warren
+"""Regression tests for the omarchy import-replay dispatch cache.
+
+The cache records the Vulkan submission stream of a repeated imported
+(.mlxfn) call and re-submits it with leaf buffers rebound. Every test
+below pins one capture/replay correctness contract from the PR #2042
+review:
+
+1. Wave-scheduled record sites must note nodes for capture, so replayed
+   batches contain copy/fill/update work (concat exercises Copy nodes).
+2. The signature mixes strides and the contiguous flag, so a same-shape
+   input with a different layout never collides with a captured recipe.
+3. The capture call's returned arrays are private copies: later replays
+   must not mutate arrays the caller still holds.
+4. An output that view-aliases an input buffer is rejected (its view
+   metadata cannot survive buffer-level rebinding).
+5. Two inputs sharing one buffer are rejected (a VkBuffer-keyed leaf map
+   would rebind both slots to a single argument).
+
+Each contract is asserted from the public surface: results stay bitwise
+equal to eager evaluation. Rejection paths are covered by outputs that
+would corrupt if a bad recipe ever replayed.
+"""
+import numpy as np
+
+try:
+    import mlx.core as mx
+except ImportError:  # pragma: no cover - mlx-less hosts skip at import
+    mx = None
+    import pytest
+
+    pytestmark = pytest.mark.skip(reason="mlx.core unavailable")
+
+
+def _to_np(arrays):
+    return [np.asarray(a) for a in arrays]
+
+
+def _roundtrip(tmp_path, fn, *args):
+    path = str(tmp_path / "step.mlxfn")
+    mx.export_function(path, fn, *args)
+    return mx.import_function(path)
+
+
+def test_replay_matches_eager_and_capture_outputs_are_private(tmp_path):
+    """Repeated calls replay bitwise, and replayed writes cannot reach
+    the arrays an earlier call returned (review bugs 1 and 3)."""
+    w = mx.array(np.arange(32, dtype=np.float32).reshape(8, 4) / 100.0)
+
+    def fn(x, y):
+        z = x @ w + y
+        return mx.concatenate([z, z], axis=0), z * y
+
+    x1 = mx.array(np.ones((4, 8), dtype=np.float32))
+    y1 = mx.array(np.full((4, 4), 0.5, dtype=np.float32))
+    f = _roundtrip(tmp_path, fn, x1, y1)
+
+    outs1 = f([x1, y1])
+    outs2 = f([x1, y1])  # second sighting: this call is captured
+    mx.eval(outs1, outs2)
+    snap2 = _to_np(outs2)
+
+    x2 = mx.array(np.full((4, 8), 3.0, dtype=np.float32))
+    y2 = mx.array(np.full((4, 4), -1.0, dtype=np.float32))
+    outs3 = f([x2, y2])  # replayed recipe, different leaf buffers
+    outs4 = f([x2, y2])
+    mx.eval(outs3, outs4)
+
+    # Bitwise replay parity against eager evaluation of the same math.
+    exp1 = fn(x1, y1)
+    exp3 = fn(x2, y2)
+    mx.eval(exp1, exp3)
+    for got, want in zip(_to_np(outs1), _to_np(exp1)):
+        np.testing.assert_array_equal(got, want)
+    for got, want in zip(_to_np(outs4), _to_np(exp3)):
+        np.testing.assert_array_equal(got, want)
+
+    # The capture call's returned arrays must not track later replays:
+    # the held write targets are private to the cache.
+    for got, want in zip(_to_np(outs2), snap2):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_same_shape_different_strides_never_replays(tmp_path):
+    """A transposed input with the same shape must get its own signature
+    (review bug 2)."""
+    w = mx.array(np.full((8, 4), 2.0, dtype=np.float32))
+
+    def fn(x):
+        return x @ w
+
+    base = np.arange(32, dtype=np.float32).reshape(8, 4)
+    x_contig = mx.array(np.ascontiguousarray(base.T.copy()))
+    f = _roundtrip(tmp_path, fn, x_contig)
+
+    for _ in range(3):
+        out = f([x_contig])
+        mx.eval(out)
+    x_strided = mx.array(base).T  # same (4, 8) shape, non-contiguous
+    out = f([x_strided])
+    mx.eval(out)
+    np.testing.assert_array_equal(np.asarray(out[0]), np.asarray(fn(x_strided)))
+
+
+def test_view_aliased_output_rejected_but_correct(tmp_path):
+    """An output that is a view of an input's buffer cannot be rebound
+    at replay; capture must refuse and the call stays correct
+    (review bug 4)."""
+
+    def fn(x, y):
+        return x[1:3], y * 2
+
+    x = mx.array(np.arange(8, dtype=np.float32))
+    y = mx.array(np.full((2,), 1.5, dtype=np.float32))
+    f = _roundtrip(tmp_path, fn, x, y)
+    for _ in range(4):
+        outs = f([x, y])
+        mx.eval(outs)
+    exp = fn(x, y)
+    mx.eval(exp)
+    for got, want in zip(_to_np(outs), _to_np(exp)):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_aliased_inputs_rejected_but_correct(tmp_path):
+    """f(a, a) shares one buffer across two input slots; a leaf map
+    keyed by buffer cannot express it, so capture must refuse
+    (review bug 5)."""
+
+    def fn(x, y):
+        return x + y, x * y
+
+    a = mx.array(np.arange(6, dtype=np.float32))
+    f = _roundtrip(tmp_path, fn, a, a)
+    for _ in range(4):
+        outs = f([a, a])
+        mx.eval(outs)
+    exp = fn(a, a)
+    mx.eval(exp)
+    for got, want in zip(_to_np(outs), _to_np(exp)):
+        np.testing.assert_array_equal(got, want)

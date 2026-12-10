@@ -574,10 +574,10 @@ void CommandEncoder::upload_device_local_if_needed(
         const auto* src = static_cast<const uint8_t*>(vb->host_shadow);
         node.update_data.assign(src, src + vb->size);
         node.wr[node.nw++] = {vb->buffer, 0, vb->size};
+        capture_note(node);
         if (wave_sched()) {
           pending_.push_back(node);
         }
-        capture_note(node);
       }
       if (!wave_sched()) {
         ensure_recording();
@@ -662,13 +662,13 @@ void CommandEncoder::copy_buffer(
     node.dst_offset = dst_offset;
     node.rd[node.nr++] = {src, src_offset, tracked_range_end(src_offset, size)};
     node.wr[node.nw++] = {dst, dst_offset, tracked_range_end(dst_offset, size)};
+    capture_note(node);
     if (wave_sched()) {
       pending_.push_back(node);
       node_count_++;
       trace::counters().vk_buffer_copies++;
       return;
     }
-    capture_note(node);
   }
   ensure_recording();
   // The tape-full diagnostic forces the heaviest dependency around the
@@ -726,13 +726,13 @@ void CommandEncoder::fill_buffer(
     node.write_offset = offset;
     node.value = value;
     node.wr[node.nw++] = {dst, offset, tracked_range_end(offset, size)};
+    capture_note(node);
     if (wave_sched()) {
       pending_.push_back(node);
       node_count_++;
       trace::counters().vk_buffer_fills++;
       return;
     }
-    capture_note(node);
   }
   ensure_recording();
   if (tape_full_barriers()) {
@@ -1322,9 +1322,9 @@ void CommandEncoder::dispatch_compute_pipeline(
         node.wr[node.nw++] = range;
       }
     }
+    capture_note(node);
     if (wave_sched()) {
       pending_.push_back(node);
-      capture_note(node);
       node_count_++;
       trace::counters().vk_compute_dispatches++;
       if (MLX_OMARCHY_TIMELINE_UNLIKELY(enq_t0 != 0)) {
@@ -1338,7 +1338,6 @@ void CommandEncoder::dispatch_compute_pipeline(
       }
       return;
     }
-    capture_note(node);
   }
 
   ensure_recording();
