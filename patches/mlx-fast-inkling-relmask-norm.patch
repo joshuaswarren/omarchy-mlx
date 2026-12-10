@@ -1,0 +1,131 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -720,6 +720,24 @@
+     bool is_rotating,
+     StreamOrDevice s = {});
+ 
++// inkling_rel_logits_mask on raw relative states [L, Hq, Dr]: the kernel
++// applies the rel-head ScaledL2Clip (+ tau) of inkling_qkvr_norm with
++// rel_scale [Hq, Dr] itself, so the mask does not wait for the head norm.
++// The fallback composes inkling_l2_clip and inkling_rel_logits_mask.
++MLX_API array inkling_rel_logits_mask_norm(
++    const array& rel_states,
++    const array& rel_scale,
++    const array& proj,
++    float rel_threshold,
++    float tau,
++    int q_start,
++    int key_end,
++    int rot_idx,
++    int num_keys,
++    int sliding_window,
++    bool is_rotating,
++    StreamOrDevice s = {});
++
+ MLX_API array inkling_message_gate_pre_down(
+     const array& h,
+     const array& msg,
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -4373,6 +4373,13 @@
+       p.rot_idx_ == rot_idx_ && p.num_keys_ == num_keys_ &&
+       p.sliding_window_ == sliding_window_ && p.is_rotating_ == is_rotating_;
+ }
++bool InklingRelLogitsMaskNorm::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingRelLogitsMaskNorm&>(other);
++  return p.rel_threshold_ == rel_threshold_ && p.tau_ == tau_ &&
++      p.q_start_ == q_start_ && p.key_end_ == key_end_ &&
++      p.rot_idx_ == rot_idx_ && p.num_keys_ == num_keys_ &&
++      p.sliding_window_ == sliding_window_ && p.is_rotating_ == is_rotating_;
++}
+ bool InklingMessageGatePreDown::is_equivalent(const Primitive& other) const {
+   return static_cast<const InklingMessageGatePreDown&>(other).eps_ == eps_;
+ }
+@@ -4401,6 +4408,33 @@
+       {rel_states, proj})[0];
+ }
+ 
++array inkling_rel_logits_mask_norm(
++    const array& rel_states, const array& rel_scale, const array& proj, float rel_threshold,
++    float tau, int q_start, int key_end, int rot_idx, int num_keys, int sliding_window,
++    bool is_rotating, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [rel_threshold, tau, q_start, key_end, rot_idx, num_keys, sliding_window, is_rotating, s](std::vector<array> in) {
++    return std::vector<array>{inkling_rel_logits_mask(
++        inkling_l2_clip(in[0], in[1], rel_threshold, tau, s), in[2], q_start, key_end,
++        rot_idx, num_keys, sliding_window, is_rotating, s)};
++  };
++  // The kernel runs a 32-lane workgroup per (head, query row, 32 keys).
++  const bool fused = !InklingRelLogitsMaskNorm::use_fallback(s) && rel_states.ndim() == 3 &&
++      proj.ndim() == 2 && rel_states.dtype() == bfloat16 && rel_scale.dtype() == bfloat16 &&
++      proj.dtype() == bfloat16 && rel_scale.shape() == Shape{rel_states.shape(1), rel_states.shape(2)} &&
++      rel_states.shape(2) == proj.shape(0) && rel_states.shape(0) >= 1 && rel_states.shape(0) <= 16 &&
++      rel_states.shape(1) >= 1 && rel_states.shape(0) * rel_states.shape(1) <= 65535 &&
++      rel_states.shape(2) >= 1 && rel_states.shape(2) <= 32 && proj.shape(1) >= 1 &&
++      num_keys >= 1 && num_keys <= 65535 * 32 && !(is_rotating && rel_states.shape(0) > 1);
++  if (!fused) {
++    return fallback({rel_states, rel_scale, proj})[0];
++  }
++  return array::make_arrays(
++      {Shape{1, rel_states.shape(1), rel_states.shape(0), num_keys}}, {bfloat16},
++      std::make_shared<InklingRelLogitsMaskNorm>(s, fallback, rel_threshold, tau, q_start, key_end, rot_idx, num_keys, sliding_window, is_rotating),
++      {rel_states, rel_scale, proj})[0];
++}
++
+ array inkling_message_gate_pre_down(
+     const array& h, const array& msg, const array& down_w, float eps, StreamOrDevice s_) {
+   auto s = to_stream(s_);
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1968,6 +1968,30 @@
+   bool is_rotating_;
+ };
+ 
++// InklingRelLogitsMask on raw relative states with the rel-head ScaledL2Clip
++// (+ tau) of InklingQkvrNorm folded in.
++// Inputs: rel_states [L, Hq, Dr], rel_scale [Hq, Dr], proj [Dr, R].
++class InklingRelLogitsMaskNorm : public Custom {
++ public:
++  InklingRelLogitsMaskNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float rel_threshold, float tau, int q_start, int key_end, int rot_idx, int num_keys, int sliding_window, bool is_rotating)
++      : Custom(stream, std::move(fallback)), rel_threshold_(rel_threshold), tau_(tau), q_start_(q_start), key_end_(key_end), rot_idx_(rot_idx), num_keys_(num_keys), sliding_window_(sliding_window), is_rotating_(is_rotating) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingRelLogitsMaskNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, rel_threshold_, tau_, q_start_, key_end_, rot_idx_, num_keys_, sliding_window_, is_rotating_); }
++ private:
++  float rel_threshold_;
++  float tau_;
++  int q_start_;
++  int key_end_;
++  int rot_idx_;
++  int num_keys_;
++  int sliding_window_;
++  bool is_rotating_;
++};
++
+ class InklingMessageGatePreDown : public Custom {
+  public:
+   InklingMessageGatePreDown(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -233,6 +233,7 @@
+ NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
+ NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
++NO_GPU_USE_FALLBACK(InklingRelLogitsMaskNorm)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1423,6 +1423,8 @@
+         "blocks"_a, "partial"_a, "queries"_a, "norm_weight"_a, "scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_rel_logits_mask", &mlx::core::fast::inkling_rel_logits_mask,
+         "rel_states"_a, "proj"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_rel_logits_mask_norm", &mlx::core::fast::inkling_rel_logits_mask_norm,
++        "rel_states"_a, "rel_scale"_a, "proj"_a, "rel_threshold"_a, "tau"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_message_gate_pre_down", &mlx::core::fast::inkling_message_gate_pre_down,
+         "h"_a, "msg"_a, "down_w"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+ 

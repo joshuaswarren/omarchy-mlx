@@ -2486,7 +2486,9 @@ FoldPlanKey compute_fold_plan_key_impl(
         }
       }
     } else if (
-        ti != nullptr && *ti == typeid(fast::InklingRelLogitsMask) &&
+        ti != nullptr &&
+        (*ti == typeid(fast::InklingRelLogitsMask) ||
+         *ti == typeid(fast::InklingRelLogitsMaskNorm)) &&
         node.ndim() == 4) {
       // Inkling relative-attention logits [B, H, q, keys]: the key axis
       // grows by +1 per decode token like the KV slice above, and no

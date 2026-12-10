@@ -438,6 +438,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-cuda-quantize-strided-input.patch"
 
+# InklingRelLogitsMask on raw relative states with the rel-head norm folded in
+# (fast::inkling_rel_logits_mask_norm), so the mask does not wait for
+# InklingQkvrConvNorm. Last in the series: written against the tree above;
+# the omarchy eval and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-relmask-norm.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"

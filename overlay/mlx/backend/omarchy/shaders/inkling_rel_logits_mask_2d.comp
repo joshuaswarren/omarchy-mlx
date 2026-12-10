@@ -16,14 +16,32 @@
 // Preconditions (enforced by host dispatch):
 //   Dr > 0, Dr <= 32, Dr % 4 == 0, (lhs_offset % 4) == 0,
 //   ceil(S / 32) <= 65535, Hq * L <= 65535.
+//
+// -DREL_NORM=1 (InklingRelLogitsMask2DNormBF16): binding 0 holds the raw
+// relative states (uint16_t at lhs_offset, token stride in_strides[0], head
+// stride in_strides[1]) and binding 3 the rel scale (uint16_t at
+// in_strides[2], head stride in_strides[3]). Each workgroup applies
+// InklingQkvrNorm's rel-head ScaledL2Clip to its row with the same lanes and
+// subgroupAdd (alpha = threshold; flags bit 1 applies tau = beta), so the
+// mask equals InklingQkvrNormSg32 followed by this kernel bit for bit.
+// Preconditions: Dr <= 32 and a 32-lane subgroup.
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#if defined(REL_NORM)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
+#if defined(REL_NORM)
+layout(set = 0, binding = 0, std430) readonly buffer RelBuf { uint16_t values[]; } rel_data;
+layout(set = 0, binding = 3, std430) readonly buffer ScaleBuf { uint16_t values[]; } scale_data;
+#else
 layout(set = 0, binding = 0, std430) readonly buffer RelBuf { uvec2 values[]; } rel_data;
+#endif
 layout(set = 0, binding = 1, std430) readonly buffer ProjBuf { uint16_t values[]; } proj_data;
 layout(set = 0, binding = 2, std430) writeonly buffer MaskBuf { uint16_t values[]; } mask_data;
 
@@ -78,7 +96,7 @@ void main() {
   uint L = params.aux_size;
   uint Hq = params.matrix_m;
   uint S = params.matrix_n;
-  if (s >= S || hl >= Hq * L) {
+  if (hl >= Hq * L) {
     return;
   }
 
@@ -86,6 +104,21 @@ void main() {
   uint R = params.matrix_k;
   uint h = hl / L;
   uint l = hl - h * L;
+#if defined(REL_NORM)
+  // Lane d < Dr holds r[d] * scale[d]; every lane reaches the subgroupAdd.
+  uint r_base = params.lhs_offset + l * params.in_strides[0] + h * params.in_strides[1];
+  uint c_base = params.in_strides[2] + h * params.in_strides[3];
+  uint lane = gl_LocalInvocationID.x;
+  float v = lane < Dr
+      ? (bf16_load(rel_data.values[r_base + lane]) * bf16_load(scale_data.values[c_base + lane]))
+      : 0.0;
+  float tot = subgroupAdd(v * v);
+  float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
+  bool has_tau = (params.flags & 2u) != 0u;
+#endif
+  if (s >= S) {
+    return;
+  }
 
   int qpos = int(params.shape[0]) + int(l);
   int key_end = int(params.shape[1]);
@@ -106,10 +139,18 @@ void main() {
   if (!vis) {
     out_val = uint16_t(0xff80u);  // -inf in bf16
   } else if (dist < int(R)) {
-    uint Dr4 = Dr >> 2u;
-    uint r4_base = (params.lhs_offset >> 2u) + (l * Hq + h) * Dr4;
     uint p_col = params.rhs_offset + uint(dist);
     float acc = 0.0;
+#if defined(REL_NORM)
+    for (uint d = 0u; d < Dr; ++d) {
+      float vd = bf16_load(rel_data.values[r_base + d]) * bf16_load(scale_data.values[c_base + d]);
+      uint16_t c = bf16_store(vd * factor);
+      if (has_tau) c = bf16_store(bf16_load(c) * params.beta);
+      acc = fma(bf16_load(c), bf16_load(proj_data.values[p_col + d * R]), acc);
+    }
+#else
+    uint Dr4 = Dr >> 2u;
+    uint r4_base = (params.lhs_offset >> 2u) + (l * Hq + h) * Dr4;
     if (Dr == 16u) {
       vec4 r0 = unpack_bf16_vec4(rel_data.values[r4_base + 0u]);
       vec4 r1 = unpack_bf16_vec4(rel_data.values[r4_base + 1u]);
@@ -141,6 +182,7 @@ void main() {
         acc = fma(rv.w, bf16_load(proj_data.values[p_col + (d0 + 3u) * R]), acc);
       }
     }
+#endif
     out_val = bf16_store(acc);
   } else {
     out_val = uint16_t(0x0000u);  // 0.0 in bf16
