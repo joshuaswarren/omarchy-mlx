@@ -14924,3 +14924,94 @@ TEST_CASE("BlockMaskedMM handles negative-stride operands and float32/bool masks
       block_masked_mm(a_ref_c, b_ref_c, BS, om_bref_c, lm_bref_c, rm_bref_c, cpu),
       "BlockMaskedMM 3D neg-stride a/b and bool masks");
 }
+
+TEST_CASE("Matmul and AddMM handle negative batch strides") {
+  if (!gpu::is_available() || !cpu::is_available()) {
+    return;
+  }
+  Stream gpu_s = new_stream(Device::gpu);
+  Stream cpu_s = new_stream(Device::cpu);
+  const auto& caps = omarchy::device(0).capabilities();
+
+  auto make_vec = [](size_t n, int seed) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+      v[i] = 0.25f * std::sin(static_cast<float>(i * 13 + seed) * 0.17f);
+    }
+    return v;
+  };
+  auto check_close = [&](const array& got_arr, const array& ref_arr, float tol, const char* label) {
+    array gf = astype(got_arr, float32, gpu_s);
+    array rf = astype(ref_arr, float32, cpu_s);
+    gf.eval();
+    rf.eval();
+    const float* gp = gf.data<float>();
+    const float* rp = rf.data<float>();
+    REQUIRE_EQ(gf.size(), rf.size());
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < gf.size(); ++i) {
+      max_diff = std::max(max_diff, std::fabs(gp[i] - rp[i]));
+    }
+    CHECK_MESSAGE(max_diff <= tol, label << " max_diff=" << max_diff);
+  };
+
+  auto a3_h = make_vec(3 * 4 * 5, 1);
+  auto b3_h = make_vec(3 * 5 * 6, 2);
+  auto c3_h = make_vec(3 * 4 * 6, 3);
+  auto a4_h = make_vec(2 * 3 * 4 * 5, 4);
+  auto b4_h = make_vec(1 * 3 * 5 * 6, 5);
+
+  struct DtCase {
+    Dtype dt;
+    float tol;
+    const char* name;
+  };
+  std::vector<DtCase> cases = {{float32, 1e-4f, "f32"}};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    cases.push_back({float16, 2e-2f, "f16"});
+  }
+  if (caps.storage_buffer_16bit_access) {
+    cases.push_back({bfloat16, 5e-2f, "bf16"});
+  }
+
+  for (const auto& c : cases) {
+    array a3 = astype(array(a3_h.data(), Shape{3, 4, 5}, float32), c.dt, cpu_s);
+    array b3 = astype(array(b3_h.data(), Shape{3, 5, 6}, float32), c.dt, cpu_s);
+    array c3 = astype(array(c3_h.data(), Shape{3, 4, 6}, float32), c.dt, cpu_s);
+    a3.eval();
+    b3.eval();
+    c3.eval();
+
+    array a3_rev = slice(a3, {2, 0, 0}, {-4, 4, 5}, {-1, 1, 1}, cpu_s);
+    array b3_rev = slice(b3, {2, 0, 0}, {-4, 5, 6}, {-1, 1, 1}, cpu_s);
+    array c3_rev = slice(c3, {2, 0, 0}, {-4, 4, 6}, {-1, 1, 1}, cpu_s);
+    array a3_rev_both = slice(a3, {2, 3, 0}, {-4, -5, 5}, {-1, -1, 1}, cpu_s);
+
+    check_close(matmul(a3_rev, b3, gpu_s), matmul(a3_rev, b3, cpu_s), c.tol, c.name);
+    check_close(matmul(a3, b3_rev, gpu_s), matmul(a3, b3_rev, cpu_s), c.tol, c.name);
+    check_close(matmul(a3_rev_both, b3_rev, gpu_s), matmul(a3_rev_both, b3_rev, cpu_s), c.tol, c.name);
+    check_close(
+        addmm(c3_rev, a3_rev, b3_rev, 1.0f, 1.0f, gpu_s),
+        addmm(c3_rev, a3_rev, b3_rev, 1.0f, 1.0f, cpu_s),
+        c.tol,
+        c.name);
+
+    array a4 = astype(array(a4_h.data(), Shape{2, 3, 4, 5}, float32), c.dt, cpu_s);
+    array b4 = astype(array(b4_h.data(), Shape{1, 3, 5, 6}, float32), c.dt, cpu_s);
+    a4.eval();
+    b4.eval();
+    array a4_rev = slice(a4, {1, 2, 0, 0}, {-3, -4, 4, 5}, {-1, -1, 1, 1}, cpu_s);
+    array b4_rev = slice(b4, {0, 2, 0, 0}, {1, -4, 5, 6}, {1, -1, 1, 1}, cpu_s);
+    check_close(matmul(a4_rev, b4_rev, gpu_s), matmul(a4_rev, b4_rev, cpu_s), c.tol, c.name);
+
+    array za = zeros(Shape{2, 0, 5}, c.dt, cpu_s);
+    array zb = zeros(Shape{2, 5, 6}, c.dt, cpu_s);
+    za.eval();
+    zb.eval();
+    array za_rev = slice(za, {1, 0, 0}, {-3, 0, 5}, {-1, 1, 1}, cpu_s);
+    array zb_rev = slice(zb, {1, 0, 0}, {-3, 5, 6}, {-1, 1, 1}, cpu_s);
+    array zout = matmul(za_rev, zb_rev, gpu_s);
+    zout.eval();
+    CHECK_EQ(zout.shape(), Shape{2, 0, 6});
+  }
+}

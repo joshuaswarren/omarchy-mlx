@@ -702,16 +702,18 @@ array materialize_batched_matrix(
     }
     std::fprintf(stderr, "]\n");
   }
-  copy_gpu_inplace(
-      value,
-      materialized,
-      shape,
-      value.strides(),
-      strides,
-      /*i_offset=*/0,
-      /*o_offset=*/0,
-      CopyType::General,
-      out.primitive().stream());
+  if (materialized.size() > 0) {
+    copy_gpu_inplace(
+        value,
+        materialized,
+        shape,
+        value.strides(),
+        strides,
+        /*i_offset=*/0,
+        /*o_offset=*/0,
+        CopyType::General,
+        s);
+  }
   encoder.add_temporary(materialized);
   return materialized;
 }
@@ -984,23 +986,39 @@ void dispatch_matmul(
     }
   };
   collapse();
-  if (batch_shape.size() > 4) {
-    if (!a_materialized) {
+  bool a_bad_batch = false;
+  bool b_bad_batch = false;
+  for (size_t axis = 0; axis < batch_shape.size(); ++axis) {
+    int64_t a_stride = a_batch_strides[axis];
+    int64_t b_stride = b_batch_strides[axis];
+    if (a_stride < 0 ||
+        static_cast<uint64_t>(a_stride) >
+            std::numeric_limits<uint32_t>::max()) {
+      a_bad_batch = true;
+    }
+    if (b_stride < 0 ||
+        static_cast<uint64_t>(b_stride) >
+            std::numeric_limits<uint32_t>::max()) {
+      b_bad_batch = true;
+    }
+  }
+  if (batch_shape.size() > 4 || a_bad_batch || b_bad_batch) {
+    if ((batch_shape.size() > 4 || a_bad_batch) && !a_materialized) {
       a_materialized = materialize_batched_matrix(*a, name, out, s);
+      a = &*a_materialized;
+      a_transposed = false;
+      a_gap = checked_u32(a->shape(-1), name, out);
     }
-    if (!b_materialized) {
+    if ((batch_shape.size() > 4 || b_bad_batch) && !b_materialized) {
       b_materialized = materialize_batched_matrix(*b, name, out, s);
+      b = &*b_materialized;
+      b_transposed = false;
+      b_gap = checked_u32(b->shape(-1), name, out);
     }
-    if (use_c && !c_materialized) {
+    if (use_c && batch_shape.size() > 4 && !c_materialized) {
       c_materialized = materialize_batched_matrix(*c, name, out, s);
+      c = &*c_materialized;
     }
-    a = &*a_materialized;
-    b = &*b_materialized;
-    c = use_c ? &*c_materialized : &c_in;
-    a_transposed = false;
-    b_transposed = false;
-    a_gap = checked_u32(a->shape(-1), name, out);
-    b_gap = checked_u32(b->shape(-1), name, out);
     collapse();
   }
   if (batch_shape.size() > 4) {
@@ -29656,6 +29674,11 @@ void ScaledDotProductAttention::eval_gpu(
     out.set_data(allocate_omarchy(out.nbytes()));
     return;
   }
+  auto nonneg_strides = [](const array& a) {
+    return a.strides()[0] >= 0 && a.strides()[1] >= 0 && a.strides()[2] >= 0;
+  };
+  const bool qkv_nonneg_strides =
+      nonneg_strides(q) && nonneg_strides(k) && nonneg_strides(v);
 
   // Lazy bool -> additive mask converter used only when a call with a boolean
   // mask falls through to routes that consume floating-point additive masks.
@@ -30558,6 +30581,7 @@ void ScaledDotProductAttention::eval_gpu(
         inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && q_len == 1 &&
         heads == 32 && kv_heads == 8 && head_dim == 128 && v_dim == head_dim &&
         k_len >= 512 && k_len <= 640 &&
+        qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 && out.strides()[3] == 1 &&
         k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
         v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
@@ -30636,6 +30660,7 @@ void ScaledDotProductAttention::eval_gpu(
           batch == 1 && q_len == 1 &&
           (head_dim == 128 || head_dim == 256) && v_dim == head_dim &&
           k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
+          qkv_nonneg_strides &&
           q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
           k.strides()[1] % online_align == 0 &&
           k.strides()[2] % online_align == 0 &&
@@ -30727,6 +30752,7 @@ void ScaledDotProductAttention::eval_gpu(
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         batch == 1 && q_len >= 1 && q_len <= 16 && head_dim == 128 && v_dim == 128 &&
         k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
+        qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
         q.strides()[2] >= 0 &&
         k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
@@ -31174,6 +31200,7 @@ void ScaledDotProductAttention::eval_gpu(
         // covers every integer ratio up to 8.
         (head_dim == 128 || split_group == 1u || split_group == 2u ||
          split_group == 4u || split_group == 8u) &&
+        qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
         k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 && v.strides()[1] % 2 == 0 && v.strides()[2] % 2 == 0) {
       omarchy::ComputeParams split_params;
@@ -31534,6 +31561,7 @@ void ScaledDotProductAttention::eval_gpu(
       k_len > 0 &&
       (q.dtype() != bfloat16 ||
           (k_len >= decode_window->k_min && k_len <= decode_window->k_max)) &&
+      qkv_nonneg_strides &&
       q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1) {
     const bool decode_bf16 = decode_bf16_probe;
     // f16 lanes carry SDPA_DIM/64 dim pairs; the bf16 arm's shared layout
@@ -31906,6 +31934,7 @@ void ScaledDotProductAttention::eval_gpu(
       q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
       v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
       head_dim == 128 && v_dim == 128 && k_len > 0 &&
+      qkv_nonneg_strides &&
       q.strides()[3] == 1 && k.strides()[3] == 1 &&
       v.strides()[3] == 1 && out.strides()[3] == 1 &&
       out.strides()[2] == v_dim &&
@@ -32483,6 +32512,7 @@ void ScaledDotProductAttention::eval_gpu(
         (head_dim == 128 ||
          (steel_selected && head_dim == 256 &&
           cf_caps.max_compute_shared_memory_size >= 16384u)) &&
+        qkv_nonneg_strides &&
         q.strides()[3] == 1 &&
         k.strides()[3] == 1 && v.strides()[3] == 1 &&
         out.strides()[3] == 1 && out.strides()[2] == v_dim &&
@@ -32847,6 +32877,7 @@ void ScaledDotProductAttention::eval_gpu(
         k_len % 16 == 0 && q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 && v.dtype() == bfloat16 &&
         out.dtype() == bfloat16 && head_dim == 128 && v_dim == 128 &&
+        qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 &&
         v.strides()[3] == 1 && out.strides()[3] == 1 &&
         out.strides()[2] == v_dim && q.strides()[0] % 8 == 0 &&
