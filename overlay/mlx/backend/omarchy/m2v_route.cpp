@@ -813,6 +813,17 @@ std::string validate_dispatch(
   }
   int push_end = 0;
   for (const auto& region : reflection.push_constant_regions) {
+    if (region.name != "PushConstantRegionOffset" &&
+        region.name != "PushConstantRegionGroupOffset" &&
+        region.name != "PushConstantNumWorkgroups") {
+      return "the module reads push constant " + region.name +
+          ", which the metal2vk route does not fill";
+    }
+    if (region.name == "PushConstantNumWorkgroups" &&
+        (region.offset < 0 || region.size != 12 || region.offset % 4 != 0)) {
+      return "push constant " + region.name + " is not three words at a "
+          "word-aligned offset";
+    }
     push_end = std::max(push_end, region.offset + region.size);
   }
   int position = 0;
@@ -875,6 +886,24 @@ std::string validate_dispatch(
         "; the shared pipeline layout provides 128 bytes to compute";
   }
   return {};
+}
+
+void fill_push_constants(
+    const M2vReflection& reflection,
+    const std::array<uint32_t, 3>& groups,
+    unsigned char* data,
+    size_t size) {
+  for (const auto& region : reflection.push_constant_regions) {
+    if (region.name != "PushConstantNumWorkgroups") {
+      continue;  // the offset regions stay zero
+    }
+    if (region.offset < 0 ||
+        static_cast<size_t>(region.offset) + sizeof(groups) > size) {
+      throw std::runtime_error(
+          "push constant PushConstantNumWorkgroups lies outside the block");
+    }
+    std::memcpy(data + region.offset, groups.data(), sizeof(groups));
+  }
 }
 
 M2vCompileRun run_m2v_compile(

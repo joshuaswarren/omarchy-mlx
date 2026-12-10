@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <map>
 #include <unordered_set>
@@ -4764,9 +4765,16 @@ void CustomKernel::eval_gpu(
       std::ostringstream pipeline_key;
       pipeline_key << "m2v:" << module.key << ':' << local[0] << ','
                    << local[1] << ',' << local[2];
+      // The dispatch starts at offset zero, so the region-offset words stay
+      // zero; threadgroups_per_grid reads PushConstantNumWorkgroups.
+      static_assert(std::is_trivially_copyable_v<omarchy::ComputeParams>);
       omarchy::ComputeParams params;
-      // The dispatch starts at offset zero, so every push-constant word the
-      // clspv module reads (its own region words included) is zero.
+      std::memset(&params, 0, sizeof(params));
+      m2v::fill_push_constants(
+          module.reflection,
+          {groups_x, groups_y, groups_z},
+          reinterpret_cast<unsigned char*>(&params),
+          sizeof(params));
       encoder.dispatch_compute(
           pipeline_key.str(),
           module.spv,

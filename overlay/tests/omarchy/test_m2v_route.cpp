@@ -378,6 +378,52 @@ TEST_CASE("dispatch validation") {
   }
 }
 
+TEST_CASE("push constants a module reads") {
+  using mlx::core::omarchy::m2v::fill_push_constants;
+  using mlx::core::omarchy::m2v::parse_reflection;
+  using mlx::core::omarchy::m2v::validate_dispatch;
+  auto with_regions = [](const std::string& regions) {
+    return parse_reflection(R"json({
+      "name": "k",
+      "uses_cooperative_matrix": false,
+      "workgroup_size_spec_constant_ids": [0, 1, 2],
+      "push_constant_regions": {)json" + regions + R"json(},
+      "kernel": {"name": "k", "workgroup_size": null, "args": [
+        {"ordinal": 0, "kind": "storage_buffer", "set": 0, "binding": 0}]}})json");
+  };
+  SUBCASE("threadgroups_per_grid receives the group counts") {
+    const auto reflection = with_regions(R"json(
+      "PushConstantRegionOffset": {"offset": 0, "size": 12},
+      "PushConstantNumWorkgroups": {"offset": 16, "size": 12},
+      "PushConstantRegionGroupOffset": {"offset": 32, "size": 12})json");
+    CHECK(validate_dispatch(reflection, 1, {128, 1, 1}, false).empty());
+    std::array<uint32_t, 16> words{};
+    fill_push_constants(
+        reflection,
+        {5, 3, 2},
+        reinterpret_cast<unsigned char*>(words.data()),
+        sizeof(words));
+    const std::array<uint32_t, 16> expected = {
+        0, 0, 0, 0, 5, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(words == expected);
+    std::array<uint32_t, 4> small{};
+    CHECK_THROWS(fill_push_constants(
+        reflection,
+        {5, 3, 2},
+        reinterpret_cast<unsigned char*>(small.data()),
+        sizeof(small)));
+  }
+  SUBCASE("a region the route does not fill is refused") {
+    const std::string reason = validate_dispatch(
+        with_regions(R"json(
+          "PushConstantGlobalSize": {"offset": 0, "size": 12})json"),
+        1,
+        {128, 1, 1},
+        false);
+    CHECK(reason.find("PushConstantGlobalSize") != std::string::npos);
+  }
+}
+
 TEST_CASE("cache key") {
   using mlx::core::omarchy::m2v::aot_cache_key;
   CHECK(aot_cache_key("hello", "k") ==
