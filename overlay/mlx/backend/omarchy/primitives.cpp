@@ -21842,6 +21842,104 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     params.lhs_offset = checked_item_offset(input, input.size(), "Scan", out);
     params.output_offset = checked_item_offset(out, out.size(), "Scan", out);
     params.flags = reverse ? 1u : 0u;
+
+    // Two-level multi-workgroup parallel scan (reduce-scan-scan) for long
+    // rows where a single workgroup per row under-utilizes the GPU (e.g.,
+    // 151936-wide vocab cumsum for top-p sampling). Pass 1 reduces each
+    // block to a float32 total; Pass 2 runs an exclusive ScanRowsF32 across
+    // the block totals; Pass 3 seeds each block's Hillis-Steele scan with
+    // its float32 carry and stores once in out.dtype().
+    // MLX_OMARCHY_SCAN_CHUNKED=0 disables the two-level route for A/B.
+    const bool scan_chunked_enabled = [] {
+      const char* env = omarchy::env_str("MLX_OMARCHY_SCAN_CHUNKED");
+      return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+    }();
+    constexpr uint32_t kScanChunkBlock = 1024u;
+    constexpr uint32_t kScanChunkMaxBlocks = 4096u;
+    constexpr uint64_t kScanChunkMaxPartials = 1ULL << 24;
+    if (scan_chunked_enabled && row_length >= 8192 &&
+        (rows <= 64 || row_length >= 65536)) {
+      uint32_t num_blocks = static_cast<uint32_t>(std::min<uint64_t>(
+          kScanChunkMaxBlocks,
+          (row_length + kScanChunkBlock - 1) / kScanChunkBlock));
+      uint32_t block_size = static_cast<uint32_t>(
+          (row_length + num_blocks - 1) / num_blocks);
+      uint64_t total_partials = static_cast<uint64_t>(output_size) * num_blocks;
+      if (num_blocks >= 2u && num_blocks <= omarchy::kMaxComputeGroupCountX &&
+          total_partials <= kScanChunkMaxPartials &&
+          static_cast<uint64_t>(num_blocks - 1u) * block_size <=
+              std::numeric_limits<uint32_t>::max()) {
+        array block_totals(
+            Shape{static_cast<int>(output_size), static_cast<int>(num_blocks)},
+            float32,
+            nullptr,
+            {});
+        block_totals.set_data(allocate_omarchy(block_totals.nbytes()));
+        array block_offsets(
+            Shape{static_cast<int>(output_size), static_cast<int>(num_blocks)},
+            float32,
+            nullptr,
+            {});
+        block_offsets.set_data(allocate_omarchy(block_offsets.nbytes()));
+        encoder.add_temporary(block_totals);
+        encoder.add_temporary(block_offsets);
+
+        omarchy::ComputeParams chunk_params = params;
+        chunk_params.matrix_m = block_size;
+        chunk_params.matrix_n = num_blocks;
+
+        // Pass 1: block totals (float32).
+        std::array<omarchy::ComputeBinding, 2> sum_bindings{
+            binding(input), binding(block_totals)};
+        encoder.dispatch_compute(
+            select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::ScanRowsBlockSumF32,
+                omarchy::ComputeKernel::ScanRowsBlockSumF16,
+                omarchy::ComputeKernel::ScanRowsBlockSumBF16),
+            sum_bindings,
+            chunk_params,
+            num_blocks,
+            output_size,
+            1u);
+
+        // Pass 2: exclusive float32 scan over block totals (same direction).
+        omarchy::ComputeParams scan_params;
+        scan_params.count = static_cast<uint32_t>(total_partials);
+        scan_params.operation = 1u; // exclusive
+        scan_params.reduce_size = num_blocks;
+        scan_params.output_size = output_size;
+        scan_params.lhs_offset = 0u;
+        scan_params.output_offset = 0u;
+        scan_params.flags = reverse ? 1u : 0u;
+        std::array<omarchy::ComputeBinding, 3> scan_bindings{
+            binding(block_totals),
+            binding(block_totals),
+            binding(block_offsets)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::ScanRowsF32,
+            scan_bindings,
+            scan_params,
+            output_size);
+
+        // Pass 3: seeded block-local scan -> output_data.
+        std::array<omarchy::ComputeBinding, 3> emit_bindings{
+            binding(input), binding(block_offsets), binding(out)};
+        encoder.dispatch_compute(
+            select_float_kernel(
+                out.dtype(),
+                omarchy::ComputeKernel::ScanRowsBlockEmitF32,
+                omarchy::ComputeKernel::ScanRowsBlockEmitF16,
+                omarchy::ComputeKernel::ScanRowsBlockEmitBF16),
+            emit_bindings,
+            chunk_params,
+            num_blocks,
+            output_size,
+            1u);
+        return;
+      }
+    }
+
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(input), binding(input), binding(out)};
     // Long rows get the workgroup-per-row variant: the serial kernel walks
