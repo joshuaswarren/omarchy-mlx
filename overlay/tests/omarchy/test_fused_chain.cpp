@@ -7174,7 +7174,8 @@ TEST_CASE("eager message gate channel batch declines non-contiguous input") {
 namespace {
 
 // fast::inkling_moe_combine feeding fast::inkling_post_mlp_conv_res at
-// decode (L == 1), with the shapes the model passes.
+// decode (L == 1) and multi-token MTP verify (L = 2..8), with the shapes
+// the model passes.
 struct CombineConvRes {
   array experts;
   array route;
@@ -7182,16 +7183,15 @@ struct CombineConvRes {
   array cw;
   array res;
 
-  CombineConvRes(int B, int TK, int C, const Stream& stream)
-      : experts(bf16_normal({B, 1, TK, C}, 0.5f, stream)),
-        route(random::uniform(Shape{B, 1, TK}, float32, std::nullopt, stream)),
+  CombineConvRes(int B, int TK, int C, const Stream& stream, int L = 1)
+      : experts(bf16_normal({B, L, TK, C}, 0.5f, stream)),
+        route(random::uniform(Shape{B, L, TK}, float32, std::nullopt, stream)),
         st(bf16_normal({B, 3, C}, 0.5f, stream)),
         cw(bf16_normal({C, 4, 1}, 0.25f, stream)),
-        res(random::normal(Shape{B, 1, C}, float32, std::nullopt, stream)) {
+        res(random::normal(Shape{B, L, C}, float32, std::nullopt, stream)) {
     eval({experts, route, st, cw, res});
     sync_stream(stream);
   }
-
   static array bf16_normal(Shape shape, float scale, const Stream& stream) {
     return astype(
         multiply(
@@ -7248,17 +7248,23 @@ TEST_CASE("eager moe combine folds into the post-mlp conv-res split") {
   Stream stream = gpu_stream();
   set_compile_mode(CompileMode::disabled);
   const bool split_route = combine_convres_split_route(stream);
-  // Inkling-2-Mini decode (C = 2304, 9 chunks), a short last chunk with a
-  // top-k tail below the 4-expert step, and two tokens.
-  const int shapes[3][3] = {{1, 8, 2304}, {1, 6, 600}, {2, 8, 512}};
+  // Inkling-2-Mini decode (L=1, C=2304), short chunk + top-k tail, B=2,
+  // and multi-token MTP verify (L=2, 5, 8) across both combine kernels.
+  const int shapes[6][4] = {
+      {1, 1, 8, 2304},
+      {1, 1, 6, 600},
+      {2, 1, 8, 512},
+      {1, 2, 6, 2304},
+      {1, 5, 6, 2304},
+      {1, 8, 6, 2304}};
   // The split pass with a separate norm apply (G13C's default), then the
   // last-workgroup apply route (the other parts' default), so every device
   // runs both combine kernels.
   for (const char* apply : {"0", "1"}) {
     setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
     for (const auto& s : shapes) {
-      INFO("B=", s[0], " TK=", s[1], " C=", s[2], " apply=", std::string(apply));
-      CombineConvRes g(s[0], s[1], s[2], stream);
+      INFO("B=", s[0], " L=", s[1], " TK=", s[2], " C=", s[3], " apply=", std::string(apply));
+      CombineConvRes g(s[0], s[2], s[3], stream, s[1]);
       auto [unfused, baseline] = g.run(stream, false);
       auto [folded, candidate] = g.run(stream, true);
       if (split_route) {

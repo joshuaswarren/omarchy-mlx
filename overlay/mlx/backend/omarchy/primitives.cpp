@@ -36062,12 +36062,13 @@ static bool post_mlp_conv_res(
       ? static_cast<size_t>(experts->shape(-2))
       : 0u;
   if (experts != nullptr &&
-      (!split || L != 1u || B == 0 || C == 0 || tk == 0 ||
+      (!split || L == 0u || L > 8u || (L > 1u && K != 4u) ||
+       B == 0 || C == 0 || tk == 0 ||
        binding_limit < (fused_apply ? 10u : 9u) ||
        experts->dtype() != bfloat16 || route->dtype() != float32 ||
        !experts->flags().row_contiguous || !route->flags().row_contiguous ||
        static_cast<size_t>(experts->shape(-1)) != C ||
-       experts->size() != B * tk * C || route->size() != B * tk)) {
+       experts->size() != B * L * tk * C || route->size() != B * L * tk)) {
     return false;
   }
   nh.set_data(allocate_omarchy(nh.nbytes()));
@@ -36150,6 +36151,8 @@ static bool post_mlp_conv_res(
           binding(nh), binding(nst), binding(nn), binding(scratch),
           encoder.split_ticket_binding(),
           experts != nullptr ? binding(*route) : binding(scratch)};
+      const uint32_t gy =
+          (experts != nullptr && L > 1u && K == 4u) ? 1u : checked_u32(L, tag, nh);
       encoder.dispatch_compute(
           experts != nullptr
               ? omarchy::ComputeKernel::InklingPostMlpConvResSplitApplyCombineSg32BF16
@@ -36157,7 +36160,7 @@ static bool post_mlp_conv_res(
           std::span(fused_bindings).first(experts != nullptr ? 10u : 9u),
           params,
           checked_u32(B, tag, nh),
-          checked_u32(L, tag, nh),
+          gy,
           nch);
       return true;
     }
@@ -36165,6 +36168,8 @@ static bool post_mlp_conv_res(
         binding(st), binding(xv), binding(wt), binding(rv),
         binding(nh), binding(nst), binding(nn), binding(scratch),
         experts != nullptr ? binding(*route) : binding(scratch)};
+    const uint32_t gy =
+        (experts != nullptr && L > 1u && K == 4u) ? 1u : checked_u32(L, tag, nh);
     encoder.dispatch_compute(
         experts != nullptr
             ? omarchy::ComputeKernel::InklingPostMlpConvResSplitCombineSg32BF16
@@ -36172,7 +36177,7 @@ static bool post_mlp_conv_res(
         std::span(split_bindings).first(experts != nullptr ? 9u : 8u),
         params,
         checked_u32(B, tag, nh),
-        checked_u32(L, tag, nh),
+        gy,
         nch);
     const uint32_t rows = checked_u32(B * L, tag, nh);
     const uint32_t cols = checked_u32(C, tag, nh);

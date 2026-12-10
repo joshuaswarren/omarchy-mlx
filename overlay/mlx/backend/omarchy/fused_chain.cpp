@@ -11281,11 +11281,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     state->norm_apply_folds.push_back(
         NormApplyFold{cons.id(), lookup(*nrm) != nullptr, false, {}});
   }
-  // InklingMoeCombine + InklingPostMlpConvRes (decode, L == 1): skips the
-  // private combine node that feeds the conv-res x input; the conv-res split
-  // kernel forms x per channel from the combine's expert rows and routing
-  // weights. Off the split route the dispatch refuses and the combine
-  // replays.
+  // InklingMoeCombine + InklingPostMlpConvRes (decode L == 1 and multi-token
+  // MTP verify L = 2..8): skips the private combine node that feeds the
+  // conv-res x input; the conv-res split kernel forms x per channel from the
+  // combine's expert rows and routing weights. Off the split route the
+  // dispatch refuses and the combine replays.
   for (const auto& conv_node : tape) {
     if (!is_op(&conv_node, typeid(fast::InklingPostMlpConvRes)) ||
         claimed.count(conv_node.id()) || conv_node.inputs().size() != 4) {
@@ -11295,7 +11295,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     const array* combine = lookup(x);
     // Every conv-res output holds the conv-res inputs, so the combine has
     // one reader edge per output.
-    if (combine == nullptr || x.ndim() != 3 || x.shape(1) != 1 ||
+    if (combine == nullptr || x.ndim() != 3 || x.shape(1) < 1 || x.shape(1) > 8 ||
         !is_op(combine, typeid(fast::InklingMoeCombine)) ||
         claimed.count(combine->id()) || combine->inputs().size() != 2 ||
         combine->primitive().stream() != conv_node.primitive().stream() ||
