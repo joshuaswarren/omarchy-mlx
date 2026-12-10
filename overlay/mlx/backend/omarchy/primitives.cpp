@@ -9480,26 +9480,29 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // 1-D transposed convolution single-GEMM + overlap-add:
-  //   Y[b * L_in + t, o * K + j] = float(X[b, t, :]) @ float(W[o, j, :])^T
-  //   out[b, p, o] = sum_{t, j: t*s + j = p + K - 1 - pad} Y[b * L_in + t, o * K + j]
-  // Replaces the im2col route (~s x redundant MACs on off-grid zero taps)
-  // and the old fp32/batch=1 per-tap loop (k matmuls + k scatters + k-1 adds)
-  // with one full-width float32 dispatch_matmul plus one linear overlap-add
-  // pass. Keeping Y in float32 through overlap-add matches direct conv.comp's
+  // 1-D transposed convolution single-GEMM (or batched-by-group GEMM) +
+  // overlap-add:
+  //   Y[g, b * L_in + t, og * K + j] =
+  //       float(X[b, t, g*ci_g : (g+1)*ci_g]) @ float(W[g*co_g + og, j, :])^T
+  //   out[b, p, g*co_g + og] =
+  //       sum_{t, j: t*s + j*kd = p - pad + (K-1)*kd} Y[g, b*L_in + t, og*K + j]
+  // Replaces the im2col route (~s x redundant MACs on off-grid zero taps for
+  // s > 1, including dilated kernels kd > 1) and the scalar direct conv.comp
+  // fallback for grouped conv_transpose1d (groups > 1, including depthwise)
+  // with one float32 dispatch_matmul plus one linear overlap-add pass.
+  // Keeping Y in float32 through overlap-add matches direct conv.comp's
   // float accumulation semantics and prevents fp16/bf16 intermediate tap
   // overflow or precision loss before taps cancel.
-  if (spatial == 1 && groups_ == 1 && flip_ &&
+  if (spatial == 1 && groups_ >= 1 && flip_ &&
       axis_or_one(kernel_strides_, 0) == 1u &&
-      axis_or_one(kernel_dilation_, 0) == 1u &&
-      axis_or_one(input_dilation_, 0) > 1u &&
+      (axis_or_one(input_dilation_, 0) > 1u || groups_ > 1) &&
       kern_ext[0] >= 2 && in_ext[0] > 0 &&
       in_channels > 0 && out_channels > 0 &&
+      in_channels % groups_ == 0 && out_channels % groups_ == 0 &&
       padding_lo_[0] >= 0 &&
-      // The GEMM packs x and w as dense row-major (Strides{ci, 1} and
-      // {1, ci}) and cast_to_f32 reads flat elements, so strided or
-      // broadcast views must fall back to the direct/im2col routes, same
-      // gate as the dw2d route below.
+      // The GEMM packs x and w as dense row-major and cast_to_f32 reads flat
+      // elements, so strided or broadcast views must fall back to the
+      // direct/im2col routes, same gate as the dw2d route below.
       x.flags().row_contiguous && w.flags().row_contiguous) {
     const int L_in = in_ext[0];
     const int L_out = out.shape(1);
@@ -9507,11 +9510,14 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int pad = padding_lo_[0];
     const int ci = in_channels;
     const int co = out_channels;
+    const int ci_g = ci / groups_;
+    const int co_g = co / groups_;
     const int s = static_cast<int>(axis_or_one(input_dilation_, 0));
+    const int kd = static_cast<int>(axis_or_one(kernel_dilation_, 0));
     const bool widen_f32 = out.dtype() != float32;
     const int64_t M = static_cast<int64_t>(batch) * L_in;
-    const int64_t N = static_cast<int64_t>(co) * k;
-    const int64_t y_elems = M * N;
+    const int64_t N_g = static_cast<int64_t>(co_g) * k;
+    const int64_t y_elems = static_cast<int64_t>(groups_) * M * N_g;
     int64_t cap = 1ll << 30;
     if (const char* v =
             omarchy::env_str("MLX_OMARCHY_CONV_GEMM_MAX_SCRATCH_BYTES")) {
@@ -9519,12 +9525,15 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     const bool fits_dims =
         M <= std::numeric_limits<int>::max() &&
-        N <= std::numeric_limits<int>::max() &&
+        N_g <= std::numeric_limits<int>::max() &&
+        static_cast<uint32_t>(groups_) <= omarchy::kMaxComputeGroupCountX &&
         y_elems <= std::numeric_limits<uint32_t>::max() &&
         (!widen_f32 ||
          (x.size() <= std::numeric_limits<uint32_t>::max() &&
           w.size() <= std::numeric_limits<uint32_t>::max())) &&
-        static_cast<int64_t>(L_out) + k + s <= std::numeric_limits<int>::max();
+        static_cast<int64_t>(L_out) + static_cast<int64_t>(k) * kd + s <=
+            std::numeric_limits<int>::max() &&
+        static_cast<int64_t>(L_in) * s <= std::numeric_limits<int>::max();
     const int64_t scratch_bytes = fits_dims
         ? (y_elems +
            (widen_f32 ? static_cast<int64_t>(x.size()) +
@@ -9552,35 +9561,69 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
             omarchy::compute_dispatch_group_count(cparams.count));
         return dst;
       };
-      array x_2d = widen_f32
-          ? cast_to_f32(x, Shape{static_cast<int>(M), ci})
-          : [&]() {
-              array v(Shape{static_cast<int>(M), ci}, float32, nullptr, {});
-              v.copy_shared_buffer(
-                  x,
-                  Strides{ci, 1},
-                  {true, true, ci == 1 || M == 1},
-                  x.size(),
-                  0);
-              encoder.add_temporary(v);
-              return v;
-            }();
-      array w_2d_t = [&]() {
+      // Keep the 2-D shape for groups == 1 so existing ungrouped matmul
+      // fast-path selection stays bit-identical; use a zero-copy 3-D strided
+      // view [G, M, ci_g] @ [G, ci_g, co_g * K] for groups > 1.
+      const bool grouped = groups_ > 1;
+      array x_mat = [&]() {
+        array x_src = widen_f32
+            ? cast_to_f32(x, Shape{static_cast<int>(M), ci})
+            : x;
+        if (!grouped) {
+          if (widen_f32) {
+            return x_src;
+          }
+          array v(Shape{static_cast<int>(M), ci}, float32, nullptr, {});
+          v.copy_shared_buffer(
+              x_src,
+              Strides{ci, 1},
+              {true, true, ci == 1 || M == 1},
+              x_src.size(),
+              0);
+          encoder.add_temporary(v);
+          return v;
+        }
+        array v(
+            Shape{groups_, static_cast<int>(M), ci_g}, float32, nullptr, {});
+        v.copy_shared_buffer(
+            x_src,
+            Strides{ci_g, ci, 1},
+            {false, false, false},
+            x_src.size(),
+            0);
+        encoder.add_temporary(v);
+        return v;
+      }();
+      array w_mat_t = [&]() {
         array w_src = widen_f32
-            ? cast_to_f32(w, Shape{static_cast<int>(N), ci})
+            ? cast_to_f32(w, Shape{static_cast<int>(groups_ * N_g), ci_g})
             : w;
-        array v(Shape{ci, static_cast<int>(N)}, float32, nullptr, {});
+        if (!grouped) {
+          array v(Shape{ci_g, static_cast<int>(N_g)}, float32, nullptr, {});
+          v.copy_shared_buffer(
+              w_src,
+              Strides{1, ci_g},
+              {true, ci_g == 1 || N_g == 1, true},
+              w_src.size(),
+              0);
+          encoder.add_temporary(v);
+          return v;
+        }
+        array v(
+            Shape{groups_, ci_g, static_cast<int>(N_g)}, float32, nullptr, {});
         v.copy_shared_buffer(
             w_src,
-            Strides{1, ci},
-            {true, ci == 1 || N == 1, true},
+            Strides{N_g * ci_g, 1, ci_g},
+            {false, false, false},
             w_src.size(),
             0);
         encoder.add_temporary(v);
         return v;
       }();
       array y(
-          Shape{static_cast<int>(M), static_cast<int>(N)},
+          grouped
+              ? Shape{groups_, static_cast<int>(M), static_cast<int>(N_g)}
+              : Shape{static_cast<int>(M), static_cast<int>(N_g)},
           float32,
           nullptr,
           {});
@@ -9588,7 +9631,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
       encoder.add_temporary(y);
       dispatch_matmul(
           name(),
-          {x_2d, w_2d_t},
+          {x_mat, w_mat_t},
           y,
           1.0f,
           0.0f,
@@ -9605,6 +9648,9 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
       ola.rhs_offset = checked_u32(pad, "Convolution", out);
       ola.output_offset =
           checked_item_offset(out, out.size(), "Convolution", out);
+      ola.aux_size = checked_u32(kd, "Convolution", out);
+      ola.aux_offset = checked_u32(groups_, "Convolution", out);
+      ola.matrix_m = checked_u32(batch, "Convolution", out);
       std::array<omarchy::ComputeBinding, 3> ola_bindings{
           binding(y), binding(y), binding(out)};
       encoder.dispatch_compute(
