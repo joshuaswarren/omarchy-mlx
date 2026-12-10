@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -759,5 +761,81 @@ TEST_CASE("DynamicSliceUpdate and DynamicSlice handle multi-D strides, empty out
           slice(src2d, idx_gpu_ds, {0, 1}, Shape{2, 2}, gpu),
           slice(src2d, idx_cpu, {0, 1}, Shape{2, 2}, cpu));
     }
+  }
+
+  // 5. Out-of-range signed and unsigned 64-bit start indices must be rejected
+  //    before signed overflow or unsigned-to-signed wraparound on BOTH
+  //    DynamicSliceUpdate (host-ready and GPU-produced) and DynamicSlice.
+  {
+    array src2d = reshape(arange(0, 12, float32, cpu), Shape{4, 3}, cpu);
+    array upd2d = array({10.0f, 11.0f, 12.0f, 13.0f}, Shape{2, 2}, float32);
+    eval({src2d, upd2d});
+
+    const std::vector<int64_t> bad_i64 = {
+        -1,
+        std::numeric_limits<int64_t>::min(),
+        std::numeric_limits<int64_t>::max(),
+        std::numeric_limits<int64_t>::max() / 2,
+        3, // start=3 + win=2 > dim=4
+    };
+    for (int64_t bad : bad_i64) {
+      CAPTURE(bad);
+      array idx_host = array({bad, int64_t{0}}, Shape{2}, int64);
+      eval(idx_host);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_host, {0, 1}, gpu)),
+          std::runtime_error);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_host, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+
+      array idx_gpu_dsu = add(idx_host, zeros(Shape{2}, int64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_gpu_dsu, {0, 1}, gpu)),
+          std::runtime_error);
+      array idx_gpu_ds = add(idx_host, zeros(Shape{2}, int64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_gpu_ds, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+    }
+
+    const std::vector<uint64_t> bad_u64 = {
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1u,
+        std::numeric_limits<uint64_t>::max(),
+        uint64_t{3}, // start=3 + win=2 > dim=4
+    };
+    for (uint64_t bad : bad_u64) {
+      CAPTURE(bad);
+      array idx_host = array({bad, uint64_t{0}}, Shape{2}, uint64);
+      eval(idx_host);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_host, {0, 1}, gpu)),
+          std::runtime_error);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_host, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+
+      array idx_gpu_dsu = add(idx_host, zeros(Shape{2}, uint64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice_update(src2d, upd2d, idx_gpu_dsu, {0, 1}, gpu)),
+          std::runtime_error);
+      array idx_gpu_ds = add(idx_host, zeros(Shape{2}, uint64, gpu), gpu);
+      CHECK_THROWS_AS(
+          eval(slice(src2d, idx_gpu_ds, {0, 1}, Shape{2, 2}, gpu)),
+          std::runtime_error);
+    }
+
+    // Inner-axis extent overflow (start=2 + win=2 > dim=3) on DynamicSliceUpdate
+    // even though the flat offset fits inside the 12-element buffer.
+    array idx_inner_host = array({int64_t{0}, int64_t{2}}, Shape{2}, int64);
+    eval(idx_inner_host);
+    CHECK_THROWS_AS(
+        eval(slice_update(src2d, upd2d, idx_inner_host, {0, 1}, gpu)),
+        std::runtime_error);
+    array idx_inner_gpu =
+        add(idx_inner_host, zeros(Shape{2}, int64, gpu), gpu);
+    CHECK_THROWS_AS(
+        eval(slice_update(src2d, upd2d, idx_inner_gpu, {0, 1}, gpu)),
+        std::runtime_error);
   }
 }

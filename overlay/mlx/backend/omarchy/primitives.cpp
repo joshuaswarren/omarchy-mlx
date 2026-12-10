@@ -39,6 +39,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/inference_weights.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
+#include "mlx/backend/omarchy/slicing.h"
 // Per-operation i64/u64 elementwise blobs for the G18G packer
 // fallback in dispatch_int_elementwise_to (aurora-silicon/mesa#739).
 #include "elementwise_i64_g18_op0.h"
@@ -22811,56 +22812,6 @@ void DynamicSliceUpdate::eval_gpu(
 
   auto s = stream();
 
-  auto is_dynamic_index_dtype = [](Dtype dt) {
-    return dt == int8 || dt == uint8 || dt == int16 || dt == uint16 ||
-        dt == int32 || dt == uint32 || dt == int64 || dt == uint64;
-  };
-  auto read_dynamic_offset_host = [&](const array& indices,
-                                      const Strides& out_strides) -> int64_t {
-    if (axes_.empty()) {
-      return 0;
-    }
-    const int64_t elem_stride =
-        indices.ndim() == 0 ? 0 : indices.strides()[0];
-    int64_t data_offset = 0;
-    auto accumulate = [&](const auto* words) {
-      for (size_t i = 0; i < axes_.size(); ++i) {
-        data_offset +=
-            static_cast<int64_t>(words[static_cast<int64_t>(i) * elem_stride]) *
-            out_strides[axes_[i]];
-      }
-    };
-    switch (indices.dtype()) {
-      case int8:
-        accumulate(indices.data<int8_t>());
-        break;
-      case uint8:
-        accumulate(indices.data<uint8_t>());
-        break;
-      case int16:
-        accumulate(indices.data<int16_t>());
-        break;
-      case uint16:
-        accumulate(indices.data<uint16_t>());
-        break;
-      case int32:
-        accumulate(indices.data<int32_t>());
-        break;
-      case uint32:
-        accumulate(indices.data<uint32_t>());
-        break;
-      case int64:
-        accumulate(indices.data<int64_t>());
-        break;
-      case uint64:
-        accumulate(indices.data<uint64_t>());
-        break;
-      default:
-        omarchy::unsupported("dynamic slice offset dtype", indices);
-    }
-    return data_offset;
-  };
-
   // The shared GPU eval drains the stream to host-read the start
   // indices (compute_dynamic_offset), which serializes a per-step
   // in-place cache write behind every pending dispatch. When the
@@ -22868,7 +22819,7 @@ void DynamicSliceUpdate::eval_gpu(
   // producer whose submission drained — the words are readable now,
   // so the offset computes without eval() and without synchronize().
   bool idx_host_ready = start_indices.data_shared_ptr() != nullptr &&
-      is_dynamic_index_dtype(start_indices.dtype()) &&
+      omarchy::is_dynamic_offset_index_dtype(start_indices.dtype()) &&
       start_indices.ndim() <= 1 && start_indices.size() >= axes_.size();
   if (idx_host_ready) {
     const auto* idx_buf = static_cast<const omarchy::VulkanBuffer*>(
@@ -22916,8 +22867,8 @@ void DynamicSliceUpdate::eval_gpu(
           : CopyType::General;
       copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
     }
-    const int64_t data_offset =
-        read_dynamic_offset_host(start_indices, out.strides());
+    const int64_t data_offset = omarchy::compute_dynamic_offset_host(
+        start_indices, out.strides(), axes_, &out.shape(), &upd.shape());
     copy_gpu_inplace(
         upd,
         out,
@@ -22936,8 +22887,8 @@ void DynamicSliceUpdate::eval_gpu(
       ? CopyType::Vector
       : CopyType::General;
   copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
-  auto out_offset =
-      compute_dynamic_offset(start_indices, out.strides(), axes_, s);
+  const int64_t data_offset = omarchy::compute_dynamic_offset_sync(
+      start_indices, out.strides(), axes_, s, &out.shape(), &upd.shape());
   copy_gpu_inplace(
       upd,
       out,
@@ -22945,11 +22896,9 @@ void DynamicSliceUpdate::eval_gpu(
       upd.strides(),
       out.strides(),
       /* i_offset = */ 0,
-      /* o_offset = */ 0,
+      /* o_offset = */ data_offset,
       CopyType::GeneralGeneral,
-      s,
-      /* dynamic_i_offset = */ std::nullopt,
-      /* dynamic_o_offset = */ std::move(out_offset));
+      s);
 }
 void Sort::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& input = inputs.at(0);
