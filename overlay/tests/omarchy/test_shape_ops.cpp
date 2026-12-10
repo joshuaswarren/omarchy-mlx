@@ -825,17 +825,26 @@ TEST_CASE("DynamicSliceUpdate and DynamicSlice handle multi-D strides, empty out
           std::runtime_error);
     }
 
-    // Inner-axis extent overflow (start=2 + win=2 > dim=3) on DynamicSliceUpdate
-    // even though the flat offset fits inside the 12-element buffer.
+    // Inner-axis extent overflow (start=2 + win=2 > dim=3) on BOTH
+    // DynamicSliceUpdate and DynamicSlice even though the flat offset fits
+    // inside the 12-element buffer.
     array idx_inner_host = array({int64_t{0}, int64_t{2}}, Shape{2}, int64);
     eval(idx_inner_host);
     CHECK_THROWS_AS(
         eval(slice_update(src2d, upd2d, idx_inner_host, {0, 1}, gpu)),
         std::runtime_error);
-    array idx_inner_gpu =
+    CHECK_THROWS_AS(
+        eval(slice(src2d, idx_inner_host, {0, 1}, Shape{2, 2}, gpu)),
+        std::runtime_error);
+    array idx_inner_gpu_dsu =
         add(idx_inner_host, zeros(Shape{2}, int64, gpu), gpu);
     CHECK_THROWS_AS(
-        eval(slice_update(src2d, upd2d, idx_inner_gpu, {0, 1}, gpu)),
+        eval(slice_update(src2d, upd2d, idx_inner_gpu_dsu, {0, 1}, gpu)),
+        std::runtime_error);
+    array idx_inner_gpu_ds =
+        add(idx_inner_host, zeros(Shape{2}, int64, gpu), gpu);
+    CHECK_THROWS_AS(
+        eval(slice(src2d, idx_inner_gpu_ds, {0, 1}, Shape{2, 2}, gpu)),
         std::runtime_error);
   }
 }

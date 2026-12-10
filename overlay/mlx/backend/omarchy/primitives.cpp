@@ -22793,6 +22793,29 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
       CopyType::GeneralGeneral,
       stream());
 }
+void DynamicSlice::eval_gpu(const std::vector<array>& inputs, array& out) {
+  if (out.size() == 0) {
+    out.set_data(allocate_omarchy(0));
+    return;
+  }
+
+  const auto& in = inputs[0];
+  const auto& start = inputs[1];
+  auto s = stream();
+  const int64_t data_offset = omarchy::compute_dynamic_offset_sync(
+      start, in.strides(), axes_, s, &in.shape(), &out.shape());
+  out.set_data(allocate_omarchy(out.nbytes()));
+  copy_gpu_inplace(
+      in,
+      out,
+      out.shape(),
+      in.strides(),
+      out.strides(),
+      /* i_offset = */ data_offset,
+      /* o_offset = */ 0,
+      CopyType::GeneralGeneral,
+      s);
+}
 void DynamicSliceUpdate::eval_gpu(
     const std::vector<array>& inputs,
     array& out) {
