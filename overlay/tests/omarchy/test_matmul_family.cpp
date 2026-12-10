@@ -9039,7 +9039,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
   const std::vector<Layout> layouts{
       {"mxfp4", 32, false, "MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES",
        omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16,
-       omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16,
+       is_g13c_r2 ? omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8R2BF16
+                  : omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16,
        omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16},
       {"nvfp4", 16, true, "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES",
        omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16,
@@ -9109,9 +9110,11 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
         EnvGuard nv_guard("MLX_OMARCHY_GATHER_NVFP4_LANES");
         EnvGuard mx_guard("MLX_OMARCHY_GATHER_MXFP4_LANES");
         EnvGuard g4r2_guard("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
+        EnvGuard mxg4r2_guard("MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2");
         unsetenv("MLX_OMARCHY_GATHER_NVFP4_LANES");
         unsetenv("MLX_OMARCHY_GATHER_MXFP4_LANES");
         unsetenv("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
+        unsetenv("MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2");
         if (lanes != nullptr) {
           setenv(layout.env, lanes, 1);
         } else {
@@ -9157,8 +9160,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
       }
       CHECK_LE(worst_w2, tolerance);
       // Default-resolution guard: with the env unset the site must pick
-      // the measured part default — mxfp4 lanes-8 on G13G only, nvfp4
-      // lanes-8 on G13G/G13C/G13D, W2 everywhere else. A revert of the
+      // the measured part default — mxfp4 lanes-8 on G13G (R1) and G13C (R2),
+      // nvfp4 lanes-8 on G13G/G13C/G13D, W2 everywhere else. A revert of the
       // default would fail this arm.
       const bool is_g13g =
           caps.device_name.find("G13G") != std::string::npos;
@@ -9168,7 +9171,7 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
           caps.device_name.find("G13D") != std::string::npos;
       int64_t expected_default;
       if (layout.group == 32) {
-        expected_default = (is_g13g && has_lanes)
+        expected_default = ((is_g13g || is_g13c_r2) && has_lanes)
             ? static_cast<int64_t>(layout.l8_kernel)
             : static_cast<int64_t>(layout.w2_kernel);
       } else {
