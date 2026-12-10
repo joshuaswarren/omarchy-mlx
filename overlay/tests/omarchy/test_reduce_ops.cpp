@@ -21,6 +21,7 @@
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 #include "mlx/stream.h"
@@ -2411,6 +2412,181 @@ TEST_CASE("long-axis workgroup scans cover integer cumprod and float logcumsumex
       CHECK(gv == cv);
     } else {
       CHECK(std::abs(gv - cv) <= 1e-4f);
+    }
+  }
+}
+
+TEST_CASE("workgroup-parallel and chunked float Prod and int64/uint64 row reductions") {
+  if (!gpu::is_available()) {
+    skip("GPU not available");
+    return;
+  }
+  Stream gpu = default_stream(Device::gpu);
+  Stream cpu = default_stream(Device::cpu);
+  auto& encoder = omarchy::get_command_encoder(gpu);
+  const auto& caps = encoder.device().capabilities();
+
+  unsetenv("MLX_OMARCHY_ROW_REDUCE");
+  unsetenv("MLX_OMARCHY_ROW_REDUCE_PROD");
+  unsetenv("MLX_OMARCHY_ROW_REDUCE_I64");
+
+  // 1) Float Prod: single-pass (1027) and multi-chunk (40003) across f32/f16/bf16,
+  // including non-zero sliced offset and IEEE edge cases (-0.0, NaN, inf*0).
+  std::vector<Dtype> float_dtypes = {float32};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    float_dtypes.push_back(float16);
+  }
+  if (caps.storage_buffer_16bit_access && caps.shader_int16) {
+    float_dtypes.push_back(bfloat16);
+  }
+  for (Dtype dt : float_dtypes) {
+    for (int cols : {1027, 40003}) {
+      const int rows = 3;
+      std::vector<float> host(static_cast<size_t>(rows) * cols, 1.0f);
+      // Plant a handful of non-1 factors per row so the product stays finite
+      // and non-trivial across all 3 dtypes without overflowing f16.
+      for (int r = 0; r < rows; ++r) {
+        host[r * cols + 0] = (r % 2 == 0) ? 1.5f : -1.25f;
+        host[r * cols + 3] = 0.5f;
+        host[r * cols + 257] = -2.0f;
+        host[r * cols + cols / 2] = 1.25f;
+        host[r * cols + cols - 1] = 0.75f;
+      }
+      array x_f32(host.data(), Shape{rows, cols}, float32);
+      array x = astype(x_f32, dt, gpu);
+      eval({x});
+
+      // Test both full view and row-sliced non-zero offset view.
+      for (int row_start : {0, 1}) {
+        array xv = row_start == 0
+            ? x
+            : slice(x, {row_start, 0}, {rows, cols}, gpu);
+        array g_fast = prod(xv, std::vector<int>{1}, false, gpu);
+        eval({g_fast});
+        encoder.synchronize();
+        const int64_t k_fast =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        const auto expected_k = cols > 16384
+            ? (dt == float32 ? omarchy::ComputeKernel::ReduceRowProdMergeF32
+               : dt == float16
+                   ? omarchy::ComputeKernel::ReduceRowProdMergeF16
+                   : omarchy::ComputeKernel::ReduceRowProdMergeBF16)
+            : (dt == float32 ? omarchy::ComputeKernel::ReduceRowProdSingleF32
+               : dt == float16
+                   ? omarchy::ComputeKernel::ReduceRowProdSingleF16
+                   : omarchy::ComputeKernel::ReduceRowProdSingleBF16);
+        CHECK_EQ(k_fast, static_cast<int64_t>(expected_k));
+
+        setenv("MLX_OMARCHY_ROW_REDUCE_PROD", "0", 1);
+        array g_base = prod(xv, std::vector<int>{1}, false, gpu);
+        eval({g_base});
+        encoder.synchronize();
+        const int64_t k_base =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        unsetenv("MLX_OMARCHY_ROW_REDUCE_PROD");
+        CHECK_NE(k_base, static_cast<int64_t>(expected_k));
+
+        array c_ref = prod(xv, std::vector<int>{1}, false, cpu);
+        array gf = astype(g_fast, float32, cpu);
+        array gb = astype(g_base, float32, cpu);
+        array cf = astype(c_ref, float32, cpu);
+        eval({gf, gb, cf});
+        const float tol = dt == float32 ? 1e-5f : 1e-2f;
+        for (int i = 0; i < static_cast<int>(gf.size()); ++i) {
+          CHECK(std::abs(gf.data<float>()[i] - cf.data<float>()[i]) <= tol);
+          CHECK(std::abs(gf.data<float>()[i] - gb.data<float>()[i]) <= tol);
+        }
+      }
+    }
+  }
+
+  // Float32 Prod IEEE edge cases across chunks: -0.0 sign, inf*0 -> NaN, NaN.
+  {
+    constexpr int cols = 20003;
+    std::vector<float> edge(3 * cols, 1.0f);
+    edge[0 * cols + 17000] = -0.0f; // row 0: +1 * -0.0 = -0.0
+    edge[1 * cols + 10] = std::numeric_limits<float>::infinity();
+    edge[1 * cols + 19000] = 0.0f; // row 1: inf * 0 = NaN
+    edge[2 * cols + 18000] = std::numeric_limits<float>::quiet_NaN();
+    array xe(edge.data(), Shape{3, cols}, float32);
+    array ge = prod(xe, std::vector<int>{1}, false, gpu);
+    eval({ge});
+    CHECK(ge.data<float>()[0] == 0.0f);
+    CHECK(std::signbit(ge.data<float>()[0]));
+    CHECK(std::isnan(ge.data<float>()[1]));
+    CHECK(std::isnan(ge.data<float>()[2]));
+  }
+
+  // 2) int64 and uint64 row reductions (Sum/Prod/Min/Max), single-pass & chunked.
+  if (caps.shader_int64) {
+    for (int cols : {1027, 40003}) {
+      const int rows = 3;
+      std::vector<int64_t> i64_host(static_cast<size_t>(rows) * cols, 1);
+      std::vector<uint64_t> u64_host(static_cast<size_t>(rows) * cols, 1ULL);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          int64_t v = ((c % 7) - 3) + r;
+          i64_host[r * cols + c] = (c % 500 == 0) ? (v == 0 ? 3 : v) : 1;
+          u64_host[r * cols + c] = (c % 500 == 0) ? static_cast<uint64_t>(c + r + 2) : 1ULL;
+        }
+        i64_host[r * cols + 13] = (r == 0)
+            ? std::numeric_limits<int64_t>::min()
+            : std::numeric_limits<int64_t>::max();
+        u64_host[r * cols + 13] = (r == 0)
+            ? 0ULL
+            : std::numeric_limits<uint64_t>::max();
+      }
+      array xi(i64_host.data(), Shape{rows, cols}, int64);
+      array xu(u64_host.data(), Shape{rows, cols}, uint64);
+      eval({xi, xu});
+
+      for (int row_start : {0, 1}) {
+        array xvi = row_start == 0 ? xi : slice(xi, {row_start, 0}, {rows, cols}, gpu);
+        array xvu = row_start == 0 ? xu : slice(xu, {row_start, 0}, {rows, cols}, gpu);
+
+        const auto expect_i64 = cols > 16384
+            ? omarchy::ComputeKernel::ReduceRowI64Merge
+            : omarchy::ComputeKernel::ReduceRowI64Chunk;
+        const auto expect_u64 = cols > 16384
+            ? omarchy::ComputeKernel::ReduceRowU64Merge
+            : omarchy::ComputeKernel::ReduceRowU64Chunk;
+
+        auto verify_all_ops = [&](const array& xv, omarchy::ComputeKernel expect_k) {
+          std::vector<std::pair<array, array>> pairs = {
+              {sum(xv, std::vector<int>{1}, false, gpu),
+               sum(xv, std::vector<int>{1}, false, cpu)},
+              {prod(xv, std::vector<int>{1}, false, gpu),
+               prod(xv, std::vector<int>{1}, false, cpu)},
+              {min(xv, std::vector<int>{1}, false, gpu),
+               min(xv, std::vector<int>{1}, false, cpu)},
+              {max(xv, std::vector<int>{1}, false, gpu),
+               max(xv, std::vector<int>{1}, false, cpu)},
+          };
+          for (size_t op_i = 0; op_i < pairs.size(); ++op_i) {
+            eval({pairs[op_i].first});
+            encoder.synchronize();
+            CHECK_EQ(
+                omarchy::trace::counters().last_dispatched_kernel.load(),
+                static_cast<int64_t>(expect_k));
+            eval({pairs[op_i].second});
+            CHECK(array_equal(pairs[op_i].first, pairs[op_i].second, false, cpu)
+                      .item<bool>());
+          }
+          // Verify kill switch falls back off ReduceRow{I64,U64}*.
+          setenv("MLX_OMARCHY_ROW_REDUCE_I64", "0", 1);
+          array g_off = sum(xv, std::vector<int>{1}, false, gpu);
+          eval({g_off});
+          encoder.synchronize();
+          const int64_t k_off =
+              omarchy::trace::counters().last_dispatched_kernel.load();
+          unsetenv("MLX_OMARCHY_ROW_REDUCE_I64");
+          CHECK_NE(k_off, static_cast<int64_t>(expect_k));
+          CHECK(array_equal(g_off, pairs[0].second, false, cpu).item<bool>());
+        };
+
+        verify_all_ops(xvi, expect_i64);
+        verify_all_ops(xvu, expect_u64);
+      }
     }
   }
 }

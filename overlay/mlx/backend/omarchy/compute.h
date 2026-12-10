@@ -2648,6 +2648,21 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G64Batch6F16,
   QmmVecQ8G64Batch7F16,
   QmmVecQ8G64Batch8F16,
+  // Workgroup-parallel and chunked row product (float) and int64/uint64
+  // row reductions. Appended before Count so earlier profile ids stay stable.
+  ReduceRowProdSingleF32,
+  ReduceRowProdSingleF16,
+  ReduceRowProdSingleBF16,
+  ReduceRowProdChunkF32,
+  ReduceRowProdChunkF16,
+  ReduceRowProdChunkBF16,
+  ReduceRowProdMergeF32,
+  ReduceRowProdMergeF16,
+  ReduceRowProdMergeBF16,
+  ReduceRowI64Chunk,
+  ReduceRowI64Merge,
+  ReduceRowU64Chunk,
+  ReduceRowU64Merge,
   Count,
 };
 
