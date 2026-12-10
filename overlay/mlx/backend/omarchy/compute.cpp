@@ -206,7 +206,15 @@
 #include "argreduce_chunk_f32.h"
 #include "argreduce_chunk_f16.h"
 #include "argreduce_chunk_bf16.h"
+#include "argreduce_chunk_i32.h"
+#include "argreduce_chunk_u32.h"
+#include "argreduce_chunk_i64.h"
+#include "argreduce_chunk_u64.h"
 #include "argreduce_combine.h"
+#include "argreduce_combine_i32.h"
+#include "argreduce_combine_u32.h"
+#include "argreduce_combine_i64.h"
+#include "argreduce_combine_u64.h"
 #include "logsumexp_chunk_f32.h"
 #include "logsumexp_chunk_f16.h"
 #include "logsumexp_chunk_bf16.h"
@@ -5328,8 +5336,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {argreduce_chunk_f16, argreduce_chunk_f16_size};
     case ComputeKernel::ArgReduceChunkBF16:
       return {argreduce_chunk_bf16, argreduce_chunk_bf16_size};
+    case ComputeKernel::ArgReduceChunkI32:
+      return {argreduce_chunk_i32, argreduce_chunk_i32_size};
+    case ComputeKernel::ArgReduceChunkU32:
+      return {argreduce_chunk_u32, argreduce_chunk_u32_size};
+    case ComputeKernel::ArgReduceChunkI64:
+      return {argreduce_chunk_i64, argreduce_chunk_i64_size};
+    case ComputeKernel::ArgReduceChunkU64:
+      return {argreduce_chunk_u64, argreduce_chunk_u64_size};
     case ComputeKernel::ArgReduceCombine:
       return {argreduce_combine, argreduce_combine_size};
+    case ComputeKernel::ArgReduceCombineI32:
+      return {argreduce_combine_i32, argreduce_combine_i32_size};
+    case ComputeKernel::ArgReduceCombineU32:
+      return {argreduce_combine_u32, argreduce_combine_u32_size};
+    case ComputeKernel::ArgReduceCombineI64:
+      return {argreduce_combine_i64, argreduce_combine_i64_size};
+    case ComputeKernel::ArgReduceCombineU64:
+      return {argreduce_combine_u64, argreduce_combine_u64_size};
     case ComputeKernel::LogSumExpChunkF32:
       return {logsumexp_chunk_f32, logsumexp_chunk_f32_size};
     case ComputeKernel::LogSumExpChunkF16:

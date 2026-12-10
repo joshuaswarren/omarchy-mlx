@@ -2822,6 +2822,15 @@ enum class ComputeKernel : uint16_t {
   ReduceRowChunkAnyAllBF16,
   ReduceRowCombineI32,
   ReduceRowCombineU32,
+  // Appended before Count so earlier ComputeKernel profile ids stay stable.
+  ArgReduceChunkI32,
+  ArgReduceChunkU32,
+  ArgReduceChunkI64,
+  ArgReduceChunkU64,
+  ArgReduceCombineI32,
+  ArgReduceCombineU32,
+  ArgReduceCombineI64,
+  ArgReduceCombineU64,
   Count,
 };
 

@@ -8288,39 +8288,75 @@ void dispatch_arg_reduce_suffix(
   if (!walk_prefetch_enabled(encoder)) {
     params.flags |= kWalkLegacyFlag;
   }
-  bool float_row = src.dtype() == float32 || src.dtype() == float16 ||
-      src.dtype() == bfloat16;
-  uint32_t chunks = float_row &&
+  bool chunkable_row = src.dtype() == float32 || src.dtype() == float16 ||
+      src.dtype() == bfloat16 || src.dtype() == int32 ||
+      src.dtype() == uint32 || src.dtype() == int64 || src.dtype() == uint64;
+  uint32_t chunks = chunkable_row &&
           chunked_flag_enabled(
               "MLX_OMARCHY_ARGREDUCE_CHUNKED",
               omarchy::vocab_tail_chunked_default(encoder.device().capabilities().device_name))
       ? chunked_row_chunks(row_length, rows)
       : 0;
   if (chunks != 0) {
-    // Phase 1: one (value, index) pair per (row, chunk); phase 2: one
-    // workgroup per row picks the pair the single-workgroup kernel would.
+    // Phase 1: one (value, index) pair per (row, chunk) — 2 uint32 words for
+    // 32-bit/float accumulators and 4 uint32 words (16-byte std430-aligned) for
+    // 64-bit integer accumulators; phase 2: one workgroup per row picks the
+    // pair the single-workgroup kernel would.
+    size_t words_per_partial =
+        (src.dtype() == int64 || src.dtype() == uint64) ? 4u : 2u;
     array partials(
-        Shape{static_cast<int>(rows * chunks * 2)}, uint32, nullptr, {});
+        Shape{static_cast<int>(rows * chunks * words_per_partial)},
+        uint32,
+        nullptr,
+        {});
     partials.set_data(allocate_omarchy(partials.nbytes()));
     omarchy::ComputeParams chunk_params = params;
     chunk_params.flags = 0;
     chunk_params.matrix_m = static_cast<uint32_t>(kChunkedRowChunk);
     chunk_params.matrix_n = chunks;
+    omarchy::ComputeKernel chunk_kernel;
+    omarchy::ComputeKernel combine_kernel;
+    switch (src.dtype()) {
+      case float16:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkF16;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombine;
+        break;
+      case bfloat16:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkBF16;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombine;
+        break;
+      case int32:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkI32;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombineI32;
+        break;
+      case uint32:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkU32;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombineU32;
+        break;
+      case int64:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkI64;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombineI64;
+        break;
+      case uint64:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkU64;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombineU64;
+        break;
+      default:
+        chunk_kernel = omarchy::ComputeKernel::ArgReduceChunkF32;
+        combine_kernel = omarchy::ComputeKernel::ArgReduceCombine;
+        break;
+    }
     std::array<omarchy::ComputeBinding, 2> chunk_bindings{
         binding(src), binding(partials)};
     encoder.dispatch_compute(
-        src.dtype() == float16
-            ? omarchy::ComputeKernel::ArgReduceChunkF16
-            : src.dtype() == bfloat16
-                ? omarchy::ComputeKernel::ArgReduceChunkBF16
-                : omarchy::ComputeKernel::ArgReduceChunkF32,
+        chunk_kernel,
         chunk_bindings,
         chunk_params,
         static_cast<uint32_t>(rows * chunks));
     std::array<omarchy::ComputeBinding, 2> combine_bindings{
         binding(partials), binding(out)};
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::ArgReduceCombine,
+        combine_kernel,
         combine_bindings,
         chunk_params,
         output_size);

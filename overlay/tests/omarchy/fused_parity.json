@@ -102,6 +102,16 @@
         "FastAddRmsNormF16Sg"
       ]
     },
+    "argreduce-int-combine": {
+      "binary": "omarchy_vocab_tail_tests",
+      "case": "Chunked integer argreduce handles i32 u32 i64 u64 ties and sentinels",
+      "kernels": [
+        "ArgReduceCombineI32",
+        "ArgReduceCombineU32",
+        "ArgReduceCombineI64",
+        "ArgReduceCombineU64"
+      ]
+    },
     "sg8-prefill-q4-swiglu": {
       "binary": "omarchy_sg8_prefill_swiglu_tests",
       "case": "SG8 Q4 prefill gate-up SwiGLU matches separate dispatches bitwise",
