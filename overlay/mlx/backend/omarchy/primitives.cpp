@@ -19784,9 +19784,10 @@ bool dispatch_gather_qmm_fp_swiglu(
     return false;
   }
   const size_t index_count = lhs.size();
-  // Keep multi-token Group4 / tiled prefill paths (index_count >= 16) on
-  // their own routes; single-token MoE decode has index_count == top_k < 16.
-  if (index_count == 0 || index_count >= 16 || right_sorted ||
+  // Cover both single-token MoE decode (index_count < 16) and multi-token
+  // MTP verify (16 <= index_count <= 128, routed through Group4 expert
+  // grouping when enabled).
+  if (index_count == 0 || index_count > 128 || right_sorted ||
       swiglu_out.size() != index_count * static_cast<size_t>(n / 2)) {
     return false;
   }
@@ -19836,9 +19837,11 @@ bool dispatch_gather_qmm_fp_swiglu(
     return false;
   }
 
+  constexpr uint32_t kGatherQmmExpertGroup4SharedBytes = 128u * 3u * 4u;
   ComputeKernel kernel = ComputeKernel::Count;
   uint64_t cols_per_wg = 0;
   bool needs_shuffle = false;
+  bool use_group4 = false;
   if (bits == 4) {
     const char* fp4_lut_env = env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
     if (fp4_lut_env != nullptr && fp4_lut_env[0] == '0') {
@@ -19851,7 +19854,10 @@ bool dispatch_gather_qmm_fp_swiglu(
     // The M1 Max (G13C) keeps the lanes-8 default; the M5 Max (G17C) takes
     // the W2 path, measured 1.5-1.8% faster there on 2026-12-08.
     int fp4_lanes_mode =
-        (fp_caps.device_name.find("G13C") != std::string::npos) ? 8 : 32;
+        (fp_caps.device_name.find("G13C") != std::string::npos ||
+         fp_caps.device_name.find("G13D") != std::string::npos)
+            ? 8
+            : 32;
     if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
         s != nullptr && s[0] != '\0') {
       if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
@@ -19864,7 +19870,9 @@ bool dispatch_gather_qmm_fp_swiglu(
     }
     int fp4_mx_lanes_mode =
         (fp_caps.device_name.find("G17C") != std::string::npos ||
-         fp_caps.device_name.find("G13C") != std::string::npos)
+         fp_caps.device_name.find("G13C") != std::string::npos ||
+         fp_caps.device_name.find("G13D") != std::string::npos ||
+         fp_caps.device_name.find("G13G") != std::string::npos)
             ? 16
             : 32;
     if (const char* s = env_str("MLX_OMARCHY_GATHER_MXFP4_LANES");
@@ -19877,8 +19885,60 @@ bool dispatch_gather_qmm_fp_swiglu(
         fp4_mx_lanes_mode = 8;
       }
     }
-    if (is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
-        (fp4_lanes_mode == 8 || fp4_lanes_mode == 16)) {
+    const char* fp4_group4_env = env_str("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4");
+    const bool fp4_group4_enabled =
+        fp4_group4_env == nullptr || fp4_group4_env[0] != '0';
+    if (index_count >= 16 && fp4_group4_enabled && aligned_scales &&
+        fp_caps.max_compute_shared_memory_size >=
+            kGatherQmmExpertGroup4SharedBytes) {
+      int fp4_g4_lanes_mode =
+          (fp_caps.device_name.find("G13G") != std::string::npos)
+              ? 8
+              : fp4_lanes_mode;
+      if (const char* s = env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES");
+          s != nullptr && s[0] != '\0') {
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
+          fp4_g4_lanes_mode = 32;
+        } else if (std::strcmp(s, "16") == 0) {
+          fp4_g4_lanes_mode = 16;
+        } else if (std::strcmp(s, "8") == 0) {
+          fp4_g4_lanes_mode = 8;
+        }
+      }
+      int fp4_mx_g4_lanes_mode =
+          (fp_caps.device_name.find("G13G") != std::string::npos) ? 8 : 32;
+      if (const char* s = env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES");
+          s != nullptr && s[0] != '\0') {
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
+          fp4_mx_g4_lanes_mode = 32;
+        } else if (std::strcmp(s, "16") == 0) {
+          fp4_mx_g4_lanes_mode = 16;
+        } else if (std::strcmp(s, "8") == 0) {
+          fp4_mx_g4_lanes_mode = 8;
+        }
+      }
+      use_group4 = true;
+      if (is_nvfp4 && fp4_shuffle_ok &&
+          (fp4_g4_lanes_mode == 8 || fp4_g4_lanes_mode == 16)) {
+        kernel = (fp4_g4_lanes_mode == 8)
+            ? ComputeKernel::GatherQmmNvfp4Group4L8S8BF16
+            : ComputeKernel::GatherQmmNvfp4Group4L16S8BF16;
+        cols_per_wg = (fp4_g4_lanes_mode == 8) ? 32u : 16u;
+        needs_shuffle = true;
+      } else if (!is_nvfp4 && fp4_shuffle_ok &&
+                 (fp4_mx_g4_lanes_mode == 8 || fp4_mx_g4_lanes_mode == 16)) {
+        kernel = (fp4_mx_g4_lanes_mode == 8)
+            ? ComputeKernel::GatherQmmMxfp4Group4L8S8BF16
+            : ComputeKernel::GatherQmmMxfp4Group4L16S8BF16;
+        cols_per_wg = (fp4_mx_g4_lanes_mode == 8) ? 32u : 16u;
+        needs_shuffle = true;
+      } else {
+        kernel = is_nvfp4 ? ComputeKernel::GatherQmmNvfp4W2Group4BF16
+                          : ComputeKernel::GatherQmmMxfp4W2Group4BF16;
+        cols_per_wg = 32u;
+      }
+    } else if (is_nvfp4 && aligned_scales && fp4_shuffle_ok &&
+               (fp4_lanes_mode == 8 || fp4_lanes_mode == 16)) {
       const auto lanes8 = nvfp4_lanes8_kernel(index_count);
       kernel = (fp4_lanes_mode == 8) ? lanes8.first
                                      : ComputeKernel::GatherQmmNvfp4L16S8BF16;
@@ -19916,10 +19976,21 @@ bool dispatch_gather_qmm_fp_swiglu(
         (rhs_off % 4u) != 0u) {
       return false;
     }
-    kernel = ComputeKernel::GatherQmmMxfp8W4R4S8BF16;
-    cols_per_wg = 32u;
+    const char* mxfp8_group4_env =
+        env_str("MLX_OMARCHY_GATHER_QMM_MXFP8_GROUP4");
+    const bool mxfp8_group4_enabled =
+        mxfp8_group4_env == nullptr || mxfp8_group4_env[0] != '0';
+    if (index_count >= 16 && mxfp8_group4_enabled &&
+        fp_caps.max_compute_shared_memory_size >=
+            kGatherQmmExpertGroup4SharedBytes) {
+      use_group4 = true;
+      kernel = ComputeKernel::GatherQmmMxfp8W4Group4BF16;
+      cols_per_wg = 32u;
+    } else {
+      kernel = ComputeKernel::GatherQmmMxfp8W4R4S8BF16;
+      cols_per_wg = 32u;
+    }
   }
-
   const uint64_t wg_per_batch =
       (static_cast<uint64_t>(n) + cols_per_wg - 1u) / cols_per_wg;
   const uint64_t total_wgs_u64 =
@@ -19929,7 +20000,42 @@ bool dispatch_gather_qmm_fp_swiglu(
   }
   const uint32_t total_wgs = static_cast<uint32_t>(total_wgs_u64);
 
-  if (needs_shuffle) {
+  if (use_group4) {
+    if (needs_shuffle) {
+      capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmFpGroup4LanesSwiglu",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC|SHUFFLE]+max_wg>=256+shared_memory>=1536",
+          (fp_hw.subgroup_size == 32u ||
+           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations &
+               (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ==
+                  (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                   VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u &&
+              fp_hw.max_compute_shared_memory_size >=
+                  kGatherQmmExpertGroup4SharedBytes);
+    } else {
+      capsim::require_backed(
+          encoder.device(),
+          fp_caps,
+          true,
+          "GatherQmmFpGroup4Swiglu",
+          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536",
+          (fp_hw.subgroup_size == 32u ||
+           fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (fp_hw.subgroup_operations &
+               VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+              fp_hw.max_compute_work_group_invocations >= 256u &&
+              fp_hw.max_compute_work_group_size[0] >= 256u &&
+              fp_hw.max_compute_shared_memory_size >=
+                  kGatherQmmExpertGroup4SharedBytes);
+    }
+  } else if (needs_shuffle) {
     capsim::require_backed(
         encoder.device(),
         fp_caps,
@@ -19956,7 +20062,6 @@ bool dispatch_gather_qmm_fp_swiglu(
             fp_hw.max_compute_work_group_invocations >= 256u &&
             fp_hw.max_compute_work_group_size[0] >= 256u);
   }
-
   swiglu_out.set_data(allocate_omarchy(swiglu_out.nbytes()));
   const std::string tag = "GatherQmmFpSwiglu";
   ComputeParams params;
@@ -19983,6 +20088,48 @@ bool dispatch_gather_qmm_fp_swiglu(
   }
   params.alpha = gate_cap;
   params.beta = up_cap;
+
+  if (use_group4) {
+    array group_table(
+        Shape{static_cast<int>(1 + 10 * index_count)}, uint32, nullptr, {});
+    array::Flags gt_flags;
+    gt_flags.contiguous = true;
+    gt_flags.row_contiguous = true;
+    gt_flags.col_contiguous = true;
+    group_table.set_data(
+        allocate_omarchy(group_table.nbytes()),
+        group_table.size(),
+        Strides{1},
+        gt_flags,
+        0);
+    encoder.add_temporary(group_table);
+    std::array<ComputeBinding, 3> group_p1_bindings{
+        binding(lhs),
+        binding(rhs),
+        binding(group_table)};
+    encoder.dispatch_compute(
+        ComputeKernel::GatherQmmExpertGroup4,
+        group_p1_bindings,
+        params,
+        1u,
+        1u,
+        1u);
+    std::array<ComputeBinding, 6> group_p2_bindings{
+        binding(x),
+        binding(scales),
+        binding(w),
+        binding(swiglu_out),
+        binding(group_table),
+        gs_ptr != nullptr ? binding(*gs_ptr) : binding(rhs)};
+    encoder.dispatch_compute(
+        kernel,
+        group_p2_bindings,
+        params,
+        std::min(total_wgs, kMaxComputeGroupCountX),
+        1u,
+        (total_wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
+    return true;
+  }
 
   std::array<ComputeBinding, 7> fp_direct_bindings{
       binding(x),

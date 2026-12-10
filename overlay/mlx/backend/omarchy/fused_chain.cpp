@@ -10889,7 +10889,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
         const array& lhs = gather->inputs()[3 + (has_gs ? 1 : 0)];
-        if (lhs.size() == 0 || lhs.size() >= 16) {
+        if (lhs.size() == 0 || lhs.size() > 128) {
           continue;
         }
         const auto& sp = static_cast<const fast::InklingSwigluInterleaved&>(
