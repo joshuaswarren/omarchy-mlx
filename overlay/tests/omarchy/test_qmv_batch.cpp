@@ -1064,3 +1064,106 @@ TEST_CASE("q8 g64 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batches, and 
   }
 }
 
+
+TEST_CASE("mxfp4 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batches, and strided views") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  auto make_mxfp4 = [&](int n, int k) {
+    array w = multiply(
+        random::normal(Shape{n, k}, float32, std::nullopt, s), array(0.25f), s);
+    auto parts = quantize(astype(w, bfloat16, s), 32, 4, "mxfp4", std::nullopt, s);
+    eval({parts[0], parts[1]});
+    return std::make_pair(parts[0], parts[1]);
+  };
+  auto run_mxfp4 = [&](const array& x, const std::pair<array, array>& q, bool enabled) {
+    setenv("MLX_OMARCHY_QMV_MXFP4_BATCH", enabled ? "1" : "0", 1);
+    array out = quantized_matmul(
+        x, q.first, q.second, std::nullopt, true, 32, 4, "mxfp4", s);
+    out.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    unsetenv("MLX_OMARCHY_QMV_MXFP4_BATCH");
+    return out;
+  };
+  auto rows_one_by_one_mxfp4 = [&](const array& x, const std::pair<array, array>& q) {
+    int t = x.shape(1);
+    int k = x.shape(2);
+    std::vector<array> parts;
+    parts.reserve(t);
+    for (int i = 0; i < t; ++i) {
+      array row = contiguous(slice(x, {0, i, 0}, {1, i + 1, k}, s), false, s);
+      row.eval();
+      parts.push_back(run_mxfp4(row, q, false));
+    }
+    array joined = concatenate(parts, 1, s);
+    joined.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    return joined;
+  };
+
+  const omarchy::ComputeKernel want[7] = {
+      omarchy::ComputeKernel::QmmVecMxfp4Batch2BF16,
+      omarchy::ComputeKernel::QmmVecMxfp4Batch3BF16,
+      omarchy::ComputeKernel::QmmVecMxfp4Batch4BF16,
+      omarchy::ComputeKernel::QmmVecMxfp4Batch5BF16,
+      omarchy::ComputeKernel::QmmVecMxfp4Batch6BF16,
+      omarchy::ComputeKernel::QmmVecMxfp4Batch7BF16,
+      omarchy::ComputeKernel::QmmVecMxfp4Batch8BF16,
+  };
+
+  auto probe = make_mxfp4(64, 32);
+  array probe_x = astype(
+      random::normal(Shape{1, 2, 32}, float32, std::nullopt, s), bfloat16, s);
+  eval(probe_x);
+  const bool active = ran(
+      traced_kernels([&] { run_mxfp4(probe_x, probe, true); }),
+      omarchy::ComputeKernel::QmmVecMxfp4Batch2BF16);
+
+  struct Cell { int n; int k; };
+  for (Cell cell : {Cell{64, 32}, Cell{131, 512}}) {
+    auto q = make_mxfp4(cell.n, cell.k);
+    for (int m = 2; m <= 8; ++m) {
+      CAPTURE(cell.n);
+      CAPTURE(cell.k);
+      CAPTURE(m);
+      array x = astype(
+          random::normal(Shape{1, m, cell.k}, float32, std::nullopt, s),
+          bfloat16,
+          s);
+      eval(x);
+      array out_rows = run_mxfp4(x, q, true);
+      if (active) {
+        auto ks = traced_kernels([&] { run_mxfp4(x, q, true); });
+        CHECK(ran(ks, want[m - 2]));
+        CHECK(array_equal(out_rows, rows_one_by_one_mxfp4(x, q), s).item<bool>());
+        auto ks_off = traced_kernels([&] { run_mxfp4(x, q, false); });
+        CHECK_FALSE(ran(ks_off, want[m - 2]));
+      }
+      array xb = contiguous(swapaxes(x, 0, 1, s), false, s);
+      eval(xb);
+      array out_b = run_mxfp4(xb, q, true);
+      if (active) {
+        auto ks_b = traced_kernels([&] { run_mxfp4(xb, q, true); });
+        CHECK(ran(ks_b, want[m - 2]));
+        CHECK(array_equal(out_b, swapaxes(out_rows, 0, 1, s), s).item<bool>());
+      }
+    }
+    for (int m : {2, 5, 8}) {
+      array x_pad = astype(
+          random::normal(Shape{1, m, cell.k + 64}, float32, std::nullopt, s),
+          bfloat16,
+          s);
+      eval(x_pad);
+      array x_strided = slice(x_pad, {0, 0, 0}, {1, m, cell.k}, s);
+      array x_dense = contiguous(x_strided, false, s);
+      eval(x_dense);
+      array out_s = x_dense;
+      auto ks_s = traced_kernels([&] { out_s = run_mxfp4(x_strided, q, true); });
+      CHECK(array_equal(out_s, run_mxfp4(x_dense, q, true), s).item<bool>());
+      if (active) {
+        CHECK(ran(ks_s, want[m - 2]));
+        CHECK(ks_s.size() == 1u);
+      }
+    }
+  }
+}
+
