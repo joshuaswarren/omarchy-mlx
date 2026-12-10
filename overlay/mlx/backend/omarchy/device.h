@@ -1563,13 +1563,21 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1, DEFER_TOKENS=0, identical greedy digests):
 // Qwen3.8-2B ctx=512 +1.50% (191.17 -> 194.14 tok/s, -80.1 us/tok, 5/5),
 // Qwen3.5-9B ctx=512 +0.60% (62.34 -> 62.76 tok/s, -106.3 us/tok, 3/3).
-// Default on G14C, G13G, G16G, and G18G; MLX_OMARCHY_G14C_FAST_ONLY=0/1 overrides. Pure.
+// G13C (Apple M1 Max, BEY-05): disjoint 16-inch M1 Max ABBA, wheel 5ec87ad0,
+// kernel 7.3.0-2-20261110.1-lab-ARCH, ids bit-exact every leg —
+// Qwen3-4B ctx=2048 +0.9% on the bench anchor (98.94/99.08 ->
+// 99.82/100.00 tok/s, 2/2 pairs), Qwen3.5-9B ctx=2048 +1.15%
+// (52.88 -> 53.49 med, 6/6 legs), Qwen3-4B ctx=512 +0.5% within
+// noise (no regression).
+// Default on G14C, G13G, G13C, G16G, G16S, G17C, and G18G;
+// MLX_OMARCHY_G14C_FAST_ONLY=0/1 overrides. Pure.
 inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_G14C_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
