@@ -22718,6 +22718,7 @@ void dispatch_slice_update_reduce(
 }
 void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (out.size() == 0) {
+    out.set_data(allocate_omarchy(0));
     return;
   }
 

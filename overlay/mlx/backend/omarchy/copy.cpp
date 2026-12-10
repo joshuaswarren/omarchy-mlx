@@ -1040,9 +1040,7 @@ void reshape_gpu(const array& in, array& out, Stream s) {
   // old flat buffer copy here read past the source allocation. The
   // strided-copy engine expresses both shapes for every supported
   // numeric storage width.
-  if (out.nbytes() > 0) {
-    out.set_data(omarchy::allocator().malloc(out.nbytes()));
-  }
+  out.set_data(omarchy::allocator().malloc(out.nbytes()));
   copy_gpu_inplace(
       in,
       out,

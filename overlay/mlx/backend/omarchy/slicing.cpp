@@ -30,8 +30,11 @@ void concatenate_gpu(
   }
   std::partial_sum(sizes.cbegin(), sizes.cend(), sizes.begin());
 
-  if (out.nbytes() > 0) {
-    out.set_data(omarchy::allocator().malloc(out.nbytes()));
+  // Always attach storage (malloc(0) yields a valid empty VulkanBuffer) so
+  // eval'd zero-size outputs never leave array_desc_->data null.
+  out.set_data(omarchy::allocator().malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
   }
 
   auto strides = out.strides();
