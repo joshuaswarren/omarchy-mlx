@@ -82,8 +82,8 @@ release wheels of the PR head 4c65cb1b (`9fd397b9e0e5f8c9`) and of the change be
 Before the check, the head GEMV asked for 75000 workgroups. The encoder then clamped every grid dimension to 65535
 before it recorded the dispatch (the `[rtmod] DISPATCH` trace prints the count asked for), so the rows past 524280
 stayed unwritten and the call returned row 179737, the best of the 524280 rows that 65535 eight-column workgroups
-cover. The PR head keeps the fused route for this shape and returns row 599000. The encoder now refuses a grid past
-65535 per dimension instead of clamping it (`docs/chip-portability.md`, F-12).
+cover. The PR head keeps the fused route for this shape and returns row 599000. The encoder now refuses such a grid
+for a kernel that never reads `gl_NumWorkGroups`, and this word GEMV is one (`docs/chip-portability.md`, F-12).
 
 ## Helpers
 

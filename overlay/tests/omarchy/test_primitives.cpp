@@ -663,10 +663,12 @@ TEST_CASE("compute shaders handle offsets, multiple workgroups, and NaN") {
   CHECK(std::isnan(nan_result.data<float>()[0]));
 }
 
-TEST_CASE("a grid past 65535 workgroups on a dimension is refused") {
-  // A clamped grid would drop every workgroup past 65535 of a kernel that maps
-  // each workgroup to fixed rows. The encoder refuses it by name before it
-  // records anything, and the stream keeps working.
+TEST_CASE("a grid past 65535 workgroups runs clamped only for a kernel that strides over it") {
+  // ElementwiseF32 strides over gl_NumWorkGroups, so the clamped grid still
+  // covers every element. InklingNormApplyF32 maps each workgroup to one row
+  // and never reads the grid size, so a clamped grid would drop the rows past
+  // 65535: the encoder refuses it by name before it records anything, and the
+  // stream keeps working.
   if (!compute_available()) {
     return;
   }
@@ -689,18 +691,25 @@ TEST_CASE("a grid past 65535 workgroups on a dimension is refused") {
   params.output_size = 2;
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(source), binding(source), binding(output)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::ElementwiseF32, bindings, params, 65536u);
+  encoder.synchronize();
+  CHECK_EQ(output.data<float>()[0], 2.0f);
+  CHECK_EQ(output.data<float>()[1], 4.0f);
+
+  std::array<omarchy::ComputeBinding, 2> rows{binding(source), binding(output)};
   const std::array<std::array<uint32_t, 3>, 3> grids{
       {{65536u, 1u, 1u}, {1u, 65536u, 1u}, {1u, 1u, 65536u}}};
   for (const auto& grid : grids) {
     std::string message;
     try {
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::ElementwiseF32, bindings, params, grid[0],
+          omarchy::ComputeKernel::InklingNormApplyF32, rows, params, grid[0],
           grid[1], grid[2]);
     } catch (const std::invalid_argument& error) {
       message = error.what();
     }
-    CHECK(message.find("at most 65535 per dimension") != std::string::npos);
+    CHECK(message.find("maps each workgroup to fixed work") != std::string::npos);
   }
   check_values(add(source, array(1.0f), stream), {2.0f, 3.0f}, stream);
 }
