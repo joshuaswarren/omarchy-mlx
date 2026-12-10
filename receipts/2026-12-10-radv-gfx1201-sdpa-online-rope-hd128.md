@@ -59,6 +59,28 @@ Median step-time 18.5 -> 10.7 ms/tok (-42.2%, i.e. 1.73x faster steps);
 measured generation throughput 35.08 -> 50.72 tok/s (+44.6%).
 Coherent and non-coherent variants bit-identical.
 
+## Default-on vs kill switch (stock build, NO route-forcing env)
+
+Installed `libmlx.so` sha256
+`dbe8c9e964a6abbc28ac4f1fea491e6e5eee36b65422de6cf30b1d24286f41f2`
+(ninja-installed wheel `0.32.4`, this header change on `d920c62b8`,
+`MLX_OMARCHY_GPU_PROFILING=ON`), Qwen3-4B-4bit
+`--tokens 64 --prompt-tokens 512`, RADV GFX1201. Arms differ ONLY by
+`MLX_OMARCHY_SDPA_ONLINE_ROPE=0` vs unset:
+
+| arm | tok/s | ms/tok med | toksha |
+|---|---|---|---|
+| default-on | 51.30 | 10.59 | e8340de374a11908 |
+| kill switch | 40.29 | 15.20 | e8340de374a11908 |
+| kill switch | 40.25 | 15.24 | e8340de374a11908 |
+| default-on | 50.20 | 10.69 | e8340de374a11908 |
+
+Default-on produces the fused route with no env help (+~27% tok/s vs the
+kill-switch arm here; the forced-env ABBA above is the tighter match),
+bit-identical tokens. Fallback trace at the cap: ctx 2048 default-on
+emits `430ee9141b0fe99c`, byte-identical to the unfused baseline — the
+fold refuses past 1792 keys and the native path composes.
+
 ## Parity bound (k_len bisection, 32-token decode)
 
 | prompt | baseline toksha | onrope+coh toksha | match |
