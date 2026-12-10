@@ -1,0 +1,23 @@
+{
+  "bench": {
+    "binary": "/tmp/bench_kv_restore",
+    "built_from": "receipts/2026-12-10-w9S-nvme-kv-restore/bench_kv_restore.cpp",
+    "build": "g++ -O2 -std=c++17 -pthread -Wall -Wextra (system g++)",
+    "deps": "kernel headers only (<linux/io_uring.h>); no liburing, no libmlx"
+  },
+  "host": {
+    "kernel": "7.0.14-32-pve",
+    "arch": "x86_64",
+    "nproc": 16,
+    "fs": "OpenZFS 2.4.4-pve1, statfs magic 0x2fc12fc1, ARC c_max 34359738368",
+    "ram_gib": 56
+  },
+  "dataset": {
+    "files": "64 x 16777216 B kvchunk-*.bin under /tmp/kvbench-data",
+    "fill": "splitmix64-family PRNG, incompressible (ZFS compresses zeros)",
+    "reference_checksum": "4e5ecf50e5226f41",
+    "selftest_checksum": "3ade0cad334012a1"
+  },
+  "cold_pass_method": "40 GiB fresh PRNG writes per leg evict the 1 GiB dataset from the 34 GiB ARC cap; demand_data_misses deltas logged per leg",
+  "caveat": "shared multi-device pool; absolute GB/s vary between observations but the batched>uring>serial>odirect ranking held on every cold leg"
+}

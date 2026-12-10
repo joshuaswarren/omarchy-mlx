@@ -1,0 +1,63 @@
+=== selftest (all five paths must return identical bytes) ===
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 8 files, 0.03 GiB total, piece 1024 KiB, workers 8, qd 64
+serial         iter0       5.4 ms    6.24 GB/s  checksum 3ade0cad334012a1
+selftest: serial=3ade0cad334012a1 batched=3ade0cad334012a1 odirect=3ade0cad334012a1 uring=3ade0cad334012a1 uring-odirect=3ade0cad334012a1 -> PASS
+=== dataset: 64 x 16 MiB ===
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+generated 64 x 16 MiB in /tmp/kvbench-data
+reference checksum: 4e5ecf50e5226f41
+=== cold legs (ARC-evicted) ===
+  churn: provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+  churn: generated 40 x 1024 MiB in /tmp/kvbench-churn
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 64 files, 1.00 GiB total, piece 1024 KiB, workers 8, qd 64
+serial         iter0     839.0 ms    1.28 GB/s
+median GB/s: batched 0.00  odirect 0.00  uring 0.00  uring-odirect 0.00
+  serial cold pass: arc demand_data_misses +1000 blocks (1 GiB ~= 8192 x 128K)
+  churn: provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+  churn: generated 40 x 1024 MiB in /tmp/kvbench-churn
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 64 files, 1.00 GiB total, piece 1024 KiB, workers 8, qd 64
+batched        iter0     327.1 ms    3.28 GB/s
+median GB/s: batched 3.28  odirect 0.00  uring 0.00  uring-odirect 0.00
+  batched cold pass: arc demand_data_misses +544 blocks (1 GiB ~= 8192 x 128K)
+  churn: provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+  churn: generated 40 x 1024 MiB in /tmp/kvbench-churn
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 64 files, 1.00 GiB total, piece 1024 KiB, workers 8, qd 64
+uring          iter0     417.9 ms    2.57 GB/s
+median GB/s: batched 0.00  odirect 0.00  uring 2.57  uring-odirect 0.00
+  uring cold pass: arc demand_data_misses +365 blocks (1 GiB ~= 8192 x 128K)
+  churn: provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+  churn: generated 40 x 1024 MiB in /tmp/kvbench-churn
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 64 files, 1.00 GiB total, piece 1024 KiB, workers 8, qd 64
+odirect        iter0     818.7 ms    1.31 GB/s
+median GB/s: batched 0.00  odirect 1.31  uring 0.00  uring-odirect 0.00
+  odirect cold pass: arc demand_data_misses +5259 blocks (1 GiB ~= 8192 x 128K)
+  churn: provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+  churn: generated 40 x 1024 MiB in /tmp/kvbench-churn
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 64 files, 1.00 GiB total, piece 1024 KiB, workers 8, qd 64
+uring-odirect  iter0     891.7 ms    1.20 GB/s
+median GB/s: batched 0.00  odirect 0.00  uring 0.00  uring-odirect 1.20
+  uring-odirect cold pass: arc demand_data_misses +310 blocks (1 GiB ~= 8192 x 128K)
+=== warm legs (ARC-resident, no churn) ===
+provenance: kernel=7.0.14-32-pve arch=x86_64 tmpfs_magic=0x2fc12fc1 nproc=16
+dataset: 64 files, 1.00 GiB total, piece 1024 KiB, workers 8, qd 64
+batched        iter0     415.8 ms    2.58 GB/s
+batched        iter1     181.3 ms    5.92 GB/s
+batched        iter2     103.9 ms   10.33 GB/s
+odirect        iter0     173.0 ms    6.21 GB/s
+odirect        iter1     240.8 ms    4.46 GB/s
+odirect        iter2     423.3 ms    2.54 GB/s
+uring          iter0     436.7 ms    2.46 GB/s
+uring          iter1      98.0 ms   10.95 GB/s
+uring          iter2     107.5 ms    9.99 GB/s
+uring-odirect  iter0     116.8 ms    9.19 GB/s
+uring-odirect  iter1     162.8 ms    6.59 GB/s
+uring-odirect  iter2     198.0 ms    5.42 GB/s
+median GB/s: batched 5.92  odirect 4.46  uring 9.99  uring-odirect 6.59
+batched        iter0     171.5 ms    6.26 GB/s
+odirect        iter0    1152.8 ms    0.93 GB/s
