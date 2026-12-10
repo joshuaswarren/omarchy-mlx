@@ -1,0 +1,172 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Exact-row small-M (1 <= BATCH_ROWS <= 8) dense FP32 NT transposed matmul
+// (out = A @ B.T):
+//   A: (..., M, K) f32 (binding 0, vec4 packed = 4x f32, 16-byte aligned)
+//   B: (..., N, K) f32 (binding 1, vec4 packed = 4x f32, 16-byte aligned,
+//                       transposed)
+//   out: (..., M, N) f32 (binding 3, scalar f32)
+//
+// 256-lane workgroup (8 x 32-lane subgroups, 1 output column per subgroup = 8
+// columns/WG). Loads B's vec4 ONCE per 32-lane step and reuses it across all
+// BATCH_ROWS input rows in registers (~4 * BATCH_ROWS = 32 float accumulators
+// at M=8, zero shared memory, zero runtime row branches).
+//
+// Per-row vec4 FMA + subgroupAdd((acc.x + acc.y) + (acc.z + acc.w)) order
+// matches MatmulSplitKVec4F32 at 0 ULP for every row across M = 1..8.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  vec4 values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  vec4 values[];
+} input_b;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+void emit_row(uint lane, uint out_base, uint row, uint col, vec4 acc) {
+  float total = subgroupAdd((acc.x + acc.y) + (acc.z + acc.w));
+  if (lane == 0u) {
+    output_data.values[out_base + row * params.matrix_n + col] = total;
+  }
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x & 31u;
+  uint sg = gl_LocalInvocationID.x >> 5u;
+  uint col = gl_WorkGroupID.x * 8u + sg;
+  if (col >= params.matrix_n) {
+    return;
+  }
+
+  uint batch_idx = gl_WorkGroupID.z;
+  uint remaining = batch_idx;
+  uint a_batch = 0u;
+  uint b_batch = 0u;
+  for (uint axis = params.dims; axis > 0u; --axis) {
+    uint i = axis - 1u;
+    uint coord = remaining % params.shape[i];
+    remaining /= params.shape[i];
+    a_batch += coord * params.in_strides[i];
+    b_batch += coord * params.out_strides[i];
+  }
+
+  uint k_vecs = params.matrix_k >> 2u;
+  uint a_stride = params.lhs_gap >> 2u;
+  uint ap = ((params.lhs_offset + a_batch) >> 2u) + lane;
+  uint bp = ((params.rhs_offset + b_batch + col * params.rhs_gap) >> 2u) + lane;
+  uint out_base =
+      params.output_offset + batch_idx * params.matrix_m * params.matrix_n;
+
+  precise vec4 acc0 = vec4(0.0);
+#if BATCH_ROWS >= 2
+  precise vec4 acc1 = vec4(0.0);
+#endif
+#if BATCH_ROWS >= 3
+  precise vec4 acc2 = vec4(0.0);
+#endif
+#if BATCH_ROWS >= 4
+  precise vec4 acc3 = vec4(0.0);
+#endif
+#if BATCH_ROWS >= 5
+  precise vec4 acc4 = vec4(0.0);
+#endif
+#if BATCH_ROWS >= 6
+  precise vec4 acc5 = vec4(0.0);
+#endif
+#if BATCH_ROWS >= 7
+  precise vec4 acc6 = vec4(0.0);
+#endif
+#if BATCH_ROWS >= 8
+  precise vec4 acc7 = vec4(0.0);
+#endif
+
+  for (uint kv = lane; kv < k_vecs; kv += 32u) {
+    vec4 bv = input_b.values[bp];
+    acc0 = fma(input_a.values[ap], bv, acc0);
+#if BATCH_ROWS >= 2
+    acc1 = fma(input_a.values[ap + a_stride], bv, acc1);
+#endif
+#if BATCH_ROWS >= 3
+    acc2 = fma(input_a.values[ap + 2u * a_stride], bv, acc2);
+#endif
+#if BATCH_ROWS >= 4
+    acc3 = fma(input_a.values[ap + 3u * a_stride], bv, acc3);
+#endif
+#if BATCH_ROWS >= 5
+    acc4 = fma(input_a.values[ap + 4u * a_stride], bv, acc4);
+#endif
+#if BATCH_ROWS >= 6
+    acc5 = fma(input_a.values[ap + 5u * a_stride], bv, acc5);
+#endif
+#if BATCH_ROWS >= 7
+    acc6 = fma(input_a.values[ap + 6u * a_stride], bv, acc6);
+#endif
+#if BATCH_ROWS >= 8
+    acc7 = fma(input_a.values[ap + 7u * a_stride], bv, acc7);
+#endif
+    ap += 32u;
+    bp += 32u;
+  }
+
+  emit_row(lane, out_base, 0u, col, acc0);
+#if BATCH_ROWS >= 2
+  emit_row(lane, out_base, 1u, col, acc1);
+#endif
+#if BATCH_ROWS >= 3
+  emit_row(lane, out_base, 2u, col, acc2);
+#endif
+#if BATCH_ROWS >= 4
+  emit_row(lane, out_base, 3u, col, acc3);
+#endif
+#if BATCH_ROWS >= 5
+  emit_row(lane, out_base, 4u, col, acc4);
+#endif
+#if BATCH_ROWS >= 6
+  emit_row(lane, out_base, 5u, col, acc5);
+#endif
+#if BATCH_ROWS >= 7
+  emit_row(lane, out_base, 6u, col, acc6);
+#endif
+#if BATCH_ROWS >= 8
+  emit_row(lane, out_base, 7u, col, acc7);
+#endif
+}

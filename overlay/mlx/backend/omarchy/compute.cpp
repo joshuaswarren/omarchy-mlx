@@ -174,6 +174,14 @@
 #include "matmul_vec_batch6_f16.h"
 #include "matmul_vec_batch7_f16.h"
 #include "matmul_vec_batch8_f16.h"
+#include "matmul_vec_batch1_f32.h"
+#include "matmul_vec_batch2_f32.h"
+#include "matmul_vec_batch3_f32.h"
+#include "matmul_vec_batch4_f32.h"
+#include "matmul_vec_batch5_f32.h"
+#include "matmul_vec_batch6_f32.h"
+#include "matmul_vec_batch7_f32.h"
+#include "matmul_vec_batch8_f32.h"
 #include "matmul_vec_f16.h"
 #include "matmul_vec_f32.h"
 #include "matmul_vec_multi_bf16.h"
@@ -1835,6 +1843,14 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulVecBatch6F16:
     case ComputeKernel::MatmulVecBatch7F16:
     case ComputeKernel::MatmulVecBatch8F16:
+    case ComputeKernel::MatmulVecBatch1F32:
+    case ComputeKernel::MatmulVecBatch2F32:
+    case ComputeKernel::MatmulVecBatch3F32:
+    case ComputeKernel::MatmulVecBatch4F32:
+    case ComputeKernel::MatmulVecBatch5F32:
+    case ComputeKernel::MatmulVecBatch6F32:
+    case ComputeKernel::MatmulVecBatch7F32:
+    case ComputeKernel::MatmulVecBatch8F32:
     case ComputeKernel::MatmulSplitKF32:
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
@@ -2141,6 +2157,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {matmul_vec_batch7_f16, matmul_vec_batch7_f16_size};
     case ComputeKernel::MatmulVecBatch8F16:
       return {matmul_vec_batch8_f16, matmul_vec_batch8_f16_size};
+    case ComputeKernel::MatmulVecBatch1F32:
+      return {matmul_vec_batch1_f32, matmul_vec_batch1_f32_size};
+    case ComputeKernel::MatmulVecBatch2F32:
+      return {matmul_vec_batch2_f32, matmul_vec_batch2_f32_size};
+    case ComputeKernel::MatmulVecBatch3F32:
+      return {matmul_vec_batch3_f32, matmul_vec_batch3_f32_size};
+    case ComputeKernel::MatmulVecBatch4F32:
+      return {matmul_vec_batch4_f32, matmul_vec_batch4_f32_size};
+    case ComputeKernel::MatmulVecBatch5F32:
+      return {matmul_vec_batch5_f32, matmul_vec_batch5_f32_size};
+    case ComputeKernel::MatmulVecBatch6F32:
+      return {matmul_vec_batch6_f32, matmul_vec_batch6_f32_size};
+    case ComputeKernel::MatmulVecBatch7F32:
+      return {matmul_vec_batch7_f32, matmul_vec_batch7_f32_size};
+    case ComputeKernel::MatmulVecBatch8F32:
+      return {matmul_vec_batch8_f32, matmul_vec_batch8_f32_size};
     case ComputeKernel::MatmulVecMultiBF16:
       return {matmul_vec_multi_bf16, matmul_vec_multi_bf16_size};
     case ComputeKernel::MatmulSplitKF32:

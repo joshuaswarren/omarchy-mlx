@@ -1854,6 +1854,73 @@ void dispatch_matmul(
         1u);
     return;
   }
+  // Exact-row dense FP32 NT small-batch GEMV (1 <= M <= 8) after splitk_f32:
+  // keeps MatmulSplitKVec4F32/MatmulSplitKF32 untouched on M==1 / small-N 2D,
+  // and accelerates 2D M=2..8 and 3D/4D batched M=1..8 projections (K>=512,
+  // N>=512, vec4-aligned, avoiding small-head composed SDPA tiles).
+  const auto select_matmul_vec_f32_batch_kernel = [](uint32_t rows) {
+    switch (rows) {
+      case 1u:
+        return omarchy::ComputeKernel::MatmulVecBatch1F32;
+      case 2u:
+        return omarchy::ComputeKernel::MatmulVecBatch2F32;
+      case 3u:
+        return omarchy::ComputeKernel::MatmulVecBatch3F32;
+      case 4u:
+        return omarchy::ComputeKernel::MatmulVecBatch4F32;
+      case 5u:
+        return omarchy::ComputeKernel::MatmulVecBatch5F32;
+      case 6u:
+        return omarchy::ComputeKernel::MatmulVecBatch6F32;
+      case 7u:
+        return omarchy::ComputeKernel::MatmulVecBatch7F32;
+      default:
+        return omarchy::ComputeKernel::MatmulVecBatch8F32;
+    }
+  };
+  const char* f32_batch_env =
+      omarchy::env_str("MLX_OMARCHY_MATMUL_VEC_F32_BATCH");
+  const bool f32_batch_enabled = bf16_vec_batch_enabled &&
+      (f32_batch_env == nullptr || f32_batch_env[0] != '0');
+  const uint64_t f32_vec_batch_groups =
+      (static_cast<uint64_t>(params.matrix_n) + 7u) / 8u;
+  const bool f32_vec_batch = f32_batch_enabled && !sdpa &&
+      causal.second == CausalSkip::None && out.dtype() == float32 &&
+      b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
+      params.matrix_m >= 1u && params.matrix_m <= 8u &&
+      params.matrix_k >= 512u && (params.matrix_k & 3u) == 0u &&
+      params.matrix_n >= 512u && (params.lhs_gap & 3u) == 0u &&
+      bf16_vec_aligned &&
+      f32_vec_batch_groups <= omarchy::kMaxComputeGroupCountX &&
+      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (f32_vec_batch) {
+    const auto& f32_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        f32_vec_batch,
+        "MatmulVecBatch[1..8]F32",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+        (f32_hw.subgroup_size == 32u ||
+         f32_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (f32_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                0u &&
+            f32_hw.max_compute_work_group_invocations >= 256u &&
+            f32_hw.max_compute_work_group_size[0] >= 256u);
+    encoder.dispatch_compute(
+        select_matmul_vec_f32_batch_kernel(params.matrix_m),
+        bindings,
+        params,
+        static_cast<uint32_t>(f32_vec_batch_groups),
+        1u,
+        checked_u32(batch_count, name, out));
+    return;
+  }
   // Dense bf16 small-M row padding (omarchy::matmul_pad_rows_for): every
   // cooperative-matrix route above needs matrix_m >= 32, so a 2..31-row
   // product fell through to the 16x16 scalar tile. Padding the lhs to 32

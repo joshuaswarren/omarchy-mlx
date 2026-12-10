@@ -2609,6 +2609,17 @@ enum class ComputeKernel : uint16_t {
   MatmulVecBatch6F16,
   MatmulVecBatch7F16,
   MatmulVecBatch8F16,
+  // Exact-row dense FP32 NT small-batch GEMV for 1 <= M <= 8 (0-ULP
+  // bit-identical per row across M = 1..8 and to MatmulSplitKVec4F32).
+  // Appended before Count so earlier ComputeKernel profile ids stay stable.
+  MatmulVecBatch1F32,
+  MatmulVecBatch2F32,
+  MatmulVecBatch3F32,
+  MatmulVecBatch4F32,
+  MatmulVecBatch5F32,
+  MatmulVecBatch6F32,
+  MatmulVecBatch7F32,
+  MatmulVecBatch8F32,
   Count,
 };
 
