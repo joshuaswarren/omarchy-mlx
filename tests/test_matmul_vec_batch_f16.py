@@ -109,6 +109,13 @@ class MatmulVecBatchF16ContractTests(unittest.TestCase):
             self.assertIn(f"ComputeKernel::{enum_name}", primitives_cpp)
         self.assertIn("MLX_OMARCHY_MATMUL_VEC_F16_BATCH", primitives_cpp)
         self.assertIn("select_matmul_vec_f16_batch_kernel", primitives_cpp)
+        f16_block_start = primitives_cpp.index("const bool f16_vec_batch =")
+        f16_block_end = primitives_cpp.index("const bool bf16_vec =", f16_block_start)
+        f16_block = primitives_cpp[f16_block_start:f16_block_end]
+        self.assertIn("caps.storage_buffer_16bit_access", f16_block)
+        self.assertIn("caps.shader_int16", f16_block)
+        self.assertIn("hw.storage_buffer_16bit_access", f16_block)
+        self.assertIn("hw.shader_int16", f16_block)
 
     def test_shader_compiles_all_batch_rows_with_glslc_and_glslang(self) -> None:
         glslc = shutil.which("glslc")
@@ -310,7 +317,98 @@ def run_runtime_parity(require_runtime: bool) -> int:
         print(f"FAIL 3D batched F16 matmul vs fallback: max_abs={err3}", file=sys.stderr)
         return 1
 
-    print("PASS MatmulVecBatch{1..8}F16 runtime parity")
+    # Parse exact ComputeKernel enum IDs from compute.h so trace assertions
+    # verify exact MatmulVecBatch{1..8}F16 and MatmulF16 fallback IDs.
+    enum_src = COMPUTE_H_PATH.read_text(encoding="utf-8")
+    enum_start = enum_src.index("enum class ComputeKernel")
+    enum_body = enum_src[enum_src.index("{", enum_start) + 1 : enum_src.index("};", enum_start)]
+    kernel_ids: dict[str, int] = {}
+    next_id = 0
+    for raw in enum_body.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        for item in line.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            if "=" in tok:
+                name_tok, val_tok = [p.strip() for p in tok.split("=", 1)]
+                next_id = int(val_tok, 0)
+                kernel_ids[name_tok] = next_id
+            else:
+                kernel_ids[tok] = next_id
+            next_id += 1
+    expected_batch_ids = [kernel_ids[f"MatmulVecBatch{b}F16"] for b in BATCH_ROWS]
+    expected_fallback_id = kernel_ids["MatmulF16"]
+
+    # Capability-negative & dispatch-trace checks:
+    # (1) Native M=1..8 dispatches exact MatmulVecBatch{1..8}F16 IDs.
+    # (2) MLX_OMARCHY_CAPS_SIM=no-shader-int16 strips ONLY shaderInt16 while
+    #     keeping storage_buffer_16bit_access enabled -> rc == 0 and exact
+    #     MatmulF16 fallback kernel ID.
+    # (3) MLX_OMARCHY_MATMUL_VEC_F16_BATCH=0 and MLX_OMARCHY_MATMUL_VEC_BATCH=0
+    #     both fall back to exact MatmulF16 kernel ID.
+    trace_probe = (
+        "import os, mlx.core as mx\n"
+        "mode = os.environ['TRACE_MODE']\n"
+        "w = mx.ones((128, 128), dtype=mx.float16, stream=mx.cpu)\n"
+        "mx.eval(w)\n"
+        "if mode == 'batch1..8':\n"
+        "    for m in range(1, 9):\n"
+        "        x = mx.ones((m, 128), dtype=mx.float16, stream=mx.cpu)\n"
+        "        mx.eval(x)\n"
+        "        y = x @ w.T\n"
+        "        mx.eval(y)\n"
+        "        assert abs(float(y[0, 0].item()) - 128.0) < 0.5, y[0, 0].item()\n"
+        "else:\n"
+        "    x = mx.ones((4, 128), dtype=mx.float16, stream=mx.cpu)\n"
+        "    mx.eval(x)\n"
+        "    y = x @ w.T\n"
+        "    mx.eval(y)\n"
+        "    assert abs(float(y[0, 0].item()) - 128.0) < 0.5, y[0, 0].item()\n"
+    )
+
+    def _trace_ids(extra: dict[str, str]) -> list[int]:
+        env = dict(os.environ)
+        env.pop("MLX_OMARCHY_CAPS_SIM", None)
+        env.update(extra)
+        env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+        res = subprocess.run(
+            [sys.executable, "-c", trace_probe],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"trace probe failed ({extra}):\n{res.stderr}")
+        return [
+            int(line.split("kernel=")[1].split()[0])
+            for line in res.stderr.splitlines()
+            if "DISPATCH kernel=" in line and "kernel=0 " not in line
+        ]
+
+    on_ids = _trace_ids({"TRACE_MODE": "batch1..8", "MLX_OMARCHY_MATMUL_VEC_F16_BATCH": "1", "MLX_OMARCHY_MATMUL_VEC_BATCH": "1"})
+    if on_ids != expected_batch_ids:
+        print(f"FAIL expected exact MatmulVecBatch{{1..8}}F16 ids {expected_batch_ids}, got {on_ids}", file=sys.stderr)
+        return 1
+    no_int16_ids = _trace_ids({"TRACE_MODE": "m4", "MLX_OMARCHY_MATMUL_VEC_F16_BATCH": "1", "MLX_OMARCHY_CAPS_SIM": "no-shader-int16"})
+    if no_int16_ids != [expected_fallback_id]:
+        print(f"FAIL no-shader-int16 expected exact MatmulF16 id [{expected_fallback_id}], got {no_int16_ids}", file=sys.stderr)
+        return 1
+    off_f16_ids = _trace_ids({"TRACE_MODE": "m4", "MLX_OMARCHY_MATMUL_VEC_F16_BATCH": "0"})
+    off_global_ids = _trace_ids({"TRACE_MODE": "m4", "MLX_OMARCHY_MATMUL_VEC_BATCH": "0"})
+    if off_f16_ids != [expected_fallback_id] or off_global_ids != [expected_fallback_id]:
+        print(
+            f"FAIL disabled fallback expected [{expected_fallback_id}], got f16={off_f16_ids} global={off_global_ids}",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"PASS MatmulVecBatch{{1..8}}F16 runtime parity "
+        f"(batch={on_ids}, no-shader-int16={no_int16_ids[0]}, fallback={off_f16_ids[0]})"
+    )
     return 0
 
 

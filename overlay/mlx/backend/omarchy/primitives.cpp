@@ -1690,6 +1690,7 @@ void dispatch_matmul(
       params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
       bf16_vec_aligned &&
       batch_count <= omarchy::kMaxComputeGroupCountX &&
+      caps.storage_buffer_16bit_access && caps.shader_int16 &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
@@ -1702,8 +1703,10 @@ void dispatch_matmul(
         caps,
         f16_vec_batch,
         "MatmulVecBatch{1..8}F16",
-        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
-        (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+        "storage_buffer_16bit_access+shader_int16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        hw.storage_buffer_16bit_access && hw.shader_int16 &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
             (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
             hw.max_compute_work_group_invocations >= 256u &&
             hw.max_compute_work_group_size[0] >= 256u);
