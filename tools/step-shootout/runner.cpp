@@ -92,15 +92,14 @@ int main(int argc, char** argv) {
       // outs[K+1..) the step's declared state tail.
       std::vector<mx::array> toks(outs.begin(), outs.begin() + K);
       mx::eval(toks);
-      double wall_chain = 0.0;
+      auto c = clk::now();
+      const double wall_chain = ms(a, c);
       for (int k = 0; k < K; k++) {
         int32_t t = toks[k].item<int32_t>();
         gen.push_back(t);
         out << "{\"runner\":\"cpp\",\"i\":" << (i + k) << ",\"id\":" << t
             << ",\"wall_ms\":" << wall_chain / K << ",\"host_ms\":0}\n";
       }
-      auto c = clk::now();
-      wall_chain = ms(a, c);
       tok_arr = outs[K - 1];
       state.assign(outs.begin() + K + 1, outs.end());
       wall += wall_chain;
