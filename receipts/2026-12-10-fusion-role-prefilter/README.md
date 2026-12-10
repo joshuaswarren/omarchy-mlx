@@ -78,6 +78,38 @@ new role table, and it is bitwise-safe (over-inclusive marks only ever
 cost the same walk they replace). It now also exits cleanly: the kill
 switch removes allocation, insertion marks and the lookup.
 
+
+## Re-run, corrected switch — M2 Max (w9d-role-abba2-m2)
+
+Same `d920c62b8` gating; this arm's off-legs also skip table setup.
+Host: M2 Max, Vulkan device G14C, single-user decode, idle-guard queue
+turn. Bench: `~/scratch/g13c-bench.py --tokens 48 --prompt-tokens 512`
+(mlx-community/Inkling-2-Mini-4bit, nvfp4 expert override, greedy).
+Same `libmlx.so` for every leg; the env var selects the arm.
+
+Measured `libmlx.so` sha256
+`1318a443254bc86a00758895063fb7c49845a0fa3acf82937f12eed9938c09a3` —
+built from the pre-push kill-switch commit, semantically identical to
+`d920c62b8` (same env gate over alloc + hooks + lookup; the pushed head
+only refactors it to a file-scope const). The exact-`d920c62b8` lib,
+sha256 `6c075f48dc65512e9997e3bf7af2f538d6568c51044fd7e9fa3396d314ae0821`,
+is now installed in the bench venv with a matched confirm ticket queued.
+
+| leg | ms/tok med | toksha |
+|---|---|---|
+| on1  | 24.53 | e156973b4ba151e2 |
+| off1 | 24.60 | e156973b4ba151e2 |
+| off2 | 24.71 | e156973b4ba151e2 |
+| on2  | 24.55 | e156973b4ba151e2 |
+| on3  | 24.56 | e156973b4ba151e2 |
+| off3 | 24.56 | e156973b4ba151e2 |
+
+Median on 24.55 vs off 24.60 → **+0.2%**, bitwise-identical tokens
+(`toksha e156973b4ba151e2` on all six legs). Consistent with the M1 Max
+-0.16% neutral: the union index is free within noise on both hosts, and
+it removes a per-node cost that would otherwise grow with every new
+role table.
+
 Build: `build-shared` ninja, `MLX_BUILD_OMARCHY=ON`,
 `BUILD_SHARED_LIBS=ON`, `MLX_EXPORT_ALL_SYMBOLS=ON`, source HEAD
 `w9d/fusion-role-prefilter` on `origin/main` @ 65f7181fe.
