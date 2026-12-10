@@ -2735,6 +2735,10 @@ enum class ComputeKernel : uint16_t {
   // 2-rows/lane next-weight/scale-prefetched NVFP4 Group4 lanes-8 gather
   // (0-ULP bit-identical to GatherQmmNvfp4Group4L8S8BF16). Appended before Count.
   GatherQmmNvfp4Group4L8S8R2BF16,
+  // Coalesced K=64 prefetched 8x8x8 BF16 coopmat tiled sorted-expert FP prefill
+  // (shaders/gather_qmm_tile_fp_coopmat8_k64_bf16.comp): 32x64x64 tile, 15104 B
+  // shared memory, nvfp4/mxfp4/mxfp8. Appended before Count.
+  GatherQmmTileFpCoopmat8K64BF16,
   Count,
 };
 

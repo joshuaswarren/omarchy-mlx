@@ -1397,6 +1397,7 @@
 #include "qmm_coopmat16_bf16.h"
 #include "gather_qmm_tile_fp_coopmat16_bf16.h"
 #include "gather_qmm_tile_fp_coopmat8_bf16.h"
+#include "gather_qmm_tile_fp_coopmat8_k64_bf16.h"
 #include "gather_qmm_tile_nvfp4_coopmat16_v2_m128k32_bf16.h"
 #include "gather_qmm_tile_mxfp4_coopmat16_v2_m128k32_bf16.h"
 #include "gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_bf16.h"
@@ -1584,6 +1585,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmFp4Word2BF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
     case ComputeKernel::GatherQmmTileFpCoopmat8BF16:
+    case ComputeKernel::GatherQmmTileFpCoopmat8K64BF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat16BF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat8BF16:
     case ComputeKernel::GatherQmmTileFpCoopmat16F16:
@@ -4149,6 +4151,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_fp_coopmat8_bf16,
           gather_qmm_tile_fp_coopmat8_bf16_size};
+    case ComputeKernel::GatherQmmTileFpCoopmat8K64BF16:
+      return {
+          gather_qmm_tile_fp_coopmat8_k64_bf16,
+          gather_qmm_tile_fp_coopmat8_k64_bf16_size};
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
       return {
           gather_qmm_tile_nvfp4_coopmat16_v2_m128k32_bf16,
@@ -4252,6 +4258,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
     case ComputeKernel::GatherQmmTileFpCoopmat8BF16:
+    case ComputeKernel::GatherQmmTileFpCoopmat8K64BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16:
