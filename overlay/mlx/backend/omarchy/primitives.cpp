@@ -28066,7 +28066,10 @@ void rope_trig_gate(
     // reason=rope_freqs_bound; receipts/2026-10-10-rope-freqs-host-read/).
     // MLX_OMARCHY_NO_ROPE_FREQS_HOST=1 restores the nested path. Read on every
     // call: nothing here caches environment state.
-    const bool host_read = !omarchy::env_flag("MLX_OMARCHY_NO_ROPE_FREQS_HOST") &&
+    const bool no_host_flag = omarchy::env_flag("MLX_OMARCHY_NO_ROPE_FREQS_HOST");
+    const bool memo_enabled = !no_host_flag &&
+        decode_path_override("MLX_OMARCHY_ROPE_FREQS_MEMO") != 0;
+    const bool host_read = !no_host_flag &&
         !omarchy::device_local_activations_enabled() &&
         freqs->dtype() == float32 && freqs->flags().row_contiguous &&
         freqs->size() > 0;
@@ -28081,40 +28084,70 @@ void rope_trig_gate(
     }
     const size_t n_freqs =
         std::min<size_t>(freqs->size(), static_cast<size_t>(dims / 2));
-    if (host_read && n_freqs > 0) {
-      // Each eval pass re-wraps freqs in a fresh desc whose latch only
-      // signals at that pass's epilogue — per-desc state can never prove
-      // final mid-tape, so the bound memoizes on the backing store. The
-      // live-alloc fast path keys on the weak owner (a recycled pointer
-      // can never alias it). mlx_lm's rope re-evaluates freqs into a
-      // fresh Data every pass and the allocator recycles the same
-      // address, so the recycle path first settles — a sample read can
-      // race an in-flight write — then re-validates view, n, and the
-      // first/mid/last samples of a geometric series (they pin base and
-      // dims), and finally re-derives the bound from live content and
-      // trusts the memo only when it equals the cached bound. The cost
-      // eliminated is the GPU sync on repeat hits, not the CPU scan.
-      struct BoundEntry {
-        std::weak_ptr<void> owner;
-        const float* view;
-        size_t n;
-        float first;
-        float mid;
-        float last;
-        float bound;
-      };
-      static std::mutex bound_mu;
-      static std::unordered_map<const void*, BoundEntry> bound_by_store;
-      const std::shared_ptr<void>& src_ptr = freqs->data_shared_ptr();
-      const float* values = freqs->data<float>();
-      const void* store = src_ptr.get();
+    // Live-owner memoization keyed on the backing array::Data store:
+    //  - Eliminates 56x/token rope_freqs_bound host joins on discrete GPUs
+    //    (device_local_activations_enabled() == true) for persistent
+    //    Llama3/Yarn/SuScaled RoPE freqs after their first evaluation.
+    //  - Eliminates the second rope_freqs_host drain on lazy in-graph freqs
+    //    shared by Q and K RoPE in the same layer (prefill Q->K pair).
+    // Cached backing Data objects are marked donatable = false so no
+    // downstream op can overwrite a live memoized freqs store in place;
+    // recycled addresses fail owner.lock() and fall through to re-validate.
+    // MLX_OMARCHY_ROPE_FREQS_MEMO=0 (or MLX_OMARCHY_NO_ROPE_FREQS_HOST=1)
+    // disables memoization for A/B testing.
+    struct BoundEntry {
+      std::weak_ptr<void> owner;
+      const float* view;
+      size_t byte_offset;
+      size_t n;
+      size_t full_size;
+      Dtype::Val dtype;
+      bool from_host_read;
+      float first;
+      float mid;
+      float last;
+      float bound;
+    };
+    static std::mutex bound_mu;
+    static std::unordered_map<const void*, BoundEntry> bound_by_store;
+    auto insert_bound_entry = [&](const void* key, BoundEntry entry) {
+      std::lock_guard<std::mutex> g(bound_mu);
+      if (bound_by_store.size() > 4096u) {
+        for (auto it = bound_by_store.begin(); it != bound_by_store.end();) {
+          if (it->second.owner.expired()) {
+            it = bound_by_store.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
+      bound_by_store.insert_or_assign(key, std::move(entry));
+    };
+    bool found = false;
+    if (memo_enabled && freqs->flags().row_contiguous && freqs->size() > 0) {
+      const auto& pre_ptr = freqs->data_shared_ptr();
+      const void* store = pre_ptr.get();
+      if (store != nullptr) {
+        std::lock_guard<std::mutex> g(bound_mu);
+        auto it = bound_by_store.find(store);
+        if (it != bound_by_store.end() &&
+            it->second.owner.lock().get() == store &&
+            it->second.byte_offset == freqs->offset() &&
+            it->second.n == n_freqs &&
+            it->second.full_size == freqs->size() &&
+            it->second.dtype == freqs->dtype().val() &&
+            it->second.from_host_read == host_read) {
+          inv_freq_bound = it->second.bound;
+          found = true;
+        }
+      }
+    }
+    if (!found && host_read && n_freqs > 0) {
       // A host-built freqs (status available, no primitive - what
       // mlx_lm's rope passes every call) has final bytes: the sample
       // reads below are safe without a queue drain. Only an in-flight
       // or recycled-pointer freqs needs settle + synchronize before
-      // any host read. The unconditional drain cost one host join per
-      // decoder layer on recycled stores - every decode step, since
-      // each pass rebuilds freqs into the same recycled address.
+      // any host read.
       const bool bytes_final = freqs->status() == array::Status::available &&
           !freqs->has_primitive();
       if (!bytes_final) {
@@ -28123,13 +28156,20 @@ void rope_trig_gate(
             "rope_freqs_host");
         freqs->detach_event();
       }
-      bool found = false;
-      if (store != nullptr) {
+      const auto& src_ptr = freqs->data_shared_ptr();
+      const float* values = freqs->data<float>();
+      const void* store = src_ptr.get();
+      if (memo_enabled && store != nullptr) {
         std::lock_guard<std::mutex> g(bound_mu);
         auto it = bound_by_store.find(store);
         if (it != bound_by_store.end()) {
           bool live = it->second.owner.lock().get() == store;
-          bool hit = it->second.view == values && it->second.n == n_freqs &&
+          bool hit = it->second.from_host_read &&
+              it->second.view == values &&
+              it->second.byte_offset == freqs->offset() &&
+              it->second.n == n_freqs &&
+              it->second.full_size == freqs->size() &&
+              it->second.dtype == freqs->dtype().val() &&
               it->second.first == values[0] &&
               it->second.mid == values[n_freqs / 2] &&
               it->second.last == values[n_freqs - 1];
@@ -28146,6 +28186,7 @@ void rope_trig_gate(
             }
             hit = valid && 1.0f / smallest == it->second.bound;
             if (hit) {
+              src_ptr->donatable = false;
               it->second.owner = src_ptr;
             }
           }
@@ -28169,23 +28210,48 @@ void rope_trig_gate(
           smallest = std::min(smallest, magnitude);
         }
         inv_freq_bound = 1.0f / smallest;
-        if (store != nullptr) {
-          std::lock_guard<std::mutex> g(bound_mu);
-          bound_by_store[store] = {
-              src_ptr,
-              values,
-              n_freqs,
-              values[0],
-              values[n_freqs / 2],
-              values[n_freqs - 1],
-              inv_freq_bound};
+        if (memo_enabled && store != nullptr) {
+          src_ptr->donatable = false;
+          insert_bound_entry(
+              store,
+              {src_ptr,
+               values,
+               freqs->offset(),
+               n_freqs,
+               freqs->size(),
+               freqs->dtype().val(),
+               true,
+               values[0],
+               values[n_freqs / 2],
+               values[n_freqs - 1],
+               inv_freq_bound});
         }
       }
-    } else {
+    } else if (!found) {
       array freqs_min = min(abs(*freqs, stream), stream);
       settle({freqs_min});
       omarchy::get_command_encoder(stream).synchronize("rope_freqs_bound");
       inv_freq_bound = 1.0f / freqs_min.item<float>();
+      if (memo_enabled && freqs->flags().row_contiguous && freqs->size() > 0) {
+        const auto& post_ptr = freqs->data_shared_ptr();
+        const void* store = post_ptr.get();
+        if (store != nullptr) {
+          post_ptr->donatable = false;
+          insert_bound_entry(
+              store,
+              {post_ptr,
+               nullptr,
+               freqs->offset(),
+               n_freqs,
+               freqs->size(),
+               freqs->dtype().val(),
+               false,
+               0.0f,
+               0.0f,
+               0.0f,
+               inv_freq_bound});
+        }
+      }
     }
   } else {
     float beta = static_cast<float>(std::log(base) / (dims / 2));
