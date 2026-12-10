@@ -465,7 +465,10 @@ int main(int argc, char** argv) {
     }
     if (!mlx::core::omarchy::qmm_word_r2s4_default("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_word_r2s4_default("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_word_r2s4_default(
+            "AMD Radeon RX 9070 (RADV GFX1201)") ||
         mlx::core::omarchy::qmm_word_r2s4_default("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_word_r2s4_default("AMD Radeon RX 9070") ||
         mlx::core::omarchy::qmm_word_r2s4_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_word_r2s4_default part check\n";
       ++failures;
@@ -482,13 +485,18 @@ int main(int argc, char** argv) {
         !mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 (G13G B1)") ||
         !mlx::core::omarchy::qmm_fast_only_default_part("Apple M5 Max (G17C B1)") ||
         !mlx::core::omarchy::qmm_fast_only_default_part("Apple M6 (G18G B1)") ||
+        !mlx::core::omarchy::qmm_fast_only_default_part(
+            "AMD Radeon RX 9070 (RADV GFX1201)") ||
         mlx::core::omarchy::qmm_fast_only_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_fast_only_default_part("AMD Radeon RX 9070") ||
         mlx::core::omarchy::qmm_fast_only_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_fast_only_default_part part check\n";
       ++failures;
     }
     setenv("MLX_OMARCHY_QMM_FAST_ONLY", "0", 1);
-    if (mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 (G13G B1)")) {
+    if (mlx::core::omarchy::qmm_fast_only_default_part("Apple M1 (G13G B1)") ||
+        mlx::core::omarchy::qmm_fast_only_default_part(
+            "AMD Radeon RX 9070 (RADV GFX1201)")) {
       std::cout << "FAIL: qmm_fast_only_default_part =0 override\n";
       ++failures;
     }
@@ -829,12 +837,17 @@ int main(int argc, char** argv) {
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M4 Pro (G16S B1)") ||
         !mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M6 (G18G B1)") ||
+        !mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part(
+            "AMD Radeon RX 9070 (RADV GFX1201)") ||
+        mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("AMD Radeon RX 9070") ||
         mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: sdpa_g14c_hd256_fast_default_part part check\n";
       ++failures;
     }
     setenv("MLX_OMARCHY_SDPA_HD256_FAST", "0", 1);
-    if (mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M2 Max (G14C B1)")) {
+    if (mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::sdpa_g14c_hd256_fast_default_part(
+            "AMD Radeon RX 9070 (RADV GFX1201)")) {
       std::cout << "FAIL: sdpa_g14c_hd256_fast_default_part =0 override\n";
       ++failures;
     }

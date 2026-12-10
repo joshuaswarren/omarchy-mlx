@@ -2805,6 +2805,25 @@ TEST_CASE("G17C takes the measured-winner fold admissions, outgate fold off") {
   }
 }
 
+// RADV GFX1201 (AMD Radeon RX 9070, RDNA4): the four rows admitted by
+// receipts/2026-12-10-radv-gfx1201-fast-decode. The board name without
+// the RADV token must NOT match (AMDVLK/proprietary are unmeasured).
+TEST_CASE("capsim radv gfx1201 fast-path defaults") {
+  using namespace omarchy;
+  const std::string rx9070 = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string rx9070_no_drv = "AMD Radeon RX 9070";
+
+  CHECK(qmm_fast_only_default_part(rx9070));
+  CHECK(!qmm_fast_only_default_part(rx9070_no_drv));
+  CHECK(sdpa_g14c_hd256_fast_default_part(rx9070));
+  CHECK(!sdpa_g14c_hd256_fast_default_part(rx9070_no_drv));
+  CHECK(qmm_word_r2s4_default(rx9070));
+  CHECK(!qmm_word_r2s4_default(rx9070_no_drv));
+  CHECK(gdn_decode_coalesced_default(rx9070, 8, 4));
+  CHECK(!gdn_decode_coalesced_default(rx9070, 8, 8));
+  CHECK(!gdn_decode_coalesced_default(rx9070_no_drv, 8, 4));
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;
