@@ -100,20 +100,20 @@ def mxfp8_halfstep_lane(
         w0, w1, w2, w3 = w_u32[s * 4 : s * 4 + 4]
         sc = e8m0_decode(scale_bytes[s >> 1])
         base = s * 16
-        # Half-step A: w0, w1 (8 FP8 bytes)
+        # Half-step A: decode & pre-scale w0, w1 (8 FP8 bytes)
         wa = [
-            lut[w0 & 0xFF],
-            lut[(w0 >> 8) & 0xFF],
-            lut[(w0 >> 16) & 0xFF],
-            lut[(w0 >> 24) & 0xFF],
-            lut[w1 & 0xFF],
-            lut[(w1 >> 8) & 0xFF],
-            lut[(w1 >> 16) & 0xFF],
-            lut[(w1 >> 24) & 0xFF],
+            f32(lut[w0 & 0xFF] * sc),
+            f32(lut[(w0 >> 8) & 0xFF] * sc),
+            f32(lut[(w0 >> 16) & 0xFF] * sc),
+            f32(lut[(w0 >> 24) & 0xFF] * sc),
+            f32(lut[w1 & 0xFF] * sc),
+            f32(lut[(w1 >> 8) & 0xFF] * sc),
+            f32(lut[(w1 >> 16) & 0xFF] * sc),
+            f32(lut[(w1 >> 24) & 0xFF] * sc),
         ]
         for r in range(rows):
             x = xs_f32[r][base : base + 8]
-            d = f32_fma(
+            accs[r] = f32_fma(
                 x[7],
                 wa[7],
                 f32_fma(
@@ -131,28 +131,31 @@ def mxfp8_halfstep_lane(
                                 f32_fma(
                                     x[2],
                                     wa[2],
-                                    f32_fma(x[1], wa[1], f32(x[0] * wa[0])),
+                                    f32_fma(
+                                        x[1],
+                                        wa[1],
+                                        f32_fma(x[0], wa[0], accs[r]),
+                                    ),
                                 ),
                             ),
                         ),
                     ),
                 ),
             )
-            accs[r] = f32_fma(sc, d, accs[r])
-        # Half-step B: w2, w3 (8 FP8 bytes)
+        # Half-step B: decode & pre-scale w2, w3 (8 FP8 bytes)
         wb = [
-            lut[w2 & 0xFF],
-            lut[(w2 >> 8) & 0xFF],
-            lut[(w2 >> 16) & 0xFF],
-            lut[(w2 >> 24) & 0xFF],
-            lut[w3 & 0xFF],
-            lut[(w3 >> 8) & 0xFF],
-            lut[(w3 >> 16) & 0xFF],
-            lut[(w3 >> 24) & 0xFF],
+            f32(lut[w2 & 0xFF] * sc),
+            f32(lut[(w2 >> 8) & 0xFF] * sc),
+            f32(lut[(w2 >> 16) & 0xFF] * sc),
+            f32(lut[(w2 >> 24) & 0xFF] * sc),
+            f32(lut[w3 & 0xFF] * sc),
+            f32(lut[(w3 >> 8) & 0xFF] * sc),
+            f32(lut[(w3 >> 16) & 0xFF] * sc),
+            f32(lut[(w3 >> 24) & 0xFF] * sc),
         ]
         for r in range(rows):
             x = xs_f32[r][base + 8 : base + 16]
-            d = f32_fma(
+            accs[r] = f32_fma(
                 x[7],
                 wb[7],
                 f32_fma(
@@ -170,14 +173,17 @@ def mxfp8_halfstep_lane(
                                 f32_fma(
                                     x[2],
                                     wb[2],
-                                    f32_fma(x[1], wb[1], f32(x[0] * wb[0])),
+                                    f32_fma(
+                                        x[1],
+                                        wb[1],
+                                        f32_fma(x[0], wb[0], accs[r]),
+                                    ),
                                 ),
                             ),
                         ),
                     ),
                 ),
             )
-            accs[r] = f32_fma(sc, d, accs[r])
         s += 32
     return accs
 
@@ -300,6 +306,15 @@ class QmmVecMxfp8BatchContractTests(unittest.TestCase):
                 for r in range(8):
                     self.assertEqual(f32_bits(got[r]), f32_bits(ref[r]))
                     self.assertEqual(bf16_store_u16(got[r]), bf16_store_u16(ref[r]))
+        # Large finite bf16 activation (1e36) with tiny e8m0 scale (2^-30):
+        # pre-scaling fp8 weights prevents unscaled dot-product overflow to inf.
+        w_max = [0x7E7E7E7E] * 8  # fp8 e4m3 max finite (448.0) x 32 elements
+        sc_tiny = [97]  # 2^(97-127) = 2^-30
+        xs_big = [[bf16_round_to_f32(1e36)] * 32 for _ in range(4)]
+        got_big = mxfp8_halfstep_lane(xs_big, w_max, sc_tiny, 0)
+        for v in got_big:
+            self.assertTrue(math.isfinite(v), f"expected finite value, got {v}")
+            self.assertGreater(v, 0.0)
 
     def test_wiring_gate_script(self) -> None:
         res = subprocess.run(
@@ -417,26 +432,68 @@ def run_runtime_parity(require_runtime: bool) -> int:
                 )
                 return 1
 
-    # 3D batched weights [3, 64, 256]
+    # 3D batched weights [3, 64, 256]: evaluate y3_on BEFORE toggling kill switch!
     w3 = mx.random.normal((3, 64, 256), dtype=mx.float32) * 0.25
     q3_parts = mx.quantize(w3.astype(mx.bfloat16), group_size=32, bits=8, mode="mxfp8")
     wq3, sc3 = q3_parts[0], q3_parts[1]
     x3 = mx.random.normal((3, 4, 256), dtype=mx.float32).astype(mx.bfloat16)
+    mx.eval(wq3, sc3, x3)
     os.environ["MLX_OMARCHY_QMV_MXFP8_BATCH"] = "1"
     y3_on = mx.quantized_matmul(
         x3, wq3, sc3, transpose=True, group_size=32, bits=8, mode="mxfp8"
     )
+    mx.eval(y3_on)
+    # Verify 0-ULP bit-identity of 3D batched M=4 vs per-row M=1 on the new route
+    y3_m1_parts = []
+    for i in range(4):
+        row3 = mx.contiguous(x3[:, i : i + 1, :])
+        mx.eval(row3)
+        y3_m1_parts.append(
+            mx.quantized_matmul(
+                row3, wq3, sc3, transpose=True, group_size=32, bits=8, mode="mxfp8"
+            )
+        )
+    y3_m1 = mx.concatenate(y3_m1_parts, axis=1)
+    mx.eval(y3_m1)
+    if not bool(mx.array_equal(y3_on, y3_m1).item()):
+        print("FAIL 3D batched weights: M=4 not 0-ULP vs M=1", file=sys.stderr)
+        return 1
     os.environ["MLX_OMARCHY_QMV_MXFP8_BATCH"] = "0"
     y3_off = mx.quantized_matmul(
         x3, wq3, sc3, transpose=True, group_size=32, bits=8, mode="mxfp8"
     )
-    mx.eval(y3_on, y3_off)
+    mx.eval(y3_off)
     os.environ.pop("MLX_OMARCHY_QMV_MXFP8_BATCH", None)
     err3 = mx.max(
         mx.abs(y3_on.astype(mx.float32) - y3_off.astype(mx.float32))
     ).item()
     if not (isinstance(err3, (int, float)) and err3 <= 0.125):
         print(f"FAIL 3D batched weights: max_abs={err3}", file=sys.stderr)
+        return 1
+
+    # Large finite bf16 activation with small e8m0 scale: pre-scaled weights
+    # must remain finite (no unscaled dot-product overflow to inf/nan).
+    w_tiny = mx.full((64, 64), 1e-6, dtype=mx.bfloat16)
+    qt_parts = mx.quantize(w_tiny, group_size=32, bits=8, mode="mxfp8")
+    wqt, sct = qt_parts[0], qt_parts[1]
+    x_big = mx.full((1, 4, 64), 1e36, dtype=mx.bfloat16)
+    mx.eval(wqt, sct, x_big)
+    os.environ["MLX_OMARCHY_QMV_MXFP8_BATCH"] = "1"
+    y_big_on = mx.quantized_matmul(
+        x_big, wqt, sct, transpose=True, group_size=32, bits=8, mode="mxfp8"
+    )
+    mx.eval(y_big_on)
+    os.environ["MLX_OMARCHY_QMV_MXFP8_BATCH"] = "0"
+    y_big_off = mx.quantized_matmul(
+        x_big, wqt, sct, transpose=True, group_size=32, bits=8, mode="mxfp8"
+    )
+    mx.eval(y_big_off)
+    os.environ.pop("MLX_OMARCHY_QMV_MXFP8_BATCH", None)
+    if not bool(mx.all(mx.isfinite(y_big_on)).item()):
+        print("FAIL large finite bf16 x overflowed to non-finite!", file=sys.stderr)
+        return 1
+    if not bool(mx.array_equal(y_big_on, y_big_off).item()):
+        print("FAIL large finite bf16 x mismatch vs fallback", file=sys.stderr)
         return 1
 
     print("PASS QmmVecMxfp8Batch{1..8}BF16 runtime parity")
