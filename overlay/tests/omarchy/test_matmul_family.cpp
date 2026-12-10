@@ -14808,3 +14808,111 @@ TEST_CASE("GatherQmmTileAffineCoopmat16F16 handles sorted q4 and q8 affine MoE a
   run_affine_case({24, 12, 20, 8}, 129, 128, 64, 8, 0.005);
   run_affine_case({1, 1, 1, 1, 1, 1, 1, 1}, 128, 128, 64, 4, 0.005);
 }
+
+TEST_CASE("BlockMaskedMM handles negative-stride operands and float32/bool masks") {
+  if (!compute_available() || !cpu::is_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+
+  auto check_close = [&](const array& g, const array& c, const std::string& label) {
+    array gf = reshape(g, {static_cast<int>(g.size())}, gpu);
+    array cf = reshape(c, {static_cast<int>(c.size())}, cpu);
+    eval({gf});
+    eval({cf});
+    REQUIRE_EQ(gf.size(), cf.size());
+    const float* gp = gf.data<float>();
+    const float* cp = cf.data<float>();
+    for (size_t i = 0; i < gf.size(); ++i) {
+      CHECK_MESSAGE(
+          std::fabs(gp[i] - cp[i]) <= 1e-3f,
+          label << " idx=" << i << " got=" << gp[i] << " want=" << cp[i]);
+    }
+  };
+
+  // 3D batched shape: batch=2, m=64, k=64, n=64, block_size=32 -> masks [2, 2, 2]
+  const int B = 2, M = 64, K = 64, N = 64, BS = 32;
+  const int TM = M / BS, TK = K / BS, TN = N / BS;
+  std::vector<float> a_vals(B * M * K), b_vals(B * K * N);
+  for (size_t i = 0; i < a_vals.size(); ++i) {
+    a_vals[i] = std::sin(static_cast<float>(i) * 0.13f) * 0.5f;
+  }
+  for (size_t i = 0; i < b_vals.size(); ++i) {
+    b_vals[i] = std::cos(static_cast<float>(i) * 0.17f) * 0.5f;
+  }
+  std::vector<float> lm_vals = {1.0f, 0.25f, 0.0f, 0.75f, 0.5f, 1.0f, 0.25f, 0.0f};
+  std::vector<float> rm_vals = {0.5f, 1.0f, 0.0f, 0.25f, 1.0f, 0.0f, 0.75f, 0.5f};
+  std::vector<float> om_vals = {0.25f, 1.0f, 0.5f, 0.0f, 1.0f, 0.75f, 0.0f, 0.5f};
+
+  array a_base_g(a_vals.begin(), Shape{B, M, K}, float32);
+  array b_base_g(b_vals.begin(), Shape{B, K, N}, float32);
+  array lm_base_g(lm_vals.begin(), Shape{B, TM, TK}, float32);
+  array rm_base_g(rm_vals.begin(), Shape{B, TK, TN}, float32);
+  array om_base_g(om_vals.begin(), Shape{B, TM, TN}, float32);
+  eval({a_base_g, b_base_g, lm_base_g, rm_base_g, om_base_g});
+
+  // Negative-stride views along batch and matrix axes via as_strided.
+  array a_neg_g = as_strided(
+      a_base_g, Shape{B, M, K}, Strides{-M * K, K, 1}, (B - 1) * M * K, gpu);
+  array b_neg_g = as_strided(
+      b_base_g, Shape{B, K, N}, Strides{K * N, -N, 1}, (K - 1) * N, gpu);
+  array lm_neg_g = as_strided(
+      lm_base_g, Shape{B, TM, TK}, Strides{-TM * TK, TK, 1}, (B - 1) * TM * TK, gpu);
+  array rm_neg_g = as_strided(
+      rm_base_g, Shape{B, TK, TN}, Strides{TK * TN, -TN, 1}, (TK - 1) * TN, gpu);
+  array om_neg_g = as_strided(
+      om_base_g, Shape{B, TM, TN}, Strides{-TM * TN, -TN, 1}, (B - 1) * TM * TN + (TM - 1) * TN, gpu);
+  eval({a_neg_g, b_neg_g, lm_neg_g, rm_neg_g, om_neg_g});
+
+  // Materialize the negative-stride views on CPU so the reference computes
+  // exact ground truth even when upstream CPU BlockMaskedMM assumes positive
+  // strides, while GPU receives the raw negative-stride views directly.
+  array a_ref_c = contiguous(
+      as_strided(a_base_g, Shape{B, M, K}, Strides{-M * K, K, 1}, (B - 1) * M * K, cpu), false, cpu);
+  array b_ref_c = contiguous(
+      as_strided(b_base_g, Shape{B, K, N}, Strides{K * N, -N, 1}, (K - 1) * N, cpu), false, cpu);
+  array lm_ref_c = contiguous(
+      as_strided(lm_base_g, Shape{B, TM, TK}, Strides{-TM * TK, TK, 1}, (B - 1) * TM * TK, cpu), false, cpu);
+  array rm_ref_c = contiguous(
+      as_strided(rm_base_g, Shape{B, TK, TN}, Strides{TK * TN, -TN, 1}, (TK - 1) * TN, cpu), false, cpu);
+  array om_ref_c = contiguous(
+      as_strided(om_base_g, Shape{B, TM, TN}, Strides{-TM * TN, -TN, 1}, (B - 1) * TM * TN + (TM - 1) * TN, cpu), false, cpu);
+  eval({a_ref_c, b_ref_c, lm_ref_c, rm_ref_c, om_ref_c});
+
+  // Case 1: All three float32 masks + negative-stride operands.
+  check_close(
+      block_masked_mm(a_neg_g, b_neg_g, BS, om_neg_g, lm_neg_g, rm_neg_g, gpu),
+      block_masked_mm(a_ref_c, b_ref_c, BS, om_ref_c, lm_ref_c, rm_ref_c, cpu),
+      "BlockMaskedMM 3D neg-stride a/b and float32 masks");
+
+  // Case 2: Out mask only with negative-stride float32 out_mask.
+  check_close(
+      block_masked_mm(a_base_g, b_base_g, BS, om_neg_g, std::nullopt, std::nullopt, gpu),
+      block_masked_mm(a_base_g, b_base_g, BS, om_ref_c, std::nullopt, std::nullopt, cpu),
+      "BlockMaskedMM 3D neg-stride float32 out_mask only");
+
+  // Case 3: Bool masks with negative strides + negative-stride operands.
+  array lm_bool_g = astype(lm_neg_g, bool_, gpu);
+  array rm_bool_g = astype(rm_neg_g, bool_, gpu);
+  array om_bool_g = astype(om_neg_g, bool_, gpu);
+  eval({lm_bool_g, rm_bool_g, om_bool_g});
+  array lm_bneg_g = as_strided(
+      lm_bool_g, Shape{B, TM, TK}, Strides{-TM * TK, TK, 1}, (B - 1) * TM * TK, gpu);
+  array rm_bneg_g = as_strided(
+      rm_bool_g, Shape{B, TK, TN}, Strides{TK * TN, -TN, 1}, (TK - 1) * TN, gpu);
+  array om_bneg_g = as_strided(
+      om_bool_g, Shape{B, TM, TN}, Strides{-TM * TN, TN, 1}, (B - 1) * TM * TN, gpu);
+  array lm_bref_c = contiguous(
+      as_strided(lm_bool_g, Shape{B, TM, TK}, Strides{-TM * TK, TK, 1}, (B - 1) * TM * TK, cpu), false, cpu);
+  array rm_bref_c = contiguous(
+      as_strided(rm_bool_g, Shape{B, TK, TN}, Strides{TK * TN, -TN, 1}, (TK - 1) * TN, cpu), false, cpu);
+  array om_bref_c = contiguous(
+      as_strided(om_bool_g, Shape{B, TM, TN}, Strides{-TM * TN, TN, 1}, (B - 1) * TM * TN, cpu), false, cpu);
+  eval({lm_bneg_g, rm_bneg_g, om_bneg_g});
+  eval({lm_bref_c, rm_bref_c, om_bref_c});
+  check_close(
+      block_masked_mm(a_neg_g, b_neg_g, BS, om_bneg_g, lm_bneg_g, rm_bneg_g, gpu),
+      block_masked_mm(a_ref_c, b_ref_c, BS, om_bref_c, lm_bref_c, rm_bref_c, cpu),
+      "BlockMaskedMM 3D neg-stride a/b and bool masks");
+}

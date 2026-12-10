@@ -2548,3 +2548,125 @@ TEST_CASE("MaskedScatter handles odd-offset mask, 0-D mask, and bool row_contigu
     }
   }
 }
+
+TEST_CASE("Power on bool and SliceUpdate reductions handle negative strides") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+
+  // 1. Power on bool_ with negative-stride lhs / rhs (routed through
+  //    dispatch_compare_bool_to).
+  {
+    std::vector<bool> a_vals = {
+        true, false, true, false, false, true, false, true,
+        true, true, false, false};
+    std::vector<bool> b_vals = {
+        false, true, true, false, true, false, true, true,
+        false, true, true, false};
+    array a_base(a_vals.begin(), Shape{3, 4}, bool_);
+    array b_base(b_vals.begin(), Shape{3, 4}, bool_);
+    eval({a_base, b_base});
+
+    array a_rev_g = as_strided(a_base, Shape{3, 4}, Strides{-4, 1}, 8, gpu);
+    array b_rev_g = as_strided(b_base, Shape{3, 4}, Strides{4, -1}, 3, gpu);
+    array a_rev_c = as_strided(a_base, Shape{3, 4}, Strides{-4, 1}, 8, cpu);
+    array b_rev_c = as_strided(b_base, Shape{3, 4}, Strides{4, -1}, 3, cpu);
+    eval({a_rev_g, b_rev_g});
+    eval({a_rev_c, b_rev_c});
+
+    for (auto [lhs_g, rhs_g, lhs_c, rhs_c] : {
+             std::tuple{a_rev_g, b_base, a_rev_c, b_base},
+             std::tuple{a_base, b_rev_g, a_base, b_rev_c},
+             std::tuple{a_rev_g, b_rev_g, a_rev_c, b_rev_c},
+         }) {
+      array og = power(lhs_g, rhs_g, gpu);
+      array oc = power(lhs_c, rhs_c, cpu);
+      eval({og});
+      eval({oc});
+      REQUIRE_EQ(og.size(), oc.size());
+      for (size_t i = 0; i < og.size(); ++i) {
+        CHECK_EQ(og.data<bool>()[i], oc.data<bool>()[i]);
+      }
+    }
+  }
+
+  // 2. SliceUpdate reductions (add, prod, max, min) with reversed slices,
+  //    stepped reversed slices, negative-stride updates, and scalar/broadcast
+  //    updates across float32, float16, bfloat16, int32, and uint32.
+  std::vector<float> base_f(6 * 4);
+  std::vector<float> upd_f(6 * 4);
+  for (size_t i = 0; i < base_f.size(); ++i) {
+    base_f[i] = static_cast<float>((static_cast<int>(i) % 7) + 1);
+    upd_f[i] = static_cast<float>(((static_cast<int>(i) * 3) % 5) + 1);
+  }
+  for (Dtype dt : {float32, float16, bfloat16, int32, uint32}) {
+    array base_g = astype(array(base_f.begin(), Shape{6, 4}, float32), dt, gpu);
+    array base_c = astype(array(base_f.begin(), Shape{6, 4}, float32), dt, cpu);
+    array upd_g = astype(array(upd_f.begin(), Shape{6, 4}, float32), dt, gpu);
+    array upd_c = astype(array(upd_f.begin(), Shape{6, 4}, float32), dt, cpu);
+    eval({base_g, upd_g});
+    eval({base_c, upd_c});
+
+    array upd_neg_g = as_strided(upd_g, Shape{6, 4}, Strides{-4, -1}, 23, gpu);
+    array upd_neg_c = as_strided(upd_c, Shape{6, 4}, Strides{-4, -1}, 23, cpu);
+    array upd_half_g = as_strided(upd_g, Shape{3, 2}, Strides{-4, 2}, 20, gpu);
+    array upd_half_c = as_strided(upd_c, Shape{3, 2}, Strides{-4, 2}, 20, cpu);
+    array upd_scalar_g = astype(array({2.0f}, Shape{1}, float32), dt, gpu);
+    array upd_scalar_c = astype(array({2.0f}, Shape{1}, float32), dt, cpu);
+    eval({upd_neg_g, upd_half_g, upd_scalar_g});
+    eval({upd_neg_c, upd_half_c, upd_scalar_c});
+
+    auto check_eq = [&](const array& g, const array& c, const std::string& label) {
+      array gf = astype(reshape(g, {static_cast<int>(g.size())}, gpu), float32, gpu);
+      array cf = astype(reshape(c, {static_cast<int>(c.size())}, cpu), float32, cpu);
+      eval({gf});
+      eval({cf});
+      REQUIRE_EQ(gf.size(), cf.size());
+      const float* gp = gf.data<float>();
+      const float* cp = cf.data<float>();
+      for (size_t i = 0; i < gf.size(); ++i) {
+        CHECK_MESSAGE(
+            std::fabs(gp[i] - cp[i]) <= 1e-2f,
+            label << " idx=" << i << " got=" << gp[i] << " want=" << cp[i]);
+      }
+    };
+
+    // Reversed axis-0 slice [5:-7:-1, 0:4:1] with contiguous, negative-stride,
+    // and scalar updates.
+    check_eq(
+        slice_update_add(base_g, upd_g, {5, 0}, {-7, 4}, {-1, 1}, gpu),
+        slice_update_add(base_c, upd_c, {5, 0}, {-7, 4}, {-1, 1}, cpu),
+        "slice_update_add rev0");
+    check_eq(
+        slice_update_prod(base_g, upd_neg_g, {5, 0}, {-7, 4}, {-1, 1}, gpu),
+        slice_update_prod(base_c, upd_neg_c, {5, 0}, {-7, 4}, {-1, 1}, cpu),
+        "slice_update_prod rev0+neg_upd");
+    check_eq(
+        slice_update_max(base_g, upd_half_g, {5, 3}, {-7, -5}, {-2, -2}, gpu),
+        slice_update_max(base_c, upd_half_c, {5, 3}, {-7, -5}, {-2, -2}, cpu),
+        "slice_update_max rev2x2+neg_upd");
+    check_eq(
+        slice_update_min(
+            base_g,
+            broadcast_to(upd_scalar_g, Shape{6, 4}, gpu),
+            {5, 3},
+            {-7, -5},
+            {-1, -1},
+            gpu),
+        slice_update_min(
+            base_c,
+            broadcast_to(upd_scalar_c, Shape{6, 4}, cpu),
+            {5, 3},
+            {-7, -5},
+            {-1, -1},
+            cpu),
+        "slice_update_min rev_both+scalar");
+    // Forward slice with negative-stride update.
+    check_eq(
+        slice_update_add(base_g, upd_neg_g, {0, 0}, {6, 4}, {1, 1}, gpu),
+        slice_update_add(base_c, upd_neg_c, {0, 0}, {6, 4}, {1, 1}, cpu),
+        "slice_update_add fwd+neg_upd");
+  }
+}
