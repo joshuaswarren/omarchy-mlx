@@ -52,11 +52,12 @@ receipts for the banding analysis). All numbers below come from
 instruments immune to it:
 
 1. Per-dispatch GPU trace (`MLX_OMARCHY_GPU_PROFILE` NDJSON) with
-   `MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS` and
    `MLX_OMARCHY_SDPA_OUTGATE` toggled `os.putenv` between
-   alternating rounds (the gates read env per dispatch).
-2. Same-process interleaved e2e ABBA (same toggles, 96-token
-   rounds, b/f/f/b per rep).
+   alternating rounds on the verified wheel (the gate reads env
+   per dispatch). The probe-wheel discovery run additionally
+   toggled `MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS`.
+2. Same-process interleaved e2e ABBA (`SDPA_OUTGATE` `1`/`0`,
+   96-token rounds, b/f/f/b per rep).
 
 ## Dispatch proof (env-forced, probe wheel)
 
@@ -94,8 +95,9 @@ dispatch). Per-round GPU time over the affected family
 - dispatch counts per on-round: fused x776,
   `FastRopeNormAppleBF16` 1469 -> 113 (prefill only),
   `QmmVecQ4OutgateResNormBF16R2S8W2` 727 -> 49,
-  `SdpaDecodeNativeBF16Hd256` 727 -> 49 (HD128/other-head
-  layers keep their route — the scoping works)
+  `SdpaDecodeNativeBF16Hd256` 727 -> 49 — residual HD256
+  dispatches (that kernel name only emits for head_dim 256);
+  cause not attributed here
 
 The alternation is flag-driven inside one process, so clock drift
 cannot produce the separation.
