@@ -2707,7 +2707,7 @@ enum class ComputeKernel : uint16_t {
   // Single-dispatch online-softmax affine-q4 KV decode SDPA (HD=128,
   // SUBGROUPS=32, group_size 64) with optional additive bf16 mask and/or
   // attention sinks (sdpa_decode_online_q4.comp). Appended before Count.
-  SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128,gle-dispatch affine-q4 KV online decode SDPA (KV-Q4-1))
+  SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128,
   Count,
 };
 

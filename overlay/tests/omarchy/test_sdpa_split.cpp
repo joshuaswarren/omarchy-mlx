@@ -3842,6 +3842,63 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
   constexpr int width = 128;
   const float scale = 1.0f / std::sqrt(static_cast<float>(width));
 
+  auto ref_mask_sinks = [](const std::vector<float>& q,
+                           const std::vector<float>& k,
+                           const std::vector<float>& v,
+                           const std::vector<float>* mask,
+                           int mask_heads,
+                           const std::vector<float>* sinks,
+                           int heads,
+                           int kv_heads,
+                           int keys,
+                           int w,
+                           double sc) {
+    std::vector<double> out(static_cast<size_t>(heads) * w, 0.0);
+    const int group = heads / kv_heads;
+    for (int h = 0; h < heads; ++h) {
+      const int kvh = h / group;
+      const int mh = (mask_heads == 1) ? 0 : h;
+      std::vector<double> scores(keys);
+      double mx = -std::numeric_limits<double>::infinity();
+      for (int j = 0; j < keys; ++j) {
+        double mval = mask ? static_cast<double>((*mask)[static_cast<size_t>(mh) * keys + j]) : 0.0;
+        if (std::isinf(mval) && mval < 0.0) {
+          scores[j] = -std::numeric_limits<double>::infinity();
+          continue;
+        }
+        double dot = 0.0;
+        const float* kr = &k[(static_cast<size_t>(kvh) * keys + j) * w];
+        for (int d = 0; d < w; ++d) {
+          dot += static_cast<double>(q[static_cast<size_t>(h) * w + d]) * kr[d];
+        }
+        scores[j] = dot * sc + mval;
+        mx = std::max(mx, scores[j]);
+      }
+      double sink_val = -std::numeric_limits<double>::infinity();
+      if (sinks != nullptr) {
+        sink_val = static_cast<double>((*sinks)[h]);
+        mx = std::max(mx, sink_val);
+      }
+      double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
+      std::vector<double> acc(w, 0.0);
+      for (int j = 0; j < keys; ++j) {
+        if (std::isinf(scores[j]) && scores[j] < 0.0) {
+          continue;
+        }
+        double p = std::exp(scores[j] - mx);
+        sum += p;
+        const float* vr = &v[(static_cast<size_t>(kvh) * keys + j) * w];
+        for (int d = 0; d < w; ++d) {
+          acc[d] += p * static_cast<double>(vr[d]);
+        }
+      }
+      for (int d = 0; d < w; ++d) {
+        out[static_cast<size_t>(h) * w + d] = acc[d] / sum;
+      }
+    }
+    return out;
+  };
+
   for (const auto& c : cases) {
     const int alloc_keys = c.cap > c.keys ? c.cap : c.keys;
     Stored q = make_bf16(
