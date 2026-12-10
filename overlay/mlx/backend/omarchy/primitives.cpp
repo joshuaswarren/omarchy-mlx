@@ -13395,7 +13395,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (x_b8_row_stride == 0u && !x_dense && use_word_format && bits_ == 8 &&
       (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
       transpose_ && out.dtype() == bfloat16 &&
-      (q8_strided_rows || q8_strided_batch) && x.strides(-1) == 1 &&
+      (q8_strided_rows || (q8_strided_batch && group_size_ != 128)) && x.strides(-1) == 1 &&
       q8_gap >= x.shape(-1) && q8_gap % 8 == 0 &&
       x.offset() % (8 * x.itemsize()) == 0 &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
@@ -13894,28 +13894,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          caps.subgroup_size_32_admitted_max_wg >= 256u)) {
       const uint32_t q8_g128_groups = (params.matrix_n + 15u) / 16u;
       if (q8_g128_groups <= omarchy::kMaxComputeGroupCountX) {
-        if (batch >= 2u && batch <= 8u &&
-            decode_path_override("MLX_OMARCHY_QMV_Q8_BATCH") != 0 &&
-            w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
-            (params.lhs_offset & 7u) == 0u &&
-            q8_batch_device_ready(caps, params.matrix_n)) {
-          const auto& hw = encoder.device().hardware_capabilities();
-          omarchy::capsim::require_backed(
-              encoder.device(),
-              caps,
-              true,
-              "QmmVecQ8G128Batch{2..8}BF16",
-              "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
-              q8_batch_device_ready(hw, params.matrix_n));
-          encoder.dispatch_compute(
-              select_qmv_q8_batch_kernel(128, static_cast<uint32_t>(batch)),
-              bindings,
-              params,
-              q8_g128_groups,
-              1u,
-              1u);
-          return;
-        }
         encoder.dispatch_compute(
             omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q8G128,
             bindings,
