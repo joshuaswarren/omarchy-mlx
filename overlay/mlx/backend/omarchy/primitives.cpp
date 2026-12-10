@@ -26536,12 +26536,15 @@ void GreedyQuantizedArgmax::eval_gpu(
       // The single-workgroup merge reads at most 256 logsumexp
       // partials, the same bound the chunked route serves.
       n <= 4096u * 256u;
-  if (!subgroup_ok && !word_ok) {
+  auto compose = [&] {
     auto result = fallback_(inputs);
     settle(result);
     encoder.synchronize("greedy_argmax_fallback");
     outputs.at(0).copy_shared_buffer(result.at(0));
     outputs.at(1).copy_shared_buffer(result.at(1));
+  };
+  if (!subgroup_ok && !word_ok) {
+    compose();
     return;
   }
   if (!subgroup_ok) {
@@ -26572,6 +26575,16 @@ void GreedyQuantizedArgmax::eval_gpu(
     const array& biases_d = ensure_dense(
         inputs.at(3), inputs.at(3).flags().row_contiguous, biases_temp,
         encoder, s);
+    // A logits GEMV grid past the X limit composes: the composed head picks
+    // a route that fits it.
+    const uint32_t rhs_offset =
+        checked_item_offset(w_d, w_d.size(), tag, outputs.at(0));
+    const auto gemv = lm_head_gemv_pick(
+        encoder, subgroup_ready, n, k_dim, rhs_offset, x_d.size());
+    if (gemv.second > omarchy::kMaxComputeGroupCountX) {
+      compose();
+      return;
+    }
     array& token = outputs.at(0);
     array& stats = outputs.at(1);
     token.set_data(allocate_omarchy(token.nbytes()));
@@ -26598,7 +26611,7 @@ void GreedyQuantizedArgmax::eval_gpu(
     params.matrix_k = static_cast<uint32_t>(x.shape(-1));
     params.output_size = cand_cap;
     params.lhs_offset = checked_item_offset(x_d, x_d.size(), tag, token);
-    params.rhs_offset = checked_item_offset(w_d, w_d.size(), tag, token);
+    params.rhs_offset = rhs_offset;
     params.aux_offset =
         checked_item_offset(scales_d, scales_d.size(), tag, token);
     params.aux_size =
@@ -26621,11 +26634,7 @@ void GreedyQuantizedArgmax::eval_gpu(
     // QuantizedMatmul picks for this contract, so the logits row is bit- and
     // speed-identical; only the binding's output moves to the scratch.
     dispatch_lm_head_gemv(
-        encoder,
-        lm_head_gemv_pick(
-            encoder, subgroup_ready, n, params.matrix_k, params.rhs_offset,
-            x_d.size()),
-        x_d, w_d, scales_d, biases_d, logits, n,
+        encoder, gemv, x_d, w_d, scales_d, biases_d, logits, n,
         params.matrix_k, params.lhs_offset, params.rhs_offset,
         params.aux_offset, params.aux_size);
     params.operation = 1u;
