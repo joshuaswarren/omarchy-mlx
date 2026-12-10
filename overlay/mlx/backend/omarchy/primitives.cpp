@@ -26879,13 +26879,14 @@ void rope_trig_gate(
       const std::shared_ptr<void>& src_ptr = freqs->data_shared_ptr();
       const float* values = freqs->data<float>();
       const void* store = src_ptr.get();
-      // A host-built freqs (status available, no primitive - what
-      // mlx_lm's rope passes every call) has final bytes: the sample
-      // reads below are safe without a queue drain. Only an in-flight
-      // or recycled-pointer freqs needs settle + synchronize before
-      // a host read - the same places that already paid it.
-      const bool bytes_final = freqs->status() == array::Status::available &&
-          !freqs->has_primitive();
+      // A freqs with no live primitive owns materialized bytes - arrays
+      // are immutable, so nothing on the queue can still be writing the
+      // data its samples read below. mlx_lm's rope passes exactly that
+      // (has_primitive=0 on every call; status stays scheduled while
+      // the pass that produced it is still open). Only a freqs with an
+      // in-flight producer needs settle + synchronize before a host
+      // read - the same places that already paid it.
+      const bool bytes_final = !freqs->has_primitive();
       bool found = false;
       if (store != nullptr) {
         std::lock_guard<std::mutex> g(bound_mu);
