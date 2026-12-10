@@ -4785,3 +4785,150 @@ TEST_CASE("issue 1023: rms_norm_scaled runs the composed path on a CPU stream") 
   }
   require_close(got, want, 1e-4, "rms_norm_scaled cpu stream");
 }
+
+TEST_CASE("RoPE bf16 traditional passthrough matches CPU reference for base and freqs") {
+  if (!compute_available() || !cpu::is_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+  auto x_data = pattern(2 * 3 * 4 * 16, 701);
+  auto f_data = std::vector<float>{1.0f, 3.5f, 10.0f, 31.0f};
+  array x_gpu = astype(array(x_data.begin(), Shape{2, 3, 4, 16}, float32), bfloat16, gpu);
+  array x_cpu = astype(array(x_data.begin(), Shape{2, 3, 4, 16}, float32), bfloat16, cpu);
+  array f_gpu = array(f_data.begin(), Shape{4}, float32);
+  array f_cpu = array(f_data.begin(), Shape{4}, float32);
+
+  // Base variant: dims=8 < D=16, traditional=true.
+  array y_base_gpu = fast::rope(x_gpu, 8, true, 10000.0f, 1.0f, 3, std::nullopt, gpu);
+  array y_base_cpu = fast::rope(x_cpu, 8, true, 10000.0f, 1.0f, 3, std::nullopt, cpu);
+  require_close(
+      flat(astype(y_base_gpu, float32, gpu), gpu),
+      widen(flat_cpu(astype(y_base_cpu, float32, cpu), cpu)),
+      2e-2,
+      "RoPE bf16 traditional passthrough base");
+
+  // Freqs variant: dims=8 < D=16, traditional=true.
+  array y_freqs_gpu = fast::rope(x_gpu, 8, true, std::nullopt, 1.0f, 3, f_gpu, gpu);
+  array y_freqs_cpu = fast::rope(x_cpu, 8, true, std::nullopt, 1.0f, 3, f_cpu, cpu);
+  require_close(
+      flat(astype(y_freqs_gpu, float32, gpu), gpu),
+      widen(flat_cpu(astype(y_freqs_cpu, float32, cpu), cpu)),
+      2e-2,
+      "RoPE bf16 traditional passthrough freqs");
+
+  // Strided 3D input (::2 on last axis) with bf16 traditional passthrough.
+  auto x3_data = pattern(2 * 4 * 16, 709);
+  array x3_gpu = slice(
+      astype(array(x3_data.begin(), Shape{2, 4, 16}, float32), bfloat16, gpu),
+      {0, 0, 0},
+      {2, 4, 16},
+      {1, 1, 2},
+      gpu);
+  array x3_cpu = slice(
+      astype(array(x3_data.begin(), Shape{2, 4, 16}, float32), bfloat16, cpu),
+      {0, 0, 0},
+      {2, 4, 16},
+      {1, 1, 2},
+      cpu);
+  array y3_gpu = fast::rope(x3_gpu, 4, true, 10000.0f, 1.0f, 2, std::nullopt, gpu);
+  array y3_cpu = fast::rope(x3_cpu, 4, true, 10000.0f, 1.0f, 2, std::nullopt, cpu);
+  require_close(
+      flat(astype(y3_gpu, float32, gpu), gpu),
+      widen(flat_cpu(astype(y3_cpu, float32, cpu), cpu)),
+      2e-2,
+      "RoPE bf16 traditional passthrough strided 3D");
+}
+
+TEST_CASE("RoPE handles non-contiguous freqs, negative-stride inputs, and reversed vector offsets") {
+  if (!compute_available() || !cpu::is_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+  auto x3_data = pattern(2 * 4 * 8, 719);
+  auto x4_data = pattern(2 * 4 * 3 * 8, 727);
+  std::vector<float> f_pool(16);
+  for (size_t i = 0; i < f_pool.size(); ++i) {
+    f_pool[i] = 1.0f + 3.0f * static_cast<float>(i);
+  }
+  const std::vector<int32_t> off_vals = {9, 3};
+
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    const double tol = (dt == float32) ? 1e-4 : 3e-2;
+    auto check_pair = [&](const array& g, const array& c, const std::string& label) {
+      require_close(
+          flat(astype(g, float32, gpu), gpu),
+          widen(flat_cpu(astype(c, float32, cpu), cpu)),
+          tol,
+          label);
+    };
+
+    array x3_g = astype(array(x3_data.begin(), Shape{2, 4, 8}, float32), dt, gpu);
+    array x3_c = astype(array(x3_data.begin(), Shape{2, 4, 8}, float32), dt, cpu);
+
+    // Non-contiguous freqs: gapped (::2), reversed (::-1), and broadcast.
+    array f_all_g = array(f_pool.begin(), Shape{16}, float32);
+    array f_all_c = array(f_pool.begin(), Shape{16}, float32);
+    array f_gap_g = slice(f_all_g, {0}, {8}, {2}, gpu);
+    array f_gap_c = slice(f_all_c, {0}, {8}, {2}, cpu);
+    check_pair(
+        fast::rope(x3_g, 8, false, std::nullopt, 1.0f, 2, f_gap_g, gpu),
+        fast::rope(x3_c, 8, false, std::nullopt, 1.0f, 2, f_gap_c, cpu),
+        "RoPE gapped freqs");
+
+    array f_rev_g = slice(f_all_g, {3}, {-17}, {-1}, gpu);
+    array f_rev_c = slice(f_all_c, {3}, {-17}, {-1}, cpu);
+    check_pair(
+        fast::rope(x3_g, 8, false, std::nullopt, 1.0f, 2, f_rev_g, gpu),
+        fast::rope(x3_c, 8, false, std::nullopt, 1.0f, 2, f_rev_c, cpu),
+        "RoPE reversed freqs");
+
+    array f_bcast_g = broadcast_to(array({2.5f}, Shape{1}, float32), {4}, gpu);
+    array f_bcast_c = broadcast_to(array({2.5f}, Shape{1}, float32), {4}, cpu);
+    check_pair(
+        fast::rope(x3_g, 8, false, std::nullopt, 1.0f, 2, f_bcast_g, gpu),
+        fast::rope(x3_c, 8, false, std::nullopt, 1.0f, 2, f_bcast_c, cpu),
+        "RoPE broadcast freqs");
+
+    // Negative-stride 3D inputs on each axis.
+    check_pair(
+        fast::rope(slice(x3_g, {1, 0, 0}, {-3, 4, 8}, {-1, 1, 1}, gpu), 8, false, 10000.0f, 1.0f, 1, std::nullopt, gpu),
+        fast::rope(slice(x3_c, {1, 0, 0}, {-3, 4, 8}, {-1, 1, 1}, cpu), 8, false, 10000.0f, 1.0f, 1, std::nullopt, cpu),
+        "RoPE 3D reversed axis 0");
+    check_pair(
+        fast::rope(slice(x3_g, {0, 3, 0}, {2, -5, 8}, {1, -1, 1}, gpu), 8, false, 10000.0f, 1.0f, 1, std::nullopt, gpu),
+        fast::rope(slice(x3_c, {0, 3, 0}, {2, -5, 8}, {1, -1, 1}, cpu), 8, false, 10000.0f, 1.0f, 1, std::nullopt, cpu),
+        "RoPE 3D reversed axis 1");
+    check_pair(
+        fast::rope(slice(x3_g, {0, 0, 7}, {2, 4, -9}, {1, 1, -1}, gpu), 8, false, 10000.0f, 1.0f, 1, std::nullopt, gpu),
+        fast::rope(slice(x3_c, {0, 0, 7}, {2, 4, -9}, {1, 1, -1}, cpu), 8, false, 10000.0f, 1.0f, 1, std::nullopt, cpu),
+        "RoPE 3D reversed axis 2");
+
+    // 4D head_seq_transpose with reversed last axis.
+    array x4_g = slice(
+        transpose(astype(array(x4_data.begin(), Shape{2, 4, 3, 8}, float32), dt, gpu), {0, 2, 1, 3}, gpu),
+        {0, 0, 0, 7},
+        {2, 3, 4, -9},
+        {1, 1, 1, -1},
+        gpu);
+    array x4_c = slice(
+        transpose(astype(array(x4_data.begin(), Shape{2, 4, 3, 8}, float32), dt, cpu), {0, 2, 1, 3}, cpu),
+        {0, 0, 0, 7},
+        {2, 3, 4, -9},
+        {1, 1, 1, -1},
+        cpu);
+    check_pair(
+        fast::rope(x4_g, 8, false, 10000.0f, 1.0f, 2, std::nullopt, gpu),
+        fast::rope(x4_c, 8, false, 10000.0f, 1.0f, 2, std::nullopt, cpu),
+        "RoPE 4D head_seq_transpose reversed last axis");
+
+    // Reversed per-batch vector offset.
+    array off_rev_g = slice(array(off_vals.begin(), Shape{2}, int32), {1}, {-3}, {-1}, gpu);
+    array off_rev_c = slice(array(off_vals.begin(), Shape{2}, int32), {1}, {-3}, {-1}, cpu);
+    check_pair(
+        fast::rope(x3_g, 8, false, 10000.0f, 1.0f, off_rev_g, std::nullopt, gpu),
+        fast::rope(x3_c, 8, false, 10000.0f, 1.0f, off_rev_c, std::nullopt, cpu),
+        "RoPE reversed vector offset");
+  }
+}

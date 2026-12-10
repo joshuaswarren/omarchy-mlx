@@ -27594,10 +27594,12 @@ void RoPE::eval_gpu(
   }
   if (row_contiguous) {
     strides[0] = mat_size;
-    strides[1] = src->strides()[ndim - 2];
-    strides[2] = src->strides()[ndim - 1];
-  } else if (dispatch_ndim == 3) {
-    // Handle non-contiguous 3D inputs
+    strides[1] = D;
+    strides[2] = 1;
+  } else if (
+      dispatch_ndim == 3 && src->strides()[ndim - 3] >= 0 &&
+      src->strides()[ndim - 2] >= 0 && src->strides()[ndim - 1] >= 0) {
+    // Handle non-contiguous 3D inputs with non-negative strides
     strides[0] = src->strides()[ndim - 3];
     strides[1] = src->strides()[ndim - 2];
     strides[2] = src->strides()[ndim - 1];
@@ -27607,30 +27609,50 @@ void RoPE::eval_gpu(
       src->strides()[0] == static_cast<int64_t>(T) * N * D &&
       // sequence and head dimensions are transposed
       src->strides()[1] == D &&
-      src->strides()[2] == static_cast<int64_t>(N) * D) {
+      src->strides()[2] == static_cast<int64_t>(N) * D &&
+      src->strides()[3] >= 0) {
     head_seq_transpose = true;
     strides[0] = src->strides()[1];
     strides[1] = src->strides()[2];
     strides[2] = src->strides()[3];
   } else {
-    // Copy non-contiguous > 3D inputs into a contiguous temporary and
-    // rotate from there.
+    // Copy non-contiguous > 3D or negative-stride inputs into a contiguous
+    // temporary and rotate from there.
     normalized = array(in.shape(), in.dtype(), nullptr, {});
     copy_gpu(in, *normalized, CopyType::General, s);
     encoder.add_temporary(*normalized);
     src = &*normalized;
     strides[0] = mat_size;
-    strides[1] = (*normalized).strides()[ndim - 2];
-    strides[2] = (*normalized).strides()[ndim - 1];
+    strides[1] = D;
+    strides[2] = 1;
   }
 
   // A size-1 offset is a scalar no matter its rank: the composition
   // broadcasts it to every batch. A (1,)-shaped array has stride 1, so
   // borrowing it verbatim would read past the buffer for b > 0 (found
   // 2026-09-03 by the fence's scalar-offset equivalence test, at the
-  // first element of batch 1).
+  // first element of batch 1). Materialize negative-stride vector offsets
+  // into a dense temporary because shader strides are unsigned.
+  std::optional<array> offset_temp;
+  const array* offset_ptr = &offset;
+  if (offset.size() > 1 && offset.ndim() > 0 && offset.strides()[0] < 0) {
+    offset_ptr = &ensure_dense(offset, false, offset_temp, encoder, s);
+  }
   int64_t offset_stride =
-      (offset.size() == 1 || offset.ndim() == 0) ? 0 : offset.strides()[0];
+      (offset_ptr->size() == 1 || offset_ptr->ndim() == 0)
+      ? 0
+      : offset_ptr->strides()[0];
+  std::optional<array> freqs_temp;
+  const array* freqs_ptr = with_freqs ? &inputs.at(2) : nullptr;
+  if (with_freqs) {
+    freqs_ptr = &ensure_dense(
+        inputs.at(2),
+        inputs.at(2).flags().row_contiguous &&
+            inputs.at(2).data_size() == inputs.at(2).size(),
+        freqs_temp,
+        encoder,
+        s);
+  }
   omarchy::ComputeParams params;
   params.count = checked_u32(
       static_cast<size_t>(B) * N * T * (passthrough ? D : half_dims),
@@ -27642,11 +27664,20 @@ void RoPE::eval_gpu(
       norm_weight.dtype() == bfloat16 &&
       norm_weight.size() == static_cast<size_t>(D) && D > 0 && D <= 256u &&
       (D % 2) == 0u && strides[2] == 1;
+  std::optional<array> norm_weight_temp;
+  const array* norm_weight_ptr = &norm_weight;
   if (fuse_norm) {
     if (rope_uw_holder) {
       encoder.add_temporary(*rope_uw_holder);
       omarchy::commit_unit_weight(inputs.at(2));
     }
+    norm_weight_ptr = &ensure_dense(
+        norm_weight,
+        norm_weight.flags().row_contiguous &&
+            norm_weight.data_size() == norm_weight.size(),
+        norm_weight_temp,
+        encoder,
+        s);
     params.count = checked_u32(static_cast<size_t>(B) * N * T, tag, out);
     // Reused push-constant fields (ComputeParams is pushed whole at the
     // Vulkan-minimum 128 bytes, so nothing may grow it; see
@@ -27655,8 +27686,8 @@ void RoPE::eval_gpu(
     // `aux_offset` (freqs and the norm are mutually exclusive).
     params.operation = std::bit_cast<uint32_t>(norm_eps());
     params.reduce_size = checked_u32(D, tag, out);
-    params.aux_offset =
-        checked_item_offset(norm_weight, norm_weight.size(), tag, out);
+    params.aux_offset = checked_item_offset(
+        *norm_weight_ptr, norm_weight_ptr->size(), tag, out);
   } else if (direct_bf16 && passthrough) {
     if (rope_uw_holder) {
       omarchy::replay_unit_weight(inputs.at(2), s);
@@ -27673,7 +27704,8 @@ void RoPE::eval_gpu(
   params.alpha = scale_;
   params.beta = static_cast<float>(std::log(base_) / half_dims);
   params.lhs_offset = checked_item_offset(*src, in.size(), tag, out);
-  params.rhs_offset = checked_item_offset(offset, offset.size(), tag, out);
+  params.rhs_offset =
+      checked_item_offset(*offset_ptr, offset_ptr->size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
   params.matrix_m = checked_u32(offset_stride, tag, out);
   params.shape[0] = checked_u32(N, tag, out);
@@ -27694,7 +27726,7 @@ void RoPE::eval_gpu(
   }
   if (with_freqs) {
     params.aux_offset =
-        checked_item_offset(inputs.at(2), inputs.at(2).size(), tag, out);
+        checked_item_offset(*freqs_ptr, freqs_ptr->size(), tag, out);
   }
   // The no-freqs shader variants declare three bindings; the freqs slot
   // doubles the offset binding like the scalar-weight norm kernels do.
@@ -27710,12 +27742,12 @@ void RoPE::eval_gpu(
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(*src),
       binding(rope_output),
-      binding(offset),
-      binding(with_freqs ? inputs.at(2) : offset),
+      binding(*offset_ptr),
+      binding(with_freqs ? *freqs_ptr : *offset_ptr),
       // Binding slot 4 is read only by FastRopeNormBF16; the other rope
       // kernels leave it untouched. Without the norm it harmlessly repeats
       // the input binding.
-      binding(norm_weight)};
+      binding(*norm_weight_ptr)};
   omarchy::ComputeKernel kernel;
   bool rope_sg128 = false;
   // The half-split form (flags bits 1 traditional and 3 passthrough clear)
