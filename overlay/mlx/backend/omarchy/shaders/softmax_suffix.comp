@@ -79,6 +79,10 @@ shared float block_values[256];
 // Per-row sink broadcast under the G18G thread-0 guard (see main()).
 shared float sink_bcast;
 
+float nan_max(float a, float b) {
+  return isnan(a) ? a : (isnan(b) ? b : (b > a ? b : a));
+}
+
 void main() {
   uint thread = gl_LocalInvocationID.x;
   uint row_length = params.reduce_size;
@@ -123,13 +127,13 @@ void main() {
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
       if (thread < stride) {
         block_values[thread] =
-            max(block_values[thread], block_values[thread + stride]);
+            nan_max(block_values[thread], block_values[thread + stride]);
       }
       barrier();
     }
     float row_max = block_values[0];
-    if (has_sink && sink_value > row_max) {
-      row_max = sink_value;
+    if (has_sink) {
+      row_max = nan_max(row_max, sink_value);
     }
     barrier();
 

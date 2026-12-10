@@ -81,6 +81,10 @@ layout(push_constant) uniform Params {
   uint flags;
 } params;
 
+float nan_max(float a, float b) {
+  return isnan(a) ? a : (isnan(b) ? b : (b > a ? b : a));
+}
+
 void main() {
   const uint lane = gl_SubgroupInvocationID;
   const uint sg = gl_SubgroupID;
@@ -159,26 +163,26 @@ void main() {
       }
     }
     // Scalar shared-memory tree kept lane-local, same operand pairing:
-    //   stride 128: max(block[t], block[t+128]) -> acc[k] vs acc[k+4]
-    //   stride  64: max(block[t], block[t+64])  -> acc[k] vs acc[k+2]
-    //   stride  32: max(block[t], block[t+32])  -> acc[0] vs acc[1]
-    acc[0] = max(acc[0], acc[4]);
-    acc[1] = max(acc[1], acc[5]);
-    acc[2] = max(acc[2], acc[6]);
-    acc[3] = max(acc[3], acc[7]);
-    acc[0] = max(acc[0], acc[2]);
-    acc[1] = max(acc[1], acc[3]);
-    float m = max(acc[0], acc[1]);
+    //   stride 128: nan_max(block[t], block[t+128]) -> acc[k] vs acc[k+4]
+    //   stride  64: nan_max(block[t], block[t+64])  -> acc[k] vs acc[k+2]
+    //   stride  32: nan_max(block[t], block[t+32])  -> acc[0] vs acc[1]
+    acc[0] = nan_max(acc[0], acc[4]);
+    acc[1] = nan_max(acc[1], acc[5]);
+    acc[2] = nan_max(acc[2], acc[6]);
+    acc[3] = nan_max(acc[3], acc[7]);
+    acc[0] = nan_max(acc[0], acc[2]);
+    acc[1] = nan_max(acc[1], acc[3]);
+    float m = nan_max(acc[0], acc[1]);
     // Strides 16..1 across the 32 lanes; every lane ends with the row max.
-    m = max(m, subgroupShuffleXor(m, 16u));
-    m = max(m, subgroupShuffleXor(m, 8u));
-    m = max(m, subgroupShuffleXor(m, 4u));
-    m = max(m, subgroupShuffleXor(m, 2u));
-    m = max(m, subgroupShuffleXor(m, 1u));
+    m = nan_max(m, subgroupShuffleXor(m, 16u));
+    m = nan_max(m, subgroupShuffleXor(m, 8u));
+    m = nan_max(m, subgroupShuffleXor(m, 4u));
+    m = nan_max(m, subgroupShuffleXor(m, 2u));
+    m = nan_max(m, subgroupShuffleXor(m, 1u));
 
     float row_max = m;
-    if (has_sink && sink_value > row_max) {
-      row_max = sink_value;
+    if (has_sink) {
+      row_max = nan_max(row_max, sink_value);
     }
 
     // Exp-sum scan, same per-virtual-lane accumulation order. The scalar
