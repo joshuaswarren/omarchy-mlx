@@ -15324,16 +15324,14 @@ std::vector<array> call_chain(
   // swap whole VkBuffers, so each copy needs its own.
   std::vector<array> pos_bufs;
   if (pos_in >= 0) {
+    // Caller pos is host-known; the DSU index readiness gate wants
+    // contiguous 1-D int32, so each copy gets its own [1] int32 leaf —
+    // a scalar pos leaf fails preflight and the chain stays eager.
     pos_bufs.reserve(chain_len);
+    const int32_t pos0 = inputs[pos_in].item<int32_t>();
     for (int k = 1; k < chain_len; ++k) {
-      // Caller-pos shape/dtype carry over; the DSU index readiness gate
-      // wants contiguous 1-D int32, so callers pass pos as [1] — a
-      // scalar pos leaf fails preflight and the chain stays eager.
-      pos_bufs.push_back(inputs[pos_in] + array(k, inputs[pos_in].dtype()));
-    }
-    if (!pos_bufs.empty()) {
-      std::vector<array> peval(pos_bufs.begin(), pos_bufs.end());
-      eval(std::move(peval));
+      const int32_t v = pos0 + k;
+      pos_bufs.push_back(array(&v, {1}, int32));
     }
     for (const auto& p : pos_bufs) {
       if (!materialized(p)) {
