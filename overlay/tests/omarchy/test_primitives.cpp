@@ -663,6 +663,57 @@ TEST_CASE("compute shaders handle offsets, multiple workgroups, and NaN") {
   CHECK(std::isnan(nan_result.data<float>()[0]));
 }
 
+TEST_CASE("a grid past 65535 workgroups runs clamped only for a kernel that strides over it") {
+  // ElementwiseF32 strides over gl_NumWorkGroups, so the clamped grid still
+  // covers every element. InklingNormApplyF32 maps each workgroup to one row
+  // and never reads the grid size, so a clamped grid would drop the rows past
+  // 65535: the encoder refuses it by name before it records anything, and the
+  // stream keeps working.
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  array source = add(array({1.0f, 2.0f}, float32), array(0.0f), stream);
+  source.eval();
+  array output = multiply(source, array(0.0f), stream);
+  output.eval();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  encoder.synchronize();
+  auto binding = [](const array& value) {
+    auto* buffer =
+        static_cast<const omarchy::VulkanBuffer*>(value.buffer().ptr());
+    return omarchy::ComputeBinding{buffer->buffer, 0, buffer->size};
+  };
+  omarchy::ComputeParams params;
+  params.count = 2;
+  params.lhs_size = 2;
+  params.rhs_size = 2;
+  params.output_size = 2;
+  std::array<omarchy::ComputeBinding, 3> bindings{
+      binding(source), binding(source), binding(output)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::ElementwiseF32, bindings, params, 65536u);
+  encoder.synchronize();
+  CHECK_EQ(output.data<float>()[0], 2.0f);
+  CHECK_EQ(output.data<float>()[1], 4.0f);
+
+  std::array<omarchy::ComputeBinding, 2> rows{binding(source), binding(output)};
+  const std::array<std::array<uint32_t, 3>, 3> grids{
+      {{65536u, 1u, 1u}, {1u, 65536u, 1u}, {1u, 1u, 65536u}}};
+  for (const auto& grid : grids) {
+    std::string message;
+    try {
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::InklingNormApplyF32, rows, params, grid[0],
+          grid[1], grid[2]);
+    } catch (const std::invalid_argument& error) {
+      message = error.what();
+    }
+    CHECK(message.find("maps each workgroup to fixed work") != std::string::npos);
+  }
+  check_values(add(source, array(1.0f), stream), {2.0f, 3.0f}, stream);
+}
+
 TEST_CASE("an elementwise operation the switch does not handle stores NaN") {
   // Issue 544: a case that falls through to the default arm returned without
   // a store, so the output kept whatever the buffer held (zeros) and wrong

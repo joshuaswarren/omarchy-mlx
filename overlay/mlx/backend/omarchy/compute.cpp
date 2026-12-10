@@ -5976,6 +5976,25 @@ static ComputeRuntime::BindingAccess reflect_binding_access(
   return out;
 }
 
+// A module that decorates a variable (or block member) BuiltIn NumWorkgroups
+// (11, 24) reads gl_NumWorkGroups. A malformed stream counts as reading it,
+// which keeps the encoder's old clamp for that pipeline.
+static bool reads_num_workgroups(std::span<const uint32_t> spirv) {
+  for (size_t i = 5; i < spirv.size();) {
+    const uint32_t count = spirv[i] >> 16;
+    const uint32_t op = spirv[i] & 0xffffu;
+    if (count == 0 || i + count > spirv.size()) {
+      return true;
+    }
+    if ((op == 71 && count >= 4 && spirv[i + 2] == 11 && spirv[i + 3] == 24) ||
+        (op == 72 && count >= 5 && spirv[i + 3] == 11 && spirv[i + 4] == 24)) {
+      return true;
+    }
+    i += count;
+  }
+  return false;
+}
+
 ComputeRuntime::BindingAccess ComputeRuntime::binding_access(VkPipeline pipeline) {
   timeline::ScopedEvent tl(
       timeline::Kind::PipelineLookup, timeline::SubKind::BindingAccess);
@@ -6033,7 +6052,9 @@ VkPipeline ComputeRuntime::create_pipeline(
     throw;
   }
   dt.DestroyShaderModule(device_, shader, nullptr);
-  access_[pipeline] = reflect_binding_access(spirv);
+  auto access = reflect_binding_access(spirv);
+  access.reads_grid_size = reads_num_workgroups(spirv);
+  access_[pipeline] = access;
   return pipeline;
 }
 

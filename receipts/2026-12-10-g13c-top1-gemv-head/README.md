@@ -74,13 +74,16 @@ release wheels of the PR head 4c65cb1b (`9fd397b9e0e5f8c9`) and of the change be
   route forced. Row 599000 holds the answer (logit 960); the next best row is 179737 (40.42). One top-1 call per
   softcap with a dispatch trace (`t2v-grid-venv-t2v.log`, `t2v-grid-venv-t2o.log`):
 
-| Build | Kernels per call (workgroups) | Token, softcap 0 / 30 |
+| Build | Kernels per call (workgroups asked for) | Token, softcap 0 / 30 |
 |---|---|---|
 | 4c65cb1b | QmmVecQ4Top1S16BF16 (18750), merge (1) | 599000 / 599000 |
 | f3208155 | QmmVecQ4WordSubgroupBF16 (75000), QmmVecQ4Top1LogitsBF16 (147), merge (1) | 179737 / 179737 |
 
-Before the check, the call ran a 75000-workgroup GEMV and returned row 179737, the best of the 524280 rows that 65535
-eight-column workgroups cover. The PR head keeps the fused route for this shape and returns row 599000.
+Before the check, the head GEMV asked for 75000 workgroups. The encoder then clamped every grid dimension to 65535
+before it recorded the dispatch (the `[rtmod] DISPATCH` trace prints the count asked for), so the rows past 524280
+stayed unwritten and the call returned row 179737, the best of the 524280 rows that 65535 eight-column workgroups
+cover. The PR head keeps the fused route for this shape and returns row 599000. The encoder now refuses such a grid
+for a kernel that never reads `gl_NumWorkGroups`, and this word GEMV is one (`docs/chip-portability.md`, F-12).
 
 ## Helpers
 
