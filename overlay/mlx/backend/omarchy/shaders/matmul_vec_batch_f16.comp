@@ -1,0 +1,214 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Exact-row small-M (1 <= BATCH_ROWS <= 8) dense FP16 NT transposed matmul
+// (out = A @ B.T):
+//   A: (..., M, K) f16 (binding 0, uvec2 packed = 4x f16, 8-byte aligned)
+//   B: (..., N, K) f16 (binding 1, uvec2 packed = 4x f16, 8-byte aligned, transposed)
+//   C: unused placeholder (binding 2)
+//   O: (..., M, N) f16 (binding 3, uint16_t packed via packHalf2x16)
+//
+// 8 subgroups of 32 lanes (256 threads), 2 output columns per subgroup (16
+// output columns per workgroup). Streams B's uvec2 (4x f16) weights ONCE per
+// 128-element K-stride and reuses them across all compile-time BATCH_ROWS input
+// rows in scalar registers (zero runtime row branches, zero shared memory,
+// ~28 live float regs at BATCH_ROWS=8).
+//
+// Strictly 0-ULP bit-identical per row across M = 1..8.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+#if BATCH_ROWS < 1 || BATCH_ROWS > 8
+#error "BATCH_ROWS must be in 1..8"
+#endif
+
+#define SLOTS 8u
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  uvec2 values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  uvec2 values[];
+} input_b;
+layout(set = 0, binding = 2, std430) readonly buffer InputC {
+  uint16_t values[];
+} input_c;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+vec4 unpack_f16x4(uvec2 packed) {
+  return vec4(unpackHalf2x16(packed.x), unpackHalf2x16(packed.y));
+}
+
+uint16_t f16_store(float value) {
+  return uint16_t(packHalf2x16(vec2(value, 0.0)) & 0xFFFFu);
+}
+
+#define ACC_ROW(M_IDX, A0, A1) { \
+  vec4 xv = unpack_f16x4(input_a.values[a_base_v + (M_IDX) * a_stride_v + kv]); \
+  (A0) = fma(w0.x, xv.x, (A0)); \
+  (A0) = fma(w0.y, xv.y, (A0)); \
+  (A0) = fma(w0.z, xv.z, (A0)); \
+  (A0) = fma(w0.w, xv.w, (A0)); \
+  (A1) = fma(w1.x, xv.x, (A1)); \
+  (A1) = fma(w1.y, xv.y, (A1)); \
+  (A1) = fma(w1.z, xv.z, (A1)); \
+  (A1) = fma(w1.w, xv.w, (A1)); \
+}
+
+#define EMIT_ROW(M_IDX, A0, A1) { \
+  float t0 = subgroupAdd(A0); \
+  float t1 = subgroupAdd(A1); \
+  if (lane == 0u) { \
+    uint o = out_batch + (M_IDX) * N + col0; \
+    output_data.values[o] = f16_store(t0); \
+    if (col0 + 1u < N) { \
+      output_data.values[o + 1u] = f16_store(t1); \
+    } \
+  } \
+}
+
+void main() {
+  uint batch_index = gl_WorkGroupID.z;
+  uint remaining = batch_index;
+  uint a_batch = 0u;
+  uint b_batch = 0u;
+  for (uint axis = params.dims; axis > 0u; --axis) {
+    uint coord = remaining % params.shape[axis - 1u];
+    remaining /= params.shape[axis - 1u];
+    a_batch += coord * params.in_strides[axis - 1u];
+    b_batch += coord * params.out_strides[axis - 1u];
+  }
+
+  uint N = params.matrix_n;
+  uint K = params.matrix_k;
+  uint k_vecs = K >> 2u;
+  uint a_stride_v = params.lhs_gap >> 2u;
+  uint b_stride_v = params.rhs_gap >> 2u;
+  uint a_base_v = (params.lhs_offset + a_batch) >> 2u;
+  uint b_base_v = (params.rhs_offset + b_batch) >> 2u;
+  uint out_batch = params.output_offset + batch_index * uint(BATCH_ROWS) * N;
+
+  uint lane = gl_SubgroupInvocationID;
+  uint sg = gl_SubgroupID;
+  uint start_rg = gl_WorkGroupID.x * SLOTS + sg;
+  uint stride_rg = gl_NumWorkGroups.x * SLOTS;
+  uint total_rg = (N + 1u) >> 1u;
+
+  for (uint rg = start_rg; rg < total_rg; rg += stride_rg) {
+    uint col0 = rg << 1u;
+    uint col1 = min(col0 + 1u, N - 1u);
+    uint bp0 = b_base_v + col0 * b_stride_v;
+    uint bp1 = b_base_v + col1 * b_stride_v;
+
+    precise float a0_0 = 0.0, a1_0 = 0.0;
+#if BATCH_ROWS >= 2
+    precise float a0_1 = 0.0, a1_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 3
+    precise float a0_2 = 0.0, a1_2 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
+    precise float a0_3 = 0.0, a1_3 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+    precise float a0_4 = 0.0, a1_4 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+    precise float a0_5 = 0.0, a1_5 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+    precise float a0_6 = 0.0, a1_6 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+    precise float a0_7 = 0.0, a1_7 = 0.0;
+#endif
+
+    for (uint kv = lane; kv < k_vecs; kv += 32u) {
+      vec4 w0 = unpack_f16x4(input_b.values[bp0 + kv]);
+      vec4 w1 = unpack_f16x4(input_b.values[bp1 + kv]);
+
+      ACC_ROW(0u, a0_0, a1_0)
+#if BATCH_ROWS >= 2
+      ACC_ROW(1u, a0_1, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+      ACC_ROW(2u, a0_2, a1_2)
+#endif
+#if BATCH_ROWS >= 4
+      ACC_ROW(3u, a0_3, a1_3)
+#endif
+#if BATCH_ROWS >= 5
+      ACC_ROW(4u, a0_4, a1_4)
+#endif
+#if BATCH_ROWS >= 6
+      ACC_ROW(5u, a0_5, a1_5)
+#endif
+#if BATCH_ROWS >= 7
+      ACC_ROW(6u, a0_6, a1_6)
+#endif
+#if BATCH_ROWS >= 8
+      ACC_ROW(7u, a0_7, a1_7)
+#endif
+    }
+
+    EMIT_ROW(0u, a0_0, a1_0)
+#if BATCH_ROWS >= 2
+    EMIT_ROW(1u, a0_1, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+    EMIT_ROW(2u, a0_2, a1_2)
+#endif
+#if BATCH_ROWS >= 4
+    EMIT_ROW(3u, a0_3, a1_3)
+#endif
+#if BATCH_ROWS >= 5
+    EMIT_ROW(4u, a0_4, a1_4)
+#endif
+#if BATCH_ROWS >= 6
+    EMIT_ROW(5u, a0_5, a1_5)
+#endif
+#if BATCH_ROWS >= 7
+    EMIT_ROW(6u, a0_6, a1_6)
+#endif
+#if BATCH_ROWS >= 8
+    EMIT_ROW(7u, a0_7, a1_7)
+#endif
+  }
+}
