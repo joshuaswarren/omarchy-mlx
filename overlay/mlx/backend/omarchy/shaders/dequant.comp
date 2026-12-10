@@ -176,7 +176,7 @@ void main() {
     if (has_global_scale) {
       scale *= global_dec;
     }
-    uint packed_addr = params.lhs_offset + unit;
+    uint packed_addr = params.lhs_offset * 4u + unit;
     uint packed_byte = byte_at(
         input_w.values[packed_addr >> 2u], packed_addr & 3u);
     uint value_base = params.output_offset + unit * pack_factor;
@@ -215,7 +215,7 @@ void main() {
       // Byte pack: pull the pack's bytes with the constant-shift select
       // chain, then apply the upstream per-element extract masks (all
       // compile-time constants per unrolled element).
-      uint pack_base = params.lhs_offset + unit * bytes_per_pack;
+      uint pack_base = params.lhs_offset * 4u + unit * bytes_per_pack;
       uint c0 = byte_at(input_w.values[pack_base >> 2u], pack_base & 3u);
       uint c1 = byte_at(
           input_w.values[(pack_base + 1u) >> 2u], (pack_base + 1u) & 3u);
