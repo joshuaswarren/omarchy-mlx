@@ -1,24 +1,25 @@
-# B60 dense-SDPA timing variance — root cause: PCIe runtime PM on the shared Thunderbolt chain
+# B60 dense-SDPA timing variance — measured lever: PCIe runtime PM on the shared Thunderbolt chain
 
 Lab host `jw16mbp1-linux` (aarch64, Arch kernel 7.3.0-2). The Intel Arc
 Pro B60 (BMG G21, PCIe `0001:05:00.0`, `xe` driver, renderD130, driver
 `anv`) swings 2.4–2.7x on identical GPU work — e.g. the dense-SDPA
 fallback in `omarchy_sdpa_split_tests` bouncing 16.1 ms → 40.5 ms (one
 window 173.9 ms), split-q8 bouncing 26.7 ms → 74–86 ms. This made every
-B60 speed number suspect until the mechanism was isolated.
+B60 speed number suspect until a reproducing lever was found.
 
-## Verdict
+## Observed
 
-The slow state is a PCIe link power state on the Thunderbolt chain, not
-a GPU property. Runtime PM (`power/control = auto`, the kernel default)
-on the B60's upstream TB path plus an idle gap lets the link drop into a
-low-power state; the next workload then runs its entire dispatch stream
-at ~2.4-2.7x until sustained traffic re-arms full-rate operation.
-Forcing `power/control = on` on the chain eliminates the slow state
-completely, including across idle gaps.
+The slow state tracks `power/control` on the B60's upstream
+Thunderbolt path. With `auto` (the kernel default) plus 45 s idle
+gaps, 4 of 7 runs landed in the slow state; back-to-back `auto` runs
+and every `on` run — with or without idle gaps — were fast. Whether
+the underlying mechanism is a PCIe link power state was not directly
+observed; `power/control` is the measured lever that separates the two
+outcomes, and `on` produced no slow run in this matrix.
 
 Evidence matrix (`omarchy_sdpa_split_tests` timing probe, median of
-10 iters after warmup, serialized under the lab GPU lock):
+10 iters after warmup, serialized under the lab GPU lock; every run in
+the record is counted):
 
 | PM setting | Idle gap | Slow runs |
 |---|---|---|
@@ -29,8 +30,8 @@ Evidence matrix (`omarchy_sdpa_split_tests` timing probe, median of
 
 Within a slow window the state flips cleanly at ~1-2 s boundaries —
 one run can show the fallback phase slow while its split phase is fast
-in the same process — consistent with a link-level state, not a kernel
-or pipeline property.
+in the same process — consistent with a state outside the GPU
+execution path, not a kernel or pipeline property.
 
 ## Ruled out (all verified during captured slow windows)
 
@@ -47,25 +48,25 @@ or pipeline property.
 - GT idle residency: ~94% busy during the slow state (the GPU is
   executing, just slower per dispatch — uniform per-dispatch cost)
 
-## Topology (why this bites here)
+## Topology
 
 Both eGPUs share one Thunderbolt/USB4 switch (`0001:03:00.0` uplink):
 the B60 hangs off `0001:04:01.0`, the RTX 5060 Ti off `0001:07:00.0`.
-The B60's downstream link negotiates Gen1 x1 — every command submission
-and fence waits on a shared, PM-managed link. `power/control` was `auto`
-on every device in the path (kernel default); the NVIDIA endpoint is
-`on`.
+The B60's downstream link negotiates Gen1 x1. `power/control` was
+`auto` on every device in the path (kernel default); the NVIDIA
+endpoint is `on`.
 
 ## Timing-protocol requirements for any B60 speed claim
 
 1. `sudo sh -c 'echo on > /sys/bus/pci/devices/<dev>/power/control'` for
    every device on the B60's TB chain (`0001:01:00.0`, `0001:02:00.0`,
    `0001:03:00.0`, `0001:04:01.0`, `0001:05:00.0` on this host), or keep
-   the GPU under continuous load so the link never sleeps.
-2. Discard warmup iterations AND whole-run outliers — the slow state
-   can cover an entire 30-iteration median window.
+   the GPU under continuous load between measurement windows.
+2. Keep every run in the record; define any exclusion rule before
+   running (e.g. shape-exact JIT warmup) and state which runs it
+   dropped — a slow window can cover an entire 30-iteration median.
 3. Re-verify medians across 3+ separated runs; a single "stable" run is
-   not evidence the link stayed awake.
+   not evidence the device stayed fast.
 4. Restore `auto` afterward unless Main says otherwise — `on` is a
    lab-benchmark precondition, not a product default.
 
