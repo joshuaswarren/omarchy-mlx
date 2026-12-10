@@ -922,6 +922,8 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   const Case cases[] = {
       {8, 8, 64, 64},
       {8, 2, 65, 65},   // ragged k_len % 8 == 1 (hoisted partial tail)
+      {8, 2, 66, 66},   // ragged k_len % 16 == 2 (pad-route tail bound)
+      {8, 2, 79, 79},   // ragged k_len % 16 == 15 (pad-route tail bound)
       {8, 2, 71, 71},   // ragged k_len % 8 == 7 (hoisted partial tail)
       {8, 2, 72, 72},
       {8, 1, 128, 128},
@@ -936,6 +938,16 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       {2, 1, 2047, 2047}, // mlx-lm ctx=2048 prefill (prompt[:-1], k_len % 8 == 7)
       {2, 1, 2048, 2048},
   };
+  // Mirror of the pad route's staged k/v row bound (primitives.cpp):
+  // a 16-key tile load at most touches row K+14, so staging must give
+  // every K % 16 at least K+15 rows. Pins the >=15-row invariant,
+  // including K % 16 in [2..15] where the spare shrinks toward 16.
+  for (int k_stage_k = 1; k_stage_k <= 4096; ++k_stage_k) {
+    const int staged = ((k_stage_k + 15) & ~15) + 16;
+    CHECK(staged >= k_stage_k + 15);
+    CHECK(staged - k_stage_k >= 16);
+    CHECK(staged % 16 == 0);
+  }
   for (bool outlier : {false, true}) {
     for (const auto& c : cases) {
       auto make = outlier ? make_bf16_outlier : make_bf16;
@@ -972,7 +984,10 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       // when the case satisfies the engaging route's alignment contract.
       const bool eligible =
           (cf8 && (c.lk % 8 == 0 || cf_tail) && c.lq >= 64) ||
-          (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0);
+          (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0) ||
+          // Padded coopmat16 admission (MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD
+          // default-on): ragged q/k stages into 16-padded temporaries.
+          (cf16 && c.lq >= 16 && c.lk >= c.lq);
       CAPTURE(outlier);
       CAPTURE(c.heads);
       CAPTURE(c.kv_heads);
