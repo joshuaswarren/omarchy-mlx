@@ -935,6 +935,14 @@ class MLX_API CommandEncoder
   };
   static constexpr uint32_t kReplaySrcSlot = UINT32_MAX - 1;
   static constexpr uint32_t kReplayDstSlot = UINT32_MAX - 2;
+  // A caller input keyed for leaf detection: the buffer alone is not
+  // enough — allocator arenas pack unrelated arrays into one VkBuffer,
+  // so the binding's tracked byte window must equal the input's.
+  struct ReplayLeafInput {
+    uint32_t input_idx;
+    VkDeviceSize offset;
+    VkDeviceSize end;
+  };
   struct ReplayPatchDim {
     uint32_t input_idx;
     uint32_t word_idx;
@@ -950,7 +958,7 @@ class MLX_API CommandEncoder
     std::vector<ReplayPatchDim> dims;
   };
   struct Capture {
-    std::unordered_map<VkBuffer, uint32_t> leaf_map;
+    std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map;
     std::vector<PendingNode> nodes;
     std::vector<ReplayLeaf> leaves;
     std::vector<ReplayPatch> patches;
@@ -960,7 +968,7 @@ class MLX_API CommandEncoder
   bool capturing() const {
     return capture_ != nullptr;
   }
-  void begin_capture(std::unordered_map<VkBuffer, uint32_t> leaf_map);
+  void begin_capture(std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map);
   // Drains the capture state; returns nullptr when capture_abort marked
   // it dirty (a node no replay recipe exists for arrived mid-capture).
   std::unique_ptr<Capture> end_capture();
@@ -985,7 +993,10 @@ class MLX_API CommandEncoder
   void capture_hold(const array& arr);
   // Rebind leaf slots to |inputs|, re-derive patched offsets from the
   // current index words, push every node into pending_, and emit.
-  void replay(const Capture& cap, const std::vector<array>& inputs);
+  // Returns false when an index input's host words are not readable
+  // now (same readiness gate as DynamicSliceUpdate::eval_gpu's host
+  // read); nothing is emitted on failure, so the caller runs eager.
+  bool replay(const Capture& cap, const std::vector<array>& inputs);
   void capture_note(const PendingNode& node);
   // Emit any buffered PendingNodes into the current command buffer now
   // (replay() uses it to order output copies after the replayed list).

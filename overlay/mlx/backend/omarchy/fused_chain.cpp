@@ -15041,7 +15041,11 @@ std::vector<array> call(
   // before this call's copies run.
   std::lock_guard<std::mutex> replay_lk(entry->replay_mu);
   auto& encoder = get_command_encoder(entry->stream);
-  encoder.replay(entry->cap, inputs);
+  // An index input whose host words are not readable now aborts the
+  // replay — nothing was emitted, so the caller falls back to eager.
+  if (!encoder.replay(entry->cap, inputs)) {
+    return {};
+  }
   std::vector<array> outs;
   outs.reserve(entry->out_src.size());
   for (size_t j = 0; j < entry->out_src.size(); ++j) {
@@ -15060,7 +15064,20 @@ std::vector<array> call(
   // flush this encoder and the replayed work could sit unsubmitted
   // while a later eval reads the outputs.
   encoder.emit_pending();
+  // The fresh outputs carry no primitive, so eval()/wait() on them is
+  // a no-op while their writes are still in flight. Attach a timeline
+  // event signaled with this submission: evaluated-status arrays block
+  // in wait() until the batch drains.
+  Event done(entry->stream);
+  done.set_value(1);
+  done.signal(entry->stream);
   encoder.commit("import_replay");
+  for (size_t j = 0; j < outs.size(); ++j) {
+    if (entry->out_src[j] < 0) {
+      outs[j].attach_event(done);
+      outs[j].set_status(array::Status::evaluated);
+    }
+  }
   return outs;
 }
 
@@ -15124,7 +15141,7 @@ void maybe_capture(
   if (!lazy.empty()) {
     eval(std::move(lazy));
   }
-  std::unordered_map<VkBuffer, uint32_t> leaf_map;
+  std::unordered_map<VkBuffer, CommandEncoder::ReplayLeafInput> leaf_map;
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto data = inputs[i].data_shared_ptr();
     if (!data) {
@@ -15137,7 +15154,15 @@ void maybe_capture(
     // A leaf_map keyed by VkBuffer maps every binding to one input index;
     // two inputs sharing a buffer (f(a,a) or disjoint views of it) would
     // rebind both slots to a single arg at replay. Refuse to capture.
-    if (!leaf_map.emplace(vb->buffer, static_cast<uint32_t>(i)).second) {
+    // The entry also pins the input's tracked byte window so a binding
+    // to the same arena buffer at a different range can be told apart.
+    const auto b = binding(inputs[i]);
+    if (!leaf_map
+             .emplace(
+                 vb->buffer,
+                 CommandEncoder::ReplayLeafInput{
+                     static_cast<uint32_t>(i), b.tracked_offset, b.tracked_end})
+             .second) {
       return;
     }
   }
@@ -15198,13 +15223,13 @@ void maybe_capture(
     int src = -1;
     if (buf != VK_NULL_HANDLE) {
       if (auto it = cap->leaf_map.find(buf); it != cap->leaf_map.end()) {
-        const array& in = inputs[it->second];
+        const array& in = inputs[it->second.input_idx];
         if (outs[j].shape() != in.shape() ||
             outs[j].strides() != in.strides() ||
             outs[j].offset() != in.offset()) {
           reject = true;
         } else {
-          src = static_cast<int>(it->second);
+          src = static_cast<int>(it->second.input_idx);
         }
       } else if (out_seen.insert(buf).second) {
         bool written = false;
@@ -15261,7 +15286,16 @@ void maybe_capture(
     }
   }
   encoder.emit_pending();
+  Event done(stream);
+  done.set_value(1);
+  done.signal(stream);
   encoder.commit("import_replay_capture");
+  for (size_t j = 0; j < outs.size(); ++j) {
+    if (entry.out_src[j] < 0) {
+      outs[j].attach_event(done);
+      outs[j].set_status(array::Status::evaluated);
+    }
+  }
   entry.cap = std::move(*cap);
   std::lock_guard<std::mutex> lk(g_mu);
   // Entry is immovable (replay_mu), so construct in place and move the

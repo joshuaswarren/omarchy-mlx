@@ -2396,9 +2396,17 @@ void CommandEncoder::capture_note(const PendingNode& node) {
   capture_->nodes.push_back(node);
   auto leaf = [&](VkBuffer buf, uint32_t slot, const TrackedRange& range) {
     auto it = capture_->leaf_map.find(buf);
-    if (it != capture_->leaf_map.end()) {
-      capture_->leaves.push_back({idx, slot, it->second, buf, range});
+    if (it == capture_->leaf_map.end()) {
+      return;
     }
+    if (it->second.offset != range.offset || it->second.end != range.end) {
+      // Same VkBuffer arena, different byte window — this binding is an
+      // arena-mate of an input, not the input itself. Rebinding it at
+      // replay would write into the caller's buffer at the wrong range.
+      capture_->dirty = true;
+      return;
+    }
+    capture_->leaves.push_back({idx, slot, it->second.input_idx, buf, range});
   };
   if (node.kind == PendingNode::Kind::Dispatch) {
     for (uint32_t b = 0; b < node.binding_count; ++b) {
@@ -2423,7 +2431,7 @@ void CommandEncoder::capture_note(const PendingNode& node) {
 }
 
 void CommandEncoder::begin_capture(
-    std::unordered_map<VkBuffer, uint32_t> leaf_map) {
+    std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map) {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
   capture_ = std::make_unique<Capture>();
   capture_->leaf_map = std::move(leaf_map);
@@ -2485,7 +2493,7 @@ void CommandEncoder::capture_output_offset_patch(
   patch.dims = std::move(dims);
   uint64_t base = captured_items_offset;
   for (auto& d : patch.dims) {
-    d.input_idx = it->second;
+    d.input_idx = it->second.input_idx;
     base -= static_cast<uint64_t>(
         static_cast<int64_t>(words[d.word_idx]) * d.stride_items);
   }
@@ -2515,7 +2523,7 @@ void CommandEncoder::capture_output_offset_patch(
   capture_->patches.push_back(std::move(patch));
 }
 
-void CommandEncoder::replay(
+bool CommandEncoder::replay(
     const Capture& cap,
     const std::vector<array>& inputs) {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
@@ -2529,11 +2537,41 @@ void CommandEncoder::replay(
         cap.patches.size(),
         pending_.size());
   }
+  // The patch pass host-reads index words. Allocated storage is not
+  // enough: match DynamicSliceUpdate::eval_gpu's readiness gate — the
+  // latest writer must be drained, or the buffer's pending use must be
+  // a read-only binding in this batch on coherent, non-device-local
+  // memory with no transfer in flight — else the words may be stale.
+  auto idx_host_ready = [this](const array& idx) {
+    if (idx.data_shared_ptr() == nullptr || idx.dtype() != int32) {
+      return false;
+    }
+    auto* buf = static_cast<const VulkanBuffer*>(idx.buffer().ptr());
+    if (buf == nullptr || buf->completion == 0) {
+      return true;
+    }
+    if (buf->completion == kPendingCompletion) {
+      return batch_holds(buf) && !pending_write_touches(buf->buffer) &&
+          buf->coherent && !buf->device_local && !buf->transfer_in_flight;
+    }
+    return buf->completion <= device_.completions().drained_value();
+  };
+  for (const auto& patch : cap.patches) {
+    for (const auto& d : patch.dims) {
+      if (!idx_host_ready(inputs[d.input_idx])) {
+        return false;
+      }
+    }
+  }
   std::vector<PendingNode> nodes = cap.nodes;
   for (const auto& leaf : cap.leaves) {
     auto& node = nodes[leaf.node_idx];
     auto* vb = static_cast<const VulkanBuffer*>(
         inputs[leaf.input_idx].buffer().ptr());
+    if (vb == nullptr) {
+      // A lazy input has no buffer to rebind — run eager instead.
+      return false;
+    }
     VkBuffer nb = vb->buffer;
     if (replay_dbg) {
       std::fprintf(
@@ -2655,6 +2693,7 @@ void CommandEncoder::replay(
       std::make_move_iterator(nodes.begin()),
       std::make_move_iterator(nodes.end()));
   emit_pending();
+  return true;
 }
 
 } // namespace mlx::core::omarchy

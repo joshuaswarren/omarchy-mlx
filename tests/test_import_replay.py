@@ -310,3 +310,31 @@ def test_tracked_key_captures_at_capacity(tmp_path):
     )
     assert r.returncode == 0, r.stderr[-2000:]
     assert "ok=1" in r.stderr, "live capacity starved a tracked key's capture"
+
+
+def test_unready_index_input_falls_back_to_eager(tmp_path):
+    """Replay host-reads slice_update index words under the same
+    readiness gate as eager DynamicSliceUpdate — an index input whose
+    words are not host-readable (e.g. a lazy GPU-produced array) must
+    miss the recipe and run eager, never read stale words (w7H)."""
+
+    def fn(src, upd, idx):
+        return mx.slice_update(src, upd, idx, axes=[0])
+
+    src_np = np.arange(64, dtype=np.float32).reshape(8, 8)
+    upd = mx.array(np.ones((2, 8), dtype=np.float32))
+    src = mx.array(src_np)
+    f = _roundtrip(tmp_path, fn, src, upd, mx.array([0], dtype=mx.int32))
+    for k in (0, 0, 4):  # sight, capture at offset 0, replay nonzero
+        out = f([src, upd, mx.array([k], dtype=mx.int32)])
+        mx.eval(out)
+    want = src_np.copy()
+    want[4:6] = 1.0
+    np.testing.assert_array_equal(np.asarray(out[0]), want)
+    # Lazy index: same signature key, words not host-readable.
+    lazy_idx = mx.array([6], dtype=mx.int32) + mx.zeros([1], dtype=mx.int32)
+    out = f([src, upd, lazy_idx])
+    mx.eval(out)
+    want = src_np.copy()
+    want[6:8] = 1.0
+    np.testing.assert_array_equal(np.asarray(out[0]), want)
