@@ -1,0 +1,3 @@
+provenance: mlx-omarchy 0.32.4.dev202612101557+c27a9f9 mx=0.32.4.dev202612101557+c27a9f9 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:5700ca8f36feffbb
+JSON:{"prompt_tokens": 2048, "prefill_step": 2048, "tokens": null, "error": "ValueError: [omarchy] InklingSwigluInterleaved compute dispatch asks for 73692 x 1 x 1 workgroups for a kernel that maps each workgroup to fixed work; this backend dispatches at most 65535 per dimension.", "seconds": 0.38}
+probe exit 0

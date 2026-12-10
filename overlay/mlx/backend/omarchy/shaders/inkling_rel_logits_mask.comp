@@ -59,11 +59,8 @@ uint16_t bf16_store(float v) {
   return uint16_t((bits + rounding_bias) >> 16u);
 }
 
-void main() {
-  uint idx = gl_GlobalInvocationID.x;
-  if (idx >= params.count) {
-    return;
-  }
+// One output element; main() strides over them, so a grid capped at 65535 workgroups covers any count.
+void element(uint idx) {
   uint L = params.aux_size;
   uint Dr = params.aux_offset;
   uint Hq = params.matrix_m;
@@ -108,4 +105,11 @@ void main() {
     out_val = uint16_t(0x0000u);  // 0.0 in bf16
   }
   mask_data.values[params.output_offset + idx] = out_val;
+}
+
+void main() {
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint idx = gl_GlobalInvocationID.x; idx < params.count; idx += stride) {
+    element(idx);
+  }
 }

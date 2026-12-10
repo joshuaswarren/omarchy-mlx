@@ -1,0 +1,30 @@
+host <build host> kernel 7.3.0-6-1-ARCH boot 3bc94128-6c7c-4544-94c1-c7f7c065db0d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+be08530ada7cdd9475fbc22bf4f7c9dfd7a71a98162b99de46d4244efbe2215b  <build>/rb-fm1/wheels/mlx_omarchy-0.32.4.dev202612101557+c27a9f9-cp314-cp314-linux_aarch64.whl
+d4d3d24086489616e745215ee61e7823870e04123ce170e564c94954fff7730c  <build>/rb-fm1/wheels/mlx-0.32.4.dev202612101557+c27a9f9-py3-none-any.whl
+
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-sgm: "verified":"match","dist_version":"0.32.4.dev202612101557+c27a9f9",
+15daca474970890134f380df4ffe43d1dbcdf700b532af2cdbe9ecaf0e96a6aa  <build>/rb-sg1/wheels/mlx_omarchy-0.32.4.dev202612101702+9f8ea98-cp314-cp314-linux_aarch64.whl
+4bbb25c4b4065297851801c2da04e2fedae1b655c13ad8737e1166366fbc043a  <build>/rb-sg1/wheels/mlx-0.32.4.dev202612101702+9f8ea98-py3-none-any.whl
+
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-sgf: "verified":"match","dist_version":"0.32.4.dev202612101702+9f8ea98",
+== tests/test_inkling_element_grid_limit.py venv-sgm
+E           AssertionError: swiglu: {'error': 'ValueError: [omarchy] InklingSwigluInterleaved compute dispatch asks for 73728 x 1 x 1 workgroups for a kernel that maps each workgroup to fixed work; this backend dispatches at most 65535 per dimension.'}
+E           assert 'ValueError: [omarchy] InklingSwigluInterleaved compute dispatch asks for 73728 x 1 x 1 workgroups for a kernel that maps each workgroup to fixed work; this backend dispatches at most 65535 per dimension.' is None
+provenance: mlx-omarchy 0.32.4.dev202612101557+c27a9f9 mx=0.32.4.dev202612101557+c27a9f9 verified=match harness=9f8ea98 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:5700ca8f36feffbb
+1 failed in 1.68s
+pytest exit 1
+== tests/test_inkling_element_grid_limit.py venv-sgf
+provenance: mlx-omarchy 0.32.4.dev202612101702+9f8ea98 mx=0.32.4.dev202612101702+9f8ea98 verified=match harness=9f8ea98 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:2b20d5a24f71f922
+1 passed in 1.31s
+pytest exit 0
+== reference tests venv-sgm
+12 passed in 2.71s
+pytest exit 0
+== reference tests venv-sgf
+12 passed in 2.49s
+pytest exit 0
+== done

@@ -1,0 +1,30 @@
+~/.local/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+F                                                                        [100%]
+=================================== FAILURES ===================================
+______ test_inkling_element_kernels_past_x_grid_limit_cover_every_element ______
+
+    def test_inkling_element_kernels_past_x_grid_limit_cover_every_element():
+        env = dict(os.environ,
+                   PYTHONPATH=os.pathsep.join(filter(None, [str(SCRIPTS), os.environ.get("PYTHONPATH")])))
+        r = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True,
+                           text=True, timeout=600, check=False)
+        assert r.returncode == 0, r.stdout + r.stderr
+        print(next(line for line in r.stdout.splitlines() if line.startswith("provenance:")), flush=True)
+        out = json.loads(next(line[5:] for line in r.stdout.splitlines() if line.startswith("JSON:")))
+        if "skip" in out:
+            pytest.skip(out["skip"])
+        for name, op in out.items():
+>           assert op["error"] is None, f"{name}: {op}"
+E           AssertionError: swiglu: {'error': 'ValueError: [omarchy] InklingSwigluInterleaved compute dispatch asks for 73728 x 1 x 1 workgroups for a kernel that maps each workgroup to fixed work; this backend dispatches at most 65535 per dimension.'}
+E           assert 'ValueError: [omarchy] InklingSwigluInterleaved compute dispatch asks for 73728 x 1 x 1 workgroups for a kernel that maps each workgroup to fixed work; this backend dispatches at most 65535 per dimension.' is None
+
+tests/test_inkling_element_grid_limit.py:100: AssertionError
+----------------------------- Captured stdout call -----------------------------
+provenance: mlx-omarchy 0.32.4.dev202612101557+c27a9f9 mx=0.32.4.dev202612101557+c27a9f9 verified=match harness=9f8ea98 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:5700ca8f36feffbb
+=========================== short test summary info ============================
+FAILED tests/test_inkling_element_grid_limit.py::test_inkling_element_kernels_past_x_grid_limit_cover_every_element
+1 failed in 1.68s
+pytest exit 1
