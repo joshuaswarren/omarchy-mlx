@@ -27,6 +27,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -228,6 +229,35 @@ class InklingMoeRouterFusedBatchContractTests(unittest.TestCase):
                 res.returncode, 0, f"{cmd[1]} failed:\n{res.stdout}\n{res.stderr}"
             )
 
+    def test_runtime_trace_parser_and_provenance_api(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import mlx_provenance as mp
+        finally:
+            sys.path.pop(0)
+        self.assertTrue(callable(getattr(mp, "installed_provenance", None)))
+        self.assertTrue(callable(getattr(mp, "provenance_line", None)))
+        ids = _parse_kernel_enum_ids()
+        f4 = ids["InklingMoeRouterFusedBatch4Vec4Sg32F32"]
+        f8 = ids["InklingMoeRouterFusedBatch8Vec4Sg32F32"]
+        s4 = ids["InklingMoeRouterScoresBatch4Vec4Sg32F32"]
+        tk = ids["InklingMoeRouterTopKSg32F32"]
+        sample = (
+            f"CASE_BEGIN:128_2304_8_4\n"
+            f"[rtmod] DISPATCH kernel={f4} gx=64 gy=1 gz=1\n"
+            f"CASE_END:128_2304_8_4\n"
+            f"CASE_BEGIN:128_2304_8_8\n"
+            f"[rtmod] DISPATCH kernel={f8} gx=64 gy=1 gz=1\n"
+            f"CASE_END:128_2304_8_8\n"
+            f"CASE_BEGIN:split_4\n"
+            f"[rtmod] DISPATCH kernel={s4} gx=64 gy=1 gz=1\n"
+            f"[rtmod] DISPATCH kernel={tk} gx=4 gy=1 gz=1\n"
+            f"CASE_END:split_4\n"
+        )
+        parsed = _parse_case_kernels(sample)
+        self.assertEqual(parsed["128_2304_8_4"], [f4])
+        self.assertEqual(parsed["128_2304_8_8"], [f8])
+        self.assertEqual(parsed["split_4"], [s4, tk])
 def _parse_kernel_enum_ids() -> dict[str, int]:
     """Parse ComputeKernel enum ordinals from compute.h."""
     text = COMPUTE_H.read_text(encoding="utf-8")
@@ -251,25 +281,48 @@ def _parse_kernel_enum_ids() -> dict[str, int]:
             ids[name] = val
             val += 1
     return ids
+def _parse_case_kernels(stderr_text: str) -> dict[str, list[int]]:
+    """Extract [rtmod] DISPATCH kernel=<id> lists delimited by CASE_BEGIN/END."""
+    per_case: dict[str, list[int]] = {}
+    current: str | None = None
+    for line in stderr_text.splitlines():
+        if line.startswith("CASE_BEGIN:"):
+            current = line.split(":", 1)[1].strip()
+            per_case[current] = []
+        elif line.startswith("CASE_END:"):
+            current = None
+        elif current is not None and "[rtmod] DISPATCH" in line:
+            m = re.search(r"\bkernel=(\d+)\b", line)
+            if m:
+                per_case[current].append(int(m.group(1)))
+    return per_case
 
 
 _RUNTIME_CHILD = r"""
-import hashlib, json, os, sys
+import hashlib, json, os, re, sys
 import numpy as np
 import mlx.core as mx
 
 if not hasattr(mx.fast, "inkling_moe_router"):
     raise RuntimeError("mx.fast.inkling_moe_router unavailable")
 
-expected_rev = os.environ.get("MLX_EXPECTED_REV", "")
-prov_script = os.environ.get("MLX_PROVENANCE_SCRIPT", "")
-if prov_script:
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("mlx_provenance", prov_script)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    stamp = mod.verify_wheel_provenance(expected_rev=expected_rev or None)
-    print(f"PROVENANCE:{json.dumps(stamp)}", flush=True)
+expected_rev = os.environ.get("MLX_EXPECTED_REV", "").strip().lower()[:7]
+scripts_dir = os.environ.get("MLX_SCRIPTS_DIR", "")
+if scripts_dir:
+    sys.path.insert(0, scripts_dir)
+    import mlx_provenance as mp
+    prov = mp.installed_provenance()
+    print("PROVENANCE=" + mp.provenance_line(prov), flush=True)
+    if prov.get("verified") != "match":
+        raise RuntimeError(f"provenance mismatch: {prov}")
+    if expected_rev:
+        dist_ver = str(prov.get("dist_version") or "")
+        m = re.search(r"\+(?:diag\.)?([0-9a-fA-F]{7,})", dist_ver)
+        got = m.group(1).lower()[:7] if m else "<missing>"
+        if got != expected_rev:
+            raise RuntimeError(
+                f"wheel source stamp mismatch: installed={dist_ver!r} (got={got}) != expected={expected_rev}"
+            )
 
 rng = np.random.default_rng(20261210)
 out = {}
@@ -280,18 +333,35 @@ for e, d, k in ((128, 2304, 8), (256, 512, 8), (42, 600, 6)):
     for n in (1, 2, 3, 4, 5, 6, 7, 8):
         x = mx.array(rng.normal(0.0, 0.35, (1, n, d)).astype(np.float32)).astype(mx.bfloat16)
         mx.eval(x)
+        key = f"{e}_{d}_{k}_{n}"
+        print(f"CASE_BEGIN:{key}", file=sys.stderr, flush=True)
         idx, wt = mx.fast.inkling_moe_router(x, w, b, k, 8.0, 1e-20)
         mx.eval(idx, wt)
+        print(f"CASE_END:{key}", file=sys.stderr, flush=True)
         ib = np.asarray(idx, dtype=np.uint32).tobytes()
         wb = np.asarray(wt, dtype=np.float32).tobytes()
         if not np.all(np.isfinite(np.asarray(wt, dtype=np.float32))):
             raise RuntimeError(f"Non-finite weights for E={e} D={d} K={k} N={n}")
-        out[f"{e}_{d}_{k}_{n}"] = [
+        out[key] = [
             hashlib.sha256(ib).hexdigest(),
             hashlib.sha256(wb).hexdigest(),
         ]
 print("JSON:" + json.dumps(out), flush=True)
 """
+
+
+def _resolve_expected_rev(explicit: str) -> str:
+    rev = explicit.strip() or os.environ.get("MLX_EXPECTED_REV", "").strip()
+    if rev:
+        return rev.lower()[:7]
+    res = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--short=7", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return res.stdout.strip().lower()[:7] if res.returncode == 0 else ""
 
 
 def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") -> None:
@@ -304,17 +374,21 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
         return
 
     ids = _parse_kernel_enum_ids()
-    b4_id = ids["InklingMoeRouterFusedBatch4Vec4Sg32F32"]
-    b8_id = ids["InklingMoeRouterFusedBatch8Vec4Sg32F32"]
+    f1_id = ids["InklingMoeRouterFusedVec4Sg32F32"]
+    f4_id = ids["InklingMoeRouterFusedBatch4Vec4Sg32F32"]
+    f8_id = ids["InklingMoeRouterFusedBatch8Vec4Sg32F32"]
+    s1_id = ids["InklingMoeRouterScoresVec4Sg32F32"]
+    s4_id = ids["InklingMoeRouterScoresBatch4Vec4Sg32F32"]
+    s8_id = ids["InklingMoeRouterScoresBatch8Vec4Sg32F32"]
+    topk_id = ids["InklingMoeRouterTopKSg32F32"]
+    exp_rev = _resolve_expected_rev(expected_rev)
 
     def _run(extra: dict[str, str]):
         env = os.environ.copy()
         env.update(extra)
-        if expected_rev:
-            env["MLX_EXPECTED_REV"] = expected_rev
-        prov = ROOT / "scripts" / "mlx_provenance.py"
-        if prov.exists():
-            env["MLX_PROVENANCE_SCRIPT"] = str(prov)
+        if exp_rev:
+            env["MLX_EXPECTED_REV"] = exp_rev
+        env["MLX_SCRIPTS_DIR"] = str(ROOT / "scripts")
         proc = subprocess.run(
             [sys.executable, "-c", _RUNTIME_CHILD],
             env=env,
@@ -334,18 +408,31 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
                 payload = json.loads(line[5:])
         if payload is None:
             raise AssertionError(f"Missing JSON output:\n{proc.stdout}\n{proc.stderr}")
-        return payload, proc.stderr
+        return payload, _parse_case_kernels(proc.stderr), proc.stderr
 
-    fused, fused_err = _run({"MLX_OMARCHY_DISPATCH_TRACE": "1"})
-    split, _ = _run({"MLX_OMARCHY_INKLING_ROUTER_FUSED": "0"})
+    fused, fused_k, fused_err = _run({"MLX_OMARCHY_TRACE_DISPATCH": "1"})
+    split, split_k, split_err = _run(
+        {"MLX_OMARCHY_INKLING_ROUTER_FUSED": "0", "MLX_OMARCHY_TRACE_DISPATCH": "1"}
+    )
     assert fused == split, f"Fused vs split router mismatch:\n{fused}\nvs\n{split}"
-    assert f"kernel={b4_id}" in fused_err or f"k={b4_id}" in fused_err, (
-        f"Expected InklingMoeRouterFusedBatch4Vec4Sg32F32 (id={b4_id}) in dispatch trace"
+    for key in fused:
+        n = int(key.rsplit("_", 1)[1])
+        exp_fused = [f1_id] if n == 1 else ([f4_id] if n <= 4 else [f8_id])
+        exp_split = [s1_id, topk_id] if n == 1 else (
+            [s4_id, topk_id] if n <= 4 else [s8_id, topk_id]
+        )
+        got_fused = fused_k.get(key, [])
+        got_split = split_k.get(key, [])
+        assert got_fused == exp_fused, (
+            f"Case {key} fused trace mismatch: got={got_fused} expected={exp_fused}\n{fused_err}"
+        )
+        assert got_split == exp_split, (
+            f"Case {key} split trace mismatch: got={got_split} expected={exp_split}\n{split_err}"
+        )
+    print(
+        f"PASS 0-ULP fused batch router parity ({len(fused)} cases, "
+        f"fused_ids={f1_id},{f4_id},{f8_id} vs split_ids={s1_id},{s4_id},{s8_id}+{topk_id})"
     )
-    assert f"kernel={b8_id}" in fused_err or f"k={b8_id}" in fused_err, (
-        f"Expected InklingMoeRouterFusedBatch8Vec4Sg32F32 (id={b8_id}) in dispatch trace"
-    )
-    print(f"PASS 0-ULP fused batch router parity ({len(fused)} cases, ids={b4_id},{b8_id})")
 
 
 def main() -> int:
