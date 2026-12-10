@@ -2676,6 +2676,24 @@ enum class ComputeKernel : uint16_t {
   // NormApply fold). Appended before Count.
   DepthAttentionVec4ApplyFoldSg32F32,
   DepthAttentionNormVec4ApplyFoldSg32BF16,
+  // Exact-row low-register affine 4-bit group-32 (2 <= M <= 8) and group-128
+  // (1 <= M <= 8) FP16 decode GEMV. Appended before Count so earlier
+  // ComputeKernel profile ids stay stable.
+  QmmVecQ4G32Batch2F16,
+  QmmVecQ4G32Batch3F16,
+  QmmVecQ4G32Batch4F16,
+  QmmVecQ4G32Batch5F16,
+  QmmVecQ4G32Batch6F16,
+  QmmVecQ4G32Batch7F16,
+  QmmVecQ4G32Batch8F16,
+  QmmVecQ4G128Batch1F16,
+  QmmVecQ4G128Batch2F16,
+  QmmVecQ4G128Batch3F16,
+  QmmVecQ4G128Batch4F16,
+  QmmVecQ4G128Batch5F16,
+  QmmVecQ4G128Batch6F16,
+  QmmVecQ4G128Batch7F16,
+  QmmVecQ4G128Batch8F16,
   Count,
 };
 
