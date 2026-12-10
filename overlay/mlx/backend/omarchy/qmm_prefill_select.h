@@ -604,6 +604,28 @@ inline uint32_t qmm_cmat16_tilen_default(const std::string& device_name) {
   return device_name.find("GFX120") != std::string::npos ? 64u : 32u;
 }
 
+// Matrix-m admission floor for the fp16-x CMAT16 arm. The 1024 floor
+// was measured on RX 7600 (RDNA3): a wash against FMA near m ~530 and
+// 2.17x at ~2060 (receipts/2026-12-06-radv-coopmat-gate-map). RDNA4
+// RADV (GFX1200/1201) measured the arm ahead of QmmPrefillFmaBF16 at
+// every probed m from 127 up (2.2-2.9x kernel time, RX 9070 receipt
+// 2026-12-10-w9d-cmat16-min-m-radv-gfx1201.md); below ~64 the vec and
+// rows8 routes own the call anyway, so its floor drops to 64.
+inline uint32_t qmm_cmat16_min_m_default(const std::string& device_name) {
+  return device_name.find("GFX120") != std::string::npos ? 64u : 1024u;
+}
+
+// Per-device m floor override for the fp16-x CMAT16 arm:
+// MLX_OMARCHY_QMM_CMAT16_MIN_M forces the crossover the sweep needs;
+// anything else keeps the device's measured floor.
+inline uint32_t qmm_cmat16_min_m_requested(const std::string& device_name) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_MIN_M");
+  if (env != nullptr && env[0] != '\0') {
+    return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+  }
+  return qmm_cmat16_min_m_default(device_name);
+}
+
 // Per-device TILE_N override for the fp16-x CMAT16 arm:
 // MLX_OMARCHY_QMM_CMAT16_TILEN=32|64 forces the column tile the
 // N64-vs-N32 experiment needs; anything else keeps the device's

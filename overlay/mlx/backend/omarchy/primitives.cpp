@@ -13610,18 +13610,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       coopmat_caps.cooperative_matrix_f32_8 && coopmat_shape_advertised &&
       coopmat_caps.subgroup_size == 32u && !coopmat_disabled &&
       kQmmCoopmatSharedBytes <= coopmat_caps.max_compute_shared_memory_size;
-  // The CMAT16 route's measured crossover (RX 7600 ABBA,
-  // receipts/2026-12-06-radv-coopmat-gate-map): a wash at matrix_m ~530,
-  // 2.17x at ~2060. The reachability that suppresses the FMA route and
-  // the dispatch arm share this floor, so a sub-floor prefill keeps the
-  // FMA route instead of falling through to the generic tile.
-  constexpr uint32_t kQmmCmat16F16xMinM = 1024u;
-  const uint32_t cmat16_min_m = [] {
-    const char* e = omarchy::env_str("MLX_OMARCHY_QMM_CMAT16_MIN_M");
-    return e != nullptr && e[0] != '\0'
-        ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10))
-        : kQmmCmat16F16xMinM;
-  }();
+  // The CMAT16 route's measured crossover is per-device
+  // (qmm_cmat16_min_m_requested): RX 7600 (RDNA3) measured a wash at
+  // matrix_m ~530, 2.17x at ~2060, so it keeps 1024; RX 9070 (RDNA4
+  // GFX120x) measured the arm ahead at every probed m >= 127 and drops
+  // to 64 (receipts/2026-12-10-w9d-cmat16-min-m-radv-gfx1201.md). The
+  // reachability that suppresses the FMA route and the dispatch arm
+  // share this floor, so a sub-floor prefill keeps the FMA route
+  // instead of falling through to the generic tile.
+  const uint32_t cmat16_min_m =
+      omarchy::qmm_cmat16_min_m_requested(coopmat_caps.device_name);
   // 16x16x16 fp16-operand twin (shaders/qmm_coopmat.comp -DCMAT16): the
   // route for devices whose coopmat list has no fp32 8x8x8 shape but
   // lists the subgroup 16x16x16 fp16 x fp16 -> fp32 entry (what NVIDIA's
@@ -15929,39 +15927,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               rcaps.max_compute_shared_memory_size &&
           (params.lhs_offset & 7u) == 0u &&
           (params.output_offset & 1u) == 0u;
-      if (coopmat16_reachable &&
-          (params.matrix_k % 64u) == 0u &&
-          (params.matrix_m % 16u) == 0u) {
-        const auto& hw = encoder.device().hardware_capabilities();
-        omarchy::capsim::require_backed(
-            encoder.device(),
-            rcaps,
-            coopmat16_reachable,
-            "QmmPrefillCoopmatBF16x16",
-            "cooperative_matrix_bf16_16x16x16_wave64",
-            omarchy::cooperative_matrix_advertises(
-                hw.cooperative_matrix_shapes,
-                omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-                (hw.subgroup_size == 64u || hw.subgroup_size_64_admitted));
-        dispatch_qmm_out_rows(
-            encoder,
-            out,
-            bindings,
-            params,
-            [&](std::span<const omarchy::ComputeBinding> cb,
-                const omarchy::ComputeParams& cp) {
-              encoder.dispatch_compute(
-                  omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16,
-                  cb,
-                  cp,
-                  std::min((cp.matrix_n + 31u) / 32u,
-                           omarchy::kMaxComputeGroupCountX),
-                  std::min((cp.matrix_m + 15u) / 16u,
-                           omarchy::kMaxComputeGroupCountX),
-                  1u);
-            });
-        return;
-      }
       // fp16-operand CMAT16 arm: same tile kernels the NVIDIA route uses
       // (bf16 x staged as fp16, fp32 accumulator), enabled where the
       // device advertises the fp16-operand 16x16x16 shape instead of the
@@ -16024,6 +15989,39 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   std::min((cp.matrix_n + c16_tile_n - 1u) / c16_tile_n,
                            omarchy::kMaxComputeGroupCountX),
                   std::min((cp.matrix_m + c16_rows - 1u) / c16_rows,
+                           omarchy::kMaxComputeGroupCountX),
+                  1u);
+            });
+        return;
+      }
+      if (coopmat16_reachable &&
+          (params.matrix_k % 64u) == 0u &&
+          (params.matrix_m % 16u) == 0u) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            rcaps,
+            coopmat16_reachable,
+            "QmmPrefillCoopmatBF16x16",
+            "cooperative_matrix_bf16_16x16x16_wave64",
+            omarchy::cooperative_matrix_advertises(
+                hw.cooperative_matrix_shapes,
+                omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+                (hw.subgroup_size == 64u || hw.subgroup_size_64_admitted));
+        dispatch_qmm_out_rows(
+            encoder,
+            out,
+            bindings,
+            params,
+            [&](std::span<const omarchy::ComputeBinding> cb,
+                const omarchy::ComputeParams& cp) {
+              encoder.dispatch_compute(
+                  omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16,
+                  cb,
+                  cp,
+                  std::min((cp.matrix_n + 31u) / 32u,
+                           omarchy::kMaxComputeGroupCountX),
+                  std::min((cp.matrix_m + 15u) / 16u,
                            omarchy::kMaxComputeGroupCountX),
                   1u);
             });

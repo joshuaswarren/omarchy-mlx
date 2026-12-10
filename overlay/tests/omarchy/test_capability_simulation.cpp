@@ -1120,35 +1120,54 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
       expect_simulated_refusal(error, "QmmPrefillCoopmatBF16");
       continue;
     }
-    // 16x16x16 fp16-operand twin (dispatch's coopmat16_reachable mirror):
-    // the q4 g64 transposed cell here is exactly that route's shape, so
-    // on a device advertising it the claim lands before the FMA arm.
+    // 16x16x16 fp16-operand twin (dispatch's coopmat16_f16x_reachable
+    // mirror plus the arm's matrix_m >= cmat16_min_m clause): the q4 g64
+    // transposed cell here is exactly that route's shape, so on a device
+    // advertising it - and above its per-device floor - the claim lands
+    // ahead of BOTH the wave64 bf16 arm and the FMA arm (the arm order
+    // measured ahead on RX 9070, see
+    // receipts/2026-12-10-w9d-cmat16-min-m-radv-gfx1201.md). The tile
+    // builds stage through 32-lane subgroups: native-32 runs unpinned,
+    // native-64 gets the requiredSubgroupSize=32 pin, other parts need
+    // the pin admitted for the 128-lane tile at minimum.
+    const uint32_t cmat16_min_m =
+        omarchy::qmm_cmat16_min_m_requested(c.device_name);
+    const bool cmat16_subgroup_ok =
+        c.subgroup_size == 32u || c.subgroup_size == 64u ||
+        c.subgroup_size_32_admitted_max_wg >= 128u;
     const bool coopmat16_arm = !rb && !coopmat_reachable &&
         !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
         c.cooperative_matrix_bf16 &&
         omarchy::cooperative_matrix_advertises(
             c.cooperative_matrix_shapes,
             omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
-        c.subgroup_size == 32u &&
-        (32u * 16u + 16u * 32u) * 2u + 2u * 16u * 16u * 4u <=
-            c.max_compute_shared_memory_size;
+        cmat16_subgroup_ok &&
+        (16u * 32u * 2u + 16u * 16u * 4u) <=
+            c.max_compute_shared_memory_size &&
+        m >= static_cast<int>(cmat16_min_m);
     if (coopmat16_arm &&
-        !omarchy::cooperative_matrix_advertises(
-            hw().cooperative_matrix_shapes,
-            omarchy::qmm_prefill_coopmat_shape_f16x16())) {
+        !(omarchy::cooperative_matrix_advertises(
+              hw().cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+          (hw().subgroup_size == 32u ||
+              hw().subgroup_size_32_admitted_max_wg >= 64u))) {
       expect_simulated_refusal(
-          error, "QmmPrefillCoopmat16BF16", "cooperative_matrix_fp16_16x16x16");
+          error, "QmmPrefillCoopmat16BF16",
+          "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=64");
       continue;
     }
     // 16x16x16 bf16-operand twin, wave64 (dispatch's RADV-route mirror,
-    // which sits ahead of the sg32 coopmat16 route inside
-    // MLX_OMARCHY_BF16_DIRECT): subgroup_size == 64 or an admitted
-    // pin-64, and the bf16 16x16x16 subgroup shape advertised. The
-    // m=64/k=128 cell satisfies the %16/%64 tile alignment, so only
-    // the capability clauses remain.
+    // which sits BEHIND the f16x arm since the RX 9070 measurements):
+    // subgroup_size == 64 or an admitted pin-64, the bf16 16x16x16
+    // subgroup shape advertised, and whole-tile alignment
+    // (matrix_m % 16 == 0 && matrix_k % 64 == 0). The m=64/k=128 cell
+    // satisfies the %16/%64 alignment, so only the capability clauses
+    // discriminate.
     const bool coopmat16_wave64_arm = !rb && !coopmat_reachable &&
         !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
+        (m % 16 == 0) && (k % 64 == 0) &&
         (c.subgroup_size == 64u || c.subgroup_size_64_admitted) &&
         omarchy::cooperative_matrix_advertises(
             c.cooperative_matrix_shapes,
@@ -1186,10 +1205,10 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
     } else {
       CHECK_EQ(
           kernel,
-          id(coopmat16_wave64_arm
-                 ? omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16
-             : coopmat16_arm
+          id(coopmat16_arm
                  ? omarchy::ComputeKernel::QmmPrefillCoopmat16BF16
+             : coopmat16_wave64_arm
+                 ? omarchy::ComputeKernel::QmmPrefillCoopmatBF16x16
                  : omarchy::ComputeKernel::QmmPrefillFmaBF16));
     }
     // The tile kernel's derived bound (matmul family qmm tile case): k-step
@@ -1238,18 +1257,29 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
       c.subgroup_size == 32u &&
       (32u * 16u + 16u * 32u) * sizeof(float) <=
           c.max_compute_shared_memory_size;
+  // Both dispatched cells (m=23, m=33) sit below every cmat16_min_m
+  // floor and are not 16-row aligned, so neither coopmat16 arm can take
+  // them; the gates mirror the dispatch arms for completeness.
+  const uint32_t cmat16_min_m =
+      omarchy::qmm_cmat16_min_m_requested(c.device_name);
+  const bool cmat16_subgroup_ok =
+      c.subgroup_size == 32u || c.subgroup_size == 64u ||
+      c.subgroup_size_32_admitted_max_wg >= 128u;
   const bool coopmat16_arm = !coopmat_reachable &&
       !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+      omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
       c.cooperative_matrix_bf16 &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
-      c.subgroup_size == 32u &&
-      (32u * 16u + 16u * 32u) * 2u + 2u * 16u * 16u * 4u <=
-          c.max_compute_shared_memory_size;
+      cmat16_subgroup_ok &&
+      (16u * 32u * 2u + 16u * 16u * 4u) <=
+          c.max_compute_shared_memory_size &&
+      33 >= static_cast<int>(cmat16_min_m);
   const bool coopmat16_wave64_arm = !coopmat_reachable &&
       !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
       omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
+      ((23 % 16 == 0) || (33 % 16 == 0)) &&
       (c.subgroup_size == 64u || c.subgroup_size_64_admitted) &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes,
