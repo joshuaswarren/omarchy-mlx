@@ -357,6 +357,28 @@ void main() {
               params.lhs_offset + in_base + d0 * params.in_strides[2]);
           v1 = rope_load(
               params.lhs_offset + in_base + d1 * params.in_strides[2]);
+        } else if (traditional) {
+          // Traditional passthrough pair: elements 2k, 2k+1 form one
+          // interleaved rotation pair sharing theta(k).
+          uint i = k;
+#ifdef USE_FREQS
+          float inv_freq = 1.0f / freqs_data.values[params.aux_offset + i];
+#else
+          float inv_freq = exp(-float(i) * params.beta);
+#endif
+          float theta = position * inv_freq;
+          float cos_t = rope_round(omarchy_trig_cos(theta));
+          float sin_t = rope_round(omarchy_trig_sin(theta));
+          float x1 = rope_load(
+              params.lhs_offset + in_base + d0 * params.in_strides[2]);
+          float x2 = rope_load(
+              params.lhs_offset + in_base + d1 * params.in_strides[2]);
+          float xa = rope_round(x1 * cos_t);
+          float xb = rope_round(x2 * sin_t);
+          float xc = rope_round(x1 * sin_t);
+          float xd = rope_round(x2 * cos_t);
+          v0 = forward ? (xa - xb) : (xb + xa);
+          v1 = forward ? (xc + xd) : (xd - xc);
         } else {
           float vals[2];
           for (uint side = 0u; side < 2u; ++side) {
