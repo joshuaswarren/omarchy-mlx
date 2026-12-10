@@ -5071,3 +5071,71 @@ TEST_CASE("bf16 RMSNorm -> RoPE single and paired paths work without subgroup32 
     check_close(pk_g, pk_c, "paired f16 RoPE negative time stride K");
   }
 }
+
+TEST_CASE("SDPA handles negative-stride QKV across f32 f16 and bf16") {
+  if (!gpu::is_available() || !cpu::is_available()) {
+    skip("requires both GPU and CPU devices");
+    return;
+  }
+  Stream gpu_s = new_stream(Device::gpu);
+  Stream cpu_s = new_stream(Device::cpu);
+  const auto& caps = omarchy::device(0).capabilities();
+
+  auto q_h = pattern(2 * 4 * 5 * 16, 101);
+  auto k_h = pattern(2 * 2 * 7 * 16, 103);
+  auto v_h = pattern(2 * 2 * 7 * 16, 107);
+  auto m_h = pattern(2 * 4 * 5 * 7, 109);
+
+  struct DtCase {
+    Dtype dt;
+    double tol;
+    const char* name;
+  };
+  std::vector<DtCase> cases = {{float32, 1e-4, "f32"}};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    cases.push_back({float16, 2e-2, "f16"});
+  }
+  if (caps.storage_buffer_16bit_access) {
+    cases.push_back({bfloat16, 5e-2, "bf16"});
+  }
+
+  for (const auto& c : cases) {
+    array q = astype(array(q_h.begin(), Shape{2, 4, 5, 16}, float32), c.dt, cpu_s);
+    array k = astype(array(k_h.begin(), Shape{2, 2, 7, 16}, float32), c.dt, cpu_s);
+    array v = astype(array(v_h.begin(), Shape{2, 2, 7, 16}, float32), c.dt, cpu_s);
+    array m = astype(array(m_h.begin(), Shape{2, 4, 5, 7}, float32), c.dt, cpu_s);
+    q.eval();
+    k.eval();
+    v.eval();
+    m.eval();
+
+    array q_rev_s = slice(q, {0, 0, 4, 0}, {2, 4, -6, 16}, {1, 1, -1, 1}, cpu_s);
+    array k_rev_s = slice(k, {0, 0, 6, 0}, {2, 2, -8, 16}, {1, 1, -1, 1}, cpu_s);
+    array v_rev_d = slice(v, {0, 0, 0, 15}, {2, 2, 7, -17}, {1, 1, 1, -1}, cpu_s);
+    array q_rev_b = slice(q, {1, 0, 4, 0}, {-3, 4, -6, 16}, {-1, 1, -1, 1}, cpu_s);
+    array m_rev = slice(m, {1, 0, 4, 6}, {-3, 4, -6, -8}, {-1, 1, -1, -1}, cpu_s);
+
+    auto check_sdpa = [&](const array& qi, const array& ki, const array& vi,
+                          const std::string& mask_mode, std::optional<array> mask_arr,
+                          const std::string& label) {
+      array got = fast::scaled_dot_product_attention(
+          qi, ki, vi, 0.25f, mask_mode, mask_arr, std::nullopt, false, gpu_s);
+      array want = fast::scaled_dot_product_attention(
+          qi, ki, vi, 0.25f, mask_mode, mask_arr, std::nullopt, false, cpu_s);
+      require_close(
+          flat(astype(got, float32, gpu_s), gpu_s),
+          widen(flat_cpu(astype(want, float32, cpu_s), cpu_s)),
+          c.tol,
+          std::string("sdpa ") + c.name + " " + label);
+    };
+
+    // Exercises materialize_batched_matrix with primitive-less temp scores/result
+    // (previously SIGSEGV via out.primitive().stream() on f16/bf16).
+    check_sdpa(q_rev_s, k, v, "", std::nullopt, "q_rev_seq");
+    check_sdpa(q, k_rev_s, v_rev_d, "", std::nullopt, "k_rev_seq_v_rev_dim");
+    // Exercises negative batch strides in dispatch_matmul & causal mode.
+    check_sdpa(q_rev_b, k_rev_s, v_rev_d, "causal", std::nullopt, "causal_rev_batch");
+    // Exercises reversed additive mask with reversed query.
+    check_sdpa(q_rev_s, k, v, "", m_rev, "additive_mask_rev");
+  }
+}
