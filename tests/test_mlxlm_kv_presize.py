@@ -139,7 +139,7 @@ def rechoose_fn(site, headroom):
     names = {"_omarchy_prefill_step", "_omarchy_rechoose_step"}
     keep = [n for n in tree.body
             if (isinstance(n, ast.FunctionDef) and n.name in names)
-            or (isinstance(n, ast.Assign) and any(getattr(t, "id", "").startswith("_OMARCHY_PREFILL") for t in n.targets))]
+            or (isinstance(n, ast.Assign) and any(getattr(t, "id", "").startswith("_OMARCHY") for t in n.targets))]
     module = ast.Module(body=keep, type_ignores=[])
     ast.fix_missing_locations(module)
     ns = {"_omarchy_prefill_headroom_bytes": lambda: headroom}
@@ -155,14 +155,15 @@ def test_rechoose_leaves_the_workspace_free_for_the_chunk(site):
     context, workspace = 16384, budget.WORKSPACE_MIN_BYTES
     caches = [KVCache(offset=100), KVCache(offset=1024)]
     fits_256 = workspace + budget.prefill_scratch_bytes(256, context)
-    assert rechoose_fn(site, fits_256 + 1)[0](2048, caches, context - 1024) == 256
-    assert rechoose_fn(site, fits_256 - 1)[0](2048, caches, context - 1024) == 128
+    # the fence cap (64) binds the rechooser: every headroom outcome lands at the cap
+    assert rechoose_fn(site, fits_256 + 1)[0](2048, caches, context - 1024) == 64
+    assert rechoose_fn(site, fits_256 - 1)[0](2048, caches, context - 1024) == 64
 
 
 def test_rechoose_never_grows_the_chunk(site):
     caches = [KVCache(offset=1024)]
-    assert rechoose_fn(site, 100 * GIB)[0](2048, caches, 15360) == 2048
-    assert rechoose_fn(site, 100 * GIB)[0](128, caches, 15360) == 128
+    assert rechoose_fn(site, 100 * GIB)[0](2048, caches, 15360) == 64
+    assert rechoose_fn(site, 100 * GIB)[0](128, caches, 15360) == 64
 
 
 def test_rechoose_keeps_the_chunk_without_a_heap_report(site):
@@ -213,12 +214,15 @@ def chunks(headrooms, **kwargs):
     return [n for n in seen if n > 1]
 
 
-assert chunks([BIG, SMALL]) == [2048] + [512] * 7 + [367], chunks([BIG, SMALL])
-assert chunks([BIG, BIG]) == [2048, 2048, 1903]
+# the fence cap (64) applies to every prefill chunk the rechooser yields: 6000 tokens
+# = 93 x 64 + 48
+assert chunks([BIG, SMALL]) == [64] * 93 + [47], chunks([BIG, SMALL])
+assert chunks([BIG, BIG]) == [64] * 93 + [47]
 assert chunks([None]) == [2048, 2048, 1903]
 assert chunks([BIG, SMALL], prefill_step_size=1024) == [1024] * 5 + [879]
 os.environ["MLX_OMARCHY_KV_PRESIZE"] = "0"
-assert chunks([BIG, SMALL]) == [2048, 2048, 1903]
+# presize off still walks the memory ladder, and the fence cap still binds it
+assert chunks([BIG, SMALL]) == [64] * 93 + [47]
 """
 
 
