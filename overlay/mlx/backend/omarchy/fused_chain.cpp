@@ -5029,7 +5029,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // (QuantizedMatmul or Matmul for GEMV groups, SliceUpdate for cache
   // pairs, Sigmoid for swiglu/out-gate plans, fast::RoPE for trio
   // plans, fast::Quantize for embedding prologue folds, fast::RMSNorm for
-  // norm-norm pairs, fast::LayerNorm for the add-norm fold). Tapes with none
+  // norm-norm pairs, fast::LayerNorm for the add-norm fold,
+  // fast::InklingMoeCombine for its conv-res fold). Tapes with none
   // of these can fire no plan, so skip the node/use maps and all pattern
   // passes. Set MLX_OMARCHY_NO_FUSION_GATE to restore the unconditional scan.
   if (omarchy::env_str("MLX_OMARCHY_NO_FUSION_GATE") == nullptr) {
@@ -5048,7 +5049,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Softmax)) ||
           is_op(&node, typeid(Tanh)) ||
           is_op(&node, typeid(fast::InklingSwigluInterleaved)) ||
-          is_op(&node, typeid(fast::InklingMessageGatePreDown))) {
+          is_op(&node, typeid(fast::InklingMessageGatePreDown)) ||
+          is_op(&node, typeid(fast::InklingMoeCombine))) {
         anchor = true;
         break;
       }
