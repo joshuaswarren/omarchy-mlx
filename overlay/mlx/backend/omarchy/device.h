@@ -940,6 +940,16 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // Default on G14C, G13G, G13C, G16G, and G17C equal-head (hk == hv);
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
+// RADV GFX1201 (RX 9070, Mesa 26.3.1) is admitted for the GQA (hk != hv)
+// route: paired same-process GPU dispatch trace on Qwen3.8-9B-4bit
+// (hk=16, hv=32, bf16 A_log) shows the fused conv+delta+norm family at
+// 30.1 ms/96-tok gen on PfGqa -> 16.8 ms on Sg32 (-44%, 4/4 clean reps,
+// identical greedy digest); +GDN_SG32_FAST stacks to 11.3 ms (-62%).
+// e2e is ~+0.5% (noise-level; GPU is ~13% of wall on this CPU-bound
+// hybrid under the patched mlx-lm harness this fused route requires).
+// Equal-head RADV configs are unmeasured
+// and stay on the Pf path
+// (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md).
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
@@ -948,7 +958,8 @@ inline bool gdn_conv_coalesced_default(
            device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G17C") != std::string::npos) &&
-      hk == hv;
+             hk == hv ||
+         (device_name.find("RADV GFX1201") != std::string::npos && hk != hv);
 }
 
 // Coalesced-state fused GDN decode conv + delta + gated-RMSNorm for f32 A_log
@@ -977,13 +988,18 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 // Default on G14C, G13G, G13C, G16G, G16S, and G17C;
 // MLX_OMARCHY_GDN_SG32_FAST=0/1 overrides. G17C (Apple M5 Max) is
 // admitted ahead of its ABBA for the w7C verification pass. Pure.
+// RADV GFX1201 (RX 9070): paired same-process trace with COALESCED on
+// shows Sg32Fast at 11.3 ms/96-tok gen vs Sg32 15.9 ms (-29%, 4/4 clean
+// reps, identical greedy digest) - stacks on the Sg32 admission above
+// (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md).
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
-      device_name.find("G17C") != std::string::npos;
+      device_name.find("G17C") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // 4-way Dv-split GDN decode conv+delta+norm pair
