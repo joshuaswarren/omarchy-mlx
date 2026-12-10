@@ -17,6 +17,8 @@ namespace mlx::core::omarchy {
 
 inline constexpr uint32_t kComputeThreadsPerGroup = 256;
 inline constexpr uint32_t kMaxComputeGroupCountX = 65535;
+// Spec-minimum maxComputeWorkGroupCount[2]: same value as X, a different axis.
+inline constexpr uint32_t kMaxComputeGroupCountZ = 65535;
 inline constexpr uint32_t kFloatPowerOperation = 37;
 // Vulkan's guaranteed floor for storage-buffer descriptors in one compute
 // descriptor set layout. Any kernel may assume this many binding slots.
@@ -2785,6 +2787,15 @@ enum class ComputeKernel : uint16_t {
   ReduceColBoolSum,
   ReduceColAnyAllBool,
   ReduceColAnyAllU32,
+  // Exact-row dense BF16 NT small-batch GEMV for 1 <= M <= 8 (MatmulVecBatch4BF16
+  // and MatmulVecBatch8BF16 keep their earlier profile ids). Appended before Count
+  // so earlier ComputeKernel profile ids stay stable.
+  MatmulVecBatch1BF16,
+  MatmulVecBatch2BF16,
+  MatmulVecBatch3BF16,
+  MatmulVecBatch5BF16,
+  MatmulVecBatch6BF16,
+  MatmulVecBatch7BF16,
   Count,
 };
 
