@@ -388,26 +388,17 @@ def run_reopen_check(py_exe: str) -> None:
     print(proc.stdout.strip(), flush=True)
 
 
-_base_enum_cache: dict[str, int] | None = None
-
-
-def _base_enum_ids() -> dict[str, int]:
-    """Enum ids from the BASE wheel's compute.h (origin/main), parsed lazily;
-    empty when unavailable (e.g. no git) so only branch ids are required."""
-    global _base_enum_cache
-    if _base_enum_cache is None:
-        try:
-            text = subprocess.run(
-                ["git", "-C", str(ROOT), "show", "origin/main:overlay/mlx/backend/omarchy/compute.h"],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=20,
-            ).stdout
-            _base_enum_cache = parse_compute_kernel_ids(text)
-        except Exception:
-            _base_enum_cache = {}
-    return _base_enum_cache
+def _base_enum_ids(base_rev: str = "origin/main") -> dict[str, int]:
+    """Enum ids from the BASE wheel's compute.h, parsed fresh each call so a
+    stale cache can never mask a route; raises on failure (fail closed)."""
+    text = subprocess.run(
+        ["git", "-C", str(ROOT), "show", f"{base_rev}:overlay/mlx/backend/omarchy/compute.h"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout
+    return parse_compute_kernel_ids(text)
 
 
 def _route_env(mode: str) -> dict[str, str]:
