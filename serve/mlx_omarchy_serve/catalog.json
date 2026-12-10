@@ -1128,9 +1128,19 @@
         "variant": "4bit",
         "model_architecture": "Qwen3_5ForConditionalGeneration",
         "kv_basis": "32768 B/token = 2 (K+V) x 8 full-attention layers (32/4) x 4 KV heads x 256 head_dim x 2 bytes (bf16); linear-attention layers carry recurrent state, not a growing KV cache.",
-        "backend_context_qualified_tokens": 8192,
-        "backend_context_peak_bytes": 6891110400,
-        "backend_context_receipt": "receipts/2026-11-26-qwen35-4b-8192-16gb/README.md",
+        "backend_context_qualified_tokens": 32768,
+        "backend_context_peak_bytes": 8736391168,
+        "backend_context_receipt": "receipts/2026-12-10-qwen35-4b-32768-m1max/README.md",
+        "backend_context_peak_bytes_by_tokens": {
+          "8192": 6891110400,
+          "16384": 7614283776,
+          "32768": 8736391168
+        },
+        "backend_context_receipts_by_tokens": {
+          "8192": "receipts/2026-11-26-qwen35-4b-8192-16gb/README.md",
+          "16384": "receipts/2026-12-10-qwen35-4b-32768-m1max/receipt-16384.json",
+          "32768": "receipts/2026-12-10-qwen35-4b-32768-m1max/receipt-32768.json"
+        },
         "license_source": "Hugging Face model card (README.md) and API cardData.license at this pinned revision; public and ungated.",
         "files": [
           {
