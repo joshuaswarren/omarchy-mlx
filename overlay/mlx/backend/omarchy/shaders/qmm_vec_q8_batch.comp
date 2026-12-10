@@ -27,6 +27,12 @@
 #ifndef BATCH_ROWS
 #define BATCH_ROWS 4
 #endif
+#ifndef QGROUP
+#define QGROUP 64
+#endif
+#if QGROUP != 32 && QGROUP != 64 && QGROUP != 128
+#error "QGROUP must be 32, 64, or 128"
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -152,7 +158,13 @@ void main() {
   uint column = gl_WorkGroupID.x * 16u + slot * 2u;
 
   uint steps_per_row = K >> 3u;   // 8 values (1 uvec2 = 2 u32 words) per step
+#if QGROUP == 32
+  uint groups_per_row = K >> 5u;  // 32 values per group
+#elif QGROUP == 128
+  uint groups_per_row = K >> 7u;  // 128 values per group
+#else
   uint groups_per_row = K >> 6u;  // 64 values per group
+#endif
   uint x_vec_base = params.lhs_offset >> 3u;
   uint x_row_vecs =
       params.in_strides[0] != 0u ? (params.in_strides[0] >> 3u) : steps_per_row;
@@ -191,7 +203,13 @@ void main() {
     for (uint w = lane_in_slot; w < steps_per_row; w += 32u) {
       uvec2 w0 = input_w.values[w_off0 + w];
       uvec2 w1 = input_w.values[w_off1 + w];
+#if QGROUP == 32
+      uint g = w >> 2u;
+#elif QGROUP == 128
+      uint g = w >> 4u;
+#else
       uint g = w >> 3u;
+#endif
       float scale0 = bf16_load(scales.values[s_off0 + g]);
       float bias0 = bf16_load(biases.values[b_off0 + g]);
       float scale1 = bf16_load(scales.values[s_off1 + g]);
