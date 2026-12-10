@@ -535,6 +535,7 @@ struct InklingMgBatchPlan {
   float eps{0.f};
 };
 bool sdpa_outgate_enabled(const CapabilityReport& caps);
+bool sdpa_outgate_route_enabled(const CapabilityReport& caps, int head_dim);
 bool inkling_mg_batch_enabled(const CapabilityReport& caps);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);

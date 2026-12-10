@@ -6185,7 +6185,38 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     if (!outgate_explicit_on) {
       if (const Device* td = stream_device(tail);
           td != nullptr && sdpa_outgate_enabled(td->capabilities())) {
-        continue;
+        // Defer this tail to the SDPA out-gate epilogue. The defer must
+        // see the same head_dim bound the epilogue resolution does
+        // (RADV GFX1201: HD=256 only) — otherwise a tail whose SDPA
+        // keeps the old route loses this fold for nothing. Unwind the
+        // non-sigmoid operand's view chain to its SDPA node for the
+        // width; tails that do not reach an admitted SDPA keep the
+        // fold.
+        int tail_hd = -1;
+        const array* node = nullptr;
+        for (const array& in : tail.inputs()) {
+          const array* cand = lookup(in);
+          if (cand != nullptr && is_op(cand, typeid(Sigmoid))) {
+            continue;
+          }
+          node = cand;
+          break;
+        }
+        int hops = 0;
+        while (node != nullptr && node->inputs().size() == 1 &&
+               (is_op(node, typeid(Reshape)) ||
+                is_op(node, typeid(Transpose))) &&
+               ++hops <= 4) {
+          node = &node->inputs()[0];
+        }
+        if (node != nullptr &&
+            is_op(node, typeid(fast::ScaledDotProductAttention)) &&
+            node->ndim() == 4) {
+          tail_hd = node->shape(3);
+        }
+        if (sdpa_outgate_route_enabled(td->capabilities(), tail_hd)) {
+          continue;
+        }
       }
     }
     const array* left = lookup(tail.inputs()[0]);
@@ -7944,6 +7975,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       const array& sdpa = *cur;
       const int heads = sdpa.shape(1);
       const int head_dim = sdpa.shape(3);
+      if (!sdpa_outgate_route_enabled(tail_dev->capabilities(), head_dim)) {
+        continue;
+      }
       if (tail.shape() != Shape{1, 1, heads * head_dim}) {
         continue;
       }
@@ -8094,6 +8128,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const int heads = sdpa_node->shape(1);
       const int head_dim = sdpa_node->shape(3);
+      if (!sdpa_outgate_route_enabled(tail_dev->capabilities(), head_dim)) {
+        continue;
+      }
       // Compose the view chain from the contiguous sdpa output (same
       // map_shape/map_strides rule as the Multiply/Sigmoid scanner):
       // a Transpose permutes (shape,strides), a Reshape needs a
@@ -12284,6 +12321,20 @@ bool sdpa_outgate_enabled(const CapabilityReport& caps) {
     return !(v[0] == '0' && v[1] == '\0');
   }
   return sdpa_outgate_default(caps.device_name);
+}
+
+bool sdpa_outgate_route_enabled(const CapabilityReport& caps, int head_dim) {
+  if (!sdpa_outgate_enabled(caps)) {
+    return false;
+  }
+  // An explicit request keeps the device-wide reach (it is how a new
+  // part gets measured); the per-part head_dim bound applies to the
+  // default only.
+  const char* v = omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE");
+  if (v != nullptr && *v != '\0') {
+    return true;
+  }
+  return sdpa_outgate_head_dim_ok(caps.device_name, head_dim);
 }
 
 bool inkling_mg_batch_enabled(const CapabilityReport& caps) {

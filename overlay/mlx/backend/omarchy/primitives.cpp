@@ -29485,7 +29485,8 @@ void ScaledDotProductAttention::eval_gpu(
     }
     const omarchy::SdpaOutgatePlan* plan = omarchy::find_sdpa_outgate(out);
     if (plan == nullptr ||
-        !omarchy::sdpa_outgate_enabled(encoder.device().capabilities())) {
+        !omarchy::sdpa_outgate_route_enabled(
+            encoder.device().capabilities(), head_dim)) {
       return std::nullopt;
     }
     const bool tail_flat_ok =

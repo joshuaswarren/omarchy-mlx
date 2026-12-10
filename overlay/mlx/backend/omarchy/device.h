@@ -2746,8 +2746,8 @@ inline uint32_t sdpa_online_rope_split_default(
 // (receipts/2026-12-04-m4-pro-g16s-gdn-outgate).
 // Other parts stay off until measured. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
-// RADV GFX1201 (RX 9070): on with the HD=256 online-rope cap above —
-// same paired-trace evidence and +9.0% e2e. Pure.
+// RADV GFX1201 (RX 9070): on, scoped by sdpa_outgate_head_dim_ok below —
+// the fused epilogue is measured only on the HD=256 decode route.
 inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
@@ -2757,6 +2757,26 @@ inline bool sdpa_outgate_default(const std::string& device_name) {
       device_name.find("G18G") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// Per-head_dim bound on the outgate default. RADV GFX1201 measured the
+// fused epilogue only on the HD=256 fused online-rope decode route
+// (+9.0% e2e, receipt
+// receipts/2026-12-10-radv-gfx1201-sdpa-online-rope-outgate): on that
+// part every outgate consumer (the GEMV-fold suppression and both
+// plan scanners in fused_chain.cpp, resolve_sdpa_outgate in
+// primitives.cpp) consults this bound, so HD=128 and tails that do not
+// unwind to an HD=256 SDPA keep their pre-admission routes — the GEMV
+// outgate fold included. An explicit MLX_OMARCHY_SDPA_OUTGATE request
+// bypasses the scope (that is how the route was measured).
+// Pure.
+inline bool sdpa_outgate_head_dim_ok(
+    const std::string& device_name,
+    int head_dim) {
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return head_dim == 256;
+  }
+  return true;
 }
 
 // SDPA out-transpose fold (fused_chain.cpp): the rows kernel can store the
