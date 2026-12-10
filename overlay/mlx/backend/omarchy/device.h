@@ -2621,6 +2621,23 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256) return has_outgate ? 768u : 767u;
     return 0u;
   }
+  // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
+  // aarch64): HD=256 with fused outgate epilogue only. Same-process
+  // paired GPU trace on Qwen3.8-9B-4bit decode (ctx~110, patched
+  // mlx-lm): SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast replaces
+  // SdpaDecodeNativeBF16Hd256 + FastRopeNormAppleBF16 +
+  // QmmVecQ4OutgateResNormBF16R2S8W2 + most strided CopyGeneralU128 —
+  // affected-family GPU 85.9 -> 73.6 ms per 96-tok gen (-14%, 3/3
+  // clean pairs), e2e same-process ABBA +9.0% tok/s (6/6), greedy
+  // digest identical. Capped at the measured regime: split-K needs a
+  // native 32-lane subgroup (unreachable on wave64), so k_len >= 320
+  // falls to the one-pass native arm, which keeps the outgate
+  // epilogue via SdpaDecode*Outgate (primitives.cpp). HD=128 and the
+  // outgate-less shape stay unmeasured.
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    if (head_dim == 256 && has_outgate) return 319u;
+    return 0u;
+  }
   return 0u;
 }
 
@@ -2728,7 +2745,9 @@ inline uint32_t sdpa_online_rope_split_default(
 // disjoint, 0-ULP bit-identical greedy SHA1) on Qwen3.6-35B-A3B-4bit
 // (receipts/2026-12-04-m4-pro-g16s-gdn-outgate).
 // Other parts stay off until measured. G17C (Apple M5 Max) is admitted
-// ahead of its ABBA for the w7C verification pass (G2 dispatch). Pure.
+// ahead of its ABBA for the w7C verification pass (G2 dispatch).
+// RADV GFX1201 (RX 9070): on with the HD=256 online-rope cap above —
+// same paired-trace evidence and +9.0% e2e. Pure.
 inline bool sdpa_outgate_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
@@ -2736,7 +2755,8 @@ inline bool sdpa_outgate_default(const std::string& device_name) {
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
-      device_name.find("G17C") != std::string::npos;
+      device_name.find("G17C") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // SDPA out-transpose fold (fused_chain.cpp): the rows kernel can store the
