@@ -511,7 +511,8 @@ int main(int argc, char** argv) {
         !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 (G13G B1)") ||
         !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M5 Max (G17C B1)") ||
         !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M6 (G18G B1)") ||
-        mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_g14c_fast_only_default_part("Apple M1 Ultra (G13D C0)") ||
         mlx::core::omarchy::qmm_g14c_fast_only_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_g14c_fast_only_default_part part check\n";
       ++failures;
