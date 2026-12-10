@@ -1459,3 +1459,198 @@ TEST_CASE(
     check_close(actual, expected, stream, 1e-5);
   }
 }
+
+TEST_CASE(
+    "grouped im2col batched GEMM matches host reference across ranks, tiling, "
+    "and dtypes") {
+  if (!gpu::is_available()) {
+    skip("GPU unavailable");
+    return;
+  }
+  auto stream = default_stream(Device::gpu);
+  std::mt19937 rng(7021);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // 1-D grouped conv with stride, padding, and kernel dilation.
+  {
+    Shape in_shape{2, 19, 12};
+    Shape wt_shape{16, 3, 3};
+    std::vector<float> in(2 * 19 * 12);
+    std::vector<float> wt(16 * 3 * 3);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng);
+    }
+    auto expected = host_conv1d_general(
+        in, wt, in_shape, wt_shape, 2, 2, 1, 2, 1, 4, false);
+    auto actual = conv_general(
+        array(in.begin(), in_shape, float32),
+        array(wt.begin(), wt_shape, float32),
+        {2},
+        {2},
+        {1},
+        {2},
+        {1},
+        4,
+        false,
+        stream);
+    check_close(actual, expected, stream, 1e-4);
+  }
+
+  // 2-D grouped conv with multi-block row tiling (tail block smaller than
+  // block_rows) and direct-kernel fallback under cap=1, across f32/f16/bf16.
+  {
+    Shape in_shape{2, 9, 7, 12};
+    Shape wt_shape{16, 3, 3, 3};
+    std::vector<float> in(2 * 9 * 7 * 12);
+    std::vector<float> wt(16 * 3 * 3 * 3);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng);
+    }
+    Conv2DSpec spec;
+    spec.stride_h = 1;
+    spec.stride_w = 2;
+    spec.pad_lo_h = 1;
+    spec.pad_lo_w = 1;
+    spec.pad_hi_h = 1;
+    spec.pad_hi_w = 1;
+    spec.groups = 4;
+    auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+    // 4 groups * (27 + 4) * 4 bytes = 496 bytes per row -> cap=2500 forces
+    // block_rows=5 over 2*9*4 = 72 rows with a 2-row tail block.
+    {
+      ScopedEnv cap_override(
+          "MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "2500");
+      auto actual_tiled = conv_general(
+          array(in.begin(), in_shape, float32),
+          array(wt.begin(), wt_shape, float32),
+          {1, 2},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          4,
+          false,
+          stream);
+      actual_tiled.eval();
+      check_close(actual_tiled, expected, stream, 1e-4);
+    }
+    {
+      ScopedEnv cap_override("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "1");
+      auto actual_fallback = conv_general(
+          array(in.begin(), in_shape, float32),
+          array(wt.begin(), wt_shape, float32),
+          {1, 2},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          4,
+          false,
+          stream);
+      actual_fallback.eval();
+      check_close(actual_fallback, expected, stream, 1e-4);
+    }
+    for (auto dt : {float16, bfloat16}) {
+      auto x_dt = astype(array(in.begin(), in_shape, float32), dt, stream);
+      auto w_dt = astype(array(wt.begin(), wt_shape, float32), dt, stream);
+      x_dt.eval();
+      w_dt.eval();
+      auto actual = conv_general(
+          x_dt,
+          w_dt,
+          {1, 2},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          4,
+          false,
+          stream);
+      auto actual_f32 = astype(actual, float32, stream);
+      actual_f32.eval();
+      check_close(
+          actual_f32, expected, stream, dt == float16 ? 2e-2 : 8e-2);
+    }
+  }
+
+  // Transposed 2-D grouped conv (flip=true + input_dilation > 1).
+  {
+    Shape in_shape{2, 4, 5, 8};
+    Shape wt_shape{12, 3, 3, 2};
+    std::vector<float> in(2 * 4 * 5 * 8);
+    std::vector<float> wt(12 * 3 * 3 * 2);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng);
+    }
+    auto [spec, expected_shape] = transpose2d_to_conv_spec(
+        in_shape, wt_shape, 2, 2, 1, 1, 1, 1, 0, 0, 4);
+    auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+    auto actual = conv_transpose2d(
+        array(in.begin(), in_shape, float32),
+        array(wt.begin(), wt_shape, float32),
+        {2, 2},
+        {1, 1},
+        {1, 1},
+        {0, 0},
+        4,
+        stream);
+    REQUIRE_EQ(actual.shape(), expected_shape);
+    check_close(actual, expected, stream, 1e-4);
+  }
+
+  // 2-D grouped conv with kernel dilation, asymmetric padding, and a
+  // non-zero weight slice offset (still row-contiguous).
+  {
+    Shape in_shape{2, 11, 9, 12};
+    Shape wt_full_shape{24, 3, 3, 3};
+    std::vector<float> in(2 * 11 * 9 * 12);
+    std::vector<float> wt_full(24 * 3 * 3 * 3);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt_full) {
+      v = dist(rng);
+    }
+    const size_t slice_start = 4 * 3 * 3 * 3;
+    const size_t slice_count = 16 * 3 * 3 * 3;
+    std::vector<float> wt(
+        wt_full.begin() + slice_start,
+        wt_full.begin() + slice_start + slice_count);
+    Shape wt_shape{16, 3, 3, 3};
+    Conv2DSpec spec;
+    spec.stride_h = 2;
+    spec.stride_w = 1;
+    spec.pad_lo_h = 1;
+    spec.pad_lo_w = 2;
+    spec.pad_hi_h = 2;
+    spec.pad_hi_w = 0;
+    spec.kernel_dilation_h = 2;
+    spec.kernel_dilation_w = 1;
+    spec.groups = 4;
+    auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+    auto wt_full_arr = array(wt_full.begin(), wt_full_shape, float32);
+    auto wt_slice = slice(wt_full_arr, {4, 0, 0, 0}, {20, 3, 3, 3}, stream);
+    wt_slice.eval();
+    auto actual = conv_general(
+        array(in.begin(), in_shape, float32),
+        wt_slice,
+        {2, 1},
+        {1, 2},
+        {2, 0},
+        {2, 1},
+        {1, 1},
+        4,
+        false,
+        stream);
+    check_close(actual, expected, stream, 1e-4);
+  }
+}

@@ -9841,8 +9841,11 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
   // thread per element, conv.comp flag 16) and run the standard matmul
   // against W[O, K]. Row blocks keep A under
   // MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES (default 1 GiB; a value that
-  // is not a positive integer is ignored). Grouped convolutions keep the
-  // direct kernel, including its chunked partial-reduction path.
+  // is not a positive integer is ignored). Multi-channel grouped
+  // convolutions (groups > 1, in_channels_per_group >= 2, out_channels /
+  // groups >= 2) take a batched im2col + 3-D GEMM route budgeted under the
+  // same cap; remaining grouped shapes (e.g. depthwise) or shapes whose
+  // single-row scratch exceeds the cap keep the direct kernel below.
   int64_t cap = 1ll << 30;
   if (const char* v = omarchy::env_str("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES")) {
     char* end = nullptr;
@@ -10077,6 +10080,138 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
       run_rows(nullptr, nullptr, im2col_direct);
     }
     return;
+  }
+  if (groups_ > 1 && kernel_products > 0 && in_channels_per_group >= 2 &&
+      out_channels % groups_ == 0 &&
+      (out_channels / groups_) >= 2 &&
+      static_cast<uint64_t>(groups_) <= omarchy::kMaxComputeGroupCountX &&
+      w.flags().row_contiguous &&
+      w.size() <= std::numeric_limits<uint32_t>::max() &&
+      kernel_products <=
+          static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+    const uint64_t g_u64 = static_cast<uint64_t>(groups_);
+    const uint64_t co_g_u64 = static_cast<uint64_t>(out_channels) / g_u64;
+    const uint64_t k_u64 = static_cast<uint64_t>(kernel_products);
+    const uint64_t item_bytes = static_cast<uint64_t>(out.itemsize());
+    const uint64_t bytes_per_row = g_u64 * (k_u64 + co_g_u64) * item_bytes;
+    const uint64_t max_u32 = std::numeric_limits<uint32_t>::max();
+    const uint64_t max_int =
+        static_cast<uint64_t>(std::numeric_limits<int>::max());
+    uint64_t max_block =
+        bytes_per_row > 0 ? static_cast<uint64_t>(cap) / bytes_per_row : 0u;
+    max_block = std::min(max_block, max_u32 / (g_u64 * k_u64));
+    max_block = std::min(max_block, max_u32 / (g_u64 * co_g_u64));
+    max_block = std::min(max_block, max_int);
+    max_block = std::min(max_block, static_cast<uint64_t>(rows));
+    if (max_block >= 1u && co_g_u64 <= max_int &&
+        co_g_u64 * k_u64 <= max_u32) {
+      const uint32_t block_rows = static_cast<uint32_t>(max_block);
+      array patches_buf(
+          Shape{static_cast<int>(g_u64),
+                static_cast<int>(block_rows),
+                static_cast<int>(k_u64)},
+          out.dtype(),
+          nullptr,
+          {});
+      patches_buf.set_data(allocate_omarchy(patches_buf.nbytes()));
+      encoder.add_temporary(patches_buf);
+      array y_grp_buf(
+          Shape{static_cast<int>(g_u64),
+                static_cast<int>(block_rows),
+                static_cast<int>(co_g_u64)},
+          out.dtype(),
+          nullptr,
+          {});
+      y_grp_buf.set_data(allocate_omarchy(y_grp_buf.nbytes()));
+      encoder.add_temporary(y_grp_buf);
+      array w_t(
+          Shape{static_cast<int>(g_u64),
+                static_cast<int>(k_u64),
+                static_cast<int>(co_g_u64)},
+          w.dtype(),
+          nullptr,
+          {});
+      w_t.copy_shared_buffer(
+          w,
+          Strides{static_cast<int64_t>(co_g_u64 * k_u64),
+                  1,
+                  static_cast<int64_t>(k_u64)},
+          {false, false, false},
+          w.data_size());
+      const auto base_params = params;
+      for (uint32_t row_base = 0; row_base < rows; row_base += block_rows) {
+        const uint32_t block = std::min(block_rows, rows - row_base);
+        const uint32_t gather_count =
+            static_cast<uint32_t>(g_u64 * block * k_u64);
+        array patches_view(
+            Shape{static_cast<int>(g_u64),
+                  static_cast<int>(block),
+                  static_cast<int>(k_u64)},
+            out.dtype(),
+            nullptr,
+            {});
+        patches_view.copy_shared_buffer(
+            patches_buf,
+            Strides{static_cast<int64_t>(block) * static_cast<int64_t>(k_u64),
+                    static_cast<int64_t>(k_u64),
+                    1},
+            {true, true, false},
+            static_cast<size_t>(gather_count));
+        array y_grp_view(
+            Shape{static_cast<int>(g_u64),
+                  static_cast<int>(block),
+                  static_cast<int>(co_g_u64)},
+            out.dtype(),
+            nullptr,
+            {});
+        y_grp_view.copy_shared_buffer(
+            y_grp_buf,
+            Strides{static_cast<int64_t>(block) *
+                        static_cast<int64_t>(co_g_u64),
+                    static_cast<int64_t>(co_g_u64),
+                    1},
+            {true, true, false},
+            static_cast<size_t>(g_u64 * block * co_g_u64));
+        params = base_params;
+        params.flags = (flip_ ? 1u : 0u) | 16u;
+        params.in_strides[3] = row_base;
+        params.count = gather_count;
+        std::array<omarchy::ComputeBinding, 4> gather_bindings{
+            binding(x), binding(w), binding(x), binding(patches_view)};
+        encoder.dispatch_compute(
+            kernel,
+            gather_bindings,
+            params,
+            omarchy::compute_dispatch_group_count(params.count));
+        dispatch_matmul(
+            name(),
+            {patches_view, w_t},
+            y_grp_view,
+            1.0f,
+            0.0f,
+            false,
+            out.primitive().stream());
+        copy_gpu_inplace(
+            y_grp_view,
+            out,
+            Shape{static_cast<int>(block),
+                  static_cast<int>(g_u64),
+                  static_cast<int>(co_g_u64)},
+            Strides{static_cast<int64_t>(co_g_u64),
+                    static_cast<int64_t>(block) *
+                        static_cast<int64_t>(co_g_u64),
+                    1},
+            Strides{static_cast<int64_t>(out_cols),
+                    static_cast<int64_t>(co_g_u64),
+                    1},
+            /*i_offset=*/0,
+            /*o_offset=*/static_cast<int64_t>(row_base) *
+                static_cast<int64_t>(out_cols),
+            CopyType::GeneralGeneral,
+            out.primitive().stream());
+      }
+      return;
+    }
   }
   uint32_t chunks = kernel_products == 0
       ? 1u
