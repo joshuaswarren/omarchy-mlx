@@ -2384,8 +2384,9 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
     }
   }
 
-  // More than 256 rows also keeps the sort path, with every row fully sorted
-  // (PartitionSmallK would leave the [0..n-4) prefix unsorted).
+  // More than 256 rows now takes the 1-dispatch PartitionSmallK route by
+  // default (and falls back to the full sort when
+  // MLX_OMARCHY_NO_PARTITION_SMALLK_EXT=1).
   {
     std::vector<float> grid;
     for (int r = 0; r < 257; ++r) {
@@ -2395,7 +2396,7 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
     array a = array(grid.begin(), Shape{257, n}, float32);
     uint64_t dispatches = smallk_dispatches(
         [&] { return partition(a, n - 4, -1, stream); }, stream);
-    CHECK(dispatches >= 1);
+    CHECK_EQ(dispatches, 1u);
     array dense = contiguous(partition(a, n - 4, -1, stream));
     dense.eval();
     sync_gpu(stream);
@@ -2404,37 +2405,175 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
       auto row_r = smallk_pattern(n, 606 + r);
       auto sorted = row_r;
       std::sort(sorted.begin(), sorted.end());
+      uint32_t thresh_key = host_key(float_bits(sorted[n - 4]));
+      for (int i = 0; i < n - 4; ++i) {
+        CHECK(host_key(words[r * n + i]) <= thresh_key);
+      }
       for (int i = 0; i < 4; ++i) {
         CHECK_EQ(
             words[r * n + n - 4 + i], float_bits(sorted[n - 4 + i]));
       }
-      if (r == 0 || r == 256) {
-        for (int i = 0; i < n; ++i) {
-          CHECK_EQ(words[r * n + i], float_bits(sorted[i]));
-        }
+    }
+
+    // Kill switch restores the full-sort fallback for rows > 256.
+    setenv("MLX_OMARCHY_NO_PARTITION_SMALLK_EXT", "1", 1);
+    array fb = contiguous(partition(a, n - 4, -1, stream));
+    fb.eval();
+    sync_gpu(stream);
+    unsetenv("MLX_OMARCHY_NO_PARTITION_SMALLK_EXT");
+    const uint32_t* fb_words = fb.data<uint32_t>();
+    for (int r : {0, 256}) {
+      auto row_r = smallk_pattern(n, 606 + r);
+      std::sort(row_r.begin(), row_r.end());
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(fb_words[r * n + i], float_bits(row_r[i]));
       }
     }
   }
 
-  // Integer rows keep the sort path too (the selection route is float
-  // only), with the entire row sorted.
+  // Integer rows (int32/uint32, including INT32_MIN/INT32_MAX/UINT32_MAX
+  // sentinel edges and non-power-of-two k) take the 1-dispatch PartitionSmallK
+  // and PartitionSmallKArg routes and emit true permutations.
   {
     std::vector<int32_t> irow(n);
     for (int i = 0; i < n; ++i) {
       irow[i] = static_cast<int32_t>((i * 2654435761u) % 1000u) - 500;
     }
+    irow[7] = std::numeric_limits<int32_t>::max();
+    irow[19] = std::numeric_limits<int32_t>::min();
+    irow[513] = std::numeric_limits<int32_t>::max();
     array a = array(irow.begin(), Shape{1, n}, int32);
-    uint64_t dispatches = smallk_dispatches(
-        [&] { return partition(a, n - 8, -1, stream); }, stream);
-    CHECK(dispatches >= 1);
-    array dense = contiguous(partition(a, n - 8, -1, stream));
-    dense.eval();
+    for (int k : {3, 8, 17}) {
+      uint64_t p_dispatches = smallk_dispatches(
+          [&] { return partition(a, n - k, -1, stream); }, stream);
+      CHECK_EQ(p_dispatches, 1u);
+      array dense = contiguous(partition(a, n - k, -1, stream));
+      dense.eval();
+      sync_gpu(stream);
+      const int32_t* words = dense.data<int32_t>();
+      auto sorted = irow;
+      std::sort(sorted.begin(), sorted.end());
+      // Exact ascending top-k tail and true permutation of the whole row.
+      for (int i = 0; i < k; ++i) {
+        CHECK_EQ(words[n - k + i], sorted[n - k + i]);
+      }
+      for (int i = 0; i < n - k; ++i) {
+        CHECK(words[i] <= sorted[n - k]);
+      }
+      std::vector<int32_t> got_sorted(words, words + n);
+      std::sort(got_sorted.begin(), got_sorted.end());
+      CHECK_EQ(got_sorted, sorted);
+
+      uint64_t ap_dispatches = smallk_dispatches(
+          [&] { return argpartition(a, n - k, -1, stream); }, stream);
+      CHECK_EQ(ap_dispatches, 1u);
+      array ap = contiguous(argpartition(a, n - k, -1, stream));
+      ap.eval();
+      sync_gpu(stream);
+      const uint32_t* idx = ap.data<uint32_t>();
+      std::vector<uint8_t> seen(n, 0);
+      for (int i = 0; i < n; ++i) {
+        REQUIRE(idx[i] < static_cast<uint32_t>(n));
+        CHECK_EQ(seen[idx[i]], 0);
+        seen[idx[i]] = 1;
+      }
+      for (int i = 0; i < n - k; ++i) {
+        CHECK(irow[idx[i]] <= sorted[n - k]);
+      }
+      for (int i = 0; i < k; ++i) {
+        CHECK_EQ(irow[idx[n - k + i]], sorted[n - k + i]);
+      }
+    }
+
+    // uint32 with UINT32_MAX ties and non-power-of-two k = 3 (kills sentinel
+    // index tie-break bugs where sentinel (0xffffffff, 0) beat real indices).
+    std::vector<uint32_t> urow(n);
+    for (int i = 0; i < n; ++i) {
+      urow[i] = (static_cast<uint32_t>(i) * 2654435761u) ^ 0x5a5a5a5au;
+    }
+    urow[11] = std::numeric_limits<uint32_t>::max();
+    urow[777] = std::numeric_limits<uint32_t>::max();
+    urow[1500] = 0u;
+    array au = array(urow.begin(), Shape{1, n}, uint32);
+    for (int k : {3, 5, 16}) {
+      uint64_t p_dispatches = smallk_dispatches(
+          [&] { return partition(au, n - k, -1, stream); }, stream);
+      CHECK_EQ(p_dispatches, 1u);
+      array pu = contiguous(partition(au, n - k, -1, stream));
+      pu.eval();
+      sync_gpu(stream);
+      const uint32_t* pwords = pu.data<uint32_t>();
+      auto usorted = urow;
+      std::sort(usorted.begin(), usorted.end());
+      for (int i = 0; i < k; ++i) {
+        CHECK_EQ(pwords[n - k + i], usorted[n - k + i]);
+      }
+      for (int i = 0; i < n - k; ++i) {
+        CHECK(pwords[i] <= usorted[n - k]);
+      }
+      std::vector<uint32_t> got_u(pwords, pwords + n);
+      std::sort(got_u.begin(), got_u.end());
+      CHECK_EQ(got_u, usorted);
+
+      uint64_t ap_dispatches = smallk_dispatches(
+          [&] { return argpartition(au, n - k, -1, stream); }, stream);
+      CHECK_EQ(ap_dispatches, 1u);
+      array apu = contiguous(argpartition(au, n - k, -1, stream));
+      apu.eval();
+      sync_gpu(stream);
+      const uint32_t* uidx = apu.data<uint32_t>();
+      std::vector<uint8_t> seen(n, 0);
+      for (int i = 0; i < n; ++i) {
+        REQUIRE(uidx[i] < static_cast<uint32_t>(n));
+        CHECK_EQ(seen[uidx[i]], 0);
+        seen[uidx[i]] = 1;
+      }
+      for (int i = 0; i < n - k; ++i) {
+        CHECK(urow[uidx[i]] <= usorted[n - k]);
+      }
+      for (int i = 0; i < k; ++i) {
+        CHECK_EQ(urow[uidx[n - k + i]], usorted[n - k + i]);
+      }
+    }
+
+    // Batched rows > 256 for ArgPartition too (e.g. prefill MoE router).
+    std::vector<uint32_t> ugrid(300 * n);
+    for (int r = 0; r < 300; ++r) {
+      for (int i = 0; i < n; ++i) {
+        ugrid[r * n + i] =
+            static_cast<uint32_t>((r + 1) * 1315423911u + i * 2654435761u);
+      }
+    }
+    array ag = array(ugrid.begin(), Shape{300, n}, uint32);
+    uint64_t ap_batch_dispatches = smallk_dispatches(
+        [&] { return argpartition(ag, n - 6, -1, stream); }, stream);
+    CHECK_EQ(ap_batch_dispatches, 1u);
+    array apg = contiguous(argpartition(ag, n - 6, -1, stream));
+    apg.eval();
     sync_gpu(stream);
-    const int32_t* words = dense.data<int32_t>();
+    const uint32_t* gidx = apg.data<uint32_t>();
+    for (int r : {0, 128, 256, 299}) {
+      std::vector<uint32_t> rrow(ugrid.begin() + r * n, ugrid.begin() + (r + 1) * n);
+      auto rsorted = rrow;
+      std::sort(rsorted.begin(), rsorted.end());
+      for (int i = 0; i < 6; ++i) {
+        uint32_t chosen = gidx[r * n + n - 6 + i];
+        REQUIRE(chosen < static_cast<uint32_t>(n));
+        CHECK_EQ(rrow[chosen], rsorted[n - 6 + i]);
+      }
+    }
+
+    // Kill switch restores the full-sort fallback for integer rows.
+    setenv("MLX_OMARCHY_NO_PARTITION_SMALLK_EXT", "1", 1);
+    array ifb = contiguous(partition(a, n - 8, -1, stream));
+    ifb.eval();
+    sync_gpu(stream);
+    unsetenv("MLX_OMARCHY_NO_PARTITION_SMALLK_EXT");
+    const int32_t* ifb_words = ifb.data<int32_t>();
     auto sorted = irow;
     std::sort(sorted.begin(), sorted.end());
     for (int i = 0; i < n; ++i) {
-      CHECK_EQ(words[i], sorted[i]);
+      CHECK_EQ(ifb_words[i], sorted[i]);
     }
   }
 }

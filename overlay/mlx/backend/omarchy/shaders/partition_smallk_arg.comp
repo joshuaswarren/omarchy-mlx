@@ -31,9 +31,11 @@
 
 #version 460
 
+#ifdef F16_IO
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#ifdef BF16_IO
+#elif defined(BF16_IO)
+#extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
@@ -46,6 +48,14 @@ layout(set = 0, binding = 0, std430) readonly buffer Source {
 #elif defined(BF16_IO)
 layout(set = 0, binding = 0, std430) readonly buffer Source {
   uint16_t values[];
+} source_data;
+#elif defined(I32_IO)
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  int values[];
+} source_data;
+#elif defined(U32_IO)
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  uint values[];
 } source_data;
 #else
 layout(set = 0, binding = 0, std430) readonly buffer Source {
@@ -86,6 +96,15 @@ const uint NSG = WG / 32u;
 const uint kMaxTopK = 256u;
 const uint kSentinelKey = 0xffffffffu;
 
+#if defined(I32_IO)
+uint load_key(uint index) {
+  return uint(source_data.values[index]) ^ 0x80000000u;
+}
+#elif defined(U32_IO)
+uint load_key(uint index) {
+  return source_data.values[index];
+}
+#else
 #ifdef BF16_IO
 float load_value(uint index) {
   uint bits = uint(source_data.values[index]) << 16u;
@@ -105,6 +124,10 @@ uint key_of(float value) {
   uint bits = floatBitsToUint(value);
   return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
 }
+uint load_key(uint index) {
+  return key_of(load_value(index));
+}
+#endif
 
 shared uint s_hist[NSG * 256u];
 shared uint s_hist_row[256u];
@@ -139,7 +162,7 @@ void main() {
     barrier();
     uint sg = tid / 32u;
     for (uint i = tid; i < n; i += WG) {
-      uint key = key_of(load_value(base + i));
+      uint key = load_key(base + i);
       bool in_prefix = pass == 0u ||
           ((key >> (32u - 8u * pass)) == (prefix >> (32u - 8u * pass)));
       if (in_prefix) {
@@ -182,7 +205,7 @@ void main() {
   }
   barrier();
   for (uint i = tid; i < n; i += WG) {
-    uint key = key_of(load_value(base + i));
+    uint key = load_key(base + i);
     if (key > s_threshold) {
       uint slot = atomicAdd(s_count, 1u);
       if (slot < k) {
@@ -203,7 +226,7 @@ void main() {
   barrier();
   for (uint i = k + tid; i < kpad; i += WG) {
     s_cand_key[i] = kSentinelKey;
-    s_cand_idx[i] = 0u;
+    s_cand_idx[i] = 0xffffffffu;
   }
   barrier();
 
@@ -242,7 +265,7 @@ void main() {
   uint my_below = 0u;
   uint my_eq = 0u;
   for (uint i = i0; i < i1; ++i) {
-    uint key = key_of(load_value(base + i));
+    uint key = load_key(base + i);
     if (key < s_threshold) {
       my_below++;
     } else if (key == s_threshold) {
@@ -270,7 +293,7 @@ void main() {
       (s_teq[tid] > backfill ? s_teq[tid] - backfill : 0u);
   uint eqrank = s_teq[tid];
   for (uint i = i0; i < i1; ++i) {
-    uint key = key_of(load_value(base + i));
+    uint key = load_key(base + i);
     if (key < s_threshold) {
       output_data.indices[out_base + lead] = i;
       lead++;

@@ -652,6 +652,10 @@
 #include "partition_smallk_arg_f16.h"
 #include "partition_smallk_bf16.h"
 #include "partition_smallk_arg_bf16.h"
+#include "partition_smallk_i32.h"
+#include "partition_smallk_arg_i32.h"
+#include "partition_smallk_u32.h"
+#include "partition_smallk_arg_u32.h"
 #include "gdn_vjp_save_bf16.h"
 #include "gdn_vjp_bf16.h"
 #include "sdpa_vjp_odo_f32.h"
@@ -3881,6 +3885,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {partition_smallk_arg_f16, partition_smallk_arg_f16_size};
     case ComputeKernel::PartitionSmallKArgBF16:
       return {partition_smallk_arg_bf16, partition_smallk_arg_bf16_size};
+    case ComputeKernel::PartitionSmallKI32:
+      return {partition_smallk_i32, partition_smallk_i32_size};
+    case ComputeKernel::PartitionSmallKU32:
+      return {partition_smallk_u32, partition_smallk_u32_size};
+    case ComputeKernel::PartitionSmallKArgI32:
+      return {partition_smallk_arg_i32, partition_smallk_arg_i32_size};
+    case ComputeKernel::PartitionSmallKArgU32:
+      return {partition_smallk_arg_u32, partition_smallk_arg_u32_size};
     case ComputeKernel::GdnVjpSaveBF16:
       return {gdn_vjp_save_bf16, gdn_vjp_save_bf16_size};
     case ComputeKernel::GdnVjpBF16:
