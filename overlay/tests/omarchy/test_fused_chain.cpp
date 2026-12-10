@@ -5102,8 +5102,10 @@ TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
       auto outs = fast::inkling_qkvr_norm(
           q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, false, stream);
       res[arm] = {
-          slice_update(kc, outs[1], {0, 0, 4, 0}, {1, Hkv, 4 + L, D}, stream),
-          slice_update(vc, outs[2], {0, 0, 4, 0}, {1, Hkv, 4 + L, D}, stream)};
+          slice_update(
+              kc, outs[1], Shape{0, 0, 4, 0}, Shape{1, Hkv, 4 + L, D}, stream),
+          slice_update(
+              vc, outs[2], Shape{0, 0, 4, 0}, Shape{1, Hkv, 4 + L, D}, stream)};
       kc = array(0.0f);
       vc = array(0.0f);
       dc[arm] = run_caches(res[arm]);
@@ -5131,11 +5133,11 @@ TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
           q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, true, stream);
       res[arm] = {
           slice_update(
-              kc, outs[1], {0, 0, 4, 0}, {1, Hkv, 4 + 2 * L, D}, {1, 1, 2, 1},
-              stream),
+              kc, outs[1], Shape{0, 0, 4, 0}, Shape{1, Hkv, 4 + 2 * L, D},
+              Shape{1, 1, 2, 1}, stream),
           slice_update(
-              vc, outs[2], {0, 0, 4, 0}, {1, Hkv, 4 + 2 * L, D}, {1, 1, 2, 1},
-              stream)};
+              vc, outs[2], Shape{0, 0, 4, 0}, Shape{1, Hkv, 4 + 2 * L, D},
+              Shape{1, 1, 2, 1}, stream)};
       kc = array(0.0f);
       vc = array(0.0f);
       dc[arm] = run_caches(res[arm]);
@@ -5167,8 +5169,10 @@ TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
       array ku = reshape(outs[1], {1, Hkv / 2, L * 2, D}, stream);
       array vu = reshape(outs[2], {1, Hkv / 2, L * 2, D}, stream);
       res[arm] = {
-          slice_update(kc, ku, {0, 0, 4, 0}, {1, Hkv / 2, 4 + L * 2, D}, stream),
-          slice_update(vc, vu, {0, 0, 4, 0}, {1, Hkv / 2, 4 + L * 2, D}, stream)};
+          slice_update(
+              kc, ku, Shape{0, 0, 4, 0}, Shape{1, Hkv / 2, 4 + L * 2, D}, stream),
+          slice_update(
+              vc, vu, Shape{0, 0, 4, 0}, Shape{1, Hkv / 2, 4 + L * 2, D}, stream)};
       kc = array(0.0f);
       vc = array(0.0f);
       dc[arm] = run_caches(res[arm]);
