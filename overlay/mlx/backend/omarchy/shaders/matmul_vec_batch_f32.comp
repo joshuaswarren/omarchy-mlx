@@ -70,8 +70,8 @@ void emit_row(uint lane, uint out_base, uint row, uint col, vec4 acc) {
 }
 
 void main() {
-  uint lane = gl_LocalInvocationID.x & 31u;
-  uint sg = gl_LocalInvocationID.x >> 5u;
+  uint lane = gl_SubgroupInvocationID;
+  uint sg = gl_SubgroupID;
   uint col = gl_WorkGroupID.x * 8u + sg;
   if (col >= params.matrix_n) {
     return;

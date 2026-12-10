@@ -83,6 +83,9 @@ class MatmulVecBatchF32ContractTests(unittest.TestCase):
         self.assertIn("vec4 values[];", src)
         self.assertIn("subgroupAdd", src)
         self.assertNotIn("if (M >=", src)
+        self.assertIn("gl_SubgroupInvocationID", src)
+        self.assertIn("gl_SubgroupID", src)
+        self.assertNotIn("gl_LocalInvocationID", src)
 
     def test_cmake_compute_and_primitives_wiring(self) -> None:
         cmake = CMAKE_PATH.read_text(encoding="utf-8")
@@ -297,7 +300,87 @@ def run_runtime_parity(require_runtime: bool) -> int:
             print(f"FAIL 3D batched M={m} vs fallback: max_abs={err3}", file=sys.stderr)
             return 1
 
-    print("PASS MatmulVecBatch{1..8}F32 runtime parity")
+
+    # Parse exact ComputeKernel enum IDs from compute.h (ignoring comments and
+    # preprocessor directives) so we assert the exact MatmulVecBatch{1..8}F32
+    # and MatmulF32 fallback IDs rather than arbitrary consecutive integers.
+    enum_src = COMPUTE_H_PATH.read_text(encoding="utf-8")
+    enum_start = enum_src.index("enum class ComputeKernel")
+    enum_body = enum_src[enum_src.index("{", enum_start) + 1 : enum_src.index("};", enum_start)]
+    kernel_ids: dict[str, int] = {}
+    next_id = 0
+    for raw in enum_body.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line or line.startswith("#"):
+            continue
+        for item in line.split(","):
+            tok = item.strip()
+            if not tok:
+                continue
+            if "=" in tok:
+                name_tok, val_tok = [p.strip() for p in tok.split("=", 1)]
+                next_id = int(val_tok, 0)
+                kernel_ids[name_tok] = next_id
+            else:
+                kernel_ids[tok] = next_id
+            next_id += 1
+    expected_batch_ids = [kernel_ids[f"MatmulVecBatch{b}F32"] for b in BATCH_ROWS]
+    expected_fallback_id = kernel_ids["MatmulF32"]
+
+    trace_probe = (
+        "import os, mlx.core as mx\n"
+        "mode = os.environ['TRACE_MODE']\n"
+        "w = mx.ones((2, 512, 512), dtype=mx.float32)\n"
+        "mx.eval(w)\n"
+        "wt = mx.swapaxes(w, -1, -2)\n"
+        "if mode == 'batch1..8':\n"
+        "    for m in range(1, 9):\n"
+        "        x = mx.ones((2, m, 512), dtype=mx.float32)\n"
+        "        mx.eval(x)\n"
+        "        mx.eval(mx.matmul(x, wt))\n"
+        "else:\n"
+        "    x = mx.ones((2, 4, 512), dtype=mx.float32)\n"
+        "    mx.eval(x)\n"
+        "    mx.eval(mx.matmul(x, wt))\n"
+    )
+
+    def _trace(extra: dict[str, str]) -> list[str]:
+        env = dict(os.environ)
+        env.update(extra)
+        env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+        res = subprocess.run(
+            [sys.executable, "-c", trace_probe],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"trace probe failed:\n{res.stderr}")
+        return [
+            line for line in res.stderr.splitlines()
+            if "DISPATCH kernel=" in line and "gz=2" in line
+        ]
+
+    on_lines = _trace({"TRACE_MODE": "batch1..8", "MLX_OMARCHY_MATMUL_VEC_F32_BATCH": "1", "MLX_OMARCHY_MATMUL_VEC_BATCH": "1"})
+    off_global = _trace({"TRACE_MODE": "m4", "MLX_OMARCHY_MATMUL_VEC_BATCH": "0"})
+    off_f32 = _trace({"TRACE_MODE": "m4", "MLX_OMARCHY_MATMUL_VEC_F32_BATCH": "0"})
+    if len(on_lines) != 8 or not off_global or not off_f32:
+        print(f"FAIL trace lines: on={on_lines} off_global={off_global} off_f32={off_f32}", file=sys.stderr)
+        return 1
+    on_ids = [int(l.split("kernel=")[1].split()[0]) for l in on_lines]
+    off_global_id = int(off_global[-1].split("kernel=")[1].split()[0])
+    off_f32_id = int(off_f32[-1].split("kernel=")[1].split()[0])
+    if on_ids != expected_batch_ids:
+        print(f"FAIL expected exact MatmulVecBatch{{1..8}}F32 ids {expected_batch_ids}, got {on_ids}", file=sys.stderr)
+        return 1
+    if off_global_id != expected_fallback_id or off_f32_id != expected_fallback_id:
+        print(
+            f"FAIL expected MatmulF32 fallback id {expected_fallback_id}, got off_global={off_global_id} off_f32={off_f32_id}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"PASS MatmulVecBatch{{1..8}}F32 runtime parity (batch={on_ids}, fallback={off_global_id})")
     return 0
 
 
