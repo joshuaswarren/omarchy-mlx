@@ -1062,6 +1062,20 @@ void CommandEncoder::dispatch_compute_pipeline(
           " bytes. One binding cannot address that much memory.");
     }
   }
+  // Every device must run 65535 workgroups per dimension, and a larger grid
+  // has no correct fallback here: clamping it is right only for a kernel that
+  // strides over gl_NumWorkGroups, while a kernel that maps each workgroup to
+  // fixed rows would lose the rest without an error. Refuse it by name.
+  if (group_count_x > kMaxComputeGroupCountX ||
+      group_count_y > kMaxComputeGroupCountX ||
+      group_count_z > kMaxComputeGroupCountX) {
+    throw std::invalid_argument(
+        "[omarchy] " + std::string(trace::current_prim()) +
+        " compute dispatch asks for " + std::to_string(group_count_x) + " x " +
+        std::to_string(group_count_y) + " x " + std::to_string(group_count_z) +
+        " workgroups; this backend dispatches at most " +
+        std::to_string(kMaxComputeGroupCountX) + " per dimension.");
+  }
   // Write bindings join the open batch's write set so a host read of a
   // read-only-bound buffer (DynamicSliceUpdate's start indices) can
   // skip the drain safely. SPIR-V reflected like the wave/gated paths;
@@ -1081,10 +1095,8 @@ void CommandEncoder::dispatch_compute_pipeline(
   // dispatches total more than the remaining budget lands the whole
   // overshoot in one submission.
   {
-    const uint64_t groups = static_cast<uint64_t>(
-                                std::min(group_count_x, kMaxComputeGroupCountX)) *
-        std::min(group_count_y, kMaxComputeGroupCountX) *
-        std::min(group_count_z, kMaxComputeGroupCountX);
+    const uint64_t groups = static_cast<uint64_t>(group_count_x) *
+        group_count_y * group_count_z;
     if (omarchy::batch_work_would_exceed(
             batch_work_,
             groups,
@@ -1201,13 +1213,10 @@ void CommandEncoder::dispatch_compute_pipeline(
     }
     omarchy::allocator().note_batch_buffers({owners.data(), owner_count});
   }
-  group_count_x = std::min(group_count_x, kMaxComputeGroupCountX);
-  group_count_y = std::min(group_count_y, kMaxComputeGroupCountX);
-  group_count_z = std::min(group_count_z, kMaxComputeGroupCountX);
   // Bounded GPU-time proxy for the work budget (encoder.h): the open
-  // batch's summed work-group counts. Each factor is already clamped to
-  // kMaxComputeGroupCountX, so the product fits uint64_t; accumulate
-  // saturating so a pathologic sequence cannot wrap.
+  // batch's summed work-group counts. Each factor is at most
+  // kMaxComputeGroupCountX (refused above), so the product fits uint64_t;
+  // accumulate saturating so a pathologic sequence cannot wrap.
   const uint64_t groups = static_cast<uint64_t>(group_count_x) *
       group_count_y * group_count_z;
   batch_work_ =
