@@ -4964,6 +4964,187 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
   unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
 }
 
+TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int Hq = 8, Hkv = 8, D = 128, Dr = 16, CAP = 64;
+  auto make = [&](Shape shape, float scale) {
+    return astype(
+        random::normal(shape, float32, std::nullopt, stream) * scale,
+        bfloat16,
+        stream);
+  };
+  auto fresh = [&](const array& init) {
+    array cache = astype(astype(init, float32, stream), bfloat16, stream);
+    eval({cache});
+    sync_stream(stream);
+    return cache;
+  };
+  auto run_caches = [&](const std::vector<array>& outs) {
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval({outs[0], outs[1]});
+    sync_stream(stream);
+    return counters().vk_compute_dispatches.load() - before;
+  };
+  auto expect_same = [&](const std::vector<array>& a,
+                         const std::vector<array>& b) {
+    REQUIRE_EQ(a.size(), b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+      INFO("output " << i);
+      expect_bit_exact(a[i], b[i], stream);
+    }
+  };
+  auto snapshot = [&](const std::vector<array>& outs) {
+    std::vector<array> snaps;
+    for (size_t j = 2; j < outs.size(); ++j) {
+      snaps.push_back(astype(outs[j], float32, stream));
+    }
+    eval(snaps);
+    sync_stream(stream);
+    return snaps;
+  };
+  const bool sg32 = !fast::InklingQkvrConvNorm::use_fallback(stream);
+  array qs = make({Hq, D}, 1.0f);
+  array rs = make({Hq, Dr}, 1.0f);
+  array kc_init = make({1, Hkv, CAP, D}, 1.0f);
+  array vc_init = make({1, Hkv, CAP, D}, 1.0f);
+  eval({qs, rs, kc_init, vc_init});
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_FOLD_PLAN_CACHE", "1", 1);
+  // Cover both L=5 and Hkv==L==8 with transpose_qkv=true (direct empty view
+  // chain, Inkling-2-Mini MTP verify) and transpose_qkv=false (transpose0213).
+  for (int L : {5, 8}) {
+    array q = make({1, L, Hq, D}, 2.0f);
+    array k = make({1, L, Hkv, D}, 2.0f);
+    array v = make({1, L, Hkv, D}, 1.5f);
+    array r = make({1, L, Hq, Dr}, 2.0f);
+    eval({q, k, v, r});
+    sync_stream(stream);
+    for (bool tqkv : {true, false}) {
+      INFO("L=" << L << " tqkv=" << tqkv);
+      auto step = [&](const array& kc, const array& vc, int pos) {
+        auto outs = fast::inkling_qkvr_norm(
+            q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, tqkv, stream);
+        array ku = tqkv ? outs[1] : transpose(outs[1], {0, 2, 1, 3}, stream);
+        array vu = tqkv ? outs[2] : transpose(outs[2], {0, 2, 1, 3}, stream);
+        const Shape start{0, 0, pos, 0};
+        const Shape stop{1, Hkv, pos + L, D};
+        return std::vector<array>{
+            slice_update(kc, ku, start, stop, stream),
+            slice_update(vc, vu, start, stop, stream),
+            outs[0],
+            outs[3],
+            outs[1],
+            outs[2]};
+      };
+      std::vector<array> seq[2];
+      std::vector<uint64_t> counts[2];
+      for (int arm = 0; arm < 2; ++arm) {
+        setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+        omarchy::clear_fold_plan_cache();
+        array kc = fresh(kc_init);
+        array vc = fresh(vc_init);
+        uint64_t replay_hits = 0;
+        for (int pos : {4, 16, 28}) {
+          auto outs = step(kc, vc, pos);
+          const void* k_buf = kc.buffer().ptr();
+          const void* v_buf = vc.buffer().ptr();
+          kc = array(0.0f);
+          vc = array(0.0f);
+          const uint64_t hits = omarchy::fold_plan_cache_stats().hits;
+          counts[arm].push_back(run_caches(outs));
+          if (pos > 4) {
+            replay_hits += omarchy::fold_plan_cache_stats().hits - hits;
+          }
+          CHECK(outs[0].buffer().ptr() == k_buf);
+          CHECK(outs[1].buffer().ptr() == v_buf);
+          for (auto& snap : snapshot(outs)) {
+            seq[arm].push_back(std::move(snap));
+          }
+          kc = outs[0];
+          vc = outs[1];
+        }
+        CHECK_GE(replay_hits, 2u);
+        seq[arm].push_back(kc);
+        seq[arm].push_back(vc);
+      }
+      expect_same(seq[0], seq[1]);
+      if (sg32) {
+        for (size_t i = 0; i < 3; ++i) {
+          CHECK_EQ(counts[1][i] + 1u, counts[0][i]);
+        }
+      }
+    }
+  }
+  // Negative 1: Hkv == L == 8 with transpose_qkv=false and NO transpose must
+  // NOT claim direct windows (keeps paste dispatch and stays bit-exact).
+  {
+    const int L = 8;
+    array q = make({1, L, Hq, D}, 2.0f);
+    array k = make({1, L, Hkv, D}, 2.0f);
+    array v = make({1, L, Hkv, D}, 1.5f);
+    array r = make({1, L, Hq, Dr}, 2.0f);
+    eval({q, k, v, r});
+    sync_stream(stream);
+    std::vector<array> res[2];
+    uint64_t dc[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      omarchy::clear_fold_plan_cache();
+      array kc = fresh(kc_init);
+      array vc = fresh(vc_init);
+      auto outs = fast::inkling_qkvr_norm(
+          q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, false, stream);
+      res[arm] = {
+          slice_update(kc, outs[1], {0, 0, 4, 0}, {1, Hkv, 4 + L, D}, stream),
+          slice_update(vc, outs[2], {0, 0, 4, 0}, {1, Hkv, 4 + L, D}, stream)};
+      kc = array(0.0f);
+      vc = array(0.0f);
+      dc[arm] = run_caches(res[arm]);
+    }
+    expect_same(res[0], res[1]);
+    CHECK_EQ(dc[0], dc[1]);
+  }
+  // Negative 2: non-unit time stride (step=2) must NOT claim direct windows.
+  {
+    const int L = 4;
+    array q = make({1, L, Hq, D}, 2.0f);
+    array k = make({1, L, Hkv, D}, 2.0f);
+    array v = make({1, L, Hkv, D}, 1.5f);
+    array r = make({1, L, Hq, Dr}, 2.0f);
+    eval({q, k, v, r});
+    sync_stream(stream);
+    std::vector<array> res[2];
+    uint64_t dc[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      omarchy::clear_fold_plan_cache();
+      array kc = fresh(kc_init);
+      array vc = fresh(vc_init);
+      auto outs = fast::inkling_qkvr_norm(
+          q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, true, stream);
+      res[arm] = {
+          slice_update(
+              kc, outs[1], {0, 0, 4, 0}, {1, Hkv, 4 + 2 * L, D}, {1, 1, 2, 1},
+              stream),
+          slice_update(
+              vc, outs[2], {0, 0, 4, 0}, {1, Hkv, 4 + 2 * L, D}, {1, 1, 2, 1},
+              stream)};
+      kc = array(0.0f);
+      vc = array(0.0f);
+      dc[arm] = run_caches(res[arm]);
+    }
+    expect_same(res[0], res[1]);
+    CHECK_EQ(dc[0], dc[1]);
+  }
+  unsetenv("MLX_OMARCHY_KV_DIRECT");
+  unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
+}
 TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
   if (!compute_available()) {
     return;

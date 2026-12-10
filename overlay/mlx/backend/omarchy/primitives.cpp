@@ -35551,26 +35551,35 @@ void dispatch_qkvr_norm(
       (params.aux_size & 3u) == 0u &&
       inkling_sg32_ok(encoder.device(), 32u) &&
       decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
-  // Producer-direct KV write (one decode token): when the planner paired k
-  // and v with a SliceUpdate pair, the sg32 kernel stores each kv head's
-  // row straight into its cache window (flags bit 2, head strides in
-  // operation and out_strides[3]) and k and v become views of the windows,
-  // so the pair's paste dispatch goes away. The 4-element window alignment
-  // keeps the kernel on its uvec2 stores.
-  auto* kv_windows = N == 1u && sg32_inputs
+  // Producer-direct KV write (1 <= N tokens): when the planner paired k and v
+  // with a SliceUpdate pair, the sg32 kernel stores token t of head h straight
+  // into its cache window at offset + h * head_stride + t * Dq (flags bit 2,
+  // head strides in operation and out_strides[3]) and k and v become strided
+  // views of the windows, so the pair's paste dispatch goes away. The 4-elem
+  // window alignment keeps the kernel on its uvec2 stores.
+  const bool kv_direct_eligible = N >= 1u &&
+      N <= omarchy::kMaxComputeGroupCountX &&
+      (conv == nullptr || N <= 16u) && sg32_inputs &&
+      (checked_item_offset(qo, qo.size(), tag, qo) & 3u) == 0u;
+  auto* kv_windows = kv_direct_eligible
       ? omarchy::claim_qkvr_kv_windows(ko, 4u, s)
       : nullptr;
   if (kv_windows != nullptr) {
-    // The kernel stores head h at w.offset + h * w.strides[1]; the head
-    // axis is -2, or -3 when transpose_qkv puts the heads ahead of the
-    // token axis. The other leading axes have size 1.
+    // The kernel stores (h, t, d) at w.offset + h * w.strides[1] + t * Dq.
+    // For transpose_qkv: shape is (..., Hkv, N, Dq) -> head=-3, time=-2.
+    // Otherwise:         shape is (..., N, Hkv, Dq) -> head=-2, time=-3.
     const int head_axis = transpose_qkv ? -3 : -2;
+    const int time_axis = transpose_qkv ? -2 : -3;
     auto window_view = [&](array& out, const omarchy::KvDirectWindow& w) {
       Strides strides(out.ndim(), static_cast<int64_t>(w.strides[0]));
       strides[static_cast<int>(out.ndim()) + head_axis] = w.strides[1];
+      if (out.ndim() >= 3) {
+        strides[static_cast<int>(out.ndim()) + time_axis] =
+            static_cast<int64_t>(Dq);
+      }
       strides.back() = 1;
       shared_buffer_slice(
-          w.node, strides, w.offset, (Hkv - 1) * w.strides[1] + Dq, out);
+          w.node, strides, w.offset, (Hkv - 1) * w.strides[1] + N * Dq, out);
     };
     window_view(ko, *(*kv_windows)[0]);
     window_view(vo, *(*kv_windows)[1]);

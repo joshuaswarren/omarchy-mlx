@@ -13,9 +13,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <typeinfo>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1948,13 +1948,98 @@ DirectPlan plan_values_window(
   return plan;
 }
 
-// Inkling QKVR head norm as the producer of both cache rows: a pair whose
-// updates re-index the K and V outputs (1 and 2) of one InklingQkvrNorm
-// or InklingQkvrConvNorm node for one decode token needs no paste
-// dispatch. This only marks the pair; the norm's eval builds the windows
-// (claim_qkvr_kv_windows), so donation is asked when the rows are
-// stored. The plan cache keeps these pairs plain and every eval marks
-// them again, which also re-reads MLX_OMARCHY_KV_DIRECT.
+// Detect transpose_qkv() on Inkling QKVR primitives (present on
+// InklingQkvrNorm, and automatically picked up on InklingQkvrConvNorm once
+// extended to multi-token transpose_qkv).
+template <typename T, typename = void>
+struct HasTransposeQkv : std::false_type {};
+
+template <typename T>
+struct HasTransposeQkv<
+    T,
+    std::void_t<decltype(std::declval<const T&>().transpose_qkv())>>
+    : std::true_type {};
+
+template <typename T>
+bool qkvr_primitive_transpose_qkv(const T& p) {
+  if constexpr (HasTransposeQkv<T>::value) {
+    return p.transpose_qkv();
+  } else {
+    return false;
+  }
+}
+
+// Composes a view chain from an Inkling QKVR output into a 4D KV-cache update
+// of shape (1, Hkv, L, Dq). Discriminates transpose_qkv (source layout
+// (1, Hkv, L, Dq)) from plain layout (1, L, Hkv, Dq) even when Hkv == L.
+bool qkvr_chain_maps_cache_window(
+    const array& source,
+    const std::vector<const array*>& chain,
+    const array& upd,
+    bool tqkv) {
+  if (upd.ndim() != 4 || upd.shape(0) != 1 || upd.shape(1) <= 0 ||
+      upd.shape(2) <= 0 || upd.shape(3) <= 0) {
+    return false;
+  }
+  auto contiguous_strides = [](const Shape& shape) {
+    Strides strides(shape.size(), 0);
+    strides.back() = 1;
+    for (int ax = static_cast<int>(shape.size()) - 2; ax >= 0; --ax) {
+      strides[ax] = strides[ax + 1] * shape[ax + 1];
+    }
+    return strides;
+  };
+  Shape map_shape(source.shape());
+  Strides map_strides = contiguous_strides(map_shape);
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    const array& view = **it;
+    if (is_op(&view, typeid(Transpose))) {
+      const auto& axes =
+          static_cast<const Transpose&>(view.primitive()).state();
+      if (axes.size() != map_shape.size()) {
+        return false;
+      }
+      Shape next_shape(map_shape.size());
+      Strides next_strides(map_shape.size());
+      for (size_t ax = 0; ax < axes.size(); ++ax) {
+        if (axes[ax] < 0 ||
+            static_cast<size_t>(axes[ax]) >= map_shape.size()) {
+          return false;
+        }
+        next_shape[ax] = map_shape[axes[ax]];
+        next_strides[ax] = map_strides[axes[ax]];
+      }
+      map_shape = std::move(next_shape);
+      map_strides = std::move(next_strides);
+    } else {
+      if (map_strides != contiguous_strides(map_shape)) {
+        return false;
+      }
+      map_shape = view.shape();
+      map_strides = contiguous_strides(map_shape);
+    }
+  }
+  if (map_shape != upd.shape() || map_strides[3] != 1) {
+    return false;
+  }
+  const int64_t hkv = upd.shape(1);
+  const int64_t seq_len = upd.shape(2);
+  const int64_t head_dim = upd.shape(3);
+  if (tqkv) {
+    return (hkv == 1 || map_strides[1] == seq_len * head_dim) &&
+        (seq_len == 1 || map_strides[2] == head_dim);
+  }
+  return (hkv == 1 || map_strides[1] == head_dim) &&
+      (seq_len == 1 || map_strides[2] == hkv * head_dim);
+}
+
+// Inkling QKVR head norm as the producer of both cache windows: a pair whose
+// updates map the K and V outputs (1 and 2) of one InklingQkvrNorm or
+// InklingQkvrConvNorm node (1 <= L tokens) straight into contiguous per-head
+// cache rows needs no paste dispatch. This only marks the pair; the norm's
+// eval builds the windows (claim_qkvr_kv_windows), so donation is asked when
+// the rows are stored. The plan cache keeps these pairs plain and every eval
+// marks them again, which also re-reads MLX_OMARCHY_KV_DIRECT.
 void plan_qkvr_kv_pairs(EagerFusionState& state) {
   if (!kv_direct_enabled()) {
     return;
@@ -1970,15 +2055,23 @@ void plan_qkvr_kv_pairs(EagerFusionState& state) {
       std::vector<const array*> chain;
       const array* source = view_chain_source(&upd, chain);
       // A cache grown in this eval (a concatenate on the tape) is not
-      // ready when the norm runs, so that token keeps the paste dispatch.
-      if ((is_op(source, typeid(fast::InklingQkvrNorm)) ||
-           is_op(source, typeid(fast::InklingQkvrConvNorm))) &&
-          upd.ndim() == 4 && upd.shape(0) == 1 && upd.shape(2) == 1 &&
-          source->size() == upd.size() &&
+      // ready when the norm runs, so that step keeps the paste dispatch.
+      const bool is_norm = is_op(source, typeid(fast::InklingQkvrNorm));
+      const bool is_conv =
+          !is_norm && is_op(source, typeid(fast::InklingQkvrConvNorm));
+      if ((is_norm || is_conv) && upd.ndim() == 4 && upd.shape(0) == 1 &&
+          upd.shape(2) >= 1 && source->size() == upd.size() &&
           pair.nodes[side].inputs()[0].status() !=
-              array::Status::unscheduled &&
-          chain_maps_head_rows(*source, chain, upd)) {
-        sources[side] = source;
+              array::Status::unscheduled) {
+        const bool tqkv = is_norm
+            ? qkvr_primitive_transpose_qkv(
+                  static_cast<const fast::InklingQkvrNorm&>(source->primitive()))
+            : qkvr_primitive_transpose_qkv(
+                  static_cast<const fast::InklingQkvrConvNorm&>(
+                      source->primitive()));
+        if (qkvr_chain_maps_cache_window(*source, chain, upd, tqkv)) {
+          sources[side] = source;
+        }
       }
     }
     if (sources[0] == nullptr || sources[1] == nullptr ||
@@ -1995,7 +2088,6 @@ void plan_qkvr_kv_pairs(EagerFusionState& state) {
     state.qkvr_redirect_roles.put_if_absent(sources[keys]->id(), index);
   }
 }
-
 // The device that executes a tape node: its primitive's stream decides,
 // not the default device index. Nodes on a CPU stream have none, and no
 // fused route plans them.
@@ -12203,7 +12295,22 @@ std::array<std::optional<KvDirectWindow>, 2>* claim_qkvr_kv_windows(
     const array& upd = member.inputs()[1];
     auto geometry = direct_window_geometry(member);
     if (!geometry || member.data_shared_ptr() != nullptr ||
-        base.data_shared_ptr() == nullptr || !input_ready(base, stream)) {
+        base.data_shared_ptr() == nullptr || !input_ready(base, stream) ||
+        upd.ndim() != 4 || upd.shape(0) != 1 || upd.shape(1) <= 0 ||
+        upd.shape(2) <= 0 || upd.shape(3) <= 0) {
+      return unplan();
+    }
+    // Multi-token writes step t * Dq inside each head's cache row, so the
+    // time axis must be contiguous (stride == Dq) and non-overlapping across
+    // heads.
+    if (upd.shape(2) > 1 &&
+        geometry->strides[2] != static_cast<uint32_t>(upd.shape(3))) {
+      return unplan();
+    }
+    if (upd.shape(1) > 1 &&
+        static_cast<uint64_t>(geometry->strides[1]) <
+            static_cast<uint64_t>(upd.shape(2)) *
+                static_cast<uint64_t>(upd.shape(3))) {
       return unplan();
     }
     // Ask donation before the window copies the base handle.
@@ -12212,6 +12319,7 @@ std::array<std::optional<KvDirectWindow>, 2>* claim_qkvr_kv_windows(
         (in_place ? base.offset() / base.itemsize() : 0) + geometry->offset;
     const uint64_t span =
         static_cast<uint64_t>(upd.shape(1) - 1) * geometry->strides[1] +
+        static_cast<uint64_t>(upd.shape(2) - 1) * geometry->strides[2] +
         static_cast<uint64_t>(upd.shape(3));
     if (offset % align != 0 || geometry->strides[1] % align != 0 ||
         !compute_index_span_fits(offset, span)) {
