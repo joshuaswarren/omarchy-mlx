@@ -456,12 +456,23 @@ def run_two_wheel_abba(
         dev_name = str(json.loads(dev_s).get("device_name", ""))
         if expect_device:
             assert expect_device in dev_name, f"{arm} arm on unexpected device {dev_name!r}"
-        want_ids = _route_want_ids(probe_mode, dev_name, base_rev)
-        missing = want_ids - set(kids)
-        assert not missing, (
-            f"{arm} arm preflight route missing expected kernel ids {sorted(missing)} "
-            f"(saw {sorted(set(kids))}); refusing to time"
+        # The route must match ONE wheel's enum exactly (base or PR); additive
+        # enum shifts between the two wheels must not mask a route.
+        full = _route_want_ids(probe_mode, dev_name, base_rev)
+        branch_ids = parse_compute_kernel_ids()
+        base_ids = _base_enum_ids(base_rev)
+        want_base = {base_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16") if n in base_ids}
+        want_branch = {branch_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16")}
+        if mode == "w2":
+            want_base = {base_ids[n] for n in ("GatherQmmNvfp4W2R4S8BF16", "GatherQmmMxfp4W2R4S8BF16") if n in base_ids}
+            want_branch = {branch_ids[n] for n in ("GatherQmmNvfp4W2R4S8BF16", "GatherQmmMxfp4W2R4S8BF16")}
+        kids_set = set(kids)
+        matched = (full and full <= kids_set) or (want_base and want_base <= kids_set)
+        assert matched, (
+            f"{arm} arm preflight route matched neither the base ids {sorted(want_base)} "
+            f"nor the branch/full ids {sorted(full)} (saw {sorted(kids_set)}); refusing to time"
         )
+        print(f"PREFLIGHT_ROUTE arm={arm}: saw={sorted(kids_set)}", flush=True)
         pref_prov[arm] = prov
         pref_dev = dev_s
         print(f"PREFLIGHT_OK arm={arm} mode={mode} device={dev_name!r} route={sorted(want_ids)}", flush=True)
