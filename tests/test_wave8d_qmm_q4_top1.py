@@ -463,6 +463,45 @@ print("JSON:" + json.dumps({
         raise AssertionError(f"float64 ref mismatch: gpu={d['tok']} != ref={ref_tok}")
     print(f"PASS float64 NumPy reference token match (tok={d['tok']})")
 
+    # 2x4 geometry with R2S32 and R2S16 off picks an 8-column head GEMV, so
+    # N = 600000 would need 75000 workgroups along X. The call must keep the
+    # fused route; the answer is row 599000, past the 524280 rows that 65535
+    # such workgroups cover.
+    grid_script = r"""
+import json, numpy as np, mlx.core as mx
+N, K = 600000, 64
+rng = np.random.default_rng(2083)
+wq_np = rng.integers(0, 2**32, size=(N, K // 8), dtype=np.uint32)
+sc_np = rng.uniform(0.01, 0.05, size=(N, 1)).astype(np.float32)
+bi_np = rng.uniform(-0.15, 0.15, size=(N, 1)).astype(np.float32)
+wq_np[599000, :] = 0xFFFFFFFF
+sc_np[599000, 0] = 1.0
+bi_np[599000, 0] = 0.0
+x = mx.ones((1, K), dtype=mx.bfloat16)
+wq = mx.array(wq_np)
+sc = mx.array(sc_np).astype(mx.bfloat16)
+bi = mx.array(bi_np).astype(mx.bfloat16)
+mx.eval(wq, sc, bi, x)
+out = {}
+for softcap in (0.0, 30.0):
+    tok = mx.fast.qmm_q4_top1(x, wq, sc, bi, group_size=64, bits=4, unpadded_n=0, softcap=softcap)
+    mx.eval(tok)
+    out[str(softcap)] = int(tok[0])
+print("JSON:" + json.dumps(out))
+"""
+    g = _run_gpu_child(
+        {
+            "MLX_OMARCHY_Q4_TOP1_GEMV": "1",
+            "MLX_OMARCHY_QMM_GEOM": "2x4",
+            "MLX_OMARCHY_LM_R2S32": "0",
+            "MLX_OMARCHY_LM_R2S16": "0",
+        },
+        grid_script,
+    )
+    if g != {"0.0": 599000, "30.0": 599000}:
+        raise AssertionError(f"GEMV grid past the X limit: tokens {g} != 599000")
+    print(f"PASS GEMV grid past the X limit keeps the fused route: {g}")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
