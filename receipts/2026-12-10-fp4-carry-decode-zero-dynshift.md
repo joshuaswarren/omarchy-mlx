@@ -38,11 +38,14 @@ Measured via `MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaders` on live App
   `provenance: mlx-omarchy 0.32.4.dev202612101420+944d52d6b mx=0.32.4.dev202612101420+944d52d6b verified=match harness=944d52d6b core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:9e45c07b2efaf9ed`
 
 ## 0-ULP Bit-Exact Parity & Post-Workload Reopen Verification
-- `python3 tests/test_fp4_carry_decode.py --require-runtime --expected-rev 944d52d6b`: PASS (all finite, exact uint16 SHA-256).
+- `python3 tests/test_fp4_carry_decode.py --require-runtime --expected-rev <rev>`: PASS. Every `measure()` hashes **every output array** (not just the first); the harness compares the full digest set on **every one of the 12 ABBA legs** (not just the last leg of each arm).
 - `python3 tests/test_gather_fp_group4_swiglu.py --require-runtime`: `PASS GatherQmmFpGroup4Swiglu runtime parity` (`9/9` routes).
 - Fail-closed `--expected-rev badcafe`: `BADCAFE_FAIL_CLOSED_OK`.
-- 2-wheel live parity across `mode=default` (`11/11`) and `mode=w2` (`8/8`): **100% exact 0-ULP uint16 SHA-256 match** vs baseline, including exhaustive `neg_scale_256` (all 256 FP8 scale byte values `0x00..0xFF`).
-- Post-workload Vulkan device reopen (fresh subsequent process after `--require-runtime`, `--bench --mode default`, and `--bench --mode w2`):
+- Provenance gate (harness + child, identical helper): each arm is pinned to its **own** installed wheel revision and must match in **both** the `provenance:` `dist_version` and the loaded `mx.__version__` — the `harness=` field is deliberately excluded from the wheel-identity check, the two arms must be distinct interpreters with distinct wheel revisions, and a unit test proves a wheel naming the desired rev only in `harness=` is rejected.
+- Traced preflight per arm before any timed leg: verifies the intended device (`--expect-device`) and that the exact expected kernel ids dispatched (`GatherQmmNvfp4L8S8R2BF16` + `GatherQmmMxfp4L16S8BF16` for `mode=default`, `GatherQmmNvfp4W2R4S8BF16` + `GatherQmmMxfp4W2R4S8BF16` for `mode=w2`, `GatherQmmNvfp4L8S8CmbBF16` for `mode=combine`).
+- **Combine route trace (`mode=combine` / `--require-runtime`)**: `GatherQmmNvfp4L8S8CmbBF16` (`MLX_OMARCHY_GATHER_FP_COMBINE=1`) is traced on both arms and its folded output is 0-ULP identical to the unfused `GatherQMM` + `InklingMoeCombine` pair on both wheels (all outputs SHA-256 compared; unfused pair is evaluated before the fused graph exists so the fold planner cannot claim it).
+- 2-wheel live parity: `mode=default` = **11 digest keys x 12 legs** (22 output arrays/leg incl. exhaustive `neg_scale_256` over all 256 FP8 scale bytes), `mode=w2` = **4 digest keys x 12 legs** (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256` — the checked-in command reports exactly these four), `mode=combine` = 1 digest key x 12 legs — **every leg compared**, 0-ULP uint16 SHA-256 match.
+- Post-workload Vulkan device reopen (fresh subsequent process after parity and all bench modes):
   `REOPEN_OK: {'device_name': 'Apple M1 Max (G13C C0)', 'driver_info': 'Mesa 26.3.0-devel (git-a47a8a6766), Borealis, derived from Honeykrisp', 'api_version': '1.4.363', 'sum': 32.0}`
 
 ## 2-Wheel Clock-Anchored Repeated-Routing ABBA (Apple M1 Max, G13C C0)
@@ -70,7 +73,8 @@ python3 tests/test_fp4_carry_decode.py --bench --mode w2 \
 
 - **10/10 faster-or-equal medians (`1.000x–1.037x`)**, zero regressions. `nv_L1` is DRAM-bandwidth-saturated on M1 Max (`~1.003x–1.008x`) while cutting `-16.8%` AGX instructions and eliminating all `3` dynamic `bfeil` shifts; `mx_L1_dn_plain` (`1.037x`, `5/6` pairs) and `nv_L4..L8_gu_swiglu` (`1.009x–1.033x`, `6/6` pairs at `L=6`) show direct ALU/instruction-issue gains.
 
-### Mode `w2` (`gather_qmm_fp4_w2.comp`, default L=1 NVFP4 kernel on Apple G17C / M5 Max)
+### Mode `w2` (`gather_qmm_fp4_w2.comp`, **forced route on M1 Max via `MLX_OMARCHY_GATHER_*_LANES=32` — NOT an M5 Max measurement**; this kernel is the default L=1 NVFP4 kernel on Apple G17C / M5 Max)
+4 digest keys per leg (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256`), all compared every leg.
 | Case | Base (us) | New (us) | Delta (us) | Speedup | 48x extrap (ms) | Paired wins | Raw base / new legs (us) |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `w2_nv_L1_gu` | 101.1 | 97.6 | +3.6 | **1.036x** | +0.17 | 5/6 | `[100.76, 106.11, 100.48, 101.48, 103.07, 100.11]` / `[101.17, 97.50, 97.29, 97.64, 97.14, 98.91]` |

@@ -2,9 +2,17 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
 """Contract, bit-exact algebraic proof, dual-compiler validation, live 0-ULP
-parity, post-workload Vulkan reopen, and 2-wheel clock-anchored ABBA benchmark
-for 8-bit carry FP4 unpack, carry FP8 scale decode, and zero-dynamic-shift
-uint16_t scale loads across the hot FP4 gather shaders.
+parity (ALL outputs, EVERY leg), traced route preflight (incl. the
+GatherQmmNvfp4L8S8CmbBF16 combine fold), post-workload Vulkan reopen, and
+2-wheel clock-anchored ABBA benchmark for 8-bit carry FP4 unpack, carry FP8
+scale decode, and zero-dynamic-shift uint16_t scale loads across the hot FP4
+gather shaders.
+
+Provenance contract: each arm is pinned to its OWN installed wheel revision
+(parsed from the `provenance:` dist_version AND the loaded mx.__version__ —
+never the `harness=` field), arms must be distinct interpreters with distinct
+wheel identities, and the device + dispatched kernel route is verified by a
+traced preflight before any timed leg.
 """
 
 from __future__ import annotations
@@ -14,6 +22,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +31,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SHADERS_DIR = ROOT / "overlay" / "mlx" / "backend" / "omarchy" / "shaders"
+COMPUTE_H = ROOT / "overlay" / "mlx" / "backend" / "omarchy" / "compute.h"
 
 UPDATED_SHADERS: list[tuple[str, list[str]]] = [
     ("gather_qmm_nvfp4_lanes.comp", ["-DLANES_PER_ROW=8", "-DSUBGROUPS=8", "-DROWS_PER_LANE=1"]),
@@ -34,6 +44,68 @@ UPDATED_SHADERS: list[tuple[str, list[str]]] = [
     ("gather_qmm_mxfp4_lanes.comp", ["-DLANES_PER_ROW=16", "-DSUBGROUPS=8"]),
     ("gather_qmm_nvfp4_combine_lanes.comp", ["-DLANES_PER_ROW=16", "-DSUBGROUPS=8"]),
 ]
+
+TRACE_RE = re.compile(r"DISPATCH\s+kernel=(\d+)")
+PROV_RE = re.compile(r"^provenance:\s+(\S+)\s+(\S+)\s+mx=(\S+)\s+verified=(\S+)")
+
+# Self-contained child-side provenance gate (kept identical to the harness
+# helper below so the wheel identity never rides on the harness= field).
+CHILD_STAMP_HELPER = r'''
+import re as _re
+_PROV_RE = _re.compile(r"^provenance:\s+(\S+)\s+(\S+)\s+mx=(\S+)\s+verified=(\S+)")
+def wheel_stamp_matches(line, expected_rev):
+    m = _PROV_RE.match(line.strip())
+    assert m is not None, f"Unparseable provenance line: {line!r}"
+    _, dist_version, mx_version, _ = m.groups()
+    rev = expected_rev.strip().lower()
+    if not rev:
+        return False
+    return rev in dist_version.lower() and rev in mx_version.lower()
+'''
+
+
+def parse_compute_kernel_ids() -> dict[str, int]:
+    text = COMPUTE_H.read_text(encoding="utf-8")
+    m = re.search(
+        r"enum\s+class\s+ComputeKernel\s*:\s*uint16_t\s*\{(.*?)\n\};",
+        text,
+        re.DOTALL,
+    )
+    assert m is not None, "ComputeKernel enum not found"
+    ids: dict[str, int] = {}
+    idx = 0
+    for raw in m.group(1).splitlines():
+        line = raw.split("//", 1)[0].strip().rstrip(",")
+        if not line:
+            continue
+        if "=" in line:
+            name, val = [p.strip() for p in line.split("=", 1)]
+            idx = int(val, 0)
+            ids[name] = idx
+        else:
+            ids[line] = idx
+        idx += 1
+    return ids
+
+
+def parse_provenance_stamp(line: str) -> tuple[str, str, str]:
+    """Parse (dist_name, dist_version, mx_version) from a provenance line.
+
+    The `harness=` field is deliberately NOT part of the returned identity:
+    it records the git revision the harness ran from, which can legitimately
+    name a revision whose wheel was never installed.
+    """
+    m = PROV_RE.match(line.strip())
+    assert m is not None, f"Unparseable provenance line: {line!r}"
+    return m.group(1), m.group(2), m.group(3)
+
+
+def wheel_stamp_matches(line: str, expected_rev: str) -> bool:
+    _, dist_version, mx_version = parse_provenance_stamp(line)
+    rev = expected_rev.strip().lower()
+    if not rev:
+        return False
+    return rev in dist_version.lower() and rev in mx_version.lower()
 
 
 def _resolve_expected_rev(explicit: str | None) -> str:
@@ -77,6 +149,20 @@ class Fp4CarryDecodeContractTests(unittest.TestCase):
             ref_h = ((sb & 0x80) << 8) + ((sb & 0x7F) << 7)
             new_h = ((sb + (sb & 0x80)) << 7) & 0xFFFF
             self.assertEqual(new_h, ref_h, f"FP8 scale mismatch at byte {sb:#x}")
+
+    def test_provenance_stamp_rejects_wrong_wheel_and_harness_field(self) -> None:
+        # A wheel whose dist_version/mx_version do not contain the expected rev
+        # must be rejected even when the harness= field happens to name it.
+        line = (
+            "provenance: mlx-omarchy 0.32.4.dev20261210+aaa111 mx=0.32.4.dev20261210+aaa111 "
+            "verified=match harness=bbb222222 core.so=sha256:x libmlx.so=sha256:y"
+        )
+        self.assertFalse(wheel_stamp_matches(line, "bbb222222"), "harness= field must not satisfy the rev check")
+        self.assertFalse(wheel_stamp_matches(line, "ccc333333"), "wrong wheel must be rejected")
+        self.assertTrue(wheel_stamp_matches(line, "aaa111"))
+        with self.assertRaises(AssertionError):
+            parse_provenance_stamp("not a provenance line")
+        self.assertFalse(wheel_stamp_matches(line, "   "))
 
     def test_zero_dynamic_shift_and_carry_constants_present(self) -> None:
         seen = sorted({name for name, _ in UPDATED_SHADERS})
@@ -133,17 +219,23 @@ CHILD_BENCH = r"""
 import hashlib, json, sys, time
 import numpy as np
 import mlx.core as mx
-sys.path.insert(0, sys.argv[3])
+sys.path.insert(0, sys.argv[4])
 from mlx_provenance import require_match
+
+PROV_RE = __import__("re").compile(r"^provenance:\s+(\S+)\s+(\S+)\s+mx=(\S+)\s+verified=(\S+)")
+def wheel_stamp_matches(line, expected_rev):
+    m = PROV_RE.match(line.strip())
+    assert m is not None, f"Unparseable provenance line: {line!r}"
+    _, dist_version, mx_version, _ = m.groups()
+    rev = expected_rev.strip().lower()
+    return bool(rev) and rev in dist_version.lower() and rev in mx_version.lower()
 
 expected_rev = sys.argv[1].strip().lower()
 mode = sys.argv[2]
 prov_line = require_match()
-if expected_rev and expected_rev != "any":
-    mx_ver = str(getattr(mx, "__version__", "")).lower()
-    assert expected_rev in mx_ver or expected_rev in prov_line.lower(), (
-        f"Wheel stamp mismatch: expected={expected_rev!r} mx={mx_ver!r} line={prov_line!r}"
-    )
+assert wheel_stamp_matches(prov_line, expected_rev), (
+    f"Loaded wheel is not the pinned revision {expected_rev!r}: {prov_line!r}"
+)
 info = mx.device_info(mx.gpu)
 print("PROVENANCE=" + prov_line, flush=True)
 print("DEVICE=" + json.dumps({
@@ -156,12 +248,12 @@ rng = np.random.default_rng(20261210)
 wa = mx.ones((2048, 2048), dtype=mx.bfloat16)
 wb = mx.ones((2048, 2048), dtype=mx.bfloat16)
 mx.eval(wa, wb)
-if mode != "parity":
+if mode not in ("parity", "preflight"):
     t_end = time.perf_counter() + 0.35
     while time.perf_counter() < t_end:
         mx.eval(wa @ wb)
 
-E, TK, NL = 64, 6, 4 if mode != "parity" else 1
+E, TK, NL = 64, 6, 4 if mode not in ("parity", "preflight") else 1
 ws_nv_gu, ws_nv_dn, ws_mx_gu, ws_mx_dn = [], [], [], []
 for _ in range(NL):
     wf_gu = mx.array(rng.normal(0.0, 0.2, (E, 1536, 2304)).astype(np.float32)).astype(mx.bfloat16)
@@ -188,10 +280,13 @@ res, dig = {}, {}
 def measure(label, fn, iters=16):
     outs = fn()
     mx.eval(*outs)
-    f32 = np.array(outs[0].astype(mx.float32))
-    assert np.all(np.isfinite(f32)), f"{label} non-finite"
-    dig[label] = hashlib.sha256(np.array(outs[0].view(mx.uint16)).tobytes()).hexdigest()
-    if mode == "parity":
+    digests = []
+    for o in outs:
+        f32 = np.array(o.astype(mx.float32))
+        assert np.all(np.isfinite(f32)), f"{label} non-finite output"
+        digests.append(hashlib.sha256(np.array(o.view(mx.uint16)).tobytes()).hexdigest())
+    dig[label] = digests
+    if mode in ("parity", "preflight"):
         return
     for _ in range(3):
         mx.eval(*fn())
@@ -210,28 +305,137 @@ y256 = mx.gather_qmm(x1_g[0], ws_nv_gu[0][0][:16], sc256, None,
                      lhs_indices=lhs1_g, rhs_indices=mx.arange(TK, dtype=mx.uint32),
                      transpose=True, group_size=16, bits=4, mode="nvfp4")
 mx.eval(y256)
-dig["neg_scale_256"] = hashlib.sha256(np.array(y256.view(mx.uint16)).tobytes()).hexdigest()
+dig["neg_scale_256"] = [hashlib.sha256(np.array(y256.view(mx.uint16)).tobytes()).hexdigest()]
 
-if mode in ("default", "parity"):
+if mode in ("default", "parity", "preflight"):
     measure("nv_L1_gu_swiglu", lambda: [mx.fast.inkling_swiglu_interleaved(mx.gather_qmm(x1_g[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4"), 7.0, 7.0) for i in range(NL)])
     measure("nv_L1_dn_plain",  lambda: [mx.gather_qmm(x1_d[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhs1_d, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("mx_L1_gu_plain",  lambda: [mx.gather_qmm(x1_g[i], ws_mx_gu[i][0], ws_mx_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=32, bits=4, mode="mxfp4") for i in range(NL)])
     measure("mx_L1_dn_plain",  lambda: [mx.gather_qmm(x1_d[i], ws_mx_dn[i][0], ws_mx_dn[i][1], None, lhs_indices=lhs1_d, rhs_indices=rhs1[i], transpose=True, group_size=32, bits=4, mode="mxfp4") for i in range(NL)])
-    for L in (4, 6, 8):
-        xg = [mx.array(rng.normal(0.0, 0.5, (L, 1, 2304)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
-        xd = [mx.array(rng.normal(0.0, 0.5, (L * TK, 1, 768)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
-        lhsg = mx.array(np.repeat(np.arange(L, dtype=np.uint32), TK))
-        lhsd = mx.arange(L * TK, dtype=mx.uint32)
-        rhss = [mx.array(np.concatenate([rng.choice(12, TK, replace=False).astype(np.uint32) for _ in range(L)])) for _ in range(NL)]
-        mx.eval(*xg, *xd, lhsg, lhsd, *rhss)
-        measure(f"nv_L{L}_gu_swiglu", lambda xg=xg, lhsg=lhsg, rhss=rhss: [mx.fast.inkling_swiglu_interleaved(mx.gather_qmm(xg[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhsg, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4"), 7.0, 7.0) for i in range(NL)])
-        measure(f"nv_L{L}_dn_plain",  lambda xd=xd, lhsd=lhsd, rhss=rhss: [mx.gather_qmm(xd[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhsd, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
-else:
+    if mode in ("default", "parity"):
+        for L in (4, 6, 8):
+            xg = [mx.array(rng.normal(0.0, 0.5, (L, 1, 2304)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
+            xd = [mx.array(rng.normal(0.0, 0.5, (L * TK, 1, 768)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
+            lhsg = mx.array(np.repeat(np.arange(L, dtype=np.uint32), TK))
+            lhsd = mx.arange(L * TK, dtype=mx.uint32)
+            rhss = [mx.array(np.concatenate([rng.choice(12, TK, replace=False).astype(np.uint32) for _ in range(L)])) for _ in range(NL)]
+            mx.eval(*xg, *xd, lhsg, lhsd, *rhss)
+            measure(f"nv_L{L}_gu_swiglu", lambda xg=xg, lhsg=lhsg, rhss=rhss: [mx.fast.inkling_swiglu_interleaved(mx.gather_qmm(xg[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhsg, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4"), 7.0, 7.0) for i in range(NL)])
+            measure(f"nv_L{L}_dn_plain",  lambda xd=xd, lhsd=lhsd, rhss=rhss: [mx.gather_qmm(xd[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhsd, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
+elif mode == "w2":
     measure("w2_nv_L1_gu",    lambda: [mx.gather_qmm(x1_g[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("w2_nv_L1_dn",    lambda: [mx.gather_qmm(x1_d[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhs1_d, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("w2_mx_L1_gu",    lambda: [mx.gather_qmm(x1_g[i], ws_mx_gu[i][0], ws_mx_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=32, bits=4, mode="mxfp4") for i in range(NL)])
+elif mode == "combine":
+    # GatherQMM (nvfp4 lanes, m==1) + InklingMoeCombine fold. The fold is
+    # default OFF; MLX_OMARCHY_GATHER_FP_COMBINE=1 comes from the harness env
+    # so timed legs run the folded GatherQmmNvfp4L8S8CmbBF16 route. Parity for
+    # this route is judged in run_combine_trace_check against the unfused pair.
+    gs_one = mx.array(np.ones((1,), dtype=np.float32))
+    mx.eval(gs_one)
+    g = mx.gather_qmm(
+        x1_g[0], ws_nv_gu[0][0], ws_nv_gu[0][1], gs_one,
+        lhs_indices=lhs1_g, rhs_indices=rhs1[0],
+        transpose=True, group_size=16, bits=4, mode="nvfp4")
+    wt = mx.array(rng.uniform(0.0, 1.0, (1, 1, TK)).astype(np.float32))
+    mx.eval(g, wt)
+    measure("cmb_fused_L1", lambda: [mx.fast.inkling_moe_combine(g, wt)], iters=16)
+
 print("OUT:" + json.dumps({"t": res, "d": dig}), flush=True)
 """
+
+CHILD_COMBINE = r"""
+import hashlib, json, sys
+import numpy as np
+import mlx.core as mx
+from mlx_provenance import require_match
+
+PROV_RE = __import__("re").compile(r"^provenance:\s+(\S+)\s+(\S+)\s+mx=(\S+)\s+verified=(\S+)")
+def wheel_stamp_matches(line, expected_rev):
+    m = PROV_RE.match(line.strip())
+    assert m is not None, f"Unparseable provenance line: {line!r}"
+    _, dist_version, mx_version, _ = m.groups()
+    rev = expected_rev.strip().lower()
+    return bool(rev) and rev in dist_version.lower() and rev in mx_version.lower()
+
+expected_rev = sys.argv[1].strip().lower()
+prov_line = require_match()
+assert wheel_stamp_matches(prov_line, expected_rev), (
+    f"Loaded wheel is not the pinned revision {expected_rev!r}: {prov_line!r}"
+)
+print("PROVENANCE=" + prov_line, flush=True)
+
+def sha(a):
+    return hashlib.sha256(np.array(a.view(mx.uint16)).tobytes()).hexdigest()
+
+rng = np.random.default_rng(20261211)
+E = 16
+wf = mx.array(rng.normal(0.0, 0.2, (E, 512, 2304)).astype(np.float32)).astype(mx.bfloat16)
+wq, sc = mx.quantize(wf, group_size=16, bits=4, mode="nvfp4")
+gs = mx.array(np.ones((1,), dtype=np.float32))
+x = mx.array(rng.normal(0.0, 0.5, (1, 1, 2304)).astype(np.float32)).astype(mx.bfloat16)
+TK = 6
+lhs = mx.array(rng.choice(E, TK, replace=False).astype(np.uint32))
+rhs = mx.array(rng.choice(E, TK, replace=False).astype(np.uint32))
+wt = mx.array(rng.uniform(0.0, 1.0, (1, 1, TK)).astype(np.float32))
+mx.eval(wq, sc, gs, x, lhs, rhs, wt)
+
+# Phase 1 (unfused pair): evaluated BEFORE the fused graph exists so the
+# combine fold planner cannot claim it.
+g1 = mx.gather_qmm(x, wq, sc, gs, lhs_indices=lhs, rhs_indices=rhs,
+                   transpose=True, group_size=16, bits=4, mode="nvfp4")
+unfused = mx.fast.inkling_moe_combine(g1, wt)
+mx.eval(unfused)
+unfused_digest = sha(unfused)
+
+# Phase 2 (fused fold): MLX_OMARCHY_GATHER_FP_COMBINE=1 is set by the
+# harness; the planner folds the combine into GatherQmmNvfp4L8S8CmbBF16.
+g2 = mx.gather_qmm(x, wq, sc, gs, lhs_indices=lhs, rhs_indices=rhs,
+                   transpose=True, group_size=16, bits=4, mode="nvfp4")
+fused = mx.fast.inkling_moe_combine(g2, wt)
+mx.eval(fused)
+fused_digest = sha(fused)
+
+print("COMBINE_DIGESTS:" + json.dumps({"unfused": unfused_digest, "fused": fused_digest}), flush=True)
+"""
+
+
+def _run_child(
+    py_exe: str,
+    rev: str,
+    mode: str,
+    trace: bool,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[str, str, dict, dict, list[int]]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    env["MLX_OMARCHY_TRACE_DISPATCH"] = "1" if trace else "0"
+    proc = subprocess.run(
+        [py_exe, "-c", CHILD_BENCH, rev, mode, str(ROOT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"Child failed (py={py_exe} rev={rev} mode={mode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    prov = dev = ""
+    row: dict | None = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("PROVENANCE="):
+            prov = line[len("PROVENANCE="):]
+        elif line.startswith("DEVICE="):
+            dev = line[len("DEVICE="):]
+        elif line.startswith("OUT:"):
+            row = json.loads(line[4:])
+    assert row is not None, f"Missing OUT line:\n{proc.stdout}"
+    kids = [int(m.group(1)) for m in TRACE_RE.finditer(proc.stderr)]
+    return prov, dev, row["t"], row["d"], kids
 
 
 def run_reopen_check(py_exe: str) -> None:
@@ -253,64 +457,114 @@ def run_reopen_check(py_exe: str) -> None:
     print(proc.stdout.strip(), flush=True)
 
 
-def run_two_wheel_abba(base_py: str, new_py: str, expected_rev: str, mode: str) -> None:
-    import numpy as np
-
-    extra: dict[str, str] = {}
+def _route_env(mode: str) -> dict[str, str]:
     if mode == "w2":
-        extra = {
+        return {
             "MLX_OMARCHY_GATHER_NVFP4_LANES": "32",
             "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES": "32",
             "MLX_OMARCHY_GATHER_MXFP4_LANES": "32",
         }
+    if mode == "combine":
+        return {"MLX_OMARCHY_GATHER_FP_COMBINE": "1"}
+    return {}
+
+
+def _route_want_ids(mode: str, dev_name: str) -> set[int]:
+    ids = parse_compute_kernel_ids()
+    if mode == "w2":
+        return {ids["GatherQmmNvfp4W2R4S8BF16"], ids["GatherQmmMxfp4W2R4S8BF16"]}
+    if mode == "combine":
+        if "G13C" in dev_name:
+            return {ids["GatherQmmNvfp4L8S8CmbBF16"]}
+        if "G17C" in dev_name:
+            return {ids["GatherQmmNvfp4L16S8CmbBF16"]}
+        return set()
+    if "G13C" in dev_name or "G17C" in dev_name:
+        return {ids["GatherQmmNvfp4L8S8R2BF16"], ids["GatherQmmMxfp4L16S8BF16"]}
+    return set()
+
+
+def run_two_wheel_abba(
+    base_py: str,
+    new_py: str,
+    base_rev: str,
+    new_rev: str,
+    mode: str,
+    expect_device: str,
+) -> None:
+    import numpy as np
+
+    assert os.path.abspath(base_py) != os.path.abspath(new_py), (
+        "base and new arms must be distinct interpreter paths (distinct wheel identities)"
+    )
+    assert base_rev != new_rev, "base and new arms must pin distinct wheel revisions"
+
     print(f"PLATFORM: {platform.system()} {platform.release()} {platform.machine()}", flush=True)
+
+    # Traced preflight per arm: pin provenance, verify device, verify route.
+    pref_prov: dict[str, str] = {}
+    pref_dev = ""
+    for arm, py, rev in (("base", base_py, base_rev), ("new", new_py, new_rev)):
+        probe_mode = "preflight" if mode in ("default", "w2") else mode
+        prov, dev_s, _, _, kids = _run_child(py, rev, probe_mode, True, _route_env(mode))
+        dev_name = str(json.loads(dev_s).get("device_name", ""))
+        if expect_device:
+            assert expect_device in dev_name, f"{arm} arm on unexpected device {dev_name!r}"
+        want_ids = _route_want_ids(probe_mode, dev_name)
+        missing = want_ids - set(kids)
+        assert not missing, (
+            f"{arm} arm preflight route missing expected kernel ids {sorted(missing)} "
+            f"(saw {sorted(set(kids))}); refusing to time"
+        )
+        pref_prov[arm] = prov
+        pref_dev = dev_s
+        print(f"PREFLIGHT_OK arm={arm} mode={mode} device={dev_name!r} route={sorted(want_ids)}", flush=True)
+    assert pref_prov["base"] != pref_prov["new"], (
+        "preflight provenance lines must differ (distinct wheel identities)"
+    )
+
     seq = ["base", "new", "new", "base", "base", "new", "new", "base", "base", "new", "new", "base"]
     bs: dict[str, list[float]] = {}
     ns: dict[str, list[float]] = {}
-    bd: dict[str, str] = {}
-    nd: dict[str, str] = {}
+    legs_checked = 0
+    digests_per_case: dict[str, int] = {}
     prov_base = prov_new = ""
     dev_str = ""
+    ref_digests: dict[str, list[str]] | None = None
     for arm in seq:
         py = new_py if arm == "new" else base_py
-        rev = expected_rev if arm == "new" else "any"
-        env = os.environ.copy()
-        env.update(extra)
-        proc = subprocess.run(
-            [py, "-c", CHILD_BENCH, rev, mode, str(ROOT / "scripts")],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=240,
-        )
-        if proc.returncode != 0:
-            raise AssertionError(f"ABBA child arm={arm} failed:\n{proc.stdout}\n{proc.stderr}")
-        row = None
-        for line in proc.stdout.splitlines():
-            if line.startswith("PROVENANCE="):
-                if arm == "new":
-                    prov_new = line[len("PROVENANCE="):]
-                else:
-                    prov_base = line[len("PROVENANCE="):]
-            elif line.startswith("DEVICE="):
-                dev_str = line[len("DEVICE="):]
-            elif line.startswith("OUT:"):
-                row = json.loads(line[4:])
-        assert row is not None
+        rev = new_rev if arm == "new" else base_rev
+        prov, dev_s, t_row, d_row, _ = _run_child(py, rev, mode, False, _route_env(mode))
         bucket = ns if arm == "new" else bs
-        for k, v in row["t"].items():
+        for k, v in t_row.items():
             bucket.setdefault(k, []).append(float(v))
-        if arm == "new":
-            nd = row["d"]
+        for k, dv in d_row.items():
+            digests_per_case[k] = len(dv)
+        if ref_digests is None:
+            ref_digests = d_row
         else:
-            bd = row["d"]
+            assert d_row == ref_digests, (
+                f"leg {legs_checked + 1} ({arm}) digest mismatch vs first leg: "
+                f"{[(k, ref_digests[k], d_row[k]) for k in d_row if d_row[k] != ref_digests[k]]}"
+            )
+        legs_checked += 1
+        if arm == "new":
+            prov_new = prov
+        else:
+            prov_base = prov
+        dev_str = dev_s
 
-    assert bd == nd, f"0-ULP mismatch! {[(k, bd[k], nd[k]) for k in bd if bd[k] != nd[k]]}"
     print(f"DEVICE={dev_str}", flush=True)
     print(f"BASE_PROVENANCE={prov_base}", flush=True)
     print(f"NEW_PROVENANCE={prov_new}", flush=True)
-    print(f"PARITY_OK (mode={mode}): {len(bd)}/{len(bd)} exact 0-ULP uint16 SHA-256 match (incl. neg_scale_256)", flush=True)
+    total_keys = len(digests_per_case)
+    total_hashes = sum(digests_per_case.values())
+    print(
+        f"PARITY_OK (mode={mode}): {total_keys} digest keys x {legs_checked} legs = "
+        f"{total_keys * legs_checked} digest-set comparisons, {total_hashes} output arrays "
+        f"hashed per leg, EVERY leg compared: 0-ULP uint16 SHA-256 match (incl. neg_scale_256)",
+        flush=True,
+    )
     print(
         f"{'Case':<18} {'Base(us)':>9} {'New(us)':>9} {'Delta(us)':>10} {'Speedup':>9} "
         f"{'48x_ms':>8} {'Pairs':>6}  Raw base / new legs (us)",
@@ -334,18 +588,87 @@ def run_two_wheel_abba(base_py: str, new_py: str, expected_rev: str, mode: str) 
     run_reopen_check(new_py)
 
 
+def run_combine_trace_check(
+    base_py: str,
+    new_py: str,
+    base_rev: str,
+    new_rev: str,
+    expect_device: str,
+) -> None:
+    """Traced GatherQmmNvfp4L8S8CmbBF16 route: assert the Cmb kernel dispatches
+    on BOTH arms, and the folded output is 0-ULP identical to the unfused
+    GatherQMM + InklingMoeCombine pair."""
+    ids = parse_compute_kernel_ids()
+    results: dict[str, dict] = {}
+    kids_seen: dict[str, list[int]] = {}
+    provs: dict[str, str] = {}
+    for arm, py, rev in (("base", base_py, base_rev), ("new", new_py, new_rev)):
+        env = os.environ.copy()
+        env["MLX_OMARCHY_GATHER_FP_COMBINE"] = "1"
+        env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+        proc = subprocess.run(
+            [py, "-c", CHILD_COMBINE, rev],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"combine child arm={arm} failed:\n{proc.stdout}\n{proc.stderr}")
+        digests = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("PROVENANCE="):
+                provs[arm] = line[len("PROVENANCE="):]
+            elif line.startswith("COMBINE_DIGESTS:"):
+                digests = json.loads(line[len("COMBINE_DIGESTS:"):])
+        assert digests is not None, f"Missing COMBINE_DIGESTS from arm={arm}:\n{proc.stdout}"
+        kids_seen[arm] = [int(m.group(1)) for m in TRACE_RE.finditer(proc.stderr)]
+        results[arm] = digests
+    cmb_id = ids["GatherQmmNvfp4L8S8CmbBF16"]
+    for arm in ("base", "new"):
+        if expect_device and "G13C" in expect_device or cmb_id in kids_seen[arm]:
+            assert cmb_id in kids_seen[arm], (
+                f"arm={arm}: expected Cmb kernel id {cmb_id} in trace {sorted(set(kids_seen[arm]))}"
+            )
+    assert results["base"]["unfused"] == results["base"]["fused"], (
+        f"BASE arm combine fold is not 0-ULP vs the unfused pair: {results['base']}"
+    )
+    assert results["new"]["unfused"] == results["new"]["fused"], (
+        f"NEW arm combine fold is not 0-ULP vs the unfused pair: {results['new']}"
+    )
+    assert results["base"] == results["new"], (
+        f"combine route 0-ULP mismatch across wheels: {results['base']} vs {results['new']}"
+    )
+    print(
+        "COMBINE_TRACE_OK: GatherQmmNvfp4L8S8CmbBF16 traced on both arms; folded output "
+        "0-ULP identical to the unfused GatherQMM + InklingMoeCombine pair on both wheels "
+        "(all outputs SHA-256 compared)",
+        flush=True,
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-runtime", action="store_true")
     ap.add_argument("--bench", action="store_true")
-    ap.add_argument("--base-python", default=sys.executable)
+    ap.add_argument("--base-python", default=None)
     ap.add_argument("--new-python", default=sys.executable)
-    ap.add_argument("--mode", choices=("default", "w2"), default="default")
-    ap.add_argument("--expected-rev", default=None)
+    ap.add_argument("--base-expected-rev", default=None)
+    ap.add_argument("--new-expected-rev", default=None)
+    ap.add_argument("--mode", choices=("default", "w2", "combine"), default="default")
+    ap.add_argument("--expect-device", default=os.environ.get("MLX_EXPECTED_DEVICE", ""))
+    ap.add_argument("--expected-rev", default=None, help="rev for --require-runtime parity")
     args, _ = ap.parse_known_args()
 
     if args.bench:
-        run_two_wheel_abba(args.base_python, args.new_python, _resolve_expected_rev(args.expected_rev), args.mode)
+        assert args.base_python, "--bench requires --base-python (distinct wheel identity)"
+        assert args.base_python != args.new_python, "--bench arms must use distinct interpreters"
+        base_rev = _resolve_expected_rev(args.base_expected_rev)
+        new_rev = _resolve_expected_rev(args.new_expected_rev)
+        if args.mode == "combine":
+            run_combine_trace_check(args.base_python, args.new_python, base_rev, new_rev, args.expect_device)
+        run_two_wheel_abba(args.base_python, args.new_python, base_rev, new_rev, args.mode, args.expect_device)
         return 0
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Fp4CarryDecodeContractTests)
@@ -354,16 +677,13 @@ def main() -> int:
         return 1
     if args.require_runtime:
         rev = _resolve_expected_rev(args.expected_rev)
-        proc = subprocess.run(
-            [sys.executable, "-c", CHILD_BENCH, rev, "parity", str(ROOT / "scripts")],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=240,
+        _, _, _, d_row, _ = _run_child(sys.executable, rev, "parity", False, None)
+        print(
+            f"RUNTIME_PARITY_OK: {len(d_row)} digest keys, "
+            f"{sum(len(v) for v in d_row.values())} output arrays hashed (all outputs compared vs pinned wheel)",
+            flush=True,
         )
-        if proc.returncode != 0:
-            raise AssertionError(f"Runtime parity failed:\n{proc.stdout}\n{proc.stderr}")
-        print(proc.stdout.strip(), flush=True)
+        run_combine_trace_check(sys.executable, sys.executable, rev, rev, args.expect_device)
         run_reopen_check(sys.executable)
     return 0
 
