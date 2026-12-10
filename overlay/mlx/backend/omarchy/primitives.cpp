@@ -14927,9 +14927,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         if (batch == 1u && params.matrix_n >= 65536u &&
             (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u) {
           const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
+          const auto& lm_hw = encoder.device().hardware_capabilities();
           const bool sg32 =
-              encoder.device().hardware_capabilities().subgroup_size == 32u;
-          const bool lm_r2s32_admitted = sg32 &&
+              lm_hw.subgroup_size == 32u ||
+              lm_hw.subgroup_size_32_admitted_max_wg >= 512u;
+          const bool sg32_1024 =
+              lm_hw.subgroup_size == 32u ||
+              lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
+          const bool lm_r2s32_admitted = sg32_1024 &&
               omarchy::qmm_lm_wg_fits(
                   1024u, caps.max_compute_work_group_invocations,
                   caps.max_compute_work_group_size[0]);
@@ -17122,7 +17127,9 @@ bool dispatch_quantized_gemv_group(
         swiglu_cols = 32u;
       } else if (
           (sw_n % 8u) == 0u &&
-          encoder.device().hardware_capabilities().subgroup_size == 32u &&
+          (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+           encoder.device().hardware_capabilities()
+                   .subgroup_size_32_admitted_max_wg >= 608u) &&
           encoder.device().capabilities().max_compute_work_group_invocations >= 608u &&
           encoder.device().capabilities().max_compute_work_group_size[0] >= 608u &&
           omarchy::qmm_swiglu_r2s19_default_part(qmm_dev_name, sw_n)) {
@@ -17152,11 +17159,13 @@ bool dispatch_quantized_gemv_group(
       const bool rn_s32_want = (rn_s32_env != nullptr && rn_s32_env[0] != '\0')
           ? (std::strcmp(rn_s32_env, "0") != 0)
           : omarchy::qmm_resnorm_r2s32_default(qmm_dev_name, rn_width);
-      // The R2S32W2 build runs a 1024-lane workgroup, over the 512-lane
-      // bound the 32-pin admission was derived at — it stays native-32
-      // only even where a requiredSubgroupSize = 32 pin is legal.
+      // The R2S32W2 build runs a 1024-lane workgroup: admitted natively
+      // or under the requiredSubgroupSize = 32 pin where the device's
+      // 32-pin bound covers it (subgroup_size_32_admitted_max_wg).
       if (rn_s32_want &&
-          encoder.device().hardware_capabilities().subgroup_size == 32u &&
+          (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+           encoder.device().hardware_capabilities()
+                   .subgroup_size_32_admitted_max_wg >= 1024u) &&
           encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
           encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u) {
         resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2;
@@ -17210,19 +17219,25 @@ bool dispatch_quantized_gemv_group(
         multi_r2s16_active = true;
         multi_r2s16_trim3_active = members.size() <= 3u && !any_epi_or_view;
         if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
-            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+             encoder.device().hardware_capabilities()
+                     .subgroup_size_32_admitted_max_wg >= 992u) &&
             encoder.device().capabilities().max_compute_work_group_invocations >= 992u &&
             encoder.device().capabilities().max_compute_work_group_size[0] >= 992u &&
             omarchy::qmm_g14c_multi_3m_r2s31_default_part(qmm_dev_name, total_n)) {
           multi_r2s31_trim3_active = true;
         } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
-            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+             encoder.device().hardware_capabilities()
+                     .subgroup_size_32_admitted_max_wg >= 1024u) &&
             encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
             encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
             omarchy::qmm_g13c_multi_3m_r4s8_default_part(qmm_dev_name, total_n)) {
           multi_r4s8_trim3_active = true;
         } else if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
-            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+             encoder.device().hardware_capabilities()
+                     .subgroup_size_32_admitted_max_wg >= 1024u) &&
             encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
             encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u &&
             omarchy::qmm_g13c_multi_3m_r2s32_default_part(qmm_dev_name, total_n)) {
@@ -17889,7 +17904,9 @@ bool dispatch_quantized_gemv_group(
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048;
             } else if (
-                encoder.device().hardware_capabilities().subgroup_size == 32u &&
+                (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+                 encoder.device().hardware_capabilities()
+                         .subgroup_size_32_admitted_max_wg >= 992u) &&
                 rn4_caps.max_compute_work_group_invocations >= 992u &&
                 rn4_caps.max_compute_work_group_size[0] >= 992u &&
                 omarchy::qmm_g14c_resnorm_d4096_r2s31_t512_default_part(

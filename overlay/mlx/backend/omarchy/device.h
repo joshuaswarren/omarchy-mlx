@@ -1195,7 +1195,11 @@ inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
 
 // Width-aware overload: G14C pairs R2S32W2 strictly with row_length == 2048 or
 // 4096; G13C pairs R2S32W2 strictly with row_length == 4096 (64 WGs = 2.00
-// full waves on 32 cores). Pure.
+// full waves on 32 cores). RADV GFX1201 pairs it with row_length == 4096
+// under the requiredSubgroupSize=32 pin (1024 lanes <= the 32-pin bound):
+// Qwen3.8-9B-4bit decode, ResNormVec4BF16R2S32W2FastD4096 162.4 vs
+// R2S16W2FastD4096 ~204 ms per 4 legs, 0-ULP bit-identical
+// (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md). Pure.
 inline bool qmm_resnorm_r2s32_default(
     const std::string& device_name,
     uint32_t row_length) {
@@ -1206,7 +1210,8 @@ inline bool qmm_resnorm_r2s32_default(
     return row_length == 2048u || row_length == 4096u;
   }
   return qmm_resnorm_r2s32_default(device_name) ||
-      ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u);
+      ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u) ||
+      (device_name.find("RADV GFX1201") != std::string::npos && row_length == 4096u);
 }
 
 // G13C-gated D=4096 ResNormVec4 R2S32W2 fast-only mid-loop scale/bias variant
@@ -1334,6 +1339,13 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
   if (device_name.find("G14C") != std::string::npos) {
     return total_n == 6144u;
   }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    // RADV (RX 9070): measured on the Qwen3.8-9B-4bit full-attention
+    // QKV shape (8192+1024+1024): R2S32W2UpfrontFast3M 29.7 vs
+    // R2S8W2Fast3w 41.4 ms per 4 legs under the 32-pin, 0-ULP
+    // (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md).
+    return total_n == 10240u;
+  }
   return false;
 }
 
@@ -1386,8 +1398,9 @@ inline bool qmm_g13c_multi_4m_r2s15_default_part(
 // are bit-identical; end-to-end delta is within run noise on the stock
 // mlx-lm harness (GPU share ~13% of wall)
 // (receipts/2026-12-10-radv-gfx1201-swiglu-r2s16). The R2S19 sibling
-// stays off: it requires a native 32-lane subgroup and RADV runs
-// wave64. Pure.
+// stays off: probed under the 32-pin on RADV GFX1201 it ran ~30%
+// slower than R2S16 (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md).
+// Pure.
 inline bool qmm_swiglu_r2s16_default_part(
     const std::string& device_name,
     uint32_t n) {
@@ -1638,13 +1651,17 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
 // DEFER_TOKENS=0) vs the R2S8W2Fast3w default: Qwen3-4B ctx=512 +0.80%
 // (105.78 -> 106.63 tok/s, 5-pair ABBA, 10/10 leg separation) and ctx=2048
 // +0.60% (93.60 -> 94.16 tok/s), all legs greedy-identical. Default on
-// G14C and G13C; MLX_OMARCHY_MULTI_R2S16=0/1 overrides. Pure.
+// G14C and G13C; MLX_OMARCHY_MULTI_R2S16=0/1 overrides. RADV GFX1201:
+// the 512-lane R2S16W2UpfrontFast tile needs no pin and the nested
+// 3-member trim selects R2S32W2UpfrontFast3M under the 32-pin
+// (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md). Pure.
 inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
-         (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
+         (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE

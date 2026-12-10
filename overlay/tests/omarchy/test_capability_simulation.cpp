@@ -2861,8 +2861,8 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   // row_length == 4096 only, the fast-only branch via the dedicated
   // RADV predicate (qmm_g14c_fast_only stays off - its other call
   // sites are unmeasured on this part), and the D4096 spec opt-in
-  // selects ...R2S16W2FastD4096. R2S32 stays off (native sg32 only;
-  // RADV is wave64).
+  // selects ...R2S32W2FastD4096 under the requiredSubgroupSize=32 pin
+  // (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md).
   CHECK(qmm_resnorm_vec4_default(rx9070, 4096u));
   CHECK(!qmm_resnorm_vec4_default(rx9070, 2048u));
   CHECK(!qmm_resnorm_vec4_default(rx9070_no_drv, 4096u));
@@ -2885,7 +2885,25 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     CHECK(!qmm_g14c_fast_only_default_part(rx9070));
   }
   CHECK(!qmm_g14c_fast_only_default_part(rx9070));
-  CHECK(!qmm_resnorm_r2s32_default(rx9070, 4096u));
+  CHECK(qmm_resnorm_r2s32_default(rx9070, 4096u));
+  CHECK(!qmm_resnorm_r2s32_default(rx9070, 2048u));
+  CHECK(!qmm_resnorm_r2s32_default(rx9070_no_drv, 4096u));
+
+  // Sg32-pin decode picks (receipts/
+  // 2026-12-10-radv-gfx1201-sg32-pin-decode.md): the 512-lane
+  // R2S16 upfront multi tile is on (admitting the nested 3-member
+  // trim), and the trim selects R2S32W2UpfrontFast3M strictly at
+  // total_n == 10240 (the measured Qwen3.8-9B QKV shape) -
+  // R2S31/R4S8 stay opt-in (measured equal or slower). The vocab
+  // head stays on R2S4W2: R2S32W2 paired neutral under the pin.
+  CHECK(!qmm_lm_r2s32_default(rx9070));
+  CHECK(qmm_g14c_multi_r2s16_default_part(rx9070));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(rx9070_no_drv));
+  CHECK(qmm_g13c_multi_3m_r2s32_default_part(rx9070, 10240u));
+  CHECK(!qmm_g13c_multi_3m_r2s32_default_part(rx9070, 6144u));
+  CHECK(!qmm_g13c_multi_3m_r2s32_default_part(rx9070_no_drv, 10240u));
+  CHECK(!qmm_g14c_multi_3m_r2s31_default_part(rx9070, 10240u));
+  CHECK(!qmm_g13c_multi_3m_r4s8_default_part(rx9070, 10240u));
 
   // Fused online-RoPE + outgate Sg32 decode SDPA (receipts/
   // 2026-12-10-radv-gfx1201-sdpa-online-rope-outgate): the part admits
