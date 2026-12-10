@@ -258,6 +258,10 @@ class InklingMoeRouterFusedBatchContractTests(unittest.TestCase):
         self.assertEqual(parsed["128_2304_8_4"], [f4])
         self.assertEqual(parsed["128_2304_8_8"], [f8])
         self.assertEqual(parsed["split_4"], [s4, tk])
+        with self.assertRaises(RuntimeError):
+            _resolve_expected_rev("", require=True, repo_root=pathlib.Path("/nonexistent"))
+
+
 def _parse_kernel_enum_ids() -> dict[str, int]:
     """Parse ComputeKernel enum ordinals from compute.h."""
     text = COMPUTE_H.read_text(encoding="utf-8")
@@ -350,18 +354,33 @@ print("JSON:" + json.dumps(out), flush=True)
 """
 
 
-def _resolve_expected_rev(explicit: str) -> str:
+def _resolve_expected_rev(
+    explicit: str,
+    *,
+    require: bool = False,
+    repo_root: pathlib.Path = ROOT,
+) -> str:
     rev = explicit.strip() or os.environ.get("MLX_EXPECTED_REV", "").strip()
     if rev:
         return rev.lower()[:7]
-    res = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=7", "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    return res.stdout.strip().lower()[:7] if res.returncode == 0 else ""
+    resolved = ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if res.returncode == 0:
+            resolved = res.stdout.strip().lower()[:7]
+    except (OSError, subprocess.SubprocessError):
+        resolved = ""
+    if require and not resolved:
+        raise RuntimeError(
+            "Could not resolve expected git revision; pass --expected-rev or MLX_EXPECTED_REV"
+        )
+    return resolved
 
 
 def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") -> None:
@@ -381,7 +400,7 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
     s4_id = ids["InklingMoeRouterScoresBatch4Vec4Sg32F32"]
     s8_id = ids["InklingMoeRouterScoresBatch8Vec4Sg32F32"]
     topk_id = ids["InklingMoeRouterTopKSg32F32"]
-    exp_rev = _resolve_expected_rev(expected_rev)
+    exp_rev = _resolve_expected_rev(expected_rev, require=require_runtime)
 
     def _run(extra: dict[str, str]):
         env = os.environ.copy()
@@ -404,7 +423,9 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
             )
         payload = None
         for line in proc.stdout.splitlines():
-            if line.startswith("JSON:"):
+            if line.startswith("PROVENANCE="):
+                print(line, flush=True)
+            elif line.startswith("JSON:"):
                 payload = json.loads(line[5:])
         if payload is None:
             raise AssertionError(f"Missing JSON output:\n{proc.stdout}\n{proc.stderr}")
