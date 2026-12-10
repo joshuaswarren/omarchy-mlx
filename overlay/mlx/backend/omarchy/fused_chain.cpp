@@ -1171,6 +1171,17 @@ struct GatherFpCombineFold {
   std::vector<ReplayStep> extra_replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
+// InklingMoeCombine + InklingPostMlpConvRes (decode, L == 1): skips the
+// private combine node; the conv-res split kernel forms x from the combine's
+// expert rows and routing weights (one dispatch fewer per MoE layer, the
+// same bits).
+struct MoeCombineConvResFold {
+  array combine_node;
+  std::shared_ptr<Primitive> combine_prim;
+  std::vector<array> combine_inputs;
+  array conv_node;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
 // Eager full-chain GDN decode fold for unpatched models (e.g., Qwen4):
 //   Concatenate(conv_state, mixed_qkv) -> Convolution(dw, K=4) -> SiLU ->
 //   Split(q, k, v) -> normalize_qk(q, k) -> GatedDeltaUpdate(raw) ->
@@ -1354,6 +1365,9 @@ struct EagerFusionState {
   TapeIndex<size_t> gather_fp_combine_skip_roles;
   TapeIndex<size_t> gather_fp_combine_roles;
   std::vector<GatherFpCombineFold> gather_fp_combine_folds;
+  TapeIndex<size_t> moe_combine_convres_skip_roles;
+  TapeIndex<size_t> moe_combine_convres_roles;
+  std::vector<MoeCombineConvResFold> moe_combine_convres_folds;
   static constexpr uint32_t kGroupedRmsFireBit = 1u << 31u;
   static constexpr uint32_t kGroupedRmsIdxMask = (1u << 31u) - 1u;
   struct GroupedRmsNormFold {
@@ -1421,6 +1435,8 @@ struct EagerFusionState {
     gather_fp_swiglu_roles.prepare(tape_size);
     gather_fp_combine_skip_roles.prepare(tape_size);
     gather_fp_combine_roles.prepare(tape_size);
+    moe_combine_convres_skip_roles.prepare(tape_size);
+    moe_combine_convres_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
     norm_gated_skip_roles.prepare(tape_size);
     norm_gated_roles.prepare(tape_size);
@@ -1453,6 +1469,7 @@ struct EagerFusionState {
     router_bf16w_folds.clear();
     gather_fp_swiglu_folds.clear();
     gather_fp_combine_folds.clear();
+    moe_combine_convres_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
     gather_wsum_folds.clear();
@@ -2622,6 +2639,10 @@ struct GatherFpCombineTmpl {
   // Private view nodes between gather and combine, producer order.
   std::vector<uint32_t> view_indices;
 };
+struct MoeCombineConvResTmpl {
+  uint32_t combine_idx{0};
+  uint32_t conv_idx{0};
+};
 struct GdnEagerConvTmpl {
   uint32_t y_out_idx{0};
   uint32_t gdn_idx{0};
@@ -2715,6 +2736,7 @@ struct FoldPlanTemplate {
   std::vector<Bf16RouterMatmulTmpl> router_bf16w_folds;
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
   std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
+  std::vector<MoeCombineConvResTmpl> moe_combine_convres_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
   std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
@@ -3657,6 +3679,18 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
     tmpl.gather_fp_combine_folds.push_back(
         GatherFpCombineTmpl{*g_idx, *c_idx, std::move(view_indices)});
+  }
+  // 18. InklingMoeCombine + InklingPostMlpConvRes folds.
+  tmpl.moe_combine_convres_folds.reserve(
+      state.moe_combine_convres_folds.size());
+  for (const auto& f : state.moe_combine_convres_folds) {
+    auto c_idx = find_tape_pos(f.combine_node.id(), id_map);
+    auto v_idx = find_tape_pos(f.conv_node.id(), id_map);
+    if (!c_idx || !v_idx) {
+      return std::nullopt;
+    }
+    tmpl.moe_combine_convres_folds.push_back(
+        MoeCombineConvResTmpl{*c_idx, *v_idx});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -4695,6 +4729,38 @@ bool instantiate_fold_plan(
         combine_node.inputs()[1],
         std::move(extra_replay),
         GatherFpCombineFold::State::pending});
+  }
+  // 18. InklingMoeCombine + InklingPostMlpConvRes folds.
+  state.moe_combine_convres_folds.reserve(
+      tmpl.moe_combine_convres_folds.size());
+  for (size_t fi = 0; fi < tmpl.moe_combine_convres_folds.size(); ++fi) {
+    const auto& ft = tmpl.moe_combine_convres_folds[fi];
+    const array& combine_node = tape[ft.combine_idx];
+    const array& conv_node = tape[ft.conv_idx];
+    // Every conv-res output holds the conv-res inputs, so the combine has
+    // one reader edge per output.
+    if (!is_op(&combine_node, typeid(fast::InklingMoeCombine)) ||
+        combine_node.inputs().size() != 2 ||
+        !is_op(&conv_node, typeid(fast::InklingPostMlpConvRes)) ||
+        conv_node.inputs().size() != 4 ||
+        conv_node.inputs()[1].id() != combine_node.id() ||
+        !rope_norm_fold_node_private(
+            combine_node, conv_node.siblings().size() + 1)) {
+      return false;
+    }
+    state.moe_combine_convres_skip_roles.put_if_absent(combine_node.id(), fi);
+    // A settle can reach any conv-res output first, so each one carries
+    // the role.
+    state.moe_combine_convres_roles.put_if_absent(conv_node.id(), fi);
+    for (const auto& sib : conv_node.siblings()) {
+      state.moe_combine_convres_roles.put_if_absent(sib.id(), fi);
+    }
+    state.moe_combine_convres_folds.push_back(MoeCombineConvResFold{
+        combine_node,
+        combine_node.primitive_ptr(),
+        combine_node.inputs(),
+        conv_node,
+        MoeCombineConvResFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
   state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
@@ -10936,6 +11002,46 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // InklingMoeCombine + InklingPostMlpConvRes (decode, L == 1): skips the
+  // private combine node that feeds the conv-res x input; the conv-res split
+  // kernel forms x per channel from the combine's expert rows and routing
+  // weights. Off the split route the dispatch refuses and the combine
+  // replays.
+  for (const auto& conv_node : tape) {
+    if (!is_op(&conv_node, typeid(fast::InklingPostMlpConvRes)) ||
+        claimed.count(conv_node.id()) || conv_node.inputs().size() != 4) {
+      continue;
+    }
+    const array& x = conv_node.inputs()[1];
+    const array* combine = lookup(x);
+    // Every conv-res output holds the conv-res inputs, so the combine has
+    // one reader edge per output.
+    if (combine == nullptr || x.ndim() != 3 || x.shape(1) != 1 ||
+        !is_op(combine, typeid(fast::InklingMoeCombine)) ||
+        claimed.count(combine->id()) || combine->inputs().size() != 2 ||
+        combine->primitive().stream() != conv_node.primitive().stream() ||
+        uses[combine->id()] != 1 ||
+        !rope_norm_fold_node_private(
+            *combine, conv_node.siblings().size() + 1)) {
+      continue;
+    }
+    const size_t fi = state->moe_combine_convres_folds.size();
+    state->moe_combine_convres_skip_roles.put_if_absent(combine->id(), fi);
+    // A settle can reach any conv-res output first, so each one carries
+    // the role.
+    state->moe_combine_convres_roles.put_if_absent(conv_node.id(), fi);
+    for (const auto& sib : conv_node.siblings()) {
+      state->moe_combine_convres_roles.put_if_absent(sib.id(), fi);
+    }
+    claimed.put_if_absent(combine->id(), 1);
+    claimed.put_if_absent(conv_node.id(), 1);
+    state->moe_combine_convres_folds.push_back(MoeCombineConvResFold{
+        *combine,
+        combine->primitive_ptr(),
+        combine->inputs(),
+        conv_node,
+        MoeCombineConvResFold::State::pending});
+  }
   // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
   //   r1  = [Reshape](x)                         (..., G, D)
   //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
@@ -13137,6 +13243,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_combine_skip_roles, id) ||
+        in_idx(es.moe_combine_convres_skip_roles, id) ||
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
@@ -13157,6 +13264,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
         in_idx(es.gather_fp_swiglu_roles, id) ||
         in_idx(es.gather_fp_combine_roles, id) ||
+        in_idx(es.moe_combine_convres_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
         in_map(es.sdpa_outgate_plans, id) ||
         in_map(es.sdpa_online_rope_roles, id) ||
@@ -13896,6 +14004,53 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       encoder.add_temporary(step.node);
     }
     fold.extra_replay.clear();
+    return false;
+  }
+  if (auto skip = eager_state->moe_combine_convres_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->moe_combine_convres_folds[*skip].state !=
+        MoeCombineConvResFold::State::failed;
+  }
+  if (auto cit = eager_state->moe_combine_convres_roles.find(node.id());
+      cit != nullptr) {
+    auto& fold = eager_state->moe_combine_convres_folds[*cit];
+    if (fold.state == MoeCombineConvResFold::State::done) {
+      return true;
+    }
+    if (fold.state == MoeCombineConvResFold::State::failed) {
+      return false;
+    }
+    auto& encoder = get_command_encoder(stream);
+    // The skipped combine's inputs are operands of whichever dispatch
+    // runs below, and no eval pins them as its inputs.
+    for (const auto& input : fold.combine_inputs) {
+      encoder.add_temporary(input);
+    }
+    auto outputs = node.outputs();
+    if (fold.combine_prim && fold.combine_inputs.size() == 2 &&
+        dispatch_inkling_post_mlp_conv_res_combine(
+            node.primitive(),
+            node.inputs(),
+            outputs,
+            fold.combine_inputs[0],
+            fold.combine_inputs[1])) {
+      fold.state = MoeCombineConvResFold::State::done;
+      fold.combine_inputs.clear();
+      return true;
+    }
+    fold.state = MoeCombineConvResFold::State::failed;
+    // The skip path passed the combine node; eval it into a fresh output
+    // and share the buffer back so the conv-res reads its x.
+    array tmp(
+        fold.combine_node.shape(),
+        fold.combine_node.dtype(),
+        fold.combine_prim,
+        {});
+    std::vector<array> c_outs{tmp};
+    fold.combine_prim->eval_gpu(fold.combine_inputs, c_outs);
+    fold.combine_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.combine_node);
+    fold.combine_inputs.clear();
     return false;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {

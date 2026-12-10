@@ -34006,11 +34006,18 @@ bool InklingPostMlpConvRes::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 7u, 256u, 1024u);
 }
 
-void InklingPostMlpConvRes::eval_gpu(
+// The post-MLP conv-res dispatch. With `experts` and `route` set, x is
+// InklingMoeCombine(experts, route) and the split kernels form it per
+// channel (fused_chain's MoE combine fold, decode L == 1); then the call
+// returns false having allocated nothing unless a split route takes it.
+static bool post_mlp_conv_res(
+    InklingPostMlpConvRes& prim,
     const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  const std::string tag = name();
-  auto s = stream();
+    std::vector<array>& outputs,
+    const array* experts,
+    const array* route) {
+  const std::string tag = prim.name();
+  auto s = prim.stream();
   auto& encoder = omarchy::get_command_encoder(s);
   const array& st_in = inputs.at(0);
   const array& x_in = inputs.at(1);
@@ -34023,23 +34030,47 @@ void InklingPostMlpConvRes::eval_gpu(
   const size_t L = static_cast<size_t>(x_in.shape(1));
   const size_t C = static_cast<size_t>(x_in.shape(2));
   const size_t K = static_cast<size_t>(w_in.shape(1));
+  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+  constexpr uint32_t kSplitChunk = 256u;
+  const uint32_t nch = static_cast<uint32_t>(
+      (C + kSplitChunk - 1u) / kSplitChunk);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  const bool split = use_sg32 && !split_off && nch > 1u &&
+      inkling_caps_ok(s, 8u, 256u, 64u);
+  const uint32_t binding_limit = encoder.device().compute().binding_limit();
+  const bool fused_apply = split && B * L <= 64u && binding_limit >= 9u &&
+      inkling_convres_apply_fused(encoder.device());
+  const size_t tk = (experts != nullptr && experts->ndim() >= 2)
+      ? static_cast<size_t>(experts->shape(-2))
+      : 0u;
+  if (experts != nullptr &&
+      (!split || L != 1u || B == 0 || C == 0 || tk == 0 ||
+       binding_limit < (fused_apply ? 10u : 9u) ||
+       experts->dtype() != bfloat16 || route->dtype() != float32 ||
+       !experts->flags().row_contiguous || !route->flags().row_contiguous ||
+       static_cast<size_t>(experts->shape(-1)) != C ||
+       experts->size() != B * tk * C || route->size() != B * tk)) {
+    return false;
+  }
   nh.set_data(allocate_omarchy(nh.nbytes()));
   nst.set_data(allocate_omarchy(nst.nbytes()));
   nn.set_data(allocate_omarchy(nn.nbytes()));
   if (B == 0 || C == 0) {
-    return;
+    return true;
   }
   std::optional<array> st_m, x_m, w_m, r_m;
   const bool strided = inkling_strided_ok();
   const auto st_bls = strided ? strided_bl(st_in) : std::nullopt;
-  const auto x_bls = strided ? strided_bl(x_in) : std::nullopt;
+  const auto x_bls = (strided && experts == nullptr) ? strided_bl(x_in) : std::nullopt;
   const auto rv_bls = strided ? strided_bl(res_in) : std::nullopt;
   if (!st_in.flags().row_contiguous && !st_bls) st_m = materialize_batched_matrix(st_in, tag, nh, s);
-  if (!x_in.flags().row_contiguous && !x_bls) x_m = materialize_batched_matrix(x_in, tag, nh, s);
+  if (experts == nullptr && !x_in.flags().row_contiguous && !x_bls) x_m = materialize_batched_matrix(x_in, tag, nh, s);
   if (!w_in.flags().row_contiguous) w_m = materialize_batched_matrix(w_in, tag, nh, s);
   if (!res_in.flags().row_contiguous && !rv_bls) r_m = materialize_batched_matrix(res_in, tag, nh, s);
   const array& st = st_m ? *st_m : st_in;
-  const array& xv = x_m ? *x_m : x_in;
+  // The combine route binds the expert rows where x would be.
+  const array& xv = experts != nullptr ? *experts : (x_m ? *x_m : x_in);
   const array& wt = w_m ? *w_m : w_in;
   const array& rv = r_m ? *r_m : res_in;
 
@@ -34049,8 +34080,8 @@ void InklingPostMlpConvRes::eval_gpu(
   params.matrix_n = checked_u32(C, tag, nh);
   params.matrix_k = checked_u32(K, tag, nh);
   params.dims = checked_u32(L, tag, nh);
-  params.alpha = inv_scale_;
-  params.beta = eps_;
+  params.alpha = prim.inv_scale();
+  params.beta = prim.eps();
   params.lhs_offset = checked_item_offset(st, st.size(), tag, nh);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, nh);
   params.aux_offset = checked_item_offset(wt, wt.size(), tag, nh);
@@ -34074,18 +34105,15 @@ void InklingPostMlpConvRes::eval_gpu(
   params.output_offset = checked_item_offset(nh, nh.size(), tag, nh);
   params.aux_size = checked_item_offset(nst, nst.size(), tag, nh);
   params.shape[1] = checked_item_offset(nn, nn.size(), tag, nh);
+  if (experts != nullptr) {
+    params.rhs_gap = checked_u32(tk, tag, nh);
+    params.shape[2] = checked_item_offset(*route, route->size(), tag, nh);
+  }
 
   std::array<omarchy::ComputeBinding, 7> bindings{
       binding(st), binding(xv), binding(wt), binding(rv),
       binding(nh), binding(nst), binding(nn)};
-  const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
-  constexpr uint32_t kSplitChunk = 256u;
-  const uint32_t nch = static_cast<uint32_t>(
-      (C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
-  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
-  if (use_sg32 && !split_off && nch > 1u &&
-      inkling_caps_ok(s, 8u, 256u, 64u)) {
+  if (split) {
     // Channel-parallel split: at decode sizes the fused kernel runs as one
     // workgroup per (b, l) row, serializing conv + RMS-norm onto a single GPU
     // core. Split C across nch workgroups that emit raw values plus per-chunk
@@ -34099,29 +34127,32 @@ void InklingPostMlpConvRes::eval_gpu(
     params.in_strides[1] = nch;
     params.out_strides[0] =
         checked_item_offset(scratch, scratch.size(), tag, nh);
-    const bool fused_apply = B * L <= 64u &&
-        encoder.device().compute().binding_limit() >= 9u &&
-        inkling_convres_apply_fused(encoder.device());
     if (fused_apply) {
-      std::array<omarchy::ComputeBinding, 9> fused_bindings{
+      std::array<omarchy::ComputeBinding, 10> fused_bindings{
           binding(st), binding(xv), binding(wt), binding(rv),
           binding(nh), binding(nst), binding(nn), binding(scratch),
-          encoder.split_ticket_binding()};
+          encoder.split_ticket_binding(),
+          experts != nullptr ? binding(*route) : binding(scratch)};
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16,
-          fused_bindings,
+          experts != nullptr
+              ? omarchy::ComputeKernel::InklingPostMlpConvResSplitApplyCombineSg32BF16
+              : omarchy::ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16,
+          std::span(fused_bindings).first(experts != nullptr ? 10u : 9u),
           params,
           checked_u32(B, tag, nh),
           checked_u32(L, tag, nh),
           nch);
-      return;
+      return true;
     }
-    std::array<omarchy::ComputeBinding, 8> split_bindings{
+    std::array<omarchy::ComputeBinding, 9> split_bindings{
         binding(st), binding(xv), binding(wt), binding(rv),
-        binding(nh), binding(nst), binding(nn), binding(scratch)};
+        binding(nh), binding(nst), binding(nn), binding(scratch),
+        experts != nullptr ? binding(*route) : binding(scratch)};
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::InklingPostMlpConvResSplitSg32BF16,
-        split_bindings,
+        experts != nullptr
+            ? omarchy::ComputeKernel::InklingPostMlpConvResSplitCombineSg32BF16
+            : omarchy::ComputeKernel::InklingPostMlpConvResSplitSg32BF16,
+        std::span(split_bindings).first(experts != nullptr ? 9u : 8u),
         params,
         checked_u32(B, tag, nh),
         checked_u32(L, tag, nh),
@@ -34130,7 +34161,7 @@ void InklingPostMlpConvRes::eval_gpu(
     norm_params.count = checked_u32(B * L, tag, nh);
     norm_params.matrix_n = checked_u32(C, tag, nh);
     norm_params.matrix_k = nch;
-    norm_params.alpha = eps_;
+    norm_params.alpha = prim.eps();
     norm_params.lhs_offset = params.out_strides[0];
     norm_params.rhs_offset = params.shape[1];
     std::array<omarchy::ComputeBinding, 2> norm_bindings{
@@ -34158,7 +34189,7 @@ void InklingPostMlpConvRes::eval_gpu(
           1u,
           1u);
     }
-    return;
+    return true;
   }
   encoder.dispatch_compute(
       use_sg32 ? omarchy::ComputeKernel::InklingPostMlpConvResSg32BF16
@@ -34168,6 +34199,13 @@ void InklingPostMlpConvRes::eval_gpu(
       checked_u32(B, tag, nh),
       checked_u32(L, tag, nh),
       1u);
+  return true;
+}
+
+void InklingPostMlpConvRes::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  post_mlp_conv_res(*this, inputs, outputs, nullptr, nullptr);
 }
 
 bool InklingRelLogitsMask::use_fallback(Stream s) {
@@ -35402,6 +35440,26 @@ void QmmQ4Top1::eval_gpu(
 
 
 } // namespace fast
+
+namespace omarchy {
+bool dispatch_inkling_post_mlp_conv_res_combine(
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    const array& experts,
+    const array& route) {
+  if (typeid(conv_prim) != typeid(fast::InklingPostMlpConvRes) ||
+      conv_inputs.size() != 4 || outputs.size() != 3) {
+    return false;
+  }
+  return fast::post_mlp_conv_res(
+      static_cast<fast::InklingPostMlpConvRes&>(conv_prim),
+      conv_inputs,
+      outputs,
+      &experts,
+      &route);
+}
+} // namespace omarchy
 
 namespace distributed {
 OMARCHY_UNSUPPORTED_MULTI(AllReduce)

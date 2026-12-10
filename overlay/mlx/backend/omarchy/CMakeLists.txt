@@ -1409,6 +1409,8 @@ omarchy_shader(inkling_post_attn_conv_norm_split_sg32_bf16 shaders/inkling_post_
 omarchy_shader(inkling_post_attn_conv_norm_split_apply_sg32_bf16 shaders/inkling_post_attn_conv_norm.comp -DUSE_SG32=1 -DUSE_SPLIT=1 -DUSE_LASTWG_APPLY=1)
 omarchy_shader(inkling_post_mlp_conv_res_split_sg32_bf16 shaders/inkling_post_mlp_conv_res.comp -DUSE_SG32=1 -DUSE_SPLIT=1)
 omarchy_shader(inkling_post_mlp_conv_res_split_apply_sg32_bf16 shaders/inkling_post_mlp_conv_res.comp -DUSE_SG32=1 -DUSE_SPLIT=1 -DUSE_LASTWG_APPLY=1)
+omarchy_shader(inkling_post_mlp_conv_res_split_combine_sg32_bf16 shaders/inkling_post_mlp_conv_res.comp -DUSE_SG32=1 -DUSE_SPLIT=1 -DUSE_COMBINE=1)
+omarchy_shader(inkling_post_mlp_conv_res_split_apply_combine_sg32_bf16 shaders/inkling_post_mlp_conv_res.comp -DUSE_SG32=1 -DUSE_SPLIT=1 -DUSE_LASTWG_APPLY=1 -DUSE_COMBINE=1)
 omarchy_shader(inkling_norm_apply_f32 shaders/inkling_norm_apply_f32.comp)
 omarchy_shader(inkling_l2_clip_sg32_bf16 shaders/inkling_l2_clip.comp -DUSE_SG32=1)
 omarchy_shader(inkling_moe_router_sg32_f32 shaders/inkling_moe_router.comp -DUSE_SG32=1)
