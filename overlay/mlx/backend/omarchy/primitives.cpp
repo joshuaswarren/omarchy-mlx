@@ -27112,7 +27112,7 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
       (wr2s4_env != nullptr && wr2s4_env[0] != '\0')
           ? (std::strcmp(wr2s4_env, "0") != 0)
           : omarchy::qmm_word_r2s4_default(caps.device_name);
-  if (wr2s4_want &&
+  if (wr2s4_want && (rhs_offset % 2u == 0u) &&
       gemv_kernel !=
           omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2 &&
       caps.max_compute_work_group_invocations >= 128u &&
