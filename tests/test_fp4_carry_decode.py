@@ -64,8 +64,9 @@ def wheel_stamp_matches(line, expected_rev):
 '''
 
 
-def parse_compute_kernel_ids() -> dict[str, int]:
-    text = COMPUTE_H.read_text(encoding="utf-8")
+def parse_compute_kernel_ids(text: str | None = None) -> dict[str, int]:
+    if text is None:
+        text = COMPUTE_H.read_text(encoding="utf-8")
     m = re.search(
         r"enum\s+class\s+ComputeKernel\s*:\s*uint16_t\s*\{(.*?)\n\};",
         text,
@@ -461,6 +462,28 @@ def run_reopen_check(py_exe: str) -> None:
     print(proc.stdout.strip(), flush=True)
 
 
+_base_enum_cache: dict[str, int] | None = None
+
+
+def _base_enum_ids() -> dict[str, int]:
+    """Enum ids from the BASE wheel's compute.h (origin/main), parsed lazily;
+    empty when unavailable (e.g. no git) so only branch ids are required."""
+    global _base_enum_cache
+    if _base_enum_cache is None:
+        try:
+            text = subprocess.run(
+                ["git", "-C", str(ROOT), "show", "origin/main:overlay/mlx/backend/omarchy/compute.h"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            ).stdout
+            _base_enum_cache = parse_compute_kernel_ids(text)
+        except Exception:
+            _base_enum_cache = {}
+    return _base_enum_cache
+
+
 def _route_env(mode: str) -> dict[str, str]:
     if mode == "w2":
         return {
@@ -473,18 +496,29 @@ def _route_env(mode: str) -> dict[str, str]:
     return {}
 
 
-def _route_want_ids(mode: str, dev_name: str) -> set[int]:
+def _route_want_ids(mode: str, dev_name: str, extra_ids: set[int] | None = None) -> set[int]:
     ids = parse_compute_kernel_ids()
+    union = extra_ids or set()
+
+    def kid(name: str) -> set[int]:
+        got = {ids[name]} if name in ids else set()
+        # The base wheel may carry a different enum id for the same kernel
+        # name (additive enum shifts from merged PRs); accept its id too.
+        base_ids = _base_enum_ids()
+        if name in base_ids:
+            got.add(base_ids[name])
+        return got | union
+
     if mode == "w2":
-        return {ids["GatherQmmNvfp4W2R4S8BF16"], ids["GatherQmmMxfp4W2R4S8BF16"]}
+        return kid("GatherQmmNvfp4W2R4S8BF16") | kid("GatherQmmMxfp4W2R4S8BF16")
     if mode == "combine":
         if "G13C" in dev_name:
-            return {ids["GatherQmmNvfp4L8S8CmbBF16"]}
+            return kid("GatherQmmNvfp4L8S8CmbBF16")
         if "G17C" in dev_name:
-            return {ids["GatherQmmNvfp4L16S8CmbBF16"]}
+            return kid("GatherQmmNvfp4L16S8CmbBF16")
         return set()
     if "G13C" in dev_name or "G17C" in dev_name:
-        return {ids["GatherQmmNvfp4L8S8R2BF16"], ids["GatherQmmMxfp4L16S8BF16"]}
+        return kid("GatherQmmNvfp4L8S8R2BF16") | kid("GatherQmmMxfp4L16S8BF16")
     return set()
 
 
@@ -629,11 +663,11 @@ def run_combine_trace_check(
         assert digests is not None, f"Missing COMBINE_DIGESTS from arm={arm}:\n{proc.stdout}"
         kids_seen[arm] = [int(m.group(1)) for m in TRACE_RE.finditer(proc.stderr)]
         results[arm] = digests
-    cmb_id = ids["GatherQmmNvfp4L8S8CmbBF16"]
+    cmb_ids = {ids["GatherQmmNvfp4L8S8CmbBF16"]} | ({_base_enum_ids()["GatherQmmNvfp4L8S8CmbBF16"]} if "GatherQmmNvfp4L8S8CmbBF16" in _base_enum_ids() else set())
     for arm in ("base", "new"):
-        if expect_device and "G13C" in expect_device or cmb_id in kids_seen[arm]:
-            assert cmb_id in kids_seen[arm], (
-                f"arm={arm}: expected Cmb kernel id {cmb_id} in trace {sorted(set(kids_seen[arm]))}"
+        if cmb_ids and not (set(kids_seen[arm]) & cmb_ids):
+            raise AssertionError(
+                f"arm={arm}: expected Cmb kernel ids {sorted(cmb_ids)} in trace {sorted(set(kids_seen[arm]))}"
             )
     assert results["base"]["unfused"] == results["base"]["fused"], (
         f"BASE arm combine fold is not 0-ULP vs the unfused pair: {results['base']}"
