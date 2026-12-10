@@ -26888,6 +26888,21 @@ void rope_trig_gate(
       const bool bytes_final =
           freqs->status() == array::Status::available &&
           !freqs->has_primitive();
+      // The desc's event latch is the only cheap coverage handle: an
+      // armed, unfired latch means the producing batch may still sit
+      // uncommitted, where only commit + join proves the bytes. A fired
+      // or absent latch means the producing work already left the
+      // pending batch, so joining the submitted completions proves the
+      // same thing without splitting it into another submit. The latch
+      // is never a waitable handle itself - it belongs to the pass that
+      // wrapped the desc, not to the array's bytes (jwm1 r5: event wait
+      // returned with the samples still zero). Settle first so a lazy
+      // freqs arms its latch before it is read.
+      if (!bytes_final) {
+        settle({*freqs});
+      }
+      const bool latch_pending =
+          freqs->event().valid() && !freqs->event().is_signaled();
       bool found = false;
       if (store != nullptr) {
         std::lock_guard<std::mutex> g(bound_mu);
@@ -26895,18 +26910,12 @@ void rope_trig_gate(
         if (it != bound_by_store.end()) {
           bool live = it->second.owner.lock().get() == store;
           if (!live && !bytes_final) {
-            settle({*freqs});
-            // Wait on the array's own event rather than draining the
-            // stream: Event::wait flushes only the encoders that owe a
-            // deferred signal, so a miss does not split the pending
-            // batch into an extra submit. Without an event handle only
-            // the full completion join can prove the writes landed.
-            if (freqs->event().valid()) {
-              freqs->event().wait();
-              freqs->set_status(array::Status::available);
-            } else {
+            if (latch_pending) {
               omarchy::get_command_encoder(stream).synchronize(
                   "rope_freqs_host");
+            } else {
+              omarchy::get_command_encoder(stream)
+                  .join_submitted_completion("rope_freqs_host");
             }
             freqs->detach_event();
           }
@@ -26938,13 +26947,12 @@ void rope_trig_gate(
       }
       if (!found) {
         if (!bytes_final) {
-          settle({*freqs});
-          if (freqs->event().valid()) {
-            freqs->event().wait();
-            freqs->set_status(array::Status::available);
-          } else {
+          if (latch_pending) {
             omarchy::get_command_encoder(stream).synchronize(
                 "rope_freqs_host");
+          } else {
+            omarchy::get_command_encoder(stream)
+                .join_submitted_completion("rope_freqs_host");
           }
           freqs->detach_event();
         }

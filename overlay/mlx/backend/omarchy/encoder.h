@@ -718,6 +718,13 @@ class MLX_API CommandEncoder
   // Submit pending work and block (bounded) until it completes.
   void synchronize(const char* reason = "explicit");
 
+  // Join the newest submitted completion without committing pending work:
+  // synchronize() minus the batch-splitting commit, for proofs whose bytes
+  // are already covered by submitted work.
+  void join_submitted_completion(const char* reason) {
+    join_last_completion(reason);
+  }
+
   // Order this stream's next submission after every submission reserved so
   // far on any stream, without a host join: the ordering rides the next
   // submission as a timeline wait on the device completion semaphore. This
