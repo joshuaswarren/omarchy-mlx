@@ -1173,6 +1173,10 @@
 #include "qmm_vec_q4_batch2_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch3_w2_s8_bf16.h"
 #include "qmm_vec_q4_batch4_w2_inline_s8_bf16.h"
+#include "qmm_vec_q4_batch5_w2_inline_s8_bf16.h"
+#include "qmm_vec_q4_batch6_w2_inline_s8_bf16.h"
+#include "qmm_vec_q4_batch7_w2_inline_s8_bf16.h"
+#include "qmm_vec_q4_batch8_w2_inline_s8_bf16.h"
 #include "qmm_vec_q4_batch2_lowreg_l8s8_bf16.h"
 #include "qmm_vec_q4_batch3_lowreg_l8s8_bf16.h"
 #include "qmm_vec_q4_batch4_lowreg_l8s8_bf16.h"
@@ -1987,6 +1991,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
     case ComputeKernel::QmmVecQ4Batch3W2S8BF16:
     case ComputeKernel::QmmVecQ4Batch4W2InlineS8BF16:
+    case ComputeKernel::QmmVecQ4Batch5W2InlineS8BF16:
+    case ComputeKernel::QmmVecQ4Batch6W2InlineS8BF16:
+    case ComputeKernel::QmmVecQ4Batch7W2InlineS8BF16:
+    case ComputeKernel::QmmVecQ4Batch8W2InlineS8BF16:
     case ComputeKernel::QmmVecQ4Batch2LowRegL8S8BF16:
     case ComputeKernel::QmmVecQ4Batch3LowRegL8S8BF16:
     case ComputeKernel::QmmVecQ4Batch4LowRegL8S8BF16:
@@ -5021,6 +5029,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_batch4_w2_inline_s8_bf16,
           qmm_vec_q4_batch4_w2_inline_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch5W2InlineS8BF16:
+      return {
+          qmm_vec_q4_batch5_w2_inline_s8_bf16,
+          qmm_vec_q4_batch5_w2_inline_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch6W2InlineS8BF16:
+      return {
+          qmm_vec_q4_batch6_w2_inline_s8_bf16,
+          qmm_vec_q4_batch6_w2_inline_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch7W2InlineS8BF16:
+      return {
+          qmm_vec_q4_batch7_w2_inline_s8_bf16,
+          qmm_vec_q4_batch7_w2_inline_s8_bf16_size};
+    case ComputeKernel::QmmVecQ4Batch8W2InlineS8BF16:
+      return {
+          qmm_vec_q4_batch8_w2_inline_s8_bf16,
+          qmm_vec_q4_batch8_w2_inline_s8_bf16_size};
     case ComputeKernel::QmmVecQ4Batch2LowRegL8S8BF16:
       return {
           qmm_vec_q4_batch2_lowreg_l8s8_bf16,

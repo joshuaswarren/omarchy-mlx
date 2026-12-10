@@ -7208,7 +7208,8 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
     uint32_t rows,
     bool fast_2w,
     bool f32 = false,
-    bool shader_f16 = false) {
+    bool shader_f16 = false,
+    bool w2_inline_ok = false) {
   // MLX_OMARCHY_QMV_B8_XSTAGE=1 swaps in the shared-staged-x variant of the
   // batch8 2W kernel (one x window read per workgroup instead of one per
   // slot; bit-identical output). Experimental, off by default. bf16 only;
@@ -7227,6 +7228,18 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   if (!f32 && fast_2w && rows == 8u &&
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
     return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
+  }
+  if (!f32 && fast_2w && w2_inline_ok) {
+    switch (rows) {
+      case 5u:
+        return omarchy::ComputeKernel::QmmVecQ4Batch5W2InlineS8BF16;
+      case 6u:
+        return omarchy::ComputeKernel::QmmVecQ4Batch6W2InlineS8BF16;
+      case 7u:
+        return omarchy::ComputeKernel::QmmVecQ4Batch7W2InlineS8BF16;
+      default:
+        return omarchy::ComputeKernel::QmmVecQ4Batch8W2InlineS8BF16;
+    }
   }
   if (f32) {
     switch (rows) {
@@ -14756,8 +14769,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               "max_compute_work_group_invocations>=256+work_group_size_x>=256",
               hw.max_compute_work_group_invocations >= 256u &&
                   hw.max_compute_work_group_size[0] >= 256u);
+          const int b58_w2_env = decode_path_override("MLX_OMARCHY_QMV_Q4_B58_W2");
+          const bool b58_w2_ok = !vec_f32_batch && fast_2w &&
+              (params.lhs_offset & 7u) == 0u &&
+              (params.rhs_offset & 1u) == 0u &&
+              (params.in_strides[0] & 7u) == 0u &&
+              (caps.subgroup_size == 32u ||
+               caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (b58_w2_env > 0 ||
+               (b58_w2_env < 0 &&
+                caps.device_name.find("G13C") != std::string::npos));
           vec_kernel = select_qmv_batch8_wide_kernel(
-              batch, fast_2w, vec_f32_batch, hw.shader_float16);
+              batch, fast_2w, vec_f32_batch, hw.shader_float16, b58_w2_ok);
           qmm_groups = n_groups_r2s8;
         } else if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           vec_kernel = fast_2w
@@ -15216,9 +15239,20 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             block_kernel = batch4_kernel;
           } else {
             group_x = n_groups_r2s8;
+            const int b58_w2_env = decode_path_override("MLX_OMARCHY_QMV_Q4_B58_W2");
+            const bool b58_w2_ok = !f32_batch && fast_2w &&
+                (block.lhs_offset & 7u) == 0u &&
+                (block.rhs_offset & 1u) == 0u &&
+                (block.in_strides[0] & 7u) == 0u &&
+                (caps.subgroup_size == 32u ||
+                 caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (b58_w2_env > 0 ||
+                 (b58_w2_env < 0 &&
+                  caps.device_name.find("G13C") != std::string::npos));
             block_kernel = select_qmv_batch8_wide_kernel(
                 rows, fast_2w, f32_batch,
-                encoder.device().hardware_capabilities().shader_float16);
+                encoder.device().hardware_capabilities().shader_float16,
+                b58_w2_ok);
           }
         }
         encoder.dispatch_compute(

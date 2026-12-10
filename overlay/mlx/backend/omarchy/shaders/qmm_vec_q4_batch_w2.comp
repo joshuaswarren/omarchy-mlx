@@ -188,6 +188,18 @@ void main() {
 #if BATCH_ROWS >= 4
   precise float a3_0 = 0.0, a3_1 = 0.0;
 #endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
 
   if (col < n) {
     uint k_vecs = params.matrix_k >> 3u;
@@ -239,6 +251,18 @@ void main() {
 #if BATCH_ROWS >= 4
       Q4_BATCH_W2_ROW(3u, a3_0, a3_1)
 #endif
+#if BATCH_ROWS >= 5
+      Q4_BATCH_W2_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      Q4_BATCH_W2_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      Q4_BATCH_W2_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      Q4_BATCH_W2_ROW(7u, a7_0, a7_1)
+#endif
 #endif
     }
   }
@@ -250,5 +274,17 @@ void main() {
 #endif
 #if BATCH_ROWS >= 4
   Q4_BATCH_W2_STORE(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  Q4_BATCH_W2_STORE(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  Q4_BATCH_W2_STORE(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  Q4_BATCH_W2_STORE(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  Q4_BATCH_W2_STORE(7u, a7_0, a7_1)
 #endif
 }
