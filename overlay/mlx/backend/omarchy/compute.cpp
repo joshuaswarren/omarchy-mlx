@@ -1184,6 +1184,8 @@
 #include "inkling_message_gate_pre_down_x3_sg32_bf16.h"
 #include "inkling_message_gate_post_x3_sg32_f32.h"
 #include "inkling_message_gate_post_batch4_r64_vec2_sg32_f32.h"
+#include "inkling_message_gate_post_norm_r64_vec2_sg32_bf16.h"
+#include "inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16.h"
 #include "depth_attention_scores_sg32_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
@@ -1934,6 +1936,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingMessageGatePreDownBatch4R2Vec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePostR64Vec2Sg32F32:
     case ComputeKernel::InklingMessageGatePostBatch4R64Vec2Sg32F32:
+    case ComputeKernel::InklingMessageGatePostNormR64Vec2Sg32BF16:
+    case ComputeKernel::InklingMessageGatePostNormBatch4R64Vec2Sg32BF16:
     case ComputeKernel::InklingMessageGatePreDownX3Sg32BF16:
     case ComputeKernel::InklingMessageGatePostX3Sg32F32:
     case ComputeKernel::DepthAttentionScoresSg32F32:
@@ -5060,6 +5064,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_post_batch4_r64_vec2_sg32_f32,
           inkling_message_gate_post_batch4_r64_vec2_sg32_f32_size};
+    case ComputeKernel::InklingMessageGatePostNormR64Vec2Sg32BF16:
+      return {
+          inkling_message_gate_post_norm_r64_vec2_sg32_bf16,
+          inkling_message_gate_post_norm_r64_vec2_sg32_bf16_size};
+    case ComputeKernel::InklingMessageGatePostNormBatch4R64Vec2Sg32BF16:
+      return {
+          inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16,
+          inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:

@@ -2698,6 +2698,12 @@ enum class ComputeKernel : uint16_t {
   // verify / small-M kernel (M <= 16, 64 lanes, 5 KiB shmem, zero-copy
   // strided-x). Appended before Count to keep earlier profile IDs stable.
   QmmPrefillCoopmat16NaxM16BF16,
+  // 288-WG coalesced R==64 vec2 Inkling-2 MessageGate post + coherent last-WG
+  // RmsNormCastVec4 tail (N==1 and batch-4 N=2..8, 0-ULP bit-identical to
+  // InklingMessageGatePostR64Vec2Sg32F32 + InklingRmsNormCastVec4Sg32BF16).
+  // Appended before Count to keep earlier profile IDs stable.
+  InklingMessageGatePostNormR64Vec2Sg32BF16,
+  InklingMessageGatePostNormBatch4R64Vec2Sg32BF16,
   Count,
 };
 
