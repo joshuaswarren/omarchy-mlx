@@ -65,6 +65,14 @@
         "InklingPostMlpConvResSplitApplyCombineSg32BF16"
       ]
     },
+    "conv-norm-apply-fold": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager conv-norm NormApply folds into the depth-attention load",
+      "kernels": [
+        "DepthAttentionVec4ApplyFoldSg32F32",
+        "DepthAttentionNormVec4ApplyFoldSg32BF16"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",

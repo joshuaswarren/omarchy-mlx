@@ -2671,6 +2671,11 @@ enum class ComputeKernel : uint16_t {
   // Count.
   InklingPostMlpConvResSplitCombineSg32BF16,
   InklingPostMlpConvResSplitApplyCombineSg32BF16,
+  // DepthAttention(Norm) vec4 kernels that apply the RMS scale of an
+  // Inkling split conv-norm pass to the partial row as they load it (the
+  // NormApply fold). Appended before Count.
+  DepthAttentionVec4ApplyFoldSg32F32,
+  DepthAttentionNormVec4ApplyFoldSg32BF16,
   Count,
 };
 

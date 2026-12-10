@@ -1,0 +1,10 @@
+disk avail 26 GiB
+source head 0a48ad391a12e3835508a2d2339db12291a4c023 omarchy: fold the Inkling conv-norm NormApply into the depth-attention row load
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-nd/lib/python3.14/site-packages/mlx_lm/server.py
+3f8c72772eccc41933f928f03bb772d83272d7764e0544cd73d9fd1081ca2499  .work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+ff6ead6101820a2504332dbd0fda899ccaff9b6fc169c339bceac6118cf9a295  <work>/cb-wheels/mlx-0.32.4.dev202612100228+0a48ad3-py3-none-any.whl
+0b9c64a5d50f18d1eb3a923f2a8cdafbc212096ec9010a5a4d878233a85a96b2  <work>/cb-wheels/mlx_omarchy-0.32.4.dev202612100228+0a48ad3-cp314-cp314-linux_aarch64.whl
+/dev/nvme0n1p6    483349 454744     25097  95% /
+== build done

@@ -6945,3 +6945,215 @@ TEST_CASE("eager moe combine fold replays or declines off its contract") {
     }
   }
 }
+
+namespace {
+
+// An Inkling split conv-norm (post-attention or post-MLP) whose normed
+// output is the partial row of a depth attention, with or without its
+// RMSNorm, as at decode. With `combine`, the post-MLP x is an
+// InklingMoeCombine of 8 expert rows (L == 1).
+struct ConvNormDepth {
+  bool post_mlp;
+  bool with_norm;
+  bool combine;
+  array experts;
+  array route;
+  array st;
+  array x;
+  array cw;
+  array res;
+  array blocks;
+  array queries;
+  array nw;
+  float scale;
+
+  ConvNormDepth(
+      bool post_mlp,
+      bool with_norm,
+      int B,
+      int L,
+      int C,
+      int K,
+      int Q,
+      const Stream& stream,
+      bool combine = false)
+      : post_mlp(post_mlp),
+        with_norm(with_norm),
+        combine(combine),
+        experts(CombineConvRes::bf16_normal({B, L, 8, C}, 0.5f, stream)),
+        route(random::uniform(Shape{B, L, 8}, float32, std::nullopt, stream)),
+        st(CombineConvRes::bf16_normal({B, 3, C}, 0.5f, stream)),
+        x(CombineConvRes::bf16_normal({B, L, C}, 0.5f, stream)),
+        cw(CombineConvRes::bf16_normal({C, 4, 1}, 0.25f, stream)),
+        res(post_mlp
+                ? random::normal(Shape{B, L, C}, float32, std::nullopt, stream)
+                : CombineConvRes::bf16_normal({B, L, C}, 1.0f, stream)),
+        blocks(random::normal(Shape{K, B, L, C}, float32, std::nullopt, stream)),
+        queries(random::normal(Shape{Q, C}, float32, std::nullopt, stream)),
+        nw(CombineConvRes::bf16_normal(
+            Q == 1 ? Shape{C} : Shape{Q, C}, 1.0f, stream)),
+        scale(1.0f / std::sqrt(static_cast<float>(C))) {
+    eval({experts, route, st, x, cw, res, blocks, queries, nw});
+    sync_stream(stream);
+  }
+
+  // The producer's other two outputs and the consumer output; the normed
+  // output last when `keep_normed`.
+  std::vector<array> forward(const Stream& stream, bool keep_normed) const {
+    std::vector<array> outs;
+    std::vector<array> conv;
+    if (post_mlp) {
+      const array xv =
+          combine ? fast::inkling_moe_combine(experts, route, stream) : x;
+      conv = fast::inkling_post_mlp_conv_res(
+          st, xv, cw, res, 0.4472136f, 1e-6f, stream);
+      outs = {conv[0], conv[1]};
+    } else {
+      conv = fast::inkling_post_attn_conv_norm(
+          st, x, cw, res, 0.4472136f, 1e-6f, true, stream);
+      outs = {conv[0], conv[2]};
+    }
+    const array normed = conv[post_mlp ? 2 : 1];
+    conv.clear();
+    outs.push_back(
+        with_norm ? fast::depth_attention_norm(
+                        blocks, normed, queries, nw, scale, 1e-6f, stream)
+                  : fast::depth_attention(blocks, normed, queries, scale, stream));
+    if (keep_normed) {
+      outs.push_back(normed);
+    }
+    return outs;
+  }
+
+  // Dispatches of one eval of forward(), and its outputs.
+  std::pair<uint64_t, std::vector<array>> run(
+      const Stream& stream, bool fused, bool keep_normed = false) const {
+    if (fused) {
+      enable_fusion();
+    } else {
+      setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+    }
+    omarchy::clear_fold_plan_cache();
+    auto outs = forward(stream, keep_normed);
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(outs);
+    sync_stream(stream);
+    return {counters().vk_compute_dispatches.load() - before, outs};
+  }
+};
+
+} // namespace
+
+TEST_CASE("eager conv-norm NormApply folds into the depth-attention load") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const bool split_route = combine_convres_split_route(stream);
+  // Inkling-2-Mini decode (C = 2304, 9 chunks), a short last chunk
+  // (C = 600), two rows by batch and by length, one query (sliding layers)
+  // and three (full layers).
+  const int shapes[4][5] = {
+      {1, 1, 2304, 3, 1}, {1, 1, 600, 1, 3}, {2, 1, 512, 5, 1}, {1, 2, 512, 2, 3}};
+  // The split pass with a separate NormApply (G13C's default) folds; the
+  // last-workgroup apply route has no NormApply to fold.
+  for (const char* apply : {"0", "1"}) {
+    setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+    for (const bool post_mlp : {false, true}) {
+      for (const bool with_norm : {false, true}) {
+        for (const auto& s : shapes) {
+          INFO("post_mlp=", post_mlp, " norm=", with_norm, " B=", s[0], " L=", s[1],
+               " C=", s[2], " K=", s[3], " Q=", s[4], " apply=", std::string(apply));
+          ConvNormDepth g(post_mlp, with_norm, s[0], s[1], s[2], s[3], s[4], stream);
+          auto [unfused, baseline] = g.run(stream, false);
+          auto [folded, candidate] = g.run(stream, true);
+          if (split_route) {
+            CHECK_EQ(folded + (apply[0] == '0' ? 1 : 0), unfused);
+          }
+          for (size_t i = 0; i < 3; ++i) {
+            INFO("output ", i);
+            expect_bit_exact(baseline[i], candidate[i], stream);
+          }
+        }
+      }
+    }
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+  }
+}
+
+TEST_CASE("eager conv-norm NormApply fold shares the conv-res with the combine fold") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
+  for (const bool with_norm : {false, true}) {
+    INFO("norm=", with_norm);
+    ConvNormDepth g(true, with_norm, 1, 1, 2304, 3, 1, stream, true);
+    auto [unfused, baseline] = g.run(stream, false);
+    auto [folded, candidate] = g.run(stream, true);
+    if (combine_convres_split_route(stream)) {
+      CHECK_EQ(folded + 2, unfused);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(baseline[i], candidate[i], stream);
+    }
+    // Off the split route the combine replays and the producer has no
+    // NormApply to defer.
+    setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, refused] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("refused output ", i);
+      expect_bit_exact(ref[i], refused[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+}
+
+TEST_CASE("eager conv-norm NormApply fold applies late or declines off its contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
+  ConvNormDepth g(true, true, 1, 1, 2304, 3, 1, stream);
+  SUBCASE("a consumer off the vec4 route runs the NormApply itself") {
+    setenv("MLX_OMARCHY_INKLING_DEPTH_VEC4", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("a producer off the split route leaves nothing to fold") {
+    setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("a normed output the caller keeps is not folded") {
+    auto [ref_n, ref] = g.run(stream, false, true);
+    auto [n, candidate] = g.run(stream, true, true);
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 4; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+}

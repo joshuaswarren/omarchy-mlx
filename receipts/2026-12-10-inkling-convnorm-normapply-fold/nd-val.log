@@ -1,0 +1,73 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+88cddbc74e799aa1ce5dc10c7c54b5dcf63c2f3c017b27331b8e6c66402e3be3  probe_gbits.py
+9cae6da800de84304c185740de3123e8d77a57cd789d6e6f5e3a664c03c42d70  seq_census.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+5a6fdaf7ac8fb16dc6db51604c11ce0d254a57743f11c383c0f159436e1982cb  cb-wheels/mlx-0.32.4.dev202612100034+07508f3-py3-none-any.whl
+fc7e925f18d865367f13efb57c83e10ed5af9770ede44b01430e40ab060a3bdc  cb-wheels/mlx_omarchy-0.32.4.dev202612100034+07508f3-cp314-cp314-linux_aarch64.whl
+104ebdf0e2c1b92f08773515de214f13dd43266fb27b5bcbd2e73cf9d6a22c95  cb-wheels/mlx-0.32.4.dev202612100102+f097d97-py3-none-any.whl
+8900626799d79ff7374efa7d562f6f2e505c922d113704f2f160a48a7e8ff64a  cb-wheels/mlx_omarchy-0.32.4.dev202612100102+f097d97-cp314-cp314-linux_aarch64.whl
+ff6ead6101820a2504332dbd0fda899ccaff9b6fc169c339bceac6118cf9a295  cb-wheels/mlx-0.32.4.dev202612100228+0a48ad3-py3-none-any.whl
+0b9c64a5d50f18d1eb3a923f2a8cdafbc212096ec9010a5a4d878233a85a96b2  cb-wheels/mlx_omarchy-0.32.4.dev202612100228+0a48ad3-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-cbm: "verified":"match","dist_version":"0.32.4.dev202612100034+07508f3",
+venv-cbh2: "verified":"match","dist_version":"0.32.4.dev202612100102+f097d97",
+venv-nd: "verified":"match","dist_version":"0.32.4.dev202612100228+0a48ad3",
+cc1plus processes: 0
+3f8c72772eccc41933f928f03bb772d83272d7764e0544cd73d9fd1081ca2499  <work>/cra/base/.work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+== omarchy_fused_chain_tests -tc='eager conv-norm*,eager moe combine*'
+exit 0
+[doctest] test cases:      5 |      5 passed | 0 failed | 107 skipped
+[doctest] assertions: 357229 | 357229 passed | 0 failed |
+[doctest] Status: SUCCESS!
+== omarchy_fused_chain_tests (whole suite)
+exit 1
+TEST CASE:  broadcast identity is reclassified per eval shape
+TEST CASE:  identity broadcast as tape output resolves through the alias
+TEST CASE:  nonidentity broadcast keeps the per-node fallback (shapeless)
+TEST CASE:  square row-broadcast leaf fuses and matches eager
+TEST CASE:  token-multi q4 gemv group is per-row bit-identical to the single-row route
+TEST CASE:  sdpa online rope default: G13G is off
+TEST CASE:  rope norm pair covers unequal heads and the kv window
+TEST CASE:  sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+TEST CASE:  sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact
+TEST CASE:  sdpa outgate and online-rope hd256: bit-exact output and k_cache
+TEST CASE:  rope norm fold leaves a caller-held norm view readable
+[doctest] test cases:      112 |      104 passed |  8 failed | 0 skipped
+[doctest] assertions: 15154015 | 15153992 passed | 23 failed |
+[doctest] Status: FAILURE!
+== bits
+dumped 24 op cases and 25 logits steps
+dump m exit 0
+dumped 24 op cases and 25 logits steps
+dump c exit 0
+dumped 24 op cases and 25 logits steps
+dump n exit 0
+A: 0.32.4.dev202612100034+07508f3 libmlx 3ac360b6e4bd47e1; B: 0.32.4.dev202612100228+0a48ad3 libmlx 3a73b25ed71abd38
+ops: 0 of 24 cases differ
+model tokens equal: True
+model: 0 of 25 logits steps differ (prefill + 24 decode steps)
+bits compare m vs n exit 0
+A: 0.32.4.dev202612100102+f097d97 libmlx ce17db497623f247; B: 0.32.4.dev202612100228+0a48ad3 libmlx 3a73b25ed71abd38
+ops: 0 of 24 cases differ
+model tokens equal: True
+model: 0 of 25 logits steps differ (prefill + 24 decode steps)
+bits compare c vs n exit 0
+census n exit 0: 1006 dispatches per token, InklingNormApply 8, *ApplyFoldSg32 88, *CombineSg32BF16 48
+trace c exit 0: trace arm A: 1094.0 dispatches, 1.00 submissions per decode token
+trace n exit 0: trace arm A: 1006.0 dispatches, 1.00 submissions per decode token
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 1.32 1.19 1.41; soc_die 79.1 C, max sensor 79.1 C

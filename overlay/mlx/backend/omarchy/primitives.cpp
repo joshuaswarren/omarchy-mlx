@@ -33354,6 +33354,52 @@ bool inkling_mg_rowinv() {
 
 } // namespace
 
+// The second pass of an Inkling split conv-norm: scales each of the `rows`
+// rows of `normed` (`cols` float32 values) in place by
+// rsqrt(sum of the row's `chunks` sum-of-squares partials / cols + eps).
+static void dispatch_conv_norm_apply(
+    omarchy::CommandEncoder& encoder,
+    const array& partials,
+    const array& normed,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t chunks,
+    float eps,
+    const std::string& tag) {
+  omarchy::ComputeParams norm_params;
+  norm_params.count = rows;
+  norm_params.matrix_n = cols;
+  norm_params.matrix_k = chunks;
+  norm_params.alpha = eps;
+  norm_params.lhs_offset =
+      checked_item_offset(partials, partials.size(), tag, normed);
+  norm_params.rhs_offset =
+      checked_item_offset(normed, normed.size(), tag, normed);
+  std::array<omarchy::ComputeBinding, 2> norm_bindings{
+      binding(partials), binding(normed)};
+  const bool use_na_vec4 = cols > 0u && (cols & 3u) == 0u &&
+      (norm_params.rhs_offset & 3u) == 0u &&
+      rows <= omarchy::kMaxComputeGroupCountX &&
+      decode_path_override("MLX_OMARCHY_INKLING_NORM_APPLY_VEC4") != 0;
+  if (use_na_vec4) {
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingNormApplyVec4F32,
+        norm_bindings,
+        norm_params,
+        ((cols >> 2u) + 255u) / 256u,
+        rows,
+        1u);
+    return;
+  }
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingNormApplyF32,
+      norm_bindings,
+      norm_params,
+      rows,
+      1u,
+      1u);
+}
+
 bool DepthAttention::use_fallback(Stream s) {
   const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
@@ -33362,11 +33408,17 @@ bool DepthAttention::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 4u, 256u, 1152u);
 }
 
-void DepthAttention::eval_gpu(
+// The depth-attention dispatch. With `fold` set, the partial input is the
+// unscaled row of an Inkling split conv-norm pass (fused_chain's NormApply
+// fold): the vec4 route applies the RMS scale from the split's partials as
+// it loads the row, and any other route runs the NormApply first.
+static void depth_attention(
+    DepthAttention& prim,
     const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  const std::string tag = name();
-  auto s = stream();
+    std::vector<array>& outputs,
+    const omarchy::NormApplyDeferral* fold) {
+  const std::string tag = prim.name();
+  auto s = prim.stream();
   auto& encoder = omarchy::get_command_encoder(s);
   const array& blocks_in = inputs.at(0);
   const array& partial_in = inputs.at(1);
@@ -33408,7 +33460,7 @@ void DepthAttention::eval_gpu(
   params.matrix_m = checked_u32(Q, tag, out);
   params.matrix_n = checked_u32(D, tag, out);
   params.matrix_k = checked_u32(K, tag, out);
-  params.alpha = scale_;
+  params.alpha = prim.scale();
   params.lhs_offset = checked_item_offset(b, b.size(), tag, out);
   params.rhs_offset = checked_item_offset(p, p.size(), tag, out);
   params.aux_offset = checked_item_offset(q, q.size(), tag, out);
@@ -33421,17 +33473,37 @@ void DepthAttention::eval_gpu(
   const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
   const bool vec4_on =
       !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
-  if (use_sg32 && vec4_on && !split_forced && D <= 3072 && (D & 3) == 0 &&
-      (params.lhs_offset & 3u) == 0u && (params.rhs_offset & 3u) == 0u &&
-      (params.aux_offset & 3u) == 0u && (params.output_offset & 3u) == 0u &&
-      inkling_caps_ok(s, 4u, 256u, 1152u)) {
+  const bool vec4 = use_sg32 && vec4_on && !split_forced && D <= 3072 &&
+      (D & 3) == 0 && (params.lhs_offset & 3u) == 0u &&
+      (params.rhs_offset & 3u) == 0u && (params.aux_offset & 3u) == 0u &&
+      (params.output_offset & 3u) == 0u;
+  const bool fold_kernel =
+      fold != nullptr && vec4 && inkling_caps_ok(s, 5u, 256u, 1152u);
+  if (fold != nullptr) {
+    // The producer's eval may sit in an earlier command buffer.
+    encoder.add_temporary(*fold->partials);
+    if (!fold_kernel) {
+      dispatch_conv_norm_apply(
+          encoder, *fold->partials, partial_in, fold->rows, fold->cols,
+          fold->chunks, fold->eps, tag);
+    }
+  }
+  if (vec4 && inkling_caps_ok(s, 4u, 256u, 1152u)) {
     const bool q_major = depth_vec4_q_major(N, Q);
     params.flags = q_major ? 4u : 0u;
-    std::array<omarchy::ComputeBinding, 4> bindings{
-        binding(b), binding(p), binding(q), binding(out)};
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(b), binding(p), binding(q), binding(out),
+        fold_kernel ? binding(*fold->partials) : binding(out)};
+    if (fold_kernel) {
+      params.dims = fold->chunks;
+      params.shape[1] = checked_item_offset(
+          *fold->partials, fold->partials->size(), tag, out);
+      params.shape[2] = std::bit_cast<uint32_t>(fold->eps);
+    }
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::DepthAttentionVec4Sg32F32,
-        bindings,
+        fold_kernel ? omarchy::ComputeKernel::DepthAttentionVec4ApplyFoldSg32F32
+                    : omarchy::ComputeKernel::DepthAttentionVec4Sg32F32,
+        std::span(bindings).first(fold_kernel ? 5u : 4u),
         params,
         checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
         q_major ? 1u : checked_u32(Q, tag, out),
@@ -33494,6 +33566,12 @@ void DepthAttention::eval_gpu(
       checked_u32(N, tag, out),
       checked_u32(Q, tag, out),
       1u);
+}
+
+void DepthAttention::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  depth_attention(*this, inputs, outputs, nullptr);
 }
 
 bool InklingShortConv::use_fallback(Stream s) {
@@ -35248,11 +35326,17 @@ bool InklingPostAttnConvNorm::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 7u, 256u, 1024u);
 }
 
-void InklingPostAttnConvNorm::eval_gpu(
+// The post-attention conv-norm dispatch. With `deferral` set, the split
+// route with a separate NormApply skips the NormApply and fills `deferral`,
+// so the normed output keeps the unscaled row for the depth-attention
+// consumer (fused_chain's NormApply fold).
+static void post_attn_conv_norm(
+    InklingPostAttnConvNorm& prim,
     const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  const std::string tag = name();
-  auto s = stream();
+    std::vector<array>& outputs,
+    omarchy::NormApplyDeferral* deferral) {
+  const std::string tag = prim.name();
+  auto s = prim.stream();
   auto& encoder = omarchy::get_command_encoder(s);
   const array& st_in = inputs.at(0);
   const array& x_in = inputs.at(1);
@@ -35291,9 +35375,9 @@ void InklingPostAttnConvNorm::eval_gpu(
   params.matrix_n = checked_u32(C, tag, ores);
   params.matrix_k = checked_u32(K, tag, ores);
   params.dims = checked_u32(L, tag, ores);
-  params.flags = add_res_ ? 1u : 0u;
-  params.alpha = inv_scale_;
-  params.beta = eps_;
+  params.flags = prim.add_res() ? 1u : 0u;
+  params.alpha = prim.inv_scale();
+  params.beta = prim.eps();
   params.lhs_offset = checked_item_offset(st, st.size(), tag, ores);
   params.rhs_offset = checked_item_offset(xv, xv.size(), tag, ores);
   params.aux_offset = checked_item_offset(wt, wt.size(), tag, ores);
@@ -35369,38 +35453,14 @@ void InklingPostAttnConvNorm::eval_gpu(
         checked_u32(B, tag, ores),
         checked_u32(L, tag, ores),
         nch);
-    omarchy::ComputeParams norm_params;
-    norm_params.count = checked_u32(B * L, tag, ores);
-    norm_params.matrix_n = checked_u32(C, tag, ores);
-    norm_params.matrix_k = nch;
-    norm_params.alpha = eps_;
-    norm_params.lhs_offset = params.out_strides[0];
-    norm_params.rhs_offset = params.shape[1];
-    std::array<omarchy::ComputeBinding, 2> norm_bindings{
-        binding(scratch), binding(onorm)};
-    const bool use_na_vec4 = norm_params.matrix_n > 0u &&
-        (norm_params.matrix_n & 3u) == 0u &&
-        (norm_params.rhs_offset & 3u) == 0u &&
-        norm_params.count <= omarchy::kMaxComputeGroupCountX &&
-        decode_path_override("MLX_OMARCHY_INKLING_NORM_APPLY_VEC4") != 0;
-    if (use_na_vec4) {
-      const uint32_t d4 = norm_params.matrix_n >> 2u;
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingNormApplyVec4F32,
-          norm_bindings,
-          norm_params,
-          (d4 + 255u) / 256u,
-          norm_params.count,
-          1u);
-    } else {
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingNormApplyF32,
-          norm_bindings,
-          norm_params,
-          norm_params.count,
-          1u,
-          1u);
+    const uint32_t rows = checked_u32(B * L, tag, ores);
+    const uint32_t cols = checked_u32(C, tag, ores);
+    if (deferral != nullptr) {
+      *deferral = omarchy::NormApplyDeferral{scratch, rows, cols, nch, prim.eps()};
+      return;
     }
+    dispatch_conv_norm_apply(
+        encoder, scratch, onorm, rows, cols, nch, prim.eps(), tag);
     return;
   }
   encoder.dispatch_compute(
@@ -35413,6 +35473,12 @@ void InklingPostAttnConvNorm::eval_gpu(
       1u);
 }
 
+void InklingPostAttnConvNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  post_attn_conv_norm(*this, inputs, outputs, nullptr);
+}
+
 bool InklingPostMlpConvRes::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 7u, 256u, 1024u);
 }
@@ -35421,12 +35487,15 @@ bool InklingPostMlpConvRes::use_fallback(Stream s) {
 // InklingMoeCombine(experts, route) and the split kernels form it per
 // channel (fused_chain's MoE combine fold, decode L == 1); then the call
 // returns false having allocated nothing unless a split route takes it.
+// With `deferral` set, the split route with a separate NormApply skips the
+// NormApply and fills `deferral` (fused_chain's NormApply fold).
 static bool post_mlp_conv_res(
     InklingPostMlpConvRes& prim,
     const std::vector<array>& inputs,
     std::vector<array>& outputs,
     const array* experts,
-    const array* route) {
+    const array* route,
+    omarchy::NormApplyDeferral* deferral) {
   const std::string tag = prim.name();
   auto s = prim.stream();
   auto& encoder = omarchy::get_command_encoder(s);
@@ -35568,38 +35637,14 @@ static bool post_mlp_conv_res(
         checked_u32(B, tag, nh),
         checked_u32(L, tag, nh),
         nch);
-    omarchy::ComputeParams norm_params;
-    norm_params.count = checked_u32(B * L, tag, nh);
-    norm_params.matrix_n = checked_u32(C, tag, nh);
-    norm_params.matrix_k = nch;
-    norm_params.alpha = prim.eps();
-    norm_params.lhs_offset = params.out_strides[0];
-    norm_params.rhs_offset = params.shape[1];
-    std::array<omarchy::ComputeBinding, 2> norm_bindings{
-        binding(scratch), binding(nn)};
-    const bool use_na_vec4 = norm_params.matrix_n > 0u &&
-        (norm_params.matrix_n & 3u) == 0u &&
-        (norm_params.rhs_offset & 3u) == 0u &&
-        norm_params.count <= omarchy::kMaxComputeGroupCountX &&
-        decode_path_override("MLX_OMARCHY_INKLING_NORM_APPLY_VEC4") != 0;
-    if (use_na_vec4) {
-      const uint32_t d4 = norm_params.matrix_n >> 2u;
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingNormApplyVec4F32,
-          norm_bindings,
-          norm_params,
-          (d4 + 255u) / 256u,
-          norm_params.count,
-          1u);
-    } else {
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::InklingNormApplyF32,
-          norm_bindings,
-          norm_params,
-          norm_params.count,
-          1u,
-          1u);
+    const uint32_t rows = checked_u32(B * L, tag, nh);
+    const uint32_t cols = checked_u32(C, tag, nh);
+    if (deferral != nullptr) {
+      *deferral = omarchy::NormApplyDeferral{scratch, rows, cols, nch, prim.eps()};
+      return true;
     }
+    dispatch_conv_norm_apply(
+        encoder, scratch, nn, rows, cols, nch, prim.eps(), tag);
     return true;
   }
   encoder.dispatch_compute(
@@ -35616,7 +35661,7 @@ static bool post_mlp_conv_res(
 void InklingPostMlpConvRes::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
-  post_mlp_conv_res(*this, inputs, outputs, nullptr, nullptr);
+  post_mlp_conv_res(*this, inputs, outputs, nullptr, nullptr, nullptr);
 }
 
 bool InklingRelLogitsMask::use_fallback(Stream s) {
@@ -35960,11 +36005,18 @@ bool DepthAttentionNorm::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 5u, 256u, 1152u);
 }
 
-void DepthAttentionNorm::eval_gpu(
+// The depth-attention + RMSNorm dispatch. With `fold` set, the partial
+// input is the unscaled row of an Inkling split conv-norm pass
+// (fused_chain's NormApply fold): the vec4 route applies the RMS scale from
+// the split's partials as it loads the row, and any other route runs the
+// NormApply first.
+static void depth_attention_norm(
+    DepthAttentionNorm& prim,
     const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  const std::string tag = name();
-  auto s = stream();
+    std::vector<array>& outputs,
+    const omarchy::NormApplyDeferral* fold) {
+  const std::string tag = prim.name();
+  auto s = prim.stream();
   auto& encoder = omarchy::get_command_encoder(s);
   const array& blocks_in = inputs.at(0);
   const array& partial_in = inputs.at(1);
@@ -36002,8 +36054,8 @@ void DepthAttentionNorm::eval_gpu(
   params.matrix_k = checked_u32(K, tag, out);
   params.flags = (nw.dtype() == bfloat16 ? 1u : 0u) |
       (nw.ndim() == 2 ? 2u : 0u);
-  params.alpha = scale_;
-  params.beta = eps_;
+  params.alpha = prim.scale();
+  params.beta = prim.eps();
   params.lhs_offset = checked_item_offset(blocks, blocks.size(), tag, out);
   params.rhs_offset = checked_item_offset(partial, partial.size(), tag, out);
   params.aux_offset = checked_item_offset(queries, queries.size(), tag, out);
@@ -36017,24 +36069,44 @@ void DepthAttentionNorm::eval_gpu(
   const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
   const bool vec4_on =
       !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
-  if (use_sg32 && vec4_on && !split_forced && D <= 3072 && (D & 3) == 0 &&
-      (params.lhs_offset & 3u) == 0u && (params.rhs_offset & 3u) == 0u &&
-      (params.aux_offset & 3u) == 0u && (params.shape[0] & 3u) == 0u &&
-      (params.output_offset & 3u) == 0u &&
-      inkling_caps_ok(s, 5u, 256u, 1152u)) {
+  const bool vec4 = use_sg32 && vec4_on && !split_forced && D <= 3072 &&
+      (D & 3) == 0 && (params.lhs_offset & 3u) == 0u &&
+      (params.rhs_offset & 3u) == 0u && (params.aux_offset & 3u) == 0u &&
+      (params.shape[0] & 3u) == 0u && (params.output_offset & 3u) == 0u;
+  const bool fold_kernel =
+      fold != nullptr && vec4 && inkling_caps_ok(s, 6u, 256u, 1152u);
+  if (fold != nullptr) {
+    // The producer's eval may sit in an earlier command buffer.
+    encoder.add_temporary(*fold->partials);
+    if (!fold_kernel) {
+      dispatch_conv_norm_apply(
+          encoder, *fold->partials, partial_in, fold->rows, fold->cols,
+          fold->chunks, fold->eps, tag);
+    }
+  }
+  if (vec4 && inkling_caps_ok(s, 5u, 256u, 1152u)) {
     const bool q_major = depth_vec4_q_major(N, Q);
     if (q_major) {
       params.flags |= 4u;
     }
-    std::array<omarchy::ComputeBinding, 5> bindings{
+    std::array<omarchy::ComputeBinding, 6> bindings{
         binding(blocks),
         binding(partial),
         binding(queries),
         binding(nw),
-        binding(out)};
+        binding(out),
+        fold_kernel ? binding(*fold->partials) : binding(out)};
+    if (fold_kernel) {
+      params.dims = fold->chunks;
+      params.shape[1] = checked_item_offset(
+          *fold->partials, fold->partials->size(), tag, out);
+      params.shape[2] = std::bit_cast<uint32_t>(fold->eps);
+    }
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16,
-        bindings,
+        fold_kernel
+            ? omarchy::ComputeKernel::DepthAttentionNormVec4ApplyFoldSg32BF16
+            : omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16,
+        std::span(bindings).first(fold_kernel ? 6u : 5u),
         params,
         checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
         q_major ? 1u : checked_u32(Q, tag, out),
@@ -36096,7 +36168,7 @@ void DepthAttentionNorm::eval_gpu(
     app_params.matrix_m = checked_u32(Q, tag, out);
     app_params.matrix_n = checked_u32(D, tag, out);
     app_params.flags = params.flags;
-    app_params.beta = eps_;
+    app_params.beta = prim.eps();
     app_params.rhs_offset = mix_params.output_offset;
     app_params.shape[0] = params.shape[0];
     app_params.output_offset = params.output_offset;
@@ -36121,6 +36193,12 @@ void DepthAttentionNorm::eval_gpu(
       checked_u32(N, tag, out),
       checked_u32(Q, tag, out),
       1u);
+}
+
+void DepthAttentionNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  depth_attention_norm(*this, inputs, outputs, nullptr);
 }
 // Single-dispatch online-softmax affine-q8 KV decode SDPA (HD=128, SUBGROUPS=32,
 // group_size 64) with optional additive BF16 mask and/or attention sinks
@@ -36858,7 +36936,8 @@ bool dispatch_inkling_post_mlp_conv_res_combine(
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     const array& experts,
-    const array& route) {
+    const array& route,
+    NormApplyDeferral* deferral) {
   if (typeid(conv_prim) != typeid(fast::InklingPostMlpConvRes) ||
       conv_inputs.size() != 4 || outputs.size() != 3) {
     return false;
@@ -36868,7 +36947,47 @@ bool dispatch_inkling_post_mlp_conv_res_combine(
       conv_inputs,
       outputs,
       &experts,
-      &route);
+      &route,
+      deferral);
+}
+
+void dispatch_inkling_conv_norm(
+    Primitive& prim,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs,
+    NormApplyDeferral& deferral) {
+  if (typeid(prim) == typeid(fast::InklingPostAttnConvNorm)) {
+    fast::post_attn_conv_norm(
+        static_cast<fast::InklingPostAttnConvNorm&>(prim),
+        inputs,
+        outputs,
+        &deferral);
+    return;
+  }
+  fast::post_mlp_conv_res(
+      static_cast<fast::InklingPostMlpConvRes&>(prim),
+      inputs,
+      outputs,
+      nullptr,
+      nullptr,
+      &deferral);
+}
+
+void dispatch_depth_attention_apply_fold(
+    Primitive& prim,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs,
+    const NormApplyDeferral& deferral) {
+  if (typeid(prim) == typeid(fast::DepthAttentionNorm)) {
+    fast::depth_attention_norm(
+        static_cast<fast::DepthAttentionNorm&>(prim),
+        inputs,
+        outputs,
+        &deferral);
+    return;
+  }
+  fast::depth_attention(
+      static_cast<fast::DepthAttention&>(prim), inputs, outputs, &deferral);
 }
 } // namespace omarchy
 
