@@ -27099,6 +27099,46 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
     gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
   }
   const auto& caps = encoder.device().capabilities();
+  // The composed QuantizedMatmul upgrades the plain word build at this
+  // point: the 128-thread R2S4W2 pick where qmm_word_r2s4_default lists the
+  // part (the greedy head is always batch 1, so the B1 build serves), else
+  // the fast-tile R2S8W2Fast build where qmm_fast_only_default_part does.
+  // The fused head picks the same kernel so its logits stay bit- and
+  // speed-identical to the composed head; MLX_OMARCHY_WORD_R2S4,
+  // MLX_OMARCHY_G14C_FAST_ONLY, MLX_OMARCHY_WORD_B1 and
+  // MLX_OMARCHY_QMM_FAST_ONLY override as they do there.
+  const char* wr2s4_env = omarchy::env_str("MLX_OMARCHY_WORD_R2S4");
+  const bool wr2s4_want =
+      (wr2s4_env != nullptr && wr2s4_env[0] != '\0')
+          ? (std::strcmp(wr2s4_env, "0") != 0)
+          : omarchy::qmm_word_r2s4_default(caps.device_name);
+  if (wr2s4_want &&
+      gemv_kernel !=
+          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2 &&
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u &&
+      (n >= 2048u ||
+       (n <= 64u && (k % 512u == 0u) && (n % 8u == 0u) &&
+        omarchy::qmm_g14c_fast_only_default_part(caps.device_name)))) {
+    const bool lm_fo = (k % 512u == 0u) && (n % 8u == 0u) &&
+        omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
+    const char* lmb1_env = omarchy::env_str("MLX_OMARCHY_WORD_B1");
+    const bool lmb1_allow = (lmb1_env == nullptr || lmb1_env[0] == '\0' ||
+                           std::strcmp(lmb1_env, "0") != 0);
+    gemv_kernel = (lm_fo && lmb1_allow)
+        ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2FastB1
+        : (lm_fo
+               ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2Fast
+               : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2);
+    gemv_groups = (n + 7u) / 8u;
+  }
+  if (gemv_kernel ==
+          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
+      (k % 512u == 0u) && (n % 8u == 0u) && (rhs_offset % 2u == 0u) &&
+      omarchy::qmm_fast_only_default_part(caps.device_name)) {
+    gemv_kernel =
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast;
+  }
   // qmm_lm_r2s32_default lists G13C since BEY-05 (plain R2S32W2 won the
   // matched jw16 ABBA on G13C's greedy decode), so G13C takes it whenever
   // the 1024-lane workgroup is admitted; the 512-thread (32 cols/WG)
