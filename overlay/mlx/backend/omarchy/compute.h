@@ -2648,6 +2648,14 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G64Batch6F16,
   QmmVecQ8G64Batch7F16,
   QmmVecQ8G64Batch8F16,
+  // Coalesced 2-D tiled + chunked column reduction for leading/middle-axis
+  // int32, uint32, and bool reductions (shaders/reduce_col_int.comp). Appended
+  // before Count so earlier ComputeKernel profile ids stay stable.
+  ReduceColI32,
+  ReduceColU32,
+  ReduceColBoolSum,
+  ReduceColAnyAllBool,
+  ReduceColAnyAllU32,
   Count,
 };
 

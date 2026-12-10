@@ -4166,6 +4166,202 @@ void dispatch_reduce_general(
   if (out.size() == 0) {
     return;
   }
+
+  // Coalesced 2-D tiled + chunked column reduction for leading-axis [R, C]
+  // and batched middle-axis [B, R, C] int32, uint32, and bool reductions
+  // (shaders/reduce_col_int.comp). Replaces uncoalesced stride-C per-thread
+  // walks in reduce_general.comp with 32x8 tiles where adjacent lanes read
+  // contiguous columns. Set MLX_OMARCHY_NO_REDUCE_COL_INT=1 to restore the
+  // general path.
+  if (!omarchy::env_flag("MLX_OMARCHY_NO_REDUCE_COL_INT") &&
+      src.size() > 0 && reduce_size >= 16u &&
+      reduce_size <=
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 1024u)) {
+    std::optional<omarchy::ComputeKernel> col_phase0;
+    omarchy::ComputeKernel col_phase1 = omarchy::ComputeKernel::Count;
+    Dtype col_scratch_dtype = int32;
+    if (src.dtype() == int32 && out.dtype() == int32 &&
+        operation <= ReduceMaxOperation) {
+      col_phase0 = omarchy::ComputeKernel::ReduceColI32;
+      col_phase1 = omarchy::ComputeKernel::ReduceColI32;
+      col_scratch_dtype = int32;
+    } else if (
+        src.dtype() == uint32 && out.dtype() == uint32 &&
+        operation <= ReduceMaxOperation) {
+      col_phase0 = omarchy::ComputeKernel::ReduceColU32;
+      col_phase1 = omarchy::ComputeKernel::ReduceColU32;
+      col_scratch_dtype = uint32;
+    } else if (
+        src.dtype() == bool_ && out.dtype() == int32 &&
+        operation == ReduceSumOperation) {
+      col_phase0 = omarchy::ComputeKernel::ReduceColBoolSum;
+      col_phase1 = omarchy::ComputeKernel::ReduceColI32;
+      col_scratch_dtype = int32;
+    } else if (
+        src.dtype() == bool_ && out.dtype() == bool_ &&
+        (operation == ReduceAnyOperation || operation == ReduceAllOperation)) {
+      col_phase0 = omarchy::ComputeKernel::ReduceColAnyAllBool;
+      col_phase1 = omarchy::ComputeKernel::ReduceColAnyAllU32;
+      col_scratch_dtype = uint32;
+    } else if (
+        (src.dtype() == int32 || src.dtype() == uint32) &&
+        out.dtype() == bool_ &&
+        (operation == ReduceAnyOperation || operation == ReduceAllOperation)) {
+      col_phase0 = omarchy::ComputeKernel::ReduceColAnyAllU32;
+      col_phase1 = omarchy::ComputeKernel::ReduceColAnyAllU32;
+      col_scratch_dtype = uint32;
+    }
+
+    uint32_t col_B = 0u;
+    uint32_t col_R = 0u;
+    uint32_t col_C = 0u;
+    uint32_t col_batch_stride = 0u;
+    uint32_t col_row_stride = 0u;
+    bool col_layout_ok = false;
+    if (col_phase0.has_value()) {
+      if (collapsed.size() == 2 && collapsed[0].reduced &&
+          !collapsed[1].reduced && collapsed[1].stride == 1u) {
+        col_B = 1u;
+        col_batch_stride = 0u;
+        col_R = collapsed[0].extent;
+        col_row_stride = collapsed[0].stride;
+        col_C = collapsed[1].extent;
+        col_layout_ok = true;
+      } else if (
+          collapsed.size() == 3 && !collapsed[0].reduced &&
+          collapsed[1].reduced && !collapsed[2].reduced &&
+          collapsed[2].stride == 1u) {
+        col_B = collapsed[0].extent;
+        col_batch_stride = collapsed[0].stride;
+        col_R = collapsed[1].extent;
+        col_row_stride = collapsed[1].stride;
+        col_C = collapsed[2].extent;
+        col_layout_ok = true;
+      }
+    }
+
+    if (col_layout_ok && col_R >= 16u && col_C >= 16u) {
+      const auto& caps = encoder.device().capabilities();
+      const uint32_t col_lhs_offset =
+          checked_item_offset(src, src.size(), operation_name, out);
+      const uint32_t col_out_offset =
+          checked_item_offset(out, out.size(), operation_name, out);
+      const bool bool_align_ok = out.dtype() != bool_ ||
+          ((col_B == 1u || (col_C % 4u) == 0u) && (col_out_offset % 4u) == 0u);
+      const uint64_t max_in_span =
+          static_cast<uint64_t>(col_B - 1u) * col_batch_stride +
+          static_cast<uint64_t>(col_R - 1u) * col_row_stride +
+          static_cast<uint64_t>(col_C - 1u);
+      const uint64_t in_bytes =
+          (static_cast<uint64_t>(col_lhs_offset) + max_in_span + 1u) *
+          src.itemsize();
+      const uint32_t col_tiles = (col_C + 31u) / 32u;
+      const bool wg_ok =
+          caps.max_compute_work_group_invocations >= 256u &&
+          caps.max_compute_work_group_size[0] >= 32u &&
+          caps.max_compute_work_group_size[1] >= 8u &&
+          col_tiles <= omarchy::kMaxComputeGroupCountX &&
+          col_B <= omarchy::kMaxComputeGroupCountX;
+      if (bool_align_ok && wg_ok &&
+          omarchy::compute_index_span_fits(col_lhs_offset, max_in_span + 1u) &&
+          in_bytes <= binding(src).range &&
+          omarchy::compute_index_span_fits(col_out_offset, out.size())) {
+        constexpr uint32_t kColChunkRows = 256u;
+        constexpr uint32_t kColMaxChunks = 1024u;
+        constexpr uint64_t kColMaxScratchBytes = 64ULL << 20;
+        const uint64_t scratch_limit = std::min<uint64_t>(
+            kColMaxScratchBytes, caps.max_storage_buffer_range);
+        uint32_t col_chunks = col_R >= 512u
+            ? std::min<uint32_t>(
+                  kColMaxChunks, (col_R + kColChunkRows - 1u) / kColChunkRows)
+            : 1u;
+        col_chunks = std::min<uint32_t>(
+            col_chunks, omarchy::kMaxComputeGroupCountX);
+        if (col_chunks > 1u) {
+          uint64_t max_chunks_by_mem =
+              scratch_limit /
+              (static_cast<uint64_t>(col_B) * col_C * sizeof(uint32_t));
+          uint64_t max_chunks_by_i32 =
+              static_cast<uint64_t>(std::numeric_limits<int>::max()) /
+              (static_cast<uint64_t>(col_B) * col_C);
+          uint64_t allowed = std::min(max_chunks_by_mem, max_chunks_by_i32);
+          if (allowed < 2u) {
+            col_chunks = 1u;
+          } else if (col_chunks > allowed) {
+            col_chunks = static_cast<uint32_t>(allowed);
+          }
+        }
+        const uint32_t rows_per_chunk =
+            (col_R + col_chunks - 1u) / col_chunks;
+        if (rows_per_chunk <= 4096u * 8u &&
+            (col_chunks == 1u || col_chunks <= 4096u * 8u)) {
+          if (col_chunks == 1u) {
+            omarchy::ComputeParams cp;
+            cp.count = checked_u32(out.size(), operation_name, out);
+            cp.operation = operation;
+            cp.lhs_size = col_B;
+            cp.rhs_size = col_C;
+            cp.reduce_size = col_R;
+            cp.output_size = col_row_stride;
+            cp.lhs_offset = col_lhs_offset;
+            cp.rhs_offset = col_batch_stride;
+            cp.output_offset = col_out_offset;
+            cp.matrix_n = 1u;
+            cp.flags = 2u;
+            std::array<omarchy::ComputeBinding, 3> cbindings{
+                binding(src), binding(out), binding(out)};
+            encoder.dispatch_compute(
+                *col_phase0, cbindings, cp, col_tiles, 1u, col_B);
+            return;
+          }
+          const uint64_t scratch_elems =
+              static_cast<uint64_t>(col_B) * col_chunks * col_C;
+          array col_scratch(
+              Shape{static_cast<int>(scratch_elems)},
+              col_scratch_dtype,
+              nullptr,
+              {});
+          col_scratch.set_data(allocate_omarchy(col_scratch.nbytes()));
+          encoder.add_temporary(col_scratch);
+
+          omarchy::ComputeParams p0;
+          p0.count = static_cast<uint32_t>(scratch_elems);
+          p0.operation = operation;
+          p0.lhs_size = col_B;
+          p0.rhs_size = col_C;
+          p0.reduce_size = col_R;
+          p0.output_size = col_row_stride;
+          p0.lhs_offset = col_lhs_offset;
+          p0.rhs_offset = col_batch_stride;
+          p0.output_offset = 0u;
+          p0.matrix_n = col_chunks;
+          p0.flags = 0u;
+          std::array<omarchy::ComputeBinding, 3> p0_bindings{
+              binding(src), binding(col_scratch), binding(col_scratch)};
+          encoder.dispatch_compute(
+              *col_phase0, p0_bindings, p0, col_tiles, col_chunks, col_B);
+
+          omarchy::ComputeParams p1;
+          p1.count = checked_u32(out.size(), operation_name, out);
+          p1.operation = operation;
+          p1.lhs_size = col_B;
+          p1.rhs_size = col_C;
+          p1.reduce_size = col_chunks;
+          p1.output_size = col_C;
+          p1.lhs_offset = 0u;
+          p1.rhs_offset = col_chunks * col_C;
+          p1.output_offset = col_out_offset;
+          p1.matrix_n = 1u;
+          p1.flags = 2u;
+          std::array<omarchy::ComputeBinding, 3> p1_bindings{
+              binding(col_scratch), binding(out), binding(out)};
+          encoder.dispatch_compute(
+              col_phase1, p1_bindings, p1, col_tiles, 1u, col_B);
+          return;
+        }
+      }
+    }
+  }
   uint32_t output_size = checked_u32(out.size(), operation_name, out);
   uint32_t reduce_size_u32 = static_cast<uint32_t>(reduce_size);
   const array& bound_input = src.size() == 0 ? out : src;

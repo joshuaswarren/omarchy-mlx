@@ -2414,3 +2414,143 @@ TEST_CASE("long-axis workgroup scans cover integer cumprod and float logcumsumex
     }
   }
 }
+
+TEST_CASE("coalesced tiled int32 uint32 bool column reduction matches cpu and kill switch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+
+  // Single-pass (R < 512) and two-phase chunked (R >= 512) 2-D [R, C]
+  // including non-multiple-of-32 and non-multiple-of-4 column counts, plus
+  // 3-D batched [B, R, C] middle-axis reductions.
+  struct Case2D {
+    int R, C;
+  };
+  std::vector<Case2D> cases2d{{32, 37}, {64, 128}, {1031, 67}, {2053, 35}};
+  for (const auto& c : cases2d) {
+    std::vector<int32_t> idata(c.R * c.C);
+    std::vector<uint32_t> udata(c.R * c.C);
+    std::vector<bool> bdata(c.R * c.C);
+    for (int i = 0; i < c.R * c.C; ++i) {
+      int32_t v = static_cast<int32_t>(((i * 1103515245u + 12345u) >> 16) % 21u) - 10;
+      idata[i] = v;
+      udata[i] = static_cast<uint32_t>((i * 2654435761u) % 23u);
+      bdata[i] = ((i * 7 + i / c.C) % 13) == 0;
+    }
+    // Pin extreme edges and all-true / all-false columns for bool Any/All.
+    idata[0] = std::numeric_limits<int32_t>::min();
+    idata[1] = std::numeric_limits<int32_t>::max();
+    udata[0] = std::numeric_limits<uint32_t>::max();
+    udata[1] = 0u;
+    for (int r = 0; r < c.R; ++r) {
+      bdata[r * c.C + 0] = false;              // col 0: all false
+      bdata[r * c.C + 1] = true;               // col 1: all true
+      bdata[r * c.C + 2] = (r == c.R - 1);     // col 2: last row only true
+      bdata[r * c.C + 3] = (r != c.R / 2);     // col 3: single false in middle
+      idata[r * c.C + 2] = (r == c.R - 1) ? 7 : 0;
+      idata[r * c.C + 3] = (r != c.R / 2) ? -3 : 0;
+    }
+
+    array ai(idata.data(), {c.R, c.C}, int32);
+    array au(udata.data(), {c.R, c.C}, uint32);
+    std::vector<uint8_t> bbytes(c.R * c.C);
+    for (int i = 0; i < c.R * c.C; ++i) bbytes[i] = bdata[i] ? 1 : 0;
+    array ab(reinterpret_cast<const bool*>(bbytes.data()), {c.R, c.C}, bool_);
+
+    auto check_i32 = [&](array g, array ref) {
+      eval({g, ref});
+      REQUIRE_EQ(g.size(), ref.size());
+      for (size_t i = 0; i < g.size(); ++i) {
+        CHECK_EQ(g.data<int32_t>()[i], ref.data<int32_t>()[i]);
+      }
+    };
+    auto check_u32 = [&](array g, array ref) {
+      eval({g, ref});
+      REQUIRE_EQ(g.size(), ref.size());
+      for (size_t i = 0; i < g.size(); ++i) {
+        CHECK_EQ(g.data<uint32_t>()[i], ref.data<uint32_t>()[i]);
+      }
+    };
+    auto check_bool = [&](array g, array ref) {
+      eval({g, ref});
+      REQUIRE_EQ(g.size(), ref.size());
+      for (size_t i = 0; i < g.size(); ++i) {
+        CHECK_EQ(g.data<bool>()[i], ref.data<bool>()[i]);
+      }
+    };
+
+    check_i32(sum(ai, 0, false, stream), sum(ai, 0, false, cpu));
+    check_i32(min(ai, 0, false, stream), min(ai, 0, false, cpu));
+    check_i32(max(ai, 0, false, stream), max(ai, 0, false, cpu));
+    check_i32(prod(ai, 0, false, stream), prod(ai, 0, false, cpu));
+    check_bool(any(ai, 0, false, stream), any(ai, 0, false, cpu));
+    check_bool(all(ai, 0, false, stream), all(ai, 0, false, cpu));
+
+    check_u32(sum(au, 0, false, stream), sum(au, 0, false, cpu));
+    check_u32(min(au, 0, false, stream), min(au, 0, false, cpu));
+    check_u32(max(au, 0, false, stream), max(au, 0, false, cpu));
+    check_u32(prod(au, 0, false, stream), prod(au, 0, false, cpu));
+    check_bool(any(au, 0, false, stream), any(au, 0, false, cpu));
+    check_bool(all(au, 0, false, stream), all(au, 0, false, cpu));
+
+    check_i32(sum(ab, 0, false, stream), sum(ab, 0, false, cpu));
+    check_bool(any(ab, 0, false, stream), any(ab, 0, false, cpu));
+    check_bool(all(ab, 0, false, stream), all(ab, 0, false, cpu));
+    check_bool(min(ab, 0, false, stream), min(ab, 0, false, cpu));
+    check_bool(max(ab, 0, false, stream), max(ab, 0, false, cpu));
+  }
+
+  // Batched 3-D [B, R, C] middle-axis reductions (both C % 4 == 0 and C % 4 != 0)
+  // plus strided column-window slice (row_stride > C) and non-zero offset slice.
+  {
+    const int B = 3, R = 600, C = 40;
+    std::vector<int32_t> idata(B * R * C);
+    std::vector<uint8_t> bbytes(B * R * C);
+    for (int i = 0; i < B * R * C; ++i) {
+      idata[i] = static_cast<int32_t>((i * 17) % 19) - 9;
+      bbytes[i] = ((i * 5 + 3) % 11 == 0) ? 1 : 0;
+    }
+    array ai(idata.data(), {B, R, C}, int32);
+    array ab(reinterpret_cast<const bool*>(bbytes.data()), {B, R, C}, bool_);
+
+    array gi = sum(ai, 1, false, stream);
+    array ci = sum(ai, 1, false, cpu);
+    array gb_any = any(ab, 1, false, stream);
+    array cb_any = any(ab, 1, false, cpu);
+    array gb_all = all(ab, 1, false, stream);
+    array cb_all = all(ab, 1, false, cpu);
+    // Strided window slice with non-zero offset and row_stride = C > 24.
+    array ai_sl = slice(ai, {1, 5, 4}, {3, 550, 28}, stream);
+    array gi_sl = max(ai_sl, 1, false, stream);
+    array ci_sl = max(ai_sl, 1, false, cpu);
+    // Batched bool with C % 4 != 0 must safely fall back to reduce_general.
+    array ab_odd = slice(ab, {0, 0, 0}, {B, R, 37}, stream);
+    array gb_odd = any(ab_odd, 1, false, stream);
+    array cb_odd = any(ab_odd, 1, false, cpu);
+    eval({gi, ci, gb_any, cb_any, gb_all, cb_all, gi_sl, ci_sl, gb_odd, cb_odd});
+    for (size_t i = 0; i < gi.size(); ++i) {
+      CHECK_EQ(gi.data<int32_t>()[i], ci.data<int32_t>()[i]);
+      CHECK_EQ(gb_any.data<bool>()[i], cb_any.data<bool>()[i]);
+      CHECK_EQ(gb_all.data<bool>()[i], cb_all.data<bool>()[i]);
+    }
+    for (size_t i = 0; i < gi_sl.size(); ++i) {
+      CHECK_EQ(gi_sl.data<int32_t>()[i], ci_sl.data<int32_t>()[i]);
+    }
+    for (size_t i = 0; i < gb_odd.size(); ++i) {
+      CHECK_EQ(gb_odd.data<bool>()[i], cb_odd.data<bool>()[i]);
+    }
+
+    // Kill switch parity check.
+    setenv("MLX_OMARCHY_NO_REDUCE_COL_INT", "1", 1);
+    array gi_fb = sum(ai, 1, false, stream);
+    array gb_fb = any(ab, 1, false, stream);
+    eval({gi_fb, gb_fb});
+    unsetenv("MLX_OMARCHY_NO_REDUCE_COL_INT");
+    for (size_t i = 0; i < gi.size(); ++i) {
+      CHECK_EQ(gi_fb.data<int32_t>()[i], gi.data<int32_t>()[i]);
+      CHECK_EQ(gb_fb.data<bool>()[i], gb_any.data<bool>()[i]);
+    }
+  }
+}
