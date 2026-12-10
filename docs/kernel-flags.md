@@ -219,6 +219,14 @@ A/B gating and qualification, not for normal operation.
   bit-identical to the unfused ops. A device without the subgroup-32 norm kernel runs the unfused
   ops inside the same call. `MLX_OMARCHY_INKLING_KV_CONV_NORM=0` (read per call) keeps the
   unfused path.
+- `mlx-lm-inkling2-relmask-norm.patch` (both series): after `inkling_qkvr_conv_norm`, the
+  sliding-attention rel-logits mask calls `mx.fast.inkling_rel_logits_mask_norm` on the raw r.
+  Its kernel (`InklingRelLogitsMask2DNormBF16`) applies the rel-head ScaledL2Clip with the
+  subgroup-32 arithmetic of the norm kernel, so the mask no longer waits for the norm: one
+  wave less per sliding layer and decode token. A value at a bf16 rounding boundary can round
+  one ulp away from the norm -> mask pair. A device without that norm kernel, or
+  `MLX_OMARCHY_INKLING_QKVR_SG32=0`, composes `inkling_l2_clip` and
+  `inkling_rel_logits_mask` inside the same call.
 - The patches are idempotent and fail loudly on mlx-lm version drift.
 
 ## Acceptance bar

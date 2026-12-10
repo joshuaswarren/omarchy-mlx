@@ -1185,6 +1185,7 @@
 #include "inkling_qkvr_norm_sg32_bf16.h"
 #include "inkling_qkvr_norm_sg32_kvconv_bf16.h"
 #include "inkling_rel_logits_mask_2d_bf16.h"
+#include "inkling_rel_logits_mask_2d_norm_bf16.h"
 #include "sdpa_decode_single_ms_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_bf16_hd128.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
@@ -1478,6 +1479,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::InklingQkvrNormSg32BF16:
     case ComputeKernel::InklingQkvrNormSg32KvConvBF16:
+    case ComputeKernel::InklingRelLogitsMask2DNormBF16:
     case ComputeKernel::MoeRegTopkRenormBF16:
       return 32u;
 
@@ -5048,6 +5050,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_rel_logits_mask_2d_bf16,
           inkling_rel_logits_mask_2d_bf16_size};
+    case ComputeKernel::InklingRelLogitsMask2DNormBF16:
+      return {
+          inkling_rel_logits_mask_2d_norm_bf16,
+          inkling_rel_logits_mask_2d_norm_bf16_size};
     case ComputeKernel::SdpaDecodeSingleMsBF16Hd128:
       return {
           sdpa_decode_single_ms_bf16_hd128,

@@ -2796,6 +2796,11 @@ enum class ComputeKernel : uint16_t {
   MatmulVecBatch5BF16,
   MatmulVecBatch6BF16,
   MatmulVecBatch7BF16,
+  // InklingRelLogitsMask2DBF16 on raw relative states with InklingQkvrNorm's
+  // rel-head ScaledL2Clip folded in (shaders/inkling_rel_logits_mask_2d.comp
+  // -DREL_NORM=1, 32 lanes). Appended before Count so earlier ComputeKernel
+  // profile ids stay stable.
+  InklingRelLogitsMask2DNormBF16,
   Count,
 };
 

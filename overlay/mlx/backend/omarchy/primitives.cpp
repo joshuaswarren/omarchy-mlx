@@ -37336,6 +37336,87 @@ void InklingRelLogitsMask::eval_gpu(
       omarchy::ComputeKernel::InklingRelLogitsMaskBF16, bindings, params, gx, 1u, 1u);
 }
 
+// The kernel repeats InklingQkvrNormSg32's rel-head lane layout and
+// subgroupAdd, so it runs only where that kernel runs.
+bool InklingRelLogitsMaskNorm::use_fallback(Stream s) {
+  return !inkling_caps_ok(s, 4u, 32u, 0u) ||
+      decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") == 0 ||
+      !inkling_sg32_ok(omarchy::device(s.device.index), 32u);
+}
+
+void InklingRelLogitsMaskNorm::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& r_in = inputs.at(0);
+  const array& sc_in = inputs.at(1);
+  const array& pr_in = inputs.at(2);
+  array& out = outputs.at(0);
+  const size_t L = static_cast<size_t>(r_in.shape(0));
+  const size_t Hq = static_cast<size_t>(r_in.shape(1));
+  const size_t Dr = static_cast<size_t>(r_in.shape(2));
+  const size_t R = static_cast<size_t>(pr_in.shape(1));
+  const size_t S = static_cast<size_t>(num_keys_);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  // Raw r and its scale are read by (row, head) strides with a dense last
+  // axis; anything else is copied first, like InklingQkvrNorm's operands.
+  std::optional<array> r_m, sc_m, pr_m;
+  const bool strided = inkling_strided_ok();
+  auto r_s = strided ? strided_nh(r_in) : std::nullopt;
+  auto sc_s = strided ? strided_nh(sc_in) : std::nullopt;
+  if (!r_s && !r_in.flags().row_contiguous) r_m = materialize_batched_matrix(r_in, tag, out, s);
+  if (!sc_s && !sc_in.flags().row_contiguous) sc_m = materialize_batched_matrix(sc_in, tag, out, s);
+  if (!pr_in.flags().row_contiguous) pr_m = materialize_batched_matrix(pr_in, tag, out, s);
+  const array& rv = r_m ? *r_m : r_in;
+  const array& scv = sc_m ? *sc_m : sc_in;
+  const array& pr = pr_m ? *pr_m : pr_in;
+
+  omarchy::ComputeParams params;
+  params.count = checked_u32(Hq * L * S, tag, out);
+  params.aux_size = checked_u32(L, tag, out);
+  params.aux_offset = checked_u32(Dr, tag, out);
+  params.matrix_m = checked_u32(Hq, tag, out);
+  params.matrix_n = checked_u32(S, tag, out);
+  params.matrix_k = checked_u32(R, tag, out);
+  params.flags = (is_rotating_ ? 1u : 0u) | (tau_ != 1.0f ? 2u : 0u);
+  params.alpha = rel_threshold_;
+  params.beta = tau_;
+  params.shape[0] = static_cast<uint32_t>(q_start_);
+  params.shape[1] = static_cast<uint32_t>(key_end_);
+  params.shape[2] = static_cast<uint32_t>(rot_idx_);
+  params.shape[3] = static_cast<uint32_t>(sliding_window_);
+  params.lhs_offset = checked_item_offset(rv, rv.size(), tag, out);
+  params.rhs_offset = checked_item_offset(pr, pr.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.in_strides[0] = checked_u32(r_s ? r_s->n : Hq * Dr, tag, out);
+  params.in_strides[1] = checked_u32(r_s ? r_s->h : Dr, tag, out);
+  params.in_strides[2] = checked_item_offset(scv, scv.size(), tag, out);
+  params.in_strides[3] = checked_u32(sc_s ? sc_s->h : Dr, tag, out);
+
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      encoder.device().capabilities(),
+      true,
+      "InklingRelLogitsMask2DNormBF16",
+      "subgroup_size==32||pin32_wg>=32+subgroup_ops_mask[ARITHMETIC]+max_wg>=32",
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 32u) &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          hw.max_compute_work_group_invocations >= 32u &&
+          hw.max_compute_work_group_size[0] >= 32u);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(rv), binding(pr), binding(out), binding(scv)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingRelLogitsMask2DNormBF16,
+      bindings,
+      params,
+      checked_u32((S + 31u) / 32u, tag, out),
+      checked_u32(Hq * L, tag, out),
+      1u);
+}
+
 bool InklingMessageGatePreDown::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 4u, 256u, 2048u);
 }

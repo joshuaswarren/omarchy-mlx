@@ -107,6 +107,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-conv-4dim.patch
   mlx-lm-inkling2-loopahead.patch
   mlx-lm-inkling2-kv-conv-norm.patch
+  mlx-lm-inkling2-relmask-norm.patch
   mlx-lm-deferred-yield-timing.patch
 )
 series_already_applied() {
@@ -633,6 +634,10 @@ apply mlx-lm-inkling2-loopahead.patch
 # projection branches share _conv_attend. Opt out:
 # MLX_OMARCHY_INKLING_KV_CONV_NORM=0.
 apply mlx-lm-inkling2-kv-conv-norm.patch
+# The decode rel-logits mask after inkling_qkvr_conv_norm reads the raw r and
+# normalizes it itself (mx.fast.inkling_rel_logits_mask_norm), so it does not
+# wait for the head norm: one wave less per sliding layer and token.
+apply mlx-lm-inkling2-relmask-norm.patch
 # Honest rates under deferred token yield: generate_step stamps each token when the reader
 # thread reads it back (token_ready_times), and stream_generate times prompt and generation
 # from those stamps instead of its own loop. The yield schedule is unchanged. Without it the

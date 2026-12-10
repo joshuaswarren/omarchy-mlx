@@ -1,0 +1,80 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -426,6 +426,7 @@
+         sinks: mx.array | None = None,
+         normed: bool = False,
+         qkv_transposed: bool = False,
++        rel_raw: mx.array | None = None,
+     ) -> mx.array:
+         B, L, _ = hidden_states.shape
+         if gate is None:
+@@ -562,6 +563,7 @@
+             sinks,
+             cache,
+             relative_states=relative_states if use_rel_logits_mask else None,
++            rel_raw=rel_raw if use_rel_logits_mask else None,
+         )
+ 
+         if (
+@@ -578,7 +580,8 @@
+         return self.o_proj(attn_output.astype(gate.dtype))
+ 
+     def _attention(
+-        self, query, key, value, position_bias, sinks, cache, relative_states=None
++        self, query, key, value, position_bias, sinks, cache, relative_states=None,
++        rel_raw=None,
+     ) -> mx.array:
+         B, _, L, _ = query.shape
+         if isinstance(key, (tuple, list)):
+@@ -689,16 +692,33 @@
+                 cache, (RotatingKVCache, BatchRotatingKVCache)
+             )
+             rot_idx = int(cache._idx) if is_rot else 0
+-            mask = mx.fast.inkling_rel_logits_mask(
+-                relative_states.squeeze(0),
+-                self.rel_logits_proj.proj,
+-                int(end) - L,
+-                int(end),
+-                rot_idx,
+-                S,
+-                self.sliding_window,
+-                is_rot,
+-            )
++            if rel_raw is not None and hasattr(mx.fast, "inkling_rel_logits_mask_norm"):
++                # rel_raw is r before inkling_qkvr_conv_norm (tau 1.0). The mask
++                # normalizes it itself, so it does not wait for that norm.
++                mask = mx.fast.inkling_rel_logits_mask_norm(
++                    rel_raw.squeeze(0),
++                    self.rel_l2_clip.scale,
++                    self.rel_logits_proj.proj,
++                    self.rel_l2_clip.threshold,
++                    1.0,
++                    int(end) - L,
++                    int(end),
++                    rot_idx,
++                    S,
++                    self.sliding_window,
++                    is_rot,
++                )
++            else:
++                mask = mx.fast.inkling_rel_logits_mask(
++                    relative_states.squeeze(0),
++                    self.rel_logits_proj.proj,
++                    int(end) - L,
++                    int(end),
++                    rot_idx,
++                    S,
++                    self.sliding_window,
++                    is_rot,
++                )
+             sink_in = sinks[0, 0] if L == 1 else sinks[0]
+             if sink_in.dtype != query.dtype:
+                 sink_in = sink_in.astype(query.dtype)
+@@ -1025,6 +1045,7 @@
+                 kv_cache,
+                 normed=True,
+                 qkv_transposed=used_tqkv,
++                rel_raw=r4,
+                 **kwargs,
+             )
+         key_states, conv_states[0] = self.k_sconv(
