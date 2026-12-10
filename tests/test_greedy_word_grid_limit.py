@@ -15,16 +15,21 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("mlx.core")
 
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
 CHILD = r"""
 import json
 import mlx.core as mx
 import numpy as np
+from mlx_provenance import installed_provenance, provenance_line
 
+print(provenance_line(installed_provenance()), flush=True)
 try:
     mx.eval(mx.zeros(1, stream=mx.gpu))
 except Exception as error:
@@ -70,10 +75,12 @@ print("JSON:" + json.dumps({"token": int(token.item()), "stats": stats.tolist(),
 
 def test_head_past_x_grid_limit_keeps_every_row():
     env = dict(os.environ, MLX_OMARCHY_QMM_GEOM="2x4", MLX_OMARCHY_LM_R2S32="0",
-               MLX_OMARCHY_LM_R2S16="0")
+               MLX_OMARCHY_LM_R2S16="0",
+               PYTHONPATH=os.pathsep.join(filter(None, [str(SCRIPTS), os.environ.get("PYTHONPATH")])))
     r = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True,
                        text=True, timeout=600, check=False)
     assert r.returncode == 0, r.stdout + r.stderr
+    print(next(line for line in r.stdout.splitlines() if line.startswith("provenance:")), flush=True)
     out = json.loads(next(line[5:] for line in r.stdout.splitlines() if line.startswith("JSON:")))
     if "skip" in out:
         pytest.skip(out["skip"])
