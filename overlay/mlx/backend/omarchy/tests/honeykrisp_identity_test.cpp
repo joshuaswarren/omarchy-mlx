@@ -239,6 +239,16 @@ int main() {
     }
   }
 
+  // A packaged manifest without file_format_version is skipped by the
+  // Vulkan loader; refusing loudly beats silently falling back to the
+  // system ICD.
+  {
+    const auto bare = dir / "borealis_icd.aarch64.json";
+    std::ofstream(bare) << "{\"ICD\":{\"library_path\":\"/usr/lib/x.so\"}}\n";
+    expect_throws("packaged-manifest-missing-format-version",
+                  "file_format_version", {}, nullptr, bare.string(), nullptr);
+  }
+
   std::filesystem::remove_all(dir);
   if (failures != 0) {
     std::cout << failures << " failure(s)\n";
