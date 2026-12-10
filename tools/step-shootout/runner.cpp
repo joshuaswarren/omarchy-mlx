@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     // copy k-1 wrote on-device; one host sync per K tokens. chain_k=1 is
     // the per-token control: call_chain(1) declines and every token takes
     // the operator() path (single-copy replay when captured).
-    auto nxt = mx::argmax(logits, -1).astype(mx::int32);
+    auto nxt = mx::astype(mx::argmax(logits, -1), mx::int32);
     mx::eval(nxt);
     mx::array tok_arr = nxt;
     gen.push_back(nxt.item<int32_t>());
