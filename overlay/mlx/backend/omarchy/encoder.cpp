@@ -986,6 +986,26 @@ void CommandEncoder::dispatch_compute(
       group_count_z);
 }
 
+// Experiment only (never merged): MLX_OMARCHY_DEBUG_DUP_KERNELS=A,B records each
+// dispatch of the named kernels twice, so the decode time difference is their
+// marginal cost. The variable is re-read every 4096 dispatches, so arms that
+// set it between decode segments in one process take effect within a few
+// tokens.
+namespace {
+thread_local bool g_dup_active = false;
+thread_local std::string g_dup_names;
+thread_local uint32_t g_dup_calls = 0;
+bool dup_kernel_wanted(ComputeKernel kernel) {
+  if ((g_dup_calls++ & 4095u) == 0u) {
+    const char* e = std::getenv("MLX_OMARCHY_DEBUG_DUP_KERNELS");
+    g_dup_names = e != nullptr && e[0] != '\0' ? "," + std::string(e) + "," : std::string();
+  }
+  return !g_dup_names.empty() && !g_dup_active &&
+      g_dup_names.find("," + std::string(compute_kernel_name(kernel)) + ",") !=
+      std::string::npos;
+}
+} // namespace
+
 void CommandEncoder::dispatch_compute_pipeline(
     VkPipeline pipeline,
     ComputeKernel profile_kernel,
@@ -1320,6 +1340,13 @@ void CommandEncoder::dispatch_compute_pipeline(
           encoder_id_,
           static_cast<uint64_t>(bindings.size()));
     }
+    if (dup_kernel_wanted(profile_kernel)) {
+      g_dup_active = true;
+      dispatch_compute_pipeline(
+          pipeline, profile_kernel, bindings, params, group_count_x,
+          group_count_y, group_count_z);
+      g_dup_active = false;
+    }
     return;
   }
 
@@ -1524,6 +1551,13 @@ void CommandEncoder::dispatch_compute_pipeline(
         timeline::monotonic_ns(),
         encoder_id_,
         static_cast<uint64_t>(bindings.size()));
+  }
+  if (dup_kernel_wanted(profile_kernel)) {
+    g_dup_active = true;
+    dispatch_compute_pipeline(
+        pipeline, profile_kernel, bindings, params, group_count_x,
+        group_count_y, group_count_z);
+    g_dup_active = false;
   }
 }
 
