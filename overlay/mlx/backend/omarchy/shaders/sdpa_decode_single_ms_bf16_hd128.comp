@@ -286,8 +286,19 @@ uint16_t rel_mask(uint key, uint k_len) {
   }
   uint p_col = params.out_strides[1] + uint(dist);
   float acc = 0.0;
-  for (uint d = 0u; d < params.rel_dim; ++d) {
-    acc = fma(bf16_load(uint16_t(s_rel[d])), bf16_load(proj_data.values[p_col + d * R]), acc);
+  if (params.rel_dim == 16u) {
+    // Inkling-2's rel width: all 16 loads issue before the first add.
+    float pv[16];
+    [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+      pv[d] = bf16_load(proj_data.values[p_col + d * R]);
+    }
+    [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+      acc = fma(bf16_load(uint16_t(s_rel[d])), pv[d], acc);
+    }
+  } else {
+    for (uint d = 0u; d < params.rel_dim; ++d) {
+      acc = fma(bf16_load(uint16_t(s_rel[d])), bf16_load(proj_data.values[p_col + d * R]), acc);
+    }
   }
   return bf16_store(acc);
 }
@@ -407,21 +418,21 @@ void main() {
     bool valid = key < k_len;
     float score = 0.0;
     if (valid) {
-      uint k_base = (k_head_off + key * params.shape[2]) >> 3u;
 #ifdef SDPA_SELFNORM
-      // The cache holds the past keys; the current one is in s_kc.
+      // The cache holds the past keys (at least one); the current one is in
+      // s_kc. The current key loads cache row 0 and drops it, so every
+      // thread's 16 cache loads stay unconditional and issue together.
       bool cur = key + 1u == k_len;
+      uint k_base = (k_head_off + (cur ? 0u : key) * params.shape[2]) >> 3u;
+#else
+      uint k_base = (k_head_off + key * params.shape[2]) >> 3u;
 #endif
       [[unroll]] for (uint c = 0u; c < D / 8u; ++c) {
+        uvec4 w = key_data.values[k_base + c];
 #ifdef SDPA_SELFNORM
-        uvec4 w;
         if (cur) {
           w = uvec4(s_kc[4u * c], s_kc[4u * c + 1u], s_kc[4u * c + 2u], s_kc[4u * c + 3u]);
-        } else {
-          w = key_data.values[k_base + c];
         }
-#else
-        uvec4 w = key_data.values[k_base + c];
 #endif
         uint qb = c * 8u;
         score = fma(s_q[qb + 0u], uintBitsToFloat(w.x << 16u), score);
@@ -474,17 +485,13 @@ void main() {
     uint k_end = min(nk, k_start + 32u);
     uint v_base4 = ((v_head_off + block * BK * params.in_strides[2]) >> 2u) + wlane;
     vec4 o_blk = vec4(0.0);
-    for (uint kk = k_start; kk < k_end; ++kk) {
 #ifdef SDPA_SELFNORM
-      uvec2 vw;
-      if (block * BK + kk + 1u == k_len) {
-        vw = uvec2(s_vc[2u * wlane], s_vc[2u * wlane + 1u]);
-      } else {
-        vw = value_data.values[v_base4 + kk * v_stride4];
-      }
-#else
+    // The current key is the last key: the warp that owns it reads its cache
+    // rows first, unconditionally, then adds s_vc in the same order.
+    bool own_cur = k_start < k_end && block * BK + k_end == k_len;
+    uint kc_end = own_cur ? k_end - 1u : k_end;
+    for (uint kk = k_start; kk < kc_end; ++kk) {
       uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
-#endif
       vec4 vv = vec4(
           uintBitsToFloat(vw.x << 16u),
           uintBitsToFloat(vw.x & 0xffff0000u),
@@ -492,6 +499,26 @@ void main() {
           uintBitsToFloat(vw.y & 0xffff0000u));
       o_blk = fma(vec4(s_p[kk]), vv, o_blk);
     }
+    if (own_cur) {
+      uvec2 vw = uvec2(s_vc[2u * wlane], s_vc[2u * wlane + 1u]);
+      vec4 vv = vec4(
+          uintBitsToFloat(vw.x << 16u),
+          uintBitsToFloat(vw.x & 0xffff0000u),
+          uintBitsToFloat(vw.y << 16u),
+          uintBitsToFloat(vw.y & 0xffff0000u));
+      o_blk = fma(vec4(s_p[k_end - 1u]), vv, o_blk);
+    }
+#else
+    for (uint kk = k_start; kk < k_end; ++kk) {
+      uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
+      vec4 vv = vec4(
+          uintBitsToFloat(vw.x << 16u),
+          uintBitsToFloat(vw.x & 0xffff0000u),
+          uintBitsToFloat(vw.y << 16u),
+          uintBitsToFloat(vw.y & 0xffff0000u));
+      o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+    }
+#endif
 
     // Fold the 4 warp partials into this thread's dim, as pass 1 does.
     uint dst = warp * D + wlane * 4u;
