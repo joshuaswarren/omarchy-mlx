@@ -4945,6 +4945,22 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel(
   }
   return {omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8R2BF16, 64u};
 }
+
+// 2-rows/lane prefetched MXFP4 Group4 lanes-8 kernel (64 rows/WG, halves WG
+// count and activation reads across cnt=1..4; 0-ULP bit-identical).
+// Default ON strictly on Apple G13C; other lanes-8 parts keep R1 until
+// measured. MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2=1 forces R2 and =0 forces R1.
+std::pair<omarchy::ComputeKernel, uint32_t> mxfp4_group4_lanes8_kernel(
+    const std::string& device_name) {
+  const char* r2_env = omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2");
+  const bool use_r2 = (r2_env != nullptr && r2_env[0] != '\0')
+      ? (std::strcmp(r2_env, "0") != 0)
+      : (device_name.find("G13C") != std::string::npos);
+  if (!use_r2) {
+    return {omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16, 32u};
+  }
+  return {omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8R2BF16, 64u};
+}
 // Shared body for the gathered quantized matmuls: GatherQMM (scale +
 // bias), GatherQQMM and the quantized-weight QQMatmul path (scale
 // only, no_bias) in the affine modes, and GatherQMM / GatherQQMM in
@@ -6305,10 +6321,11 @@ void dispatch_gather_qmm(
           binding(group_table),
           gs_d ? binding(*gs_d) : binding(rhs_d)};
       const auto g4_l8 = nvfp4_group4_lanes8_kernel(fp_caps.device_name);
+      const auto mx_g4_l8 = mxfp4_group4_lanes8_kernel(fp_caps.device_name);
       const omarchy::ComputeKernel fp4_group4_kernel =
           use_mxfp4_group4_lanes
           ? (fp4_mx_g4_lanes_mode == 8
-                 ? omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16
+                 ? mx_g4_l8.first
                  : omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16)
           : use_nvfp4_group4_lanes
               ? (fp4_g4_lanes_mode == 8
@@ -6318,12 +6335,14 @@ void dispatch_gather_qmm(
                      ? omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16
                      : omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16);
       const uint64_t g4_cols =
-          (use_nvfp4_group4_lanes && fp4_g4_lanes_mode == 8)
-          ? static_cast<uint64_t>(g4_l8.second)
-          : (((use_nvfp4_group4_lanes && fp4_g4_lanes_mode == 16) ||
-              (use_mxfp4_group4_lanes && fp4_mx_g4_lanes_mode == 16))
-                 ? 16u
-                 : 32u);
+          (use_mxfp4_group4_lanes && fp4_mx_g4_lanes_mode == 8)
+          ? static_cast<uint64_t>(mx_g4_l8.second)
+          : (use_nvfp4_group4_lanes && fp4_g4_lanes_mode == 8)
+              ? static_cast<uint64_t>(g4_l8.second)
+              : (((use_nvfp4_group4_lanes && fp4_g4_lanes_mode == 16) ||
+                  (use_mxfp4_group4_lanes && fp4_mx_g4_lanes_mode == 16))
+                     ? 16u
+                     : 32u);
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + g4_cols - 1u) / g4_cols;
       const uint32_t total_wgs = checked_u32(
@@ -20252,10 +20271,11 @@ bool dispatch_gather_qmm_fp_swiglu(
         needs_shuffle = true;
       } else if (!is_nvfp4 && fp4_shuffle_ok &&
                  (fp4_mx_g4_lanes_mode == 8 || fp4_mx_g4_lanes_mode == 16)) {
+        const auto mx_g4_l8 = mxfp4_group4_lanes8_kernel(fp_caps.device_name);
         kernel = (fp4_mx_g4_lanes_mode == 8)
-            ? ComputeKernel::GatherQmmMxfp4Group4L8S8BF16
+            ? mx_g4_l8.first
             : ComputeKernel::GatherQmmMxfp4Group4L16S8BF16;
-        cols_per_wg = (fp4_mx_g4_lanes_mode == 8) ? 32u : 16u;
+        cols_per_wg = (fp4_mx_g4_lanes_mode == 8) ? mx_g4_l8.second : 16u;
         needs_shuffle = true;
       } else {
         kernel = is_nvfp4 ? ComputeKernel::GatherQmmNvfp4W2Group4BF16
