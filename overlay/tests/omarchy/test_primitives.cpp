@@ -9649,3 +9649,93 @@ TEST_CASE("dequantize byte-packed affine and FP modes honor non-zero weight offs
   }
 }
 
+TEST_CASE("logsumexp and softmax propagate NaN across reduction trees") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  const float nan_v = std::numeric_limits<float>::quiet_NaN();
+  const float inf_v = std::numeric_limits<float>::infinity();
+
+  auto check_all_nan = [&](const std::string& label, array out) {
+    array f = astype(out, float32, gpu);
+    eval(f);
+    omarchy::get_command_encoder(gpu).synchronize();
+    const float* p = f.data<float>();
+    for (size_t i = 0; i < f.size(); ++i) {
+      CAPTURE(label);
+      CAPTURE(i);
+      CAPTURE(p[i]);
+      CHECK(std::isnan(p[i]));
+    }
+  };
+
+  // logsumexp_suffix: NaN alone, NaN alongside -inf, NaN alongside +inf,
+  // and NaN in a wide (>256) row across float32/float16/bfloat16.
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    array single_nan = astype(array({nan_v}, Shape{1, 1}, float32), dt, gpu);
+    check_all_nan("lse-single-nan", logsumexp(single_nan, -1, false, gpu));
+
+    array nan_ninf = astype(
+        array({nan_v, -inf_v, -inf_v, nan_v}, Shape{2, 2}, float32), dt, gpu);
+    check_all_nan("lse-nan-ninf", logsumexp(nan_ninf, -1, false, gpu));
+
+    array nan_pinf = astype(
+        array({nan_v, inf_v, 1.0f, inf_v, nan_v, -2.0f}, Shape{2, 3}, float32),
+        dt,
+        gpu);
+    check_all_nan("lse-nan-pinf", logsumexp(nan_pinf, -1, false, gpu));
+
+    std::vector<float> wide(300, inf_v);
+    wide[0] = nan_v;
+    array wide_arr = astype(array(wide.data(), Shape{1, 300}, float32), dt, gpu);
+    check_all_nan("lse-wide-nan-pinf-head", logsumexp(wide_arr, -1, false, gpu));
+
+    std::vector<float> wide_tail(300, -inf_v);
+    wide_tail[299] = nan_v;
+    array wide_tail_arr =
+        astype(array(wide_tail.data(), Shape{1, 300}, float32), dt, gpu);
+    check_all_nan(
+        "lse-wide-nan-ninf-tail", logsumexp(wide_tail_arr, -1, false, gpu));
+
+    // Non-NaN infinities and finite rows still match CPU rules.
+    array edge = astype(
+        array({-inf_v, -inf_v, inf_v, 1.0f, 0.0f, 0.0f}, Shape{3, 2}, float32),
+        dt,
+        gpu);
+    array edge_out = astype(logsumexp(edge, -1, false, gpu), float32, gpu);
+    eval(edge_out);
+    omarchy::get_command_encoder(gpu).synchronize();
+    const float* ep = edge_out.data<float>();
+    CHECK(std::isinf(ep[0]));
+    CHECK(ep[0] < 0.0f);
+    CHECK(std::isinf(ep[1]));
+    CHECK(ep[1] > 0.0f);
+    CHECK(ep[2] == doctest::Approx(std::log(2.0f)).epsilon(1e-2));
+  }
+
+  // softmax_suffix (small row count) and FastSoftmaxSg (512 rows, width 4 &
+  // 300 when subgroup_size == 32): NaN alone, NaN alongside -inf/+inf/finite.
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    array small = astype(
+        array({nan_v, -inf_v, nan_v, inf_v, nan_v, 1.0f}, Shape{3, 2}, float32),
+        dt,
+        gpu);
+    check_all_nan("softmax-suffix-nan", softmax(small, -1, false, gpu));
+
+    // 512 rows x 4 cols triggers FastSoftmaxSg on 32-lane devices.
+    std::vector<float> sg_vals(512 * 4, 1.0f);
+    for (int r = 0; r < 512; ++r) {
+      sg_vals[r * 4 + (r % 4)] = nan_v;
+      if (r % 3 == 0) {
+        sg_vals[r * 4 + ((r + 1) % 4)] = inf_v;
+      } else if (r % 3 == 1) {
+        sg_vals[r * 4 + ((r + 1) % 4)] = -inf_v;
+      }
+    }
+    array sg_arr =
+        astype(array(sg_vals.data(), Shape{512, 4}, float32), dt, gpu);
+    check_all_nan("softmax-sg-nan", softmax(sg_arr, -1, false, gpu));
+  }
+}
+

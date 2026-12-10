@@ -58,6 +58,10 @@ layout(push_constant) uniform Params {
 
 shared float block_values[256];
 
+float nan_max(float a, float b) {
+  return isnan(a) ? a : (isnan(b) ? b : (b > a ? b : a));
+}
+
 // Flag bit 31 selects the legacy walk: one load per element per memory
 // round trip, identical element order and arithmetic. The prefetch walk
 // (default) issues 16 consecutive steps' loads before the arithmetic
@@ -114,7 +118,7 @@ void main() {
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
       if (thread < stride) {
         block_values[thread] =
-            max(block_values[thread], block_values[thread + stride]);
+            nan_max(block_values[thread], block_values[thread + stride]);
       }
       barrier();
     }
@@ -148,9 +152,11 @@ void main() {
       barrier();
     }
     float row_sum = block_values[0];
-    // An infinite row max is already the answer; exp(x - inf) would
-    // poison the sum with NaN. This matches the upstream CPU rule.
-    float value = isinf(row_max) ? row_max : row_max + log(row_sum);
+    // An infinite or NaN row max is already the answer; exp(x - inf) would
+    // poison the sum with NaN. This matches the upstream CPU rule and
+    // logsumexp_combine.comp.
+    bool finite_max = !isinf(row_max) && !isnan(row_max);
+    float value = finite_max ? row_max + log(row_sum) : row_max;
     if (thread == 0u) {
       output_data.values[params.output_offset + row] = STORE_VALUE(value);
     }
