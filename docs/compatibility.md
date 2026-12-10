@@ -1067,3 +1067,26 @@ A Supported row must link every applicable record.
   unchanged.
 - Test battery 79/79 on the PR commit, including `omarchy_runtime_tests`
   61/61. Receipt: `receipts/2026-11-15-m4-pro-wave-sched`.
+
+## 2026-12-10 — split-q8 SDPA for prefill-length q_len (closed negative, B60 + G13C)
+
+- RSI-1 exploration of the llama.cpp#34246 `xe_fa` pattern: stream
+  quantized K/V through attention for prefill-length `q_len` by looping
+  the decode split-q8 two-phase kernels over q-row chunks (PR #2053,
+  closed unmerged). Correctness held — 338,959 assertions on both lab
+  GPUs — but matched speed measurement in the same build says the route
+  loses to the existing dequantize+dense fallback everywhere measured.
+- Closed axis (negative, do not re-run): `quantized_sdpa_decode` at
+  `q_len > 8` through row-chunked decode split-q8. Steady-state ratios
+  vs fallback: M1 Max 0.38–0.47x (e.g. 70.2 vs 27.3 ms at
+  rows=2048/keys=2048), Arc Pro B60 0.61–0.74x. A 512 MiB fold scratch
+  (single sweep, 2 dispatches) does not close it — the decode kernel is
+  slower per row, not per sweep. The upstream win needs a purpose-built
+  single-pass flash kernel over quantized KV, not a decode kernel looped
+  over chunks.
+- Secondary finding carried forward: the B60's ANV dense-SDPA path is
+  erratic (5–941 ms across runs for identical work; medians settle by
+  the 3rd process run — clock/pipeline-state ramping suspected), while
+  split-q8 timings are stable. Root-causing the dense-path variance is
+  the follow-up axis.
+- Receipt: `receipts/2026-12-10-split-q8-prefill-negative/`.
