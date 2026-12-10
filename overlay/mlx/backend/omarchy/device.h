@@ -1446,9 +1446,11 @@ inline bool qmm_swiglu_r2s32_default_part(
 // (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast): same SLOTS_PER_GROUP=32
 // wave64-exact tile that shipped for SwiGLU and ResNormVec4 on RADV GFX1201,
 // applied to the 3-member fused QKV/decode Multi pick. 0-ULP same-FMA-order
-// as the R2S16W2 build. Candidate on RADV GFX1201 pending the paired probe
-// (MLX_OMARCHY_MULTI_R2S32=0/1 overrides; default flips to a measured
-// receipt like qmm_swiglu_r2s32_default_part if it wins). Pure.
+// as the R2S16W2 build. Shipped default on RADV GFX1201: paired kernel
+// trace −8.6% vs R2S16W2 (39.6 vs 43.3 ms/round), dispatch legs 9468 vs
+// 9892 us, e2e +0.4% at identical digest (receipt
+// 2026-12-10-w7y-multi-r2s32-radv-gfx1201.md). MLX_OMARCHY_MULTI_R2S32=0/1
+// overrides. Pure.
 inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
