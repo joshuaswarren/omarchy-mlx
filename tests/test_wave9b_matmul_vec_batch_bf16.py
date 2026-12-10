@@ -1,7 +1,7 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""Regression and GPU parity tests for Wave 9B small-M (2..8) dense BF16 NT
-transposed matmul (MatmulVecBatch4BF16 / MatmulVecBatch8BF16).
+"""Regression and GPU parity tests for small-M (1..8) exact-row dense BF16 NT
+transposed matmul (MatmulVecBatch{1..8}BF16).
 
 Offline tests validate shader/enum/CMake/dispatch/capsim contracts and wiring
 with zero MLX runtime dependency.
@@ -37,31 +37,25 @@ class Wave9BMatmulVecBatchBF16ContractTests(unittest.TestCase):
         shader = (SHADERS_DIR / "matmul_vec_batch_bf16.comp").read_text(
             encoding="utf-8"
         )
-        self.assertIn("MATMUL_BATCH_MAX", shader)
+        self.assertIn("BATCH_ROWS", shader)
         self.assertIn("unpack_bf16x4", shader)
         self.assertIn("subgroupAdd", shader)
         self.assertIn("bf16_store", shader)
 
         cmake = (OMARCHY_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn("omarchy_shader(matmul_vec_batch4_bf16 ", cmake)
-        self.assertIn("omarchy_shader(matmul_vec_batch8_bf16 ", cmake)
-
         compute_h = (OMARCHY_DIR / "compute.h").read_text(encoding="utf-8")
-        self.assertIn("MatmulVecBatch4BF16,", compute_h)
-        self.assertIn("MatmulVecBatch8BF16,", compute_h)
-
         compute_cpp = (OMARCHY_DIR / "compute.cpp").read_text(encoding="utf-8")
-        self.assertGreaterEqual(
-            compute_cpp.count("case ComputeKernel::MatmulVecBatch4BF16:"), 2
-        )
-        self.assertGreaterEqual(
-            compute_cpp.count("case ComputeKernel::MatmulVecBatch8BF16:"), 2
-        )
-
         prims = (OMARCHY_DIR / "primitives.cpp").read_text(encoding="utf-8")
+        for rows in range(1, 9):
+            self.assertIn(f"omarchy_shader(matmul_vec_batch{rows}_bf16 ", cmake)
+            self.assertIn(f"MatmulVecBatch{rows}BF16,", compute_h)
+            self.assertGreaterEqual(
+                compute_cpp.count(f"case ComputeKernel::MatmulVecBatch{rows}BF16:"), 2
+            )
+            self.assertIn(f"MatmulVecBatch{rows}BF16", prims)
+
         self.assertIn("MLX_OMARCHY_MATMUL_VEC_BATCH", prims)
-        self.assertIn("MatmulVecBatch4BF16", prims)
-        self.assertIn("MatmulVecBatch8BF16", prims)
+        self.assertIn("MLX_OMARCHY_MATMUL_VEC_BF16_M1", prims)
 
     def test_wiring_script_passes(self):
         proc = subprocess.run(

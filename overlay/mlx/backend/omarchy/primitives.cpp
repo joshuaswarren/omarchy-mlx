@@ -1654,6 +1654,26 @@ void dispatch_matmul(
     bf16_vec_aligned = ((params.in_strides[axis] |
         params.out_strides[axis]) & 3u) == 0u;
   }
+  const auto select_matmul_vec_bf16_batch_kernel = [](uint32_t rows) {
+    switch (rows) {
+      case 1u:
+        return omarchy::ComputeKernel::MatmulVecBatch1BF16;
+      case 2u:
+        return omarchy::ComputeKernel::MatmulVecBatch2BF16;
+      case 3u:
+        return omarchy::ComputeKernel::MatmulVecBatch3BF16;
+      case 4u:
+        return omarchy::ComputeKernel::MatmulVecBatch4BF16;
+      case 5u:
+        return omarchy::ComputeKernel::MatmulVecBatch5BF16;
+      case 6u:
+        return omarchy::ComputeKernel::MatmulVecBatch6BF16;
+      case 7u:
+        return omarchy::ComputeKernel::MatmulVecBatch7BF16;
+      default:
+        return omarchy::ComputeKernel::MatmulVecBatch8BF16;
+    }
+  };
   const bool bf16_vec_batch_enabled = [] {
     const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_VEC_BATCH");
     return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
@@ -1665,6 +1685,8 @@ void dispatch_matmul(
       params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
       params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
       bf16_vec_aligned &&
+      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      caps.storage_buffer_16bit_access && caps.shader_int16 &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
@@ -1672,20 +1694,20 @@ void dispatch_matmul(
       caps.max_compute_work_group_size[0] >= 256u;
   if (bf16_vec_batch) {
     const auto& hw = encoder.device().hardware_capabilities();
-    const bool use_b8 = params.matrix_m > 4u;
     omarchy::capsim::require_backed(
         encoder.device(),
         caps,
         bf16_vec_batch,
-        use_b8 ? "MatmulVecBatch8BF16" : "MatmulVecBatch4BF16",
-        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
-        (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+        "MatmulVecBatch{1..8}BF16",
+        "storage_buffer_16bit_access+shader_int16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        hw.storage_buffer_16bit_access && hw.shader_int16 &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
             (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
             hw.max_compute_work_group_invocations >= 256u &&
             hw.max_compute_work_group_size[0] >= 256u);
     encoder.dispatch_compute(
-        use_b8 ? omarchy::ComputeKernel::MatmulVecBatch8BF16
-               : omarchy::ComputeKernel::MatmulVecBatch4BF16,
+        select_matmul_vec_bf16_batch_kernel(params.matrix_m),
         bindings,
         params,
         matrix_group_count(params.matrix_n, 16u),
@@ -1812,6 +1834,50 @@ void dispatch_matmul(
         bindings,
         params,
         matrix_group_count(params.matrix_n, 4u),
+        1u,
+        checked_u32(batch_count, name, out));
+    return;
+  }
+  // M == 1 dense BF16 NT fallback for shapes that MatmulVecBF16/Wide decline
+  // (e.g. K % 128 != 0 or N % 4 != 0): routes to exact-row MatmulVecBatch1BF16
+  // instead of falling through to the 16x16 scalar tile.
+  // MLX_OMARCHY_MATMUL_VEC_BF16_M1=0 (or MLX_OMARCHY_MATMUL_VEC_BATCH=0)
+  // disables this route for clean A/B comparison.
+  const bool bf16_vec_m1_enabled = bf16_vec_batch_enabled && [] {
+    const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_VEC_BF16_M1");
+    return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+  }();
+  const bool bf16_vec_m1 = bf16_vec_m1_enabled && !sdpa &&
+      causal.second == CausalSkip::None && out.dtype() == bfloat16 &&
+      params.matrix_m == 1u && b_transposed && !a_transposed && !use_c &&
+      alpha == 1.0f && params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
+      params.matrix_n >= 64u && bf16_vec_aligned &&
+      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      caps.storage_buffer_16bit_access && caps.shader_int16 &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (bf16_vec_m1) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        bf16_vec_m1,
+        "MatmulVecBatch1BF16",
+        "storage_buffer_16bit_access+shader_int16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        hw.storage_buffer_16bit_access && hw.shader_int16 &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
+    encoder.dispatch_compute(
+        select_matmul_vec_bf16_batch_kernel(1u),
+        bindings,
+        params,
+        matrix_group_count(params.matrix_n, 16u),
         1u,
         checked_u32(batch_count, name, out));
     return;

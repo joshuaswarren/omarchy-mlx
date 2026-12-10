@@ -2785,6 +2785,15 @@ enum class ComputeKernel : uint16_t {
   ReduceColBoolSum,
   ReduceColAnyAllBool,
   ReduceColAnyAllU32,
+  // Exact-row dense BF16 NT small-batch GEMV for 1 <= M <= 8 (MatmulVecBatch4BF16
+  // and MatmulVecBatch8BF16 keep their earlier profile ids). Appended before Count
+  // so earlier ComputeKernel profile ids stay stable.
+  MatmulVecBatch1BF16,
+  MatmulVecBatch2BF16,
+  MatmulVecBatch3BF16,
+  MatmulVecBatch5BF16,
+  MatmulVecBatch6BF16,
+  MatmulVecBatch7BF16,
   Count,
 };
 
