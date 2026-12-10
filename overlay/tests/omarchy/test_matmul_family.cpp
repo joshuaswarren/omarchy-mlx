@@ -9105,8 +9105,10 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
         EnvGuard rows2_guard("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2");
         EnvGuard nv_guard("MLX_OMARCHY_GATHER_NVFP4_LANES");
         EnvGuard mx_guard("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        EnvGuard g4r2_guard("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
         unsetenv("MLX_OMARCHY_GATHER_NVFP4_LANES");
         unsetenv("MLX_OMARCHY_GATHER_MXFP4_LANES");
+        unsetenv("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
         if (lanes != nullptr) {
           setenv(layout.env, lanes, 1);
         } else {
