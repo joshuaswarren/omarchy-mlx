@@ -2822,6 +2822,23 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(gdn_decode_coalesced_default(rx9070, 8, 4));
   CHECK(!gdn_decode_coalesced_default(rx9070, 8, 8));
   CHECK(!gdn_decode_coalesced_default(rx9070_no_drv, 8, 4));
+
+  // Dedicated SwiGLU R2S16: admitted for N % 1024 == 0 (receipts/
+  // 2026-12-10-radv-gfx1201-swiglu-r2s16); the R2S19 sibling stays off
+  // (native sg32 required, RADV is wave64).
+  CHECK(qmm_swiglu_r2s16_default_part(rx9070, 12288u));
+  CHECK(!qmm_swiglu_r2s16_default_part(rx9070, 9728u));
+  CHECK(!qmm_swiglu_r2s16_default_part(rx9070_no_drv, 12288u));
+  CHECK(!qmm_swiglu_r2s19_default_part(rx9070, 9728u));
+
+  // The in-body env lever still reaches the row.
+  {
+    EnvScope scope("MLX_OMARCHY_SWIGLU_R2S16");
+    setenv("MLX_OMARCHY_SWIGLU_R2S16", "0", 1);
+    CHECK(!qmm_swiglu_r2s16_default_part(rx9070, 12288u));
+    setenv("MLX_OMARCHY_SWIGLU_R2S16", "1", 1);
+    CHECK(qmm_swiglu_r2s16_default_part(rx9070, 9728u));
+  }
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):

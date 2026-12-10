@@ -1328,14 +1328,23 @@ inline bool qmm_g13c_multi_4m_r2s15_default_part(
 // matching Qwen3.5-9B N=12288 at 384 WGs = 12.00 waves and halving X L1 reads
 // while leaving Qwen3-4B N=9728 on R2S8W2Fast). 0-ULP bit-identical.
 // Default on G13C for N % 1024 == 0; MLX_OMARCHY_SWIGLU_R2S16=0/1 overrides.
-// Pure.
+// RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on aarch64):
+// Qwen3.8-9B-4bit decode ctx~110, same-process paired GPU trace on the
+// PR build: R2S16 cuts the SwiGLU GEMV ~10% GPU time vs R2S8W2Fast
+// (46.0 vs 51.0 ms per 96-token gen, 4/4 clean pairs) and greedy tokens
+// are bit-identical; end-to-end delta is within run noise on the stock
+// mlx-lm harness (GPU share ~13% of wall)
+// (receipts/2026-12-10-radv-gfx1201-swiglu-r2s16). The R2S19 sibling
+// stays off: it requires a native 32-lane subgroup and RADV runs
+// wave64. Pure.
 inline bool qmm_swiglu_r2s16_default_part(
     const std::string& device_name,
     uint32_t n) {
   if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1024u) == 0u;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos ||
+          device_name.find("RADV GFX1201") != std::string::npos) && (n % 1024u) == 0u;
 }
 
 // G13C-gated 608-thread (38 cols/WG) dedicated SwiGLU decode kernel
