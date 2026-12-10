@@ -3101,13 +3101,13 @@ TEST_CASE("omarchy Track A Wave 5: strided MessageGate and transpose-0213 GatedM
     CHECK(max_diff(out_zero_copy, out_contig) == 0.0);
   }
 
-  // 3. Multi-token weight-reusing InklingMoeRouterScores (N=1,2,4,5,6,8) bit-identical to N=1
+  // 3. Multi-token weight-reusing fused InklingMoeRouter (N=1..8 incl. odd N) bit-identical to N=1
   {
     const int E = 128, Dr = 512, top_k = 8;
     array rw = make_arr({E, Dr}, float32, 0.25f);
     array rb = make_arr({E}, float32, 0.1f);
     eval({rw, rb});
-    for (int N : {1, 2, 4, 5, 6, 8}) {
+    for (int N : {1, 2, 3, 4, 5, 6, 7, 8}) {
       array rx = make_arr({1, N, Dr}, bfloat16, 0.6f);
       rx.eval();
       auto multi = fast::inkling_moe_router(rx, rw, rb, top_k, 8.0f, 1e-20f, stream);
@@ -4061,5 +4061,76 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
     CHECK(max_diff(fused[1], ref[1]) == 0.0);
     CHECK(max_diff(fused[2], ref[2]) < 2e-2);
     if (fused_ready) CHECK(dc == ((convres_split && !convres_apply_fused(1)) ? 2u : 1u));
+  }
+}
+
+TEST_CASE("InklingMoeRouterFusedBatch4 and Batch8 match split Scores+TopK bitwise for N=2..8") {
+  if (!compute_available()) {
+    return;
+  }
+  const Stream stream = default_stream(Device::gpu);
+  auto& dev = omarchy::device(0);
+  const auto& caps = dev.capabilities();
+  auto env_on = [](const char* k) {
+    const char* v = std::getenv(k);
+    return !(v != nullptr && std::strcmp(v, "0") == 0);
+  };
+  const bool sg32_ok =
+      env_on("MLX_OMARCHY_INKLING_SG32") &&
+      env_on("MLX_OMARCHY_INKLING_ROUTER_SPLIT") &&
+      env_on("MLX_OMARCHY_INKLING_ROUTER_VEC4") &&
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 7u &&
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u &&
+      caps.max_compute_shared_memory_size >= 2560u;
+  uint32_t seed = 20261210u;
+  auto next_val = [&](float amp) -> float {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp) -> array {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> buf(n);
+    for (float& v : buf) v = next_val(amp);
+    array a(buf.data(), shape, float32);
+    if (dt != float32) a = astype(a, dt, stream);
+    a.eval();
+    return a;
+  };
+  struct Case { int E, D, K; };
+  for (const auto& c : std::vector<Case>{{128, 512, 8}, {256, 512, 8}, {42, 600, 6}}) {
+    array w = make_arr({c.E, c.D}, float32, 0.25f);
+    array b = make_arr({c.E}, float32, 0.2f);
+    eval({w, b});
+    for (int N : {2, 3, 4, 5, 6, 7, 8}) {
+      array x = make_arr({1, N, c.D}, bfloat16, 0.5f);
+      x.eval();
+      unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
+      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
+      const uint64_t d0 = dispatches();
+      auto fused = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
+      eval(fused);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc_fused = dispatches() - d0;
+
+      setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED", "0", 1);
+      const uint64_t d1 = dispatches();
+      auto split = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
+      eval(split);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc_split = dispatches() - d1;
+      unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
+
+      INFO("E=" << c.E << " D=" << c.D << " K=" << c.K << " N=" << N);
+      CHECK(array_equal(fused[0], split[0], stream).item<bool>());
+      CHECK(array_equal(fused[1], split[1], stream).item<bool>());
+      if (sg32_ok) {
+        CHECK(dc_fused == 1u);
+        CHECK(dc_split == 2u);
+      }
+    }
   }
 }

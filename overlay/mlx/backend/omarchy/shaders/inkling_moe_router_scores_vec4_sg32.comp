@@ -47,9 +47,18 @@ layout(set = 0, binding = 5, std430) writeonly buffer WtBuf { float values[]; } 
 layout(set = 0, binding = 6, std430) coherent buffer TicketBuf { uint values[]; } ticket;
 shared uint s_is_last;
 // TopK scratch (identical layout to inkling_moe_router_topk.comp USE_SG32).
+// Multi-token batches (BATCH_MAX > 1) keep two per-subgroup banks so sg 0 and
+// sg 1 run TopK on paired tokens (t_base, t_base + 1) in parallel with uniform
+// workgroup barriers (no barrier divergence on odd N).
+#if BATCH_MAX == 1
 shared float s_score[256];
 shared float s_picked_s[16];
 shared float s_inv_d;
+#else
+shared float s_score[2][256];
+shared float s_picked_s[2][16];
+shared float s_inv_d[2];
+#endif
 #endif
 
 layout(push_constant) uniform Params {
@@ -362,6 +371,118 @@ void main() {
   if (N >= 6u) { EMIT_SCORE(5u, acc5) }
   if (N >= 7u) { EMIT_SCORE(6u, acc6) }
   if (N >= 8u) { EMIT_SCORE(7u, acc7) }
+#endif
+#ifdef FUSED_TOPK
+  // Last finishing scores workgroup runs the TopK pass in-kernel across all
+  // N tokens in parallel 2-token pairs (sg 0 -> t_base, sg 1 -> t_base + 1):
+  // 0-ULP bit-identical selection order and normalization to a separate
+  // InklingMoeRouterTopKSg32F32 dispatch, without barrier divergence on odd N.
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    s_is_last =
+        (atomicAdd(ticket.values[0], 1u) == gl_NumWorkGroups.x - 1u) ? 1u : 0u;
+  }
+  barrier();
+  if (s_is_last == 0u) {
+    return;
+  }
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    ticket.values[0] = 0u;
+  }
+  uint K = params.matrix_k;
+  uint bb = params.aux_offset;
+  float neg_inf = uintBitsToFloat(0xff800000u);
+  uint e0 = lane;
+  uint e1 = lane + 32u;
+  uint e2 = lane + 64u;
+  uint e3 = lane + 96u;
+  uint e4 = lane + 128u;
+  uint e5 = lane + 160u;
+  uint e6 = lane + 192u;
+  uint e7 = lane + 224u;
+  for (uint t_base = 0u; t_base < N; t_base += 2u) {
+    uint t = t_base + sg;
+    bool active_sg = (t < N);
+    uint ib = params.in_strides[0] + t * K;
+    uint wb = params.in_strides[1] + t * K;
+    uint sb = params.output_offset + t * E;
+    bool a0 = false, a1 = false, a2 = false, a3 = false;
+    bool a4 = false, a5 = false, a6 = false, a7 = false;
+    float b0 = neg_inf, b1 = neg_inf, b2 = neg_inf, b3 = neg_inf;
+    float b4 = neg_inf, b5 = neg_inf, b6 = neg_inf, b7 = neg_inf;
+    if (active_sg) {
+      a0 = (e0 < E); a1 = (e1 < E); a2 = (e2 < E); a3 = (e3 < E);
+      a4 = (e4 < E); a5 = (e5 < E); a6 = (e6 < E); a7 = (e7 < E);
+      if (a0) { float sc = scores_data.values[sb + e0]; s_score[sg][e0] = sc; b0 = sc + bias_data.values[bb + e0]; }
+      if (a1) { float sc = scores_data.values[sb + e1]; s_score[sg][e1] = sc; b1 = sc + bias_data.values[bb + e1]; }
+      if (a2) { float sc = scores_data.values[sb + e2]; s_score[sg][e2] = sc; b2 = sc + bias_data.values[bb + e2]; }
+      if (a3) { float sc = scores_data.values[sb + e3]; s_score[sg][e3] = sc; b3 = sc + bias_data.values[bb + e3]; }
+      if (E > 128u) {
+        if (a4) { float sc = scores_data.values[sb + e4]; s_score[sg][e4] = sc; b4 = sc + bias_data.values[bb + e4]; }
+        if (a5) { float sc = scores_data.values[sb + e5]; s_score[sg][e5] = sc; b5 = sc + bias_data.values[bb + e5]; }
+        if (a6) { float sc = scores_data.values[sb + e6]; s_score[sg][e6] = sc; b6 = sc + bias_data.values[bb + e6]; }
+        if (a7) { float sc = scores_data.values[sb + e7]; s_score[sg][e7] = sc; b7 = sc + bias_data.values[bb + e7]; }
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+    float denom = 0.0;
+    if (active_sg) {
+      for (uint k = 0u; k < K; ++k) {
+        float lv = neg_inf;
+        uint le = 0xffffffffu;
+        bool has_any = false;
+        if (a0) { lv = b0; le = e0; has_any = true; }
+        if (a1 && (!has_any || b1 > lv)) { lv = b1; le = e1; has_any = true; }
+        if (a2 && (!has_any || b2 > lv)) { lv = b2; le = e2; has_any = true; }
+        if (a3 && (!has_any || b3 > lv)) { lv = b3; le = e3; has_any = true; }
+        if (E > 128u) {
+          if (a4 && (!has_any || b4 > lv)) { lv = b4; le = e4; has_any = true; }
+          if (a5 && (!has_any || b5 > lv)) { lv = b5; le = e5; has_any = true; }
+          if (a6 && (!has_any || b6 > lv)) { lv = b6; le = e6; has_any = true; }
+          if (a7 && (!has_any || b7 > lv)) { lv = b7; le = e7; has_any = true; }
+        }
+        float gmax = subgroupMax(lv);
+        uint cand = (has_any && lv == gmax) ? le : 0xffffffffu;
+        uint win_e = subgroupMin(cand);
+        if (win_e >= E) {
+          if (lane == 0u) {
+            idx_data.values[ib + k] = 0u;
+            s_picked_s[sg][k] = 0.0;
+          }
+          continue;
+        }
+        if (win_e == e0) { a0 = false; }
+        else if (win_e == e1) { a1 = false; }
+        else if (win_e == e2) { a2 = false; }
+        else if (win_e == e3) { a3 = false; }
+        else if (E > 128u) {
+          if (win_e == e4) { a4 = false; }
+          else if (win_e == e5) { a5 = false; }
+          else if (win_e == e6) { a6 = false; }
+          else if (win_e == e7) { a7 = false; }
+        }
+        if (lane == 0u) {
+          idx_data.values[ib + k] = win_e;
+          float ps = s_score[sg][win_e];
+          s_picked_s[sg][k] = ps;
+          denom += ps;
+        }
+      }
+      if (lane == 0u) {
+        s_inv_d[sg] = params.alpha / (denom + params.beta);
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+    if (active_sg && lane < K) {
+      wt_data.values[wb + lane] = s_picked_s[sg][lane] * s_inv_d[sg];
+    }
+  }
+  memoryBarrierBuffer();
 #endif
 #endif
 }

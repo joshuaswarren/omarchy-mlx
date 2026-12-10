@@ -57,6 +57,14 @@
         "InklingMoeRouterTopKF32"
       ]
     },
+    "moe-router-fused-batch": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "InklingMoeRouterFusedBatch4 and Batch8 match split Scores+TopK bitwise for N=2..8",
+      "kernels": [
+        "InklingMoeRouterFusedBatch4Vec4Sg32F32",
+        "InklingMoeRouterFusedBatch8Vec4Sg32F32"
+      ]
+    },
     "moe-combine-conv-res": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager moe combine folds into the post-mlp conv-res split",

@@ -34634,26 +34634,40 @@ void InklingMoeRouter::eval_gpu(
             decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0;
         const bool use_b4 = allow_batch && N >= 2u && N <= 4u;
         const bool use_b8 = allow_batch && N >= 5u && N <= 8u;
-        const char* kname = use_b8
-            ? "InklingMoeRouterScoresBatch8Vec4Sg32F32"
-            : (use_b4 ? "InklingMoeRouterScoresBatch4Vec4Sg32F32"
-                      : "InklingMoeRouterScoresVec4Sg32F32");
+        constexpr uint32_t kFusedRouterBatchSharedBytes = 2560u;
+        const bool fused_topk = (E & 1u) == 0u &&
+            N <= 64u &&
+            encoder.device().compute().binding_limit() >= 7u &&
+            (!(use_b4 || use_b8) ||
+             rt_caps.max_compute_shared_memory_size >=
+                 kFusedRouterBatchSharedBytes) &&
+            decode_path_override("MLX_OMARCHY_INKLING_ROUTER_FUSED") != 0;
+        const char* kname = fused_topk
+            ? (use_b8
+                   ? "InklingMoeRouterFusedBatch8Vec4Sg32F32"
+                   : (use_b4 ? "InklingMoeRouterFusedBatch4Vec4Sg32F32"
+                             : "InklingMoeRouterFusedVec4Sg32F32"))
+            : (use_b8
+                   ? "InklingMoeRouterScoresBatch8Vec4Sg32F32"
+                   : (use_b4 ? "InklingMoeRouterScoresBatch4Vec4Sg32F32"
+                             : "InklingMoeRouterScoresVec4Sg32F32"));
         omarchy::capsim::require_backed(
             encoder.device(),
             rt_caps,
             true,
             kname,
-            "subgroup_size==32||pin32_wg>=64+subgroup_ops_mask[ARITHMETIC]+max_wg>=64",
+            (fused_topk && (use_b4 || use_b8))
+                ? "subgroup_size==32||pin32_wg>=64+subgroup_ops_mask[ARITHMETIC]+max_wg>=64+shared>=2560"
+                : "subgroup_size==32||pin32_wg>=64+subgroup_ops_mask[ARITHMETIC]+max_wg>=64",
             (rt_hw.subgroup_size == 32u ||
              rt_hw.subgroup_size_32_admitted_max_wg >= 64u) &&
                 (rt_hw.subgroup_operations &
                  VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
                 rt_hw.max_compute_work_group_invocations >= 64u &&
-                rt_hw.max_compute_work_group_size[0] >= 64u);
-        const bool fused_topk = !use_b4 && !use_b8 && (E & 1u) == 0u &&
-            N <= 64u &&
-            encoder.device().compute().binding_limit() >= 7u &&
-            decode_path_override("MLX_OMARCHY_INKLING_ROUTER_FUSED") != 0;
+                rt_hw.max_compute_work_group_size[0] >= 64u &&
+                (!(fused_topk && (use_b4 || use_b8)) ||
+                 rt_hw.max_compute_shared_memory_size >=
+                     kFusedRouterBatchSharedBytes));
         if (fused_topk) {
           p1.aux_offset = checked_item_offset(bi, bi.size(), tag, idx_out);
           p1.in_strides[0] = checked_item_offset(idx_out, idx_out.size(), tag, idx_out);
@@ -34665,11 +34679,17 @@ void InklingMoeRouter::eval_gpu(
               binding(xv), binding(wt), binding(scores), binding(bi),
               binding(idx_out), binding(wt_out), encoder.split_ticket_binding()};
           encoder.dispatch_compute(
-              omarchy::ComputeKernel::InklingMoeRouterFusedVec4Sg32F32,
+              use_b8
+                  ? omarchy::ComputeKernel::InklingMoeRouterFusedBatch8Vec4Sg32F32
+                  : (use_b4
+                         ? omarchy::ComputeKernel::
+                               InklingMoeRouterFusedBatch4Vec4Sg32F32
+                         : omarchy::ComputeKernel::
+                               InklingMoeRouterFusedVec4Sg32F32),
               fbindings,
               p1,
               checked_u32((E + 1u) / 2u, tag, idx_out),
-              checked_u32(N, tag, idx_out),
+              (use_b4 || use_b8) ? 1u : checked_u32(N, tag, idx_out),
               1u);
           return;
         }
