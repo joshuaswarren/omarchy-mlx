@@ -334,9 +334,10 @@ elif mode == "combine":
     gs_one = mx.array(np.ones((1,), dtype=np.float32))
     mx.eval(gs_one)
     g = mx.gather_qmm(
-        x1_g[0], ws_nv_gu[0][0], ws_nv_gu[0][1], gs_one,
+        x1_g[0], ws_nv_gu[0][0], ws_nv_gu[0][1], None,
         lhs_indices=lhs1_g, rhs_indices=rhs1[0],
-        transpose=True, group_size=16, bits=4, mode="nvfp4")
+        transpose=True, group_size=16, bits=4, mode="nvfp4",
+        global_scale=gs_one)
     wt = mx.array(rng.uniform(0.0, 1.0, (1, 1, TK)).astype(np.float32))
     mx.eval(g, wt)
     measure("cmb_fused_L1", lambda: [mx.fast.inkling_moe_combine(g, wt)], iters=16)
@@ -383,16 +384,18 @@ mx.eval(wq, sc, gs, x, lhs, rhs, wt)
 
 # Phase 1 (unfused pair): evaluated BEFORE the fused graph exists so the
 # combine fold planner cannot claim it.
-g1 = mx.gather_qmm(x, wq, sc, gs, lhs_indices=lhs, rhs_indices=rhs,
-                   transpose=True, group_size=16, bits=4, mode="nvfp4")
+g1 = mx.gather_qmm(x, wq, sc, None, lhs_indices=lhs, rhs_indices=rhs,
+                   transpose=True, group_size=16, bits=4, mode="nvfp4",
+                   global_scale=gs)
 unfused = mx.fast.inkling_moe_combine(g1, wt)
 mx.eval(unfused)
 unfused_digest = sha(unfused)
 
 # Phase 2 (fused fold): MLX_OMARCHY_GATHER_FP_COMBINE=1 is set by the
 # harness; the planner folds the combine into GatherQmmNvfp4L8S8CmbBF16.
-g2 = mx.gather_qmm(x, wq, sc, gs, lhs_indices=lhs, rhs_indices=rhs,
-                   transpose=True, group_size=16, bits=4, mode="nvfp4")
+g2 = mx.gather_qmm(x, wq, sc, None, lhs_indices=lhs, rhs_indices=rhs,
+                   transpose=True, group_size=16, bits=4, mode="nvfp4",
+                   global_scale=gs)
 fused = mx.fast.inkling_moe_combine(g2, wt)
 mx.eval(fused)
 fused_digest = sha(fused)
