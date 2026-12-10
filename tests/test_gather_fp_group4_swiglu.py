@@ -223,7 +223,7 @@ def run_runtime_parity(require_runtime: bool) -> int:
     group4_p1_kid = kernel_ids["GatherQmmExpertGroup4"]
 
     probe = (
-        "import os, sys, mlx.core as mx, numpy as np\n"
+        "import hashlib, os, sys, mlx.core as mx, numpy as np\n"
         "mode = os.environ['PROBE_MODE']\n"
         "bits = int(os.environ['PROBE_BITS'])\n"
         "gs = int(os.environ['PROBE_GS'])\n"
@@ -256,7 +256,8 @@ def run_runtime_parity(require_runtime: bool) -> int:
         "mx.eval(y)\n"
         "sys.stderr.write('TRACE_END\\n'); sys.stderr.flush()\n"
         "bits_u16 = np.array(y.view(mx.uint16))\n"
-        "print('HEX=' + bits_u16.tobytes().hex()[:48] + ' SUM=' + str(int(bits_u16.sum())))\n"
+        "digest = hashlib.sha256(bits_u16.tobytes()).hexdigest()\n"
+        "print('SHA256=' + digest + ' SHAPE=' + str(bits_u16.shape))\n"
     )
 
     def _run(extra: dict[str, str]) -> tuple[str, list[int]]:
@@ -269,11 +270,12 @@ def run_runtime_parity(require_runtime: bool) -> int:
             capture_output=True,
             text=True,
             env=env,
+            timeout=120,
             check=False,
         )
         if res.returncode != 0:
             raise RuntimeError(f"probe failed ({extra}):\n{res.stderr}")
-        hex_line = [ln for ln in res.stdout.splitlines() if ln.startswith("HEX=")][-1]
+        hex_line = [ln for ln in res.stdout.splitlines() if ln.startswith("SHA256=")][-1]
         after = res.stderr.split("TRACE_BEGIN", 1)[1].split("TRACE_END", 1)[0]
         kids = [
             int(ln.split("kernel=")[1].split()[0])
