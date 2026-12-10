@@ -1,0 +1,301 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// 288-WG coalesced R == 64 vec2 Inkling-2 MessageGate post + coherent last-WG
+// RmsNormCastVec4 tail (BATCH_MODE=0: N == 1; BATCH_MODE=1: 2 <= N <= 8, up to
+// 4 tokens per grid y group).
+//
+// Eliminates the 96 InklingRmsNormCastVec4Sg32BF16 dispatches and 96 global
+// Vulkan pipeline barriers per Inkling-2-Mini decode (N=1) and MTP verify
+// (N=2..8) step without serializing the 1.18 MB wf/wm reads onto 1 GPU core:
+//   - All nwg = ceil(D / 8) workgroups run the exact R64Vec2 MessageGatePost
+//     body in parallel across all cores, storing y[t, d] to a coherent f32
+//     scratch buffer (9 KB at N=1, 72 KB at N=8 — hot in L2).
+//   - After memoryBarrierBuffer() + barrier(), one atomicAdd per WG elects the
+//     single last-finishing WG per y-group; all other nwg - 1 WGs exit.
+//   - The last-finishing WG resets ticket[yg] = 0 and runs the exact
+//     InklingRmsNormCastVec4Sg32BF16 reduction and bf16 pack directly from
+//     y_scratch (0-ULP bit-identical to PostR64Vec2 + RmsNormCastVec4).
+//
+// Preconditions (enforced by host dispatch):
+//   R == 64, 4 <= D <= 3072, D % 4 == 0,
+//   (lhs_offset | rhs_offset | aux_offset) % 2 == 0,
+//   (shape[2] | output_offset) % 4 == 0,
+//   BATCH_MODE==0: N == 1; BATCH_MODE==1: 2 <= N <= 8,
+//   subgroup_size == 32 (or pinned 32 at wg >= 256) with
+//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 64 B,
+//   binding_limit >= 9.
+//
+// Grid = (ceil(D / 8), ceil(N / 4), 1) (y == 1 when BATCH_MODE == 0),
+// local_size_x = 256 (8 subgroups x 32 lanes).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_MODE
+#define BATCH_MODE 0
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer StatesBuf {
+  uint values[];
+} states_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf {
+  vec2 values[];
+} wf_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf {
+  vec2 values[];
+} wm_data;
+
+layout(set = 0, binding = 3, std430) readonly buffer HBuf {
+  float values[];
+} h_data;
+
+layout(set = 0, binding = 4, std430) readonly buffer MsgBuf {
+  float values[];
+} msg_data;
+
+layout(set = 0, binding = 5, std430) readonly buffer LnWBuf {
+  uvec2 words[];
+} w_data;
+
+layout(set = 0, binding = 6, std430) writeonly buffer OutBuf {
+  uvec2 words[];
+} out_data;
+
+layout(set = 0, binding = 7, std430) coherent buffer YScratchBuf {
+  float values[];
+} y_scratch;
+
+layout(set = 0, binding = 8, std430) coherent buffer TicketBuf {
+  uint values[];
+} ticket;
+
+layout(push_constant) uniform Params {
+  uint count;        // N (1 when BATCH_MODE==0, 2..8 when BATCH_MODE==1)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // states bf16 element offset (divisible by 2)
+  uint rhs_offset;   // wf f32 element offset (divisible by 2)
+  uint output_offset;// out bf16 element offset (divisible by 4)
+  uint aux_size;     // y_scratch f32 element offset (0)
+  uint aux_offset;   // wm f32 element offset (divisible by 2)
+  uint matrix_m;     // D (4 <= D <= 3072, divisible by 4)
+  uint matrix_n;     // nwg = ceil(D / 8)
+  uint matrix_k;     // R == 64
+  uint flags;
+  float alpha;       // eps
+  float beta;
+  uint dims;
+  uint shape[4];     // [h_offset, msg_offset, lnw_offset (div by 4), 0]
+  uint in_strides[4];// [h_stride, msg_stride, 0, 0]
+  uint out_strides[4];
+} params;
+
+shared float s_sg[8];
+shared uint s_is_last;
+
+vec2 unpack_bf16_vec2(uint p) {
+  return vec2(
+      uintBitsToFloat((p & 0xffffu) << 16u),
+      uintBitsToFloat(p & 0xffff0000u));
+}
+
+vec4 unpack_bf16_vec4(uvec2 w) {
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+vec4 load_y_vec4(uint y_row_base, uint i4) {
+  uint p = y_row_base + (i4 << 2u);
+  return vec4(
+      y_scratch.values[p + 0u],
+      y_scratch.values[p + 1u],
+      y_scratch.values[p + 2u],
+      y_scratch.values[p + 3u]);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+
+  uint D = params.matrix_m;
+  uint nwg = params.matrix_n;
+  uint N = params.count;
+  uint d = gl_WorkGroupID.x * 8u + sg;
+  uint yg = gl_WorkGroupID.y;
+
+#if BATCH_MODE == 0
+  uint row0 = 0u;
+  uint cnt = 1u;
+#else
+  uint row0 = yg * 4u;
+  if (row0 >= N) {
+    return;
+  }
+  uint cnt = min(N - row0, 4u);
+#endif
+
+  // Guard on d < D without returning early so all 256 lanes always reach
+  // barrier() and the coherent last-WG RmsNormCast tail.
+  if (d < D) {
+    uint st2_base = (params.lhs_offset >> 1u) + row0 * 32u + lane;
+    uint wf2_idx = (params.rhs_offset >> 1u) + d * 32u + lane;
+    uint wm2_idx = (params.aux_offset >> 1u) + d * 32u + lane;
+    vec2 wf_v = wf_data.values[wf2_idx];
+    vec2 wm_v = wm_data.values[wm2_idx];
+
+#if BATCH_MODE == 0
+    vec2 sv0 = unpack_bf16_vec2(states_data.values[st2_base]);
+    float df0 = subgroupAdd(fma(sv0.x, wf_v.x, sv0.y * wf_v.y));
+    float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
+    if (lane == 0u) {
+      y_scratch.values[params.aux_size + d] =
+          (1.0 - tanh(df0)) * h_data.values[params.shape[0] + d] +
+          tanh(dm0) * msg_data.values[params.shape[1] + d];
+    }
+#else
+    uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
+    uint m_stride = params.in_strides[1] != 0u ? params.in_strides[1] : D;
+    uint y_base = params.aux_size + row0 * D;
+    uint h_base = params.shape[0] + row0 * h_stride;
+    uint m_base = params.shape[1] + row0 * m_stride;
+
+    vec2 sv0 = unpack_bf16_vec2(states_data.values[st2_base]);
+    float df0 = subgroupAdd(fma(sv0.x, wf_v.x, sv0.y * wf_v.y));
+    float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
+    if (lane == 0u) {
+      y_scratch.values[y_base + d] =
+          (1.0 - tanh(df0)) * h_data.values[h_base + d] +
+          tanh(dm0) * msg_data.values[m_base + d];
+    }
+
+    if (cnt >= 2u) {
+      vec2 sv1 = unpack_bf16_vec2(states_data.values[st2_base + 32u]);
+      float df1 = subgroupAdd(fma(sv1.x, wf_v.x, sv1.y * wf_v.y));
+      float dm1 = subgroupAdd(fma(sv1.x, wm_v.x, sv1.y * wm_v.y));
+      if (lane == 0u) {
+        y_scratch.values[y_base + D + d] =
+            (1.0 - tanh(df1)) * h_data.values[h_base + h_stride + d] +
+            tanh(dm1) * msg_data.values[m_base + m_stride + d];
+      }
+    }
+
+    if (cnt >= 3u) {
+      vec2 sv2 = unpack_bf16_vec2(states_data.values[st2_base + 64u]);
+      float df2 = subgroupAdd(fma(sv2.x, wf_v.x, sv2.y * wf_v.y));
+      float dm2 = subgroupAdd(fma(sv2.x, wm_v.x, sv2.y * wm_v.y));
+      if (lane == 0u) {
+        y_scratch.values[y_base + 2u * D + d] =
+            (1.0 - tanh(df2)) * h_data.values[h_base + 2u * h_stride + d] +
+            tanh(dm2) * msg_data.values[m_base + 2u * m_stride + d];
+      }
+    }
+
+    if (cnt >= 4u) {
+      vec2 sv3 = unpack_bf16_vec2(states_data.values[st2_base + 96u]);
+      float df3 = subgroupAdd(fma(sv3.x, wf_v.x, sv3.y * wf_v.y));
+      float dm3 = subgroupAdd(fma(sv3.x, wm_v.x, sv3.y * wm_v.y));
+      if (lane == 0u) {
+        y_scratch.values[y_base + 3u * D + d] =
+            (1.0 - tanh(df3)) * h_data.values[h_base + 3u * h_stride + d] +
+            tanh(dm3) * msg_data.values[m_base + 3u * m_stride + d];
+      }
+    }
+#endif
+  }
+
+  // Publish this workgroup's y_scratch writes before electing the last WG.
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    s_is_last = (atomicAdd(ticket.values[yg], 1u) == nwg - 1u) ? 1u : 0u;
+  }
+  barrier();
+  if (s_is_last == 0u) {
+    return;
+  }
+
+  // Acquire all other workgroups' coherent y_scratch writes and reset ticket.
+  memoryBarrierBuffer();
+  if (tid == 0u) {
+    ticket.values[yg] = 0u;
+  }
+
+  // Exact InklingRmsNormCastVec4Sg32BF16 tail (0-ULP bit-identical).
+  uint D4 = D >> 2u;
+  uint w4_base = params.shape[2] >> 2u;
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+
+  vec4 w0 = a0 ? unpack_bf16_vec4(w_data.words[w4_base + i0]) : vec4(0.0);
+  vec4 w1 = a1 ? unpack_bf16_vec4(w_data.words[w4_base + i1]) : vec4(0.0);
+  vec4 w2 = a2 ? unpack_bf16_vec4(w_data.words[w4_base + i2]) : vec4(0.0);
+
+  for (uint k = 0u; k < cnt; ++k) {
+    uint tok = row0 + k;
+    uint y_row = params.aux_size + tok * D;
+    uint o4_base = (params.output_offset >> 2u) + tok * D4;
+
+    vec4 x0 = a0 ? load_y_vec4(y_row, i0) : vec4(0.0);
+    vec4 x1 = a1 ? load_y_vec4(y_row, i1) : vec4(0.0);
+    vec4 x2 = a2 ? load_y_vec4(y_row, i2) : vec4(0.0);
+
+    float sum_sq = dot(x0, x0) + dot(x1, x1) + dot(x2, x2);
+    float sg_s = subgroupAdd(sum_sq);
+    if (lane == 0u) {
+      s_sg[sg] = sg_s;
+    }
+    barrier();
+
+    float total_sq =
+        s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] +
+        s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+    float inv_rms = inversesqrt(total_sq / float(D) + params.alpha);
+
+    if (a0) {
+      out_data.words[o4_base + i0] = pack_bf16_vec4((x0 * inv_rms) * w0);
+    }
+    if (a1) {
+      out_data.words[o4_base + i1] = pack_bf16_vec4((x1 * inv_rms) * w1);
+    }
+    if (a2) {
+      out_data.words[o4_base + i2] = pack_bf16_vec4((x2 * inv_rms) * w2);
+    }
+    if (k + 1u < cnt) {
+      barrier();
+    }
+  }
+}

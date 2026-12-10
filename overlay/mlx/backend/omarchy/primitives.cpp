@@ -35271,6 +35271,135 @@ void InklingMessageGatePostNorm::eval_gpu(
   params.in_strides[1] = m_stride;
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
+  const auto& post_caps = encoder.device().capabilities();
+  const char* prefill_env = omarchy::env_str("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const bool prefill_tile =
+      (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
+  if (prefill_tile && N >= 64u &&
+      post_caps.max_compute_shared_memory_size >= 13312u &&
+      post_caps.max_compute_work_group_invocations >= 256u &&
+      post_caps.max_compute_work_group_size[0] >= 256u) {
+    // Keep prefill N >= 64 on the tiled 64x64 PostTile + RmsNormCast path so
+    // enabling MLX_OMARCHY_INKLING_FUSE_MGNORM=1 never serializes prefill onto
+    // the 1-WG kernel.
+    array y_tmp({static_cast<int>(N), static_cast<int>(D)}, float32, nullptr, {});
+    y_tmp.set_data(allocate_omarchy(y_tmp.nbytes()));
+    encoder.add_temporary(y_tmp);
+    omarchy::ComputeParams tile_p = params;
+    tile_p.output_offset = checked_item_offset(y_tmp, y_tmp.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 6> tile_b{
+        binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(y_tmp)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGatePostTileF32,
+        tile_b,
+        tile_p,
+        checked_u32((D + 63u) / 64u, tag, out),
+        checked_u32((N + 63u) / 64u, tag, out),
+        1u);
+    omarchy::ComputeParams norm_p;
+    norm_p.count = checked_u32(N, tag, out);
+    norm_p.matrix_n = checked_u32(D, tag, out);
+    norm_p.flags = 1u;
+    norm_p.alpha = eps_;
+    norm_p.lhs_offset = tile_p.output_offset;
+    norm_p.rhs_offset = params.shape[2];
+    norm_p.output_offset = params.output_offset;
+    std::array<omarchy::ComputeBinding, 3> norm_b{
+        binding(y_tmp), binding(lnw), binding(out)};
+    const bool norm_sg32 = inkling_sg32_ok(encoder.device(), 256u);
+    const char* rms_vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_RMSNORM_VEC4");
+    const bool rms_vec4_on =
+        rms_vec4_env == nullptr || std::strcmp(rms_vec4_env, "0") != 0;
+    const bool norm_vec4 = norm_sg32 && rms_vec4_on &&
+        D > 0u && D <= 3072u && (D & 3u) == 0u &&
+        (norm_p.lhs_offset & 3u) == 0u && (norm_p.rhs_offset & 3u) == 0u &&
+        (norm_p.output_offset & 3u) == 0u &&
+        post_caps.max_compute_work_group_invocations >= 256u &&
+        post_caps.max_compute_work_group_size[0] >= 256u &&
+        post_caps.max_compute_shared_memory_size >= 32u;
+    encoder.dispatch_compute(
+        norm_vec4
+            ? omarchy::ComputeKernel::InklingRmsNormCastVec4Sg32BF16
+            : (norm_sg32 ? omarchy::ComputeKernel::InklingRmsNormCastSg32BF16
+                         : omarchy::ComputeKernel::InklingRmsNormCastBF16),
+        norm_b,
+        norm_p,
+        checked_u32(N, tag, out),
+        1u,
+        1u);
+    return;
+  }
+  const char* post_vec2_env =
+      omarchy::env_str("MLX_OMARCHY_INKLING_MG_POST_VEC2");
+  const bool post_vec2_on =
+      post_vec2_env == nullptr || std::strcmp(post_vec2_env, "0") != 0;
+  const char* rms_vec4_env =
+      omarchy::env_str("MLX_OMARCHY_INKLING_RMSNORM_VEC4");
+  const bool rms_vec4_on =
+      rms_vec4_env == nullptr || std::strcmp(rms_vec4_env, "0") != 0;
+  const uint32_t nwg_x = checked_u32((D + 7u) / 8u, tag, out);
+  const bool use_r64_vec2_norm = post_vec2_on && rms_vec4_on &&
+      R == 64u && D >= 4u && D <= 3072u && (D & 3u) == 0u &&
+      N >= 1u && N <= 8u &&
+      (params.lhs_offset & 1u) == 0u &&
+      (params.rhs_offset & 1u) == 0u &&
+      (params.aux_offset & 1u) == 0u &&
+      (params.shape[2] & 3u) == 0u &&
+      (params.output_offset & 3u) == 0u &&
+      encoder.device().compute().binding_limit() >= 9u &&
+      (post_caps.subgroup_size == 32u ||
+       post_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (post_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      post_caps.max_compute_work_group_invocations >= 256u &&
+      post_caps.max_compute_work_group_size[0] >= 256u &&
+      post_caps.max_compute_shared_memory_size >= 64u &&
+      (N == 1u || decode_path_override("MLX_OMARCHY_MG_POST_BATCH") != 0);
+  if (use_r64_vec2_norm) {
+    const auto& post_hw = encoder.device().hardware_capabilities();
+    const bool is_batch = N >= 2u;
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        post_caps,
+        true,
+        is_batch ? "InklingMessageGatePostNormBatch4R64Vec2Sg32BF16"
+                 : "InklingMessageGatePostNormR64Vec2Sg32BF16",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shmem>=64+bindings>=9",
+        (post_hw.subgroup_size == 32u ||
+         post_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (post_hw.subgroup_operations &
+             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            post_hw.max_compute_work_group_invocations >= 256u &&
+            post_hw.max_compute_work_group_size[0] >= 256u &&
+            post_hw.max_compute_shared_memory_size >= 64u);
+    array y_scratch({static_cast<int>(N), static_cast<int>(D)}, float32, nullptr, {});
+    y_scratch.set_data(allocate_omarchy(y_scratch.nbytes()));
+    encoder.add_temporary(y_scratch);
+    omarchy::ComputeParams p2 = params;
+    p2.matrix_n = nwg_x;
+    p2.aux_size = checked_item_offset(y_scratch, y_scratch.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 9> b2{
+        binding(st),
+        binding(wf),
+        binding(wm),
+        binding(h),
+        binding(msg),
+        binding(lnw),
+        binding(out),
+        binding(y_scratch),
+        encoder.split_ticket_binding()};
+    encoder.dispatch_compute(
+        is_batch
+            ? omarchy::ComputeKernel::InklingMessageGatePostNormBatch4R64Vec2Sg32BF16
+            : omarchy::ComputeKernel::InklingMessageGatePostNormR64Vec2Sg32BF16,
+        b2,
+        p2,
+        nwg_x,
+        is_batch ? checked_u32((N + 3u) / 4u, tag, out) : 1u,
+        1u);
+    return;
+  }
+
   std::array<omarchy::ComputeBinding, 7> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(lnw), binding(out)};
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 512u) &&
