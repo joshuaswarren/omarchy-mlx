@@ -6902,7 +6902,7 @@ TEST_CASE("eager moe combine folds into the post-mlp conv-res split") {
       setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
     }
     for (const auto& s : shapes) {
-      INFO("B=", s[0], " TK=", s[1], " C=", s[2], " apply=", apply);
+      INFO("B=", s[0], " TK=", s[1], " C=", s[2], " apply=", std::string(apply));
       CombineConvRes g(s[0], s[1], s[2], stream);
       auto [unfused, baseline] = g.run(stream, false);
       auto [folded, candidate] = g.run(stream, true);
