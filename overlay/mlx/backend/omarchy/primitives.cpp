@@ -17340,6 +17340,7 @@ bool dispatch_quantized_gemv_group(
   // to the bf16 subgroup single-token multi, dedicated SwiGLU, and fused
   // resnorm epilogue kernels.
   bool multi_r2s16_active = false;
+  bool multi_r2s32_active = false;
   bool multi_r2s16_trim3_active = false;
   bool multi_r2s31_trim3_active = false;
   bool multi_r2s32_trim3_active = false;
@@ -17377,6 +17378,16 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_g14c_multi_r2s16_default_part(qmm_dev_name)) {
         multi_r2s16_active = true;
         multi_r2s16_trim3_active = members.size() <= 3u && !any_epi_or_view;
+        if ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
+             encoder.device().hardware_capabilities()
+                     .subgroup_size_32_admitted_max_wg >= 1024u) &&
+            encoder.device().capabilities().max_compute_work_group_invocations >=
+                1024u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >=
+                1024u &&
+            omarchy::qmm_multi_r2s32_default_part(qmm_dev_name)) {
+          multi_r2s32_active = true;
+        }
         if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
             (encoder.device().hardware_capabilities().subgroup_size == 32u ||
              encoder.device().hardware_capabilities()
@@ -17446,7 +17457,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
+             ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s32_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -18391,7 +18402,11 @@ bool dispatch_quantized_gemv_group(
             ComputeKernel::QmmVecQ4MultiSubgroupF16,
             [&]() {
               // R2S16W2UpfrontFast is controlled directly by MLX_OMARCHY_MULTI_R2S16
-              // (independently of MLX_OMARCHY_Q4_UPFRONT for R2S8W2).
+              // (independently of MLX_OMARCHY_Q4_UPFRONT for R2S8W2). The
+              // R2S32W2 probe pick is MLX_OMARCHY_MULTI_R2S32's.
+              if (multi_r2s32_active) {
+                return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast;
+              }
               if (multi_r2s16_active) {
                 return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast;
               }

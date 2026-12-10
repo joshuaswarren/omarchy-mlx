@@ -2745,6 +2745,10 @@ enum class ComputeKernel : uint16_t {
   // RADV-wave64-exact SwiGLU GEMV: SLOTS_PER_GROUP=32 (1024 lanes = 16 wave64s
   // exactly, no tail waste). Appended before Count.
   QmmVecQ4SwigluBF16R2S32W2Fast,
+  // 1024-thread (32 subgroups, 64 cols/WG) upfront fast-tile-only Multi GEMV;
+  // probe variant for RADV wave64 occupancy vs the shipped R2S16 build
+  // (MLX_OMARCHY_MULTI_R2S32). Appended before Count.
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast,
   Count,
 };
 

@@ -128,7 +128,7 @@
       "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
     }
   },
-  "unverified_cap": 149,
+  "unverified_cap": 150,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -188,6 +188,7 @@
     "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast",
     "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M",
     "QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast",
     "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M",
     "QmmVecQ4MultiSubgroupBF16R2S4W2",
     "QmmVecQ4MultiSubgroupBF16R2S8W2",

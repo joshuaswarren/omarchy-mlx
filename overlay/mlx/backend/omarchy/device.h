@@ -1442,6 +1442,20 @@ inline bool qmm_swiglu_r2s32_default_part(
   return device_name.find("RADV GFX1201") != std::string::npos && (n % 64u) == 0u;
 }
 
+// 1024-thread (64 cols/WG) upfront fast-tile-only Multi GEMV probe
+// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast): same SLOTS_PER_GROUP=32
+// wave64-exact tile that shipped for SwiGLU and ResNormVec4 on RADV GFX1201,
+// applied to the 3-member fused QKV/decode Multi pick. 0-ULP same-FMA-order
+// as the R2S16W2 build. Candidate on RADV GFX1201 pending the paired probe
+// (MLX_OMARCHY_MULTI_R2S32=0/1 overrides; default flips to a measured
+// receipt like qmm_swiglu_r2s32_default_part if it wins). Pure.
+inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 // G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
 // (QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1: QMM_Q4_MIDSB + QMM_WORD_BATCH1,
 // dispatched for batch==1, N>=65536, K>=4096 such as Qwen3.5-9B 248320x4096).
