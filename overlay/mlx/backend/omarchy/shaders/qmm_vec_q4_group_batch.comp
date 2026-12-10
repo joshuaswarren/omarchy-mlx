@@ -1,0 +1,342 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Exact-row pre-unpacked batch-shared affine 4-bit group-32 / group-128 bf16
+// decode GEMV for small batches (2 <= BATCH_ROWS <= 8):
+//   x:      (B, K) bf16   (binding 0, uvec4 packed, 16-byte aligned, K % 64 == 0)
+//   w:      (N, K/8) u32  (binding 1, uvec2 packed, 8-byte aligned, transposed)
+//   scales: (N, K/QGROUP) bf16 (binding 2)
+//   biases: (N, K/QGROUP) bf16 (binding 3)
+//   out:    (B, N) bf16   (binding 4)
+//
+// Streams each uvec2 weight pair (16 4-bit codes) + scale/bias ONCE and
+// pre-unpacks each 8-nibble word ONCE per K-step across all BATCH_ROWS token
+// rows (2x-8x less weight DRAM traffic and 2x-8x less weight-unpack ALU), using
+// 256 threads (8 subgroups x 32 lanes, 2 cols/subgroup = 16 cols/WG), exact
+// compile-time BATCH_ROWS (zero inner-loop batch branches or dead accumulators),
+// optional strided activation rows via params.in_strides[0], and the exact
+// Q4_QUAD_LOAD + Q4_NIB FMA chain of QmmVecWordSubgroupBF16Q4G32 /
+// QmmVecQ4WordSubgroupBF16G128 -> 0-ULP bit-identical per row to M=1 decode.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef QGROUP
+#define QGROUP 32
+#endif
+#if QGROUP != 32 && QGROUP != 128
+#error "QGROUP must be 32 or 128"
+#endif
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+#if BATCH_ROWS < 2 || BATCH_ROWS > 8
+#error "BATCH_ROWS must be in 2..8"
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // bf16 element offset (multiple of 8)
+  uint rhs_offset;     // u32 word offset (even)
+  uint output_offset;  // bf16 element offset
+  uint aux_size;       // biases bf16 element offset
+  uint aux_offset;     // scales bf16 element offset
+  uint matrix_m;
+  uint matrix_n;       // N (multiple of 8)
+  uint matrix_k;       // K (multiple of 64 for G32, 128 for G128)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // shape[0] = B == BATCH_ROWS
+  uint in_strides[4];  // in_strides[0] = optional element row stride (0 = K)
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if (isnan(v)) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+
+vec4 q4_unpack4(uint p) {
+  return vec4(
+      Q4_NIB(p, 0u),
+      Q4_NIB(p, 4u),
+      Q4_NIB(p, 8u),
+      Q4_NIB(p, 12u));
+}
+
+#define Q4G_WORD_A_ROW(B_IDX, X_BASE, D0, D1, S_SUM) { \
+  uvec4 xa = input_x.values[(X_BASE) + xp]; \
+  float x0 = uintBitsToFloat((xa.x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat(xa.x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat((xa.y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat(xa.y & 0xFFFF0000u); \
+  S_SUM += ((x0 + x1) + x2) + x3; \
+  D0 += fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, x0 * w0_lo.x))); \
+  D1 += fma(x3, w1_lo.w, fma(x2, w1_lo.z, fma(x1, w1_lo.y, x0 * w1_lo.x))); \
+  float x4 = uintBitsToFloat((xa.z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat(xa.z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat((xa.w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat(xa.w & 0xFFFF0000u); \
+  S_SUM += ((x4 + x5) + x6) + x7; \
+  D0 += fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, x4 * w0_hi.x))); \
+  D1 += fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, x4 * w1_hi.x))); \
+}
+
+#define Q4G_WORD_B_ROW(B_IDX, X_BASE, D0, D1, S_SUM, ACC0, ACC1) { \
+  uvec4 xb = input_x.values[(X_BASE) + xp + 1u]; \
+  float x0 = uintBitsToFloat((xb.x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat(xb.x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat((xb.y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat(xb.y & 0xFFFF0000u); \
+  S_SUM += ((x0 + x1) + x2) + x3; \
+  D0 += fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, x0 * w0_lo.x))); \
+  D1 += fma(x3, w1_lo.w, fma(x2, w1_lo.z, fma(x1, w1_lo.y, x0 * w1_lo.x))); \
+  float x4 = uintBitsToFloat((xb.z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat(xb.z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat((xb.w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat(xb.w & 0xFFFF0000u); \
+  S_SUM += ((x4 + x5) + x6) + x7; \
+  D0 += fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, x4 * w0_hi.x))); \
+  D1 += fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, x4 * w1_hi.x))); \
+  precise float bt0 = S_SUM * bias0; \
+  ACC0 += fma(scale0, D0, bt0); \
+  precise float bt1 = S_SUM * bias1; \
+  ACC1 += fma(scale1, D1, bt1); \
+}
+
+#define Q4G_STORE_ROW(B_IDX, ACC0, ACC1) { \
+  float t0 = subgroupAdd(ACC0); \
+  float t1 = subgroupAdd(ACC1); \
+  if (lane == 0u) { \
+    uint out_row = params.output_offset + (B_IDX) * n + col; \
+    if (col < n) { \
+      output_data.values[out_row] = bf16_store(t0); \
+    } \
+    if (col + 1u < n) { \
+      output_data.values[out_row + 1u] = bf16_store(t1); \
+    } \
+  } \
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint n = params.matrix_n;
+  uint col = gl_WorkGroupID.x * 16u + sg * 2u;
+
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+#if BATCH_ROWS >= 3
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
+
+  if (col < n) {
+    uint row0 = col;
+    uint row1 = min(col + 1u, n - 1u);
+    uint pairs_per_row = params.matrix_k >> 4u;
+#if QGROUP == 32
+    uint groups_per_row = params.matrix_k >> 5u;
+#else
+    uint groups_per_row = params.matrix_k >> 7u;
+#endif
+    uint w_base_pair = params.rhs_offset >> 1u;
+    uint w0_base = w_base_pair + row0 * pairs_per_row;
+    uint w1_base = w_base_pair + row1 * pairs_per_row;
+    uint s0_base = params.aux_offset + row0 * groups_per_row;
+    uint s1_base = params.aux_offset + row1 * groups_per_row;
+    uint b0_base = params.aux_size + row0 * groups_per_row;
+    uint b1_base = params.aux_size + row1 * groups_per_row;
+
+    uint row_stride_v4 =
+        ((params.in_strides[0] != 0u) ? params.in_strides[0] : params.matrix_k) >> 3u;
+    uint xb0 = params.lhs_offset >> 3u;
+    uint xb1 = xb0 + row_stride_v4;
+#if BATCH_ROWS >= 3
+    uint xb2 = xb0 + 2u * row_stride_v4;
+#endif
+#if BATCH_ROWS >= 4
+    uint xb3 = xb0 + 3u * row_stride_v4;
+#endif
+#if BATCH_ROWS >= 5
+    uint xb4 = xb0 + 4u * row_stride_v4;
+#endif
+#if BATCH_ROWS >= 6
+    uint xb5 = xb0 + 5u * row_stride_v4;
+#endif
+#if BATCH_ROWS >= 7
+    uint xb6 = xb0 + 6u * row_stride_v4;
+#endif
+#if BATCH_ROWS >= 8
+    uint xb7 = xb0 + 7u * row_stride_v4;
+#endif
+
+    for (uint p = lane; p < pairs_per_row; p += 32u) {
+      uvec2 wv0 = input_w.values[w0_base + p];
+      uvec2 wv1 = input_w.values[w1_base + p];
+#if QGROUP == 32
+      uint g = p >> 1u;
+#else
+      uint g = p >> 3u;
+#endif
+      float scale0 = bf16_load(scales.values[s0_base + g]);
+      float bias0 = bf16_load(biases.values[b0_base + g]);
+      float scale1 = bf16_load(scales.values[s1_base + g]);
+      float bias1 = bf16_load(biases.values[b1_base + g]);
+      uint xp = p << 1u;
+
+      precise float d0_0 = 0.0, d0_1 = 0.0, s0 = 0.0;
+      precise float d1_0 = 0.0, d1_1 = 0.0, s1 = 0.0;
+#if BATCH_ROWS >= 3
+      precise float d2_0 = 0.0, d2_1 = 0.0, s2 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
+      precise float d3_0 = 0.0, d3_1 = 0.0, s3 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+      precise float d4_0 = 0.0, d4_1 = 0.0, s4 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+      precise float d5_0 = 0.0, d5_1 = 0.0, s5 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+      precise float d6_0 = 0.0, d6_1 = 0.0, s6 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+      precise float d7_0 = 0.0, d7_1 = 0.0, s7 = 0.0;
+#endif
+
+      // Half-step A: pre-unpack wv0.x & wv1.x (8 nibbles x 2 cols = 16 floats)
+      vec4 w0_lo = q4_unpack4(wv0.x);
+      vec4 w0_hi = q4_unpack4(wv0.x >> 16u);
+      vec4 w1_lo = q4_unpack4(wv1.x);
+      vec4 w1_hi = q4_unpack4(wv1.x >> 16u);
+
+      Q4G_WORD_A_ROW(0u, xb0, d0_0, d0_1, s0)
+      Q4G_WORD_A_ROW(1u, xb1, d1_0, d1_1, s1)
+#if BATCH_ROWS >= 3
+      Q4G_WORD_A_ROW(2u, xb2, d2_0, d2_1, s2)
+#endif
+#if BATCH_ROWS >= 4
+      Q4G_WORD_A_ROW(3u, xb3, d3_0, d3_1, s3)
+#endif
+#if BATCH_ROWS >= 5
+      Q4G_WORD_A_ROW(4u, xb4, d4_0, d4_1, s4)
+#endif
+#if BATCH_ROWS >= 6
+      Q4G_WORD_A_ROW(5u, xb5, d5_0, d5_1, s5)
+#endif
+#if BATCH_ROWS >= 7
+      Q4G_WORD_A_ROW(6u, xb6, d6_0, d6_1, s6)
+#endif
+#if BATCH_ROWS >= 8
+      Q4G_WORD_A_ROW(7u, xb7, d7_0, d7_1, s7)
+#endif
+
+      // Half-step B: pre-unpack wv0.y & wv1.y (reuses the same 16 float regs)
+      w0_lo = q4_unpack4(wv0.y);
+      w0_hi = q4_unpack4(wv0.y >> 16u);
+      w1_lo = q4_unpack4(wv1.y);
+      w1_hi = q4_unpack4(wv1.y >> 16u);
+
+      Q4G_WORD_B_ROW(0u, xb0, d0_0, d0_1, s0, a0_0, a0_1)
+      Q4G_WORD_B_ROW(1u, xb1, d1_0, d1_1, s1, a1_0, a1_1)
+#if BATCH_ROWS >= 3
+      Q4G_WORD_B_ROW(2u, xb2, d2_0, d2_1, s2, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+      Q4G_WORD_B_ROW(3u, xb3, d3_0, d3_1, s3, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+      Q4G_WORD_B_ROW(4u, xb4, d4_0, d4_1, s4, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      Q4G_WORD_B_ROW(5u, xb5, d5_0, d5_1, s5, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      Q4G_WORD_B_ROW(6u, xb6, d6_0, d6_1, s6, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      Q4G_WORD_B_ROW(7u, xb7, d7_0, d7_1, s7, a7_0, a7_1)
+#endif
+    }
+  }
+
+  Q4G_STORE_ROW(0u, a0_0, a0_1)
+  Q4G_STORE_ROW(1u, a1_0, a1_1)
+#if BATCH_ROWS >= 3
+  Q4G_STORE_ROW(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+  Q4G_STORE_ROW(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  Q4G_STORE_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  Q4G_STORE_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  Q4G_STORE_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  Q4G_STORE_ROW(7u, a7_0, a7_1)
+#endif
+}
