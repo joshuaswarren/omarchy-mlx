@@ -190,7 +190,7 @@
 +            if (
 +                L == 1
 +                and B == 1
-+                and bits == 8
++                and bits in (4, 8)
 +                and group_size == 64
 +                and query.shape[-1] == 128
 +                and hasattr(mx.fast, "quantized_sdpa_decode")
