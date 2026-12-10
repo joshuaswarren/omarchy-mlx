@@ -2694,6 +2694,10 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4G128Batch6F16,
   QmmVecQ4G128Batch7F16,
   QmmVecQ4G128Batch8F16,
+  // Low-register single-acc 16x32x32 BF16 NAX cooperative-matrix affine
+  // verify / small-M kernel (M <= 16, 64 lanes, 5 KiB shmem, zero-copy
+  // strided-x). Appended before Count to keep earlier profile IDs stable.
+  QmmPrefillCoopmat16NaxM16BF16,
   Count,
 };
 

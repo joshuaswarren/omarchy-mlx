@@ -12725,6 +12725,46 @@ void dispatch_qmm_tile(
       });
 }
 
+#ifdef MLX_OMARCHY_BF16_DIRECT
+// Small-M / MTP verify NAX 16x32x32 BF16 cooperative-matrix gate
+// (MLX_OMARCHY_QMM_NAX_VERIFY, read live):
+//   unset or "0" -> disabled (0) until M5 Max live ABBA locks crossover
+//   "1"          -> minimum M = 5 (covers L=5..8 MTP verify and M=9..16)
+//   "2".."16"    -> explicit minimum M for crossover sweeps in one build
+int qmm_nax_verify_min_m() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_VERIFY");
+  if (env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+    return 0;
+  }
+  if (std::strcmp(env, "1") == 0) {
+    return 5;
+  }
+  char* end = nullptr;
+  long parsed = std::strtol(env, &end, 10);
+  if (end != env && *end == '\0' && parsed >= 2 && parsed <= 16) {
+    return static_cast<int>(parsed);
+  }
+  return 0;
+}
+
+bool qmm_nax_m16_device_ready(
+    const omarchy::DeviceCapabilities& caps,
+    uint32_t binding_limit) {
+  constexpr uint32_t kQmmNaxM16SharedBytes =
+      (16u * 32u + 32u * 32u) * 2u + 2u * 16u * 16u * 4u;  // 5,120 B
+  return caps.storage_buffer_16bit_access &&
+      caps.cooperative_matrix_bf16 &&
+      omarchy::cooperative_matrix_advertises(
+          caps.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 64u) &&
+      caps.max_compute_work_group_invocations >= 64u &&
+      caps.max_compute_work_group_size[0] >= 64u &&
+      caps.max_compute_shared_memory_size >= kQmmNaxM16SharedBytes &&
+      binding_limit >= 5u;
+}
+#endif
 } // namespace
 
 void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
@@ -13519,7 +13559,28 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
   const int small_t_max = qmv_small_t_device_cap(encoder, small_t_requested);
   const int small_t_rows = x.ndim() >= 2 ? x.shape(-2) : 1;
-  bool small_t_candidate = small_t_max >= 2 && use_q4_word &&
+  bool nax_verify_candidate = false;
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  {
+    const int nax_verify_min_m = qmm_nax_verify_min_m();
+    const bool nax_format_ok = (bits_ == 4 || bits_ == 8) &&
+        (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
+    const int x_k = x.shape(-1);
+    const int out_n = out.shape(-1);
+    nax_verify_candidate = nax_verify_min_m > 0 && tile_path && rb_enabled &&
+        !coopmat_disabled && transpose_ && nax_format_ok &&
+        out.dtype() == bfloat16 && x.dtype() == bfloat16 &&
+        scales.dtype() == bfloat16 && biases.dtype() == bfloat16 &&
+        x.ndim() >= 2 && small_t_rows >= nax_verify_min_m &&
+        small_t_rows <= 16 && out_n > 0 && x_k > 0 &&
+        (x_k % 32 == 0) && (x_k % group_size_ == 0) &&
+        omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
+        qmm_nax_m16_device_ready(
+            coopmat_caps, encoder.device().compute().binding_limit());
+  }
+#endif
+  bool small_t_candidate = !nax_verify_candidate &&
+      small_t_max >= 2 && use_q4_word &&
       (out.dtype() == bfloat16 || out.dtype() == float32) &&
       small_t_rows >= 2 &&
       small_t_rows <= small_t_max &&
@@ -13531,7 +13592,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // exact-row pre-unpacked 256-lane uvec2 batch-shared GEMV that is 0-ULP
   // bit-identical per row to single-row QmmVecWordSubgroupBF16Q8G64.
   // MLX_OMARCHY_QMV_Q8_BATCH=0 disables.
-  const bool q8_small_t_candidate = use_word_format && bits_ == 8 &&
+  const bool q8_small_t_candidate = !nax_verify_candidate &&
+      use_word_format && bits_ == 8 &&
       (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
       transpose_ && out.dtype() == bfloat16 &&
       small_t_rows >= 2 && small_t_rows <= 8 &&
@@ -13554,7 +13616,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // 256-lane uvec2 batch-shared GEMV that is 0-ULP bit-identical per row to
   // M=1 QmmVecWordSubgroupBF16Q4G32 / QmmVecQ4WordSubgroupBF16G128.
   // MLX_OMARCHY_QMV_Q4_GROUP_BATCH=0 disables.
-  const bool q4_group_small_t_candidate = use_word_format && bits_ == 4 &&
+  const bool q4_group_small_t_candidate = !nax_verify_candidate &&
+      use_word_format && bits_ == 4 &&
       (group_size_ == 32 || group_size_ == 128) && transpose_ &&
       out.dtype() == bfloat16 && small_t_rows >= 2 && small_t_rows <= 8 &&
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
@@ -13878,6 +13941,23 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     x_b8_row_stride = static_cast<uint32_t>(q8_gap);
     x_dense = true;
   }
+  // Zero-copy strided-x bypass for QmmPrefillCoopmat16NaxM16BF16: reads
+  // batch-1 [M, K] or [1, M, K] row-strided activation slices directly via
+  // params.in_strides[0], skipping CopyGeneralBF16 repack.
+  if (x_b8_row_stride == 0u && !x_dense && nax_verify_candidate &&
+      (x.ndim() == 2 || (x.ndim() == 3 && x.shape(0) == 1)) &&
+      x.strides(-1) == 1 && x.strides(-2) >= x.shape(-1) &&
+      x.strides(-2) <=
+          static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) &&
+      out.nbytes() <= coopmat_caps.max_storage_buffer_range &&
+      (static_cast<uint64_t>(x.offset() / x.itemsize()) +
+       static_cast<uint64_t>(small_t_rows - 1) *
+           static_cast<uint64_t>(x.strides(-2)) +
+       static_cast<uint64_t>(x.shape(-1))) <=
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+    x_b8_row_stride = static_cast<uint32_t>(x.strides(-2));
+    x_dense = true;
+  }
   std::optional<array> x_temp;
   std::optional<array> w_temp;
   std::optional<array> scales_temp;
@@ -13914,7 +13994,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // next fast row count. The padded x rows past m are never read back:
   // each output row depends only on its own x row, and out aliases the
   // leading m rows of the padded product.
-  if (transpose_ && bits_ == 4 && group_size_ == 64 && batch == 1 &&
+  if (!nax_verify_candidate &&
+      transpose_ && bits_ == 4 && group_size_ == 64 && batch == 1 &&
       out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
       w_d.ndim() == 2 && scales_d.ndim() == 2 && biases_d.ndim() == 2 &&
       x_d.flags().row_contiguous && out.size() > 0) {
@@ -13990,8 +14071,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   bool use_qmm_nax_bf16 = false;
+  bool use_qmm_nax_m16 = false;
 #ifdef MLX_OMARCHY_BF16_DIRECT
   {
+    use_qmm_nax_m16 = nax_verify_candidate;
     constexpr uint32_t kQmmNaxBf16SharedBytes =
         (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
     const char* nax_bf16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16");
@@ -14000,22 +14083,23 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int nax_min_m = nax_bf16_forced ? 8 : 16;
     const bool nax_format_ok = (bits_ == 4 || bits_ == 8) &&
         (group_size_ == 32 || group_size_ == 64 || group_size_ == 128);
-    use_qmm_nax_bf16 = tile_path && rb_enabled && !coopmat_disabled &&
-        transpose_ && nax_format_ok &&
-        out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
-        scales_d.dtype() == bfloat16 && biases_d.dtype() == bfloat16 &&
-        x.ndim() >= 2 && m >= nax_min_m && n > 0 &&
-        k % 32 == 0 && k % group_size_ == 0 &&
-        omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
-        coopmat_caps.storage_buffer_16bit_access &&
-        coopmat_caps.cooperative_matrix_bf16 &&
-        omarchy::cooperative_matrix_advertises(
-            coopmat_caps.cooperative_matrix_shapes,
-            omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
-        (coopmat_caps.subgroup_size == 32u ||
-         coopmat_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
-        kQmmNaxBf16SharedBytes <= coopmat_caps.max_compute_shared_memory_size &&
-        encoder.device().compute().binding_limit() >= 5;
+    use_qmm_nax_bf16 = use_qmm_nax_m16 ||
+        (tile_path && rb_enabled && !coopmat_disabled &&
+         transpose_ && nax_format_ok &&
+         out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
+         scales_d.dtype() == bfloat16 && biases_d.dtype() == bfloat16 &&
+         x.ndim() >= 2 && m >= nax_min_m && n > 0 &&
+         k % 32 == 0 && k % group_size_ == 0 &&
+         omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
+         coopmat_caps.storage_buffer_16bit_access &&
+         coopmat_caps.cooperative_matrix_bf16 &&
+         omarchy::cooperative_matrix_advertises(
+             coopmat_caps.cooperative_matrix_shapes,
+             omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+         (coopmat_caps.subgroup_size == 32u ||
+          coopmat_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+         kQmmNaxBf16SharedBytes <= coopmat_caps.max_compute_shared_memory_size &&
+         encoder.device().compute().binding_limit() >= 5);
   }
 #endif
 
@@ -14033,7 +14117,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // route, any other non-empty value selects the two-pass route where it
   // applies. Only where the cooperative-matrix qmm route is reachable, so
   // the dense product has its cooperative-matrix kernel.
-  if (coopmat_reachable && transpose_ && bits_ == 4 && group_size_ == 64 &&
+  if (!use_qmm_nax_m16 &&
+      coopmat_reachable && transpose_ && bits_ == 4 && group_size_ == 64 &&
       out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
       w_d.ndim() == 2 && scales_d.ndim() == 2 && biases_d.ndim() == 2 &&
       x_d.ndim() >= 2 && out.size() > 0 &&
@@ -14188,6 +14273,41 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       binding(scales_d),
       binding(biases_d),
       binding(out)};
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  // Dispatch QmmPrefillCoopmat16NaxM16BF16 immediately after params/bindings
+  // setup — before any packed-K GEMV / Rows8 / tile arm — so a zero-copy
+  // row-strided x view (x_b8_row_stride != 0) reserved for NAX can never be
+  // consumed by an earlier packed-K kernel (e.g., Rows8 at M=2..4).
+  if (use_qmm_nax_m16) {
+    const auto& nax_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        coopmat_caps,
+        true,
+        "QmmPrefillCoopmat16NaxM16BF16",
+        "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=64+max_wg>=64+shmem>=5120",
+        qmm_nax_m16_device_ready(
+            nax_hw, encoder.device().compute().binding_limit()));
+    dispatch_qmm_out_rows(
+        encoder,
+        out,
+        bindings,
+        params,
+        [&](std::span<const omarchy::ComputeBinding> cb,
+            const omarchy::ComputeParams& cp) {
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::QmmPrefillCoopmat16NaxM16BF16,
+              cb,
+              cp,
+              std::min((cp.matrix_n + 31u) / 32u,
+                       omarchy::kMaxComputeGroupCountX),
+              std::min((cp.matrix_m + 15u) / 16u,
+                       omarchy::kMaxComputeGroupCountX),
+              std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
+        });
+    return;
+  }
+#endif
   // DecodeGemv dispatch: when lhs has a single row, the per-row GEMV
   // path replaces the 16x16 tile. The subgroup-reduction variant is
   // picked when the device reports subgroupSize == 32 AND the ARITHMETIC
@@ -15283,7 +15403,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // boundary and K is a multiple of 8 (the single-row kernel shares the K
   // rule through words_per_row; the base rule is new because rows stride by
   // K here). Unaligned views fall through to the tile path.
-  if (!qmm_mma_rows &&
+  if (!nax_verify_candidate && !qmm_mma_rows &&
       decode_path_override("MLX_OMARCHY_QMM_ROWS") != 0 && use_q4_word &&
       out.dtype() == bfloat16 && transpose_ && batch == 1u &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
