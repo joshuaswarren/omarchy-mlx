@@ -1165,10 +1165,17 @@ inline bool qmm_resnorm_r2s16_spec_default(const std::string& device_name) {
 // 1024-lane R2S32 tile is not, so the R2S32 family stays native-32 only
 // per the call-site comment). Scoped to a dedicated predicate rather
 // than qmm_g14c_fast_only_default_part, whose other call sites select
-// fast tiles for kernels unmeasured on this part.
+// fast tiles for kernels unmeasured on this part. An explicit
+// MLX_OMARCHY_G14C_FAST_ONLY=0 still vetoes the fast branch here, since
+// the call site ORs this predicate with that gate.
 inline bool qmm_radv_resnorm_d4096_fast_default_part(
     const std::string& device_name,
     uint32_t row_length) {
+  if (const char* env = std::getenv("MLX_OMARCHY_G14C_FAST_ONLY")) {
+    if (std::strcmp(env, "0") == 0) {
+      return false;
+    }
+  }
   return device_name.find("RADV GFX1201") != std::string::npos &&
       row_length == 4096u;
 }

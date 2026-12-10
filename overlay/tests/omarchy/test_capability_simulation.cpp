@@ -2871,6 +2871,19 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
   CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070, 2048u));
   CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070_no_drv, 4096u));
+  {
+    // The fast-branch call site ORs this predicate with
+    // qmm_g14c_fast_only_default_part; an explicit
+    // MLX_OMARCHY_G14C_FAST_ONLY=0 must still veto the branch.
+    EnvScope g14c("MLX_OMARCHY_G14C_FAST_ONLY");
+    unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+    CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+    CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "0", 1);
+    CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+    CHECK(!qmm_g14c_fast_only_default_part(rx9070));
+  }
   CHECK(!qmm_g14c_fast_only_default_part(rx9070));
   CHECK(!qmm_resnorm_r2s32_default(rx9070, 4096u));
 }
