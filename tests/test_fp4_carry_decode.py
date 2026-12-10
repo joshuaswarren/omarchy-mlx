@@ -460,18 +460,29 @@ def run_two_wheel_abba(
         # enum shifts between the two wheels must not mask a route.
         branch_ids = parse_compute_kernel_ids()
         base_ids = _base_enum_ids(base_rev)
-        want_base = {base_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16") if n in base_ids}
-        want_branch = {branch_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16")}
-        if mode == "w2":
-            want_base = {base_ids[n] for n in ("GatherQmmNvfp4W2R4S8BF16", "GatherQmmMxfp4W2R4S8BF16") if n in base_ids}
-            want_branch = {branch_ids[n] for n in ("GatherQmmNvfp4W2R4S8BF16", "GatherQmmMxfp4W2R4S8BF16")}
         kids_set = set(kids)
-        matched = (want_base and want_base <= kids_set) or (
-            want_branch and want_branch <= kids_set
-        )
+
+        def present(names) -> bool:
+            got = {d[n] for d in (branch_ids, base_ids) for n in names if n in d}
+            return bool(got & kids_set)
+
+        if mode == "w2":
+            # The LANES=32 W2 route picks W2R2S8/W2R4S8/Fp4Word per part and
+            # index count; require one nvfp4-family AND one mxfp4-family hit.
+            nv = ["GatherQmmNvfp4W2R4S8BF16", "GatherQmmNvfp4W2R2S8BF16", "GatherQmmFp4WordBF16"]
+            mx = ["GatherQmmMxfp4W2R4S8BF16", "GatherQmmMxfp4W2R2S8BF16", "GatherQmmFp4WordBF16"]
+            matched = present(nv) and present(mx)
+            detail = f"nv-family={nv} mx-family={mx}"
+        else:
+            want_base = {base_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16") if n in base_ids}
+            want_branch = {branch_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16")}
+            matched = (want_base and want_base <= kids_set) or (
+                want_branch and want_branch <= kids_set
+            )
+            detail = f"base={sorted(want_base)} branch={sorted(want_branch)}"
         assert matched, (
-            f"{arm} arm preflight route matched neither the base ids {sorted(want_base)} "
-            f"nor the branch ids {sorted(want_branch)} (saw {sorted(kids_set)}); refusing to time"
+            f"{arm} arm preflight route matched neither expectation ({detail}) "
+            f"(saw {sorted(kids_set)}); refusing to time"
         )
         print(f"PREFLIGHT_ROUTE arm={arm}: saw={sorted(kids_set)}", flush=True)
         pref_prov[arm] = prov
