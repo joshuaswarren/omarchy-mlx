@@ -433,18 +433,28 @@ class CatalogPairSchemaTests(unittest.TestCase):
         self.assertGreaterEqual(ctx["context_tokens"], 16384)
         self.assertTrue(ctx["backend_context_qualified"])
 
-    def test_compact_qwen35_4b_admits_8192_on_16gb_host(self):
-        # Hybrid Qwen3.5-4B-MLX-4bit measured 6,729,600 kB (6.42 GiB) VmHWM at
-        # 8192 on a 16 GB host, so 8192 fits alongside the 2.41 GiB decision
-        # worker and 2.00 GiB desktop reserve (~10.83 GiB total).
+    def test_compact_qwen35_4b_admits_32768_with_tiered_peaks(self):
+        # Hybrid Qwen3.5-4B-MLX-4bit measured 8,531,632 kB (8.14 GiB) VmHWM at
+        # 32768 and 7,435,824 kB (7.09 GiB) at 16384 on a 64 GB M1 Max
+        # (receipts/2026-12-10-qwen35-4b-32768-m1max). With the decision worker
+        # (2.41 GiB) and the 2.00 GiB desktop reserve, 16 GiB of headroom
+        # admits the full 32768; 12 GiB admits up to the 16384 tier.
         chat = {m["id"]: m for m in self.bundled["models"]}["qwen3.5-4b-mlx-4bit"]
         decision = 2589732096
         ctx_16 = pairs.admissible_context(chat, other_bytes=decision, preference="balanced",
-                                          available_bytes=12 * GiB)
-        self.assertEqual(ctx_16["context_tokens"], 8192)
+                                          available_bytes=16 * GiB)
+        self.assertEqual(ctx_16["context_tokens"], 32768)
         self.assertEqual(ctx_16["binding"], "backend")
         self.assertTrue(ctx_16["backend_context_qualified"])
-        self.assertEqual(pairs.chat_estimate(chat, 8192).total, 6891110400)
+        ctx_12 = pairs.admissible_context(chat, other_bytes=decision, preference="balanced",
+                                          available_bytes=12 * GiB)
+        self.assertEqual(ctx_12["context_tokens"], 16384)
+        self.assertEqual(ctx_12["binding"], "memory")
+        # the smallest covering tier prices each context: 8192 and 16384 charge
+        # the 16384 measured peak, anything above it the 32768 peak
+        self.assertEqual(pairs.chat_estimate(chat, 8192).total, 7614283776)
+        self.assertEqual(pairs.chat_estimate(chat, 16384).total, 7614283776)
+        self.assertEqual(pairs.chat_estimate(chat, 32768).total, 8736391168)
         self.assertLess(pairs.chat_estimate(chat, 4096).total, 5 * GiB)
         tight = pairs.admissible_context(chat, other_bytes=decision, preference="balanced",
                                          available_bytes=9 * GiB)
