@@ -688,18 +688,50 @@ bool dispatch_gather_qmm_fp_combine(
     array& combine_out,
     const array& wt,
     const Stream& stream);
+// The NormApply fold: an Inkling split conv-norm pass (InklingPostAttnConvNorm
+// or InklingPostMlpConvRes) skips its NormApply dispatch and leaves the
+// normed output unscaled; the depth-attention consumer applies the RMS
+// scale from the split's per-chunk sum-of-squares partials as it loads the
+// row. `partials` holds rows * chunks float32 values.
+struct NormApplyDeferral {
+  std::optional<array> partials;
+  uint32_t rows{0};
+  uint32_t cols{0};
+  uint32_t chunks{0};
+  float eps{0.0f};
+};
 // InklingMoeCombine + InklingPostMlpConvRes fold (decode, L == 1): the
 // conv-res split kernel reads the combine's top-k expert rows and routing
 // weights and forms each channel's x in the combine kernel's product and
 // add order, so its outputs keep their bits and the combine dispatch and
 // its output buffer go away. Returns false having allocated nothing if
 // any precondition fails. `outputs` are the conv-res siblings in order.
+// With `deferral` set it also takes the NormApply fold as
+// dispatch_inkling_conv_norm does.
 bool dispatch_inkling_post_mlp_conv_res_combine(
     Primitive& conv_prim,
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     const array& experts,
-    const array& route);
+    const array& route,
+    NormApplyDeferral* deferral);
+// Dispatches an InklingPostAttnConvNorm or InklingPostMlpConvRes. A split
+// route with a separate NormApply skips the NormApply and sets
+// `deferral.partials`; every other route dispatches as eval_gpu does and
+// leaves `deferral` empty.
+void dispatch_inkling_conv_norm(
+    Primitive& prim,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs,
+    NormApplyDeferral& deferral);
+// Dispatches a DepthAttention or DepthAttentionNorm whose partial input is
+// the unscaled normed output `deferral` describes: the vec4 route applies
+// the scale as it loads the row; any other route runs the NormApply first.
+void dispatch_depth_attention_apply_fold(
+    Primitive& prim,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs,
+    const NormApplyDeferral& deferral);
 bool dispatch_norm_gated_bf16(
     const array& x,
     const array& w,

@@ -1182,6 +1182,17 @@ struct MoeCombineConvResFold {
   array conv_node;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
+// InklingPostAttnConvNorm / InklingPostMlpConvRes + DepthAttention(Norm):
+// the producer's split pass skips its NormApply and the consumer's vec4
+// kernel applies the RMS scale as it loads the row (one dispatch fewer per
+// site, the same bits). The state holds no arrays, so it adds no handle to
+// either node. `produced` is set once the producer has dispatched.
+struct NormApplyFold {
+  std::uintptr_t consumer_id{0};
+  bool normed_in_tape{false};
+  bool produced{false};
+  NormApplyDeferral deferral;
+};
 // Eager full-chain GDN decode fold for unpatched models (e.g., Qwen4):
 //   Concatenate(conv_state, mixed_qkv) -> Convolution(dw, K=4) -> SiLU ->
 //   Split(q, k, v) -> normalize_qk(q, k) -> GatedDeltaUpdate(raw) ->
@@ -1368,6 +1379,9 @@ struct EagerFusionState {
   TapeIndex<size_t> moe_combine_convres_skip_roles;
   TapeIndex<size_t> moe_combine_convres_roles;
   std::vector<MoeCombineConvResFold> moe_combine_convres_folds;
+  TapeIndex<size_t> norm_apply_producer_roles;
+  TapeIndex<size_t> norm_apply_consumer_roles;
+  std::vector<NormApplyFold> norm_apply_folds;
   static constexpr uint32_t kGroupedRmsFireBit = 1u << 31u;
   static constexpr uint32_t kGroupedRmsIdxMask = (1u << 31u) - 1u;
   struct GroupedRmsNormFold {
@@ -1437,6 +1451,8 @@ struct EagerFusionState {
     gather_fp_combine_roles.prepare(tape_size);
     moe_combine_convres_skip_roles.prepare(tape_size);
     moe_combine_convres_roles.prepare(tape_size);
+    norm_apply_producer_roles.prepare(tape_size);
+    norm_apply_consumer_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
     norm_gated_skip_roles.prepare(tape_size);
     norm_gated_roles.prepare(tape_size);
@@ -1470,6 +1486,7 @@ struct EagerFusionState {
     gather_fp_swiglu_folds.clear();
     gather_fp_combine_folds.clear();
     moe_combine_convres_folds.clear();
+    norm_apply_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
     gather_wsum_folds.clear();
@@ -1508,6 +1525,31 @@ std::vector<std::unique_ptr<EagerFusionState>>& fusion_state_pool() {
 
 bool is_op(const array* node, const std::type_info& op) {
   return node && node->has_primitive() && typeid(node->primitive()) == op;
+}
+
+// The normed output a NormApply fold defers: the partial input of a
+// DepthAttention or DepthAttentionNorm `cons`, when it is the normed output
+// of an InklingPostAttnConvNorm (output 1) or InklingPostMlpConvRes (output
+// 2) that only `cons` holds besides its two siblings and, when it is the
+// tape node, the tape. Null otherwise.
+static const array* norm_apply_fold_input(const array& cons, bool in_tape) {
+  const bool dan = is_op(&cons, typeid(fast::DepthAttentionNorm));
+  if ((!dan && !is_op(&cons, typeid(fast::DepthAttention))) ||
+      cons.inputs().size() != (dan ? 4u : 3u)) {
+    return nullptr;
+  }
+  const array& nrm = cons.inputs()[1];
+  if (!nrm.has_primitive() ||
+      nrm.primitive().stream() != cons.primitive().stream()) {
+    return nullptr;
+  }
+  const bool attn = is_op(&nrm, typeid(fast::InklingPostAttnConvNorm));
+  if ((!attn && !is_op(&nrm, typeid(fast::InklingPostMlpConvRes))) ||
+      nrm.siblings().size() != 2 || nrm.sibling_position() != (attn ? 1 : 2) ||
+      nrm.desc_use_count() != 3 + (in_tape ? 1 : 0)) {
+    return nullptr;
+  }
+  return &nrm;
 }
 
 // Two RoPE offset inputs can share one buffer binding when they are the
@@ -2643,6 +2685,10 @@ struct MoeCombineConvResTmpl {
   uint32_t combine_idx{0};
   uint32_t conv_idx{0};
 };
+struct NormApplyTmpl {
+  uint32_t consumer_idx{0};
+  bool normed_in_tape{false};
+};
 struct GdnEagerConvTmpl {
   uint32_t y_out_idx{0};
   uint32_t gdn_idx{0};
@@ -2737,6 +2783,7 @@ struct FoldPlanTemplate {
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
   std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
   std::vector<MoeCombineConvResTmpl> moe_combine_convres_folds;
+  std::vector<NormApplyTmpl> norm_apply_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
   std::vector<GatherQmmWsumTmpl> gather_wsum_folds;
@@ -3679,6 +3726,15 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
     tmpl.gather_fp_combine_folds.push_back(
         GatherFpCombineTmpl{*g_idx, *c_idx, std::move(view_indices)});
+  }
+  // 19. NormApply folds.
+  tmpl.norm_apply_folds.reserve(state.norm_apply_folds.size());
+  for (const auto& f : state.norm_apply_folds) {
+    auto c_idx = find_tape_pos(f.consumer_id, id_map);
+    if (!c_idx) {
+      return std::nullopt;
+    }
+    tmpl.norm_apply_folds.push_back(NormApplyTmpl{*c_idx, f.normed_in_tape});
   }
   // 18. InklingMoeCombine + InklingPostMlpConvRes folds.
   tmpl.moe_combine_convres_folds.reserve(
@@ -4730,6 +4786,24 @@ bool instantiate_fold_plan(
         std::move(extra_replay),
         GatherFpCombineFold::State::pending});
   }
+  // 19. NormApply folds, before the combine folds take a handle on a
+  // conv-res output.
+  state.norm_apply_folds.reserve(tmpl.norm_apply_folds.size());
+  for (size_t fi = 0; fi < tmpl.norm_apply_folds.size(); ++fi) {
+    const auto& ft = tmpl.norm_apply_folds[fi];
+    const array& cons = tape[ft.consumer_idx];
+    const array* nrm = norm_apply_fold_input(cons, ft.normed_in_tape);
+    if (nrm == nullptr) {
+      return false;
+    }
+    state.norm_apply_consumer_roles.put_if_absent(cons.id(), fi);
+    state.norm_apply_producer_roles.put_if_absent(nrm->id(), fi);
+    for (const auto& sib : nrm->siblings()) {
+      state.norm_apply_producer_roles.put_if_absent(sib.id(), fi);
+    }
+    state.norm_apply_folds.push_back(
+        NormApplyFold{cons.id(), ft.normed_in_tape, false, {}});
+  }
   // 18. InklingMoeCombine + InklingPostMlpConvRes folds.
   state.moe_combine_convres_folds.reserve(
       tmpl.moe_combine_convres_folds.size());
@@ -5030,7 +5104,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // pairs, Sigmoid for swiglu/out-gate plans, fast::RoPE for trio
   // plans, fast::Quantize for embedding prologue folds, fast::RMSNorm for
   // norm-norm pairs, fast::LayerNorm for the add-norm fold,
-  // fast::InklingMoeCombine for its conv-res fold). Tapes with none
+  // fast::InklingMoeCombine for its conv-res fold, the Inkling conv-norms
+  // for the NormApply fold). Tapes with none
   // of these can fire no plan, so skip the node/use maps and all pattern
   // passes. Set MLX_OMARCHY_NO_FUSION_GATE to restore the unconditional scan.
   if (omarchy::env_str("MLX_OMARCHY_NO_FUSION_GATE") == nullptr) {
@@ -5050,7 +5125,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           is_op(&node, typeid(Tanh)) ||
           is_op(&node, typeid(fast::InklingSwigluInterleaved)) ||
           is_op(&node, typeid(fast::InklingMessageGatePreDown)) ||
-          is_op(&node, typeid(fast::InklingMoeCombine))) {
+          is_op(&node, typeid(fast::InklingMoeCombine)) ||
+          is_op(&node, typeid(fast::InklingPostAttnConvNorm)) ||
+          is_op(&node, typeid(fast::InklingPostMlpConvRes))) {
         anchor = true;
         break;
       }
@@ -11004,6 +11081,37 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
   }
+  // InklingPostAttnConvNorm / InklingPostMlpConvRes + DepthAttention(Norm):
+  // a normed output read only by a depth-attention partial input lets the
+  // producer's split pass skip its NormApply; the consumer's vec4 kernel
+  // applies the RMS scale as it loads the row, and its other routes run the
+  // NormApply themselves. Planned before the combine folds, whose state
+  // holds a conv-res output.
+  for (const auto& cons : tape) {
+    if (claimed.count(cons.id())) {
+      continue;
+    }
+    const array* nrm = nullptr;
+    if (is_op(&cons, typeid(fast::DepthAttention)) ||
+        is_op(&cons, typeid(fast::DepthAttentionNorm))) {
+      const array& in = cons.inputs()[1];
+      if (uses[in.id()] == 1) {
+        nrm = norm_apply_fold_input(cons, lookup(in) != nullptr);
+      }
+    }
+    if (nrm == nullptr) {
+      continue;
+    }
+    const size_t fi = state->norm_apply_folds.size();
+    state->norm_apply_consumer_roles.put_if_absent(cons.id(), fi);
+    state->norm_apply_producer_roles.put_if_absent(nrm->id(), fi);
+    for (const auto& sib : nrm->siblings()) {
+      state->norm_apply_producer_roles.put_if_absent(sib.id(), fi);
+    }
+    claimed.put_if_absent(cons.id(), 1);
+    state->norm_apply_folds.push_back(
+        NormApplyFold{cons.id(), lookup(*nrm) != nullptr, false, {}});
+  }
   // InklingMoeCombine + InklingPostMlpConvRes (decode, L == 1): skips the
   // private combine node that feeds the conv-res x input; the conv-res split
   // kernel forms x per channel from the combine's expert rows and routing
@@ -13267,6 +13375,8 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_swiglu_roles, id) ||
         in_idx(es.gather_fp_combine_roles, id) ||
         in_idx(es.moe_combine_convres_roles, id) ||
+        in_idx(es.norm_apply_producer_roles, id) ||
+        in_idx(es.norm_apply_consumer_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
         in_map(es.sdpa_outgate_plans, id) ||
         in_map(es.sdpa_online_rope_roles, id) ||
@@ -14016,11 +14126,16 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto cit = eager_state->moe_combine_convres_roles.find(node.id());
       cit != nullptr) {
     auto& fold = eager_state->moe_combine_convres_folds[*cit];
+    NormApplyFold* na = nullptr;
+    if (auto nit = eager_state->norm_apply_producer_roles.find(node.id());
+        nit != nullptr) {
+      na = &eager_state->norm_apply_folds[*nit];
+    }
     if (fold.state == MoeCombineConvResFold::State::done) {
       return true;
     }
     if (fold.state == MoeCombineConvResFold::State::failed) {
-      return false;
+      return na != nullptr && na->produced;
     }
     auto& encoder = get_command_encoder(stream);
     // The skipped combine's inputs are operands of whichever dispatch
@@ -14035,7 +14150,11 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
             node.inputs(),
             outputs,
             fold.combine_inputs[0],
-            fold.combine_inputs[1])) {
+            fold.combine_inputs[1],
+            na != nullptr ? &na->deferral : nullptr)) {
+      if (na != nullptr) {
+        na->produced = true;
+      }
       fold.state = MoeCombineConvResFold::State::done;
       fold.combine_inputs.clear();
       return true;
@@ -14053,7 +14172,36 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     fold.combine_node.copy_shared_buffer(tmp);
     encoder.add_temporary(fold.combine_node);
     fold.combine_inputs.clear();
+    if (na != nullptr) {
+      dispatch_inkling_conv_norm(
+          node.primitive(), node.inputs(), outputs, na->deferral);
+      na->produced = true;
+      return true;
+    }
     return false;
+  }
+  if (auto pit = eager_state->norm_apply_producer_roles.find(node.id());
+      pit != nullptr) {
+    auto& fold = eager_state->norm_apply_folds[*pit];
+    if (!fold.produced) {
+      auto outputs = node.outputs();
+      dispatch_inkling_conv_norm(
+          node.primitive(), node.inputs(), outputs, fold.deferral);
+      fold.produced = true;
+    }
+    return true;
+  }
+  if (auto cit = eager_state->norm_apply_consumer_roles.find(node.id());
+      cit != nullptr) {
+    auto& fold = eager_state->norm_apply_folds[*cit];
+    if (!fold.deferral.partials) {
+      return false;
+    }
+    auto outputs = node.outputs();
+    dispatch_depth_attention_apply_fold(
+        node.primitive(), node.inputs(), outputs, fold.deferral);
+    fold.deferral.partials.reset();
+    return true;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {
     if (auto git = eager_state->gather_wsum_roles.find(node.id());

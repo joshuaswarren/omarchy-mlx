@@ -7,6 +7,10 @@
 //   partial: (N, D) float32      (binding 1, vec4-aligned rhs_offset)
 //   queries: (Q, D) float32      (binding 2, vec4-aligned aux_offset)
 //   output:  (N, Q, D) float32   (binding 3, vec4-aligned output_offset)
+//   APPLY_FOLD: partial is the unscaled row of an Inkling split conv-norm
+//   pass and norm_part (binding 4, element offset shape[1]) holds its dims
+//   per-chunk sum-of-squares partials per row; the kernel applies the RMS
+//   scale (eps bits in shape[2]) as it loads the row.
 //
 // Preconditions (enforced by host dispatch):
 //   K in 1..31 (M = K + 1 <= 32), Q in 1..8, D > 0, D % 4 == 0, D <= 3072,
@@ -47,6 +51,14 @@ layout(set = 0, binding = 2, std430) readonly buffer Queries {
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   vec4 values[];
 } output_data;
+
+#ifdef APPLY_FOLD
+// The NormApply fold: the producer's split pass left the partial row
+// unscaled, and its per-chunk sum-of-squares partials give the RMS scale.
+layout(set = 0, binding = 4, std430) readonly buffer NormPart {
+  float values[];
+} norm_part;
+#endif
 
 layout(push_constant) uniform Params {
   uint count;        // N = partial.size / D
@@ -112,6 +124,21 @@ void main() {
   vec4 pa = partial_data.values[p4_base + j0];
   vec4 pb = partial_data.values[p4_base + j1];
   vec4 pc = partial_data.values[p4_base + j2];
+#ifdef APPLY_FOLD
+  // InklingNormApplyVec4F32's arithmetic: the ascending chunk sum, then one
+  // multiply per element.
+  uint CH = params.dims;
+  uint part_base = params.shape[1] + t * CH;
+  float total = 0.0;
+  for (uint i = 0u; i < CH; ++i) {
+    total += norm_part.values[part_base + i];
+  }
+  float row_scale =
+      inversesqrt(total / float(D) + uintBitsToFloat(params.shape[2]));
+  pa *= row_scale;
+  pb *= row_scale;
+  pc *= row_scale;
+#endif
   vec4 q0 = a0 ? qa : vec4(0.0);
   vec4 q1 = a1 ? qb : vec4(0.0);
   vec4 q2 = a2 ? qc : vec4(0.0);
