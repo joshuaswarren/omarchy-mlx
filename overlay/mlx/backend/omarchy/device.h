@@ -1502,6 +1502,11 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
 // G16S, G17C, and G18G (receipts/2026-11-29-g18g-fastdecode,
 // receipts/2026-12-05-m4-pro-g16s-2x8w2-decode);
 // MLX_OMARCHY_QMM_FAST_ONLY=1/0 overrides on any qualifying 2x8w2 part.
+// GFX1201 (AMD Radeon RX 9070, RADV/Mesa 26.3.1, RDNA4 eGPU on aarch64):
+// Qwen3.8-9B-4bit decode ctx~110, env-forced A/B, identical greedy tokens:
+// +5.7% (36.48 -> 38.55 tok/s median, 3-pair interleaved ABBA, every leg
+// above base median); the trimmed CFG is worth more under ACO than the
+// fallback loop's absence on AGX.
 // Pure.
 inline bool qmm_fast_only_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FAST_ONLY")) {
@@ -1511,7 +1516,8 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("GFX1201") != std::string::npos;
 }
 
 // Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C), Apple
@@ -1584,14 +1590,20 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
 // HD=256 kernel. Default on for G14C, G16S, and G18G
 // (receipts/2026-11-29-g18g-fastdecode,
 // receipts/2026-12-05-m4-pro-g16s-d2560-resnorm-hd256-online-rope);
-// MLX_OMARCHY_SDPA_HD256_FAST=0/1 overrides on any part. Pure.
+// MLX_OMARCHY_SDPA_HD256_FAST=0/1 overrides on any part.
+// GFX1201 (AMD Radeon RX 9070, RADV/Mesa 26.3.1, RDNA4 eGPU on aarch64):
+// Qwen3.8-9B-4bit decode ctx~110 measured in combination with
+// QMM_FAST_ONLY (identical greedy tokens): 36.48 -> 40.2 tok/s median
+// (+10.2%, 3-pair interleaved ABBA) vs +5.7% for QMM_FAST_ONLY alone.
+// Pure.
 inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("GFX1201") != std::string::npos;
 }
 
 // G14C-gated fused GatherDequantBF16 + FastRmsNormAppleBF16 prologue (1 WG,
