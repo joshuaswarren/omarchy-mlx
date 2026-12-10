@@ -1141,6 +1141,19 @@
 #include "reduce_row_combine_f32.h"
 #include "reduce_row_combine_f16.h"
 #include "reduce_row_combine_bf16.h"
+#include "reduce_row_prod_single_f32.h"
+#include "reduce_row_prod_single_f16.h"
+#include "reduce_row_prod_single_bf16.h"
+#include "reduce_row_prod_chunk_f32.h"
+#include "reduce_row_prod_chunk_f16.h"
+#include "reduce_row_prod_chunk_bf16.h"
+#include "reduce_row_prod_merge_f32.h"
+#include "reduce_row_prod_merge_f16.h"
+#include "reduce_row_prod_merge_bf16.h"
+#include "reduce_row_i64_chunk.h"
+#include "reduce_row_i64_merge.h"
+#include "reduce_row_u64_chunk.h"
+#include "reduce_row_u64_merge.h"
 #include "depth_attention_sg32_f32.h"
 #include "depth_attention_vec4_sg32_f32.h"
 #include "depth_attention_norm_vec4_sg32_bf16.h"
@@ -4914,6 +4927,32 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {reduce_row_combine_f16, reduce_row_combine_f16_size};
     case ComputeKernel::ReduceRowCombineBF16:
       return {reduce_row_combine_bf16, reduce_row_combine_bf16_size};
+    case ComputeKernel::ReduceRowProdSingleF32:
+      return {reduce_row_prod_single_f32, reduce_row_prod_single_f32_size};
+    case ComputeKernel::ReduceRowProdSingleF16:
+      return {reduce_row_prod_single_f16, reduce_row_prod_single_f16_size};
+    case ComputeKernel::ReduceRowProdSingleBF16:
+      return {reduce_row_prod_single_bf16, reduce_row_prod_single_bf16_size};
+    case ComputeKernel::ReduceRowProdChunkF32:
+      return {reduce_row_prod_chunk_f32, reduce_row_prod_chunk_f32_size};
+    case ComputeKernel::ReduceRowProdChunkF16:
+      return {reduce_row_prod_chunk_f16, reduce_row_prod_chunk_f16_size};
+    case ComputeKernel::ReduceRowProdChunkBF16:
+      return {reduce_row_prod_chunk_bf16, reduce_row_prod_chunk_bf16_size};
+    case ComputeKernel::ReduceRowProdMergeF32:
+      return {reduce_row_prod_merge_f32, reduce_row_prod_merge_f32_size};
+    case ComputeKernel::ReduceRowProdMergeF16:
+      return {reduce_row_prod_merge_f16, reduce_row_prod_merge_f16_size};
+    case ComputeKernel::ReduceRowProdMergeBF16:
+      return {reduce_row_prod_merge_bf16, reduce_row_prod_merge_bf16_size};
+    case ComputeKernel::ReduceRowI64Chunk:
+      return {reduce_row_i64_chunk, reduce_row_i64_chunk_size};
+    case ComputeKernel::ReduceRowI64Merge:
+      return {reduce_row_i64_merge, reduce_row_i64_merge_size};
+    case ComputeKernel::ReduceRowU64Chunk:
+      return {reduce_row_u64_chunk, reduce_row_u64_chunk_size};
+    case ComputeKernel::ReduceRowU64Merge:
+      return {reduce_row_u64_merge, reduce_row_u64_merge_size};
     case ComputeKernel::DepthAttentionSg32F32:
       return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
     case ComputeKernel::DepthAttentionVec4Sg32F32:
