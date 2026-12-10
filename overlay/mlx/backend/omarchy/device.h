@@ -1606,7 +1606,15 @@ inline bool gdn_g18g_composed_default(const std::string& device_name) {
 // (3/3 clean pairs +0.46..+1.08% before passive-cooling throttle), Qwen3.8-2B
 // neutral (-0.16%), identical greedy digests on every arm;
 // receipts/2026-11-28-g13g-resnorm.md.
-// MLX_OMARCHY_RESNORM_VEC=1/0 overrides on any qualifying 2x8w2 part. Pure.
+// MLX_OMARCHY_RESNORM_VEC=1/0 overrides on any qualifying 2x8w2 part.
+// RADV GFX1201 (RX 9070): at D=2560 (Qwen3-4B hidden) the Vec route
+// upgrades via qmm_fast_only_default_part (already admitted) to
+// QmmVecQ4ResNormBF16R2S8W2VecFast - 291.1 vs 372.6 ms kernel total and
+// 41.2 vs 49.6 us median vs plain R2S8W2 on a 64-tok ctx=512 profile
+// (-21.9%), identical greedy digest. The Vec4 alternatives measured
+// worse: plain R2S16W2 +16% kernel (matching the -4% e2e noted on the
+// D4096 route) and plain R2S32W2 only -5%
+// (receipts/2026-12-10-w9d-radv-resnorm-d2560.md). Pure.
 inline bool resnorm_vec_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
@@ -1615,7 +1623,8 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // Fast-tile-only R2S8W2 Q4 decode variants (K % 512 == 0, N % 8 == 0, even
