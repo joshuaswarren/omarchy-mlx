@@ -1,0 +1,35 @@
+== provenance ==
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "2335b3c09953a5b39c7a940d1bbd69066f6c177d5e842e1b748e0f574e25926d",
+      "record_sha256": "2335b3c09953a5b39c7a940d1bbd69066f6c177d5e842e1b748e0f574e25926d",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4.dev202612051235+05026f8",
+  "mx_version": "0.32.4.dev202612051235+05026f8",
+  "version_match": true
+}
+
+== load during probe ==
+ 10:17:49 up 1 day, 21:15,  7 users,  load average: 3.40, 6.68, 7.48
+
+== decode profile ==
+decode_ms_per_tok=40.24 tok_s=24.8
+embed_ms=0.966 head_ms=0.000
+layer_ms min=0.612 median=0.664 max=1.254
+per_layer_ms=[0.989, 0.696, 0.662, 0.675, 0.696, 0.689, 0.666, 0.666, 0.652, 0.618, 0.621, 0.679, 0.671, 0.652, 0.612, 0.842, 0.628, 0.62, 0.615, 0.631, 0.646, 0.619, 0.625, 0.613, 0.726, 1.254, 0.862, 0.672, 0.694, 0.68, 0.65, 0.677, 0.678, 0.658, 0.65, 0.627]
+sum_ms=25.88
+
+== gemv bench ==
+down_proj 9728->2560: 0.519 ms
+gate_proj 2560->9728: 0.497 ms
+up_proj 2560->9728: 0.459 ms
+q_proj 2560->4096: 0.414 ms
+o_proj 4096->2560: 0.362 ms
+v_proj 2560->1024: 0.257 ms
+k_proj 2560->1024: 0.251 ms
+ln_pair: 0.228 ms
+per-layer GEMV sum: 2.759 ms
+MLP share: 1.476 ms (53%)  ATTN share: 1.284 ms (47%)

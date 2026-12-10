@@ -1,0 +1,7 @@
+== provenance ==
+mlx wheel 0.32.4.dev202612051235+05026f8, libmlx RECORD sha256 2335b3c09953a5b39c7a940d1bbd69066f6c177d5e842e1b748e0f574e25926d, match (see r63 harness log for full output)
+== load during probe ==
+load average ~3.5 (macOS VM + GPU job on the box)
+== kv-rss re-run, ctx=512 ==
+ctx=512 rss_after_load_mb=2453.0 rss_steady_mb=3910.6 kv_bytes=75497472 kv_per_token=148325 kv_tokens=509
+(kv_bytes = 72.0 MiB, exactly the receipt's figure; kv_per_token drifts slightly with the +N prompt-tail tokens)
