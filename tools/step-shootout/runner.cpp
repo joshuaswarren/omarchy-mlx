@@ -47,10 +47,12 @@ int main(int argc, char** argv) {
   double wall = 0.0, host = 0.0;
   int32_t pos = (int32_t)ids.size();
 
-  if (chain_k > 1) {
+  if (chain_k > 0) {
     // step_pick graph: outs = (next_tok, *state). call_chain replays the
     // captured recipe K times in one submission — copy k reads the token
-    // copy k-1 wrote on-device; one host sync per K tokens.
+    // copy k-1 wrote on-device; one host sync per K tokens. chain_k=1 is
+    // the per-token control: call_chain(1) declines and every token takes
+    // the operator() path (single-copy replay when captured).
     auto nxt = mx::argmax(logits, -1).astype(mx::int32);
     mx::eval(nxt);
     mx::array tok_arr = nxt;
