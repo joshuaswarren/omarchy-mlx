@@ -348,6 +348,7 @@ CHILD_COMBINE = r"""
 import hashlib, json, sys
 import numpy as np
 import mlx.core as mx
+sys.path.insert(0, sys.argv[2])
 from mlx_provenance import require_match
 
 PROV_RE = __import__("re").compile(r"^provenance:\s+(\S+)\s+(\S+)\s+mx=(\S+)\s+verified=(\S+)")
@@ -412,7 +413,7 @@ def _run_child(
         env.update(extra_env)
     env["MLX_OMARCHY_TRACE_DISPATCH"] = "1" if trace else "0"
     proc = subprocess.run(
-        [py_exe, "-c", CHILD_BENCH, rev, mode, str(ROOT)],
+        [py_exe, "-c", CHILD_BENCH, rev, mode, str(ROOT), str(ROOT / "scripts")],
         env=env,
         capture_output=True,
         text=True,
@@ -607,7 +608,7 @@ def run_combine_trace_check(
         env["MLX_OMARCHY_GATHER_FP_COMBINE"] = "1"
         env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
         proc = subprocess.run(
-            [py, "-c", CHILD_COMBINE, rev],
+            [py, "-c", CHILD_COMBINE, rev, str(ROOT / "scripts")],
             env=env,
             capture_output=True,
             text=True,
