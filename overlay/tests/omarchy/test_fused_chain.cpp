@@ -6895,12 +6895,11 @@ TEST_CASE("eager moe combine folds into the post-mlp conv-res split") {
   // Inkling-2-Mini decode (C = 2304, 9 chunks), a short last chunk with a
   // top-k tail below the 4-expert step, and two tokens.
   const int shapes[3][3] = {{1, 8, 2304}, {1, 6, 600}, {2, 8, 512}};
-  // The default route, then the last-workgroup apply route (G13C runs
-  // the split pass and a separate norm apply by default).
-  for (const char* apply : {"", "1"}) {
-    if (apply[0] != '\0') {
-      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
-    }
+  // The split pass with a separate norm apply (G13C's default), then the
+  // last-workgroup apply route (the other parts' default), so every device
+  // runs both combine kernels.
+  for (const char* apply : {"0", "1"}) {
+    setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
     for (const auto& s : shapes) {
       INFO("B=", s[0], " TK=", s[1], " C=", s[2], " apply=", std::string(apply));
       CombineConvRes g(s[0], s[1], s[2], stream);
