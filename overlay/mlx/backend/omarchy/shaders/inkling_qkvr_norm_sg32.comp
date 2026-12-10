@@ -13,10 +13,10 @@
 //   k_out:   (N, Hkv, Dq) bf16 (binding 7, uvec2, 4-elem aligned shape[2])
 //   v_out:   (N, Hkv, Dq) bf16 (binding 8, uvec2, 4-elem aligned shape[3])
 //   r_out:   (N, Hq, Dr)  bf16 (binding 9, uint16_t, in_strides[0])
-// flags bit 2 (one token): k_out and v_out are KV-cache windows; head h of
-// k_out starts at shape[2] + h * operation, of v_out at shape[3] + h *
-// out_strides[3] (4-element aligned offsets and head strides).
-//
+// flags bit 2 (1 <= N tokens): k_out and v_out are KV-cache windows; token t
+// of head h in k_out starts at shape[2] + h * operation + t * Dq, and in v_out
+// at shape[3] + h * out_strides[3] + t * Dq (4-element aligned offsets and
+// head strides, contiguous Dq-element token stride inside each head window).
 // Replaces the 128-thread 8-barrier 2-pass shared-memory tree in
 // InklingQkvrNormBF16 with 1 subgroup (32 lanes), 8-byte coalesced uvec2
 // loads/stores, register-cached values (single DRAM pass for Dq <= 256,
@@ -276,7 +276,7 @@ void main() {
     uint h = g - Hq;
     uint x4_base = (params.aux_offset >> 2u) + t * (params.k_rowstride >> 2u) + h * (params.k_headstride >> 2u);
     uint o4_base = (params.shape[2] >> 2u) + (kv_window
-        ? h * (params.operation >> 2u)
+        ? h * (params.operation >> 2u) + t * Dq4
         : (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4);
 #if defined(QKVR_KV_CONV)
     uint C4 = (Hkv * Dq) >> 2u;
@@ -302,7 +302,7 @@ void main() {
     uint h = g - (Hq + Hkv);
     uint x4_base = (params.aux_size >> 2u) + t * (params.v_rowstride >> 2u) + h * (params.v_headstride >> 2u);
     uint o4_base = (params.shape[3] >> 2u) + (kv_window
-        ? h * (params.out_strides[3] >> 2u)
+        ? h * (params.out_strides[3] >> 2u) + t * Dq4
         : (tqkv ? (h * params.count + t) : (t * Hkv + h)) * Dq4);
     float eps = uintBitsToFloat(params.out_strides[1]);
 #if defined(QKVR_KV_CONV)
