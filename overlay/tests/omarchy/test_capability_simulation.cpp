@@ -2886,6 +2886,28 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   }
   CHECK(!qmm_g14c_fast_only_default_part(rx9070));
   CHECK(!qmm_resnorm_r2s32_default(rx9070, 4096u));
+
+  // Fused online-RoPE + outgate Sg32 decode SDPA (receipts/
+  // 2026-12-10-radv-gfx1201-sdpa-online-rope-outgate): the part admits
+  // the outgate epilogue, scoped to the measured HD=256 decode route -
+  // sdpa_outgate_head_dim_ok keeps HD=128 tails on their old routes
+  // (GEMV fold included) unless an explicit MLX_OMARCHY_SDPA_OUTGATE
+  // request bypasses the scope. The online-rope cap admits HD=256 only
+  // with the outgate epilogue, capped at 319 keys - the measured
+  // regime; split-K needs a native 32-lane subgroup (unreachable on
+  // wave64), so longer contexts fall to the native one-pass arm which
+  // keeps the outgate epilogue. HD=128 and the outgate-less HD=256
+  // shape stay off (unmeasured).
+  CHECK(sdpa_outgate_default(rx9070));
+  CHECK(!sdpa_outgate_default(rx9070_no_drv));
+  CHECK(sdpa_outgate_head_dim_ok(rx9070, 256));
+  CHECK(!sdpa_outgate_head_dim_ok(rx9070, 128));
+  CHECK(!sdpa_outgate_head_dim_ok(rx9070, -1));
+  CHECK(sdpa_outgate_head_dim_ok(rx9070_no_drv, 128));
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, false) == 0u);
+  CHECK(sdpa_online_rope_max_keys(rx9070, 128, true) == 0u);
+  CHECK(sdpa_online_rope_max_keys(rx9070_no_drv, 256, true) == 0u);
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
