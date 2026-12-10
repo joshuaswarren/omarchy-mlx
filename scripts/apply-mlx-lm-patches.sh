@@ -463,6 +463,16 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen4-hc-mix.py" "$VENV"
 # Wheels without the op or mlx-lm without qwen4_exp are a no-op. Kill
 # switch MLX_OMARCHY_MOE_COMBINE=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
+# Qwen4-35B looped-core sidecar (qwen4_exp/model.py + new loop.py): a model
+# directory bundling loop_adapter_mlx.json + loop_adapter_mlx.safetensors
+# (mlx_serve_looped_qwen4_exp_v1) replays its middle-layer core for extra
+# latent passes; commit_p1 runs extra passes against read-only shadow views
+# of the Pass-1 caches so cache count stays 1x. No bundled manifest means
+# byte-for-byte stock behavior. MLX_OMARCHY_LOOP=N overrides pass count
+# (1 disables); MLX_OMARCHY_NO_LOOP=1 skips attachment. Verified on the M2
+# Max G14C: adapter attaches, syndrome early-exit engages (pass histogram
+# 24/15/26 over 65 decode tokens), coherent output.
+python3 "$ROOT/scripts/patch-mlx-lm-qwen4-loop.py" "$VENV"
 # Qwen3-Next dense MLP, single-token rows: write silu(gate) * up as raw ops so
 # the backend's GEMV store-epilogue fold fires (32 fewer dispatches per
 # Qwen3.5-9B decode token). Same operands and bf16 rounding as the compiled
