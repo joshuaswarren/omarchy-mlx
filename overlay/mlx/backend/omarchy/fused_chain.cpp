@@ -14962,11 +14962,15 @@ uint64_t signature(const void* fun, const std::vector<array>& inputs) {
       mix(static_cast<uint64_t>(d));
     }
     // Strides change how a kernel iterates the input; two calls with the
-    // same shape but different layouts are different recipes.
+    // same shape but different layouts are different recipes. The storage
+    // offset matters too: Copy/Fill/Update leaf rebinds only swap the
+    // VkBuffer, so the captured byte offsets stay authoritative and must
+    // match on every call.
     for (auto s : a.strides()) {
       mix(static_cast<uint64_t>(s));
     }
     mix(a.flags().contiguous ? 1 : 0);
+    mix(static_cast<uint64_t>(a.offset()));
   }
   return h;
 }

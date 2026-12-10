@@ -123,6 +123,26 @@ def test_view_aliased_output_rejected_but_correct(tmp_path):
         np.testing.assert_array_equal(got, want)
 
 
+def test_storage_offset_changes_signature(tmp_path):
+    """Copy/Fill leaf rebinds swap only the VkBuffer — the captured byte
+    offsets stay authoritative. Two same-buffer inputs at different
+    storage offsets must therefore get different recipes (w82 finding)."""
+
+    def fn(x):
+        return mx.concatenate([x, x], axis=0)
+
+    base_np = np.arange(64, dtype=np.float32)
+    base = mx.array(base_np)
+    f = _roundtrip(tmp_path, fn, base[:16])
+    for _ in range(3):
+        out = f([base[:16]])
+        mx.eval(out)
+    out = f([base[16:32]])
+    mx.eval(out)
+    np.testing.assert_array_equal(
+        np.asarray(out[0]), np.tile(base_np[16:32], 2))
+
+
 def test_aliased_inputs_rejected_but_correct(tmp_path):
     """f(a, a) shares one buffer across two input slots; a leaf map
     keyed by buffer cannot express it, so capture must refuse
