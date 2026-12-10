@@ -106,6 +106,18 @@ cannot produce the separation.
 |-------|----------|----------|-------|-------------|
 | `+diag.fd8b41d` | 48.05 | 52.82 | **+9.9%** | 6/6 |
 
+**This +9.9% was measured on the override arm**: the on-legs set
+`MLX_OMARCHY_SDPA_OUTGATE=1` explicitly, which admits outgate for
+every head_dim, not just the shipped-default HD256 scope. For this
+workload the two are equivalent — the model's only outgate tails
+reach HD256 SDPAs (the on-arm trace shows fused HD256 dispatches
+only, no HD128), so `SDPA_OUTGATE=1` and the shipped default admit
+exactly the same route here. The off-legs set `SDPA_OUTGATE=0`
+(the verified old-route arm above). A literal unset-env-vs-`0`
+ABBA was not rerun: the +9.9% stands as the override-arm
+measurement, and the default-env dispatch row above is the
+shipped-default admission proof.
+
 Greedy digest identical across all 12 legs: `2ef391aeb6ce9a42`.
 An earlier probe-wheel run with the env-forced pair measured
 +9.0% (43.26 -> 47.16, 6/6, digest `61b9979dedb82c66`) —
@@ -189,8 +201,11 @@ MLX_OMARCHY_GPU_PROFILE=/tmp/prof.ndjson \
 <venv>/bin/python prof_once.py   # 32-token greedy gen
 ```
 
-Kernel pairing: `/tmp/w7y-omx-bench/paired_multi.py` (accepts
-`KEY=VAL` pairs so `SDPA_ONLINE_ROPE_MAX_KEYS` gets a numeric
-value), e2e ABBA: `abba_inproc.py` with
-`FLAG_SPEC='{"MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS":"8192","MLX_OMARCHY_SDPA_OUTGATE":"1"}'`,
-run under `flock /tmp/m2-gpu-9070.lock` against each venv's python.
+Kernel pairing on `+diag.fd8b41d`: `/tmp/w7y-omx-bench/paired_multi.py`
+with `MLX_OMARCHY_SDPA_OUTGATE` toggled `"1"/"0"` between rounds.
+e2e ABBA on `+diag.fd8b41d`: `abba_inproc.py` with
+`FLAG_SPEC='{"MLX_OMARCHY_SDPA_OUTGATE":"1"}'` (on-legs get the
+explicit env, off-legs `"0"`), run under
+`flock /tmp/m2-gpu-9070.lock` against the bench venv's python.
+The earlier probe-wheel run used the two-env form
+`{"MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS":"8192","MLX_OMARCHY_SDPA_OUTGATE":"1"}`.
