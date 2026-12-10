@@ -62,3 +62,25 @@ fix). All 8 legs 24/24 bitwise token-id match vs the python-stock reference.
 `/tmp/dsu_smoke` (C++ donation harness): 11/11 cases — host-idx write,
 buffer-identity donation under dropped-handle, `KV_INPLACE=0` gate,
 multi-axis indices, GPU-produced-index fallback correctness.
+
+## Matched ABBA, Apple M2 Max (m2-linux-lan, 18:35 CST)
+
+Same procedure, Apple M2 Max (G14C B1) on Borealis Mesa 26.3.0-devel,
+`VK_ICD_FILENAMES=asahi_icd.aarch64.json`, cap=512 state arrays=48, graphs
+exported on-host from `SiddhJagani/Qwen3.8-2B-mlx-4Bit`, verify-ids identical
+concat vs cap before timing.
+
+| leg | cap ms/tok | concat ms/tok |
+|-----|-----------|---------------|
+| 1   | 9.07      | 8.78          |
+| 2   | 8.74      | 8.03          |
+| 3   | 8.96      | 8.75          |
+| 4   | 8.98      | 8.95          |
+| med | **8.97**  | **8.77**      |
+
+8/8 legs 24/24 bitwise token-id match. `MLX_OMARCHY_TRACE_DISPATCH`: 0
+`reason=explicit` joins per decode step on the CAP leg.
+
+M2 is cap-neutral within noise (concat wins on leg 2's outlier); B60's
+measured +6.6% is where the drain removal pays — CAP's value on M2 is the
+fixed-shape plan Arm 2 replays, not step latency itself.
