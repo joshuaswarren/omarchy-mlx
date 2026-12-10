@@ -4947,16 +4947,33 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel(
 }
 
 // 2-rows/lane prefetched MXFP4 Group4 lanes-8 kernel (64 rows/WG, halves WG
-// count and activation reads across cnt=1..4; 0-ULP bit-identical).
-// Default ON strictly on Apple G13C; other lanes-8 parts keep R1 until
-// measured. MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2=1 forces R2 and =0 forces R1.
+// count and activation reads across cnt=1..4; 0-ULP bit-identical to R1).
+// Default ON strictly on Apple G13C (including the stock Group4 lanes-8 route);
+// other parts keep their existing default until measured.
+// MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2=1 forces R2 and =0 forces R1 (when
+// lanes=8) or reverts stock G13C back to W2Group4 (when lanes is unset).
+bool mxfp4_group4_r2_enabled(const std::string& device_name) {
+  const char* r2_env = omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2");
+  if (r2_env != nullptr && r2_env[0] != '\0') {
+    return std::strcmp(r2_env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
+int mxfp4_group4_lanes_default(const std::string& device_name) {
+  if (device_name.find("G13G") != std::string::npos) {
+    return 8;
+  }
+  if (device_name.find("G13C") != std::string::npos &&
+      mxfp4_group4_r2_enabled(device_name)) {
+    return 8;
+  }
+  return 32;
+}
+
 std::pair<omarchy::ComputeKernel, uint32_t> mxfp4_group4_lanes8_kernel(
     const std::string& device_name) {
-  const char* r2_env = omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2");
-  const bool use_r2 = (r2_env != nullptr && r2_env[0] != '\0')
-      ? (std::strcmp(r2_env, "0") != 0)
-      : (device_name.find("G13C") != std::string::npos);
-  if (!use_r2) {
+  if (!mxfp4_group4_r2_enabled(device_name)) {
     return {omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8BF16, 32u};
   }
   return {omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8R2BF16, 64u};
@@ -6206,12 +6223,11 @@ void dispatch_gather_qmm(
     }
     // The MXFP4 Group4 site steers independently via
     // MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES and defaults ON only where
-    // measured: Apple G13G (base M1) lanes-8 measured ~2.2x faster than
-    // W2Group4 on G13G (728us vs 1618us at I64/K2048/N768). On G13C
-    // (M1 Max) the same kernels measured slower than W2 (337-465us vs
-    // 316-403us across I32-128), so the default stays W2 off G13G.
-    int fp4_mx_g4_lanes_mode =
-        (fp_caps.device_name.find("G13G") != std::string::npos) ? 8 : 32;
+    // measured: Apple G13G (base M1) uses lanes-8 R1 (~2.2x faster than
+    // W2Group4), and Apple G13C (M1 Max) uses lanes-8 R2 (beats shipped
+    // W2Group4 across I=16..128; MLX_OMARCHY_GATHER_MXFP4_GROUP4_R2=0 reverts
+    // stock G13C back to W2Group4). All other parts stay on W2Group4.
+    int fp4_mx_g4_lanes_mode = mxfp4_group4_lanes_default(fp_caps.device_name);
     const char* fp4_mx_g4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES");
     if (fp4_mx_g4_lanes_str != nullptr && fp4_mx_g4_lanes_str[0] != '\0') {
@@ -20249,7 +20265,7 @@ bool dispatch_gather_qmm_fp_swiglu(
         }
       }
       int fp4_mx_g4_lanes_mode =
-          (fp_caps.device_name.find("G13G") != std::string::npos) ? 8 : 32;
+          mxfp4_group4_lanes_default(fp_caps.device_name);
       if (const char* s = env_str("MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES");
           s != nullptr && s[0] != '\0') {
         if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
