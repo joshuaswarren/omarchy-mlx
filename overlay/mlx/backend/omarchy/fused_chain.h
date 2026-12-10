@@ -514,8 +514,9 @@ void commit_sdpa_transpose_out(const array& out);
 struct SdpaOutgatePlan {
   array tail;
   array gate_src;
+  // True when tail layout is (1, L, H, D); false for (1, H, L, D) or flat L==1.
+  bool tail_token_major{false};
 };
-
 // MessageGate channel batch (q/k/v gates): three sibling
 // InklingMessageGatePreDown -> InklingMessageGatePost pairs that share
 // one hidden_states row collapse into one PreDownX3 + one PostX3

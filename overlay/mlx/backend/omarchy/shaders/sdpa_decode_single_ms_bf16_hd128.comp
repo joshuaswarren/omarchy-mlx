@@ -284,9 +284,10 @@ void main() {
   uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : D;
   uint out_q_stride = params.out_strides[2] != 0u ? params.out_strides[2] : D;
 #ifdef SDPA_OUTGATE
-  // rhs_size carries the gate element offset; output_size the head stride.
+  // rhs_size carries gate element offset; output_size gate head stride;
+  // operation gate q_row stride (0 when q_len == 1).
   output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
-      apply_outgate(out_val, params.rhs_size + head * params.output_size + t);
+      apply_outgate(out_val, params.rhs_size + head * params.output_size + q_row * params.operation + t);
 #else
   output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
       bf16_store(out_val);
