@@ -42,29 +42,40 @@ PYEOF
 }
 
 chain() {
-  # Chained replay: pick-graph export + K-step call_chain legs, GPU-locked.
-  local model_snap k
+  # Chained replay: pick-graph export + interleaved K=1/K legs, GPU-locked.
+  # A = step.mlxfn logits path (production baseline), B = step_pick K=1
+  # (per-token replay on the same graph the chain drives), C = K-step
+  # call_chain. STEP_CAP pins fixed-capacity KV so signatures hold.
+  local model_snap k n
   model_snap=$(ls -d "$MODEL"/*/ | head -1)
   k=${CHAIN_K:-8}
+  n=${CHAIN_N:-64}
   flock -w 2400 "$LOCK" bash -c "
     set -e
     $PY ../../scripts/mlx_provenance.py 2>/dev/null || true
     if [ ! -f out/step_pick.mlxfn ]; then
-      $PY python_step.py export-pick '$model_snap' out/prefill.mlxfn out/step_pick.mlxfn out/prompt_ids.txt
+      STEP_CAP=\${STEP_CAP:-512} $PY python_step.py export-pick '$model_snap' out/prefill-cap.mlxfn out/step_pick.mlxfn out/prompt_ids.txt
+      STEP_CAP=\${STEP_CAP:-512} $PY python_step.py export '$model_snap' out/prefill-cap.mlxfn out/step-cap.mlxfn
     fi
-    LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill.mlxfn out/step_pick.mlxfn out/prompt_ids.txt 64 out/cpp-chain-b.ndjson
-    LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill.mlxfn out/step_pick.mlxfn out/prompt_ids.txt 64 out/cpp-chain-k$k.ndjson $k
+    $PY python_step.py verify out/prefill-cap.mlxfn out/step-cap.mlxfn out/prompt_ids.txt $n > out/chain-verify-ids.txt
+    for leg in a1 b1 c1 c2 b2 a2; do
+      case \$leg in
+        a*) LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill-cap.mlxfn out/step-cap.mlxfn out/prompt_ids.txt $n out/cpp-chain-\$leg.ndjson ;;
+        b*) LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill-cap.mlxfn out/step_pick.mlxfn out/prompt_ids.txt $n out/cpp-chain-\$leg.ndjson 1 ;;
+        c*) LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill-cap.mlxfn out/step_pick.mlxfn out/prompt_ids.txt $n out/cpp-chain-\$leg.ndjson $k ;;
+      esac
+    done
   "
   "$PY" - <<PYEOF
 import json, re
 def ids(p):
     return [int(re.search(r'"id":\\s*(\\d+)', l).group(1))
             for l in open(p) if '"id":' in l]
-import glob
-kf = glob.glob("out/cpp-chain-k*.ndjson")[0]
-b, k = ids("out/cpp-chain-b.ndjson"), ids(kf)
-print("CHAIN-MATCH" if k == b[:len(k)] else
-      f"CHAIN-DIVERGES at i={next((i for i,(a,b) in enumerate(zip(k,b)) if a!=b), '?')}")
+ref = [int(x) for x in open("out/chain-verify-ids.txt").read().split()]
+for leg in ("a1", "a2", "b1", "b2", "c1", "c2"):
+    got = ids(f"out/cpp-chain-{leg}.ndjson")
+    print(f"{leg} " + ("BITWISE-MATCH" if got == ref[:len(got)] else
+          f"DIVERGES at i={next((i for i,(x,y) in enumerate(zip(got,ref)) if x!=y), '?')}"))
 PYEOF
 }
 
