@@ -77,5 +77,9 @@ binaries that `r4m-build.sh` built (`r4m-val.log`, `r4m-geom.log`, `r4m-capsim-*
 ## Helpers
 
 `decode_steady.py` (the revision `r4d.log` ran; earlier logs print the hash of the revision they ran) and
-`grid_census.py` are here. `probe_gbits.py` and `check_digests.py` are the copies in
+`grid_census.py` are here. `probe_flag.py` (`cb8c291a`) and `check_digests.py` are the copies in
 `receipts/2026-12-09-nvfp4-gather-two-rows-per-lane/`; `mlx_provenance.py` is `scripts/mlx_provenance.py`.
+`r4b-test.sh` ran `probe_gbits.py` `71971e93`, the copy in that directory. A replay takes
+`receipts/2026-12-10-inkling-moe-combine-conv-res-fold/probe_gbits.py`, which records each dump's build and refuses to
+compare two dumps of one `libmlx.so`. `r4b-test.sh` and `ev-test.sh` stop with exit 1 when a dump, probe or compare
+fails; the recorded runs logged exit 0 for each.

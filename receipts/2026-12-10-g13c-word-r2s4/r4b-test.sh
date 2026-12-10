@@ -66,12 +66,17 @@ done
 
 echo "== bits"
 for arm in m h; do
+  rm -f "$WORK/r4b-bits-$arm.json"
   timeout 900 "$(venv "$arm")/bin/python" -u probe_gbits.py dump "$WORK/r4b-bits-$arm.json" 2>&1 \
     | grep -vE '^\[notice\]|^\[transformers\]'
-  echo "dump $arm exit ${PIPESTATUS[0]}"
+  rc=${PIPESTATUS[0]}
+  echo "dump $arm exit $rc"
+  [ "$rc" = 0 ] || exit 1
 done
 python3 probe_gbits.py compare "$WORK/r4b-bits-m.json" "$WORK/r4b-bits-h.json"
-echo "bits compare exit $?"
+rc=$?
+echo "bits compare exit $rc"
+[ "$rc" = 0 ] || exit 1
 
 for model in i q; do
   if [ "$model" = i ]; then repo=mlx-community/Inkling-2-Mini-4bit; else repo=mlx-community/Qwen3-4B-Instruct-2507-4bit; fi

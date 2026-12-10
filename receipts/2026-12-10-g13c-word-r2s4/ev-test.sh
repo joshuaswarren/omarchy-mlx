@@ -74,7 +74,9 @@ for arm in B C D; do
   echo "-- arm $arm: ${kv[*]}"
   env MLX_OMARCHY_FOLD_PLAN_CACHE=0 "${fixed[@]}" timeout 900 "$V/bin/python" -u probe_flag.py "$last" 2>&1 \
     | grep -vE '^\[notice\]|^\[transformers\]|^\{'
-  echo "probe $arm exit ${PIPESTATUS[0]}"
+  rc=${PIPESTATUS[0]}
+  echo "probe $arm exit $rc"
+  [ "$rc" = 0 ] || exit 1
 done
 
 n=0
