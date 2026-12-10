@@ -7222,12 +7222,62 @@ static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requeste
   // no part measured a loss, so every part caps at 8.
   return std::min(requested_max, 8);
 }
+// Coalesced uvec2/uvec4 inline-decode Q4 group-64 bf16 batch-8 gate.
+// Eliminates the 32 live nibble registers that push QmmVecQ4WordSubgroupBatch8R2S8BF16
+// across Apple G13C's register spill cliff (0-ULP bit-identical).
+// Default ON on Apple G13C only; MLX_OMARCHY_QMV_Q4_B8_W2=1 forces on any
+// capable device and =0 forces fallback to QmmVecQ4WordSubgroupBatch8R2S8BF16.
+static bool qmv_q4_b8_w2_inline_ok(
+    omarchy::CommandEncoder& encoder,
+    const omarchy::CapabilityReport& caps,
+    uint32_t rows,
+    bool fast_2w,
+    bool f32,
+    uint32_t lhs_offset,
+    uint32_t rhs_offset,
+    uint32_t in_stride0) {
+  if (rows != 8u || f32 || !fast_2w ||
+      (lhs_offset & 7u) != 0u || (rhs_offset & 1u) != 0u ||
+      (in_stride0 & 7u) != 0u) {
+    return false;
+  }
+  const int env = decode_path_override("MLX_OMARCHY_QMV_Q4_B8_W2");
+  const bool policy_on = env > 0 ||
+      (env < 0 && caps.device_name.find("G13C") != std::string::npos);
+  if (!policy_on) {
+    return false;
+  }
+  const bool caps_ok = caps.storage_buffer_16bit_access && caps.shader_int16 &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (!caps_ok) {
+    return false;
+  }
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "QmmVecQ4Batch8W2InlineS8BF16",
+      "16bit_storage+shaderInt16+subgroup_arithmetic+subgroup32_wg>=256+max_wg>=256",
+      hw.storage_buffer_16bit_access && hw.shader_int16 &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          (hw.subgroup_size == 32u ||
+           hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u);
+  return true;
+}
 
 static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
     uint32_t rows,
     bool fast_2w,
     bool f32 = false,
-    bool shader_f16 = false) {
+    bool shader_f16 = false,
+    bool b8_w2_inline_ok = false) {
   // MLX_OMARCHY_QMV_B8_XSTAGE=1 swaps in the shared-staged-x variant of the
   // batch8 2W kernel (one x window read per workgroup instead of one per
   // slot; bit-identical output). Experimental, off by default. bf16 only;
@@ -7246,6 +7296,9 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
   if (!f32 && fast_2w && rows == 8u &&
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
     return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
+  }
+  if (!f32 && fast_2w && rows == 8u && b8_w2_inline_ok) {
+    return omarchy::ComputeKernel::QmmVecQ4Batch8W2InlineS8BF16;
   }
   if (f32) {
     switch (rows) {
@@ -14775,8 +14828,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               "max_compute_work_group_invocations>=256+work_group_size_x>=256",
               hw.max_compute_work_group_invocations >= 256u &&
                   hw.max_compute_work_group_size[0] >= 256u);
+          const bool b8_w2_ok = qmv_q4_b8_w2_inline_ok(
+              encoder,
+              caps,
+              batch,
+              fast_2w,
+              vec_f32_batch,
+              params.lhs_offset,
+              params.rhs_offset,
+              params.in_strides[0]);
           vec_kernel = select_qmv_batch8_wide_kernel(
-              batch, fast_2w, vec_f32_batch, hw.shader_float16);
+              batch, fast_2w, vec_f32_batch, hw.shader_float16, b8_w2_ok);
           qmm_groups = n_groups_r2s8;
         } else if (n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
           vec_kernel = fast_2w
@@ -15240,9 +15302,21 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             block_kernel = batch4_kernel;
           } else {
             group_x = n_groups_r2s8;
+            const bool b8_w2_ok = qmv_q4_b8_w2_inline_ok(
+                encoder,
+                caps,
+                rows,
+                fast_2w,
+                f32_batch,
+                block.lhs_offset,
+                block.rhs_offset,
+                block.in_strides[0]);
             block_kernel = select_qmv_batch8_wide_kernel(
-                rows, fast_2w, f32_batch,
-                encoder.device().hardware_capabilities().shader_float16);
+                rows,
+                fast_2w,
+                f32_batch,
+                encoder.device().hardware_capabilities().shader_float16,
+                b8_w2_ok);
           }
         }
         encoder.dispatch_compute(
