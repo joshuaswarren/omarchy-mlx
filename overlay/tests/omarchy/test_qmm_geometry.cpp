@@ -31,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -202,6 +203,93 @@ int scenario(const std::string& name, const std::string& out) {
     }
     outs.push_back(sum);
     outs.push_back(normed);
+  } else if (name == "greedy_odd_off") {
+    // Odd-rhs_offset regression for the fused greedy head's wr2s4/Fast
+    // mirror (lm_head_gemv_pick): under a word_w2=false geometry an odd
+    // element offset must refuse the R2S4W2/Fast/B1 builds exactly like
+    // the composed QuantizedMatmul gate does — their uvec2 weight loads
+    // need an even offset. Run under MLX_OMARCHY_QMM_GEOM=2x4 +
+    // MLX_OMARCHY_WORD_R2S4=1 + MLX_OMARCHY_TRACE_DISPATCH so the arm is
+    // wanted on every part and the picked kernel id lands in a trace file;
+    // a refused build dispatching is the red half, and the fused token
+    // must still equal the composed argmax. K = 2560 keeps the word route
+    // on subgroup-capable devices.
+    const int n = 2048;
+    const int k = 2560;
+    const int words_per = k / 8;
+    auto x = make_x(k, rng);
+    auto a = make_lin(n, k, rng);
+    eval(x, a.w, a.s, a.b);
+    const int words = n * words_per;
+    const uint32_t* wp = a.w.data<uint32_t>();
+    std::vector<uint32_t> padded(static_cast<size_t>(words) + 1, 0u);
+    std::copy(wp, wp + words, padded.begin() + 1);
+    array parent(padded.data(), Shape{words + 1}, uint32);
+    parent.eval();
+    array w_odd =
+        reshape(slice(parent, {1}, {words + 1}, stream), {n, words_per});
+    w_odd.eval();
+    if (w_odd.offset() != 4u || !w_odd.flags().row_contiguous) {
+      std::cerr << "greedy_odd_off: view did not hold an odd offset\n";
+      return 5;
+    }
+    const std::string trace_path = std::string(out) + ".trace";
+    if (std::freopen(trace_path.c_str(), "w", stderr) == nullptr) {
+      std::cerr << "greedy_odd_off: could not redirect dispatch trace\n";
+      return 6;
+    }
+    std::vector<uint32_t> zeros(static_cast<size_t>(n) * (k * 3 / 32), 0u);
+    array high(zeros.data(), Shape{n, k * 3 / 32}, uint32);
+    auto fused = fast::greedy_quantized_argmax(
+        x, w_odd, a.s, a.b, high, 64, 4, stream);
+    fused.at(0).eval();
+    fused.at(1).eval();
+    auto logits = quantized_matmul(
+        x, w_odd, a.s, a.b, true, 64, 4, "affine", stream);
+    auto ref = astype(
+        argmax(
+            subtract(
+                logits, logsumexp(logits, -1, true, stream), stream),
+            -1,
+            false,
+            stream),
+        uint32,
+        stream);
+    ref.eval();
+    std::fflush(stderr);
+    const std::set<int> refused{
+        static_cast<int>(omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2),
+        static_cast<int>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2Fast),
+        static_cast<int>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2FastB1),
+        static_cast<int>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast),
+    };
+    std::ifstream tf(trace_path);
+    std::string tline;
+    while (std::getline(tf, tline)) {
+      const auto pos = tline.find("DISPATCH kernel=");
+      if (pos == std::string::npos) {
+        continue;
+      }
+      const int kid = std::atoi(tline.c_str() + pos + 16);
+      if (refused.count(kid) != 0u) {
+        std::cerr << "greedy_odd_off: odd rhs_offset dispatched refused "
+                     "kernel "
+                  << kid << "\n";
+        return 7;
+      }
+    }
+    const uint32_t fused_tok = fused.at(0).item<uint32_t>();
+    const uint32_t ref_tok = ref.item<uint32_t>();
+    if (fused_tok != ref_tok) {
+      std::cerr << "greedy_odd_off: fused token " << fused_tok
+                << " != composed " << ref_tok << "\n";
+      return 4;
+    }
+    outs.push_back(fused.at(0));
+    outs.push_back(ref);
   } else if (name == "name") {
     std::ofstream f(out);
     f << mlx::core::omarchy::qmm_geometry_name();
@@ -1401,6 +1489,29 @@ int main(int argc, char** argv) {
         } else {
           std::cout << "ok: lm_non_greedy_r2s32_fast_b1 identical\n";
         }
+      }
+    }
+    // w9D lm_head parity mirror regression: under a word_w2=false
+    // geometry (2x4) an odd weight element offset must refuse the
+    // wr2s4/Fast builds the composed head also refuses — the fused greedy
+    // token must still equal the composed argmax. WORD_R2S4=1 makes the
+    // arm wanted on every part so the refusal is exercised regardless of
+    // device defaults.
+    {
+      std::string out = "/tmp/w7p-geom-greedy-odd.bin";
+      setenv("MLX_OMARCHY_QMM_GEOM", "2x4", 1);
+      setenv("MLX_OMARCHY_WORD_R2S4", "1", 1);
+      setenv("MLX_OMARCHY_TRACE_DISPATCH", "1", 1);
+      int rc = run_child("greedy_odd_off", out.c_str());
+      unsetenv("MLX_OMARCHY_TRACE_DISPATCH");
+      unsetenv("MLX_OMARCHY_WORD_R2S4");
+      unsetenv("MLX_OMARCHY_QMM_GEOM");
+      if (rc != 0) {
+        std::cout << "FAIL: greedy_odd_off odd-offset refusal (rc " << rc
+                  << ")\n";
+        ++failures;
+      } else {
+        std::cout << "ok: greedy_odd_off odd-offset refusal\n";
       }
     }
     // G13C D=2560 ResNormVec R2S10W2Fast (320t, 20 cols/WG, 128 WGs) must be
