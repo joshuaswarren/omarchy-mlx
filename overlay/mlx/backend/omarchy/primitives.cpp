@@ -14938,11 +14938,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               lm_r2s32_env, lm_r2s32_admitted);
           // The builds above map each workgroup to fixed columns, so a head
           // that needs more than kMaxComputeGroupCountX of them would leave
-          // its last rows unwritten: it takes R2S32W2's 64 columns per
-          // workgroup whenever the build is admitted, whatever the A/B knobs.
+          // its last rows unwritten: it takes the R2S16 pick only when that
+          // fits, else R2S32W2's 64 columns per workgroup whenever the build
+          // is admitted, whatever the A/B knobs.
           const bool past_grid = qmm_groups > omarchy::kMaxComputeGroupCountX;
           if (lm_r2s16_want && (params.matrix_k % 512u == 0u) &&
               (params.matrix_n % 8u == 0u) && sg32 &&
+              (params.matrix_n + 31u) / 32u <= omarchy::kMaxComputeGroupCountX &&
               omarchy::qmm_lm_wg_fits(
                   512u, caps.max_compute_work_group_invocations,
                   caps.max_compute_work_group_size[0])) {
@@ -14972,6 +14974,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           }
         }
       }
+    }
+    // Every vec build maps each workgroup to fixed columns. A head that no
+    // admitted build covers within the X limit is refused, not truncated.
+    if (qmm_groups > omarchy::kMaxComputeGroupCountX) {
+      omarchy::unsupported(
+          tag + " one-row matvec past 65535 workgroups (no admitted wide build)",
+          out);
     }
     encoder.dispatch_compute(
         vec_kernel,
