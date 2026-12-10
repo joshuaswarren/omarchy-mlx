@@ -33428,7 +33428,7 @@ void ScaledDotProductAttention::eval_gpu(
       // >= K+15 rows; align up to a full tile and add one full spare
       // tile, which leaves 16..31 safe tail rows for every K % 16.
       const int k_stage_rows =
-          ((k_len + (q_len_pad - q_len) + 15) & ~15) + 16;
+          omarchy::sdpa_causal_flash_pad_stage_rows(k_len, q_len);
       const bool cf16_pad_on =
           omarchy::sdpa_causal_flash_coopmat16_enabled(
               cf16_env, cf16_shape, q_len, true,
