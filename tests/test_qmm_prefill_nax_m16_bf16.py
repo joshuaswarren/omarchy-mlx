@@ -126,6 +126,13 @@ class QmmPrefillNaxM16ContractTests(unittest.TestCase):
             "nax_verify_candidate",
         ):
             self.assertIn(token, pr, f"missing {token!r} in primitives.cpp")
+        # QmmPrefillCoopmat16NaxM16BF16 must dispatch BEFORE QmmVecQ4WordSubgroupRows8BF16
+        # (and Rows8 must also carry !nax_verify_candidate) so a row-strided x
+        # reserved for NAX_VERIFY=2..4 can never be consumed by a packed-K kernel.
+        m16_disp = pr.index("omarchy::ComputeKernel::QmmPrefillCoopmat16NaxM16BF16")
+        rows8_disp = pr.index("omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16")
+        self.assertLess(m16_disp, rows8_disp, "NaxM16 must dispatch before Rows8")
+        self.assertIn("if (!nax_verify_candidate && !qmm_mma_rows &&", pr)
 
     def test_wiring_gate_script(self) -> None:
         r = subprocess.run(
@@ -147,7 +154,7 @@ class QmmPrefillNaxM16ContractTests(unittest.TestCase):
         self.assertEqual((8 + tm - 1) // tm, 1)
 
 
-def _run_child(code: str, extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_child(code: str, extra_env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.update(extra_env)
     return subprocess.run(
@@ -155,6 +162,7 @@ def _run_child(code: str, extra_env: dict[str, str]) -> subprocess.CompletedProc
         env=env,
         capture_output=True,
         text=True,
+        timeout=timeout,
         check=False,
     )
 
@@ -168,9 +176,20 @@ def run_runtime_parity(require_runtime: bool) -> int:
         return 0
 
     m16_id = _parse_kernel_id("QmmPrefillCoopmat16NaxM16BF16")
+    nax_bf16_id = _parse_kernel_id("QmmPrefillCoopmat16NaxBF16")
+    rows8_id = _parse_kernel_id("QmmVecQ4WordSubgroupRows8BF16")
     copy_gen_id = _parse_kernel_id("CopyGeneralBF16")
+    prov_snippet = (
+        f"import sys as _sys; _sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+        "import mlx_provenance as _mp; "
+        "_prov = _mp.installed_provenance(); "
+        "_pline = _mp.provenance_line(_prov); "
+        "print('PROVENANCE=' + _pline, flush=True); "
+        "assert _prov['verified'] == 'match', f'provenance mismatch: {_prov}'\n"
+    )
     probe = _run_child(
-        """
+        prov_snippet
+        + """
 import mlx.core as mx
 if not mx.metal.is_available() and not mx.default_device().type == mx.gpu:
     raise SystemExit(2)
@@ -182,14 +201,17 @@ print("DEVICE=" + name)
     )
     if probe.returncode != 0:
         if require_runtime:
-            print(f"FAIL: GPU probe failed:\n{probe.stderr}", file=sys.stderr)
+            print(f"FAIL: GPU probe failed:\n{probe.stdout}\n{probe.stderr}", file=sys.stderr)
             return 1
         print(f"SKIP: GPU probe unavailable: {probe.stderr.strip()}")
         return 0
     dev_name = ""
+    probe_prov = ""
     for line in probe.stdout.splitlines():
         if line.startswith("DEVICE="):
             dev_name = line.split("=", 1)[1]
+        elif line.startswith("PROVENANCE="):
+            probe_prov = line.split("=", 1)[1]
     if "G17C" not in dev_name and os.environ.get("MLX_OMARCHY_QMM_NAX_BF16") != "1":
         msg = f"device {dev_name!r} is not G17C (set MLX_OMARCHY_QMM_NAX_BF16=1 on BF16-coopmat hardware)"
         if require_runtime:
@@ -198,15 +220,14 @@ print("DEVICE=" + name)
         print(f"SKIP: {msg}")
         return 0
 
-    child_code = f"""
-import os, numpy as np, mlx.core as mx
+    child_code = (
+        prov_snippet
+        + """
+import os, sys, numpy as np, mlx.core as mx
 mx.random.seed(42)
-M16_ID = {m16_id}
-COPY_ID = {copy_gen_id}
-mode = os.environ["TEST_MODE"]
 
 def run_cases():
-    results = {{}}
+    results = {}
     for bits in (4, 8):
         for gs in (32, 64, 128):
             for m, n, k in ((5, 2304, 1024), (8, 2304, 1024), (7, 48, 256), (12, 128, 256), (16, 256, 256)):
@@ -216,19 +237,23 @@ def run_cases():
                 wf = mx.random.normal((n, k)).astype(mx.bfloat16) * 0.25
                 w, sc, bi = mx.quantize(wf, group_size=gs, bits=bits)
                 mx.eval(x, w, sc, bi)
+                if m == 16 and bits == 4 and gs == 64:
+                    print("M16_BEGIN", file=sys.stderr, flush=True)
                 y = mx.quantized_matmul(x, w, sc, bi, transpose=True, group_size=gs, bits=bits)
                 mx.eval(y)
-                results[f"dense_b{{bits}}_g{{gs}}_m{{m}}_n{{n}}_k{{k}}"] = np.array(y.view(mx.uint16))
+                if m == 16 and bits == 4 and gs == 64:
+                    print("M16_END", file=sys.stderr, flush=True)
+                results[f"dense_b{bits}_g{gs}_m{m}_n{n}_k{k}"] = np.array(y.view(mx.uint16))
     # Strided [1, 8, 1024] slice (non-contiguous row stride > K)
     x_big = mx.random.normal((1, 8, 1536)).astype(mx.bfloat16)
     x_strided = x_big[:, :, :1024]
     wf = mx.random.normal((256, 1024)).astype(mx.bfloat16) * 0.25
     w, sc, bi = mx.quantize(wf, group_size=64, bits=4)
     mx.eval(x_big, w, sc, bi)
-    print("STRIDED_BEGIN", file=__import__("sys").stderr, flush=True)
+    print("STRIDED_BEGIN", file=sys.stderr, flush=True)
     y_s = mx.quantized_matmul(x_strided, w, sc, bi, transpose=True, group_size=64, bits=4)
     mx.eval(y_s)
-    print("STRIDED_END", file=__import__("sys").stderr, flush=True)
+    print("STRIDED_END", file=sys.stderr, flush=True)
     results["strided_q4_g64_m8"] = np.array(y_s.view(mx.uint16))
     # 3D batched [2, 8, 256]
     xb = mx.random.normal((2, 8, 256)).astype(mx.bfloat16)
@@ -242,6 +267,32 @@ def run_cases():
 
 run_cases()
 """
+    )
+    strided24_code = (
+        prov_snippet
+        + """
+import os, sys, numpy as np, mlx.core as mx
+mx.random.seed(99)
+results = {}
+wf = mx.random.normal((256, 1024)).astype(mx.bfloat16) * 0.25
+w, sc, bi = mx.quantize(wf, group_size=64, bits=4)
+mx.eval(w, sc, bi)
+for m in (2, 3, 4):
+    x_big = mx.random.normal((1, m, 1536)).astype(mx.bfloat16)
+    x_strided = x_big[:, :, :1024]
+    x_dense = mx.array(np.array(x_strided))
+    mx.eval(x_big, x_dense)
+    print(f"STRIDED24_M{m}_BEGIN", file=sys.stderr, flush=True)
+    y_s = mx.quantized_matmul(x_strided, w, sc, bi, transpose=True, group_size=64, bits=4)
+    mx.eval(y_s)
+    print(f"STRIDED24_M{m}_END", file=sys.stderr, flush=True)
+    y_d = mx.quantized_matmul(x_dense, w, sc, bi, transpose=True, group_size=64, bits=4)
+    mx.eval(y_d)
+    results[f"strided_m{m}"] = np.array(y_s.view(mx.uint16))
+    results[f"dense_m{m}"] = np.array(y_d.view(mx.uint16))
+np.savez(os.environ["OUT_NPZ"], **results)
+"""
+    )
     with tempfile.TemporaryDirectory() as td:
         p_off = Path(td) / "off.npz"
         p_on = Path(td) / "on.npz"
@@ -275,6 +326,28 @@ run_cases()
         if m16_id not in trace_ids:
             print(f"FAIL: expected kernel={m16_id} in trace, saw {sorted(set(trace_ids))}", file=sys.stderr)
             return 1
+        def _extract_prov(proc: subprocess.CompletedProcess[str]) -> str:
+            lines = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("PROVENANCE=")]
+            return lines[-1] if lines else ""
+
+        prov_off = _extract_prov(r_off)
+        prov_on = _extract_prov(r_on)
+        if not prov_off or prov_off != prov_on:
+            print(f"FAIL: wheel provenance mismatch off={prov_off!r} on={prov_on!r}", file=sys.stderr)
+            return 1
+        m_m16_off = re.search(r"M16_BEGIN(.*?)M16_END", r_off.stderr, re.DOTALL)
+        m_m16_on = re.search(r"M16_BEGIN(.*?)M16_END", r_on.stderr, re.DOTALL)
+        if not (m_m16_off and m_m16_on):
+            print("FAIL: missing M16_BEGIN..M16_END trace markers", file=sys.stderr)
+            return 1
+        m16_off_ids = [int(m) for m in re.findall(r"kernel=(\d+)", m_m16_off.group(1))]
+        m16_on_ids = [int(m) for m in re.findall(r"kernel=(\d+)", m_m16_on.group(1))]
+        if nax_bf16_id not in m16_off_ids or m16_id not in m16_on_ids:
+            print(
+                f"FAIL: M=16 expected off={nax_bf16_id} on={m16_id}, saw off={m16_off_ids} on={m16_on_ids}",
+                file=sys.stderr,
+            )
+            return 1
         m_strided = re.search(r"STRIDED_BEGIN(.*?)STRIDED_END", r_on.stderr, re.DOTALL)
         if not m_strided:
             print("FAIL: missing STRIDED_BEGIN..STRIDED_END trace markers", file=sys.stderr)
@@ -283,12 +356,51 @@ run_cases()
         if m16_id not in strided_ids or copy_gen_id in strided_ids:
             print(f"FAIL: strided slice expected kernel={m16_id} without CopyGeneral({copy_gen_id}), saw {strided_ids}", file=sys.stderr)
             return 1
+        # Verify genuinely strided 2..4-row Q4 under MLX_OMARCHY_QMM_NAX_VERIFY=2
+        # hits NaxM16 (never Rows8 or CopyGeneral) and matches dense at 0 ULP.
+        p_s24 = Path(td) / "s24.npz"
+        r_s24 = _run_child(
+            strided24_code,
+            {
+                "MLX_OMARCHY_QMM_NAX_VERIFY": "2",
+                "MLX_OMARCHY_TRACE_DISPATCH": "1",
+                "OUT_NPZ": str(p_s24),
+            },
+        )
+        if r_s24.returncode != 0:
+            print(f"FAIL strided 2..4 child rc={r_s24.returncode}\n{r_s24.stdout}\n{r_s24.stderr}", file=sys.stderr)
+            return 1
+        prov_s24 = _extract_prov(r_s24)
+        if prov_s24 != prov_on:
+            print(f"FAIL: strided24 provenance mismatch s24={prov_s24!r} on={prov_on!r}", file=sys.stderr)
+            return 1
+        for m in (2, 3, 4):
+            seg = re.search(rf"STRIDED24_M{m}_BEGIN(.*?)STRIDED24_M{m}_END", r_s24.stderr, re.DOTALL)
+            if not seg:
+                print(f"FAIL: missing STRIDED24_M{m} trace markers", file=sys.stderr)
+                return 1
+            sids = [int(x) for x in re.findall(r"kernel=(\d+)", seg.group(1))]
+            if m16_id not in sids or rows8_id in sids or copy_gen_id in sids:
+                print(
+                    f"FAIL: strided M={m} expected kernel={m16_id} without Rows8({rows8_id}) "
+                    f"or CopyGeneral({copy_gen_id}), saw {sids}",
+                    file=sys.stderr,
+                )
+                return 1
         import numpy as np
+
+        d_s24 = np.load(p_s24)
+        for m in (2, 3, 4):
+            if not np.array_equal(d_s24[f"strided_m{m}"], d_s24[f"dense_m{m}"]):
+                print(f"FAIL strided M={m}: strided output != dense output (row-stride corruption)", file=sys.stderr)
+                return 1
 
         d_off = np.load(p_off)
         d_on = np.load(p_on)
+        m16_checked = 0
         for key in d_off.files:
             if "_m16_" in key:
+                m16_checked += 1
                 if not np.array_equal(d_off[key], d_on[key]):
                     print(f"FAIL {key}: expected 0-ULP exact match vs QmmPrefillCoopmat16NaxBF16", file=sys.stderr)
                     return 1
@@ -304,7 +416,13 @@ run_cases()
             if not np.isfinite(max_abs) or max_abs > 0.25:
                 print(f"FAIL {key}: max_abs={max_abs}", file=sys.stderr)
                 return 1
-        print(f"PASS runtime parity ({len(d_off.files)} cases, M=16 0-ULP vs NaxBF16, zero CopyGeneral on strided, kernel={m16_id})")
+        if m16_checked == 0:
+            print("FAIL: expected at least one M=16 0-ULP case", file=sys.stderr)
+            return 1
+        print(
+            f"PASS runtime parity ({len(d_off.files)} cases, {m16_checked} M=16 0-ULP vs NaxBF16, "
+            f"strided M=2,3,4,8 0-ULP without Rows8/CopyGeneral, kernel={m16_id}) | {probe_prov}"
+        )
     return 0
 
 

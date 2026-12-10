@@ -13993,7 +13993,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // next fast row count. The padded x rows past m are never read back:
   // each output row depends only on its own x row, and out aliases the
   // leading m rows of the padded product.
-  if (transpose_ && bits_ == 4 && group_size_ == 64 && batch == 1 &&
+  if (!nax_verify_candidate &&
+      transpose_ && bits_ == 4 && group_size_ == 64 && batch == 1 &&
       out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
       w_d.ndim() == 2 && scales_d.ndim() == 2 && biases_d.ndim() == 2 &&
       x_d.flags().row_contiguous && out.size() > 0) {
@@ -14115,7 +14116,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // route, any other non-empty value selects the two-pass route where it
   // applies. Only where the cooperative-matrix qmm route is reachable, so
   // the dense product has its cooperative-matrix kernel.
-  if (coopmat_reachable && transpose_ && bits_ == 4 && group_size_ == 64 &&
+  if (!use_qmm_nax_m16 &&
+      coopmat_reachable && transpose_ && bits_ == 4 && group_size_ == 64 &&
       out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
       w_d.ndim() == 2 && scales_d.ndim() == 2 && biases_d.ndim() == 2 &&
       x_d.ndim() >= 2 && out.size() > 0 &&
@@ -14270,6 +14272,41 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       binding(scales_d),
       binding(biases_d),
       binding(out)};
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  // Dispatch QmmPrefillCoopmat16NaxM16BF16 immediately after params/bindings
+  // setup — before any packed-K GEMV / Rows8 / tile arm — so a zero-copy
+  // row-strided x view (x_b8_row_stride != 0) reserved for NAX can never be
+  // consumed by an earlier packed-K kernel (e.g., Rows8 at M=2..4).
+  if (use_qmm_nax_m16) {
+    const auto& nax_hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        coopmat_caps,
+        true,
+        "QmmPrefillCoopmat16NaxM16BF16",
+        "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=64+max_wg>=64+shmem>=5120",
+        qmm_nax_m16_device_ready(
+            nax_hw, encoder.device().compute().binding_limit()));
+    dispatch_qmm_out_rows(
+        encoder,
+        out,
+        bindings,
+        params,
+        [&](std::span<const omarchy::ComputeBinding> cb,
+            const omarchy::ComputeParams& cp) {
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::QmmPrefillCoopmat16NaxM16BF16,
+              cb,
+              cp,
+              std::min((cp.matrix_n + 31u) / 32u,
+                       omarchy::kMaxComputeGroupCountX),
+              std::min((cp.matrix_m + 15u) / 16u,
+                       omarchy::kMaxComputeGroupCountX),
+              std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
+        });
+    return;
+  }
+#endif
   // DecodeGemv dispatch: when lhs has a single row, the per-row GEMV
   // path replaces the 16x16 tile. The subgroup-reduction variant is
   // picked when the device reports subgroupSize == 32 AND the ARITHMETIC
@@ -15365,7 +15402,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // boundary and K is a multiple of 8 (the single-row kernel shares the K
   // rule through words_per_row; the base rule is new because rows stride by
   // K here). Unaligned views fall through to the tile path.
-  if (!qmm_mma_rows &&
+  if (!nax_verify_candidate && !qmm_mma_rows &&
       decode_path_override("MLX_OMARCHY_QMM_ROWS") != 0 && use_q4_word &&
       out.dtype() == bfloat16 && transpose_ && batch == 1u &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
@@ -15482,34 +15519,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
     if (use_qmm_nax_bf16) {
       const auto& nax_hw = encoder.device().hardware_capabilities();
-      if (use_qmm_nax_m16) {
-        omarchy::capsim::require_backed(
-            encoder.device(),
-            coopmat_caps,
-            true,
-            "QmmPrefillCoopmat16NaxM16BF16",
-            "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=64+max_wg>=64+shmem>=5120",
-            qmm_nax_m16_device_ready(
-                nax_hw, encoder.device().compute().binding_limit()));
-        dispatch_qmm_out_rows(
-            encoder,
-            out,
-            bindings,
-            params,
-            [&](std::span<const omarchy::ComputeBinding> cb,
-                const omarchy::ComputeParams& cp) {
-              encoder.dispatch_compute(
-                  omarchy::ComputeKernel::QmmPrefillCoopmat16NaxM16BF16,
-                  cb,
-                  cp,
-                  std::min((cp.matrix_n + 31u) / 32u,
-                           omarchy::kMaxComputeGroupCountX),
-                  std::min((cp.matrix_m + 15u) / 16u,
-                           omarchy::kMaxComputeGroupCountX),
-                  std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
-            });
-        return;
-      }
       omarchy::capsim::require_backed(
           encoder.device(),
           coopmat_caps,
