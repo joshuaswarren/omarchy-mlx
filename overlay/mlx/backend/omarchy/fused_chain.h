@@ -688,6 +688,18 @@ bool dispatch_gather_qmm_fp_combine(
     array& combine_out,
     const array& wt,
     const Stream& stream);
+// InklingMoeCombine + InklingPostMlpConvRes fold (decode, L == 1): the
+// conv-res split kernel reads the combine's top-k expert rows and routing
+// weights and forms each channel's x in the combine kernel's product and
+// add order, so its outputs keep their bits and the combine dispatch and
+// its output buffer go away. Returns false having allocated nothing if
+// any precondition fails. `outputs` are the conv-res siblings in order.
+bool dispatch_inkling_post_mlp_conv_res_combine(
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    const array& experts,
+    const array& route);
 bool dispatch_norm_gated_bf16(
     const array& x,
     const array& w,

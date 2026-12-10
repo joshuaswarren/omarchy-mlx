@@ -1,0 +1,16 @@
+provenance: mlx-omarchy 0.32.4.dev202612100228+0a48ad3 mx=0.32.4.dev202612100228+0a48ad3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3a73b25ed71abd38
+{"mlx": "0.32.4.dev202612100228+0a48ad3", "mlx_lm": "<work>/cra/venv-nd/lib/python3.14/site-packages/mlx_lm/utils.py", "repo": "mlx-community/Inkling-2-Mini-4bit", "arms": {"A": {}}, "tokens": 64, "warm": 8, "rounds": 3, "prompts": ["chat", "code", "eng"]}
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 19.162, "digest": "5b7cd87b36ab6458"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 19.218, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 19.151, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 19.132, "digest": "5b7cd87b36ab6458"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 19.125, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 19.163, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 19.272, "digest": "5b7cd87b36ab6458"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 19.232, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 19.145, "digest": "562158fd0c94d9c1"}
+prompt | arm | median ms/token | B/A | tokens match arm A
+chat | A | 19.162 | 1.0000 | True
+code | A | 19.218 | 1.0000 | True
+eng | A | 19.151 | 1.0000 | True
+decode exit 0

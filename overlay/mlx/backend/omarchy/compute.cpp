@@ -1088,6 +1088,8 @@
 #include "inkling_post_mlp_conv_res_split_apply_sg32_bf16.h"
 #include "inkling_moe_router_fused_vec4_sg32_f32.h"
 #include "inkling_post_mlp_conv_res_split_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_split_combine_sg32_bf16.h"
+#include "inkling_post_mlp_conv_res_split_apply_combine_sg32_bf16.h"
 #include "inkling_norm_apply_f32.h"
 #include "depth_attention_norm_bf16.h"
 #include "depth_attention_norm_sg32_bf16.h"
@@ -1883,6 +1885,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::InklingPostMlpConvResSplitSg32BF16:
     case ComputeKernel::InklingPostAttnConvNormSplitApplySg32BF16:
     case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitCombineSg32BF16:
+    case ComputeKernel::InklingPostMlpConvResSplitApplyCombineSg32BF16:
     case ComputeKernel::DepthAttentionNormSg32BF16:
     case ComputeKernel::DepthAttentionSg32F32:
     case ComputeKernel::DepthAttentionVec4Sg32F32:
@@ -4731,6 +4735,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_post_attn_conv_norm_split_apply_sg32_bf16, inkling_post_attn_conv_norm_split_apply_sg32_bf16_size};
     case ComputeKernel::InklingPostMlpConvResSplitApplySg32BF16:
       return {inkling_post_mlp_conv_res_split_apply_sg32_bf16, inkling_post_mlp_conv_res_split_apply_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSplitCombineSg32BF16:
+      return {
+          inkling_post_mlp_conv_res_split_combine_sg32_bf16,
+          inkling_post_mlp_conv_res_split_combine_sg32_bf16_size};
+    case ComputeKernel::InklingPostMlpConvResSplitApplyCombineSg32BF16:
+      return {
+          inkling_post_mlp_conv_res_split_apply_combine_sg32_bf16,
+          inkling_post_mlp_conv_res_split_apply_combine_sg32_bf16_size};
     case ComputeKernel::InklingMoeRouterFusedVec4Sg32F32:
       return {inkling_moe_router_fused_vec4_sg32_f32, inkling_moe_router_fused_vec4_sg32_f32_size};
     case ComputeKernel::InklingNormApplyF32:

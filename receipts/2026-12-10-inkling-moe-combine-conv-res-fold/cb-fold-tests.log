@@ -1,0 +1,34 @@
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6888:
+TEST CASE:  eager moe combine folds into the post-mlp conv-res split
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 4, 3 )
+  logged: B=1 TK=8 C=2304 apply=0xaaab04595b50
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 4, 3 )
+  logged: B=1 TK=6 C=600 apply=0xaaab04595b50
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 4, 3 )
+  logged: B=2 TK=8 C=512 apply=0xaaab04595b50
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 3, 2 )
+  logged: B=1 TK=8 C=2304 apply=0xaaab0459c428
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 3, 2 )
+  logged: B=1 TK=6 C=600 apply=0xaaab0459c428
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 3, 2 )
+  logged: B=2 TK=8 C=512 apply=0xaaab0459c428
+
+===============================================================================
+[doctest] test cases:     2 |     1 passed | 1 failed | 107 skipped
+[doctest] assertions: 62352 | 62346 passed | 6 failed |
+[doctest] Status: FAILURE!

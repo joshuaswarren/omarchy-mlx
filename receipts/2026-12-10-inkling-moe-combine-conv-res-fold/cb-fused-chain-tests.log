@@ -1,0 +1,199 @@
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1316:
+TEST CASE:  broadcast identity is reclassified per eval shape
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1355: ERROR: CHECK_EQ( mixed, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1374:
+TEST CASE:  identity broadcast as tape output resolves through the alias
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1403: ERROR: CHECK_EQ( eager, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1441:
+TEST CASE:  nonidentity broadcast keeps the per-node fallback (shapeless)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1469: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1472:
+TEST CASE:  square row-broadcast leaf fuses and matches eager
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1504: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2188:
+TEST CASE:  token-multi q4 gemv group is per-row bit-identical to the single-row route
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=9 dispatches=4)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=12 dispatches=4)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=16 dispatches=4)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=9 dispatches=5)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=12 dispatches=5)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=16 dispatches=5)
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2318: MESSAGE: token group formed in 10 cells
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2389:
+TEST CASE:  sdpa online rope default: G13G is off
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2397: ERROR: CHECK_EQ( omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 0u ) is NOT correct!
+  values: CHECK_EQ( 767, 0 )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:3063:
+TEST CASE:  rope norm pair covers unequal heads and the kv window
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:3215: WARNING: WARN( in_place_pair ) is NOT correct!
+  values: WARN( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4452:
+TEST CASE:  sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4495: ERROR: CHECK( !omarchy::sdpa_outgate_default("Apple M4 Pro (G16S B1)") ) is NOT correct!
+  values: CHECK( false )
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 803, 769 )
+  logged: mode=0 pos=0
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 803, 769 )
+  logged: mode=0 pos=36
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 803, 769 )
+  logged: mode=1 pos=0
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 803, 769 )
+  logged: mode=1 pos=36
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 803, 769 )
+  logged: mode=2 pos=0
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 803, 769 )
+  logged: mode=2 pos=36
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4665:
+TEST CASE:  sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( -0.000312805, -0.000314713 )
+  logged: pos=36
+          mismatch at 96
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( 0.0035553, 0.00354004 )
+  logged: pos=36
+          mismatch at 3466
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( 1.21875, 1.22656 )
+  logged: pos=36
+          mismatch at 4989
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5161:
+TEST CASE:  sdpa outgate and online-rope hd256: bit-exact output and k_cache
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5282: ERROR: CHECK_EQ( n_og + 3, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=0
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5296: ERROR: CHECK_EQ( n_or + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=0
+          online-rope+outgate pos=0
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5282: ERROR: CHECK_EQ( n_og + 3, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=36
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5296: ERROR: CHECK_EQ( n_or + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=36
+          online-rope+outgate pos=36
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5282: ERROR: CHECK_EQ( n_og + 3, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5296: ERROR: CHECK_EQ( n_or + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5310: ERROR: CHECK_EQ( n_sp + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaaad5c7c6a0 pos=319
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5310: ERROR: CHECK_EQ( n_sp + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaaad5c91f58 pos=319
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:5310: ERROR: CHECK_EQ( n_sp + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaaad5c9a2b0 pos=319
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6308:
+TEST CASE:  rope norm fold leaves a caller-held norm view readable
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6361: MESSAGE: [rope-norm fold] dispatches folded 1 held 2
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6888:
+TEST CASE:  eager moe combine folds into the post-mlp conv-res split
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 4, 3 )
+  logged: B=1 TK=8 C=2304 apply=0xaaaad5c75b50
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 4, 3 )
+  logged: B=1 TK=6 C=600 apply=0xaaaad5c75b50
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 4, 3 )
+  logged: B=2 TK=8 C=512 apply=0xaaaad5c75b50
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 3, 2 )
+  logged: B=1 TK=8 C=2304 apply=0xaaaad5c7c428
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 3, 2 )
+  logged: B=1 TK=6 C=600 apply=0xaaaad5c7c428
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+  values: CHECK_EQ( 3, 2 )
+  logged: B=2 TK=8 C=512 apply=0xaaaad5c7c428
+
+===============================================================================
+[doctest] test cases:      109 |      100 passed |  9 failed | 0 skipped
+[doctest] assertions: 14859138 | 14859108 passed | 30 failed |
+[doctest] Status: FAILURE!

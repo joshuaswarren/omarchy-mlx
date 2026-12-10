@@ -1,0 +1,16 @@
+disk avail 20 GiB
+source base 07508f38dd0acc8f7fa263331ce9f0e058ccab9e omarchy: exact-row pre-unpacked Q8 g64 batch-2..8 GEMV + [B,1,K] & strided-x bypass (#2021)
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-cbm/lib/python3.14/site-packages/mlx_lm/server.py
+source head 67692c3cc2302d2520c8f52482daca441800a7cd omarchy: fold the Inkling MoE combine into the post-MLP conv-res split kernels
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-cbh/lib/python3.14/site-packages/mlx_lm/server.py
+8aa5c35179e16768e475e65c69265d45f5612d447c5aed4f169907d915c1f335  .work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+5a6fdaf7ac8fb16dc6db51604c11ce0d254a57743f11c383c0f159436e1982cb  <work>/cb-wheels/mlx-0.32.4.dev202612100034+07508f3-py3-none-any.whl
+f9585e1c2159af89c21f1eb028081d24f3521a6f984500001a2b78124814e56b  <work>/cb-wheels/mlx-0.32.4.dev202612100038+67692c3-py3-none-any.whl
+fc7e925f18d865367f13efb57c83e10ed5af9770ede44b01430e40ab060a3bdc  <work>/cb-wheels/mlx_omarchy-0.32.4.dev202612100034+07508f3-cp314-cp314-linux_aarch64.whl
+d2aa2c0066357f92aa0981caa8ad986c8db74be9c5c1651dc776411861f57963  <work>/cb-wheels/mlx_omarchy-0.32.4.dev202612100038+67692c3-cp314-cp314-linux_aarch64.whl
+/dev/nvme0n1p6    483349 446803     32997  94% /
+== build done
