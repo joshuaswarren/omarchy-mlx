@@ -22,10 +22,19 @@
   - an intermediate `+diag.bc46f46b4` verified the pre-scoping
     default-env dispatch and is superseded.
   - all via `scripts/build-wheel.sh --diagnostics`.
-- Model: `Qwen3.8-9B-mlx-4Bit` local snapshot, config.json md5
-  `3af5d15d608f117680a7fb203ba35aa7`, greedy decode, ctx ~110,
-  96-token rounds. Full-attention layers run head_dim 256 with the
-  out-gate projection — the shape this admission covers.
+- Model: `Qwen3.8-9B-mlx-4Bit` local snapshot (single-shard MLX
+  4-bit), greedy decode, ctx ~110, 96-token rounds. Full-attention
+  layers run head_dim 256 with the out-gate projection — the shape
+  this admission covers. Artifact hashes:
+  - `config.json` sha256
+    `96eb65adc3846c87e175e2ad3bc97dea4337fc31dc8a6ad5aea6e5ee3d6d509b`
+    (md5 `3af5d15d608f117680a7fb203ba35aa7`)
+  - `model.safetensors` (5,038,161,163 bytes) sha256
+    `b2c47ca5681b0e641852e5ca2ea5a5fb87d82d6329de7469d3cd42c3ad03ea15`
+  - `model.safetensors.index.json` sha256
+    `215f9abadc1cea4d465b01c036dffcac5a84c2fb2386777863eff6928b91ed0b`
+  - `tokenizer.json` sha256
+    `87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4`
 - mlx-lm: pinned 0.32-line commit with the vendored serve-patch
   series (`scripts/apply-mlx-lm-patches.sh`) — the fused path
   requires the patched harness; stock mlx-lm does not reach this
