@@ -2686,7 +2686,8 @@ inline uint32_t sdpa_online_rope_max_keys(
     return 0u;
   }
   // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
-  // aarch64): HD=256 with fused outgate epilogue only. Same-process
+  // aarch64): HD=256 with fused outgate epilogue (cap 319 keys), and
+  // HD=128 without outgate (cap 1792 keys). Same-process
   // paired GPU trace on Qwen3.8-9B-4bit decode (ctx~110, patched
   // mlx-lm): SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast replaces
   // SdpaDecodeNativeBF16Hd256 + FastRopeNormAppleBF16 +

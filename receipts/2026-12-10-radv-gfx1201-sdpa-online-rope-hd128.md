@@ -1,10 +1,22 @@
 # RADV GFX1201: fused online-RoPE decode SDPA at HD=128
 
 Part: `AMD Radeon RX 9070 (RADV GFX1201)` (Mesa RADV, RDNA4, eGPU on aarch64,
-Thunderbolt). Model: `mlx-community/Qwen3-4B-4bit` (36 layers, hd=128, GQA,
-no outgate). Producing lib: `libmlx.so` sha256 `a47d88e259c8…` built from
+Thunderbolt). Kernel `7.3.0-6-1-egpu-ARCH`, `amdgpu` at PCI `0001:05:00.0`.
+Driver `radv`, `driverInfo = Mesa 26.3.1-arch1.3` (mesa-aurora
+`26.3.0_devel.20261201.234660.a47a8a6766`), Vulkan `apiVersion 1.4.363`,
+`subgroupSize=64`, `min/maxSubgroupSize=32/64`.
+Model: `mlx-community/Qwen3-4B-4bit` (36 layers, hd=128, GQA, no outgate);
+snapshot `4dcb3d101c2a062e5c1d4bb173588c54ea6c4d25`, `model.safetensors`
+sha256 `e240c0bdc0ebb0681bf0da0f98d9719fd6ebe269a3633f81542c13e81345651d`
+(4-bit affine, group_size 64).
+Producing lib: `libmlx.so` sha256 `a47d88e259c8…` built from
 `d920c62b8` + `MLX_OMARCHY_GPU_PROFILING=ON` (env-forced arms) plus a
 rebuilt lib carrying this header change for the default-on confirmation.
+Thermal: amdgpu `edge`/`junction` 45 C at probe time (crit 110 C); fan 0 RPM,
+card is in a ventilated eGPU dock — no thermal limiting observed across the
+ABBA runs (steady ~10.7 ms/tok across repeated fused arms).
+Vulkan device reopen: post-bench process re-opened the device and evaluated
+compute twice in one process — clean (no wedge, no leaked VM allocations).
 
 ## Change
 
@@ -43,7 +55,9 @@ Qwen3-4B-4bit, `--tokens 64 --prompt-tokens 512`, RADV GFX1201:
 | base2 | 17.91 | 35.90 | e8340de374a11908 |
 | onrope (non-coh) | 10.70 | 50.42 | e8340de374a11908 |
 
-≈ +73% decode tok/s; coherent and non-coherent variants bit-identical.
+Median step-time 18.5 -> 10.7 ms/tok (-42.2%, i.e. 1.73x faster steps);
+measured generation throughput 35.08 -> 50.72 tok/s (+44.6%).
+Coherent and non-coherent variants bit-identical.
 
 ## Parity bound (k_len bisection, 32-token decode)
 
