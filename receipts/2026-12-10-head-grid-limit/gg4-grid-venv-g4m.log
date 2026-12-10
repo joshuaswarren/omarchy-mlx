@@ -1,0 +1,35 @@
+~/.local/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+provenance: mlx-omarchy 0.32.4.dev202612101104+3af3f7f mx=0.32.4.dev202612101104+3af3f7f verified=match harness=b921aa6 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:41ee40e63fc13316
+Fprovenance: mlx-omarchy 0.32.4.dev202612101104+3af3f7f mx=0.32.4.dev202612101104+3af3f7f verified=match harness=b921aa6 core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:41ee40e63fc13316
+F
+=================================== FAILURES ===================================
+_________________ test_head_past_x_grid_limit_keeps_every_row __________________
+
+    def test_head_past_x_grid_limit_keeps_every_row():
+        out = run_child()
+        assert out["rows_error"] is None and out["one_error"] is None and out["greedy_error"] is None, out
+>       assert out["tail_err"] < 0.02, f"QuantizedMatmul dropped or changed rows past 524280: {out}"
+E       AssertionError: QuantizedMatmul dropped or changed rows past 524280: {'rows_tail_err': nan, 'rows_error': None, 'tail_err': 0.9989594172736732, 'qmm_argmax': 57186, 'one_error': None, 'token': 57186, 'stats': [600000, 0, 1109000192], 'greedy_error': None}
+E       assert 0.9989594172736732 < 0.02
+
+rb-gg4/tree/tests/test_greedy_word_grid_limit.py:117: AssertionError
+_________ test_head_past_x_grid_limit_without_a_wide_build_is_refused __________
+
+    def test_head_past_x_grid_limit_without_a_wide_build_is_refused():
+        # 256-lane workgroups admit neither R2S16 (512) nor R2S32W2 (1024): the one-row
+        # head and the greedy head that composes into it must refuse, not truncate;
+        # the two-row head still takes the tile path.
+        out = run_child(MLX_OMARCHY_CAPS_SIM="workgroup-256")
+        refusal = "one-row matvec past 65535 workgroups"
+>       assert out["one_error"] is not None and refusal in out["one_error"], out
+E       AssertionError: {'rows_tail_err': nan, 'rows_error': None, 'tail_err': 0.9989594172736732, 'qmm_argmax': 57186, ...}
+E       assert (None is not None)
+
+rb-gg4/tree/tests/test_greedy_word_grid_limit.py:130: AssertionError
+=========================== short test summary info ============================
+FAILED rb-gg4/tree/tests/test_greedy_word_grid_limit.py::test_head_past_x_grid_limit_keeps_every_row
+FAILED rb-gg4/tree/tests/test_greedy_word_grid_limit.py::test_head_past_x_grid_limit_without_a_wide_build_is_refused
+2 failed in 1.41s

@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "<build>/rb-gg1/tree/tests/test_greedy_word_grid_limit.py", line 67, in <module>
+    test_logits_grid_past_x_limit_composes()
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "<build>/rb-gg1/tree/tests/test_greedy_word_grid_limit.py", line 62, in test_logits_grid_past_x_limit_composes
+    assert out["token"] == 599000, out
+           ^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: {'token': 57186, 'stats': [600000, 1, 0]}

@@ -1,0 +1,58 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+93adaf0cd70991ea66e8c8bd10e27a5fe0fb60624f5e77d76275791bb4e34426  rbw/mlx-0.32.4.dev202612101104+3af3f7f-py3-none-any.whl
+6ab6e9ef58391eb313d1e42a32c81cb72ded18e71b12c6e0d5e57f6f1f807d6a  rbw/mlx_omarchy-0.32.4.dev202612101104+3af3f7f-cp314-cp314-linux_aarch64.whl
+3878cbbfbc47d4c64d0cad7f47e01154272bd3ca90e2c118f13ffa044e91e08b  rbw/mlx-0.32.4.dev202612101128+fd21a3a-py3-none-any.whl
+1ed6521fd3cffbb9cc2bc0f0c16de62ae87df3c4ee2b78dec0d37c84f94b1e5f  rbw/mlx_omarchy-0.32.4.dev202612101128+fd21a3a-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-1-ARCH boot 84712e44-2961-4294-a0e6-7a5bc02386f7
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-egm: "verified":"match","dist_version":"0.32.4.dev202612101104+3af3f7f",
+venv-egh: "verified":"match","dist_version":"0.32.4.dev202612101128+fd21a3a",
+== decode 1 venv-egm load 1.47 2.01 1.67; cool: waited 0 s; before: soc_die 70.6 C, max sensor 70.6 C
+after: soc_die 84.2 C, max sensor 84.2 C
+provenance: mlx-omarchy 0.32.4.dev202612101104+3af3f7f mx=0.32.4.dev202612101104+3af3f7f verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:41ee40e63fc13316
+chat | A | 18.568 | 1.0000 | True
+code | A | 18.587 | 1.0000 | True
+eng | A | 18.586 | 1.0000 | True
+decode exit 0
+== decode 2 venv-egh load 1.49 1.96 1.66; cool: waited 30 s; before: soc_die 71.6 C, max sensor 71.6 C
+after: soc_die 86.3 C, max sensor 86.3 C
+provenance: mlx-omarchy 0.32.4.dev202612101128+fd21a3a mx=0.32.4.dev202612101128+fd21a3a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:df67c15c50960b39
+chat | A | 18.580 | 1.0000 | True
+code | A | 18.566 | 1.0000 | True
+eng | A | 18.594 | 1.0000 | True
+decode exit 0
+== decode 3 venv-egh load 4.67 2.59 1.89; cool: waited 20 s; before: soc_die 75.5 C, max sensor 75.5 C
+after: soc_die 97.9 C, max sensor 97.9 C
+provenance: mlx-omarchy 0.32.4.dev202612101128+fd21a3a mx=0.32.4.dev202612101128+fd21a3a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:df67c15c50960b39
+chat | A | 18.677 | 1.0000 | True
+code | A | 18.595 | 1.0000 | True
+eng | A | 18.597 | 1.0000 | True
+decode exit 0
+== decode 4 venv-egm load 9.39 4.24 2.49; cool: waited 20 s; before: soc_die 77.1 C, max sensor 77.1 C
+after: soc_die 89.4 C, max sensor 89.4 C
+provenance: mlx-omarchy 0.32.4.dev202612101104+3af3f7f mx=0.32.4.dev202612101104+3af3f7f verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:41ee40e63fc13316
+chat | A | 18.560 | 1.0000 | True
+code | A | 18.566 | 1.0000 | True
+eng | A | 18.584 | 1.0000 | True
+decode exit 0
+<work>/eg-i-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/eg-i-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/eg-i-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/eg-i-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 5.09 3.91 2.47; soc_die 89.4 C, max sensor 91.4 C
