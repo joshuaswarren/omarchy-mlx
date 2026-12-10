@@ -338,3 +338,94 @@ def test_unready_index_input_falls_back_to_eager(tmp_path):
     want = src_np.copy()
     want[6:8] = 1.0
     np.testing.assert_array_equal(np.asarray(out[0]), want)
+
+
+def test_pending_index_falls_back_to_eager(tmp_path):
+    """A materialized index whose producer write is still in flight
+    must miss the recipe and run eager — the replay host-read would
+    race the undrained write (wB4)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "def fn(src, upd, idx):\n"
+        "    return mx.slice_update(src, upd, idx, axes=[0])\n"
+        "src_np = np.arange(64, dtype=np.float32).reshape(8, 8)\n"
+        "src = mx.array(src_np)\n"
+        "upd = mx.ones([2, 8], dtype=mx.float32)\n"
+        "mx.export_function(sys.argv[1], fn, src, upd,"
+        " mx.array([0], dtype=mx.int32))\n"
+        "f = mx.import_function(sys.argv[1])\n"
+        "for k in (0, 0, 4):\n"
+        "    mx.eval(f([src, upd, mx.array([k], dtype=mx.int32)]))\n"
+        # allocated (async_eval submitted it) but the producer write is
+        # still in flight: a 4096x4096 matmul cannot drain in the
+        # microseconds before the imported call.
+        "h1 = mx.random.normal([4096, 4096])\n"
+        "h2 = mx.random.normal([4096, 4096])\n"
+        "idx = mx.array([6], dtype=mx.int32) + "
+        "((h1 @ h2).sum() * 0).astype(mx.int32).reshape(1)\n"
+        "mx.async_eval(idx)\n"
+        "out = f([src, upd, idx])\n"
+        "mx.eval(out)\n"
+        "want = src_np.copy()\n"
+        "want[6:8] = 1.0\n"
+        "np.testing.assert_array_equal(np.asarray(out[0]), want)\n"
+        "print('pending-ok')\n"
+    )
+    r = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "g.mlxfn")],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "pending-ok" in r.stdout
+    assert "aborted" in r.stderr, (
+        "undrained index should abort replay before the host read")
+
+
+def test_shifted_index_view_rejects_capture(tmp_path):
+    """An index that is a shifted view of an input buffer must reject
+    capture: the patch would read word 0 of the arg, not of the view,
+    so a replay would patch offsets from the wrong words (wB4)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "def fn(src, upd, idxbuf):\n"
+        "    return mx.slice_update(src, upd, idxbuf[1:2], axes=[0])\n"
+        "src_np = np.arange(64, dtype=np.float32).reshape(8, 8)\n"
+        "src = mx.array(src_np)\n"
+        "upd = mx.ones([2, 8], dtype=mx.float32)\n"
+        "mx.export_function(sys.argv[1], fn, src, upd,"
+        " mx.array([0, 0], dtype=mx.int32))\n"
+        "f = mx.import_function(sys.argv[1])\n"
+        "for k in (0, 0, 4):\n"
+        "    out = f([src, upd, mx.array([0, k], dtype=mx.int32)])\n"
+        "    mx.eval(out)\n"
+        "want = src_np.copy()\n"
+        "want[4:6] = 1.0\n"
+        "np.testing.assert_array_equal(np.asarray(out[0]), want)\n"
+        "print('shifted-ok')\n"
+    )
+    r = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "g.mlxfn")],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "shifted-ok" in r.stdout
+    assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
+        "shifted index view must abort the capture")

@@ -2482,6 +2482,16 @@ void CommandEncoder::capture_output_offset_patch(
     capture_->dirty = true;
     return;
   }
+  // A view into an input's arena at a shifted byte window matches the
+  // buffer but not the arg: capture reads word 0 of the view, replay
+  // would read word 0 of the arg. Refuse instead of patching offsets
+  // from the wrong words.
+  const auto idx_range = binding_tracked_range(binding(idx));
+  if (it->second.offset != idx_range.offset ||
+      it->second.end != idx_range.end) {
+    capture_->dirty = true;
+    return;
+  }
   auto& node = capture_->nodes.back();
   if (node.kind != PendingNode::Kind::Dispatch) {
     capture_->dirty = true;
@@ -2559,6 +2569,10 @@ bool CommandEncoder::replay(
   for (const auto& patch : cap.patches) {
     for (const auto& d : patch.dims) {
       if (!idx_host_ready(inputs[d.input_idx])) {
+        if (replay_dbg) {
+          std::fprintf(
+              stderr, "[replay] aborted: index words not host-ready\n");
+        }
         return false;
       }
     }
