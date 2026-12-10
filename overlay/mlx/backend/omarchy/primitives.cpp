@@ -15409,13 +15409,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // need a 16-byte-aligned row base, so the base sits on an 8-element
   // boundary and K is a multiple of 8 (the single-row kernel shares the K
   // rule through words_per_row; the base rule is new because rows stride by
-  // K here). Unaligned views fall through to the tile path.
+  // K here). Unaligned views fall through to the tile path, and so does a
+  // head past 65535 eight-column workgroups, whose last rows this
+  // column-mapped kernel would leave unwritten.
   if (!nax_verify_candidate && !qmm_mma_rows &&
       decode_path_override("MLX_OMARCHY_QMM_ROWS") != 0 && use_q4_word &&
       out.dtype() == bfloat16 && transpose_ && batch == 1u &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       params.matrix_m >= 2u && params.matrix_m <= 4u &&
-      (params.matrix_k % 8u) == 0u && (params.lhs_offset % 8u) == 0u) {
+      (params.matrix_k % 8u) == 0u && (params.lhs_offset % 8u) == 0u &&
+      n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
     const auto& caps_rows = encoder.device().capabilities();
     bool sg32_rows =
         (caps_rows.subgroup_size == 32u ||
@@ -15439,7 +15442,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16,
           bindings,
           rows_params,
-          std::min(n_groups_qmm_vec, omarchy::kMaxComputeGroupCountX),
+          n_groups_qmm_vec,
           1u,
           1u);
       return;

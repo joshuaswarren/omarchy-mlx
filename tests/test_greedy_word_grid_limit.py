@@ -1,12 +1,13 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""A one-row 4-bit head wider than the X grid limit keeps all of its rows.
+"""A 4-bit head wider than the X grid limit keeps all of its rows.
 
-With the 2x4 geometry and the R2S32 and R2S16 picks off, the head GEMV is an
-8-column build, so N = 600000 rows would need 75000 workgroups along X, past the
-65535 a Vulkan device must accept. QuantizedMatmul must take the 64-column
-R2S32W2 build instead, so the rows past 524280 hold their values. The greedy
-head (mx.fast.greedy_quantized_argmax) must compose into that head
+With the 2x4 geometry and the R2S32 and R2S16 picks off, the one-row head GEMV
+is an 8-column build, so N = 600000 rows would need 75000 workgroups along X,
+past the 65535 a Vulkan device must accept. QuantizedMatmul must take the
+64-column R2S32W2 build instead, and a two-row head must leave the 8-column rows
+route for the tile path, so the rows past 524280 hold their values. The greedy
+head (mx.fast.greedy_quantized_argmax) must compose into the one-row head
 (stats[2] == 0) and return the planted row 599000.
 """
 
@@ -53,12 +54,17 @@ ref = (np.array(sc.astype(mx.float32))[:, 0] * codes.sum(axis=1)
        + np.array(bi.astype(mx.float32))[:, 0] * K)
 tail = slice(65535 * 8, N)
 tail_err = float(np.max(np.abs(got[tail] - ref[tail]) / (np.abs(ref[tail]) + 1.0)))
+# Two rows: the M 2..4 rows route serves heads that fit the grid; this one must take the tile path.
+rows = mx.quantized_matmul(mx.ones((2, K), dtype=mx.bfloat16), w, sc, bi, transpose=True, group_size=64, bits=4)
+got2 = np.array(rows.astype(mx.float32))
+rows_tail_err = float(np.max(np.abs(got2[:, tail] - ref[tail]) / (np.abs(ref[tail]) + 1.0)))
 # The word route and the composed head do not read high_bits.
 plane = np.zeros((N, K * 3 // 32), dtype=np.uint32)
 token, stats = mx.fast.greedy_quantized_argmax(x, w, sc, bi, mx.array(plane), group_size=64, bits=4)
 mx.eval(token, stats)
 print("JSON:" + json.dumps({"token": int(token.item()), "stats": stats.tolist(),
-                            "qmm_argmax": int(np.argmax(got)), "tail_err": tail_err}))
+                            "qmm_argmax": int(np.argmax(got)), "tail_err": tail_err,
+                            "rows_tail_err": rows_tail_err}))
 """
 
 
@@ -72,6 +78,7 @@ def test_head_past_x_grid_limit_keeps_every_row():
     if "skip" in out:
         pytest.skip(out["skip"])
     assert out["tail_err"] < 0.02, f"QuantizedMatmul dropped or changed rows past 524280: {out}"
+    assert out["rows_tail_err"] < 0.02, f"the two-row head dropped or changed rows past 524280: {out}"
     assert out["qmm_argmax"] == 599000, out
     assert out["token"] == 599000, out
     assert out["stats"][2] == 0, f"the greedy head ran a GEMV past the X grid limit: {out}"
