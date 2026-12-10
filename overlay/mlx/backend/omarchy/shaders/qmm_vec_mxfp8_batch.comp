@@ -115,12 +115,10 @@ vec4 fp8_unpack4(uint word) {
   float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
   float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
   float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
-  float d0 = fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, fma(x4, w0_hi.x, \
-      fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, x0 * w0_lo.x))))))); \
-  ACC0 = fma(sc0, d0, ACC0); \
-  float d1 = fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, fma(x4, w1_hi.x, \
-      fma(x3, w1_lo.w, fma(x2, w1_lo.z, fma(x1, w1_lo.y, x0 * w1_lo.x))))))); \
-  ACC1 = fma(sc1, d1, ACC1); \
+  ACC0 = fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, fma(x4, w0_hi.x, \
+      fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, fma(x0, w0_lo.x, ACC0)))))))); \
+  ACC1 = fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, fma(x4, w1_hi.x, \
+      fma(x3, w1_lo.w, fma(x2, w1_lo.z, fma(x1, w1_lo.y, fma(x0, w1_lo.x, ACC1)))))))); \
 }
 
 #define MXFP8_STORE_ROW(B_IDX, ACC0, ACC1) { \
@@ -194,12 +192,13 @@ void main() {
       float sc1 = e8m0_load(s1_base + g);
       uint xp = s << 1u;
 
-      // Half-step A: 8 FP8 elements x 2 cols decoded once from s_fp8
-      vec4 w0_lo = fp8_unpack4(wv0.x);
-      vec4 w0_hi = fp8_unpack4(wv0.y);
-      vec4 w1_lo = fp8_unpack4(wv1.x);
-      vec4 w1_hi = fp8_unpack4(wv1.y);
-
+      // Half-step A: decode & pre-scale 8 FP8 weights x 2 cols once per step
+      // (matches qmm_vec.comp's scale * fp8_decode(code) order so large finite
+      // bf16 x with a small e8m0 scale cannot overflow an unscaled dot).
+      vec4 w0_lo = fp8_unpack4(wv0.x) * sc0;
+      vec4 w0_hi = fp8_unpack4(wv0.y) * sc0;
+      vec4 w1_lo = fp8_unpack4(wv1.x) * sc1;
+      vec4 w1_hi = fp8_unpack4(wv1.y) * sc1;
       MXFP8_HALF_ROW(0u, xp, a0_0, a0_1)
 #if BATCH_ROWS >= 2
       MXFP8_HALF_ROW(1u, xp, a1_0, a1_1)
@@ -223,12 +222,11 @@ void main() {
       MXFP8_HALF_ROW(7u, xp, a7_0, a7_1)
 #endif
 
-      // Half-step B: next 8 FP8 elements x 2 cols (reuses the same 16 float regs)
-      w0_lo = fp8_unpack4(wv0.z);
-      w0_hi = fp8_unpack4(wv0.w);
-      w1_lo = fp8_unpack4(wv1.z);
-      w1_hi = fp8_unpack4(wv1.w);
-
+      // Half-step B: next 8 pre-scaled FP8 weights x 2 cols (same 16 regs)
+      w0_lo = fp8_unpack4(wv0.z) * sc0;
+      w0_hi = fp8_unpack4(wv0.w) * sc0;
+      w1_lo = fp8_unpack4(wv1.z) * sc1;
+      w1_hi = fp8_unpack4(wv1.w) * sc1;
       MXFP8_HALF_ROW(0u, xp + 1u, a0_0, a0_1)
 #if BATCH_ROWS >= 2
       MXFP8_HALF_ROW(1u, xp + 1u, a1_0, a1_1)
