@@ -1428,8 +1428,11 @@ inline bool qmm_swiglu_r2s19_default_part(
 
 // RADV-wave64-exact 1024-thread (64 cols/WG) dedicated SwiGLU decode kernel
 // (QmmVecQ4SwigluBF16R2S32W2Fast): 32 slots x 32 pinned lanes = 16 wave64s
-// exactly, no tail-wave waste. Enabled strictly when N % 64 == 0 so the 64-col
-// tile covers N exactly. Env MLX_OMARCHY_SWIGLU_R2S32=0/1 overrides. Pure.
+// exactly, no tail-wave waste. Paired in-proc win on RX 9070: -13.4%
+// kernel vs R2S16W2Fast, +1.0% e2e (receipts/
+// 2026-12-10-radv-gfx1201-swiglu-r2s32). Enabled strictly when N % 64 == 0
+// so the 64-col tile covers N exactly. Env MLX_OMARCHY_SWIGLU_R2S32=0/1
+// overrides. Pure.
 inline bool qmm_swiglu_r2s32_default_part(
     const std::string& device_name,
     uint32_t n) {

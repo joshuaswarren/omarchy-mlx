@@ -2840,6 +2840,21 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     CHECK(qmm_swiglu_r2s16_default_part(rx9070, 9728u));
   }
 
+  // Dedicated SwiGLU R2S32W2Fast (1024 lanes = 16 wave64s exact):
+  // admitted for N % 64 == 0 on RADV GFX1201 (receipts/
+  // 2026-12-10-radv-gfx1201-swiglu-r2s32: paired -13.4% kernel).
+  CHECK(qmm_swiglu_r2s32_default_part(rx9070, 12288u));
+  CHECK(qmm_swiglu_r2s32_default_part(rx9070, 9728u));
+  CHECK(!qmm_swiglu_r2s32_default_part(rx9070, 9736u));
+  CHECK(!qmm_swiglu_r2s32_default_part(rx9070_no_drv, 12288u));
+  {
+    EnvScope scope("MLX_OMARCHY_SWIGLU_R2S32");
+    setenv("MLX_OMARCHY_SWIGLU_R2S32", "0", 1);
+    CHECK(!qmm_swiglu_r2s32_default_part(rx9070, 12288u));
+    setenv("MLX_OMARCHY_SWIGLU_R2S32", "1", 1);
+    CHECK(qmm_swiglu_r2s32_default_part(rx9070, 9736u));
+  }
+
   // Fused GDN conv+delta+norm Sg32: RADV admits the GQA (hk != hv)
   // route only - equal heads stay off (unmeasured), as does the f32
   // A_log variant and the Dv-split pair (measured slower: split kernel
