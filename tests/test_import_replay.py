@@ -468,7 +468,7 @@ def test_input_scalar_fill_rejects_capture(tmp_path):
 
 
 def test_scalar_view_of_input_rejects_capture(tmp_path):
-    """A fill scalar read from a shifted view of a caller input shares
+    """A fill scalar read from a slice view of a caller input shares
     the input's buffer but not its byte window: the frozen host read is
     still the capture step's bytes. Capture must refuse (w7H)."""
     import os
@@ -481,13 +481,13 @@ def test_scalar_view_of_input_rejects_capture(tmp_path):
         "import mlx.core as mx\n"
         "import numpy as np\n"
         "def fn(a):\n"
-        "    return mx.full([4], a[1])\n"
+        "    return mx.full([4], a[0:1])\n"
         "mx.export_function(sys.argv[1], fn,"
         " mx.array([0, 0], dtype=mx.int32))\n"
         "f = mx.import_function(sys.argv[1])\n"
-        "for v in (0, 0, 0):\n"
-        "    mx.eval(f([mx.array([9, v], dtype=mx.int32)]))\n"
-        "out = f([mx.array([9, 7], dtype=mx.int32)])\n"
+        "for v in (1, 1, 1):\n"
+        "    mx.eval(f([mx.array([v, 5], dtype=mx.int32)]))\n"
+        "out = f([mx.array([7, 5], dtype=mx.int32)])\n"
         "mx.eval(out)\n"
         "np.testing.assert_array_equal(np.asarray(out[0]), [7, 7, 7, 7])\n"
         "print('scalar-view-ok')\n"

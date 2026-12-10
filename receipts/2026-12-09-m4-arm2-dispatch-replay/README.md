@@ -112,3 +112,47 @@ aliased-input rejection. 4/4 PASS on B60.
 - cap eager (MLX_OMARCHY_IMPORT_REPLAY=0): **8.72 ms/tok** steady-state
 - concat: 9.40 ms/tok, ids match prior leg
 - replay vs eager ids: bitwise equal, 24/24 vs the prior receipt leg
+
+## Provenance correction (wB4 review, head 11c881512)
+
+The numbers above were produced at earlier branch heads and record
+abbreviated artifact hashes; the producing commit for the M2 Max row was
+never recorded, and `3ffa5a02` is a wheel build stamp, not a commit. They
+stay in this file as historical receipts only — the publishable claim is
+the matched measurement below.
+
+### Matched replay/eager ABBA at 11c88151249b0a1070076c68d61c644356741f9e (B60)
+
+- Producing head: `11c88151249b0a1070076c68d61c644356741f9e` — the
+  commit whose C++ built the timed binary. `785b50d1b` differs only in
+  `tests/` and this receipt, so the same binary serves both heads.
+- Binary: `libmlx.so` sha256
+  `eb7fe245734a2bdb9f795831323b0638ff5316bc066d63b147a838170d32279b`.
+- Timed-runtime provenance (printed in the locked run before a timed
+  leg): `scripts/mlx_provenance.py` reports a source install
+  (`no-metadata`), `mx_version 0.32.4.dev202612091734+w91.deb4f0dc5`;
+  the runner-loaded `libmlx.so` re-hashes to `eb7fe245…` above, tying
+  the loaded library to this build.
+- Graphs: `prefill-cap.mlxfn` sha256
+  `c6e560de05bbe54e47506c7035eae6c43e8c795c0f60e86fb45b67845e36bfe1`,
+  `step-cap.mlxfn` sha256
+  `1d07fedfb638940ba6df830ba88533ae78f020ce9c7df42b8e5d0d63d7b8dd03`.
+- Command: `step_cpp out/prefill-cap.mlxfn out/step-cap.mlxfn
+  out/prompt_ids.txt 24`, eager leg adds `MLX_OMARCHY_IMPORT_REPLAY=0`,
+  under `/tmp/m1-gpu.lock`, interleaved R E E R R E E R.
+- Replay fired: debug leg shows capture ok=1 then 21 replay events over
+  24 decode calls.
+
+| leg | replay | eager |
+|-----|--------|-------|
+| 1   | 8.053  | 8.042 |
+| 2   | 8.409  | 8.558 |
+| 3   | 8.457  | 8.705 |
+| 4   | 8.210  | 8.127 |
+
+Median: replay 8.31 vs eager 8.34 ms/tok (+0.4% tok/s — within leg-to-leg
+noise). All 8 legs bitwise-match the reference ids (24/24). On this host
+and graph the replay cache is decode-neutral: its cost is eval
+bookkeeping, not per-token kernel time, and the cap graph's dispatch
+floor dominates. The win measured elsewhere (M2 Max) is scoped to that
+binary and is not a property of this build.
