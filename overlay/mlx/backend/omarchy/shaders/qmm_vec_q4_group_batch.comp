@@ -39,8 +39,8 @@
 #ifndef BATCH_ROWS
 #define BATCH_ROWS 4
 #endif
-#if BATCH_ROWS < 2 || BATCH_ROWS > 8
-#error "BATCH_ROWS must be in 2..8"
+#if BATCH_ROWS < 1 || BATCH_ROWS > 8
+#error "BATCH_ROWS must be in 1..8"
 #endif
 
 layout(local_size_x = 256) in;
@@ -187,7 +187,9 @@ void main() {
   uint col = gl_WorkGroupID.x * 16u + sg * 2u;
 
   precise float a0_0 = 0.0, a0_1 = 0.0;
+#if BATCH_ROWS >= 2
   precise float a1_0 = 0.0, a1_1 = 0.0;
+#endif
 #if BATCH_ROWS >= 3
   precise float a2_0 = 0.0, a2_1 = 0.0;
 #endif
@@ -247,7 +249,9 @@ void main() {
       uint xp = p << 1u;
 
       Q4G_ACCUM_ROW(0u, a0_0, a0_1)
+#if BATCH_ROWS >= 2
       Q4G_ACCUM_ROW(1u, a1_0, a1_1)
+#endif
 #if BATCH_ROWS >= 3
       Q4G_ACCUM_ROW(2u, a2_0, a2_1)
 #endif
@@ -270,7 +274,9 @@ void main() {
   }
 
   Q4G_STORE_ROW(0u, a0_0, a0_1)
+#if BATCH_ROWS >= 2
   Q4G_STORE_ROW(1u, a1_0, a1_1)
+#endif
 #if BATCH_ROWS >= 3
   Q4G_STORE_ROW(2u, a2_0, a2_1)
 #endif
