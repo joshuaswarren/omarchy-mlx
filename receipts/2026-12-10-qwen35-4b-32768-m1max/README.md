@@ -38,10 +38,10 @@ The script's `--margin` was raised for both runs (3000 at 32768, 1600 at 16384):
 
 | Step | Result |
 |---|---|
-| `ensure_context(16384)` | ok, limits `{model: 262144, backend: 16384, memory: 277566, latency: null}` |
+| `ensure_context(16384)` | ok, limits `{model: 262144, backend: 32768, memory: 1048576, latency: null}` |
 | omp-shaped request | HTTP 200, 9863 prompt tokens, 21.35 s, reply `"ok"` |
 | needle at the start of a 14999-token prompt (91.5% of cap) | HTTP 200, 36.22 s, `found: true`, reply `"7316"` |
-| prompt over the cap | HTTP 404 (`exceeds the admitted context budget of 16384`), 0.04 s |
+| prompt over the cap | HTTP 404 (`exceeds the admitted context budget of 16384`), 0.03 s |
 | small request right after the refusal | HTTP 200 |
 
 **Prefill step.** The worker ran with `--prefill-step-size 255` at 32768 (511 at 16384), the scheduler's length-scaled step (`prefill_step_size` in the receipts).
@@ -53,12 +53,13 @@ The script's `--margin` was raised for both runs (3000 at 32768, 1600 at 16384):
 | Baseline system `MemAvailable` before pair start | 47.80 | 44.49 |
 | Chat worker peak `VmHWM` | 7.09 (`7,435,824 kB`) | 8.14 (`8,531,632 kB`) |
 | of which peak `RssShmem` (GPU buffers) | — | 7.55 (`7,917,952 kB`) |
-| Lowest `MemAvailable` during the run | — | 42.12 |
+| Lowest `MemAvailable` during the run | 39.80 (`41,735,600 kB`) | 39.31 (`41,215,760 kB`) |
+| `MemAvailable` after the run | 42.84 (`44,920,832 kB`) | 42.12 (`44,162,960 kB`) |
 | Pair peak footprint (baseline minus lowest `MemAvailable`) | 7.99 (`8,378,544 kB`) | 5.19 (`5,442,048 kB`) |
 | Catalog estimate without prefill scratch | 4.33 | 4.83 |
 | Catalog estimate with step scratch | 6.71 | 7.16 |
 
-The 32768 pair-footprint sample landed between prefill bursts, so `worker_peak_rss` (8.14 GiB) is the binding recorded peak and is the value written to the catalog. The measured peaks scale with the tiny 32 KB/token KV (32768 tokens of KV = 1 GiB): even the 32768 peak leaves a 16 GB host workable in principle — the atomic memory admission, not the backend cap, is what gates small hosts.
+The lowest `MemAvailable` figures are the recorded pair-peak samples (baseline minus `pair_peak_footprint_kb`); the after-run sample recovered to 42.12 GiB at 32768. The 32768 pair-footprint sample landed between prefill bursts, so `worker_peak_rss` (8.14 GiB) is the binding recorded peak and is the value written to the catalog. The measured peaks scale with the tiny 32 KB/token KV (32768 tokens of KV = 1 GiB): even the 32768 peak leaves a 16 GB host workable in principle — the atomic memory admission, not the backend cap, is what gates small hosts.
 
 ## Catalog effect
 
