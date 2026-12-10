@@ -91,7 +91,17 @@ the win is CPU-visible too.
 
 ## Admission shape
 
-- `sdpa_outgate_default`: `RADV GFX1201` added.
+- `sdpa_outgate_default`: `RADV GFX1201` added, scoped by the new
+  `sdpa_outgate_head_dim_ok(device_name, head_dim)` bound — on this
+  part the default fires only at `head_dim == 256`. Every outgate
+  consumer consults it through `sdpa_outgate_route_enabled`: the
+  GEMV outgate-fold suppression (which now unwinds the tail's view
+  chain to the SDPA node before deferring), both plan scanners,
+  and `resolve_sdpa_outgate` at eval. HD=128 decode and tails that
+  do not reach an admitted SDPA keep their pre-admission routes —
+  the `QmmVecQ4OutgateResNorm` fold included. An explicit
+  `MLX_OMARCHY_SDPA_OUTGATE` env keeps device-wide reach (it is
+  how the route was measured).
 - `sdpa_online_rope_max_keys`: `RADV GFX1201` returns 319 for
   `head_dim == 256 && has_outgate` — the measured regime. Split-K
   requires a native 32-lane subgroup and never runs on this wave64
