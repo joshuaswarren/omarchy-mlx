@@ -11926,6 +11926,160 @@ TEST_CASE("bf16 dense small-M row padding: rule, default and padded rows") {
   unsetenv(flag);
 }
 
+TEST_CASE(
+    "exact-row MatmulVecBatch{1..8}BF16 parity and M=1 non-128K fallback") {
+  if (!gpu::is_available()) {
+    skip("GPU not available");
+    return;
+  }
+  Stream stream = default_stream(Device::gpu);
+  Stream cpu = default_stream(Device::cpu);
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
+    skip("bf16 storage/int16 unavailable");
+    return;
+  }
+  const bool sg32_ok =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+
+  const omarchy::ComputeKernel expected_kernels[8] = {
+      omarchy::ComputeKernel::MatmulVecBatch1BF16,
+      omarchy::ComputeKernel::MatmulVecBatch2BF16,
+      omarchy::ComputeKernel::MatmulVecBatch3BF16,
+      omarchy::ComputeKernel::MatmulVecBatch4BF16,
+      omarchy::ComputeKernel::MatmulVecBatch5BF16,
+      omarchy::ComputeKernel::MatmulVecBatch6BF16,
+      omarchy::ComputeKernel::MatmulVecBatch7BF16,
+      omarchy::ComputeKernel::MatmulVecBatch8BF16,
+  };
+
+  struct CaseSpec {
+    int batch;
+    int K;
+    int N;
+    bool m1_uses_batch1;
+  };
+  const std::vector<CaseSpec> specs = {
+      {1, 192, 65, true},   // K % 128 != 0 and odd N -> M=1 takes Batch1BF16
+      {1, 256, 65, true},   // K % 128 == 0 but N % 4 != 0 -> M=1 takes Batch1BF16
+      {1, 256, 128, false}, // K % 128 == 0 and N % 4 == 0 -> M=1 keeps MatmulVecBF16
+      {3, 128, 72, false},  // 3D batched NT across M=1..8
+  };
+
+  unsetenv("MLX_OMARCHY_MATMUL_VEC_BATCH");
+  unsetenv("MLX_OMARCHY_MATMUL_VEC_BF16_M1");
+
+  for (const auto& sp : specs) {
+    Shape w_shape = sp.batch == 1 ? Shape{sp.N, sp.K} : Shape{sp.batch, sp.N, sp.K};
+    array w_raw = astype(
+        random::normal(w_shape, float32, std::nullopt, stream) * 0.25f,
+        bfloat16,
+        stream);
+    eval({w_raw});
+    array w_t = sp.batch == 1 ? transpose(w_raw, {1, 0}, stream)
+                              : transpose(w_raw, {0, 2, 1}, stream);
+
+    Shape x_full_shape =
+        sp.batch == 1 ? Shape{8, sp.K} : Shape{sp.batch, 8, sp.K};
+    array x_full = astype(
+        random::normal(x_full_shape, float32, std::nullopt, stream) * 0.25f,
+        bfloat16,
+        stream);
+    eval({x_full});
+
+    // Compute per-row M=1 outputs on GPU to verify 0-ULP per-row bit identity
+    // across M=2..8 when Batch1BF16 / VecBF16 runs.
+    std::vector<array> row_refs;
+    row_refs.reserve(8);
+    for (int r = 0; r < 8; ++r) {
+      array xr = sp.batch == 1
+          ? slice(x_full, {r, 0}, {r + 1, sp.K}, stream)
+          : slice(x_full, {0, r, 0}, {sp.batch, r + 1, sp.K}, stream);
+      array yr = matmul(xr, w_t, stream);
+      eval({yr});
+      row_refs.push_back(yr);
+    }
+
+    for (int M = 1; M <= 8; ++M) {
+      CAPTURE(sp.batch);
+      CAPTURE(sp.K);
+      CAPTURE(sp.N);
+      CAPTURE(M);
+      array x = sp.batch == 1
+          ? slice(x_full, {0, 0}, {M, sp.K}, stream)
+          : slice(x_full, {0, 0, 0}, {sp.batch, M, sp.K}, stream);
+      array y_fast = matmul(x, w_t, stream);
+      eval({y_fast});
+      encoder.synchronize();
+      const int64_t k_fast =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+
+      if (sg32_ok) {
+        if (M >= 2 || sp.m1_uses_batch1) {
+          CHECK_EQ(k_fast, static_cast<int64_t>(expected_kernels[M - 1]));
+        } else {
+          CHECK_EQ(k_fast, static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecBF16));
+        }
+      }
+
+      // Baseline with kill switch disabled must match closely.
+      setenv("MLX_OMARCHY_MATMUL_VEC_BATCH", "0", 1);
+      array y_base = matmul(x, w_t, stream);
+      eval({y_base});
+      encoder.synchronize();
+      const int64_t k_base =
+          omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv("MLX_OMARCHY_MATMUL_VEC_BATCH");
+      if (sg32_ok && (M >= 2 || sp.m1_uses_batch1)) {
+        CHECK_NE(k_base, static_cast<int64_t>(expected_kernels[M - 1]));
+      }
+
+      // Check M=1 kill switch specifically on non-128K / odd-N shapes.
+      if (M == 1 && sp.m1_uses_batch1) {
+        setenv("MLX_OMARCHY_MATMUL_VEC_BF16_M1", "0", 1);
+        array y_m1_off = matmul(x, w_t, stream);
+        eval({y_m1_off});
+        encoder.synchronize();
+        const int64_t k_m1_off =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        unsetenv("MLX_OMARCHY_MATMUL_VEC_BF16_M1");
+        if (sg32_ok) {
+          CHECK_NE(
+              k_m1_off,
+              static_cast<int64_t>(omarchy::ComputeKernel::MatmulVecBatch1BF16));
+        }
+        array diff_m1 = astype(y_fast, float32, cpu) - astype(y_m1_off, float32, cpu);
+        eval({diff_m1});
+        const float max_err_m1 = max(abs(diff_m1, cpu), cpu).item<float>();
+        CHECK(max_err_m1 <= 0.05f);
+      }
+
+      array y_fast_f32 = astype(y_fast, float32, cpu);
+      array y_base_f32 = astype(y_base, float32, cpu);
+      eval({y_fast_f32, y_base_f32});
+      const float max_err =
+          max(abs(y_fast_f32 - y_base_f32, cpu), cpu).item<float>();
+      CHECK(max_err <= 0.05f);
+
+      if (sg32_ok && M >= 2) {
+        // Exact 0-ULP per-row bit identity against M=1 row results.
+        for (int r = 0; r < M; ++r) {
+          array fast_row = sp.batch == 1
+              ? slice(y_fast, {r, 0}, {r + 1, sp.N}, stream)
+              : slice(y_fast, {0, r, 0}, {sp.batch, r + 1, sp.N}, stream);
+          eval({fast_row});
+          CHECK(array_equal(fast_row, row_refs[r], false, cpu).item<bool>());
+        }
+      }
+    }
+  }
+}
+
 // The Intel-shaped bf16 coopmat QMM prefill (QmmPrefillIntelBF16) is
 // default-on only for the Intel Arc parts it was measured on: Apple
 // and NVIDIA names keep the shipped default, so their dispatch paths
