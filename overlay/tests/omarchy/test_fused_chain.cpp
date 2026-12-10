@@ -5142,6 +5142,39 @@ TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
     expect_same(res[0], res[1]);
     CHECK_EQ(dc[0], dc[1]);
   }
+  // Negative 3: same-numel reshape changing (Hkv, L, D) must NOT claim direct
+  // windows because dispatch indexes the window using producer dimensions.
+  {
+    const int L = 4;
+    array q = make({1, L, Hq, D}, 2.0f);
+    array k = make({1, L, Hkv, D}, 2.0f);
+    array v = make({1, L, Hkv, D}, 1.5f);
+    array r = make({1, L, Hq, Dr}, 2.0f);
+    array kc_alt = make({1, Hkv / 2, CAP, D}, 1.0f);
+    array vc_alt = make({1, Hkv / 2, CAP, D}, 1.0f);
+    eval({q, k, v, r, kc_alt, vc_alt});
+    sync_stream(stream);
+    std::vector<array> res[2];
+    uint64_t dc[2];
+    for (int arm = 0; arm < 2; ++arm) {
+      setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+      omarchy::clear_fold_plan_cache();
+      array kc = fresh(kc_alt);
+      array vc = fresh(vc_alt);
+      auto outs = fast::inkling_qkvr_norm(
+          q, qs, k, v, r, rs, 10.0f, 8.0f, 1.0f, 1e-6f, true, stream);
+      array ku = reshape(outs[1], {1, Hkv / 2, L * 2, D}, stream);
+      array vu = reshape(outs[2], {1, Hkv / 2, L * 2, D}, stream);
+      res[arm] = {
+          slice_update(kc, ku, {0, 0, 4, 0}, {1, Hkv / 2, 4 + L * 2, D}, stream),
+          slice_update(vc, vu, {0, 0, 4, 0}, {1, Hkv / 2, 4 + L * 2, D}, stream)};
+      kc = array(0.0f);
+      vc = array(0.0f);
+      dc[arm] = run_caches(res[arm]);
+    }
+    expect_same(res[0], res[1]);
+    CHECK_EQ(dc[0], dc[1]);
+  }
   unsetenv("MLX_OMARCHY_KV_DIRECT");
   unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
 }

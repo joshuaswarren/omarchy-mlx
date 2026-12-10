@@ -38,22 +38,33 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
 
 def _qkvr_chain_maps_cache_window(
     source_shape: tuple[int, ...],
-    axes_chain: list[tuple[int, ...]],
+    ops_chain: list[tuple[str, tuple[int, ...]]],
     upd_shape: tuple[int, ...],
     tqkv: bool,
 ) -> bool:
     """Exact mirror of qkvr_chain_maps_cache_window in fused_chain.cpp."""
-    if len(upd_shape) != 4 or upd_shape[0] != 1:
+    if len(source_shape) < 3 or len(upd_shape) != 4 or upd_shape[0] != 1:
         return False
     if any(d <= 0 for d in upd_shape):
         return False
+    src_hkv = source_shape[-3] if tqkv else source_shape[-2]
+    src_seq = source_shape[-2] if tqkv else source_shape[-3]
+    src_dq = source_shape[-1]
+    if (upd_shape[1], upd_shape[2], upd_shape[3]) != (src_hkv, src_seq, src_dq):
+        return False
     map_shape = source_shape
     map_strides = _contiguous_strides(map_shape)
-    for axes in axes_chain:
-        if len(axes) != len(map_shape):
-            return False
-        map_shape = tuple(map_shape[a] for a in axes)
-        map_strides = tuple(map_strides[a] for a in axes)
+    for kind, arg in ops_chain:
+        if kind == "transpose":
+            if len(arg) != len(map_shape):
+                return False
+            map_shape = tuple(map_shape[a] for a in arg)
+            map_strides = tuple(map_strides[a] for a in arg)
+        else:
+            if map_strides != _contiguous_strides(map_shape):
+                return False
+            map_shape = arg
+            map_strides = _contiguous_strides(map_shape)
     if map_shape != upd_shape or map_strides[3] != 1:
         return False
     hkv, seq_len, head_dim = upd_shape[1], upd_shape[2], upd_shape[3]
@@ -124,6 +135,7 @@ class InklingQkvrKvDirectMultiTokenContractTests(unittest.TestCase):
     def test_fused_chain_and_primitives_admit_multitoken_kv_direct(self):
         fc = FUSED_CHAIN_CPP.read_text(encoding="utf-8")
         self.assertIn("qkvr_chain_maps_cache_window", fc)
+        self.assertIn("upd.shape(1) != src_hkv || upd.shape(2) != src_seq", fc)
         self.assertIn("geometry->strides[2] != static_cast<uint32_t>(upd.shape(3))", fc)
         self.assertIn("static_cast<uint64_t>(upd.shape(2) - 1) * geometry->strides[2]", fc)
 
@@ -134,6 +146,7 @@ class InklingQkvrKvDirectMultiTokenContractTests(unittest.TestCase):
 
         tfc = TEST_FUSED_CHAIN.read_text(encoding="utf-8")
         self.assertIn("inkling qkvr norm stores multi-token k/v rows into cache windows", tfc)
+        self.assertIn("same-numel reshape changing (Hkv, L, D)", tfc)
 
     def test_chain_and_window_address_equivalence_including_hkv_eq_l(self):
         # Verify Hkv == L == 8 (Inkling-2-Mini L=8 verify shape) discriminates
@@ -141,14 +154,21 @@ class InklingQkvrKvDirectMultiTokenContractTests(unittest.TestCase):
         self.assertTrue(_qkvr_chain_maps_cache_window((1, 8, 8, 128), [], (1, 8, 8, 128), tqkv=True))
         self.assertFalse(_qkvr_chain_maps_cache_window((1, 8, 8, 128), [], (1, 8, 8, 128), tqkv=False))
         self.assertTrue(
-            _qkvr_chain_maps_cache_window((1, 8, 8, 128), [(0, 2, 1, 3)], (1, 8, 8, 128), tqkv=False)
+            _qkvr_chain_maps_cache_window((1, 8, 8, 128), [("transpose", (0, 2, 1, 3))], (1, 8, 8, 128), tqkv=False)
         )
         self.assertFalse(
-            _qkvr_chain_maps_cache_window((1, 8, 8, 128), [(0, 2, 1, 3)], (1, 8, 8, 128), tqkv=True)
+            _qkvr_chain_maps_cache_window((1, 8, 8, 128), [("transpose", (0, 2, 1, 3))], (1, 8, 8, 128), tqkv=True)
+        )
+        # Same-numel reshapes that alter (Hkv, L, D) MUST be rejected.
+        self.assertFalse(
+            _qkvr_chain_maps_cache_window((1, 8, 4, 128), [("reshape", (1, 4, 8, 128))], (1, 4, 8, 128), tqkv=True)
+        )
+        self.assertFalse(
+            _qkvr_chain_maps_cache_window((1, 8, 4, 128), [("reshape", (1, 8, 8, 64))], (1, 8, 8, 64), tqkv=True)
         )
         # Mode 2 L=1 legacy transpose {2, 1, 0, 3} remains accepted.
         self.assertTrue(
-            _qkvr_chain_maps_cache_window((1, 8, 1, 128), [(2, 1, 0, 3)], (1, 8, 1, 128), tqkv=True)
+            _qkvr_chain_maps_cache_window((1, 8, 1, 128), [("transpose", (2, 1, 0, 3))], (1, 8, 1, 128), tqkv=True)
         )
         # Verify exact flat element offset match between shader write and view strides.
         cap, pos = 32, 7
@@ -240,7 +260,7 @@ def _parse_case_kernels(stderr_text: str) -> dict[str, list[int]]:
     return per_case
 
 
-def _resolve_expected_rev(explicit: str) -> str:
+def _resolve_expected_rev(explicit: str, *, require: bool = False) -> str:
     rev = explicit.strip() or os.environ.get("MLX_EXPECTED_REV", "").strip()
     if rev:
         return rev.lower()[:7]
@@ -251,7 +271,12 @@ def _resolve_expected_rev(explicit: str) -> str:
         timeout=10,
         check=False,
     )
-    return res.stdout.strip().lower()[:7] if res.returncode == 0 else ""
+    resolved = res.stdout.strip().lower()[:7] if res.returncode == 0 else ""
+    if require and not resolved:
+        raise RuntimeError(
+            "Could not resolve expected git revision; pass --expected-rev or MLX_EXPECTED_REV"
+        )
+    return resolved
 
 
 _RUNTIME_CHILD = r"""
@@ -324,7 +349,7 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
 
     ids = _parse_kernel_enum_ids()
     qkvr_id = ids["InklingQkvrNormSg32BF16"]
-    exp_rev = _resolve_expected_rev(expected_rev)
+    exp_rev = _resolve_expected_rev(expected_rev, require=require_runtime)
 
     def _run(extra: dict[str, str]):
         env = os.environ.copy()

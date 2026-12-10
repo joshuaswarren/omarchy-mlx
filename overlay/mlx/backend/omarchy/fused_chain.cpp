@@ -1977,8 +1977,20 @@ bool qkvr_chain_maps_cache_window(
     const std::vector<const array*>& chain,
     const array& upd,
     bool tqkv) {
-  if (upd.ndim() != 4 || upd.shape(0) != 1 || upd.shape(1) <= 0 ||
+  if (source.ndim() < 3 || source.size() != upd.size() ||
+      upd.ndim() != 4 || upd.shape(0) != 1 || upd.shape(1) <= 0 ||
       upd.shape(2) <= 0 || upd.shape(3) <= 0) {
+    return false;
+  }
+  // Dispatch indexes the KV-cache window with the producer's (Hkv, L, Dq), so
+  // reject any same-numel reshape in |chain| that alters head/token/dim counts.
+  const int64_t src_hkv = tqkv ? source.shape(source.ndim() - 3)
+                               : source.shape(source.ndim() - 2);
+  const int64_t src_seq = tqkv ? source.shape(source.ndim() - 2)
+                               : source.shape(source.ndim() - 3);
+  const int64_t src_dq = source.shape(source.ndim() - 1);
+  if (upd.shape(1) != src_hkv || upd.shape(2) != src_seq ||
+      upd.shape(3) != src_dq) {
     return false;
   }
   auto contiguous_strides = [](const Shape& shape) {
