@@ -18072,6 +18072,12 @@ bool dispatch_quantized_gemv_group(
                     rn4_caps.device_name)) {
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512;
+            } else if (
+                params.shape[0] == 4096u &&
+                omarchy::qmm_resnorm_d4096_midsb_default_part(
+                    rn4_caps.device_name)) {
+              resnorm_kernel =
+                  ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb;
             } else {
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096;
