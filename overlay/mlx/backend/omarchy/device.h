@@ -946,7 +946,8 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // 30.1 ms/96-tok gen on PfGqa -> 16.8 ms on Sg32 (-44%, 4/4 clean reps,
 // identical greedy digest); +GDN_SG32_FAST stacks to 11.3 ms (-62%).
 // e2e is ~+0.5% (noise-level; GPU is ~13% of wall on this CPU-bound
-// hybrid under stock mlx-lm). Equal-head RADV configs are unmeasured
+// hybrid under the patched mlx-lm harness this fused route requires).
+// Equal-head RADV configs are unmeasured
 // and stay on the Pf path
 // (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md).
 inline bool gdn_conv_coalesced_default(
