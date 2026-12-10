@@ -11,9 +11,15 @@
 - Builds (stamps asserted and different):
   - probe `mlx_omarchy-0.32.4.dev202612100724+diag.9387401b3`
     (source `9387401b3`, pre-admission — env-forced measurements)
-  - patched `mlx_omarchy-0.32.4.dev<TSTAMP>+diag.<SHA>` (source
-    `<SHA>`, this PR — default-env verification)
+  - patched `mlx_omarchy-0.32.4.dev202612100758+diag.bc46f46b4`
+    (source `bc46f46b4`, this PR — default-env verification)
   - both via `scripts/build-wheel.sh --diagnostics`, one venv each.
+  - the PR head was later rebased onto `027ac2a6a` (as `a19126413`,
+    pulling in #2074 and #2065/#2068/#2071/#2076). #2074 changes the
+    RADV GDN route on this device (a different kernel family) and
+    #2065 touches `fast_rms_norm_*_sg` shaders, not the
+    online-rope-outgate kernel or its gates — the verification
+    ports to the rebased head.
 - Model: `Qwen3.8-9B-mlx-4Bit` local snapshot, config.json md5
   `3af5d15d608f117680a7fb203ba35aa7`, greedy decode, ctx ~110,
   96-token rounds. Full-attention layers run head_dim 256 with the
@@ -87,27 +93,51 @@ the win is CPU-visible too.
 
 - `sdpa_outgate_default`: `RADV GFX1201` added.
 - `sdpa_online_rope_max_keys`: `RADV GFX1201` returns 319 for
-  `head_dim == 256 && has_outgate` — one key below the part's
-  existing split-K handoff (`sdpa_split_wide_min_keys` resolves to
-  320 on this unlisted part), mirroring the G16S cap-at-767 design
-  so longer contexts keep the split route. HD=128 and the
-  outgate-less HD=256 shape return 0 (unmeasured).
+  `head_dim == 256 && has_outgate` — the measured regime. Split-K
+  requires a native 32-lane subgroup and never runs on this wave64
+  part, so k_len >= 320 falls to the one-pass native arm, which
+  still keeps the outgate epilogue via `SdpaDecode*Outgate`
+  (verified below). HD=128 and the outgate-less HD=256 shape
+  return 0 (unmeasured).
 
-## Default-env verification (patched wheel)
+## Default-env verification (patched wheel `+diag.bc46f46b4`)
 
-| wheel | attention-family route | digest |
-|-------|------------------------|--------|
-| `+diag.9387401b3` | `SdpaDecodeNativeBF16Hd256` + rope + outgate + copies | `9d814bdde8a7fdcc` |
-| `+diag.<SHA>` | `SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast` x264 | `<DIGEST>` |
-
-- `MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS=0` or
-  `MLX_OMARCHY_SDPA_OUTGATE=0` disables the fused route on the
-  shipped binary (checked).
+| env | attention-family route | digest |
+|-----|------------------------|--------|
+| default | `SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast` x264; `SdpaDecodeNativeBF16Hd256`, `QmmVecQ4OutgateResNormBF16R2S8W2` gone; `FastRopeNormAppleBF16` 543 -> 15 (prefill only); `CopyGeneralU128` 470 -> 206 | `9d814bdde8a7fdcc` |
+| `SDPA_ONLINE_ROPE_MAX_KEYS=0` | `SdpaDecodeNativeOutgateBF16Hd256` x264 (the k>=320 fallback arm, outgate epilogue retained) | `9d814bdde8a7fdcc` |
+| `SDPA_OUTGATE=0` | `SdpaDecodeNativeBF16Hd256` + `QmmVecQ4OutgateResNormBF16R2S8W2` + `FastRopeNormAppleBF16` x543 — full old route restored | `9d814bdde8a7fdcc` |
 
 ## Provenance
 
-```
-<mlx_provenance.py output for the patched bench venv>
+`scripts/mlx_provenance.py` in the patched bench venv (wheel
+`+diag.bc46f46b4` installed from `dist/` of the build tree):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "4e5f6d1e2d7036ab82c19ce0ac07396860f30fc3984ce829b619f168f0b89e17",
+      "record_sha256": "4e5f6d1e2d7036ab82c19ce0ac07396860f30fc3984ce829b619f168f0b89e17",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "92d3b6027e9d21864e2a68d93849a7b5c76c9da5d4b900e67358851c56e2c52b",
+      "record_sha256": "92d3b6027e9d21864e2a68d93849a7b5c76c9da5d4b900e67358851c56e2c52b",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4.dev202612100758+diag.bc46f46b4",
+  "mx_version": "0.32.4.dev202612100758+diag.bc46f46b4",
+  "version_match": true
+}
 ```
 
 ## Commands
