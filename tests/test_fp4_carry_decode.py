@@ -475,7 +475,7 @@ def run_two_wheel_abba(
         print(f"PREFLIGHT_ROUTE arm={arm}: saw={sorted(kids_set)}", flush=True)
         pref_prov[arm] = prov
         pref_dev = dev_s
-        print(f"PREFLIGHT_OK arm={arm} mode={mode} device={dev_name!r} route={sorted(want_ids)}", flush=True)
+        print(f"PREFLIGHT_OK arm={arm} mode={mode} device={dev_name!r}", flush=True)
     assert pref_prov["base"] != pref_prov["new"], (
         "preflight provenance lines must differ (distinct wheel identities)"
     )
