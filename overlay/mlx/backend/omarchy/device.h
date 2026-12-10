@@ -1487,7 +1487,10 @@ inline bool qmm_lm_r2s16_midsb_want(const std::string& device_name,
 // QmmQ4Top1 on one decode row takes the head GEMV the composed QuantizedMatmul
 // picks and a top-1 pass over its bf16 logits (QmmVecQ4Top1LogitsBF16) in
 // place of the fused top-1 pass 1: explicit MLX_OMARCHY_Q4_TOP1_GEMV wins
-// (anything but 0 forces), else G13C. MEASURED. Pure.
+// (anything but 0 forces), else G13C: on the 16-inch M1 Max the Inkling-2-Mini
+// head call took 1.155-1.169 ms against 1.392-1.414 ms, and greedy decode
+// 0.985-0.986x the time per token, same tokens
+// (receipts/2026-12-10-g13c-top1-gemv-head). Pure.
 inline bool qmm_q4_top1_gemv_want(const std::string& device_name,
                                   const char* gemv_env) {
   if (gemv_env != nullptr && gemv_env[0] != '\0') {
