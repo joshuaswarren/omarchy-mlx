@@ -22,8 +22,9 @@
 // stride in_strides[1]) and binding 3 the rel scale (uint16_t at
 // in_strides[2], head stride in_strides[3]). Each workgroup applies
 // InklingQkvrNorm's rel-head ScaledL2Clip to its row with the same lanes and
-// subgroupAdd (alpha = threshold; flags bit 1 applies tau = beta), so the
-// mask equals InklingQkvrNormSg32 followed by this kernel bit for bit.
+// subgroupAdd (alpha = threshold; flags bit 1 applies tau = beta). The driver
+// compiles (r * s) * factor as (factor * r) * s, so a value at a bf16 rounding
+// boundary can round one ulp away from InklingQkvrNormSg32 -> this kernel.
 // Preconditions: Dr <= 32 and a 32-lane subgroup.
 
 #version 460

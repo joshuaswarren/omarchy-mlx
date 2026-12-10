@@ -1,6 +1,6 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""inkling_rel_logits_mask_norm equals the norm -> mask pair it replaces, bit for bit.
+"""inkling_rel_logits_mask_norm equals the norm -> mask pair it replaces on seeded cases.
 
 The decode rel-logits mask used to read r after inkling_qkvr_conv_norm normalized it,
 so the mask waited a wave for the norm. inkling_rel_logits_mask_norm reads the raw r
