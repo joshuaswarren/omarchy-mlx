@@ -1,0 +1,13 @@
+513b14300c23e0b3935f318155714da623b4a0c2f7f8f5584448e1160fbc12b6  cs_dbg3.py
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+0a71e468836a6c032a76132107429141d23f6f7323f41cc373bd84d86ed3e09a  cs-dbg-e.jsonl
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+d exit 0
+d {"mode": "plain", "first_diff": 38, "bad_calls": []}
+d {"mode": "hold", "first_diff": 38, "bad_calls": []}
+d {"mode": "check", "first_diff": 38, "bad_calls": [{"step": 3, "call": 2, "offset": 32, "k_state": [[1, 3, 1024], null], "keys": [[1, 8, 285, 128]], "differ": 15}]}
+e exit 0
+e {"mode": "plain", "first_diff": null, "bad_calls": []}
+e {"mode": "hold", "first_diff": null, "bad_calls": []}
+e {"mode": "check", "first_diff": null, "bad_calls": []}
+== done

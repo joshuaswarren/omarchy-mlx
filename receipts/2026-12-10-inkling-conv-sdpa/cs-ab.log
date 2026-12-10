@@ -1,0 +1,95 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+a7d669420ab6ec9cbebee7524580ea38c28085c7242403b3dc6fe3559fea950d  probe_flag2.py
+fadf03c20dbcc1e3a1c0be9c836c1356501da1275c2ce9f35b6d87ba54eb1ffc  wave_count.py
+a7384d2f09cf0a1aa36a854859acd12d7d9cd4d66215fdf01b6b78b695cf295a  rbw/mlx-0.32.4.dev202612102212+8b17dcf-py3-none-any.whl
+8d23a1b1b1e2117d3f66cbb115e324b95bb7a2d52893e3ce7d43688d62dfbdb6  rbw/mlx_omarchy-0.32.4.dev202612102212+8b17dcf-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+
+patched: [home]/scratch/work/cra/venv-rpc/lib/python3.14/site-packages/mlx_lm/server.py
+venv-rpc: "verified":"match","dist_version":"0.32.4.dev202612102212+8b17dcf",
+venv-rpc: inkling_conv_sdpa_decode True
+== waves (kernel ids: SdpaDecodeSingleMsSelfNorm 1439, SdpaDecodeSingleMsOutgate 1071, InklingRelLogitsMask2DNorm 1438, InklingQkvrNormSg32KvConv 1245)
+d: {"tokens": 16, "flushes": 1.0, "nodes": 980.0, "waves": 669.0, "dispatches": 966.0, "kernel_1439": 40.0, "kernel_1071": 8.0, "kernel_1438": 0.0, "kernel_1245": 40.0} exit 0
+e: {"tokens": 16, "flushes": 1.0, "nodes": 1020.0, "waves": 709.0, "dispatches": 1006.0, "kernel_1439": 0.0, "kernel_1071": 48.0, "kernel_1438": 40.0, "kernel_1245": 40.0} exit 0
+== bits
+{"flag": "MLX_OMARCHY_INKLING_CONV_SDPA=0", "tokens_off": [200001, 200008, 371, 150409, 171960, 25, 196980, 100887, 151661, 149878, 153133, 302, 164288, 149951, 187669, 150114, 152739, 158041, 149894, 150710, 150485, 13, 1, 170289], "tokens_on": [200001, 200008, 371, 150409, 171960, 25, 196980, 100887, 151661, 149878, 153133, 302, 164288, 149951, 187669, 150114, 152739, 158041, 149894, 150710, 150485, 13, 1, 170289]}
+prefill: 0 logits differ, max abs diff 0, argmax off 200001 on 200001
+decode step 1: 0 logits differ, max abs diff 0, argmax off 200008 on 200008
+decode step 2: 0 logits differ, max abs diff 0, argmax off 371 on 371
+decode step 3: 0 logits differ, max abs diff 0, argmax off 150409 on 150409
+decode step 4: 0 logits differ, max abs diff 0, argmax off 171960 on 171960
+decode step 5: 0 logits differ, max abs diff 0, argmax off 25 on 25
+decode step 6: 0 logits differ, max abs diff 0, argmax off 196980 on 196980
+decode step 7: 0 logits differ, max abs diff 0, argmax off 100887 on 100887
+decode step 8: 0 logits differ, max abs diff 0, argmax off 151661 on 151661
+decode step 9: 0 logits differ, max abs diff 0, argmax off 149878 on 149878
+decode step 10: 0 logits differ, max abs diff 0, argmax off 153133 on 153133
+decode step 11: 0 logits differ, max abs diff 0, argmax off 302 on 302
+decode step 12: 0 logits differ, max abs diff 0, argmax off 164288 on 164288
+decode step 13: 0 logits differ, max abs diff 0, argmax off 149951 on 149951
+decode step 14: 0 logits differ, max abs diff 0, argmax off 187669 on 187669
+decode step 15: 0 logits differ, max abs diff 0, argmax off 150114 on 150114
+decode step 16: 0 logits differ, max abs diff 0, argmax off 152739 on 152739
+decode step 17: 0 logits differ, max abs diff 0, argmax off 158041 on 158041
+decode step 18: 0 logits differ, max abs diff 0, argmax off 149894 on 149894
+decode step 19: 0 logits differ, max abs diff 0, argmax off 150710 on 150710
+decode step 20: 0 logits differ, max abs diff 0, argmax off 150485 on 150485
+decode step 21: 0 logits differ, max abs diff 0, argmax off 13 on 13
+decode step 22: 0 logits differ, max abs diff 0, argmax off 1 on 1
+decode step 23: 0 logits differ, max abs diff 0, argmax off 170289 on 170289
+decode step 24: 0 logits differ, max abs diff 0, argmax off 150893 on 150893
+bits exit 0
+== decode 1 arm d load 1.98 1.70 1.64; cool: waited 0 s; before: soc_die 79.0 C, max sensor 79.0 C
+after: soc_die 92.7 C, max sensor 92.7 C
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+chat | A | 19.146 | 1.0000 | True
+code | A | 19.524 | 1.0000 | True
+eng | A | 19.233 | 1.0000 | True
+decode exit 0
+== decode 2 arm e load 2.79 1.92 1.71; cool: waited 40 s; before: soc_die 76.2 C, max sensor 76.2 C
+after: soc_die 90.3 C, max sensor 90.3 C
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+chat | A | 18.455 | 1.0000 | True
+code | A | 18.410 | 1.0000 | True
+eng | A | 18.423 | 1.0000 | True
+decode exit 0
+== decode 3 arm e load 1.99 1.85 1.70; cool: waited 30 s; before: soc_die 76.4 C, max sensor 76.4 C
+after: soc_die 91.7 C, max sensor 91.7 C
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+chat | A | 18.398 | 1.0000 | True
+code | A | 18.342 | 1.0000 | True
+eng | A | 18.388 | 1.0000 | True
+decode exit 0
+== decode 4 arm d load 1.83 1.82 1.70; cool: waited 30 s; before: soc_die 79.8 C, max sensor 79.8 C
+after: soc_die 93.5 C, max sensor 93.5 C
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+chat | A | 18.968 | 1.0000 | True
+code | A | 18.932 | 1.0000 | True
+eng | A | 18.956 | 1.0000 | True
+decode exit 0
+[home]/scratch/work/cs-i-1-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/cs-i-4-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+[home]/scratch/work/cs-i-2-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/cs-i-3-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== arms d and e across
+[home]/scratch/work/cs-i-1-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/cs-i-2-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/cs-i-3-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/cs-i-4-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: digests differ {'chat': 2}

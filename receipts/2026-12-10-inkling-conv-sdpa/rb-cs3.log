@@ -1,0 +1,17 @@
+host [host] kernel 7.3.0-6-1-ARCH disk avail 9 GiB jobs 4
+gcc 16.1.1+r12+g301eb08fa2c5-1
+cmake 4.5.1-1
+shaderc 2026.4-1
+glslang 1:1.4.363.0-1
+ninja 1.13.2-3
+python 3.14.10-1
+have 66561d4: [home]/scratch/work/rb-cs2/wheels holds both wheels
+source head 4c66f6a115475f7b729da4af612158ec199842b5 omarchy: self-norm decode SDPA keeps its cache and rel-projection loads unconditional at 23:23:03
+built 4c66f6a at 23:28:28
+d481d1ed669d2aa9aedab3cb242e3972463f675483274d602b380c246024d72d  [home]/scratch/work/rb-cs2/wheels/mlx-0.32.4.dev202612102311+66561d4-py3-none-any.whl
+f15f5e171adae0fd54ec52fb22d6810783cbcb549bc85bfbf83ca78599ad89c9  [home]/scratch/work/rb-cs2/wheels/mlx-0.32.4.dev202612102317+4093d9d-py3-none-any.whl
+decc8258937405261ab7948b90f907e1b27b9839bff43527f70ebfd3e1dd1e63  [home]/scratch/work/rb-cs2/wheels/mlx-0.32.4.dev202612102323+4c66f6a-py3-none-any.whl
+4c8c6fcc94ffe559066df601e6fe0ac97fbd44b3b4c830d92771be579b8825f2  [home]/scratch/work/rb-cs2/wheels/mlx_omarchy-0.32.4.dev202612102311+66561d4-cp314-cp314-linux_aarch64.whl
+2fd10c1b09a74e138b9ae7ba477544b1b8d6b369a59424742bbc11f47fca57ef  [home]/scratch/work/rb-cs2/wheels/mlx_omarchy-0.32.4.dev202612102317+4093d9d-cp314-cp314-linux_aarch64.whl
+8482f1ef3873953fa07c951ed8f15c24dfd08d30a7f0e39507970e6216801e0c  [home]/scratch/work/rb-cs2/wheels/mlx_omarchy-0.32.4.dev202612102323+4c66f6a-cp314-cp314-linux_aarch64.whl
+== build done

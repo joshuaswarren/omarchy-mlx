@@ -1,0 +1,17 @@
+$ python3 check_digests.py --across c3-i-*-?.log c4-i-*-?.log
+c3-i-1-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c3-i-2-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c3-i-3-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c3-i-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c3-i-5-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c3-i-6-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-1-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-2-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-3-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-4-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-5-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-6-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-7-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+c4-i-8-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+exit 0
