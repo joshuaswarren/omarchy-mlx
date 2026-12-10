@@ -1308,25 +1308,97 @@ struct NormGatedFold {
 };
 
 
+// MLX_OMARCHY_ROLE_PREFILTER=0 disables the union-membership index end
+// to end: prepare() neither allocates it nor wires the insert marks,
+// and the role walk probes every table as it did before the index.
+const bool role_prefilter_on = [] {
+  const char* env = std::getenv("MLX_OMARCHY_ROLE_PREFILTER");
+  return env == nullptr || std::string(env) != "0";
+}();
+
+// unordered_map subclass that marks every newly inserted key in a shared
+// flat membership index (track_). try_eval_eager_fusion probes ~40 role
+// tables per tape node; one membership lookup replaces ~45 misses for
+// the ~90% of nodes that carry no role at all. Over-inclusion is safe:
+// an erased or stale mark just costs the same walk it would have done.
+template <typename V>
+class RoleMap : public std::unordered_map<std::uintptr_t, V> {
+  using Base = std::unordered_map<std::uintptr_t, V>;
+
+ public:
+  TapeIndex<std::uint8_t>* track_ = nullptr;
+
+  V& operator[](std::uintptr_t key) {
+    auto r = Base::try_emplace(key);
+    if (r.second) {
+      track(key);
+    }
+    return r.first->second;
+  }
+
+  template <class... Args>
+  auto emplace(Args&&... args) {
+    auto r = Base::emplace(std::forward<Args>(args)...);
+    if (r.second) {
+      track(r.first->first);
+    }
+    return r;
+  }
+
+  template <class... Args>
+  auto insert(Args&&... args) {
+    auto r = Base::insert(std::forward<Args>(args)...);
+    if (r.second) {
+      track(r.first->first);
+    }
+    return r;
+  }
+
+  template <class... Args>
+  auto insert_or_assign(Args&&... args) {
+    auto r = Base::insert_or_assign(std::forward<Args>(args)...);
+    if (r.second) {
+      track(r.first->first);
+    }
+    return r;
+  }
+
+  template <class... Args>
+  auto try_emplace(Args&&... args) {
+    auto r = Base::try_emplace(std::forward<Args>(args)...);
+    if (r.second) {
+      track(r.first->first);
+    }
+    return r;
+  }
+
+ private:
+  void track(std::uintptr_t key) {
+    if (track_ != nullptr) {
+      (*track_)[key] = 1;
+    }
+  }
+};
+
 struct EagerFusionState {
-  std::unordered_map<std::uintptr_t, EagerRole> roles;
+  RoleMap<EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
   TapeIndex<size_t> gemv_roles;
   std::vector<GemvGroup> gemv_groups;
   TapeIndex<size_t> res_norm_skip_roles;
   std::vector<SdpaTransposeFold> sdpa_transpose_folds;
   // attention out array id -> fold index; reshape/view ids -> fold index
-  std::unordered_map<std::uintptr_t, size_t> sdpa_transpose_plans;
-  std::unordered_map<std::uintptr_t, size_t> sdpa_transpose_skip_roles;
+  RoleMap<size_t> sdpa_transpose_plans;
+  RoleMap<size_t> sdpa_transpose_skip_roles;
   std::vector<SdpaOutgateFold> sdpa_outgate_folds;
-  std::unordered_map<std::uintptr_t, size_t> sdpa_outgate_plans;
-  std::unordered_map<std::uintptr_t, size_t> sdpa_outgate_skip_roles;
+  RoleMap<size_t> sdpa_outgate_plans;
+  RoleMap<size_t> sdpa_outgate_skip_roles;
   std::vector<InklingMgBatchFold> inkling_mg_batch_folds;
-  std::unordered_map<std::uintptr_t, size_t> inkling_mg_batch_roles;
+  RoleMap<size_t> inkling_mg_batch_roles;
   std::vector<SdpaOnlineRopePlan> sdpa_online_rope_plans;
-  std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_skip_roles;
-  std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_su_roles;
-  std::unordered_map<std::uintptr_t, size_t> sdpa_online_rope_roles;
+  RoleMap<size_t> sdpa_online_rope_skip_roles;
+  RoleMap<size_t> sdpa_online_rope_su_roles;
+  RoleMap<size_t> sdpa_online_rope_roles;
   TapeIndex<size_t> dense_gemv_roles;
   std::vector<DenseGemvGroup> dense_gemv_groups;
   TapeIndex<size_t> slice_update_roles;
@@ -1418,7 +1490,67 @@ struct EagerFusionState {
   TapeIndex<size_t> gdn_conv_roles;
   std::vector<GdnEagerConvFold> gdn_conv_folds;
 
+  // Union membership index over every *_roles/*_plans/*_skip_roles key:
+  // set by the RoleMap/TapeIndex track_ hooks wired in prepare(). One
+  // find() here replaces ~45 per-table probes for roleless nodes.
+  TapeIndex<std::uint8_t> role_members;
+
   void prepare(std::size_t tape_size) {
+    if (role_prefilter_on) {
+      role_members.prepare(tape_size);
+      roles.track_ = &role_members;
+      gemv_roles.track_ = &role_members;
+      res_norm_skip_roles.track_ = &role_members;
+      sdpa_transpose_plans.track_ = &role_members;
+      sdpa_transpose_skip_roles.track_ = &role_members;
+      sdpa_outgate_plans.track_ = &role_members;
+      sdpa_outgate_skip_roles.track_ = &role_members;
+      inkling_mg_batch_roles.track_ = &role_members;
+      sdpa_online_rope_skip_roles.track_ = &role_members;
+      sdpa_online_rope_su_roles.track_ = &role_members;
+      sdpa_online_rope_roles.track_ = &role_members;
+      dense_gemv_roles.track_ = &role_members;
+      slice_update_roles.track_ = &role_members;
+      rope_redirect_roles.track_ = &role_members;
+      reshape_redirect_roles.track_ = &role_members;
+      qkvr_redirect_roles.track_ = &role_members;
+      rope_pair_roles.track_ = &role_members;
+      add_norm_roles.track_ = &role_members;
+      norm_norm_roles.track_ = &role_members;
+      rope_norm_skip_roles.track_ = &role_members;
+      rope_norm_roles.track_ = &role_members;
+      prologue_skip_roles.track_ = &role_members;
+      prologue_fold_roles.track_ = &role_members;
+      prologue_norm_skip_roles.track_ = &role_members;
+      gdn_ba_skip_roles.track_ = &role_members;
+      gdn_ba_roles.track_ = &role_members;
+      moe_wsum_skip_roles.track_ = &role_members;
+      moe_wsum_roles.track_ = &role_members;
+      moe_router_skip_roles.track_ = &role_members;
+      moe_router_roles.track_ = &role_members;
+      geglu_skip_roles.track_ = &role_members;
+      geglu_roles.track_ = &role_members;
+      unit_weight_skip_roles.track_ = &role_members;
+      test_skip_roles.track_ = &role_members;
+      gather_swiglu_skip_roles.track_ = &role_members;
+      gather_swiglu_roles.track_ = &role_members;
+      router_bf16w_roles.track_ = &role_members;
+      gather_fp_swiglu_skip_roles.track_ = &role_members;
+      gather_fp_swiglu_roles.track_ = &role_members;
+      gather_fp_combine_skip_roles.track_ = &role_members;
+      gather_fp_combine_roles.track_ = &role_members;
+      moe_combine_convres_skip_roles.track_ = &role_members;
+      moe_combine_convres_roles.track_ = &role_members;
+      norm_apply_producer_roles.track_ = &role_members;
+      norm_apply_consumer_roles.track_ = &role_members;
+      grouped_rms_roles.track_ = &role_members;
+      norm_gated_skip_roles.track_ = &role_members;
+      norm_gated_roles.track_ = &role_members;
+      gather_wsum_roles.track_ = &role_members;
+      gdn_conv_skip_roles.track_ = &role_members;
+      gdn_conv_roles.track_ = &role_members;
+    }
+
     gemv_roles.prepare(tape_size);
     res_norm_skip_roles.prepare(tape_size);
     dense_gemv_roles.prepare(tape_size);
@@ -14049,6 +14181,10 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
   } dispatch_timer(fold_timing);
   if (!eager_state) {
+    return false;
+  }
+  if (role_prefilter_on &&
+      eager_state->role_members.find(node.id()) == nullptr) {
     return false;
   }
   // Replay one fold step whose node the skip path already detached:

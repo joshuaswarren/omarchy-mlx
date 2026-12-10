@@ -58,6 +58,7 @@ class TapeIndex {
 
   bool put_if_absent(std::uintptr_t key, V v) {
     maybe_grow();
+    track(key);
     std::size_t i = hash(key) & mask();
     while (slots_[i].gen == gen_ && slots_[i].key != key) {
       i = (i + 1) & mask();
@@ -85,6 +86,7 @@ class TapeIndex {
       s.key = key;
       s.value = V{};
       ++size_;
+      track(key);
     }
     return s.value;
   }
@@ -101,7 +103,19 @@ class TapeIndex {
     return slots_.size();
   }
 
+  // Optional shadow membership index: when set, every newly inserted key
+  // is also marked in `track_` (a flat TapeIndex<uint8_t> owned by the
+  // caller). Used by EagerFusionState to answer "is this node id in ANY
+  // role map" with one lookup instead of probing each role map.
+  TapeIndex<std::uint8_t>* track_ = nullptr;
+
  private:
+  void track(std::uintptr_t key) {
+    if (track_ != nullptr) {
+      (*track_)[key] = 1;
+    }
+  }
+
   struct Slot {
     std::uintptr_t key = 0;
     GenT gen = 0;
