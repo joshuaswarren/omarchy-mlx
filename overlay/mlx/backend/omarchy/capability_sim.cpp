@@ -375,6 +375,30 @@ const SimulationProfile kProfiles[] = {
         -1,
         0,
     },
+    {
+        // A part with storageBuffer16BitAccess + shaderFloat16 intact but
+        // without shaderInt16: kernels declaring OpCapability Int16 (such as
+        // MatmulVecBatch{1..8}F16) must decline and fall back to MatmulF16.
+        "no-shader-int16",
+        "other",
+        "Generic part without shaderInt16 (storageBuffer16BitAccess kept): "
+        "exercises Int16-gated FP16 routes falling back to MatmulF16",
+        -1,
+        0,
+        kAllSubgroupOps,
+        -1,
+        0,
+        0,
+        0,
+        -1,
+        nullptr,
+        -1,
+        0,
+        -1,
+        -1,
+        -1,
+        0,
+    },
 };
 
 std::string lowered(const char* v) {
@@ -559,6 +583,9 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
   if (profile.storage_16bit >= 0) {
     caps.shader_int16 = profile.storage_16bit != 0;
     caps.storage_buffer_16bit_access = profile.storage_16bit != 0;
+  }
+  if (profile.shader_int16 >= 0) {
+    caps.shader_int16 = profile.shader_int16 != 0;
   }
   caps.simulated = true;
   caps.simulation_profile = profile.name;

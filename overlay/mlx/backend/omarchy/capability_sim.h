@@ -111,6 +111,10 @@ struct SimulationProfile {
   // subgroup decode SDPA (issue omarchy-mlx#985) gates on both. -1 =
   // inherit, 0/1 = set both fields.
   int storage_16bit = -1;
+  // Axis shader_int16: controls shaderInt16 alone without altering
+  // storageBuffer16BitAccess (exercises FP16 devices that lack Int16).
+  // -1 = inherit, 0/1 = set.
+  int shader_int16 = -1;
 };
 
 // The registered profiles, in registry order. docs/new-chip-bringup.md

@@ -1658,6 +1658,67 @@ void dispatch_matmul(
         checked_u32(batch_count, name, out));
     return;
   }
+  const auto select_matmul_vec_f16_batch_kernel = [](uint32_t rows) {
+    switch (rows) {
+      case 1u:
+        return omarchy::ComputeKernel::MatmulVecBatch1F16;
+      case 2u:
+        return omarchy::ComputeKernel::MatmulVecBatch2F16;
+      case 3u:
+        return omarchy::ComputeKernel::MatmulVecBatch3F16;
+      case 4u:
+        return omarchy::ComputeKernel::MatmulVecBatch4F16;
+      case 5u:
+        return omarchy::ComputeKernel::MatmulVecBatch5F16;
+      case 6u:
+        return omarchy::ComputeKernel::MatmulVecBatch6F16;
+      case 7u:
+        return omarchy::ComputeKernel::MatmulVecBatch7F16;
+      default:
+        return omarchy::ComputeKernel::MatmulVecBatch8F16;
+    }
+  };
+  const bool f16_vec_batch_enabled = bf16_vec_batch_enabled && [] {
+    const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_VEC_F16_BATCH");
+    return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+  }();
+  const bool f16_vec_batch = f16_vec_batch_enabled && !sdpa &&
+      causal.second == CausalSkip::None && out.dtype() == float16 &&
+      params.matrix_m >= 1u && params.matrix_m <= 8u &&
+      b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
+      params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
+      params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
+      bf16_vec_aligned &&
+      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      caps.storage_buffer_16bit_access && caps.shader_int16 &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (f16_vec_batch) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        f16_vec_batch,
+        "MatmulVecBatch{1..8}F16",
+        "storage_buffer_16bit_access+shader_int16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+        hw.storage_buffer_16bit_access && hw.shader_int16 &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
+    encoder.dispatch_compute(
+        select_matmul_vec_f16_batch_kernel(params.matrix_m),
+        bindings,
+        params,
+        matrix_group_count(params.matrix_n, 16u),
+        1u,
+        checked_u32(batch_count, name, out));
+    return;
+  }
   const bool bf16_vec = !sdpa && out.dtype() == bfloat16 &&
       params.matrix_m == 1u &&
       b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
