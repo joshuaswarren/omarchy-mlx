@@ -377,10 +377,67 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
     )
 
 
-_BENCH_CHILD = r"""
-import json, os, sys, time
+_BENCH_PREFLIGHT = r"""
+import os, re, sys
 import numpy as np
 import mlx.core as mx
+
+expected_rev = os.environ.get("MLX_EXPECTED_REV", "").strip().lower()[:7]
+scripts_dir = os.environ.get("MLX_SCRIPTS_DIR", "")
+if scripts_dir:
+    sys.path.insert(0, scripts_dir)
+    import mlx_provenance as mp
+    prov = mp.installed_provenance()
+    print("PROVENANCE=" + mp.provenance_line(prov), flush=True)
+    if prov.get("verified") != "match":
+        raise RuntimeError(f"provenance mismatch: {prov}")
+    if expected_rev:
+        dist_ver = str(prov.get("dist_version") or "")
+        m = re.search(r"\+(?:diag\.)?([0-9a-fA-F]{7,})", dist_ver)
+        got = m.group(1).lower()[:7] if m else "<missing>"
+        if got != expected_rev:
+            raise RuntimeError(
+                f"wheel source stamp mismatch: installed={dist_ver!r} (got={got}) != expected={expected_rev}"
+            )
+
+rng = np.random.default_rng(20261210)
+wf = mx.array(rng.normal(0.0, 0.2, (16, 1536, 2304)).astype(np.float32)).astype(mx.bfloat16)
+wq, sc = mx.quantize(wf, group_size=16, bits=4, mode="nvfp4")
+x = mx.array(rng.normal(0.0, 0.5, (5, 1, 1, 2304)).astype(np.float32)).astype(mx.bfloat16)
+lhs = mx.array(np.repeat(np.arange(5, dtype=np.uint32), 6))
+rhs = mx.array((np.arange(30, dtype=np.uint32) % 16))
+mx.eval(wq, sc, x, lhs, rhs)
+print("CASE_BEGIN:preflight", file=sys.stderr, flush=True)
+y = mx.fast.inkling_swiglu_interleaved(
+    mx.gather_qmm(x, wq, sc, lhs_indices=lhs, rhs_indices=rhs, transpose=True, group_size=16, bits=4, mode="nvfp4"),
+    7.0, 7.0,
+)
+mx.eval(y)
+print("CASE_END:preflight", file=sys.stderr, flush=True)
+"""
+
+
+_BENCH_CHILD = r"""
+import json, os, re, sys, time
+import numpy as np
+import mlx.core as mx
+
+expected_rev = os.environ.get("MLX_EXPECTED_REV", "").strip().lower()[:7]
+scripts_dir = os.environ.get("MLX_SCRIPTS_DIR", "")
+if scripts_dir:
+    sys.path.insert(0, scripts_dir)
+    import mlx_provenance as mp
+    prov = mp.installed_provenance()
+    if prov.get("verified") != "match":
+        raise RuntimeError(f"provenance mismatch: {prov}")
+    if expected_rev:
+        dist_ver = str(prov.get("dist_version") or "")
+        m = re.search(r"\+(?:diag\.)?([0-9a-fA-F]{7,})", dist_ver)
+        got = m.group(1).lower()[:7] if m else "<missing>"
+        if got != expected_rev:
+            raise RuntimeError(
+                f"wheel source stamp mismatch: installed={dist_ver!r} (got={got}) != expected={expected_rev}"
+            )
 
 E, TK, D, FFN = 64, 6, 2304, 768
 NL = 4
@@ -441,19 +498,62 @@ print("BENCH:" + json.dumps(res), flush=True)
 """
 
 
-def run_bench() -> None:
+def _bench_env(arm: str, exp_rev: str, trace: bool = False) -> dict[str, str]:
+    env = os.environ.copy()
+    env["MLX_SCRIPTS_DIR"] = str(ROOT / "scripts")
+    if exp_rev:
+        env["MLX_EXPECTED_REV"] = exp_rev
+    # Pin all Group4 routing flags so inherited env vars cannot divert arms.
+    env["MLX_OMARCHY_FUSED_CHAIN"] = "1"
+    env["MLX_OMARCHY_GATHER_QMM_DIRECT"] = "1"
+    env["MLX_OMARCHY_GATHER_QMM_FP4_LUT"] = "1"
+    env["MLX_OMARCHY_GATHER_QMM_FP4_GROUP4"] = "1"
+    env["MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES"] = "8"
+    env["MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2"] = arm
+    if trace:
+        env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+    else:
+        env.pop("MLX_OMARCHY_TRACE_DISPATCH", None)
+    return env
+
+
+def run_bench(expected_rev: str = "") -> None:
     import numpy as np
+
+    ids = _parse_kernel_enum_ids()
+    p1_id = ids["GatherQmmExpertGroup4"]
+    r1_id = ids["GatherQmmNvfp4Group4L8S8BF16"]
+    r2_id = ids["GatherQmmNvfp4Group4L8S8R2BF16"]
+    exp_rev = _resolve_expected_rev(expected_rev, require=True)
+
+    # Preflight outside timed windows: verify wheel provenance + exact R1/R2 dispatch.
+    for arm, want_id in (("0", r1_id), ("1", r2_id)):
+        pf = subprocess.run(
+            [sys.executable, "-c", _BENCH_PREFLIGHT],
+            env=_bench_env(arm, exp_rev, trace=True),
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        if pf.returncode != 0:
+            raise AssertionError(
+                f"bench preflight failed arm={arm} rc={pf.returncode}\nSTDOUT:\n{pf.stdout}\nSTDERR:\n{pf.stderr}"
+            )
+        for line in pf.stdout.splitlines():
+            if line.startswith("PROVENANCE="):
+                print(f"PREFLIGHT_ARM{arm}_{line}", flush=True)
+        got = _parse_case_kernels(pf.stderr).get("preflight", [])
+        assert got == [p1_id, want_id], (
+            f"bench preflight arm={arm}: expected [{p1_id}, {want_id}], got {got}\n{pf.stderr}"
+        )
+    print(f"PREFLIGHT_OK: arm0=[{p1_id}, {r1_id}] arm1=[{p1_id}, {r2_id}]", flush=True)
 
     seq = ["0", "1", "1", "0", "0", "1", "1", "0"]
     on_s: dict[str, list[float]] = {}
     off_s: dict[str, list[float]] = {}
     for arm in seq:
-        env = os.environ.copy()
-        env["MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES"] = "8"
-        env["MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2"] = arm
         proc = subprocess.run(
             [sys.executable, "-c", _BENCH_CHILD],
-            env=env, capture_output=True, text=True, check=True, timeout=240,
+            env=_bench_env(arm, exp_rev, trace=False),
+            capture_output=True, text=True, check=True, timeout=240,
         )
         row = None
         for line in proc.stdout.splitlines():
@@ -464,11 +564,11 @@ def run_bench() -> None:
         bucket = on_s if arm == "1" else off_s
         for k, v in row.items():
             bucket.setdefault(k, []).append(v)
-    print(f"{'Case':<16} {'R1(us)':>9} {'R2(us)':>9} {'Speedup':>9} {'48L_ms':>9}  raw_R1 / raw_R2")
+    print(f"{'Case':<16} {'R1(us)':>9} {'R2(us)':>9} {'Speedup':>9} {'48x_extrap_ms':>14}  raw_R1 / raw_R2")
     for k in on_s:
         om = float(np.median(off_s[k]))
         nm = float(np.median(on_s[k]))
-        print(f"{k:<16} {om:>9.1f} {nm:>9.1f} {om/nm:>8.3f}x {(om-nm)*48/1000:>+8.2f}  {off_s[k]} / {on_s[k]}")
+        print(f"{k:<16} {om:>9.1f} {nm:>9.1f} {om/nm:>8.3f}x {(om-nm)*48/1000:>+13.2f}  {off_s[k]} / {on_s[k]}")
 
 
 def main() -> int:
@@ -478,7 +578,7 @@ def main() -> int:
     parser.add_argument("--bench", action="store_true")
     args, _ = parser.parse_known_args()
     if args.bench:
-        run_bench()
+        run_bench(expected_rev=args.expected_rev)
         return 0
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(
         GatherQmmNvfp4Group4R2ContractTests
@@ -489,7 +589,6 @@ def main() -> int:
     if args.require_runtime:
         run_runtime_checks(require_runtime=True, expected_rev=args.expected_rev)
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
