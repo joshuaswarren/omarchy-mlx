@@ -22,9 +22,11 @@
 // stride in_strides[1]) and binding 3 the rel scale (uint16_t at
 // in_strides[2], head stride in_strides[3]). Each workgroup applies
 // InklingQkvrNorm's rel-head ScaledL2Clip to its row with the same lanes and
-// subgroupAdd (alpha = threshold; flags bit 1 applies tau = beta). The driver
-// compiles (r * s) * factor as (factor * r) * s, so a value at a bf16 rounding
-// boundary can round one ulp away from InklingQkvrNormSg32 -> this kernel.
+// arithmetic (alpha = threshold; flags bit 1 applies tau = beta): lane d < Dr
+// rounds (r[d] * s[d]) * factor to bf16 once and shares it through rel_c, so
+// the mask equals InklingQkvrNormSg32 followed by this kernel bit for bit.
+// Recomputing it inside the per-key loop lets the driver reassociate the
+// product into (factor * r) * s, which rounds a boundary value one ulp up.
 // Preconditions: Dr <= 32 and a 32-lane subgroup.
 
 #version 460
@@ -45,6 +47,9 @@ layout(set = 0, binding = 0, std430) readonly buffer RelBuf { uvec2 values[]; } 
 #endif
 layout(set = 0, binding = 1, std430) readonly buffer ProjBuf { uint16_t values[]; } proj_data;
 layout(set = 0, binding = 2, std430) writeonly buffer MaskBuf { uint16_t values[]; } mask_data;
+#if defined(REL_NORM)
+shared uint rel_c[32];
+#endif
 
 layout(push_constant) uniform Params {
   uint count;        // Hq * L * S
@@ -106,7 +111,7 @@ void main() {
   uint h = hl / L;
   uint l = hl - h * L;
 #if defined(REL_NORM)
-  // Lane d < Dr holds r[d] * scale[d]; every lane reaches the subgroupAdd.
+  // Every lane reaches the subgroupAdd and the barrier.
   uint r_base = params.lhs_offset + l * params.in_strides[0] + h * params.in_strides[1];
   uint c_base = params.in_strides[2] + h * params.in_strides[3];
   uint lane = gl_LocalInvocationID.x;
@@ -115,7 +120,10 @@ void main() {
       : 0.0;
   float tot = subgroupAdd(v * v);
   float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
-  bool has_tau = (params.flags & 2u) != 0u;
+  uint16_t c = bf16_store(v * factor);
+  if ((params.flags & 2u) != 0u) c = bf16_store(bf16_load(c) * params.beta);
+  rel_c[lane] = uint(c);
+  barrier();
 #endif
   if (s >= S) {
     return;
@@ -144,10 +152,7 @@ void main() {
     float acc = 0.0;
 #if defined(REL_NORM)
     for (uint d = 0u; d < Dr; ++d) {
-      float vd = bf16_load(rel_data.values[r_base + d]) * bf16_load(scale_data.values[c_base + d]);
-      uint16_t c = bf16_store(vd * factor);
-      if (has_tau) c = bf16_store(bf16_load(c) * params.beta);
-      acc = fma(bf16_load(c), bf16_load(proj_data.values[p_col + d * R]), acc);
+      acc = fma(bf16_load(uint16_t(rel_c[d])), bf16_load(proj_data.values[p_col + d * R]), acc);
     }
 #else
     uint Dr4 = Dr >> 2u;
