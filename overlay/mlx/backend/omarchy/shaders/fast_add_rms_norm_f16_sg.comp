@@ -72,75 +72,114 @@ layout(push_constant) uniform Params {
   float beta;
 } params;
 
+// Only touched when gl_NumSubgroups != 4 (e.g. 16-lane llvmpipe under
+// LP_NATIVE_VECTOR_WIDTH=1024); 32-lane hardware takes the zero-barrier path.
+shared float s_warp[128];
+
 void main() {
-  const uint lane = gl_SubgroupInvocationID;
-  const uint sg = gl_SubgroupID;
+  const uint tid = gl_LocalInvocationID.x;
+  const bool hw_sg32 = (gl_NumSubgroups == 4u && gl_SubgroupSize == 32u);
+  const uint lane = hw_sg32 ? gl_SubgroupInvocationID : (tid & 31u);
+  const uint sg = hw_sg32 ? gl_SubgroupID : (tid >> 5u);
   const uint row_length = params.reduce_size;
   const float eps = params.alpha;
 
-  for (uint row = gl_WorkGroupID.x * 4u + sg; row < params.output_size;
-       row += gl_NumWorkGroups.x * 4u) {
+  for (uint row_base = gl_WorkGroupID.x * 4u; row_base < params.output_size;
+       row_base += gl_NumWorkGroups.x * 4u) {
+    const uint row = row_base + sg;
+    const bool row_active = row < params.output_size;
     const uint a_base = params.lhs_offset + row * row_length;
     const uint b_base = params.aux_offset + row * row_length;
     const uint sum_base = params.matrix_m + row * row_length;
     const uint norm_base = params.output_offset + row * row_length;
 
-    // Residual add: the elementwise kernel's f32 add rounded once to
-    // f16; the rounded value is what the standalone norm would read.
-    // Per virtual lane vt = lane + 32*k the scalar norm's strided
-    // accumulation, block_values[vt] = sum_j resid[vt + 256*j]^2.
-    float acc[8];
-    for (uint k = 0u; k < 8u; ++k) {
-      float s = 0.0;
-      for (uint index = lane + 32u * k; index < row_length;
-           index += 256u) {
-        float16_t r = float16_t(
-            float(in_a.values[a_base + index]) +
-            float(in_b.values[b_base + index]));
-        out_sum.values[sum_base + index] = r;
-        // f2f32(f2f16(x)) folds to the unrounded x in the backend;
-        // the self-shuffle is opaque to that algebraic fold, so rv
-        // carries the rounded f16 value the standalone norm reads. The
-        // bits must travel as float16_t: a u32-packed self-shuffle is
-        // itself elided as provably-identity (self/xor-0/double-xor
-        // all folded on-device), which brings the fold back.
-        float rv = float(subgroupShuffle(r, lane));
-        s += rv * rv;
+    float s = 0.0;
+    if (row_active) {
+      // Residual add: the elementwise kernel's f32 add rounded once to
+      // f16; the rounded value is what the standalone norm would read.
+      // Per virtual lane vt = lane + 32*k the scalar norm's strided
+      // accumulation, block_values[vt] = sum_j resid[vt + 256*j]^2.
+      float acc[8];
+      for (uint k = 0u; k < 8u; ++k) {
+        float lane_sum = 0.0;
+        for (uint index = lane + 32u * k; index < row_length;
+             index += 256u) {
+          float16_t r = float16_t(
+              float(in_a.values[a_base + index]) +
+              float(in_b.values[b_base + index]));
+          out_sum.values[sum_base + index] = r;
+          // f2f32(f2f16(x)) folds to the unrounded x in the backend;
+          // the self-shuffle is opaque to that algebraic fold, so rv
+          // carries the rounded f16 value the standalone norm reads. The
+          // bits must travel as float16_t: a u32-packed self-shuffle is
+          // itself elided as provably-identity (self/xor-0/double-xor
+          // all folded on-device), which brings the fold back.
+          float rv = float(subgroupShuffle(r, gl_SubgroupInvocationID));
+          lane_sum += rv * rv;
+        }
+        acc[k] = lane_sum;
       }
-      acc[k] = s;
+
+      // Shared-memory tree of the 256-thread kernel, kept lane-local:
+      //   stride 128: block[t] += block[t+128]  -> acc[k] += acc[k+4]
+      //   stride  64: block[t] += block[t+64]   -> acc[k] += acc[k+2]
+      //   stride  32: block[t] += block[t+32]   -> acc[0] += acc[1]
+      acc[0] += acc[4];
+      acc[1] += acc[5];
+      acc[2] += acc[6];
+      acc[3] += acc[7];
+      acc[0] += acc[2];
+      acc[1] += acc[3];
+      s = acc[0] + acc[1];
     }
 
-    // Shared-memory tree of the 256-thread kernel, kept lane-local:
-    //   stride 128: block[t] += block[t+128]  -> acc[k] += acc[k+4]
-    //   stride  64: block[t] += block[t+64]   -> acc[k] += acc[k+2]
-    //   stride  32: block[t] += block[t+32]   -> acc[0] += acc[1]
-    acc[0] += acc[4];
-    acc[1] += acc[5];
-    acc[2] += acc[6];
-    acc[3] += acc[7];
-    acc[0] += acc[2];
-    acc[1] += acc[3];
-    float s = acc[0] + acc[1];
     // Strides 16..1 across the 32 lanes; every lane ends with the total.
-    s += subgroupShuffleXor(s, 16u);
-    s += subgroupShuffleXor(s, 8u);
-    s += subgroupShuffleXor(s, 4u);
-    s += subgroupShuffleXor(s, 2u);
-    s += subgroupShuffleXor(s, 1u);
+    if (hw_sg32) {
+      if (row_active) {
+        s += subgroupShuffleXor(s, 16u);
+        s += subgroupShuffleXor(s, 8u);
+        s += subgroupShuffleXor(s, 4u);
+        s += subgroupShuffleXor(s, 2u);
+        s += subgroupShuffleXor(s, 1u);
+      }
+    } else {
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 16u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 8u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 4u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 2u];
+      barrier();
+      s_warp[tid] = s;
+      barrier();
+      s += s_warp[tid ^ 1u];
+      barrier();
+    }
 
-    const float norm = inversesqrt(s / float(row_length) + eps);
+    if (row_active) {
+      const float norm = inversesqrt(s / float(row_length) + eps);
 
-    for (uint k = 0u; k < 8u; ++k) {
-      for (uint index = lane + 32u * k; index < row_length;
-           index += 256u) {
-        float value = float(subgroupShuffle(
-            out_sum.values[sum_base + index], lane));
-        float weight =
-            (params.lhs_size == 1u)
-                ? float(weight_data.values[params.rhs_offset])
-                : float(weight_data.values[params.rhs_offset + index]);
-        float result = value * norm * weight;
-        out_norm.values[norm_base + index] = float16_t(result);
+      for (uint k = 0u; k < 8u; ++k) {
+        for (uint index = lane + 32u * k; index < row_length;
+             index += 256u) {
+          float value = float(subgroupShuffle(
+              out_sum.values[sum_base + index], gl_SubgroupInvocationID));
+          float weight =
+              (params.lhs_size == 1u)
+                  ? float(weight_data.values[params.rhs_offset])
+                  : float(weight_data.values[params.rhs_offset + index]);
+          float result = value * norm * weight;
+          out_norm.values[norm_base + index] = float16_t(result);
+        }
       }
     }
   }

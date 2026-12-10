@@ -5364,28 +5364,35 @@ TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and r
   array xv = astype(array(xv_float.data(), {1, 128}, float32), bfloat16, stream);
   array wq_proj = transpose(
       astype(
-          random::normal(Shape{H * D * 2, 128}, float32, std::nullopt, stream),
+          random::normal(
+              Shape{H * D * 2, 128}, float32, random::key(0x5da01u), stream),
           bfloat16, stream),
       stream);
   array wk_proj = transpose(
       astype(
-          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          random::normal(
+              Shape{KVH * D, 128}, float32, random::key(0x5da02u), stream),
           bfloat16, stream),
       stream);
   array wv_proj = transpose(
       astype(
-          random::normal(Shape{KVH * D, 128}, float32, std::nullopt, stream),
+          random::normal(
+              Shape{KVH * D, 128}, float32, random::key(0x5da03u), stream),
           bfloat16, stream),
       stream);
   array wq = astype(
-      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16, stream);
+      random::normal(Shape{D}, float32, random::key(0x5da04u), stream),
+      bfloat16, stream);
   array wk = astype(
-      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16, stream);
+      random::normal(Shape{D}, float32, random::key(0x5da05u), stream),
+      bfloat16, stream);
   array keys_init = astype(
-      random::normal(Shape{1, KVH, CAP, D}, float32, std::nullopt, stream),
+      random::normal(
+          Shape{1, KVH, CAP, D}, float32, random::key(0x5da06u), stream),
       bfloat16, stream);
   array values_init = astype(
-      random::normal(Shape{1, KVH, CAP, D}, float32, std::nullopt, stream),
+      random::normal(
+          Shape{1, KVH, CAP, D}, float32, random::key(0x5da07u), stream),
       bfloat16, stream);
   eval({xv, wq_proj, wk_proj, wv_proj, wq, wk, keys_init, values_init});
   sync_stream(stream);
@@ -5479,6 +5486,135 @@ TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and r
   unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
   unsetenv("MLX_OMARCHY_FUSED_TRIO");
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("FastRmsNormSg and FastAddRmsNormSg write all lanes bit-exact under buffer reuse") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  // Seed the 4096-byte allocator reuse cache with NaN/high-magnitude words so
+  // any lane left unwritten by a subgroup-indexed norm kernel surfaces
+  // immediately instead of reading zeroed pages.
+  {
+    std::vector<float> dirty(256, std::numeric_limits<float>::quiet_NaN());
+    std::vector<array> trash;
+    for (int i = 0; i < 8; ++i) {
+      trash.push_back(array(dirty.data(), {256}, float32));
+    }
+    eval(trash);
+    sync_stream(stream);
+  }
+
+  for (Dtype dt : {bfloat16, float16}) {
+    const char* sg_env =
+        dt == bfloat16 ? "MLX_OMARCHY_NORM_BF16_SG" : "MLX_OMARCHY_NORM_F16_SG";
+    const char* v4_env = "MLX_OMARCHY_NORM_BF16_VEC4";
+    for (int rows : {2, 5, 8}) {
+      for (int width : {64, 128, 192, 320, 512}) {
+        array a = astype(
+            random::normal(
+                Shape{rows, width},
+                float32,
+                random::key(static_cast<uint64_t>(rows * 1009 + width)),
+                stream),
+            dt,
+            stream);
+        array w = astype(
+            random::normal(
+                Shape{width},
+                float32,
+                random::key(static_cast<uint64_t>(rows * 3037 + width)),
+                stream),
+            dt,
+            stream);
+        eval({a, w});
+        sync_stream(stream);
+
+        // Standalone RMSNorm: SG kernel vs scalar reference.
+        setenv(v4_env, "0", 1);
+        setenv(sg_env, "0", 1);
+        array ref = fast::rms_norm(a, w, 1e-6f, stream);
+        eval(ref);
+        sync_stream(stream);
+
+        setenv(sg_env, "1", 1);
+        array got = fast::rms_norm(a, w, 1e-6f, stream);
+        eval(got);
+        sync_stream(stream);
+
+        INFO("standalone dt=" << dt << " rows=" << rows << " width=" << width);
+        expect_bit_exact(got, ref, stream);
+      }
+    }
+
+    // Fused residual Add + RMSNorm: exercise default admission (rows >= 4096)
+    // plus an odd-row tail so inactive warps in the final workgroup are
+    // covered for both bf16 and f16 SG kernels.
+    const std::vector<std::pair<int, int>> fused_shapes = (dt == bfloat16)
+        ? std::vector<std::pair<int, int>>{{4096, 128}, {5, 192}}
+        : std::vector<std::pair<int, int>>{{4096, 128}, {4097, 128}};
+    for (auto [rows, width] : fused_shapes) {
+      array a = astype(
+          random::normal(
+              Shape{rows, width},
+              float32,
+              random::key(static_cast<uint64_t>(rows * 1009 + width)),
+              stream),
+          dt,
+          stream);
+      array b = astype(
+          random::normal(
+              Shape{rows, width},
+              float32,
+              random::key(static_cast<uint64_t>(rows * 2027 + width)),
+              stream),
+          dt,
+          stream);
+      array w = astype(
+          random::normal(
+              Shape{width},
+              float32,
+              random::key(static_cast<uint64_t>(rows * 3037 + width)),
+              stream),
+          dt,
+          stream);
+      eval({a, b, w});
+      sync_stream(stream);
+
+      setenv("MLX_OMARCHY_ADD_NORM_FUSE", "0", 1);
+      setenv("MLX_OMARCHY_ADD_NORM_BF16_VEC4", "0", 1);
+      setenv(sg_env, "0", 1);
+      array ref_sum = add(a, b, stream);
+      array ref_norm = fast::rms_norm(ref_sum, w, 1e-6f, stream);
+      eval({ref_sum, ref_norm});
+      sync_stream(stream);
+
+      setenv("MLX_OMARCHY_ADD_NORM_FUSE", "1", 1);
+      if (dt == bfloat16 && rows < 4096) {
+        setenv("MLX_OMARCHY_ADD_NORM_BF16_SG", "1", 1);
+      } else {
+        unsetenv("MLX_OMARCHY_ADD_NORM_BF16_SG");
+      }
+      setenv(sg_env, "1", 1);
+      array got_sum = add(a, b, stream);
+      array got_norm = fast::rms_norm(got_sum, w, 1e-6f, stream);
+      eval({got_sum, got_norm});
+      sync_stream(stream);
+
+      INFO("add+norm dt=" << dt << " rows=" << rows << " width=" << width);
+      expect_bit_exact(got_sum, ref_sum, stream);
+      expect_bit_exact(got_norm, ref_norm, stream);
+    }
+    unsetenv("MLX_OMARCHY_ADD_NORM_BF16_SG");
+    unsetenv("MLX_OMARCHY_ADD_NORM_BF16_VEC4");
+    unsetenv(sg_env);
+  }
+  unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
+  unsetenv("MLX_OMARCHY_NORM_BF16_VEC4");
 }
 
 TEST_CASE("prologue fold accepts uint32 token ids bit-exact and collapses 4 dispatches to 1") {
