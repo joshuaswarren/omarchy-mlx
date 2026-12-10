@@ -21,8 +21,8 @@ per decode token, and every output keeps its bits.
 | main | 07508f38 | `mlx_omarchy-0.32.4.dev202612100034+07508f3` (`fc7e925f18d86536`) |
 | fold | f097d970 (07508f38 + the fold) | `mlx_omarchy-0.32.4.dev202612100102+f097d97` (`8900626799d79ff7`) |
 
-The PR head (a7f3e145, on main 5559890a) adds and removes the same library lines as f097d970 adds to 07508f38. It
-also adds the fused-parity table entry and makes the fold test force each conv-res route.
+The PR head adds and removes the same library lines as f097d970 adds to 07508f38. It also adds the fused-parity table
+entry and makes the fold test force each conv-res route.
 
 `cb-build.sh` built the main wheel, `cb2-build.sh` the fold wheel and `omarchy_fused_chain_tests` at f097d970.
 
@@ -40,6 +40,24 @@ also adds the fused-parity table entry and makes the fold test force each conv-r
   for main counts 1142.0 dispatches and 1.00 submissions per decode token (`cb3-trace-m.log`); the fold's trace
   process stopped at model load with `VK_ERROR_OUT_OF_DEVICE_MEMORY` while another process held 40 GB of the
   host's memory (`cb3-trace-h.log`).
+
+## Timing (`fold3-perf.sh`, `f3d.log`, `f3e.log`)
+
+Two rows, one decode process per build in each row position: `m,c,n,n,c,m` (`f3d-i-*.log`) and `n,c,m,m,c,n`
+(`f3e-i-*.log`), where m is main, c is the fold and n is 0a48ad39, the conv-norm NormApply fold on top of this one.
+Each process decodes three prompts, 8 warm-up tokens and then 3 rounds of 64 tokens per prompt, after a wait of up to
+240 s for the SoC die to cool to 80 C. Medians of the 4 processes per build, in ms per token (range in brackets):
+
+| Prompt | main | fold | fold / main |
+|---|---|---|---|
+| chat | 19.490 (19.357-19.674) | 19.306 (19.268-19.396) | 0.9905 |
+| code | 19.422 (19.331-19.506) | 19.350 (19.294-19.384) | 0.9963 |
+| eng | 19.490 (19.336-19.698) | 19.328 (19.286-19.390) | 0.9917 |
+
+The 4 adjacent main and fold process pairs give 12 per-prompt comparisons. The fold ran faster in 11 of them, with
+ratios 0.9821 to 0.9979; in the twelfth (`f3d` positions 5 and 6, code) it ran at 1.0002. Each prompt produced one
+token digest across all 12 processes, and the Vulkan device reopened after each row. During `f3d` a llama-server
+process held a file descriptor on an Intel GPU in the same host.
 
 ## First run (`cb-test.sh`, `cb-test.log`)
 
