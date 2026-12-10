@@ -4754,6 +4754,11 @@ void dispatch_fp_dequantize(
   params.operation = static_cast<uint32_t>(bits);
   params.reduce_size = static_cast<uint32_t>(group_size);
   params.lhs_offset = checked_item_offset(w, w.size(), tag, out);
+  if (!omarchy::compute_index_span_fits(
+          static_cast<uint64_t>(params.lhs_offset) * 4u,
+          static_cast<uint64_t>(w.size()) * 4u)) {
+    omarchy::unsupported(tag + " index span", out);
+  }
   params.aux_offset =
       checked_item_offset(scales_d, scales_d.size(), tag, out);
   params.rhs_size =
@@ -4826,6 +4831,12 @@ void dispatch_affine_dequantize(
   params.reduce_size = static_cast<uint32_t>(group_size);
   params.output_size = checked_u32(out.size(), tag, out);
   params.lhs_offset = checked_item_offset(w, w.size(), tag, out);
+  if (byte_bits &&
+      !omarchy::compute_index_span_fits(
+          static_cast<uint64_t>(params.lhs_offset) * 4u,
+          static_cast<uint64_t>(w.size()) * 4u)) {
+    omarchy::unsupported(tag + " index span", out);
+  }
   params.rhs_offset = checked_item_offset(scales, scales.size(), tag, out);
   params.aux_size = checked_u32(biases.size(), tag, out);
   params.aux_offset = checked_item_offset(biases, biases.size(), tag, out);

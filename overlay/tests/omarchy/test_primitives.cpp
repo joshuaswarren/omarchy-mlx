@@ -9497,3 +9497,155 @@ TEST_CASE("omarchy wide sort/argsort/partition handles narrow integer dtypes") {
   unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
 }
 
+TEST_CASE("dequantize byte-packed affine and FP modes honor non-zero weight offsets") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  Stream gpu = gpu_stream();
+  Stream cpu = default_stream(Device::cpu);
+
+  auto check_match = [&](const array& got,
+                         const array& ref,
+                         float tol,
+                         const std::string& label) {
+    array gf = astype(got, float32, gpu);
+    array cf = astype(ref, float32, cpu);
+    gf.eval();
+    cf.eval();
+    omarchy::get_command_encoder(gpu).synchronize();
+    REQUIRE_EQ(gf.size(), cf.size());
+    const float* gp = gf.data<float>();
+    const float* cp = cf.data<float>();
+    for (size_t i = 0; i < gf.size(); ++i) {
+      CHECK_MESSAGE(
+          std::fabs(gp[i] - cp[i]) <= tol,
+          label << " idx=" << i << " got=" << gp[i] << " want=" << cp[i]);
+    }
+  };
+
+  std::vector<Dtype> dtypes = {float32};
+  if (caps.storage_buffer_16bit_access) {
+    dtypes.push_back(float16);
+    dtypes.push_back(bfloat16);
+  }
+
+  // 1. Byte-packed affine dequantize (bits = 3, 5, 6) on sliced weights
+  //    (non-zero uint32 word offset).
+  for (int bits : {3, 5, 6}) {
+    for (int gs : {32, 64, 128}) {
+      for (Dtype dt : dtypes) {
+        std::mt19937 gen(1000 + bits * 17 + gs);
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        const int rows = 6;
+        const int cols = 128;
+        std::vector<float> vals(static_cast<size_t>(rows * cols));
+        for (float& v : vals) {
+          v = dist(gen);
+        }
+        array w_src = astype(array(vals.data(), Shape{rows, cols}, float32), dt, cpu);
+        auto q = quantize(w_src, gs, bits, "affine", std::nullopt, cpu);
+        eval(q);
+        // Slice rows [1, 5) so wq has a non-zero uint32 word offset.
+        array wq_s = slice(q[0], {1, 0}, {5, q[0].shape(1)}, cpu);
+        array sc_s = slice(q[1], {1, 0}, {5, q[1].shape(1)}, cpu);
+        array bi_s = slice(q[2], {1, 0}, {5, q[2].shape(1)}, cpu);
+        eval({wq_s, sc_s, bi_s});
+        REQUIRE(wq_s.offset() > 0);
+
+        array ref = dequantize(
+            wq_s, sc_s, bi_s, gs, bits, "affine", std::nullopt, std::nullopt, cpu);
+        array got = dequantize(
+            wq_s, sc_s, bi_s, gs, bits, "affine", std::nullopt, std::nullopt, gpu);
+        check_match(
+            got,
+            ref,
+            dt == float32 ? 1e-5f : 1e-2f,
+            "affine bits=" + std::to_string(bits) + " gs=" + std::to_string(gs));
+      }
+    }
+  }
+
+  // 2. Non-transposed bfloat16 quantized_matmul with byte-packed bits=3,5,6
+  //    routes through dispatch_affine_dequantize.
+  if (caps.storage_buffer_16bit_access) {
+    for (int bits : {3, 5, 6}) {
+      std::mt19937 gen(2000 + bits);
+      std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+      const int K_full = 68;
+      const int K = 64;
+      const int N = 128;
+      const int M = 4;
+      std::vector<float> w_vals(static_cast<size_t>(K_full * N));
+      std::vector<float> x_vals(static_cast<size_t>(M * K));
+      for (float& v : w_vals) v = dist(gen);
+      for (float& v : x_vals) v = dist(gen);
+      array w_src = astype(array(w_vals.data(), Shape{K_full, N}, float32), bfloat16, cpu);
+      array x_bf = astype(array(x_vals.data(), Shape{M, K}, float32), bfloat16, cpu);
+      auto q = quantize(w_src, 64, bits, "affine", std::nullopt, cpu);
+      eval(q);
+      array wq_s = slice(q[0], {4, 0}, {K_full, q[0].shape(1)}, cpu);
+      array sc_s = slice(q[1], {4, 0}, {K_full, q[1].shape(1)}, cpu);
+      array bi_s = slice(q[2], {4, 0}, {K_full, q[2].shape(1)}, cpu);
+      eval({wq_s, sc_s, bi_s, x_bf});
+      REQUIRE(wq_s.offset() > 0);
+
+      array ref = quantized_matmul(
+          x_bf, wq_s, sc_s, bi_s, false, 64, bits, "affine", cpu);
+      array got = quantized_matmul(
+          x_bf, wq_s, sc_s, bi_s, false, 64, bits, "affine", gpu);
+      check_match(
+          got, ref, 0.25f, "qmm bf16 transpose=false bits=" + std::to_string(bits));
+    }
+  }
+
+  // 3. FP modes (mxfp4, nvfp4, mxfp8) on sliced weights (non-zero word offset).
+  struct FpCase {
+    const char* mode;
+    int gs;
+    int bits;
+    bool with_global_scale;
+  };
+  const std::vector<FpCase> fp_cases = {
+      {"mxfp4", 32, 4, false},
+      {"nvfp4", 16, 4, false},
+      {"nvfp4", 16, 4, true},
+      {"mxfp8", 32, 8, false},
+  };
+  for (const auto& c : fp_cases) {
+    for (Dtype dt : dtypes) {
+      std::mt19937 gen(3000 + c.bits * 13 + c.gs);
+      std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+      const int rows = 6;
+      const int cols = 64;
+      std::vector<float> vals(static_cast<size_t>(rows * cols));
+      for (float& v : vals) {
+        v = dist(gen);
+      }
+      array w_src = astype(array(vals.data(), Shape{rows, cols}, float32), dt, cpu);
+      std::optional<array> gscale = std::nullopt;
+      if (c.with_global_scale) {
+        float gs_val = 1.5f;
+        gscale = array(&gs_val, Shape{1}, float32);
+      }
+      auto q = quantize(w_src, c.gs, c.bits, c.mode, gscale, cpu);
+      eval(q);
+      array wq_s = slice(q[0], {1, 0}, {5, q[0].shape(1)}, cpu);
+      array sc_s = slice(q[1], {1, 0}, {5, q[1].shape(1)}, cpu);
+      eval({wq_s, sc_s});
+      REQUIRE(wq_s.offset() > 0);
+
+      array ref = dequantize(
+          wq_s, sc_s, std::nullopt, c.gs, c.bits, c.mode, gscale, dt, cpu);
+      array got = dequantize(
+          wq_s, sc_s, std::nullopt, c.gs, c.bits, c.mode, gscale, dt, gpu);
+      check_match(
+          got,
+          ref,
+          dt == float32 ? 1e-5f : 1e-2f,
+          std::string("fp mode=") + c.mode +
+              (c.with_global_scale ? "+gscale" : ""));
+    }
+  }
+}
+
