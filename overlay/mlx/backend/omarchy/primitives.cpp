@@ -26291,6 +26291,126 @@ bool GreedyQuantizedArgmax::use_fallback(Stream s) {
   return s.device == Device::cpu;
 }
 
+// The vec kernel and workgroup count the composed QuantizedMatmul picks for
+// a one-row 4-bit/group-64 head of n rows: geometry.word (the wide build above
+// word_n_max) on subgroup parts, then the lm_head R2S16 midsb and R2S32 picks
+// when wanted and admitted; the plain word column without subgroups. A greedy
+// head that dispatches it gets the composed head's logits row bit for bit.
+static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
+    omarchy::CommandEncoder& encoder,
+    bool subgroup_ready,
+    uint32_t n,
+    uint32_t k,
+    uint32_t rhs_offset,
+    size_t x_size) {
+  omarchy::ComputeKernel gemv_kernel = omarchy::ComputeKernel::QmmVecQ4WordBF16;
+  uint32_t gemv_groups = (n + 7u) / 8u;
+  if (!subgroup_ready) {
+    return {gemv_kernel, gemv_groups};
+  }
+  const auto& geometry = qmm_geometry();
+  // Same fallback the QMM applies: the w2 word builds need an even
+  // rhs_offset (params.shape[1] is 0 for 2D w).
+  if (geometry.word_w2 && (rhs_offset % 2u != 0u)) {
+    return {omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16, gemv_groups};
+  }
+  if (geometry.word_n_max != 0u && n > geometry.word_n_max &&
+      geometry.word_wide != omarchy::ComputeKernel::Count) {
+    gemv_kernel = geometry.word_wide;
+    gemv_groups = (n + geometry.wide_columns - 1u) / geometry.wide_columns;
+  } else {
+    gemv_kernel = geometry.word;
+    gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
+  }
+  const auto& caps = encoder.device().capabilities();
+  // qmm_lm_r2s32_default lists G13C since BEY-05 (plain R2S32W2 won the
+  // matched jw16 ABBA on G13C's greedy decode), so G13C takes it whenever
+  // the 1024-lane workgroup is admitted; the 512-thread (32 cols/WG)
+  // R2S16W2FastMidsbB1 build stays the G13C/G13D default fallback when R2S32
+  // is not wanted or not admitted — including an explicit
+  // MLX_OMARCHY_LM_R2S32=0. MLX_OMARCHY_LM_R2S16=0/1 and
+  // MLX_OMARCHY_LM_R2S32=0/1 override. The non-greedy lm_head in
+  // QuantizedMatmul makes the same picks.
+  const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
+  const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
+  const bool lm_r2s32_want =
+      omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env);
+  // R2S32W2's 1024-lane workgroup is over the 512-lane bound the 32-pin
+  // admission was derived at: native-32 only, checked on hardware truth so a
+  // simulated subgroup_size cannot arm it.
+  const bool lm_r2s32_admitted = n >= 65536u && (rhs_offset % 2u == 0u) &&
+      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      omarchy::qmm_lm_wg_fits(
+          1024u, caps.max_compute_work_group_invocations,
+          caps.max_compute_work_group_size[0]);
+  const bool lm_r2s16_want = omarchy::qmm_lm_r2s16_midsb_want(
+      caps.device_name, lm_r2s16_env, lm_r2s32_env, lm_r2s32_admitted);
+  if (lm_r2s16_want && n >= 65536u && (rhs_offset % 2u == 0u) &&
+      (k % 512u == 0u) && (n % 8u == 0u) && x_size == static_cast<size_t>(k) &&
+      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      omarchy::qmm_lm_wg_fits(
+          512u, caps.max_compute_work_group_invocations,
+          caps.max_compute_work_group_size[0])) {
+    gemv_kernel =
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
+    gemv_groups = (n + 31u) / 32u;
+  }
+  if (lm_r2s32_want && !lm_r2s16_want && lm_r2s32_admitted) {
+    const bool lm_fo = (k % 512u == 0u) && (n % 8u == 0u) &&
+        omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
+    const char* lmb1_env = omarchy::env_str("MLX_OMARCHY_LM_B1");
+    const bool lmb1_allow = (lmb1_env == nullptr || lmb1_env[0] == '\0' ||
+                             std::strcmp(lmb1_env, "0") != 0);
+    if (lm_fo && lmb1_allow) {
+      gemv_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastB1;
+    } else {
+      gemv_kernel = lm_fo
+          ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2Fast
+          : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2;
+    }
+    gemv_groups = (n + 63u) / 64u;
+  }
+  return {gemv_kernel, gemv_groups};
+}
+
+// One row of a 4-bit/group-64 head into the bf16 logits scratch with the
+// kernel and workgroup count lm_head_gemv_pick names; offsets are element
+// offsets of x and word/element offsets of w, scales and biases.
+static void dispatch_lm_head_gemv(
+    omarchy::CommandEncoder& encoder,
+    std::pair<omarchy::ComputeKernel, uint32_t> gemv,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    const array& logits,
+    uint32_t n,
+    uint32_t k,
+    uint32_t lhs_offset,
+    uint32_t rhs_offset,
+    uint32_t aux_offset,
+    uint32_t aux_size) {
+  omarchy::ComputeParams gemv_params;
+  gemv_params.count = n;
+  gemv_params.operation = 4u;    // bits: the vec kernels read it there
+  gemv_params.reduce_size = 64u; // group size
+  gemv_params.output_size = n;
+  gemv_params.lhs_offset = lhs_offset;
+  gemv_params.rhs_offset = rhs_offset;
+  gemv_params.aux_offset = aux_offset;
+  gemv_params.aux_size = aux_size;
+  gemv_params.matrix_m = 1u;
+  gemv_params.matrix_n = n;
+  gemv_params.matrix_k = k;
+  gemv_params.shape[0] = 1u;
+  // 2D operands broadcast across the batch: shape[1]/shape[2] stay 0;
+  // flags bit 0 stays clear for the transposed weight.
+  std::array<omarchy::ComputeBinding, 5> gemv_bindings{
+      binding(x), binding(w), binding(scales), binding(biases), binding(logits)};
+  encoder.dispatch_compute(
+      gemv.first, gemv_bindings, gemv_params, gemv.second, 1u, 1u);
+}
+
 // Greedy-argmax head, shaders/qmm_vec.comp QMM_VEC_GREEDY stages 0-7.
 // Its exact stage IS the QmmVecQ4WordSubgroupBF16 column, so the route
 // holds only where QuantizedMatmul::eval_gpu picks that kernel for the
@@ -26427,112 +26547,16 @@ void GreedyQuantizedArgmax::eval_gpu(
     encoder.fill_buffer(
         binding(gstate).buffer, 0u, gstate.nbytes(), 0);
     // The logits GEMV dispatches the same vec kernel the composed
-    // QuantizedMatmul picks for this contract — geometry.word on
-    // subgroup parts, the plain word column elsewhere — so the logits
-    // row is bit- and speed-identical; only the binding's output moves
-    // to the scratch.
-    omarchy::ComputeKernel gemv_kernel =
-        omarchy::ComputeKernel::QmmVecQ4WordBF16;
-    uint32_t gemv_groups = (n + 7u) / 8u;
-    if (subgroup_ready) {
-      const auto& geometry = qmm_geometry();
-      // Same fallback the QMM applies: the w2 word builds need an
-      // even rhs_offset (params.shape[1] is 0 for 2D w).
-      if (!geometry.word_w2 || (params.rhs_offset % 2u == 0u)) {
-        if (geometry.word_n_max != 0u && n > geometry.word_n_max &&
-            geometry.word_wide != omarchy::ComputeKernel::Count) {
-          gemv_kernel = geometry.word_wide;
-          gemv_groups = (n + geometry.wide_columns - 1u) / geometry.wide_columns;
-        } else {
-          gemv_kernel = geometry.word;
-          gemv_groups = (n + geometry.columns - 1u) / geometry.columns;
-        }
-        const auto& caps = encoder.device().capabilities();
-        // qmm_lm_r2s32_default lists G13C since BEY-05 (plain R2S32W2 won the
-        // matched jw16 ABBA on G13C's greedy decode), so G13C takes it
-        // whenever the 1024-lane workgroup is admitted; the 512-thread
-        // (32 cols/WG) R2S16W2FastMidsbB1 build stays the G13C/G13D default
-        // fallback when R2S32 is not wanted or not admitted — including an
-        // explicit MLX_OMARCHY_LM_R2S32=0. MLX_OMARCHY_LM_R2S16=0/1 and
-        // MLX_OMARCHY_LM_R2S32=0/1 override. The non-greedy lm_head in
-        // QuantizedMatmul makes the same picks.
-        const char* lm_r2s16_env = omarchy::env_str("MLX_OMARCHY_LM_R2S16");
-        const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
-        const bool lm_r2s32_want =
-            omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env);
-        // R2S32W2's 1024-lane workgroup is over the 512-lane bound the
-        // 32-pin admission was derived at: native-32 only, checked on
-        // hardware truth so a simulated subgroup_size cannot arm it.
-        const bool lm_r2s32_admitted =
-            n >= 65536u && (params.rhs_offset % 2u == 0u) &&
-            encoder.device().hardware_capabilities().subgroup_size == 32u &&
-            omarchy::qmm_lm_wg_fits(
-                1024u, caps.max_compute_work_group_invocations,
-                caps.max_compute_work_group_size[0]);
-        const bool lm_r2s16_want = omarchy::qmm_lm_r2s16_midsb_want(
-            caps.device_name, lm_r2s16_env, lm_r2s32_env,
-            lm_r2s32_admitted);
-        if (lm_r2s16_want && n >= 65536u && (params.rhs_offset % 2u == 0u) &&
-            (params.matrix_k % 512u == 0u) && (n % 8u == 0u) &&
-            x.size() == static_cast<size_t>(params.matrix_k) &&
-            encoder.device().hardware_capabilities().subgroup_size == 32u &&
-            omarchy::qmm_lm_wg_fits(
-                512u, caps.max_compute_work_group_invocations,
-                caps.max_compute_work_group_size[0])) {
-          gemv_kernel =
-              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
-          gemv_groups = (n + 31u) / 32u;
-        }
-        if (lm_r2s32_want && !lm_r2s16_want && lm_r2s32_admitted) {
-          const bool lm_fo = (static_cast<uint32_t>(x.shape(-1)) % 512u == 0u) &&
-              (n % 8u == 0u) &&
-              omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
-          const char* lmb1_env = omarchy::env_str("MLX_OMARCHY_LM_B1");
-          const bool lmb1_allow =
-              (lmb1_env == nullptr || lmb1_env[0] == '\0' ||
-               std::strcmp(lmb1_env, "0") != 0);
-          if (lm_fo && lmb1_allow) {
-            gemv_kernel = omarchy::ComputeKernel::
-                QmmVecQ4WordSubgroupBF16R2S32W2FastB1;
-          } else {
-            gemv_kernel = lm_fo
-                ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2Fast
-                : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2;
-          }
-          gemv_groups = (n + 63u) / 64u;
-        }
-      } else {
-        gemv_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16;
-      }
-    }
-    omarchy::ComputeParams gemv_params;
-    gemv_params.count = n;
-    gemv_params.operation = 4u;    // bits: the vec kernels read it there
-    gemv_params.reduce_size = 64u; // group size
-    gemv_params.output_size = n;
-    gemv_params.lhs_offset = params.lhs_offset;
-    gemv_params.rhs_offset = params.rhs_offset;
-    gemv_params.aux_offset = params.aux_offset;
-    gemv_params.aux_size = params.aux_size;
-    gemv_params.matrix_m = 1u;
-    gemv_params.matrix_n = n;
-    gemv_params.matrix_k = params.matrix_k;
-    gemv_params.shape[0] = 1u;
-    // 2D operands broadcast across the batch: shape[1]/shape[2] stay 0;
-    // flags bit 0 stays clear for the transposed weight.
-    std::array<omarchy::ComputeBinding, 5> gemv_bindings{
-        binding(x_d),
-        binding(w_d),
-        binding(scales_d),
-        binding(biases_d),
-        binding(logits)};
-    encoder.dispatch_compute(
-        gemv_kernel,
-        gemv_bindings,
-        gemv_params,
-        gemv_groups,
-        1u,
-        1u);
+    // QuantizedMatmul picks for this contract, so the logits row is bit- and
+    // speed-identical; only the binding's output moves to the scratch.
+    dispatch_lm_head_gemv(
+        encoder,
+        lm_head_gemv_pick(
+            encoder, subgroup_ready, n, params.matrix_k, params.rhs_offset,
+            x_d.size()),
+        x_d, w_d, scales_d, biases_d, logits, n,
+        params.matrix_k, params.lhs_offset, params.rhs_offset,
+        params.aux_offset, params.aux_size);
     params.operation = 1u;
     encoder.dispatch_compute(
         omarchy::ComputeKernel::QmmVecGreedyWordBF16,
@@ -37335,6 +37359,87 @@ void QmmQ4Top1::eval_gpu(
       : n;
   const uint32_t batch =
       checked_u32(xv.size() / static_cast<size_t>(k), tag, token);
+  auto make_scratch = [&](Dtype dt, size_t elems) {
+    array a(Shape{static_cast<int>(elems)}, dt, nullptr, {});
+    array::Flags f;
+    f.contiguous = true;
+    f.row_contiguous = true;
+    f.col_contiguous = true;
+    a.set_data(allocate_omarchy(a.nbytes()), a.size(), Strides{1}, f, 0);
+    encoder.add_temporary(a);
+    return a;
+  };
+  auto merge = [&](const array& part_vals, const array& part_idxs,
+                   uint32_t groups) {
+    omarchy::ComputeParams p2;
+    p2.count = batch;
+    p2.reduce_size = groups;
+    p2.output_offset = checked_item_offset(token, token.size(), tag, token);
+    std::array<omarchy::ComputeBinding, 3> p2_bindings{
+        binding(part_vals), binding(part_idxs), binding(token)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::QmmVecQ4Top1Merge,
+        p2_bindings,
+        p2,
+        batch,
+        1u,
+        1u);
+  };
+
+  // One decode row on the parts of qmm_q4_top1_gemv_want: the head GEMV the
+  // composed QuantizedMatmul picks writes the bf16 logits row, and
+  // QmmVecQ4Top1LogitsBF16 takes pass 1's softcap, live-row cut and tie rules
+  // over that row, so the token is the same. A head or top-1 grid past the X
+  // limit keeps the fused route below.
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (batch == 1u && subgroup_ready &&
+      omarchy::qmm_q4_top1_gemv_want(
+          caps.device_name, omarchy::env_str("MLX_OMARCHY_Q4_TOP1_GEMV"))) {
+    const uint32_t rhs_offset = checked_item_offset(wv, wv.size(), tag, token);
+    const auto gemv =
+        lm_head_gemv_pick(encoder, true, n, k, rhs_offset, xv.size());
+    if (omarchy::qmm_q4_top1_gemv_grid_fits(gemv.second, active_n)) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "QmmVec*Subgroup*",
+          "subgroup_size==32||32-wide||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+          (hw.subgroup_size == 32u || hw.subgroup_size_32_wide_admitted ||
+           hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                  0u);
+      const uint32_t groups = omarchy::qmm_q4_top1_logits_groups(active_n);
+      array logits = make_scratch(bfloat16, n);
+      array part_vals = make_scratch(float32, groups);
+      array part_idxs = make_scratch(uint32, groups);
+      dispatch_lm_head_gemv(
+          encoder, gemv, xv, wv, scv, biv, logits, n, k,
+          checked_item_offset(xv, xv.size(), tag, token), rhs_offset,
+          checked_item_offset(scv, scv.size(), tag, token),
+          checked_item_offset(biv, biv.size(), tag, token));
+      omarchy::ComputeParams p1;
+      p1.count = 1u;
+      p1.matrix_n = active_n;
+      p1.reduce_size = omarchy::kQmmQ4Top1LogitsRows;
+      p1.output_offset = groups;
+      p1.alpha = softcap_ > 0.0f ? softcap_ : 0.0f;
+      std::array<omarchy::ComputeBinding, 3> p1_bindings{
+          binding(logits), binding(part_vals), binding(part_idxs)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::QmmVecQ4Top1LogitsBF16,
+          p1_bindings,
+          p1,
+          groups,
+          1u,
+          1u);
+      merge(part_vals, part_idxs, groups);
+      return;
+    }
+  }
 
   const char* s8_env = omarchy::env_str("MLX_OMARCHY_Q4_TOP1_S8");
   const bool force_s8 = s8_env != nullptr && s8_env[0] == '1';
@@ -37382,16 +37487,6 @@ void QmmQ4Top1::eval_gpu(
     omarchy::unsupported(tag + " dispatch grid exceeds Vulkan limits", token);
   }
 
-  auto make_scratch = [&](Dtype dt, size_t elems) {
-    array a(Shape{static_cast<int>(elems)}, dt, nullptr, {});
-    array::Flags f;
-    f.contiguous = true;
-    f.row_contiguous = true;
-    f.col_contiguous = true;
-    a.set_data(allocate_omarchy(a.nbytes()), a.size(), Strides{1}, f, 0);
-    encoder.add_temporary(a);
-    return a;
-  };
   const size_t part_elems =
       static_cast<size_t>(batch) * static_cast<size_t>(num_groups);
   array part_vals = make_scratch(float32, part_elems);
@@ -37425,19 +37520,7 @@ void QmmQ4Top1::eval_gpu(
       batch,
       1u);
 
-  omarchy::ComputeParams p2;
-  p2.count = batch;
-  p2.reduce_size = num_groups;
-  p2.output_offset = checked_item_offset(token, token.size(), tag, token);
-  std::array<omarchy::ComputeBinding, 3> p2_bindings{
-      binding(part_vals), binding(part_idxs), binding(token)};
-  encoder.dispatch_compute(
-      omarchy::ComputeKernel::QmmVecQ4Top1Merge,
-      p2_bindings,
-      p2,
-      batch,
-      1u,
-      1u);
+  merge(part_vals, part_idxs, num_groups);
 }
 
 

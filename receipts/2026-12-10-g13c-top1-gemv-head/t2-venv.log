@@ -1,0 +1,9 @@
+2f4c33445ce6e3b63c0e2f6e0d364272a37697b94f81d465372159f2b13c3154  <work>/rbw/mlx_omarchy-0.32.4.dev202612100825+9387401-cp314-cp314-linux_aarch64.whl
+eb5cef06d68d0b5f7eb51e16bc9a1d080ca790e2be64fe62c5bad101e18cad43  <work>/rbw/mlx-0.32.4.dev202612100825+9387401-py3-none-any.whl
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-t2xm/lib/python3.14/site-packages/mlx_lm/server.py
+3e58a17a294a20dc218a1a625399521f721b27171d5c85dfa2925c811181577e  <work>/rbw/mlx_omarchy-0.32.4.dev202612100834+f320815-cp314-cp314-linux_aarch64.whl
+be76026e7e1f12fd8a45cdfdb2358c2d66f897b0b8b3f49604076cfb69bb98bd  <work>/rbw/mlx-0.32.4.dev202612100834+f320815-py3-none-any.whl
+
+ERROR: Wheel 'mlx-omarchy' located at <work>/rbw/mlx_omarchy-0.32.4.dev202612100834+f320815-cp314-cp314-linux_aarch64.whl is invalid.

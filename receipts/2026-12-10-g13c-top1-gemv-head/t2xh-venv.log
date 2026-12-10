@@ -1,0 +1,6 @@
+04b06c117da24688a7d7dc82e6f698f507c2c391a52bd563e9045a67b9b27eeb  <work>/rbw/mlx_omarchy-0.32.4.dev202612100834+f320815-cp314-cp314-linux_aarch64.whl
+be76026e7e1f12fd8a45cdfdb2358c2d66f897b0b8b3f49604076cfb69bb98bd  <work>/rbw/mlx-0.32.4.dev202612100834+f320815-py3-none-any.whl
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-t2xh2/lib/python3.14/site-packages/mlx_lm/server.py
+== venv done

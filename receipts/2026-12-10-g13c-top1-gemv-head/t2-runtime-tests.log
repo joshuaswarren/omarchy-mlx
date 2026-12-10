@@ -1,0 +1,20 @@
+test_shaders_and_wiring_present (__main__.Wave8DQmmQ4Top1ContractTests.test_shaders_and_wiring_present) ... ok
+test_untied_inkling_greedy_head_routing (__main__.Wave8DQmmQ4Top1ContractTests.test_untied_inkling_greedy_head_routing) ... ok
+test_wiring_script_passes (__main__.Wave8DQmmQ4Top1ContractTests.test_wiring_script_passes) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.157s
+
+OK
+provenance: mlx-omarchy 0.32.4.dev202612100834+f320815 mx=0.32.4.dev202612100834+f320815 verified=match harness=f320815 core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:51cabd60a73ec405
+PASS default: 7/7 shapes + tie/cut/saturation bit-exact
+PASS GEMV-forced: 7/7 shapes + tie/cut/saturation bit-exact
+PASS S16-forced: 7/7 shapes + tie/cut/saturation bit-exact
+PASS S8-forced: 7/7 shapes + tie/cut/saturation bit-exact
+PASS fallback: 7/7 shapes + tie/cut/saturation bit-exact
+PASS default 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS GEMV-forced 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS S16-forced 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS S8-forced 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS fallback 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS float64 NumPy reference token match (tok=209)

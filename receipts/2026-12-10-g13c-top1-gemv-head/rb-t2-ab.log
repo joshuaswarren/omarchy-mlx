@@ -1,0 +1,16 @@
+host <build host> kernel 7.3.0-6-1-ARCH disk avail 26 GiB jobs 2
+gcc 16.1.1+r12+g301eb08fa2c5-1
+cmake 4.5.1-1
+shaderc 2026.4-1
+glslang 1:1.4.363.0-1
+ninja 1.13.2-3
+python 3.14.10-1
+source head 9387401b30e4613a8c3638cab1a4edfd36bde09d omarchy: fix DynamicSliceUpdate empty-output null buffer, strided/broadcast start_indices OOB, coherence guard, and integer index dtypes (#2071) at 08:25:35
+built 9387401 at 08:34:01
+source head f32081556e5fb9e5d869b3ecfb860e88f1d2d9a5 omarchy: G13C greedy top-1 head takes the composed head GEMV and a top-1 pass over its logits at 08:34:04
+built f320815 at 08:42:31
+eb5cef06d68d0b5f7eb51e16bc9a1d080ca790e2be64fe62c5bad101e18cad43  <build>/rb-t2-ab/wheels/mlx-0.32.4.dev202612100825+9387401-py3-none-any.whl
+be76026e7e1f12fd8a45cdfdb2358c2d66f897b0b8b3f49604076cfb69bb98bd  <build>/rb-t2-ab/wheels/mlx-0.32.4.dev202612100834+f320815-py3-none-any.whl
+2f4c33445ce6e3b63c0e2f6e0d364272a37697b94f81d465372159f2b13c3154  <build>/rb-t2-ab/wheels/mlx_omarchy-0.32.4.dev202612100825+9387401-cp314-cp314-linux_aarch64.whl
+04b06c117da24688a7d7dc82e6f698f507c2c391a52bd563e9045a67b9b27eeb  <build>/rb-t2-ab/wheels/mlx_omarchy-0.32.4.dev202612100834+f320815-cp314-cp314-linux_aarch64.whl
+== build done

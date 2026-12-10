@@ -8,7 +8,8 @@ untied lm_head routing (Inkling-2-Mini softcap + unpadded_vocab_size), and
 compute-kernel wiring with zero MLX runtime dependency.
 
 Run with --require-runtime on a Vulkan GPU host to verify exact token identity
-against full quantized_matmul + softcap + unpadded slice + argmax across both
+against full quantized_matmul + softcap + unpadded slice + argmax across the
+GEMV route (the composed head GEMV, then a top-1 pass over its logits), the
 S16 (512-lane) and S8 (256-lane) paths, tie-breaking, unpadded cutoff, softcap
 saturation, fallback toggle, and an independent float64 NumPy reference (all
 GPU work runs in timeout-bounded subprocesses).
@@ -329,11 +330,14 @@ out["_edges"] = {{
 print("JSON:" + json.dumps(out))
 """
 
-    for label, env_extra in [
-        ("S16-default", {}),
-        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_S8": "1"}),
+    arms = [
+        ("default", {}),
+        ("GEMV-forced", {"MLX_OMARCHY_Q4_TOP1_GEMV": "1"}),
+        ("S16-forced", {"MLX_OMARCHY_Q4_TOP1_GEMV": "0"}),
+        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_GEMV": "0", "MLX_OMARCHY_Q4_TOP1_S8": "1"}),
         ("fallback", {"MLX_OMARCHY_Q4_TOP1": "0"}),
-    ]:
+    ]
+    for label, env_extra in arms:
         res = _run_gpu_child(env_extra, parity_script)
         for name, *_ in cases:
             if res[name]["fast"] != res[name]["ref"]:
@@ -348,7 +352,8 @@ print("JSON:" + json.dumps(out))
         print(f"PASS {label}: {len(cases)}/{len(cases)} shapes + tie/cut/saturation bit-exact")
 
     # 0-ULP exact logit bracket probe across K % 512 != 0 (K=2304, K=128) and
-    # both N % 8 == 0 (2-word pair loop) and N % 8 != 0 (single-word else loop).
+    # both N % 8 == 0 (2-word pair loop) and N % 8 != 0 (single-word else loop),
+    # with N >= 4096 shapes for the S16 build.
     # For each random row, we read baseline quantized_matmul's exact bf16 logit L0
     # and run two tie-bracket probes against an exact zero-weight probe row whose
     # logit is bit-exact L0 (x[0]=1, x[1:64]=0, bias_probe[0]=L0):
@@ -362,6 +367,8 @@ shapes = [
     ("k2304_n77_mod8_5", 77, 2304),
     ("k128_n128_mod8_0", 128, 128),
     ("k128_n13_mod8_5", 13, 128),
+    ("k2304_n4096_mod8_0", 4096, 2304),
+    ("k2304_n4101_mod8_5", 4101, 2304),
 ]
 results = {}
 for name, N, K in shapes:
@@ -420,11 +427,7 @@ for name, N, K in shapes:
     results[name] = checked
 print("JSON:" + json.dumps(results))
 """
-    for label, env_extra in [
-        ("S16-default", {}),
-        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_S8": "1"}),
-        ("fallback", {"MLX_OMARCHY_Q4_TOP1": "0"}),
-    ]:
+    for label, env_extra in arms:
         br = _run_gpu_child(env_extra, bracket_script)
         print(f"PASS {label} 0-ULP exact logit bracket: {br}")
 
@@ -459,6 +462,45 @@ print("JSON:" + json.dumps({
     if d["tok"] != ref_tok:
         raise AssertionError(f"float64 ref mismatch: gpu={d['tok']} != ref={ref_tok}")
     print(f"PASS float64 NumPy reference token match (tok={d['tok']})")
+
+    # 2x4 geometry with R2S32 and R2S16 off picks an 8-column head GEMV, so
+    # N = 600000 would need 75000 workgroups along X. The call must keep the
+    # fused route; the answer is row 599000, past the 524280 rows that 65535
+    # such workgroups cover.
+    grid_script = r"""
+import json, numpy as np, mlx.core as mx
+N, K = 600000, 64
+rng = np.random.default_rng(2083)
+wq_np = rng.integers(0, 2**32, size=(N, K // 8), dtype=np.uint32)
+sc_np = rng.uniform(0.01, 0.05, size=(N, 1)).astype(np.float32)
+bi_np = rng.uniform(-0.15, 0.15, size=(N, 1)).astype(np.float32)
+wq_np[599000, :] = 0xFFFFFFFF
+sc_np[599000, 0] = 1.0
+bi_np[599000, 0] = 0.0
+x = mx.ones((1, K), dtype=mx.bfloat16)
+wq = mx.array(wq_np)
+sc = mx.array(sc_np).astype(mx.bfloat16)
+bi = mx.array(bi_np).astype(mx.bfloat16)
+mx.eval(wq, sc, bi, x)
+out = {}
+for softcap in (0.0, 30.0):
+    tok = mx.fast.qmm_q4_top1(x, wq, sc, bi, group_size=64, bits=4, unpadded_n=0, softcap=softcap)
+    mx.eval(tok)
+    out[str(softcap)] = int(tok[0])
+print("JSON:" + json.dumps(out))
+"""
+    g = _run_gpu_child(
+        {
+            "MLX_OMARCHY_Q4_TOP1_GEMV": "1",
+            "MLX_OMARCHY_QMM_GEOM": "2x4",
+            "MLX_OMARCHY_LM_R2S32": "0",
+            "MLX_OMARCHY_LM_R2S16": "0",
+        },
+        grid_script,
+    )
+    if g != {"0.0": 599000, "30.0": 599000}:
+        raise AssertionError(f"GEMV grid past the X limit: tokens {g} != 599000")
+    print(f"PASS GEMV grid past the X limit keeps the fused route: {g}")
 
 
 def main() -> int:

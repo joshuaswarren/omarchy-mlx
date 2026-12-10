@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "mlx/backend/omarchy/allocator.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/fused_chain.h"
@@ -478,6 +479,26 @@ int main(int argc, char** argv) {
         mlx::core::omarchy::qmm_multi_upfront_default("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_multi_upfront_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_multi_upfront_default part check\n";
+      ++failures;
+    }
+    if (!mlx::core::omarchy::qmm_q4_top1_gemv_want("Apple M1 Max (G13C C0)", nullptr) ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_want("Apple M1 Max (G13C C0)", "0") ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_want("Apple M2 Max (G14C B1)", nullptr) ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_want("Apple M1 (G13G B1)", "") ||
+        !mlx::core::omarchy::qmm_q4_top1_gemv_want("Apple M2 Max (G14C B1)", "1") ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_want("llvmpipe (LLVM 15.0.6, 256 bits)", nullptr)) {
+      std::cout << "FAIL: qmm_q4_top1_gemv_want part check\n";
+      ++failures;
+    }
+    // Inkling-2-Mini's G13C head (3141 R2S32W2 groups, 200058 live rows) stays
+    // on the GEMV route; one group past 65535 on either dispatch, or a live
+    // row count whose rounded-up top-1 count wraps uint32, leaves it.
+    if (!mlx::core::omarchy::qmm_q4_top1_gemv_grid_fits(3141u, 200058u) ||
+        !mlx::core::omarchy::qmm_q4_top1_gemv_grid_fits(65535u, 65535u * 4096u) ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_grid_fits(65536u, 200058u) ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_grid_fits(1u, 65535u * 4096u + 1u) ||
+        mlx::core::omarchy::qmm_q4_top1_gemv_grid_fits(1u, 0xFFFFFFFFu)) {
+      std::cout << "FAIL: qmm_q4_top1_gemv_grid_fits limit check\n";
       ++failures;
     }
     unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");

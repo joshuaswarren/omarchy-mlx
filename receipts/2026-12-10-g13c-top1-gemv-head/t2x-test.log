@@ -1,0 +1,132 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+ffc2129b28adf5c6aa3401038194efaa19ab30945bdd6cbda05a0ad3dafaa8b4  lmh_bench.py
+91ebdb3d60acd6ccc597405fa86ebc1f479b7e968fc118af3f03bdb7a0f1a16b  grid_census.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+eb5cef06d68d0b5f7eb51e16bc9a1d080ca790e2be64fe62c5bad101e18cad43  <work>/rbw/mlx-0.32.4.dev202612100825+9387401-py3-none-any.whl
+2f4c33445ce6e3b63c0e2f6e0d364272a37697b94f81d465372159f2b13c3154  <work>/rbw/mlx_omarchy-0.32.4.dev202612100825+9387401-cp314-cp314-linux_aarch64.whl
+be76026e7e1f12fd8a45cdfdb2358c2d66f897b0b8b3f49604076cfb69bb98bd  <work>/rbw/mlx-0.32.4.dev202612100834+f320815-py3-none-any.whl
+04b06c117da24688a7d7dc82e6f698f507c2c391a52bd563e9045a67b9b27eeb  <work>/rbw/mlx_omarchy-0.32.4.dev202612100834+f320815-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-1-ARCH boot 84712e44-2961-4294-a0e6-7a5bc02386f7
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-t2xm: "verified":"match","dist_version":"0.32.4.dev202612100825+9387401",
+venv-t2xh2: "verified":"match","dist_version":"0.32.4.dev202612100834+f320815",
+cc1plus processes: 0
+== top-1 runtime tests (venv-t2xh2)
+Ran 3 tests in 0.157s
+OK
+provenance: mlx-omarchy 0.32.4.dev202612100834+f320815 mx=0.32.4.dev202612100834+f320815 verified=match harness=f320815 core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:51cabd60a73ec405
+PASS default: 7/7 shapes + tie/cut/saturation bit-exact
+PASS GEMV-forced: 7/7 shapes + tie/cut/saturation bit-exact
+PASS S16-forced: 7/7 shapes + tie/cut/saturation bit-exact
+PASS S8-forced: 7/7 shapes + tie/cut/saturation bit-exact
+PASS fallback: 7/7 shapes + tie/cut/saturation bit-exact
+PASS default 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS GEMV-forced 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS S16-forced 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS S8-forced 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS fallback 0-ULP exact logit bracket: {'k2304_n256_mod8_0': 8, 'k2304_n77_mod8_5': 8, 'k128_n128_mod8_0': 8, 'k128_n13_mod8_5': 8, 'k2304_n4096_mod8_0': 8, 'k2304_n4101_mod8_5': 8}
+PASS float64 NumPy reference token match (tok=209)
+runtime tests exit 0
+== kernels of one top-1 call per build (dispatch count, kernel)
+venv-t2xm exit 0
+  11 BinarySimpleF32
+  6 QmmVecQ4Top1Merge
+  6 QmmVecQ4Top1S16BF16
+  5 ElementwiseF32
+  2 CastU32F32
+venv-t2xh2 exit 0
+  11 BinarySimpleF32
+  6 QmmVecQ4WordSubgroupBF16R2S32W2
+  6 QmmVecQ4Top1LogitsBF16
+  6 QmmVecQ4Top1Merge
+  5 ElementwiseF32
+== lmh_bench top1, wall per call
+round 1 m: top1 wall 1.392 ms per call, token 191464
+round 1 h: top1 wall 1.165 ms per call, token 191464
+round 1 h0: top1 wall 1.544 ms per call, token 191464
+round 2 h: top1 wall 1.169 ms per call, token 191464
+round 2 h0: top1 wall 1.399 ms per call, token 191464
+round 2 m: top1 wall 1.414 ms per call, token 191464
+round 3 h0: top1 wall 1.397 ms per call, token 191464
+round 3 m: top1 wall 1.404 ms per call, token 191464
+round 3 h: top1 wall 1.155 ms per call, token 191464
+== decode 1 venv-t2xm load 0.63 1.47 0.89; cool: waited 0 s; before: soc_die 78.2 C, max sensor 78.2 C
+after: soc_die 87.5 C, max sensor 87.5 C
+provenance: mlx-omarchy 0.32.4.dev202612100825+9387401 mx=0.32.4.dev202612100825+9387401 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:b4dd6e5fc1b54dfc
+chat | A | 18.661 | 1.0000 | True
+code | A | 18.670 | 1.0000 | True
+eng | A | 18.723 | 1.0000 | True
+decode exit 0
+== decode 2 venv-t2xh2 load 0.96 1.49 0.91; cool: waited 10 s; before: soc_die 76.8 C, max sensor 76.8 C
+after: soc_die 87.7 C, max sensor 87.7 C
+provenance: mlx-omarchy 0.32.4.dev202612100834+f320815 mx=0.32.4.dev202612100834+f320815 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:51cabd60a73ec405
+chat | A | 18.406 | 1.0000 | True
+code | A | 18.416 | 1.0000 | True
+eng | A | 18.467 | 1.0000 | True
+decode exit 0
+== decode 3 venv-t2xh2 load 0.97 1.42 0.91; cool: waited 10 s; before: soc_die 78.2 C, max sensor 78.2 C
+after: soc_die 89.9 C, max sensor 89.9 C
+provenance: mlx-omarchy 0.32.4.dev202612100834+f320815 mx=0.32.4.dev202612100834+f320815 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:51cabd60a73ec405
+chat | A | 18.434 | 1.0000 | True
+code | A | 18.419 | 1.0000 | True
+eng | A | 18.443 | 1.0000 | True
+decode exit 0
+== decode 4 venv-t2xm load 0.90 1.34 0.91; cool: waited 20 s; before: soc_die 78.2 C, max sensor 78.2 C
+after: soc_die 89.0 C, max sensor 89.0 C
+provenance: mlx-omarchy 0.32.4.dev202612100825+9387401 mx=0.32.4.dev202612100825+9387401 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:b4dd6e5fc1b54dfc
+chat | A | 18.844 | 1.0000 | True
+code | A | 18.707 | 1.0000 | True
+eng | A | 18.717 | 1.0000 | True
+decode exit 0
+== decode 5 venv-t2xm load 0.74 1.21 0.89; cool: waited 20 s; before: soc_die 77.4 C, max sensor 77.4 C
+after: soc_die 91.7 C, max sensor 91.7 C
+provenance: mlx-omarchy 0.32.4.dev202612100825+9387401 mx=0.32.4.dev202612100825+9387401 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:b4dd6e5fc1b54dfc
+chat | A | 18.710 | 1.0000 | True
+code | A | 18.707 | 1.0000 | True
+eng | A | 18.744 | 1.0000 | True
+decode exit 0
+== decode 6 venv-t2xh2 load 0.74 1.13 0.88; cool: waited 20 s; before: soc_die 77.6 C, max sensor 77.6 C
+after: soc_die 90.9 C, max sensor 90.9 C
+provenance: mlx-omarchy 0.32.4.dev202612100834+f320815 mx=0.32.4.dev202612100834+f320815 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:51cabd60a73ec405
+chat | A | 18.466 | 1.0000 | True
+code | A | 18.471 | 1.0000 | True
+eng | A | 18.493 | 1.0000 | True
+decode exit 0
+== decode 7 venv-t2xh2 load 1.12 1.17 0.91; cool: waited 30 s; before: soc_die 76.0 C, max sensor 76.0 C
+after: soc_die 90.2 C, max sensor 90.2 C
+provenance: mlx-omarchy 0.32.4.dev202612100834+f320815 mx=0.32.4.dev202612100834+f320815 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:51cabd60a73ec405
+chat | A | 18.453 | 1.0000 | True
+code | A | 18.446 | 1.0000 | True
+eng | A | 18.460 | 1.0000 | True
+decode exit 0
+== decode 8 venv-t2xm load 0.89 1.08 0.90; cool: waited 30 s; before: soc_die 75.9 C, max sensor 75.9 C
+after: soc_die 94.6 C, max sensor 94.6 C
+provenance: mlx-omarchy 0.32.4.dev202612100825+9387401 mx=0.32.4.dev202612100825+9387401 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:b4dd6e5fc1b54dfc
+chat | A | 18.698 | 1.0000 | True
+code | A | 18.707 | 1.0000 | True
+eng | A | 18.741 | 1.0000 | True
+decode exit 0
+<work>/t2-i-1-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-2-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-3-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-4-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-5-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-6-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-7-h.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+<work>/t2-i-8-m.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 0.72 0.99 0.88; soc_die 94.6 C, max sensor 94.6 C

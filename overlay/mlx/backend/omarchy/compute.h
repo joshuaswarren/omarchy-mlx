@@ -77,6 +77,26 @@ constexpr uint32_t next_logical_chunk_end(uint32_t first, uint32_t count) {
   return first + chunk;
 }
 
+// Logits rows each QmmVecQ4Top1LogitsBF16 workgroup scans.
+inline constexpr uint32_t kQmmQ4Top1LogitsRows = 4096u;
+
+// QmmVecQ4Top1LogitsBF16 workgroups over active_n live rows, without the
+// uint32 wrap of (active_n + rows - 1) / rows. Pure.
+constexpr uint32_t qmm_q4_top1_logits_groups(uint32_t active_n) {
+  return active_n / kQmmQ4Top1LogitsRows +
+      (active_n % kQmmQ4Top1LogitsRows != 0u ? 1u : 0u);
+}
+
+// The QmmQ4Top1 GEMV route dispatches gemv_groups head workgroups and then
+// qmm_q4_top1_logits_groups(active_n) top-1 workgroups, both along X. When
+// either count is past kMaxComputeGroupCountX, QmmQ4Top1 keeps the fused
+// S16/S8 route, which serves or refuses that vocab with its own guard. Pure.
+constexpr bool qmm_q4_top1_gemv_grid_fits(uint32_t gemv_groups,
+                                          uint32_t active_n) {
+  return gemv_groups <= kMaxComputeGroupCountX &&
+      qmm_q4_top1_logits_groups(active_n) <= kMaxComputeGroupCountX;
+}
+
 enum class ComputeKernel : uint16_t {
   ElementwiseF32,
   ElementwiseF16,
@@ -2709,6 +2729,9 @@ enum class ComputeKernel : uint16_t {
   // split_ticket_buf (0-ULP bit-identical to ScoresBatch4 + TopK).
   // Appended before Count to keep earlier profile IDs stable.
   InklingMoeRouterFusedBatch4Vec4Sg32F32,
+  // QmmQ4Top1's GEMV route: the softcap and top-1 pass over the bf16 logits
+  // row the head GEMV wrote. Appended before Count.
+  QmmVecQ4Top1LogitsBF16,
   Count,
 };
 

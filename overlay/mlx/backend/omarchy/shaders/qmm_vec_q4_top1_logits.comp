@@ -1,0 +1,104 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 1 of QmmQ4Top1's GEMV route: the head GEMV that the composed
+// QuantizedMatmul picks has written the bf16 logits row. One workgroup takes
+// params.reduce_size rows below params.matrix_n (the live rows), applies
+// qmm_vec_q4_top1.comp's final_logit_softcapping (tanh(v / alpha) * alpha when
+// alpha > 0) to each value, and reduces them to one (val, idx) pair with that
+// shader's rules: the lowest row index wins a tie, and the first NaN wins.
+// QmmVecQ4Top1Merge reduces the pairs to the token.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#define LANES 256u
+#define NONE 0xFFFFFFFFu
+
+layout(local_size_x = LANES, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Logits {
+  uint16_t values[];
+} logits;
+layout(set = 0, binding = 1, std430) writeonly buffer PartVals {
+  float values[];
+} part_vals;
+layout(set = 0, binding = 2, std430) writeonly buffer PartIdxs {
+  uint values[];
+} part_idxs;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // logits rows per workgroup
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;  // number of workgroups
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;       // live rows (unpadded_n, or all rows)
+  uint matrix_k;
+  uint flags;
+  float alpha;         // softcap (> 0.0 enables tanh(v / alpha) * alpha)
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float s_vals[LANES];
+shared uint s_idxs[LANES];
+
+bool challenger_wins(float mine, uint mine_i, float theirs, uint theirs_i) {
+  return isnan(theirs)
+      ? (!isnan(mine) || theirs_i < mine_i)
+      : (!isnan(mine) && (theirs > mine ||
+                          (theirs == mine && theirs_i < mine_i)));
+}
+
+void main() {
+  uint lane = gl_LocalInvocationID.x;
+  uint wg = gl_WorkGroupID.x;
+  uint begin = wg * params.reduce_size;
+  uint end = min(begin + params.reduce_size, params.matrix_n);
+
+  float best_v = uintBitsToFloat(0xFF800000u);  // -inf
+  uint best_i = NONE;
+  for (uint i = begin + lane; i < end; i += LANES) {
+    float v = uintBitsToFloat(uint(logits.values[i]) << 16u);
+    if (params.alpha > 0.0) {
+      v = tanh(v / params.alpha) * params.alpha;
+    }
+    if (best_i == NONE || challenger_wins(best_v, best_i, v, i)) {
+      best_v = v;
+      best_i = i;
+    }
+  }
+  s_vals[lane] = best_v;
+  s_idxs[lane] = best_i;
+  barrier();
+
+  for (uint stride = LANES / 2u; stride > 0u; stride >>= 1u) {
+    if (lane < stride) {
+      uint ci = s_idxs[lane + stride];
+      if (ci != NONE &&
+          (s_idxs[lane] == NONE ||
+           challenger_wins(s_vals[lane], s_idxs[lane], s_vals[lane + stride], ci))) {
+        s_vals[lane] = s_vals[lane + stride];
+        s_idxs[lane] = ci;
+      }
+    }
+    barrier();
+  }
+
+  if (lane == 0u) {
+    part_vals.values[wg] = s_vals[0];
+    part_idxs.values[wg] = s_idxs[0];
+  }
+}
