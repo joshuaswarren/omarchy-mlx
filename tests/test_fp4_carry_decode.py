@@ -31,8 +31,6 @@ UPDATED_SHADERS: list[tuple[str, list[str]]] = [
     ("gather_qmm_fp4_w2.comp", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DIS_NVFP4=1"]),
     ("gather_qmm_fp4_w2.comp", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DIS_NVFP4=0"]),
     ("gather_qmm_fp4_w2.comp", ["-DROWS_PER_SG=2", "-DSUBGROUPS=8"]),
-    ("gather_qmm_fp4_w2_group4.comp", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DIS_NVFP4=1"]),
-    ("gather_qmm_fp4_w2_group4.comp", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DIS_NVFP4=0"]),
     ("gather_qmm_mxfp4_lanes.comp", ["-DLANES_PER_ROW=16", "-DSUBGROUPS=8"]),
     ("gather_qmm_nvfp4_combine_lanes.comp", ["-DLANES_PER_ROW=16", "-DSUBGROUPS=8"]),
 ]
@@ -232,16 +230,6 @@ else:
     measure("w2_nv_L1_gu",    lambda: [mx.gather_qmm(x1_g[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("w2_nv_L1_dn",    lambda: [mx.gather_qmm(x1_d[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhs1_d, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("w2_mx_L1_gu",    lambda: [mx.gather_qmm(x1_g[i], ws_mx_gu[i][0], ws_mx_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=32, bits=4, mode="mxfp4") for i in range(NL)])
-    for L in (6, 8):
-        xg = [mx.array(rng.normal(0.0, 0.5, (L, 1, 2304)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
-        xd = [mx.array(rng.normal(0.0, 0.5, (L * TK, 1, 768)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
-        lhsg = mx.array(np.repeat(np.arange(L, dtype=np.uint32), TK))
-        lhsd = mx.arange(L * TK, dtype=mx.uint32)
-        rhss = [mx.array(np.concatenate([rng.choice(12, TK, replace=False).astype(np.uint32) for _ in range(L)])) for _ in range(NL)]
-        mx.eval(*xg, *xd, lhsg, lhsd, *rhss)
-        measure(f"w2_nv_L{L}_gu_sw", lambda xg=xg, lhsg=lhsg, rhss=rhss: [mx.fast.inkling_swiglu_interleaved(mx.gather_qmm(xg[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhsg, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4"), 7.0, 7.0) for i in range(NL)])
-        measure(f"w2_nv_L{L}_dn",    lambda xd=xd, lhsd=lhsd, rhss=rhss: [mx.gather_qmm(xd[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhsd, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
-
 print("OUT:" + json.dumps({"t": res, "d": dig}), flush=True)
 """
 

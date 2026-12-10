@@ -36,7 +36,7 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
   uvec4 values[];
 } input_x;
 layout(set = 0, binding = 1, std430) readonly buffer Scales {
-  uint16_t values[];
+  uint values[];
 } scales;
 layout(set = 0, binding = 2, std430) readonly buffer InputW {
   uvec2 values[];
@@ -85,7 +85,7 @@ uint16_t bf16_store(float value) {
 
 #if IS_NVFP4
 float fp8_decode_scaled(uint bits) {
-  return unpackHalf2x16((bits + (bits & 0x80u)) << 7u).x * 4194304.0;
+  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
 }
 #else
 float e8m0_decode(uint bits) {
@@ -105,13 +105,11 @@ float e8m0_decode(uint bits) {
 
 #define FP4_DOT8_C1_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
   uint _w = (W); \
-  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
-  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
-  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
-  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
   float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
-  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
-  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
   _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
   _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
@@ -119,13 +117,11 @@ float e8m0_decode(uint bits) {
 
 #define FP4_DOT8_C1_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
   uint _w = (W); \
-  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
-  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
-  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
-  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
   float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
-  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
-  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
   _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
   _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
@@ -155,10 +151,10 @@ float e8m0_decode(uint bits) {
         FP4_DOT8_C1_INIT(ww[r].y, x0, x1, x2, x3, x4, x5, x6, x7, d[r]) \
       } \
     } \
-    uint16_t sw_val[ROWS_PER_SG]; \
+    uint sw_val[ROWS_PER_SG]; \
     [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
       sw_val[r] = scales.values[sw[r]]; \
-      sw[r] += s_u16_step; \
+      sw[r] += s_word_step; \
     } \
     { \
       uvec4 xa = input_x.values[xp]; \
@@ -167,8 +163,7 @@ float e8m0_decode(uint bits) {
       [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
         float dr; \
         FP4_DOT8_C1_CHAIN(ww[r].x, x0, x1, x2, x3, x4, x5, x6, x7, d[r], dr) \
-        uint sw_u = uint(sw_val[r]); \
-        uint sb = s_hi_byte ? (sw_u >> 8u) : (sw_u & 0xFFu); \
+        uint sb = (sw_val[r] >> s_shift) & 0xFFu; \
         _ACC_SCALE_UPDATE_C1(r, sb, dr, acc) \
       } \
     } \
@@ -215,12 +210,10 @@ float e8m0_decode(uint bits) {
 // order matching GatherQmmFpWordBF16 bit-for-bit.
 #define FP4_DOT8_SHARED_INIT(W, CNT, XV, OUT_D) { \
   uint _w = (W); \
-  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
-  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
-  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
-  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
-  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
-  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
   [[unroll]] for (uint _t = 0u; _t < (CNT); ++_t) { \
     float _x7 = uintBitsToFloat(XV[_t].w & 0xFFFF0000u); \
     float _x6 = uintBitsToFloat((XV[_t].w & 0xFFFFu) << 16u); \
@@ -239,12 +232,10 @@ float e8m0_decode(uint bits) {
 
 #define FP4_DOT8_SHARED_CHAIN(W, CNT, XV, IN_D, OUT_D) { \
   uint _w = (W); \
-  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
-  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
-  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
-  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
-  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
-  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
+  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
+  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
+  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
   [[unroll]] for (uint _t = 0u; _t < (CNT); ++_t) { \
     float _x7 = uintBitsToFloat(XV[_t].w & 0xFFFF0000u); \
     float _x6 = uintBitsToFloat((XV[_t].w & 0xFFFFu) << 16u); \
@@ -289,10 +280,10 @@ float e8m0_decode(uint bits) {
         FP4_DOT8_SHARED_INIT(ww[r].y, CNT, xb, d[r]) \
       } \
     } \
-    uint16_t sw_val[ROWS_PER_SG]; \
+    uint sw_val[ROWS_PER_SG]; \
     [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
       sw_val[r] = scales.values[sw[r]]; \
-      sw[r] += s_u16_step; \
+      sw[r] += s_word_step; \
     } \
     { \
       uvec4 xa[CNT]; \
@@ -303,8 +294,7 @@ float e8m0_decode(uint bits) {
       [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) { \
         float dr[CNT]; \
         FP4_DOT8_SHARED_CHAIN(ww[r].x, CNT, xa, d[r], dr) \
-        uint sw_u = uint(sw_val[r]); \
-        uint sb = s_hi_byte ? (sw_u >> 8u) : (sw_u & 0xFFu); \
+        uint sb = (sw_val[r] >> s_shift) & 0xFFu; \
         _ACC_SCALE_UPDATE(r, CNT, sb, dr, acc) \
       } \
     } \
@@ -399,19 +389,19 @@ void main() {
   uint cnt = group_table.values[base + 1u];
 
   uint half_groups = k >> 4u;
-  uint s_u16_offset = params.shape[2] << 1u;
+  uint s_word_offset = params.shape[2];
   uint w_uvec2_offset = params.rhs_offset >> 1u;
 #if IS_NVFP4
-  uint s_u16_per_row = k >> 5u;
+  uint s_words_per_row = k >> 6u;
   uint g0 = lane;
-  const uint s_u16_step = 16u;
+  const uint s_word_step = 8u;
 #else
-  uint s_u16_per_row = k >> 6u;
+  uint s_words_per_row = k >> 7u;
   uint g0 = lane >> 1u;
-  const uint s_u16_step = 8u;
+  const uint s_word_step = 4u;
 #endif
-  uint s_u16_init = g0 >> 1u;
-  bool s_hi_byte = (g0 & 1u) != 0u;
+  uint s_word_init = g0 >> 2u;
+  uint s_shift = (g0 & 3u) << 3u;
 
   uint wp[ROWS_PER_SG];
   uint sw[ROWS_PER_SG];
@@ -419,7 +409,7 @@ void main() {
     uint c_r = min(col0 + r, n - 1u);
     uint row_id = rhs * n + c_r;
     wp[r] = w_uvec2_offset + row_id * half_groups + lane;
-    sw[r] = s_u16_offset + row_id * s_u16_per_row + s_u16_init;
+    sw[r] = s_word_offset + row_id * s_words_per_row + s_word_init;
   }
 
   if (cnt == 1u) {
