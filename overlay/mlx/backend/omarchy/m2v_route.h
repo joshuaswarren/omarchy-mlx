@@ -134,10 +134,11 @@ M2vReflection parse_reflection(const std::string& json);
 
 // Dispatch-time check of a resolved module against what the encoder will
 // bind: every argument a storage buffer at its own position, a push
-// constant block inside the shared pipeline layout, and a workgroup size
-// story. |cooperative_matrix_f32_8| is the device fact from
-// CapabilityReport: an 8x8x8 all-fp32 subgroup-scope cooperative-matrix
-// shape is advertised, the only shape family the clspv lowering emits.
+// constant block inside the shared pipeline layout whose regions
+// fill_push_constants knows, and a workgroup size story.
+// |cooperative_matrix_f32_8| is the device fact from CapabilityReport: an
+// 8x8x8 all-fp32 subgroup-scope cooperative-matrix shape is advertised, the
+// only shape family the clspv lowering emits.
 // Returns an empty string when the dispatch is safe, else the reason the
 // metal2vk route must not run this module.
 std::string validate_dispatch(
@@ -145,6 +146,17 @@ std::string validate_dispatch(
     size_t binding_count,
     const std::array<uint32_t, 3>& threadgroup,
     bool cooperative_matrix_f32_8);
+
+// Writes the push-constant words a clspv module reads into |data| (|size|
+// bytes, zeroed by the caller). The offset regions stay zero because the
+// dispatch starts at the origin; PushConstantNumWorkgroups receives the
+// dispatch's group counts, which MSL reads as threadgroups_per_grid. A
+// region this function does not know is refused by validate_dispatch.
+void fill_push_constants(
+    const M2vReflection& reflection,
+    const std::array<uint32_t, 3>& groups,
+    unsigned char* data,
+    size_t size);
 
 // Runs `m2v-compile --msl <path> --out <dir> --name <name> --json` as a
 // direct child (no shell), with a wall-clock cap that kills the child's
