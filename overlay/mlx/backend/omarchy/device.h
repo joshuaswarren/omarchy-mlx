@@ -1426,6 +1426,38 @@ inline bool qmm_swiglu_r2s19_default_part(
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1216u) == 0u;
 }
 
+// RADV-wave64-exact 1024-thread (64 cols/WG) dedicated SwiGLU decode kernel
+// (QmmVecQ4SwigluBF16R2S32W2Fast): 32 slots x 32 pinned lanes = 16 wave64s
+// exactly, no tail-wave waste. Paired in-proc win on RX 9070: -13.4%
+// kernel vs R2S16W2Fast, +1.0% e2e (receipts/
+// 2026-12-10-radv-gfx1201-swiglu-r2s32). Enabled strictly when N % 64 == 0
+// so the 64-col tile covers N exactly. Env MLX_OMARCHY_SWIGLU_R2S32=0/1
+// overrides. Pure.
+inline bool qmm_swiglu_r2s32_default_part(
+    const std::string& device_name,
+    uint32_t n) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos && (n % 64u) == 0u;
+}
+
+// 1024-thread (64 cols/WG) upfront fast-tile-only Multi GEMV probe
+// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast): same SLOTS_PER_GROUP=32
+// wave64-exact tile that shipped for SwiGLU and ResNormVec4 on RADV GFX1201,
+// applied to the 3-member fused QKV/decode Multi pick. 0-ULP same-FMA-order
+// as the R2S16W2 build. Shipped default on RADV GFX1201: paired kernel
+// trace −8.6% vs R2S16W2 (39.6 vs 43.3 ms/round), dispatch legs 9468 vs
+// 9892 us, e2e +0.4% at identical digest (receipt
+// 2026-12-10-w7y-multi-r2s32-radv-gfx1201.md). MLX_OMARCHY_MULTI_R2S32=0/1
+// overrides. Pure.
+inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 // G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
 // (QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1: QMM_Q4_MIDSB + QMM_WORD_BATCH1,
 // dispatched for batch==1, N>=65536, K>=4096 such as Qwen3.5-9B 248320x4096).

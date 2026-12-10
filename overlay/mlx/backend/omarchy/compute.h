@@ -1994,6 +1994,11 @@ enum class ComputeKernel : uint16_t {
   // tile's k chain on rows that do not exist. Bit-identical per output to
   // QmmPrefillFmaBF16. Appended before Count so earlier ids stay stable.
   QmmPrefillFmaRows8BF16,
+  // 16-row-per-workgroup build of the scalar-FMA bf16 prefill kernel
+  // (shaders/qmm_fma.comp -DUSE_BF16=1 -DROWS=4): probe twin of
+  // QmmPrefillFmaRows8BF16 for the m<=32 arm, halving dead rows on
+  // short prompts. Bit-identical per output. Appended before Count.
+  QmmPrefillFmaRows4BF16,
   // Wave 8D 2-pass zero-logits-write 4-bit/group-64 affine quantized GEMV +
   // top-1 argmax (optional softcap + unpadded_vocab_size, 0 MB extra RAM).
   // Appended before Count so earlier ComputeKernel ids stay stable.
@@ -2742,6 +2747,13 @@ enum class ComputeKernel : uint16_t {
   // 2-rows/lane next-weight/scale-prefetched MXFP4 Group4 lanes-8 gather
   // (0-ULP bit-identical to GatherQmmMxfp4Group4L8S8BF16). Appended before Count.
   GatherQmmMxfp4Group4L8S8R2BF16,
+  // RADV-wave64-exact SwiGLU GEMV: SLOTS_PER_GROUP=32 (1024 lanes = 16 wave64s
+  // exactly, no tail waste). Appended before Count.
+  QmmVecQ4SwigluBF16R2S32W2Fast,
+  // 1024-thread (32 subgroups, 64 cols/WG) upfront fast-tile-only Multi GEMV;
+  // probe variant for RADV wave64 occupancy vs the shipped R2S16 build
+  // (MLX_OMARCHY_MULTI_R2S32). Appended before Count.
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast,
   Count,
 };
 

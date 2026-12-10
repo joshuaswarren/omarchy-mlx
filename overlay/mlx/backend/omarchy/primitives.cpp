@@ -7245,6 +7245,28 @@ static uint32_t qmm_fma_rows8_max_m() {
   return static_cast<uint32_t>(std::min<unsigned long>(parsed, 64u));
 }
 
+// Boundary for the 16-row workgroup build (QmmPrefillFmaRows4BF16,
+// -DROWS=4): halves the dead-row waste and doubles the CU occupancy on
+// the short-prompt arm where the 32-row tile pays up to 16 dead rows in
+// a single workgroup. Shipped default on RADV GFX1201: paired kernel
+// trace −41.8% vs Rows8 (32.6 vs 56.0 ms over 4x972 dispatches),
+// dispatch legs −29.8%, identical digest (receipt
+// 2026-12-10-w7y-prefill-rows4-radv-gfx1201.md).
+// MLX_OMARCHY_QMM_FMA_R4_MAX_M overrides (0 restores Rows8 everywhere).
+static uint32_t qmm_fma_rows4_max_m(const std::string& device_name) {
+  const bool radv = device_name.find("RADV GFX1201") != std::string::npos;
+  const char* v = omarchy::env_str("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  if (v == nullptr || *v == '\0') {
+    return radv ? 32u : 0u;
+  }
+  char* end = nullptr;
+  unsigned long parsed = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0') {
+    return radv ? 32u : 0u;
+  }
+  return static_cast<uint32_t>(std::min<unsigned long>(parsed, 32u));
+}
+
 static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requested_max) {
   if (requested_max < 2) return 0;
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMV_SMALL_T_CAP")) {
@@ -16036,6 +16058,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       omarchy::ComputeKernel fma_kernel =
           params.matrix_m >= 1024u
               ? omarchy::ComputeKernel::QmmPrefillFmaPreciseBF16
+          : params.matrix_m <= qmm_fma_rows4_max_m(
+                  encoder.device().capabilities().device_name)
+              ? omarchy::ComputeKernel::QmmPrefillFmaRows4BF16
           : params.matrix_m <= fma_rows8_max_m
               ? omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
               : omarchy::ComputeKernel::QmmPrefillFmaBF16;
@@ -16047,7 +16072,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           [&](std::span<const omarchy::ComputeBinding> cb,
               const omarchy::ComputeParams& cp) {
             const uint32_t wg_rows =
-                fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
+                fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows4BF16
+                    ? 16u
+                    : fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
                     ? 32u
                     : 64u;
             encoder.dispatch_compute(
@@ -17268,7 +17295,19 @@ bool dispatch_quantized_gemv_group(
         encoder.device().capabilities().max_compute_work_group_size[0] >= 512u) {
       const uint32_t sw_n =
           static_cast<uint32_t>(members[0].node.shape(-1));
-      if ((sw_n % 8u) == 0u &&
+      const char* sw_s32_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S32");
+      const bool sw_s32_want = (sw_s32_env != nullptr && sw_s32_env[0] != '\0')
+          ? (std::strcmp(sw_s32_env, "0") != 0)
+          : omarchy::qmm_swiglu_r2s32_default_part(qmm_dev_name, sw_n);
+      if (sw_s32_want && (sw_n % 64u) == 0u &&
+          (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+           encoder.device().hardware_capabilities()
+                   .subgroup_size_32_admitted_max_wg >= 1024u) &&
+          encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
+          encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u) {
+        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast;
+        swiglu_cols = 64u;
+      } else if ((sw_n % 8u) == 0u &&
           omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
         swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
         swiglu_cols = 32u;
@@ -17328,6 +17367,7 @@ bool dispatch_quantized_gemv_group(
   // to the bf16 subgroup single-token multi, dedicated SwiGLU, and fused
   // resnorm epilogue kernels.
   bool multi_r2s16_active = false;
+  bool multi_r2s32_active = false;
   bool multi_r2s16_trim3_active = false;
   bool multi_r2s31_trim3_active = false;
   bool multi_r2s32_trim3_active = false;
@@ -17365,6 +17405,16 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_g14c_multi_r2s16_default_part(qmm_dev_name)) {
         multi_r2s16_active = true;
         multi_r2s16_trim3_active = members.size() <= 3u && !any_epi_or_view;
+        if ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
+             encoder.device().hardware_capabilities()
+                     .subgroup_size_32_admitted_max_wg >= 1024u) &&
+            encoder.device().capabilities().max_compute_work_group_invocations >=
+                1024u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >=
+                1024u &&
+            omarchy::qmm_multi_r2s32_default_part(qmm_dev_name)) {
+          multi_r2s32_active = true;
+        }
         if (multi_r2s16_trim3_active && all_n64 && (total_n % 2048u) == 0u &&
             (encoder.device().hardware_capabilities().subgroup_size == 32u ||
              encoder.device().hardware_capabilities()
@@ -17434,7 +17484,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
-             ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
+             ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s32_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
              : 8u);
   for (size_t i = 0; i < members.size(); ++i) {
     const array& node = members[i].node;
@@ -18060,6 +18110,12 @@ bool dispatch_quantized_gemv_group(
                     rn4_caps.device_name)) {
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S31W2FastD4096T512;
+            } else if (
+                params.shape[0] == 4096u &&
+                omarchy::qmm_resnorm_d4096_midsb_default_part(
+                    rn4_caps.device_name)) {
+              resnorm_kernel =
+                  ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb;
             } else {
               resnorm_kernel =
                   ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096;
@@ -18373,7 +18429,11 @@ bool dispatch_quantized_gemv_group(
             ComputeKernel::QmmVecQ4MultiSubgroupF16,
             [&]() {
               // R2S16W2UpfrontFast is controlled directly by MLX_OMARCHY_MULTI_R2S16
-              // (independently of MLX_OMARCHY_Q4_UPFRONT for R2S8W2).
+              // (independently of MLX_OMARCHY_Q4_UPFRONT for R2S8W2). The
+              // R2S32W2 probe pick is MLX_OMARCHY_MULTI_R2S32's.
+              if (multi_r2s32_active) {
+                return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast;
+              }
               if (multi_r2s16_active) {
                 return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast;
               }

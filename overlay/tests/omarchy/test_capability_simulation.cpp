@@ -1288,6 +1288,12 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     auto x_rt = round_trip(stream, x_values, bfloat16);
     array x(x_rt.begin(), Shape{m, k}, bfloat16);
     unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+    unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+    // RADV GFX1201's shipped small-m pick is the 16-row Rows4 build
+    // (receipts/2026-12-10-w7y-prefill-rows4-radv-gfx1201.md); other
+    // profiles keep Rows8.
+    const bool radv_smallm =
+        c.device_name.find("RADV GFX1201") != std::string::npos;
     array out_small = quantized_matmul(
         x, w_words, scales, biases, true, 64, 4, "affine", stream);
     std::string error = evaluation_error(out_small);
@@ -1295,8 +1301,22 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     omarchy::get_command_encoder(stream).synchronize();
     CHECK_EQ(
         omarchy::trace::counters().last_dispatched_kernel.load(),
-        id(omarchy::ComputeKernel::QmmPrefillFmaRows8BF16));
+        id(radv_smallm ? omarchy::ComputeKernel::QmmPrefillFmaRows4BF16
+                       : omarchy::ComputeKernel::QmmPrefillFmaRows8BF16));
+    if (radv_smallm) {
+      // R4 off-switch restores the Rows8 pick.
+      setenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M", "0", 1);
+      array out_rows8 = quantized_matmul(
+          x, w_words, scales, biases, true, 64, 4, "affine", stream);
+      error = evaluation_error(out_rows8);
+      REQUIRE_MESSAGE(error.empty(), error);
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          id(omarchy::ComputeKernel::QmmPrefillFmaRows8BF16));
+    }
     // Env off-switch restores the shipped 64-row pick.
+    setenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M", "0", 1);
     setenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M", "0", 1);
     array out_shipped = quantized_matmul(
         x, w_words, scales, biases, true, 64, 4, "affine", stream);
@@ -1306,6 +1326,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     CHECK_EQ(
         omarchy::trace::counters().last_dispatched_kernel.load(),
         id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
+    unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
     unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
     // bf16 values widen to f32 exactly, so element equality here is the
     // two builds' outputs bit for bit.
@@ -1334,6 +1355,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
         omarchy::trace::counters().last_dispatched_kernel.load(),
         id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
   }
+  unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
   unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
 }
 
@@ -2838,6 +2860,21 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     CHECK(!qmm_swiglu_r2s16_default_part(rx9070, 12288u));
     setenv("MLX_OMARCHY_SWIGLU_R2S16", "1", 1);
     CHECK(qmm_swiglu_r2s16_default_part(rx9070, 9728u));
+  }
+
+  // Dedicated SwiGLU R2S32W2Fast (1024 lanes = 16 wave64s exact):
+  // admitted for N % 64 == 0 on RADV GFX1201 (receipts/
+  // 2026-12-10-radv-gfx1201-swiglu-r2s32: paired -13.4% kernel).
+  CHECK(qmm_swiglu_r2s32_default_part(rx9070, 12288u));
+  CHECK(qmm_swiglu_r2s32_default_part(rx9070, 9728u));
+  CHECK(!qmm_swiglu_r2s32_default_part(rx9070, 9736u));
+  CHECK(!qmm_swiglu_r2s32_default_part(rx9070_no_drv, 12288u));
+  {
+    EnvScope scope("MLX_OMARCHY_SWIGLU_R2S32");
+    setenv("MLX_OMARCHY_SWIGLU_R2S32", "0", 1);
+    CHECK(!qmm_swiglu_r2s32_default_part(rx9070, 12288u));
+    setenv("MLX_OMARCHY_SWIGLU_R2S32", "1", 1);
+    CHECK(qmm_swiglu_r2s32_default_part(rx9070, 9736u));
   }
 
   // Fused GDN conv+delta+norm Sg32: RADV admits the GQA (hk != hv)
