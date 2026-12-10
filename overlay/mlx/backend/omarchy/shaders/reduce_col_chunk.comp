@@ -1,0 +1,183 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Coalesced 2-D tiled column reduction over leading axes of a row-contiguous
+// float tensor reshaped logically as [R, C] (R = params.reduce_size,
+// C = params.output_size). Covers Sum (operation == 0), Min (operation == 2),
+// and Max (operation == 3).
+//
+// Workgroup layout: (32, 8, 1) = 256 threads = 8 32-lane SIMDgroups.
+//   - gl_LocalInvocationID.x indexes 32 contiguous columns for coalesced loads.
+//   - gl_LocalInvocationID.y splits each chunk into 8 contiguous row slices so
+//     ascending merge preserves reduce_general.comp's exact Min/Max tie rule
+//     (last +0/-0 in row order wins) and earliest-NaN poisoning.
+//   - gl_WorkGroupID.y indexes `params.matrix_n` row chunks.
+//
+// flags bit 0 set: single-pass direct store to Output (binding 2, no scratch).
+// flags bit 0 clear: phase 1 of 2; stores float32 partials to Scratch
+// (binding 1, layout scratch[chunk * C + col]) for reduce_col_combine.comp.
+//
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16.
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_OUTPUT(v) float16_t(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_OUTPUT(v) bf16_store(v)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_OUTPUT(v) float(v)
+#endif
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Scratch {
+  float values[];
+} scratch_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float sh_val[8][32];
+shared uint sh_valid[8][32];
+
+float combine_extreme(float acc, float next, uint op) {
+  if (isnan(acc)) {
+    return acc;
+  }
+  if (isnan(next)) {
+    return next;
+  }
+  if (op == 2u) {
+    return acc < next ? acc : next;
+  }
+  return acc > next ? acc : next;
+}
+
+void main() {
+  uint lid_x = gl_LocalInvocationID.x;
+  uint lid_y = gl_LocalInvocationID.y;
+  uint chunk = gl_WorkGroupID.y;
+  uint chunks = params.matrix_n;
+  uint R = params.reduce_size;
+  uint C = params.output_size;
+  uint op = params.operation;
+  bool single_pass = (params.flags & 1u) != 0u;
+  uint base = params.lhs_offset;
+
+  uint chunk_rows = params.matrix_m;
+  uint chunk_start = chunk * chunk_rows;
+  uint chunk_end = min(chunk_start + chunk_rows, R);
+  uint span = chunk_start < chunk_end ? (chunk_end - chunk_start) : 0u;
+  uint sub_rows = (span + 7u) >> 3u;
+  uint sub_start = chunk_start + lid_y * sub_rows;
+  uint sub_end = min(sub_start + sub_rows, chunk_end);
+
+  uint col_stride = gl_NumWorkGroups.x * 32u;
+  for (uint col_base = gl_WorkGroupID.x * 32u; col_base < C;
+       col_base += col_stride) {
+    uint col = col_base + lid_x;
+    bool in_bounds = col < C;
+    if (op == 0u) {
+      float a0 = 0.0;
+      float a1 = 0.0;
+      float a2 = 0.0;
+      float a3 = 0.0;
+      if (in_bounds && sub_start < sub_end) {
+        uint r = sub_start;
+        for (; r + 3u < sub_end; r += 4u) {
+          uint addr = base + r * C + col;
+          a0 += LOAD_VALUE(input_data.values[addr]);
+          a1 += LOAD_VALUE(input_data.values[addr + C]);
+          a2 += LOAD_VALUE(input_data.values[addr + 2u * C]);
+          a3 += LOAD_VALUE(input_data.values[addr + 3u * C]);
+        }
+        for (; r < sub_end; ++r) {
+          a0 += LOAD_VALUE(input_data.values[base + r * C + col]);
+        }
+      }
+      sh_val[lid_y][lid_x] = (a0 + a1) + (a2 + a3);
+      barrier();
+      if (lid_y == 0u && in_bounds) {
+        float total = ((sh_val[0][lid_x] + sh_val[1][lid_x]) +
+                       (sh_val[2][lid_x] + sh_val[3][lid_x])) +
+                      ((sh_val[4][lid_x] + sh_val[5][lid_x]) +
+                       (sh_val[6][lid_x] + sh_val[7][lid_x]));
+        if (single_pass) {
+          output_data.values[params.output_offset + col] = STORE_OUTPUT(total);
+        } else {
+          scratch_data.values[chunk * C + col] = total;
+        }
+      }
+      barrier();
+    } else {
+      float acc = 0.0;
+      uint valid = 0u;
+      if (in_bounds && sub_start < sub_end) {
+        acc = LOAD_VALUE(input_data.values[base + sub_start * C + col]);
+        valid = 1u;
+        for (uint r = sub_start + 1u; r < sub_end; ++r) {
+          float next = LOAD_VALUE(input_data.values[base + r * C + col]);
+          acc = combine_extreme(acc, next, op);
+        }
+      }
+      sh_val[lid_y][lid_x] = acc;
+      sh_valid[lid_y][lid_x] = valid;
+      barrier();
+      if (lid_y == 0u && in_bounds) {
+        float merged = 0.0;
+        bool has_any = false;
+        for (uint y = 0u; y < 8u; ++y) {
+          if (sh_valid[y][lid_x] != 0u) {
+            float v = sh_val[y][lid_x];
+            merged = has_any ? combine_extreme(merged, v, op) : v;
+            has_any = true;
+          }
+        }
+        if (single_pass) {
+          output_data.values[params.output_offset + col] = STORE_OUTPUT(merged);
+        } else {
+          scratch_data.values[chunk * C + col] = merged;
+        }
+      }
+      barrier();
+    }
+  }
+}

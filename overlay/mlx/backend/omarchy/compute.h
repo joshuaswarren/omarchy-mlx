@@ -2808,6 +2808,12 @@ enum class ComputeKernel : uint16_t {
   // fast::InklingConvSdpaDecode). Appended before Count so earlier
   // ComputeKernel profile ids stay stable.
   SdpaDecodeSingleMsSelfNormBF16Hd128,
+  ReduceColChunkF32,
+  ReduceColChunkF16,
+  ReduceColChunkBF16,
+  ReduceColCombineF32,
+  ReduceColCombineF16,
+  ReduceColCombineBF16,
   Count,
 };
 

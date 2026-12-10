@@ -119,6 +119,15 @@
         "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp"
       ],
       "receipt": "receipts/2026-12-08-g14c-sg8-prefill-parity.json"
+    },
+    "reduce-col-combine": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "Coalesced column reduction handles float sum min max single and multi chunk",
+      "kernels": [
+        "ReduceColCombineF32",
+        "ReduceColCombineF16",
+        "ReduceColCombineBF16"
+      ]
     }
   },
   "tolerances": {
