@@ -14,7 +14,7 @@
              bits = getattr(cache, "bits", 8)
              if (
 -                L == 1
-+                1 <= L <= 8
++                L >= 1
                  and B == 1
                  and bits == 8
                  and group_size == 64

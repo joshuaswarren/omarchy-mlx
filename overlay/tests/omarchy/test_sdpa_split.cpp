@@ -3785,6 +3785,214 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
   }
 }
 
+// The split-q8 Ms kernels index the q row by workgroup z, so prefill-length
+// calls route through them in q-row chunks: two dispatches per chunk, one
+// fold scratch reused across chunks. Cases sweep the row just past the old
+// q_len <= 8 ceiling, a scratch-capped multi-chunk shape, and per-row sinks.
+TEST_CASE("sdpa decode split q8 multi-row chunks match the float64 reference") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = default_stream(Device::gpu);
+  auto& dev = omarchy::get_command_encoder(stream).device();
+  const auto& caps = dev.capabilities();
+  const bool split_ready =
+      caps.max_compute_shared_memory_size >= 8192u &&
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u &&
+      dev.compute().binding_limit() >= 9u;
+  if (!split_ready) {
+    printf("Skipping: split-q8 route not available on this device\n");
+    return;
+  }
+
+  struct Case {
+    int heads;
+    int kv_heads;
+    int keys;
+    int rows;
+    bool use_mask;
+    bool broadcast_mask;
+    bool use_sinks;
+  };
+  const std::vector<Case> cases = {
+      {24, 8, 1024, 9, true, false, false},   // group 3, just past q_len <= 8
+      {32, 8, 8192, 70, false, false, false}, // group 4, 32 MiB scratch cap -> 3 chunks
+      {16, 16, 512, 12, true, true, true},    // group 1, broadcast mask + per-row sinks
+  };
+
+  constexpr int width = 128;
+  constexpr int group_size = 64;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(width));
+
+  for (const auto& c : cases) {
+    Stored q = make_bf16(
+        pattern(static_cast<size_t>(c.heads) * c.rows * width, 11 + c.rows, 0.7f),
+        Shape{1, c.heads, c.rows, width}, stream);
+    Stored k = make_bf16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * width, 47 + c.keys, 0.7f),
+        Shape{1, c.kv_heads, c.keys, width}, stream);
+    Stored v = make_bf16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * width, 89 + c.keys, 0.7f),
+        Shape{1, c.kv_heads, c.keys, width}, stream);
+
+    auto qk = quantize(k.x, group_size, 8, "affine", std::nullopt, stream);
+    auto qv = quantize(v.x, group_size, 8, "affine", std::nullopt, stream);
+    for (auto& a : qk) a.eval();
+    for (auto& a : qv) a.eval();
+
+    array k_dq = dequantize(qk[0], qk[1], qk[2], group_size, 8, "affine",
+                            std::nullopt, std::nullopt, stream);
+    array v_dq = dequantize(qv[0], qv[1], qv[2], group_size, 8, "affine",
+                            std::nullopt, std::nullopt, stream);
+    std::vector<float> q_vals = flat(q.x, stream);
+    std::vector<float> k_dq_vals = flat(k_dq, stream);
+    std::vector<float> v_dq_vals = flat(v_dq, stream);
+
+    int mask_heads = 0;
+    std::optional<Stored> mask_st;
+    if (c.use_mask) {
+      mask_heads = c.broadcast_mask ? 1 : c.heads;
+      const int mask_rows = c.broadcast_mask ? 1 : c.rows;
+      std::vector<float> mv =
+          pattern(static_cast<size_t>(mask_heads) * mask_rows * c.keys,
+                  307 + c.keys, 1.5f);
+      for (auto& x : mv) {
+        if (x < -1.2f) {
+          x = -std::numeric_limits<float>::infinity();
+        }
+      }
+      mask_st = make_bf16(
+          mv, Shape{1, mask_heads, mask_rows, c.keys}, stream);
+    }
+    std::optional<Stored> sinks_st;
+    if (c.use_sinks) {
+      sinks_st = make_bf16(
+          pattern(static_cast<size_t>(c.rows) * c.heads, 509 + c.keys, 2.5f),
+          Shape{c.rows, c.heads}, stream);
+    }
+
+    // float64 reference, one row at a time: out[h][r] = softmax(q[h][r].K*scale
+    // + mask[mh][r][:]) . V[kvh], with the row's sink appended when present.
+    const int group = c.heads / c.kv_heads;
+    std::vector<double> ref(static_cast<size_t>(c.heads) * c.rows * width, 0.0);
+    for (int h = 0; h < c.heads; ++h) {
+      const int kvh = h / group;
+      const int mh = (mask_heads == 1) ? 0 : h;
+      for (int r = 0; r < c.rows; ++r) {
+        const int mr = c.broadcast_mask ? 0 : r;
+        std::vector<double> scores(c.keys);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (int j = 0; j < c.keys; ++j) {
+          double mval = 0.0;
+          if (mask_st) {
+            mval = static_cast<double>(mask_st->values[
+                (static_cast<size_t>(mh) * (c.broadcast_mask ? 1 : c.rows) + mr) *
+                    c.keys + j]);
+            if (std::isinf(mval) && mval < 0.0) {
+              scores[j] = -std::numeric_limits<double>::infinity();
+              continue;
+            }
+          }
+          double dot = 0.0;
+          const float* kr =
+              &k_dq_vals[(static_cast<size_t>(kvh) * c.keys + j) * width];
+          const float* qr =
+              &q_vals[(static_cast<size_t>(h) * c.rows + r) * width];
+          for (int d = 0; d < width; ++d) {
+            dot += static_cast<double>(qr[d]) * static_cast<double>(kr[d]);
+          }
+          scores[j] = dot * scale + mval;
+          mx = std::max(mx, scores[j]);
+        }
+        double sink_val = -std::numeric_limits<double>::infinity();
+        if (sinks_st) {
+          sink_val = static_cast<double>(
+              sinks_st->values[static_cast<size_t>(r) * c.heads + h]);
+          mx = std::max(mx, sink_val);
+        }
+        double sum = sinks_st ? std::exp(sink_val - mx) : 0.0;
+        std::vector<double> acc(width, 0.0);
+        for (int j = 0; j < c.keys; ++j) {
+          if (std::isinf(scores[j]) && scores[j] < 0.0) {
+            continue;
+          }
+          const double p = std::exp(scores[j] - mx);
+          sum += p;
+          const float* vr =
+              &v_dq_vals[(static_cast<size_t>(kvh) * c.keys + j) * width];
+          for (int d = 0; d < width; ++d) {
+            acc[d] += p * static_cast<double>(vr[d]);
+          }
+        }
+        for (int d = 0; d < width; ++d) {
+          ref[(static_cast<size_t>(h) * c.rows + r) * width + d] = acc[d] / sum;
+        }
+      }
+    }
+
+    auto run_q8 = [&](const char* q8_flag) {
+      if (q8_flag != nullptr) {
+        setenv("MLX_OMARCHY_Q8_SDPA_DECODE", q8_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_Q8_SDPA_DECODE");
+      }
+      unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+      unsetenv("MLX_OMARCHY_SDPA_DECODE");
+      const uint64_t before = dispatches();
+      array out = fast::quantized_sdpa_decode(
+          q.x, qk[0], qk[1], qk[2], qv[0], qv[1], qv[2],
+          scale, group_size, 8,
+          mask_st ? std::optional<array>(mask_st->x) : std::nullopt,
+          sinks_st ? std::optional<array>(sinks_st->x) : std::nullopt,
+          stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t launched = dispatches() - before;
+      const int64_t kid = omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv("MLX_OMARCHY_Q8_SDPA_DECODE");
+      return std::tuple{flat(out, stream), launched, kid};
+    };
+
+    auto [base_out, base_disp, base_kid] = run_q8("0");
+    auto [fast_out, fast_disp, fast_kid] = run_q8(nullptr);
+    (void)base_disp;
+    (void)base_kid;
+
+    double rounding = 0.0;
+    for (double x : ref) {
+      rounding = std::max(rounding, std::fabs(x) * std::ldexp(1.0, -8));
+    }
+    Errors e_base = error_against(base_out, ref);
+    Errors e_fast = error_against(fast_out, ref);
+    INFO("q8 multi-row heads=" << c.heads << " kv=" << c.kv_heads
+         << " keys=" << c.keys << " rows=" << c.rows
+         << " mask=" << c.use_mask << " bcast=" << c.broadcast_mask
+         << " sinks=" << c.use_sinks);
+    for (float x : fast_out) {
+      CHECK(std::isfinite(x));
+    }
+    CHECK(e_fast.max <= e_base.max + 2.0 * rounding + 1e-6);
+    CHECK(e_fast.mean <= e_base.mean + 0.25 * rounding + 1e-7);
+    CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
+
+    // Two dispatches per q-row chunk: SplitQ8MsP1 (grid z = rows) then
+    // SplitMsP2 (grid y = rows). The scratch row cap mirrors eval_gpu's.
+    const uint32_t nblocks = (static_cast<uint32_t>(c.keys) + 127u) / 128u;
+    const uint64_t row_bytes =
+        static_cast<uint64_t>(c.heads) * nblocks * 132u * 4u;
+    const uint32_t rows_per = std::min<uint32_t>(
+        static_cast<uint32_t>(c.rows),
+        std::min(65535u, static_cast<uint32_t>(std::max<uint64_t>(
+                             1u, (32ull << 20) / row_bytes))));
+    const uint64_t chunks =
+        (static_cast<uint64_t>(c.rows) + rows_per - 1u) / rows_per;
+    CHECK_EQ(fast_disp, 2u * chunks);
+    CHECK_EQ(fast_kid, static_cast<int64_t>(
+        omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+  }
+}
+
 TEST_CASE("inkling_relative_attention prefill matches the composed float32 reference") {
   if (!compute_available()) {
     return;
