@@ -2867,6 +2867,8 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
 
   CHECK(qmm_fast_only_default_part(rx9070));
   CHECK(!qmm_fast_only_default_part(rx9070_no_drv));
+  CHECK(resnorm_vec_default_part(rx9070));
+  CHECK(!resnorm_vec_default_part(rx9070_no_drv));
   CHECK(sdpa_g14c_hd256_fast_default_part(rx9070));
   CHECK(!sdpa_g14c_hd256_fast_default_part(rx9070_no_drv));
   CHECK(qmm_word_r2s4_default(rx9070));
