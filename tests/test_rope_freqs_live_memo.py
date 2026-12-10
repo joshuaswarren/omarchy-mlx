@@ -75,6 +75,7 @@ def _run_child(code: str, extra_env: dict[str, str]) -> subprocess.CompletedProc
         env=env,
         capture_output=True,
         text=True,
+        timeout=120,
         check=False,
     )
 
@@ -196,24 +197,62 @@ np.savez(os.environ["OUT_NPZ"], **out)
         if int(d_on["refused"][0]) != 2:
             print(f"FAIL expected 2 trig refusals, got {d_on['refused'][0]}", file=sys.stderr)
             return 1
-        # Check sync reduction on lazy Q+K pair and persistent loop if JOIN lines are logged
+        join_re = re.compile(
+            r"^\[rtmod\]\s+JOIN\b.*?\breason=rope_freqs_(?:host|bound)\b",
+            re.MULTILINE,
+        )
         m_lazy_off = re.search(r"LAZY_BEGIN(.*?)LAZY_END", r_off.stderr, re.DOTALL)
         m_lazy_on = re.search(r"LAZY_BEGIN(.*?)LAZY_END", r_on.stderr, re.DOTALL)
-        lazy_off_syncs = len(re.findall(r"rope_freqs_(?:host|bound)", m_lazy_off.group(1))) if m_lazy_off else 0
-        lazy_on_syncs = len(re.findall(r"rope_freqs_(?:host|bound)", m_lazy_on.group(1))) if m_lazy_on else 0
         m_pers_off = re.search(r"PERSIST_BEGIN(.*?)PERSIST_END", r_off.stderr, re.DOTALL)
         m_pers_on = re.search(r"PERSIST_BEGIN(.*?)PERSIST_END", r_on.stderr, re.DOTALL)
-        pers_off_syncs = len(re.findall(r"rope_freqs_(?:host|bound)", m_pers_off.group(1))) if m_pers_off else 0
-        pers_on_syncs = len(re.findall(r"rope_freqs_(?:host|bound)", m_pers_on.group(1))) if m_pers_on else 0
-        if lazy_off_syncs >= 2 and lazy_on_syncs >= lazy_off_syncs:
-            print(f"FAIL expected lazy Q+K sync reduction: off={lazy_off_syncs} on={lazy_on_syncs}", file=sys.stderr)
+        if not (m_lazy_off and m_lazy_on and m_pers_off and m_pers_on):
+            print("FAIL: missing LAZY/PERSIST trace markers in stderr", file=sys.stderr)
             return 1
-        if pers_off_syncs >= 56 and pers_on_syncs > 1:
-            print(f"FAIL expected persistent freqs syncs <= 1: off={pers_off_syncs} on={pers_on_syncs}", file=sys.stderr)
+        rope_trace = re.findall(r"\[rtmod\]\s+ROPE-FREQS\b.*?\bhost_read=([01])", m_pers_off.group(1))
+        if not rope_trace:
+            print("FAIL: no [rtmod] ROPE-FREQS trace records observed (gate not exercised)", file=sys.stderr)
             return 1
+        lazy_off_joins = len(join_re.findall(m_lazy_off.group(1)))
+        lazy_on_joins = len(join_re.findall(m_lazy_on.group(1)))
+        pers_off_joins = len(join_re.findall(m_pers_off.group(1)))
+        pers_on_joins = len(join_re.findall(m_pers_on.group(1)))
+        if lazy_off_joins < 2:
+            print(
+                f"FAIL: baseline lazy Q+K expected >= 2 [rtmod] JOIN records, saw {lazy_off_joins}",
+                file=sys.stderr,
+            )
+            return 1
+        if lazy_on_joins != 1:
+            print(
+                f"FAIL: memoized lazy Q+K expected exactly 1 [rtmod] JOIN record, saw {lazy_on_joins}",
+                file=sys.stderr,
+            )
+            return 1
+        discrete_vram = "0" in rope_trace
+        if discrete_vram:
+            if pers_off_joins < 56:
+                print(
+                    f"FAIL: discrete VRAM baseline expected >= 56 [rtmod] JOIN records, saw {pers_off_joins}",
+                    file=sys.stderr,
+                )
+                return 1
+            if pers_on_joins > 1:
+                print(
+                    f"FAIL: discrete VRAM memoized expected <= 1 [rtmod] JOIN record, saw {pers_on_joins}",
+                    file=sys.stderr,
+                )
+                return 1
+        elif pers_on_joins != 0:
+            print(
+                f"FAIL: UMA host-final persistent expected 0 [rtmod] JOIN records, saw {pers_on_joins}",
+                file=sys.stderr,
+            )
+            return 1
+        mode_tag = "discrete_vram(host_read=0)" if discrete_vram else "uma(host_read=1)"
         print(
-            f"PASS 0-ULP runtime parity (persist syncs {pers_off_syncs}->{pers_on_syncs}, "
-            f"lazy Q+K syncs {lazy_off_syncs}->{lazy_on_syncs})"
+            f"PASS 0-ULP runtime parity [{mode_tag}] "
+            f"(persist JOINs {pers_off_joins}->{pers_on_joins}, "
+            f"lazy Q+K JOINs {lazy_off_joins}->{lazy_on_joins})"
         )
     return 0
 
