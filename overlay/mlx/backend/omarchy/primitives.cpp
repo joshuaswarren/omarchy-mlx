@@ -26374,11 +26374,11 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
 }
 
 // One row of a 4-bit/group-64 head into the bf16 logits scratch with the
-// kernel lm_head_gemv_pick names; offsets are element offsets of x and
-// word/element offsets of w, scales and biases.
+// kernel and workgroup count lm_head_gemv_pick names; offsets are element
+// offsets of x and word/element offsets of w, scales and biases.
 static void dispatch_lm_head_gemv(
     omarchy::CommandEncoder& encoder,
-    bool subgroup_ready,
+    std::pair<omarchy::ComputeKernel, uint32_t> gemv,
     const array& x,
     const array& w,
     const array& scales,
@@ -26390,8 +26390,6 @@ static void dispatch_lm_head_gemv(
     uint32_t rhs_offset,
     uint32_t aux_offset,
     uint32_t aux_size) {
-  auto [gemv_kernel, gemv_groups] =
-      lm_head_gemv_pick(encoder, subgroup_ready, n, k, rhs_offset, x.size());
   omarchy::ComputeParams gemv_params;
   gemv_params.count = n;
   gemv_params.operation = 4u;    // bits: the vec kernels read it there
@@ -26410,7 +26408,7 @@ static void dispatch_lm_head_gemv(
   std::array<omarchy::ComputeBinding, 5> gemv_bindings{
       binding(x), binding(w), binding(scales), binding(biases), binding(logits)};
   encoder.dispatch_compute(
-      gemv_kernel, gemv_bindings, gemv_params, gemv_groups, 1u, 1u);
+      gemv.first, gemv_bindings, gemv_params, gemv.second, 1u, 1u);
 }
 
 // Greedy-argmax head, shaders/qmm_vec.comp QMM_VEC_GREEDY stages 0-7.
@@ -26552,7 +26550,11 @@ void GreedyQuantizedArgmax::eval_gpu(
     // QuantizedMatmul picks for this contract, so the logits row is bit- and
     // speed-identical; only the binding's output moves to the scratch.
     dispatch_lm_head_gemv(
-        encoder, subgroup_ready, x_d, w_d, scales_d, biases_d, logits, n,
+        encoder,
+        lm_head_gemv_pick(
+            encoder, subgroup_ready, n, params.matrix_k, params.rhs_offset,
+            x_d.size()),
+        x_d, w_d, scales_d, biases_d, logits, n,
         params.matrix_k, params.lhs_offset, params.rhs_offset,
         params.aux_offset, params.aux_size);
     params.operation = 1u;
@@ -37332,7 +37334,8 @@ void QmmQ4Top1::eval_gpu(
   // One decode row on the parts of qmm_q4_top1_gemv_want: the head GEMV the
   // composed QuantizedMatmul picks writes the bf16 logits row, and
   // QmmVecQ4Top1LogitsBF16 takes pass 1's softcap, live-row cut and tie rules
-  // over that row, so the token is the same.
+  // over that row, so the token is the same. A head or top-1 grid past the X
+  // limit keeps the fused route below.
   const bool subgroup_ready =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -37340,44 +37343,47 @@ void QmmQ4Top1::eval_gpu(
   if (batch == 1u && subgroup_ready &&
       omarchy::qmm_q4_top1_gemv_want(
           caps.device_name, omarchy::env_str("MLX_OMARCHY_Q4_TOP1_GEMV"))) {
-    omarchy::capsim::require_backed(
-        encoder.device(),
-        caps,
-        true,
-        "QmmVec*Subgroup*",
-        "subgroup_size==32||32-wide||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
-        (hw.subgroup_size == 32u || hw.subgroup_size_32_wide_admitted ||
-         hw.subgroup_size_32_admitted_max_wg >= 256u) &&
-            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
-                0u);
-    constexpr uint32_t kTop1Rows = 4096u;  // logits rows per top-1 workgroup
-    const uint32_t groups = (active_n + kTop1Rows - 1u) / kTop1Rows;
-    array logits = make_scratch(bfloat16, n);
-    array part_vals = make_scratch(float32, groups);
-    array part_idxs = make_scratch(uint32, groups);
-    dispatch_lm_head_gemv(
-        encoder, true, xv, wv, scv, biv, logits, n, k,
-        checked_item_offset(xv, xv.size(), tag, token),
-        checked_item_offset(wv, wv.size(), tag, token),
-        checked_item_offset(scv, scv.size(), tag, token),
-        checked_item_offset(biv, biv.size(), tag, token));
-    omarchy::ComputeParams p1;
-    p1.count = 1u;
-    p1.matrix_n = active_n;
-    p1.reduce_size = kTop1Rows;
-    p1.output_offset = groups;
-    p1.alpha = softcap_ > 0.0f ? softcap_ : 0.0f;
-    std::array<omarchy::ComputeBinding, 3> p1_bindings{
-        binding(logits), binding(part_vals), binding(part_idxs)};
-    encoder.dispatch_compute(
-        omarchy::ComputeKernel::QmmVecQ4Top1LogitsBF16,
-        p1_bindings,
-        p1,
-        groups,
-        1u,
-        1u);
-    merge(part_vals, part_idxs, groups);
-    return;
+    const uint32_t rhs_offset = checked_item_offset(wv, wv.size(), tag, token);
+    const auto gemv =
+        lm_head_gemv_pick(encoder, true, n, k, rhs_offset, xv.size());
+    if (omarchy::qmm_q4_top1_gemv_grid_fits(gemv.second, active_n)) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "QmmVec*Subgroup*",
+          "subgroup_size==32||32-wide||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+          (hw.subgroup_size == 32u || hw.subgroup_size_32_wide_admitted ||
+           hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                  0u);
+      const uint32_t groups = omarchy::qmm_q4_top1_logits_groups(active_n);
+      array logits = make_scratch(bfloat16, n);
+      array part_vals = make_scratch(float32, groups);
+      array part_idxs = make_scratch(uint32, groups);
+      dispatch_lm_head_gemv(
+          encoder, gemv, xv, wv, scv, biv, logits, n, k,
+          checked_item_offset(xv, xv.size(), tag, token), rhs_offset,
+          checked_item_offset(scv, scv.size(), tag, token),
+          checked_item_offset(biv, biv.size(), tag, token));
+      omarchy::ComputeParams p1;
+      p1.count = 1u;
+      p1.matrix_n = active_n;
+      p1.reduce_size = omarchy::kQmmQ4Top1LogitsRows;
+      p1.output_offset = groups;
+      p1.alpha = softcap_ > 0.0f ? softcap_ : 0.0f;
+      std::array<omarchy::ComputeBinding, 3> p1_bindings{
+          binding(logits), binding(part_vals), binding(part_idxs)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::QmmVecQ4Top1LogitsBF16,
+          p1_bindings,
+          p1,
+          groups,
+          1u,
+          1u);
+      merge(part_vals, part_idxs, groups);
+      return;
+    }
   }
 
   const char* s8_env = omarchy::env_str("MLX_OMARCHY_Q4_TOP1_S8");

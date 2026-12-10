@@ -28,7 +28,9 @@ The first copy of the change wheel on the 16-inch was cut short when that host w
 (`t2-venv.log`: "is invalid"). The wheel was copied again, its sha256 checked, and `venv1.sh` built that venv
 (`t2xh-venv.log`). The PR head is the change rebased on main a7479495: it adds and removes the same library and test
 lines as f3208155 adds to 9387401b (the new enum entry now follows main's newer entries in `compute.h`), plus the
-measured numbers in a `device.h` comment and these receipts.
+measured numbers in a `device.h` comment and these receipts. It also adds `qmm_q4_top1_gemv_grid_fits`: when the head
+GEMV or the top-1 pass would dispatch more than 65535 workgroups along X, the call keeps the fused route. This head
+dispatches 3141 and 49, so the measured route is the same.
 
 ## Results
 
