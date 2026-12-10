@@ -3227,56 +3227,62 @@ void dispatch_sort_wide(
   // M2 Max (G14, 2026-10-01, attn128 receipt) and on the M1 Max (T6001,
   // G13C, one-dispatch asserts active), 2.5-3.2x faster than the sort
   // route on 1 x 151936 rows, identical sampler ids.
-  const bool selection_dtype = src.dtype() == float32 ||
+  const bool smallk_ext_enabled =
+      !omarchy::env_flag("MLX_OMARCHY_NO_PARTITION_SMALLK_EXT");
+  const bool selection_float = src.dtype() == float32 ||
       src.dtype() == float16 || src.dtype() == bfloat16;
-  if (!argsort && kth >= 0 && kth < static_cast<int>(row_length) &&
+  const bool selection_int =
+      smallk_ext_enabled && (src.dtype() == int32 || src.dtype() == uint32);
+  const bool selection_dtype = selection_float || selection_int;
+  const size_t selection_max_rows =
+      smallk_ext_enabled ? static_cast<size_t>(omarchy::kMaxComputeGroupCountX)
+                         : 256u;
+  const bool selection_shape_ok =
+      kth >= 0 && kth < static_cast<int>(row_length) &&
+      row_length <= std::numeric_limits<uint32_t>::max() - 1u &&
       selection_dtype &&
-      rows >= 1 && rows <= 256 && topk >= 1 && topk <= 256) {
+      rows >= 1 && rows <= selection_max_rows && topk >= 1 && topk <= 256;
+  const uint32_t selection_lhs_off =
+      selection_shape_ok ? checked_item_offset(src, src.size(), name, out) : 0u;
+  if (selection_shape_ok &&
+      omarchy::compute_index_span_fits(selection_lhs_off, src.size()) &&
+      omarchy::compute_index_span_fits(0u, out.size())) {
     out.set_data(allocate_omarchy(out.nbytes()));
     omarchy::ComputeParams params;
     params.count = checked_u32(out.size(), name, out);
     params.matrix_m = checked_u32(static_cast<uint32_t>(kth), name, out);
     params.matrix_n = checked_u32(static_cast<uint32_t>(topk), name, out);
     params.matrix_k = checked_u32(row_length, name, out);
-    params.lhs_offset = checked_item_offset(src, src.size(), name, out);
+    params.lhs_offset = selection_lhs_off;
     params.output_offset = checked_item_offset(out, out.size(), name, out);
     std::array<omarchy::ComputeBinding, 2> bindings{
         binding(src), binding(out)};
-    omarchy::ComputeKernel kernel = select_float_kernel(
-        src.dtype(),
-        omarchy::ComputeKernel::PartitionSmallKF32,
-        omarchy::ComputeKernel::PartitionSmallKF16,
-        omarchy::ComputeKernel::PartitionSmallKBF16);
-    encoder.dispatch_compute(
-        kernel,
-        bindings,
-        params,
-        checked_u32(rows, name, out));
-    return;
-  }
-  // ArgPartition with a small top-k tail (e.g. mx.argpartition(a, -k),
-  // normalized by mlx/ops.cpp to kth = row_length - k in [0, row_length)):
-  // emit the full index permutation in one dispatch instead of running the
-  // multi-dispatch wide-row bitonic sort. ArgSort passes kth = -1 and keeps
-  // the full sort; small-kth partitions (topk > 256) keep the full sort too.
-  if (argsort && kth >= 0 && kth < static_cast<int>(row_length) &&
-      selection_dtype &&
-      rows >= 1 && rows <= 256 && topk >= 1 && topk <= 256) {
-    out.set_data(allocate_omarchy(out.nbytes()));
-    omarchy::ComputeParams params;
-    params.count = checked_u32(out.size(), name, out);
-    params.matrix_m = checked_u32(static_cast<uint32_t>(kth), name, out);
-    params.matrix_n = checked_u32(static_cast<uint32_t>(topk), name, out);
-    params.matrix_k = checked_u32(row_length, name, out);
-    params.lhs_offset = checked_item_offset(src, src.size(), name, out);
-    params.output_offset = checked_item_offset(out, out.size(), name, out);
-    std::array<omarchy::ComputeBinding, 2> bindings{
-        binding(src), binding(out)};
-    omarchy::ComputeKernel kernel = select_float_kernel(
-        src.dtype(),
-        omarchy::ComputeKernel::PartitionSmallKArgF32,
-        omarchy::ComputeKernel::PartitionSmallKArgF16,
-        omarchy::ComputeKernel::PartitionSmallKArgBF16);
+    omarchy::ComputeKernel kernel;
+    if (!argsort) {
+      if (src.dtype() == int32) {
+        kernel = omarchy::ComputeKernel::PartitionSmallKI32;
+      } else if (src.dtype() == uint32) {
+        kernel = omarchy::ComputeKernel::PartitionSmallKU32;
+      } else {
+        kernel = select_float_kernel(
+            src.dtype(),
+            omarchy::ComputeKernel::PartitionSmallKF32,
+            omarchy::ComputeKernel::PartitionSmallKF16,
+            omarchy::ComputeKernel::PartitionSmallKBF16);
+      }
+    } else {
+      if (src.dtype() == int32) {
+        kernel = omarchy::ComputeKernel::PartitionSmallKArgI32;
+      } else if (src.dtype() == uint32) {
+        kernel = omarchy::ComputeKernel::PartitionSmallKArgU32;
+      } else {
+        kernel = select_float_kernel(
+            src.dtype(),
+            omarchy::ComputeKernel::PartitionSmallKArgF32,
+            omarchy::ComputeKernel::PartitionSmallKArgF16,
+            omarchy::ComputeKernel::PartitionSmallKArgBF16);
+      }
+    }
     encoder.dispatch_compute(
         kernel,
         bindings,

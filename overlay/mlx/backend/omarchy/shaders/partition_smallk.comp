@@ -29,9 +29,11 @@
 
 #version 460
 
+#ifdef F16_IO
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#ifdef BF16_IO
+#elif defined(BF16_IO)
+#extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
@@ -50,6 +52,20 @@ layout(set = 0, binding = 0, std430) readonly buffer Source {
 } source_data;
 layout(set = 0, binding = 1, std430) writeonly buffer Output {
   uint16_t values[];
+} output_data;
+#elif defined(I32_IO)
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  int values[];
+} source_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  int values[];
+} output_data;
+#elif defined(U32_IO)
+layout(set = 0, binding = 0, std430) readonly buffer Source {
+  uint values[];
+} source_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint values[];
 } output_data;
 #else
 layout(set = 0, binding = 0, std430) readonly buffer Source {
@@ -94,6 +110,21 @@ const uint kMaxTopK = 256u;
 // bits either way.
 const uint kSentinelKey = 0xffffffffu;
 
+#if defined(I32_IO)
+uint load_key(uint index) {
+  return uint(source_data.values[index]) ^ 0x80000000u;
+}
+void store_key(uint index, uint key) {
+  output_data.values[index] = int(key ^ 0x80000000u);
+}
+#elif defined(U32_IO)
+uint load_key(uint index) {
+  return source_data.values[index];
+}
+void store_key(uint index, uint key) {
+  output_data.values[index] = key;
+}
+#else
 #ifdef BF16_IO
 // The cast.comp conversion pair, verbatim: exact widening in, RNE out.
 float load_value(uint index) {
@@ -135,6 +166,13 @@ uint key_of(float value) {
 uint value_bits_of_key(uint key) {
   return (key & 0x80000000u) != 0u ? (key ^ 0x80000000u) : ~key;
 }
+uint load_key(uint index) {
+  return key_of(load_value(index));
+}
+void store_key(uint index, uint key) {
+  store_value(index, uintBitsToFloat(value_bits_of_key(key)));
+}
+#endif
 
 shared uint s_hist[NSG * 256u];
 shared uint s_hist_row[256u];
@@ -143,6 +181,10 @@ shared uint s_rank;
 shared uint s_threshold;
 shared uint s_count;
 shared uint s_cand[kMaxTopK];
+#if defined(I32_IO) || defined(U32_IO)
+shared uint s_tbelow[WG];
+shared uint s_teq[WG];
+#endif
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -165,7 +207,7 @@ void main() {
     barrier();
     uint sg = tid / 32u;
     for (uint i = tid; i < n; i += WG) {
-      uint key = key_of(load_value(base + i));
+      uint key = load_key(base + i);
       bool in_prefix = pass == 0u ||
           ((key >> (32u - 8u * pass)) == (prefix >> (32u - 8u * pass)));
       if (in_prefix) {
@@ -208,7 +250,7 @@ void main() {
   }
   barrier();
   for (uint i = tid; i < n; i += WG) {
-    uint key = key_of(load_value(base + i));
+    uint key = load_key(base + i);
     if (key > s_threshold) {
       uint slot = atomicAdd(s_count, 1u);
       if (slot < k) {
@@ -252,10 +294,65 @@ void main() {
     }
   }
 
-  for (uint i = tid; i < n; i += WG) {
-    store_value(
-        out_base + i,
-        uintBitsToFloat(value_bits_of_key(
-            i < kth ? s_threshold : s_cand[i - kth])));
+#if defined(I32_IO) || defined(U32_IO)
+  // Emit a true permutation of the row so integer Partition matches full
+  // partition semantics (sort(partition(x, kth)) == sort(x)) in addition to
+  // exact ascending top-k tail order.
+  uint slice = (n + WG - 1u) / WG;
+  uint i0 = tid * slice;
+  uint i1 = min(i0 + slice, n);
+  uint my_below = 0u;
+  uint my_eq = 0u;
+  for (uint i = i0; i < i1; ++i) {
+    uint key = load_key(base + i);
+    if (key < s_threshold) {
+      my_below++;
+    } else if (key == s_threshold) {
+      my_eq++;
+    }
   }
+  s_tbelow[tid] = my_below;
+  s_teq[tid] = my_eq;
+  barrier();
+  if (tid == 0u) {
+    uint run_b = 0u;
+    uint run_e = 0u;
+    for (uint t = 0u; t < WG; ++t) {
+      uint tb = s_tbelow[t];
+      uint te = s_teq[t];
+      s_tbelow[t] = run_b;
+      s_teq[t] = run_e;
+      run_b += tb;
+      run_e += te;
+    }
+  }
+  barrier();
+  uint backfill = k - s_count;
+  uint lead = s_tbelow[tid] +
+      (s_teq[tid] > backfill ? s_teq[tid] - backfill : 0u);
+  uint eqrank = s_teq[tid];
+  for (uint i = i0; i < i1; ++i) {
+    uint key = load_key(base + i);
+    if (key < s_threshold) {
+      store_key(out_base + lead, key);
+      lead++;
+    } else if (key == s_threshold) {
+      if (eqrank < backfill) {
+        store_key(out_base + kth + eqrank, key);
+      } else {
+        store_key(out_base + lead, key);
+        lead++;
+      }
+      eqrank++;
+    }
+  }
+  barrier();
+  for (uint i = tid; i < s_count; i += WG) {
+    store_key(out_base + kth + backfill + i, s_cand[k - s_count + i]);
+  }
+#else
+  for (uint i = tid; i < n; i += WG) {
+    store_key(out_base + i, i < kth ? s_threshold : s_cand[i - kth]);
+  }
+#endif
 }
