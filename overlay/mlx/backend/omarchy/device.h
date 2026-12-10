@@ -2686,7 +2686,8 @@ inline uint32_t sdpa_online_rope_max_keys(
     return 0u;
   }
   // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
-  // aarch64): HD=256 with fused outgate epilogue only. Same-process
+  // aarch64): HD=256 with fused outgate epilogue (cap 319 keys), and
+  // HD=128 without outgate (cap 1792 keys). Same-process
   // paired GPU trace on Qwen3.8-9B-4bit decode (ctx~110, patched
   // mlx-lm): SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast replaces
   // SdpaDecodeNativeBF16Hd256 + FastRopeNormAppleBF16 +
@@ -2696,10 +2697,20 @@ inline uint32_t sdpa_online_rope_max_keys(
   // digest identical. Capped at the measured regime: split-K needs a
   // native 32-lane subgroup (unreachable on wave64), so k_len >= 320
   // falls to the one-pass native arm, which keeps the outgate
-  // epilogue via SdpaDecode*Outgate (primitives.cpp). HD=128 and the
-  // outgate-less shape stay unmeasured.
+  // epilogue via SdpaDecode*Outgate (primitives.cpp).
+  // HD=128 (measured 2026-12-10, Qwen3-4B-4bit decode on the same part):
+  // SdpaDecodeOnlineRopeSg32BF16Hd128 replaces SdpaDecodeNativeBF16Hd128
+  // + FastRopeNormAppleBF16W128. Greedy toksha identical at ctx 512,
+  // 1024, 1536 and 1792 (k_len up to ~1824) in both the plain and
+  // coherent (SDPA_KV_COHERENT=1) arms; diverges from the unfused
+  // composition by k_len ~1920, so admission caps at 1792. Matched
+  // ABBA (env-forced on/off, same build): 10.7 vs 18.5 ms/tok median
+  // at ctx 512 (+73% decode tok/s), 12.3 vs 18.2 at ctx 1792; the
+  // remaining QmmVecQ4 kernels also profile ~20% lower with the rope
+  // dispatches gone. The outgate HD=128 shape stays unmeasured.
   if (device_name.find("RADV GFX1201") != std::string::npos) {
     if (head_dim == 256 && has_outgate) return 319u;
+    if (head_dim == 128 && !has_outgate) return 1792u;
     return 0u;
   }
   return 0u;

@@ -2951,8 +2951,11 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   // with the outgate epilogue, capped at 319 keys - the measured
   // regime; split-K needs a native 32-lane subgroup (unreachable on
   // wave64), so longer contexts fall to the native one-pass arm which
-  // keeps the outgate epilogue. HD=128 and the outgate-less HD=256
-  // shape stay off (unmeasured).
+  // keeps the outgate epilogue. The outgate-less HD=256 shape stays
+  // off (unmeasured), while HD=128 without outgate is admitted at 1792 keys
+  // (receipts/2026-12-10-radv-gfx1201-sdpa-online-rope-hd128: greedy
+  // toksha identical through k_len ~1824, diverged by ~1920); HD=128
+  // with outgate stays off (unmeasured).
   CHECK(sdpa_outgate_default(rx9070));
   CHECK(!sdpa_outgate_default(rx9070_no_drv));
   CHECK(sdpa_outgate_head_dim_ok(rx9070, 256));
@@ -2961,8 +2964,25 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(sdpa_outgate_head_dim_ok(rx9070_no_drv, 128));
   CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
   CHECK(sdpa_online_rope_max_keys(rx9070, 256, false) == 0u);
+  CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 1792u);
   CHECK(sdpa_online_rope_max_keys(rx9070, 128, true) == 0u);
+  CHECK(sdpa_online_rope_default(rx9070, 1792u));
+  CHECK(!sdpa_online_rope_default(rx9070, 1793u));
   CHECK(sdpa_online_rope_max_keys(rx9070_no_drv, 256, true) == 0u);
+  CHECK(sdpa_online_rope_max_keys(rx9070_no_drv, 128, false) == 0u);
+  CHECK(!sdpa_online_rope_default(rx9070_no_drv, 512u));
+
+  // Opt-out kill switch reaches the new HD=128 row: _MAX_KEYS=0 turns
+  // the route off, and an explicit cap still overrides the default.
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "0", 1);
+    CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 0u);
+    CHECK(!sdpa_online_rope_default(rx9070, 512u));
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "4096", 1);
+    CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 4096u);
+    CHECK(sdpa_online_rope_default(rx9070, 2048u));
+  }
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
