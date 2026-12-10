@@ -2404,6 +2404,16 @@ bool CommandEncoder::capture_leaf_matches(const array& a) const {
   return it->second.offset == r.offset && it->second.end == r.end;
 }
 
+bool CommandEncoder::capture_leaf_view(const array& a) const {
+  // True when a's storage is any view of a captured leaf input's
+  // buffer — an exact window match or a shifted/shrunk view of it.
+  if (!capture_) {
+    return false;
+  }
+  const auto* vb = static_cast<const VulkanBuffer*>(a.buffer().ptr());
+  return vb != nullptr && capture_->leaf_map.count(vb->buffer) != 0;
+}
+
 void CommandEncoder::capture_mark_dirty() {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
   if (capture_) {

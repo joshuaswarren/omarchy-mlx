@@ -12748,7 +12748,7 @@ int qmm_nax_verify_min_m() {
 }
 
 bool qmm_nax_m16_device_ready(
-    const omarchy::DeviceCapabilities& caps,
+    const omarchy::CapabilityReport& caps,
     uint32_t binding_limit) {
   constexpr uint32_t kQmmNaxM16SharedBytes =
       (16u * 32u + 32u * 32u) * 2u + 2u * 16u * 16u * 4u;  // 5,120 B
@@ -23155,6 +23155,20 @@ void DynamicSlice::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto s = stream();
   const int64_t data_offset = omarchy::compute_dynamic_offset_sync(
       start, in.strides(), axes_, s, &in.shape(), &out.shape());
+  // The folded start offset freezes into the recorded Copy node's
+  // i_offset; replay must see the current call's index words. A view
+  // of a caller input's buffer or any device-produced index is not
+  // provably constant, so refuse capture rather than replay the
+  // capture step's offset.
+  {
+    auto& ds_enc = omarchy::get_command_encoder(s);
+    const auto* start_buf =
+        static_cast<const omarchy::VulkanBuffer*>(start.buffer().ptr());
+    if ((start_buf != nullptr && start_buf->completion != 0) ||
+        ds_enc.capture_leaf_view(start)) {
+      ds_enc.capture_mark_dirty();
+    }
+  }
   out.set_data(allocate_omarchy(out.nbytes()));
   copy_gpu_inplace(
       in,
@@ -23287,6 +23301,18 @@ void DynamicSliceUpdate::eval_gpu(
   copy_gpu(in, out, in.data_size() == 1 ? CopyType::Scalar : ctype, s);
   const int64_t data_offset = omarchy::compute_dynamic_offset_sync(
       start_indices, out.strides(), axes_, s, &out.shape(), &upd.shape());
+  // Same provenance rule as DynamicSlice: a folded offset that came
+  // from an input view or device-produced index replays the capture
+  // step's words — refuse capture.
+  {
+    auto& dsu_enc = omarchy::get_command_encoder(s);
+    const auto* idx_buf2 = static_cast<const omarchy::VulkanBuffer*>(
+        start_indices.buffer().ptr());
+    if ((idx_buf2 != nullptr && idx_buf2->completion != 0) ||
+        dsu_enc.capture_leaf_view(start_indices)) {
+      dsu_enc.capture_mark_dirty();
+    }
+  }
   copy_gpu_inplace(
       upd,
       out,

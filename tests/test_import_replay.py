@@ -465,3 +465,81 @@ def test_input_scalar_fill_rejects_capture(tmp_path):
     assert "scalar-ok" in r.stdout
     assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
         "input-derived scalar fill must abort the capture")
+
+
+def test_scalar_view_of_input_rejects_capture(tmp_path):
+    """A fill scalar read from a shifted view of a caller input shares
+    the input's buffer but not its byte window: the frozen host read is
+    still the capture step's bytes. Capture must refuse (w7H)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "def fn(a):\n"
+        "    return mx.full([4], a[1])\n"
+        "mx.export_function(sys.argv[1], fn,"
+        " mx.array([0, 0], dtype=mx.int32))\n"
+        "f = mx.import_function(sys.argv[1])\n"
+        "for v in (0, 0, 0):\n"
+        "    mx.eval(f([mx.array([9, v], dtype=mx.int32)]))\n"
+        "out = f([mx.array([9, 7], dtype=mx.int32)])\n"
+        "mx.eval(out)\n"
+        "np.testing.assert_array_equal(np.asarray(out[0]), [7, 7, 7, 7])\n"
+        "print('scalar-view-ok')\n"
+    )
+    r = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "g.mlxfn")],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "scalar-view-ok" in r.stdout
+    assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
+        "scalar view of an input must abort the capture")
+
+
+def test_computed_update_index_rejects_capture(tmp_path):
+    """A slice_update index produced on the device folds its capture-step
+    words into the recorded Copy offset. Replay would reuse that offset,
+    so capture must refuse and stay eager-correct (w7H)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "def fn(src, upd, idx):\n"
+        "    return mx.slice_update(src, upd, idx * 1, axes=[0])\n"
+        "src_np = np.arange(64, dtype=np.float32).reshape(8, 8)\n"
+        "src = mx.array(src_np)\n"
+        "upd = mx.ones([2, 8], dtype=mx.float32)\n"
+        "mx.export_function(sys.argv[1], fn, src, upd,"
+        " mx.array([0], dtype=mx.int32))\n"
+        "f = mx.import_function(sys.argv[1])\n"
+        "for k in (0, 0, 4):\n"
+        "    out = f([src, upd, mx.array([k], dtype=mx.int32)])\n"
+        "    mx.eval(out)\n"
+        "want = src_np.copy()\n"
+        "want[4:6] = 1.0\n"
+        "np.testing.assert_array_equal(np.asarray(out[0]), want)\n"
+        "print('computed-idx-ok')\n"
+    )
+    r = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "g.mlxfn")],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "computed-idx-ok" in r.stdout
+    assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
+        "device-produced update index must abort the capture")

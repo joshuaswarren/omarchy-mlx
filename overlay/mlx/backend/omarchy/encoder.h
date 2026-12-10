@@ -994,6 +994,7 @@ class MLX_API CommandEncoder
   // True while capturing when |a|'s tracked byte window equals a caller
   // input's — host-read bytes from it must not be baked into a recipe.
   bool capture_leaf_matches(const array& a) const;
+  bool capture_leaf_view(const array& a) const;
   // Mark the in-flight capture unusable; end_capture then drops it.
   void capture_mark_dirty();
   // Rebind leaf slots to |inputs|, re-derive patched offsets from the
