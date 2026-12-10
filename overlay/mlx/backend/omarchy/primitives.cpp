@@ -28098,7 +28098,7 @@ void rope_trig_gate(
     struct BoundEntry {
       std::weak_ptr<void> owner;
       const float* view;
-      size_t byte_offset;
+      int64_t byte_offset;
       size_t n;
       size_t full_size;
       Dtype::Val dtype;
