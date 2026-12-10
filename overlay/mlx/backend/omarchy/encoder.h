@@ -947,6 +947,12 @@ class MLX_API CommandEncoder
     uint32_t input_idx;
     uint32_t word_idx;
     int64_t stride_items;
+    // Eager per-axis window the replayed word must satisfy
+    // (compute_dynamic_offset_host): 0 <= start <= dim - win. Without
+    // these a replay could write outside the update window the eager
+    // path would refuse.
+    int64_t dim;
+    int64_t win;
   };
   // Re-derives params.output_offset on a captured strided-copy dispatch:
   // items_offset = base + sum(word[dims[i].word_idx] * dims[i].stride),

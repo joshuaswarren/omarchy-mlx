@@ -2681,10 +2681,29 @@ bool CommandEncoder::replay(
   for (const auto& patch : cap.patches) {
     auto& node = nodes[patch.node_idx];
     int64_t items = static_cast<int64_t>(patch.base_items);
+    bool within_window = true;
     for (const auto& d : patch.dims) {
-      items += static_cast<int64_t>(
-                  inputs[d.input_idx].data<int32_t>()[d.word_idx]) *
-          d.stride_items;
+      const int64_t start = static_cast<int64_t>(
+          inputs[d.input_idx].data<int32_t>()[d.word_idx]);
+      // The per-axis window the eager path validates before writing
+      // (compute_dynamic_offset_host in slicing.cpp): a replayed start
+      // outside [0, dim - win] is a write eager would refuse — abort so
+      // the caller falls back instead of emitting it.
+      if (start < 0 || d.win < 0 || d.dim < d.win || start > d.dim - d.win) {
+        within_window = false;
+        break;
+      }
+      items += start * d.stride_items;
+    }
+    // A negative re-derived offset cannot land in the u32 param either.
+    if (!within_window || items < 0) {
+      if (replay_dbg) {
+        std::fprintf(
+            stderr,
+            "[replay] aborted: patched offset %lld outside the update window\n",
+            static_cast<long long>(items));
+      }
+      return false;
     }
     node.params.output_offset =
         static_cast<uint32_t>(items / static_cast<int64_t>(patch.divisor));

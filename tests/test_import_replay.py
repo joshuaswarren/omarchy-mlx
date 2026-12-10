@@ -543,3 +543,46 @@ def test_computed_update_index_rejects_capture(tmp_path):
     assert "computed-idx-ok" in r.stdout
     assert "ok=0" in r.stderr and "ok=1" not in r.stderr, (
         "device-produced update index must abort the capture")
+
+
+def test_out_of_window_index_falls_back_to_eager(tmp_path):
+    """A replayed start outside the eager per-axis window bound
+    [0, dim - win] is a write the eager call would refuse — the replay
+    must abort to eager so the same refusal surfaces, never emit the
+    patched output_offset (w7H)."""
+    import os
+    import subprocess
+    import sys
+
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "def fn(src, upd, idx):\n"
+        "    return mx.slice_update(src, upd, idx, axes=[0])\n"
+        "src_np = np.arange(64, dtype=np.float32).reshape(8, 8)\n"
+        "src = mx.array(src_np)\n"
+        "upd = mx.ones([2, 8], dtype=mx.float32)\n"
+        "mx.export_function(sys.argv[1], fn, src, upd,"
+        " mx.array([0], dtype=mx.int32))\n"
+        "f = mx.import_function(sys.argv[1])\n"
+        "for k in (0, 0, 4):\n"
+        "    mx.eval(f([src, upd, mx.array([k], dtype=mx.int32)]))\n"
+        # 7 > dim(8) - win(2) = 6: eager throws; replay must abort first
+        # so the throw comes from the eager path, not a silent bad write.
+        "try:\n"
+        "    mx.eval(f([src, upd, mx.array([7], dtype=mx.int32)]))\n"
+        "    print('no-raise')\n"
+        "except Exception:\n"
+        "    print('eager-raise')\n"
+    )
+    r = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "g.mlxfn")],
+        env={**os.environ, "MLX_OMARCHY_REPLAY_DEBUG": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert "eager-raise" in r.stdout, r.stderr[-2000:]
+    assert "aborted" in r.stderr, (
+        "an out-of-window replay must abort to eager before patching")

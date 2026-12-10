@@ -23267,10 +23267,15 @@ void DynamicSliceUpdate::eval_gpu(
       }
       std::vector<omarchy::CommandEncoder::ReplayPatchDim> dims;
       for (size_t i = 0; i < axes_.size(); ++i) {
+        // compute_dynamic_offset_host already validated axes_[i] against
+        // out.shape()/upd.shape() this eval: the same bounds travel with
+        // the patch so replay refuses a start eager would refuse.
         dims.push_back(
             {0,
              static_cast<uint32_t>(i),
-             out.strides()[axes_[i]]});
+             out.strides()[axes_[i]],
+             out.shape()[axes_[i]],
+             upd.shape()[axes_[i]]});
       }
       enc.capture_output_offset_patch(
           start_indices,
