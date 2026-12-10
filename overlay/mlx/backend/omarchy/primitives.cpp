@@ -4931,10 +4931,16 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
 
 // 2-rows/lane prefetched NVFP4 Group4 lanes-8 kernel (64 rows/WG, halves WG
 // count and activation reads across cnt=1..4; 0-ULP bit-identical).
-// MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2=0 forces the 1-row/lane kernel.
-std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel() {
+// Default ON on Apple G13C (M1 Max, measured 15/15 cold-DRAM wins 1.098-1.208x);
+// other lanes-8 parts keep R1 until measured. MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2=1
+// forces R2 and =0 forces R1 on any lanes-8 device.
+std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel(
+    const std::string& device_name) {
   const char* r2_env = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
-  if (r2_env != nullptr && r2_env[0] == '0' && r2_env[1] == '\0') {
+  const bool use_r2 = (r2_env != nullptr && r2_env[0] != '\0')
+      ? (std::strcmp(r2_env, "0") != 0)
+      : (device_name.find("G13C") != std::string::npos);
+  if (!use_r2) {
     return {omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16, 32u};
   }
   return {omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8R2BF16, 64u};
@@ -6298,7 +6304,7 @@ void dispatch_gather_qmm(
           binding(out),
           binding(group_table),
           gs_d ? binding(*gs_d) : binding(rhs_d)};
-      const auto g4_l8 = nvfp4_group4_lanes8_kernel();
+      const auto g4_l8 = nvfp4_group4_lanes8_kernel(fp_caps.device_name);
       const omarchy::ComputeKernel fp4_group4_kernel =
           use_mxfp4_group4_lanes
           ? (fp4_mx_g4_lanes_mode == 8
@@ -20147,7 +20153,7 @@ bool dispatch_gather_qmm_fp_swiglu(
       use_group4 = true;
       if (is_nvfp4 && fp4_shuffle_ok &&
           (fp4_g4_lanes_mode == 8 || fp4_g4_lanes_mode == 16)) {
-        const auto g4_l8 = nvfp4_group4_lanes8_kernel();
+        const auto g4_l8 = nvfp4_group4_lanes8_kernel(fp_caps.device_name);
         kernel = (fp4_g4_lanes_mode == 8)
             ? g4_l8.first
             : ComputeKernel::GatherQmmNvfp4Group4L16S8BF16;

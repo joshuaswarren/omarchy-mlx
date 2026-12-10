@@ -9034,6 +9034,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
     omarchy::ComputeKernel l8_kernel;
     omarchy::ComputeKernel l16_kernel;
   };
+  const bool is_g13c_r2 =
+      caps.device_name.find("G13C") != std::string::npos;
   const std::vector<Layout> layouts{
       {"mxfp4", 32, false, "MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES",
        omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16,
@@ -9041,7 +9043,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
        omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16},
       {"nvfp4", 16, true, "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES",
        omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16,
-       omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8R2BF16,
+       is_g13c_r2 ? omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8R2BF16
+                  : omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16,
        omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16},
   };
   std::vector<float> gs_v(experts);

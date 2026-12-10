@@ -119,11 +119,12 @@ class GatherQmmNvfp4Group4R2ContractTests(unittest.TestCase):
         compute_cpp = COMPUTE_CPP.read_text(encoding="utf-8")
         self.assertIn("gather_qmm_nvfp4_group4_l8s8_r2_bf16.h", compute_cpp)
         self.assertIn("GatherQmmNvfp4Group4L8S8R2BF16", compute_cpp)
-
         prim = PRIMITIVES_CPP.read_text(encoding="utf-8")
         self.assertIn("nvfp4_group4_lanes8_kernel", prim)
         self.assertIn("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2", prim)
         self.assertIn("GatherQmmNvfp4Group4L8S8R2BF16", prim)
+        helper_slice = prim[prim.index("nvfp4_group4_lanes8_kernel") : prim.index("nvfp4_group4_lanes8_kernel") + 700]
+        self.assertIn('"G13C"', helper_slice)
 
         tm = TEST_MATMUL_CPP.read_text(encoding="utf-8")
         self.assertIn("GatherQmmNvfp4Group4L8S8R2BF16", tm)
@@ -376,11 +377,109 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
     )
 
 
+_BENCH_CHILD = r"""
+import json, os, sys, time
+import numpy as np
+import mlx.core as mx
+
+E, TK, D, FFN = 64, 6, 2304, 768
+NL = 4
+rng = np.random.default_rng(20261210)
+
+def make_nvfp4(E, N, K):
+    wf = mx.array(rng.normal(0.0, 0.2, (E, N, K)).astype(np.float32)).astype(mx.bfloat16)
+    wq, sc = mx.quantize(wf, group_size=16, bits=4, mode="nvfp4")
+    mx.eval(wq, sc)
+    return wq, sc
+
+gu_w = [make_nvfp4(E, 2 * FFN, D) for _ in range(NL)]
+dn_w = [make_nvfp4(E, D, FFN) for _ in range(NL)]
+
+wa = mx.ones((2048, 2048), dtype=mx.bfloat16)
+wb = mx.ones((2048, 2048), dtype=mx.bfloat16)
+mx.eval(wa, wb)
+t_end = time.perf_counter() + 0.3
+while time.perf_counter() < t_end:
+    mx.eval(wa @ wb)
+
+res = {}
+for proj, layers, K, N, swiglu in [
+    ("gu_swiglu", gu_w, D, 2 * FFN, True),
+    ("gu_plain",  gu_w, D, 2 * FFN, False),
+    ("dn_plain",  dn_w, FFN, D,     False),
+]:
+    for L in (3, 4, 5, 6, 8):
+        xs = [mx.array(rng.normal(0.0, 0.5, (L, 1, 1, K)).astype(np.float32)).astype(mx.bfloat16) for _ in range(NL)]
+        lhs = mx.array(np.repeat(np.arange(L, dtype=np.uint32), TK))
+        hot = np.arange(12, dtype=np.uint32)
+        rhss = []
+        for _ in range(NL):
+            rhs_np = [
+                np.concatenate([rng.choice(hot, 4, replace=False), rng.choice(np.arange(12, E, dtype=np.uint32), 2, replace=False)])
+                for _ in range(L)
+            ]
+            rhss.append(mx.array(np.concatenate(rhs_np)))
+        mx.eval(*xs, lhs, *rhss)
+        def run_all():
+            outs = []
+            for i in range(NL):
+                y = mx.gather_qmm(xs[i], layers[i][0], layers[i][1], lhs_indices=lhs, rhs_indices=rhss[i], transpose=True, group_size=16, bits=4, mode="nvfp4")
+                if swiglu:
+                    y = mx.fast.inkling_swiglu_interleaved(y, 7.0, 7.0)
+                outs.append(y)
+            mx.eval(*outs)
+        for _ in range(3):
+            run_all()
+        ts = []
+        for _ in range(14):
+            mx.eval(wa @ wb)
+            t0 = time.perf_counter()
+            run_all()
+            ts.append((time.perf_counter() - t0) * 1e6 / NL)
+        res[f"{proj}_L{L}"] = round(float(np.median(ts)), 2)
+print("BENCH:" + json.dumps(res), flush=True)
+"""
+
+
+def run_bench() -> None:
+    import numpy as np
+
+    seq = ["0", "1", "1", "0", "0", "1", "1", "0"]
+    on_s: dict[str, list[float]] = {}
+    off_s: dict[str, list[float]] = {}
+    for arm in seq:
+        env = os.environ.copy()
+        env["MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES"] = "8"
+        env["MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2"] = arm
+        proc = subprocess.run(
+            [sys.executable, "-c", _BENCH_CHILD],
+            env=env, capture_output=True, text=True, check=True, timeout=240,
+        )
+        row = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("BENCH:"):
+                row = json.loads(line[6:])
+        if row is None:
+            raise RuntimeError(proc.stdout + proc.stderr)
+        bucket = on_s if arm == "1" else off_s
+        for k, v in row.items():
+            bucket.setdefault(k, []).append(v)
+    print(f"{'Case':<16} {'R1(us)':>9} {'R2(us)':>9} {'Speedup':>9} {'48L_ms':>9}  raw_R1 / raw_R2")
+    for k in on_s:
+        om = float(np.median(off_s[k]))
+        nm = float(np.median(on_s[k]))
+        print(f"{k:<16} {om:>9.1f} {nm:>9.1f} {om/nm:>8.3f}x {(om-nm)*48/1000:>+8.2f}  {off_s[k]} / {on_s[k]}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-runtime", action="store_true")
     parser.add_argument("--expected-rev", default="")
+    parser.add_argument("--bench", action="store_true")
     args, _ = parser.parse_known_args()
+    if args.bench:
+        run_bench()
+        return 0
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(
         GatherQmmNvfp4Group4R2ContractTests
     )
