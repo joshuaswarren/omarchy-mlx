@@ -1994,6 +1994,11 @@ enum class ComputeKernel : uint16_t {
   // tile's k chain on rows that do not exist. Bit-identical per output to
   // QmmPrefillFmaBF16. Appended before Count so earlier ids stay stable.
   QmmPrefillFmaRows8BF16,
+  // 16-row-per-workgroup build of the scalar-FMA bf16 prefill kernel
+  // (shaders/qmm_fma.comp -DUSE_BF16=1 -DROWS=4): probe twin of
+  // QmmPrefillFmaRows8BF16 for the m<=32 arm, halving dead rows on
+  // short prompts. Bit-identical per output. Appended before Count.
+  QmmPrefillFmaRows4BF16,
   // Wave 8D 2-pass zero-logits-write 4-bit/group-64 affine quantized GEMV +
   // top-1 argmax (optional softcap + unpadded_vocab_size, 0 MB extra RAM).
   // Appended before Count so earlier ComputeKernel ids stay stable.

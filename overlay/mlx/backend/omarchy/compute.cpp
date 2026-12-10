@@ -822,6 +822,7 @@
 #include "qmm_fma_f16.h"
 #include "qmm_fma_bf16.h"
 #include "qmm_fma_bf16_rows8.h"
+#include "qmm_fma_bf16_rows4.h"
 #include "qmm_fma_precise_bf16.h"
 #include "matmul_bm32_bf16.h"
 #include "binary_vec_f16.h"
@@ -3573,6 +3574,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_fma_precise_bf16, qmm_fma_precise_bf16_size};
     case ComputeKernel::QmmPrefillFmaRows8BF16:
       return {qmm_fma_bf16_rows8, qmm_fma_bf16_rows8_size};
+    case ComputeKernel::QmmPrefillFmaRows4BF16:
+      return {qmm_fma_bf16_rows4, qmm_fma_bf16_rows4_size};
     case ComputeKernel::MatmulBf16Fma:
       return {matmul_fma_bf16, matmul_fma_bf16_size};
     case ComputeKernel::MatmulBf16Bm32:

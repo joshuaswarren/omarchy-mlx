@@ -7245,6 +7245,24 @@ static uint32_t qmm_fma_rows8_max_m() {
   return static_cast<uint32_t>(std::min<unsigned long>(parsed, 64u));
 }
 
+// Probe twin of qmm_fma_rows8_max_m for the 16-row workgroup build
+// (QmmPrefillFmaRows4BF16, -DROWS=4): halves the dead-row waste on the
+// short-prompt arm where the 32-row tile pays up to 16 dead rows.
+// MLX_OMARCHY_QMM_FMA_R4_MAX_M sets the largest m that takes it;
+// unset/0 keeps Rows8 (the shipped, measured pick).
+static uint32_t qmm_fma_rows4_max_m() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  if (v == nullptr || *v == '\0') {
+    return 0u;
+  }
+  char* end = nullptr;
+  unsigned long parsed = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0') {
+    return 0u;
+  }
+  return static_cast<uint32_t>(std::min<unsigned long>(parsed, 32u));
+}
+
 static int qmv_small_t_device_cap(omarchy::CommandEncoder& encoder, int requested_max) {
   if (requested_max < 2) return 0;
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMV_SMALL_T_CAP")) {
@@ -16036,6 +16054,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       omarchy::ComputeKernel fma_kernel =
           params.matrix_m >= 1024u
               ? omarchy::ComputeKernel::QmmPrefillFmaPreciseBF16
+          : params.matrix_m <= qmm_fma_rows4_max_m()
+              ? omarchy::ComputeKernel::QmmPrefillFmaRows4BF16
           : params.matrix_m <= fma_rows8_max_m
               ? omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
               : omarchy::ComputeKernel::QmmPrefillFmaBF16;
@@ -16047,7 +16067,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           [&](std::span<const omarchy::ComputeBinding> cb,
               const omarchy::ComputeParams& cp) {
             const uint32_t wg_rows =
-                fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
+                fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows4BF16
+                    ? 16u
+                    : fma_kernel == omarchy::ComputeKernel::QmmPrefillFmaRows8BF16
                     ? 32u
                     : 64u;
             encoder.dispatch_compute(
