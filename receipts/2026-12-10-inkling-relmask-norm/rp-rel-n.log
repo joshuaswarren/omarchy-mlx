@@ -1,0 +1,38 @@
+[home]/.local/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+________ test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit _________
+
+    def test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit():
+        pytest.importorskip("mlx.core")
+        env = dict(os.environ, MLX_OMARCHY_TRACE_DISPATCH="1",
+                   PYTHONPATH=os.pathsep.join(filter(None, [str(SCRIPTS), os.environ.get("PYTHONPATH")])))
+        r = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True,
+                           text=True, timeout=600, check=False)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
+        print(next(line for line in r.stdout.splitlines() if line.startswith("provenance:")), flush=True)
+        out = json.loads(next(line[5:] for line in r.stdout.splitlines() if line.startswith("JSON:")))
+        if "skip" in out:
+            pytest.skip(out["skip"])
+        norm_kernel = kernel_id("InklingRelLogitsMask2DNormBF16")
+        ran = len(re.findall(rf"DISPATCH kernel={norm_kernel} ", r.stderr))
+        assert ran == len(out["cases"]), f"InklingRelLogitsMask2DNormBF16 ran {ran} times for {len(out['cases'])} cases"
+        for case in out["cases"]:
+>           assert case["equal"], f"inkling_rel_logits_mask_norm differs from norm -> mask: {case}"
+E           AssertionError: inkling_rel_logits_mask_norm differs from norm -> mask: {'L': 1, 'S': 48, 'window': 1024, 'rot_idx': None, 'strided': False, 'tau': 1.0, 'equal': False, 'finite': 1152}
+E           assert False
+
+tests/test_inkling_relmask_norm.py:157: AssertionError
+----------------------------- Captured stdout call -----------------------------
+provenance: mlx-omarchy 0.32.4.dev202612102200+041e06f mx=0.32.4.dev202612102200+041e06f verified=match harness=8b17dcf core.cpython-314-aarch64-linux-gnu.so=sha256:a73cc1680a6964b1 libmlx.so=sha256:35dcd4825e32378e
+----------------------------- Captured stderr call -----------------------------
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_model_patch_is_the_same_in_both_series
+FAILED tests/test_inkling_relmask_norm.py::test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit
+1 failed, 1 passed in 0.27s
+pytest exit 1

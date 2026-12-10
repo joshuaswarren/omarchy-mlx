@@ -1,0 +1,4 @@
+A: 0.32.4.dev202612102146+cf9e151 libmlx ac9f851b65553c62; B: 0.32.4.dev202612102200+041e06f libmlx 35dcd4825e32378e
+ops: 0 of 162 cases differ
+model tokens equal: True
+model: 7 of 25 logits steps differ (prefill + 24 decode steps)

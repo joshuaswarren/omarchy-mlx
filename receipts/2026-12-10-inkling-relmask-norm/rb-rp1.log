@@ -1,0 +1,31 @@
+host [host] kernel 7.3.0-6-1-ARCH disk avail 11 GiB jobs 4
+gcc 16.1.1+r12+g301eb08fa2c5-1
+cmake 4.5.1-1
+shaderc 2026.4-1
+glslang 1:[redacted-ip4]-1
+ninja 1.13.2-3
+python 3.14.10-1
+source head cf9e151f358f99b3447aecc2aa9028538c4dd006 omarchy: mirror composed wr2s4/Fast picks at fused lm_head GEMV (#2110) at 21:46:10
+built cf9e151 at 21:53:49
+source head 041e06fb5f149193bbad118ff9945e18de35434a omarchy: relmask-norm text states the one-ulp rounding difference at 21:54:20
+        File "/usr/lib/python3.14/site-packages/setuptools/_distutils/command/build_ext.py", line 498, in build_extensions
+          self._build_extensions_serial()
+          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+        File "/usr/lib/python3.14/site-packages/setuptools/_distutils/command/build_ext.py", line 524, in _build_extensions_serial
+          self.build_extension(ext)
+          ~~~~~~~~~~~~~~~~~~~~^^^^^
+        File "<string>", line 170, in build_extension
+        File "/usr/lib/python3.14/subprocess.py", line 578, in run
+          raise CalledProcessError(retcode, process.args,
+                                   output=stdout, stderr=stderr)
+      subprocess.CalledProcessError: Command '['cmake', '[home]/scratch/work/rb-rp1/tree/.work/mlx', '-DCMAKE_INSTALL_PREFIX=[home]/scratch/work/rb-rp1/tree/.work/mlx/build/lib.linux-aarch64-cpython-314/mlx', '-DMLX_PYTHON_BINDINGS_OUTPUT_DIRECTORY=[home]/scratch/work/rb-rp1/tree/.work/mlx/build/lib.linux-aarch64-cpython-314/mlx', '-DCMAKE_BUILD_TYPE=Release', '-DPython_EXECUTABLE=[home]/scratch/work/rb-rp1/tree/.work/venv-build/bin/python', '-DMLX_BUILD_PYTHON_BINDINGS=ON', '-DMLX_BUILD_TESTS=OFF', '-DMLX_BUILD_BENCHMARKS=OFF', '-DMLX_BUILD_EXAMPLES=OFF', '-DBUILD_SHARED_LIBS=ON', '-DMLX_BUILD_OMARCHY=ON', '-DMLX_BUILD_CPU=ON', '-DMLX_BUILD_METAL=OFF', '-DMLX_BUILD_CUDA=OFF', '-DMLX_BUILD_TESTS=OFF', '-DMLX_BUILD_EXAMPLES=OFF', '-DMLX_BUILD_BENCHMARKS=OFF', '-DCMAKE_INSTALL_LIBDIR=lib', '-DLAPACK_INCLUDE_DIRS=/usr/include/openblas', '-DBLAS_INCLUDE_DIRS=/usr/include/openblas', '-DMLX_OMARCHY_ANE_DEVICE=ON', '-DMLX_VERSION=0.32.4.dev202612102154+041e06f']' returned non-zero exit status 1.
+      [end of output]
+  
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+  ERROR: Failed building wheel for mlx-omarchy
+Failed to build mlx-omarchy
+
+[notice] A new release of pip is available: 26.2.2 -> 26.3.1
+[notice] To update, run: pip install --upgrade pip
+ERROR: Failed to build one or more wheels
+refuse: build of 041e06f failed

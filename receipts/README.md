@@ -314,4 +314,5 @@ receipt standard.
 - [2026-12-09-g13c-addln-sg-f32](2026-12-09-g13c-addln-sg-f32/) — FastAddLayerNormF32Sg — fused residual Add + LayerNorm (float32)
 - [2026-12-08-mflashkv-uring](2026-12-08-mflashkv-uring/) — MFlashKV io_uring expert reads ported into omarchy-mlx — default-on ring + pread fallback (2026-12-08)
 - [2026-12-09-m1max-g13c-gdn-recur8-staged](2026-12-09-m1max-g13c-gdn-recur8-staged/) — GDN prefill recur8 staged (TBLK=16 shared K/Q/V) — ABBA receipt
+- [2026-12-10-inkling-relmask-norm](2026-12-10-inkling-relmask-norm/) — Inkling-2 rel-logits mask on the raw rel head: bit-identical to the head norm
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05

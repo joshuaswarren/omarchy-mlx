@@ -1,0 +1,41 @@
+db62a79b70115070ecfe17a8b8a5de68776e269fa6b93db5123db317a19a8ee0  probe_sbits.py
+ef1e1aebc0b3594f146da2e925a8c75fee9065136b7765218d61607c3e5d6ea9  rn_diag.py
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+dumped 162 op cases and 25 logits steps
+refuse: both dumps come from one libmlx.so (0.32.4.dev202612101854+c7d1430, 0.32.4.dev202612101854+c7d1430)
+compare m vs m2 exit 2
+dumped 162 op cases and 25 logits steps
+refuse: both dumps come from one libmlx.so (0.32.4.dev202612101900+aef885b, 0.32.4.dev202612101900+aef885b)
+compare h vs h2 exit 2
+A: 0.32.4.dev202612101854+c7d1430 libmlx 1a3c36b9700c30b9; B: 0.32.4.dev202612101900+aef885b libmlx edbbaf02aa245aae
+ops: 0 of 162 cases differ
+model tokens equal: True
+model: 7 of 25 logits steps differ (prefill + 24 decode steps)
+compare m2 vs h2 exit 1
+{"step": 1, "token": 200008, "calls": 40, "bad": 0}
+{"step": 2, "token": 371, "calls": 40, "bad": 0}
+{"step": 3, "token": 150409, "calls": 40, "bad": 0}
+{"step": 4, "token": 171960, "calls": 40, "bad": 0}
+{"step": 5, "token": 25, "calls": 40, "bad": 0}
+{"step": 6, "token": 196980, "calls": 40, "bad": 0}
+{"step": 7, "token": 100887, "calls": 40, "bad": 0}
+{"step": 8, "token": 151661, "calls": 40, "bad": 0}
+{"step": 9, "token": 149878, "calls": 40, "bad": 0}
+{"step": 10, "token": 153133, "calls": 40, "bad": 0}
+{"step": 11, "token": 302, "calls": 40, "bad": 0}
+{"step": 12, "token": 164288, "calls": 40, "bad": 0}
+{"step": 13, "token": 149951, "calls": 40, "bad": 0}
+{"step": 14, "token": 187669, "calls": 40, "bad": 0}
+{"step": 15, "token": 150114, "calls": 40, "bad": 0}
+{"step": 16, "token": 152739, "calls": 40, "bad": 0}
+{"step": 17, "token": 158041, "calls": 40, "bad": 0}
+{"step": 18, "token": 149894, "calls": 40, "bad": 1}
+{"step": 19, "token": 150710, "calls": 40, "bad": 0}
+{"step": 20, "token": 150485, "calls": 40, "bad": 0}
+{"step": 21, "token": 13, "calls": 40, "bad": 0}
+{"step": 22, "token": 1, "calls": 40, "bad": 0}
+{"step": 23, "token": 170289, "calls": 40, "bad": 0}
+{"step": 24, "token": 150893, "calls": 40, "bad": 0}
+FIRST {"step": 18, "L": 1, "S": 48, "end": 48, "is_rot": true, "rot_idx": 48, "window": 1024, "differ": 10, "first_idx": [[0, 6, 0, 3], [0, 6, 0, 6], [0, 6, 0, 12], [0, 6, 0, 14], [0, 6, 0, 25], [0, 6, 0, 34]], "got": [16286, 16299, 16314, 16318, 16382, 16411], "ref": [16285, 16298, 16313, 16317, 16381, 16410]}
+diag exit 0
+== done
