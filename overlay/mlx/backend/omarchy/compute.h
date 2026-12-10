@@ -2666,6 +2666,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ3Batch6BF16,
   QmmVecQ3Batch7BF16,
   QmmVecQ3Batch8BF16,
+  // InklingPostMlpConvRes split kernels that form x from the top-k expert
+  // rows and routing weights (the InklingMoeCombine fold). Appended before
+  // Count.
+  InklingPostMlpConvResSplitCombineSg32BF16,
+  InklingPostMlpConvResSplitApplyCombineSg32BF16,
   Count,
 };
 

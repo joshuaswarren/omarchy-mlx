@@ -6814,3 +6814,135 @@ TEST_CASE("eager message gate channel batch declines non-contiguous input") {
   }
   unsetenv("MLX_OMARCHY_INKLING_MG_BATCH");
 }
+
+namespace {
+
+// fast::inkling_moe_combine feeding fast::inkling_post_mlp_conv_res at
+// decode (L == 1), with the shapes the model passes.
+struct CombineConvRes {
+  array experts;
+  array route;
+  array st;
+  array cw;
+  array res;
+
+  CombineConvRes(int B, int TK, int C, const Stream& stream)
+      : experts(bf16_normal({B, 1, TK, C}, 0.5f, stream)),
+        route(random::uniform(Shape{B, 1, TK}, float32, std::nullopt, stream)),
+        st(bf16_normal({B, 3, C}, 0.5f, stream)),
+        cw(bf16_normal({C, 4, 1}, 0.25f, stream)),
+        res(random::normal(Shape{B, 1, C}, float32, std::nullopt, stream)) {
+    eval({experts, route, st, cw, res});
+    sync_stream(stream);
+  }
+
+  static array bf16_normal(Shape shape, float scale, const Stream& stream) {
+    return astype(
+        multiply(
+            random::normal(shape, float32, std::nullopt, stream),
+            array(scale),
+            stream),
+        bfloat16,
+        stream);
+  }
+
+  std::vector<array> forward(const Stream& stream, bool keep_x) const {
+    array x = fast::inkling_moe_combine(experts, route, stream);
+    auto outs = fast::inkling_post_mlp_conv_res(
+        st, x, cw, res, 0.4472136f, 1e-6f, stream);
+    if (keep_x) {
+      outs.push_back(x);
+    }
+    return outs;
+  }
+
+  // Dispatches of one eval of forward(), and its outputs.
+  std::pair<uint64_t, std::vector<array>> run(
+      const Stream& stream, bool fused, bool keep_x = false) const {
+    if (fused) {
+      enable_fusion();
+    } else {
+      setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+    }
+    omarchy::clear_fold_plan_cache();
+    auto outs = forward(stream, keep_x);
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(outs);
+    sync_stream(stream);
+    return {counters().vk_compute_dispatches.load() - before, outs};
+  }
+};
+
+// The conv-res split kernels need subgroup-32 arithmetic, and the combine
+// variants one binding more than the plain ones (10 with the apply tail).
+bool combine_convres_split_route(const Stream& stream) {
+  auto& dev = omarchy::get_command_encoder(stream).device();
+  const auto& caps = dev.capabilities();
+  return caps.subgroup_size == 32u &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      dev.compute().binding_limit() >= 10u;
+}
+
+} // namespace
+
+TEST_CASE("eager moe combine folds into the post-mlp conv-res split") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const bool split_route = combine_convres_split_route(stream);
+  // Inkling-2-Mini decode (C = 2304, 9 chunks), a short last chunk with a
+  // top-k tail below the 4-expert step, and two tokens.
+  const int shapes[3][3] = {{1, 8, 2304}, {1, 6, 600}, {2, 8, 512}};
+  // The default route, then the last-workgroup apply route (G13C runs
+  // the split pass and a separate norm apply by default).
+  for (const char* apply : {"", "1"}) {
+    if (apply[0] != '\0') {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+    }
+    for (const auto& s : shapes) {
+      INFO("B=", s[0], " TK=", s[1], " C=", s[2], " apply=", apply);
+      CombineConvRes g(s[0], s[1], s[2], stream);
+      auto [unfused, baseline] = g.run(stream, false);
+      auto [folded, candidate] = g.run(stream, true);
+      if (split_route) {
+        CHECK_EQ(folded + 1, unfused);
+      }
+      for (size_t i = 0; i < 3; ++i) {
+        INFO("output ", i);
+        expect_bit_exact(baseline[i], candidate[i], stream);
+      }
+    }
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+  }
+}
+
+TEST_CASE("eager moe combine fold replays or declines off its contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  CombineConvRes g(1, 8, 2304, stream);
+  auto [unfused, baseline] = g.run(stream, false);
+  SUBCASE("planned, then refused off the split route: the combine replays") {
+    setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("a combine output the caller keeps is not folded") {
+    auto [n, candidate] = g.run(stream, true, true);
+    CHECK_EQ(n, unfused);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(baseline[i], candidate[i], stream);
+    }
+  }
+}

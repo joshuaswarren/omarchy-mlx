@@ -29,6 +29,18 @@ shared uint s_is_last;
 shared float s_inv;
 #endif
 #endif
+#ifdef USE_COMBINE
+// InklingMoeCombine fold (split routes, L == 1): binding 1 holds the top-k
+// expert rows (B, TK, C) instead of x, binding 8 (9 with the apply tail)
+// the routing weights (B, TK). Each invocation forms x[b, 0, c] in g_x
+// before it reads the conv window.
+#ifdef USE_LASTWG_APPLY
+layout(set = 0, binding = 9, std430) readonly buffer RouteBuf { float values[]; } route_data;
+#else
+layout(set = 0, binding = 8, std430) readonly buffer RouteBuf { float values[]; } route_data;
+#endif
+uint16_t g_x;
+#endif
 
 layout(push_constant) uniform Params {
   uint count; uint operation; uint lhs_size; uint rhs_size;
@@ -41,8 +53,9 @@ layout(push_constant) uniform Params {
   // natural strides so the read offsets match the dense layout):
   //   in_strides[2..3]  = st batch / row stride
   //   out_strides[1..2] = x batch / row stride
-  //   out_strides[3]    = res batch stride
   //   lhs_gap           = res row stride
+  //   rhs_gap           = top-k expert count (USE_COMBINE)
+  //   shape[2]          = routing weights offset (USE_COMBINE)
   uint lhs_gap;
   uint rhs_gap;
 } params;
@@ -66,13 +79,50 @@ uint16_t bf16_store(float v) {
 }
 uint16_t read_win(uint b, uint L, uint Km1, uint C, uint pos, uint c) {
   if (pos < Km1) return state_data.values[params.lhs_offset + b * params.in_strides[2] + pos * params.in_strides[3] + c];
+#ifdef USE_COMBINE
+  return g_x;
+#else
   return x_data.values[params.rhs_offset + b * params.out_strides[1] + (pos - Km1) * params.out_strides[2] + c];
+#endif
 }
+#ifdef USE_COMBINE
+// inkling_moe_combine.comp's sum for token b, channel c: the same loads,
+// precise products and running adds, then one bf16 rounding.
+uint16_t combine_x(uint b, uint C, uint c) {
+  uint TK = params.rhs_gap;
+  uint e_base = params.rhs_offset + b * TK * C + c;
+  uint w_base = params.shape[2] + b * TK;
+  const uint CHUNK = 4u;
+  float acc = 0.0;
+  uint k = 0u;
+  for (; k + (CHUNK - 1u) < TK; k += CHUNK) {
+    float ev[CHUNK];
+    float wv[CHUNK];
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      ev[i] = bf16_load(x_data.values[e_base + (k + i) * C]);
+      wv[i] = route_data.values[w_base + k + i];
+    }
+    [[unroll]] for (uint i = 0u; i < CHUNK; ++i) {
+      precise float prod = ev[i] * wv[i];
+      acc += prod;
+    }
+  }
+  for (; k < TK; ++k) {
+    precise float prod = bf16_load(x_data.values[e_base + k * C]) * route_data.values[w_base + k];
+    acc += prod;
+  }
+  return bf16_store(acc);
+}
+#endif
 uint16_t compute_out_raw(uint b, uint l, uint L, uint Km1, uint K, uint C, uint c,
                          uint x_b, uint r_b) {
   uint w_base = params.aux_offset + c * K;
   const uint K_CHUNK = 4u;
+#ifdef USE_COMBINE
+  float xv = bf16_load(g_x);
+#else
   float xv = bf16_load(x_data.values[x_b + c]);
+#endif
   float rv = res_data.values[r_b + c];
   float conv = 0.0;
   uint k = 0u;
@@ -121,6 +171,9 @@ void main() {
   uint nst_b = params.aux_size + b * Km1 * C;
 
   for (uint c = c0 + tid; c < c1; c += 256u) {
+#ifdef USE_COMBINE
+    g_x = combine_x(b, C, c);
+#endif
     uint16_t out_raw = compute_out_raw(b, l, L, Km1, K, C, c, x_b, r_b);
     if (l + 1u == L) {
       for (uint k = 0u; k < Km1; ++k) {
