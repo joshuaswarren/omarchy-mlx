@@ -17873,8 +17873,11 @@ bool dispatch_quantized_gemv_group(
           (members[0].addend->offset() & 3u) == 0u &&
           (members[0].epilogue->offset() & 15u) == 0u &&
           (res_norm->out.offset() & 15u) == 0u &&
-          omarchy::qmm_g14c_fast_only_default_part(
-              encoder.device().capabilities().device_name)) {
+          (omarchy::qmm_g14c_fast_only_default_part(
+               encoder.device().capabilities().device_name) ||
+           omarchy::qmm_radv_resnorm_d4096_fast_default_part(
+               encoder.device().capabilities().device_name,
+               params.shape[0]))) {
         const char* spec_env = omarchy::env_str("MLX_OMARCHY_RESNORM_SPEC");
         if (resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2) {
           const bool spec_allow =
