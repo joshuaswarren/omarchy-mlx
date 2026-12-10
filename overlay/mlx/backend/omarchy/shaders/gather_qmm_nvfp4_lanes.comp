@@ -46,7 +46,7 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
   uvec4 values[];
 } input_x;
 layout(set = 0, binding = 1, std430) readonly buffer Scales {
-  uint values[];
+  uint16_t values[];
 } scales;
 layout(set = 0, binding = 2, std430) readonly buffer InputW {
   uvec2 values[];
@@ -97,7 +97,7 @@ uint16_t bf16_store(float value) {
 }
 
 float fp8_decode_scaled(uint bits) {
-  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+  return unpackHalf2x16((bits + (bits & 0x80u)) << 7u).x * 4194304.0;
 }
 
 #define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
@@ -112,11 +112,13 @@ float fp8_decode_scaled(uint bits) {
 
 #define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
   uint _w = (W); \
-  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
-  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
+  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
+  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
+  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
   float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
-  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
-  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
+  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
   _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
   _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
@@ -124,11 +126,13 @@ float fp8_decode_scaled(uint bits) {
 
 #define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
   uint _w = (W); \
-  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
-  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
+  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
+  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
+  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
   float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
-  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
-  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
+  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
   _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
   _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
@@ -162,10 +166,10 @@ void main() {
   uint lhs = lhs_index.values[params.in_strides[0] + batch];
   uint rhs = rhs_index.values[params.out_strides[0] + batch];
   uint half_groups = k >> 4u;
-  uint s_words_per_row = k >> 6u;
-  const uint s_word_step = kLanesPerRow >> 2u;
+  uint s_u16_per_row = k >> 5u;
+  const uint s_u16_step = kLanesPerRow >> 1u;
   const uint xp_step = kLanesPerRow << 1u;
-  uint s_shift = (lane_r & 3u) << 3u;
+  bool s_hi_byte = (lane_r & 1u) != 0u;
   uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
   uint iters = lane_r < half_groups
       ? (half_groups - lane_r + kLanesPerRow - 1u) / kLanesPerRow
@@ -174,14 +178,14 @@ void main() {
   uint wp[ROWS_PER_LANE];
   uint sw[ROWS_PER_LANE];
   uvec2 ww[ROWS_PER_LANE];
-  uint sw_val[ROWS_PER_LANE];
+  uint16_t sw_val[ROWS_PER_LANE];
   float acc[ROWS_PER_LANE];
   [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
     uint row_id = rhs * n + min(col0 + j, n - 1u);
     wp[j] = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r;
-    sw[j] = params.shape[2] + row_id * s_words_per_row + (lane_r >> 2u);
+    sw[j] = (params.shape[2] << 1u) + row_id * s_u16_per_row + (lane_r >> 1u);
     ww[j] = iters > 0u ? input_w.values[wp[j]] : uvec2(0u);
-    sw_val[j] = iters > 0u ? scales.values[sw[j]] : 0u;
+    sw_val[j] = iters > 0u ? scales.values[sw[j]] : uint16_t(0u);
     acc[j] = 0.0;
   }
   for (uint it = 0u; it < iters; ++it) {
@@ -190,14 +194,13 @@ void main() {
     xp += xp_step;
     bool more = it + 1u < iters;
     uvec2 ww_n[ROWS_PER_LANE];
-    uint sw_n[ROWS_PER_LANE];
+    uint16_t sw_n[ROWS_PER_LANE];
     [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
       wp[j] += more ? kLanesPerRow : 0u;
-      sw[j] += more ? s_word_step : 0u;
+      sw[j] += more ? s_u16_step : 0u;
       ww_n[j] = input_w.values[wp[j]];
       sw_n[j] = scales.values[sw[j]];
     }
-
     float d[ROWS_PER_LANE];
     {
       UNPACK_BF16_8(xb, x0, x1, x2, x3, x4, x5, x6, x7)
@@ -210,7 +213,8 @@ void main() {
       [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
         float dr;
         FP4_DOT8_CHAIN(ww[j].x, x0, x1, x2, x3, x4, x5, x6, x7, d[j], dr)
-        uint sb = (sw_val[j] >> s_shift) & 0xFFu;
+        uint sw_u = uint(sw_val[j]);
+        uint sb = s_hi_byte ? (sw_u >> 8u) : (sw_u & 0xFFu);
         acc[j] = fma(fp8_decode_scaled(sb), dr, acc[j]);
       }
     }
@@ -275,14 +279,14 @@ void main() {
   uint lhs = lhs_index.values[params.in_strides[0] + batch];
   uint rhs = rhs_index.values[params.out_strides[0] + batch];
   uint half_groups = k >> 4u;
-  uint s_words_per_row = k >> 6u;
-  const uint s_word_step = kLanesPerRow >> 2u;
+  uint s_u16_per_row = k >> 5u;
+  const uint s_u16_step = kLanesPerRow >> 1u;
   const uint xp_step = kLanesPerRow << 1u;
-  uint s_shift = (lane_r & 3u) << 3u;
+  bool s_hi_byte = (lane_r & 1u) != 0u;
 
   uint row_id = rhs * n + c_r;
   uint wp = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r;
-  uint sw = params.shape[2] + row_id * s_words_per_row + (lane_r >> 2u);
+  uint sw = (params.shape[2] << 1u) + row_id * s_u16_per_row + (lane_r >> 1u);
   uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
 
   float acc = 0.0;
@@ -290,16 +294,16 @@ void main() {
       ? (half_groups - lane_r + kLanesPerRow - 1u) / kLanesPerRow
       : 0u;
   uvec2 ww = iters > 0u ? input_w.values[wp] : uvec2(0u);
-  uint sw_val = iters > 0u ? scales.values[sw] : 0u;
+  uint16_t sw_val = iters > 0u ? scales.values[sw] : uint16_t(0u);
   for (uint it = 0u; it < iters; ++it) {
     uvec4 xb = input_x.values[xp + 1u];
     uvec4 xa = input_x.values[xp];
     xp += xp_step;
     bool more = it + 1u < iters;
     wp += more ? kLanesPerRow : 0u;
-    sw += more ? s_word_step : 0u;
+    sw += more ? s_u16_step : 0u;
     uvec2 ww_n = input_w.values[wp];
-    uint sw_n = scales.values[sw];
+    uint16_t sw_n = scales.values[sw];
 
     float d;
     {
@@ -310,7 +314,8 @@ void main() {
       UNPACK_BF16_8(xa, x0, x1, x2, x3, x4, x5, x6, x7)
       float dr;
       FP4_DOT8_CHAIN(ww.x, x0, x1, x2, x3, x4, x5, x6, x7, d, dr)
-      uint sb = (sw_val >> s_shift) & 0xFFu;
+      uint sw_u = uint(sw_val);
+      uint sb = s_hi_byte ? (sw_u >> 8u) : (sw_u & 0xFFu);
       acc = fma(fp8_decode_scaled(sb), dr, acc);
     }
     ww = ww_n;

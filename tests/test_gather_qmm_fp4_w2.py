@@ -47,7 +47,7 @@ def test_contracts():
     sh = SHADER.read_text()
     assert "shared " not in sh, "gather_qmm_fp4_w2.comp must stay zero-shmem"
     assert "barrier(" not in sh, "gather_qmm_fp4_w2.comp must stay zero-barrier"
-    assert "0x00080008u" in sh and "0x80008000u" in sh
+    assert "0x70707070u" in sh and "0x8E008E00u" in sh and "s_shift" not in sh
 
     cmake = CMAKE.read_text()
     assert "gather_qmm_fp4_w2_r4s8_bf16 shaders/gather_qmm_fp4_w2.comp" in cmake
