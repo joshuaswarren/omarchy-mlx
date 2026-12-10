@@ -2,11 +2,11 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
 """Contract, bit-exact algebraic proof, dual-compiler validation, live 0-ULP
-parity (ALL outputs, EVERY leg), traced route preflight (incl. the
-GatherQmmNvfp4L8S8CmbBF16 combine fold), post-workload Vulkan reopen, and
+parity (ALL outputs, EVERY leg), traced route preflight, post-workload Vulkan reopen, and
 2-wheel clock-anchored ABBA benchmark for 8-bit carry FP4 unpack, carry FP8
 scale decode, and zero-dynamic-shift uint16_t scale loads across the hot FP4
-gather shaders.
+gather shaders (the GatherQmmNvfp4L8S8CmbBF16 combine-fold shader change is
+deferred out of this PR — see the receipt).
 
 Provenance contract: each arm is pinned to its OWN installed wheel revision
 (parsed from the `provenance:` dist_version AND the loaded mx.__version__ —
@@ -42,7 +42,6 @@ UPDATED_SHADERS: list[tuple[str, list[str]]] = [
     ("gather_qmm_fp4_w2.comp", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DIS_NVFP4=0"]),
     ("gather_qmm_fp4_w2.comp", ["-DROWS_PER_SG=2", "-DSUBGROUPS=8"]),
     ("gather_qmm_mxfp4_lanes.comp", ["-DLANES_PER_ROW=16", "-DSUBGROUPS=8"]),
-    ("gather_qmm_nvfp4_combine_lanes.comp", ["-DLANES_PER_ROW=16", "-DSUBGROUPS=8"]),
 ]
 
 TRACE_RE = re.compile(r"DISPATCH\s+kernel=(\d+)")
@@ -327,81 +326,8 @@ elif mode == "w2":
     measure("w2_nv_L1_gu",    lambda: [mx.gather_qmm(x1_g[i], ws_nv_gu[i][0], ws_nv_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("w2_nv_L1_dn",    lambda: [mx.gather_qmm(x1_d[i], ws_nv_dn[i][0], ws_nv_dn[i][1], None, lhs_indices=lhs1_d, rhs_indices=rhs1[i], transpose=True, group_size=16, bits=4, mode="nvfp4") for i in range(NL)])
     measure("w2_mx_L1_gu",    lambda: [mx.gather_qmm(x1_g[i], ws_mx_gu[i][0], ws_mx_gu[i][1], None, lhs_indices=lhs1_g, rhs_indices=rhs1[i], transpose=True, group_size=32, bits=4, mode="mxfp4") for i in range(NL)])
-elif mode == "combine":
-    # GatherQMM (nvfp4 lanes, m==1) + InklingMoeCombine fold. The fold is
-    # default OFF; MLX_OMARCHY_GATHER_FP_COMBINE=1 comes from the harness env
-    # so timed legs run the folded GatherQmmNvfp4L8S8CmbBF16 route. Parity for
-    # this route is judged in run_combine_trace_check against the unfused pair.
-    gs_one = mx.array(np.ones((E,), dtype=np.float32))
-    mx.eval(gs_one)
-    g = mx.gather_qmm(
-        x1_g[0], ws_nv_gu[0][0], ws_nv_gu[0][1], None,
-        lhs_indices=lhs1_g, rhs_indices=rhs1[0],
-        transpose=True, group_size=16, bits=4, mode="nvfp4",
-        global_scale=gs_one)
-    wt = mx.array(rng.uniform(0.0, 1.0, (1, 1, TK)).astype(np.float32))
-    mx.eval(g, wt)
-    measure("cmb_fused_L1", lambda: [mx.fast.inkling_moe_combine(g, wt)], iters=16)
 
 print("OUT:" + json.dumps({"t": res, "d": dig}), flush=True)
-"""
-
-CHILD_COMBINE = r"""
-import hashlib, json, sys
-import numpy as np
-import mlx.core as mx
-sys.path.insert(0, sys.argv[2])
-from mlx_provenance import require_match
-
-PROV_RE = __import__("re").compile(r"^provenance:\s+(\S+)\s+(\S+)\s+mx=(\S+)\s+verified=(\S+)")
-def wheel_stamp_matches(line, expected_rev):
-    m = PROV_RE.match(line.strip())
-    assert m is not None, f"Unparseable provenance line: {line!r}"
-    _, dist_version, mx_version, _ = m.groups()
-    rev = expected_rev.strip().lower()
-    return bool(rev) and rev in dist_version.lower() and rev in mx_version.lower()
-
-expected_rev = sys.argv[1].strip().lower()
-prov_line = require_match()
-assert wheel_stamp_matches(prov_line, expected_rev), (
-    f"Loaded wheel is not the pinned revision {expected_rev!r}: {prov_line!r}"
-)
-print("PROVENANCE=" + prov_line, flush=True)
-
-def sha(a):
-    return hashlib.sha256(np.array(a.view(mx.uint16)).tobytes()).hexdigest()
-
-rng = np.random.default_rng(20261211)
-E = 16
-wf = mx.array(rng.normal(0.0, 0.2, (E, 512, 2304)).astype(np.float32)).astype(mx.bfloat16)
-wq, sc = mx.quantize(wf, group_size=16, bits=4, mode="nvfp4")
-gs = mx.array(np.ones((E,), dtype=np.float32))
-x = mx.array(rng.normal(0.0, 0.5, (1, 1, 2304)).astype(np.float32)).astype(mx.bfloat16)
-TK = 6
-lhs = mx.array(rng.choice(E, TK, replace=False).astype(np.uint32))
-rhs = mx.array(rng.choice(E, TK, replace=False).astype(np.uint32))
-wt = mx.array(rng.uniform(0.0, 1.0, (1, 1, TK)).astype(np.float32))
-mx.eval(wq, sc, gs, x, lhs, rhs, wt)
-
-# Phase 1 (unfused pair): evaluated BEFORE the fused graph exists so the
-# combine fold planner cannot claim it.
-g1 = mx.gather_qmm(x, wq, sc, None, lhs_indices=lhs, rhs_indices=rhs,
-                   transpose=True, group_size=16, bits=4, mode="nvfp4",
-                   global_scale=gs)
-unfused = mx.fast.inkling_moe_combine(g1, wt)
-mx.eval(unfused)
-unfused_digest = sha(unfused)
-
-# Phase 2 (fused fold): MLX_OMARCHY_GATHER_FP_COMBINE=1 is set by the
-# harness; the planner folds the combine into GatherQmmNvfp4L8S8CmbBF16.
-g2 = mx.gather_qmm(x, wq, sc, None, lhs_indices=lhs, rhs_indices=rhs,
-                   transpose=True, group_size=16, bits=4, mode="nvfp4",
-                   global_scale=gs)
-fused = mx.fast.inkling_moe_combine(g2, wt)
-mx.eval(fused)
-fused_digest = sha(fused)
-
-print("COMBINE_DIGESTS:" + json.dumps({"unfused": unfused_digest, "fused": fused_digest}), flush=True)
 """
 
 
@@ -491,8 +417,6 @@ def _route_env(mode: str) -> dict[str, str]:
             "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES": "32",
             "MLX_OMARCHY_GATHER_MXFP4_LANES": "32",
         }
-    if mode == "combine":
-        return {"MLX_OMARCHY_GATHER_FP_COMBINE": "1"}
     return {}
 
 
@@ -511,12 +435,6 @@ def _route_want_ids(mode: str, dev_name: str, extra_ids: set[int] | None = None)
 
     if mode == "w2":
         return kid("GatherQmmNvfp4W2R4S8BF16") | kid("GatherQmmMxfp4W2R4S8BF16")
-    if mode == "combine":
-        if "G13C" in dev_name:
-            return kid("GatherQmmNvfp4L8S8CmbBF16")
-        if "G17C" in dev_name:
-            return kid("GatherQmmNvfp4L16S8CmbBF16")
-        return set()
     if "G13C" in dev_name or "G17C" in dev_name:
         return kid("GatherQmmNvfp4L8S8R2BF16") | kid("GatherQmmMxfp4L16S8BF16")
     return set()
@@ -626,66 +544,6 @@ def run_two_wheel_abba(
     run_reopen_check(new_py)
 
 
-def run_combine_trace_check(
-    base_py: str,
-    new_py: str,
-    base_rev: str,
-    new_rev: str,
-    expect_device: str,
-) -> None:
-    """Traced GatherQmmNvfp4L8S8CmbBF16 route: assert the Cmb kernel dispatches
-    on BOTH arms, and the folded output is 0-ULP identical to the unfused
-    GatherQMM + InklingMoeCombine pair."""
-    ids = parse_compute_kernel_ids()
-    results: dict[str, dict] = {}
-    kids_seen: dict[str, list[int]] = {}
-    provs: dict[str, str] = {}
-    for arm, py, rev in (("base", base_py, base_rev), ("new", new_py, new_rev)):
-        env = os.environ.copy()
-        env["MLX_OMARCHY_GATHER_FP_COMBINE"] = "1"
-        env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
-        proc = subprocess.run(
-            [py, "-c", CHILD_COMBINE, rev, str(ROOT / "scripts")],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=180,
-        )
-        if proc.returncode != 0:
-            raise AssertionError(f"combine child arm={arm} failed:\n{proc.stdout}\n{proc.stderr}")
-        digests = None
-        for line in proc.stdout.splitlines():
-            if line.startswith("PROVENANCE="):
-                provs[arm] = line[len("PROVENANCE="):]
-            elif line.startswith("COMBINE_DIGESTS:"):
-                digests = json.loads(line[len("COMBINE_DIGESTS:"):])
-        assert digests is not None, f"Missing COMBINE_DIGESTS from arm={arm}:\n{proc.stdout}"
-        kids_seen[arm] = [int(m.group(1)) for m in TRACE_RE.finditer(proc.stderr)]
-        results[arm] = digests
-    cmb_ids = {ids["GatherQmmNvfp4L8S8CmbBF16"]} | ({_base_enum_ids()["GatherQmmNvfp4L8S8CmbBF16"]} if "GatherQmmNvfp4L8S8CmbBF16" in _base_enum_ids() else set())
-    for arm in ("base", "new"):
-        if cmb_ids and not (set(kids_seen[arm]) & cmb_ids):
-            raise AssertionError(
-                f"arm={arm}: expected Cmb kernel ids {sorted(cmb_ids)} in trace {sorted(set(kids_seen[arm]))}"
-            )
-    assert results["base"]["unfused"] == results["base"]["fused"], (
-        f"BASE arm combine fold is not 0-ULP vs the unfused pair: {results['base']}"
-    )
-    assert results["new"]["unfused"] == results["new"]["fused"], (
-        f"NEW arm combine fold is not 0-ULP vs the unfused pair: {results['new']}"
-    )
-    assert results["base"] == results["new"], (
-        f"combine route 0-ULP mismatch across wheels: {results['base']} vs {results['new']}"
-    )
-    print(
-        "COMBINE_TRACE_OK: GatherQmmNvfp4L8S8CmbBF16 traced on both arms; folded output "
-        "0-ULP identical to the unfused GatherQMM + InklingMoeCombine pair on both wheels "
-        "(all outputs SHA-256 compared)",
-        flush=True,
-    )
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-runtime", action="store_true")
@@ -694,7 +552,7 @@ def main() -> int:
     ap.add_argument("--new-python", default=sys.executable)
     ap.add_argument("--base-expected-rev", default=None)
     ap.add_argument("--new-expected-rev", default=None)
-    ap.add_argument("--mode", choices=("default", "w2", "combine"), default="default")
+    ap.add_argument("--mode", choices=("default", "w2"), default="default")
     ap.add_argument("--expect-device", default=os.environ.get("MLX_EXPECTED_DEVICE", ""))
     ap.add_argument("--expected-rev", default=None, help="rev for --require-runtime parity")
     args, _ = ap.parse_known_args()
@@ -704,8 +562,6 @@ def main() -> int:
         assert args.base_python != args.new_python, "--bench arms must use distinct interpreters"
         base_rev = _resolve_expected_rev(args.base_expected_rev)
         new_rev = _resolve_expected_rev(args.new_expected_rev)
-        if args.mode == "combine":
-            run_combine_trace_check(args.base_python, args.new_python, base_rev, new_rev, args.expect_device)
         run_two_wheel_abba(args.base_python, args.new_python, base_rev, new_rev, args.mode, args.expect_device)
         return 0
 
@@ -721,7 +577,6 @@ def main() -> int:
             f"{sum(len(v) for v in d_row.values())} output arrays hashed (all outputs compared vs pinned wheel)",
             flush=True,
         )
-        run_combine_trace_check(sys.executable, sys.executable, rev, rev, args.expect_device)
         run_reopen_check(sys.executable)
     return 0
 

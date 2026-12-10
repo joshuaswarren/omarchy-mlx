@@ -1,7 +1,7 @@
 # 8-Bit Carry FP4/FP8 Decode + Zero-Dynamic-Shift `uint16_t` Scale Loads
 
 ## Summary
-First-principles audit and optimization of the hot Apple Silicon Vulkan NVFP4/MXFP4 gathered matvec shaders (`gather_qmm_nvfp4_lanes.comp`, `gather_qmm_nvfp4_group4_lanes.comp`, `gather_qmm_fp4_w2.comp`, `gather_qmm_mxfp4_lanes.comp`, and `gather_qmm_nvfp4_combine_lanes.comp`):
+First-principles audit and optimization of the hot Apple Silicon Vulkan NVFP4/MXFP4 gathered matvec shaders (`gather_qmm_nvfp4_lanes.comp`, `gather_qmm_nvfp4_group4_lanes.comp`, `gather_qmm_fp4_w2.comp`, and `gather_qmm_mxfp4_lanes.comp`):
 
 1. **8-bit carry FP4 E2M1 -> FP16 unpack** (`-31.25%` FP4 unpack instructions, `16 -> 11` AGX instructions per 32-bit word, `9 -> 4` uniform mask constants, **0-bit identical** proven exhaustively over all `65,536` 16-bit halfword patterns):
    ```glsl
@@ -43,8 +43,8 @@ Measured via `MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaders` on live App
 - Fail-closed `--expected-rev badcafe`: `BADCAFE_FAIL_CLOSED_OK`.
 - Provenance gate (harness + child, identical helper): each arm is pinned to its **own** installed wheel revision and must match in **both** the `provenance:` `dist_version` and the loaded `mx.__version__` — the `harness=` field is deliberately excluded from the wheel-identity check, the two arms must be distinct interpreters with distinct wheel revisions, and a unit test proves a wheel naming the desired rev only in `harness=` is rejected.
 - Traced preflight per arm before any timed leg: verifies the intended device (`--expect-device`) and that the exact expected kernel ids dispatched (`GatherQmmNvfp4L8S8R2BF16` + `GatherQmmMxfp4L16S8BF16` for `mode=default`, `GatherQmmNvfp4W2R4S8BF16` + `GatherQmmMxfp4W2R4S8BF16` for `mode=w2`, `GatherQmmNvfp4L8S8CmbBF16` for `mode=combine`).
-- **Combine route trace (`mode=combine` / `--require-runtime`)**: `GatherQmmNvfp4L8S8CmbBF16` (`MLX_OMARCHY_GATHER_FP_COMBINE=1`) is traced on both arms and its folded output is 0-ULP identical to the unfused `GatherQMM` + `InklingMoeCombine` pair on both wheels (all outputs SHA-256 compared; unfused pair is evaluated before the fused graph exists so the fold planner cannot claim it).
-- 2-wheel live parity: `mode=default` = **11 digest keys x 12 legs** (22 output arrays/leg incl. exhaustive `neg_scale_256` over all 256 FP8 scale bytes), `mode=w2` = **4 digest keys x 12 legs** (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256` — the checked-in command reports exactly these four), `mode=combine` = 1 digest key x 12 legs — **every leg compared**, 0-ULP uint16 SHA-256 match.
+- **Combine-fold route DEFERRED (wB4 option B)**: the `gather_qmm_nvfp4_combine_lanes.comp` change is reverted byte-identical to `origin/main` in this PR. The `GatherQmmNvfp4L8S8CmbBF16` fold is default-OFF (`MLX_OMARCHY_GATHER_FP_COMBINE=1`) and, on this wheel, the eager python path (`mx.fast.inkling_moe_combine`) never dispatched the Cmb kernel in any traced env combo (fold planner did not claim the pair), so no honest traced baseline comparison was possible. The shader's scale-read change will land in a follow-up with a real traced Cmb route (C++-level or post-fix wheel).
+- 2-wheel live parity: `mode=default` = **11 digest keys x 12 legs** (22 output arrays/leg incl. exhaustive `neg_scale_256` over all 256 FP8 scale bytes), `mode=w2` = **4 digest keys x 12 legs** (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256` — the checked-in command reports exactly these four) — **every leg compared**, 0-ULP uint16 SHA-256 match.
 - Post-workload Vulkan device reopen (fresh subsequent process after parity and all bench modes):
   `REOPEN_OK: {'device_name': 'Apple M1 Max (G13C C0)', 'driver_info': 'Mesa 26.3.0-devel (git-a47a8a6766), Borealis, derived from Honeykrisp', 'api_version': '1.4.363', 'sum': 32.0}`
 
