@@ -478,6 +478,58 @@ TEST_CASE("Reshape shares buffers and copies strided views") {
       reshape(t, {2, 3}, stream), {1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f});
 }
 
+TEST_CASE(
+    "Concatenate, Reshape, and SliceUpdate attach buffers for zero-size outputs") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  auto check_empty_backing = [&](const std::string& label, array out) {
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CAPTURE(label);
+    CHECK_EQ(out.size(), 0);
+    REQUIRE(out.data_shared_ptr() != nullptr);
+    CHECK_EQ(out.buffer_size(), 0);
+    // Downstream ops must safely inspect/consume the empty array without
+    // dereferencing a null buffer descriptor.
+    array copied = copy(out, stream);
+    copied.eval();
+    REQUIRE(copied.data_shared_ptr() != nullptr);
+    CHECK_EQ(copied.shape(), out.shape());
+
+    array reshaped = reshape(out, {0}, stream);
+    reshaped.eval();
+    REQUIRE(reshaped.data_shared_ptr() != nullptr);
+    CHECK_EQ(reshaped.shape(), Shape({0}));
+  };
+
+  // 1. Concatenate of empty inputs across dtypes and axes.
+  for (Dtype dt : {float32, float16, int32}) {
+    array e04 = zeros({0, 4}, dt, stream);
+    array e04b = zeros({0, 4}, dt, stream);
+    check_empty_backing("concat-axis0", concatenate({e04, e04b}, 0, stream));
+    check_empty_backing("concat-axis1", concatenate({e04, e04b}, 1, stream));
+  }
+
+  // 2. Reshape of non-contiguous zero-size views.
+  array bcast_empty = broadcast_to(zeros({0, 1}, float32, stream), {0, 4}, stream);
+  check_empty_backing("reshape-broadcast", reshape(bcast_empty, {0, 2, 2}, stream));
+
+  array trans_empty = transpose(zeros({0, 4}, float32, stream), {1, 0}, stream);
+  check_empty_backing("reshape-transposed", reshape(trans_empty, {2, 0, 2}, stream));
+
+  // 3. SliceUpdate on a zero-size target array across dtypes.
+  for (Dtype dt : {float32, float16, int32}) {
+    array su_base = zeros({0, 4}, dt, stream);
+    array su_upd = zeros({0, 2}, dt, stream);
+    check_empty_backing(
+        "slice-update-empty",
+        slice_update(su_base, su_upd, Shape{0, 1}, Shape{0, 3}, stream));
+  }
+}
+
 TEST_CASE("Slice cuts exact windows with steps") {
   if (!compute_available()) {
     return;
