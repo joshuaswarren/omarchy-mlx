@@ -48,20 +48,22 @@ MODEL_NEW = """        pos0 = attn_cache[0].offset if attn_cache is not None els
             # read-only shadow views of the Pass-1 state just written.
             from .loop import make_shadow_core_cache, snapshot_core_cache
 
-            def _run_layer(i, states, layer_cache):
+            def _run_layer(i, states, layer_cache, capture_tap=False):
                 states = held[i](
                     states, mask=mask, conv_mask=conv_mask, cache=layer_cache, ids=ids
                 )
-                if capture_sink is not None and i in capture:
+                if capture_tap and i in capture:
+                    # One hidden state per tapped layer: draft taps fire on
+                    # the committed Pass 1 only, never on core replays.
                     capture_sink.append(self.hyper_connection_mixer(states))
                 return states
 
             for i in range(loop.core.start):
-                h = _run_layer(i, h, cache[i])
+                h = _run_layer(i, h, cache[i], capture_tap=capture_sink is not None)
             anchor = h
             pre_snaps = {i: snapshot_core_cache(cache[i]) for i in loop.core}
             for i in loop.core:
-                h = _run_layer(i, h, cache[i])
+                h = _run_layer(i, h, cache[i], capture_tap=capture_sink is not None)
 
             adaptive = loop.syndrome_early_exit
             taus = loop.syndrome_taus
@@ -102,7 +104,7 @@ MODEL_NEW = """        pos0 = attn_cache[0].offset if attn_cache is not None els
             if seq_len == 1:
                 loop.record_decode_passes(passes_used)
             for i in range(loop.core.stop, len(held)):
-                h = _run_layer(i, h, cache[i])
+                h = _run_layer(i, h, cache[i], capture_tap=capture_sink is not None)
         else:
             for layer, c in zip(held, cache, strict=True):
                 h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
@@ -155,14 +157,12 @@ UTILS_NEW = """    model.eval()
 """
 
 
-def _apply(text, old, new, label):
+def _state(text, old, new):
     if new in text:
-        print(f"qwen4-loop: {label} already applied")
-        return text, True
-    if old not in text:
-        print(f"qwen4-loop: {label} anchor drifted; left stock")
-        return text, False
-    return text.replace(old, new, 1), True
+        return "applied"
+    if old in text:
+        return "clean"
+    return "drifted"
 
 
 def main() -> int:
@@ -176,29 +176,40 @@ def main() -> int:
     if not model_py.exists():
         print("qwen4-loop: no qwen4_exp/model.py - skipped")
         return 0
+    utils_py = site / "mlx_lm" / "utils.py"
+    if not utils_py.exists():
+        print("qwen4-loop: no mlx_lm/utils.py - skipped")
+        return 0
 
     loop_src = next((p for p in _LOOP_SRC_CANDIDATES if p.exists()), None)
     if loop_src is None:
         print("qwen4-loop: vendored loop.py not found - skipped")
         return 0
 
-    text = model_py.read_text()
-    text, ok = _apply(text, MODEL_OLD, MODEL_NEW, "model.py")
-    if ok:
-        model_py.write_text(text)
-        print("qwen4-loop: model.py patched")
+    # Validate every anchor before writing anything: a model.py that
+    # applies while utils.py has drifted would leave an attached adapter
+    # the stock forward never reads, and vice versa.
+    model_text = model_py.read_text()
+    model_state = _state(model_text, MODEL_OLD, MODEL_NEW)
+    utils_text = utils_py.read_text()
+    utils_state = _state(utils_text, UTILS_OLD, UTILS_NEW)
+    for label, state in (("model.py", model_state), ("utils.py", utils_state)):
+        if state == "drifted":
+            print(f"qwen4-loop: {label} anchor drifted; left stock")
+            return 0
 
-    utils_py = site / "mlx_lm" / "utils.py"
-    if utils_py.exists():
-        text = utils_py.read_text()
-        text, ok = _apply(text, UTILS_OLD, UTILS_NEW, "utils.py")
-        if ok:
-            if "\nimport os\n" not in text and not text.startswith("import os\n"):
-                text = text.replace("import glob\n", "import glob\nimport os\n", 1)
-            utils_py.write_text(text)
-            print("qwen4-loop: utils.py patched")
+    if model_state == "clean":
+        model_py.write_text(model_text.replace(MODEL_OLD, MODEL_NEW, 1))
+        print("qwen4-loop: model.py patched")
     else:
-        print("qwen4-loop: no mlx_lm/utils.py - skipped")
+        print("qwen4-loop: model.py already applied")
+    if utils_state == "clean":
+        if "\nimport os\n" not in utils_text:
+            utils_text = utils_text.replace("import glob\n", "import glob\nimport os\n", 1)
+        utils_py.write_text(utils_text.replace(UTILS_OLD, UTILS_NEW, 1))
+        print("qwen4-loop: utils.py patched")
+    else:
+        print("qwen4-loop: utils.py already applied")
 
     dest = pkg / "loop.py"
     src = loop_src.read_text()
