@@ -12748,7 +12748,7 @@ int qmm_nax_verify_min_m() {
 }
 
 bool qmm_nax_m16_device_ready(
-    const omarchy::DeviceCapabilities& caps,
+    const omarchy::CapabilityReport& caps,
     uint32_t binding_limit) {
   constexpr uint32_t kQmmNaxM16SharedBytes =
       (16u * 32u + 32u * 32u) * 2u + 2u * 16u * 16u * 4u;  // 5,120 B
