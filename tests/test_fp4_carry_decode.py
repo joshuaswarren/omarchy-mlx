@@ -331,7 +331,7 @@ elif mode == "combine":
     # default OFF; MLX_OMARCHY_GATHER_FP_COMBINE=1 comes from the harness env
     # so timed legs run the folded GatherQmmNvfp4L8S8CmbBF16 route. Parity for
     # this route is judged in run_combine_trace_check against the unfused pair.
-    gs_one = mx.array(np.ones((1,), dtype=np.float32))
+    gs_one = mx.array(np.ones((E,), dtype=np.float32))
     mx.eval(gs_one)
     g = mx.gather_qmm(
         x1_g[0], ws_nv_gu[0][0], ws_nv_gu[0][1], None,
@@ -374,7 +374,7 @@ rng = np.random.default_rng(20261211)
 E = 16
 wf = mx.array(rng.normal(0.0, 0.2, (E, 512, 2304)).astype(np.float32)).astype(mx.bfloat16)
 wq, sc = mx.quantize(wf, group_size=16, bits=4, mode="nvfp4")
-gs = mx.array(np.ones((1,), dtype=np.float32))
+gs = mx.array(np.ones((E,), dtype=np.float32))
 x = mx.array(rng.normal(0.0, 0.5, (1, 1, 2304)).astype(np.float32)).astype(mx.bfloat16)
 TK = 6
 lhs = mx.array(rng.choice(E, TK, replace=False).astype(np.uint32))
