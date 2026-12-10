@@ -26,7 +26,7 @@ the 16-inch with `t2-venv.sh` and `venv1.sh`.
 
 The first copy of the change wheel on the 16-inch was cut short when that host went down, and `t2-venv.sh` refused it
 (`t2-venv.log`: "is invalid"). The wheel was copied again, its sha256 checked, and `venv1.sh` built that venv
-(`t2xh-venv.log`). The PR head is the change rebased on main a7479495: it adds and removes the same library and test
+(`t2xh-venv.log`). The PR head is the change rebased on main 65f7181f: it adds and removes the same library and test
 lines as f3208155 adds to 9387401b (the new enum entry now follows main's newer entries in `compute.h`), plus the
 measured numbers in a `device.h` comment and these receipts. It also adds `qmm_q4_top1_gemv_grid_fits`: when the head
 GEMV or the top-1 pass would dispatch more than 65535 workgroups along X, the call keeps the fused route. This head
@@ -61,8 +61,29 @@ Every process of the change ran faster than every process of main (change 18.406
 `check_digests.py --across` found one token digest per prompt across all eight processes. Both venvs passed the
 provenance check (`verified=match`), and the Vulkan device reopened after the run (`t2-reopen.log`).
 
+## X-grid check
+
+`t2v-test.sh` ran on a 13-inch M1 MacBook Pro (G13G, kernel `7.3.0-6-1-ARCH`, boot
+`3bc94128-6c7c-4544-94c1-c7f7c065db0d`, `vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3`) with the
+release wheels of the PR head 4c65cb1b (`9fd397b9e0e5f8c9`) and of the change before the check, f3208155
+(`04b06c117da24688`), both built with `rb-build.sh` (`t2v-test.log`):
+
+- `tests/test_wave8d_qmm_q4_top1.py --require-runtime` at 4c65cb1b passed: parity, edges and the 0-ULP bracket
+  for all five arms, the float64 reference, and the X-grid case (`t2v-runtime-tests.log`).
+- `grid_probe.py` is that X-grid case alone: N 600000, K 64, the 2x4 geometry with R2S32 and R2S16 off, the GEMV
+  route forced. Row 599000 holds the answer (logit 960); the next best row is 179737 (40.42). One top-1 call per
+  softcap with a dispatch trace (`t2v-grid-venv-t2v.log`, `t2v-grid-venv-t2o.log`):
+
+| Build | Kernels per call (workgroups) | Token, softcap 0 / 30 |
+|---|---|---|
+| 4c65cb1b | QmmVecQ4Top1S16BF16 (18750), merge (1) | 599000 / 599000 |
+| f3208155 | QmmVecQ4WordSubgroupBF16 (75000), QmmVecQ4Top1LogitsBF16 (147), merge (1) | 179737 / 179737 |
+
+Before the check, the call ran a 75000-workgroup GEMV and returned row 179737, the best of the 524280 rows that 65535
+eight-column workgroups cover. The PR head keeps the fused route for this shape and returns row 599000.
+
 ## Helpers
 
-`lmh_bench.py` is here. `decode_steady.py` (38c3a99a) and `check_digests.py` (56d23246) are the copies in
-`receipts/2026-12-10-inkling-moe-combine-conv-res-fold/`; `grid_census.py` (91ebdb3d) is in
-`receipts/2026-12-10-g13c-word-r2s4/`; `mlx_provenance.py` is `scripts/mlx_provenance.py`.
+`lmh_bench.py`, `t2v-test.sh` and `grid_probe.py` are here. `decode_steady.py` (38c3a99a) and `check_digests.py`
+(56d23246) are the copies in `receipts/2026-12-10-inkling-moe-combine-conv-res-fold/`; `grid_census.py` (91ebdb3d) is
+in `receipts/2026-12-10-g13c-word-r2s4/`; `mlx_provenance.py` is `scripts/mlx_provenance.py`.
