@@ -826,6 +826,126 @@ TEST_CASE("composed pinv satisfies the Moore-Penrose conditions") {
   }
 }
 
+TEST_CASE("Logical ops handle negative-stride bool views") {
+  if (!gpu::is_available()) {
+    skip("no GPU device");
+    return;
+  }
+  Stream gpu_s = gpu_stream();
+  Stream cpu_s = new_stream(Device::cpu);
 
+  std::vector<uint8_t> a_h = {
+      1, 0, 1, 1, 0, 0,
+      0, 1, 0, 1, 1, 0,
+      1, 1, 0, 0, 1, 1,
+      0, 0, 1, 0, 1, 0};
+  std::vector<uint8_t> b_h = {
+      0, 1, 1, 0, 1, 0,
+      1, 1, 0, 0, 1, 1,
+      0, 0, 1, 1, 0, 1,
+      1, 0, 1, 1, 0, 0};
+  array a = array(reinterpret_cast<const bool*>(a_h.data()), Shape{4, 6}, bool_);
+  array b = array(reinterpret_cast<const bool*>(b_h.data()), Shape{4, 6}, bool_);
+  a.eval();
+  b.eval();
+
+  array a_rev0 = slice(a, {3, 0}, {-5, 6}, {-1, 1}, cpu_s);
+  array b_rev1 = slice(b, {0, 5}, {4, -7}, {1, -1}, cpu_s);
+  array a_rev01 = slice(a, {3, 5}, {-5, -7}, {-1, -1}, cpu_s);
+  array row = slice(a, {0, 5}, {1, -7}, {1, -1}, cpu_s);
+
+  auto check_bool_eq = [&](const array& got, const array& ref, const char* label) {
+    array gd = contiguous(got, false, gpu_s);
+    array rd = contiguous(ref, false, cpu_s);
+    gd.eval();
+    rd.eval();
+    REQUIRE_EQ(gd.size(), rd.size());
+    const bool* gp = gd.data<bool>();
+    const bool* rp = rd.data<bool>();
+    for (size_t i = 0; i < gd.size(); ++i) {
+      CHECK_MESSAGE(gp[i] == rp[i], label << " mismatch at " << i);
+    }
+  };
+
+  check_bool_eq(logical_and(a_rev0, b, gpu_s), logical_and(a_rev0, b, cpu_s), "and_rev0");
+  check_bool_eq(logical_or(a, b_rev1, gpu_s), logical_or(a, b_rev1, cpu_s), "or_rev1");
+  check_bool_eq(logical_and(a_rev01, b_rev1, gpu_s), logical_and(a_rev01, b_rev1, cpu_s), "and_rev01");
+  check_bool_eq(logical_or(row, b_rev1, gpu_s), logical_or(row, b_rev1, cpu_s), "or_bcast_rev");
+  check_bool_eq(logical_not(a_rev01, gpu_s), logical_not(a_rev01, cpu_s), "not_rev01");
+}
+
+TEST_CASE("Select handles negative-stride condition and value operands") {
+  if (!gpu::is_available()) {
+    skip("no GPU device");
+    return;
+  }
+  Stream gpu_s = gpu_stream();
+  Stream cpu_s = new_stream(Device::cpu);
+  const auto& caps = omarchy::device(0).capabilities();
+
+  std::vector<uint8_t> c_h = {
+      1, 0, 1, 0, 1, 1,
+      0, 1, 0, 1, 0, 0,
+      1, 1, 0, 0, 1, 0,
+      0, 0, 1, 1, 0, 1};
+  std::vector<float> x_h(24);
+  std::vector<float> y_h(24);
+  for (int i = 0; i < 24; ++i) {
+    x_h[i] = static_cast<float>(i + 1) * 0.5f;
+    y_h[i] = -static_cast<float>(i + 1) * 0.25f;
+  }
+  array c = array(reinterpret_cast<const bool*>(c_h.data()), Shape{4, 6}, bool_);
+  c.eval();
+  array c_rev0 = slice(c, {3, 0}, {-5, 6}, {-1, 1}, cpu_s);
+  array c_rev1 = slice(c, {0, 5}, {4, -7}, {1, -1}, cpu_s);
+  array c_row_rev = slice(c, {0, 5}, {1, -7}, {1, -1}, cpu_s);
+
+  std::vector<Dtype> dtypes = {float32, int32, uint32, bool_};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    dtypes.push_back(float16);
+  }
+  if (caps.storage_buffer_16bit_access) {
+    dtypes.push_back(bfloat16);
+  }
+  if (caps.shader_int64) {
+    dtypes.push_back(int64);
+    dtypes.push_back(uint64);
+  }
+
+  for (Dtype dt : dtypes) {
+    array x = dt == bool_
+        ? c_rev0
+        : astype(array(x_h.data(), Shape{4, 6}, float32), dt, cpu_s);
+    array y = dt == bool_
+        ? c_rev1
+        : astype(array(y_h.data(), Shape{4, 6}, float32), dt, cpu_s);
+    x = contiguous(x, false, cpu_s);
+    y = contiguous(y, false, cpu_s);
+    x.eval();
+    y.eval();
+
+    array x_rev0 = slice(x, {3, 0}, {-5, 6}, {-1, 1}, cpu_s);
+    array y_rev1 = slice(y, {0, 5}, {4, -7}, {1, -1}, cpu_s);
+
+    auto check_eq = [&](const array& got, const array& ref, const char* label) {
+      array gf = astype(got, float32, gpu_s);
+      array rf = astype(ref, float32, cpu_s);
+      gf.eval();
+      rf.eval();
+      REQUIRE_EQ(gf.size(), rf.size());
+      const float* gp = gf.data<float>();
+      const float* rp = rf.data<float>();
+      for (size_t i = 0; i < gf.size(); ++i) {
+        CHECK_MESSAGE(gp[i] == rp[i], label << " mismatch at " << i);
+      }
+    };
+
+    check_eq(where(c_rev0, x, y, gpu_s), where(c_rev0, x, y, cpu_s), "where_cond_rev0");
+    check_eq(where(c, x_rev0, y, gpu_s), where(c, x_rev0, y, cpu_s), "where_true_rev0");
+    check_eq(where(c, x, y_rev1, gpu_s), where(c, x, y_rev1, cpu_s), "where_false_rev1");
+    check_eq(where(c_rev1, x_rev0, y_rev1, gpu_s), where(c_rev1, x_rev0, y_rev1, cpu_s), "where_all_rev");
+    check_eq(where(c_row_rev, x_rev0, y, gpu_s), where(c_row_rev, x_rev0, y, cpu_s), "where_bcast_cond_rev");
+  }
+}
 
 } // namespace

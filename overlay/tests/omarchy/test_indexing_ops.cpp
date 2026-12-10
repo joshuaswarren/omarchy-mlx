@@ -38,6 +38,7 @@
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/memory.h"
 #include "mlx/ops.h"
+#include "mlx/primitives.h"
 #include "mlx/stream.h"
 #include "mlx/transforms.h"
 
@@ -2434,6 +2435,116 @@ TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {
     std::sort(sorted.begin(), sorted.end());
     for (int i = 0; i < n; ++i) {
       CHECK_EQ(words[i], sorted[i]);
+    }
+  }
+}
+
+TEST_CASE("MaskedScatter handles odd-offset mask, 0-D mask, and bool row_contiguous flags") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  Stream cpu_s = new_stream(Device::cpu);
+  const auto& caps = omarchy::device(0).capabilities();
+
+  // 1. Odd byte-offset sliced bool masks (offsets 1, 2, 3) and reversed mask
+  // across float32, int32, uint32, float16, bfloat16.
+  array mask_full = array({0, 1, 0, 1, 1, 0, 1}, {7}, bool_);
+  mask_full.eval();
+  std::vector<Dtype> dtypes = {float32, int32, uint32};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    dtypes.push_back(float16);
+  }
+  if (caps.storage_buffer_16bit_access) {
+    dtypes.push_back(bfloat16);
+  }
+  for (Dtype dt : dtypes) {
+    array dst = astype(array({1.0f, 2.0f, 3.0f, 4.0f}, {4}, float32), dt, cpu_s);
+    array src = astype(array({10.0f, 20.0f, 30.0f, 40.0f}, {4}, float32), dt, cpu_s);
+    dst.eval();
+    src.eval();
+    for (int off : {1, 2, 3}) {
+      array m_off = slice(mask_full, {off}, {off + 4}, {1}, cpu_s);
+      array got = astype(masked_scatter(dst, m_off, src, stream), float32, stream);
+      array ref = astype(masked_scatter(dst, m_off, src, cpu_s), float32, cpu_s);
+      got.eval();
+      ref.eval();
+      REQUIRE_EQ(got.size(), ref.size());
+      for (size_t i = 0; i < got.size(); ++i) {
+        CHECK_EQ(got.data<float>()[i], ref.data<float>()[i]);
+      }
+    }
+    array m_rev = slice(mask_full, {4}, {0}, {-1}, cpu_s);
+    array got_rev = astype(masked_scatter(dst, m_rev, src, stream), float32, stream);
+    array ref_rev = astype(masked_scatter(dst, m_rev, src, cpu_s), float32, cpu_s);
+    got_rev.eval();
+    ref_rev.eval();
+    for (size_t i = 0; i < got_rev.size(); ++i) {
+      CHECK_EQ(got_rev.data<float>()[i], ref_rev.data<float>()[i]);
+    }
+  }
+
+  // 2. 0-D scalar mask on non-bool MaskedScatter (both public op and direct
+  // primitive with 0-D inputs exercising the mask.ndim() == 0 guard).
+  {
+    array dst0 = array(1.5f, float32);
+    array src0 = array({9.25f}, {1}, float32);
+    array mt = array(true, bool_);
+    array mf = array(false, bool_);
+    array out_t = masked_scatter(dst0, mt, src0, stream);
+    array out_f = masked_scatter(dst0, mf, src0, stream);
+    out_t.eval();
+    out_f.eval();
+    CHECK_EQ(out_t.item<float>(), 9.25f);
+    CHECK_EQ(out_f.item<float>(), 1.5f);
+
+    array src0_scalar = array(7.5f, float32);
+    array direct_t(
+        Shape{},
+        float32,
+        std::make_shared<MaskedScatter>(stream),
+        {dst0, mt, src0_scalar});
+    array direct_f(
+        Shape{},
+        float32,
+        std::make_shared<MaskedScatter>(stream),
+        {dst0, mf, src0_scalar});
+    direct_t.eval();
+    direct_f.eval();
+    CHECK_EQ(direct_t.item<float>(), 7.5f);
+    CHECK_EQ(direct_f.item<float>(), 1.5f);
+  }
+
+  // 3. 2-D bool MaskedScatter output must have row_contiguous == true and
+  // col_contiguous == false (previously inverted).
+  {
+    array dst2 = array({0, 0, 0, 0, 0, 0}, {2, 3}, bool_);
+    array mask2 = array({1, 0, 1, 0, 1, 0}, {2, 3}, bool_);
+    array src2 = array({1, 1, 0, 1, 0, 0}, {6}, bool_);
+    array out2 = masked_scatter(dst2, mask2, src2, stream);
+    array ref2 = masked_scatter(dst2, mask2, src2, cpu_s);
+    out2.eval();
+    ref2.eval();
+    CHECK(out2.flags().contiguous);
+    CHECK(out2.flags().row_contiguous);
+    CHECK_FALSE(out2.flags().col_contiguous);
+    for (size_t i = 0; i < out2.size(); ++i) {
+      CHECK_EQ(out2.data<bool>()[i], ref2.data<bool>()[i]);
+    }
+
+    array src2_2d = array({1, 1, 0, 1, 0, 0}, {2, 3}, bool_);
+    array direct2(
+        Shape{2, 3},
+        bool_,
+        std::make_shared<MaskedScatter>(stream),
+        {dst2, mask2, src2_2d});
+    direct2.eval();
+    CHECK(direct2.flags().contiguous);
+    CHECK(direct2.flags().row_contiguous);
+    CHECK_FALSE(direct2.flags().col_contiguous);
+    std::vector<uint8_t> want_direct2 = {1, 0, 1, 0, 1, 0};
+    for (size_t i = 0; i < direct2.size(); ++i) {
+      CHECK_EQ(static_cast<uint8_t>(direct2.data<bool>()[i]), want_direct2[i]);
     }
   }
 }
