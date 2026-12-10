@@ -19,10 +19,10 @@ loop reassociation (`nir_opt_reassociate_loop`) moved the loop-invariant `factor
 the 16-inch M1 Max, decode step 18 (48 keys), head 6, 10 rel values came out 1 ulp high, and 7 of 25 logits steps
 differed from main; the greedy tokens were equal (`rn-ab.log`, `rn-bits.log`, `rn-diag.log`).
 
-This change computes `bf16(r * s * factor)` once per row: lane `d < Dr` writes it to shared memory with the head
-norm's expression shape before the key loop, and the loop reads it. The loop has no product left to reassociate.
-`tests/test_inkling_relmask_norm.py` adds the step-18 head-6 row (its raw r and scale bits, with a one-hot
-projection row) as a boundary case.
+#2112 (merged as 001b22b8) computes `bf16(r * s * factor)` once per row: lane `d < Dr` writes it to shared memory
+with the head norm's expression shape before the key loop, and the loop reads it. The loop has no product left to
+reassociate. `tests/test_inkling_relmask_norm.py` adds the step-18 head-6 row (its raw r and scale bits, with a
+one-hot projection row) as a boundary case.
 
 ## Builds
 
@@ -33,9 +33,9 @@ configure did not find `libvulkan.so` and the second run built the remaining com
 |---|---|---|
 | m (main) | cf9e151f | `mlx_omarchy-0.32.4.dev202612102146+cf9e151` (`1e9b9131a3074c49`) |
 | n (#2108 head) | 041e06fb | `mlx_omarchy-0.32.4.dev202612102200+041e06f` (`b0f8ddadbb644263`) |
-| f (this change) | 8eba6d5b | `mlx_omarchy-0.32.4.dev202612102206+8eba6d5` (`1826651fb8c3dc6e`) |
+| f (#2112) | 8eba6d5b | `mlx_omarchy-0.32.4.dev202612102206+8eba6d5` (`1826651fb8c3dc6e`) |
 
-8eba6d5b has the same tree as the PR head before this receipt: 5cc343d9 is 8eba6d5b rebased onto b5386e32, and
+8eba6d5b has the same tree as #2112's merged head 5cc343d9: 5cc343d9 is 8eba6d5b rebased onto b5386e32, and
 `git diff 8eba6d5b 5cc343d9` is empty.
 
 ## Results
