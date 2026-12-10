@@ -1,13 +1,14 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""inkling_rel_logits_mask_norm equals the norm -> mask pair it replaces on seeded cases.
+"""inkling_rel_logits_mask_norm equals the norm -> mask pair it replaces, bit for bit.
 
 The decode rel-logits mask used to read r after inkling_qkvr_conv_norm normalized it,
 so the mask waited a wave for the norm. inkling_rel_logits_mask_norm reads the raw r
 and applies the same rel-head ScaledL2Clip itself (InklingRelLogitsMask2DNormBF16). Its
 output must equal inkling_rel_logits_mask on the normed r for every decode and MTP
 verify shape the model sends: strided r rows, sliding and full windows, rotating
-caches, clipped, unclipped and zero rows, and a tau other than 1.
+caches, clipped, unclipped and zero rows, a tau other than 1, and a rel row whose
+(r * s) * factor sits on a bf16 rounding boundary.
 """
 
 import json
@@ -84,20 +85,37 @@ def rel_rows(L, strided):
     return mx.array(row).astype(mx.bfloat16)[..., Hq * D : Hq * D + Hq * Dr].reshape(1, L, Hq, Dr)
 
 
-def compare(L, S, window, rot_idx, strided, tau):
-    r = rel_rows(L, strided)
+def boundary_row():
+    # Head 6 of Inkling-2-Mini's decode step 18 (greedy, chat prompt): element 11 of
+    # (r * s) * factor sits on a bf16 rounding boundary, so a kernel that computes
+    # (factor * r) * s rounds it one ulp up. A one-hot proj row 11 exposes that element.
+    raw = [0xBEED, 0xBFF7, 0xC00C, 0x3FA0, 0xBF87, 0x3F72, 0xBE45, 0x3F27,
+           0x3F24, 0x4000, 0x3FD4, 0xC01D, 0xBF08, 0x3E8D, 0x3EB2, 0x4044]
+    scale = [0x3F29, 0x3FC9, 0x3F34, 0x4083, 0x3EE8, 0x3EE0, 0x3F8C, 0x3FA4,
+             0x3EE4, 0x3F42, 0x3EF2, 0x400B, 0x3FA6, 0x3EC4, 0xC001, 0x406A]
+    r = bits(rel_rows(1, False))
+    r[0, 0, 6] = raw
+    s = bits(r_scale)
+    s[6] = scale
+    one_hot = np.zeros((Dr, R), np.float32)
+    one_hot[11] = 1.0
+    return mx.array(r).view(mx.bfloat16), mx.array(s).view(mx.bfloat16), mx.array(one_hot).astype(mx.bfloat16)
+
+
+def compare(L, S, window, rot_idx, strided, tau, r=None, scale=r_scale, p=proj):
+    r = rel_rows(L, strided) if r is None else r
     q = bf16((1, L, Hq, D))
     k, v = bf16((1, L, Hkv, D)), bf16((1, L, Hkv, D))
     if tau == 1.0:
         normed = mx.fast.inkling_qkvr_conv_norm(
-            q, q_scale, k, v, r, r_scale, k_state, k_weight, v_state, v_weight,
+            q, q_scale, k, v, r, scale, k_state, k_weight, v_state, v_weight,
             22.627416997969522, 8.0, 1.0 / math.sqrt(5.0), 1.0, 1e-6, L > 1)[3]
     else:
-        normed = mx.fast.inkling_qkvr_norm(q, q_scale, k, v, r, r_scale, 22.627416997969522, 8.0, tau, 1e-6)[3]
+        normed = mx.fast.inkling_qkvr_norm(q, q_scale, k, v, r, scale, 22.627416997969522, 8.0, tau, 1e-6)[3]
     rot = rot_idx is not None
     args = (S - L, S, rot_idx if rot else 0, S, window, rot)
-    ref = mx.fast.inkling_rel_logits_mask(normed.squeeze(0), proj, *args)
-    got = mx.fast.inkling_rel_logits_mask_norm(r.squeeze(0), r_scale, proj, 8.0, tau, *args)
+    ref = mx.fast.inkling_rel_logits_mask(normed.squeeze(0), p, *args)
+    got = mx.fast.inkling_rel_logits_mask_norm(r.squeeze(0), scale, p, 8.0, tau, *args)
     mx.eval(ref, got)
     return {"L": L, "S": S, "window": window, "rot_idx": rot_idx, "strided": strided, "tau": tau,
             "equal": bool(np.array_equal(bits(ref), bits(got))),
@@ -116,6 +134,7 @@ for L in (2, 7, 16):
 cases.append(compare(1, 300, 1024, None, False, 1.0))
 cases.append(compare(1, 300, 0, None, False, 1.25))
 cases.append(compare(4, 300, 1024, None, False, 1.25))
+cases.append(compare(1, 48, 1024, None, False, 1.0, *boundary_row()))
 print("JSON:" + json.dumps({"cases": cases}))
 """
 
