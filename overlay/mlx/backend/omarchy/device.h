@@ -1134,19 +1134,50 @@ inline bool qmm_resnorm_vec4_default(
   return qmm_resnorm_vec4_default(device_name) ||
       ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u) ||
       (device_name.find("G16S") != std::string::npos &&
-       (row_length == 2048u || row_length == 4096u));
+       (row_length == 2048u || row_length == 4096u)) ||
+      (device_name.find("RADV GFX1201") != std::string::npos &&
+       row_length == 4096u);
 }
 
 // Compile-time D2048/D4096 specialization of the 512-thread ResNormVec4
 // fast-only kernel (QmmVecQ4ResNormVec4BF16R2S16W2FastD2048/D4096).
 // Default on G16S; MLX_OMARCHY_RESNORM_SPEC=0/1 overrides on any part. Pure.
+// RADV GFX1201 (RX 9070): admitted for the D=4096 fast-tile route - the
+// only width its fast-only branch fires at (see
+// qmm_radv_resnorm_d4096_fast_default_part). Paired same-process trace,
+// Qwen3.8-9B-4bit: QmmVecQ4ResNormVec4BF16R2S16W2FastD4096 at 52.2 vs
+// QmmVecQ4ResNormBF16R2S8W2 at 65.1 ms/96-tok gen (-20% ResNorm-family
+// GPU, 4/4 clean reps, identical greedy digest). The plain R2S16W2
+// tile measured -4% on the same harness - the fast tile is the win
+// (receipts/2026-12-10-radv-gfx1201-resnorm-d4096.md).
 inline bool qmm_resnorm_r2s16_spec_default(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_SPEC")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
   }
-  return device_name.find("G16S") != std::string::npos;
+  return device_name.find("G16S") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// RADV GFX1201 (RX 9070): fast-tile upgrade for the D=4096 ResNormVec4
+// row. The 512-lane R2S16W2 fast tile is pin32-legal on RADV (the
+// 1024-lane R2S32 tile is not, so the R2S32 family stays native-32 only
+// per the call-site comment). Scoped to a dedicated predicate rather
+// than qmm_g14c_fast_only_default_part, whose other call sites select
+// fast tiles for kernels unmeasured on this part. An explicit
+// MLX_OMARCHY_G14C_FAST_ONLY=0 still vetoes the fast branch here, since
+// the call site ORs this predicate with that gate.
+inline bool qmm_radv_resnorm_d4096_fast_default_part(
+    const std::string& device_name,
+    uint32_t row_length) {
+  if (const char* env = std::getenv("MLX_OMARCHY_G14C_FAST_ONLY")) {
+    if (std::strcmp(env, "0") == 0) {
+      return false;
+    }
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos &&
+      row_length == 4096u;
 }
 
 // 1024-thread (32 subgroups, 64 cols/WG) coalesced uvec4 ResNormVec4

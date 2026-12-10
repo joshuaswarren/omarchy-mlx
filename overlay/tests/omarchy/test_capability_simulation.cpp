@@ -2855,6 +2855,37 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(gdn_conv_sg32_fast_default(rx9070));
   CHECK(!gdn_conv_sg32_fast_default(rx9070_no_drv));
   CHECK(!gdn_conv_dvsplit_default(rx9070));
+
+  // ResNormVec4 D=4096 fast-tile route (receipts/
+  // 2026-12-10-radv-gfx1201-resnorm-d4096): vec4 admitted at
+  // row_length == 4096 only, the fast-only branch via the dedicated
+  // RADV predicate (qmm_g14c_fast_only stays off - its other call
+  // sites are unmeasured on this part), and the D4096 spec opt-in
+  // selects ...R2S16W2FastD4096. R2S32 stays off (native sg32 only;
+  // RADV is wave64).
+  CHECK(qmm_resnorm_vec4_default(rx9070, 4096u));
+  CHECK(!qmm_resnorm_vec4_default(rx9070, 2048u));
+  CHECK(!qmm_resnorm_vec4_default(rx9070_no_drv, 4096u));
+  CHECK(qmm_resnorm_r2s16_spec_default(rx9070));
+  CHECK(!qmm_resnorm_r2s16_spec_default(rx9070_no_drv));
+  CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+  CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070, 2048u));
+  CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070_no_drv, 4096u));
+  {
+    // The fast-branch call site ORs this predicate with
+    // qmm_g14c_fast_only_default_part; an explicit
+    // MLX_OMARCHY_G14C_FAST_ONLY=0 must still veto the branch.
+    EnvScope g14c("MLX_OMARCHY_G14C_FAST_ONLY");
+    unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+    CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+    CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "0", 1);
+    CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
+    CHECK(!qmm_g14c_fast_only_default_part(rx9070));
+  }
+  CHECK(!qmm_g14c_fast_only_default_part(rx9070));
+  CHECK(!qmm_resnorm_r2s32_default(rx9070, 4096u));
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
