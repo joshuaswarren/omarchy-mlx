@@ -1456,7 +1456,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::BonsaiQmvWideSubgroupF16R3:
     case ComputeKernel::BonsaiQmvWideSubgroupF16R4:
     case ComputeKernel::BonsaiQmvWideSubgroupF16R5:
-    case ComputeKernel::FastRopeNormBF16W128:
     case ComputeKernel::FastRopeNormAppleBF16W128:
     // Decode-split SDPA phase kernels (sdpa_decode_split_p*.comp): a
     // 128-lane workgroup whose merge math hardcodes four subgroups
@@ -1741,9 +1740,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::BonsaiQ1QmvSubgroupF32:
     case ComputeKernel::BonsaiQ1QmvSubgroupF16:
     case ComputeKernel::BonsaiQ1QmvSubgroupBF16:
-    case ComputeKernel::FastRopeNormBF16:
     case ComputeKernel::FastRopeNormAppleBF16:
-    case ComputeKernel::FastRopeNormPairBF16:
     case ComputeKernel::FastRopeNormPairAppleBF16:
     case ComputeKernel::FastRopeNormPairSg128BF16:
     case ComputeKernel::FastRopeNormSg128BF16:
