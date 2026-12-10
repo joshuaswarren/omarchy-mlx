@@ -2704,12 +2704,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count to keep earlier profile IDs stable.
   InklingMessageGatePostNormR64Vec2Sg32BF16,
   InklingMessageGatePostNormBatch4R64Vec2Sg32BF16,
-  // Multi-token (2 <= N <= 8) Inkling MoE router vec4 sg32 with paired
+  // Multi-token (2 <= N <= 4) Inkling MoE router vec4 sg32 with paired
   // 2-subgroup TopK folded into the last finishing workgroup via
-  // split_ticket_buf (0-ULP bit-identical to ScoresBatch{4,8} + TopK).
+  // split_ticket_buf (0-ULP bit-identical to ScoresBatch4 + TopK).
   // Appended before Count to keep earlier profile IDs stable.
   InklingMoeRouterFusedBatch4Vec4Sg32F32,
-  InklingMoeRouterFusedBatch8Vec4Sg32F32,
   Count,
 };
 

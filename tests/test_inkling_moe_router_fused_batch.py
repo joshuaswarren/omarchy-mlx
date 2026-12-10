@@ -158,42 +158,26 @@ class InklingMoeRouterFusedBatchContractTests(unittest.TestCase):
             "shaders/inkling_moe_router_scores_vec4_sg32.comp -DBATCH_MAX=4 -DUSE_SG32=1 -DFUSED_TOPK=1)",
             cmake,
         )
-        self.assertIn(
-            "omarchy_shader(inkling_moe_router_fused_batch8_vec4_sg32_f32 "
-            "shaders/inkling_moe_router_scores_vec4_sg32.comp -DBATCH_MAX=8 -DUSE_SG32=1 -DFUSED_TOPK=1)",
-            cmake,
-        )
 
         compute_h = COMPUTE_H.read_text(encoding="utf-8")
-        for sym in (
-            "InklingMoeRouterFusedBatch4Vec4Sg32F32",
-            "InklingMoeRouterFusedBatch8Vec4Sg32F32",
-        ):
-            self.assertIn(f"{sym},", compute_h)
+        self.assertIn("InklingMoeRouterFusedBatch4Vec4Sg32F32,", compute_h)
 
         compute_cpp = COMPUTE_CPP.read_text(encoding="utf-8")
-        for sym in (
-            "InklingMoeRouterFusedBatch4Vec4Sg32F32",
-            "InklingMoeRouterFusedBatch8Vec4Sg32F32",
-        ):
-            self.assertEqual(
-                compute_cpp.count(f"case ComputeKernel::{sym}:"),
-                2,
-                f"{sym} must appear in both kernel_subgroup32_workgroup and shader_bytes",
-            )
+        self.assertEqual(
+            compute_cpp.count("case ComputeKernel::InklingMoeRouterFusedBatch4Vec4Sg32F32:"),
+            2,
+            "InklingMoeRouterFusedBatch4Vec4Sg32F32 must appear in both kernel_subgroup32_workgroup and shader_bytes",
+        )
 
         prims = PRIMITIVES_CPP.read_text(encoding="utf-8")
         self.assertIn("InklingMoeRouterFusedBatch4Vec4Sg32F32", prims)
-        self.assertIn("InklingMoeRouterFusedBatch8Vec4Sg32F32", prims)
+        self.assertIn("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH", prims)
         self.assertNotIn("const bool fused_topk = !use_b4 && !use_b8", prims)
 
         parity = json.loads(FUSED_PARITY.read_text(encoding="utf-8"))
-        # Verify both new kernels are registered in fused_parity.json.
         parity_text = FUSED_PARITY.read_text(encoding="utf-8")
         self.assertIn("InklingMoeRouterFusedBatch4Vec4Sg32F32", parity_text)
-        self.assertIn("InklingMoeRouterFusedBatch8Vec4Sg32F32", parity_text)
         self.assertIsInstance(parity, dict)
-
     def test_paired_subgroup_topk_matches_single_token_for_n_2_to_8(self):
         for e in (42, 128, 256):
             for k in (4, 8, 16):
@@ -239,15 +223,16 @@ class InklingMoeRouterFusedBatchContractTests(unittest.TestCase):
         self.assertTrue(callable(getattr(mp, "provenance_line", None)))
         ids = _parse_kernel_enum_ids()
         f4 = ids["InklingMoeRouterFusedBatch4Vec4Sg32F32"]
-        f8 = ids["InklingMoeRouterFusedBatch8Vec4Sg32F32"]
         s4 = ids["InklingMoeRouterScoresBatch4Vec4Sg32F32"]
+        s8 = ids["InklingMoeRouterScoresBatch8Vec4Sg32F32"]
         tk = ids["InklingMoeRouterTopKSg32F32"]
         sample = (
             f"CASE_BEGIN:128_2304_8_4\n"
             f"[rtmod] DISPATCH kernel={f4} gx=64 gy=1 gz=1\n"
             f"CASE_END:128_2304_8_4\n"
             f"CASE_BEGIN:128_2304_8_8\n"
-            f"[rtmod] DISPATCH kernel={f8} gx=64 gy=1 gz=1\n"
+            f"[rtmod] DISPATCH kernel={s8} gx=64 gy=1 gz=1\n"
+            f"[rtmod] DISPATCH kernel={tk} gx=8 gy=1 gz=1\n"
             f"CASE_END:128_2304_8_8\n"
             f"CASE_BEGIN:split_4\n"
             f"[rtmod] DISPATCH kernel={s4} gx=64 gy=1 gz=1\n"
@@ -256,11 +241,14 @@ class InklingMoeRouterFusedBatchContractTests(unittest.TestCase):
         )
         parsed = _parse_case_kernels(sample)
         self.assertEqual(parsed["128_2304_8_4"], [f4])
-        self.assertEqual(parsed["128_2304_8_8"], [f8])
+        self.assertEqual(parsed["128_2304_8_8"], [s8, tk])
         self.assertEqual(parsed["split_4"], [s4, tk])
-        with self.assertRaises(RuntimeError):
-            _resolve_expected_rev("", require=True, repo_root=pathlib.Path("/nonexistent"))
-
+        # Clear MLX_EXPECTED_REV so missing-HEAD check is deterministic even
+        # when outer CI/harness sets MLX_EXPECTED_REV.
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"MLX_EXPECTED_REV": ""}, clear=False):
+            with self.assertRaises(RuntimeError):
+                _resolve_expected_rev("", require=True, repo_root=pathlib.Path("/nonexistent"))
 
 def _parse_kernel_enum_ids() -> dict[str, int]:
     """Parse ComputeKernel enum ordinals from compute.h."""
@@ -395,7 +383,6 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
     ids = _parse_kernel_enum_ids()
     f1_id = ids["InklingMoeRouterFusedVec4Sg32F32"]
     f4_id = ids["InklingMoeRouterFusedBatch4Vec4Sg32F32"]
-    f8_id = ids["InklingMoeRouterFusedBatch8Vec4Sg32F32"]
     s1_id = ids["InklingMoeRouterScoresVec4Sg32F32"]
     s4_id = ids["InklingMoeRouterScoresBatch4Vec4Sg32F32"]
     s8_id = ids["InklingMoeRouterScoresBatch8Vec4Sg32F32"]
@@ -404,6 +391,7 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
 
     def _run(extra: dict[str, str]):
         env = os.environ.copy()
+        env.pop("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH", None)
         env.update(extra)
         if exp_rev:
             env["MLX_EXPECTED_REV"] = exp_rev
@@ -431,14 +419,16 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
             raise AssertionError(f"Missing JSON output:\n{proc.stdout}\n{proc.stderr}")
         return payload, _parse_case_kernels(proc.stderr), proc.stderr
 
-    fused, fused_k, fused_err = _run({"MLX_OMARCHY_TRACE_DISPATCH": "1"})
+    fused, fused_k, fused_err = _run(
+        {"MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH": "1", "MLX_OMARCHY_TRACE_DISPATCH": "1"}
+    )
     split, split_k, split_err = _run(
         {"MLX_OMARCHY_INKLING_ROUTER_FUSED": "0", "MLX_OMARCHY_TRACE_DISPATCH": "1"}
     )
     assert fused == split, f"Fused vs split router mismatch:\n{fused}\nvs\n{split}"
     for key in fused:
         n = int(key.rsplit("_", 1)[1])
-        exp_fused = [f1_id] if n == 1 else ([f4_id] if n <= 4 else [f8_id])
+        exp_fused = [f1_id] if n == 1 else ([f4_id] if n <= 4 else [s8_id, topk_id])
         exp_split = [s1_id, topk_id] if n == 1 else (
             [s4_id, topk_id] if n <= 4 else [s8_id, topk_id]
         )
@@ -451,10 +441,9 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
             f"Case {key} split trace mismatch: got={got_split} expected={exp_split}\n{split_err}"
         )
     print(
-        f"PASS 0-ULP fused batch router parity ({len(fused)} cases, "
-        f"fused_ids={f1_id},{f4_id},{f8_id} vs split_ids={s1_id},{s4_id},{s8_id}+{topk_id})"
+        f"PASS 0-ULP fused batch4 router parity ({len(fused)} cases, "
+        f"fused_ids={f1_id},{f4_id} vs split_ids={s1_id},{s4_id},{s8_id}+{topk_id})"
     )
-
 
 def main() -> int:
     parser = argparse.ArgumentParser()

@@ -59,10 +59,9 @@
     },
     "moe-router-fused-batch": {
       "binary": "omarchy_sdpa_split_tests",
-      "case": "InklingMoeRouterFusedBatch4 and Batch8 match split Scores+TopK bitwise for N=2..8",
+      "case": "InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2..4",
       "kernels": [
-        "InklingMoeRouterFusedBatch4Vec4Sg32F32",
-        "InklingMoeRouterFusedBatch8Vec4Sg32F32"
+        "InklingMoeRouterFusedBatch4Vec4Sg32F32"
       ]
     },
     "moe-combine-conv-res": {

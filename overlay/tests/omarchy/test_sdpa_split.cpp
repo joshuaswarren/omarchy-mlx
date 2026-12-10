@@ -4064,7 +4064,7 @@ TEST_CASE("omarchy Inkling decode glue batched loads match unfused reference acr
   }
 }
 
-TEST_CASE("InklingMoeRouterFusedBatch4 and Batch8 match split Scores+TopK bitwise for N=2..8") {
+TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2..4") {
   if (!compute_available()) {
     return;
   }
@@ -4105,24 +4105,24 @@ TEST_CASE("InklingMoeRouterFusedBatch4 and Batch8 match split Scores+TopK bitwis
     array w = make_arr({c.E, c.D}, float32, 0.25f);
     array b = make_arr({c.E}, float32, 0.2f);
     eval({w, b});
-    for (int N : {2, 3, 4, 5, 6, 7, 8}) {
+    for (int N : {2, 3, 4}) {
       array x = make_arr({1, N, c.D}, bfloat16, 0.5f);
       x.eval();
       unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
       unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
+      setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH", "1", 1);
       const uint64_t d0 = dispatches();
       auto fused = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
       eval(fused);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc_fused = dispatches() - d0;
 
-      setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED", "0", 1);
+      unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH");
       const uint64_t d1 = dispatches();
       auto split = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
       eval(split);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc_split = dispatches() - d1;
-      unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
 
       INFO("E=" << c.E << " D=" << c.D << " K=" << c.K << " N=" << N);
       CHECK(array_equal(fused[0], split[0], stream).item<bool>());
