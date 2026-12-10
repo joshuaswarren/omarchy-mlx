@@ -766,6 +766,31 @@ std::vector<array> call(
     const void* fun,
     const std::shared_ptr<const void>& owner,
     const std::vector<array>& inputs);
+// Layer-2 extension: K-step chained replay in ONE submission with
+// device-side token feedback (the Merlin bf12 mechanism). Copy k's
+// tok leaf (input index |tok_in|) rebinds to copy k-1's pinned token
+// output (held_outputs[tok_out]) and copy k's pos leaf (input index
+// |pos_in|, skipped when negative) binds a host-prepared pos0+k array,
+// so K decode steps run back-to-back with no host round trip between
+// them. Each copy's token is snapshotted by a vector copy emitted
+// inside the same batch — the shared held buffer alone would carry
+// only the last draw. The graph must produce the sampled token itself
+// (argmax or fused categorical inside the recipe); a logits-emitting
+// graph has nothing to feed back and is refused by the tok_out check.
+// Requires an already-captured recipe: run call() twice first (the
+// second call captures) or this returns empty like a miss.
+// Returns {tok_0..tok_{K-1}} followed by the outputs under call()'s
+// convention (donated state inputs returned as themselves) — or an
+// empty vector on miss/abort, in which case the caller runs the
+// per-token path unchanged.
+std::vector<array> call_chain(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs,
+    int tok_in,
+    int pos_in,
+    int tok_out,
+    int chain_len);
 void maybe_capture(
     const void* fun,
     const std::shared_ptr<const void>& owner,

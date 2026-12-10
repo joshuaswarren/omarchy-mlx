@@ -2581,20 +2581,9 @@ void CommandEncoder::capture_output_offset_patch(
   capture_->patches.push_back(std::move(patch));
 }
 
-bool CommandEncoder::replay(
+bool CommandEncoder::replay_preflight(
     const Capture& cap,
     const std::vector<array>& inputs) {
-  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
-  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
-  if (replay_dbg) {
-    std::fprintf(
-        stderr,
-        "[replay] nodes=%zu leaves=%zu patches=%zu pending_before=%zu\n",
-        cap.nodes.size(),
-        cap.leaves.size(),
-        cap.patches.size(),
-        pending_.size());
-  }
   // The patch pass host-reads index words. Allocated storage is not
   // enough: match DynamicSliceUpdate::eval_gpu's readiness gate — the
   // latest writer must be drained, or the buffer's pending use must be
@@ -2620,13 +2609,41 @@ bool CommandEncoder::replay(
       const auto& idx = inputs[d.input_idx];
       if (!idx_host_ready(idx) ||
           idx.size() <= static_cast<int64_t>(d.word_idx)) {
-        if (replay_dbg) {
-          std::fprintf(
-              stderr, "[replay] aborted: index words not host-ready\n");
-        }
         return false;
       }
     }
+  }
+  for (const auto& leaf : cap.leaves) {
+    auto* vb = static_cast<const VulkanBuffer*>(
+        inputs[leaf.input_idx].buffer().ptr());
+    if (vb == nullptr) {
+      // A lazy input has no buffer to rebind.
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CommandEncoder::replay(
+    const Capture& cap,
+    const std::vector<array>& inputs) {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  if (replay_dbg) {
+    std::fprintf(
+        stderr,
+        "[replay] nodes=%zu leaves=%zu patches=%zu pending_before=%zu\n",
+        cap.nodes.size(),
+        cap.leaves.size(),
+        cap.patches.size(),
+        pending_.size());
+  }
+  if (!replay_preflight(cap, inputs)) {
+    if (replay_dbg) {
+      std::fprintf(
+          stderr, "[replay] aborted: index words not host-ready\n");
+    }
+    return false;
   }
   std::vector<PendingNode> nodes = cap.nodes;
   for (const auto& leaf : cap.leaves) {

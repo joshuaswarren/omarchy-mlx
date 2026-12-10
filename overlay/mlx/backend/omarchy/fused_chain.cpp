@@ -15280,6 +15280,141 @@ std::vector<array> call(
   return outs;
 }
 
+std::vector<array> call_chain(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs,
+    int tok_in,
+    int pos_in,
+    int tok_out,
+    int chain_len) {
+  if (!enabled() || chain_len < 2 || tok_in < 0 ||
+      tok_in >= static_cast<int>(inputs.size()) ||
+      pos_in >= static_cast<int>(inputs.size())) {
+    return {};
+  }
+  const uint64_t key = signature(fun, inputs);
+  Entry* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_entries.find(key);
+    if (it != g_entries.end()) {
+      if (it->second.owner.expired()) {
+        g_entries.erase(it);
+      } else {
+        entry = &it->second;
+      }
+    }
+  }
+  if (entry == nullptr || tok_out < 0 ||
+      tok_out >= static_cast<int>(entry->out_src.size()) ||
+      entry->out_src[tok_out] >= 0) {
+    // No recipe, or the token slot is a donated input — a chained graph
+    // must produce the sampled token as a captured writer's output.
+    return {};
+  }
+  for (const auto& a : inputs) {
+    if (!materialized(a)) {
+      return {};
+    }
+  }
+  const array& held_tok = entry->held_outputs[tok_out];
+  // Copy k's position input is the caller's pos + k. pos is host-known,
+  // so K materialized scalar arrays are prepared once; leaf rebinds
+  // swap whole VkBuffers, so each copy needs its own.
+  std::vector<array> pos_bufs;
+  if (pos_in >= 0) {
+    pos_bufs.reserve(chain_len);
+    for (int k = 1; k < chain_len; ++k) {
+      pos_bufs.push_back(
+          array(inputs[pos_in].item<int32_t>() + k, inputs[pos_in].dtype()));
+    }
+    if (!pos_bufs.empty()) {
+      std::vector<array> peval(pos_bufs.begin(), pos_bufs.end());
+      eval(std::move(peval));
+    }
+    for (const auto& p : pos_bufs) {
+      if (!materialized(p)) {
+        return {};
+      }
+    }
+  }
+  std::vector<std::vector<array>> inputs_k(chain_len, inputs);
+  for (int k = 1; k < chain_len; ++k) {
+    inputs_k[k][tok_in] = held_tok;
+    if (pos_in >= 0) {
+      inputs_k[k][pos_in] = pos_bufs[k - 1];
+    }
+  }
+  std::lock_guard<std::mutex> replay_lk(entry->replay_mu);
+  auto& encoder = get_command_encoder(entry->stream);
+  // Preflight every copy before any nodes hit the command buffer:
+  // replay() emits into the open buffer as it goes, so a mid-chain
+  // abort could not roll back. A patch that host-reads the tok leaf
+  // fails preflight for k>0 (the held buffer is device-pending) and
+  // the whole chain stays eager — graphs whose token feeds a DSU
+  // index path need a different patch treatment.
+  for (const auto& in_k : inputs_k) {
+    if (!encoder.replay_preflight(entry->cap, in_k)) {
+      return {};
+    }
+  }
+  std::vector<array> toks;
+  toks.reserve(chain_len);
+  for (int k = 0; k < chain_len; ++k) {
+    if (!encoder.replay(entry->cap, inputs_k[k])) {
+      return {};
+    }
+    // The held buffer is the single captured write target: snapshot
+    // this copy's draw inside the same batch before the next copy's
+    // argmax overwrites it.
+    array t(
+        allocator().malloc(held_tok.nbytes()),
+        held_tok.shape(),
+        held_tok.dtype());
+    copy_gpu(held_tok, t, CopyType::Vector, entry->stream);
+    toks.push_back(std::move(t));
+  }
+  // Output tail under call()'s convention, emitted inside the same
+  // batch: donated state returns the caller inputs, other outputs are
+  // fresh copies of the pinned buffers (last copy's values).
+  std::vector<array> tail;
+  tail.reserve(entry->out_src.size());
+  for (size_t j = 0; j < entry->out_src.size(); ++j) {
+    if (entry->out_src[j] >= 0) {
+      tail.push_back(inputs[entry->out_src[j]]);
+    } else if (static_cast<int>(j) == tok_out) {
+      tail.push_back(toks.back());
+    } else {
+      const array& src = entry->held_outputs[j];
+      array fresh(
+          allocator().malloc(src.nbytes()), src.shape(), src.dtype());
+      copy_gpu(src, fresh, CopyType::Vector, entry->stream);
+      tail.push_back(std::move(fresh));
+    }
+  }
+  encoder.emit_pending();
+  Event done(entry->stream);
+  done.set_value(1);
+  done.signal(entry->stream);
+  encoder.commit("import_replay_chain");
+  std::vector<array> outs;
+  outs.reserve(toks.size() + tail.size());
+  for (auto& t : toks) {
+    t.attach_event(done);
+    t.set_status(array::Status::evaluated);
+    outs.push_back(t);
+  }
+  for (size_t j = 0; j < tail.size(); ++j) {
+    if (entry->out_src[j] < 0 && static_cast<int>(j) != tok_out) {
+      tail[j].attach_event(done);
+      tail[j].set_status(array::Status::evaluated);
+    }
+    outs.push_back(std::move(tail[j]));
+  }
+  return outs;
+}
+
 void maybe_capture(
     const void* fun,
     const std::shared_ptr<const void>& owner,
