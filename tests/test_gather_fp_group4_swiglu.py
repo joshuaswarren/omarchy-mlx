@@ -144,7 +144,8 @@ class GatherFpGroup4SwigluContractTests(unittest.TestCase):
         self.assertIn("lhs.size() > 128", fc)
         self.assertIn("index_count > 128", pr)
         self.assertIn("GatherQmmNvfp4W2Group4BF16", pr[pr.index("dispatch_gather_qmm_fp_swiglu") :])
-        self.assertIn("GatherQmmNvfp4Group4L8S8BF16", pr[pr.index("dispatch_gather_qmm_fp_swiglu") :])
+        self.assertIn("nvfp4_group4_lanes8_kernel", pr[pr.index("dispatch_gather_qmm_fp_swiglu") :])
+        self.assertIn("GatherQmmNvfp4Group4L8S8R2BF16", pr)
         self.assertIn("GatherQmmMxfp8W4Group4BF16", pr[pr.index("dispatch_gather_qmm_fp_swiglu") :])
         self.assertIn("GatherQmmExpertGroup4", pr[pr.index("dispatch_gather_qmm_fp_swiglu") :])
 
@@ -290,7 +291,7 @@ def run_runtime_parity(require_runtime: bool) -> int:
          [group4_p1_kid, kernel_ids["GatherQmmNvfp4W2Group4BF16"]]),
         ("nvfp4_l8_g4_L8", "nvfp4", 4, 16, True, 8,
          {"MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES": "8", "MLX_OMARCHY_GATHER_QMM_FP4_GROUP4": "1"},
-         [group4_p1_kid, kernel_ids["GatherQmmNvfp4Group4L8S8BF16"]]),
+         [group4_p1_kid, kernel_ids["GatherQmmNvfp4Group4L8S8R2BF16"]]),
         ("nvfp4_l16_g4_L5", "nvfp4", 4, 16, False, 5,
          {"MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES": "16", "MLX_OMARCHY_GATHER_QMM_FP4_GROUP4": "1"},
          [group4_p1_kid, kernel_ids["GatherQmmNvfp4Group4L16S8BF16"]]),
