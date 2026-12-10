@@ -2515,6 +2515,81 @@ TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contrac
   }
 }
 
+TEST_CASE("multi-token sdpa + inkling_gated_mul outgate fold matches unfused bitwise") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::device(stream.device.index);
+  const auto& caps = dev.capabilities();
+  const uint32_t blimit = dev.compute().binding_limit();
+  const bool ms_ok =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 128u &&
+      caps.max_compute_work_group_size[0] >= 128u &&
+      caps.max_compute_shared_memory_size >= 12288u &&
+      blimit >= 7u;
+  if (!ms_ok) {
+    return;
+  }
+  uint64_t seed = 20261210u;
+  auto next_val = [&](float amp) {
+    seed = seed * 1664525u + 1013904223u;
+    return (static_cast<float>((seed >> 8) & 0xFFFFu) / 32767.5f - 1.0f) * amp;
+  };
+  auto make_arr = [&](const Shape& shape, Dtype dt, float amp = 0.6f) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> buf(n);
+    for (float& v : buf) v = next_val(amp);
+    array a(buf.data(), shape, float32);
+    if (dt != float32) a = astype(a, dt, stream);
+    a.eval();
+    return a;
+  };
+  const float scale = 1.0f / std::sqrt(128.0f);
+  struct Case { int H, KVH, L, KL; bool tok_major; };
+  for (const auto& c : std::vector<Case>{
+           {24, 8, 5, 96, true},
+           {24, 8, 8, 256, true},
+           {8, 2, 8, 256, true},
+           {8, 2, 8, 256, false}}) {
+    array q = make_arr({1, c.H, c.L, 128}, bfloat16);
+    array k = make_arr({1, c.KVH, c.KL, 128}, bfloat16);
+    array v = make_arr({1, c.KVH, c.KL, 128}, bfloat16);
+    array mask = make_arr({1, c.H, c.L, c.KL}, bfloat16, 0.25f);
+    array sinks = make_arr({c.L, c.H}, bfloat16, 0.3f);
+    array packed = make_arr({1, c.L, c.H * 128 + 512}, bfloat16);
+    array g_hm = make_arr({1, c.H, c.L, 128}, bfloat16);
+    auto run_arm = [&](const char* outgate_val) {
+      setenv("MLX_OMARCHY_SDPA_OUTGATE", outgate_val, 1);
+      const uint64_t d0 = dispatches();
+      array att = fast::scaled_dot_product_attention(
+          q, k, v, scale, "", {mask}, sinks, false, stream);
+      array att_in = c.tok_major ? transpose(att, {0, 2, 1, 3}, stream) : att;
+      array gate_in = c.tok_major
+          ? reshape(
+                slice(packed, Shape{0, 0, 256}, Shape{1, c.L, 256 + c.H * 128},
+                      stream),
+                Shape{1, c.L, c.H, 128},
+                stream)
+          : g_hm;
+      array tail = fast::inkling_gated_mul(att_in, gate_in, stream);
+      eval(tail);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc = dispatches() - d0;
+      unsetenv("MLX_OMARCHY_SDPA_OUTGATE");
+      return std::pair<uint64_t, array>{dc, tail};
+    };
+    const auto [dc_on, y_on] = run_arm("1");
+    const auto [dc_off, y_off] = run_arm("0");
+    INFO("H=" << c.H << " L=" << c.L << " KL=" << c.KL << " tok=" << c.tok_major);
+    CHECK(array_equal(y_on, y_off, stream).item<bool>());
+    CHECK(dc_on < dc_off);
+  }
+}
 
 TEST_CASE("omarchy fast::depth_attention and inkling_moe_combine shape guards") {
   if (!gpu::is_available()) {

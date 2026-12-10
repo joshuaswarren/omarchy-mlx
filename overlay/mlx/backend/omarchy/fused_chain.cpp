@@ -2623,6 +2623,7 @@ struct SdpaOutgateTmpl {
   uint32_t sdpa_idx{0};
   uint32_t tail_idx{0};
   NodeRef gate_src;
+  bool tail_token_major{false};
   std::vector<uint32_t> skip_indices;
 };
 
@@ -3301,6 +3302,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.sdpa_outgate_folds[fi].gate_src = *g_ref;
+    tmpl.sdpa_outgate_folds[fi].tail_token_major = f.plan.tail_token_major;
   }
 
   tmpl.inkling_mg_batch_folds.resize(state.inkling_mg_batch_folds.size());
@@ -4309,7 +4311,9 @@ bool instantiate_fold_plan(
   for (size_t fi = 0; fi < tmpl.sdpa_outgate_folds.size(); ++fi) {
     const auto& ft = tmpl.sdpa_outgate_folds[fi];
     state.sdpa_outgate_folds.push_back(SdpaOutgateFold{
-        SdpaOutgatePlan{tape[ft.tail_idx], ft.gate_src.resolve(tape)}, false});
+        SdpaOutgatePlan{
+            tape[ft.tail_idx], ft.gate_src.resolve(tape), ft.tail_token_major},
+        false});
     state.sdpa_outgate_plans.emplace(tape[ft.sdpa_idx].id(), fi);
     for (uint32_t si : ft.skip_indices) {
       state.sdpa_outgate_skip_roles.emplace(tape[si].id(), fi);
@@ -8197,7 +8201,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           tail.inputs().size() != 2 || tail.dtype() != bfloat16 ||
           claimed.count(tail.id()) || tail.ndim() != 4 ||
           tail.shape(0) != 1 ||
-          (tail.shape(1) != 1 && tail.shape(2) != 1) ||
           (tail.shape(3) != 128 && tail.shape(3) != 256)) {
         continue;
       }
@@ -8208,7 +8211,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const array& x_in = tail.inputs()[0];
       const array& gate_flat = tail.inputs()[1];
-      // The model transposes the attention output to (1,1,H,D) before
+      // The model transposes the attention output to (1,L,H,D) before
       // the gate multiply: unwind single-use Transpose/Reshape views
       // between the tail and the SDPA node (views, never dispatches).
       const array* sdpa_node = lookup(x_in);
@@ -8227,7 +8230,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           !is_op(sdpa_node, typeid(fast::ScaledDotProductAttention)) ||
           sdpa_node->dtype() != bfloat16 ||
           sdpa_node->ndim() != 4 ||
-          sdpa_node->shape(0) != 1 || sdpa_node->shape(2) != 1 ||
+          sdpa_node->shape(0) != 1 ||
+          sdpa_node->shape(2) < 1 || sdpa_node->shape(2) > 8 ||
           sdpa_node->size() != tail.size() ||
           sdpa_node->inputs().size() < 3 ||
           use_count(*sdpa_node) != 1 ||
@@ -8236,8 +8240,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         continue;
       }
       const int heads = sdpa_node->shape(1);
+      const int q_len = sdpa_node->shape(2);
       const int head_dim = sdpa_node->shape(3);
-      if (!sdpa_outgate_route_enabled(tail_dev->capabilities(), head_dim)) {
+      if ((q_len > 1 && head_dim != 128) ||
+          !sdpa_outgate_route_enabled(tail_dev->capabilities(), head_dim)) {
         continue;
       }
       // Compose the view chain from the contiguous sdpa output (same
@@ -8284,13 +8290,26 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           map_strides = contiguous_strides(map_shape);
         }
       }
-      const int h_ax = (map_shape.size() == 4 && map_shape[2] == 1) ? 1 : 2;
-      if (!composes || map_shape != tail.shape() ||
-          map_shape[h_ax] != heads || map_shape[3] != head_dim ||
-          map_strides[h_ax] != static_cast<ptrdiff_t>(head_dim) ||
+      if (!composes || map_shape != tail.shape() || map_shape.size() != 4 ||
+          map_shape[0] != 1 || map_shape[3] != head_dim ||
           map_strides[3] != 1) {
         continue;
       }
+      // Classify exact (1, L, H, D) token-major vs (1, H, L, D) head-major
+      // layout from composed strides so H == L is unambiguous and any
+      // same-numel reshape altering (H, L, D) is rejected.
+      const bool tok_major = map_shape[1] == q_len && map_shape[2] == heads &&
+          (q_len == 1 || map_strides[1] == static_cast<ptrdiff_t>(head_dim)) &&
+          (heads == 1 ||
+           map_strides[2] == static_cast<ptrdiff_t>(q_len * head_dim));
+      const bool head_major = map_shape[1] == heads && map_shape[2] == q_len &&
+          (heads == 1 ||
+           map_strides[1] == static_cast<ptrdiff_t>(q_len * head_dim)) &&
+          (q_len == 1 || map_strides[2] == static_cast<ptrdiff_t>(head_dim));
+      if (!tok_major && !head_major) {
+        continue;
+      }
+      const bool tail_token_major = tok_major;
       if (gate_flat.id() == x_in.id() || gate_flat.dtype() != bfloat16 ||
           gate_flat.shape() != tail.shape()) {
         continue;
@@ -8338,10 +8357,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
       }
       const size_t index = state->sdpa_outgate_folds.size();
-      state->sdpa_outgate_folds.push_back(
-          SdpaOutgateFold{SdpaOutgatePlan{tail, *gate_src}, false});
+      state->sdpa_outgate_folds.push_back(SdpaOutgateFold{
+          SdpaOutgatePlan{tail, *gate_src, tail_token_major}, false});
       state->sdpa_outgate_plans.emplace(sdpa_node->id(), index);
       claimed.put_if_absent(sdpa_node->id(), 1);
+      for (const array* view : x_chain) {
+        state->sdpa_outgate_skip_roles.emplace(view->id(), index);
+        claimed.put_if_absent(view->id(), 1);
+      }
       if (skip_gate_reshape != nullptr) {
         state->sdpa_outgate_skip_roles.emplace(skip_gate_reshape->id(), index);
         claimed.put_if_absent(skip_gate_reshape->id(), 1);

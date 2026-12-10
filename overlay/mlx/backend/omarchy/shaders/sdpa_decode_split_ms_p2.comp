@@ -175,7 +175,7 @@ void main() {
   float inv_den = denominator > 0.0 ? (1.0 / denominator) : 0.0;
   uint out_base = params.output_offset + head * out_head + q_row * out_q_stride + t * 4u;
   if ((params.flags & 4u) != 0u) {
-    uint gate_base = params.rhs_size + head * params.output_size + t * 4u;
+    uint gate_base = params.rhs_size + head * params.output_size + q_row * params.operation + t * 4u;
     output_data.values[out_base + 0u] = apply_outgate(total[0] * inv_den, gate_base + 0u);
     output_data.values[out_base + 1u] = apply_outgate(total[1] * inv_den, gate_base + 1u);
     output_data.values[out_base + 2u] = apply_outgate(total[2] * inv_den, gate_base + 2u);
