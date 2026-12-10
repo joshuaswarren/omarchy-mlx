@@ -1,0 +1,66 @@
+cb3d24860a6656e9162bbac8f496ed0da424ab5f11adf62b36845154a260e59c  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+71971e93b96685dc26b25d97a00a0186033b2acba604caffd0944e2cdc551452  probe_gbits.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+5a6fdaf7ac8fb16dc6db51604c11ce0d254a57743f11c383c0f159436e1982cb  cb-wheels/mlx-0.32.4.dev202612100034+07508f3-py3-none-any.whl
+f9585e1c2159af89c21f1eb028081d24f3521a6f984500001a2b78124814e56b  cb-wheels/mlx-0.32.4.dev202612100038+67692c3-py3-none-any.whl
+fc7e925f18d865367f13efb57c83e10ed5af9770ede44b01430e40ab060a3bdc  cb-wheels/mlx_omarchy-0.32.4.dev202612100034+07508f3-cp314-cp314-linux_aarch64.whl
+d2aa2c0066357f92aa0981caa8ad986c8db74be9c5c1651dc776411861f57963  cb-wheels/mlx_omarchy-0.32.4.dev202612100038+67692c3-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-cbm: "verified":"match","dist_version":"0.32.4.dev202612100034+07508f3",
+venv-cbh: "verified":"match","dist_version":"0.32.4.dev202612100038+67692c3",
+cc1plus processes: 0
+8aa5c35179e16768e475e65c69265d45f5612d447c5aed4f169907d915c1f335  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+== omarchy_fused_chain_tests -tc='eager moe combine*'
+exit 1
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:6910: ERROR: CHECK_EQ( folded + 1, unfused ) is NOT correct!
+[doctest] test cases:     2 |     1 passed | 1 failed | 107 skipped
+[doctest] assertions: 62352 | 62346 passed | 6 failed |
+[doctest] Status: FAILURE!
+== omarchy_fused_chain_tests (whole suite)
+exit 1
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1355: ERROR: CHECK_EQ( mixed, 2 ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1403: ERROR: CHECK_EQ( eager, 2 ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1469: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:1504: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:2397: ERROR: CHECK_EQ( omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 0u ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4495: ERROR: CHECK( !omarchy::sdpa_outgate_default("Apple M4 Pro (G16S B1)") ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+<work>/cra/head/.work/mlx/tests/omarchy/test_fused_chain.cpp:4648: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+== bits
+dumped 24 op cases and 25 logits steps
+dump m exit 0
+dumped 24 op cases and 25 logits steps
+dump h exit 0
+ops: 0 of 24 cases differ
+model tokens equal: True
+model: 0 of 25 logits steps differ (prefill + 24 decode steps)
+bits compare exit 0
+== decode 1 venv-cbm load 4.79 4.23 4.13; before: soc_die 81.7 C, max sensor 81.7 C
+after: soc_die 87.1 C, max sensor 87.1 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 19.481 | 1.0000 | True
+code | A | 19.601 | 1.0000 | True
+eng | A | 19.567 | 1.0000 | True
+decode exit 1

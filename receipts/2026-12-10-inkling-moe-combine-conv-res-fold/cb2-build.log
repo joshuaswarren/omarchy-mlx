@@ -1,0 +1,10 @@
+disk avail 30 GiB
+source head f097d970ce7af76d5543f1ea034d5ae6bc37c730 omarchy: the fusion prescan gate anchors on InklingMoeCombine
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-cbh2/lib/python3.14/site-packages/mlx_lm/server.py
+62745e004acdcdc0a4b025a369456461dee2bc18fe2bd4da12fe6d1c259c82c3  .work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+104ebdf0e2c1b92f08773515de214f13dd43266fb27b5bcbd2e73cf9d6a22c95  <work>/cb-wheels/mlx-0.32.4.dev202612100102+f097d97-py3-none-any.whl
+8900626799d79ff7374efa7d562f6f2e505c922d113704f2f160a48a7e8ff64a  <work>/cb-wheels/mlx_omarchy-0.32.4.dev202612100102+f097d97-cp314-cp314-linux_aarch64.whl
+/dev/nvme0n1p6    483349 453300     26514  95% /
+== build done
