@@ -2569,6 +2569,17 @@ enum class ComputeKernel : uint16_t {
   QmmVecMxfp8Batch6BF16,
   QmmVecMxfp8Batch7BF16,
   QmmVecMxfp8Batch8BF16,
+  // Exact-row pre-unpacked NVFP4 (4-bit e2m1, group-16 e4m3) bf16 decode GEMV
+  // for 1 <= M <= 8 (0-ULP bit-identical per row across M = 1..8). Appended
+  // before Count so earlier ComputeKernel profile ids stay stable.
+  QmmVecNvfp4Batch1BF16,
+  QmmVecNvfp4Batch2BF16,
+  QmmVecNvfp4Batch3BF16,
+  QmmVecNvfp4Batch4BF16,
+  QmmVecNvfp4Batch5BF16,
+  QmmVecNvfp4Batch6BF16,
+  QmmVecNvfp4Batch7BF16,
+  QmmVecNvfp4Batch8BF16,
   Count,
 };
 

@@ -7264,6 +7264,41 @@ static bool mxfp8_batch_device_ready(
       groups <= omarchy::kMaxComputeGroupCountX;
 }
 
+static omarchy::ComputeKernel select_qmv_nvfp4_batch_kernel(uint32_t rows) {
+  switch (rows) {
+    case 1u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch1BF16;
+    case 2u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch2BF16;
+    case 3u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch3BF16;
+    case 4u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch4BF16;
+    case 5u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch5BF16;
+    case 6u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch6BF16;
+    case 7u:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch7BF16;
+    default:
+      return omarchy::ComputeKernel::QmmVecNvfp4Batch8BF16;
+  }
+}
+
+static bool nvfp4_batch_device_ready(
+    const omarchy::CapabilityReport& caps,
+    uint64_t matrix_n) {
+  const uint64_t groups = (matrix_n + 15u) / 16u;
+  return (caps.subgroup_size == 32u ||
+          caps.subgroup_size_32_wide_admitted ||
+          caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 2048u &&
+      groups <= omarchy::kMaxComputeGroupCountX;
+}
+
 // Four-column exact batch GEMV for 2-3 rows (QmmVecQ4WordSubgroupBatch{2,3}R4S4BF16):
 // each 32-lane slot owns four output columns, so one x load and bf16 unpack
 // serve four columns, and every row stays bit-identical to the single-row
@@ -12362,12 +12397,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     // harmless one-off, same convention as packed_q4_x.
     const bool fp4_word_x =
         (out.dtype() == float16 || out.dtype() == bfloat16) &&
-        (bits_ == 4 || bits_ == 8) && group_size_ == 32 && transpose_;
+        ((bits_ == 4 && (group_size_ == 32 || group_size_ == 16)) ||
+         (bits_ == 8 && group_size_ == 32)) &&
+        transpose_;
     bool x_fp_dense = x.flags().row_contiguous &&
         (!fp4_word_x || x.offset() % (8 * x.itemsize()) == 0);
     uint32_t x_fp_row_stride = 0u;
-    // Strided-x bypass for MXFP4 (2..8) and MXFP8 (1..8) bf16 GEMV:
-    // qmm_vec_{mxfp4,mxfp8}_batch.comp read each row through
+    // Strided-x bypass for MXFP4 (2..8), NVFP4 (2..8), and MXFP8 (2..8) bf16
+    // GEMV: qmm_vec_{mxfp4,nvfp4,mxfp8}_batch.comp read each row through
     // params.in_strides[0], skipping dense CopyGeneral repack when the batch
     // kernel is guaranteed to fire.
     const bool fp_strided_rows =
@@ -12379,13 +12416,23 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         : fp_strided_batch                 ? x.strides(0)
                                            : 0;
     const bool mxfp4_stride_ok = bits_ == 4 && group_size_ == 32 &&
+        (x.shape(-1) % 32) == 0 &&
         w.offset() % (2 * w.itemsize()) == 0 &&
         decode_path_override("MLX_OMARCHY_QMM_VEC_FP4_WORD") != 0 &&
         decode_path_override("MLX_OMARCHY_QMV_MXFP4_BATCH") != 0 &&
         mxfp4_batch_device_ready(
             fp_encoder.device().capabilities(),
             static_cast<uint64_t>(out.shape(-1)));
+    const bool nvfp4_stride_ok = bits_ == 4 && group_size_ == 16 &&
+        (x.shape(-1) % 16) == 0 &&
+        w.offset() % (2 * w.itemsize()) == 0 &&
+        decode_path_override("MLX_OMARCHY_QMM_VEC_FP4_WORD") != 0 &&
+        decode_path_override("MLX_OMARCHY_QMV_NVFP4_BATCH") != 0 &&
+        nvfp4_batch_device_ready(
+            fp_encoder.device().capabilities(),
+            static_cast<uint64_t>(out.shape(-1)));
     const bool mxfp8_stride_ok = bits_ == 8 && group_size_ == 32 &&
+        (x.shape(-1) % 32) == 0 &&
         w.offset() % (4 * w.itemsize()) == 0 &&
         decode_path_override("MLX_OMARCHY_QMV_MXFP8_BATCH") != 0 &&
         mxfp8_batch_device_ready(
@@ -12396,9 +12443,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         x.strides(-1) == 1 && x.shape(-1) > 0 && out.shape(-1) > 0 &&
         fp_gap >= x.shape(-1) && fp_gap % 8 == 0 &&
         x.offset() % (8 * x.itemsize()) == 0 &&
-        (x.shape(-1) % 32) == 0 &&
         decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
-        (mxfp4_stride_ok || mxfp8_stride_ok) &&
+        (mxfp4_stride_ok || nvfp4_stride_ok || mxfp8_stride_ok) &&
         fp_gap <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
       x_fp_row_stride = static_cast<uint32_t>(fp_gap);
       x_fp_dense = true;
@@ -12527,6 +12573,48 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               bindings,
               params,
               mxfp8_groups,
+              1u,
+              1u);
+        }
+        return;
+      }
+    }
+    // Exact-row pre-unpacked NVFP4 GEMV (1 <= M <= 8, bf16): replaces scalar
+    // 1-nibble-per-iter QmmVecSubgroupFpBF16 at M == 1 and scalar 16x16
+    // QmmTileFpBF16 at 2 <= M <= 8 with a 256-lane uvec2 + 2 KiB e2m1 LUT
+    // batch-shared GEMV (0-ULP bit-identical across M = 1..8).
+    // MLX_OMARCHY_QMV_NVFP4_BATCH=0 disables.
+    if (params.matrix_m >= 1u && params.matrix_m <= 8u &&
+        transpose_ && bits_ == 4 && group_size_ == 16 &&
+        out.dtype() == bfloat16 &&
+        (params.matrix_k % 16u) == 0u &&
+        (params.lhs_offset & 7u) == 0u && (lhs_step & 7u) == 0u &&
+        (params.rhs_offset & 1u) == 0u && (rhs_step & 1u) == 0u &&
+        decode_path_override("MLX_OMARCHY_QMM_VEC_FP4_WORD") != 0 &&
+        decode_path_override("MLX_OMARCHY_QMV_NVFP4_BATCH") != 0) {
+      const auto& caps = fp_encoder.device().capabilities();
+      if (nvfp4_batch_device_ready(caps, params.matrix_n)) {
+        const auto& hw = fp_encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            fp_encoder.device(),
+            caps,
+            true,
+            "QmmVecNvfp4Batch{1..8}BF16",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shmem>=2048",
+            nvfp4_batch_device_ready(hw, params.matrix_n));
+        const uint32_t nvfp4_groups = (params.matrix_n + 15u) / 16u;
+        const auto batch_kernel = select_qmv_nvfp4_batch_kernel(params.matrix_m);
+        params.in_strides[0] = x_fp_row_stride;
+        for (size_t slice = 0; slice < batch; ++slice) {
+          params.lhs_offset += slice == 0 ? 0u : lhs_step;
+          params.rhs_offset += slice == 0 ? 0u : rhs_step;
+          params.aux_offset += slice == 0 ? 0u : aux_step;
+          params.output_offset += slice == 0 ? 0u : out_step;
+          fp_encoder.dispatch_compute(
+              batch_kernel,
+              bindings,
+              params,
+              nvfp4_groups,
               1u,
               1u);
         }
