@@ -2,7 +2,7 @@
 
 A 4-bit vocabulary head with more rows than 65535 workgroups cover lost its last rows on two levels. The head
 routes clamped their own workgroup count at the dispatch, and `CommandEncoder::dispatch_compute_pipeline` clamped
-every grid dimension again. #2089 fixed the head routes. This PR makes the encoder refuse such a grid for a kernel
+every grid dimension again. #2089 fixed the head routes. #2096 makes the encoder refuse such a grid for a kernel
 that maps each workgroup to fixed rows. A kernel that strides over `gl_NumWorkGroups` keeps the clamp.
 
 Hardware: a 13-inch M1 MacBook Pro (G13G) and a 16-inch M1 Max MacBook Pro (G13C), kernel 7.3.0-6-1-ARCH,
@@ -38,7 +38,7 @@ kernel that reads it runs on the clamped grid as before, and a kernel that never
 `glslc` builds of `qmm_vec.comp` with the word GEMV's defines carry no `NumWorkgroups`; `elementwise.comp` carries
 it.
 
-Runs of the guard at fd21a3a0 (the same encoder diff on main 3af3f7ff):
+Runs of the guard at fd21a3a0, which is the #2096 diff (merged as 40e88423) applied on main 3af3f7ff:
 
 - Standing M1 battery on the 13-inch M1 (`bb-test.sh battery`, `eg-bat3.log`): no output line holds the refusal
   text, and the new case passes alone (`bb-new-case.log`). Main's battery and the capability-simulation matrix on
