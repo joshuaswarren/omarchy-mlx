@@ -2427,17 +2427,47 @@ void dispatch_logical(
     uint32_t operation,
     const std::vector<array>& inputs,
     array& out) {
-  const array& lhs = inputs.at(0);
+  const array& in_lhs = inputs.at(0);
   const bool binary = inputs.size() == 2;
-  const array& rhs = binary ? inputs.at(1) : lhs;
-  auto& encoder = omarchy::get_command_encoder(out.primitive().stream());
-  if (lhs.dtype() != bool_ || rhs.dtype() != bool_ || out.dtype() != bool_) {
+  const array& in_rhs = binary ? inputs.at(1) : in_lhs;
+  const Stream& s = out.primitive().stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  if (in_lhs.dtype() != bool_ || in_rhs.dtype() != bool_ ||
+      out.dtype() != bool_) {
     omarchy::unsupported(name + " dtype", out);
   }
   out.set_data(allocate_omarchy(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
+  // Views with negative strides (flip, negative-step slices) materialize
+  // through the strided-copy engine first: the broadcast transport
+  // strides are unsigned, so a negative stride would wrap the span
+  // computation and fail with index span unsupported.
+  auto has_negative_stride = [](const array& value) {
+    for (int axis = 0; axis < value.ndim(); ++axis) {
+      if (value.shape(axis) > 1 && value.strides()[axis] < 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::optional<array> lhs_temp;
+  std::optional<array> rhs_temp;
+  const array& lhs = ensure_dense(
+      in_lhs,
+      !has_negative_stride(in_lhs),
+      lhs_temp,
+      encoder,
+      s);
+  const array& rhs = binary
+      ? ensure_dense(
+            in_rhs,
+            !has_negative_stride(in_rhs),
+            rhs_temp,
+            encoder,
+            s)
+      : lhs;
   // The logical kernel accumulates each canonical output byte with
   // atomicOr, so the destination must start zeroed - a fresh
   // allocation holds whatever the allocator recycled. Probe-proven on
@@ -11749,9 +11779,9 @@ void MaskedScatter::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     array::Flags out_flags;
     out_flags.contiguous = true;
-    out_flags.row_contiguous = out.size() <= 1 ||
+    out_flags.row_contiguous = true;
+    out_flags.col_contiguous = out.size() <= 1 ||
         out.size() == *std::max_element(out.shape().begin(), out.shape().end());
-    out_flags.col_contiguous = false;
     out.set_data(
         allocate_omarchy(out_bytes), out.size(), out_strides, out_flags);
     CopyType copy_type = dst.data_size() == 1 ? CopyType::Scalar
@@ -11803,13 +11833,15 @@ void MaskedScatter::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (mask.size() == 0 || src.size() == 0) {
     return;
   }
-  size_t rows = mask.shape(0);
+  size_t rows = mask.ndim() == 0 ? 1 : mask.shape(0);
   size_t row_length = mask.size() / rows;
   size_t src_length = src.size() / rows;
+  const bool mask_aligned = mask.offset() >= 0 && (mask.offset() % 4) == 0;
   std::optional<array> mask_temp;
   const array& mask_d = ensure_dense(
       mask,
-      mask.flags().row_contiguous && mask.data_size() == mask.size(),
+      mask.flags().row_contiguous && mask.data_size() == mask.size() &&
+          mask_aligned,
       mask_temp,
       encoder,
       out.primitive().stream());
@@ -21206,7 +21238,8 @@ void Select::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& condition = inputs.at(0);
   const array& truthy = inputs.at(1);
   const array& falsy = inputs.at(2);
-  auto& encoder = omarchy::get_command_encoder(out.primitive().stream());
+  const Stream s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
   if (condition.dtype() != bool_ || truthy.dtype() != out.dtype() ||
       falsy.dtype() != out.dtype()) {
     omarchy::unsupported("Select dtype", out);
@@ -21310,7 +21343,23 @@ void Select::eval_gpu(const std::vector<array>& inputs, array& out) {
   // output count and word-aligned; anything else is materialized the
   // same way. The encoder keeps the temporaries alive until the
   // committed work completes.
+  auto has_negative_stride = [](const array& value) {
+    for (int axis = 0; axis < value.ndim(); ++axis) {
+      if (value.shape(axis) > 1 && value.strides()[axis] < 0) {
+        return true;
+      }
+    }
+    return false;
+  };
   auto materialize_bool_operand = [&](const array& value) {
+    // Negative-stride bool views cannot ride fill_broadcast_transport's
+    // unsigned strides; CopyGeneralBool handles signed stride math and
+    // produces a fresh word-aligned dense buffer at offset 0.
+    if (has_negative_stride(value)) {
+      array dense = contiguous_copy_gpu(value, s);
+      encoder.add_temporary(dense);
+      return dense;
+    }
     array dense(value.shape(), bool_, nullptr, {});
     dense.set_data(allocate_omarchy(dense.nbytes()));
     uint32_t material_count = checked_u32(dense.size(), name(), out);
@@ -21393,6 +21442,18 @@ void Select::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (general &&
         (truthy.shape() != out.shape() || falsy.shape() != out.shape())) {
       omarchy::unsupported("Select layout", out);
+    }
+    if (general) {
+      if (has_negative_stride(truthy)) {
+        materialized.push_back(contiguous_copy_gpu(truthy, s));
+        encoder.add_temporary(materialized.back());
+        truthy_ptr = &materialized.back();
+      }
+      if (has_negative_stride(falsy)) {
+        materialized.push_back(contiguous_copy_gpu(falsy, s));
+        encoder.add_temporary(materialized.back());
+        falsy_ptr = &materialized.back();
+      }
     }
   }
   uint32_t count = checked_u32(out.size(), name(), out);
