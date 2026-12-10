@@ -1608,6 +1608,7 @@ omarchy_shader(gather_qmm_nvfp4_combine_l16s8_bf16 shaders/gather_qmm_nvfp4_comb
 omarchy_shader(gather_qmm_mxfp4_l8s8_bf16 shaders/gather_qmm_mxfp4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_mxfp4_l16s8_bf16 shaders/gather_qmm_mxfp4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_nvfp4_group4_l8s8_bf16 shaders/gather_qmm_nvfp4_group4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
+omarchy_shader(gather_qmm_nvfp4_group4_l8s8_r2_bf16 shaders/gather_qmm_nvfp4_group4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8 -DROWS_PER_LANE=2)
 omarchy_shader(gather_qmm_nvfp4_group4_l16s8_bf16 shaders/gather_qmm_nvfp4_group4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_mxfp4_group4_l8s8_bf16 shaders/gather_qmm_mxfp4_group4_lanes.comp -DLANES_PER_ROW=8 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_mxfp4_group4_l16s8_bf16 shaders/gather_qmm_mxfp4_group4_lanes.comp -DLANES_PER_ROW=16 -DSUBGROUPS=8)
