@@ -35,7 +35,7 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
   uvec4 values[];
 } input_x;
 layout(set = 0, binding = 1, std430) readonly buffer Scales {
-  uint values[];
+  uint16_t values[];
 } scales;
 layout(set = 0, binding = 2, std430) readonly buffer InputW {
   uvec2 values[];
@@ -89,7 +89,7 @@ uint16_t bf16_store(float value) {
 }
 
 float fp8_decode_scaled(uint bits) {
-  return unpackHalf2x16(((bits & 0x80u) << 8u) + ((bits & 0x7Fu) << 7u)).x * 4194304.0;
+  return unpackHalf2x16((bits + (bits & 0x80u)) << 7u).x * 4194304.0;
 }
 
 #define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
@@ -104,11 +104,13 @@ float fp8_decode_scaled(uint bits) {
 
 #define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
   uint _w = (W); \
-  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
-  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
+  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
+  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
+  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
   float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
-  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
-  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
+  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
   _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
   _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
@@ -116,11 +118,13 @@ float fp8_decode_scaled(uint bits) {
 
 #define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
   uint _w = (W); \
-  vec2 _p37 = unpackHalf2x16((_w & 0x80008000u) + ((_w & 0x70007000u) >> 3u)); \
-  vec2 _p26 = unpackHalf2x16(((_w & 0x08000800u) << 4u) + ((_w & 0x07000700u) << 1u)); \
+  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
+  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
+  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
+  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
   float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
-  vec2 _p15 = unpackHalf2x16(((_w & 0x00800080u) << 8u) + ((_w & 0x00700070u) << 5u)); \
-  vec2 _p04 = unpackHalf2x16(((_w & 0x00080008u) << 12u) + ((_w & 0x00070007u) << 9u)); \
+  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
+  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
   _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
   _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
@@ -151,10 +155,10 @@ void main() {
   uint c_r = min(col, n - 1u);
 
   uint half_groups = k >> 4u;
-  uint s_words_per_row = k >> 6u;
-  const uint s_word_step = kLanesPerRow >> 2u;
+  uint s_u16_per_row = k >> 5u;
+  const uint s_u16_step = kLanesPerRow >> 1u;
   const uint xp_step = kLanesPerRow << 1u;
-  uint s_shift = (lane_r & 3u) << 3u;
+  bool s_hi_byte = (lane_r & 1u) != 0u;
 
   float combined = 0.0;
   for (uint e = 0u; e < index_count; ++e) {
@@ -163,15 +167,15 @@ void main() {
 
     uint row_id = rhs * n + c_r;
     uint wp = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r;
-    uint sw = params.shape[2] + row_id * s_words_per_row + (lane_r >> 2u);
+    uint sw = (params.shape[2] << 1u) + row_id * s_u16_per_row + (lane_r >> 1u);
     uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u);
 
     float acc = 0.0;
     for (uint h = lane_r; h < half_groups; h += kLanesPerRow) {
       uvec2 ww = input_w.values[wp];
       wp += kLanesPerRow;
-      uint sw_val = scales.values[sw];
-      sw += s_word_step;
+      uint16_t sw_val = scales.values[sw];
+      sw += s_u16_step;
 
       float d;
       {
@@ -185,7 +189,8 @@ void main() {
         UNPACK_BF16_8(xa, xa0, xa1, xa2, xa3, xa4, xa5, xa6, xa7)
         float dr;
         FP4_DOT8_CHAIN(ww.x, xa0, xa1, xa2, xa3, xa4, xa5, xa6, xa7, d, dr)
-        uint sb = (sw_val >> s_shift) & 0xFFu;
+        uint sw_u = uint(sw_val);
+        uint sb = s_hi_byte ? (sw_u >> 8u) : (sw_u & 0xFFu);
         acc = fma(fp8_decode_scaled(sb), dr, acc);
       }
     }

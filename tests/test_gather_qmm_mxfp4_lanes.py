@@ -151,7 +151,7 @@ def test_dot_macros_match_nvfp4_lanes():
     # Grid/row/lane geometry is shared; only scale addressing and the decode
     # function may differ from the nvfp4 kernel.
     for shared in (
-        "uint s_shift",
+        "bool s_hi_byte",
         "uint wp = (params.rhs_offset >> 1u) + row_id * half_groups + lane_r",
         "uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane_r << 1u)",
         "for (uint h = lane_r; h < half_groups; h += kLanesPerRow)",
