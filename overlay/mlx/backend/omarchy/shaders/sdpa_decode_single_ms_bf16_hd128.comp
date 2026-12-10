@@ -27,9 +27,11 @@
 // loop, warp 0 applies InklingQkvrNormSg32KvConv's q-head ScaledL2Clip to this
 // head, warp 1 runs the 4-tap K conv and L2Clip of kv_head, warp 2 the V conv
 // and RMSNorm, and warp 3 the rel-head ScaledL2Clip, each with that kernel's
-// lanes, subgroupAdd and expressions. The current token (key k_len - 1) takes
-// K and V from them; the past keys come from the cache, which holds k_len - 1
-// keys; every key adds the value InklingRelLogitsMask2DBF16 stores for it. The
+// lanes, subgroupAdd and expressions, and the sums of squares of
+// inkling_sum_sq.h, which both kernels share. The current token (key
+// k_len - 1) takes K and V from them; the past keys come from the cache,
+// which holds k_len - 1 keys; every key adds the value
+// InklingRelLogitsMask2DBF16 stores for it. The
 // output equals norm -> mask -> SDPA -> InklingGatedMul bit for bit, but the
 // dispatch waits only for the projection. Needs 32-lane subgroups (pinned), so
 // warp w is subgroup w.
@@ -40,6 +42,10 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef SDPA_SELFNORM
+#extension GL_GOOGLE_include_directive : require
+#include "inkling_sum_sq.h"
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -316,7 +322,7 @@ void main() {
     vec4 v1 = in1
         ? (raw_q4(x_base + 4u * (wlane + 32u)) * q_scale4(s_base + 4u * (wlane + 32u)))
         : vec4(0.0);
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.qk_threshold / (sqrt(tot) + 1e-6), 1.0);
     if (in0) {
       uvec2 qb = pack_bf16_vec4(v0 * factor);
@@ -329,7 +335,7 @@ void main() {
     // K: L2Clip of the conv output.
     vec4 v0 = in0 ? conv4(false, kv_head, wlane, Dq4) : vec4(0.0);
     vec4 v1 = in1 ? conv4(false, kv_head, wlane + 32u, Dq4) : vec4(0.0);
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.qk_threshold / (sqrt(tot) + 1e-6), 1.0);
     if (in0) {
       uvec2 kb = pack_bf16_vec4(v0 * factor);
@@ -341,7 +347,7 @@ void main() {
     float eps = uintBitsToFloat(params.eps_bits);
     vec4 v0 = in0 ? conv4(true, kv_head, wlane, Dq4) : vec4(0.0);
     vec4 v1 = in1 ? conv4(true, kv_head, wlane + 32u, Dq4) : vec4(0.0);
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float inv_rms = inversesqrt(tot / float(Dq) + eps);
     if (in0) {
       uvec2 vb = pack_bf16_vec4(v0 * inv_rms);

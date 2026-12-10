@@ -87,6 +87,7 @@ function(omarchy_shader name source)
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
+              "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
       VERBATIM)
   else()
     add_custom_command(
@@ -97,6 +98,7 @@ function(omarchy_shader name source)
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
+              "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
       VERBATIM)
   endif()
   add_custom_command(

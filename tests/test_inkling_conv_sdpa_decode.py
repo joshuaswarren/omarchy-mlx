@@ -8,8 +8,10 @@ computes the head norm, the K/V conv and the mask of that token inside the SDPA
 dispatch (SdpaDecodeSingleMsSelfNormBF16Hd128) and reads only the cache rows before
 it. Its output must equal that chain for every cache length the kernel serves, with
 the cache rows as views of a larger cache, sliding windows that hide keys, rel
-distances past the projection, clipped and unclipped heads, and the rel row whose
-(r * s) * factor sits on a bf16 rounding boundary.
+distances past the projection, clipped and unclipped heads, the rel row whose
+(r * s) * factor sits on a bf16 rounding boundary, and the q row whose q * factor
+sits on a bf16 rounding tie, which only the head norm's order of the sum of
+squares rounds the same way.
 """
 
 import json
@@ -73,7 +75,7 @@ r_scale = mx.array(rng.uniform(0.5, 1.5, (Hq, Dr)).astype(np.float32)).astype(mx
 k_weight, v_weight = bf16((Hkv * D, 4, 1), 0.5), bf16((Hkv * D, 4, 1), 0.5)
 
 
-def projection_row(boundary):
+def projection_row(boundary, q_tie=False):
     # One fused projection row, sliced as the model slices it: every third q and
     # rel head past its clip threshold, rel head 5 zero.
     row = rng.standard_normal(W).astype(np.float32)
@@ -89,6 +91,8 @@ def projection_row(boundary):
         out[Hq * D + 6 * Dr : Hq * D + 7 * Dr] = [
             0xBEED, 0xBFF7, 0xC00C, 0x3FA0, 0xBF87, 0x3F72, 0xBE45, 0x3F27,
             0x3F24, 0x4000, 0x3FD4, 0xC01D, 0xBF08, 0x3E8D, 0x3EB2, 0x4044]
+    if q_tie:
+        out[16 * D : 17 * D] = Q_TIE_ROW
     full = mx.array(out).view(mx.bfloat16)[None, None]
     o = 0
     views = {}
@@ -105,9 +109,35 @@ boundary_scale[6] = [0x3F29, 0x3FC9, 0x3F34, 0x4083, 0x3EE8, 0x3EE0, 0x3F8C, 0x3
 boundary_scale = mx.array(boundary_scale).view(mx.bfloat16)
 
 
-def compare(S, window, R, boundary=False):
-    p = projection_row(boundary)
+def hex_row(text):
+    return np.frombuffer(bytes.fromhex(text), dtype=">u2").astype(np.uint16)
+
+
+# Inkling-2-Mini chat decode after a split prefill, cache offset 32, head 16:
+# q * factor of element 1 sits on a bf16 rounding tie, so it rounds as the
+# head norm rounds it only when the sum of squares adds in the head norm's order.
+Q_TIE_ROW = hex_row(
+    "bd81bf993fcfbfc6bfadc0213f99bf0a3fbb40434008bef53ee5c00fbfb8404bbfadbe8c3f28be1b40103f68bf3a3fa8"
+    "bfebbeecbf83bfa33e91bf683fe7bf8fbd983f0fbe9c3fdc3f9d3f9c3f0d3e7c40783f6cc0023f5bbfd5bfb3bf1e3ebf"
+    "bf5c40363e3ebf14bf9fbee9bedfbeb44018bed7c05dbff23e873fa7be8a3f3bbf6abed5bf40bff8bf483ff2beb23f8f"
+    "c029bebdc00c3f393e1ebe4ec01c3c333dfcbf113fce3e15bec43fc23f94bec2bfd13e4fbc663ff23ebb3f78bff0bfa6"
+    "3f693fa1be1fbe673eb4c0013f4a40194064bddebf003f6a3e673ba03f163f91beecbf8b3f1abe3c3f21bf1f4023becd"
+    "bfc0bee94024bf3f3ff1bfb93ff9bf31")
+q_tie_scale = bits(q_scale)
+q_tie_scale[16] = hex_row(
+    "3fa53ecb40943ecb3fba3f1b3ef33f9d3ea23fc13fe33f8d3fbc3f173ef73fe73f783f5d3f333fb03fd73e543fba3fee"
+    "3fb93fe13fc53fb43fbc3fe13ff33e803f8f3fea3f563f033fb540003fee3f2b408c3fca3faa3fd73fa53f883fb73fb9"
+    "3fcd40013fa93f933ee43fc53fa53fae3fc03fc6405b3fd53f7a3ea93fc63fec3f4e3ea73fb63fdd3fe93fbd3fab3fc8"
+    "3f203fce3f3c3fa63fbf3fba3fcb3fa73fd03fb73fb43fef3fb53fb43fbc3fba3ee73faf400440063f1a3fda3f463fcd"
+    "3f443eb93fbb3ee63f093fd33fb33fc53e9f40253fdb3fca3fbd3f9a3fed3fd13fcc3fd73edc3f083fd13f753fc83fb9"
+    "3ff93fbb3fb83fd33fcc3fee3ff83f8d")
+q_tie_scale = mx.array(q_tie_scale).view(mx.bfloat16)
+
+
+def compare(S, window, R, boundary=False, q_tie=False):
+    p = projection_row(boundary, q_tie)
     rs = boundary_scale if boundary else r_scale
+    qs = q_tie_scale if q_tie else q_scale
     q4 = p["q"].reshape(1, 1, Hq, D)
     k4 = p["k"].reshape(1, 1, Hkv, D)
     v4 = p["v"].reshape(1, 1, Hkv, D)
@@ -125,10 +155,10 @@ def compare(S, window, R, boundary=False):
     else:
         proj = bf16((Dr, R), 0.2)
     got = mx.fast.inkling_conv_sdpa_decode(
-        q4, q_scale, k4, v4, r4, rs, k_state, k_weight, v_state, v_weight, past_k, past_v,
+        q4, qs, k4, v4, r4, rs, k_state, k_weight, v_state, v_weight, past_k, past_v,
         proj, sinks, gate, QK_T, REL_T, CONV, EPS, SCALE, window)
     qn, kn, vn, rn, _, _ = mx.fast.inkling_qkvr_conv_norm(
-        q4, q_scale, k4, v4, r4, rs, k_state, k_weight, v_state, v_weight, QK_T, REL_T, CONV, 1.0, EPS)
+        q4, qs, k4, v4, r4, rs, k_state, k_weight, v_state, v_weight, QK_T, REL_T, CONV, 1.0, EPS)
     keys = mx.concatenate([past_k, kn.transpose(0, 2, 1, 3)], axis=2)
     values = mx.concatenate([past_v, vn.transpose(0, 2, 1, 3)], axis=2)
     mask = mx.fast.inkling_rel_logits_mask(rn.squeeze(0), proj, S - 1, S, S, S, window, True)
@@ -138,9 +168,10 @@ def compare(S, window, R, boundary=False):
     ref = mx.fast.inkling_gated_mul(o, gate.reshape(o.shape)).reshape(1, 1, -1)
     mx.eval(got, ref)
     g, f = bits(got), bits(ref)
-    return {"S": S, "window": window, "R": R, "boundary": boundary,
+    return {"S": S, "window": window, "R": R, "boundary": boundary, "q_tie": q_tie,
             "equal": bool(np.array_equal(g, f)), "differ": int((g != f).sum()),
-            "finite": int(np.isfinite(np.array(got.astype(mx.float32))).sum())}
+            "finite": int(np.isfinite(np.array(got.astype(mx.float32))).sum()),
+            "qn_16_1": int(bits(qn).reshape(Hq, D)[16, 1])}
 
 
 cases = []
@@ -149,6 +180,7 @@ for S in (2, 3, 31, 32, 33, 64, 127, 128, 129, 200, 255, 256):
 cases.append(compare(200, 64, 1024))
 cases.append(compare(200, 1024, 100))
 cases.append(compare(48, 1024, 1024, boundary=True))
+cases.append(compare(33, 1024, 1024, q_tie=True))
 print("JSON:" + json.dumps({"cases": cases}))
 """
 
@@ -168,6 +200,8 @@ def test_conv_sdpa_decode_matches_the_unfused_step_bit_for_bit():
     ran = len(re.findall(rf"DISPATCH kernel={fused} ", r.stderr))
     assert ran == len(out["cases"]), f"SdpaDecodeSingleMsSelfNormBF16Hd128 ran {ran} times for {len(out['cases'])} cases"
     for case in out["cases"]:
+        if case["q_tie"]:
+            assert case["qn_16_1"] == 0xBEB6, f"the head norm no longer rounds the q tie row to 0xbeb6: {case}"
         assert case["equal"], f"inkling_conv_sdpa_decode differs from the unfused step: {case}"
         assert case["finite"] == 24 * 128, f"non-finite output: {case}"
 

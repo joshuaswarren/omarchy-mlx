@@ -27,6 +27,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "inkling_sum_sq.h"
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -259,7 +261,7 @@ void main() {
         ? (unpack_bf16_vec4(q_data.values[x4_base + tid + 32u]) *
            unpack_bf16_vec4(qs_data.values[s4_base + tid + 32u]))
         : vec4(0.0);
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
     if (a0) {
       vec4 r0 = v0 * factor;
@@ -293,7 +295,7 @@ void main() {
     vec4 v0 = a0 ? unpack_bf16_vec4(k_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(k_data.values[x4_base + tid + 32u]) : vec4(0.0);
 #endif
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
     if (a0) ko_data.values[o4_base + tid] = pack_bf16_vec4(v0 * factor);
     if (a1) ko_data.values[o4_base + tid + 32u] = pack_bf16_vec4(v1 * factor);
@@ -320,7 +322,7 @@ void main() {
     vec4 v0 = a0 ? unpack_bf16_vec4(v_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(v_data.values[x4_base + tid + 32u]) : vec4(0.0);
 #endif
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float inv_rms = inversesqrt(tot / float(Dq) + eps);
     if (a0) vo_data.values[o4_base + tid] = pack_bf16_vec4(v0 * inv_rms);
     if (a1) vo_data.values[o4_base + tid + 32u] = pack_bf16_vec4(v1 * inv_rms);
