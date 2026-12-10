@@ -1,6 +1,6 @@
 # B60 dense-SDPA timing variance — measured lever: PCIe runtime PM on the shared Thunderbolt chain
 
-Lab host `jw16mbp1-linux` (aarch64, Arch kernel 7.3.0-2). The Intel Arc
+Lab host: 16-inch M1 Max MacBook Pro (G13C), Linux (aarch64, Arch kernel 7.3.0-2). The Intel Arc
 Pro B60 (BMG G21, PCIe `0001:05:00.0`, `xe` driver, renderD130, driver
 `anv`) swings 2.4–2.7x on identical GPU work — e.g. the dense-SDPA
 fallback in `omarchy_sdpa_split_tests` bouncing 16.1 ms → 40.5 ms (one
@@ -120,7 +120,7 @@ process and across runs; discard it with shape-exact warmup.
 
 ## Follow-ups owned by future lanes
 
-- Decide whether jw16 gets a persistent udev rule pinning
+- Decide whether the lab host gets a persistent udev rule pinning
   `power/control = on` for the eGPU TB chain during benchmark windows
   (Main's call; not a product change).
 - Re-validate all prior B60 speed claims taken with runtime PM `auto`
