@@ -1506,7 +1506,10 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
 // Qwen3.8-9B-4bit decode ctx~110, env-forced A/B, identical greedy tokens:
 // +5.7% (36.48 -> 38.55 tok/s median, 3-pair interleaved ABBA, every leg
 // above base median); the trimmed CFG is worth more under ACO than the
-// fallback loop's absence on AGX.
+// fallback loop's absence on AGX. The gate matches "RADV GFX1201":
+// Mesa RADV embeds the gfx arch token in deviceName
+// (VK_DRIVER_ID_MESA_RADV); AMDVLK and the proprietary driver do not,
+// so the name token alone scopes the default to the measured driver.
 // Pure.
 inline bool qmm_fast_only_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FAST_ONLY")) {
@@ -1517,7 +1520,7 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
-      device_name.find("GFX1201") != std::string::npos;
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C), Apple
@@ -1595,6 +1598,8 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
 // Qwen3.8-9B-4bit decode ctx~110 measured in combination with
 // QMM_FAST_ONLY (identical greedy tokens): 36.48 -> 40.2 tok/s median
 // (+10.2%, 3-pair interleaved ABBA) vs +5.7% for QMM_FAST_ONLY alone.
+// "RADV GFX1201" scopes the default to the measured RADV driver; see
+// qmm_fast_only_default_part.
 // Pure.
 inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_FAST")) {
@@ -1603,7 +1608,7 @@ inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
-      device_name.find("GFX1201") != std::string::npos;
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // G14C-gated fused GatherDequantBF16 + FastRmsNormAppleBF16 prologue (1 WG,
