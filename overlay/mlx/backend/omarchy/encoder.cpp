@@ -3,6 +3,7 @@
 
 #include "mlx/backend/omarchy/encoder.h"
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <cstdio>
 #include <cstring>
@@ -2500,6 +2501,8 @@ void CommandEncoder::capture_output_offset_patch(
     const array& idx,
     uint64_t captured_items_offset,
     int64_t itemsize,
+    int64_t span_lo,
+    int64_t span_hi,
     std::vector<ReplayPatchDim> dims) {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
   if (!capture_ || capture_->nodes.empty() || dims.empty()) {
@@ -2543,6 +2546,8 @@ void CommandEncoder::capture_output_offset_patch(
   const auto* words = idx.data<int32_t>();
   ReplayPatch patch;
   patch.node_idx = static_cast<uint32_t>(capture_->nodes.size() - 1);
+  patch.span_lo = span_lo;
+  patch.span_hi = span_hi;
   patch.dims = std::move(dims);
   uint64_t base = captured_items_offset;
   for (auto& d : patch.dims) {
@@ -2679,7 +2684,6 @@ bool CommandEncoder::replay(
     }
   }
   for (const auto& patch : cap.patches) {
-    auto& node = nodes[patch.node_idx];
     int64_t items = static_cast<int64_t>(patch.base_items);
     bool within_window = true;
     for (const auto& d : patch.dims) {
@@ -2695,8 +2699,15 @@ bool CommandEncoder::replay(
       }
       items += start * d.stride_items;
     }
-    // A negative re-derived offset cannot land in the u32 param either.
-    if (!within_window || items < 0) {
+    // A negative re-derived offset cannot land in the u32 param either,
+    // and the destination window must stay inside the i32 index span the
+    // eager strided copy enforces (copy.cpp's out_lo/out_hi bound): a
+    // replayed offset that pushes the window's span past it aborts to
+    // eager instead of submitting an out-of-contract dispatch.
+    if (!within_window || items < 0 ||
+        items + patch.span_lo < 0 ||
+        items + patch.span_hi >
+            static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
       if (replay_dbg) {
         std::fprintf(
             stderr,
@@ -2705,7 +2716,7 @@ bool CommandEncoder::replay(
       }
       return false;
     }
-    node.params.output_offset =
+    nodes[patch.node_idx].params.output_offset =
         static_cast<uint32_t>(items / static_cast<int64_t>(patch.divisor));
     if (replay_dbg) {
       std::fprintf(

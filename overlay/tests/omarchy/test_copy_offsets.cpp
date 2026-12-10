@@ -1718,3 +1718,41 @@ TEST_CASE("CopyGeneralU128 and SliceUpdatePairU128 are bit-identical to scalar p
     CHECK(got.second == ref.second);
   }
 }
+
+TEST_CASE("replay output-offset patch honors the eager destination span") {
+  // copy.cpp's strided arm refuses a destination window whose index span
+  // leaves i32 before selecting units; the dispatch-replay patch must apply
+  // the same bound to a re-derived offset instead of only rejecting
+  // negatives. A fabricated patch carries the window span directly, so the
+  // check is exercised without allocating 2^31 elements (w7H).
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  Stream s = gpu_stream();
+  array idx = array({0, 1, 2}, int32);
+  idx.eval();
+
+  auto replay_with = [&](int64_t base, int64_t span_lo, int64_t span_hi) {
+    omarchy::CommandEncoder::Capture cap;
+    omarchy::CommandEncoder::ReplayPatch patch;
+    patch.node_idx = 0;
+    patch.base_items = static_cast<uint64_t>(base);
+    patch.divisor = 1;
+    patch.span_lo = span_lo;
+    patch.span_hi = span_hi;
+    patch.dims.push_back(
+        {0, 0, 1, static_cast<int64_t>(idx.size()), 1});
+    cap.patches.push_back(patch);
+    return omarchy::get_command_encoder(s).replay(cap, {idx});
+  };
+
+  // items + span_hi past INT32_MAX: the window's top edge leaves the i32
+  // index span — eager would reject, replay must abort.
+  CHECK_FALSE(replay_with(
+      1, 0, std::numeric_limits<int32_t>::max()));
+  // items + span_lo below zero: the window's bottom edge underflows.
+  CHECK_FALSE(replay_with(0, -1, 0));
+  // A negative re-derived offset stays refused with a zero span.
+  CHECK_FALSE(replay_with(-1, 0, 0));
+}

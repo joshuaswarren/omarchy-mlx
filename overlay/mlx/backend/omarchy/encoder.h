@@ -957,10 +957,17 @@ class MLX_API CommandEncoder
   // Re-derives params.output_offset on a captured strided-copy dispatch:
   // items_offset = base + sum(word[dims[i].word_idx] * dims[i].stride),
   // written back divided by |divisor| (the u128 element grouping).
+  // span_lo/span_hi are the destination window's signed span in element
+  // units — the out_lo/out_hi the eager strided copy accumulates before
+  // rejecting a window whose index span leaves i32 (copy.cpp). Replay
+  // must apply the same bound: a re-derived offset that eager would
+  // refuse aborts to the eager path instead of being submitted.
   struct ReplayPatch {
     uint32_t node_idx;
     uint64_t base_items;
     uint32_t divisor;
+    int64_t span_lo;
+    int64_t span_hi;
     std::vector<ReplayPatchDim> dims;
   };
   struct Capture {
@@ -993,6 +1000,8 @@ class MLX_API CommandEncoder
       const array& idx,
       uint64_t captured_items_offset,
       int64_t itemsize,
+      int64_t span_lo,
+      int64_t span_hi,
       std::vector<ReplayPatchDim> dims);
   // Pin one array's buffer for the cache's lifetime; called from
   // add_temporary and the eval loop while capturing.

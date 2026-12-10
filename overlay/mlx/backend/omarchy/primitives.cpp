@@ -23277,12 +23277,28 @@ void DynamicSliceUpdate::eval_gpu(
              out.shape()[axes_[i]],
              upd.shape()[axes_[i]]});
       }
+      // The destination window the strided copy validates against the
+      // i32 index span (out_lo/out_hi over out's strides): per-axis
+      // accumulation equals the collapsed sum because a mergeable pair
+      // shares stride sign. Carry the bound so replay can apply the same
+      // check to a re-derived offset.
+      int64_t span_lo = 0;
+      int64_t span_hi = 0;
+      for (size_t i = 0; i < upd.ndim(); ++i) {
+        const int64_t ost =
+            static_cast<int64_t>(static_cast<int32_t>(out.strides()[i]));
+        const int64_t ext = static_cast<int64_t>(upd.shape()[i]) - 1;
+        span_lo += std::min<int64_t>(0, ost * ext);
+        span_hi += std::max<int64_t>(0, ost * ext);
+      }
       enc.capture_output_offset_patch(
           start_indices,
           static_cast<uint64_t>(
               out.offset() / static_cast<int64_t>(out.itemsize()) +
               data_offset),
           out.itemsize(),
+          span_lo,
+          span_hi,
           std::move(dims));
     };
     copy_gpu_inplace(
