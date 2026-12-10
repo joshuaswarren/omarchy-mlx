@@ -1132,10 +1132,12 @@
         "backend_context_peak_bytes": 8736391168,
         "backend_context_receipt": "receipts/2026-12-10-qwen35-4b-32768-m1max/README.md",
         "backend_context_peak_bytes_by_tokens": {
+          "8192": 6891110400,
           "16384": 7614283776,
           "32768": 8736391168
         },
         "backend_context_receipts_by_tokens": {
+          "8192": "receipts/2026-11-26-qwen35-4b-8192-16gb/README.md",
           "16384": "receipts/2026-12-10-qwen35-4b-32768-m1max/receipt-16384.json",
           "32768": "receipts/2026-12-10-qwen35-4b-32768-m1max/receipt-32768.json"
         },

@@ -450,9 +450,14 @@ class CatalogPairSchemaTests(unittest.TestCase):
                                           available_bytes=12 * GiB)
         self.assertEqual(ctx_12["context_tokens"], 16384)
         self.assertEqual(ctx_12["binding"], "memory")
-        # the smallest covering tier prices each context: 8192 and 16384 charge
-        # the 16384 measured peak, anything above it the 32768 peak
-        self.assertEqual(pairs.chat_estimate(chat, 8192).total, 7614283776)
+        # the smallest covering tier prices each context: the measured 8192
+        # peak keeps an 11 GiB host at 8192 (6.89 GiB + decision + reserve
+        # fits; the 7.61 GiB 16384 tier does not)
+        ctx_11 = pairs.admissible_context(chat, other_bytes=decision, preference="balanced",
+                                          available_bytes=11 * GiB)
+        self.assertEqual(ctx_11["context_tokens"], 8192)
+        self.assertEqual(ctx_11["binding"], "memory")
+        self.assertEqual(pairs.chat_estimate(chat, 8192).total, 6891110400)
         self.assertEqual(pairs.chat_estimate(chat, 16384).total, 7614283776)
         self.assertEqual(pairs.chat_estimate(chat, 32768).total, 8736391168)
         self.assertLess(pairs.chat_estimate(chat, 4096).total, 5 * GiB)
