@@ -2839,6 +2839,22 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     setenv("MLX_OMARCHY_SWIGLU_R2S16", "1", 1);
     CHECK(qmm_swiglu_r2s16_default_part(rx9070, 9728u));
   }
+
+  // Fused GDN conv+delta+norm Sg32: RADV admits the GQA (hk != hv)
+  // route only - equal heads stay off (unmeasured), as does the f32
+  // A_log variant and the Dv-split pair (measured slower: split kernel
+  // + NormApply costs more than the single 1024-thread dispatch).
+  // SG32_FAST is admitted outright; per-dispatch eligibility
+  // (B==1, pow2 GQA strides) is checked at eval.
+  // (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md)
+  CHECK(gdn_conv_coalesced_default(rx9070, 16, 32));
+  CHECK(gdn_conv_coalesced_default(rx9070, 8, 4));
+  CHECK(!gdn_conv_coalesced_default(rx9070, 8, 8));
+  CHECK(!gdn_conv_coalesced_default(rx9070_no_drv, 16, 32));
+  CHECK(!gdn_conv_coalesced_f32a_default(rx9070));
+  CHECK(gdn_conv_sg32_fast_default(rx9070));
+  CHECK(!gdn_conv_sg32_fast_default(rx9070_no_drv));
+  CHECK(!gdn_conv_dvsplit_default(rx9070));
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
