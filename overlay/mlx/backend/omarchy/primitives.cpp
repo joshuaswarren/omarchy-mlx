@@ -553,6 +553,15 @@ uint32_t checked_item_offset(
 
 using omarchy::binding;
 
+bool array_has_negative_stride(const array& value) {
+  for (int64_t stride : value.strides()) {
+    if (stride < 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Consumer-boundary dense normalization. Returns |value| itself when
 // |dense_enough| holds, so a dense operand takes the caller's existing
 // path with no allocation, no header copy, and no rebind. Otherwise the
@@ -2333,27 +2342,35 @@ void dispatch_compare_bool_to(
   if (out.size() == 0) {
     return;
   }
+  const Stream& s = out.primitive().stream();
+  std::optional<array> lhs_dense;
+  std::optional<array> rhs_dense;
+  const array& lhs_src = ensure_dense(
+      lhs, !array_has_negative_stride(lhs), lhs_dense, encoder, s);
+  const array& rhs_src = ensure_dense(
+      rhs, !array_has_negative_stride(rhs), rhs_dense, encoder, s);
   uint32_t count = checked_u32(out.size(), name, out);
   uint32_t word_count = checked_u32(
       (static_cast<uint64_t>(count) + 3) / 4, name, out);
   omarchy::ComputeParams params;
   params.count = count;
   params.operation = bool_op;
-  params.lhs_size = checked_u32(lhs.data_size(), name, out);
-  params.rhs_size = checked_u32(rhs.data_size(), name, out);
+  params.lhs_size = checked_u32(lhs_src.data_size(), name, out);
+  params.rhs_size = checked_u32(rhs_src.data_size(), name, out);
   params.output_size = count;
-  params.lhs_offset = checked_item_offset(lhs, params.lhs_size, name, out);
-  params.rhs_offset = checked_item_offset(rhs, params.rhs_size, name, out);
+  params.lhs_offset = checked_item_offset(lhs_src, params.lhs_size, name, out);
+  params.rhs_offset = checked_item_offset(rhs_src, params.rhs_size, name, out);
   params.output_offset = checked_item_offset(out, count, name, out);
-  bool general_broadcast =
-      !is_trailing_broadcast(lhs, out) || !is_trailing_broadcast(rhs, out);
+  bool general_broadcast = !is_trailing_broadcast(lhs_src, out) ||
+      !is_trailing_broadcast(rhs_src, out);
   std::optional<array> axis_metadata;
   if (general_broadcast) {
-    axis_metadata = fill_broadcast_transport(name, params, lhs, rhs, out, encoder);
+    axis_metadata =
+        fill_broadcast_transport(name, params, lhs_src, rhs_src, out, encoder);
   }
   std::array<omarchy::ComputeBinding, 4> bindings{
-      binding(lhs),
-      binding(rhs),
+      binding(lhs_src),
+      binding(rhs_src),
       binding(out),
       binding(axis_metadata ? *axis_metadata : out)};
   encoder.dispatch_compute(
@@ -4551,18 +4568,17 @@ void dispatch_block_mask(
   uint64_t data_span = 0;
   uint64_t mask_span = 0;
   for (int axis = 0; axis < batch_axes; ++axis) {
-    uint32_t extent = static_cast<uint32_t>(data.shape(axis));
-    uint32_t d_stride =
-        static_cast<uint32_t>(data.strides()[axis]);
-    uint32_t m_stride =
-        static_cast<uint32_t>(mask_logical.strides()[axis]);
+    uint32_t extent = checked_u32(data.shape(axis), tag, out);
+    uint32_t d_stride = checked_u32(data.strides()[axis], tag, out);
+    uint32_t m_stride = checked_u32(mask_logical.strides()[axis], tag, out);
     params.shape[axis] = extent;
     params.in_strides[axis] = d_stride;
     params.out_strides[axis] = m_stride;
-    data_span += (extent - 1u) * d_stride;
-    mask_span += (extent - 1u) * m_stride;
+    data_span += static_cast<uint64_t>(extent - 1u) * d_stride;
+    mask_span += static_cast<uint64_t>(extent - 1u) * m_stride;
   }
-  data_span += (rows - 1) * params.aux_size + (cols - 1) * params.aux_offset;
+  data_span += static_cast<uint64_t>(rows - 1) * params.aux_size +
+      static_cast<uint64_t>(cols - 1) * params.aux_offset;
   mask_span += (params.lhs_size + params.rhs_size) *
       static_cast<uint64_t>(((rows + block_size - 1) / block_size) *
                             ((cols + block_size - 1) / block_size));
@@ -7954,7 +7970,10 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       logical = &ensure_dense(
           mask, is_flat_readable(mask), dense, encoder, s);
       values = cast_bool_mask(*logical, tag, out, encoder);
-    } else if (mask.dtype() != float32) {
+    } else if (mask.dtype() == float32) {
+      logical = &ensure_dense(
+          mask, !array_has_negative_stride(mask), dense, encoder, s);
+    } else {
       omarchy::unsupported(tag + " mask dtype", out);
     }
   };
@@ -7965,9 +7984,9 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (has_out_mask) {
     resolve_mask(out_mask, out_dense, out_values, out_logical);
   }
-  const array& lhs_values_ref = lhs_values ? *lhs_values : lhs_mask;
-  const array& rhs_values_ref = rhs_values ? *rhs_values : rhs_mask;
-  const array& out_values_ref = out_values ? *out_values : out_mask;
+  const array& lhs_values_ref = lhs_values ? *lhs_values : *lhs_logical;
+  const array& rhs_values_ref = rhs_values ? *rhs_values : *rhs_logical;
+  const array& out_values_ref = out_values ? *out_values : *out_logical;
 
   int m = a_in.shape(-2);
   int k = a_in.shape(-1);
@@ -7979,12 +7998,18 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   // layouts directly, and masked blocks contribute exactly zero to every
   // output element, so skipping their arithmetic is unnecessary for the
   // contract.
+  std::optional<array> a_dense;
+  std::optional<array> b_dense;
   array a_masked = a_in;
   array b_masked = b_in;
   if (has_op_mask) {
-    a_masked = make_dense_temp(a_in, tag, out, encoder);
+    const array& a_src = ensure_dense(
+        a_in, !array_has_negative_stride(a_in), a_dense, encoder, s);
+    const array& b_src = ensure_dense(
+        b_in, !array_has_negative_stride(b_in), b_dense, encoder, s);
+    a_masked = make_dense_temp(a_src, tag, out, encoder);
     dispatch_block_mask(
-        a_in,
+        a_src,
         lhs_values_ref,
         *lhs_logical,
         a_masked,
@@ -7993,9 +8018,9 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         block_size_,
         tag,
         out);
-    b_masked = make_dense_temp(b_in, tag, out, encoder);
+    b_masked = make_dense_temp(b_src, tag, out, encoder);
     dispatch_block_mask(
-        b_in,
+        b_src,
         rhs_values_ref,
         *rhs_logical,
         b_masked,
@@ -22289,20 +22314,74 @@ void dispatch_slice_update_reduce(
       operation = 3;
       break;
   }
+  if (upd.size() == 0) {
+    return;
+  }
+  const Stream& s = out.primitive().stream();
   // A scalar update strides zero across the window; otherwise the
-  // update walks its own layout.
+  // update walks its own layout. First normalize any negative-stride
+  // update so flipping reversed slice-window axes keeps every offset
+  // non-negative.
   bool upd_scalar = upd.data_size() == 1;
-  Strides upd_strides(upd.ndim(), 0);
+  std::optional<array> upd_dense_holder;
+  const array* upd_ptr = &upd;
+  if (!upd_scalar && array_has_negative_stride(upd)) {
+    upd_ptr = &ensure_dense(upd, false, upd_dense_holder, encoder, s);
+  }
+  Strides adj_upd_strides(upd_ptr->ndim(), 0);
   if (!upd_scalar) {
-    upd_strides = upd.strides();
+    adj_upd_strides = upd_ptr->strides();
+  }
+  Strides adj_window_strides = window_strides;
+  int64_t adj_data_offset = data_offset;
+  int64_t upd_extra_offset = 0;
+  for (int axis = 0; axis < upd_ptr->ndim(); ++axis) {
+    if (adj_window_strides[axis] < 0) {
+      if (upd_ptr->shape(axis) <= 1) {
+        adj_window_strides[axis] = 0;
+        continue;
+      }
+      int64_t dist = static_cast<int64_t>(upd_ptr->shape(axis)) - 1;
+      adj_data_offset += dist * adj_window_strides[axis];
+      adj_window_strides[axis] = -adj_window_strides[axis];
+      if (!upd_scalar) {
+        upd_extra_offset += dist * adj_upd_strides[axis];
+        adj_upd_strides[axis] = -adj_upd_strides[axis];
+      }
+    }
+  }
+  bool needs_upd_flip = false;
+  for (int64_t stride : adj_upd_strides) {
+    if (stride < 0) {
+      needs_upd_flip = true;
+      break;
+    }
+  }
+  std::optional<array> upd_flipped_holder;
+  if (needs_upd_flip) {
+    upd_flipped_holder = array(upd_ptr->shape(), upd_ptr->dtype(), nullptr, {});
+    upd_flipped_holder->set_data(allocate_omarchy(upd_flipped_holder->nbytes()));
+    encoder.add_temporary(*upd_flipped_holder);
+    copy_gpu_inplace(
+        *upd_ptr,
+        *upd_flipped_holder,
+        upd_ptr->shape(),
+        adj_upd_strides,
+        upd_flipped_holder->strides(),
+        upd_extra_offset,
+        0,
+        CopyType::General,
+        s);
+    upd_ptr = &*upd_flipped_holder;
+    adj_upd_strides = upd_ptr->strides();
   }
   auto [collapsed_shape, collapsed_strides] = collapse_contiguous_dims(
-      upd.shape(), std::vector<Strides>{upd_strides, window_strides});
+      upd_ptr->shape(), std::vector<Strides>{adj_upd_strides, adj_window_strides});
   size_t rank = collapsed_shape.size();
   if (rank > 4) {
     omarchy::unsupported("SliceUpdate reduce rank", out);
   }
-  uint32_t count = checked_u32(upd.size(), "SliceUpdate reduce", out);
+  uint32_t count = checked_u32(upd_ptr->size(), "SliceUpdate reduce", out);
   omarchy::ComputeParams params;
   params.count = count;
   params.operation = operation;
@@ -22310,29 +22389,39 @@ void dispatch_slice_update_reduce(
   params.aux_offset = out.dtype() == int32 ? 1u
       : out.dtype() == uint32              ? 2u
                                            : 0u;
+  uint64_t in_span = 0;
+  uint64_t out_span = 0;
   for (size_t axis = 0; axis < rank; ++axis) {
-    params.shape[axis] = checked_u32(
+    uint32_t extent = checked_u32(
         static_cast<size_t>(collapsed_shape[axis]),
         "SliceUpdate reduce",
         out);
+    params.shape[axis] = extent;
     int64_t in_stride = collapsed_strides[0][axis];
     int64_t out_stride = collapsed_strides[1][axis];
     if (in_stride < 0 || out_stride < 0) {
       omarchy::unsupported("negative stride copy", out);
     }
-    params.in_strides[axis] = static_cast<uint32_t>(in_stride);
-    params.out_strides[axis] = static_cast<uint32_t>(out_stride);
+    uint32_t in_s = checked_u32(in_stride, "SliceUpdate reduce", out);
+    uint32_t out_s = checked_u32(out_stride, "SliceUpdate reduce", out);
+    params.in_strides[axis] = in_s;
+    params.out_strides[axis] = out_s;
+    in_span += static_cast<uint64_t>(extent - 1u) * in_s;
+    out_span += static_cast<uint64_t>(extent - 1u) * out_s;
   }
-  params.lhs_offset =
-      checked_item_offset(upd, upd.size(), "SliceUpdate reduce", out);
+  params.lhs_offset = checked_item_offset(
+      *upd_ptr, upd_ptr->data_size(), "SliceUpdate reduce", out);
+  if (!omarchy::compute_index_span_fits(params.lhs_offset, in_span + 1)) {
+    omarchy::unsupported("SliceUpdate reduce index span", out);
+  }
   uint32_t base =
       checked_item_offset(out, out.size(), "SliceUpdate reduce", out);
-  if (data_offset < 0) {
+  if (adj_data_offset < 0) {
     omarchy::unsupported("SliceUpdate reduce window", out);
   }
   uint64_t window_base =
-      static_cast<uint64_t>(base) + static_cast<uint64_t>(data_offset);
-  if (!omarchy::compute_index_span_fits(window_base, count)) {
+      static_cast<uint64_t>(base) + static_cast<uint64_t>(adj_data_offset);
+  if (!omarchy::compute_index_span_fits(window_base, out_span + 1)) {
     omarchy::unsupported("SliceUpdate reduce index span", out);
   }
   params.output_offset = static_cast<uint32_t>(window_base);
@@ -22344,7 +22433,7 @@ void dispatch_slice_update_reduce(
             omarchy::ComputeKernel::SliceUpdateReduceF16,
             omarchy::ComputeKernel::SliceUpdateReduceBF16);
   std::array<omarchy::ComputeBinding, 2> bindings{
-      binding(upd), binding(out)};
+      binding(*upd_ptr), binding(out)};
   encoder.dispatch_compute(
       kernel,
       bindings,
