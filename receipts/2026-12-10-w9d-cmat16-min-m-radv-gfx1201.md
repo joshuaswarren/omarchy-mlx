@@ -127,3 +127,39 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
 # sweep prompts used: 33/65/128/129/192/256/257/384/385/512/2048
 # analyzer: ~/scratch/radv-prof/prof_top.py <file>.ndjson
 ```
+
+## Provenance (`scripts/mlx_provenance.py`)
+
+Verified 2026-12-10 against the bench venv's installed copy of the
+profiling lib cited above (`libmlx.so` sha256 `a47d88e259c8…`):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "394de24066e5d6d7bea6471f9cf1889f86482aa2262f843b60368ce54b4860b4",
+      "record_sha256": "394de24066e5d6d7bea6471f9cf1889f86482aa2262f843b60368ce54b4860b4",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "a47d88e259c84b4c7401b05ac8ad51ee5119bb17bc20298302a8d8c2db5c8757",
+      "record_sha256": "a47d88e259c84b4c7401b05ac8ad51ee5119bb17bc20298302a8d8c2db5c8757",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4",
+  "mx_version": "0.32.4",
+  "version_match": true
+}
+```
+
+The default-on bench lib `85f9f60b` was superseded in place by the
+stacked follow-up libs; the merged descendant `91712d9e` verifies
+`match` under the same script (see the resnorm receipt).

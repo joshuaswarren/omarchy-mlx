@@ -62,3 +62,35 @@ RADV Vec4/R2S32/FastD4096 route still wins (vec4 gate runs first), so the new
 admission changes D=2560 and D=2048 rows only. capsim:
 `test_capability_simulation.cpp` pins `resnorm_vec_default_part(rx9070)` true
 and `rx9070_no_drv` false.
+
+## Provenance (`scripts/mlx_provenance.py`)
+
+Verified 2026-12-10 against the bench venv's installed copy of the
+producing lib above (`libmlx.so` sha256 `91712d9e00d9…`):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "394de24066e5d6d7bea6471f9cf1889f86482aa2262f843b60368ce54b4860b4",
+      "record_sha256": "394de24066e5d6d7bea6471f9cf1889f86482aa2262f843b60368ce54b4860b4",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "91712d9e00d989045d1c1f6bbe20ea86900c0967378def5a54f66479b7aa3cbd",
+      "record_sha256": "91712d9e00d989045d1c1f6bbe20ea86900c0967378def5a54f66479b7aa3cbd",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4",
+  "mx_version": "0.32.4",
+  "version_match": true
+}
+```
