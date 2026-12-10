@@ -1097,6 +1097,18 @@ inline bool qmm_word_r2s4_default(const std::string& device_name) {
       device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// The R2S4W2 word GEMV with each iteration's weight, scale and bias words
+// loaded one iteration ahead (QmmVecQ4WordSubgroupBF16R2S4W2La, bit-identical
+// to R2S4W2): explicit MLX_OMARCHY_WORD_R2S4_LA wins (anything but 0 forces),
+// else G13C. Pure.
+inline bool qmm_word_r2s4_la_want(const std::string& device_name,
+                                  const char* la_env) {
+  if (la_env != nullptr && la_env[0] != '\0') {
+    return std::strcmp(la_env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // Coalesced 128-bit uvec4 ResNorm epilogue with 512-thread workgroups
 // (QmmVecQ4ResNormVec4BF16R2S16W2: 32 cols/WG halving ticket.done atomic
 // contention + single-pass coherent sum0_v4 load held in registers across the

@@ -2709,6 +2709,9 @@ enum class ComputeKernel : uint16_t {
   // split_ticket_buf (0-ULP bit-identical to ScoresBatch4 + TopK).
   // Appended before Count to keep earlier profile IDs stable.
   InklingMoeRouterFusedBatch4Vec4Sg32F32,
+  // R2S4W2 with each iteration's weight, scale and bias words loaded one
+  // iteration ahead (bit-identical). Appended before Count.
+  QmmVecQ4WordSubgroupBF16R2S4W2La,
   Count,
 };
 

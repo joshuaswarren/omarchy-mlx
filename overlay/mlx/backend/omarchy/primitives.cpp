@@ -14888,9 +14888,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             if (fo && batch == 1u && wb1_allow) {
               vec_kernel = omarchy::ComputeKernel::
                   QmmVecQ4WordSubgroupBF16R2S4W2FastB1;
+            } else if (fo) {
+              vec_kernel =
+                  omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2Fast;
             } else {
-              vec_kernel = fo
-                  ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2Fast
+              vec_kernel = omarchy::qmm_word_r2s4_la_want(
+                               w_caps.device_name,
+                               omarchy::env_str("MLX_OMARCHY_WORD_R2S4_LA"))
+                  ? omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2La
                   : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2;
             }
             qmm_groups = (params.matrix_n + 7u) / 8u;

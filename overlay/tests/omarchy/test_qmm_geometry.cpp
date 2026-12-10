@@ -165,8 +165,9 @@ int scenario(const std::string& name, const std::string& out) {
     eval(act, d);
     outs.push_back(act);
     outs.push_back(d);
-  } else if (name == "k512" || name == "k768" || name == "k1024") {
-    const int k = (name == "k512") ? 512 : ((name == "k768") ? 768 : 1024);
+  } else if (name == "k512" || name == "k768" || name == "k1024" ||
+             name == "k2304") {
+    const int k = std::stoi(name.substr(1));
     auto x = make_x(k, rng);
     auto a = make_lin(4096, k, rng);
     auto b = make_lin(1024, k, rng);
@@ -471,6 +472,15 @@ int main(int argc, char** argv) {
         mlx::core::omarchy::qmm_word_r2s4_default("AMD Radeon RX 9070") ||
         mlx::core::omarchy::qmm_word_r2s4_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_word_r2s4_default part check\n";
+      ++failures;
+    }
+    if (!mlx::core::omarchy::qmm_word_r2s4_la_want("Apple M1 Max (G13C C0)", nullptr) ||
+        mlx::core::omarchy::qmm_word_r2s4_la_want("Apple M1 Max (G13C C0)", "0") ||
+        mlx::core::omarchy::qmm_word_r2s4_la_want("Apple M2 Max (G14C B1)", nullptr) ||
+        mlx::core::omarchy::qmm_word_r2s4_la_want("Apple M1 (G13G B1)", "") ||
+        !mlx::core::omarchy::qmm_word_r2s4_la_want("Apple M2 Max (G14C B1)", "1") ||
+        mlx::core::omarchy::qmm_word_r2s4_la_want("llvmpipe (LLVM 15.0.6, 256 bits)", nullptr)) {
+      std::cout << "FAIL: qmm_word_r2s4_la_want part check\n";
       ++failures;
     }
     if (!mlx::core::omarchy::qmm_multi_upfront_default("Apple M2 Max (G14C B1)") ||
@@ -921,6 +931,31 @@ int main(int argc, char** argv) {
       ++failures;
     } else {
       std::cout << "ok: word R2S4W2 identical\n";
+    }
+  }
+  // R2S4W2 with load-ahead must be bit-identical to R2S4W2, with the same
+  // number of iterations on every lane (K 512, 1024, 2048) and with one more
+  // on the first 16 lanes (K 768, 2304).
+  for (const char* sc : {"single", "k512", "k768", "k1024", "k2304"}) {
+    std::string base = "/tmp/w7p-geom-base.bin";
+    std::string other = "/tmp/w7p-geom-other.bin";
+    setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+    setenv("MLX_OMARCHY_WORD_R2S4", "1", 1);
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "0", 1);
+    setenv("MLX_OMARCHY_WORD_R2S4_LA", "0", 1);
+    int rc = run_child(sc, base.c_str());
+    setenv("MLX_OMARCHY_WORD_R2S4_LA", "1", 1);
+    int rc2 = run_child(sc, other.c_str());
+    unsetenv("MLX_OMARCHY_WORD_R2S4_LA");
+    unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+    unsetenv("MLX_OMARCHY_WORD_R2S4");
+    unsetenv("MLX_OMARCHY_QMM_GEOM");
+    if (rc != 0 || rc2 != 0 || fnv(base) != fnv(other)) {
+      std::cout << "FAIL: word R2S4W2 load-ahead differed on " << sc << " (rc " << rc << "/" << rc2
+                << ")\n";
+      ++failures;
+    } else {
+      std::cout << "ok: word R2S4W2 load-ahead identical on " << sc << "\n";
     }
   }
   // Upfront 8-load Multi R2S8W2Upfront must be bit-identical to 2x4.
