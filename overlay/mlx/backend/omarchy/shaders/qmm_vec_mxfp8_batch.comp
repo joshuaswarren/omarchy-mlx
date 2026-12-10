@@ -1,0 +1,279 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Exact-row pre-unpacked low-register batch-shared MXFP8 (8-bit e4m3, group-32
+// e8m0 scale) bf16 decode GEMV for 1 <= BATCH_ROWS <= 8:
+//   x:      (B, K) bf16   (binding 0, uvec4 packed, 16-byte aligned, K % 32 == 0)
+//   w:      (N, K/4) u32  (binding 1, uvec4 packed, 16-byte aligned, transposed)
+//   scales: (N, K/32) u8  (binding 2, packed u32 byte stream, aux_offset in bytes)
+//   out:    (B, N) bf16   (binding 3)
+//
+// Uses 256 threads (8 subgroups x 32 lanes, 2 cols/subgroup = 16 cols/WG) and
+// a 1 KiB shared e4m3 decode LUT (1 write/lane + 1 barrier). Streams one
+// coalesced uvec4 (16 FP8 codes = half of a group-32) + one e8m0 scale byte
+// per column per step, split into two 8-element pre-unpacked half-steps that
+// immediately fold fma(scale, dot_half, acc) into each row's accumulator:
+//   - 1x shared-LUT decode reused across all BATCH_ROWS token rows
+//   - Zero per-row dot[] scratch arrays live between half-steps (~38 live
+//     float regs at B=8 -> no AGX/Xe2 register-spill cliff)
+//   - Direct strided-x support via params.in_strides[0]
+//   - Strictly 0-ULP bit-identical per row across M = 1..8.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef BATCH_ROWS
+#define BATCH_ROWS 4
+#endif
+#if BATCH_ROWS < 1 || BATCH_ROWS > 8
+#error "BATCH_ROWS must be in 1..8"
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uvec4 values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint values[];
+} scales;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // bf16 element offset (multiple of 8)
+  uint rhs_offset;     // u32 word offset (multiple of 4)
+  uint output_offset;  // bf16 element offset
+  uint aux_size;
+  uint aux_offset;     // scales byte offset
+  uint matrix_m;
+  uint matrix_n;       // N
+  uint matrix_k;       // K (multiple of 32)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];  // in_strides[0] = optional element row stride (0 = K)
+  uint out_strides[4];
+} params;
+
+shared float s_fp8[256];
+
+uint byte_at(uint word, uint lane) {
+  return (lane == 0u)
+      ? (word & 0xFFu)
+      : (lane == 1u)
+      ? ((word >> 8u) & 0xFFu)
+      : (lane == 2u)
+      ? ((word >> 16u) & 0xFFu)
+      : ((word >> 24u) & 0xFFu);
+}
+
+float e8m0_load(uint byte_index) {
+  uint b = byte_at(scales.values[byte_index >> 2u], byte_index & 3u);
+  return uintBitsToFloat(b == 0u ? 0x400000u : (b << 23u));
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if (isnan(v)) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+vec4 fp8_unpack4(uint word) {
+  return vec4(
+      s_fp8[word & 0xFFu],
+      s_fp8[(word >> 8u) & 0xFFu],
+      s_fp8[(word >> 16u) & 0xFFu],
+      s_fp8[(word >> 24u) & 0xFFu]);
+}
+
+#define MXFP8_HALF_ROW(B_IDX, X_OFF, ACC0, ACC1) { \
+  uvec4 xv = input_x.values[xb0 + (B_IDX) * row_stride_v4 + (X_OFF)]; \
+  float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+  float d0 = fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, fma(x4, w0_hi.x, \
+      fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, x0 * w0_lo.x))))))); \
+  ACC0 = fma(sc0, d0, ACC0); \
+  float d1 = fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, fma(x4, w1_hi.x, \
+      fma(x3, w1_lo.w, fma(x2, w1_lo.z, fma(x1, w1_lo.y, x0 * w1_lo.x))))))); \
+  ACC1 = fma(sc1, d1, ACC1); \
+}
+
+#define MXFP8_STORE_ROW(B_IDX, ACC0, ACC1) { \
+  float t0 = subgroupAdd(ACC0); \
+  float t1 = subgroupAdd(ACC1); \
+  if (lane == 0u) { \
+    uint out_row = params.output_offset + (B_IDX) * n + col; \
+    if (col < n) { \
+      output_data.values[out_row] = bf16_store(t0); \
+    } \
+    if (col + 1u < n) { \
+      output_data.values[out_row + 1u] = bf16_store(t1); \
+    } \
+  } \
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  float mag = unpackHalf2x16((lid & 127u) << 7u).x * 256.0;
+  s_fp8[lid] = ((lid & 128u) != 0u) ? -mag : mag;
+  barrier();
+
+  uint sg = lid >> 5u;
+  uint lane = lid & 31u;
+  uint n = params.matrix_n;
+  uint col = gl_WorkGroupID.x * 16u + sg * 2u;
+
+  precise float a0_0 = 0.0, a0_1 = 0.0;
+#if BATCH_ROWS >= 2
+  precise float a1_0 = 0.0, a1_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 3
+  precise float a2_0 = 0.0, a2_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 4
+  precise float a3_0 = 0.0, a3_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 5
+  precise float a4_0 = 0.0, a4_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 6
+  precise float a5_0 = 0.0, a5_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 7
+  precise float a6_0 = 0.0, a6_1 = 0.0;
+#endif
+#if BATCH_ROWS >= 8
+  precise float a7_0 = 0.0, a7_1 = 0.0;
+#endif
+
+  if (col < n) {
+    uint row0 = col;
+    uint row1 = min(col + 1u, n - 1u);
+    uint steps_per_row = params.matrix_k >> 4u;
+    uint groups_per_row = params.matrix_k >> 5u;
+    uint w_base_v4 = params.rhs_offset >> 2u;
+    uint w0_base = w_base_v4 + row0 * steps_per_row;
+    uint w1_base = w_base_v4 + row1 * steps_per_row;
+    uint s0_base = params.aux_offset + row0 * groups_per_row;
+    uint s1_base = params.aux_offset + row1 * groups_per_row;
+
+    uint row_stride_v4 =
+        ((params.in_strides[0] != 0u) ? params.in_strides[0] : params.matrix_k) >> 3u;
+    uint xb0 = params.lhs_offset >> 3u;
+
+    for (uint s = lane; s < steps_per_row; s += 32u) {
+      uvec4 wv0 = input_w.values[w0_base + s];
+      uvec4 wv1 = input_w.values[w1_base + s];
+      uint g = s >> 1u;
+      float sc0 = e8m0_load(s0_base + g);
+      float sc1 = e8m0_load(s1_base + g);
+      uint xp = s << 1u;
+
+      // Half-step A: 8 FP8 elements x 2 cols decoded once from s_fp8
+      vec4 w0_lo = fp8_unpack4(wv0.x);
+      vec4 w0_hi = fp8_unpack4(wv0.y);
+      vec4 w1_lo = fp8_unpack4(wv1.x);
+      vec4 w1_hi = fp8_unpack4(wv1.y);
+
+      MXFP8_HALF_ROW(0u, xp, a0_0, a0_1)
+#if BATCH_ROWS >= 2
+      MXFP8_HALF_ROW(1u, xp, a1_0, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+      MXFP8_HALF_ROW(2u, xp, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+      MXFP8_HALF_ROW(3u, xp, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+      MXFP8_HALF_ROW(4u, xp, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      MXFP8_HALF_ROW(5u, xp, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      MXFP8_HALF_ROW(6u, xp, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      MXFP8_HALF_ROW(7u, xp, a7_0, a7_1)
+#endif
+
+      // Half-step B: next 8 FP8 elements x 2 cols (reuses the same 16 float regs)
+      w0_lo = fp8_unpack4(wv0.z);
+      w0_hi = fp8_unpack4(wv0.w);
+      w1_lo = fp8_unpack4(wv1.z);
+      w1_hi = fp8_unpack4(wv1.w);
+
+      MXFP8_HALF_ROW(0u, xp + 1u, a0_0, a0_1)
+#if BATCH_ROWS >= 2
+      MXFP8_HALF_ROW(1u, xp + 1u, a1_0, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+      MXFP8_HALF_ROW(2u, xp + 1u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+      MXFP8_HALF_ROW(3u, xp + 1u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+      MXFP8_HALF_ROW(4u, xp + 1u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+      MXFP8_HALF_ROW(5u, xp + 1u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+      MXFP8_HALF_ROW(6u, xp + 1u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+      MXFP8_HALF_ROW(7u, xp + 1u, a7_0, a7_1)
+#endif
+    }
+  }
+
+  MXFP8_STORE_ROW(0u, a0_0, a0_1)
+#if BATCH_ROWS >= 2
+  MXFP8_STORE_ROW(1u, a1_0, a1_1)
+#endif
+#if BATCH_ROWS >= 3
+  MXFP8_STORE_ROW(2u, a2_0, a2_1)
+#endif
+#if BATCH_ROWS >= 4
+  MXFP8_STORE_ROW(3u, a3_0, a3_1)
+#endif
+#if BATCH_ROWS >= 5
+  MXFP8_STORE_ROW(4u, a4_0, a4_1)
+#endif
+#if BATCH_ROWS >= 6
+  MXFP8_STORE_ROW(5u, a5_0, a5_1)
+#endif
+#if BATCH_ROWS >= 7
+  MXFP8_STORE_ROW(6u, a6_0, a6_1)
+#endif
+#if BATCH_ROWS >= 8
+  MXFP8_STORE_ROW(7u, a7_0, a7_1)
+#endif
+}
