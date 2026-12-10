@@ -109,16 +109,31 @@ uint32_t compute_item_offset(
     int64_t item_offset,
     const std::string& name,
     const array& out) {
-  if (item_offset < 0 || value.offset() % value.itemsize() != 0) {
+  if (value.offset() % value.itemsize() != 0) {
     omarchy::unsupported(name + " byte offset", out);
   }
   uint64_t base = value.offset() / value.itemsize();
-  uint64_t delta = static_cast<uint64_t>(item_offset);
-  constexpr uint64_t max_index = std::numeric_limits<uint32_t>::max();
-  if (base > max_index || delta > max_index - base) {
+  uint64_t total = 0;
+  if (item_offset < 0) {
+    // Negative relative offsets arise when slicing a negative-stride view
+    // (e.g. DynamicSlice on a reversed input): valid as long as base +
+    // item_offset stays non-negative in the backing buffer.
+    uint64_t neg = static_cast<uint64_t>(-(item_offset + 1)) + 1u;
+    if (neg > base) {
+      omarchy::unsupported(name + " byte offset", out);
+    }
+    total = base - neg;
+  } else {
+    uint64_t delta = static_cast<uint64_t>(item_offset);
+    if (delta > std::numeric_limits<uint64_t>::max() - base) {
+      omarchy::unsupported(name + " index span", out);
+    }
+    total = base + delta;
+  }
+  if (total > std::numeric_limits<uint32_t>::max()) {
     omarchy::unsupported(name + " index span", out);
   }
-  return static_cast<uint32_t>(base + delta);
+  return static_cast<uint32_t>(total);
 }
 
 using omarchy::binding;

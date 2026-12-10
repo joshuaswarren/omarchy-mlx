@@ -22513,6 +22513,7 @@ void DynamicSliceUpdate::eval_gpu(
     const std::vector<array>& inputs,
     array& out) {
   if (out.size() == 0) {
+    out.set_data(allocate_omarchy(0));
     return;
   }
 
@@ -22531,26 +22532,27 @@ void DynamicSliceUpdate::eval_gpu(
   // indices (compute_dynamic_offset), which serializes a per-step
   // in-place cache write behind every pending dispatch. When the
   // index array is already resident — a host-written step input or a
-  // producer whose submission drained — the words are readable now,
+  // producer whose submission drained — the elements are readable now,
   // so the offset computes without eval() and without synchronize().
   bool idx_host_ready = start_indices.data_shared_ptr() != nullptr &&
-      start_indices.dtype() == int32;
+      issubdtype(start_indices.dtype(), integer);
   if (idx_host_ready) {
     const auto* idx_buf = static_cast<const omarchy::VulkanBuffer*>(
         start_indices.buffer().ptr());
-    if (idx_buf != nullptr && idx_buf->completion != 0) {
+    if (idx_buf != nullptr &&
+        (idx_buf->device_local || idx_buf->transfer_in_flight)) {
+      idx_host_ready = false;
+    } else if (idx_buf != nullptr && idx_buf->completion != 0) {
       auto& enc = omarchy::get_command_encoder(s);
       if (idx_buf->completion == omarchy::kPendingCompletion) {
         // Bound in the open batch. A host read is unsafe when a buffered
         // node writes the buffer, when the pending use lives on another
         // encoder (not in this batch's set), or when the mapped bytes can
-        // lag (non-coherent memory, device-local shadow, staging
-        // transfer in flight). Read-only bindings (the pos scalar
+        // lag (non-coherent memory). Read-only bindings (the pos scalar
         // feeding RoPE/mask) cannot mutate it under us.
         if (!enc.batch_holds(idx_buf) ||
             enc.pending_write_touches(idx_buf->buffer) ||
-            !idx_buf->coherent || idx_buf->device_local ||
-            idx_buf->transfer_in_flight) {
+            !idx_buf->coherent) {
           idx_host_ready = false;
         }
       } else if (
@@ -22561,10 +22563,47 @@ void DynamicSliceUpdate::eval_gpu(
     }
   }
   if (idx_host_ready) {
-    const int32_t* words = start_indices.data<int32_t>();
+    auto read_strided = [&](auto tag) -> int64_t {
+      using T = decltype(tag);
+      const T* words = start_indices.data<T>();
+      const int64_t stride0 =
+          start_indices.ndim() == 0 ? 0 : start_indices.strides()[0];
+      int64_t acc = 0;
+      for (size_t i = 0; i < axes_.size(); ++i) {
+        acc +=
+            static_cast<int64_t>(words[static_cast<int64_t>(i) * stride0]) *
+            out.strides()[axes_[i]];
+      }
+      return acc;
+    };
     int64_t data_offset = 0;
-    for (size_t i = 0; i < axes_.size(); ++i) {
-      data_offset += static_cast<int64_t>(words[i]) * out.strides()[axes_[i]];
+    switch (start_indices.dtype()) {
+      case int8:
+        data_offset = read_strided(int8_t{});
+        break;
+      case uint8:
+        data_offset = read_strided(uint8_t{});
+        break;
+      case int16:
+        data_offset = read_strided(int16_t{});
+        break;
+      case uint16:
+        data_offset = read_strided(uint16_t{});
+        break;
+      case int32:
+        data_offset = read_strided(int32_t{});
+        break;
+      case uint32:
+        data_offset = read_strided(uint32_t{});
+        break;
+      case int64:
+        data_offset = read_strided(int64_t{});
+        break;
+      case uint64:
+        data_offset = read_strided(uint64_t{});
+        break;
+      default:
+        omarchy::unsupported("dynamic slice offset dtype", start_indices);
     }
     // Same donation contract as SliceUpdate::eval_gpu's in-place arm:
     // the last handle to a dense base takes the update rows without

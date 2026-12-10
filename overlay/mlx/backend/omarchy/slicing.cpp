@@ -56,12 +56,57 @@ void concatenate_gpu(
   }
 }
 
+namespace {
+
+template <typename T>
+int64_t read_strided_dynamic_offset(
+    const array& indices,
+    const Strides& strides,
+    const std::vector<int>& axes) {
+  const T* words = indices.data<T>();
+  const int64_t stride0 = indices.ndim() == 0 ? 0 : indices.strides()[0];
+  int64_t offset = 0;
+  for (size_t i = 0; i < axes.size(); ++i) {
+    offset += static_cast<int64_t>(words[static_cast<int64_t>(i) * stride0]) *
+        strides[axes[i]];
+  }
+  return offset;
+}
+
+int64_t read_dynamic_offset(
+    const array& indices,
+    const Strides& strides,
+    const std::vector<int>& axes) {
+  switch (indices.dtype()) {
+    case int8:
+      return read_strided_dynamic_offset<int8_t>(indices, strides, axes);
+    case uint8:
+      return read_strided_dynamic_offset<uint8_t>(indices, strides, axes);
+    case int16:
+      return read_strided_dynamic_offset<int16_t>(indices, strides, axes);
+    case uint16:
+      return read_strided_dynamic_offset<uint16_t>(indices, strides, axes);
+    case int32:
+      return read_strided_dynamic_offset<int32_t>(indices, strides, axes);
+    case uint32:
+      return read_strided_dynamic_offset<uint32_t>(indices, strides, axes);
+    case int64:
+      return read_strided_dynamic_offset<int64_t>(indices, strides, axes);
+    case uint64:
+      return read_strided_dynamic_offset<uint64_t>(indices, strides, axes);
+    default:
+      omarchy::unsupported("dynamic slice offset dtype", indices);
+  }
+}
+
+} // namespace
+
 array compute_dynamic_offset(
     const array& indices,
     const Strides& strides,
     const std::vector<int>& axes,
     const Stream& s) {
-  if (indices.dtype() != int32) {
+  if (!issubdtype(indices.dtype(), integer)) {
     omarchy::unsupported("dynamic slice offset dtype", indices);
   }
   auto& encoder = omarchy::get_command_encoder(s);
@@ -71,11 +116,7 @@ array compute_dynamic_offset(
   array live_indices = indices;
   live_indices.eval();
   encoder.synchronize();
-  const int32_t* words = live_indices.data<int32_t>();
-  int64_t offset = 0;
-  for (int i = 0; i < axes.size(); ++i) {
-    offset += static_cast<int64_t>(words[i]) * strides[axes[i]];
-  }
+  int64_t offset = read_dynamic_offset(live_indices, strides, axes);
   array result({1}, int64, nullptr, {});
   result.set_data(omarchy::allocator().malloc(result.nbytes()));
   *static_cast<int64_t*>(result.buffer().raw_ptr()) = offset;

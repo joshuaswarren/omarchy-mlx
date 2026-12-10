@@ -2670,3 +2670,128 @@ TEST_CASE("Power on bool and SliceUpdate reductions handle negative strides") {
         "slice_update_add fwd+neg_upd");
   }
 }
+
+TEST_CASE("DynamicSlice and DynamicSliceUpdate handle strided indices, integer dtypes, and negative-stride inputs") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = default_stream(Device::cpu);
+
+  std::vector<float> x_vals(24);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = static_cast<float>(i) * 0.5f - 3.0f;
+  }
+  std::vector<float> u_vals = {10.0f, 20.0f, 30.0f, 40.0f};
+  array x_g = array(x_vals.data(), Shape{4, 6}, float32);
+  array x_c = array(x_vals.data(), Shape{4, 6}, float32);
+  array u_g = array(u_vals.data(), Shape{2, 2}, float32);
+  array u_c = array(u_vals.data(), Shape{2, 2}, float32);
+  eval({x_g, x_c, u_g, u_c});
+
+  auto check_f32_eq = [&](const array& g, const array& c, const std::string& label) {
+    array gf = contiguous(g, false, gpu);
+    array cf = contiguous(c, false, cpu);
+    eval({gf});
+    eval({cf});
+    REQUIRE_EQ(gf.shape(), cf.shape());
+    REQUIRE_EQ(gf.size(), cf.size());
+    const float* gp = gf.data<float>();
+    const float* cp = cf.data<float>();
+    for (size_t i = 0; i < gf.size(); ++i) {
+      CHECK_MESSAGE(
+          gp[i] == cp[i],
+          label << " idx=" << i << " got=" << gp[i] << " want=" << cp[i]);
+    }
+  };
+
+  // 1. Strided start_indices: reversed, stepped, broadcast, and 0-D scalar,
+  //    covering both host-ready and GPU-produced (lazy) index paths.
+  const std::vector<Dtype> idx_dtypes = {
+      int8, uint8, int16, uint16, int32, uint32, int64, uint64};
+  for (Dtype idt : idx_dtypes) {
+    int32_t rev_raw[2] = {2, 1};
+    int32_t step_raw[3] = {1, 99, 2};
+    int32_t bcast_raw[1] = {1};
+    array rev_base = astype(array(rev_raw, Shape{2}, int32), idt, cpu);
+    array step_base = astype(array(step_raw, Shape{3}, int32), idt, cpu);
+    array bcast_base = astype(array(bcast_raw, Shape{1}, int32), idt, cpu);
+    array scalar_idx = astype(array(1, int32), idt, cpu);
+    eval({rev_base, step_base, bcast_base, scalar_idx});
+
+    // Reversed [2, 1][::-1] -> [1, 2]
+    array idx_rev = slice(rev_base, {1}, {-3}, {-1}, cpu);
+    // Stepped [1, 99, 2][::2] -> [1, 2]
+    array idx_step = slice(step_base, {0}, {3}, {2}, cpu);
+    // Broadcast [1] -> [1, 1]
+    array idx_bcast = broadcast_to(bcast_base, Shape{2}, cpu);
+    eval({idx_rev, idx_step, idx_bcast});
+
+    for (const auto& [name, idx] : std::vector<std::pair<std::string, array>>{
+             {"rev", idx_rev}, {"step", idx_step}, {"bcast", idx_bcast}}) {
+      // DynamicSlice
+      check_f32_eq(
+          slice(x_g, idx, {0, 1}, {2, 2}, gpu),
+          slice(x_c, idx, {0, 1}, {2, 2}, cpu),
+          "DynamicSlice " + name);
+      // DynamicSliceUpdate (host-ready fast path)
+      check_f32_eq(
+          slice_update(x_g, u_g, idx, {0, 1}, gpu),
+          slice_update(x_c, u_c, idx, {0, 1}, cpu),
+          "DynamicSliceUpdate host-ready " + name);
+      // DynamicSliceUpdate (GPU-produced lazy strided start_indices ->
+      // compute_dynamic_offset): apply a GPU op to the base and re-slice/
+      // broadcast so the lazy index view itself stays non-contiguous.
+      array zero_idx = astype(array(0, int32), idt, gpu);
+      array lazy_idx = (name == "rev")
+          ? slice(add(rev_base, zero_idx, gpu), {1}, {-3}, {-1}, gpu)
+          : (name == "step")
+              ? slice(add(step_base, zero_idx, gpu), {0}, {3}, {2}, gpu)
+              : broadcast_to(add(bcast_base, zero_idx, gpu), Shape{2}, gpu);
+      check_f32_eq(
+          slice_update(x_g, u_g, lazy_idx, {0, 1}, gpu),
+          slice_update(x_c, u_c, idx, {0, 1}, cpu),
+          "DynamicSliceUpdate lazy " + name);
+    }
+
+    // 0-D scalar start_indices along a single axis
+    array u_row_g = broadcast_to(array(99.0f, float32), Shape{2, 6}, gpu);
+    array u_row_c = broadcast_to(array(99.0f, float32), Shape{2, 6}, cpu);
+    eval({u_row_g, u_row_c});
+    check_f32_eq(
+        slice(x_g, scalar_idx, {0}, {2, 6}, gpu),
+        slice(x_c, scalar_idx, {0}, {2, 6}, cpu),
+        "DynamicSlice 0D scalar");
+    check_f32_eq(
+        slice_update(x_g, u_row_g, scalar_idx, {0}, gpu),
+        slice_update(x_c, u_row_c, scalar_idx, {0}, cpu),
+        "DynamicSliceUpdate 0D scalar");
+  }
+
+  // 2. Negative-stride input view in DynamicSlice and DynamicSliceUpdate.
+  //    x[::-1, ::-1] has strides {-6, -1} and offset 23*4; start=[1, 2]
+  //    produces a negative relative offset (-8) with valid buffer index 15.
+  array x_rev_g = slice(x_g, {3, 5}, {-5, -7}, {-1, -1}, gpu);
+  array x_rev_c = slice(x_c, {3, 5}, {-5, -7}, {-1, -1}, cpu);
+  int32_t st_raw[2] = {1, 2};
+  array st = array(st_raw, Shape{2}, int32);
+  eval({x_rev_g, x_rev_c, st});
+  check_f32_eq(
+      slice(x_rev_g, st, {0, 1}, {2, 2}, gpu),
+      slice(x_rev_c, st, {0, 1}, {2, 2}, cpu),
+      "DynamicSlice negative-stride input");
+  check_f32_eq(
+      slice_update(x_rev_g, u_g, st, {0, 1}, gpu),
+      slice_update(x_rev_c, u_c, st, {0, 1}, cpu),
+      "DynamicSliceUpdate negative-stride input");
+
+  // 3. Empty DynamicSliceUpdate allocates a valid empty output buffer.
+  array empty_in = zeros(Shape{0, 4}, float32, gpu);
+  array empty_upd = zeros(Shape{0, 4}, float32, gpu);
+  array zero_st = array(0, int32);
+  eval({empty_in, empty_upd, zero_st});
+  array empty_out = slice_update(empty_in, empty_upd, zero_st, {0}, gpu);
+  empty_out.eval();
+  CHECK_EQ(empty_out.size(), 0);
+  CHECK_EQ(empty_out.shape(), Shape{0, 4});
+}
