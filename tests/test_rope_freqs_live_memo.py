@@ -80,7 +80,25 @@ def _run_child(code: str, extra_env: dict[str, str]) -> subprocess.CompletedProc
     )
 
 
-def run_runtime_parity(require_runtime: bool) -> int:
+def _resolve_expected_rev(cli_rev: str | None) -> str:
+    if cli_rev:
+        return cli_rev.strip().lower()[:7]
+    env_rev = os.environ.get("MLX_OMARCHY_EXPECTED_REV", "").strip()
+    if env_rev:
+        return env_rev.lower()[:7]
+    r = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--short=7", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        raise RuntimeError(f"could not determine expected source rev: {r.stderr.strip()}")
+    return r.stdout.strip().lower()[:7]
+
+
+def run_runtime_parity(require_runtime: bool, expected_rev: str | None = None) -> int:
     if importlib.util.find_spec("mlx.core") is None:
         if require_runtime:
             print("FAIL: mlx.core not importable", file=sys.stderr)
@@ -88,13 +106,19 @@ def run_runtime_parity(require_runtime: bool) -> int:
         print("SKIP: mlx.core unavailable")
         return 0
 
+    exp_rev = _resolve_expected_rev(expected_rev)
     prov_snippet = (
-        f"import sys as _sys; _sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+        f"import re as _re, sys as _sys; _sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
         "import mlx_provenance as _mp; "
         "_prov = _mp.installed_provenance(); "
         "_pline = _mp.provenance_line(_prov); "
         "print('PROVENANCE=' + _pline, flush=True); "
-        "assert _prov['verified'] == 'match', f'provenance mismatch: {_prov}'\n"
+        "assert _prov['verified'] == 'match', f'provenance mismatch: {_prov}'; "
+        "_dist_ver = str(_prov.get('dist_version') or ''); "
+        "_m = _re.search(r'\\+(?:diag\\.)?([0-9a-fA-F]{7,})', _dist_ver); "
+        f"_exp = {exp_rev!r}; "
+        "_got = _m.group(1).lower()[:7] if _m else '<missing>'; "
+        "assert _got == _exp, f'wheel source stamp mismatch: installed={_dist_ver!r} (got={_got}) != expected={_exp}'\n"
     )
     child_code = (
         prov_snippet
@@ -279,15 +303,15 @@ np.savez(os.environ["OUT_NPZ"], **out)
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-runtime", action="store_true")
+    ap.add_argument("--expected-rev", default=None, help="Expected 7+ char git SHA stamped into installed wheel version")
     args, _ = ap.parse_known_args()
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(RopeFreqsLiveMemoContractTests)
     res = unittest.TextTestRunner(verbosity=2).run(suite)
     if not res.wasSuccessful():
         return 1
     if args.require_runtime:
-        return run_runtime_parity(require_runtime=True)
+        return run_runtime_parity(require_runtime=True, expected_rev=args.expected_rev)
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
