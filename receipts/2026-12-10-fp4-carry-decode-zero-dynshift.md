@@ -1,7 +1,7 @@
 # 8-Bit Carry FP4/FP8 Decode + Zero-Dynamic-Shift `uint16_t` Scale Loads
 
 ## Summary
-First-principles audit and optimization of the hot Apple Silicon Vulkan NVFP4/MXFP4 gathered matvec shaders (`gather_qmm_nvfp4_lanes.comp`, `gather_qmm_nvfp4_group4_lanes.comp`, `gather_qmm_fp4_w2.comp`, `gather_qmm_mxfp4_lanes.comp`, and `gather_qmm_nvfp4_combine_lanes.comp`):
+First-principles audit and optimization of the hot Apple Silicon Vulkan NVFP4/MXFP4 gathered matvec shaders (`gather_qmm_nvfp4_lanes.comp`, `gather_qmm_nvfp4_group4_lanes.comp`, `gather_qmm_fp4_w2.comp`, and `gather_qmm_mxfp4_lanes.comp`):
 
 1. **8-bit carry FP4 E2M1 -> FP16 unpack** (`-31.25%` FP4 unpack instructions, `16 -> 11` AGX instructions per 32-bit word, `9 -> 4` uniform mask constants, **0-bit identical** proven exhaustively over all `65,536` 16-bit halfword patterns):
    ```glsl
@@ -26,7 +26,7 @@ Measured via `MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaders` on live App
 | Kernel | Baseline AGX asm | New AGX asm | Delta | Loop IR lines | Peak reg | Dynamic `bfeil` shifts |
 |---|---:|---:|---:|---:|---:|---:|
 | `GatherQmmNvfp4L8S8R2BF16` (`G13C` default L=1) | 529 | 440 | **-89 (-16.8%)** | `153 -> 134` (**-12.4%**) | `r42 -> r40` | `3 -> 0` |
-| `GatherQmmNvfp4W2R4S8BF16` (`G17C` default L=1) | 405 | 325 | **-80 (-19.8%)** | `145 -> 126` (**-13.1%**) | `r40 -> r39` | `3 -> 0` |
+| `GatherQmmNvfp4W2R2S8BF16` (variant of `gather_qmm_fp4_w2.comp`; the NVFP4 LANES=32 W2 route dispatched at these shapes — the M5 Max `G17C` default L=1 W2 family) | 405 | 325 | **-80 (-19.8%)** | `145 -> 126` (**-13.1%**) | `r40 -> r39` | `3 -> 0` |
 | `GatherQmmMxfp4L16S8BF16` (`G13C`/`G17C` L=1) | 351 | 341 | **-10 (-2.8%)** | — | — | `1 -> 0` |
 
 ## Hardware & Runtime Provenance
@@ -42,9 +42,9 @@ Measured via `MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaders` on live App
 - `python3 tests/test_gather_fp_group4_swiglu.py --require-runtime`: `PASS GatherQmmFpGroup4Swiglu runtime parity` (`9/9` routes).
 - Fail-closed `--expected-rev badcafe`: `BADCAFE_FAIL_CLOSED_OK`.
 - Provenance gate (harness + child, identical helper): each arm is pinned to its **own** installed wheel revision and must match in **both** the `provenance:` `dist_version` and the loaded `mx.__version__` — the `harness=` field is deliberately excluded from the wheel-identity check, the two arms must be distinct interpreters with distinct wheel revisions, and a unit test proves a wheel naming the desired rev only in `harness=` is rejected.
-- Traced preflight per arm before any timed leg: verifies the intended device (`--expect-device`) and that the exact expected kernel ids dispatched (`GatherQmmNvfp4L8S8R2BF16` + `GatherQmmMxfp4L16S8BF16` for `mode=default`, `GatherQmmNvfp4W2R4S8BF16` + `GatherQmmMxfp4W2R4S8BF16` for `mode=w2`, `GatherQmmNvfp4L8S8CmbBF16` for `mode=combine`).
-- **Combine route trace (`mode=combine` / `--require-runtime`)**: `GatherQmmNvfp4L8S8CmbBF16` (`MLX_OMARCHY_GATHER_FP_COMBINE=1`) is traced on both arms and its folded output is 0-ULP identical to the unfused `GatherQMM` + `InklingMoeCombine` pair on both wheels (all outputs SHA-256 compared; unfused pair is evaluated before the fused graph exists so the fold planner cannot claim it).
-- 2-wheel live parity: `mode=default` = **11 digest keys x 12 legs** (22 output arrays/leg incl. exhaustive `neg_scale_256` over all 256 FP8 scale bytes), `mode=w2` = **4 digest keys x 12 legs** (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256` — the checked-in command reports exactly these four), `mode=combine` = 1 digest key x 12 legs — **every leg compared**, 0-ULP uint16 SHA-256 match.
+- Traced preflight per arm before any timed leg: verifies the intended device (`--expect-device`) and that the exact expected kernel ids dispatched (`GatherQmmNvfp4L8S8R2BF16` + `GatherQmmMxfp4L16S8BF16` for `mode=default`, `GatherQmmNvfp4W2R4S8BF16` + `GatherQmmMxfp4W2R4S8BF16` for `mode=w2`; ids accepted from either the base or the PR wheel's enum so additive enum shifts from merged PRs cannot mask a route).
+- **Combine-fold route DEFERRED (wB4 option B)**: the `gather_qmm_nvfp4_combine_lanes.comp` change is reverted byte-identical to `origin/main` in this PR. The `GatherQmmNvfp4L8S8CmbBF16` fold is default-OFF (`MLX_OMARCHY_GATHER_FP_COMBINE=1`) and, on this wheel, the eager python path (`mx.fast.inkling_moe_combine`) never dispatched the Cmb kernel in any traced env combo (fold planner did not claim the pair), so no honest traced baseline comparison was possible. The shader's scale-read change will land in a follow-up with a real traced Cmb route (C++-level or post-fix wheel).
+- 2-wheel live parity: `mode=default` = **11 digest keys x 12 legs** (22 output arrays/leg incl. exhaustive `neg_scale_256` over all 256 FP8 scale bytes), `mode=w2` = **4 digest keys x 12 legs** (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256` — the checked-in command reports exactly these four) — **every leg compared**, 0-ULP uint16 SHA-256 match.
 - Post-workload Vulkan device reopen (fresh subsequent process after parity and all bench modes):
   `REOPEN_OK: {'device_name': 'Apple M1 Max (G13C C0)', 'driver_info': 'Mesa 26.3.0-devel (git-a47a8a6766), Borealis, derived from Honeykrisp', 'api_version': '1.4.363', 'sum': 32.0}`
 
@@ -60,28 +60,28 @@ python3 tests/test_fp4_carry_decode.py --bench --mode w2 \
 ### Mode `default` (G13C default lanes kernels: `nvfp4_lanes`, `nvfp4_group4_lanes`, `mxfp4_lanes`)
 | Case | Base (us) | New (us) | Delta (us) | Speedup | 48x extrap (ms) | Paired wins | Raw base / new legs (us) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `nv_L1_gu_swiglu` | 102.8 | 102.0 | +0.8 | **1.008x** | +0.04 | 3/6 | `[110.64, 105.40, 100.79, 99.83, 101.18, 104.49]` / `[106.83, 102.11, 101.93, 100.65, 101.71, 103.61]` |
-| `nv_L1_dn_plain` | 80.7 | 80.4 | +0.3 | **1.003x** | +0.01 | 3/6 | `[81.63, 91.07, 88.41, 72.30, 79.74, 76.91]` / `[80.11, 81.17, 79.67, 76.66, 80.71, 80.78]` |
-| `mx_L1_gu_plain` | 99.8 | 98.8 | +1.0 | **1.010x** | +0.05 | 4/6 | `[100.24, 100.78, 115.52, 94.25, 99.27, 99.31]` / `[100.22, 96.35, 98.68, 98.21, 100.81, 98.90]` |
-| `mx_L1_dn_plain` | 87.1 | 84.0 | +3.1 | **1.037x** | +0.15 | 5/6 | `[88.02, 85.68, 92.48, 90.21, 86.12, 85.48]` / `[82.91, 83.39, 88.55, 82.91, 86.46, 84.54]` |
-| `nv_L4_gu_swiglu` | 171.8 | 166.3 | +5.5 | **1.033x** | +0.26 | 4/6 | `[172.41, 171.29, 187.46, 182.11, 164.79, 169.71]` / `[168.01, 164.65, 164.34, 164.05, 171.52, 170.88]` |
-| `nv_L4_dn_plain` | 125.7 | 125.7 | +0.0 | **1.000x** | +0.00 | 4/6 | `[125.96, 124.19, 140.08, 126.95, 119.92, 125.51]` / `[124.64, 123.06, 128.72, 121.32, 132.34, 126.74]` |
-| `nv_L6_gu_swiglu` | 204.2 | 202.4 | +1.8 | **1.009x** | +0.09 | 6/6 | `[204.04, 203.25, 219.83, 204.38, 212.73, 202.64]` / `[202.21, 199.40, 210.88, 198.43, 210.04, 202.61]` |
-| `nv_L6_dn_plain` | 149.1 | 148.3 | +0.7 | **1.005x** | +0.04 | 2/6 | `[145.41, 147.35, 150.26, 151.03, 157.16, 147.89]` / `[146.91, 147.52, 149.44, 144.85, 167.73, 149.17]` |
-| `nv_L8_gu_swiglu` | 237.8 | 234.1 | +3.7 | **1.016x** | +0.18 | 4/6 | `[242.38, 236.18, 234.69, 239.37, 244.18, 235.91]` / `[233.86, 234.24, 242.21, 230.97, 247.47, 228.22]` |
-| `nv_L8_dn_plain` | 171.7 | 171.1 | +0.6 | **1.003x** | +0.03 | 3/6 | `[170.71, 172.22, 173.15, 171.19, 175.35, 170.65]` / `[167.10, 177.48, 175.20, 166.65, 185.30, 165.81]` |
+| `nv_L1_gu_swiglu` | 106.3 | 105.7 | +0.6 | **1.005x** | +0.03 | 2/6 | `[106.15, 108.14, 106.39, 102.50, 106.76, 105.84]` / `[103.42, 109.96, 106.98, 103.40, 104.46, 110.11]` |
+| `nv_L1_dn_plain` | 83.4 | 83.0 | +0.5 | **1.006x** | +0.02 | 5/6 | `[82.47, 86.81, 84.93, 81.79, 83.85, 83.00]` / `[82.15, 83.10, 82.82, 81.30, 83.52, 86.26]` |
+| `mx_L1_gu_plain` | 104.4 | 102.8 | +1.5 | **1.015x** | +0.07 | 5/6 | `[103.09, 105.09, 105.31, 103.69, 104.46, 104.30]` / `[100.71, 101.14, 102.88, 104.78, 102.81, 104.03]` |
+| `mx_L1_dn_plain` | 90.5 | 87.8 | +2.6 | **1.030x** | +0.13 | 4/6 | `[87.10, 90.77, 90.17, 87.90, 90.75, 91.14]` / `[87.46, 88.17, 87.24, 89.39, 87.30, 89.84]` |
+| `nv_L4_gu_swiglu` | 176.1 | 172.3 | +3.8 | **1.022x** | +0.18 | 6/6 | `[176.08, 180.95, 173.29, 176.14, 177.10, 175.79]` / `[169.83, 173.00, 172.88, 171.81, 169.62, 175.28]` |
+| `nv_L4_dn_plain` | 130.2 | 128.1 | +2.1 | **1.016x** | +0.10 | 4/6 | `[129.26, 132.88, 129.25, 132.42, 130.72, 129.72]` / `[134.42, 127.04, 128.29, 125.82, 127.93, 132.81]` |
+| `nv_L6_gu_swiglu` | 208.1 | 203.6 | +4.5 | **1.022x** | +0.22 | 5/6 | `[207.97, 211.58, 206.06, 208.28, 209.64, 206.34]` / `[205.50, 204.01, 201.04, 203.26, 202.48, 209.04]` |
+| `nv_L6_dn_plain` | 153.4 | 150.1 | +3.3 | **1.022x** | +0.16 | 4/6 | `[152.87, 155.82, 151.64, 152.73, 155.66, 154.02]` / `[154.60, 150.61, 149.68, 149.59, 147.79, 155.08]` |
+| `nv_L8_gu_swiglu` | 241.5 | 236.2 | +5.4 | **1.023x** | +0.26 | 5/6 | `[241.44, 246.35, 239.49, 241.65, 244.86, 239.11]` / `[236.59, 237.01, 233.02, 235.51, 235.74, 240.00]` |
+| `nv_L8_dn_plain` | 175.6 | 172.8 | +2.8 | **1.016x** | +0.13 | 5/6 | `[175.55, 178.11, 173.78, 175.48, 177.94, 175.70]` / `[173.16, 171.93, 172.50, 174.48, 172.35, 177.08]` |
 
-- **10/10 faster-or-equal medians (`1.000x–1.037x`)**, zero regressions. `nv_L1` is DRAM-bandwidth-saturated on M1 Max (`~1.003x–1.008x`) while cutting `-16.8%` AGX instructions and eliminating all `3` dynamic `bfeil` shifts; `mx_L1_dn_plain` (`1.037x`, `5/6` pairs) and `nv_L4..L8_gu_swiglu` (`1.009x–1.033x`, `6/6` pairs at `L=6`) show direct ALU/instruction-issue gains.
+- **10/10 faster medians (`1.005x–1.030x`)**, zero regressions (strict provenance + traced-preflight run vs `origin/main` `93c3b25ad`, base wheel `93c3b25ad`, new wheel `236793e30`). `nv_L1` is DRAM-bandwidth-saturated on M1 Max (`~1.005x–1.006x`) while cutting `-16.8%` AGX instructions and eliminating all `3` dynamic `bfeil` shifts; `mx_L1_dn_plain` (`1.030x`), `nv_L4_gu_swiglu` (`1.022x`, `6/6` pairs) and `nv_L6/L8_gu_swiglu` (`1.022x–1.023x`) show direct ALU/instruction-issue gains.
 
-### Mode `w2` (`gather_qmm_fp4_w2.comp`, **forced route on M1 Max via `MLX_OMARCHY_GATHER_*_LANES=32` — NOT an M5 Max measurement**; this kernel is the default L=1 NVFP4 kernel on Apple G17C / M5 Max)
-4 digest keys per leg (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256`), all compared every leg.
+### Mode `w2` (`gather_qmm_fp4_w2.comp`, **forced route on M1 Max via `MLX_OMARCHY_GATHER_*_LANES=32` — NOT an M5 Max measurement**; the M5 Max `G17C` default L=1 W2 route runs this same shader family)
+4 digest keys per leg (`w2_nv_L1_gu`, `w2_nv_L1_dn`, `w2_mx_L1_gu`, `neg_scale_256`), all compared every leg. Preflight traced the actual dispatch: nvfp4 = `GatherQmmNvfp4W2R2S8BF16` (edited shader), mxfp4 = `GatherQmmFp4WordBF16` (NOT edited — its `w2_mx_L1_gu` row is therefore an unedited-kernel control arm, not an optimization claim).
 | Case | Base (us) | New (us) | Delta (us) | Speedup | 48x extrap (ms) | Paired wins | Raw base / new legs (us) |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `w2_nv_L1_gu` | 101.1 | 97.6 | +3.6 | **1.036x** | +0.17 | 5/6 | `[100.76, 106.11, 100.48, 101.48, 103.07, 100.11]` / `[101.17, 97.50, 97.29, 97.64, 97.14, 98.91]` |
-| `w2_nv_L1_dn` | 88.0 | 84.8 | +3.2 | **1.038x** | +0.15 | 4/6 | `[90.65, 88.85, 84.88, 84.80, 90.32, 87.15]` / `[84.78, 88.34, 87.70, 84.82, 84.30, 84.69]` |
-| `w2_mx_L1_gu` | 105.3 | 105.1 | +0.2 | **1.002x** | +0.01 | 3/6 | `[107.89, 105.43, 104.67, 104.87, 110.26, 105.14]` / `[117.28, 106.66, 104.15, 103.68, 104.15, 106.10]` |
+| `w2_nv_L1_gu` | 106.2 | 104.2 | +2.0 | **1.019x** | +0.10 | 5/6 | `[107.09, 105.28, 107.84, 104.72, 113.89, 104.58]` / `[101.27, 100.46, 105.62, 103.97, 104.40, 106.26]` |
+| `w2_nv_L1_dn` | 91.8 | 90.3 | +1.4 | **1.016x** | +0.07 | 5/6 | `[90.08, 89.13, 93.25, 92.17, 93.87, 91.33]` / `[88.70, 86.75, 89.06, 91.58, 91.86, 98.92]` |
+| `w2_mx_L1_gu` (control: unedited `GatherQmmFp4WordBF16` route) | 108.2 | 108.9 | -0.6 | 0.994x | -0.03 | 3/6 | `[108.45, 107.41, 112.90, 107.84, 111.85, 108.04]` / `[108.47, 106.78, 107.52, 114.63, 109.85, 109.25]` |
 
-- **3/3 faster medians (`1.002x–1.038x`)** with `-19.8%` AGX machine instructions (`405 -> 325`) and `3 -> 0` dynamic `bfeil` shifts.
+- **2/3 faster medians** — the two edited-shader cases (`w2_nv_L1_gu` `1.019x` `5/6` pairs, `w2_nv_L1_dn` `1.016x` `5/6` pairs) win with `-19.8%` AGX machine instructions (`405 -> 325`) and `3 -> 0` dynamic `bfeil` shifts; `w2_mx_L1_gu` dispatches the **unedited** `GatherQmmFp4WordBF16` route (preflight-traced) and is flat `0.994x` — a control arm, not a claim.
 
 ## Counter-Finding Tested & Dropped Before PR
 - **`gather_qmm_fp4_w2_group4.comp` (`ROWS_PER_SG=4, CNT=4`)**: while `w2_nv_L6_gu_sw` measured `+1.019x` (`230.3 -> 226.1 us`, `5/6` pairs), `L=8` measured a consistent regression (`w2_nv_L8_gu_sw` `273.5 -> 277.8 us`, `0.985x`, `1/6` pairs; `w2_nv_L8_dn` `216.1 -> 219.9 us`, `0.982x`, `0/6` pairs) due to higher live register pressure in the 4-row x 4-token loop. Reverted `gather_qmm_fp4_w2_group4.comp` cleanly to `origin/main` so zero kernel regresses.
