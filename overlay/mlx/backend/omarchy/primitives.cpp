@@ -4931,7 +4931,7 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
 
 // 2-rows/lane prefetched NVFP4 Group4 lanes-8 kernel (64 rows/WG, halves WG
 // count and activation reads across cnt=1..4; 0-ULP bit-identical).
-// Default ON on Apple G13C (M1 Max, measured 15/15 cold-DRAM wins 1.076-1.212x);
+// Default ON on Apple G13C (M1 Max, measured 15/15 clock-anchored repeated-routing ABBA wins 1.076-1.212x);
 // other lanes-8 parts keep R1 until measured. MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2=1
 // forces R2 and =0 forces R1 on any lanes-8 device.
 std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel(
