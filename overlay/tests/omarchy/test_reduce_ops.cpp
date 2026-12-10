@@ -21,6 +21,7 @@
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/ops.h"
 #include "mlx/transforms.h"
 #include "mlx/stream.h"
@@ -2412,5 +2413,137 @@ TEST_CASE("long-axis workgroup scans cover integer cumprod and float logcumsumex
     } else {
       CHECK(std::abs(gv - cv) <= 1e-4f);
     }
+  }
+}
+
+TEST_CASE("two-level chunked float cumsum matches CPU and single-workgroup ScanRows") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  Stream gpu = gpu_stream();
+  Stream cpu = default_stream(Device::cpu);
+
+  std::vector<Dtype> dtypes = {float32};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    dtypes.push_back(float16);
+  }
+  if (caps.storage_buffer_16bit_access && caps.shader_int16) {
+    dtypes.push_back(bfloat16);
+  }
+
+  auto check_close = [&](const array& got,
+                         const array& ref,
+                         float rtol,
+                         float atol,
+                         const std::string& label) {
+    array gf = astype(got, float32, gpu);
+    array cf = astype(ref, float32, cpu);
+    eval({gf, cf});
+    omarchy::get_command_encoder(gpu).synchronize();
+    REQUIRE_EQ(gf.size(), cf.size());
+    const float* gp = gf.data<float>();
+    const float* cp = cf.data<float>();
+    for (size_t i = 0; i < gf.size(); ++i) {
+      if (std::isnan(cp[i])) {
+        CHECK_MESSAGE(std::isnan(gp[i]), label << " idx=" << i << " expected NaN");
+      } else if (std::isinf(cp[i])) {
+        CHECK_MESSAGE(gp[i] == cp[i], label << " idx=" << i << " expected inf");
+      } else {
+        float tol = atol + rtol * std::fabs(cp[i]);
+        CHECK_MESSAGE(
+            std::fabs(gp[i] - cp[i]) <= tol,
+            label << " idx=" << i << " got=" << gp[i] << " want=" << cp[i]);
+      }
+    }
+  };
+
+  // Shapes: non-power-of-two multi-row (3, 10003) and vocab-scale (151936,).
+  for (Dtype dt : dtypes) {
+    const float rtol = dt == float32 ? 1e-4f : (dt == float16 ? 5e-3f : 2e-2f);
+    const float atol = dt == float32 ? 1e-4f : (dt == float16 ? 5e-3f : 2e-2f);
+
+    // Multi-row non-power-of-two + all 4 (reverse, inclusive) combinations.
+    {
+      const int R = 3;
+      const int N = 10003;
+      std::vector<float> vals(static_cast<size_t>(R * N));
+      for (size_t i = 0; i < vals.size(); ++i) {
+        vals[i] = (static_cast<float>((i * 37u) % 29u) - 14.0f) * 0.01f;
+      }
+      array x = astype(array(vals.data(), {R, N}, float32), dt, cpu);
+      eval({x});
+
+      for (bool rev : {false, true}) {
+        for (bool inc : {true, false}) {
+          setenv("MLX_OMARCHY_SCAN_CHUNKED", "1", 1);
+          array g_chunk = cumsum(x, -1, rev, inc, gpu);
+          g_chunk.eval();
+          omarchy::get_command_encoder(gpu).synchronize();
+          const int64_t last_k =
+              omarchy::trace::counters().last_dispatched_kernel.load();
+          const int64_t expected_k = static_cast<int64_t>(
+              dt == float32
+                  ? omarchy::ComputeKernel::ScanRowsBlockEmitF32
+                  : dt == float16
+                      ? omarchy::ComputeKernel::ScanRowsBlockEmitF16
+                      : omarchy::ComputeKernel::ScanRowsBlockEmitBF16);
+          CHECK_EQ(last_k, expected_k);
+
+          setenv("MLX_OMARCHY_SCAN_CHUNKED", "0", 1);
+          array g_single = cumsum(x, -1, rev, inc, gpu);
+          array c_ref = cumsum(x, -1, rev, inc, cpu);
+          unsetenv("MLX_OMARCHY_SCAN_CHUNKED");
+
+          check_close(g_chunk, c_ref, rtol, atol, "chunked vs cpu");
+          check_close(g_chunk, g_single, rtol, atol, "chunked vs single-wg");
+        }
+      }
+    }
+
+    // Sliced input with non-zero buffer offset.
+    {
+      std::vector<float> vals(12000);
+      for (size_t i = 0; i < vals.size(); ++i) {
+        vals[i] = (static_cast<float>(i % 17u) - 8.0f) * 0.02f;
+      }
+      array base = astype(array(vals.data(), {12000}, float32), dt, cpu);
+      array sliced = slice(base, {137}, {10137}, cpu);
+      eval({sliced});
+      REQUIRE(sliced.offset() > 0);
+      array got = cumsum(sliced, 0, true, true, gpu);
+      array ref = cumsum(sliced, 0, true, true, cpu);
+      check_close(got, ref, rtol, atol, "sliced non-zero offset reverse");
+    }
+  }
+
+  // Exact #1381 vocab-scale (151936,) forward & reverse float32 scan.
+  {
+    const int V = 151936;
+    std::vector<float> vals(static_cast<size_t>(V));
+    for (int i = 0; i < V; ++i) {
+      vals[i] = static_cast<float>((i * 13u) % 101u) * 1e-4f;
+    }
+    array x(vals.data(), {V}, float32);
+    eval({x});
+    for (bool rev : {false, true}) {
+      array got = cumsum(x, 0, rev, true, gpu);
+      array ref = cumsum(x, 0, rev, true, cpu);
+      check_close(got, ref, 1e-4f, 1e-3f, rev ? "vocab reverse" : "vocab forward");
+    }
+  }
+
+  // NaN and +/-inf propagation across block boundaries (> 1024).
+  {
+    constexpr float pos_inf = std::numeric_limits<float>::infinity();
+    constexpr float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> edge(9000, 0.25f);
+    edge[2500] = pos_inf;
+    edge[6000] = qnan;
+    array x(edge.data(), {9000}, float32);
+    eval({x});
+    array got = cumsum(x, 0, false, true, gpu);
+    array ref = cumsum(x, 0, false, true, cpu);
+    check_close(got, ref, 1e-5f, 1e-5f, "block boundary inf/nan");
   }
 }
