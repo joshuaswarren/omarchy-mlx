@@ -5237,3 +5237,129 @@ TEST_CASE("Coalesced column reduction handles float sum min max single and multi
     }
   }
 }
+
+TEST_CASE("Parallel suffix reduction handles bool, int32, uint32, and float any/all") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // 1. bool_ any/all/sum across single-pass (257, 1029) and multi-chunk (20003)
+  // including non-word-aligned slice offsets (1, 2, 3) and multiple rows.
+  for (int row_len : {257, 1029, 20003}) {
+    const int rows = 5;
+    std::vector<bool> data(static_cast<size_t>(rows) * row_len + 7, false);
+    for (int off : {0, 1, 3}) {
+      std::fill(data.begin(), data.end(), false);
+      data[off + 1 * row_len + (row_len - 2)] = true;
+      for (int j = 0; j < row_len; ++j) {
+        data[off + 2 * row_len + j] = true;
+        data[off + 3 * row_len + j] = (j != row_len / 2);
+        data[off + 4 * row_len + j] = ((j * 7 + 3) % 11 == 0);
+      }
+      std::vector<uint8_t> raw(data.size());
+      for (size_t i = 0; i < data.size(); ++i) {
+        raw[i] = data[i] ? 1 : 0;
+      }
+      array full(reinterpret_cast<const bool*>(raw.data()),
+                 {static_cast<int>(raw.size())}, bool_);
+      array view = reshape(
+          slice(full, {off}, {off + rows * row_len}, stream),
+          {rows, row_len},
+          stream);
+      array g_any = any(view, std::vector<int>{1}, false, stream);
+      array c_any = any(view, std::vector<int>{1}, false, Device::cpu);
+      array g_all = all(view, std::vector<int>{1}, false, stream);
+      array c_all = all(view, std::vector<int>{1}, false, Device::cpu);
+      array g_sum = sum(view, std::vector<int>{1}, false, stream);
+      array c_sum = sum(view, std::vector<int>{1}, false, Device::cpu);
+      eval({g_any, c_any, g_all, c_all, g_sum, c_sum});
+      for (int r = 0; r < rows; ++r) {
+        CHECK(g_any.data<bool>()[r] == c_any.data<bool>()[r]);
+        CHECK(g_all.data<bool>()[r] == c_all.data<bool>()[r]);
+        CHECK(g_sum.data<int32_t>()[r] == c_sum.data<int32_t>()[r]);
+      }
+    }
+  }
+
+  // 2. int32 & uint32 sum/min/max/any/all across single-pass and multi-chunk.
+  for (int row_len : {260, 20005}) {
+    const int rows = 3;
+    std::vector<int32_t> i32(static_cast<size_t>(rows) * row_len);
+    std::vector<uint32_t> u32(static_cast<size_t>(rows) * row_len);
+    for (int r = 0; r < rows; ++r) {
+      for (int j = 0; j < row_len; ++j) {
+        size_t idx = static_cast<size_t>(r) * row_len + j;
+        i32[idx] = r == 0 ? 0 : ((j * 17 + r * 31) % 2001) - 1000;
+        u32[idx] = r == 0 ? 0u : static_cast<uint32_t>((j * 13 + r * 29) % 5000 + 1);
+      }
+    }
+    i32[row_len + 17] = std::numeric_limits<int32_t>::min();
+    i32[2 * row_len + row_len - 3] = std::numeric_limits<int32_t>::max();
+    u32[2 * row_len + 11] = std::numeric_limits<uint32_t>::max();
+    array ai(i32.data(), {rows, row_len}, int32);
+    array au(u32.data(), {rows, row_len}, uint32);
+
+    array gi_sum = sum(ai, std::vector<int>{1}, false, stream);
+    array ci_sum = sum(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_min = min(ai, std::vector<int>{1}, false, stream);
+    array ci_min = min(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_max = max(ai, std::vector<int>{1}, false, stream);
+    array ci_max = max(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_any = any(ai, std::vector<int>{1}, false, stream);
+    array ci_any = any(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_all = all(ai, std::vector<int>{1}, false, stream);
+    array ci_all = all(ai, std::vector<int>{1}, false, Device::cpu);
+
+    array gu_sum = sum(au, std::vector<int>{1}, false, stream);
+    array cu_sum = sum(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_min = min(au, std::vector<int>{1}, false, stream);
+    array cu_min = min(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_max = max(au, std::vector<int>{1}, false, stream);
+    array cu_max = max(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_any = any(au, std::vector<int>{1}, false, stream);
+    array cu_any = any(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_all = all(au, std::vector<int>{1}, false, stream);
+    array cu_all = all(au, std::vector<int>{1}, false, Device::cpu);
+
+    eval({gi_sum, ci_sum, gi_min, ci_min, gi_max, ci_max, gi_any, ci_any,
+          gi_all, ci_all, gu_sum, cu_sum, gu_min, cu_min, gu_max, cu_max,
+          gu_any, cu_any, gu_all, cu_all});
+    for (int r = 0; r < rows; ++r) {
+      CHECK(gi_sum.data<int32_t>()[r] == ci_sum.data<int32_t>()[r]);
+      CHECK(gi_min.data<int32_t>()[r] == ci_min.data<int32_t>()[r]);
+      CHECK(gi_max.data<int32_t>()[r] == ci_max.data<int32_t>()[r]);
+      CHECK(gi_any.data<bool>()[r] == ci_any.data<bool>()[r]);
+      CHECK(gi_all.data<bool>()[r] == ci_all.data<bool>()[r]);
+      CHECK(gu_sum.data<uint32_t>()[r] == cu_sum.data<uint32_t>()[r]);
+      CHECK(gu_min.data<uint32_t>()[r] == cu_min.data<uint32_t>()[r]);
+      CHECK(gu_max.data<uint32_t>()[r] == cu_max.data<uint32_t>()[r]);
+      CHECK(gu_any.data<bool>()[r] == cu_any.data<bool>()[r]);
+      CHECK(gu_all.data<bool>()[r] == cu_all.data<bool>()[r]);
+    }
+  }
+
+  // 3. float32 / float16 / bfloat16 any/all including -0.0 and NaN -> true.
+  const int flen = 18000;
+  std::vector<float> fdata(static_cast<size_t>(4) * flen, 0.0f);
+  for (int j = 0; j < flen; ++j) {
+    fdata[j] = (j % 2 == 0) ? 0.0f : -0.0f;           // row 0: all zero -> any=F, all=F
+    fdata[flen + j] = 0.0f;                            // row 1: single NaN -> any=T, all=F
+    fdata[2 * flen + j] = 1.0f;                        // row 2: all non-zero -> any=T, all=T
+    fdata[3 * flen + j] = (j == 17000) ? -0.0f : 2.0f; // row 3: one -0.0 -> any=T, all=F
+  }
+  fdata[flen + 16500] = std::numeric_limits<float>::quiet_NaN();
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    array af = astype(array(fdata.data(), {4, flen}, float32), dt, Device::cpu);
+    eval(af);
+    array g_any = any(af, std::vector<int>{1}, false, stream);
+    array c_any = any(af, std::vector<int>{1}, false, Device::cpu);
+    array g_all = all(af, std::vector<int>{1}, false, stream);
+    array c_all = all(af, std::vector<int>{1}, false, Device::cpu);
+    eval({g_any, c_any, g_all, c_all});
+    for (int r = 0; r < 4; ++r) {
+      CHECK(g_any.data<bool>()[r] == c_any.data<bool>()[r]);
+      CHECK(g_all.data<bool>()[r] == c_all.data<bool>()[r]);
+    }
+  }
+}
