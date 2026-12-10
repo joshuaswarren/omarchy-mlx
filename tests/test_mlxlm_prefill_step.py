@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO / "serve"))
 from mlx_omarchy_serve import budget  # noqa: E402
 
 PATCH = "mlx-lm-prefill-step-memory.patch"
+FENCE = "mlx-lm-fence-step-cap.patch"
 GIB = 1024 ** 3
 HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes"}
 
@@ -30,7 +31,8 @@ def patched(request, tmp_path_factory):
     series = "patches" if request.param == "0.31.3" else "patches/mlx-lm-0.32"
     site = root / "lib/python3.11/site-packages"
     subprocess.run(["patch", "--directory", str(site), "--strip=1", "--fuzz=0", "--quiet"],
-                   input=(REPO / series / PATCH).read_bytes(), check=True)
+                   input=(REPO / series / PATCH).read_bytes() + b"\n"
+                   + (REPO / series / FENCE).read_bytes(), check=True)
     return request.param, site / "mlx_lm/generate.py"
 
 
@@ -39,7 +41,7 @@ def namespace(source, **extra):
     tree = ast.parse(source.read_text())
     keep = [node for node in tree.body
             if (isinstance(node, ast.FunctionDef) and node.name in HELPERS)
-            or (isinstance(node, ast.Assign) and any(getattr(t, "id", "").startswith("_OMARCHY_PREFILL") for t in node.targets))]
+            or (isinstance(node, ast.Assign) and any(getattr(t, "id", "").startswith("_OMARCHY") for t in node.targets))]
     module = ast.Module(body=keep, type_ignores=[])
     ast.fix_missing_locations(module)
     ns = dict(extra)
@@ -61,19 +63,23 @@ def test_unknown_headroom_keeps_the_old_default(patched):
     assert chooser(patched[1])(None, 8192, None) == 2048
 
 
-def test_a_host_with_room_keeps_2048(patched):
+def test_a_host_with_room_caps_at_the_fence_budget(patched):
+    # the Linux/Vulkan drm_sched fence timeout is 1000 ms and measured submits on the
+    # 13-inch M1 cross it at every chunk size the ladder can pick (2.87 s at 512-token
+    # chunks, 1.30 s at 160), so the ladder result is capped at 64 tokens regardless
+    # of headroom; the kill switch restores the pure memory ladder.
     step = chooser(patched[1])
-    assert step(None, 8192, 16 * GIB) == 2048
-    assert step(None, 32768, 40 * GIB) == 2048
+    assert step(None, 8192, 16 * GIB) == 64
+    assert step(None, 32768, 40 * GIB) == 64
+    assert ns_fence_cap(patched[1]) == 64
 
 
 def test_qwen38_9b_on_the_13_inch_is_clamped(patched):
     # heap 15843696 kB / 2, weights about 5.06e9 bytes: about 3.05e9 bytes of headroom.
     headroom = 15843696 * 1024 // 2 - 5_060_000_000
     step = chooser(patched[1])
-    assert step(None, 8192, headroom) == 1024
-    assert step(None, 32768, headroom) == 256
-    assert step(None, 8192, headroom) < 2048
+    assert step(None, 8192, headroom) == 64
+    assert step(None, 32768, headroom) == 64
 
 
 def test_chunk_never_grows_when_headroom_shrinks_or_context_grows(patched):
@@ -81,10 +87,36 @@ def test_chunk_never_grows_when_headroom_shrinks_or_context_grows(patched):
     for context in (512, 2048, 8192, 32768):
         sizes = [step(None, context, h) for h in (40 * GIB, 8 * GIB, 4 * GIB, 2 * GIB, GIB, GIB // 4, 1)]
         assert sizes == sorted(sizes, reverse=True)
-        assert all(64 <= s <= 2048 for s in sizes)
+        assert all(s == 64 for s in sizes)
     for headroom in (GIB, 3 * GIB, 8 * GIB):
         sizes = [step(None, c, headroom) for c in (512, 2048, 8192, 32768)]
         assert sizes == sorted(sizes, reverse=True)
+
+
+def ns_fence_cap(source):
+    return namespace(source)["_OMARCHY_FENCE_STEP_CAP"]
+
+
+def test_fence_cap_is_64_tokens(patched):
+    # 4.5 ms/token marginal plus 583 ms fixed fits the three measured points on the
+    # 13-inch M1 (2.87 s whole-ctx512, 2.87 s per 512-token chunk, 1.30 s per
+    # 160-token chunk), so the 1000 ms fence buys about 93 tokens; 64 keeps margin.
+    assert ns_fence_cap(patched[1]) == 64
+
+
+def test_the_fence_kill_switch_restores_the_memory_ladder(patched, monkeypatch):
+    monkeypatch.setenv("MLX_OMARCHY_FENCE_CAP", "0")
+    step = chooser(patched[1])
+    assert step(None, 8192, 16 * GIB) == 2048
+    headroom = 15843696 * 1024 // 2 - 5_060_000_000
+    assert step(None, 8192, headroom) == 1024
+    assert step(None, 32768, headroom) == 256
+
+
+def test_explicit_chunk_still_wins_under_the_cap(patched):
+    step = chooser(patched[1])
+    assert step(2048, 8192, 16 * GIB) == 2048
+    assert step(1024, 8192, 0) == 1024
 
 
 def test_estimator_constants_match_the_serve_budget(patched):
@@ -145,7 +177,7 @@ def test_headroom_follows_a_heap_the_backend_raised_after_python_started(patched
     # MemTotal / 2 (the old reading, here 7.5 GiB from MEMINFO) is wrong. The reported heap is 46 GiB.
     fn = headroom_fn(patched[1], monkeypatch, total=46 * GIB, active=33 * GIB)
     assert fn() == 13 * GIB
-    assert chooser(patched[1])(None, 8192, fn()) == 2048  # a host with room keeps 2048
+    assert chooser(patched[1])(None, 8192, fn()) == 64  # room no longer raises the chunk past the fence cap
 
 
 def test_headroom_does_not_read_hk_sysmem_or_proc_from_python(patched, monkeypatch):

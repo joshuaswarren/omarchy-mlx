@@ -86,6 +86,7 @@ SERIES_PATCHES=(
   mlx-lm-last-logits.patch
   mlx-lm-last-logits-qwen3.patch
   mlx-lm-prefill-step-memory.patch
+  mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
   mlx-lm-speculative-verify.patch
   mlx-lm-gdn-verify-seq.patch
@@ -409,6 +410,12 @@ apply mlx-lm-last-logits-qwen3.patch
 # prompt at the 2048 default with VK_ERROR_OUT_OF_DEVICE_MEMORY; with a smaller chunk it completes.
 # An explicit chunk always wins and the result never exceeds 2048, so a host with room is unchanged.
 apply mlx-lm-prefill-step-memory.patch
+# Fence-time cap for the Vulkan prefill chunk: the Linux drm_sched fence timeout is
+# 1000 ms and measured submits on the 13-inch M1 cross it at every chunk size the
+# memory ladder can pick (2.87 s at 512-token chunks, 1.30 s at 160), so the ladder
+# result is capped at 64 tokens wherever the Honeykrisp heap applies; Metal keeps
+# upstream behavior. Kill switch MLX_OMARCHY_FENCE_CAP=0.
+apply mlx-lm-fence-step-cap.patch
 # KV reserve for direct mlx-lm use: generate_step tells each KVCache how many tokens the call needs (prompt
 # plus up to 1024 decode tokens), so the cache is allocated once instead of regrown, and copied, once per
 # prefill chunk. A 16384-token Qwen3-4B 4-bit prompt failed twice at a growth step on a 13-inch M1 and
