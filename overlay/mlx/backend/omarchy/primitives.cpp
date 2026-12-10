@@ -18098,6 +18098,8 @@ bool dispatch_rope_pair(
         w_q.dtype() != bfloat16 || w_k.dtype() != bfloat16 ||
         w_q.size() != w_k.size() ||
         !settled(w_q) || !settled(w_k) ||
+        !w_q.flags().row_contiguous || !w_k.flags().row_contiguous ||
+        w_q.data_size() != w_q.size() || w_k.data_size() != w_k.size() ||
         w_q.offset() % w_q.itemsize() != 0 ||
         w_k.offset() % w_k.itemsize() != 0 ||
         ((w_q.offset() / w_q.itemsize()) |
@@ -18155,8 +18157,12 @@ bool dispatch_rope_pair(
   auto side_layout = [&](const array& in) -> std::optional<
       std::pair<uint32_t, uint32_t>> {
     if (in.flags().row_contiguous) {
+      const uint64_t mat_stride = static_cast<uint64_t>(T) * D;
+      if (mat_stride > std::numeric_limits<uint32_t>::max()) {
+        return std::nullopt;
+      }
       return std::make_pair(
-          static_cast<uint32_t>(T * D), static_cast<uint32_t>(D));
+          static_cast<uint32_t>(mat_stride), static_cast<uint32_t>(D));
     }
     if (in.ndim() == 4) {
       const int64_t n = in.shape(1);
@@ -18164,8 +18170,12 @@ bool dispatch_rope_pair(
           in.strides()[1] == D &&
           in.strides()[2] == static_cast<int64_t>(n) * D &&
           in.strides()[3] == 1) {
+        const uint64_t time_stride = static_cast<uint64_t>(n) * D;
+        if (time_stride > std::numeric_limits<uint32_t>::max()) {
+          return std::nullopt;
+        }
         return std::make_pair(
-            static_cast<uint32_t>(D), static_cast<uint32_t>(n) * D);
+            static_cast<uint32_t>(D), static_cast<uint32_t>(time_stride));
       }
       // Transposed slice of a wider row-contiguous [B,T,W,D] producer
       // buffer (a fused GEMV output): per-head stride D, per-time
@@ -18174,6 +18184,9 @@ bool dispatch_rope_pair(
       // feature stride must stay 1. Row-contiguous inputs never reach
       // this branch (resolved above).
       if (in.strides()[1] == D && in.strides()[3] == 1 &&
+          in.strides()[2] >= 0 &&
+          static_cast<uint64_t>(in.strides()[2]) <=
+              std::numeric_limits<uint32_t>::max() &&
           in.strides()[2] % D == 0 &&
           (in.shape(0) == 1 ||
            in.strides()[0] ==
@@ -18277,6 +18290,14 @@ bool dispatch_rope_pair(
     // parity in 32-bit fields.
     if (chk_wq.data_shared_ptr() == nullptr ||
         chk_wk.data_shared_ptr() == nullptr ||
+        !chk_wq.flags().row_contiguous || !chk_wk.flags().row_contiguous ||
+        chk_wq.data_size() != chk_wq.size() ||
+        chk_wk.data_size() != chk_wk.size() ||
+        chk_wq.offset() % chk_wq.itemsize() != 0 ||
+        chk_wk.offset() % chk_wk.itemsize() != 0 ||
+        (((chk_wq.offset() / chk_wq.itemsize()) |
+          (chk_wk.offset() / chk_wk.itemsize())) %
+         2) != 0 ||
         !compute_index_span_fits(
             chk_wq.offset() / chk_wq.itemsize(), chk_wq.size()) ||
         !compute_index_span_fits(

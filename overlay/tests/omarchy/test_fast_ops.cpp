@@ -4932,3 +4932,142 @@ TEST_CASE("RoPE handles non-contiguous freqs, negative-stride inputs, and revers
         "RoPE reversed vector offset");
   }
 }
+
+TEST_CASE("bf16 RMSNorm -> RoPE single and paired paths work without subgroup32 and handle strided weights or negative time stride") {
+  if (!compute_available() || !cpu::is_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+  auto check_close = [&](const array& g, const array& c, const std::string& label) {
+    require_close(
+        flat(astype(g, float32, gpu), gpu),
+        widen(flat_cpu(astype(c, float32, cpu), cpu)),
+        3e-2,
+        label);
+  };
+
+  // 1. Single and paired bf16 RMSNorm -> RoPE across D = 64, 128 (W128/W64
+  //    shared-memory tree kernels) and D = 256 (256-thread shared-memory tree
+  //    kernels). Previously FastRopeNormBF16W128 / FastRopeNormBF16 /
+  //    FastRopeNormPairBF16 were misclassified as subgroup32-only and threw on
+  //    non-subgroup32 Vulkan devices such as Lavapipe.
+  for (int D : {64, 128, 256}) {
+    auto q_raw = pattern(1 * 4 * 3 * D, 901 + D);
+    auto k_raw = pattern(1 * 2 * 3 * D, 977 + D);
+    auto wq_raw = pattern(D, 1013 + D);
+    auto wk_raw = pattern(D, 1031 + D);
+    array q_g = astype(array(q_raw.begin(), Shape{1, 4, 3, D}, float32), bfloat16, gpu);
+    array k_g = astype(array(k_raw.begin(), Shape{1, 2, 3, D}, float32), bfloat16, gpu);
+    array wq_g = astype(array(wq_raw.begin(), Shape{D}, float32), bfloat16, gpu);
+    array wk_g = astype(array(wk_raw.begin(), Shape{D}, float32), bfloat16, gpu);
+    array q_c = astype(array(q_raw.begin(), Shape{1, 4, 3, D}, float32), bfloat16, cpu);
+    array k_c = astype(array(k_raw.begin(), Shape{1, 2, 3, D}, float32), bfloat16, cpu);
+    array wq_c = astype(array(wq_raw.begin(), Shape{D}, float32), bfloat16, cpu);
+    array wk_c = astype(array(wk_raw.begin(), Shape{D}, float32), bfloat16, cpu);
+    array off_g = array(5, int32);
+    array off_c = array(5, int32);
+    eval({q_g, k_g, wq_g, wk_g, off_g});
+    eval({q_c, k_c, wq_c, wk_c, off_c});
+
+    // Single RMSNorm -> RoPE
+    array sq_g = fast::rope(fast::rms_norm(q_g, wq_g, 1e-5f, gpu), D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+    array sq_c = fast::rope(fast::rms_norm(q_c, wq_c, 1e-5f, cpu), D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+    check_close(sq_g, sq_c, "single bf16 RMSNorm->RoPE D=" + std::to_string(D));
+
+    // Paired Q/K RMSNorm -> RoPE sharing one offset evaluated together
+    array pq_g = fast::rope(fast::rms_norm(q_g, wq_g, 1e-5f, gpu), D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+    array pk_g = fast::rope(fast::rms_norm(k_g, wk_g, 1e-5f, gpu), D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+    eval({pq_g, pk_g});
+    array pq_c = fast::rope(fast::rms_norm(q_c, wq_c, 1e-5f, cpu), D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+    array pk_c = fast::rope(fast::rms_norm(k_c, wk_c, 1e-5f, cpu), D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+    check_close(pq_g, pq_c, "paired bf16 RMSNorm->RoPE Q D=" + std::to_string(D));
+    check_close(pk_g, pk_c, "paired bf16 RMSNorm->RoPE K D=" + std::to_string(D));
+  }
+
+  // 2. Non-contiguous (gapped, broadcast, negative-stride) RMSNorm weights in
+  //    paired Q/K RMSNorm -> RoPE must match CPU rather than indexing weights
+  //    densely in the pair kernel.
+  {
+    const int D = 64;
+    auto q_raw = pattern(1 * 4 * 2 * D, 1103);
+    auto k_raw = pattern(1 * 2 * 2 * D, 1109);
+    auto w_pool = pattern(2 * D, 1117);
+    array q_g = astype(array(q_raw.begin(), Shape{1, 4, 2, D}, float32), bfloat16, gpu);
+    array k_g = astype(array(k_raw.begin(), Shape{1, 2, 2, D}, float32), bfloat16, gpu);
+    array q_c = astype(array(q_raw.begin(), Shape{1, 4, 2, D}, float32), bfloat16, cpu);
+    array k_c = astype(array(k_raw.begin(), Shape{1, 2, 2, D}, float32), bfloat16, cpu);
+    array wp_g = astype(array(w_pool.begin(), Shape{2 * D}, float32), bfloat16, gpu);
+    array wp_c = astype(array(w_pool.begin(), Shape{2 * D}, float32), bfloat16, cpu);
+    array off_g = array(3, int32);
+    array off_c = array(3, int32);
+    eval({q_g, k_g, wp_g, off_g});
+    eval({q_c, k_c, wp_c, off_c});
+
+    std::vector<std::pair<std::string, std::pair<array, array>>> weight_cases;
+    // Gapped stride-2 view
+    weight_cases.push_back(
+        {"gapped",
+         {as_strided(wp_g, Shape{D}, Strides{2}, 0, gpu),
+          as_strided(wp_c, Shape{D}, Strides{2}, 0, cpu)}});
+    // Broadcast scalar view
+    array s_g = astype(array({1.75f}, Shape{1}, float32), bfloat16, gpu);
+    array s_c = astype(array({1.75f}, Shape{1}, float32), bfloat16, cpu);
+    weight_cases.push_back(
+        {"broadcast",
+         {broadcast_to(s_g, Shape{D}, gpu),
+          broadcast_to(s_c, Shape{D}, cpu)}});
+    // Negative-stride reversed view
+    weight_cases.push_back(
+        {"reversed",
+         {as_strided(wp_g, Shape{D}, Strides{-1}, D - 1, gpu),
+          as_strided(wp_c, Shape{D}, Strides{-1}, D - 1, cpu)}});
+
+    for (auto& [label, wpair] : weight_cases) {
+      eval({wpair.first});
+      eval({wpair.second});
+      array pq_g = fast::rope(
+          fast::rms_norm(q_g, wpair.first, 1e-5f, gpu), D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+      array pk_g = fast::rope(
+          fast::rms_norm(k_g, wpair.first, 1e-5f, gpu), D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+      eval({pq_g, pk_g});
+      array pq_c = fast::rope(
+          fast::rms_norm(q_c, wpair.second, 1e-5f, cpu), D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+      array pk_c = fast::rope(
+          fast::rms_norm(k_c, wpair.second, 1e-5f, cpu), D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+      check_close(pq_g, pq_c, "paired RMSNorm->RoPE Q " + label + " weight");
+      check_close(pk_g, pk_c, "paired RMSNorm->RoPE K " + label + " weight");
+    }
+  }
+
+  // 3. Paired f16 RoPE with a negative time stride (-H*D, divisible by D) must
+  //    refuse the unsigned pair layout and match CPU without OOB wraparound.
+  {
+    const int H = 4;
+    const int T = 3;
+    const int D = 16;
+    auto q_raw = pattern(T * H * D, 1201);
+    auto k_raw = pattern(T * H * D, 1213);
+    array q_base_g = astype(array(q_raw.begin(), Shape{T * H * D}, float32), float16, gpu);
+    array k_base_g = astype(array(k_raw.begin(), Shape{T * H * D}, float32), float16, gpu);
+    array q_base_c = astype(array(q_raw.begin(), Shape{T * H * D}, float32), float16, cpu);
+    array k_base_c = astype(array(k_raw.begin(), Shape{T * H * D}, float32), float16, cpu);
+    const size_t start = static_cast<size_t>((T - 1) * H * D);
+    array q_neg_g = as_strided(q_base_g, Shape{1, H, T, D}, Strides{0, D, -H * D, 1}, start, gpu);
+    array k_neg_g = as_strided(k_base_g, Shape{1, H, T, D}, Strides{0, D, -H * D, 1}, start, gpu);
+    array q_neg_c = as_strided(q_base_c, Shape{1, H, T, D}, Strides{0, D, -H * D, 1}, start, cpu);
+    array k_neg_c = as_strided(k_base_c, Shape{1, H, T, D}, Strides{0, D, -H * D, 1}, start, cpu);
+    array off_g = array(2, int32);
+    array off_c = array(2, int32);
+    eval({q_neg_g, k_neg_g, off_g});
+    eval({q_neg_c, k_neg_c, off_c});
+
+    array pq_g = fast::rope(q_neg_g, D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+    array pk_g = fast::rope(k_neg_g, D, false, 10000.0f, 1.0f, off_g, std::nullopt, gpu);
+    eval({pq_g, pk_g});
+    array pq_c = fast::rope(q_neg_c, D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+    array pk_c = fast::rope(k_neg_c, D, false, 10000.0f, 1.0f, off_c, std::nullopt, cpu);
+    check_close(pq_g, pq_c, "paired f16 RoPE negative time stride Q");
+    check_close(pk_g, pk_c, "paired f16 RoPE negative time stride K");
+  }
+}

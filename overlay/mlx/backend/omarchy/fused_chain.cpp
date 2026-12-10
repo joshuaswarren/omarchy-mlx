@@ -11716,6 +11716,10 @@ const SdpaOnlineRopeCtx* find_sdpa_online_rope(
       (plan.q_weight.has_value() && plan.k_weight.has_value() &&
        plan.q_weight->data_shared_ptr() != nullptr &&
        plan.k_weight->data_shared_ptr() != nullptr &&
+       plan.q_weight->flags().row_contiguous &&
+       plan.k_weight->flags().row_contiguous &&
+       plan.q_weight->data_size() == plan.q_weight->size() &&
+       plan.k_weight->data_size() == plan.k_weight->size() &&
        plan.q_weight->offset() % plan.q_weight->itemsize() == 0 &&
        plan.k_weight->offset() % plan.k_weight->itemsize() == 0);
   const bool off_ok = plan.offset.data_shared_ptr() != nullptr &&
@@ -11782,6 +11786,8 @@ const SdpaOnlineRopeCtx* find_sdpa_split_qrope(
   }
   const bool weight_ok = plan.q_weight.has_value() &&
       plan.q_weight->data_shared_ptr() != nullptr &&
+      plan.q_weight->flags().row_contiguous &&
+      plan.q_weight->data_size() == plan.q_weight->size() &&
       plan.q_weight->offset() % plan.q_weight->itemsize() == 0;
   const bool off_ok = plan.offset.data_shared_ptr() != nullptr &&
       plan.offset.offset() % plan.offset.itemsize() == 0;
