@@ -15092,10 +15092,16 @@ void maybe_capture(
         ++it;
       }
     }
-    if (g_entries.count(key) || g_seen.size() >= kMaxKeys) {
+    auto existing = g_seen.find(key);
+    // The cap limits NEW sightings only — an already-tracked live key
+    // must keep counting toward capture at capacity (wB4).
+    if (g_entries.count(key) ||
+        (existing == g_seen.end() && g_seen.size() >= kMaxKeys)) {
       return;
     }
-    auto& sight = g_seen.emplace(key, std::make_pair(0, owner)).first->second;
+    auto& sight = existing != g_seen.end()
+        ? existing->second
+        : g_seen.emplace(key, std::make_pair(0, owner)).first->second;
     sight.second = owner;
     int& seen = sight.first;
     ++seen;
