@@ -1541,6 +1541,7 @@ omarchy_shader(inkling_message_gate_post_batch_sg32_f32 shaders/inkling_message_
 omarchy_shader(qmm_vec_q4_top1_s8_bf16 shaders/qmm_vec_q4_top1.comp -DSLOTS_PER_GROUP=8u)
 omarchy_shader(qmm_vec_q4_top1_s16_bf16 shaders/qmm_vec_q4_top1.comp -DSLOTS_PER_GROUP=16u)
 omarchy_shader(qmm_vec_q4_top1_merge shaders/qmm_vec_q4_top1_merge.comp)
+omarchy_shader(qmm_vec_q4_top1_logits_bf16 shaders/qmm_vec_q4_top1_logits.comp)
 omarchy_shader(inkling_message_gate_post_tile_f32 shaders/inkling_message_gate_post_tile.comp)
 omarchy_shader(inkling_message_gate_post_norm_sg32_bf16 shaders/inkling_message_gate_post_norm.comp -DUSE_SG32=1)
 omarchy_shader(inkling_post_attn_conv_norm_sg32_bf16 shaders/inkling_post_attn_conv_norm.comp -DUSE_SG32=1)

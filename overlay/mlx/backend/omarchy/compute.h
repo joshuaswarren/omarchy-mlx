@@ -2709,6 +2709,9 @@ enum class ComputeKernel : uint16_t {
   // split_ticket_buf (0-ULP bit-identical to ScoresBatch4 + TopK).
   // Appended before Count to keep earlier profile IDs stable.
   InklingMoeRouterFusedBatch4Vec4Sg32F32,
+  // QmmQ4Top1's GEMV route: the softcap and top-1 pass over the bf16 logits
+  // row the head GEMV wrote. Appended before Count.
+  QmmVecQ4Top1LogitsBF16,
   Count,
 };
 

@@ -1484,6 +1484,18 @@ inline bool qmm_lm_r2s16_midsb_want(const std::string& device_name,
       !(qmm_lm_r2s32_want(device_name, lm_r2s32_env) && lm_r2s32_admitted);
 }
 
+// QmmQ4Top1 on one decode row takes the head GEMV the composed QuantizedMatmul
+// picks and a top-1 pass over its bf16 logits (QmmVecQ4Top1LogitsBF16) in
+// place of the fused top-1 pass 1: explicit MLX_OMARCHY_Q4_TOP1_GEMV wins
+// (anything but 0 forces), else G13C. MEASURED. Pure.
+inline bool qmm_q4_top1_gemv_want(const std::string& device_name,
+                                  const char* gemv_env) {
+  if (gemv_env != nullptr && gemv_env[0] != '\0') {
+    return std::strcmp(gemv_env, "0") != 0;
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // Forced key-block size for the G13C HD=128 SdpaOnlineRope fast path
 // (MLX_OMARCHY_SDPA_G13C_BLK): 2, 4, 6 or 8 selects that blocked-online-
 // softmax build on any k_len; 0/unset/other keeps the default route

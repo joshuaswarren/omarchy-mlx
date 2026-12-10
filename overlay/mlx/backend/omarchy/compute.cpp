@@ -1094,6 +1094,7 @@
 #include "qmm_vec_q4_top1_s8_bf16.h"
 #include "qmm_vec_q4_top1_s16_bf16.h"
 #include "qmm_vec_q4_top1_merge.h"
+#include "qmm_vec_q4_top1_logits_bf16.h"
 #include "inkling_message_gate_post_tile_f32.h"
 #include "inkling_message_gate_post_norm_sg32_bf16.h"
 #include "inkling_post_attn_conv_norm_sg32_bf16.h"
@@ -4796,6 +4797,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_q4_top1_s16_bf16, qmm_vec_q4_top1_s16_bf16_size};
     case ComputeKernel::QmmVecQ4Top1Merge:
       return {qmm_vec_q4_top1_merge, qmm_vec_q4_top1_merge_size};
+    case ComputeKernel::QmmVecQ4Top1LogitsBF16:
+      return {qmm_vec_q4_top1_logits_bf16, qmm_vec_q4_top1_logits_bf16_size};
     case ComputeKernel::InklingMessageGatePostTileF32:
       return {inkling_message_gate_post_tile_f32, inkling_message_gate_post_tile_f32_size};
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:

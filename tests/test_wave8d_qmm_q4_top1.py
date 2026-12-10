@@ -8,7 +8,8 @@ untied lm_head routing (Inkling-2-Mini softcap + unpadded_vocab_size), and
 compute-kernel wiring with zero MLX runtime dependency.
 
 Run with --require-runtime on a Vulkan GPU host to verify exact token identity
-against full quantized_matmul + softcap + unpadded slice + argmax across both
+against full quantized_matmul + softcap + unpadded slice + argmax across the
+GEMV route (the composed head GEMV, then a top-1 pass over its logits), the
 S16 (512-lane) and S8 (256-lane) paths, tie-breaking, unpadded cutoff, softcap
 saturation, fallback toggle, and an independent float64 NumPy reference (all
 GPU work runs in timeout-bounded subprocesses).
@@ -329,11 +330,14 @@ out["_edges"] = {{
 print("JSON:" + json.dumps(out))
 """
 
-    for label, env_extra in [
-        ("S16-default", {}),
-        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_S8": "1"}),
+    arms = [
+        ("default", {}),
+        ("GEMV-forced", {"MLX_OMARCHY_Q4_TOP1_GEMV": "1"}),
+        ("S16-forced", {"MLX_OMARCHY_Q4_TOP1_GEMV": "0"}),
+        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_GEMV": "0", "MLX_OMARCHY_Q4_TOP1_S8": "1"}),
         ("fallback", {"MLX_OMARCHY_Q4_TOP1": "0"}),
-    ]:
+    ]
+    for label, env_extra in arms:
         res = _run_gpu_child(env_extra, parity_script)
         for name, *_ in cases:
             if res[name]["fast"] != res[name]["ref"]:
@@ -348,7 +352,8 @@ print("JSON:" + json.dumps(out))
         print(f"PASS {label}: {len(cases)}/{len(cases)} shapes + tie/cut/saturation bit-exact")
 
     # 0-ULP exact logit bracket probe across K % 512 != 0 (K=2304, K=128) and
-    # both N % 8 == 0 (2-word pair loop) and N % 8 != 0 (single-word else loop).
+    # both N % 8 == 0 (2-word pair loop) and N % 8 != 0 (single-word else loop),
+    # with N >= 4096 shapes for the S16 build.
     # For each random row, we read baseline quantized_matmul's exact bf16 logit L0
     # and run two tie-bracket probes against an exact zero-weight probe row whose
     # logit is bit-exact L0 (x[0]=1, x[1:64]=0, bias_probe[0]=L0):
@@ -362,6 +367,8 @@ shapes = [
     ("k2304_n77_mod8_5", 77, 2304),
     ("k128_n128_mod8_0", 128, 128),
     ("k128_n13_mod8_5", 13, 128),
+    ("k2304_n4096_mod8_0", 4096, 2304),
+    ("k2304_n4101_mod8_5", 4101, 2304),
 ]
 results = {}
 for name, N, K in shapes:
@@ -420,11 +427,7 @@ for name, N, K in shapes:
     results[name] = checked
 print("JSON:" + json.dumps(results))
 """
-    for label, env_extra in [
-        ("S16-default", {}),
-        ("S8-forced", {"MLX_OMARCHY_Q4_TOP1_S8": "1"}),
-        ("fallback", {"MLX_OMARCHY_Q4_TOP1": "0"}),
-    ]:
+    for label, env_extra in arms:
         br = _run_gpu_child(env_extra, bracket_script)
         print(f"PASS {label} 0-ULP exact logit bracket: {br}")
 
