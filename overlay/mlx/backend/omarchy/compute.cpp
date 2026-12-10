@@ -345,6 +345,12 @@
 #include "scan_rows_bf16.h"
 #include "scan_rows_f16.h"
 #include "scan_rows_f32.h"
+#include "scan_rows_block_sum_f32.h"
+#include "scan_rows_block_sum_f16.h"
+#include "scan_rows_block_sum_bf16.h"
+#include "scan_rows_block_emit_f32.h"
+#include "scan_rows_block_emit_f16.h"
+#include "scan_rows_block_emit_bf16.h"
 #include "scan_rows_i32.h"
 #include "scan_rows_u32.h"
 #include "scan_rows_bool_sum.h"
@@ -2389,6 +2395,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_rows_f16, scan_rows_f16_size};
     case ComputeKernel::ScanRowsBF16:
       return {scan_rows_bf16, scan_rows_bf16_size};
+    case ComputeKernel::ScanRowsBlockSumF32:
+      return {scan_rows_block_sum_f32, scan_rows_block_sum_f32_size};
+    case ComputeKernel::ScanRowsBlockSumF16:
+      return {scan_rows_block_sum_f16, scan_rows_block_sum_f16_size};
+    case ComputeKernel::ScanRowsBlockSumBF16:
+      return {scan_rows_block_sum_bf16, scan_rows_block_sum_bf16_size};
+    case ComputeKernel::ScanRowsBlockEmitF32:
+      return {scan_rows_block_emit_f32, scan_rows_block_emit_f32_size};
+    case ComputeKernel::ScanRowsBlockEmitF16:
+      return {scan_rows_block_emit_f16, scan_rows_block_emit_f16_size};
+    case ComputeKernel::ScanRowsBlockEmitBF16:
+      return {scan_rows_block_emit_bf16, scan_rows_block_emit_bf16_size};
     case ComputeKernel::ScanRowsI32:
       return {scan_rows_i32, scan_rows_i32_size};
     case ComputeKernel::ScanRowsU32:

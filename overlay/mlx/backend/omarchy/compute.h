@@ -2754,6 +2754,15 @@ enum class ComputeKernel : uint16_t {
   // probe variant for RADV wave64 occupancy vs the shipped R2S16 build
   // (MLX_OMARCHY_MULTI_R2S32). Appended before Count.
   QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast,
+  // Two-level multi-workgroup parallel long-row float sum scan
+  // (shaders/scan_suffix_rows_chunk.comp). Appended before Count so earlier
+  // ComputeKernel profile ids stay stable.
+  ScanRowsBlockSumF32,
+  ScanRowsBlockSumF16,
+  ScanRowsBlockSumBF16,
+  ScanRowsBlockEmitF32,
+  ScanRowsBlockEmitF16,
+  ScanRowsBlockEmitBF16,
   Count,
 };
 
