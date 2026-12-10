@@ -81,3 +81,32 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
   ~/.venvs/w9D-matrix/bin/python ~/scratch/g13c-bench.py \
   --model mlx-community/Qwen3-4B-4bit --tokens 64 --prompt-tokens 2048
 ```
+
+## Provenance (`scripts/mlx_provenance.py`)
+
+The producing lib `4dac9211…` was superseded in place by the stacked
+resnorm lib during the same session. `scripts/mlx_provenance.py`
+verifies `match` for both the surviving baseline profiling lib
+(`a47d88e2`, cmat16 receipt) and the merged descendant `91712d9e`
+below, which carries this change (compiled `0.32.4`,
+`dist_version "0.32.4"`, all file hashes `match: true`):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "91712d9e00d989045d1c1f6bbe20ea86900c0967378def5a54f66479b7aa3cbd",
+      "record_sha256": "91712d9e00d989045d1c1f6bbe20ea86900c0967378def5a54f66479b7aa3cbd",
+      "match": true
+    }
+  ],
+  "dist_version": "0.32.4",
+  "mx_version": "0.32.4",
+  "version_match": true
+}
+```

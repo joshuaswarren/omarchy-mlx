@@ -33529,10 +33529,13 @@ void ScaledDotProductAttention::eval_gpu(
           omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
       const int q_len_pad = (q_len + 15) & ~15;
       // The shader derives the causal offset as matrix_n - matrix_m, so
-      // matrix_n carries k_len + the q pad, not k_len_pad; staged k/v
-      // rows get one extra zeroed 16-tile of slack because a tile load
-      // can reach up to 15 rows past the last visible key.
-      const int k_stage_rows = ((k_len + (q_len_pad - q_len)) + 31) & ~15;
+      // matrix_n carries k_len + the q pad, not k_len_pad. A 16-key tile
+      // load whose block starts at or before last_key (matrix_n - 1)
+      // touches at most 16*floor((K-1)/16)+15 = K+14, so staging needs
+      // >= K+15 rows; align up to a full tile and add one full spare
+      // tile, which leaves 16..31 safe tail rows for every K % 16.
+      const int k_stage_rows =
+          omarchy::sdpa_causal_flash_pad_stage_rows(k_len, q_len);
       const bool cf16_pad_on =
           omarchy::sdpa_causal_flash_coopmat16_enabled(
               cf16_env, cf16_shape, q_len, true,

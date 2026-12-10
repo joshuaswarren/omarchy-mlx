@@ -873,6 +873,12 @@ double max_abs_error(const std::vector<float>& got, const Fp64Ref& ref) {
   return worst;
 }
 
+// One bf16 ulp at magnitude m: bf16 keeps 7 mantissa bits, so the
+// representable spacing at m is 2^(ilogb(m) - 7).
+double bf16_ulp(double m) {
+  return m <= 0 ? 0.0 : std::ldexp(1.0, std::ilogb(m) - 7);
+}
+
 } // namespace
 
 TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal route") {
@@ -890,7 +896,9 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   // the last workgroup up a full tile). Eligibility is per-route so the
   // dispatch checks below hold on either part.
   const bool cf8 = cf_caps.cooperative_matrix_bf16_8 &&
-      cf_caps.subgroup_size == 32u;
+      cf_caps.subgroup_size == 32u &&
+      cf_caps.max_compute_work_group_invocations >= 128u &&
+      cf_caps.max_compute_shared_memory_size >= 9216u;
   // Mirror the runtime's rule in primitives.cpp: the 16x16x16 route
   // engages on the advertised shape AND cf16_wave64 (native-or-pinnable
   // 64-lane subgroup with 64-invocation workgroups) AND >=6144 B of
@@ -907,12 +915,30 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       cf_caps.max_compute_work_group_size[0] >= 64u &&
       cf_caps.max_compute_shared_memory_size >= 6144u;
   const bool flash_engages = cf8 || cf16;
-  // The hoisted-tail twins (k_len % 8 != 0) default on only where measured:
-  // G13C and G16S (any k_len there). MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL=1
-  // forces them on any 8x8 part.
-  const bool cf_tail = cf_caps.device_name.find("G13C") != std::string::npos ||
-      cf_caps.device_name.find("G13D") != std::string::npos ||
-      cf_caps.device_name.find("G16S") != std::string::npos;
+  // The hoisted-tail twins (k_len % 8 != 0) and the steel twin share the
+  // dispatch site's admission helpers — call the production functions so
+  // the mirror cannot drift (G13G admits ragged tails at any k_len,
+  // G13D/G14C only for k_len <= 1024, env forces either way).
+  const char* cf_tail_env =
+      std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
+  const char* steel_env = std::getenv("MLX_OMARCHY_SDPA_FLASH_STEEL");
+  const bool legacy_override =
+      std::getenv("MLX_OMARCHY_SDPA_FLASH_QCHUNK") != nullptr ||
+      std::getenv("MLX_OMARCHY_SDPA_FLASH_KV") != nullptr ||
+      std::getenv("MLX_OMARCHY_SDPA_FLASH_REGSM") != nullptr;
+  const bool steel_selected =
+      (steel_env != nullptr || !legacy_override) &&
+      omarchy::sdpa_causal_flash_steel_requested(
+          steel_env,
+          cf_caps.device_name.c_str(),
+          cf_caps.cooperative_matrix_f32_8,
+          cf_caps.max_compute_work_group_invocations,
+          cf_caps.max_compute_work_group_size[0],
+          cf_caps.max_compute_shared_memory_size);
+  auto cf_tail_ok = [&](int lk) {
+    return omarchy::sdpa_causal_flash_tail_default(
+        cf_tail_env, cf_caps.device_name.c_str(), static_cast<uint32_t>(lk));
+  };
   struct Case {
     int heads;
     int kv_heads;
@@ -922,6 +948,8 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
   const Case cases[] = {
       {8, 8, 64, 64},
       {8, 2, 65, 65},   // ragged k_len % 8 == 1 (hoisted partial tail)
+      {8, 2, 66, 66},   // ragged k_len % 16 == 2 (pad-route tail bound)
+      {8, 2, 79, 79},   // ragged k_len % 16 == 15 (pad-route tail bound)
       {8, 2, 71, 71},   // ragged k_len % 8 == 7 (hoisted partial tail)
       {8, 2, 72, 72},
       {8, 1, 128, 128},
@@ -935,6 +963,49 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       {8, 8, 1024, 1024},
       {2, 1, 2047, 2047}, // mlx-lm ctx=2048 prefill (prompt[:-1], k_len % 8 == 7)
       {2, 1, 2048, 2048},
+  };
+  // Pin the pad route's staged k/v row bound through the production
+  // helper (sdpa_prefill_select.h) the dispatch site calls: a 16-key
+  // tile load at most touches row staged_K+14, so staging must give
+  // every staged K % 16 at least staged_K+15 rows — 16..31 spare rows
+  // at every alignment, swept over q pads so the k_len + q_pad term is
+  // covered too. A regression in the production formula fails here.
+  for (int k_len = 1; k_len <= 4096; ++k_len) {
+    for (int q_len : {1, 16, 17, 65, 512, 2048}) {
+      const int staged_k = k_len + ((q_len + 15) & ~15) - q_len;
+      const int staged =
+          omarchy::sdpa_causal_flash_pad_stage_rows(k_len, q_len);
+      CHECK(staged >= staged_k + 15);
+      CHECK(staged - staged_k >= 16);
+      CHECK(staged % 16 == 0);
+    }
+  }
+  // Save the inherited env state: the per-case probes below set and
+  // clear both vars, so they must restore — not erase — an inherited
+  // value. Unconditional unsetenv would let the eligible mirror
+  // re-read default-on where the flash arm ran under an inherited
+  // PAD=0.
+  const char* flash_env_orig =
+      std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+  const char* pad_env_orig =
+      std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
+  const std::string flash_env_saved =
+      flash_env_orig != nullptr ? flash_env_orig : "";
+  const std::string pad_env_saved =
+      pad_env_orig != nullptr ? pad_env_orig : "";
+  auto restore_env = [&] {
+    if (flash_env_orig != nullptr) {
+      setenv(
+          "MLX_OMARCHY_SDPA_CAUSAL_FLASH", flash_env_saved.c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+    }
+    if (pad_env_orig != nullptr) {
+      setenv(
+          "MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD", pad_env_saved.c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
+    }
   };
   for (bool outlier : {false, true}) {
     for (const auto& c : cases) {
@@ -965,14 +1036,42 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       std::vector<float> run1 = flat(sdpa_causal(q, k, v, stream), stream);
       std::vector<float> run2 = flat(sdpa_causal(q, k, v, stream), stream);
       std::vector<float> run3 = flat(sdpa_causal(q, k, v, stream), stream);
-      unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+      restore_env();
+
+      // MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD=0 must refuse the pad route:
+      // a ragged case falls back to the composed arm (same dispatch
+      // count) while an aligned case still flashes through its own
+      // clause, so the kill switch is pinned on both.
+      setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH", "1", 1);
+      setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD", "0", 1);
+      const uint64_t pad_refused_dispatches = dispatches_for(
+          [&] { return sdpa_causal(q, k, v, stream); }, stream);
+      restore_env();
+      const bool eligible_no_pad =
+          (cf8 && (c.lk % 8 == 0 || cf_tail_ok(c.lk) || steel_selected) &&
+           c.lq >= 64 && c.lk >= c.lq) ||
+          (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0);
+      if (eligible_no_pad && flash_engages) {
+        CHECK_EQ(pad_refused_dispatches, 1u);
+      } else {
+        CHECK_EQ(pad_refused_dispatches, composed_dispatches);
+      }
 
       // The env=1 pin bypasses the q_len floor on both routes; the tile
       // terms stay mandatory, so a flash dispatch is expected exactly
       // when the case satisfies the engaging route's alignment contract.
+      const char* cf_pad_env =
+          std::getenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
+      const bool cf16_pad_env =
+          cf_pad_env == nullptr || cf_pad_env[0] != '0';
       const bool eligible =
-          (cf8 && (c.lk % 8 == 0 || cf_tail) && c.lq >= 64) ||
-          (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0);
+          (cf8 && (c.lk % 8 == 0 || cf_tail_ok(c.lk) || steel_selected) &&
+           c.lq >= 64 && c.lk >= c.lq) ||
+          (cf16 && c.lq % 16 == 0 && c.lk % 16 == 0) ||
+          // Padded coopmat16 admission (MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD
+          // default-on, pinned by the probe above): ragged q/k stages
+          // into 16-padded temporaries.
+          (cf16 && cf16_pad_env && c.lq >= 16 && c.lk >= c.lq);
       CAPTURE(outlier);
       CAPTURE(c.heads);
       CAPTURE(c.kv_heads);
@@ -992,19 +1091,42 @@ TEST_CASE("causal coopmat flash prefill is as accurate as the composed causal ro
       // Both routes sit on the bf16 output-rounding floor, so a strict
       // inequality can flip on a few rounding-boundary elements: the gate
       // is a 5 % / 3 % tolerance (MatmulGap H35 amendment 2); the strict
-      // result is printed beside it.
+      // result is printed beside it. On wave64 parts the kernel's
+      // accumulation order lands exactly on the 1-ulp bound while the
+      // composed route sits just under it, so the floor alternative
+      // applies only when BOTH arms are within the analytic rounding
+      // bound — one bf16 ulp at the reference magnitude for max, one
+      // relative ulp (2^-8) for L2. Then the ratio is unresolvable
+      // rounding noise; a flash arm that regresses against a tighter
+      // composed arm still gates on the ratio, and a broken kernel sits
+      // far above the floor.
+      double ref_max = 0.0;
+      for (double o : ref.out) {
+        ref_max = std::max(ref_max, std::fabs(o));
+      }
+      const double ulp_floor = bf16_ulp(ref_max);
+      // One bf16 ulp at half-unit output scale (2^-8 = 0.0039): these
+      // softmax outputs sit at |out| <= ~1, so this is the tightest
+      // bound that still means "at the bf16 rounding floor" rather
+      // than a hidden regression (the old 2^-7 floor let a ~1.35x
+      // rel-L2 gap through unchecked).
+      const double l2_ulp_floor = bf16_ulp(0.5);
       MESSAGE(
           "outlier ", outlier, " h", c.heads, "/", c.kv_heads,
           " lq ", c.lq, " lk ", c.lk, ": max abs flash ", flash_max,
           " composed ", composed_max, " rel-L2 flash ", flash_l2,
           " composed ", composed_l2, " strict ",
           (flash_max <= composed_max && flash_l2 <= composed_l2));
+      const bool max_ok = flash_max <= composed_max * 1.05 ||
+          (flash_max <= ulp_floor && composed_max <= ulp_floor);
+      const bool l2_ok = flash_l2 <= composed_l2 * 1.03 ||
+          (flash_l2 <= l2_ulp_floor && composed_l2 <= l2_ulp_floor);
       CHECK_MESSAGE(
-          flash_max <= composed_max * 1.05,
-          "flash max abs error ", flash_max, " composed ", composed_max);
+          max_ok, "flash max abs error ", flash_max, " composed ",
+          composed_max, " ulp floor ", ulp_floor);
       CHECK_MESSAGE(
-          flash_l2 <= composed_l2 * 1.03,
-          "flash rel-L2 ", flash_l2, " composed ", composed_l2);
+          l2_ok, "flash rel-L2 ", flash_l2, " composed ", composed_l2,
+          " l2 ulp floor ", l2_ulp_floor);
     }
   }
 

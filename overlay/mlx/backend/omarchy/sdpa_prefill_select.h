@@ -177,4 +177,19 @@ inline bool sdpa_causal_flash_steel_requested(
       std::strstr(device_name, "Apple") != nullptr;
 }
 
+// Staged k/v row count for the padded coopmat16 causal flash route in
+// ScaledDotProductAttention::eval_gpu. The shader derives the causal
+// offset as matrix_n - matrix_m, so the staging buffer carries k_len
+// plus the q pad rows; a 16-key tile load whose block starts at or
+// before the last real key touches at most
+// 16*floor((K-1)/16)+15 = K+14 rows, so staging needs >= staged_K+15.
+// Aligning staged_K up to a full 16-row tile and adding one full spare
+// tile leaves 16..31 safe tail rows for every staged K % 16. Shared by
+// the dispatch site and the bounds regression test so the test pins the
+// production formula rather than a local copy of it.
+inline int sdpa_causal_flash_pad_stage_rows(int k_len, int q_len) {
+  const int q_len_pad = (q_len + 15) & ~15;
+  return ((k_len + (q_len_pad - q_len) + 15) & ~15) + 16;
+}
+
 } // namespace mlx::core::omarchy
