@@ -774,7 +774,13 @@ std::vector<array> call(
 // so K decode steps run back-to-back with no host round trip between
 // them. Each copy's token is snapshotted by a vector copy emitted
 // inside the same batch — the shared held buffer alone would carry
-// only the last draw. The graph must produce the sampled token itself
+// only the last draw. State inputs thread the same way: a captured
+// copy node reading a leaf and writing a held output's buffer marks a
+// state-carry edge, and copy k's leaf rebinds to that held buffer so
+// later copies read the accumulated state the prior copies left
+// (donation cannot rescue the input itself — a tape leaf's refcount
+// keeps it unsharable, so slice_update's in-place arm never fires for
+// imported graphs). The graph must produce the sampled token itself
 // (argmax or fused categorical inside the recipe); a logits-emitting
 // graph has nothing to feed back and is refused by the tok_out check.
 // Requires an already-captured recipe: run call() twice first (the

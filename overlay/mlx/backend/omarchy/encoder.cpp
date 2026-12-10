@@ -2646,6 +2646,17 @@ bool CommandEncoder::replay(
     return false;
   }
   std::vector<PendingNode> nodes = cap.nodes;
+  if (replay_dbg) {
+    for (size_t ni = 0; ni < nodes.size(); ++ni) {
+      const auto& n = nodes[ni];
+      std::fprintf(
+          stderr,
+          "[replay] node=%zu kind=%d src=%p dst=%p size=%llu\n",
+          ni, static_cast<int>(n.kind),
+          static_cast<void*>(n.src), static_cast<void*>(n.dst),
+          static_cast<unsigned long long>(n.size));
+    }
+  }
   for (const auto& leaf : cap.leaves) {
     auto& node = nodes[leaf.node_idx];
     auto* vb = static_cast<const VulkanBuffer*>(
@@ -2745,6 +2756,19 @@ bool CommandEncoder::replay(
           patch.divisor);
     }
   }
+  // A chained call can rebind a leaf onto the held output buffer its own
+  // copy node wrote: the read becomes a same-range self-copy. Identity
+  // copies are no-ops, and vkCmdCopyBuffer forbids overlapping regions —
+  // drop them before they reach pending_.
+  nodes.erase(
+      std::remove_if(
+          nodes.begin(),
+          nodes.end(),
+          [](const PendingNode& n) {
+            return n.kind == PendingNode::Kind::Copy && n.src == n.dst &&
+                n.src_offset == n.dst_offset;
+          }),
+      nodes.end());
   // Captured descriptor sets are dead: their pool retired with the
   // capture submission. Allocate a fresh set per dispatch and write the
   // rebound bindings into it.

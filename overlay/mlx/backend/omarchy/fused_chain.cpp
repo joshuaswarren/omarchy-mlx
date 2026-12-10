@@ -15134,6 +15134,13 @@ struct Entry {
   // nodes refresh it in place.
   std::vector<int> out_src;
   std::vector<array> held_outputs;
+  // in_state[i] >= 0: input i's state is carried forward by held output
+  // in_state[i] — a captured copy node read input i's leaf buffer and
+  // wrote that output's buffer, so chained copies must read the held
+  // buffer the prior copy left, not the caller's input again. -2 marks
+  // an ambiguous edge (one input copied into two held outputs) where
+  // sequential semantics cannot be reproduced and chaining must decline.
+  std::vector<int> in_state;
   // Binds the entry to the graph that owns |fun|: a live table keeps
   // its Function* address unique, and a released table leaves an
   // expired weak ref whose stale entry is evicted on next lookup — so
@@ -15339,8 +15346,23 @@ std::vector<array> call_chain(
       }
     }
   }
+  for (const int edge : entry->in_state) {
+    if (edge == -2) {
+      // One input copied into two held outputs — no single leaf buffer
+      // reproduces sequential semantics, so the chain must stay eager.
+      return {};
+    }
+  }
   std::vector<std::vector<array>> inputs_k(chain_len, inputs);
   for (int k = 1; k < chain_len; ++k) {
+    // Every copy writes the same captured output buffers, so a state
+    // input reads the prior copies' accumulated writes from the held
+    // buffer rather than the caller's input — sequential semantics.
+    for (size_t i = 0; i < entry->in_state.size(); ++i) {
+      if (entry->in_state[i] >= 0) {
+        inputs_k[k][i] = entry->held_outputs[entry->in_state[i]];
+      }
+    }
     inputs_k[k][tok_in] = held_tok;
     if (pos_in >= 0) {
       inputs_k[k][pos_in] = pos_bufs[k - 1];
@@ -15596,6 +15618,40 @@ void maybe_capture(
     entry.out_src.push_back(src);
     entry.held_outputs.push_back(outs[j]);
   }
+  // State-carry edges for call_chain: a captured Copy node whose src is
+  // a leaf input and whose dst is a held output's buffer carries that
+  // input forward (the non-donated slice-update "out = in" init copy —
+  // a tape leaf always has refcount >= 2, so slice_update can never
+  // donate for imported graphs and every state output lands in a fresh
+  // captured buffer). Chained copies must read the held buffer the prior
+  // copy wrote, not the caller's input again.
+  entry.in_state.assign(inputs.size(), -1);
+  for (const auto& leaf : cap->leaves) {
+    // A kReplaySrcSlot leaf exists only for Copy nodes (capture_note).
+    if (leaf.slot != CommandEncoder::kReplaySrcSlot) {
+      continue;
+    }
+    const VkBuffer wbuf = cap->nodes[leaf.node_idx].dst;
+    for (size_t j = 0; j < outs.size(); ++j) {
+      if (entry.out_src[j] >= 0) {
+        continue;
+      }
+      auto data = entry.held_outputs[j].data_shared_ptr();
+      auto* jvb = data
+          ? static_cast<const VulkanBuffer*>(data->buffer.ptr())
+          : nullptr;
+      if (jvb == nullptr || jvb->buffer != wbuf) {
+        continue;
+      }
+      int& edge = entry.in_state[leaf.input_idx];
+      if (edge == -1) {
+        edge = static_cast<int>(j);
+      } else if (edge != static_cast<int>(j)) {
+        edge = -2;
+      }
+      break;
+    }
+  }
   if (reject) {
     if (replay_dbg) {
       std::fprintf(
@@ -15640,6 +15696,7 @@ void maybe_capture(
     it->second.stream = entry.stream;
     it->second.out_src = std::move(entry.out_src);
     it->second.held_outputs = std::move(entry.held_outputs);
+    it->second.in_state = std::move(entry.in_state);
     it->second.owner = owner;
   }
 }
