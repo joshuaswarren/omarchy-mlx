@@ -157,7 +157,26 @@ float fp8_decode_scaled(uint bits) {
     } \
   } \
   REDUCE_ROW(acc) \
-  if (lane_r == 0u && col < n) { \
+  if ((params.flags & 8u) != 0u) { \
+    float up_acc = subgroupShuffleXor(acc, kLanesPerRow); \
+    if (lane_r == 0u && (row_in_sg & 1u) == 0u && (col + 1u) < n) { \
+      float tg = acc; \
+      float tu = up_acc; \
+      if ((params.flags & 4u) != 0u) { \
+        uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
+        float gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
+        tg *= gs_factor; \
+        tu *= gs_factor; \
+      } \
+      float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u); \
+      float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u); \
+      float g_cap = tanh(g / params.alpha) * params.alpha; \
+      float u_cap = tanh(u / params.beta) * params.beta; \
+      float sig = 1.0 / (1.0 + exp(-g)); \
+      output_data.values[params.output_offset + out_batch0 * (n >> 1u) + (col >> 1u)] = \
+          bf16_store(g_cap * sig * u_cap); \
+    } \
+  } else if (lane_r == 0u && col < n) { \
     if ((params.flags & 4u) != 0u) { \
       uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
       acc *= uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
@@ -233,15 +252,40 @@ float fp8_decode_scaled(uint bits) {
     uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u); \
     gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0; \
   } \
-  [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
-    float total = acc[t]; \
-    REDUCE_ROW(total) \
-    if (lane_r == 0u && col < n) { \
-      if ((params.flags & 4u) != 0u) { \
-        total *= gs_factor; \
+  if ((params.flags & 8u) != 0u) { \
+    uint half_n = n >> 1u; \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      float total = acc[t]; \
+      REDUCE_ROW(total) \
+      float up_acc = subgroupShuffleXor(total, kLanesPerRow); \
+      if (lane_r == 0u && (row_in_sg & 1u) == 0u && (col + 1u) < n) { \
+        float tg = total; \
+        float tu = up_acc; \
+        if ((params.flags & 4u) != 0u) { \
+          tg *= gs_factor; \
+          tu *= gs_factor; \
+        } \
+        float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u); \
+        float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u); \
+        float g_cap = tanh(g / params.alpha) * params.alpha; \
+        float u_cap = tanh(u / params.beta) * params.beta; \
+        float sig = 1.0 / (1.0 + exp(-g)); \
+        uint out_batch = group_table.values[base + 6u + t]; \
+        output_data.values[params.output_offset + out_batch * half_n + (col >> 1u)] = \
+            bf16_store(g_cap * sig * u_cap); \
       } \
-      uint out_batch = group_table.values[base + 6u + t]; \
-      output_data.values[params.output_offset + out_batch * n + col] = bf16_store(total); \
+    } \
+  } else { \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      float total = acc[t]; \
+      REDUCE_ROW(total) \
+      if (lane_r == 0u && col < n) { \
+        if ((params.flags & 4u) != 0u) { \
+          total *= gs_factor; \
+        } \
+        uint out_batch = group_table.values[base + 6u + t]; \
+        output_data.values[params.output_offset + out_batch * n + col] = bf16_store(total); \
+      } \
     } \
   } \
 }
