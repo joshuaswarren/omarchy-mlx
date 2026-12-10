@@ -1641,6 +1641,59 @@ void CommandEncoder::emit_pending() {
     std::fflush(stderr);
   }
 
+  // MLX_OMARCHY_WAVE_NODES (census diagnostic): each node's wave, kind,
+  // kernel and primitive, and every earlier node of the flush it hazards
+  // on (r RAW, w WAW, a WAR). Prints only; inert for recording.
+  static const bool dump_nodes = env_flag("MLX_OMARCHY_WAVE_NODES");
+  if (dump_nodes) {
+    auto overlaps = [](const TrackedRange& a, const TrackedRange& b) {
+      return a.buffer == b.buffer && a.offset < b.end && b.offset < a.end;
+    };
+    std::fprintf(stderr, "[wave-flush] nodes=%zu waves=%u\n", pending_.size(), waves + 1);
+    std::string src;
+    for (size_t i = 0; i < pending_.size(); ++i) {
+      src.clear();
+      const WaveNode& node = wave_nodes_[i];
+      for (size_t j = 0; j < i; ++j) {
+        const WaveNode& prev = wave_nodes_[j];
+        bool raw = false, waw = false, war = false;
+        for (const auto& r : node.reads) {
+          for (const auto& w : prev.writes) {
+            raw = raw || overlaps(r, w);
+          }
+        }
+        for (const auto& w : node.writes) {
+          for (const auto& pw : prev.writes) {
+            waw = waw || overlaps(w, pw);
+          }
+          for (const auto& pr : prev.reads) {
+            war = war || overlaps(w, pr);
+          }
+        }
+        if (raw || waw || war) {
+          src += std::to_string(j);
+          src += ':';
+          if (raw) src += 'r';
+          if (waw) src += 'w';
+          if (war) src += 'a';
+          src += ' ';
+        }
+      }
+      const PendingNode& p = pending_[i];
+      std::fprintf(
+          stderr,
+          "[wave-node] i=%zu lv=%u kind=%u k=%d prim=%.*s src=%s\n",
+          i,
+          levels[i],
+          static_cast<unsigned>(p.kind),
+          static_cast<int>(p.profile_kernel),
+          static_cast<int>(p.prim.size()),
+          p.prim.data(),
+          src.c_str());
+    }
+    std::fflush(stderr);
+  }
+
   // Wave 0 has no wave boundary before it, and needs none (M2D-6, phase
   // 3): the tracker was cleared at the submission boundary, so nothing
   // here can hazard on earlier work beyond what the submission's
