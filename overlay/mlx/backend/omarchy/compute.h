@@ -17,6 +17,8 @@ namespace mlx::core::omarchy {
 
 inline constexpr uint32_t kComputeThreadsPerGroup = 256;
 inline constexpr uint32_t kMaxComputeGroupCountX = 65535;
+// Spec-minimum maxComputeWorkGroupCount[2]: same value as X, a different axis.
+inline constexpr uint32_t kMaxComputeGroupCountZ = 65535;
 inline constexpr uint32_t kFloatPowerOperation = 37;
 // Vulkan's guaranteed floor for storage-buffer descriptors in one compute
 // descriptor set layout. Any kernel may assume this many binding slots.

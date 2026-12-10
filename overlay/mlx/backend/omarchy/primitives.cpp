@@ -1284,7 +1284,7 @@ void dispatch_matmul(
         caps.max_compute_shared_memory_size >= kMatmulNaxF16SharedBytes &&
         params.matrix_m >= 16u && params.matrix_n >= 16u &&
         params.matrix_k >= 16u &&
-        batch_count <= omarchy::kMaxComputeGroupCountX &&
+        batch_count <= omarchy::kMaxComputeGroupCountZ &&
         static_cast<uint64_t>(batch_count) * params.matrix_m * params.matrix_n <
             (1ull << 31) &&
         omarchy::matmul_f16_nax_default_part(caps.device_name);
@@ -1685,7 +1685,7 @@ void dispatch_matmul(
       params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
       params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
       bf16_vec_aligned &&
-      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      batch_count <= omarchy::kMaxComputeGroupCountZ &&
       caps.storage_buffer_16bit_access && caps.shader_int16 &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -1746,7 +1746,7 @@ void dispatch_matmul(
       params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
       params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
       bf16_vec_aligned &&
-      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      batch_count <= omarchy::kMaxComputeGroupCountZ &&
       caps.storage_buffer_16bit_access && caps.shader_int16 &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -1851,8 +1851,9 @@ void dispatch_matmul(
       causal.second == CausalSkip::None && out.dtype() == bfloat16 &&
       params.matrix_m == 1u && b_transposed && !a_transposed && !use_c &&
       alpha == 1.0f && params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
-      params.matrix_n >= 64u && bf16_vec_aligned &&
-      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
+      bf16_vec_aligned &&
+      batch_count <= omarchy::kMaxComputeGroupCountZ &&
       caps.storage_buffer_16bit_access && caps.shader_int16 &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -1993,7 +1994,7 @@ void dispatch_matmul(
       params.matrix_n >= 512u && (params.lhs_gap & 3u) == 0u &&
       bf16_vec_aligned &&
       f32_vec_batch_groups <= omarchy::kMaxComputeGroupCountX &&
-      batch_count <= omarchy::kMaxComputeGroupCountX &&
+      batch_count <= omarchy::kMaxComputeGroupCountZ &&
       (caps.subgroup_size == 32u ||
        caps.subgroup_size_32_admitted_max_wg >= 256u) &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
