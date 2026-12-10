@@ -15326,8 +15326,10 @@ std::vector<array> call_chain(
   if (pos_in >= 0) {
     pos_bufs.reserve(chain_len);
     for (int k = 1; k < chain_len; ++k) {
-      pos_bufs.push_back(
-          array(inputs[pos_in].item<int32_t>() + k, inputs[pos_in].dtype()));
+      // Caller-pos shape/dtype carry over; the DSU index readiness gate
+      // wants contiguous 1-D int32, so callers pass pos as [1] — a
+      // scalar pos leaf fails preflight and the chain stays eager.
+      pos_bufs.push_back(inputs[pos_in] + array(k, inputs[pos_in].dtype()));
     }
     if (!pos_bufs.empty()) {
       std::vector<array> peval(pos_bufs.begin(), pos_bufs.end());

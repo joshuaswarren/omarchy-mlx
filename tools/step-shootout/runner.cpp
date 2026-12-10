@@ -1,5 +1,8 @@
 // C++ step runner — drives imported prefill+step .mlxfn graphs, zero Python.
-// Usage: step_cpp <prefill.mlxfn> <step.mlxfn> <prompt_ids.txt> <n> <out.ndjson>
+// Usage: step_cpp <prefill.mlxfn> <step.mlxfn> <prompt_ids.txt> <n> [out.ndjson] [chain_k]
+// chain_k > 1 expects a step_pick graph (outs = next_tok, *state) and runs
+// ImportedFunction::call_chain: K recipe copies per submission, token fed
+// back on-device, one host read per K tokens.
 #include <mlx/mlx.h>
 #include <chrono>
 #include <cstdio>
@@ -21,6 +24,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   int n = std::atoi(argv[4]);
+  int chain_k = argc > 6 ? std::atoi(argv[6]) : 0;
   std::ofstream out(argc > 5 ? argv[5] : "/dev/null");
 
   std::vector<int> ids;
@@ -41,8 +45,74 @@ int main(int argc, char** argv) {
   std::vector<int32_t> gen;
   gen.reserve(n);
   double wall = 0.0, host = 0.0;
-  int32_t next = -1;
   int32_t pos = (int32_t)ids.size();
+
+  if (chain_k > 1) {
+    // step_pick graph: outs = (next_tok, *state). call_chain replays the
+    // captured recipe K times in one submission — copy k reads the token
+    // copy k-1 wrote on-device; one host sync per K tokens.
+    auto nxt = mx::argmax(logits, -1).astype(mx::int32);
+    mx::eval(nxt);
+    mx::array tok_arr = nxt;
+    gen.push_back(nxt.item<int32_t>());
+    out << "{\"runner\":\"cpp\",\"i\":0,\"id\":" << gen.back()
+        << ",\"wall_ms\":0,\"host_ms\":0}\n";
+    int i = 1;
+    while (i < n) {
+      int K = std::min(chain_k, n - i);
+      mx::Args args;
+      args.push_back(tok_arr);
+      // [1], not scalar: the DSU index readiness gate requires ndim==1.
+      args.push_back(mx::array({pos}, mx::int32));
+      args.insert(args.end(), state.begin(), state.end());
+      auto a = clk::now();
+      auto outs = step.call_chain(args, 0, 1, 0, K);
+      if (outs.empty()) {
+        // No recipe yet (capture primes on the 2nd operator() call) or
+        // preflight declined: run the pick step per-token instead.
+        auto o = step(args);
+        mx::eval(o.at(0));
+        tok_arr = o.at(0);
+        int32_t t = o.at(0).item<int32_t>();
+        auto c = clk::now();
+        state.assign(o.begin() + 1, o.end());
+        gen.push_back(t);
+        wall += ms(a, c);
+        host += ms(a, c);
+        out << "{\"runner\":\"cpp\",\"i\":" << i << ",\"id\":" << t
+            << ",\"wall_ms\":" << ms(a, c) << ",\"host_ms\":" << ms(a, c)
+            << "}\n";
+        i++;
+        pos++;
+        continue;
+      }
+      // outs[0..K) per-copy tokens, outs[K] the last-copy token again,
+      // outs[K+1..) the step's declared state tail.
+      std::vector<mx::array> toks(outs.begin(), outs.begin() + K);
+      mx::eval(toks);
+      double wall_chain = 0.0;
+      for (int k = 0; k < K; k++) {
+        int32_t t = toks[k].item<int32_t>();
+        gen.push_back(t);
+        out << "{\"runner\":\"cpp\",\"i\":" << (i + k) << ",\"id\":" << t
+            << ",\"wall_ms\":" << wall_chain / K << ",\"host_ms\":0}\n";
+      }
+      auto c = clk::now();
+      wall_chain = ms(a, c);
+      tok_arr = outs[K - 1];
+      state.assign(outs.begin() + K + 1, outs.end());
+      wall += wall_chain;
+      i += K;
+      pos += K;
+    }
+    std::fprintf(stderr,
+        "cpp-chain: K=%d load=%.1fms prefill=%.1fms(%zu) n=%d wall=%.3fms/tok tok/s=%.1f\n",
+        chain_k, load_ms, prefill_ms, ids.size(), n, wall / n,
+        1000.0 * n / wall);
+    return 0;
+  }
+
+  int32_t next = -1;
   for (int i = 0; i < n; i++) {
     auto a = clk::now();
     if (next >= 0) {
