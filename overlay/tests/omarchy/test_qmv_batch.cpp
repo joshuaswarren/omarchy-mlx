@@ -1484,3 +1484,114 @@ TEST_CASE("nvfp4 batch-shared bf16 GEMV covers 1..8 rows, [B,1,K] batches, and s
   }
 }
 
+TEST_CASE("q8 g32 and g128 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batches, and strided views") {
+  if (!have_gpu()) return;
+  Stream s = gpu_stream();
+  for (int group_size : {32, 128}) {
+    CAPTURE(group_size);
+    auto make_q8g = [&](int n, int k) {
+      array w = multiply(
+          random::normal(Shape{n, k}, float32, std::nullopt, s), array(0.05f), s);
+      auto parts = quantize(astype(w, bfloat16, s), group_size, 8, "affine", std::nullopt, s);
+      Weight q{parts[0], parts[1], parts[2]};
+      eval({q.w, q.scales, q.biases});
+      return q;
+    };
+    auto run_q8g = [&](const array& x, const Weight& q, bool enabled) {
+      setenv("MLX_OMARCHY_QMV_Q8_BATCH", enabled ? "1" : "0", 1);
+      array out = quantized_matmul(
+          x, q.w, q.scales, q.biases, true, group_size, 8, "affine", s);
+      out.eval();
+      omarchy::get_command_encoder(s).synchronize();
+      unsetenv("MLX_OMARCHY_QMV_Q8_BATCH");
+      return out;
+    };
+    auto rows_one_by_one_q8g = [&](const array& x, const Weight& q) {
+      int t = x.shape(1);
+      int k = x.shape(2);
+      std::vector<array> parts;
+      parts.reserve(t);
+      for (int i = 0; i < t; ++i) {
+        array row = contiguous(slice(x, {0, i, 0}, {1, i + 1, k}, s), false, s);
+        row.eval();
+        parts.push_back(run_q8g(row, q, false));
+      }
+      array joined = concatenate(parts, 1, s);
+      joined.eval();
+      omarchy::get_command_encoder(s).synchronize();
+      return joined;
+    };
+    const omarchy::ComputeKernel want_g32[7] = {
+        omarchy::ComputeKernel::QmmVecQ8G32Batch2BF16,
+        omarchy::ComputeKernel::QmmVecQ8G32Batch3BF16,
+        omarchy::ComputeKernel::QmmVecQ8G32Batch4BF16,
+        omarchy::ComputeKernel::QmmVecQ8G32Batch5BF16,
+        omarchy::ComputeKernel::QmmVecQ8G32Batch6BF16,
+        omarchy::ComputeKernel::QmmVecQ8G32Batch7BF16,
+        omarchy::ComputeKernel::QmmVecQ8G32Batch8BF16,
+    };
+    const omarchy::ComputeKernel want_g128[7] = {
+        omarchy::ComputeKernel::QmmVecQ8G128Batch2BF16,
+        omarchy::ComputeKernel::QmmVecQ8G128Batch3BF16,
+        omarchy::ComputeKernel::QmmVecQ8G128Batch4BF16,
+        omarchy::ComputeKernel::QmmVecQ8G128Batch5BF16,
+        omarchy::ComputeKernel::QmmVecQ8G128Batch6BF16,
+        omarchy::ComputeKernel::QmmVecQ8G128Batch7BF16,
+        omarchy::ComputeKernel::QmmVecQ8G128Batch8BF16,
+    };
+    const omarchy::ComputeKernel* want = group_size == 32 ? want_g32 : want_g128;
+    Weight probe = make_q8g(64, 128);
+    array probe_x = astype(
+        random::normal(Shape{1, 2, 128}, float32, std::nullopt, s), bfloat16, s);
+    eval(probe_x);
+    const bool active = ran(
+        traced_kernels([&] { run_q8g(probe_x, probe, true); }), want[0]);
+    struct Cell { int n; int k; };
+    for (Cell cell : {Cell{64, 128}, Cell{131, 512}}) {
+      Weight q = make_q8g(cell.n, cell.k);
+      for (int m = 2; m <= 8; ++m) {
+        array x = astype(
+            random::normal(Shape{1, m, cell.k}, float32, std::nullopt, s),
+            bfloat16,
+            s);
+        eval(x);
+        array out_rows = run_q8g(x, q, true);
+        if (active) {
+          auto ks = traced_kernels([&] { run_q8g(x, q, true); });
+          CHECK(ran(ks, want[m - 2]));
+          CHECK(array_equal(out_rows, rows_one_by_one_q8g(x, q), s).item<bool>());
+          auto ks_off = traced_kernels([&] { run_q8g(x, q, false); });
+          CHECK_FALSE(ran(ks_off, want[m - 2]));
+        }
+        array xb = contiguous(swapaxes(x, 0, 1, s), false, s);
+        eval(xb);
+        array out_b = run_q8g(xb, q, true);
+        if (active) {
+          if (group_size == 32) {
+            auto ks_b = traced_kernels([&] { run_q8g(xb, q, true); });
+            CHECK(ran(ks_b, want[m - 2]));
+          }
+          CHECK(array_equal(out_b, swapaxes(out_rows, 0, 1, s), s).item<bool>());
+        }
+      }
+      for (int m : {2, 5, 8}) {
+        array x_pad = astype(
+            random::normal(Shape{1, m, cell.k + 64}, float32, std::nullopt, s),
+            bfloat16,
+            s);
+        eval(x_pad);
+        array x_strided = slice(x_pad, {0, 0, 0}, {1, m, cell.k}, s);
+        array x_dense = contiguous(x_strided, false, s);
+        eval(x_dense);
+        array out_s = x_dense;
+        auto ks_s = traced_kernels([&] { out_s = run_q8g(x_strided, q, true); });
+        CHECK(array_equal(out_s, run_q8g(x_dense, q, true), s).item<bool>());
+        if (active) {
+          CHECK(ran(ks_s, want[m - 2]));
+          CHECK(ks_s.size() == 1u);
+        }
+      }
+    }
+  }
+}
+
