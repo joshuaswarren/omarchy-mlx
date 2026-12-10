@@ -1,0 +1,35 @@
+--- a/mlx/export.cpp
++++ b/mlx/export.cpp
+@@ -7,6 +7,9 @@
+ #include "mlx/ops.h"
+ #include "mlx/primitives.h"
+ #include "mlx/transforms_impl.h"
++#ifdef MLX_OMARCHY_BACKEND
++#include "mlx/backend/omarchy/fused_chain.h"
++#endif
+ #include "mlx/utils.h"
+ #include "mlx/version.h"
+ 
+@@ -1075,8 +1085,22 @@
+   for (auto& [_, v] : sorted_kwargs) {
+     inputs.push_back(v);
+   }
++#ifdef MLX_OMARCHY_BACKEND
++  // The cache keys on |fun|'s address inside the table; passing ftable
++  // as owner keeps the table alive for the entry's lifetime so the
++  // address can never be recycled (pointer-ABA).
++  if (auto outs = omarchy::import_replay::call(fun, ftable, inputs);
++      !outs.empty()) {
++    return outs;
++  }
++  auto outs = detail::compile_replace(
++      fun->tape, fun->inputs, fun->outputs, inputs, ftable->shapeless);
++  omarchy::import_replay::maybe_capture(fun, ftable, inputs, outs);
++  return outs;
++#else
+   return detail::compile_replace(
+       fun->tape, fun->inputs, fun->outputs, inputs, ftable->shapeless);
++#endif
+ }
+ 
+ ImportedFunction import_function(const std::string& file) {

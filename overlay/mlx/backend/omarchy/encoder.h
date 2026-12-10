@@ -508,6 +508,9 @@ class MLX_API CommandEncoder
     }
     allocator().note_batch_buffer(buf);
     batch_buffers_.insert(buf);
+    if (capture_) {
+      capture_->held.push_back(data);
+    }
   }
 
   // Record one dispatch binding's owning buffer exactly like
@@ -908,13 +911,125 @@ class MLX_API CommandEncoder
     uint32_t nw{0};
   };
   std::vector<PendingNode> pending_;
+
+ public:
+  // --- Imported-graph dispatch replay (M4 Arm 2) ---
+  // begin_capture()/end_capture() bracket one fixed-shape tape eval:
+  // every PendingNode the batch records while the flag is set is also
+  // appended to capture_->nodes (all record modes), dispatch bindings
+  // are scanned against the leaf map so replay can rebind the caller's
+  // fresh input buffers, and every bound/held array's data_shared_ptr
+  // lands in capture_->held so the intermediate buffers stay pinned for
+  // the cache's lifetime. replay() pushes the recorded nodes back into
+  // pending_ (rebinding leaf slots and re-deriving patched offsets
+  // first) and emits them through the normal wave machinery, so hazard
+  // ordering comes from the recorded rd/wr sets.
+  struct ReplayLeaf {
+    uint32_t node_idx;
+    // Dispatch: index into PendingNode::bindings. Transfer nodes take
+    // the sentinels below (src for Copy, dst for Copy/Fill/Update).
+    uint32_t slot;
+    uint32_t input_idx;
+    VkBuffer old_buffer;
+    TrackedRange old_range;
+  };
+  static constexpr uint32_t kReplaySrcSlot = UINT32_MAX - 1;
+  static constexpr uint32_t kReplayDstSlot = UINT32_MAX - 2;
+  // A caller input keyed for leaf detection: the buffer alone is not
+  // enough — allocator arenas pack unrelated arrays into one VkBuffer,
+  // so the binding's tracked byte window must equal the input's.
+  struct ReplayLeafInput {
+    uint32_t input_idx;
+    VkDeviceSize offset;
+    VkDeviceSize end;
+  };
+  struct ReplayPatchDim {
+    uint32_t input_idx;
+    uint32_t word_idx;
+    int64_t stride_items;
+    // Eager per-axis window the replayed word must satisfy
+    // (compute_dynamic_offset_host): 0 <= start <= dim - win. Without
+    // these a replay could write outside the update window the eager
+    // path would refuse.
+    int64_t dim;
+    int64_t win;
+  };
+  // Re-derives params.output_offset on a captured strided-copy dispatch:
+  // items_offset = base + sum(word[dims[i].word_idx] * dims[i].stride),
+  // written back divided by |divisor| (the u128 element grouping).
+  // span_lo/span_hi are the destination window's signed span in element
+  // units — the out_lo/out_hi the eager strided copy accumulates before
+  // rejecting a window whose index span leaves i32 (copy.cpp). Replay
+  // must apply the same bound: a re-derived offset that eager would
+  // refuse aborts to the eager path instead of being submitted.
+  struct ReplayPatch {
+    uint32_t node_idx;
+    uint64_t base_items;
+    uint32_t divisor;
+    int64_t span_lo;
+    int64_t span_hi;
+    std::vector<ReplayPatchDim> dims;
+  };
+  struct Capture {
+    std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map;
+    std::vector<PendingNode> nodes;
+    std::vector<ReplayLeaf> leaves;
+    std::vector<ReplayPatch> patches;
+    std::vector<std::shared_ptr<array::Data>> held;
+    bool dirty{false};
+  };
+  bool capturing() const {
+    return capture_ != nullptr;
+  }
+  void begin_capture(std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map);
+  // Drains the capture state; returns nullptr when capture_abort marked
+  // it dirty (a node no replay recipe exists for arrived mid-capture).
+  std::unique_ptr<Capture> end_capture();
+  void capture_abort();
+  // Nodes recorded so far this capture; the DSU offset patch uses it to
+  // verify its strided copy landed as exactly one dispatch.
+  uint32_t capture_node_count() const {
+    return capture_ ? static_cast<uint32_t>(capture_->nodes.size())
+                    : UINT32_MAX;
+  }
+  // Register a params.output_offset patch against the last captured
+  // node. idx resolves to a caller input through the leaf map;
+  // |captured_items_offset| is the full item offset the node recorded
+  // (pre-u128 division) and |dims| describes how to re-derive it.
+  void capture_output_offset_patch(
+      const array& idx,
+      uint64_t captured_items_offset,
+      int64_t itemsize,
+      int64_t span_lo,
+      int64_t span_hi,
+      std::vector<ReplayPatchDim> dims);
+  // Pin one array's buffer for the cache's lifetime; called from
+  // add_temporary and the eval loop while capturing.
+  void capture_hold(const array& arr);
+  // True while capturing when |a|'s tracked byte window equals a caller
+  // input's — host-read bytes from it must not be baked into a recipe.
+  bool capture_leaf_matches(const array& a) const;
+  bool capture_leaf_view(const array& a) const;
+  // Mark the in-flight capture unusable; end_capture then drops it.
+  void capture_mark_dirty();
+  // Rebind leaf slots to |inputs|, re-derive patched offsets from the
+  // current index words, push every node into pending_, and emit.
+  // Returns false when an index input's host words are not readable
+  // now (same readiness gate as DynamicSliceUpdate::eval_gpu's host
+  // read); nothing is emitted on failure, so the caller runs eager.
+  bool replay(const Capture& cap, const std::vector<array>& inputs);
+  void capture_note(const PendingNode& node);
+  // Emit any buffered PendingNodes into the current command buffer now
+  // (replay() uses it to order output copies after the replayed list).
+  void emit_pending();
+
+ private:
   static bool wave_sched();
   static bool wave_diag();
   // Record the buffered nodes in wave order (wave_levels), one full
   // dependency barrier between waves plus the batch-head barrier, and
   // update the tracker exactly like the tape-order path. Called from
   // submit() before the command buffer is closed.
-  void emit_pending();
 
   /* Phase-1 dependency-export (design 22b395d): per-dispatch records
    * computed from the GATED_BARRIERS tracker, stored host-side, not
@@ -1008,6 +1123,7 @@ class MLX_API CommandEncoder
   // every mode (wave and straight-record). Backs
   // pending_write_touches(); cleared at the batch boundary.
   std::unordered_set<VkBuffer> pending_write_bufs_;
+  std::unique_ptr<Capture> capture_;
   mlx::core::allocator::Buffer sdpa_counter_buf_{nullptr};
   uint32_t sdpa_counter_words_{0};
   // Descriptor pools retired during recording. They ride the dispatcher

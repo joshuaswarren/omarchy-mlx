@@ -447,6 +447,16 @@ void copy_gpu_inplace(
     return;
   }
 
+  if (dynamic_i_offset || dynamic_o_offset) {
+    // The folded offsets were read on the host from an index array
+    // whose provenance this path cannot rebind at replay — they freeze
+    // into the recorded Copy node's parameters, so a later call's
+    // index words are ignored. Unless the caller registered an
+    // explicit replay patch (the DynamicSliceUpdate host path does
+    // not pass dynamic offsets here), refuse capture.
+    omarchy::get_command_encoder(s).capture_mark_dirty();
+  }
+
   auto check_dynamic_copy_extent = [&](const array& arr,
                                        int64_t item_offset,
                                        const Strides& strides,
@@ -538,6 +548,17 @@ void copy_gpu_inplace(
           CopyType::GeneralGeneral,
           s);
       return;
+    }
+    // Below this point the scalar's bytes are read on the host and
+    // baked into the Fill or fill-kernel node — and the scalar_is_zero
+    // branch picks a different node shape on top of it. Only a
+    // provably host-constant value may fold that way: a scalar view of
+    // a caller input's buffer (any window, not just the leaf's exact
+    // range) or a device-produced scalar, even drained, replays the
+    // capture step's frozen value, not the current call's. Refuse
+    // capture (w7H).
+    if (in_buffer->completion != 0 || encoder.capture_leaf_view(in)) {
+      encoder.capture_mark_dirty();
     }
     if (scalar_is_zero(in, i_offset)) {
       fill_pattern(s, out, o_offset, 0);

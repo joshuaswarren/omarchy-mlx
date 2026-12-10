@@ -3,6 +3,7 @@
 
 #include "mlx/backend/omarchy/encoder.h"
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <cstdio>
 #include <cstring>
@@ -564,8 +565,8 @@ void CommandEncoder::upload_device_local_if_needed(
         batch_buffers_.insert(noted);
       }
       pending_write_bufs_.insert(vb->buffer);
-      if (wave_sched()) {
-        PendingNode& node = pending_.emplace_back();
+      if (wave_sched() || capture_) {
+        PendingNode node;
         node.kind = PendingNode::Kind::Update;
         node.prim = trace::current_prim();
         node.dst = vb->buffer;
@@ -574,7 +575,12 @@ void CommandEncoder::upload_device_local_if_needed(
         const auto* src = static_cast<const uint8_t*>(vb->host_shadow);
         node.update_data.assign(src, src + vb->size);
         node.wr[node.nw++] = {vb->buffer, 0, vb->size};
-      } else {
+        capture_note(node);
+        if (wave_sched()) {
+          pending_.push_back(node);
+        }
+      }
+      if (!wave_sched()) {
         ensure_recording();
         if (tape_full_barriers()) {
           record_dependency_barrier();
@@ -646,8 +652,8 @@ void CommandEncoder::copy_buffer(
     batch_buffers_.insert(vb);
   }
   pending_write_bufs_.insert(dst);
-  if (wave_sched()) {
-    PendingNode& node = pending_.emplace_back();
+  if (wave_sched() || capture_) {
+    PendingNode node;
     node.kind = PendingNode::Kind::Copy;
     node.prim = trace::current_prim();
     node.src = src;
@@ -657,9 +663,13 @@ void CommandEncoder::copy_buffer(
     node.dst_offset = dst_offset;
     node.rd[node.nr++] = {src, src_offset, tracked_range_end(src_offset, size)};
     node.wr[node.nw++] = {dst, dst_offset, tracked_range_end(dst_offset, size)};
-    node_count_++;
-    trace::counters().vk_buffer_copies++;
-    return;
+    capture_note(node);
+    if (wave_sched()) {
+      pending_.push_back(node);
+      node_count_++;
+      trace::counters().vk_buffer_copies++;
+      return;
+    }
   }
   ensure_recording();
   // The tape-full diagnostic forces the heaviest dependency around the
@@ -708,8 +718,8 @@ void CommandEncoder::fill_buffer(
     batch_buffers_.insert(vb);
   }
   pending_write_bufs_.insert(dst);
-  if (wave_sched()) {
-    PendingNode& node = pending_.emplace_back();
+  if (wave_sched() || capture_) {
+    PendingNode node;
     node.kind = PendingNode::Kind::Fill;
     node.prim = trace::current_prim();
     node.dst = dst;
@@ -717,9 +727,13 @@ void CommandEncoder::fill_buffer(
     node.write_offset = offset;
     node.value = value;
     node.wr[node.nw++] = {dst, offset, tracked_range_end(offset, size)};
-    node_count_++;
-    trace::counters().vk_buffer_fills++;
-    return;
+    capture_note(node);
+    if (wave_sched()) {
+      pending_.push_back(node);
+      node_count_++;
+      trace::counters().vk_buffer_fills++;
+      return;
+    }
   }
   ensure_recording();
   if (tape_full_barriers()) {
@@ -1279,11 +1293,11 @@ void CommandEncoder::dispatch_compute_pipeline(
     }
   }
 
-  if (wave_sched()) {
+  if (wave_sched() || capture_) {
     // Buffer the node; submit() records it in wave order (emit_pending).
     // Everything order-independent happens here: binding-owner pinning,
     // work accounting, descriptor allocation and writing.
-    PendingNode& node = pending_.emplace_back();
+    PendingNode node;
     node.kind = PendingNode::Kind::Dispatch;
     node.prim = trace::current_prim();
     node.tape = in_tape_recording ? 1u : 0u;
@@ -1309,18 +1323,22 @@ void CommandEncoder::dispatch_compute_pipeline(
         node.wr[node.nw++] = range;
       }
     }
-    node_count_++;
-    trace::counters().vk_compute_dispatches++;
-    if (MLX_OMARCHY_TIMELINE_UNLIKELY(enq_t0 != 0)) {
-      timeline::record_span(
-          timeline::Kind::Enqueue,
-          timeline::SubKind::EnqueueTail,
-          enq_mid,
-          timeline::monotonic_ns(),
-          encoder_id_,
-          static_cast<uint64_t>(bindings.size()));
+    capture_note(node);
+    if (wave_sched()) {
+      pending_.push_back(node);
+      node_count_++;
+      trace::counters().vk_compute_dispatches++;
+      if (MLX_OMARCHY_TIMELINE_UNLIKELY(enq_t0 != 0)) {
+        timeline::record_span(
+            timeline::Kind::Enqueue,
+            timeline::SubKind::EnqueueTail,
+            enq_mid,
+            timeline::monotonic_ns(),
+            encoder_id_,
+            static_cast<uint64_t>(bindings.size()));
+      }
+      return;
     }
-    return;
   }
 
   ensure_recording();
@@ -2367,6 +2385,405 @@ void flush_deferred_signal_encoders() {
       enc->commit("deferred_signal_flush");
     }
   }
+}
+
+// --- Imported-graph dispatch replay (M4 Arm 2) ---
+
+bool CommandEncoder::capture_leaf_matches(const array& a) const {
+  if (!capture_) {
+    return false;
+  }
+  const auto* vb = static_cast<const VulkanBuffer*>(a.buffer().ptr());
+  if (vb == nullptr) {
+    return false;
+  }
+  auto it = capture_->leaf_map.find(vb->buffer);
+  if (it == capture_->leaf_map.end()) {
+    return false;
+  }
+  const auto r = binding_tracked_range(binding(a));
+  return it->second.offset == r.offset && it->second.end == r.end;
+}
+
+bool CommandEncoder::capture_leaf_view(const array& a) const {
+  // True when a's storage is any view of a captured leaf input's
+  // buffer — an exact window match or a shifted/shrunk view of it.
+  if (!capture_) {
+    return false;
+  }
+  const auto* vb = static_cast<const VulkanBuffer*>(a.buffer().ptr());
+  return vb != nullptr && capture_->leaf_map.count(vb->buffer) != 0;
+}
+
+void CommandEncoder::capture_mark_dirty() {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  if (capture_) {
+    capture_->dirty = true;
+  }
+}
+
+void CommandEncoder::capture_note(const PendingNode& node) {
+  if (!capture_) {
+    return;
+  }
+  const uint32_t idx = static_cast<uint32_t>(capture_->nodes.size());
+  capture_->nodes.push_back(node);
+  auto leaf = [&](VkBuffer buf, uint32_t slot, const TrackedRange& range) {
+    auto it = capture_->leaf_map.find(buf);
+    if (it == capture_->leaf_map.end()) {
+      return;
+    }
+    if (it->second.offset != range.offset || it->second.end != range.end) {
+      // Same VkBuffer arena, different byte window — this binding is an
+      // arena-mate of an input, not the input itself. Rebinding it at
+      // replay would write into the caller's buffer at the wrong range.
+      capture_->dirty = true;
+      return;
+    }
+    capture_->leaves.push_back({idx, slot, it->second.input_idx, buf, range});
+  };
+  if (node.kind == PendingNode::Kind::Dispatch) {
+    for (uint32_t b = 0; b < node.binding_count; ++b) {
+      leaf(node.bindings[b].buffer, b, binding_tracked_range(node.bindings[b]));
+    }
+  } else {
+    // An Update bound to a caller input would replay its captured host
+    // bytes, not the current step's: no recipe, so the tape is not
+    // replayable.
+    if (node.kind == PendingNode::Kind::Update &&
+        capture_->leaf_map.count(node.dst) != 0) {
+      capture_->dirty = true;
+      return;
+    }
+    if (node.kind == PendingNode::Kind::Copy && node.nr > 0) {
+      leaf(node.src, kReplaySrcSlot, node.rd[0]);
+    }
+    if (node.nw > 0) {
+      leaf(node.dst, kReplayDstSlot, node.wr[0]);
+    }
+  }
+}
+
+void CommandEncoder::begin_capture(
+    std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map) {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  capture_ = std::make_unique<Capture>();
+  capture_->leaf_map = std::move(leaf_map);
+}
+
+std::unique_ptr<CommandEncoder::Capture> CommandEncoder::end_capture() {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  auto cap = std::move(capture_);
+  capture_.reset();
+  if (cap && (cap->dirty || cap->nodes.empty())) {
+    return nullptr;
+  }
+  return cap;
+}
+
+void CommandEncoder::capture_abort() {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  if (capture_) {
+    capture_->dirty = true;
+  }
+}
+
+void CommandEncoder::capture_hold(const array& arr) {
+  if (!capture_) {
+    return;
+  }
+  if (auto data = arr.data_shared_ptr()) {
+    capture_->held.push_back(data);
+  }
+}
+
+void CommandEncoder::capture_output_offset_patch(
+    const array& idx,
+    uint64_t captured_items_offset,
+    int64_t itemsize,
+    int64_t span_lo,
+    int64_t span_hi,
+    std::vector<ReplayPatchDim> dims) {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  if (!capture_ || capture_->nodes.empty() || dims.empty()) {
+    return;
+  }
+  auto* idx_buf =
+      static_cast<const VulkanBuffer*>(idx.buffer().ptr());
+  auto it = idx_buf ? capture_->leaf_map.find(idx_buf->buffer)
+                    : capture_->leaf_map.end();
+  if (it == capture_->leaf_map.end()) {
+    // The index buffer is not a caller input: replay cannot re-derive
+    // the offset, so this tape is not replayable.
+    capture_->dirty = true;
+    return;
+  }
+  // A view into an input's arena at a shifted byte window matches the
+  // buffer but not the arg: capture reads word 0 of the view, replay
+  // would read word 0 of the arg. Refuse instead of patching offsets
+  // from the wrong words.
+  const auto idx_range = binding_tracked_range(binding(idx));
+  if (it->second.offset != idx_range.offset ||
+      it->second.end != idx_range.end) {
+    capture_->dirty = true;
+    return;
+  }
+  auto& node = capture_->nodes.back();
+  if (node.kind != PendingNode::Kind::Dispatch) {
+    capture_->dirty = true;
+    return;
+  }
+  // The patch re-derives the offset from flat int32 words, matching the
+  // contiguous 1-D int32 index arrays the host path computes from. Wider
+  // index dtypes (is_dynamic_offset_index_dtype admits int8..uint64) and
+  // strided or scalar layouts cannot re-derive correctly from flat words:
+  // refuse instead of patching offsets from the wrong words.
+  if (idx.dtype() != int32 || idx.ndim() != 1 || idx.strides()[0] != 1 ||
+      idx.size() < static_cast<int64_t>(dims.size())) {
+    capture_->dirty = true;
+    return;
+  }
+  const auto* words = idx.data<int32_t>();
+  ReplayPatch patch;
+  patch.node_idx = static_cast<uint32_t>(capture_->nodes.size() - 1);
+  patch.span_lo = span_lo;
+  patch.span_hi = span_hi;
+  patch.dims = std::move(dims);
+  uint64_t base = captured_items_offset;
+  for (auto& d : patch.dims) {
+    d.input_idx = it->second.input_idx;
+    base -= static_cast<uint64_t>(
+        static_cast<int64_t>(words[d.word_idx]) * d.stride_items);
+  }
+  patch.base_items = base;
+  // The strided copy may divide output_offset by the u128 element
+  // grouping; derive the divisor from the captured kernel first so a
+  // capture at offset zero still selects u128 units.
+  const uint64_t kernel_div =
+      node.profile_kernel == ComputeKernel::CopyGeneralU128 &&
+              itemsize > 0 && itemsize <= 16
+          ? static_cast<uint64_t>(16 / itemsize)
+          : 1;
+  if (captured_items_offset % kernel_div != 0 ||
+      node.params.output_offset != captured_items_offset / kernel_div) {
+    capture_->dirty = true;
+    return;
+  }
+  patch.divisor = static_cast<uint32_t>(kernel_div);
+  // Every future offset must stay divisor-aligned: require each stride
+  // term divisible, since base was captured aligned.
+  for (const auto& d : patch.dims) {
+    if (d.stride_items % patch.divisor != 0) {
+      capture_->dirty = true;
+      return;
+    }
+  }
+  capture_->patches.push_back(std::move(patch));
+}
+
+bool CommandEncoder::replay(
+    const Capture& cap,
+    const std::vector<array>& inputs) {
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  if (replay_dbg) {
+    std::fprintf(
+        stderr,
+        "[replay] nodes=%zu leaves=%zu patches=%zu pending_before=%zu\n",
+        cap.nodes.size(),
+        cap.leaves.size(),
+        cap.patches.size(),
+        pending_.size());
+  }
+  // The patch pass host-reads index words. Allocated storage is not
+  // enough: match DynamicSliceUpdate::eval_gpu's readiness gate — the
+  // latest writer must be drained, or the buffer's pending use must be
+  // a read-only binding in this batch on coherent, non-device-local
+  // memory with no transfer in flight — else the words may be stale.
+  auto idx_host_ready = [this](const array& idx) {
+    if (idx.data_shared_ptr() == nullptr || idx.dtype() != int32 ||
+        idx.ndim() != 1 || idx.strides()[0] != 1) {
+      return false;
+    }
+    auto* buf = static_cast<const VulkanBuffer*>(idx.buffer().ptr());
+    if (buf == nullptr || buf->completion == 0) {
+      return true;
+    }
+    if (buf->completion == kPendingCompletion) {
+      return batch_holds(buf) && !pending_write_touches(buf->buffer) &&
+          buf->coherent && !buf->device_local && !buf->transfer_in_flight;
+    }
+    return buf->completion <= device_.completions().drained_value();
+  };
+  for (const auto& patch : cap.patches) {
+    for (const auto& d : patch.dims) {
+      const auto& idx = inputs[d.input_idx];
+      if (!idx_host_ready(idx) ||
+          idx.size() <= static_cast<int64_t>(d.word_idx)) {
+        if (replay_dbg) {
+          std::fprintf(
+              stderr, "[replay] aborted: index words not host-ready\n");
+        }
+        return false;
+      }
+    }
+  }
+  std::vector<PendingNode> nodes = cap.nodes;
+  for (const auto& leaf : cap.leaves) {
+    auto& node = nodes[leaf.node_idx];
+    auto* vb = static_cast<const VulkanBuffer*>(
+        inputs[leaf.input_idx].buffer().ptr());
+    if (vb == nullptr) {
+      // A lazy input has no buffer to rebind — run eager instead.
+      return false;
+    }
+    VkBuffer nb = vb->buffer;
+    if (replay_dbg) {
+      std::fprintf(
+          stderr,
+          "[replay] leaf node=%u slot=%u input=%u %p->%p kind=%d kern=%d\n",
+          leaf.node_idx,
+          leaf.slot,
+          leaf.input_idx,
+          static_cast<void*>(leaf.old_buffer),
+          static_cast<void*>(nb),
+          static_cast<int>(node.kind),
+          static_cast<int>(node.profile_kernel));
+    }
+    if (node.kind == PendingNode::Kind::Dispatch) {
+      auto& b = node.bindings[leaf.slot];
+      // Re-derive the whole binding: fresh leaf arrays carry their own
+      // storage offset and tracked view window.
+      b = binding(inputs[leaf.input_idx]);
+      for (auto& r : node.rd) {
+        if (r.buffer == leaf.old_buffer && r.offset == leaf.old_range.offset &&
+            r.end == leaf.old_range.end) {
+          r = binding_tracked_range(b);
+        }
+      }
+      for (auto& r : node.wr) {
+        if (r.buffer == leaf.old_buffer && r.offset == leaf.old_range.offset &&
+            r.end == leaf.old_range.end) {
+          r = binding_tracked_range(b);
+        }
+      }
+    } else if (leaf.slot == kReplaySrcSlot) {
+      node.src = nb;
+      for (auto& r : node.rd) {
+        if (r.buffer == leaf.old_buffer) {
+          r.buffer = nb;
+        }
+      }
+    } else {
+      node.dst = nb;
+      for (auto& r : node.wr) {
+        if (r.buffer == leaf.old_buffer) {
+          r.buffer = nb;
+        }
+      }
+    }
+  }
+  for (const auto& patch : cap.patches) {
+    int64_t items = static_cast<int64_t>(patch.base_items);
+    bool within_window = true;
+    for (const auto& d : patch.dims) {
+      const int64_t start = static_cast<int64_t>(
+          inputs[d.input_idx].data<int32_t>()[d.word_idx]);
+      // The per-axis window the eager path validates before writing
+      // (compute_dynamic_offset_host in slicing.cpp): a replayed start
+      // outside [0, dim - win] is a write eager would refuse — abort so
+      // the caller falls back instead of emitting it.
+      if (start < 0 || d.win < 0 || d.dim < d.win || start > d.dim - d.win) {
+        within_window = false;
+        break;
+      }
+      items += start * d.stride_items;
+    }
+    // A negative re-derived offset cannot land in the u32 param either,
+    // and the destination window must stay inside the i32 index span the
+    // eager strided copy enforces (copy.cpp's out_lo/out_hi bound): a
+    // replayed offset that pushes the window's span past it aborts to
+    // eager instead of submitting an out-of-contract dispatch.
+    if (!within_window || items < 0 ||
+        items + patch.span_lo < 0 ||
+        items + patch.span_hi >
+            static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+      if (replay_dbg) {
+        std::fprintf(
+            stderr,
+            "[replay] aborted: patched offset %lld outside the update window\n",
+            static_cast<long long>(items));
+      }
+      return false;
+    }
+    nodes[patch.node_idx].params.output_offset =
+        static_cast<uint32_t>(items / static_cast<int64_t>(patch.divisor));
+    if (replay_dbg) {
+      std::fprintf(
+          stderr,
+          "[replay] patch node=%u base=%llu items=%lld divisor=%u\n",
+          patch.node_idx,
+          static_cast<unsigned long long>(patch.base_items),
+          static_cast<long long>(items),
+          patch.divisor);
+    }
+  }
+  // Captured descriptor sets are dead: their pool retired with the
+  // capture submission. Allocate a fresh set per dispatch and write the
+  // rebound bindings into it.
+  auto& dt = vk::device_table();
+  auto& compute = device_.compute();
+  const bool push_desc = compute.push_descriptors();
+  std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
+  std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
+  for (auto& node : nodes) {
+    if (node.kind == PendingNode::Kind::Dispatch) {
+      for (uint32_t b = 0; b < node.binding_count; ++b) {
+        if (auto* vb = omarchy::allocator().note_buffer_handle(
+                node.bindings[b].buffer)) {
+          batch_buffers_.insert(vb);
+        }
+      }
+      for (uint32_t r = 0; r < node.nw; ++r) {
+        pending_write_bufs_.insert(node.wr[r].buffer);
+      }
+      if (!push_desc) {
+        node.descriptor_set = acquire_descriptor_set(compute);
+        for (uint32_t b = 0; b < node.binding_count; ++b) {
+          buffer_info[b] = {node.bindings[b].buffer,
+                            node.bindings[b].offset,
+                            node.bindings[b].range};
+          writes[b] = VkWriteDescriptorSet{
+              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+              nullptr,
+              node.descriptor_set,
+              b,
+              0,
+              1,
+              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+              nullptr,
+              &buffer_info[b],
+              nullptr};
+        }
+        dt.UpdateDescriptorSets(
+            device_.handle(), node.binding_count, writes.data(), 0, nullptr);
+      }
+    } else {
+      if (auto* vb = omarchy::allocator().note_buffer_handle(node.src)) {
+        batch_buffers_.insert(vb);
+      }
+      if (auto* vb = omarchy::allocator().note_buffer_handle(node.dst)) {
+        batch_buffers_.insert(vb);
+      }
+      pending_write_bufs_.insert(node.dst);
+    }
+  }
+  pending_.insert(
+      pending_.end(),
+      std::make_move_iterator(nodes.begin()),
+      std::make_move_iterator(nodes.end()));
+  emit_pending();
+  return true;
 }
 
 } // namespace mlx::core::omarchy

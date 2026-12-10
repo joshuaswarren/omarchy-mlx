@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
 #include "mlx/primitives.h"
+#include "mlx/transforms.h"
 #include "mlx/utils.h"
 
 namespace mlx::core::omarchy {
@@ -15119,4 +15120,394 @@ bool replay_unit_weight(const array& weight, const Stream& stream) {
   fold.inputs.clear();
   return true;
 }
+
+namespace import_replay {
+namespace {
+
+struct Entry {
+  CommandEncoder::Capture cap;
+  Stream stream = mlx::core::default_stream(mlx::core::Device::gpu);
+  // out_src[j] >= 0: output j is the caller's own input, returned
+  // directly (exact-layout in-place donation). Otherwise output j's
+  // value is copied out of held_outputs[j] after each replay — the
+  // retained array's buffer is the captured write target, so replayed
+  // nodes refresh it in place.
+  std::vector<int> out_src;
+  std::vector<array> held_outputs;
+  // Binds the entry to the graph that owns |fun|: a live table keeps
+  // its Function* address unique, and a released table leaves an
+  // expired weak ref whose stale entry is evicted on next lookup — so
+  // a recycled address can never hit a recipe for the wrong graph
+  // (pointer-ABA) and one-call imports do not leak tables.
+  std::weak_ptr<const void> owner;
+  // Serializes one replay plus its output copies: two callers sharing an
+  // entry write the same held buffers, so a copy recorded after another
+  // call's replay would read that call's values back.
+  std::mutex replay_mu;
+};
+
+std::mutex g_mu;
+std::unordered_map<uint64_t, Entry> g_entries;
+// Sightings per key with the graph weakly referenced for the same ABA
+// reason — an expired ref means the address may have been recycled, so
+// the stale sighting is discarded and the count restarts.
+std::unordered_map<uint64_t, std::pair<int, std::weak_ptr<const void>>>
+    g_seen;
+constexpr size_t kMaxKeys = 64;
+
+bool enabled() {
+  static const bool en = [] {
+    const char* v = std::getenv("MLX_OMARCHY_IMPORT_REPLAY");
+    return v == nullptr || v[0] != '0';
+  }();
+  return en;
+}
+
+uint64_t signature(const void* fun, const std::vector<array>& inputs) {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+  mix(reinterpret_cast<uintptr_t>(fun));
+  mix(inputs.size());
+  for (const auto& a : inputs) {
+    mix(static_cast<uint64_t>(a.dtype().val()));
+    mix(a.ndim());
+    for (auto d : a.shape()) {
+      mix(static_cast<uint64_t>(d));
+    }
+    // Strides change how a kernel iterates the input; two calls with the
+    // same shape but different layouts are different recipes. The storage
+    // offset matters too: Copy/Fill/Update leaf rebinds only swap the
+    // VkBuffer, so the captured byte offsets stay authoritative and must
+    // match on every call.
+    for (auto s : a.strides()) {
+      mix(static_cast<uint64_t>(s));
+    }
+    mix(a.flags().contiguous ? 1 : 0);
+    mix(static_cast<uint64_t>(a.offset()));
+  }
+  return h;
+}
+
+bool materialized(const array& a) {
+  return a.data_shared_ptr() != nullptr;
+}
+
+} // namespace
+
+std::vector<array> call(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs) {
+  if (!enabled()) {
+    return {};
+  }
+  const uint64_t key = signature(fun, inputs);
+  Entry* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_entries.find(key);
+    if (it != g_entries.end()) {
+      if (it->second.owner.expired()) {
+        // The owning graph is gone; this key may name a recycled
+        // address for a different graph — drop the stale recipe.
+        g_entries.erase(it);
+      } else {
+        entry = &it->second;
+      }
+    }
+  }
+  if (entry == nullptr) {
+    return {};
+  }
+  for (const auto& a : inputs) {
+    if (!materialized(a)) {
+      return {};
+    }
+  }
+  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  if (replay_dbg) {
+    std::fprintf(
+        stderr,
+        "[import_replay] replay key=%llx out_src=",
+        static_cast<unsigned long long>(key));
+    for (int s : entry->out_src) {
+      std::fprintf(stderr, "%d ", s);
+    }
+    std::fprintf(stderr, "\n");
+  }
+  // Replay and its output copies are one operation per entry: an
+  // interleaved second replay would overwrite the shared write targets
+  // before this call's copies run.
+  std::lock_guard<std::mutex> replay_lk(entry->replay_mu);
+  auto& encoder = get_command_encoder(entry->stream);
+  // An index input whose host words are not readable now aborts the
+  // replay — nothing was emitted, so the caller falls back to eager.
+  if (!encoder.replay(entry->cap, inputs)) {
+    return {};
+  }
+  std::vector<array> outs;
+  outs.reserve(entry->out_src.size());
+  for (size_t j = 0; j < entry->out_src.size(); ++j) {
+    if (entry->out_src[j] >= 0) {
+      outs.push_back(inputs[entry->out_src[j]]);
+    } else {
+      const array& src = entry->held_outputs[j];
+      array fresh(
+          allocator().malloc(src.nbytes()), src.shape(), src.dtype());
+      copy_gpu(src, fresh, CopyType::Vector, entry->stream);
+      outs.push_back(std::move(fresh));
+    }
+  }
+  // Emit and submit the batch here: the returned outputs are plain
+  // leaves (no event), so a consumer's cross-stream wait would not
+  // flush this encoder and the replayed work could sit unsubmitted
+  // while a later eval reads the outputs.
+  encoder.emit_pending();
+  // The fresh outputs carry no primitive, so eval()/wait() on them is
+  // a no-op while their writes are still in flight. Attach a timeline
+  // event signaled with this submission: evaluated-status arrays block
+  // in wait() until the batch drains.
+  Event done(entry->stream);
+  done.set_value(1);
+  done.signal(entry->stream);
+  encoder.commit("import_replay");
+  for (size_t j = 0; j < outs.size(); ++j) {
+    if (entry->out_src[j] < 0) {
+      outs[j].attach_event(done);
+      outs[j].set_status(array::Status::evaluated);
+    }
+  }
+  return outs;
+}
+
+void maybe_capture(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs,
+    std::vector<array>& outs) {
+  if (!enabled() || outs.empty()) {
+    return;
+  }
+  const uint64_t key = signature(fun, inputs);
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    // Reclaim dead keys before enforcing capacity: an expired owner
+    // means the graph is gone, so its sighting slot — or captured
+    // entry, with its held output buffers — is free.
+    for (auto it = g_seen.begin(); it != g_seen.end();) {
+      if (it->second.second.expired()) {
+        it = g_seen.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = g_entries.begin(); it != g_entries.end();) {
+      if (it->second.owner.expired()) {
+        it = g_entries.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto existing = g_seen.find(key);
+    // The cap limits NEW sightings only — an already-tracked live key
+    // must keep counting toward capture at capacity (wB4).
+    if (g_entries.count(key) ||
+        (existing == g_seen.end() && g_seen.size() >= kMaxKeys)) {
+      return;
+    }
+    auto& sight = existing != g_seen.end()
+        ? existing->second
+        : g_seen.emplace(key, std::make_pair(0, owner)).first->second;
+    sight.second = owner;
+    int& seen = sight.first;
+    ++seen;
+    if (seen < 2) {
+      return;
+    }
+    if (seen > 4) {
+      // Capture already failed twice; leave the key eager.
+      return;
+    }
+  }
+  // Leaf buffers must be resident before capture so the binding map
+  // names real VkBuffers.
+  std::vector<array> lazy;
+  for (const auto& in : inputs) {
+    if (!materialized(in)) {
+      lazy.push_back(in);
+    }
+  }
+  if (!lazy.empty()) {
+    eval(std::move(lazy));
+  }
+  std::unordered_map<VkBuffer, CommandEncoder::ReplayLeafInput> leaf_map;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto data = inputs[i].data_shared_ptr();
+    if (!data) {
+      return;
+    }
+    auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
+    if (!vb) {
+      continue;
+    }
+    // A leaf_map keyed by VkBuffer maps every binding to one input index;
+    // two inputs sharing a buffer (f(a,a) or disjoint views of it) would
+    // rebind both slots to a single arg at replay. Refuse to capture.
+    // The entry also pins the input's tracked byte window so a binding
+    // to the same arena buffer at a different range can be told apart.
+    const auto b = binding(inputs[i]);
+    if (!leaf_map
+             .emplace(
+                 vb->buffer,
+                 CommandEncoder::ReplayLeafInput{
+                     static_cast<uint32_t>(i), b.tracked_offset, b.tracked_end})
+             .second) {
+      return;
+    }
+  }
+  Stream stream = mlx::core::default_stream(mlx::core::Device::gpu);
+  for (auto& o : outs) {
+    if (o.has_primitive()) {
+      stream = o.primitive().stream();
+      break;
+    }
+  }
+  auto& encoder = get_command_encoder(stream);
+  encoder.begin_capture(std::move(leaf_map));
+  std::vector<array> to_eval;
+  to_eval.reserve(outs.size());
+  for (auto& o : outs) {
+    if (o.has_primitive()) {
+      to_eval.push_back(o);
+    }
+  }
+  try {
+    eval(std::move(to_eval));
+  } catch (...) {
+    encoder.capture_abort();
+    encoder.end_capture();
+    throw;
+  }
+  auto cap = encoder.end_capture();
+  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  if (replay_dbg) {
+    std::fprintf(
+        stderr,
+        "[import_replay] capture key=%llx ok=%d\n",
+        static_cast<unsigned long long>(key),
+        cap != nullptr);
+  }
+  if (!cap) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_seen[key].first;
+    return;
+  }
+  // Classify each output. A leaf-bound output is a donated input and is
+  // only replayable when the output IS the input (identical layout) — a
+  // view-aliased output would lose its view metadata at replay. Every
+  // other output must have a unique buffer and a captured writer; one
+  // with none was produced host-side and would replay stale content.
+  Entry entry;
+  entry.stream = stream;
+  entry.out_src.reserve(outs.size());
+  entry.held_outputs.reserve(outs.size());
+  std::unordered_set<VkBuffer> out_seen;
+  bool reject = false;
+  for (size_t j = 0; j < outs.size() && !reject; ++j) {
+    auto data = outs[j].data_shared_ptr();
+    auto* vb = data
+        ? static_cast<const VulkanBuffer*>(data->buffer.ptr())
+        : nullptr;
+    const VkBuffer buf = vb ? vb->buffer : VK_NULL_HANDLE;
+    int src = -1;
+    if (buf != VK_NULL_HANDLE) {
+      if (auto it = cap->leaf_map.find(buf); it != cap->leaf_map.end()) {
+        const array& in = inputs[it->second.input_idx];
+        if (outs[j].shape() != in.shape() ||
+            outs[j].strides() != in.strides() ||
+            outs[j].offset() != in.offset()) {
+          reject = true;
+        } else {
+          src = static_cast<int>(it->second.input_idx);
+        }
+      } else if (out_seen.insert(buf).second) {
+        bool written = false;
+        for (const auto& node : cap->nodes) {
+          for (uint32_t w = 0; w < node.nw; ++w) {
+            written |= node.wr[w].buffer == buf;
+          }
+          written |= node.dst == buf;
+          if (written) {
+            break;
+          }
+        }
+        if (!written) {
+          reject = true;
+        }
+      } else {
+        reject = true;
+      }
+    } else {
+      reject = true;
+    }
+    if (replay_dbg) {
+      std::fprintf(
+          stderr,
+          "[import_replay] out=%zu buf=%p src=%d\n",
+          j,
+          static_cast<void*>(buf),
+          src);
+    }
+    entry.out_src.push_back(src);
+    entry.held_outputs.push_back(outs[j]);
+  }
+  if (reject) {
+    if (replay_dbg) {
+      std::fprintf(
+          stderr, "[import_replay] capture key=%llx rejected\n",
+          static_cast<unsigned long long>(key));
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_seen[key].first;
+    return;
+  }
+  // Replayed nodes refresh the held outputs' buffers on every call, so
+  // the caller must not keep the capture call's own outputs — the next
+  // replay would mutate arrays it still holds. Hand out private copies
+  // instead and submit them before returning.
+  for (size_t j = 0; j < outs.size(); ++j) {
+    if (entry.out_src[j] < 0) {
+      const array& held = entry.held_outputs[j];
+      array fresh(
+          allocator().malloc(held.nbytes()), held.shape(), held.dtype());
+      copy_gpu(held, fresh, CopyType::Vector, stream);
+      outs[j] = std::move(fresh);
+    }
+  }
+  encoder.emit_pending();
+  Event done(stream);
+  done.set_value(1);
+  done.signal(stream);
+  encoder.commit("import_replay_capture");
+  for (size_t j = 0; j < outs.size(); ++j) {
+    if (entry.out_src[j] < 0) {
+      outs[j].attach_event(done);
+      outs[j].set_status(array::Status::evaluated);
+    }
+  }
+  entry.cap = std::move(*cap);
+  std::lock_guard<std::mutex> lk(g_mu);
+  // Entry is immovable (replay_mu), so construct in place and move the
+  // captured recipe members over.
+  auto [it, inserted] = g_entries.try_emplace(key);
+  if (inserted) {
+    it->second.cap = std::move(entry.cap);
+    it->second.stream = entry.stream;
+    it->second.out_src = std::move(entry.out_src);
+    it->second.held_outputs = std::move(entry.held_outputs);
+    it->second.owner = owner;
+  }
+}
+
+} // namespace import_replay
 } // namespace mlx::core::omarchy
