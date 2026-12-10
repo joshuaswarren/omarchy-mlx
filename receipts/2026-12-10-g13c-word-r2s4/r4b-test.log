@@ -1,0 +1,57 @@
+cb3d24860a6656e9162bbac8f496ed0da424ab5f11adf62b36845154a260e59c  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+71971e93b96685dc26b25d97a00a0186033b2acba604caffd0944e2cdc551452  probe_gbits.py
+91ebdb3d60acd6ccc597405fa86ebc1f479b7e968fc118af3f03bdb7a0f1a16b  grid_census.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+5a6fdaf7ac8fb16dc6db51604c11ce0d254a57743f11c383c0f159436e1982cb  cb-wheels/mlx-0.32.4.dev202612100034+07508f3-py3-none-any.whl
+fc7e925f18d865367f13efb57c83e10ed5af9770ede44b01430e40ab060a3bdc  cb-wheels/mlx_omarchy-0.32.4.dev202612100034+07508f3-cp314-cp314-linux_aarch64.whl
+1b9267c50b26027317460a0e4411414bff12a5900ba1766c183a9c3c4378f96f  r4b-wheels/mlx-0.32.4.dev202612100047+1337b7d-py3-none-any.whl
+bd45ebebe94b934e6debf6490edf2896f851c73d9c891c2beda85cd3199ac9df  r4b-wheels/mlx_omarchy-0.32.4.dev202612100047+1337b7d-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-cbm: "verified":"match","dist_version":"0.32.4.dev202612100034+07508f3",
+venv-r4b: "verified":"match","dist_version":"0.32.4.dev202612100047+1337b7d",
+cc1plus processes: 7
+== GEMV kernels per decode token, venv-cbm (dispatches | workgroups | kernel)
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+   1.0 |  12564 (12564 x 1 x 1) |     12564 | QmmVecQ4WordSubgroupBF16R2S8W2
+  28.0 |    410 (410 x 1 x 1) |     11480 | QmmVecQ4WordSubgroupBF16R2S8W2
+  20.0 |    538 (538 x 1 x 1) |     10760 | QmmVecQ4WordSubgroupBF16R2S8W2
+  48.0 |    144 (144 x 1 x 1) |      6912 | QmmVecQ4WordSubgroupBF16R2S8W2Fast
+  56.0 |     64 (64 x 1 x 1) |      3584 | QmmVecQ4WordSubgroupBF16R2S8W2
+  16.0 |      2 (2 x 1 x 1) |        32 | QmmVecQ4WordSubgroupBF16R2S8W2
+== GEMV kernels per decode token, venv-r4b (dispatches | workgroups | kernel)
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+  28.0 |    819 (819 x 1 x 1) |     22932 | QmmVecQ4WordSubgroupBF16R2S4W2
+  20.0 |   1075 (1075 x 1 x 1) |     21500 | QmmVecQ4WordSubgroupBF16R2S4W2
+  48.0 |    288 (288 x 1 x 1) |     13824 | QmmVecQ4WordSubgroupBF16R2S4W2
+  56.0 |     64 (64 x 1 x 1) |      3584 | QmmVecQ4WordSubgroupBF16R2S8W2
+   1.0 |   3141 (3141 x 1 x 1) |      3141 | QmmVecQ4WordSubgroupBF16R2S32W2
+  16.0 |      2 (2 x 1 x 1) |        32 | QmmVecQ4WordSubgroupBF16R2S8W2
+== bits
+dumped 24 op cases and 25 logits steps
+dump m exit 0
+dumped 24 op cases and 25 logits steps
+dump h exit 0
+ops: 0 of 24 cases differ
+model tokens equal: True
+model: 0 of 25 logits steps differ (prefill + 24 decode steps)
+bits compare exit 0
+== decode mlx-community/Inkling-2-Mini-4bit 1 venv-cbm load 4.26 4.27 4.16; before: soc_die 91.4 C, max sensor 91.4 C
+after: soc_die 104.6 C, max sensor 104.6 C
+provenance: mlx-omarchy 0.32.4.dev202612100034+07508f3 mx=0.32.4.dev202612100034+07508f3 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:3ac360b6e4bd47e1
+chat | A | 22.866 | 1.0000 | True
+code | A | 23.851 | 1.0000 | True
+eng | A | 23.597 | 1.0000 | True
+decode exit 1

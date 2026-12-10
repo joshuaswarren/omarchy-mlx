@@ -1,0 +1,46 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'min-storage-buffer-range' (stands in for driver_variant other)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'Apple M1 Max (G13C C0)' (Borealis) as subgroup_size=32 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=1 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+unit: profile registry + apply() deltas OK
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:321:
+TEST CASE:  capability report is stamped with the active profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:504: FATAL ERROR: unhandled profile min-storage-buffer-range
+
+[capsim q4-gemv] profile=min-storage-buffer-range subgroup_gate=1 bound=0.0462067
+[capsim fp4-word] profile=min-storage-buffer-range subgroup_gate=1 bound=0.00748028
+[capsim q2-word] profile=min-storage-buffer-range subgroup_gate=1 bound=0.229483
+[capsim q3-word] profile=min-storage-buffer-range subgroup_gate=1 bound=0.240326
+[capsim bf16-gemv] profile=min-storage-buffer-range gemv_gate=1 hw32=1 max_abs_err=0.0366859 bound=0.163149
+[capsim f32-coopmat] profile=min-storage-buffer-range -> MatmulF32Coopmat (backed=1)
+[capsim q4-prefill] profile=min-storage-buffer-range -> QmmPrefillCoopmatF16 (backed=1)
+[capsim bf16-q4-prefill] profile=min-storage-buffer-range rb=unset kernel=1150 max_diff=0.124687 bound=0.365573
+[capsim bf16-q4-prefill] profile=min-storage-buffer-range rb=0 kernel=324 max_diff=0.124687 bound=0.365573
+Skipping: profile reaches a cooperative-matrix prefill arm; FMA not picked
+[capsim sdpa] profile=min-storage-buffer-range -> SdpaDecodeNativeF16 (backed=1)
+[capsim bf16-sdpa] profile=min-storage-buffer-range leg=decode arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=min-storage-buffer-range leg=batch2 arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=min-storage-buffer-range leg=rows4 arm_ready=1 kernel=530
+[capsim bf16-sdpa] profile=min-storage-buffer-range leg=keys7100 arm_ready=1 kernel=488
+[capsim onedisp] profile=min-storage-buffer-range gate_ready=1 kernel=663
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1651:
+TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1753: ERROR: CHECK_EQ( differ, size_t{0} ) is NOT correct!
+  values: CHECK_EQ( 1, 0 )
+  logged: leg=0xaaab8f357628 profile=min-storage-buffer-range
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1753: ERROR: CHECK_EQ( differ, size_t{0} ) is NOT correct!
+  values: CHECK_EQ( 2, 0 )
+  logged: leg=0xaaab8f357630 profile=min-storage-buffer-range
+
+[capsim w8a8] profile=min-storage-buffer-range smem=32768 dense=915 gather=916 rht_error=0
+[capsim mg-predown] profile=min-storage-buffer-range smem=32768 -> vec4_r2
+===============================================================================
+[doctest] test cases:   24 |   22 passed | 2 failed | 0 skipped
+[doctest] assertions: 6945 | 6942 passed | 3 failed |
+[doctest] Status: FAILURE!

@@ -1,0 +1,11 @@
+provenance: mlx-omarchy 0.32.4.dev202612100047+1337b7d mx=0.32.4.dev202612100047+1337b7d verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:4e5f6d1e2d7036ab libmlx.so=sha256:1ec90089bd51bf26
+trace arm A: 185.0 dispatches, 1.00 submissions per decode token
+  kernel 831: 72.00 per token
+  kernel 813: 36.00 per token
+  kernel 803: 36.00 per token
+  kernel 788: 36.00 per token
+  kernel 724: 1.00 per token
+  kernel 508: 1.00 per token
+  kernel 793: 1.00 per token
+  kernel 633: 1.00 per token
+  kernel 634: 1.00 per token

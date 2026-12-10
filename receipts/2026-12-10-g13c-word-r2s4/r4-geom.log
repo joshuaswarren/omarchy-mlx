@@ -1,0 +1,37 @@
+c3e5eb949c079444c0c813905df8fb59f98db3b9601277a7d0c561e7a401ea28  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_qmm_geometry_tests
+d5c0c6070858baaa9d292beb2ae69845511a4358fcf016a842537e7d82aca419  <work>/cra/head/.work/build-doctest/tests/omarchy/omarchy_capability_sim_tests
+kernel 7.3.0-2-20261110.1-lab-ARCH boot 29d59f27-2815-48b5-b3a6-52fa71241dd3
+== geometry, head defaults
+exit 1
+FAIL: 2x16kcont k768 differed from 2x4 where strided/fallback must match (diffs=10 max_ulp=19)
+GEOM-TEST-FAIL failures 1
+== geometry, MLX_OMARCHY_WORD_R2S4=0 MLX_OMARCHY_LM_R2S32=0
+exit 1
+FAIL: 2x16kcont k768 differed from 2x4 where strided/fallback must match (diffs=10 max_ulp=19)
+GEOM-TEST-FAIL failures 1
+== k768 child kernels (ComputeKernel ids), head defaults
+2x4 exit 0 kernels:  1 DISPATCH kernel=0 count=4 gx=1; 2 DISPATCH kernel=10 count=12288 gx=48; 2 DISPATCH kernel=10 count=49152 gx=192; 1 DISPATCH kernel=10 count=768 gx=3; 1 DISPATCH kernel=327 count=12288 gx=48; 1 DISPATCH kernel=327 count=49152 gx=192; 1 DISPATCH kernel=336 count=1024 gx=4; 1 DISPATCH kernel=336 count=4096 gx=16; 1 DISPATCH kernel=427 count=640 gx=640;
+2x16kcont exit 0 kernels:  1 DISPATCH kernel=0 count=4 gx=1; 2 DISPATCH kernel=10 count=12288 gx=48; 2 DISPATCH kernel=10 count=49152 gx=192; 1 DISPATCH kernel=10 count=768 gx=3; 1 DISPATCH kernel=327 count=12288 gx=48; 1 DISPATCH kernel=327 count=49152 gx=192; 1 DISPATCH kernel=336 count=1024 gx=4; 1 DISPATCH kernel=336 count=4096 gx=16; 1 DISPATCH kernel=716 count=160 gx=160;
+<work>/cra/r4g-k768-2x4.bin <work>/cra/r4g-k768-2x16kcont.bin differ: char 289, line 1
+k768 outputs differ
+== capability sim profiles
+m1-honeykrisp-fork exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 6949 | 6949 passed | 0 failed | 
+m1-stock-no-coopmat exit 1 [doctest] test cases: 24 | 23 passed | 1 failed | 0 skipped [doctest] assertions: 7688 | 7687 passed | 1 failed | 
+subgroup-size-64 exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 7658 | 7658 passed | 0 failed | 
+small-shared-memory exit 1 [doctest] test cases: 24 | 23 passed | 1 failed | 0 skipped [doctest] assertions: 6952 | 6951 passed | 1 failed | 
+smem-pair-unmet exit 1 [doctest] test cases: 24 | 23 passed | 1 failed | 0 skipped [doctest] assertions: 6951 | 6950 passed | 1 failed | 
+no-cooperative-matrix exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 7660 | 7660 passed | 0 failed | 
+workgroup-256 exit 1 [doctest] test cases: 24 | 23 passed | 1 failed | 0 skipped [doctest] assertions: 6949 | 6948 passed | 1 failed | 
+workgroup-128 exit 1 [doctest] test cases: 24 | 23 passed | 1 failed | 0 skipped [doctest] assertions: 6919 | 6918 passed | 1 failed | 
+m1-g13-legacy exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 6948 | 6948 passed | 0 failed | 
+m6-g18g exit 1 [doctest] test cases: 24 | 22 passed | 2 failed | 0 skipped [doctest] assertions: 6943 | 6939 passed | 4 failed | 
+m3-g15g exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 7689 | 7689 passed | 0 failed | 
+m3-pro-g15s exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 7689 | 7689 passed | 0 failed | 
+m3-max-g15c exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 7689 | 7689 passed | 0 failed | 
+nvidia-c16-coopmat exit 1 [doctest] test cases: 24 | 22 passed | 2 failed | 0 skipped [doctest] assertions: 2853 | 2851 passed | 2 failed | 
+rdna4-radv-coopmat16 exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 4870 | 4870 passed | 0 failed | 
+min-storage-buffer-range exit 1 [doctest] test cases: 24 | 23 passed | 1 failed | 0 skipped [doctest] assertions: 6943 | 6942 passed | 1 failed | 
+radv-rdna-subgroup64-pin32 exit 0 [doctest] test cases: 24 | 24 passed | 0 failed | 0 skipped [doctest] assertions: 4882 | 4882 passed | 0 failed | 
+m5-g17c exit 1 [doctest] test cases: 24 | 21 passed | 3 failed | 0 skipped [doctest] assertions: 802 | 799 passed | 3 failed | 
+no-16bit-storage exit 1 [doctest] test cases: 24 | 22 passed | 2 failed | 0 skipped [doctest] assertions: 553 | 553 passed | 0 failed | 
+== done load 4.90 3.12 2.92

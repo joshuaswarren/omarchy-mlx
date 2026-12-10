@@ -1,0 +1,27 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'm3-max-g15c' (stands in for driver_variant honeykrisp_fork)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'Apple M3 Max (G15C B1)' (Borealis) as subgroup_size=32 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=0 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+unit: profile registry + apply() deltas OK
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[capsim q4-gemv] profile=m3-max-g15c subgroup_gate=1 bound=0.0462067
+[capsim fp4-word] profile=m3-max-g15c subgroup_gate=1 bound=0.00748028
+[capsim q2-word] profile=m3-max-g15c subgroup_gate=1 bound=0.229483
+[capsim q3-word] profile=m3-max-g15c subgroup_gate=1 bound=0.240326
+[capsim bf16-gemv] profile=m3-max-g15c gemv_gate=1 hw32=1 max_abs_err=0.0366859 bound=0.163149
+[capsim f32-coopmat] profile=m3-max-g15c -> 16x16 tile (backed=1)
+[capsim q4-prefill] profile=m3-max-g15c -> QmmTileRbF16 (backed=1)
+[capsim bf16-q4-prefill] profile=m3-max-g15c rb=unset kernel=664 max_diff=0.124687 bound=0.365573
+[capsim bf16-q4-prefill] profile=m3-max-g15c rb=0 kernel=324 max_diff=0.124687 bound=0.365573
+[capsim sdpa] profile=m3-max-g15c -> SdpaDecodeNativeF16 (backed=1)
+[capsim bf16-sdpa] profile=m3-max-g15c leg=decode arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=m3-max-g15c leg=batch2 arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=m3-max-g15c leg=rows4 arm_ready=0 kernel=26
+[capsim bf16-sdpa] profile=m3-max-g15c leg=keys7100 arm_ready=1 kernel=488
+[capsim onedisp] profile=m3-max-g15c gate_ready=1 kernel=663
+[capsim w8a8] profile=m3-max-g15c smem=32768 dense=574 gather=917 rht_error=0
+[capsim mg-predown] profile=m3-max-g15c smem=32768 -> vec4_r2
+===============================================================================
+[doctest] test cases:   24 |   24 passed | 0 failed | 0 skipped
+[doctest] assertions: 7689 | 7689 passed | 0 failed |
+[doctest] Status: SUCCESS!

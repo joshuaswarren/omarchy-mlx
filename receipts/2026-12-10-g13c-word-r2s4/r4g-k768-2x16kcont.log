@@ -1,0 +1,97 @@
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=16 alloc=4096
+[rtmod]   bind[1] off=0 range=16 alloc=4096
+[rtmod]   bind[2] off=0 range=16 alloc=4096
+[rtmod]   bind[3] off=0 range=16 alloc=4096
+[rtmod] SUBMIT-ENTER tid=3041761
+[rtmod] SUBMIT t=72392760732883 tid=3041761 cv=1 waits=0 sigs=1 cmds=1 reason=float power startup probe
+[rtmod] JOIN tid=3041761 reason=float power startup probe last=1
+[rtmod] DISPATCH kernel=327 count=12288 gx=48 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=3145728 alloc=3145728
+[rtmod]   bind[1] off=0 range=393216 alloc=393216
+[rtmod]   bind[2] off=0 range=49152 alloc=49152
+[rtmod]   bind[3] off=0 range=49152 alloc=49152
+[rtmod] DISPATCH kernel=327 count=49152 gx=192 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=12582912 alloc=12582912
+[rtmod]   bind[1] off=0 range=1572864 alloc=1572864
+[rtmod]   bind[2] off=0 range=196608 alloc=196608
+[rtmod]   bind[3] off=0 range=196608 alloc=196608
+[rtmod] DISPATCH kernel=10 count=12288 gx=48 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=49152 alloc=49152
+[rtmod]   bind[1] off=0 range=49152 alloc=49152
+[rtmod]   bind[2] off=0 range=24576 alloc=24576
+[rtmod] DISPATCH kernel=10 count=12288 gx=48 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=49152 alloc=49152
+[rtmod]   bind[1] off=0 range=49152 alloc=49152
+[rtmod]   bind[2] off=0 range=24576 alloc=24576
+[rtmod] DISPATCH kernel=10 count=49152 gx=192 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=196608 alloc=196608
+[rtmod]   bind[1] off=0 range=196608 alloc=196608
+[rtmod]   bind[2] off=0 range=98304 alloc=98304
+[rtmod] DISPATCH kernel=10 count=49152 gx=192 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=196608 alloc=196608
+[rtmod]   bind[1] off=0 range=196608 alloc=196608
+[rtmod]   bind[2] off=0 range=98304 alloc=98304
+[rtmod] DISPATCH kernel=10 count=768 gx=3 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=3041761 ev=0xaaabbb996530 val=1 st=1 host=0
+[rtmod] SUBMIT-ENTER tid=3041761
+[rtmod] SUBMIT t=72392799612939 tid=3041761 cv=2 waits=0 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=3041761 ev=0xaaabbb996530 val=1 cnt=0 resv=2
+[rtmod] DISPATCH kernel=716 count=160 gx=160 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=1572864 alloc=1572864
+[rtmod]   bind[2] off=0 range=98304 alloc=98304
+[rtmod]   bind[3] off=0 range=98304 alloc=98304
+[rtmod]   bind[4] off=0 range=8192 alloc=8192
+[rtmod]   bind[5] off=0 range=8192 alloc=8192
+[rtmod]   bind[6] off=0 range=8192 alloc=8192
+[rtmod]   bind[7] off=0 range=393216 alloc=393216
+[rtmod]   bind[8] off=0 range=24576 alloc=24576
+[rtmod]   bind[9] off=0 range=24576 alloc=24576
+[rtmod]   bind[10] off=0 range=4096 alloc=4096
+[rtmod]   bind[11] off=0 range=4096 alloc=4096
+[rtmod]   bind[12] off=0 range=4096 alloc=4096
+[rtmod]   bind[13] off=0 range=8192 alloc=8192
+[rtmod]   bind[14] off=0 range=8192 alloc=8192
+[rtmod]   bind[15] off=0 range=8192 alloc=8192
+[rtmod]   bind[16] off=0 range=8192 alloc=8192
+[rtmod]   bind[17] off=0 range=8192 alloc=8192
+[rtmod]   bind[18] off=0 range=8192 alloc=8192
+[rtmod]   bind[19] off=0 range=8192 alloc=8192
+[rtmod]   bind[20] off=0 range=8192 alloc=8192
+[rtmod]   bind[21] off=0 range=8192 alloc=8192
+[rtmod]   bind[22] off=0 range=8192 alloc=8192
+[rtmod]   bind[23] off=0 range=8192 alloc=8192
+[rtmod]   bind[24] off=0 range=8192 alloc=8192
+[rtmod]   bind[25] off=0 range=0 alloc=0
+[rtmod]   bind[26] off=0 range=0 alloc=0
+[rtmod]   bind[27] off=0 range=0 alloc=0
+[rtmod] EV-SIGNAL tid=3041761 ev=0xaaabbb9b92e0 val=1 st=1 host=0
+[rtmod] SUBMIT-ENTER tid=3041761
+[rtmod] SUBMIT t=72392802106909 tid=3041761 cv=3 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=3041761 ev=0xaaabbb9b92e0 val=1 cnt=0 resv=3
+[rtmod] DISPATCH kernel=336 count=4096 gx=16 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=8192 alloc=8192
+[rtmod]   bind[1] off=0 range=8192 alloc=8192
+[rtmod]   bind[2] off=0 range=16384 alloc=16384
+[rtmod]   bind[3] off=0 range=16384 alloc=16384
+[rtmod] EV-SIGNAL tid=3041761 ev=0xaaabbb996530 val=1 st=1 host=0
+[rtmod] SUBMIT-ENTER tid=3041761
+[rtmod] SUBMIT t=72392802740621 tid=3041761 cv=4 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=3041761 ev=0xaaabbb996530 val=1 cnt=0 resv=4
+[rtmod] DISPATCH kernel=336 count=1024 gx=4 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=3041761 ev=0xaaabbb9b92e0 val=1 st=1 host=0
+[rtmod] SUBMIT-ENTER tid=3041761
+[rtmod] SUBMIT t=72392802952955 tid=3041761 cv=5 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=3041761 ev=0xaaabbb9b92e0 val=1 cnt=0 resv=5

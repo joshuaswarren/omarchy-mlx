@@ -1,0 +1,57 @@
+[omarchy] CAPABILITY SIMULATION ACTIVE: profile 'm5-g17c' (stands in for driver_variant honeykrisp_fork)
+[omarchy] simulated runs are not hardware results: no benchmark or generated-id-digest evidence may be recorded from this process.
+[omarchy] simulated device 0: 'Apple M5 Max (G17C B1)' (Borealis) as subgroup_size=32 subgroup_ops_mask=0x6ff cooperative_matrix_fp32_8x8x8=1 shared_memory_limit_bytes=281470681776128 workgroup_invocations=1024 workgroup_size_x=1024 atomic_float_add=1
+unit: profile registry + apply() deltas OK
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+[capsim q4-gemv] profile=m5-g17c subgroup_gate=1 bound=0.0462067
+[capsim fp4-word] profile=m5-g17c subgroup_gate=1 bound=0.00748028
+[capsim q2-word] profile=m5-g17c subgroup_gate=1 bound=0.229483
+[capsim q3-word] profile=m5-g17c subgroup_gate=1 bound=0.240326
+[capsim bf16-gemv] profile=m5-g17c gemv_gate=1 hw32=1 max_abs_err=0.0366859 bound=0.163149
+[capsim f32-coopmat] profile=m5-g17c -> MatmulF32Coopmat (backed=1)
+[capsim cmat16-dense] profile=m5-g17c f16 -> named refusal
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:909:
+TEST CASE:  cmat16 dense matmul routes per the profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:315: FATAL ERROR: REQUIRE( message.find(kernel) != std::string::npos ) is NOT correct!
+  values: REQUIRE( 18446744073709551615 != 18446744073709551615 )
+  logged: refusal message: [omarchy] capability simulation 'm5-g17c' (driver_variant honeykrisp_fork) dispatches MatmulF16Coopmat16Nax, which requires axis cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128 on the runtime device, but the hardware ('Apple M1 Max (G13C C0)', Borealis) does not provide it. Refusing: run this profile on hardware that provides the axis, or use a profile without it. No simulated result was produced.
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1009:
+TEST CASE:  f16 q4 g64 prefill routes per the profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1055: FATAL ERROR: REQUIRE( error.empty() ) is NOT correct!
+  values: REQUIRE( false )
+
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1070:
+TEST CASE:  bf16 q4 g64 prefill routes per the profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1169: FATAL ERROR: REQUIRE( error.empty() ) is NOT correct!
+  values: REQUIRE( false )
+  logged: [omarchy] capability simulation 'm5-g17c' (driver_variant honeykrisp_fork) dispatches QmmPrefillCoopmat16NaxBF16, which requires axis cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128 on the runtime device, but the hardware ('Apple M1 Max (G13C C0)', Borealis) does not provide it. Refusing: run this profile on hardware that provides the axis, or use a profile without it. No simulated result was produced.
+
+Skipping: profile reaches a cooperative-matrix prefill arm; FMA not picked
+[capsim sdpa] profile=m5-g17c -> SdpaDecodeNativeF16 (backed=1)
+[capsim bf16-sdpa] profile=m5-g17c leg=decode arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=m5-g17c leg=batch2 arm_ready=1 kernel=488
+[capsim bf16-sdpa] profile=m5-g17c leg=rows4 arm_ready=1 kernel=530
+[capsim bf16-sdpa] profile=m5-g17c leg=keys7100 arm_ready=1 kernel=488
+[capsim onedisp] profile=m5-g17c gate_ready=1 kernel=663
+===============================================================================
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1651:
+TEST CASE:  split-p2 dynamic fold matches the composed route per profile
+
+<work>/cra/head/.work/mlx/tests/omarchy/test_capability_simulation.cpp:1753: ERROR: CHECK_EQ( differ, size_t{0} ) is NOT correct!
+  values: CHECK_EQ( 1, 0 )
+  logged: leg=0xaaab600e7630 profile=m5-g17c
+
+[capsim w8a8] profile=m5-g17c smem=32768 dense=915 gather=916 rht_error=0
+[capsim mg-predown] profile=m5-g17c smem=32768 -> vec4_r2
+===============================================================================
+[doctest] test cases:  24 |  20 passed | 4 failed | 0 skipped
+[doctest] assertions: 804 | 800 passed | 4 failed |
+[doctest] Status: FAILURE!
