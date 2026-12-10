@@ -160,3 +160,43 @@ def test_aliased_inputs_rejected_but_correct(tmp_path):
     mx.eval(exp)
     for got, want in zip(_to_np(outs), _to_np(exp)):
         np.testing.assert_array_equal(got, want)
+
+
+def test_two_independent_imports_never_share_recipe(tmp_path):
+    """Cache entries retain their FunctionTable, so a freed Function
+    address can never be recycled into a stale recipe hit for a
+    different graph (w7H ABA finding)."""
+    w = mx.array(np.arange(32, dtype=np.float32).reshape(8, 4) / 100.0)
+    x = mx.array(np.arange(8, dtype=np.float32) / 10.0)
+
+    def fn_a(x):
+        return mx.matmul(x, w) + 1.0
+
+    def fn_b(x):
+        return mx.matmul(x, w) * 3.0
+
+    pa = str(tmp_path / "a.mlxfn")
+    pb = str(tmp_path / "b.mlxfn")
+    mx.export_function(pa, fn_a, x)
+    mx.export_function(pb, fn_b, x)
+    fa = mx.import_function(pa)
+    want_a = fn_a(x)
+    for _ in range(3):  # sight, capture, replay
+        ra = fa([x])
+        mx.eval(ra)
+    np.testing.assert_allclose(np.asarray(ra[0]), np.asarray(want_a))
+    del fa  # release graph A; a later import may reuse its address
+
+    fb = mx.import_function(pb)
+    want_b = fn_b(x)
+    for _ in range(3):
+        rb = fb([x])
+        mx.eval(rb)
+    np.testing.assert_allclose(np.asarray(rb[0]), np.asarray(want_b))
+
+    # Graph A re-imported still replays its own recipe correctly.
+    fa2 = mx.import_function(pa)
+    for _ in range(3):
+        ra = fa2([x])
+        mx.eval(ra)
+    np.testing.assert_allclose(np.asarray(ra[0]), np.asarray(want_a))

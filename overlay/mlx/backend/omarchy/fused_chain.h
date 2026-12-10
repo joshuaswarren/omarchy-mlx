@@ -755,9 +755,16 @@ namespace import_replay {
 // outputs as fresh device copies of the pinned buffers — or an empty
 // vector on a miss/abort, in which case the caller runs the normal
 // path and invokes maybe_capture() afterwards.
-std::vector<array> call(const void* fun, const std::vector<array>& inputs);
+// |owner| must keep the graph that contains |fun| alive: entries retain
+// it so a destroyed table's Function* address can never be recycled
+// into a stale recipe hit (pointer-ABA).
+std::vector<array> call(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs);
 void maybe_capture(
     const void* fun,
+    const std::shared_ptr<const void>& owner,
     const std::vector<array>& inputs,
     std::vector<array>& outs);
 } // namespace import_replay

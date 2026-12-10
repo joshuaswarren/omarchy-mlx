@@ -14935,6 +14935,10 @@ struct Entry {
   // nodes refresh it in place.
   std::vector<int> out_src;
   std::vector<array> held_outputs;
+  // Retains the graph that owns |fun|: while the entry lives the table
+  // cannot be freed, so its Function* address is never recycled into a
+  // hit for a different graph (pointer-ABA).
+  std::shared_ptr<const void> owner;
   // Serializes one replay plus its output copies: two callers sharing an
   // entry write the same held buffers, so a copy recorded after another
   // call's replay would read that call's values back.
@@ -14943,7 +14947,11 @@ struct Entry {
 
 std::mutex g_mu;
 std::unordered_map<uint64_t, Entry> g_entries;
-std::unordered_map<uint64_t, int> g_seen;
+// Sightings per key with the graph pinned for the same ABA reason — a
+// retained table's addresses stay unique, so the count always belongs
+// to the same graph.
+std::unordered_map<uint64_t, std::pair<int, std::shared_ptr<const void>>>
+    g_seen;
 constexpr size_t kMaxKeys = 64;
 
 bool enabled() {
@@ -14985,7 +14993,10 @@ bool materialized(const array& a) {
 
 } // namespace
 
-std::vector<array> call(const void* fun, const std::vector<array>& inputs) {
+std::vector<array> call(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs) {
   if (!enabled()) {
     return {};
   }
@@ -15047,6 +15058,7 @@ std::vector<array> call(const void* fun, const std::vector<array>& inputs) {
 
 void maybe_capture(
     const void* fun,
+    const std::shared_ptr<const void>& owner,
     const std::vector<array>& inputs,
     std::vector<array>& outs) {
   if (!enabled() || outs.empty()) {
@@ -15058,7 +15070,9 @@ void maybe_capture(
     if (g_entries.count(key) || g_seen.size() >= kMaxKeys) {
       return;
     }
-    int& seen = g_seen[key];
+    auto& sight = g_seen.emplace(key, std::make_pair(0, owner)).first->second;
+    sight.second = owner;
+    int& seen = sight.first;
     ++seen;
     if (seen < 2) {
       return;
@@ -15130,7 +15144,7 @@ void maybe_capture(
   }
   if (!cap) {
     std::lock_guard<std::mutex> lk(g_mu);
-    ++g_seen[key];
+    ++g_seen[key].first;
     return;
   }
   // Classify each output. A leaf-bound output is a donated input and is
@@ -15199,7 +15213,7 @@ void maybe_capture(
           static_cast<unsigned long long>(key));
     }
     std::lock_guard<std::mutex> lk(g_mu);
-    ++g_seen[key];
+    ++g_seen[key].first;
     return;
   }
   // Replayed nodes refresh the held outputs' buffers on every call, so
@@ -15227,6 +15241,7 @@ void maybe_capture(
     it->second.stream = entry.stream;
     it->second.out_src = std::move(entry.out_src);
     it->second.held_outputs = std::move(entry.held_outputs);
+    it->second.owner = owner;
   }
 }
 
