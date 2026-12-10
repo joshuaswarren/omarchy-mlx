@@ -1251,8 +1251,6 @@ TEST_CASE("q4 g32 and g128 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batc
         eval(xb);
         array out_b = run_q4g(xb, q, true);
         if (active) {
-          auto ks_b = traced_kernels([&] { run_q4g(xb, q, true); });
-          CHECK(ran(ks_b, want[m - 2]));
           CHECK(array_equal(out_b, swapaxes(out_rows, 0, 1, s), s).item<bool>());
         }
       }

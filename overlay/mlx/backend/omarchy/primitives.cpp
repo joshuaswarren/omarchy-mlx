@@ -13165,13 +13165,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     x_b8_row_stride = static_cast<uint32_t>(q8_gap);
     x_dense = true;
   }
-  // Strided-x bypass for Q4 group-32 and group-128 small-batch GEMV (2..8):
+  // Strided-x bypass for Q4 group-32 and group-128 short-pass GEMV (2..8):
   // qmm_vec_q4_group_batch.comp reads each row through params.in_strides[0],
   // skipping dense CopyGeneral repack when the Q4 group batch kernel fires.
   const uint32_t q4g_k_align = group_size_ == 128 ? 128u : 64u;
   if (x_b8_row_stride == 0u && !x_dense && use_word_format && bits_ == 4 &&
       (group_size_ == 32 || group_size_ == 128) && transpose_ &&
-      out.dtype() == bfloat16 && (q8_strided_rows || q8_strided_batch) &&
+      out.dtype() == bfloat16 && q8_strided_rows &&
       x.strides(-1) == 1 && q8_gap >= x.shape(-1) && q8_gap % 8 == 0 &&
       x.offset() % (8 * x.itemsize()) == 0 &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
@@ -13179,8 +13179,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       (static_cast<uint32_t>(x.shape(-1)) % q4g_k_align) == 0u &&
       (static_cast<uint32_t>(out.shape(-1)) % 8u) == 0u &&
       w.offset() % (2 * w.itemsize()) == 0 &&
-      (q8_strided_batch ||
-       decode_path_override("MLX_OMARCHY_QMM_MMA_ROWS") <= 0) &&
+      decode_path_override("MLX_OMARCHY_QMM_MMA_ROWS") <= 0 &&
       decode_path_override("MLX_OMARCHY_QMV_Q4_GROUP_BATCH") != 0 &&
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
       q4_group_batch_device_ready(
@@ -13623,28 +13622,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         out.dtype() == bfloat16 && w.ndim() == 2 && scales.ndim() == 2 &&
         biases.ndim() == 2 && params.matrix_k % 128u == 0u &&
         n_groups_qmm_vec <= omarchy::kMaxComputeGroupCountX) {
-      if (batch >= 2u && batch <= 8u &&
-          decode_path_override("MLX_OMARCHY_QMV_Q4_GROUP_BATCH") != 0 &&
-          (params.matrix_n % 8u) == 0u &&
-          (params.rhs_offset & 1u) == 0u && (params.lhs_offset & 7u) == 0u &&
-          q4_group_batch_device_ready(caps, params.matrix_n)) {
-        const auto& hw = encoder.device().hardware_capabilities();
-        omarchy::capsim::require_backed(
-            encoder.device(),
-            caps,
-            true,
-            "QmmVecQ4G128Batch{2..8}BF16",
-            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
-            q4_group_batch_device_ready(hw, params.matrix_n));
-        encoder.dispatch_compute(
-            select_qmv_q4_group_batch_kernel(128, static_cast<uint32_t>(batch)),
-            bindings,
-            params,
-            (params.matrix_n + 15u) / 16u,
-            1u,
-            1u);
-        return;
-      }
       if (omarchy::env_str("MLX_OMARCHY_TRACE_QMM_VEC")) {
         std::fprintf(
             stderr, "[qmm_vec] QmmVecQ4WordSubgroupBF16G128 dispatched\n");
@@ -13952,26 +13929,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
           q8_batch_device_ready(hw, params.matrix_n));
       vec_kernel = select_qmv_q8_batch_kernel(static_cast<uint32_t>(batch));
-      qmm_groups = (params.matrix_n + 15u) / 16u;
-    }
-    // Batch-shared 4-bit group-32 decode GEMV for [B, 1, K] (2 <= B <= 8,
-    // bf16): 0-ULP bit-identical per slice to QmmVecWordSubgroupBF16Q4G32.
-    if (vec_kernel == omarchy::ComputeKernel::QmmVecWordSubgroupBF16Q4G32 &&
-        decode_path_override("MLX_OMARCHY_QMV_Q4_GROUP_BATCH") != 0 &&
-        batch >= 2u && batch <= 8u && transpose_ &&
-        w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
-        (params.matrix_k % 64u) == 0u && (params.matrix_n % 8u) == 0u &&
-        (params.rhs_offset & 1u) == 0u && (params.lhs_offset & 7u) == 0u &&
-        q4_group_batch_device_ready(caps, params.matrix_n)) {
-      const auto& hw = encoder.device().hardware_capabilities();
-      omarchy::capsim::require_backed(
-          encoder.device(),
-          caps,
-          true,
-          "QmmVecQ4G32Batch{2..8}BF16",
-          "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
-          q4_group_batch_device_ready(hw, params.matrix_n));
-      vec_kernel = select_qmv_q4_group_batch_kernel(32, static_cast<uint32_t>(batch));
       qmm_groups = (params.matrix_n + 15u) / 16u;
     }
     // Wide 512-thread (16 subgroups, 32 cols/WG) uvec2 Q8 decode GEMV for
