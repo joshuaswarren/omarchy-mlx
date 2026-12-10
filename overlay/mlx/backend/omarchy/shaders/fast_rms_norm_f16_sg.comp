@@ -61,8 +61,9 @@ shared float s_warp[128];
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
-  const uint lane = tid & 31u;
-  const uint sg = tid >> 5u;
+  const bool hw_sg32 = (gl_NumSubgroups == 4u && gl_SubgroupSize == 32u);
+  const uint lane = hw_sg32 ? gl_SubgroupInvocationID : (tid & 31u);
+  const uint sg = hw_sg32 ? gl_SubgroupID : (tid >> 5u);
   const uint row_length = params.reduce_size;
   const float eps = params.alpha;
 
@@ -100,7 +101,7 @@ void main() {
     }
 
     // Strides 16..1 across the 32 lanes; every lane ends with the total.
-    if (gl_NumSubgroups == 4u) {
+    if (hw_sg32) {
       if (row_active) {
         s += subgroupShuffleXor(s, 16u);
         s += subgroupShuffleXor(s, 8u);
