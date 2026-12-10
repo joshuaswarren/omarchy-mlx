@@ -63,4 +63,5 @@ all 12, with ratios 0.9875 to 0.9936.
 
 ## Helpers
 
-`nd-val.sh` runs the helpers of `receipts/2026-12-10-inkling-moe-combine-conv-res-fold/`.
+`nd-val.sh` runs the helpers of `receipts/2026-12-10-inkling-moe-combine-conv-res-fold/`. It stops with exit 1 when
+the fold cases, a dump, a bits compare, the census or a trace fails; the recorded run logged exit 0 for each.

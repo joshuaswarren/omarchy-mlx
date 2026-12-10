@@ -84,8 +84,10 @@ bin=$(find "$B/base/.work/build-doctest" -name omarchy_fused_chain_tests -type f
 sha256sum "$bin"
 echo "== omarchy_fused_chain_tests -tc='eager conv-norm*,eager moe combine*'"
 timeout 900 "$bin" -tc='eager conv-norm*,eager moe combine*' > "$WORK/nd-fold-tests.log" 2>&1
-echo "exit $?"
+rc=$?
+echo "exit $rc"
 grep -E '^\[doctest\] (test cases|assertions|Status)|ERROR|FATAL' "$WORK/nd-fold-tests.log" | head -12
+[ "$rc" = 0 ] || exit 1
 echo "== omarchy_fused_chain_tests (whole suite)"
 timeout 1800 "$bin" > "$WORK/nd-fused-chain-tests.log" 2>&1
 echo "exit $?"
@@ -93,19 +95,25 @@ grep -E '^TEST CASE|^\[doctest\] (test cases|assertions|Status)' "$WORK/nd-fused
 
 echo "== bits"
 for arm in m c n; do
+  rm -f "$WORK/nd-bits-$arm.json"
   timeout 900 "$(venv "$arm")/bin/python" -u probe_gbits.py dump "$WORK/nd-bits-$arm.json" 2>&1 \
     | grep -vE '^\[notice\]|^\[transformers\]'
-  echo "dump $arm exit ${PIPESTATUS[0]}"
+  rc=${PIPESTATUS[0]}
+  echo "dump $arm exit $rc"
+  [ "$rc" = 0 ] || exit 1
 done
 for arm in m c; do
   python3 probe_gbits.py compare "$WORK/nd-bits-$arm.json" "$WORK/nd-bits-n.json"
-  echo "bits compare $arm vs n exit $?"
+  rc=$?
+  echo "bits compare $arm vs n exit $rc"
+  [ "$rc" = 0 ] || exit 1
 done
 
 C=$B/base/overlay/mlx/backend/omarchy/compute.h
 log=$WORK/nd-census-n.log
 timeout 600 "$(venv n)/bin/python" -u seq_census.py "$C" > "$log" 2>&1
 rc=$?
+[ "$rc" = 0 ] || { echo "census n exit $rc"; exit 1; }
 seq=$(sed '/^== adjacent pairs/q' "$log")
 echo "census n exit $rc: $(printf '%s\n' "$seq" | grep -cE '^ *[0-9]+ +[0-9]+ ') dispatches per token," \
   "InklingNormApply $(printf '%s\n' "$seq" | grep -cE ' InklingNormApply(Vec4)?F32$')," \
@@ -114,7 +122,9 @@ echo "census n exit $rc: $(printf '%s\n' "$seq" | grep -cE '^ *[0-9]+ +[0-9]+ ')
 for arm in c n; do
   timeout 600 "$(venv "$arm")/bin/python" -u decode_steady.py --trace-only \
     --provenance "$WORK/mlx_provenance.py" > "$WORK/nd-trace-$arm.log" 2>&1
-  echo "trace $arm exit $?: $(grep -E '^trace arm A' "$WORK/nd-trace-$arm.log")"
+  rc=$?
+  echo "trace $arm exit $rc: $(grep -E '^trace arm A' "$WORK/nd-trace-$arm.log")"
+  [ "$rc" = 0 ] || exit 1
 done
 echo "== reopen"
 vulkaninfo --summary > "$B/nd-reopen.log" 2>&1
