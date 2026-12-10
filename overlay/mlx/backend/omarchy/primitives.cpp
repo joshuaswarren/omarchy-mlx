@@ -26879,14 +26879,15 @@ void rope_trig_gate(
       const std::shared_ptr<void>& src_ptr = freqs->data_shared_ptr();
       const float* values = freqs->data<float>();
       const void* store = src_ptr.get();
-      // A freqs with no live primitive owns materialized bytes - arrays
-      // are immutable, so nothing on the queue can still be writing the
-      // data its samples read below. mlx_lm's rope passes exactly that
-      // (has_primitive=0 on every call; status stays scheduled while
-      // the pass that produced it is still open). Only a freqs with an
-      // in-flight producer needs settle + synchronize before a host
-      // read - the same places that already paid it.
-      const bool bytes_final = !freqs->has_primitive();
+      // A freqs that was born on the host owns final bytes - the same
+      // host_constant proof as the offset scalar branch above. Anything
+      // else may still be in flight: has_primitive is not the test (the
+      // desc detaches while its pass's writes still fly; jwm1 decode
+      // reads zeros through it), and is_available() is not the test
+      // either (it promotes an in-flight evaluated array with no event).
+      const bool bytes_final =
+          freqs->status() == array::Status::available &&
+          !freqs->has_primitive();
       bool found = false;
       if (store != nullptr) {
         std::lock_guard<std::mutex> g(bound_mu);
@@ -26895,8 +26896,18 @@ void rope_trig_gate(
           bool live = it->second.owner.lock().get() == store;
           if (!live && !bytes_final) {
             settle({*freqs});
-            omarchy::get_command_encoder(stream).synchronize(
-                "rope_freqs_host");
+            // Wait on the array's own event rather than draining the
+            // stream: Event::wait flushes only the encoders that owe a
+            // deferred signal, so a miss does not split the pending
+            // batch into an extra submit. Without an event handle only
+            // the full completion join can prove the writes landed.
+            if (freqs->event().valid()) {
+              freqs->event().wait();
+              freqs->set_status(array::Status::available);
+            } else {
+              omarchy::get_command_encoder(stream).synchronize(
+                  "rope_freqs_host");
+            }
             freqs->detach_event();
           }
           bool hit = it->second.view == values && it->second.n == n_freqs &&
@@ -26928,8 +26939,13 @@ void rope_trig_gate(
       if (!found) {
         if (!bytes_final) {
           settle({*freqs});
-          omarchy::get_command_encoder(stream).synchronize(
-              "rope_freqs_host");
+          if (freqs->event().valid()) {
+            freqs->event().wait();
+            freqs->set_status(array::Status::available);
+          } else {
+            omarchy::get_command_encoder(stream).synchronize(
+                "rope_freqs_host");
+          }
           freqs->detach_event();
         }
         float smallest = std::abs(values[0]);
