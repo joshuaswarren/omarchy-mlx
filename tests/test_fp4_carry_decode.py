@@ -458,7 +458,6 @@ def run_two_wheel_abba(
             assert expect_device in dev_name, f"{arm} arm on unexpected device {dev_name!r}"
         # The route must match ONE wheel's enum exactly (base or PR); additive
         # enum shifts between the two wheels must not mask a route.
-        full = _route_want_ids(probe_mode, dev_name, base_rev)
         branch_ids = parse_compute_kernel_ids()
         base_ids = _base_enum_ids(base_rev)
         want_base = {base_ids[n] for n in ("GatherQmmNvfp4L8S8R2BF16", "GatherQmmMxfp4L16S8BF16") if n in base_ids}
@@ -467,10 +466,12 @@ def run_two_wheel_abba(
             want_base = {base_ids[n] for n in ("GatherQmmNvfp4W2R4S8BF16", "GatherQmmMxfp4W2R4S8BF16") if n in base_ids}
             want_branch = {branch_ids[n] for n in ("GatherQmmNvfp4W2R4S8BF16", "GatherQmmMxfp4W2R4S8BF16")}
         kids_set = set(kids)
-        matched = (full and full <= kids_set) or (want_base and want_base <= kids_set)
+        matched = (want_base and want_base <= kids_set) or (
+            want_branch and want_branch <= kids_set
+        )
         assert matched, (
             f"{arm} arm preflight route matched neither the base ids {sorted(want_base)} "
-            f"nor the branch/full ids {sorted(full)} (saw {sorted(kids_set)}); refusing to time"
+            f"nor the branch ids {sorted(want_branch)} (saw {sorted(kids_set)}); refusing to time"
         )
         print(f"PREFLIGHT_ROUTE arm={arm}: saw={sorted(kids_set)}", flush=True)
         pref_prov[arm] = prov
