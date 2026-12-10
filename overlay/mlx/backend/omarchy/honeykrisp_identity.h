@@ -157,6 +157,20 @@ inline bool is_software_icd_json(const std::string& path) {
   return false;
 }
 
+// The Vulkan loader skips an ICD manifest that carries no
+// file_format_version field (vkCreateInstance then fails with
+// VK_ERROR_INCOMPATIBLE_DRIVER and the runtime silently falls back to the
+// system ICD). The packaged recipe contract requires the field.
+inline bool icd_manifest_declares_file_format_version(const std::string& path) {
+  std::ifstream file(path);
+  if (!file) {
+    return false;
+  }
+  std::string text((std::istreambuf_iterator<char>(file)),
+                   std::istreambuf_iterator<char>());
+  return text.find("file_format_version") != std::string::npos;
+}
+
 // Same file, spelled the same way: both raw strings absolute (a relative
 // path would silently bind to the process cwd), with no symlink anywhere
 // on either path - final component or parent directory - so the string
@@ -323,6 +337,12 @@ inline HoneykrispIcdSelection resolve_honeykrisp_icd_detail(
   if (!packaged_path.empty()) {
     std::error_code existence;
     if (std::filesystem::exists(packaged_path, existence) && !existence) {
+      if (!icd_manifest_declares_file_format_version(packaged_path)) {
+        throw std::runtime_error(
+            "Honeykrisp ICD selection refused: packaged ICD manifest lacks"
+            " file_format_version; the Vulkan loader skips such manifests: " +
+            packaged_path);
+      }
       return {packaged_path, true, false, false};
     }
   }
