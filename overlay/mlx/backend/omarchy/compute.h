@@ -2620,6 +2620,16 @@ enum class ComputeKernel : uint16_t {
   MatmulVecBatch6F32,
   MatmulVecBatch7F32,
   MatmulVecBatch8F32,
+  // Exact-row low-register affine 4-bit group-64 FP16 decode GEMV for
+  // 2 <= M <= 8 (0-ULP bit-identical per row to M=1 QmmVecQ4WordSubgroupF16).
+  // Appended before Count so earlier ComputeKernel profile ids stay stable.
+  QmmVecQ4G64Batch2F16,
+  QmmVecQ4G64Batch3F16,
+  QmmVecQ4G64Batch4F16,
+  QmmVecQ4G64Batch5F16,
+  QmmVecQ4G64Batch6F16,
+  QmmVecQ4G64Batch7F16,
+  QmmVecQ4G64Batch8F16,
   Count,
 };
 

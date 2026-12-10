@@ -21,15 +21,19 @@
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 #ifndef QGROUP
 #define QGROUP 32
 #endif
-#if QGROUP != 32 && QGROUP != 128
-#error "QGROUP must be 32 or 128"
+#if QGROUP != 32 && QGROUP != 64 && QGROUP != 128
+#error "QGROUP must be 32, 64, or 128"
 #endif
 
 #ifndef BATCH_ROWS
@@ -47,6 +51,17 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
 layout(set = 0, binding = 1, std430) readonly buffer InputW {
   uvec2 values[];
 } input_w;
+#ifdef USE_FP16
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  float16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  float16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  float16_t values[];
+} output_data;
+#else
 layout(set = 0, binding = 2, std430) readonly buffer Scales {
   uint16_t values[];
 } scales;
@@ -56,6 +71,7 @@ layout(set = 0, binding = 3, std430) readonly buffer Biases {
 layout(set = 0, binding = 4, std430) writeonly buffer Output {
   uint16_t values[];
 } output_data;
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -81,11 +97,20 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-float bf16_load(uint16_t raw) {
+#ifdef USE_FP16
+float scalar_load(float16_t raw) {
+  return float(raw);
+}
+
+float16_t scalar_store(float v) {
+  return float16_t(v);
+}
+#else
+float scalar_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
 }
 
-uint16_t bf16_store(float v) {
+uint16_t scalar_store(float v) {
   uint bits = floatBitsToUint(v);
   if (isnan(v)) {
     return uint16_t((bits >> 16u) | 0x0040u);
@@ -93,12 +118,26 @@ uint16_t bf16_store(float v) {
   uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
   return uint16_t((bits + rounding_bias) >> 16u);
 }
+#endif
 
 #define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
 #define Q4_NIB(p, shift) \
   (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
    FIELD_UNIT(shift))
 
+#ifdef USE_FP16
+#define Q4G_QUAD(LO, HI, P0, P1) { \
+  f16vec2 h01 = unpackFloat2x16(LO); \
+  f16vec2 h23 = unpackFloat2x16(HI); \
+  s_sum += float(((h01.x + h01.y) + h23.x) + h23.y); \
+  float x0 = float(h01.x); \
+  float x1 = float(h01.y); \
+  float x2 = float(h23.x); \
+  float x3 = float(h23.y); \
+  d0 += fma(x3, Q4_NIB(P0, 12u), fma(x2, Q4_NIB(P0, 8u), fma(x1, Q4_NIB(P0, 4u), x0 * Q4_NIB(P0, 0u)))); \
+  d1 += fma(x3, Q4_NIB(P1, 12u), fma(x2, Q4_NIB(P1, 8u), fma(x1, Q4_NIB(P1, 4u), x0 * Q4_NIB(P1, 0u)))); \
+}
+#else
 #define Q4G_QUAD(LO, HI, P0, P1) { \
   float x0 = uintBitsToFloat(((LO) & 0xFFFFu) << 16u); \
   float x1 = uintBitsToFloat((LO) & 0xFFFF0000u); \
@@ -108,6 +147,7 @@ uint16_t bf16_store(float v) {
   d0 += fma(x3, Q4_NIB(P0, 12u), fma(x2, Q4_NIB(P0, 8u), fma(x1, Q4_NIB(P0, 4u), x0 * Q4_NIB(P0, 0u)))); \
   d1 += fma(x3, Q4_NIB(P1, 12u), fma(x2, Q4_NIB(P1, 8u), fma(x1, Q4_NIB(P1, 4u), x0 * Q4_NIB(P1, 0u)))); \
 }
+#endif
 
 #define Q4G_ACCUM_ROW(B_IDX, ACC0, ACC1) { \
   uint x_idx = xb0 + (B_IDX) * row_stride_v4 + xp; \
@@ -132,18 +172,17 @@ uint16_t bf16_store(float v) {
   if (lane == 0u) { \
     uint out_row = params.output_offset + (B_IDX) * n + col; \
     if (col < n) { \
-      output_data.values[out_row] = bf16_store(t0); \
+      output_data.values[out_row] = scalar_store(t0); \
     } \
     if (col + 1u < n) { \
-      output_data.values[out_row + 1u] = bf16_store(t1); \
+      output_data.values[out_row + 1u] = scalar_store(t1); \
     } \
   } \
 }
 
 void main() {
-  uint lid = gl_LocalInvocationID.x;
-  uint sg = lid >> 5u;
-  uint lane = lid & 31u;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
   uint n = params.matrix_n;
   uint col = gl_WorkGroupID.x * 16u + sg * 2u;
 
@@ -174,6 +213,8 @@ void main() {
     uint pairs_per_row = params.matrix_k >> 4u;
 #if QGROUP == 32
     uint groups_per_row = params.matrix_k >> 5u;
+#elif QGROUP == 64
+    uint groups_per_row = params.matrix_k >> 6u;
 #else
     uint groups_per_row = params.matrix_k >> 7u;
 #endif
@@ -194,13 +235,15 @@ void main() {
       uvec2 wv1 = input_w.values[w1_base + p];
 #if QGROUP == 32
       uint g = p >> 1u;
+#elif QGROUP == 64
+      uint g = p >> 2u;
 #else
       uint g = p >> 3u;
 #endif
-      float scale0 = bf16_load(scales.values[s0_base + g]);
-      float bias0 = bf16_load(biases.values[b0_base + g]);
-      float scale1 = bf16_load(scales.values[s1_base + g]);
-      float bias1 = bf16_load(biases.values[b1_base + g]);
+      float scale0 = scalar_load(scales.values[s0_base + g]);
+      float bias0 = scalar_load(biases.values[b0_base + g]);
+      float scale1 = scalar_load(scales.values[s1_base + g]);
+      float bias1 = scalar_load(biases.values[b1_base + g]);
       uint xp = p << 1u;
 
       Q4G_ACCUM_ROW(0u, a0_0, a0_1)

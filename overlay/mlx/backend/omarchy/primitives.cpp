@@ -7395,6 +7395,33 @@ static bool q4_group_batch_device_ready(
       groups <= omarchy::kMaxComputeGroupCountX;
 }
 
+static omarchy::ComputeKernel select_qmv_q4_g64_f16_batch_kernel(
+    uint32_t rows) {
+  switch (rows) {
+    case 2u:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch2F16;
+    case 3u:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch3F16;
+    case 4u:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch4F16;
+    case 5u:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch5F16;
+    case 6u:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch6F16;
+    case 7u:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch7F16;
+    default:
+      return omarchy::ComputeKernel::QmmVecQ4G64Batch8F16;
+  }
+}
+
+static bool q4_f16_batch_device_ready(
+    const omarchy::CapabilityReport& caps,
+    uint64_t matrix_n) {
+  return caps.storage_buffer_16bit_access && caps.shader_float16 &&
+      q4_group_batch_device_ready(caps, matrix_n);
+}
+
 static omarchy::ComputeKernel select_qmv_mxfp8_batch_kernel(uint32_t rows) {
   switch (rows) {
     case 1u:
@@ -13349,6 +13376,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
       decode_path_override("MLX_OMARCHY_QMV_Q4_GROUP_BATCH") != 0;
+  // Short-pass 4-bit group-64 FP16 GEMV (2 <= T <= 8): replaces the 16x16
+  // scalar QmmF16 fallback with an exact-row 256-lane uvec2 batch-shared GEMV
+  // that is 0-ULP bit-identical per row to M=1 QmmVecQ4WordSubgroupF16.
+  // MLX_OMARCHY_QMV_Q4_F16_BATCH=0 disables.
+  const bool q4_f16_small_t_candidate = use_q4_word && bits_ == 4 &&
+      group_size_ == 64 && transpose_ && out.dtype() == float16 &&
+      small_t_rows >= 2 && small_t_rows <= 8 &&
+      x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      decode_path_override("MLX_OMARCHY_QMV_Q4_F16_BATCH") != 0;
   // The f16 Q4 shader reads eight halves as one uvec4. Materialize only the
   // rare row-contiguous view whose element offset is not 16-byte aligned;
   // the coopmat word-pair reader extends the same rule to a 2-byte
@@ -13357,7 +13394,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       (use_q4_word || use_word_format || use_q23_word) &&
       (out.dtype() == float16 || out.dtype() == bfloat16) &&
       (x.ndim() < 2 || x.shape(-2) == 1 || small_t_candidate ||
-       q8_small_t_candidate || q4_group_small_t_candidate);
+       q8_small_t_candidate || q4_group_small_t_candidate ||
+       q4_f16_small_t_candidate);
   // 6-bit streaming decode (shaders/qmm_vec6.comp): transposed f16 or bf16
   // weights read x through uvec4 loads, so a view must start 16-byte aligned.
   static const bool qmm6_stream_disabled =
@@ -13558,6 +13596,28 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       decode_path_override("MLX_OMARCHY_QMV_Q4_GROUP_BATCH") != 0 &&
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
       q4_group_batch_device_ready(
+          encoder.device().capabilities(),
+          static_cast<uint64_t>(out.shape(-1))) &&
+      q8_gap <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+    x_b8_row_stride = static_cast<uint32_t>(q8_gap);
+    x_dense = true;
+  }
+  // Strided-x bypass for Q4 group-64 FP16 short-pass GEMV (2 <= T <= 8):
+  // qmm_vec_q4_group_batch.comp (-DUSE_FP16=1 -DQGROUP=64) reads each row
+  // through params.in_strides[0], skipping CopyGeneral repack.
+  if (x_b8_row_stride == 0u && !x_dense && use_q4_word && bits_ == 4 &&
+      group_size_ == 64 && transpose_ && out.dtype() == float16 &&
+      q8_strided_rows &&
+      x.strides(-1) == 1 && q8_gap >= x.shape(-1) && q8_gap % 8 == 0 &&
+      x.offset() % (8 * x.itemsize()) == 0 &&
+      w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+      x.shape(-1) > 0 && out.shape(-1) > 0 &&
+      (static_cast<uint32_t>(x.shape(-1)) % 64u) == 0u &&
+      (static_cast<uint32_t>(out.shape(-1)) % 8u) == 0u &&
+      w.offset() % (2 * w.itemsize()) == 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_Q4_F16_BATCH") != 0 &&
+      decode_path_override("MLX_OMARCHY_QMV_B8_XSTRIDE") != 0 &&
+      q4_f16_batch_device_ready(
           encoder.device().capabilities(),
           static_cast<uint64_t>(out.shape(-1))) &&
       q8_gap <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -14780,6 +14840,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       block.matrix_m = 1u;
       encoder.dispatch_compute(
           select_qmv_q4_group_batch_kernel(group_size_, params.matrix_m),
+          bindings,
+          block,
+          (params.matrix_n + 15u) / 16u,
+          1u,
+          1u);
+      return;
+    }
+  }
+  // Short-pass 4-bit group-64 FP16 batch-shared GEMV (2 <= T <= 8): 0-ULP
+  // bit-identical per row to M=1 QmmVecQ4WordSubgroupF16.
+  if (q4_f16_small_t_candidate && batch == 1u &&
+      (params.matrix_k % 64u) == 0u && (params.matrix_n % 8u) == 0u &&
+      (params.rhs_offset & 1u) == 0u && (params.lhs_offset & 7u) == 0u) {
+    const auto& caps = encoder.device().capabilities();
+    if (q4_f16_batch_device_ready(caps, params.matrix_n)) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "QmmVecQ4G64Batch{2..8}F16",
+          "storage_buffer_16bit_access+shader_float16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+          q4_f16_batch_device_ready(hw, params.matrix_n));
+      omarchy::ComputeParams block = params;
+      block.count = params.matrix_m * params.matrix_n;
+      block.shape[0] = params.matrix_m;
+      block.matrix_m = 1u;
+      encoder.dispatch_compute(
+          select_qmv_q4_g64_f16_batch_kernel(params.matrix_m),
           bindings,
           block,
           (params.matrix_n + 15u) / 16u,
