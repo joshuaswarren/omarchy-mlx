@@ -642,6 +642,13 @@ uint32_t matrix_group_count(uint32_t dimension, uint32_t tile_size = 16) {
   return std::min(groups, omarchy::kMaxComputeGroupCountX);
 }
 
+// Workgroups for a 256-lane kernel whose main() strides over `total` elements: the grid stops at the
+// per-dimension limit and the shader loops over the rest.
+uint32_t element_group_count(size_t total) {
+  return static_cast<uint32_t>(
+      std::min<size_t>((total + 255u) / 256u, omarchy::kMaxComputeGroupCountX));
+}
+
 // Byte-swap scalars in place for big-endian source files. Mirrors the
 // shared and CUDA Load implementations.
 template <const uint8_t scalar_size>
@@ -34817,7 +34824,7 @@ void InklingGatedMul::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(xv), binding(gv), binding(out)};
-  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  const uint32_t gx = element_group_count(total);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingGatedMulBF16, bindings, params, gx, 1u, 1u);
 }
@@ -34856,7 +34863,7 @@ void InklingSwigluInterleaved::eval_gpu(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   std::array<omarchy::ComputeBinding, 2> bindings{binding(gu), binding(out)};
-  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  const uint32_t gx = element_group_count(total);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingSwigluInterleavedBF16,
       bindings,
@@ -35230,7 +35237,7 @@ void InklingMoeCombine::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(ev), binding(wv), binding(out)};
-  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  const uint32_t gx = element_group_count(total);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingMoeCombineBF16, bindings, params, gx, 1u, 1u);
 }
@@ -35281,7 +35288,7 @@ void InklingRelMask::eval_gpu(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   std::array<omarchy::ComputeBinding, 2> bindings{binding(pb), binding(out)};
-  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  const uint32_t gx = element_group_count(total);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingRelMaskBF16, bindings, params, gx, 1u, 1u);
 }
@@ -36600,7 +36607,7 @@ void InklingRelLogitsMask::eval_gpu(
         1u);
     return;
   }
-  const uint32_t gx = checked_u32((total + 255u) / 256u, tag, out);
+  const uint32_t gx = element_group_count(total);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingRelLogitsMaskBF16, bindings, params, gx, 1u, 1u);
 }

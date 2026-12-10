@@ -18,9 +18,8 @@ layout(push_constant) uniform Params {
   uint shape[4]; uint in_strides[4]; uint out_strides[4];
 } params;
 
-void main() {
-  uint idx = gl_GlobalInvocationID.x;
-  if (idx >= params.count) return;
+// One output element; main() strides over them, so a grid capped at 65535 workgroups covers any count.
+void element(uint idx) {
   uint Hq = params.matrix_m;
   uint S = params.matrix_n;
   uint R = params.matrix_k;
@@ -44,4 +43,11 @@ void main() {
   else if (dist < int(R)) out_val = bias_data.values[params.lhs_offset + (q * Hq + h) * R + uint(dist)];
   else out_val = uint16_t(0x0000u);
   mask_data.values[params.output_offset + idx] = out_val;
+}
+
+void main() {
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint idx = gl_GlobalInvocationID.x; idx < params.count; idx += stride) {
+    element(idx);
+  }
 }
