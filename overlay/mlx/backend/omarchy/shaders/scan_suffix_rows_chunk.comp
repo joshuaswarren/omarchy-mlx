@@ -1,0 +1,185 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Two-level multi-workgroup long-row suffix float sum scan:
+//   Pass 1 (-DPASS_BLOCK_SUM=1):
+//     Grid (num_blocks, rows, 1), 256 lanes/WG.
+//     Reduces each block [block * block_size, min((block + 1) * block_size, n))
+//     in float32 and writes block_totals[row * num_blocks + block].
+//   Pass 2 (existing ScanRowsF32, exclusive, same reverse flag):
+//     Scans block_totals[rows, num_blocks] -> block_offsets[rows, num_blocks].
+//   Pass 3 (-DPASS_BLOCK_EMIT=1):
+//     Grid (num_blocks, rows, 1), 256 lanes/WG.
+//     Seeds the block-local Hillis-Steele prefix scan with
+//     block_offsets[row * num_blocks + block] in float32 and writes output_data
+//     once in the target dtype (single float32 -> f16/bf16 rounding, no
+//     intermediate narrow overflow).
+//
+// Push-constant contract:
+//   operation:     0 = inclusive, 1 = exclusive (Pass 3)
+//   reduce_size:   row length n
+//   output_size:   number of rows
+//   lhs_offset:    input element offset
+//   output_offset: output element offset (Pass 3)
+//   matrix_m:      block_size (elements per block)
+//   matrix_n:      num_blocks
+//   flags bit 0:   0 = forward, 1 = reverse (Pass 3)
+
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+#ifdef PASS_BLOCK_SUM
+layout(set = 0, binding = 1, std430) writeonly buffer BlockTotals {
+  float values[];
+} block_totals;
+#else
+layout(set = 0, binding = 1, std430) readonly buffer BlockOffsets {
+  float values[];
+} block_offsets;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+#endif
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float tile_sums[256];
+
+void main() {
+  uint block = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  if (block >= params.matrix_n || row >= params.output_size) {
+    return;
+  }
+  uint n = params.reduce_size;
+  uint block_size = params.matrix_m;
+  uint block_start = block * block_size;
+  uint block_end = (block_start >= n || n - block_start <= block_size)
+      ? n
+      : block_start + block_size;
+  uint len = block_end > block_start ? block_end - block_start : 0u;
+  uint start = params.lhs_offset + row * n + block_start;
+  uint tile = len / 256u + (len % 256u != 0u ? 1u : 0u);
+  uint t0 = gl_LocalInvocationID.x * tile;
+  uint t1 = (t0 >= len || len - t0 <= tile) ? len : t0 + tile;
+
+  float acc = 0.0;
+  for (uint i = t0; i < t1; ++i) {
+    acc += LOAD_VALUE(input_data.values[start + i]);
+  }
+  tile_sums[gl_LocalInvocationID.x] = acc;
+  barrier();
+
+#ifdef PASS_BLOCK_SUM
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (gl_LocalInvocationID.x < s) {
+      tile_sums[gl_LocalInvocationID.x] +=
+          tile_sums[gl_LocalInvocationID.x + s];
+    }
+    barrier();
+  }
+  if (gl_LocalInvocationID.x == 0u) {
+    block_totals.values[row * params.matrix_n + block] = tile_sums[0];
+  }
+#else
+  if ((params.flags & 1u) == 0u) {
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      float carry = gl_LocalInvocationID.x >= offset
+          ? tile_sums[gl_LocalInvocationID.x - offset]
+          : 0.0;
+      barrier();
+      tile_sums[gl_LocalInvocationID.x] += carry;
+      barrier();
+    }
+  } else {
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+      float carry = gl_LocalInvocationID.x + offset < 256u
+          ? tile_sums[gl_LocalInvocationID.x + offset]
+          : 0.0;
+      barrier();
+      tile_sums[gl_LocalInvocationID.x] += carry;
+      barrier();
+    }
+  }
+
+  float block_carry = block_offsets.values[row * params.matrix_n + block];
+  float local_prefix = (params.flags & 1u) == 0u
+      ? (gl_LocalInvocationID.x > 0u
+             ? tile_sums[gl_LocalInvocationID.x - 1u]
+             : 0.0)
+      : (gl_LocalInvocationID.x < 255u
+             ? tile_sums[gl_LocalInvocationID.x + 1u]
+             : 0.0);
+  float prefix = block_carry + local_prefix;
+  uint out_start = params.output_offset + row * n + block_start;
+
+  if ((params.flags & 1u) != 0u) {
+    if (params.operation == 0u) {
+      for (uint i = t1; i-- > t0;) {
+        prefix += LOAD_VALUE(input_data.values[start + i]);
+        output_data.values[out_start + i] = STORE_VALUE(prefix);
+      }
+    } else {
+      for (uint i = t1; i-- > t0;) {
+        output_data.values[out_start + i] = STORE_VALUE(prefix);
+        prefix += LOAD_VALUE(input_data.values[start + i]);
+      }
+    }
+  } else if (params.operation == 0u) {
+    for (uint i = t0; i < t1; ++i) {
+      prefix += LOAD_VALUE(input_data.values[start + i]);
+      output_data.values[out_start + i] = STORE_VALUE(prefix);
+    }
+  } else {
+    for (uint i = t0; i < t1; ++i) {
+      output_data.values[out_start + i] = STORE_VALUE(prefix);
+      prefix += LOAD_VALUE(input_data.values[start + i]);
+    }
+  }
+#endif
+}
