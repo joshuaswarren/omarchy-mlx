@@ -41,6 +41,33 @@ print("SMOKE-OK: cpp == python token ids")
 PYEOF
 }
 
+chain() {
+  # Chained replay: pick-graph export + K-step call_chain legs, GPU-locked.
+  local model_snap k
+  model_snap=$(ls -d "$MODEL"/*/ | head -1)
+  k=${CHAIN_K:-8}
+  flock -w 2400 "$LOCK" bash -c "
+    set -e
+    $PY ../../scripts/mlx_provenance.py 2>/dev/null || true
+    if [ ! -f out/step_pick.mlxfn ]; then
+      $PY python_step.py export-pick '$model_snap' out/prefill.mlxfn out/step_pick.mlxfn out/prompt_ids.txt
+    fi
+    LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill.mlxfn out/step_pick.mlxfn out/prompt_ids.txt 64 out/cpp-chain-b.ndjson
+    LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill.mlxfn out/step_pick.mlxfn out/prompt_ids.txt 64 out/cpp-chain-k$k.ndjson $k
+  "
+  "$PY" - <<PYEOF
+import json, re
+def ids(p):
+    return [int(re.search(r'"id":\\s*(\\d+)', l).group(1))
+            for l in open(p) if '"id":' in l]
+import glob
+kf = glob.glob("out/cpp-chain-k*.ndjson")[0]
+b, k = ids("out/cpp-chain-b.ndjson"), ids(kf)
+print("CHAIN-MATCH" if k == b[:len(k)] else
+      f"CHAIN-DIVERGES at i={next((i for i,(a,b) in enumerate(zip(k,b)) if a!=b), '?')}")
+PYEOF
+}
+
 ab() {
   # M2/M3: real-model export + 4-leg comparison, all under the GPU lock.
   local model_snap
@@ -75,5 +102,6 @@ PYEOF
 case "${1:-smoke}" in
   build) build ;;
   smoke) build; smoke ;;
+  chain) build; chain ;;
   ab) build; ab ;;
 esac

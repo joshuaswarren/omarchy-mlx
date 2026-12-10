@@ -15,6 +15,9 @@ Modes:
   smoke-export <out.mlxfn>
   smoke-run <out.mlxfn> <n> <ndjson>
   export <model_dir> <prefill.mlxfn> <step.mlxfn> [prompt_ids.txt]
+  export-pick <model_dir> <prefill.mlxfn> <step_pick.mlxfn> [prompt_ids.txt]
+      step_pick(t, pos, *st) -> (next_tok, *state): the greedy pick is
+      inside the graph so a chained replay feeds the token device-side.
   run <model_dir> <n> <ndjson> [prompt_ids.txt]   stock mlx_lm greedy leg
   verify <prefill> <step> <ids.txt> <n>           imported graphs via Python
 """
@@ -207,6 +210,14 @@ def _is_kvcache(c):
 
 
 def export(model_dir, prefill_path, step_path, ids_out=None, cap=None):
+    _export(model_dir, prefill_path, step_path, ids_out, cap, pick=False)
+
+
+def export_pick(model_dir, prefill_path, step_path, ids_out=None, cap=None):
+    _export(model_dir, prefill_path, step_path, ids_out, cap, pick=True)
+
+
+def _export(model_dir, prefill_path, step_path, ids_out, cap, pick):
     cap = int(cap or os.environ.get("STEP_CAP", 0))
     model, tok, make_prompt_cache = _load(model_dir)
     prompt = tok.encode(DEFAULT_PROMPT)
@@ -248,14 +259,17 @@ def export(model_dir, prefill_path, step_path, ids_out=None, cap=None):
                 nc.state = [next(it) for _ in nc.state]
             caches.append(nc)
         logits = model(t.reshape(1, 1), cache=caches)
-        return [logits[0, -1]] + _flat(caches)
+        head = mx.argmax(logits[0, -1], -1).astype(mx.int32) \
+            if pick else logits[0, -1]
+        return [head] + _flat(caches)
 
+    pos_ex = mx.array([len(prompt)], mx.int32) if pick \
+        else mx.array(len(prompt), mx.int32)
     mx.export_function(step_path, step,
-                       (mx.array(0, mx.int32),
-                        mx.array(len(prompt), mx.int32), *seeded),
+                       (mx.array(0, mx.int32), pos_ex, *seeded),
                        shapeless=True)
     print(f"exported prefill={prefill_path} step={step_path} cap={cap} "
-          f"state_arrays={len(seeded)}", file=sys.stderr)
+          f"pick={pick} state_arrays={len(seeded)}", file=sys.stderr)
 
 
 def run(model_dir, n, ndjson, ids_file=None):
