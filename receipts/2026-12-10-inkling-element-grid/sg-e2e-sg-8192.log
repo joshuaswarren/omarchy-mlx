@@ -1,0 +1,3 @@
+provenance: mlx-omarchy 0.32.4.dev202612101702+9f8ea98 mx=0.32.4.dev202612101702+9f8ea98 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:2b20d5a24f71f922
+JSON:{"prompt_tokens": 8192, "prefill_step": 8192, "tokens": null, "error": "ValueError: [omarchy] AsType compute dispatch binds 6442450944 bytes at storage-buffer binding 2; this device's maxStorageBufferRange is 4294967295 bytes. One binding cannot address that much memory.", "seconds": 0.8}
+probe exit 0

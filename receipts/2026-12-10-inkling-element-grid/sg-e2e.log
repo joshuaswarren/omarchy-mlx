@@ -1,0 +1,31 @@
+24792ad2372ee9edc33d30e2626ed0410a40d532305006896d0882de77606073  sg_e2e.py
+6112ef0ca62a681295300784bec6f746fadc2197026eb60c4fcdcf1e249dd4dc  provenance_gate.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+4bbb25c4b4065297851801c2da04e2fedae1b655c13ad8737e1166366fbc043a  rbw/mlx-0.32.4.dev202612101702+9f8ea98-py3-none-any.whl
+15daca474970890134f380df4ffe43d1dbcdf700b532af2cdbe9ecaf0e96a6aa  rbw/mlx_omarchy-0.32.4.dev202612101702+9f8ea98-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-2-egpu-ARCH boot 808c8773-007e-482d-95f1-855d74f5b75c
+	deviceName         = Apple M1 Max (G13C C0)
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: <work>/cra/venv-sg/lib/python3.14/site-packages/mlx_lm/server.py
+venv-fm: "verified":"match","dist_version":"0.32.4.dev202612101557+c27a9f9",
+venv-sg: "verified":"match","dist_version":"0.32.4.dev202612101702+9f8ea98",
+== venv-fm prompt 2048 load 0.43 0.15 0.23
+provenance: mlx-omarchy 0.32.4.dev202612101557+c27a9f9 mx=0.32.4.dev202612101557+c27a9f9 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:5700ca8f36feffbb
+JSON:{"prompt_tokens": 2048, "prefill_step": 2048, "tokens": null, "error": "ValueError: [omarchy] InklingSwigluInterleaved compute dispatch asks for 73692 x 1 x 1 workgroups for a kernel that maps each workgroup to fixed work; this backend dispatches at most 65535 per dimension.", "seconds": 0.38}
+probe exit 0
+== venv-fm prompt 8192 load 0.47 0.17 0.23
+provenance: mlx-omarchy 0.32.4.dev202612101557+c27a9f9 mx=0.32.4.dev202612101557+c27a9f9 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:5700ca8f36feffbb
+JSON:{"prompt_tokens": 8192, "prefill_step": 8192, "tokens": null, "error": "ValueError: [omarchy] AsType compute dispatch binds 6442450944 bytes at storage-buffer binding 2; this device's maxStorageBufferRange is 4294967295 bytes. One binding cannot address that much memory.", "seconds": 0.81}
+probe exit 0
+== venv-sg prompt 2048 load 0.84 0.25 0.26
+provenance: mlx-omarchy 0.32.4.dev202612101702+9f8ea98 mx=0.32.4.dev202612101702+9f8ea98 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:2b20d5a24f71f922
+JSON:{"prompt_tokens": 2048, "prefill_step": 2048, "tokens": [149894, 150710, 150485, 11, 149880, 150161, 149890, 153319], "error": null, "seconds": 10.27}
+probe exit 0
+== venv-sg prompt 8192 load 0.74 0.27 0.27
+provenance: mlx-omarchy 0.32.4.dev202612101702+9f8ea98 mx=0.32.4.dev202612101702+9f8ea98 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:f5a270542b87d815 libmlx.so=sha256:2b20d5a24f71f922
+JSON:{"prompt_tokens": 8192, "prefill_step": 8192, "tokens": null, "error": "ValueError: [omarchy] AsType compute dispatch binds 6442450944 bytes at storage-buffer binding 2; this device's maxStorageBufferRange is 4294967295 bytes. One binding cannot address that much memory.", "seconds": 0.8}
+probe exit 0
+the fix failed the 8192-token prefill
