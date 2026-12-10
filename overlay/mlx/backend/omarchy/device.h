@@ -1391,9 +1391,9 @@ inline bool qmm_lm_wg_fits(uint32_t lanes, uint32_t max_invocations,
 inline bool qmm_lm_r2s32_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
-      device_name.find("G17C") != std::string::npos;
+      device_name.find("G17C") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos;
 }
 
 // lm_head R2S32 preference, resolved before the midsb default so the midsb
