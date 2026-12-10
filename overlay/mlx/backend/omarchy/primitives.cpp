@@ -14936,6 +14936,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           const bool lm_r2s16_want = omarchy::qmm_lm_r2s16_midsb_want(
               caps.device_name, omarchy::env_str("MLX_OMARCHY_LM_R2S16"),
               lm_r2s32_env, lm_r2s32_admitted);
+          // The builds above map each workgroup to fixed columns, so a head
+          // that needs more than kMaxComputeGroupCountX of them would leave
+          // its last rows unwritten: it takes R2S32W2's 64 columns per
+          // workgroup whenever the build is admitted, whatever the A/B knobs.
+          const bool past_grid = qmm_groups > omarchy::kMaxComputeGroupCountX;
           if (lm_r2s16_want && (params.matrix_k % 512u == 0u) &&
               (params.matrix_n % 8u == 0u) && sg32 &&
               omarchy::qmm_lm_wg_fits(
@@ -14944,8 +14949,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             vec_kernel = omarchy::ComputeKernel::
                 QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1;
             qmm_groups = (params.matrix_n + 31u) / 32u;
-          } else if (!lm_r2s16_want && lm_r2s32_admitted &&
-                     omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env)) {
+          } else if (lm_r2s32_admitted &&
+                     (past_grid ||
+                      (!lm_r2s16_want &&
+                       omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env)))) {
             const bool lm_fo = (params.matrix_k % 512u == 0u) &&
                 (params.matrix_n % 8u == 0u) &&
                 omarchy::qmm_g14c_fast_only_default_part(caps.device_name);
@@ -14970,7 +14977,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         vec_kernel,
         bindings,
         params,
-        std::min(qmm_groups, omarchy::kMaxComputeGroupCountX),
+        qmm_groups,
         1u,
         1u);
     return;
@@ -26575,8 +26582,8 @@ void GreedyQuantizedArgmax::eval_gpu(
     const array& biases_d = ensure_dense(
         inputs.at(3), inputs.at(3).flags().row_contiguous, biases_temp,
         encoder, s);
-    // A logits GEMV grid past the X limit composes: the composed head picks
-    // a route that fits it.
+    // A logits GEMV grid past the X limit composes: QuantizedMatmul gives such
+    // a head R2S32W2's 64 columns per workgroup when that build is admitted.
     const uint32_t rhs_offset =
         checked_item_offset(w_d, w_d.size(), tag, outputs.at(0));
     const auto gemv = lm_head_gemv_pick(

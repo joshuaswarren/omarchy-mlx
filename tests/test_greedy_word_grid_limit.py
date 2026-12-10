@@ -1,12 +1,13 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""The greedy head composes when its logits GEMV would pass the X grid limit.
+"""A one-row 4-bit head wider than the X grid limit keeps all of its rows.
 
-The word route of mx.fast.greedy_quantized_argmax runs the head GEMV that the
-composed QuantizedMatmul picks. With the 2x4 geometry and the R2S32 and R2S16
-picks off that is an 8-column GEMV, so N = 600000 rows would need 75000
-workgroups along X, past the 65535 a Vulkan device must accept. The op must
-compose instead (stats[2] == 0) and return the planted row 599000.
+With the 2x4 geometry and the R2S32 and R2S16 picks off, the head GEMV is an
+8-column build, so N = 600000 rows would need 75000 workgroups along X, past the
+65535 a Vulkan device must accept. QuantizedMatmul must take the 64-column
+R2S32W2 build instead, so the rows past 524280 hold their values. The greedy
+head (mx.fast.greedy_quantized_argmax) must compose into that head
+(stats[2] == 0) and return the planted row 599000.
 """
 
 import json
@@ -40,17 +41,28 @@ packed = codes.reshape(N, K // 8, 8)
 words = np.zeros((N, K // 8), dtype=np.uint32)
 for nib in range(8):
     words |= packed[:, :, nib] << np.uint32(4 * nib)
+x = mx.ones((K,), dtype=mx.bfloat16)
+w = mx.array(words)
+sc = mx.array(scales).astype(mx.bfloat16)
+bi = mx.array(biases).astype(mx.bfloat16)
+logits = mx.quantized_matmul(x[None], w, sc, bi, transpose=True, group_size=64, bits=4)
+mx.eval(logits)
+got = np.array(logits.astype(mx.float32))[0]
+# x is all ones, so each row's logit is scale * sum(codes) + bias * K.
+ref = (np.array(sc.astype(mx.float32))[:, 0] * codes.sum(axis=1)
+       + np.array(bi.astype(mx.float32))[:, 0] * K)
+tail = slice(65535 * 8, N)
+tail_err = float(np.max(np.abs(got[tail] - ref[tail]) / (np.abs(ref[tail]) + 1.0)))
 # The word route and the composed head do not read high_bits.
 plane = np.zeros((N, K * 3 // 32), dtype=np.uint32)
-token, stats = mx.fast.greedy_quantized_argmax(
-    mx.ones((K,), dtype=mx.bfloat16), mx.array(words), mx.array(scales).astype(mx.bfloat16),
-    mx.array(biases).astype(mx.bfloat16), mx.array(plane), group_size=64, bits=4)
+token, stats = mx.fast.greedy_quantized_argmax(x, w, sc, bi, mx.array(plane), group_size=64, bits=4)
 mx.eval(token, stats)
-print("JSON:" + json.dumps({"token": int(token.item()), "stats": stats.tolist()}))
+print("JSON:" + json.dumps({"token": int(token.item()), "stats": stats.tolist(),
+                            "qmm_argmax": int(np.argmax(got)), "tail_err": tail_err}))
 """
 
 
-def test_logits_grid_past_x_limit_composes():
+def test_head_past_x_grid_limit_keeps_every_row():
     env = dict(os.environ, MLX_OMARCHY_QMM_GEOM="2x4", MLX_OMARCHY_LM_R2S32="0",
                MLX_OMARCHY_LM_R2S16="0")
     r = subprocess.run([sys.executable, "-c", CHILD], env=env, capture_output=True,
@@ -59,10 +71,12 @@ def test_logits_grid_past_x_limit_composes():
     out = json.loads(next(line[5:] for line in r.stdout.splitlines() if line.startswith("JSON:")))
     if "skip" in out:
         pytest.skip(out["skip"])
+    assert out["tail_err"] < 0.02, f"QuantizedMatmul dropped or changed rows past 524280: {out}"
+    assert out["qmm_argmax"] == 599000, out
     assert out["token"] == 599000, out
-    assert out["stats"][2] == 0, f"the head ran a GEMV past the X grid limit: {out}"
+    assert out["stats"][2] == 0, f"the greedy head ran a GEMV past the X grid limit: {out}"
 
 
 if __name__ == "__main__":
-    test_logits_grid_past_x_limit_composes()
-    print("PASS test_logits_grid_past_x_limit_composes")
+    test_head_past_x_grid_limit_keeps_every_row()
+    print("PASS test_head_past_x_grid_limit_keeps_every_row")
