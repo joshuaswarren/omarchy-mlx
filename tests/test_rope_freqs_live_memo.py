@@ -88,7 +88,17 @@ def run_runtime_parity(require_runtime: bool) -> int:
         print("SKIP: mlx.core unavailable")
         return 0
 
-    child_code = """
+    prov_snippet = (
+        f"import sys as _sys; _sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+        "import mlx_provenance as _mp; "
+        "_prov = _mp.installed_provenance(); "
+        "_pline = _mp.provenance_line(_prov); "
+        "print('PROVENANCE=' + _pline, flush=True); "
+        "assert _prov['verified'] == 'match', f'provenance mismatch: {_prov}'\n"
+    )
+    child_code = (
+        prov_snippet
+        + """
 import os, numpy as np, mlx.core as mx
 mx.random.seed(123)
 out = {}
@@ -164,6 +174,7 @@ out["nan_y"] = np.array(yn.view(mx.uint16))
 
 np.savez(os.environ["OUT_NPZ"], **out)
 """
+    )
     with tempfile.TemporaryDirectory() as td:
         p_off = Path(td) / "off.npz"
         p_on = Path(td) / "on.npz"
@@ -184,10 +195,18 @@ np.savez(os.environ["OUT_NPZ"], **out)
             },
         )
         if r_off.returncode != 0 or r_on.returncode != 0:
-            print(f"FAIL child rc off={r_off.returncode} on={r_on.returncode}\n{r_off.stderr}\n{r_on.stderr}", file=sys.stderr)
+            print(f"FAIL child rc off={r_off.returncode} on={r_on.returncode}\n{r_off.stdout}\n{r_off.stderr}\n{r_on.stdout}\n{r_on.stderr}", file=sys.stderr)
+            return 1
+        def _extract_prov(proc: subprocess.CompletedProcess[str]) -> str:
+            lines = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("PROVENANCE=")]
+            return lines[-1] if lines else ""
+
+        prov_off = _extract_prov(r_off)
+        prov_on = _extract_prov(r_on)
+        if not prov_off or prov_off != prov_on:
+            print(f"FAIL: wheel provenance mismatch off={prov_off!r} on={prov_on!r}", file=sys.stderr)
             return 1
         import numpy as np
-
         d_off = np.load(p_off)
         d_on = np.load(p_on)
         for key in d_off.files:
@@ -252,7 +271,7 @@ np.savez(os.environ["OUT_NPZ"], **out)
         print(
             f"PASS 0-ULP runtime parity [{mode_tag}] "
             f"(persist JOINs {pers_off_joins}->{pers_on_joins}, "
-            f"lazy Q+K JOINs {lazy_off_joins}->{lazy_on_joins})"
+            f"lazy Q+K JOINs {lazy_off_joins}->{lazy_on_joins}) | {prov_on}"
         )
     return 0
 
