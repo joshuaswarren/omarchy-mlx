@@ -135,6 +135,7 @@ class InklingQkvrKvDirectMultiTokenContractTests(unittest.TestCase):
     def test_fused_chain_and_primitives_admit_multitoken_kv_direct(self):
         fc = FUSED_CHAIN_CPP.read_text(encoding="utf-8")
         self.assertIn("qkvr_chain_maps_cache_window", fc)
+        self.assertIn("MLX_OMARCHY_KV_DIRECT_MULTITOKEN", fc)
         self.assertIn("upd.shape(1) != src_hkv || upd.shape(2) != src_seq", fc)
         self.assertIn("geometry->strides[2] != static_cast<uint32_t>(upd.shape(3))", fc)
         self.assertIn("static_cast<uint64_t>(upd.shape(2) - 1) * geometry->strides[2]", fc)
@@ -218,8 +219,10 @@ class InklingQkvrKvDirectMultiTokenContractTests(unittest.TestCase):
             f"CASE_END:8_8_1\n"
         )
         self.assertEqual(_parse_case_kernels(sample)["8_8_1"], [qkvr_id])
-
-
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"MLX_EXPECTED_REV": ""}, clear=False):
+            with self.assertRaises(RuntimeError):
+                _resolve_expected_rev("", require=True, repo_root=pathlib.Path("/nonexistent"))
 def _parse_kernel_enum_ids() -> dict[str, int]:
     text = COMPUTE_H.read_text(encoding="utf-8")
     start = text.index("enum class ComputeKernel")
@@ -260,18 +263,28 @@ def _parse_case_kernels(stderr_text: str) -> dict[str, list[int]]:
     return per_case
 
 
-def _resolve_expected_rev(explicit: str, *, require: bool = False) -> str:
+def _resolve_expected_rev(
+    explicit: str,
+    *,
+    require: bool = False,
+    repo_root: pathlib.Path = ROOT,
+) -> str:
     rev = explicit.strip() or os.environ.get("MLX_EXPECTED_REV", "").strip()
     if rev:
         return rev.lower()[:7]
-    res = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--short=7", "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    resolved = res.stdout.strip().lower()[:7] if res.returncode == 0 else ""
+    resolved = ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if res.returncode == 0:
+            resolved = res.stdout.strip().lower()[:7]
+    except (OSError, subprocess.SubprocessError):
+        resolved = ""
     if require and not resolved:
         raise RuntimeError(
             "Could not resolve expected git revision; pass --expected-rev or MLX_EXPECTED_REV"
@@ -353,6 +366,7 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
 
     def _run(extra: dict[str, str]):
         env = os.environ.copy()
+        env.pop("MLX_OMARCHY_KV_DIRECT_MULTITOKEN", None)
         env.update(extra)
         if exp_rev:
             env["MLX_EXPECTED_REV"] = exp_rev
@@ -372,14 +386,20 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
             )
         payload = None
         for line in proc.stdout.splitlines():
-            if line.startswith("JSON:"):
+            if line.startswith("PROVENANCE="):
+                print(line, flush=True)
+            elif line.startswith("JSON:"):
                 payload = json.loads(line[5:])
         if payload is None:
             raise AssertionError(f"Missing JSON:\n{proc.stdout}\n{proc.stderr}")
         return payload, _parse_case_kernels(proc.stderr), proc.stderr
 
     direct, direct_k, direct_err = _run(
-        {"MLX_OMARCHY_KV_DIRECT": "1", "MLX_OMARCHY_TRACE_DISPATCH": "1"}
+        {
+            "MLX_OMARCHY_KV_DIRECT": "1",
+            "MLX_OMARCHY_KV_DIRECT_MULTITOKEN": "1",
+            "MLX_OMARCHY_TRACE_DISPATCH": "1",
+        }
     )
     paste, paste_k, paste_err = _run(
         {"MLX_OMARCHY_KV_DIRECT": "0", "MLX_OMARCHY_TRACE_DISPATCH": "1"}

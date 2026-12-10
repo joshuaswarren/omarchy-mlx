@@ -2056,6 +2056,10 @@ void plan_qkvr_kv_pairs(EagerFusionState& state) {
   if (!kv_direct_enabled()) {
     return;
   }
+  // Multi-token (L > 1) producer-direct KV writes are opt-in via
+  // MLX_OMARCHY_KV_DIRECT_MULTITOKEN=1 pending combined GPU parity + ABBA
+  // calibration; single-token L == 1 stays default-ON untouched.
+  const bool allow_multitoken = env_flag("MLX_OMARCHY_KV_DIRECT_MULTITOKEN");
   for (size_t index = 0; index < state.slice_update_pairs.size(); ++index) {
     auto& pair = state.slice_update_pairs[index];
     if (pair.direct) {
@@ -2072,7 +2076,8 @@ void plan_qkvr_kv_pairs(EagerFusionState& state) {
       const bool is_conv =
           !is_norm && is_op(source, typeid(fast::InklingQkvrConvNorm));
       if ((is_norm || is_conv) && upd.ndim() == 4 && upd.shape(0) == 1 &&
-          upd.shape(2) >= 1 && source->size() == upd.size() &&
+          (upd.shape(2) == 1 || (allow_multitoken && upd.shape(2) > 1)) &&
+          source->size() == upd.size() &&
           pair.nodes[side].inputs()[0].status() !=
               array::Status::unscheduled) {
         const bool tqkv = is_norm

@@ -5016,6 +5016,7 @@ TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
   sync_stream(stream);
 
   setenv("MLX_OMARCHY_FOLD_PLAN_CACHE", "1", 1);
+  setenv("MLX_OMARCHY_KV_DIRECT_MULTITOKEN", "1", 1);
   // Cover both L=5 and Hkv==L==8 with transpose_qkv=true (direct empty view
   // chain, Inkling-2-Mini MTP verify) and transpose_qkv=false (transpose0213).
   for (int L : {5, 8}) {
@@ -5176,6 +5177,7 @@ TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
     CHECK_EQ(dc[0], dc[1]);
   }
   unsetenv("MLX_OMARCHY_KV_DIRECT");
+  unsetenv("MLX_OMARCHY_KV_DIRECT_MULTITOKEN");
   unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
 }
 TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
