@@ -24,7 +24,7 @@
 G13G decode runs bandwidth-saturated on both models with the default routes; 4B prefill's ~2x compute-roofline gap cannot be reached by any shipped route flag (all within noise), and the dispatch census shows decode fusion opportunities (41 RMSNorm + ~10 casts/token) worth far below the 10% bar on a saturated part. The remaining prefill lever is new kernel code — larger prefill tile shapes tuned for the 8-core part (or an FP16 fast path) — logged as follow-up work, not a flag-level win. No PR ships a change; the matched 4-pair ABBA receipt above is the falsified dead end the dispatch asked for.
 
 ## Notes for the next person
-- The 13-inch lacks Vulkan dev headers; a wheel build needs `pacman -S vulkan-devel` (or headers staged) before `prepare-mlx.sh` + pip works there. The clone's `origin` pointed at a LAN git remote; `git remote set-url origin https://github.com/joshuaswarren/omarchy-mlx.git` is needed to fetch current main.
+- The 13-inch lacks Vulkan dev headers; a wheel build needs `pacman -S vulkan-headers` (or headers staged) before `prepare-mlx.sh` + pip works there. The clone's `origin` pointed at a LAN git remote; `git remote set-url origin https://github.com/joshuaswarren/omarchy-mlx.git` is needed to fetch current main.
 - `mlx_lm.generate` on this wheel needs `--verbose true` (a bare `--verbose` errors) and the VLM-style `Qwen3_5ForConditionalGeneration` wrapper exposes no `.model` attribute, so op-level timing should go through `generate` + the dispatch trace.
 
 Author-Model: google-ai-ultra/gemini-4-neon
