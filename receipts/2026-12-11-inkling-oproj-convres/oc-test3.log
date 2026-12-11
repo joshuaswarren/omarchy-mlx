@@ -1,0 +1,76 @@
+host [host] kernel 7.3.0-6-1-ARCH boot [redacted-uuid]
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+cb2d387b438e0c3f085419e80566ed147de8f51c07268e7bbd168f9f594f28b4  .work/build-doctest/tests/omarchy/omarchy_fused_chain_tests
+== eager o_proj GEMV folds the post-attention conv-norm split
+[doctest] test cases:      1 |      1 passed | 0 failed | 115 skipped
+[doctest] assertions: 105248 | 105248 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager o_proj GEMV folds the post-attention conv-norm split
+[doctest] test cases:      1 |      1 passed | 0 failed | 115 skipped
+[doctest] assertions: 105248 | 105248 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager o_proj GEMV folds the post-attention conv-norm split
+[doctest] test cases:      1 |      1 passed | 0 failed | 115 skipped
+[doctest] assertions: 105248 | 105248 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager o_proj GEMV folds the post-attention conv-norm split
+[doctest] test cases:      1 |      1 passed | 0 failed | 115 skipped
+[doctest] assertions: 105248 | 105248 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager o_proj GEMV folds the post-attention conv-norm split
+[doctest] test cases:      1 |      1 passed | 0 failed | 115 skipped
+[doctest] assertions: 105248 | 105248 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager o_proj conv-norm fold replays or declines off its contract
+[doctest] test cases:     1 |     1 passed | 0 failed | 115 skipped
+[doctest] assertions: 48401 | 48401 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager conv-norm NormApply folds into the depth-attention load
+[doctest] test cases:      1 |      1 passed | 0 failed | 115 skipped
+[doctest] assertions: 211904 | 211904 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager conv-norm NormApply fold shares the conv-res with the combine fold
+[doctest] test cases:     1 |     1 passed | 0 failed | 115 skipped
+[doctest] assertions: 46096 | 46096 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager conv-norm NormApply fold applies late or declines off its contract
+[doctest] test cases:     1 |     1 passed | 0 failed | 115 skipped
+[doctest] assertions: 36877 | 36877 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== eager moe combine folds into the post-mlp conv-res split
+[doctest] test cases:     1 |     1 passed | 0 failed | 115 skipped
+[doctest] assertions: 39304 | 39304 passed | 0 failed |
+[doctest] Status: SUCCESS!
+case exit 0
+== compiled code of the fold case
+dump exit 0; 93103 lines
+== fused chain suite
+suite exit 1
+[doctest] test cases:      116 |      105 passed | 11 failed | 0 skipped
+[doctest] assertions: 19593796 | 19593756 passed | 40 failed |
+[doctest] Status: FAILURE!
+TEST CASE:  FastRmsNormSg and FastAddRmsNormSg write all lanes bit-exact under buffer reuse
+TEST CASE:  broadcast identity is reclassified per eval shape
+TEST CASE:  identity broadcast as tape output resolves through the alias
+TEST CASE:  nonidentity broadcast keeps the per-node fallback (shapeless)
+TEST CASE:  rope norm fold leaves a caller-held norm view readable
+TEST CASE:  rope norm pair covers unequal heads and the kv window
+TEST CASE:  sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact
+TEST CASE:  sdpa online rope default: G13G is off
+TEST CASE:  sdpa online rope g13c blocked softmax: b2 (<1024) and b4 (>=1024) match baseline
+TEST CASE:  sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+TEST CASE:  sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route
+TEST CASE:  sdpa outgate and online-rope hd256: bit-exact output and k_cache
+TEST CASE:  square row-broadcast leaf fuses and matches eager
+TEST CASE:  token-multi q4 gemv group is per-row bit-identical to the single-row route
+== done
