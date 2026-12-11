@@ -2464,6 +2464,7 @@ void wait_for_timeline_progress(
   const auto wall_deadline = start + std::chrono::nanoseconds(max_wall_ns);
   uint64_t last_observed = 0;
   auto last_advance = start;
+  auto last_hb = start;
   uint32_t recovery_round = 0;
   // Stuck-submit diagnostic: the counter froze while a waiter held the
   // timeline. Fires the named warning line every stuck interval - the
@@ -2511,6 +2512,23 @@ void wait_for_timeline_progress(
     }
 
     const auto now = clock::now();
+    // Progress heartbeat under TRACE_DISPATCH: the completions counter is
+    // the last retired submission value, so the last heartbeat received
+    // off-box before a hard freeze names the wedged batch (cnt+1).
+    if (progress && env_set("MLX_OMARCHY_TRACE_DISPATCH") &&
+        now - last_hb >= std::chrono::milliseconds(200)) {
+      uint64_t comp = 0;
+      vk::device_table().GetSemaphoreCounterValue(
+          device, progress->semaphore(), &comp);
+      fprintf(stderr,
+              "[rtmod] WAIT-HB tid=%lu target=%llu evcnt=%llu comp_cnt=%llu\n",
+              (unsigned long)syscall(SYS_gettid),
+              (unsigned long long)target_value,
+              (unsigned long long)last_observed,
+              (unsigned long long)comp);
+      fflush(stderr);
+      last_hb = now;
+    }
     // Stuck-submit diagnostic (MLX_OMARCHY_SUBMIT_STUCK_S): the timeline
     // has not moved for the stuck interval while this waiter holds it.
     // Every earlier hang class is loud (watchdog STALL lines, recovery

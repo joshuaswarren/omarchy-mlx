@@ -15,6 +15,9 @@
 #include <string>
 #include <thread>
 
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -486,6 +489,12 @@ void Device::upload_host_to_device(
     omarchy::allocator().mark_transfer_in_flight(destination, true);
     transfer_in_flight_buffer_ = destination;
     try {
+      if (env_flag("MLX_OMARCHY_TRACE_DISPATCH")) {
+        fprintf(stderr,
+                "[rtmod] XFER-SUBMIT tid=%lu dir=upload bytes=%llu\n",
+                (unsigned long)syscall(SYS_gettid),
+                (unsigned long long)chunk.copy_bytes);
+      }
       std::lock_guard qlk(queue_mutex_);
       VKX_CHECK(dt.QueueSubmit(queue_, 1, &si, transfer_fence_));
     } catch (...) {
@@ -565,6 +574,12 @@ void Device::download_device_to_host(
     omarchy::allocator().mark_transfer_in_flight(source, true);
     transfer_in_flight_buffer_ = source;
     try {
+      if (env_flag("MLX_OMARCHY_TRACE_DISPATCH")) {
+        fprintf(stderr,
+                "[rtmod] XFER-SUBMIT tid=%lu dir=download bytes=%llu\n",
+                (unsigned long)syscall(SYS_gettid),
+                (unsigned long long)chunk.copy_bytes);
+      }
       std::lock_guard qlk(queue_mutex_);
       VKX_CHECK(dt.QueueSubmit(queue_, 1, &si, transfer_fence_));
     } catch (...) {
