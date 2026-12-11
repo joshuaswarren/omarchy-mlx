@@ -869,6 +869,14 @@ inline int gdn_recur32_default_mode(
   if (has_mask && device_name.find("G13") != std::string::npos) {
     return 2;
   }
+  // G16C (Apple M4 Max, m4-max-16): maskless prefill takes mode 2 —
+  // Qwen3.8-2B-4bit pf512 1651.5 vs 1588.4 tok/s (+3.97%, 3-pair
+  // interleaved ABBA, identical greedy ids), pf2048 +2.9%; masked
+  // prefill stays 0 (unmeasured).
+  // receipts/2026-12-11-w80-g16c-gdn-recur32.md
+  if (!has_mask && device_name.find("G16C") != std::string::npos) {
+    return 2;
+  }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
