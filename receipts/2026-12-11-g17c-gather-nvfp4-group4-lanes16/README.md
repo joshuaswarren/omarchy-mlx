@@ -65,10 +65,13 @@ decode; plain decode is unaffected (the site never fires there).
 
 Two Group4 dispatch sites exist. The first (~`primitives.cpp` 6479) is
 where this G17C pin lives (`32` -> `16` here). The second
-(~`primitives.cpp` 20868, the fused-SwiGLU gate path) resolves
-`fp4_lanes_mode` directly — already `16` on G17C under the #2125 default.
-The pin applies only when `MLX_OMARCHY_GATHER_NVFP4_LANES` is unset, so
-env-forced lanes modes still reach both sites for A/B work.
+(~`primitives.cpp` 20868, the fused-SwiGLU gate path) keeps its own
+`fp4_lanes_mode` that resolves `32` on G17C (G13C/G13D get 8, everything
+else W2; commented "measured 1.5-1.8% faster" on 2026-12-08) and its
+`fp4_g4_lanes_mode` inherits that — so site 2 stays on W2Group4 on
+G17C; it was not re-measured under the current config. The pin applies
+only when `MLX_OMARCHY_GATHER_NVFP4_LANES` is unset, so env-forced lanes
+modes still reach both sites for A/B work.
 
 ## Verdict
 
