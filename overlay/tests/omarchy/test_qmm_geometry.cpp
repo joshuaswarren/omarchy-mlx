@@ -959,6 +959,13 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_MULTI_R2S16");
+    setenv("MLX_OMARCHY_MULTI_R2S32", "1", 1);
+    if (mlx::core::omarchy::qmm_multi_r2s32_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_multi_r2s32_default_part("Apple M6 (G18G B1)")) {
+      std::cout << "FAIL: qmm_multi_r2s32_default_part fail-closed check\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_MULTI_R2S32");
     {
       using mlx::core::omarchy::gdn_recur32_default_mode;
       const std::string m2 = "Apple M2 Max (G14C B1)";
