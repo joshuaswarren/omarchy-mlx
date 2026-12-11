@@ -924,7 +924,8 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G B1)") == 60000);
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G 10)") == 60000);
 
-  // The G17C row (M5 Max) takes 100000 (initial value matching G14C pending calibration on M5).
+  // The G17C row (M5 Max) takes 100000 (calibrated mid-band on M5;
+  // MoE-gather decode batches narrow to 60000, pinned below).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
@@ -957,7 +958,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 80000 (receipts/2026-11-26-g13c-batch-work-80000.md); G14C sits at
   // 200000 (receipts/2026-11-24-g14c-batch-work-200000); G16G sits at
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
-  // 100000 placeholder pending M5 calibration; G18G is uncapped
+  // 100000 calibrated mid-band; G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
   // its ceiling here also repairs the stale bound the row introduced;
   // B60 sits at 120000 (headless 24 GB xe card, +48% Inkling decode at
@@ -1070,6 +1071,12 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
+
+  // G17C narrows MoE-gather decode batches to 60000 while dense decode and
+  // prefill batches keep 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000).
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 100000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 20000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true) == 5000);
