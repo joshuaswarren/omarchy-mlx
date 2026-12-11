@@ -3294,12 +3294,17 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // receipts/2026-11-29-g18g-fastdecode. On G16G (Apple M4, #1448) enabled with
 // the same set: the 2B 4-bit decode row ran 82.16 tok/s median,
 // token-identical across 10 runs.
+// On G16S (Apple M4 Pro, kernel 7.3.0-11, Borealis) Qwen3.8-2B-4bit
+// (4-pair interleaved ABBA, warm, decode ctx ~512+64) it wins +14.9%
+// (144.0 -> 165.6 tok/s, 4/4 wins, bit-identical decode digest);
+// receipts/2026-12-11-g16s-greedy-word.md.
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
+      device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
