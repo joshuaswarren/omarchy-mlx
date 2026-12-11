@@ -973,8 +973,8 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // Equal-head RADV (hk == hv): measured on Qwen3.8-2B-4bit (hk = hv = 16)
 // with the same paired GPU-dispatch harness: GatedDeltaDecodeConvNorm
 // 116.0 us/dispatch on PfWide -> 37.8 us on Sg32Fast (-67%, GPU-busy
-// 44.8 -> 34.0 ms per 6 decode steps), 48-step greedy clean on the
-// history prompt; the essay prompt flips a 17.5-vs-17.5 near-tie at
+// 44.8 -> 34.0 ms per 6 decode steps), 128-token greedy clean on
+// the history prompt; the essay prompt flips a 17.5-vs-17.5 near-tie at
 // step 17 (same numeric class as the shipped GQA admission - max
 // |dlogit| ~0.19, and the eager conv fold already dispatched this
 // kernel unconditionally on the unpatched mlx-lm route).

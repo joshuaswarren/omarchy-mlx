@@ -25,10 +25,19 @@ GPU-busy 44.8 -> 34.0 ms per 6 steps (-24%) in the same session;
 41-53 us on later captures under varying host load, still ~2-3x below
 PfWide.
 
-ABBA tok/s (lm() decode, ctx512, greedy, 6+ legs per arm, interleaved):
-sg32 ~119-134 vs pf ~71-109 depending on session noise; median delta
-~+25-35% e2e (kernel is ~28% of GPU-busy, and this host is partly
-host-bound).
+ABBA tok/s (lm() decode, ctx512, greedy, 4 interleaved legs/arm, one
+session, final head 4d7a363+fold-scope fix):
+
+| leg | sg32 (default) | pf (GDN_COALESCED=0) |
+|-----|----------------|----------------------|
+| 1   | 133.3          | 108.7                |
+| 2   | 134.7          | 103.8                |
+| 3   | 134.3          | 103.8                |
+| 4   | 133.8          | 91.9                 |
+
+median 134.0 vs 103.8 -> +29% e2e (kernel is ~28% of GPU-busy, and this
+host is partly host-bound). Earlier sessions ranged +23% to +35%; the
+kernel-side -67% and GPU-busy -24% are the load-bearing numbers.
 
 ## Parity
 
@@ -55,7 +64,9 @@ host-bound).
 ## Effect surface
 
 `gdn_conv_coalesced_default` also feeds the `gdn_inproj_ba_fold`
-admission check - same kernel family, same measured direction.
+admission check. That fold keeps the prior hk != hv condition on RADV
+at its call site (fused_chain.cpp gdn_coal_want) - the equal-head fold
+is unmeasured and stays opt-in via the env until measured.
 
 Env escape hatch unchanged: MLX_OMARCHY_GDN_COALESCED=0 restores PfWide.
 
