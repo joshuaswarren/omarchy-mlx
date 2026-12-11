@@ -2894,6 +2894,17 @@ inline uint32_t sdpa_online_rope_max_keys(
     if (head_dim == 256) return has_outgate ? 768u : 767u;
     return 0u;
   }
+  // G16C (Apple M4 Max, 32-core bin, t6041): fused online-RoPE decode
+  // beats the native HD=128 path by +4.97% on Qwen3-4B-4bit (103.09 vs
+  // 98.20 tok/s, 4-pair interleaved ABBA, identical greedy ids through
+  // 913 keys; the win decays to ~flat by ~2100 keys so the cap sits at
+  // the measured region). HD=256 (Qwen3.8-2B outgate) measured +1.8% —
+  // under the bar, unadmitted.
+  // receipts/2026-12-11-w80-g16c-sdpa-online-rope.md
+  if (device_name.find("G16C") != std::string::npos) {
+    if (head_dim == 128) return 1024u;
+    return 0u;
+  }
   // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
   // aarch64): HD=256 with fused outgate epilogue (cap 7168 keys; 319 when the
   // native kernel is opted out),
