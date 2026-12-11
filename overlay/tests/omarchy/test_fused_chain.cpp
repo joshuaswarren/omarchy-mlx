@@ -2775,6 +2775,146 @@ TEST_CASE("eager q4 decode gemv residual+norm fold at width 1024") {
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 decode gemv group r2s19 fast3w sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The 608-thread (38 cols/WG) R2S19 sibling of the 256-thread
+  // R2S8W2Fast3w pick shares the UPFIFO + MULTI_3W code path and each
+  // column's in-slot reduction tree, so the two workgroup widths must
+  // produce identical bits. Env pins the 2x8w2 geometry, the non-upfront
+  // base and the fast-tile upgrade so both arms resolve deterministically
+  // on any subgroup-32 part that admits 608-lane workgroups.
+  const int k = 1024;
+  auto q = make_linear(512, k, bfloat16, stream);
+  auto kk = make_linear(128, k, bfloat16, stream);
+  auto v = make_linear(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_Q4_UPFRONT", "0", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_3W_R2S19", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MULTI_3W_R2S19", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t s19_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(s19_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_MULTI_3W_R2S19");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_Q4_UPFRONT");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The 608-thread (38 cols/WG) R2S19 sibling of the 256-thread
+  // R2S8W2Vec mirror kernel keeps the same RESNORM_VEC epilogue, which
+  // is hardwired to lanes<256 / sub_lane<8, so the 256x8 norm tree is
+  // identical and the fold must stay bit-exact. Width 2048 is the fold's
+  // universally admitted width (2560 stays a named-part exception), so
+  // the case exercises the sibling on the software device as well. Env
+  // pins the 2x8w2 geometry, the vec route and the fold so both arms
+  // resolve deterministically on any subgroup-32 part that admits
+  // 608-lane workgroups.
+  const int k = 1024;
+  const int n = 2048;
+  auto down = make_linear(n, k, bfloat16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-5f, stream)};
+  };
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_VEC", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "0", 1);
+  omarchy::env_note_eval();
+
+  setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t s19_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(s19_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  unsetenv("MLX_OMARCHY_RESNORM_VEC");
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("greedy prune default: the part rule and overrides") {
   CHECK_FALSE(omarchy::greedy_prune_off_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::greedy_prune_off_default_part("Apple M1 Max (G13C C0)"));

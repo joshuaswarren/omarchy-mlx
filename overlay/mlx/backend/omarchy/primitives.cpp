@@ -18827,14 +18827,39 @@ bool dispatch_quantized_gemv_group(
             params.flags |= 0x1000000u;
           }
         }
+        // G18G 608-thread (38 cols/WG) sibling of the plain mirror
+        // kernel: same RESNORM_VEC path, same in-slot column reduction,
+        // and its epilogue is hardwired to lanes<256 / sub_lane<8 so the
+        // per-lane norm tree mirrors FastRmsNormAppleBF16 identically —
+        // 0-ULP bit-identical, only the per-WG column count changes.
+        // Env-opt-in only; an enabled MLX_OMARCHY_RESNORM_D2560_R2S19_VEC
+        // also admits non-2560 fold widths so the lavapipe parity gate can
+        // exercise the sibling at 2048 (the fold's width allowlist keeps
+        // 2560 off the software device).
+        if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec &&
+            (params.shape[0] == 2560u ||
+             omarchy::env_flag("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC")) &&
+            encoder.device().hardware_capabilities().subgroup_size == 32u &&
+            encoder.device().capabilities()
+                    .max_compute_work_group_invocations >= 608u &&
+            encoder.device().capabilities().max_compute_work_group_size[0] >=
+                608u &&
+            omarchy::qmm_resnorm_d2560_r2s19_vec_default_part(
+                encoder.device().capabilities().device_name,
+                params.shape[0])) {
+          rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S19W2Vec;
+        }
         const uint32_t rn_groups =
             (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast)
                 ? omarchy::qmm_resnorm_d2560_r2s19_groups(params.shape[0])
                 : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast)
                        ? (params.shape[0] / 40u)
-                       : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
-                              ? (params.shape[0] / 20u)
-                              : total_groups));
+                       : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2Vec)
+                              ? ((params.shape[0] + 37u) / 38u)
+                              : ((rn_k ==
+                                  ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
+                                     ? (params.shape[0] / 20u)
+                                     : total_groups)));
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
@@ -19071,6 +19096,25 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_g14c_fast_only_default_part(
               encoder.device().capabilities().device_name)) {
         kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast;
+      }
+      // G18G 608-thread (38 cols/WG) sibling of the 3-member Fast3w
+      // pick: identical UPFIFO+3W code path and in-slot per-column
+      // reduction tree, so the upgrade is 0-ULP bit-identical; only
+      // the per-WG column count changes. Recomputes the joint grid
+      // (host ceil-per-member formula matches the shader's groups_i).
+      if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w &&
+          encoder.device().hardware_capabilities().subgroup_size == 32u &&
+          encoder.device().capabilities()
+                  .max_compute_work_group_invocations >= 608u &&
+          encoder.device().capabilities().max_compute_work_group_size[0] >=
+              608u &&
+          omarchy::qmm_multi_3w_r2s19_default_part(qmm_dev_name, 0u)) {
+        kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w;
+        total_groups = 0;
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+          total_groups += (params.shape[mi] + 37u) / 38u;
+        }
+        params.count = static_cast<uint32_t>(total_groups);
       }
     }
   }

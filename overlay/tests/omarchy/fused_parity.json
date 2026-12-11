@@ -57,6 +57,20 @@
         "QmmVecQ4MultiSubgroupBF16R2S16"
       ]
     },
+    "gemv-3w-r2s19-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r2s19 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w"
+      ]
+    },
+    "resnorm-r2s19-vec-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048",
+      "kernels": [
+        "QmmVecQ4ResNormBF16R2S19W2Vec"
+      ]
+    },
     "moe-router-topk": {
       "binary": "omarchy_sdpa_split_tests",
       "case": "InklingMoeRouterTopK handles top_k > E without OOB access",
