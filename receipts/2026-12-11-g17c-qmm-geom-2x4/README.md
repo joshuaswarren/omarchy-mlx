@@ -87,9 +87,11 @@ does not cover the plain word kernel.
 `overlay/tests/omarchy/test_vram_activations.cpp` expects `"2x4"` for
 the Apple G17C GeomCase row.
 
-Built and run on the bench host at head `ddefede8d` (hybrid variant):
-`omarchy_vram_activations_tests` all assertions passed;
-`omarchy_runtime_tests` 88/88 cases, 53004 assertions, SUCCESS.
+Built and run on the bench host: `omarchy_vram_activations_tests` all
+assertions passed at head `bf3c6134b` (pure-2x4 head, carve-out
+deleted); `omarchy_runtime_tests` 88/88 cases, 53004 assertions, SUCCESS
+at `ddefede8d` (the geometry-selection code path is unchanged between
+the two heads).
 
 ## Files
 
