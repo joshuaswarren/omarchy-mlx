@@ -855,6 +855,9 @@ inline size_t resolve_gpu_cores(
 // G13D is not admitted: unmeasured there.
 // G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
 // arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
+// G15S is not admitted: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
+// ids identical at pf512 (8/8 interleaved legs) but the pp2048 32-token digest diverged, so it stays opt-in under
+// the same parity rule (receipts/2026-12-11-w80-g15s-m3pro-audit.md).
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,

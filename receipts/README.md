@@ -321,4 +321,5 @@ receipt standard.
 - [2026-12-11-w80-g17s-gdn-coalesced](2026-12-11-w80-g17s-gdn-coalesced.md) — Apple M5 Pro (G17S): equal-head GDN conv+delta+norm coalesced decode default (+5.24% on Qwen3.8-2B)
 - [2026-12-11-w80-g17s-qmm-prefill-rows](2026-12-11-w80-g17s-qmm-prefill-rows.md) — Apple M5 Pro (G17S): 32-row coopmat prefill tile beats capability-admitted 128-row SG8 (+5.2% pf512 Qwen3-4B, +5.8% pf512 Qwen3.8-2B, ids identical)
 - [2026-12-11-w80-g16c-sdpa-online-rope](2026-12-11-w80-g16c-sdpa-online-rope.md) — Apple M4 Max (G16C): fused online-RoPE decode admission HD=128 cap 1024 (+4.97% on Qwen3-4B, ids identical)
+- [2026-12-11-w80-g15s-m3pro-audit](2026-12-11-w80-g15s-m3pro-audit.md) — Apple M3 Pro (G15S) gate audit: recur32 mode 2 +4.2% pf512 but pp2048 digest diverges (opt-in), rest flat
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
