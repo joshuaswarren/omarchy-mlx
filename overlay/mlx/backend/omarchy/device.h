@@ -1591,12 +1591,28 @@ inline uint32_t sdpa_g13c_blk_setting() {
 // Upfront 8-load Q4_ROWS Multi GEMV (QmmVecQ4MultiSubgroupBF16R2S8W2Upfront):
 // preserves 1-wave load coalescing (2 waits) on G14C and G13G where register
 // headroom sits well below the 104 half-reg cliff, while leaving G13C on the
-// low-reg split-load variant. Default on G14C, G13G and G16G;
-// MLX_OMARCHY_Q4_UPFRONT=0 disables. Pure.
+// low-reg split-load variant. Default on G14C, G13G, G16G and G18G;
+// MLX_OMARCHY_Q4_UPFRONT=0 disables. G18G (Apple M6, Borealis
+// git-3f330c9770): +2.16%/+1.88% decode tok/s on Qwen3-4B-4bit at
+// ctx512/ctx2048 across a 5-pair ABBA, ids bit-identical every pair
+// (receipts/2026-12-11-g18g-dense-admissions.md). Pure.
 inline bool qmm_multi_upfront_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G16G") != std::string::npos;
+      device_name.find("G16G") != std::string::npos ||
+      device_name.find("G18G") != std::string::npos;
+}
+
+// 3-member trim opt-in (MLX_OMARCHY_MULTI_3M): admits the 16-binding
+// plain+KV trimmed R2S8W2UpfrontFast3M when a multi group has <= 3
+// members with no epilogue or output view. Opt-in only until the M6
+// ABBA landed: on G18G (Apple M6, Borealis git-3f330c9770) the paired
+// run with Q4_UPFRONT measured +2.16%/+1.88% decode tok/s on
+// Qwen3-4B-4bit at ctx512/ctx2048, ids bit-identical all 5 pairs
+// (receipts/2026-12-11-g18g-dense-admissions.md). Default on G18G;
+// MLX_OMARCHY_MULTI_3M=0 disables. Pure.
+inline bool qmm_multi_3m_default_part(const std::string& device_name) {
+  return device_name.find("G18G") != std::string::npos;
 }
 
 // Fused GatedDeltaUpdate on G18G (Apple M6): the fused update and raw

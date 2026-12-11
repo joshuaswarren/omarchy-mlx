@@ -17990,8 +17990,9 @@ bool dispatch_quantized_gemv_group(
                 : omarchy::qmm_multi_upfront_default(qmm_dev_name);
         const char* m3_env = omarchy::env_str("MLX_OMARCHY_MULTI_3M");
         const bool m3_opt_in =
-            (m3_env != nullptr && m3_env[0] != '\0' &&
-             std::strcmp(m3_env, "0") != 0);
+            (m3_env != nullptr && m3_env[0] != '\0')
+                ? (std::strcmp(m3_env, "0") != 0)
+                : omarchy::qmm_multi_3m_default_part(qmm_dev_name);
         if (up_want && m3_opt_in &&
             omarchy::qmm_g14c_fast_only_default_part(qmm_dev_name)) {
           multi_r2s8_trim3_active = true;
