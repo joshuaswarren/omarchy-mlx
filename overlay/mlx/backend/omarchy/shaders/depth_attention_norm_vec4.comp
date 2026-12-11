@@ -194,9 +194,16 @@ void main() {
   precise float total = 0.0;
   for (uint i = 0u; i < CH; ++i) {
     uint g8 = i * 8u;
-    precise float part = s_split_sq[g8] + s_split_sq[g8 + 1u] +
-        s_split_sq[g8 + 2u] + s_split_sq[g8 + 3u] + s_split_sq[g8 + 7u] +
-        s_split_sq[g8 + 4u] + s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u];
+    precise float part;
+    if ((params.flags & 8u) != 0u) {
+      part = s_split_sq[g8] + s_split_sq[g8 + 1u] + s_split_sq[g8 + 2u] +
+          s_split_sq[g8 + 3u] + s_split_sq[g8 + 4u] + s_split_sq[g8 + 5u] +
+          s_split_sq[g8 + 6u] + s_split_sq[g8 + 7u];
+    } else {
+      part = s_split_sq[g8] + s_split_sq[g8 + 1u] + s_split_sq[g8 + 2u] +
+          s_split_sq[g8 + 3u] + s_split_sq[g8 + 7u] + s_split_sq[g8 + 4u] +
+          s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u];
+    }
     total += part;
   }
 #else

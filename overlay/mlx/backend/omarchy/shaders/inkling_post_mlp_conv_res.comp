@@ -189,7 +189,10 @@ void main() {
   float sg_s = subgroupAdd(sum_sq);
   if ((tid & 31u) == 0u) s_sg[tid >> 5u] = sg_s;
   barrier();
-  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+  // precise pins ascending 0..7 (the order SPIR-V drivers emit for this
+  // sum): the NormApply partials and APPLY_FOLD_RECOMPUTE consumers both
+  // depend on it, and recompute replays it via the deferral flags bit 3.
+  precise float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
 #else
   s_red[tid] = sum_sq;
   barrier();
