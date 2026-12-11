@@ -257,7 +257,9 @@ TEST_CASE("chunked arg reduce: route gate") {
   }
   Stream stream = gpu_stream();
   // 8191 and 1048577 columns keep the single-workgroup kernel with the flag
-  // on; integer inputs always do; flag off never chunks.
+  // on; narrow integer inputs (i8/u8/i16/u16) keep the single-workgroup kernel
+  // while i32/u32/i64/u64 take the 2-dispatch chunked route; flag off never
+  // chunks.
   for (int cols : {8191, 1048577}) {
     Input in =
         make_input(pattern(0, cols, 5), 1, cols, float32, stream);
@@ -268,14 +270,28 @@ TEST_CASE("chunked arg reduce: route gate") {
   {
     Input in = make_input(pattern(0, 20000, 5), 1, 20000, float32, stream);
     CHECK(run_arg(in.x, true, false, stream).launched == 1);
-    array ints = astype(in.x * 1000.0f, int32, stream);
-    ints.eval();
+    array narrow_ints = astype(in.x * 100.0f, int16, stream);
+    array wide_ints = astype(in.x * 1000.0f, int32, stream);
+    narrow_ints.eval();
+    wide_ints.eval();
     set_flags(true);
     uint64_t before = dispatches();
-    array r = argmax(ints, -1, false, stream);
-    r.eval();
+    array r_narrow = argmax(narrow_ints, -1, false, stream);
+    r_narrow.eval();
     omarchy::get_command_encoder(stream).synchronize();
     CHECK(dispatches() - before == 1);
+    before = dispatches();
+    array r_wide = argmax(wide_ints, -1, false, stream);
+    r_wide.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK(dispatches() - before == 2);
+    set_flags(false);
+    before = dispatches();
+    array r_wide_off = argmax(wide_ints, -1, false, stream);
+    r_wide_off.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK(dispatches() - before == 1);
+    CHECK(r_wide.item<uint32_t>() == r_wide_off.item<uint32_t>());
   }
   // Many rows: 4000 rows of two chunks each (the input stays under the
   // device's storage-buffer range). Rows times chunks past the 65535 group
@@ -1004,4 +1020,84 @@ TEST_CASE("vocab tail: chunked ArgMax keeps the normalized BF16 greedy token") {
             serial_logprobs.data<uint16_t>(),
             chunk_logprobs.data<uint16_t>(),
             serial_logprobs.nbytes()) == 0);
+}
+
+TEST_CASE("Chunked integer argreduce handles i32 u32 i64 u64 ties and sentinels") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_flags(std::nullopt);
+
+  auto check_typed = [&](auto tag, Dtype dt) {
+    using T = decltype(tag);
+    constexpr T lo = std::numeric_limits<T>::min();
+    constexpr T hi = std::numeric_limits<T>::max();
+
+    for (int cols : {8192, 8193, 20005}) {
+      constexpr int rows = 4;
+      std::vector<T> host(static_cast<size_t>(rows) * cols, lo);
+
+      // Row 0: every element equals numeric_limits<T>::min() (lowest-index tie).
+      // Row 1: every element equals numeric_limits<T>::max() (lowest-index tie).
+      std::fill(host.begin() + cols, host.begin() + 2 * cols, hi);
+
+      // Row 2: cross-chunk ties for both argmax and argmin.
+      T mid = static_cast<T>(0);
+      std::fill(host.begin() + 2 * cols, host.begin() + 3 * cols, mid);
+      host[2 * cols + 4096] = hi;
+      host[2 * cols + cols - 1] = hi;
+      host[2 * cols + 4095] = lo;
+      host[2 * cols + 8191] = lo;
+
+      // Row 3: full-width pseudo-random mix including sign / high-bit values.
+      uint64_t state = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(cols);
+      for (int c = 0; c < cols; ++c) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        host[3 * cols + c] = static_cast<T>(state);
+      }
+      // Plant a winning tie across chunk 1 and chunk 2 boundary.
+      host[3 * cols + 5000] = hi;
+      host[3 * cols + 8191] = hi;
+      host[3 * cols + 4100] = lo;
+      host[3 * cols + cols - 1] = lo;
+
+      array x(host.data(), {rows, cols}, dt);
+      array gmax = argmax(x, -1, false, stream);
+      array cmax = argmax(x, -1, false, Device::cpu);
+      array gmin = argmin(x, -1, false, stream);
+      array cmin = argmin(x, -1, false, Device::cpu);
+
+      // Non-zero lhs_offset contiguous row slice.
+      array sliced = slice(x, {1, 0}, {rows, cols}, stream);
+      array gsmax = argmax(sliced, -1, false, stream);
+      array csmax = argmax(sliced, -1, false, Device::cpu);
+      array gsmin = argmin(sliced, -1, false, stream);
+      array csmin = argmin(sliced, -1, false, Device::cpu);
+
+      gmax.eval();
+      cmax.eval();
+      gmin.eval();
+      cmin.eval();
+      gsmax.eval();
+      csmax.eval();
+      gsmin.eval();
+      csmin.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+
+      for (int r = 0; r < rows; ++r) {
+        CHECK(gmax.data<uint32_t>()[r] == cmax.data<uint32_t>()[r]);
+        CHECK(gmin.data<uint32_t>()[r] == cmin.data<uint32_t>()[r]);
+      }
+      for (int r = 0; r < rows - 1; ++r) {
+        CHECK(gsmax.data<uint32_t>()[r] == csmax.data<uint32_t>()[r]);
+        CHECK(gsmin.data<uint32_t>()[r] == csmin.data<uint32_t>()[r]);
+      }
+    }
+  };
+
+  check_typed(int32_t{0}, int32);
+  check_typed(uint32_t{0}, uint32);
+  check_typed(int64_t{0}, int64);
+  check_typed(uint64_t{0}, uint64);
 }
