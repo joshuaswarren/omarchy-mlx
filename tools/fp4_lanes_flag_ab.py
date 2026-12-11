@@ -171,6 +171,9 @@ def main():
     else:
         want = set(a.cases.split(","))
         cases = [c for c in CASES if c[0] in want]
+        if not cases:
+            ap.error(f"no known case in --cases {a.cases!r} "
+                     f"(known: {','.join(c[0] for c in CASES)})")
 
     # ABBA: repeat the full arm rotation a.reps times so arms interleave in time.
     results = {arm: {} for arm in arm_envs}
