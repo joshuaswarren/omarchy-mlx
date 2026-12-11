@@ -38151,7 +38151,7 @@ static bool post_mlp_conv_res(
 // The expert output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes fold
 // at decode (fused_chain): one GatherQmmNvfp4L8S8R2ConvResEpiBF16 dispatch
 // runs the nvfp4 lanes-8 two-rows-per-lane gather the GatherQMM takes at 8
-// index rows, one subgroup per index row for 8 channels, then per channel
+// index rows, two subgroups per index row for 16 channels, then per channel
 // the combine and the split pass's conv, residual, normed-row and new-state
 // stores. It writes no expert rows and no partials: `deferral` asks the
 // depth-attention consumer to form them from the unscaled row. Returns
@@ -38165,8 +38165,9 @@ static bool gather_post_mlp_conv_res(
     std::vector<array>& outputs,
     const array& route,
     omarchy::NormApplyDeferral& deferral) {
-  // The kernel's subgroups: one per index row.
+  // The index rows, and the channels of one workgroup.
   constexpr size_t kRows = 8u;
+  constexpr size_t kChannels = 16u;
   const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
       gather.state();
   (void)left_sorted;
@@ -38298,7 +38299,7 @@ static bool gather_post_mlp_conv_res(
       binding(x), binding(scales), binding(w), binding(nh), binding(lhs),
       binding(rhs), binding(gs), binding(route), binding(st), binding(cw),
       binding(res), binding(nn), binding(nst)};
-  const uint32_t wgs = static_cast<uint32_t>((C + kRows - 1u) / kRows);
+  const uint32_t wgs = static_cast<uint32_t>((C + kChannels - 1u) / kChannels);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::GatherQmmNvfp4L8S8R2ConvResEpiBF16,
       bindings,

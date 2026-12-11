@@ -2053,7 +2053,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmNvfp4L8S8BF16:
     case ComputeKernel::GatherQmmNvfp4L16S8BF16:
     case ComputeKernel::GatherQmmNvfp4L8S8R2BF16:
-    case ComputeKernel::GatherQmmNvfp4L8S8R2ConvResEpiBF16:
     case ComputeKernel::GatherQmmNvfp4L8S8CmbBF16:
     case ComputeKernel::GatherQmmNvfp4L16S8CmbBF16:
     case ComputeKernel::GatherQmmMxfp4L8S8BF16:
@@ -2101,6 +2100,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
     case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
       return 320u;
+
+    // 512-lane workgroups (16 subgroups).
+    case ComputeKernel::GatherQmmNvfp4L8S8R2ConvResEpiBF16:
+      return 512u;
 
     // 608/640-lane workgroups (SLOTS_PER_GROUP=19/20).
     case ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast:

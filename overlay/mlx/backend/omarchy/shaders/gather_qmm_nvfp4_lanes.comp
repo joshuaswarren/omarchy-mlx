@@ -20,15 +20,16 @@
 //   not change.
 // - Reduction uses intra-row subgroupShuffleXor (no shared memory, no barriers).
 //
-// CMB_CONVRES (lanes-8, two rows per lane, 8 subgroups): the Inkling expert
+// CMB_CONVRES (lanes-8, two rows per lane, 16 subgroups): the Inkling expert
 // output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes split pass at
 // decode (one token, 8 index rows, a 4-tap conv). Subgroup s computes index
-// row s for the workgroup's 8 channels with the plain kernel's loads, order
-// and bf16 store; the rows meet in shared memory, and one invocation per
-// channel forms the combine and runs the split pass's conv, residual,
-// normed-row and new-state stores (inkling_post_mlp_conv_res.comp). No
-// expert rows and no sum-of-squares partials are written: the
-// depth-attention consumer forms the partials from the unscaled row.
+// row s % 8 for 8 of the workgroup's 16 channels with the plain kernel's
+// loads, order and bf16 store, so two subgroups share each index row's x;
+// the rows meet in shared memory, and one invocation per channel forms the
+// combine and runs the split pass's conv, residual, normed-row and new-state
+// stores (inkling_post_mlp_conv_res.comp). No expert rows and no
+// sum-of-squares partials are written: the depth-attention consumer forms
+// the partials from the unscaled row.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -52,9 +53,12 @@ const uint ROWS_PER_SG = 32u / kLanesPerRow * kRowsPerLane;
 const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
 layout(local_size_x = SUBGROUPS * 32) in;
 #ifdef CMB_CONVRES
-#if LANES_PER_ROW != 8 || ROWS_PER_LANE != 2 || SUBGROUPS != 8
-#error "CMB_CONVRES builds on the lanes-8 two-rows-per-lane 8-subgroup kernel"
+#if LANES_PER_ROW != 8 || ROWS_PER_LANE != 2 || SUBGROUPS != 16
+#error "CMB_CONVRES builds on the lanes-8 two-rows-per-lane 16-subgroup kernel"
 #endif
+// The index rows of a decode token, and the channels of a workgroup.
+const uint CMB_ROWS = 8u;
+const uint CMB_CH = ROWS_PER_SG * uint(SUBGROUPS) / CMB_ROWS;
 #endif
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
@@ -103,8 +107,8 @@ layout(set = 0, binding = 11, std430) writeonly buffer CrNorm {
 layout(set = 0, binding = 12, std430) writeonly buffer CrNewState {
   uint16_t values[];
 } cr_nst;
-// The bf16 expert rows of the workgroup's channels: index row s at s * 8.
-shared uint s_cmb[SUBGROUPS * ROWS_PER_SG];
+// The bf16 expert rows of the workgroup's channels: index row s at s * CMB_CH.
+shared uint s_cmb[CMB_ROWS * CMB_CH];
 #endif
 
 layout(push_constant) uniform Params {
@@ -159,9 +163,9 @@ void cmb_convres_store(uint c) {
   uint n = params.matrix_n;
   uint rb = params.shape[1];
   precise float acc = params.beta;
-  [[unroll]] for (uint e = 0u; e < uint(SUBGROUPS); ++e) {
+  [[unroll]] for (uint e = 0u; e < CMB_ROWS; ++e) {
     precise float prod =
-        cr_load(uint16_t(s_cmb[e * ROWS_PER_SG + (c & 7u)])) * cr_route.values[rb + e];
+        cr_load(uint16_t(s_cmb[e * CMB_CH + (c & (CMB_CH - 1u))])) * cr_route.values[rb + e];
     acc = acc + prod;
   }
   uint16_t x_bits = bf16_store(acc);
@@ -237,14 +241,16 @@ void main() {
   uint n = params.matrix_n;
   uint index_count = params.shape[0];
 #ifdef CMB_CONVRES
-  // One workgroup per ROWS_PER_SG channels; subgroup s takes index row s.
-  uint total_wgs = (n + ROWS_PER_SG - 1u) / ROWS_PER_SG;
+  // One workgroup per CMB_CH channels; subgroup s takes index row s % 8 for
+  // the channels from wg_col0 + (s / 8) * ROWS_PER_SG.
+  uint total_wgs = (n + CMB_CH - 1u) / CMB_CH;
   uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
   if (wg_idx >= total_wgs) {
     return;
   }
-  uint batch = sg_in_wg;
-  uint sg_col0 = wg_idx * ROWS_PER_SG;
+  uint batch = sg_in_wg % CMB_ROWS;
+  uint wg_col0 = wg_idx * CMB_CH;
+  uint sg_col0 = wg_col0 + (sg_in_wg / CMB_ROWS) * ROWS_PER_SG;
 #else
   uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
   uint total_wgs = index_count * wg_per_batch;
@@ -361,13 +367,13 @@ void main() {
         if ((params.flags & 4u) != 0u) {
           v *= gs_factor;
         }
-        s_cmb[batch * ROWS_PER_SG + (col - sg_col0)] = uint(bf16_store(v));
+        s_cmb[batch * CMB_CH + (col - wg_col0)] = uint(bf16_store(v));
       }
     }
   }
   barrier();
-  if (lid < ROWS_PER_SG && sg_col0 + lid < n) {
-    cmb_convres_store(sg_col0 + lid);
+  if (lid < CMB_CH && wg_col0 + lid < n) {
+    cmb_convres_store(wg_col0 + lid);
   }
 #else
   if (lane_r != 0u) {
