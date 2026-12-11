@@ -20608,13 +20608,20 @@ bool dispatch_cast_norm_pair(
   const char* env = omarchy::env_str("MLX_OMARCHY_CAST_NORM_BF16IN");
   const bool env_forced = env != nullptr && env[0] == '2' && env[1] == '\0';
   const bool env_allowed = env_forced || env == nullptr || env[0] != '0';
+  // MLX_OMARCHY_NORM_F32_VEC4=0 restores scalar FastRmsNormF32 on the
+  // unfused path (RMSNorm::eval_gpu); the fold runs the same vec4 math,
+  // so the opt-out declines it too — even under CAST_NORM_BF16IN=2
+  // force-admit (w7K review on #2140).
+  const char* f32_vec4_env = omarchy::env_str("MLX_OMARCHY_NORM_F32_VEC4");
+  const bool vec4_allowed =
+      f32_vec4_env == nullptr || f32_vec4_env[0] != '0';
   const bool sg_ok = caps.subgroup_size == 32u ||
       caps.subgroup_size_32_admitted_max_wg >= 256u;
   const bool caps_ok = sg_ok &&
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u;
-  if (!env_allowed || !(env_forced || caps_ok)) {
+  if (!vec4_allowed || !env_allowed || !(env_forced || caps_ok)) {
     return false;
   }
   const array& x = cast_in[0];
