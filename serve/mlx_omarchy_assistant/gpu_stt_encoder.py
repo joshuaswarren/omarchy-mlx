@@ -100,6 +100,19 @@ def _prep(encoder):
         dw_w = dw.weight * scale.reshape(-1, 1, 1)
         dw_b = (_bias(dw, n_feat) - bn.running_mean) * scale + bn.bias
 
+        # pos_bias_u/v are per-head constants broadcast over (batch, t_q);
+        # after the [q|q|k|v] split that is a pure per-column constant, so
+        # fold them into the fused q-segment biases: two fewer dispatches
+        # per block, exact by the same rounding class as the bias concat.
+        q_cols = n_feat  # one q segment width; qukv = [q|q|k|v]
+        pos_u = attn.pos_bias_u.reshape(-1).astype(b_cat.dtype)
+        pos_v = attn.pos_bias_v.reshape(-1).astype(b_cat.dtype)
+        b_cat = mx.concatenate([
+            b_cat[:q_cols] + pos_u,
+            b_cat[q_cols:2 * q_cols] + pos_v,
+            b_cat[2 * q_cols:],
+        ])
+
         prep["layers"].append(
             {
                 "w_cat": w_cat.astype(attn.linear_q.weight.dtype),
@@ -162,10 +175,8 @@ def fast_conformer_encode(encoder, mel, lengths=None):
 
         qukv = block.norm_self_att(x) @ lp["w_cat"].T + lp["b_cat"]
         q1, q2, k, v = mx.split(qukv, 4, axis=-1)
-        q1 = q1.reshape(batch, t_q, n_head, head_dim) + attn.pos_bias_u
-        q2 = q2.reshape(batch, t_q, n_head, head_dim) + attn.pos_bias_v
-        q_u = q1.transpose(0, 2, 1, 3)
-        q_v = q2.transpose(0, 2, 1, 3)
+        q_u = q1.reshape(batch, t_q, n_head, head_dim).transpose(0, 2, 1, 3)
+        q_v = q2.reshape(batch, t_q, n_head, head_dim).transpose(0, 2, 1, 3)
         k = k.reshape(batch, t_q, n_head, head_dim).transpose(0, 2, 1, 3)
         v = v.reshape(batch, t_q, n_head, head_dim).transpose(0, 2, 1, 3)
 
