@@ -6,7 +6,7 @@ measured shipped BEY-05 defaults at **85.50 tok/s** `4B@2048` on wheel `4764b4f`
 showed **99.39 tok/s** — 151 commits apart. Was there a wheel regression in the window, or was
 the difference host-side?
 
-## Answer: neither. It was a prompt-length mismatch; and ctx=2048's residual gap is host-stack, not wheel.
+## Answer: neither. It was a prompt-length mismatch; and ctx=2048's residual gap is a host-stack hypothesis, not yet measured.
 
 The 99.39 figure comes from `bench_decode.py` over a **11-token prompt**
 (`~/scratch/main/r97/results/20261209T071703Z/baseline-stream.log` on jw16:
