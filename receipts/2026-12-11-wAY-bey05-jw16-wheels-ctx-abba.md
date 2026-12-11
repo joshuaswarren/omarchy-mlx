@@ -18,15 +18,18 @@ Measured on jw16 boot `b8007c71` (`7.3.0-6-2-egpu-ARCH`, mesa-aurora `26.3.0_dev
 `VK_ICD=asahi_icd.aarch64.json`, harness `dec_cell.py` = greedy `generate_step`, 4-token warmup,
 95 timed tokens, one process per leg, `HF_HUB_OFFLINE=1`):
 
-### ptok=11 parity check (3 ABBA pairs)
+### ptok=11 parity check (3 BABA pairs — 6 legs per arm)
 
 | arm | wheel | tok/s |
 |---|---|---|
-| vcur-B (shipped) | `9ecfe8e` (≡ main `2ba765904` for G13C) | 100.62 / 100.82 / 100.65 / 100.43 / 100.63 |
-| v99-B | `b660ab700` (the R97 wheel) | 99.66 / 99.68 / 99.37 / 99.58 / 99.58 |
+| vcur-B (shipped) | `9ecfe8e` (≡ main `2ba765904` for G13C) | 100.62 / 100.69 / 100.82 / 100.65 / 100.43 / 100.63 |
+| v99-B | `b660ab700` (the R97 wheel) | 99.66 / 99.68 / 99.68 / 99.37 / 99.58 / 99.58 |
 
-`b660ab700` reproduces its own 99.39-class number on the **new** boot: ~99.57. Current main
-exceeds 100 (mean 100.63). No boot-state or wheel regression exists at short context.
+(12 legs total; one v99-B line logged with its arm label partially interleaved with a guard
+marker but intact `tok_s`/`ids` fields.)
+
+`b660ab700` reproduces its own 99.39-class number on the **new** boot: ~99.59. Current main
+exceeds 100 (mean 100.64). No boot-state or wheel regression exists at short context.
 
 ### 4B@2048 wheel ABBA (3 pairs × 4 arms, earlier run same boot)
 
@@ -64,11 +67,16 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
    vs the reverted chain — the larger gains quoted on those PRs were measured on the
    `7.3.0-2-lab` + unified-Mesa stack and do not transfer to `7.3.0-6-egpu` + aurora-devel
    Mesa. The wiring remains correct to keep (zero-regression, bit-exact digests).
-2. **`>100 tok/s` is only real at short context on this host**: ptok=11 hits 100.63 on current
-   main. At `4B@2048` the wheel-side ceiling is ~86 here vs 96–99 in the `#1135`-era stack —
-   the ~12% long-context cost sits in kernel/Mesa, not in `mlx-omarchy` source. Closing the
-   literal ">100 @ 2048" mark wants a host-stack change (kernel and/or Mesa revision), not a
-   wheel edit; that is Main's call, not a queue row.
+2. **`>100 tok/s` is only real at short context on this host**: ptok=11 hits 100.64 on current
+   main. At `4B@2048` the wheel-side ceiling on this boot is ~86 vs the 96–99 quoted in the
+   `#1135`-era stack (`7.3.0-2-lab` + unified Mesa). **Hypothesis, not yet measured**: the ~12%
+   long-context delta sits in kernel/Mesa rather than `mlx-omarchy` source — but no pre-#1135
+   wheel has been run at `4B@2048` on boot `b8007c71`, so a code-side component is not yet
+   excluded. The separating cell — `~/venvs/w7w-2085` (wheel `c1af0b1`, Nov-24, predates the
+   Nov-27 `#1135` merge) vs `9ecfe8e`, 4B@2048, BABA on `b8007c71` — is queued as
+   `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log`. Any kernel/Mesa decision should
+   wait on that cell: parity at ~86 confirms host-stack; ~96+ on the old wheel revives a
+   wheel-regression bisect inside Nov-24→Dec-9.
 3. **Measurement hygiene**: any future "regression" claim must quote `prompt_tokens` (or ptok)
    next to the rate. An 11-token-prompt decode rate and a 2048-token-prompt decode rate differ
    by ~15% on identical code.
@@ -78,5 +86,7 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
 - `~/scratch/wAY-bey05-2/receipt-abba.log` — 4-arm wheel ABBA (3 pairs, 4B@2048)
 - `~/scratch/wAY-bey05-2/receipt-abba2.log` — corrected B-vs-A ABBA + guards
 - `~/scratch/wAY-bey05-2/receipt-shortctx.log` — ptok=11 parity check
+- `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log` — pending era-separating cell (Conclusion 2)
 - `~/scratch/wAY-bey05-2/{run-abba,run-abba2,run-shortctx}.sh`, `dec_cell.py`
-- venvs: `venv-v99` (b660ab700), `venv-vcur` (9ecfe8e), `~/venvs/w70-bey05` (4764b4f)
+- venvs: `venv-v99` (b660ab700), `venv-vcur` (9ecfe8e), `~/venvs/w70-bey05` (4764b4f),
+  `~/venvs/w7w-2085` (c1af0b1, pre-#1135 era)
