@@ -171,6 +171,10 @@ def main():
     else:
         want = set(a.cases.split(","))
         cases = [c for c in CASES if c[0] in want]
+        unknown = sorted(want - {c[0] for c in CASES})
+        if unknown:
+            ap.error(f"unknown case(s) in --cases: {','.join(unknown)} "
+                     f"(known: {','.join(c[0] for c in CASES)})")
         if not cases:
             ap.error(f"no known case in --cases {a.cases!r} "
                      f"(known: {','.join(c[0] for c in CASES)})")
