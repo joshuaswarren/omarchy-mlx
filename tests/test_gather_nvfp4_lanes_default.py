@@ -58,7 +58,7 @@ def test_g17c_group4_pin_yields_to_env():
     assert '"G17C"' in block, block
     # The G17C pin resolves to lanes-16 when the env is unset.
     assert re.search(r'"G17C".*?\?\s*16\s*:', block, re.DOTALL), block
-    # The G17C W2Group4 pin applies only when
+    # The G17C Group4 pin applies only when
     # MLX_OMARCHY_GATHER_NVFP4_LANES is unset: the block must test
     # fp4_lanes_str so an env-forced lanes mode still reaches the
     # index_count>=16 site for A/B runs.
