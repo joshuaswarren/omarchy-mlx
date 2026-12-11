@@ -56,5 +56,11 @@ for non-G18G names (bisect reachability preserved).
 ## Doctest verification
 
 Test binary = `.work` lib objects @ `13c8597e5` + test TU and device.h
-@ `35656ea52` (the gate is a pure inline in device.h, compiled into the
-test TU), run on the M6 Mini against the packaged ICD.
+@ `57bef28f4` (the gate is a pure inline in device.h, compiled into the
+test TU), run on the M6 Mini:
+
+```
+[doctest] test cases: 1 | 1 passed | 0 failed | 123 skipped
+[doctest] assertions: 7 | 7 passed | 0 failed |
+[doctest] Status: SUCCESS!
+```
