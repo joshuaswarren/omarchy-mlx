@@ -2858,6 +2858,32 @@ TEST_CASE("G17C takes the measured-winner fold admissions, outgate fold off") {
   }
 }
 
+// G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
+// R2S19W2Fast tile is default-on for N % 1216 == 0 (receipts/
+// 2026-12-11-g18g-swiglu-r2s19: +1.24% e2e decode, identical greedy ids).
+// The R2S16/R2S32 siblings and the wider multi-GEMV slot variants stay off
+// on this part (measured neutral or negative).
+TEST_CASE("capsim g18g swiglu r2s19 default") {
+  using namespace omarchy;
+  const std::string g18g = "Apple M6 (G18G B1)";
+
+  CHECK(qmm_swiglu_r2s19_default_part(g18g, 9728u));
+  CHECK(qmm_swiglu_r2s19_default_part(g18g, 1216u));
+  CHECK(!qmm_swiglu_r2s19_default_part(g18g, 12288u));
+  CHECK(!qmm_swiglu_r2s16_default_part(g18g, 12288u));
+  CHECK(!qmm_swiglu_r2s32_default_part(g18g, 12288u));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(g18g));
+
+  // The env lever still reaches the row in both directions.
+  {
+    EnvScope scope("MLX_OMARCHY_SWIGLU_R2S19");
+    setenv("MLX_OMARCHY_SWIGLU_R2S19", "0", 1);
+    CHECK(!qmm_swiglu_r2s19_default_part(g18g, 9728u));
+    setenv("MLX_OMARCHY_SWIGLU_R2S19", "1", 1);
+    CHECK(qmm_swiglu_r2s19_default_part(g18g, 12288u));
+  }
+}
+
 // RADV GFX1201 (AMD Radeon RX 9070, RDNA4): the four rows admitted by
 // receipts/2026-12-10-radv-gfx1201-fast-decode. The board name without
 // the RADV token must NOT match (AMDVLK/proprietary are unmeasured).
