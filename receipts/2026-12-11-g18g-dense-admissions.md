@@ -8,6 +8,28 @@ tokens, ctx 512 and 2048, 5-pair ABBA (subprocess-isolated arms,
 alternating order, per-context token-id sha16 parity check) — harness
 `g18g_4b_abba.py`, venv `mlx-omarchy 0.32.4.dev20261126…` prod wheel.
 
+Provenance for the tested environment (`scripts/mlx_provenance.py` run
+inside the benchmark venv on the lab host):
+
+```json
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {"path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+     "sha256": "7f08c11b8166602c97b095aa59fc9b590145a9d85030934a7c0ff2c6e3c53423",
+     "match": true},
+    {"path": "mlx/lib/libmlx.so",
+     "sha256": "880d4147ef6e3b170a15bd428952938245c957ceb9471bc097aecf8e3a22d311",
+     "match": true}
+  ],
+  "dist_version": "0.32.4.dev202611262041+57672019b",
+  "mx_version": "0.32.4.dev202611262041+57672019b",
+  "version_match": true
+}
+```
+
 ## 1. Upfront 3-member multi GEMV (`Q4_UPFRONT` + `MULTI_3M`)
 
 Gate state before: `qmm_multi_upfront_default` admitted G14C/G13G/G16G
