@@ -44,11 +44,13 @@ Log: m6 `~/scratch/w8G-m6-gpu/logs/w95-g18g-moe-m6-c730869a.{log,json}`
 
 ## Doctest battery on the real system driver 3f330c9770
 
-`omarchy_matmul_family_tests` built from the m6 wheel-build objects at
-this branch's tree (doctest v2.4.12), run with
-`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json` —
-probe: `icd_source=override`, `caps.driver_sha=3f330c9770`. Six gather
-cases, 1790 assertions, 0 failures:
+`omarchy_matmul_family_tests` built on m6 from the pip-wheel objects
+under `.work/mlx` prepared at omarchy-mlx commit `13c8597e5` (library
+objects identical to head `96124cd29` — the only delta between them is
+the test file itself, recompiled at `96124cd29`), doctest v2.4.12, run
+with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json` —
+probe: `icd_source=override`, `caps.driver_sha=3f330c9770`. Seven gather
+cases, 1804 assertions, 0 failures:
 
 - "gather_qmm mxfp4 decode: the subgroup kernel matches the scalar
   kernel and a host reference" — PASS, sub route engaged.
@@ -60,14 +62,20 @@ cases, 1790 assertions, 0 failures:
   (affine) — PASS, sub vs scalar within 1 ulp.
 - "gather qmm 3-bit f16 decode: the direct subgroup kernel matches the
   scalar kernel and the host reference" — PASS.
+- "gather_qmm fp subgroup decode gates G18G on the fixed driver" — PASS,
+  including the fp-epilogue gate's fail-closed contract on G18G.
 - "gather_qmm affine and q3 subgroup decodes gate G18G on the fixed
   driver" — PASS.
 
-Log: m6 `~/scratch/w95-doctest/doctest-3f330c9770.log`. An earlier run
-on the same driver under the df31859 tree showed the subgroup word
-kernel dispatching (`GatherQmmNvfp4W2R2S8BF16`) where the old-tree test
-model expected the generic fallback — stale expectation, resolved by
-the current-tree model.
+Log: m6 `~/scratch/w95-doctest/doctest-head-3f330c9770.log`. The first
+system-driver run (six cases, 1790 assertions, log
+`doctest-3f330c9770.log`) was built from `.work` objects at
+`0a9746574` (`w95/m6-verify` = main + this PR + #2128, same gate code,
+pre-rename case names); the run above is at `96124cd29`. An
+earlier run on the same driver under the df31859 tree showed the
+subgroup word kernel dispatching (`GatherQmmNvfp4W2R2S8BF16`) where the
+old-tree test model expected the generic fallback — stale expectation,
+resolved by the current-tree model.
 
 ## Change
 
@@ -102,16 +110,27 @@ sha was `6f9c4c547a`; the doctest battery above is the evidence for the
 
 ## fp-mode battery on the packaged driver 6f9c4c547a
 
-Same doctest binary rebuilt with `6f9c4c547a` admitted in
-`gather_qmm_sub_fp_driver_fixed` (post-merge state), run with no
-`VK_ICD_FILENAMES` override — `icd_source=packaged`,
-`caps.driver_sha=6f9c4c547a`. Seven gather cases, 1799 assertions,
-0 failures: the three fp parity cases above plus
-"fp subgroup decode defaults off on G18G", with the subgroup-vs-scalar
-parity lines printing in every fp grid (20 parity rows — the sub route
-genuinely dispatched). Log: m6
-`~/scratch/w95-doctest/doctest-6f9c4c547a.log` (ticket
-`w95-t11-packaged-fp`).
+Same doctest binary as above (objects at `13c8597e5`, test TU at
+`96124cd29`), run with no `VK_ICD_FILENAMES` override —
+`icd_source=packaged`, `caps.driver_sha=6f9c4c547a`. Seven gather
+cases, 1804 assertions, 0 failures: the three fp parity cases
+above plus the fp gate case (renamed "gather_qmm fp subgroup decode
+gates G18G on the fixed driver"), with the subgroup-vs-scalar parity
+lines printing in every fp grid — the sub route genuinely dispatched.
+Log: m6 `~/scratch/w95-doctest/doctest-head-6f9c4c547a.log`. The first
+packaged run (1799 assertions, log `doctest-6f9c4c547a.log`, ticket
+`w95-t11-packaged-fp`) was built from `.work` objects at `0a9746574`
+plus the `6f9c4c547a` fp admission patch and listed the pre-rename case
+name "fp subgroup decode defaults off on G18G"; the run above is at
+`96124cd29`.
+
+Scope note: the sha admission covers the fp decode dispatch only. The
+swiglu and combine epilogue sites
+(`dispatch_gather_qmm_fp_swiglu`/`dispatch_gather_qmm_fp_combine`) take
+`gather_qmm_sub_fp_epilogue_default_part`, which keeps the pre-admission
+fail-closed default on G18G for every Borealis build until those kernels
+are measured; `MLX_OMARCHY_GATHER_QMM_SUB_FP=1` still opts them in for
+bisection.
 
 `6f9c4c547a` and `3f330c9770` both join
 `gather_qmm_sub_fp_driver_fixed` on the doctest evidence — the
