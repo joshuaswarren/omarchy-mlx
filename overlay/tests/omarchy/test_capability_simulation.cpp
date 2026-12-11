@@ -3201,9 +3201,24 @@ TEST_CASE("capsim rtx 5060 ti decode fast-path defaults") {
     CHECK(!qmm_g14c_multi_r2s16_default_part(nv));
   }
   {
+    EnvScope scope("MLX_OMARCHY_RESNORM_VEC4");
+    setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
+    CHECK(!qmm_resnorm_vec4_default(nv, 4096u));
+  }
+  {
+    EnvScope scope("MLX_OMARCHY_SWIGLU_R2S16");
+    setenv("MLX_OMARCHY_SWIGLU_R2S16", "0", 1);
+    CHECK(!qmm_swiglu_r2s16_default_part(nv, 12288u));
+  }
+  {
     EnvScope scope("MLX_OMARCHY_QMM_FAST_ONLY");
     setenv("MLX_OMARCHY_QMM_FAST_ONLY", "0", 1);
     CHECK(!qmm_fast_only_default_part(nv));
+  }
+  {
+    EnvScope scope("MLX_OMARCHY_G14C_FAST_ONLY");
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "0", 1);
+    CHECK(!qmm_g14c_fast_only_default_part(nv));
   }
 }
 

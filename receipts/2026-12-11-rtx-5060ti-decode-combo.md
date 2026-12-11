@@ -21,7 +21,7 @@ are bit-exact wins here, and what is the stack worth end to end?
 
 Admit the part to five defaults, worth +3.7% e2e decode in a matched
 4-pair ABBA with identical greedy ids on every leg and base
-(72.37 -> 75.04 tok/s median). Sixteen of sixteen legs bit-exact;
+(72.37 -> 75.04 tok/s median). Eight of eight legs bit-exact;
 every B leg above every A leg. `MLX_OMARCHY_WORD_B1` was in the
 screened env stack but verified a no-op on this model (the vocab head
 kept `QmmVecQ4WordSubgroupBF16R2S8W2` in the dispatch profile), so it
