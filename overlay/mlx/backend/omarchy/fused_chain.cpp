@@ -2445,6 +2445,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GDN_EAGER_CONV_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_INKLING_OPROJ_CONVRES"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;

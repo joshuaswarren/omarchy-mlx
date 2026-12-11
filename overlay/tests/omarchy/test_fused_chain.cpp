@@ -7584,7 +7584,9 @@ struct OprojConvNormDepth {
   }
 
   // Dispatches of one fused-chain eval of forward(), and its outputs; with
-  // `fold` off, MLX_OMARCHY_INKLING_OPROJ_CONVRES=0.
+  // `fold` off, MLX_OMARCHY_INKLING_OPROJ_CONVRES=0. Only the run with the
+  // fold off clears the fold plan cache, so the run with it on after it
+  // takes the fold only when the flag is part of the plan key.
   std::pair<uint64_t, std::vector<array>> run(
       const Stream& stream, bool fold, bool keep_x = false) const {
     enable_fusion();
@@ -7593,7 +7595,9 @@ struct OprojConvNormDepth {
     } else {
       setenv("MLX_OMARCHY_INKLING_OPROJ_CONVRES", "0", 1);
     }
-    omarchy::clear_fold_plan_cache();
+    if (!fold) {
+      omarchy::clear_fold_plan_cache();
+    }
     auto outs = forward(stream, keep_x);
     const uint64_t before = counters().vk_compute_dispatches.load();
     eval(outs);
