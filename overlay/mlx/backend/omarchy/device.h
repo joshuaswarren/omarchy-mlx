@@ -1466,6 +1466,39 @@ inline bool qmm_swiglu_r2s19_default_part(
           device_name.find("G18G") != std::string::npos) && (n % 1216u) == 0u;
 }
 
+// G18G-opt-in 608-thread (38 cols/WG) sibling of the qkv 3-member multi
+// decode kernel (QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w): same UPFIFO +
+// MULTI_3W code path as the 256-thread R2S8W2Fast3w base, same in-slot
+// per-column reduction tree, so results are 0-ULP bit-identical; only
+// the per-WG column count changes (16 -> 38). Default-on for G18G
+// (ragged per-member tails are bounds-guarded in the shader). Env
+// MLX_OMARCHY_MULTI_3W_R2S19=0/1 overrides. Pure.
+inline bool qmm_multi_3w_r2s19_default_part(
+    const std::string& device_name,
+    uint32_t /*total_n*/) {
+  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3W_R2S19")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G18G") != std::string::npos;
+}
+
+// 608-thread (38 cols/WG) sibling of the resnorm mirror epilogue
+// decode kernel (QmmVecQ4ResNormBF16R2S19W2Vec): same RESNORM_VEC code
+// path as the 256-thread R2S8W2Vec base, same in-slot per-column
+// reduction tree, and its epilogue is hardwired lanes<256 /
+// sub_lane<8 so the 256x10 norm tree mirrors FastRmsNormAppleBF16
+// identically — 0-ULP bit-identical by construction. Measured neutral
+// on M6 G18G (+0.2% paired, within noise), so it stays env-opt-in at
+// D=2560 for tuning: MLX_OMARCHY_RESNORM_D2560_R2S19_VEC=1. Pure.
+inline bool qmm_resnorm_d2560_r2s19_vec_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*n*/) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
+
 // RADV-wave64-exact 1024-thread (64 cols/WG) dedicated SwiGLU decode kernel
 // (QmmVecQ4SwigluBF16R2S32W2Fast): 32 slots x 32 pinned lanes = 16 wave64s
 // exactly, no tail-wave waste. Paired in-proc win on RX 9070: -13.4%

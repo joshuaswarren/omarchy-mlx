@@ -867,6 +867,40 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+    if (!mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M6 (G18G B1)", 6144u) ||
+        mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M2 Max (G14C B1)", 6144u) ||
+        mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M1 (G13G B1)", 6144u)) {
+      std::cout << "FAIL: qmm_multi_3w_r2s19_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_3W_R2S19", "0", 1);
+    if (mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M6 (G18G B1)", 6144u)) {
+      std::cout << "FAIL: qmm_multi_3w_r2s19_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_3W_R2S19", "1", 1);
+    if (!mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M2 Max (G14C B1)", 6144u)) {
+      std::cout << "FAIL: qmm_multi_3w_r2s19_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_MULTI_3W_R2S19");
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M6 (G18G B1)", 2560u) ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M6 (G18G B1)", 4096u) ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M2 Max (G14C B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_vec_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "0", 1);
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M6 (G18G B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_vec_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "1", 1);
+    if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M2 Max (G14C B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_vec_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC");
     unsetenv("MLX_OMARCHY_SWIGLU_R2S16");
     if (!mlx::core::omarchy::qmm_swiglu_r2s16_default_part("Apple M1 Max (G13C C0)", 12288u) ||
         !mlx::core::omarchy::qmm_swiglu_r2s16_default_part("Apple M1 Max (G13C C0)", 6144u) ||

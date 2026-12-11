@@ -2861,6 +2861,14 @@ enum class ComputeKernel : uint16_t {
   // per index row, with the combine and the conv-res split pass as an
   // epilogue (gather_qmm_nvfp4_lanes.comp CMB_CONVRES).
   GatherQmmNvfp4L8S8R2ConvResEpiBF16,
+  // SLOTS_PER_GROUP=19 (608-thread, 38 cols/WG) siblings of the G18G
+  // decode picks: the qkv 3-member multi (UPFIFO layout) and the
+  // resnorm mirror epilogue (RESNORM_VEC). Per-column reduction trees
+  // stay inside one slot in both, so only the per-WG column count
+  // changes: 0-ULP bit-identical by construction. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w,
+  QmmVecQ4ResNormBF16R2S19W2Vec,
   Count,
 };
 

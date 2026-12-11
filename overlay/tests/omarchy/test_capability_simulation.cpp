@@ -2884,6 +2884,39 @@ TEST_CASE("capsim g18g swiglu r2s19 default") {
   }
 }
 
+// G18G (Apple M6) non-upfront 608-thread S19 slot-scaled siblings: the
+// qkv 3-member multi (QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w) and the
+// resnorm mirror (QmmVecQ4ResNormBF16R2S19W2Vec) — same code paths as
+// their 256-thread bases, 0-ULP bit-identical by construction, G18G
+// default with env overrides.
+TEST_CASE("capsim g18g s19 non-upfront siblings") {
+  using namespace omarchy;
+  const std::string g18g = "Apple M6 (G18G B1)";
+  const std::string g14c = "Apple M4 Pro (G14C B1)";
+
+  CHECK(qmm_multi_3w_r2s19_default_part(g18g, 6144u));
+  CHECK(!qmm_multi_3w_r2s19_default_part(g14c, 6144u));
+  {
+    EnvScope scope("MLX_OMARCHY_MULTI_3W_R2S19");
+    setenv("MLX_OMARCHY_MULTI_3W_R2S19", "0", 1);
+    CHECK(!qmm_multi_3w_r2s19_default_part(g18g, 6144u));
+    setenv("MLX_OMARCHY_MULTI_3W_R2S19", "1", 1);
+    CHECK(qmm_multi_3w_r2s19_default_part(g14c, 6144u));
+  }
+
+  // Measured neutral on M6 G18G — env-opt-in only, no default flip.
+  CHECK(!qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 2560u));
+  CHECK(!qmm_resnorm_d2560_r2s19_vec_default_part(g14c, 2560u));
+  {
+    EnvScope scope("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC");
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "0", 1);
+    CHECK(!qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 2560u));
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "1", 1);
+    CHECK(qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 2560u));
+    CHECK(qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 4096u));
+  }
+}
+
 // RADV GFX1201 (AMD Radeon RX 9070, RDNA4): the four rows admitted by
 // receipts/2026-12-10-radv-gfx1201-fast-decode. The board name without
 // the RADV token must NOT match (AMDVLK/proprietary are unmeasured).
