@@ -703,6 +703,9 @@ Buffer VulkanAllocator::malloc(size_t size) {
       buf->sync_state.on_recycle();
       live_by_handle_[buf->buffer] = buf;
       active_memory_ += buf->size;
+      if (buf->device_local) {
+        device_local_active_memory_ += buf->size;
+      }
       peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
       lk.unlock();
       return Buffer{buf};
@@ -735,9 +738,35 @@ Buffer VulkanAllocator::malloc(size_t size) {
       learned != 0 && learned < ceiling) {
     ceiling = learned;
   }
-  if (const size_t held = held_bytes(want_device_local, size);
-      held > ceiling) {
+  const size_t held = held_bytes(want_device_local, size);
+  if (held > ceiling) {
     cache.release_cached_buffers(held - ceiling);
+  }
+  // Fail-fast on a discrete card before the driver silently migrates the
+  // working set into host memory (see discrete_working_set_blocks): on an
+  // eGPU behind USB4/TB the resulting GTT faulting drops the link and the
+  // host kernel dies on the dead BAR. Only device-local-route bytes count:
+  // host-routed activations never touch VRAM, and the reuse cache is
+  // releasable — but quarantined buffers still hold device memory until the
+  // completion drain frees them, so they count.
+  const size_t live = discrete_live_bytes(
+      weight_memory_,
+      device_local_active_memory_,
+      device_local_quarantine_bytes_,
+      size);
+  if (want_device_local &&
+      discrete_working_set_blocks(
+          dev.physical_type(),
+          dev.device_local_heap_bytes(),
+          live,
+          env_flag("MLX_OMARCHY_DISCRETE_HOST_SPILL"))) {
+    throw std::runtime_error(
+        "[omarchy] discrete-GPU allocation refused: working set " +
+        std::to_string(live) + " B would exceed the " +
+        std::to_string(dev.device_local_heap_bytes()) +
+        " B device-local heap and the driver would page buffers through "
+        "host memory over the external link. Set "
+        "MLX_OMARCHY_DISCRETE_HOST_SPILL=1 to allow host spill.");
   }
   lk.unlock();
 
@@ -895,6 +924,9 @@ Buffer VulkanAllocator::malloc(size_t size) {
   lk.lock();
   live_by_handle_[buf->buffer] = buf;
   active_memory_ += buf->size;
+  if (buf->device_local) {
+    device_local_active_memory_ += buf->size;
+  }
   peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
   // The driver admitted this much, so a learned ceiling below it was a
   // transient refusal or the cap moved: follow the driver up. Without
@@ -966,6 +998,9 @@ void VulkanAllocator::free(Buffer buffer) {
   size_t sz = buf->size;
   std::unique_lock lk(mutex_);
   (buf->inference_weight ? weight_memory_ : active_memory_) -= sz;
+  if (!buf->inference_weight && buf->device_local) {
+    device_local_active_memory_ -= sz;
+  }
   // A buffer stamped with a completion value has recorded GPU work that
   // may still touch it (kPendingCompletion = an open batch). Freeing the
   // array drops the accounting here — upstream Metal semantics — but the
@@ -983,6 +1018,9 @@ void VulkanAllocator::free(Buffer buffer) {
       }
       if (!buf->inference_weight) {
         quarantine_bytes_ += sz;
+        if (buf->device_local) {
+          device_local_quarantine_bytes_ += sz;
+        }
       }
       quarantine_.push_back(buf);
       return;
@@ -1040,6 +1078,9 @@ void VulkanAllocator::release_quarantine(uint64_t cleanup_done_through) {
     size_t sz = buf->size;
     if (!buf->inference_weight) {
       quarantine_bytes_ -= sz;
+      if (buf->device_local) {
+        device_local_quarantine_bytes_ -= sz;
+      }
     }
     auto& cache = buf->device_local ? device_local_cache_ : buffer_cache_;
     const size_t limit =
