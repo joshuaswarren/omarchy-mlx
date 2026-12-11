@@ -2069,6 +2069,22 @@ inline bool gather_qmm_sub_fp_default_part(
   }
   return gather_qmm_sub_fp_driver_fixed(driver_sha);
 }
+// The fp swiglu and combine epilogue sites
+// (dispatch_gather_qmm_fp_swiglu / dispatch_gather_qmm_fp_combine) share the
+// env bisection switches but stay fail-closed on G18G for every Borealis
+// build: the 2026-12-11 doctest batteries verified the decode kernels only,
+// so the epilogues keep the pre-admission default until they are measured.
+inline bool gather_qmm_sub_fp_epilogue_default_part(
+    const std::string& device_name,
+    const std::string& /*driver_sha*/) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G18G") == std::string::npos;
+}
 // Direct tiled sorted-expert FP prefill route (gather_qmm_tile_fp.comp):
 // measured +45.8% on Apple M5 Max (G17C, long512 prefill, index_count=6216)
 // and -35% on Apple M1 Max (G13C, code_250 prefill, #1473) / -2.5% on G13C
