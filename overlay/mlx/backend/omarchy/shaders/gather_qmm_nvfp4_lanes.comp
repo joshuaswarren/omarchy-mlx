@@ -19,6 +19,16 @@
 //   the one-row path's per-lane order, reduction and stores, so its bits do
 //   not change.
 // - Reduction uses intra-row subgroupShuffleXor (no shared memory, no barriers).
+//
+// CMB_CONVRES (lanes-8, two rows per lane, 8 subgroups): the Inkling expert
+// output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes split pass at
+// decode (one token, 8 index rows, a 4-tap conv). Subgroup s computes index
+// row s for the workgroup's 8 channels with the plain kernel's loads, order
+// and bf16 store; the rows meet in shared memory, and one invocation per
+// channel forms the combine and runs the split pass's conv, residual,
+// normed-row and new-state stores (inkling_post_mlp_conv_res.comp). No
+// expert rows and no sum-of-squares partials are written: the
+// depth-attention consumer forms the partials from the unscaled row.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -41,6 +51,11 @@ const uint kRowsPerLane = uint(ROWS_PER_LANE);
 const uint ROWS_PER_SG = 32u / kLanesPerRow * kRowsPerLane;
 const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
 layout(local_size_x = SUBGROUPS * 32) in;
+#ifdef CMB_CONVRES
+#if LANES_PER_ROW != 8 || ROWS_PER_LANE != 2 || SUBGROUPS != 8
+#error "CMB_CONVRES builds on the lanes-8 two-rows-per-lane 8-subgroup kernel"
+#endif
+#endif
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
   uvec4 values[];
@@ -63,6 +78,34 @@ layout(set = 0, binding = 5, std430) readonly buffer RhsIndex {
 layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
   uint values[];
 } out_global_scale;
+#ifdef CMB_CONVRES
+// Bindings 7-12 and binding 3 (the residual row, bf16). Offsets in elements:
+// shape[1] routing weights, in_strides[1] conv state (3 rows of n),
+// in_strides[2] conv weight (n x 4), in_strides[3] the f32 residual,
+// output_offset the residual row, out_strides[1] the unscaled normed row,
+// out_strides[2] the new conv state; alpha the conv scale; beta +0.0, the
+// start of the combine and conv sums.
+layout(set = 0, binding = 7, std430) readonly buffer CrRoute {
+  float values[];
+} cr_route;
+layout(set = 0, binding = 8, std430) readonly buffer CrState {
+  uint16_t values[];
+} cr_state;
+layout(set = 0, binding = 9, std430) readonly buffer CrWeight {
+  uint16_t values[];
+} cr_weight;
+layout(set = 0, binding = 10, std430) readonly buffer CrRes {
+  float values[];
+} cr_res;
+layout(set = 0, binding = 11, std430) writeonly buffer CrNorm {
+  float values[];
+} cr_norm;
+layout(set = 0, binding = 12, std430) writeonly buffer CrNewState {
+  uint16_t values[];
+} cr_nst;
+// The bf16 expert rows of the workgroup's channels: index row s at s * 8.
+shared uint s_cmb[SUBGROUPS * ROWS_PER_SG];
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -138,6 +181,51 @@ float fp8_decode_scaled(uint bits) {
   OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
 }
 
+#ifdef CMB_CONVRES
+float cr_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+// Channel c of inkling_post_mlp_conv_res.comp's split pass with the
+// combine (B == L == 1, 4 taps): combine_x's precise products and its
+// running adds in index order, the order Borealis compiles them in on G13,
+// then compute_out_raw and the stores. Both sums there start from a
+// loop-carried +0.0, so 0.0 + p0 and fma(s0, w0, 0.0) run and turn an exact
+// -0.0 into +0.0. Borealis folds a literal 0.0 start to p0 and s0 * w0 even
+// when precise, so the sums start from params.beta, a +0.0 the host sets.
+void cmb_convres_store(uint c) {
+  uint n = params.matrix_n;
+  uint rb = params.shape[1];
+  precise float acc = params.beta;
+  [[unroll]] for (uint e = 0u; e < uint(SUBGROUPS); ++e) {
+    precise float prod =
+        cr_load(uint16_t(s_cmb[e * ROWS_PER_SG + (c & 7u)])) * cr_route.values[rb + e];
+    acc = acc + prod;
+  }
+  uint16_t x_bits = bf16_store(acc);
+  float xv = cr_load(x_bits);
+  uint st = params.in_strides[1] + c;
+  uint16_t s0 = cr_state.values[st];
+  uint16_t s1 = cr_state.values[st + n];
+  uint16_t s2 = cr_state.values[st + 2u * n];
+  uint wb = params.in_strides[2] + c * 4u;
+  precise float conv = params.beta;
+  conv = fma(cr_load(s0), cr_load(cr_weight.values[wb]), conv);
+  conv = fma(cr_load(s1), cr_load(cr_weight.values[wb + 1u]), conv);
+  conv = fma(cr_load(s2), cr_load(cr_weight.values[wb + 2u]), conv);
+  conv = fma(xv, cr_load(cr_weight.values[wb + 3u]), conv);
+  float conv_r = cr_load(bf16_store(conv));
+  float h = cr_load(bf16_store((conv_r + xv) * params.alpha));
+  uint16_t out_raw = bf16_store(cr_res.values[params.in_strides[3] + c] + h);
+  uint ns = params.out_strides[2] + c;
+  cr_nst.values[ns] = s1;
+  cr_nst.values[ns + n] = s2;
+  cr_nst.values[ns + 2u * n] = x_bits;
+  output_data.values[params.output_offset + c] = out_raw;
+  cr_norm.values[params.out_strides[1] + c] = cr_load(out_raw);
+}
+#endif
+
 void main() {
   uint lid = gl_LocalInvocationID.x;
   uint sg_in_wg = lid >> 5u;
@@ -148,6 +236,16 @@ void main() {
   uint k = params.matrix_k;
   uint n = params.matrix_n;
   uint index_count = params.shape[0];
+#ifdef CMB_CONVRES
+  // One workgroup per ROWS_PER_SG channels; subgroup s takes index row s.
+  uint total_wgs = (n + ROWS_PER_SG - 1u) / ROWS_PER_SG;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+  uint batch = sg_in_wg;
+  uint sg_col0 = wg_idx * ROWS_PER_SG;
+#else
   uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
   uint total_wgs = index_count * wg_per_batch;
   uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
@@ -160,6 +258,7 @@ void main() {
   if (sg_col0 >= n) {
     return;
   }
+#endif
 
 #if ROWS_PER_LANE > 1
   uint col0 = sg_col0 + row_in_sg * kRowsPerLane;
@@ -232,6 +331,29 @@ void main() {
     acc[j] += subgroupShuffleXor(acc[j], 2u);
     acc[j] += subgroupShuffleXor(acc[j], 1u);
   }
+#ifdef CMB_CONVRES
+  if (lane_r == 0u) {
+    float gs_factor = 1.0;
+    if ((params.flags & 4u) != 0u) {
+      uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
+      gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
+    }
+    [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
+      uint col = col0 + j;
+      if (col < n) {
+        float v = acc[j];
+        if ((params.flags & 4u) != 0u) {
+          v *= gs_factor;
+        }
+        s_cmb[batch * ROWS_PER_SG + (col - sg_col0)] = uint(bf16_store(v));
+      }
+    }
+  }
+  barrier();
+  if (lid < ROWS_PER_SG && sg_col0 + lid < n) {
+    cmb_convres_store(sg_col0 + lid);
+  }
+#else
   if (lane_r != 0u) {
     return;
   }
@@ -271,6 +393,7 @@ void main() {
       output_data.values[params.output_offset + batch * n + col] = bf16_store(v);
     }
   }
+#endif
 #else
 
   uint col = sg_col0 + row_in_sg;

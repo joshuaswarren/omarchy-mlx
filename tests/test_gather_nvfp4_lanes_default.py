@@ -15,7 +15,9 @@ W2 path: those sites were not re-measured on the part.
 
 This pins that at every NVFP4 dispatch site: the direct site must name
 G17C for lanes-16, the other sites must not name G17C, every site must
-keep G13C, and the environment must still override on any part.
+keep G13C, and the environment must still override on any part. The
+direct site's decision lives in nvfp4_direct_lanes_mode, which the
+expert output GEMM conv-res fold shares.
 """
 from __future__ import annotations
 
@@ -33,11 +35,22 @@ def _sites():
     return text, matches
 
 
+def _direct_decision(text):
+    m = re.search(
+        r"int nvfp4_direct_lanes_mode\([^)]*\) \{(.*?)\n\}", text, re.DOTALL
+    )
+    assert m, "nvfp4_direct_lanes_mode not found"
+    return m.group(1)
+
+
 def test_nvfp4_lanes_default_sites():
-    _, matches = _sites()
+    text, matches = _sites()
     direct, swiglu, combine = (m.group(1) for m in matches)
+    assert "nvfp4_direct_lanes_mode(" in direct, direct
+    direct = _direct_decision(text)
     assert '"G17C"' in direct, direct
     assert '"G13C"' in direct, direct
+    assert "MLX_OMARCHY_GATHER_NVFP4_LANES" in direct, direct
     for block in (swiglu, combine):
         assert '"G17C"' not in block, block
         assert '"G13C"' in block, block
