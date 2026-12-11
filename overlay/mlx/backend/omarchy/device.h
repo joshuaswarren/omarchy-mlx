@@ -1224,6 +1224,8 @@ inline bool qmm_resnorm_vec4_default(
       (device_name.find("G16S") != std::string::npos &&
        (row_length == 2048u || row_length == 4096u)) ||
       (device_name.find("RADV GFX1201") != std::string::npos &&
+       row_length == 4096u) ||
+      (device_name.find("RTX 5060 Ti") != std::string::npos &&
        row_length == 4096u);
 }
 
@@ -1502,7 +1504,8 @@ inline bool qmm_swiglu_r2s16_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos ||
-          device_name.find("RADV GFX1201") != std::string::npos) && (n % 1024u) == 0u;
+          device_name.find("RADV GFX1201") != std::string::npos ||
+          device_name.find("RTX 5060 Ti") != std::string::npos) && (n % 1024u) == 0u;
 }
 
 // G13C-gated 608-thread (38 cols/WG) dedicated SwiGLU decode kernel
@@ -1803,7 +1806,8 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
-      device_name.find("RADV GFX1201") != std::string::npos;
+      device_name.find("RADV GFX1201") != std::string::npos ||
+      device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
 // Fast-tile-only upfront Q4 decode variants for Apple M2 Max (G14C), Apple
@@ -1833,7 +1837,8 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
 // 512-thread upfront fast-tile-only Multi GEMV (R2S16W2, 32 cols/WG) for Apple
@@ -1854,7 +1859,8 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
   }
   return device_name.find("G14C") != std::string::npos ||
          (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+         device_name.find("RADV GFX1201") != std::string::npos ||
+         device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
 // HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE

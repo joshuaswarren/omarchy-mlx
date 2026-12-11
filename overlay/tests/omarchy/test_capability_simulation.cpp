@@ -3172,6 +3172,41 @@ TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
   CHECK(!gdn_decode_coalesced_default(b60, 8, 8));
 }
 
+// RTX 5060 Ti (NVIDIA, driver 620.73.04): the five decode fast paths
+// measured bit-exact +3.7% e2e on Qwen3.8-9B-4bit (receipts/
+// 2026-12-11-rtx-5060ti-decode-combo.md). ResNorm Vec4 stays scoped to
+// the measured D=4096 width; SwiGLU keeps its N % 1024 gate.
+TEST_CASE("capsim rtx 5060 ti decode fast-path defaults") {
+  using namespace omarchy;
+  const std::string nv = "NVIDIA GeForce RTX 5060 Ti";
+  const std::string nv_other = "NVIDIA GeForce RTX 4090";
+
+  CHECK(qmm_g14c_multi_r2s16_default_part(nv));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(nv_other));
+  CHECK(qmm_resnorm_vec4_default(nv, 4096u));
+  CHECK(!qmm_resnorm_vec4_default(nv, 2048u));
+  CHECK(!qmm_resnorm_vec4_default(nv_other, 4096u));
+  CHECK(qmm_swiglu_r2s16_default_part(nv, 12288u));
+  CHECK(!qmm_swiglu_r2s16_default_part(nv, 9728u));
+  CHECK(!qmm_swiglu_r2s16_default_part(nv_other, 12288u));
+  CHECK(qmm_fast_only_default_part(nv));
+  CHECK(!qmm_fast_only_default_part(nv_other));
+  CHECK(qmm_g14c_fast_only_default_part(nv));
+  CHECK(!qmm_g14c_fast_only_default_part(nv_other));
+
+  // Every row stays env-vetoable.
+  {
+    EnvScope scope("MLX_OMARCHY_MULTI_R2S16");
+    setenv("MLX_OMARCHY_MULTI_R2S16", "0", 1);
+    CHECK(!qmm_g14c_multi_r2s16_default_part(nv));
+  }
+  {
+    EnvScope scope("MLX_OMARCHY_QMM_FAST_ONLY");
+    setenv("MLX_OMARCHY_QMM_FAST_ONLY", "0", 1);
+    CHECK(!qmm_fast_only_default_part(nv));
+  }
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;
