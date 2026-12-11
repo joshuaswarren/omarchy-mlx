@@ -564,9 +564,17 @@ int main(int argc, char** argv) {
     }
     if (!mlx::core::omarchy::qmm_multi_upfront_default("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_multi_upfront_default("Apple M1 (G13G B1)") ||
+        !mlx::core::omarchy::qmm_multi_upfront_default("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_multi_upfront_default("Apple M1 Max (G13C C0)") ||
         mlx::core::omarchy::qmm_multi_upfront_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_multi_upfront_default part check\n";
+      ++failures;
+    }
+    if (!mlx::core::omarchy::qmm_multi_3m_default_part("Apple M6 (G18G B1)") ||
+        mlx::core::omarchy::qmm_multi_3m_default_part("Apple M2 Max (G14C B1)") ||
+        mlx::core::omarchy::qmm_multi_3m_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_multi_3m_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
+      std::cout << "FAIL: qmm_multi_3m_default_part part check\n";
       ++failures;
     }
     if (!mlx::core::omarchy::qmm_q4_top1_gemv_want("Apple M1 Max (G13C C0)", nullptr) ||
