@@ -15,7 +15,10 @@ Dispatch: `primitives.cpp` prefers the new kernel for HD=256+outgate when
 `rp.matrix_k <= 7168` (shared-array bound) and
 `sdpa_native_rope_hd256_part(device)` — default-on for `RADV GFX1201`,
 `MLX_OMARCHY_SDPA_NATIVE_ROPE=0/1` overrides. `device.h` raises the fold
-admission cap `sdpa_online_rope_max_keys` for that shape 319 -> 2048.
+admission cap `sdpa_online_rope_max_keys` for that shape 319 -> 2048,
+coupled to the same part gate: `NATIVE_ROPE=0` restores the
+online-softmax regime's 319 bound (the `matrix_k <= 7168` bound is
+k_len itself, vacuous under any cap below 7168).
 Split-K stays off: `sdpa_online_rope_split_default` returns 1u on
 GFX1201 (no native 32-lane subgroup on wave64), so the raised cap never
 engages the non-exact split path.

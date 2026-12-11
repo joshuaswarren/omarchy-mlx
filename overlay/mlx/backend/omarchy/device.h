@@ -2797,7 +2797,8 @@ inline uint32_t sdpa_online_rope_max_keys(
     return 0u;
   }
   // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
-  // aarch64): HD=256 with fused outgate epilogue (cap 2048 keys),
+  // aarch64): HD=256 with fused outgate epilogue (cap 2048 keys; 319 when the
+  // native kernel is opted out),
   // and HD=128 without outgate (cap 1792 keys). The HD=256 arm
   // dispatches SdpaDecodeNativeRopeOutgateBF16Hd256
   // (sdpa_native_rope_hd256_part) — the composition-exact fused
@@ -2825,7 +2826,12 @@ inline uint32_t sdpa_online_rope_max_keys(
   // remaining QmmVecQ4 kernels also profile ~20% lower with the rope
   // dispatches gone. The outgate HD=128 shape stays unmeasured.
   if (device_name.find("RADV GFX1201") != std::string::npos) {
-    if (head_dim == 256 && has_outgate) return 2048u;
+    if (head_dim == 256 && has_outgate)
+      // The cap follows the kernel selection: with the native kernel
+      // opted out (MLX_OMARCHY_SDPA_NATIVE_ROPE=0) the fold would fall
+      // back to the non-bit-exact online-softmax arm, so it keeps the
+      // prior 319-key bound.
+      return sdpa_native_rope_hd256_part(device_name) ? 2048u : 319u;
     if (head_dim == 128 && !has_outgate) return 1792u;
     return 0u;
   }
