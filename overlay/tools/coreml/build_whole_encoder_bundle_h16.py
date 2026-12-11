@@ -198,6 +198,32 @@ def validate_hwx(reference, hwx: bytes) -> dict:
     }
 
 
+def _source_commit() -> str:
+    """Provenance for the manifest: the checkout HEAD, or the wheel's stamp.
+
+    From a source tree `parents[3]` is the repository root; from an installed
+    wheel it resolves inside site-packages and `git` fails — then the wheel
+    version's `+local` part (the build's short commit stamp) is the honest
+    answer, and "installed" the last resort.
+    """
+    try:
+        return subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parents[3]),
+             "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError, IndexError):
+        pass
+    try:
+        from importlib import metadata
+
+        local = metadata.version("mlx-omarchy").rsplit("+", 1)[-1]
+        if local and all(c in "0123456789abcdef" for c in local):
+            return local
+    except Exception:
+        pass
+    return "installed"
+
+
 def _host_build(run_log: Path) -> str:
     fields = {}
     if run_log.is_file():
@@ -467,9 +493,7 @@ def main(argv: list[str]) -> int:
         raise BuildError("--kernel-tree is required (pinned h16-sections.py)")
     reference = load_reference_sections(args.kernel_tree)
     repo_lock = Path(__file__).resolve().parent / "parakeet-reference.lock"
-    commit = subprocess.run(
-        ["git", "-C", str(Path(__file__).resolve().parents[3]), "rev-parse", "HEAD"],
-        capture_output=True, text=True, check=True).stdout.strip()
+    commit = _source_commit()
     cache = CompiledCache(args.cache_root or default_cache_root())
     bundle, hit, record = build(args.capture, reference, cache, commit, repo_lock)
     print(json.dumps(record, indent=2, sort_keys=True))
