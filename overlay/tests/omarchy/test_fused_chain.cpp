@@ -2838,7 +2838,7 @@ TEST_CASE("eager q4 decode gemv group r2s19 fast3w sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
-TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2560") {
+TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048") {
   if (!compute_available()) {
     return;
   }
@@ -2847,13 +2847,15 @@ TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exac
   set_compile_mode(CompileMode::disabled);
   // The 608-thread (38 cols/WG) R2S19 sibling of the 256-thread
   // R2S8W2Vec mirror kernel keeps the same RESNORM_VEC epilogue, which
-  // is hardwired to lanes<256 / sub_lane<8, so the 256x10 norm tree is
-  // identical and the fold must stay bit-exact. Env pins the 2x8w2
-  // geometry, the vec route and the fold so both arms resolve
-  // deterministically on any subgroup-32 part that admits 608-lane
-  // workgroups.
+  // is hardwired to lanes<256 / sub_lane<8, so the 256x8 norm tree is
+  // identical and the fold must stay bit-exact. Width 2048 is the fold's
+  // universally admitted width (2560 stays a named-part exception), so
+  // the case exercises the sibling on the software device as well. Env
+  // pins the 2x8w2 geometry, the vec route and the fold so both arms
+  // resolve deterministically on any subgroup-32 part that admits
+  // 608-lane workgroups.
   const int k = 1024;
-  const int n = 2560;
+  const int n = 2048;
   auto down = make_linear(n, k, bfloat16, stream);
   array h = astype(
       random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),

@@ -88,3 +88,15 @@ the same standard. RESNORM_D2560_R2S19_VEC measured neutral
   17/17 assertions (2/2 cases).
 - geometry suite — all rows pass; only failure is the pre-existing
   `2x16kcont k768` anomaly (unrelated, flagged to Main).
+
+## Fused parity gate (lavapipe)
+
+- `gemv-3w-r2s19-sibling` — PASS on software Vulkan (kernel 1468
+  dispatched once, bit-exact arms).
+- `resnorm-r2s19-vec-sibling` — the residual+norm fold's width
+  allowlist keeps 2560 off the software device (unified-memory
+  heaps), so the case runs the fold at the universally admitted
+  width 2048 and the env-forced S19 pick admits non-2560 widths
+  under `MLX_OMARCHY_RESNORM_D2560_R2S19_VEC`: kernel 1469
+  dispatched once per arm, bit-exact. Verified on real G18G at
+  2560 (5124/5124 assertions, timeline 797 -> 1469).

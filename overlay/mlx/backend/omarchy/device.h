@@ -1489,7 +1489,9 @@ inline bool qmm_multi_3w_r2s19_default_part(
 // sub_lane<8 so the 256x10 norm tree mirrors FastRmsNormAppleBF16
 // identically — 0-ULP bit-identical by construction. Measured neutral
 // on M6 G18G (+0.2% paired, within noise), so it stays env-opt-in at
-// D=2560 for tuning: MLX_OMARCHY_RESNORM_D2560_R2S19_VEC=1. Pure.
+// D=2560 for tuning: MLX_OMARCHY_RESNORM_D2560_R2S19_VEC=1 (the env also
+// admits other fold widths so the lavapipe parity gate can dispatch the
+// sibling at the universally-admitted 2048). Pure.
 inline bool qmm_resnorm_d2560_r2s19_vec_default_part(
     const std::string& /*device_name*/,
     uint32_t /*n*/) {
