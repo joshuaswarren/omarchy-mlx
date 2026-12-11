@@ -38329,8 +38329,8 @@ static bool gather_post_mlp_conv_res(
   norm_params.matrix_k = nch;
   norm_params.alpha = prim.eps();
   norm_params.rhs_offset = checked_item_offset(nn, nn.size(), tag, nn);
-  // The recompute kernel uses only binding 1, the row; binding 0, the plain
-  // kernel's partials, takes the row too.
+  // The recompute kernel reads the row through binding 0 (the plain
+  // kernel's partials) and scales it through binding 1.
   std::array<omarchy::ComputeBinding, 2> norm_bindings{
       binding(nn), binding(nn)};
   encoder.dispatch_compute(
