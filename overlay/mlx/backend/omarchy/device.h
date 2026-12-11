@@ -970,9 +970,16 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // identical greedy digest); +GDN_SG32_FAST stacks to 11.3 ms (-62%).
 // e2e is ~+0.5% (noise-level; GPU is ~13% of wall on this CPU-bound
 // hybrid under the patched mlx-lm harness this fused route requires).
-// Equal-head RADV configs are unmeasured
-// and stay on the Pf path
-// (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md).
+// Equal-head RADV (hk == hv): measured on Qwen3.8-2B-4bit (hk = hv = 16)
+// with the same paired GPU-dispatch harness: GatedDeltaDecodeConvNorm
+// 116.0 us/dispatch on PfWide -> 37.8 us on Sg32Fast (-67%, GPU-busy
+// 44.8 -> 34.0 ms per 6 decode steps), 48-step greedy clean on the
+// history prompt; the essay prompt flips a 17.5-vs-17.5 near-tie at
+// step 17 (same numeric class as the shipped GQA admission - max
+// |dlogit| ~0.19, and the eager conv fold already dispatched this
+// kernel unconditionally on the unpatched mlx-lm route).
+// (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md,
+//  receipts/2026-12-11-w9s-radv-gdn-eqhead-sg32.md).
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
@@ -982,7 +989,7 @@ inline bool gdn_conv_coalesced_default(
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G17C") != std::string::npos) &&
              hk == hv ||
-         (device_name.find("RADV GFX1201") != std::string::npos && hk != hv);
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // Coalesced-state fused GDN decode conv + delta + gated-RMSNorm for f32 A_log
