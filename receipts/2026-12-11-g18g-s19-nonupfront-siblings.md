@@ -26,9 +26,11 @@ MLX_OMARCHY_RESNORM_D2560_R2S19_VEC=0/1.
 
 ## Environment
 
-- source commit: w95/g18g-s19-siblings @ fd966ef5c (post-#2142 main)
+- source commit: w95/g18g-s19-siblings @ 4736afac4 (post-#2142 main)
 - device: Apple M6 (G18G B1), renderD128
-- kernel: 7.3.0-m6-union+ (boot_id 2b398867-7c6a-4f5e-9c8f-69ecb1f85e9c)
+- kernel: 7.3.0-m6-union+ (sweeps 1-2 on boot_id
+  2b398867-7c6a-4f5e-9c8f-69ecb1f85e9c; confirm sweep 3 on boot_id
+  a6b305d8-6835-416b-9094-c67b782ec099)
 - driver: Borealis packaged ICD (icd_source: packaged, driver_sha 6f9c4c547a)
 - Mesa: git-6f9c4c547a
 - build: libmlx.so sha256 ff3defd396dd5cf9 (Makefile tree
@@ -66,12 +68,14 @@ crashed to ~19 tps mid-sweep (transient box-state event, m6 rebooted
 |---|---|---|---|
 | MULTI_3W_R2S19 (qkv) sweep 1 | +0.80 +2.38 +3.59 +0.52 +1.54 | 5/5 | +1.77% |
 | MULTI_3W_R2S19 (qkv) sweep 2 (degraded window) | -0.83 -5.14 -0.76 +0.31 -0.55 | 1/5 | -1.33% |
+| MULTI_3W_R2S19 (qkv) sweep 3 (clean fresh boot, uncontended) | -0.63 -1.91 +2.64 +2.24 -0.02 -0.05 | 2/6 | +0.38% |
 | RESNORM_D2560_R2S19_VEC (resnorm) | -1.88 -0.15 +1.85 +1.05 | 3/4 | +0.22% |
 | both | +2.66 -2.79 -1.01 -1.91 | 1/4 | -0.76% |
 
-Verdict: qkv R2S19W2Fast3w is bit-exact and non-regressing — 5/5
-positive (+1.77%) on the healthy window; the pooled cross-window
-result (+0.4%, 6/11) is within the same noise band that
+Verdict: qkv R2S19W2Fast3w is bit-exact and non-regressing —
+pooled +1.01% across the 11 clean-window pairs (7/11 positive;
+sweeps 1+3), +0.26% if the degraded-window pairs are included —
+within the same noise band that
 receipts/2026-12-11-g18g-swiglu-r2s19 measured for the merged
 SwiGLU flip, so it ships as a neutral non-regressing default under
 the same standard. RESNORM_D2560_R2S19_VEC measured neutral
