@@ -1187,12 +1187,21 @@ struct GatherFpCombineFold {
 // InklingMoeCombine + InklingPostMlpConvRes (decode, L == 1): skips the
 // private combine node; the conv-res split kernel forms x from the combine's
 // expert rows and routing weights (one dispatch fewer per MoE layer, the
-// same bits).
+// same bits). Where the expert rows come from a private nvfp4 GatherQMM (the
+// expert output GEMM) through private views and the NormApply fold owns the
+// conv-res, the fold skips the gather and the views too: one lanes-8 gather
+// dispatch with the combine and the split pass as an epilogue writes the
+// conv-res outputs, and the NormApply fold's consumer forms the RMS
+// partials from the unscaled row (one dispatch and one wave fewer again).
+// MLX_OMARCHY_INKLING_GATHER_CONVRES=0 keeps the gather.
 struct MoeCombineConvResFold {
   array combine_node;
   std::shared_ptr<Primitive> combine_prim;
   std::vector<array> combine_inputs;
   array conv_node;
+  // The gather, then the views, in producer order; empty when the gather
+  // is not folded.
+  std::vector<GatherFpCombineFold::ReplayStep> gather_steps;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 // QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm (decode, B == L ==
@@ -1744,6 +1753,40 @@ static bool qmm_convres_fold_nodes(const array& qmm, const array& conv_node) {
   const array& x = conv_node.inputs()[1];
   return x.ndim() == 3 && x.shape(0) == 1 && x.shape(1) == 1 &&
       rope_norm_fold_node_private(qmm, conv_node.siblings().size() + 1);
+}
+
+// MLX_OMARCHY_INKLING_GATHER_CONVRES=0 keeps the expert output GEMM out of
+// the combine conv-res fold.
+static bool gather_convres_enabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+  return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+}
+
+// The combine conv-res fold's expert output GEMM: a bf16 nvfp4 GatherQMM
+// with its output global scale (transposed, unsorted) on the combine's
+// stream, read only by the next node of the chain.
+static bool gather_convres_gather(const array& gather, const array& combine) {
+  if (!is_op(&gather, typeid(GatherQMM)) || gather.inputs().size() != 6 ||
+      gather.dtype() != bfloat16 ||
+      gather.primitive().stream() != combine.primitive().stream() ||
+      !rope_norm_fold_node_private(gather, 1)) {
+    return false;
+  }
+  const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+      static_cast<const GatherQMM&>(gather.primitive()).state();
+  (void)left_sorted;
+  return transpose && !right_sorted && mode == QuantizationMode::Nvfp4 &&
+      bits == 4 && group_size == 16;
+}
+
+// A single-input metadata view between the expert output GEMM and the
+// combine, read only by the next node of the chain.
+static bool gather_convres_view(const array& view, const array& combine) {
+  return (is_op(&view, typeid(Squeeze)) || is_op(&view, typeid(Reshape)) ||
+          is_op(&view, typeid(ExpandDims))) &&
+      view.inputs().size() == 1 && view.dtype() == bfloat16 &&
+      view.primitive().stream() == combine.primitive().stream() &&
+      rope_norm_fold_node_private(view, 1);
 }
 
 // Two RoPE offset inputs can share one buffer binding when they are the
@@ -2495,6 +2538,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL"));
   mix_env(omarchy::env_str("MLX_OMARCHY_INKLING_OPROJ_CONVRES"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SOFTCAP_CHAIN"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_INKLING_GATHER_CONVRES"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -3028,6 +3072,8 @@ struct GatherFpCombineTmpl {
 struct MoeCombineConvResTmpl {
   uint32_t combine_idx{0};
   uint32_t conv_idx{0};
+  // The folded expert output GEMM, then its views, producer order.
+  std::vector<uint32_t> gather_indices;
 };
 struct QmmConvResTmpl {
   uint32_t qmm_idx{0};
@@ -4107,8 +4153,17 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     if (!c_idx || !v_idx) {
       return std::nullopt;
     }
+    std::vector<uint32_t> gather_indices;
+    gather_indices.reserve(f.gather_steps.size());
+    for (const auto& step : f.gather_steps) {
+      auto g_idx = find_tape_pos(step.node.id(), id_map);
+      if (!g_idx) {
+        return std::nullopt;
+      }
+      gather_indices.push_back(*g_idx);
+    }
     tmpl.moe_combine_convres_folds.push_back(
-        MoeCombineConvResTmpl{*c_idx, *v_idx});
+        MoeCombineConvResTmpl{*c_idx, *v_idx, std::move(gather_indices)});
   }
   // 18b. QuantizedMatmul (o_proj) + InklingPostAttnConvNorm folds.
   tmpl.qmm_convres_folds.reserve(state.qmm_convres_folds.size());
@@ -5212,7 +5267,38 @@ bool instantiate_fold_plan(
             combine_node, conv_node.siblings().size() + 1)) {
       return false;
     }
+    // The folded expert output GEMM: the gather, then the views, each the
+    // only input of the next node, behind a conv-res the NormApply fold
+    // owns.
+    std::vector<GatherFpCombineFold::ReplayStep> gather_steps;
+    if (!ft.gather_indices.empty()) {
+      const array* prev = &tape[ft.gather_indices.front()];
+      if (!gather_convres_enabled() ||
+          state.norm_apply_producer_roles.find(conv_node.id()) == nullptr ||
+          !gather_convres_gather(*prev, combine_node)) {
+        return false;
+      }
+      gather_steps.reserve(ft.gather_indices.size());
+      gather_steps.push_back(GatherFpCombineFold::ReplayStep{
+          *prev, prev->primitive_ptr(), prev->inputs()});
+      for (size_t i = 1; i < ft.gather_indices.size(); ++i) {
+        const array& vn = tape[ft.gather_indices[i]];
+        if (!gather_convres_view(vn, combine_node) ||
+            vn.inputs()[0].id() != prev->id()) {
+          return false;
+        }
+        gather_steps.push_back(GatherFpCombineFold::ReplayStep{
+            vn, vn.primitive_ptr(), vn.inputs()});
+        prev = &vn;
+      }
+      if (combine_node.inputs()[0].id() != prev->id()) {
+        return false;
+      }
+    }
     state.moe_combine_convres_skip_roles.put_if_absent(combine_node.id(), fi);
+    for (const auto& step : gather_steps) {
+      state.moe_combine_convres_skip_roles.put_if_absent(step.node.id(), fi);
+    }
     // A settle can reach any conv-res output first, so each one carries
     // the role.
     state.moe_combine_convres_roles.put_if_absent(conv_node.id(), fi);
@@ -5224,6 +5310,7 @@ bool instantiate_fold_plan(
         combine_node.primitive_ptr(),
         combine_node.inputs(),
         conv_node,
+        std::move(gather_steps),
         MoeCombineConvResFold::State::pending});
   }
   // 18b. QuantizedMatmul (o_proj) + InklingPostAttnConvNorm folds, after
@@ -11700,7 +11787,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // private combine node that feeds the conv-res x input; the conv-res split
   // kernel forms x per channel from the combine's expert rows and routing
   // weights. Off the split route the dispatch refuses and the combine
-  // replays.
+  // replays. Where the NormApply fold above owns the conv-res and the
+  // expert rows come from a private nvfp4 GatherQMM through private views,
+  // the fold skips those too; off the gather's lanes-8 two-rows-per-lane
+  // kernel the dispatch refuses and the gather and the views replay.
   for (const auto& conv_node : tape) {
     if (!is_op(&conv_node, typeid(fast::InklingPostMlpConvRes)) ||
         claimed.count(conv_node.id()) || conv_node.inputs().size() != 4) {
@@ -11719,8 +11809,35 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             *combine, conv_node.siblings().size() + 1)) {
       continue;
     }
+    // The expert output GEMM behind the combine's expert rows, through at
+    // most four views (the model's m == 1 squeeze).
+    std::vector<GatherFpCombineFold::ReplayStep> gather_steps;
+    if (gather_convres_enabled() &&
+        state->norm_apply_producer_roles.find(conv_node.id()) != nullptr) {
+      std::vector<const array*> views;
+      const array* g = lookup(combine->inputs()[0]);
+      while (g != nullptr && views.size() < 4 && !claimed.count(g->id()) &&
+             uses[g->id()] == 1 && gather_convres_view(*g, *combine)) {
+        views.push_back(g);
+        g = lookup(g->inputs()[0]);
+      }
+      if (g != nullptr && !claimed.count(g->id()) && uses[g->id()] == 1 &&
+          gather_convres_gather(*g, *combine)) {
+        gather_steps.reserve(views.size() + 1);
+        gather_steps.push_back(GatherFpCombineFold::ReplayStep{
+            *g, g->primitive_ptr(), g->inputs()});
+        for (auto it = views.rbegin(); it != views.rend(); ++it) {
+          gather_steps.push_back(GatherFpCombineFold::ReplayStep{
+              **it, (*it)->primitive_ptr(), (*it)->inputs()});
+        }
+      }
+    }
     const size_t fi = state->moe_combine_convres_folds.size();
     state->moe_combine_convres_skip_roles.put_if_absent(combine->id(), fi);
+    for (const auto& step : gather_steps) {
+      state->moe_combine_convres_skip_roles.put_if_absent(step.node.id(), fi);
+      claimed.put_if_absent(step.node.id(), 1);
+    }
     // A settle can reach any conv-res output first, so each one carries
     // the role.
     state->moe_combine_convres_roles.put_if_absent(conv_node.id(), fi);
@@ -11734,6 +11851,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         combine->primitive_ptr(),
         combine->inputs(),
         conv_node,
+        std::move(gather_steps),
         MoeCombineConvResFold::State::pending});
   }
   // QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm (decode, B == L
@@ -14816,6 +14934,40 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       encoder.add_temporary(input);
     }
     auto outputs = node.outputs();
+    if (!fold.gather_steps.empty()) {
+      const auto& gather = fold.gather_steps.front();
+      for (const auto& input : gather.inputs) {
+        encoder.add_temporary(input);
+      }
+      // The planner admits the gather only where the NormApply fold owns
+      // the conv-res, since its consumer forms the RMS partials.
+      if (na != nullptr && gather.prim && fold.combine_inputs.size() == 2 &&
+          dispatch_gather_post_mlp_conv_res(
+              *gather.prim,
+              gather.inputs,
+              node.primitive(),
+              node.inputs(),
+              outputs,
+              fold.combine_inputs[1],
+              na->deferral)) {
+        na->produced = true;
+        fold.state = MoeCombineConvResFold::State::done;
+        fold.combine_inputs.clear();
+        fold.gather_steps.clear();
+        return true;
+      }
+      // The skip path passed the gather and its views; eval them in
+      // producer order into fresh outputs and share the buffers back, so
+      // the combine's expert rows exist.
+      for (auto& step : fold.gather_steps) {
+        array tmp(step.node.shape(), step.node.dtype(), step.prim, {});
+        std::vector<array> outs{tmp};
+        step.prim->eval_gpu(step.inputs, outs);
+        step.node.copy_shared_buffer(tmp);
+        encoder.add_temporary(step.node);
+      }
+      fold.gather_steps.clear();
+    }
     if (fold.combine_prim && fold.combine_inputs.size() == 2 &&
         dispatch_inkling_post_mlp_conv_res_combine(
             node.primitive(),
