@@ -1745,6 +1745,17 @@ bool rope_offset_shared(const array& a, const array& b) {
       !b.has_primitive() && a.item<int>() == b.item<int>();
 }
 
+// A binary op wraps a scalar operand in a Broadcast node on the tape, so
+// the softcap's two caps reach the recognizer through one Broadcast each.
+// Descend single-input Broadcasts to the scalar leaf they wrap.
+const array& scalar_leaf(const array& a) {
+  const array* n = &a;
+  while (is_op(n, typeid(Broadcast)) && n->inputs().size() == 1) {
+    n = &n->inputs()[0];
+  }
+  return *n;
+}
+
 // Two float scalars carry the same value: the same array, or two
 // host-constant float32 scalars with an equal value (the mlx-lm softcap
 // is a Python float, so `logits / c` and `* c` materialize their own
@@ -1753,10 +1764,15 @@ bool host_f32_scalar_equal(const array& a, const array& b) {
   if (a.id() == b.id()) {
     return true;
   }
-  return a.size() == 1 && b.size() == 1 && a.dtype() == float32 &&
-      b.dtype() == float32 && a.status() == array::Status::available &&
-      !a.has_primitive() && b.status() == array::Status::available &&
-      !b.has_primitive() && a.item<float>() == b.item<float>();
+  const array& sa = scalar_leaf(a);
+  const array& sb = scalar_leaf(b);
+  if (sa.id() == sb.id()) {
+    return true;
+  }
+  return sa.size() == 1 && sb.size() == 1 && sa.dtype() == float32 &&
+      sb.dtype() == float32 && sa.status() == array::Status::available &&
+      !sa.has_primitive() && sb.status() == array::Status::available &&
+      !sb.has_primitive() && sa.item<float>() == sb.item<float>();
 }
 
 // Joins the captured rope neighbor names for the plan trace line.
@@ -6557,10 +6573,17 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
         const auto group = tail.id();
+        // lazy_interior: the single-use checks above make both interior
+        // members tape-private, so the dispatch keeps their values in
+        // registers and leaves every binding slot for leaves (a chain
+        // with materialized intermediates may only carry two leaves —
+        // this motif needs three).
         state->roles.emplace(
-            div_node->id(), EagerRole{group, EagerStep::sigmoid});
+            div_node->id(),
+            EagerRole{group, EagerStep::sigmoid, /*lazy_interior=*/true});
         state->roles.emplace(
-            tanh_node->id(), EagerRole{group, EagerStep::gate_mul});
+            tanh_node->id(),
+            EagerRole{group, EagerStep::gate_mul, /*lazy_interior=*/true});
         state->roles.emplace(
             tail.id(), EagerRole{group, EagerStep::output_mul});
         claimed.put_if_absent(div_node->id(), 1);
