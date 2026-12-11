@@ -965,7 +965,15 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // 5/5 wins) and +11.38% at ctx=2048 stacked (144.17 -> 160.57 tok/s, 5/5 wins).
 // Measured on Apple M1 (G13G B1) Qwen3.8-2B (DEFER_TOKENS=0, bit-exact IDs
 // 4784df039da0): +3.31% solo at ctx=512 (42.13 -> 43.52 tok/s, 3/3 rounds).
-// Default on G14C, G13G, G13C, G16G, G16C, and G17C equal-head (hk == hv);
+// Measured on Apple M5 Pro (G17S B1) Qwen3.8-2B-mlx-4Bit (4-pair interleaved
+// ABBA, DEFER_TOKENS=0, greedy): +5.4% solo at ctx=512 (163.97 -> 172.74
+// tok/s medians, 4/4 pairs, identical 64-token ids 821893a2 in every pair).
+// Longer-run parity: 128-token greedy ids identical on 3 of 4 prompts; the
+// chess prompt flips at step ~32-77 on a max|dlogit|=0.156 near-tie (the
+// same numeric class as the shipped RADV equal-head admission below,
+// ~0.19): the fused kernel is bit-equal in state math but an occasional
+// greedy near-tie still picks the other token, as on RADV.
+// Default on G14C, G13G, G13C, G16G, G16C, G17C, and G17S equal-head (hk == hv);
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
 // G16C (Apple M4 Max, MacLab V2 m4-max-16): env-forced sweep on
@@ -996,7 +1004,8 @@ inline bool gdn_conv_coalesced_default(
            device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16C") != std::string::npos ||
-          device_name.find("G17C") != std::string::npos) &&
+          device_name.find("G17C") != std::string::npos ||
+          device_name.find("G17S") != std::string::npos) &&
              hk == hv ||
          device_name.find("RADV GFX1201") != std::string::npos;
 }
