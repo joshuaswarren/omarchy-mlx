@@ -634,8 +634,21 @@ inline uint32_t qmm_cmat16_tilen_default(const std::string& device_name) {
 // every probed m from 127 up (2.2-2.9x kernel time, RX 9070 receipt
 // 2026-12-10-w9d-cmat16-min-m-radv-gfx1201.md); below ~64 the vec and
 // rows8 routes own the call anyway, so its floor drops to 64.
+// NVIDIA RTX 5060 Ti (driver 620.73.04, f16 16x16x16 subgroup shape):
+// the M128K32 arm beats QmmPrefillFmaBF16 at every probed m from 80 to
+// 4096 (1.2-1.9x e2e prefill tok/s, ids identical per leg) and loses at
+// m=64 (0.95x), so its floor is the measured 80, not the RDNA4 64;
+// below 80 the plain FMA rows keep the call (rows8 caps at 32 on this
+// part, rows4 default off). Receipt
+// 2026-12-11-rtx-5060ti-cmat16-min-m.md.
 inline uint32_t qmm_cmat16_min_m_default(const std::string& device_name) {
-  return device_name.find("GFX120") != std::string::npos ? 64u : 1024u;
+  if (device_name.find("GFX120") != std::string::npos) {
+    return 64u;
+  }
+  if (device_name.find("RTX 5060 Ti") != std::string::npos) {
+    return 80u;
+  }
+  return 1024u;
 }
 
 // Per-device m floor override for the fp16-x CMAT16 arm:
