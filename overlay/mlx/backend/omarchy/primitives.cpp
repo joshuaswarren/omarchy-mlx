@@ -18832,14 +18832,13 @@ bool dispatch_quantized_gemv_group(
         // and its epilogue is hardwired to lanes<256 / sub_lane<8 so the
         // per-lane norm tree mirrors FastRmsNormAppleBF16 identically —
         // 0-ULP bit-identical, only the per-WG column count changes.
-        // Env-opt-in only; a set MLX_OMARCHY_RESNORM_D2560_R2S19_VEC also
-        // admits non-2560 fold widths so the lavapipe parity gate can
+        // Env-opt-in only; an enabled MLX_OMARCHY_RESNORM_D2560_R2S19_VEC
+        // also admits non-2560 fold widths so the lavapipe parity gate can
         // exercise the sibling at 2048 (the fold's width allowlist keeps
         // 2560 off the software device).
         if (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec &&
             (params.shape[0] == 2560u ||
-             omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC") !=
-                 nullptr) &&
+             omarchy::env_flag("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC")) &&
             encoder.device().hardware_capabilities().subgroup_size == 32u &&
             encoder.device().capabilities()
                     .max_compute_work_group_invocations >= 608u &&
