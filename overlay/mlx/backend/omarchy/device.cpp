@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include "mlx/backend/omarchy/vulkan.h"
@@ -2333,6 +2334,9 @@ Device::RecoveryResult Device::recover_stalled_submissions(
     uint64_t fresh_completion = completions.reserve();
     batch.value = fresh_completion;
     batch.signal_values.back() = fresh_completion;
+    // Re-key the batch's write set at the fresh completion so its
+    // (re-executed) GPU writes get invalidated when it drains.
+    completions.note_batch_writes(fresh_completion, batch.writes);
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkTimelineSemaphoreSubmitInfo timeline{
@@ -2829,6 +2833,39 @@ CompletionDispatcher::take_resubmit_batches(uint64_t through_value) {
   return out;
 }
 
+void CompletionDispatcher::note_batch_writes(
+    uint64_t value,
+    std::vector<VkBuffer> writes) {
+  if (writes.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(nc_writes_mu_);
+  auto& dst = nc_writes_[value];
+  dst.insert(
+      dst.end(),
+      std::make_move_iterator(writes.begin()),
+      std::make_move_iterator(writes.end()));
+}
+
+void CompletionDispatcher::invalidate_batch_writes_through(
+    VkDevice device,
+    uint64_t value) {
+  std::lock_guard<std::mutex> lk(nc_writes_mu_);
+  // Gather and retire the write sets of every drained completion through
+  // |value|, then invalidate inside the same critical section: a
+  // concurrent caller must not pass this point while a claimed set is
+  // still uninvalidated.
+  std::unordered_set<VkBuffer> written;
+  for (auto it = nc_writes_.begin();
+       it != nc_writes_.end() && it->first <= value;) {
+    written.insert(it->second.begin(), it->second.end());
+    it = nc_writes_.erase(it);
+  }
+  if (!written.empty()) {
+    omarchy::allocator().invalidate_noncoherent(device, written);
+  }
+}
+
 void CompletionDispatcher::drain_through(uint64_t max_value) {
   timeline::ScopedEvent tl_drain(
       timeline::Kind::Wait, timeline::SubKind::DrainThrough, 0, max_value);
@@ -2852,13 +2889,15 @@ void CompletionDispatcher::drain_through(uint64_t max_value) {
   }
   // Completion boundary: make noncoherent host-visible writes from the
   // GPU visible before handlers and later host reads observe results.
+  // Scoped to the buffers the drained batches actually wrote - the
+  // whole-population pass was the dominant per-completion host cost.
   {
     timeline::ScopedEvent tl_inv(
         timeline::Kind::Readback,
         timeline::SubKind::InvalidateNoncoherent,
         0,
         ready.back().value);
-    omarchy::allocator().invalidate_noncoherent(device_);
+    invalidate_batch_writes_through(device_, ready.back().value);
   }
   uint64_t ready_value = ready.back().value;
   tl_drain.set_detail(ready_value);

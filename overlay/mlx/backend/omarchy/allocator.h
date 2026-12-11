@@ -230,6 +230,13 @@ class VulkanAllocator : public allocator::Allocator {
   // on coherent memory types are skipped.
   void flush_noncoherent(VkDevice device);
   void invalidate_noncoherent(VkDevice device);
+  // Scoped variant: invalidate only the still-live noncoherent buffers
+  // among |written|. Handles that resolved to dead, device-local, or
+  // coherent buffers are skipped; over-invalidation is always safe, so
+  // callers may pass recycled or reused handles.
+  void invalidate_noncoherent(
+      VkDevice device,
+      const std::unordered_set<VkBuffer>& written);
 
   // Quarantine for buffers whose last reference died while recorded GPU
   // work may still touch them. free() routes such buffers here instead of

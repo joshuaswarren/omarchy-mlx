@@ -472,9 +472,26 @@ class CompletionDispatcher {
     std::vector<uint64_t> wait_values;
     std::vector<VkSemaphore> signal_sems;
     std::vector<uint64_t> signal_values;
+    // The batch's buffer write set, carried so a resubmission at a fresh
+    // completion value can re-note it for scoped invalidation.
+    std::vector<VkBuffer> writes;
   };
   void retain_for_resubmit(uint64_t value, ResubmitBatch batch);
   std::vector<ResubmitBatch> take_resubmit_batches(uint64_t through_value);
+
+  // Per-completion write ledger for scoped cache invalidation. Each
+  // submitted batch records the VkBuffer handles it wrote so
+  // completion-time invalidation touches only the written set instead of
+  // walking the allocator's whole noncoherent population (the global
+  // pass cost ~1.25 ms on Borealis M5 Max decode steady state and ran
+  // several times per generated token).
+  void note_batch_writes(uint64_t value, std::vector<VkBuffer> writes);
+  // Invalidate every still-live noncoherent buffer written by a
+  // completion at or before |value|. The gather and the driver call are
+  // serialized under one mutex so a concurrent caller can never pass a
+  // completion whose write set another caller claimed but has not yet
+  // invalidated.
+  void invalidate_batch_writes_through(VkDevice device, uint64_t value);
 
   // Blocks until generation |value| can release under the one-generation
   // contract: the drain covers |value| and either a later generation
@@ -515,6 +532,12 @@ class CompletionDispatcher {
       std::chrono::steady_clock::time_point{}};
   std::mutex mutex_;
   std::mutex drain_mutex_;
+  // Completion value -> VkBuffer handles that batch wrote (device-local
+  // and host-visible alike; the allocator filters to noncoherent at
+  // invalidate time). Entries are erased when a caller invalidates
+  // through their value.
+  std::mutex nc_writes_mu_;
+  std::map<uint64_t, std::vector<VkBuffer>> nc_writes_;
   std::condition_variable cv_;
   std::thread thread_;
   bool stop_{false};
