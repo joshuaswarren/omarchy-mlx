@@ -3228,6 +3228,29 @@ TEST_CASE("capsim rtx 5060 ti decode fast-path defaults") {
   }
 }
 
+// CMAT16 qmm prefill m floors (receipts/
+// 2026-12-11-rtx-5060ti-cmat16-min-m.md): RADV GFX120 keeps 64, the
+// RTX 5060 Ti's measured crossover is 80 (CMAT16 loses at m=64, wins
+// from 80 up), and every other part keeps the RDNA3 fallback 1024.
+// The env override still wins on all three.
+TEST_CASE("capsim cmat16 min_m per-device floors") {
+  CHECK(omarchy::qmm_cmat16_min_m_requested(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 64u);
+  CHECK(omarchy::qmm_cmat16_min_m_requested(
+            "NVIDIA GeForce RTX 5060 Ti") == 80u);
+  CHECK(omarchy::qmm_cmat16_min_m_requested("Apple M1 Max (G13C B1)") ==
+        1024u);
+  {
+    EnvScope scope("MLX_OMARCHY_QMM_CMAT16_MIN_M");
+    setenv("MLX_OMARCHY_QMM_CMAT16_MIN_M", "1", 1);
+    CHECK(omarchy::qmm_cmat16_min_m_requested(
+              "NVIDIA GeForce RTX 5060 Ti") == 1u);
+    setenv("MLX_OMARCHY_QMM_CMAT16_MIN_M", "99999", 1);
+    CHECK(omarchy::qmm_cmat16_min_m_requested(
+              "AMD Radeon RX 9070 (RADV GFX1201)") == 99999u);
+  }
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;
