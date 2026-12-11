@@ -89,6 +89,13 @@
         "DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16"
       ]
     },
+    "experts-conv-res-fold": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager expert output GEMM folds the post-mlp combine conv-res split",
+      "kernels": [
+        "GatherQmmNvfp4L8S8R2ConvResEpiBF16"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",

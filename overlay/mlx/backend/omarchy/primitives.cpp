@@ -5273,6 +5273,39 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
   return {omarchy::ComputeKernel::GatherQmmNvfp4L8S8BF16, 32u};
 }
 
+// The lanes mode of the nvfp4 direct decode site: 8 or 16 lanes per row,
+// or 32 for the W2 kernels. Default on on Apple G13C (M1 Max) and G13D:
+// the low-register lanes-per-row layout targets Group4 register pressure,
+// and the 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
+// end-to-end than the W2 path at both dispatch sites (the earlier "lanes
+// slower" sweep predates the Group4 split and used different shapes).
+// Apple G17C (M5 Max) default on lanes-16 at the direct site: the
+// 2026-12-11 G17C same-wheel A/B (Inkling-2-Mini-4bit decode,
+// index_count=8 gather-QMMs, ids bit-exact; one kernel sweep plus two
+// AB-ordered pairs) measured lanes-16 over W2R4S8 at medians 86.66 vs
+// 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
+// flat-to-negative) — supersedes the 2026-12-08 sweep, which predated the
+// moe_decode_budget=60000 calibration and used different shapes.
+// MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32 keeps
+// the W2 kernels, on any part.
+int nvfp4_direct_lanes_mode(const omarchy::CapabilityReport& caps) {
+  int mode = (caps.device_name.find("G13C") != std::string::npos ||
+              caps.device_name.find("G13D") != std::string::npos)
+      ? 8
+      : (caps.device_name.find("G17C") != std::string::npos ? 16 : 32);
+  if (const char* s = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
+      s != nullptr && s[0] != '\0') {
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
+      mode = 32;
+    } else if (std::strcmp(s, "16") == 0) {
+      mode = 16;
+    } else if (std::strcmp(s, "8") == 0) {
+      mode = 8;
+    }
+  }
+  return mode;
+}
+
 // 2-rows/lane prefetched NVFP4 Group4 lanes-8 kernel (64 rows/WG, halves WG
 // count and activation reads across cnt=1..4; 0-ULP bit-identical).
 // Default ON on Apple G13C (M1 Max, measured 15/15 clock-anchored repeated-routing ABBA wins 1.076-1.212x);
@@ -6480,38 +6513,9 @@ void dispatch_gather_qmm(
         is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
     const char* fp4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
-    // Default on on Apple G13C (M1 Max) and G13D: the low-register
-    // lanes-per-row layout targets Group4 register pressure, and the
-    // 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
-    // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
-    // slower" sweep predates the Group4 split and used different shapes).
-    // Apple G17C (M5 Max) default on lanes-16 at the direct site: the
-    // 2026-12-11 G17C same-wheel A/B (Inkling-2-Mini-4bit decode,
-    // index_count=8 gather-QMMs, ids bit-exact; one kernel sweep plus two
-    // AB-ordered pairs) measured lanes-16 over W2R4S8 at medians 86.66 vs
-    // 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
-    // flat-to-negative) — supersedes the
-    // 2026-12-08 sweep, which predated the moe_decode_budget=60000
-    // calibration and used different shapes. The Group4 site stays on
-    // W2Group4 below: G17C index_count>=16 shapes were not re-measured.
-    // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
-    // keeps the W2 kernels, on any part.
-    int fp4_lanes_mode = (fp_caps.device_name.find("G13C") !=
-                                std::string::npos ||
-                            fp_caps.device_name.find("G13D") !=
-                                std::string::npos)
-        ? 8
-        : (fp_caps.device_name.find("G17C") != std::string::npos ? 16 : 32);
-    if (fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0') {
-      if (std::strcmp(fp4_lanes_str, "0") == 0 ||
-          std::strcmp(fp4_lanes_str, "32") == 0) {
-        fp4_lanes_mode = 32;
-      } else if (std::strcmp(fp4_lanes_str, "16") == 0) {
-        fp4_lanes_mode = 16;
-      } else if (std::strcmp(fp4_lanes_str, "8") == 0) {
-        fp4_lanes_mode = 8;
-      }
-    }
+    // The Group4 site below stays on W2Group4 on G17C: index_count>=16
+    // shapes were not re-measured there.
+    const int fp4_lanes_mode = nvfp4_direct_lanes_mode(fp_caps);
     const bool fp4_shuffle_ok =
         (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
     // The Group4 site can be steered independently:
@@ -35636,7 +35640,7 @@ static void depth_attention(
       (D & 3) == 0 && (params.lhs_offset & 3u) == 0u &&
       (params.rhs_offset & 3u) == 0u && (params.aux_offset & 3u) == 0u &&
       (params.output_offset & 3u) == 0u;
-  // A recompute deferral (the o_proj conv-res fold) carries no partials:
+  // A recompute deferral (the conv-res GEMV folds) carries no partials:
   // the vec4 fold kernel forms them from the row, and every other route
   // has the split pass's sum-of-squares dispatch form them for its
   // NormApply.
@@ -38117,6 +38121,168 @@ static bool post_mlp_conv_res(
   return true;
 }
 
+// The expert output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes fold
+// at decode (fused_chain): one GatherQmmNvfp4L8S8R2ConvResEpiBF16 dispatch
+// runs the nvfp4 lanes-8 two-rows-per-lane gather the GatherQMM takes at 8
+// index rows, one subgroup per index row for 8 channels, then per channel
+// the combine and the split pass's conv, residual, normed-row and new-state
+// stores. It writes no expert rows and no partials: `deferral` asks the
+// depth-attention consumer to form them from the unscaled row. Returns
+// false having allocated nothing unless the gather would take that kernel
+// and the conv-res the split route.
+static bool gather_post_mlp_conv_res(
+    const GatherQMM& gather,
+    const std::vector<array>& g_inputs,
+    InklingPostMlpConvRes& prim,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs,
+    const array& route,
+    omarchy::NormApplyDeferral& deferral) {
+  // The kernel's subgroups: one per index row.
+  constexpr size_t kRows = 8u;
+  const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
+      gather.state();
+  (void)left_sorted;
+  if (mode != QuantizationMode::Nvfp4 || bits != 4 || group_size != 16 ||
+      !transpose || right_sorted || g_inputs.size() != 6 ||
+      inputs.size() != 4 || outputs.size() != 3) {
+    return false;
+  }
+  const array& x = g_inputs[0];
+  const array& w = g_inputs[1];
+  const array& scales = g_inputs[2];
+  const array& gs = g_inputs[3];
+  const array& lhs = g_inputs[4];
+  const array& rhs = g_inputs[5];
+  const array& st = inputs[0];
+  const array& x_in = inputs[1];
+  const array& cw = inputs[2];
+  const array& res = inputs[3];
+  array& nh = outputs[0];
+  array& nst = outputs[1];
+  array& nn = outputs[2];
+  if (x.dtype() != bfloat16 || x.ndim() < 2 || x.shape(-2) != 1 ||
+      w.dtype() != uint32 || w.ndim() < 2 || scales.dtype() != uint8 ||
+      scales.ndim() != w.ndim() || gs.dtype() != float32 || gs.size() == 0 ||
+      lhs.dtype() != uint32 || rhs.dtype() != uint32 ||
+      lhs.shape() != rhs.shape() || lhs.size() != kRows ||
+      route.dtype() != float32 || route.size() != kRows ||
+      x_in.ndim() != 3 || x_in.shape(0) != 1 || x_in.shape(1) != 1 ||
+      st.dtype() != bfloat16 || st.ndim() != 3 || st.shape(0) != 1 ||
+      st.shape(1) != 3 || cw.dtype() != bfloat16 || cw.ndim() < 2 ||
+      cw.shape(1) != 4 || res.dtype() != float32 ||
+      nh.dtype() != bfloat16 || nst.dtype() != bfloat16 ||
+      nn.dtype() != float32) {
+    return false;
+  }
+  for (const array* a : {&x, &w, &scales, &gs, &lhs, &rhs, &route, &st, &cw, &res}) {
+    if (!a->flags().row_contiguous) {
+      return false;
+    }
+  }
+  const int k = x.shape(-1);
+  const int n = w.shape(-2);
+  const size_t C = static_cast<size_t>(x_in.shape(2));
+  if (k <= 0 || (k % 64) != 0 || n <= 0 || static_cast<size_t>(n) != C ||
+      static_cast<size_t>(st.shape(2)) != C || cw.size() != C * 4u ||
+      res.size() != C || nh.size() != C || nn.size() != C ||
+      nst.size() != C * 3u || w.shape(-1) * 8 != k || scales.shape(-2) != n ||
+      scales.shape(-1) * 16 != k ||
+      !std::equal(w.shape().begin(), w.shape().end() - 2, scales.shape().begin())) {
+    return false;
+  }
+  if (gs.size() > 1) {
+    size_t experts = 1;
+    for (int axis = 0; axis + 2 < w.ndim(); ++axis) {
+      experts *= static_cast<size_t>(w.shape(axis));
+    }
+    if (gs.size() < experts) {
+      return false;
+    }
+  }
+  if (x.offset() % 2 != 0 || w.offset() % 4 != 0 || scales.offset() % 4 != 0 ||
+      lhs.offset() % 4 != 0 || rhs.offset() % 4 != 0 || gs.offset() % 4 != 0 ||
+      ((x.offset() / 2) % 8u) != 0u || ((w.offset() / 4) % 2u) != 0u ||
+      scales.size() > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  // dispatch_gather_qmm's direct nvfp4 lanes route at index_count 8, which
+  // takes GatherQmmNvfp4L8S8R2BF16, behind the fp epilogue sites' gate.
+  auto s = prim.stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto& caps = encoder.device().capabilities();
+  const char* direct_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_DIRECT");
+  const char* lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+  if ((direct_env != nullptr && direct_env[0] == '0') ||
+      (lut_env != nullptr && lut_env[0] == '0') ||
+      !omarchy::gather_qmm_sub_fp_epilogue_default_part(
+          caps.device_name, caps.driver_sha) ||
+      !caps.storage_buffer_16bit_access ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
+      !(caps.subgroup_size == 32u ||
+        caps.subgroup_size_32_admitted_max_wg >= 256u) ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      nvfp4_direct_lanes_mode(caps) != 8 ||
+      nvfp4_lanes8_kernel(kRows).first !=
+          omarchy::ComputeKernel::GatherQmmNvfp4L8S8R2BF16 ||
+      encoder.device().compute().binding_limit() < 13u) {
+    return false;
+  }
+  // post_mlp_conv_res's split route.
+  constexpr uint32_t kSplitChunk = 256u;
+  const uint32_t nch = static_cast<uint32_t>((C + kSplitChunk - 1u) / kSplitChunk);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  if (split_off || nch <= 1u || !inkling_sg32_ok(encoder.device(), 256u) ||
+      !inkling_caps_ok(s, 8u, 256u, 64u)) {
+    return false;
+  }
+  const std::string tag = prim.name();
+  nh.set_data(allocate_omarchy(nh.nbytes()));
+  nst.set_data(allocate_omarchy(nst.nbytes()));
+  nn.set_data(allocate_omarchy(nn.nbytes()));
+  omarchy::ComputeParams params;
+  params.operation = 4u;
+  params.reduce_size = 16u;
+  params.matrix_m = 1u;
+  params.matrix_n = static_cast<uint32_t>(n);
+  params.matrix_k = static_cast<uint32_t>(k);
+  params.lhs_offset = checked_item_offset(x, x.size(), tag, nh);
+  params.rhs_offset = checked_item_offset(w, w.size(), tag, nh);
+  params.output_offset = checked_item_offset(nh, nh.size(), tag, nh);
+  params.shape[0] = static_cast<uint32_t>(kRows);
+  params.shape[1] = checked_item_offset(route, route.size(), tag, nh);
+  params.shape[2] = checked_u32(scales.offset() / 4, tag, nh);
+  params.in_strides[0] = checked_u32(lhs.offset() / 4, tag, nh);
+  params.out_strides[0] = checked_u32(rhs.offset() / 4, tag, nh);
+  params.flags = (gs.size() > 1 ? 2u : 0u) | 4u;
+  params.aux_size = checked_u32(gs.offset() / 4, tag, nh);
+  params.alpha = prim.inv_scale();
+  params.in_strides[1] = checked_item_offset(st, st.size(), tag, nh);
+  params.in_strides[2] = checked_item_offset(cw, cw.size(), tag, nh);
+  params.in_strides[3] = checked_item_offset(res, res.size(), tag, nh);
+  params.out_strides[1] = checked_item_offset(nn, nn.size(), tag, nh);
+  params.out_strides[2] = checked_item_offset(nst, nst.size(), tag, nh);
+  std::array<omarchy::ComputeBinding, 13> bindings{
+      binding(x), binding(scales), binding(w), binding(nh), binding(lhs),
+      binding(rhs), binding(gs), binding(route), binding(st), binding(cw),
+      binding(res), binding(nn), binding(nst)};
+  const uint32_t wgs = static_cast<uint32_t>((C + kRows - 1u) / kRows);
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::GatherQmmNvfp4L8S8R2ConvResEpiBF16,
+      bindings,
+      params,
+      std::min(wgs, omarchy::kMaxComputeGroupCountX),
+      1u,
+      (wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+          omarchy::kMaxComputeGroupCountX);
+  deferral = omarchy::NormApplyDeferral{
+      std::nullopt, 1u, static_cast<uint32_t>(C), nch, prim.eps(), true};
+  return true;
+}
+
 void InklingPostMlpConvRes::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -38749,7 +38915,7 @@ static void depth_attention_norm(
       (D & 3) == 0 && (params.lhs_offset & 3u) == 0u &&
       (params.rhs_offset & 3u) == 0u && (params.aux_offset & 3u) == 0u &&
       (params.shape[0] & 3u) == 0u && (params.output_offset & 3u) == 0u;
-  // A recompute deferral (the o_proj conv-res fold): see depth_attention.
+  // A recompute deferral (the conv-res GEMV folds): see depth_attention.
   const bool recompute = fold != nullptr && fold->recompute;
   const bool fold_kernel = fold != nullptr && vec4 &&
       inkling_caps_ok(s, recompute ? 5u : 6u, 256u, recompute ? 1536u : 1152u);
@@ -39718,6 +39884,28 @@ bool dispatch_qmm_post_attn_conv_norm(
       static_cast<fast::InklingPostAttnConvNorm&>(conv_prim),
       conv_inputs,
       outputs,
+      deferral);
+}
+
+bool dispatch_gather_post_mlp_conv_res(
+    const Primitive& gather_prim,
+    const std::vector<array>& gather_inputs,
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    const array& route,
+    NormApplyDeferral& deferral) {
+  if (typeid(gather_prim) != typeid(GatherQMM) ||
+      typeid(conv_prim) != typeid(fast::InklingPostMlpConvRes)) {
+    return false;
+  }
+  return fast::gather_post_mlp_conv_res(
+      static_cast<const GatherQMM&>(gather_prim),
+      gather_inputs,
+      static_cast<fast::InklingPostMlpConvRes&>(conv_prim),
+      conv_inputs,
+      outputs,
+      route,
       deferral);
 }
 

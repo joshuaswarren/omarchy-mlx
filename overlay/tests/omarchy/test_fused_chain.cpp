@@ -7732,3 +7732,220 @@ TEST_CASE("eager o_proj conv-norm fold replays or declines off its contract") {
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
 }
+
+namespace {
+
+// The Inkling decode MoE tail: the expert output GEMM (a transposed nvfp4
+// gather_qmm of 8 index rows, m == 1, per-expert output global scales), the
+// view to the combine's expert rows, fast::inkling_moe_combine and
+// fast::inkling_post_mlp_conv_res, whose normed output is the partial row
+// of a depth attention, with or without its RMSNorm.
+struct ExpertsConvNormDepth {
+  bool with_norm;
+  array x;
+  array w;
+  array scales;
+  array gs;
+  array lhs;
+  array rhs;
+  array route;
+  array st;
+  array cw;
+  array res;
+  array blocks;
+  array queries;
+  array nw;
+  float scale;
+
+  static array expert_ids() {
+    static const uint32_t ids[8] = {7u, 2u, 11u, 0u, 5u, 9u, 3u, 8u};
+    return array(ids, Shape{8}, uint32);
+  }
+
+  ExpertsConvNormDepth(bool with_norm, int k, int C, int K, int Q, const Stream& stream)
+      : with_norm(with_norm),
+        x(CombineConvRes::bf16_normal({8, 1, k}, 1.0f, stream)),
+        w(random::bits(Shape{12, C, k / 8}, 4, std::nullopt, stream)),
+        scales(astype(
+            random::randint(
+                array(0x28), array(0x48), Shape{12, C, k / 16}, int32,
+                std::nullopt, stream),
+            uint8,
+            stream)),
+        gs(random::uniform(
+            array(2000.0f), array(2688.0f), Shape{12}, float32, std::nullopt,
+            stream)),
+        lhs(arange(8, uint32, stream)),
+        rhs(expert_ids()),
+        route(random::uniform(Shape{1, 1, 8}, float32, std::nullopt, stream)),
+        st(CombineConvRes::bf16_normal({1, 3, C}, 0.5f, stream)),
+        cw(CombineConvRes::bf16_normal({C, 4, 1}, 0.25f, stream)),
+        res(astype(subgroup_scaled_res(C, stream), float32, stream)),
+        blocks(random::normal(Shape{K, 1, 1, C}, float32, std::nullopt, stream)),
+        queries(random::normal(Shape{Q, C}, float32, std::nullopt, stream)),
+        nw(CombineConvRes::bf16_normal(
+            Q == 1 ? Shape{C} : Shape{Q, C}, 1.0f, stream)),
+        scale(1.0f / std::sqrt(static_cast<float>(C))) {
+    eval({x, w, scales, gs, lhs, rhs, route, st, cw, res, blocks, queries, nw});
+    sync_stream(stream);
+  }
+
+  // The conv-res's residual and new state and the consumer output; the
+  // expert rows last when `keep_rows`.
+  std::vector<array> forward(const Stream& stream, bool keep_rows) const {
+    array rows = gather_qmm(
+        x, w, scales, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4", gs, false,
+        stream);
+    array xv = fast::inkling_moe_combine(
+        reshape(rows, {1, 1, 8, rows.shape(-1)}, stream), route, stream);
+    auto conv = fast::inkling_post_mlp_conv_res(
+        st, xv, cw, res, 0.4472136f, 1e-6f, stream);
+    std::vector<array> outs{conv[0], conv[1]};
+    const array normed = conv[2];
+    conv.clear();
+    outs.push_back(
+        with_norm ? fast::depth_attention_norm(
+                        blocks, normed, queries, nw, scale, 1e-6f, stream)
+                  : fast::depth_attention(blocks, normed, queries, scale, stream));
+    if (keep_rows) {
+      outs.push_back(rows);
+    }
+    return outs;
+  }
+
+  // Dispatches of one fused-chain eval of forward(), and its outputs; with
+  // `fold` off, MLX_OMARCHY_INKLING_GATHER_CONVRES=0. Only the run with the
+  // fold off clears the fold plan cache, so the run with it on after it
+  // takes the fold only when the flag is part of the plan key.
+  std::pair<uint64_t, std::vector<array>> run(
+      const Stream& stream, bool fold, bool keep_rows = false) const {
+    enable_fusion();
+    if (fold) {
+      unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+    } else {
+      setenv("MLX_OMARCHY_INKLING_GATHER_CONVRES", "0", 1);
+      omarchy::clear_fold_plan_cache();
+    }
+    auto outs = forward(stream, keep_rows);
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(outs);
+    sync_stream(stream);
+    unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+    return {counters().vk_compute_dispatches.load() - before, outs};
+  }
+};
+
+// The fold's gather is the lanes-8 two-rows-per-lane kernel;
+// MLX_OMARCHY_GATHER_NVFP4_LANES=8 makes the composed gather take it on
+// every part, so both sides of each comparison run the same kernel.
+struct ExpertsLanes8 {
+  ExpertsLanes8() {
+    setenv("MLX_OMARCHY_GATHER_NVFP4_LANES", "8", 1);
+  }
+  ~ExpertsLanes8() {
+    unsetenv("MLX_OMARCHY_GATHER_NVFP4_LANES");
+  }
+};
+
+bool gather_convres_route(const Stream& stream) {
+  auto& dev = omarchy::get_command_encoder(stream).device();
+  const auto& caps = dev.capabilities();
+  return combine_convres_split_route(stream) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+      caps.storage_buffer_16bit_access &&
+      omarchy::gather_qmm_sub_fp_epilogue_default_part(
+          caps.device_name, caps.driver_sha) &&
+      dev.compute().binding_limit() >= 13u;
+}
+
+} // namespace
+
+TEST_CASE("eager expert output GEMM folds the post-mlp combine conv-res split") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const ExpertsLanes8 lanes;
+  const bool route = gather_convres_route(stream);
+  // Inkling-2-Mini decode's 9 chunks (C = 2304) with one query (sliding
+  // layers), and a last chunk of 64 channels (C = 2112) with three (full
+  // layers).
+  const int shapes[2][4] = {{512, 2304, 3, 1}, {256, 2112, 5, 3}};
+  for (const auto& s : shapes) {
+    ExpertsConvNormDepth g(false, s[0], s[1], s[2], s[3], stream);
+    // The split pass with a separate NormApply (G13C's default) and the
+    // last-workgroup apply route both fold: the consumer applies the scale.
+    for (const char* apply : {"0", "1"}) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+      for (const bool with_norm : {false, true}) {
+        INFO("norm=", with_norm, " k=", s[0], " C=", s[1], " K=", s[2],
+             " Q=", s[3], " apply=", std::string(apply));
+        g.with_norm = with_norm;
+        auto [unfolded, baseline] = g.run(stream, false);
+        auto [folded, candidate] = g.run(stream, true);
+        if (route) {
+          CHECK_EQ(folded + 1, unfolded);
+        }
+        for (size_t i = 0; i < 3; ++i) {
+          INFO("output ", i);
+          expect_bit_exact(baseline[i], candidate[i], stream);
+        }
+      }
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+    }
+  }
+}
+
+TEST_CASE("eager expert output GEMM fold replays or declines off its contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const ExpertsLanes8 lanes;
+  setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
+  ExpertsConvNormDepth g(true, 512, 2304, 3, 1, stream);
+  SUBCASE("a consumer off the vec4 route forms the partials by dispatch") {
+    setenv("MLX_OMARCHY_INKLING_DEPTH_VEC4", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("off the lanes-8 gather the gather replays") {
+    setenv("MLX_OMARCHY_GATHER_NVFP4_LANES", "16", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("off the split route the gather replays") {
+    setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("expert rows the caller keeps are not folded") {
+    auto [ref_n, ref] = g.run(stream, false, true);
+    auto [n, candidate] = g.run(stream, true, true);
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 4; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+}

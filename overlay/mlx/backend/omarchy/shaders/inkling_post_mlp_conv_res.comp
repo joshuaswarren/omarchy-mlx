@@ -87,13 +87,16 @@ uint16_t read_win(uint b, uint L, uint Km1, uint C, uint pos, uint c) {
 }
 #ifdef USE_COMBINE
 // inkling_moe_combine.comp's sum for token b, channel c: the same loads,
-// precise products and running adds, then one bf16 rounding.
+// precise products and running adds, then one bf16 rounding. Borealis
+// compiles the adds in index order; precise keeps that order, which the
+// expert output GEMM's conv-res epilogue (gather_qmm_nvfp4_lanes.comp
+// CMB_CONVRES) replays.
 uint16_t combine_x(uint b, uint C, uint c) {
   uint TK = params.rhs_gap;
   uint e_base = params.rhs_offset + b * TK * C + c;
   uint w_base = params.shape[2] + b * TK;
   const uint CHUNK = 4u;
-  float acc = 0.0;
+  precise float acc = 0.0;
   uint k = 0u;
   for (; k + (CHUNK - 1u) < TK; k += CHUNK) {
     float ev[CHUNK];
@@ -189,7 +192,11 @@ void main() {
   float sg_s = subgroupAdd(sum_sq);
   if ((tid & 31u) == 0u) s_sg[tid >> 5u] = sg_s;
   barrier();
-  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+  // Borealis compiled this sum, written inexact, as s0..s3, s7, s4, s5, s6
+  // (nir_opt_reassociate). precise pins that order, so the partials keep
+  // their bits and APPLY_FOLD_RECOMPUTE consumers can replay them.
+  precise float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[7] +
+      s_sg[4] + s_sg[5] + s_sg[6];
 #else
   s_red[tid] = sum_sq;
   barrier();
@@ -218,7 +225,7 @@ void main() {
   memoryBarrierBuffer();
   if (tid == 0u) {
     ticket.values[bl] = 0u;
-    float total = 0.0;
+    precise float total = 0.0;
     for (uint i = 0u; i < nch; ++i) {
       total += part_data.values[params.out_strides[0] + bl * nch + i];
     }

@@ -2842,6 +2842,11 @@ enum class ComputeKernel : uint16_t {
   DepthAttentionVec4ApplyFoldRecomputeSg32F32,
   DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16,
   InklingPostAttnConvNormSplitSumSqSg32BF16,
+  // Inkling expert output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes
+  // fold at decode: the nvfp4 lanes-8 two-rows-per-lane gather, one subgroup
+  // per index row, with the combine and the conv-res split pass as an
+  // epilogue (gather_qmm_nvfp4_lanes.comp CMB_CONVRES).
+  GatherQmmNvfp4L8S8R2ConvResEpiBF16,
   Count,
 };
 
