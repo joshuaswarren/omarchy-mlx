@@ -76,7 +76,7 @@ G18G admits the affine (bits 4/2, group 64/128) and 3-bit subgroup
 gather-decode routes on this build, and `gather_qmm_sub_fp_driver_fixed`
 (the new fp-side set) on the doctest battery above.
 
-## fp-mode route — nvfp4 gather microbench (same box, same driver)
+## fp-mode route — nvfp4 gather microbench (same box, packaged driver 6f9c4c547a)
 
 `gather_qmm_sub_fp_driver_fixed` is the new fp-side sha set; the #655
 fp failure (every output ~2^-125 low) is a distinct signature from the

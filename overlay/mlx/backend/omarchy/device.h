@@ -2001,9 +2001,15 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
 // chars (git-6f9c4c547a), so the match is a prefix on the reported sha.
 //
 // git-3f330c9770 (mesa 26.3.0-devel union+, 2026-12-11): re-verified
-// end-to-end on the M6, Qwen1.5-MoE-A2.7B 4-bit decode — ABBA 3 pairs,
-// greedy ids identical to the scalar route (tokhash 2723557e9d754b9c),
-// tg 1.40 -> 15.72 tok/s (+1019.9% median).
+// on the M6's real system driver via the gather_qmm parity battery —
+// "gather qmm subgroup kernel matches scalar at decode shapes",
+// "gather qmm 3-bit f16 decode" and the fixed-driver gate case all
+// pass with the route engaged (omarchy_matmul_family_tests, 1790
+// assertions, sub == scalar == f64 host reference). The end-to-end
+// Qwen1.5-MoE-A2.7B 4-bit ABBA (3 pairs, greedy ids identical,
+// tokhash 2723557e9d754b9c, tg 1.40 -> 15.72 tok/s, +1019.9% median)
+// ran on the packaged driver 6f9c4c547a — evidence for that
+// already-listed build; 3f330c9770's evidence is the doctest battery.
 inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
   return driver_sha.rfind("6f9c4c547a", 0) == 0 ||
       driver_sha.rfind("3f330c9770", 0) == 0;
@@ -2036,10 +2042,11 @@ inline bool gather_qmm_sub_default_part(
 // "gather_qmm fp_word direct: Inkling-2-Mini shapes" all pass
 // (omarchy_matmul_family_tests, 1790 assertions with the route engaged:
 // subgroup kernel == scalar kernel == f64 host reference). An nvfp4
-// microbench on the same build (E=32, K=1024, N=256, g16, bf16) also
-// shows the sub route bit-identical to scalar (the #655 ~2^-125
-// signature absent) and 2.94x faster. Receipt:
-// receipts/2026-12-11-g18g-subqmm-union.md.
+// microbench on the M6 (E=32, K=1024, N=256, g16, bf16) also shows
+// the sub route bit-identical to scalar (the #655 ~2^-125 signature
+// absent) and 2.94x faster — it ran on the packaged driver
+// 6f9c4c547a; the doctest battery above is the 3f330c9770 evidence.
+// Receipt: receipts/2026-12-11-g18g-subqmm-union.md.
 inline bool gather_qmm_sub_fp_driver_fixed(const std::string& driver_sha) {
   return driver_sha.rfind("3f330c9770", 0) == 0;
 }
