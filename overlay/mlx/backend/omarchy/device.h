@@ -1099,6 +1099,12 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 // native GQA decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0
 // disables. G17C (Apple M5 Max) is admitted ahead of its ABBA for the
 // w7C verification pass (G2 dispatch).
+// BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe): Qwen3.5-9B-MLX-4bit ctx~110
+// decode, 5-pair interleaved ABBA with ambient-contention leg drop
+// (identical greedy token IDs on all 10 legs): +3.5% e2e (42.39 -> 43.87
+// tok/s); GPU-busy profile shows GatedDeltaDecodeBF16Sg32 at 53.6us vs
+// PfComposedGqa at ~72us plus the two q/k CopyGeneral dispatches skipped
+// per layer. BMG admission is f32-A_log only, matching G13G scoping.
 // RADV GFX1201 (RX 9070, Mesa 26.3.1): the coalesced Sg32 decode stacks
 // with word_r2s4 on the same run — +6.4% over word-only (42.38 -> 45.11
 // tok/s, 16-leg interleaved round-robin), identical greedy tokens
@@ -1111,6 +1117,7 @@ inline bool gdn_decode_coalesced_default(
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16S") != std::string::npos ||
           device_name.find("G17C") != std::string::npos ||
+          (a_log_f32 && device_name.find("BMG") != std::string::npos) ||
           device_name.find("RADV GFX1201") != std::string::npos) &&
       hk != hv;
 }
