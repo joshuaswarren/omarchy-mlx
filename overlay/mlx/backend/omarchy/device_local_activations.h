@@ -238,6 +238,22 @@ inline bool select_qmm_2x8w2(
       vram_activations_enabled;
 }
 
+// G17C per-shape word-geometry calibration (w80, 2026-12-10): GPU-profiled
+// per-N deltas of the R2S16 word build against the 2x8w2 default on the
+// 26B-hybrid decode word shapes measured on M5 Max Borealis:
+//   N=1024 -13.7%, N=6552 -13.0% GPU time (6552 = Inkling's fused
+//   qkv/r/gate/sinks projection; padded dispatch gx showed it as 6560);
+//   wash at N<=2304; +5.4% SLOWER at N=8600. Only the two measured
+//   winners route to R2S16; every other N
+// and the multi/swiglu/resnorm picks keep the 2x8w2 kernels (the R2S16
+// multi build drops the Fast3w/Upfront variants: measured -47% GPU time
+// at the dense-model multi site on Qwen3-4B).
+inline bool qmm_g17c_wide_word_n(
+    std::string_view device_name, uint32_t matrix_n) {
+  return device_name.find("G17C") != std::string_view::npos &&
+      (matrix_n == 1024u || matrix_n == 6552u);
+}
+
 // Default decode QMM geometry name when MLX_OMARCHY_QMM_GEOM is unset.
 // Every default-eligible geometry keeps the strided per-lane summation order
 // so outputs are bit-identical to 2x4. 2x16kcont and 2x16kcs16 change
