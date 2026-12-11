@@ -133,11 +133,12 @@ void main() {
   // multiply per element.
   uint CH = params.dims;
 #ifdef APPLY_FOLD_RECOMPUTE
-  // The o_proj conv-res fold writes no partials, so form them from the
-  // unscaled row as InklingPostAttnConvNormSplitSg32BF16 does: chunk j's
-  // subgroup k holds channel 256 j + 32 k + lane, takes fma(r, r, 0.0) per
-  // lane and one subgroupAdd, and the chunk partial adds its eight subgroup
-  // sums in that kernel's pinned order: 0, 1, 2, 3, 7, 4, 5, 6.
+  // The conv-res folds write no partials, so form them from the unscaled
+  // row as the producer's split pass does: chunk j's subgroup k holds
+  // channel 256 j + 32 k + lane, takes fma(r, r, 0.0) per lane and one
+  // subgroupAdd. The chunk partial adds its eight subgroup sums in the
+  // producer's order (flags bit 3): pinned 0,1,2,3,7,4,5,6 for the o_proj
+  // conv-norm fold, ascending 0..7 for the post-MLP combine fold.
   uint sq_lane = tid & 31u;
   for (uint g = tid >> 5u; g < CH * 8u; g += 8u) {
     uint c = g * 32u + sq_lane;
@@ -153,9 +154,16 @@ void main() {
   precise float total = 0.0;
   for (uint i = 0u; i < CH; ++i) {
     uint g8 = i * 8u;
-    precise float part = s_split_sq[g8] + s_split_sq[g8 + 1u] +
-        s_split_sq[g8 + 2u] + s_split_sq[g8 + 3u] + s_split_sq[g8 + 7u] +
-        s_split_sq[g8 + 4u] + s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u];
+    precise float part;
+    if ((params.flags & 8u) != 0u) {
+      part = s_split_sq[g8] + s_split_sq[g8 + 1u] + s_split_sq[g8 + 2u] +
+          s_split_sq[g8 + 3u] + s_split_sq[g8 + 4u] + s_split_sq[g8 + 5u] +
+          s_split_sq[g8 + 6u] + s_split_sq[g8 + 7u];
+    } else {
+      part = s_split_sq[g8] + s_split_sq[g8 + 1u] + s_split_sq[g8 + 2u] +
+          s_split_sq[g8 + 3u] + s_split_sq[g8 + 7u] + s_split_sq[g8 + 4u] +
+          s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u];
+    }
     total += part;
   }
 #else

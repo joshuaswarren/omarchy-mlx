@@ -35733,6 +35733,7 @@ static array dispatch_split_sumsq(
     uint32_t rows,
     uint32_t cols,
     uint32_t chunks,
+    bool sg_order_asc,
     const std::string& tag) {
   array partials({static_cast<int>(rows * chunks)}, float32, nullptr, {});
   partials.set_data(allocate_omarchy(partials.nbytes()));
@@ -35741,6 +35742,7 @@ static array dispatch_split_sumsq(
   params.count = rows;
   params.matrix_n = cols;
   params.dims = 1u;
+  params.flags = sg_order_asc ? 8u : 0u;
   params.in_strides[0] = 256u;
   params.in_strides[1] = chunks;
   params.out_strides[0] =
@@ -35850,7 +35852,8 @@ static void depth_attention(
   if (fold != nullptr) {
     fold_partials = recompute && !fold_kernel
         ? std::optional<array>(dispatch_split_sumsq(
-              encoder, partial_in, fold->rows, fold->cols, fold->chunks, tag))
+              encoder, partial_in, fold->rows, fold->cols, fold->chunks,
+              fold->sg_order_asc, tag))
         : fold->partials;
     // The producer's eval may sit in an earlier command buffer.
     if (fold_partials) {
@@ -35871,6 +35874,9 @@ static void depth_attention(
         part_binding ? binding(*fold_partials) : binding(out)};
     if (fold_kernel) {
       params.dims = fold->chunks;
+      if (recompute && fold->sg_order_asc) {
+        params.flags |= 8u;
+      }
       if (part_binding) {
         params.shape[1] = checked_item_offset(
             *fold_partials, fold_partials->size(), tag, out);
@@ -38480,7 +38486,8 @@ static bool gather_post_mlp_conv_res(
       (wgs + omarchy::kMaxComputeGroupCountX - 1u) /
           omarchy::kMaxComputeGroupCountX);
   deferral = omarchy::NormApplyDeferral{
-      std::nullopt, 1u, static_cast<uint32_t>(C), nch, prim.eps(), true};
+      std::nullopt, 1u, static_cast<uint32_t>(C), nch, prim.eps(), true,
+      true};
   return true;
 }
 
@@ -39124,7 +39131,8 @@ static void depth_attention_norm(
   if (fold != nullptr) {
     fold_partials = recompute && !fold_kernel
         ? std::optional<array>(dispatch_split_sumsq(
-              encoder, partial_in, fold->rows, fold->cols, fold->chunks, tag))
+              encoder, partial_in, fold->rows, fold->cols, fold->chunks,
+              fold->sg_order_asc, tag))
         : fold->partials;
     // The producer's eval may sit in an earlier command buffer.
     if (fold_partials) {
@@ -39151,6 +39159,9 @@ static void depth_attention_norm(
         part_binding ? binding(*fold_partials) : binding(out)};
     if (fold_kernel) {
       params.dims = fold->chunks;
+      if (recompute && fold->sg_order_asc) {
+        params.flags |= 8u;
+      }
       if (part_binding) {
         params.shape[1] = checked_item_offset(
             *fold_partials, fold_partials->size(), tag, out);

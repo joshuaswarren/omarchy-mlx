@@ -715,6 +715,12 @@ struct NormApplyDeferral {
   uint32_t chunks{0};
   float eps{0.0f};
   bool recompute{false};
+  // With `recompute`, the producer split pass's intra-chunk order over its
+  // eight subgroup partials. The post-attn conv-norm split pins
+  // 0,1,2,3,7,4,5,6 (the order nir_opt_reassociate emitted for its sum on
+  // Borealis); the post-MLP conv-res combine split pins ascending 0..7.
+  // The apply-fold consumers replay the recorded order.
+  bool sg_order_asc{false};
 };
 // InklingMoeCombine + InklingPostMlpConvRes fold (decode, L == 1): the
 // conv-res split kernel reads the combine's top-k expert rows and routing

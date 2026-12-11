@@ -133,9 +133,16 @@ void main() {
   barrier();
   // Borealis compiled this sum, written inexact, as s0..s3, s7, s4, s5, s6
   // (nir_opt_reassociate). precise pins that order, so the partials keep
-  // their bits and APPLY_FOLD_RECOMPUTE consumers can replay them.
-  precise float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[7] +
-      s_sg[4] + s_sg[5] + s_sg[6];
+  // their bits and APPLY_FOLD_RECOMPUTE consumers can replay them. The
+  // post-MLP combine fold's producer sums ascending instead (flags bit 3).
+  precise float total_sq;
+  if ((params.flags & 8u) != 0u) {
+    total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] +
+        s_sg[6] + s_sg[7];
+  } else {
+    total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[7] + s_sg[4] +
+        s_sg[5] + s_sg[6];
+  }
 #else
   s_red[tid] = sum_sq;
   barrier();
