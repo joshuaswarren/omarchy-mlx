@@ -939,6 +939,17 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G B1)") == 60000);
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G 10)") == 60000);
 
+  // The G16C row (M4 Max) takes {5000, 0, 80000, 40000}: dense decode and
+  // prefill stay at the 5000 floor (every swept dose regressed on this
+  // board) while MoE-gather decode widens — nvfp4 batches to 80000
+  // (Inkling-2-Mini +29% decode) and affine-Q4 GatherQmmQ4* batches to
+  // 40000 (Qwen1.5-MoE-A2.7B +7.6%), ids identical
+  // (receipts/2026-12-11-w82-g16c-batch-work-row.md).
+  CHECK(omarchy::calibrated_batch_work("Apple M4 Max (G16C B1)") == 5000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 Max (G16C B1)") == 5000);
+  CHECK(omarchy::calibrated_moe_decode_batch_work("Apple M4 Max (G16C B1)") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 Max (G16C B1)") == 40000);
+
   // The G17C row (M5 Max) takes {100000, 15000, 60000}: decode budget
   // calibrated mid-band at 100000; the 15000 prefill cap splits prefill
   // into smaller submissions that pipeline host emit against GPU exec
@@ -1105,6 +1116,16 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 20000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true) == 5000);
+
+  // G16C widens nvfp4 MoE-gather decode batches to 80000 and affine-Q4
+  // GatherQmmQ4* batches to 40000 while dense decode and prefill keep
+  // the 5000 floor (receipts/2026-12-11-w82-g16c-batch-work-row.md).
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, false) == 5000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true, true) == 40000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true, false) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, false) == 5000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, true) == 5000);
 
   // Prefill kernel classifier separates multi-token prefill/tiled-matrix
   // kernels from 1-token decode kernels.
