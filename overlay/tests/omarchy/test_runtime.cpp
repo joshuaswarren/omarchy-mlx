@@ -903,14 +903,21 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M6 (G18G B1)") !=
         omarchy::batch_work_fallback());
 
-  // The G15S row (M3 Pro, 14 GPU cores) takes 15000
-  // (receipts/2026-11-22-m3-pro-g15s-batch-work): Qwen3-4B decode p50
-  // 3.98 ms / p99 4.31 ms, all-submissions tail stays at the 5000
+  // The G15G (M3, 10 GPU cores) and G15S (M3 Pro, 14 GPU cores) rows.
+  // G15G takes 8000 (receipts/2026-12-09-g15g-batch-work: patched unset=8000
+  // all-submissions p99 34.922 ms / max 37.364 ms on Qwen3-4B, base @8000
+  // 36.200 / 37.066 ms, <= 40 ms; 28.328 ms / 28.565 ms on Llama-3.2-3B;
+  // 10000 pushes all p99 to 51.732 ms on Qwen3-4B and 42.118 ms on
+  // Llama-3.2-3B).
+  // G15S takes 15000 (receipts/2026-11-22-m3-pro-g15s-batch-work): Qwen3-4B
+  // decode p50 3.98 ms / p99 4.31 ms, all-submissions tail stays at the 5000
   // single-dispatch prefill floor (p99 45.17 ms / max 45.52 ms vs
   // 44.80 / 44.89 ms; 20000 raised 4B p99 to 65.14 ms and 30000
   // reached 80.08 ms with 7.40 ms decode p50).
+  CHECK(omarchy::calibrated_batch_work("Apple M3 (G15G B1)") == 8000);
+  CHECK(omarchy::calibrated_batch_work("Apple M3 (G15G C0)") == 8000);
   CHECK(omarchy::calibrated_batch_work("Apple M3 Pro (G15S B1)") == 15000);
-  CHECK(omarchy::calibrated_batch_work("Apple M3 (G15G B1)") == 0);
+  CHECK(omarchy::calibrated_batch_work("Apple M3 Max (G15C B1)") == 0);
 
   // The G16S row (M4 Pro) takes 15000 (receipts/2026-11-15-m4-pro-g16s-batch-work):
   // the largest swept budget whose submission tail stays at the 5000 level
@@ -1031,7 +1038,9 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 Ultra (G13D C0)") == 80000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 35000);
   CHECK(omarchy::batch_work_budget("Apple M6 (G18G B1)") == UINT64_MAX);
+  CHECK(omarchy::batch_work_budget("Apple M3 (G15G C0)") == 8000);
   CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)") == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Max (G15C B1)") == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)") == 15000);
 
   // A third name between repeats: a one-entry cache that returns its
