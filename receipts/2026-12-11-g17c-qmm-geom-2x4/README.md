@@ -1,4 +1,4 @@
-# G17C decode QMM geometry: 2x4 default on Apple M5 Max
+# G17C decode QMM geometry: pure 2x4 default on Apple M5 Max
 
 Date: 2026-12-11. Machine: M5 Max (G17C B1), Borealis Mesa driver, Omarchy Linux.
 Model: `mlx-community/Inkling-2-Mini-4bit`, snapshot
@@ -12,30 +12,32 @@ G17C rode the 2x8w2 decode QMM geometry via `select_qmm_apple_2x8w2` as
 the SUP-lever3 calibration hypothesis — the entry's own comment names it
 a hypothesis pending a 2x8w2-vs-wide A/B that was never run on the part.
 The QmmVecQ4 cluster is the second-largest decode consumer on G17C
-(~2.7-2.9 ms/token, ~15% of decode busy). Which geometry wins?
+(~2.7-2.9 ms/token, ~15% of decode busy). Which bundle wins?
 
 ## Change
 
 `select_default_qmm_geometry_name` returns `"2x4"` on G17C and the part
-leaves `select_qmm_apple_2x8w2`. Inside `qmm_geometry()`, the G17C 2x4
-default keeps the `make_2x8w2()` fused SwiGLU/ResNorm/OutgateResNorm aux
-kernels (`dedicated_swiglu`, `swiglu`, `resnorm`, `outgate_resnorm`
-fields unchanged; `word_w2` cleared since the plain word kernel needs no
-even-offset alignment) so fused-op sites that were not re-measured keep
-the proven builds. The per-N R2S16 word carve-out (N=1024/6552,
-`qmm_g17c_wide_word_n`) now also fires when the resolved word kernel is
-the plain `QmmVecQ4WordSubgroupBF16`, preserving w80's measured R2S16
-wins under the new default. `MLX_OMARCHY_QMM_GEOM` still overrides.
+leaves `select_qmm_apple_2x8w2`. G17C takes the exact same `QmmGeometry`
+`MLX_OMARCHY_QMM_GEOM=2x4` selects — plain `QmmVecQ4WordSubgroupBF16` /
+`QmmVecQ4MultiSubgroupBF16`, no fused aux kernels, and the R2S16 per-N
+carve-out (`qmm_g17c_wide_word_n`, which fires only on the R2S8W2 word
+kernel) does not apply. `MLX_OMARCHY_QMM_GEOM` still overrides
+everything.
+
+A hybrid variant — 2x4 word/multi over `make_2x8w2()`'s fused aux
+kernels plus the R2S16 carve-out — was built and rejected on
+measurement: it lost to both the pure bundle and current main (below),
+because the carve-out's R2S16 picks were tuned against 2x8w2 and regress
+under the 2x4 base.
 
 ## Results
 
-Wheel: `mlx_omarchy 0.32.4.dev202612110340+diag.411fdc3` (diagnostics
-build; geometry is a process setting, so each arm is its own process on
-the same wheel). `MLX_OMARCHY_GATHER_NVFP4_LANES=16` held set to match
-the #2125 default direction.
+### Leg set 1 — geometry sweep on the diag wheel
 
-Prompt: "What is the capital of France?" (22 prompt tokens), 128
-greedy tokens.
+Wheel: `mlx_omarchy 0.32.4.dev202612110340+diag.411fdc3` (geometry is a
+process setting; each arm is its own process).
+`MLX_OMARCHY_GATHER_NVFP4_LANES=16` held set to match the #2125 default
+direction. Prompt: "What is the capital of France?", 128 greedy tokens.
 
 | Geometry | decode tok/s | ids_sha256_16 |
 |---|---|---|
@@ -44,41 +46,58 @@ greedy tokens.
 | 1x8w2 | 86.39 | acd8e11094e21822 |
 | 2x16 | 85.55 | acd8e11094e21822 |
 
-Leg order: kernel sweep (2x8w2 -> 1x8w2 -> 2x4 -> 2x16) then the
-confirming pairs (2x4 -> 2x8w2 -> 2x4 -> 2x8w2). Every 2x4 leg
-(87.62 / 87.68 / 87.51) exceeds every 2x8w2 leg (86.11 / 86.72 / 86.45),
-so the ranking does not depend on ordering or thermal drift.
+Leg order: kernel sweep (2x8w2 -> 1x8w2 -> 2x4 -> 2x16) then confirming
+pairs (2x4 -> 2x8w2 -> 2x4 -> 2x8w2). Every 2x4 leg exceeds every 2x8w2
+leg — **medians 87.62 vs 86.45 (+1.4%), means 87.60 vs 86.43 (+1.4%)**,
+bit-exact ids.
 
-Medians 87.62 vs 86.45 — **+1.4% on medians, +1.4% on means** (87.60 vs
-86.43) — and every arm emitted the identical 128 token ids
-(`ids_sha256_16=acd8e11094e21822`). All default-eligible geometries keep
-the strided per-lane summation order, so outputs are bit-identical to
-2x4 by construction; the ids contract confirms it end to end.
+### Leg set 2 — branch wheel vs origin/main wheel, env unset
+
+Two wheels built on the bench host:
+`mlx_omarchy 0.32.4.dev202612110437+ddefede8d` (branch, default resolves
+to the hybrid bundle at this head) and
+`mlx_omarchy 0.32.4.dev202612110441+23845680c` (origin/main incl.
+#2125). Same prompt and procedure; no geometry env on the *unset* legs.
+
+| Arm | decode tok/s | ids_sha256_16 |
+|---|---|---|
+| main env-unset (2x8w2 + R2S16 carve-out) | 85.26, 85.19 | acd8e11094e21822 |
+| branch env-unset (hybrid 2x4 + aux + carve-out) | 84.64, 85.49 | acd8e11094e21822 |
+| branch `MLX_OMARCHY_QMM_GEOM=2x4` (pure bundle) | 86.46, 86.40 | acd8e11094e21822 |
+
+Means: pure 2x4 **86.43** vs main **85.23** (**+1.4%**) vs hybrid
+**85.07**. The pure bundle is strictly fastest, so the PR ships the
+exact bundle the env arm measured — no hybrid, no carve-out under the
+new default. Every leg emitted the identical 128 token ids
+(`ids_sha256_16=acd8e11094e21822`).
 
 ## Measured on Inkling-2-Mini-4bit only
 
-The flip is justified by one model on one part. The fused-aux retention
-bounds the blast radius for models that exercise the dedicated
-SwiGLU/ResNorm/Outgate sites; the plain word/multi kernels changed are
-exactly the decode GEMV traffic measured here. Other models on G17C
-were not re-measured.
+The flip is justified by one model on one part. Other models on G17C
+were not re-measured; the pure bundle drops the dedicated
+SwiGLU/ResNorm/OutgateResNorm aux builds at fused-op sites on this part.
 
 ## Tests
 
 `tests/test_qmm_geom_g17c.py` pins the contract: G17C absent from
 `select_qmm_apple_2x8w2`, `select_default_qmm_geometry_name` returns
-`"2x4"` for G17C before the 2x8w2 branch, the G17C geometry is built
-from `make_2x8w2()` (aux kernels survive), and the R2S16 carve-out
-condition covers the plain word kernel.
+`"2x4"` for G17C before the 2x8w2 branch, the default branch of
+`qmm_geometry()` carries no G17C special-case, and the R2S16 carve-out
+does not cover the plain word kernel.
+`overlay/tests/omarchy/test_vram_activations.cpp` expects `"2x4"` for
+the Apple G17C GeomCase row.
+
+Built and run on the bench host at head `ddefede8d` (hybrid variant):
+`omarchy_vram_activations_tests` all assertions passed;
+`omarchy_runtime_tests` 88/88 cases, 53004 assertions, SUCCESS.
 
 ## Files
 
 - `overlay/mlx/backend/omarchy/device_local_activations.h`: G17C removed
   from the Apple 2x8w2 list (SUP-lever3 comment rewritten), explicit
   G17C -> `"2x4"` in `select_default_qmm_geometry_name`.
-- `overlay/mlx/backend/omarchy/primitives.cpp`: G17C 2x4 hybrid geometry
-  (2x4 word/multi + 2x8w2 fused aux), R2S16 carve-out extended to the
-  plain word kernel.
+- `overlay/tests/omarchy/test_vram_activations.cpp`: G17C GeomCase
+  expectation `"2x4"`.
 - `tests/test_qmm_geom_g17c.py`: the four source-grep pins.
 - Harness: `~/scratch/w7x-abba/scripts/bench_decode.py` on the bench
   host (provenance-stamped, `--wheel` asserts the loaded libmlx.so hash

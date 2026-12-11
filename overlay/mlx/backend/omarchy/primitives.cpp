@@ -261,21 +261,6 @@ const QmmGeometry& qmm_geometry() {
             32u, K::QmmVecQ4WordSubgroupBF16R2S16,
             K::QmmVecQ4MultiSubgroupBF16R2S16, "2x16"};
       }
-      if (caps.device_name.find("G17C") != std::string_view::npos) {
-        // M5 Max 2x4 default: plain word/multi kernels measured fastest
-        // (2026-12-11 Inkling-2-Mini-4bit decode A/B, +1.4% end-to-end,
-        // ids bit-exact) but keep the 2x8w2 fused SwiGLU/ResNorm/
-        // OutgateResNorm aux kernels — those sites were not re-measured
-        // on the part. MLX_OMARCHY_QMM_GEOM=2x4 still selects the pure
-        // 2x4 bundle below for A/B.
-        auto g = make_2x8w2();
-        g.columns = 8u;
-        g.word = K::QmmVecQ4WordSubgroupBF16;
-        g.multi = K::QmmVecQ4MultiSubgroupBF16;
-        g.word_w2 = false;
-        g.name = "2x4";
-        return g;
-      }
       return QmmGeometry{
           8u, K::QmmVecQ4WordSubgroupBF16, K::QmmVecQ4MultiSubgroupBF16,
           "2x4"};
@@ -15535,15 +15520,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           qmm_groups = (params.matrix_n + geometry.columns - 1u) / geometry.columns;
           // Per-shape word override on G17C under the default selection
           // (MLX_OMARCHY_QMM_GEOM unset): the measured R2S16-winning Ns
-          // take the wide word build from either base geometry (2x8w2 or
-          // the G17C 2x4 default); the rest of the bundle is unchanged.
+          // take the wide word build; the rest of the bundle is unchanged.
           static const bool qmm_geom_env_unset =
               omarchy::env_str("MLX_OMARCHY_QMM_GEOM") == nullptr;
           if (qmm_geom_env_unset &&
-              (vec_kernel ==
-                   omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 ||
-               vec_kernel ==
-                   omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16) &&
+              vec_kernel ==
+                  omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
               omarchy::qmm_g17c_wide_word_n(
                   encoder.device().capabilities().device_name,
                   params.matrix_n)) {

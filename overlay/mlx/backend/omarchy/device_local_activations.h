@@ -201,11 +201,13 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // SwiGLU, ResNorm, and OutgateResNorm).
 // G17C (Apple M5 Max) is NOT here: the part joined as the SUP-lever3
 // calibration hypothesis, and the 2026-12-11 Inkling-2-Mini-4bit decode
-// A/B falsified it — the plain 2x4 geometry beat 2x8w2 87.60 vs 86.43
-// tok/s mean (+1.4%), every 2x4 leg ahead of every 2x8w2 leg, ids
-// bit-exact (receipts/2026-12-11-g17c-qmm-geom-2x4). G17C defaults to
-// 2x4 word/multi in select_default_qmm_geometry_name below while keeping
-// the 2x8w2 fused aux kernels in qmm_geometry().
+// A/B falsified it — the pure 2x4 bundle beat 2x8w2 87.60 vs 86.43 tok/s
+// mean on the diag wheel, and on the branch-vs-main wheel A/B the pure
+// bundle again won (86.43 vs 85.23 mean) while a hybrid keeping the
+// 2x8w2 fused aux kernels plus the R2S16 carve-out lost (85.07) — the
+// carve-out's R2S16 picks were tuned against 2x8w2 and regress under the
+// 2x4 base. Bit-exact ids on every leg
+// (receipts/2026-12-11-g17c-qmm-geom-2x4).
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
