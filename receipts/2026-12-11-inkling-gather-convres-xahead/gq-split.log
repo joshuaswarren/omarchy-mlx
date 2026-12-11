@@ -1,0 +1,7 @@
+== o: gq_split.py dprof-o.jsonl dprof-o-markers.jsonl
+GatherQmmNvfp4L8S8R2BF16             n=0        gx=288   gz=1 wbytes=46137344    count=2596   median=   97.67 mean=  101.92
+GatherQmmNvfp4L8S8R2BF16             n=18432    gx=288   gz=1 wbytes=23068672    count=2596   median=   62.08 mean=   63.56
+== f: gq_split.py dprof-f.jsonl dprof-f-markers.jsonl
+GatherQmmNvfp4L8S8R2BF16             n=0        gx=288   gz=1 wbytes=46137344    count=2596   median=   97.79 mean=  101.68
+GatherQmmNvfp4L8S8R2ConvResEpiBF16   n=0        gx=288   gz=1 wbytes=23068672    count=2183   median=   67.62 mean=   69.51
+GatherQmmNvfp4L8S8R2BF16             n=18432    gx=288   gz=1 wbytes=23068672    count=413    median=   60.50 mean=   62.77
