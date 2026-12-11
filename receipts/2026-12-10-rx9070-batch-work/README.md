@@ -66,15 +66,15 @@ crow: 70.1-101.5) because the ambient wave dominates. Same-wheel
 adjacent pairs only: a5000-0 -> b40000-0 (-4.3%), a5000-1 -> b40000-1
 (+3.4%), a5000-3 -> b40000-2 (+6.6%), crow-bw5000b -> crow-3 (+3.7%).
 The two lightest-ambient legs (crow-1, crow-2) hold ~101 tok/s; no 5000
-arm exceeded 88.1 in any leg, and crow-bw5000 (row wheel at the 5000
-fallback) returns to the a5000 band, confirming the delta is the
-budget, not the wheel.
+arm exceeded 88.1 in any leg; crow-bw5000 (row wheel at the 5000
+fallback) landed at 67.5-71.7 in the heavy window, inside the a5000
+band.
 
 ## Earlier quiet-window env sweep (pre-interleave, runs/bw-*.json)
 
 Same system wheel, `MLX_OMARCHY_BATCH_WORK` only, 5 rounds each:
 
-5000 -> 74.65 | 20000 -> 90.59 | 30000 -> 74.82 | 40000 -> 92.53 and
+20000 -> 90.59 | 30000 -> 74.82 | 40000 -> 92.53 and
 92.2 | 60000 -> 92.97 | 120000 -> 88.49 | 200000 -> 75.14 |
 400000 -> 76.35 | 0 (uncapped) -> 75.41.
 
