@@ -1,0 +1,430 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch fused Q/K RMSNorm+RoPE+KV-cache-write+SDPA+output-gate
+// decode kernel that is BIT-IDENTICAL to the unfused composition:
+//   FastRopeNormAppleBF16 (or FastRopeNormBF16) x2
+//   + SdpaDecodeNativeOutgateBF16Hd256
+// Unlike sdpa_decode_online_rope.comp (online softmax, ~1-2 bf16 ULP logit
+// deltas vs the composition), this kernel keeps the native arm's
+// composition-exact attention arithmetic verbatim - f32 scores, 256-lane
+// strided max scan + binary max tree, strided exp-sum + sum tree,
+// 1.0/sum normalizer, probs recomputed from stored f32 scores, and
+// ascending-key 16-wide output tiles - and prepends a norm+rope prologue
+// that replays shaders/fast_rope_norm.comp's arithmetic exactly
+// (APPLE_REDUCTION else-branch at row_length 256, or the shared-memory
+// tree when flags bit 2 is clear).
+//
+// Bindings/push constants are the rb_og contract of
+// SdpaDecodeOnlineRopeOutgateSg32BF16Hd256* (same rp fields):
+//   binding 0 q_raw (u32 words, bf16 pairs), 1 K cache (u16, R/W),
+//   2 V cache (u16), 3 gated output (u16), 4 k_raw (u32),
+//   5 q_weight (u32), 6 k_weight (u32), 7 offsets (i32), 8 gate (u16).
+//
+// The kernel requires a 32-lane subgroup pin to mirror the standalone
+// APPLE norm build's subgroupAdd order on wave64 parts; the host pins it
+// via kernel_subgroup32_workgroup.
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "omarchy_trig.h"
+
+#if SDPA_COHERENT_KV
+#define KVCACHE_RD coherent readonly
+#else
+#define KVCACHE_RD readonly
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer QRaw {
+  uint values[];
+} q_raw_data;
+layout(set = 0, binding = 1, std430) buffer KeyCache {
+  uint16_t values[];
+} key_data;
+layout(set = 0, binding = 2, std430) KVCACHE_RD buffer ValueCache {
+  uint16_t values[];
+} value_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer KRaw {
+  uint values[];
+} k_raw_data;
+layout(set = 0, binding = 5, std430) readonly buffer QWeight {
+  uint values[];
+} q_weight_data;
+layout(set = 0, binding = 6, std430) readonly buffer KWeight {
+  uint values[];
+} k_weight_data;
+layout(set = 0, binding = 7, std430) readonly buffer Offsets {
+  int values[];
+} offset_data;
+layout(set = 0, binding = 8, std430) readonly buffer Gate {
+  uint16_t values[];
+} gate_data;
+
+layout(push_constant) uniform Params {
+  uint count;           // k_write_vec_base (>>3, uvec4 elements)
+  uint operation;       // floatBitsToUint(norm_eps)
+  uint lhs_size;        // q_weight_offset (elements)
+  uint rhs_size;        // k_weight_offset (elements)
+  uint reduce_size;     // q_raw_head_stride (elements)
+  uint output_size;     // k_raw_head_stride (elements)
+  uint lhs_offset;      // q_raw_offset (elements)
+  uint rhs_offset;      // k_cache_base_offset (elements)
+  uint output_offset;   // out_offset (elements)
+  uint aux_size;        // k_raw_offset (elements)
+  uint aux_offset;      // v_cache_base_offset (elements)
+  uint matrix_m;        // heads
+  uint matrix_n;        // kv_heads
+  uint matrix_k;        // k_len
+  uint flags;           // bit 0: has_norm, bit 1: write_k_cache,
+                        // bit 2: apple_norm, bit 3: gatedmul_tail
+  float alpha;          // sdpa scale
+  float beta;           // rope_beta = log(base) / float(half_dims)
+  uint dims;            // offset_buf_offset (int32 elements)
+  uint shape[4];        // [floatBitsToUint(rope_scale), k_head_stride,
+                        //  k_seq_stride, k_write_head_stride]
+  uint in_strides[4];   // [half_dims (0 => 128), v_head_stride,
+                        //  v_seq_stride, unused]
+  uint out_strides[4];  // [out_head_stride, gate_offset,
+                        //  gate_head_stride, unused]
+} params;
+
+const uint kStreamKeys = 7168u;
+shared float s_qrow[256];
+shared float s_stream[kStreamKeys];
+shared float s_tree[256];
+shared float s_rounded[256];
+shared float s_krow[256];
+shared float s_parts[8];
+
+// fast_rope_norm.comp's conversion helpers, verbatim semantics: loads
+// widen bf16 by the <<16 trick; rope_round / bf16_bits are the RNE pair.
+const float OMARCHY_LOG2E = 1.4426950408889634;
+
+float rope_round(float value) {
+  uint bits = floatBitsToUint(value);
+  uint rounded = isnan(value)
+      ? ((bits >> 16u) | 0x40u)
+      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+  return uintBitsToFloat(rounded << 16u);
+}
+
+uint bf16_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  return isnan(value)
+      ? ((bits >> 16u) | 0x40u)
+      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float word_load(uint word, uint abs_index) {
+  uint bits = ((abs_index & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+  return uintBitsToFloat(bits << 16u);
+}
+
+float load_q_raw(uint abs_index) {
+  return word_load(q_raw_data.values[abs_index >> 1u], abs_index);
+}
+float load_k_raw(uint abs_index) {
+  return word_load(k_raw_data.values[abs_index >> 1u], abs_index);
+}
+float load_q_weight(uint abs_index) {
+  return word_load(q_weight_data.values[abs_index >> 1u], abs_index);
+}
+float load_k_weight(uint abs_index) {
+  return word_load(k_weight_data.values[abs_index >> 1u], abs_index);
+}
+
+// Same epilogue arithmetic as sdpa_decode_native.comp's SDPA_OUTGATE arm.
+uint16_t apply_outgate(float val, uint gate_idx) {
+  uint16_t raw_out = bf16_store(val);
+  float g = bf16_load(gate_data.values[gate_idx]);
+  if ((params.flags & 8u) != 0u) {
+    return bf16_store(bf16_load(raw_out) * (1.0 / (1.0 + exp(-g))));
+  }
+  uint16_t raw_sig = bf16_store(1.0 / (1.0 + exp(-g)));
+  return bf16_store(bf16_load(raw_out) * bf16_load(raw_sig));
+}
+
+// One row of fast_rope_norm.comp: the row RMS reduction (APPLE else-branch
+// or the shared tree per `apple`) plus the (weight * norm) * value bf16
+// round into s_rounded. `is_k` selects the raw/weight buffers.
+void rope_norm_row(uint row_base, uint w_base, bool is_k, bool apple) {
+  uint thread = gl_LocalInvocationID.x;
+  float eps = uintBitsToFloat(params.operation);
+  if (!apple) {
+    // fast_rope_norm.comp non-APPLE_REDUCTION branch, verbatim: the
+    // fast_norm.comp tree with the re-load after the reduction barrier.
+    float squared = is_k ? load_k_raw(row_base + thread)
+                         : load_q_raw(row_base + thread);
+    squared = squared * squared;
+    s_tree[thread] = squared;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (thread < stride) {
+        s_tree[thread] += s_tree[thread + stride];
+      }
+      barrier();
+    }
+    float mean_square = s_tree[0] / float(256u);
+    barrier();
+    precise float norm = inversesqrt(mean_square + eps);
+    precise float value = is_k ? load_k_raw(row_base + thread)
+                               : load_q_raw(row_base + thread);
+    precise float weight = is_k ? load_k_weight(w_base + thread)
+                                : load_q_weight(w_base + thread);
+    precise float weight_norm = weight * norm;
+    s_rounded[thread] = rope_round(value * weight_norm);
+    barrier();
+  } else {
+    // APPLE_REDUCTION else-branch (row_length == 256), verbatim: per-thread
+    // square, 32-lane subgroupAdd, eight shared partials, second
+    // subgroupAdd, f32 divide, inversesqrt, (weight * norm) * value.
+    precise float value = is_k ? load_k_raw(row_base + thread)
+                               : load_q_raw(row_base + thread);
+    precise float squared = value * value;
+    float subgroup_sum = subgroupAdd(squared);
+    if (gl_SubgroupInvocationID == 0u) {
+      s_parts[gl_SubgroupID] = subgroup_sum;
+    }
+    barrier();
+    float partial = gl_SubgroupID == 0u && gl_SubgroupInvocationID < 8u
+        ? s_parts[gl_SubgroupInvocationID]
+        : 0.0;
+    float row_sum = subgroupAdd(partial);
+    if (gl_LocalInvocationIndex == 0u) {
+      s_tree[0] = row_sum;
+    }
+    barrier();
+    float mean_square = s_tree[0] / float(256u);
+    precise float norm = inversesqrt(mean_square + eps);
+    precise float weight = is_k ? load_k_weight(w_base + thread)
+                                : load_q_weight(w_base + thread);
+    precise float weight_norm = weight * norm;
+    s_rounded[thread] = rope_round(value * weight_norm);
+    barrier();
+  }
+}
+
+void main() {
+  uint thread = gl_LocalInvocationID.x;
+  uint head = gl_WorkGroupID.x;
+  uint heads = params.matrix_m;
+  uint k_len = params.matrix_k;
+  if (head >= heads || k_len == 0u) {
+    return;
+  }
+  uint repeats = params.matrix_m / params.matrix_n;
+  uint kv_head = head / repeats;
+  bool has_norm = (params.flags & 1u) != 0u;
+  bool apple = (params.flags & 4u) != 0u;
+  uint rot_half = params.in_strides[0] != 0u ? params.in_strides[0] : 128u;
+  uint rot_dims = rot_half << 1u;
+  float position = uintBitsToFloat(params.shape[0]) *
+      float(offset_data.values[params.dims]);
+
+  // ---- Prologue: Q row (fast_rope_norm.comp row math, forward rope) ----
+  if (has_norm) {
+    rope_norm_row(
+        params.lhs_offset + head * params.reduce_size,
+        params.lhs_size,
+        false,
+        apple);
+  } else {
+    s_rounded[thread] = load_q_raw(
+        params.lhs_offset + head * params.reduce_size + thread);
+    barrier();
+  }
+  if (thread < rot_half) {
+    float inv = exp2(-(float(thread) * OMARCHY_LOG2E * params.beta));
+    float theta = position * inv;
+    float c = rope_round(omarchy_trig_cos(theta));
+    float s = rope_round(omarchy_trig_sin(theta));
+    float xa = s_rounded[thread];
+    float xb = s_rounded[thread + rot_half];
+    // fast_rope_norm.comp per-element rotation: the inner products are
+    // rope_round'd, the sum is left unrounded, and the outer rope_round
+    // replays the standalone's bf16 word pack (s_qrow then applies the
+    // native arm's alpha * widen(bits)).
+    s_qrow[thread] =
+        params.alpha * rope_round(rope_round(xa * c) - rope_round(xb * s));
+    s_qrow[thread + rot_half] =
+        params.alpha * rope_round(rope_round(xa * s) + rope_round(xb * c));
+  }
+  if (thread >= rot_dims) {
+    // Passthrough tail (rope_dims < D): the standalone's fused kernel
+    // stores the normalized-rounded value where the unfused rope passed
+    // the raw input through.
+    s_qrow[thread] = params.alpha * s_rounded[thread];
+  }
+  barrier();
+
+  // ---- Prologue: K row, same row math on the kv head's raw row ----
+  if (has_norm) {
+    rope_norm_row(
+        params.aux_size + kv_head * params.output_size,
+        params.rhs_size,
+        true,
+        apple);
+  } else {
+    s_rounded[thread] = load_k_raw(
+        params.aux_size + kv_head * params.output_size + thread);
+    barrier();
+  }
+  if (thread < rot_half) {
+    float inv = exp2(-(float(thread) * OMARCHY_LOG2E * params.beta));
+    float theta = position * inv;
+    float c = rope_round(omarchy_trig_cos(theta));
+    float s = rope_round(omarchy_trig_sin(theta));
+    float xa = s_rounded[thread];
+    float xb = s_rounded[thread + rot_half];
+    s_krow[thread] = rope_round(rope_round(xa * c) - rope_round(xb * s));
+    s_krow[thread + rot_half] =
+        rope_round(rope_round(xa * s) + rope_round(xb * c));
+  }
+  if (thread >= rot_dims) {
+    s_krow[thread] = s_rounded[thread];
+  }
+  barrier();
+
+  // Leader workgroup stores the rotated key into the cache window slot the
+  // unfused rope dispatch would have written (uvec4 base: count +
+  // kv_head * (shape[3] >> 3); identical bits via the same RNE pack).
+  if ((params.flags & 2u) != 0u && head == kv_head * repeats) {
+    uint k_write_base =
+        (params.count + kv_head * (params.shape[3] >> 3u)) * 8u;
+    key_data.values[k_write_base + thread] = bf16_store(s_krow[thread]);
+  }
+
+  // ---- sdpa_decode_native.comp BF16_IO+SDPA_DIM=256+SDPA_OUTGATE arm,
+  //      verbatim: f32 scores, 256-lane softmax composition, ascending-key
+  //      16-wide output tiles, RNE bf16 outgate epilogue. q comes from the
+  //      prologue (alpha * widened bf16 of the roped row); the last key's
+  //      K elements come from s_krow, bit-identical to the cache slot the
+  //      unfused arm reads. K/V elements are contiguous (strides[3] == 1
+  //      is a dispatch gate), so the element strides fold to +d. ----
+  uint key_end = params.matrix_k;
+  uint last_key = key_end - 1u;
+  uint kv_base = params.rhs_offset + kv_head * params.shape[1];
+
+  // Scores over every key: ascending-d accumulation, matmul.comp order.
+  for (uint key = thread; key < key_end; key += 256u) {
+    uint k_base = kv_base + key * params.shape[2];
+    float accumulator = 0.0;
+    for (uint d = 0u; d < 256u; d += 16u) {
+      float kv[16];
+      for (uint i = 0u; i < 16u; ++i) {
+        kv[i] = key == last_key
+            ? s_krow[d + i]
+            : bf16_load(key_data.values[k_base + d + i]);
+      }
+      for (uint i = 0u; i < 16u; ++i) {
+        accumulator = fma(s_qrow[d + i], kv[i], accumulator);
+      }
+    }
+    s_stream[key] = 1.0 * accumulator;
+  }
+  barrier();
+
+  // Row max: strided scan then the 256-lane binary tree.
+  {
+    float local_max = uintBitsToFloat(0xff800000u);
+    for (uint index = thread; index < key_end; index += 256u) {
+      float next = s_stream[index];
+      if (isnan(next) || next > local_max) {
+        local_max = next;
+      }
+    }
+    s_tree[thread] = local_max;
+  }
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      s_tree[thread] = max(s_tree[thread], s_tree[thread + stride]);
+    }
+    barrier();
+  }
+  float row_max = s_tree[0];
+  barrier();
+
+  // Denominator: strided sequential exp-sum per lane, then the tree.
+  {
+    float local_sum = 0.0;
+    for (uint index = thread; index < key_end; index += 256u) {
+      local_sum += exp(s_stream[index] - row_max);
+    }
+    s_tree[thread] = local_sum;
+  }
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      s_tree[thread] += s_tree[thread + stride];
+    }
+    barrier();
+  }
+  float normalizer = 1.0 / s_tree[0];
+  barrier();
+
+  // Probs in place: exp recomputed from the stored f32 scores.
+  for (uint index = thread; index < key_end; index += 256u) {
+    s_stream[index] = exp(s_stream[index] - row_max) * normalizer;
+  }
+  barrier();
+
+  // Output dim d: ascending-key accumulation over 16-wide tiles with
+  // exact-zero tail padding, drained by 1.0f, stored RNE bf16.
+  {
+    uint d = thread;
+    float accumulator = 0.0;
+    uint key = 0u;
+    uint v_base =
+        params.aux_offset + kv_head * params.in_strides[1] + d;
+    for (; key + 16u <= key_end; key += 16u) {
+      float vv[16];
+      for (uint index = 0u; index < 16u; ++index) {
+        vv[index] = bf16_load(
+            value_data.values[
+                v_base + (key + index) * params.in_strides[2]]);
+      }
+      for (uint index = 0u; index < 16u; ++index) {
+        accumulator = fma(s_stream[key + index], vv[index], accumulator);
+      }
+    }
+    for (uint index = 0u; index < 16u; ++index) {
+      float prob = key < key_end ? s_stream[key] : 0.0;
+      float value16 = key < key_end ? bf16_load(
+          value_data.values[
+              params.aux_offset + kv_head * params.in_strides[1] +
+              key * params.in_strides[2] + d]) : 0.0;
+      accumulator = fma(prob, value16, accumulator);
+      ++key;
+    }
+    uint out_head = params.out_strides[0] != 0u ? params.out_strides[0] : 256u;
+    output_data.values[params.output_offset + head * out_head + d] =
+        apply_outgate(
+            1.0 * accumulator,
+            params.out_strides[1] + head * params.out_strides[2] + d);
+  }
+  return;
+}

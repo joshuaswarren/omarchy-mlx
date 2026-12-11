@@ -1788,6 +1788,19 @@ inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
       device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// Composition-exact fused rope+SDPA HD=256 outgate kernel
+// (SdpaDecodeNativeRopeOutgateBF16Hd256): selects the
+// fast_rope_norm.comp + sdpa_decode_native.comp arithmetic-matched fused
+// variant over the online-softmax one. Default on strictly where the
+// bit-exact fused triple is measured; MLX_OMARCHY_SDPA_NATIVE_ROPE=0/1
+// overrides. Pure.
+inline bool sdpa_native_rope_hd256_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_NATIVE_ROPE")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 // G14C-gated fused GatherDequantBF16 + FastRmsNormAppleBF16 prologue (1 WG,
 // 256 threads; eliminates 1 serial CDM barrier + 1-WG gather on token 0).
 // Bit-identical to the composed sequence. Default on strictly for G14C;
@@ -2784,18 +2797,23 @@ inline uint32_t sdpa_online_rope_max_keys(
     return 0u;
   }
   // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
-  // aarch64): HD=256 with fused outgate epilogue (cap 319 keys), and
-  // HD=128 without outgate (cap 1792 keys). Same-process
-  // paired GPU trace on Qwen3.8-9B-4bit decode (ctx~110, patched
-  // mlx-lm): SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast replaces
-  // SdpaDecodeNativeBF16Hd256 + FastRopeNormAppleBF16 +
-  // QmmVecQ4OutgateResNormBF16R2S8W2 + most strided CopyGeneralU128 —
-  // affected-family GPU 85.9 -> 73.6 ms per 96-tok gen (-14%, 3/3
-  // clean pairs), e2e same-process ABBA +9.0% tok/s (6/6), greedy
-  // digest identical. Capped at the measured regime: split-K needs a
-  // native 32-lane subgroup (unreachable on wave64), so k_len >= 320
-  // falls to the one-pass native arm, which keeps the outgate
-  // epilogue via SdpaDecode*Outgate (primitives.cpp).
+  // aarch64): HD=256 with fused outgate epilogue (cap 2048 keys),
+  // and HD=128 without outgate (cap 1792 keys). The HD=256 arm
+  // dispatches SdpaDecodeNativeRopeOutgateBF16Hd256
+  // (sdpa_native_rope_hd256_part) — the composition-exact fused
+  // rope+norm+KV-write+SDPA kernel, verified bit-identical to the
+  // unfused FastRopeNormAppleBF16 x2 + SdpaDecodeNativeOutgateBF16Hd256
+  // triple (zero differing logits over 40 decode steps, greedy
+  // toksha identical at ctx 512/1024/1792, Qwen3.8-2B-4bit). Matched
+  // ABBA vs env-forced unfused: ~103 -> ~111 tok/s at ctx 512, ~99
+  // -> ~107 at ctx 1792 (+8%). The earlier online-softmax arm it
+  // supersedes stayed non-bit-exact past k_len ~540 (~1-2 bf16-ULP
+  // reduction deltas flipping near-tie argmax) and was capped at
+  // 319 keys. Bit-exactness note: the kernel spells the rope
+  // exp2(-(i*log2e*beta)) literally because radv reassociates the
+  // standalone's non-precise exp(-i*beta) to that exact form — a
+  // semantically identical exp() spelling rounds differently
+  // (measured +3 f32-ULP on inv_freq).
   // HD=128 (measured 2026-12-10, Qwen3-4B-4bit decode on the same part):
   // SdpaDecodeOnlineRopeSg32BF16Hd128 replaces SdpaDecodeNativeBF16Hd128
   // + FastRopeNormAppleBF16W128. Greedy toksha identical at ctx 512,
@@ -2807,7 +2825,7 @@ inline uint32_t sdpa_online_rope_max_keys(
   // remaining QmmVecQ4 kernels also profile ~20% lower with the rope
   // dispatches gone. The outgate HD=128 shape stays unmeasured.
   if (device_name.find("RADV GFX1201") != std::string::npos) {
-    if (head_dim == 256 && has_outgate) return 319u;
+    if (head_dim == 256 && has_outgate) return 2048u;
     if (head_dim == 128 && !has_outgate) return 1792u;
     return 0u;
   }

@@ -1410,6 +1410,7 @@
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd256_fast.h"
 #include "sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast.h"
+#include "sdpa_decode_native_rope_outgate_bf16_hd256.h"
 #include "gather_dequant_norm_bf16.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2048.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096.h"
@@ -1917,6 +1918,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::BonsaiQ1QmvSubgroupF16:
     case ComputeKernel::BonsaiQ1QmvSubgroupBF16:
     case ComputeKernel::FastRopeNormAppleBF16:
+    case ComputeKernel::SdpaDecodeNativeRopeOutgateBF16Hd256:
     case ComputeKernel::FastRopeNormPairAppleBF16:
     case ComputeKernel::FastRopeNormPairSg128BF16:
     case ComputeKernel::FastRopeNormSg128BF16:
@@ -5757,6 +5759,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast,
           sdpa_decode_online_rope_outgate_sg32_bf16_hd256_fast_size};
+    case ComputeKernel::SdpaDecodeNativeRopeOutgateBF16Hd256:
+      return {
+          sdpa_decode_native_rope_outgate_bf16_hd256,
+          sdpa_decode_native_rope_outgate_bf16_hd256_size};
     case ComputeKernel::GatherDequantNormBF16:
       return {
           gather_dequant_norm_bf16,
