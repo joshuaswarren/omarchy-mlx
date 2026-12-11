@@ -14,6 +14,10 @@
 // RECOMPUTE (subgroup size 32, grid = (1, N, 1), D <= 3072): no partials
 // exist (a conv-res fold wrote only the unscaled row), so one workgroup per
 // row forms them from the row as the split pass does, then scales the row.
+// The host binds the row to both bindings. The loads go through binding 0:
+// glslang carries precise from the partial sums back to the buffer they
+// load from and on to every store into it, so loads through binding 1 would
+// make the scale exact (no fma, a refined reciprocal) and change its bits.
 
 #version 460
 #ifdef RECOMPUTE
@@ -77,14 +81,13 @@ void main() {
   // whole row before it scales any of it.
   uint tid = gl_LocalInvocationID.x;
   uint CH = params.matrix_k;
-  uint d4_base = (params.rhs_offset >> 2u) + t * D4;
+  uint d_base = params.rhs_offset + t * D;
   uint sq_lane = tid & 31u;
   uint sq_sg = tid >> 5u;
   float sq_r[12];
   [[unroll]] for (uint i = 0u; i < 12u; ++i) {
     uint c = (sq_sg + i * 8u) * 32u + sq_lane;
-    vec4 v = data_buf.values[d4_base + (min(c, D - 1u) >> 2u)];
-    sq_r[i] = v[c & 3u];
+    sq_r[i] = part_data.values[d_base + min(c, D - 1u)];
   }
   [[unroll]] for (uint i = 0u; i < 12u; ++i) {
     uint g = sq_sg + i * 8u;
@@ -107,6 +110,7 @@ void main() {
     total += part;
   }
   float inv_rms = inversesqrt(total / float(D) + params.alpha);
+  uint d4_base = (params.rhs_offset >> 2u) + t * D4;
   for (uint d4 = tid; d4 < D4; d4 += 256u) {
     data_buf.values[d4_base + d4] *= inv_rms;
   }
