@@ -853,6 +853,8 @@ inline size_t resolve_gpu_cores(
 // recur32 leg above every default leg, identical 32-token decode digest;
 // Qwen3.5-9B digest-equal; receipts/2026-12-11-g13c-gdn-recur32/).
 // G13D is not admitted: unmeasured there.
+// G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
+// arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,
