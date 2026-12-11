@@ -18729,6 +18729,11 @@ bool dispatch_quantized_gemv_group(
             binding(*members[0].epilogue),
             binding(res_norm->out)};
         auto rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2Vec;
+        // G18G stays on the plain mirror kernel: the fast variants
+        // (R2S19W2Up/S10/REG_V4) reduce the norm over a different thread
+        // geometry than G18G's standalone FastRmsNormAppleBF16 (256x10) and
+        // are not bit-exact against the composed fallback (1-ulp logits on
+        // boundary elements). The R2S8W2Vec epilogue mirrors it exactly.
         if (params.matrix_k % 512u == 0u &&
             params.lhs_size != 1u && (params.rhs_offset & 7u) == 0u &&
             (members[0].node.offset() & 3u) == 0u &&
@@ -18736,6 +18741,8 @@ bool dispatch_quantized_gemv_group(
             (members[0].epilogue->offset() & 15u) == 0u &&
             (res_norm->weight.offset() & 15u) == 0u &&
             (res_norm->out.offset() & 15u) == 0u &&
+            encoder.device().capabilities().device_name.find("G18G") ==
+                std::string::npos &&
             (omarchy::qmm_fast_only_default_part(
                  encoder.device().capabilities().device_name) ||
              (encoder.device().capabilities().device_name.find("G14C") !=

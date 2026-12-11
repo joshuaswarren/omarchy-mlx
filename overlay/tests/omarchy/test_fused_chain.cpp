@@ -2562,6 +2562,12 @@ TEST_CASE("qmm residual norm default: shape, device capabilities and overrides")
   apple.device_name = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
   CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
+  // G18G (Apple M6): 2560 fold is bit-exact via the R2S8W2Vec mirror
+  // epilogue (256x10 tree matches FastRmsNormAppleBF16; fast variants do
+  // not). 1024 stays a measured G13C-only width on G18G too.
+  apple.device_name = "Apple M6 (G18G B1)";
+  CHECK(omarchy::qmm_residual_norm_enabled(apple, 2560, false));
+  CHECK_FALSE(omarchy::qmm_residual_norm_enabled(apple, 1024, false));
   // 2304 (Inkling-2-Mini hidden) is a measured G17C-only width
   // (w7C verification set); every other part keeps the standalone norm.
   apple.device_name = "Apple M5 Max (G17C B1)";

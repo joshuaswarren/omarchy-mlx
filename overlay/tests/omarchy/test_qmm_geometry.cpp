@@ -680,7 +680,9 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
-        !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M6 (G18G B1)") ||
+        // G18G keeps the R2S8W2Vec mirror: the S10 epilogue's 320x8 tree is
+        // not bit-exact vs G18G's 256x10 FastRmsNormAppleBF16 standalone.
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part part check\n";
       ++failures;
