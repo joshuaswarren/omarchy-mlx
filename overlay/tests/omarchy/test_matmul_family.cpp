@@ -7590,6 +7590,28 @@ TEST_CASE("gather_qmm fp subgroup decode gates G18G on the fixed driver") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB_FP");
 }
 
+TEST_CASE("qmm multi R2S32W2UpfrontFast stays blocked on G18G under every arm") {
+  // QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast is falsified (deterministic
+  // garbage on Qwen3.8-2B hybrid-GDN decode groups on Honeykrisp, so the
+  // defect is in the S32 build, not a driver). On G18G under the env arm it
+  // also miscomputes ordinary decode: Qwen3-4B step-1 logits diverge up to
+  // 35.3 absolute from the R2S16 route, which is bit-identical to default.
+  // The gate refuses G18G outright so no env or future admission path can
+  // arm the kernel there.
+  EnvGuard guard("MLX_OMARCHY_MULTI_R2S32");
+  unsetenv("MLX_OMARCHY_MULTI_R2S32");
+  CHECK_FALSE(omarchy::qmm_multi_r2s32_default_part("Apple M6 (G18G B1)"));
+  CHECK_FALSE(omarchy::qmm_multi_r2s32_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::qmm_multi_r2s32_default_part(""));
+  setenv("MLX_OMARCHY_MULTI_R2S32", "1", 1);
+  CHECK_FALSE(omarchy::qmm_multi_r2s32_default_part("Apple M6 (G18G B1)"));
+  CHECK(omarchy::qmm_multi_r2s32_default_part("AMD RADV GFX1201"));
+  CHECK(omarchy::qmm_multi_r2s32_default_part(""));
+  setenv("MLX_OMARCHY_MULTI_R2S32", "0", 1);
+  CHECK_FALSE(omarchy::qmm_multi_r2s32_default_part("AMD RADV GFX1201"));
+  unsetenv("MLX_OMARCHY_MULTI_R2S32");
+}
+
 TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driver") {
   // mesa#737's uniform-load defect is dead on the Borealis
   // 6f9c4c547a driver: the subgroup route matches the scalar kernel on

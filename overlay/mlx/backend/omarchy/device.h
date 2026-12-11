@@ -1477,12 +1477,18 @@ inline bool qmm_swiglu_r2s32_default_part(
 // R2S16W2UpfrontFast fallback verifies clean on the same groups.
 // Reachable via MLX_OMARCHY_MULTI_R2S32=1 while the shader is under
 // bisect; the 2026-12-10-w7y receipt validated a group shape that does
-// not reproduce the defect. Pure.
+// not reproduce the defect. G18G (Apple M6) is additionally fail-closed:
+// on G18G under the env arm the kernel miscomputes in ordinary decode
+// (Qwen3-4B step-1 logits diverge up to 35.3 absolute from the R2S16
+// route, which is bit-identical to default), so no env or future
+// admission path may arm it there. Pure.
 inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
+  if (device_name.find("G18G") != std::string::npos) {
+    return false;
+  }
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  (void)device_name;
   return false;
 }
 
