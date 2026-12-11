@@ -284,6 +284,51 @@ int main() {
         "multi-heap-large-request-falls-to-bar-mapped");
   }
 
+  // Discrete-eGPU working-set guard: a live footprint that would overflow
+  // the device-local heap must be refused on a discrete card, allowed on
+  // other device types, and allowed on the same card when the host-spill
+  // opt-out is set or no device-local heap exists.
+  {
+    using mlx::core::omarchy::discrete_live_bytes;
+    using mlx::core::omarchy::discrete_working_set_blocks;
+    constexpr size_t kVram = 8 * kGiB;
+    // The guard's live bytes are the device-local share only: weights plus
+    // device-local active and quarantined bytes plus the request. Host-
+    // routed bytes never enter the sum.
+    expect(discrete_live_bytes(4 * kGiB, 3 * kGiB, 512 * kMiB,
+                               2 * kGiB) == 9 * kGiB + 512 * kMiB,
+           "live-bytes-sum-weights-active-quarantine-request");
+    expect(discrete_live_bytes(0, 0, 0, 2 * kGiB) == 2 * kGiB,
+           "live-bytes-empty-allocator-is-just-the-request");
+    expect(discrete_live_bytes(SIZE_MAX - 8, SIZE_MAX - 8, 0, 0) == SIZE_MAX,
+           "live-bytes-overflow-saturates");
+    expect(discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+               kVram,
+               discrete_live_bytes(4 * kGiB, 3 * kGiB, 512 * kMiB, 2 * kGiB),
+               false),
+           "guard-composes-with-live-bytes");
+    expect(discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, kVram, 9 * kGiB, false),
+           "discrete-egpu-refuses-oversubscription");
+    expect(!discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, kVram, 7 * kGiB, false),
+           "discrete-egpu-takes-a-fitting-working-set");
+    expect(!discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, kVram, 9 * kGiB, true),
+           "discrete-egpu-spill-opt-out-lets-it-through");
+    expect(!discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0, 9 * kGiB, false),
+           "no-local-heap-nothing-to-guard");
+    expect(!discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, kVram, 9 * kGiB,
+               false),
+           "integrated-gpu-not-guarded");
+    expect(!discrete_working_set_blocks(
+               VK_PHYSICAL_DEVICE_TYPE_CPU, kVram, 9 * kGiB, false),
+           "cpu-device-not-guarded");
+  }
+
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;
