@@ -1407,13 +1407,18 @@ inline bool qmm_g13c_multi_3m_r4s8_default_part(
 // GDN [8192,4096,32,32]: 415 WGs = 13 waves x 30 cols = 390 vs 386 WGs = 13
 // waves x 32 cols = 416, eliminating the 2-WG / 30-idle-core tail wave).
 // 0-ULP bit-identical. Default on G13C; MLX_OMARCHY_MULTI_4M_R2S15=0/1 overrides.
+// RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on aarch64):
+// Qwen3.8-9B-4bit decode, 8 interleaved same-binary pairs (env =1 vs =0),
+// 128-token generations: 70.43 vs 67.62 tok/s (+4.2%, 8/8 pairs), all 16
+// legs the identical greedy sha (receipts/2026-12-11-radv-gfx1201-multi4m-r2s15).
 // Pure.
 inline bool qmm_g13c_multi_4m_r2s15_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_4M_R2S15")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // G13C-gated 512-thread (32 cols/WG) dedicated SwiGLU decode kernel
