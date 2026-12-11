@@ -1744,6 +1744,37 @@ bool rope_offset_shared(const array& a, const array& b) {
       !a.has_primitive() && b.status() == array::Status::available &&
       !b.has_primitive() && a.item<int>() == b.item<int>();
 }
+
+// A binary op wraps a scalar operand in a Broadcast node on the tape, so
+// the softcap's two caps reach the recognizer through one Broadcast each.
+// Descend single-input Broadcasts to the scalar leaf they wrap.
+const array& scalar_leaf(const array& a) {
+  const array* n = &a;
+  while (is_op(n, typeid(Broadcast)) && n->inputs().size() == 1) {
+    n = &n->inputs()[0];
+  }
+  return *n;
+}
+
+// Two float scalars carry the same value: the same array, or two
+// host-constant float32 scalars with an equal value (the mlx-lm softcap
+// is a Python float, so `logits / c` and `* c` materialize their own
+// scalar array). Host-constant has the rope_offset_shared meaning.
+bool host_f32_scalar_equal(const array& a, const array& b) {
+  if (a.id() == b.id()) {
+    return true;
+  }
+  const array& sa = scalar_leaf(a);
+  const array& sb = scalar_leaf(b);
+  if (sa.id() == sb.id()) {
+    return true;
+  }
+  return sa.size() == 1 && sb.size() == 1 && sa.dtype() == float32 &&
+      sb.dtype() == float32 && sa.status() == array::Status::available &&
+      !sa.has_primitive() && sb.status() == array::Status::available &&
+      !sb.has_primitive() && sa.item<float>() == sb.item<float>();
+}
+
 // Joins the captured rope neighbor names for the plan trace line.
 std::string joined_rope_neighbors(
     const std::vector<std::string>& names) {
@@ -2446,6 +2477,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GDN_EAGER_CONV_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_EAGER_SIGMUL"));
   mix_env(omarchy::env_str("MLX_OMARCHY_INKLING_OPROJ_CONVRES"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_SOFTCAP_CHAIN"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -6492,6 +6524,73 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     claimed.put_if_absent(sigmoid->id(), 1);
     claimed.put_if_absent(inner->id(), 1);
     claimed.put_if_absent(tail.id(), 1);
+  }
+  // Final-logit softcap: tail = Multiply(Tanh(Divide(x, c)), c). Three
+  // elementwise dispatches on the vocab row fold to one chain program;
+  // the interpreter runs the same `lhs / rhs`, `tanh(lhs)` and
+  // `lhs * rhs` expressions the unfused kernels do, so the fold is
+  // bit-identical. float32 only: unfused bf16 dispatches round per
+  // dispatch while the chain computes in registers, which would change
+  // the bits. The two caps are scalar leaves, so a single logits row
+  // plus both scalars fits kMaxChainLeaves.
+  {
+    const char* softcap_env = omarchy::env_str("MLX_OMARCHY_SOFTCAP_CHAIN");
+    const bool softcap_enabled =
+        (softcap_env == nullptr || softcap_env[0] == '\0' ||
+         std::strcmp(softcap_env, "0") != 0);
+    if (softcap_enabled) {
+      for (const auto& tail : tape) {
+        if (!is_op(&tail, typeid(Multiply)) || tail.inputs().size() != 2 ||
+            claimed.count(tail.id()) || tail.dtype() != float32) {
+          continue;
+        }
+        const array* left = lookup(tail.inputs()[0]);
+        const array* right = lookup(tail.inputs()[1]);
+        const array* tanh_node = is_op(left, typeid(Tanh)) ? left :
+            (is_op(right, typeid(Tanh)) ? right : nullptr);
+        if (!tanh_node || tanh_node->inputs().size() != 1 ||
+            uses[tanh_node->id()] != 1 || claimed.count(tanh_node->id()) ||
+            tanh_node->dtype() != float32 ||
+            tanh_node->primitive().stream() != tail.primitive().stream()) {
+          continue;
+        }
+        const array& cap_out =
+            tanh_node == left ? tail.inputs()[1] : tail.inputs()[0];
+        const array* div_node = lookup(tanh_node->inputs()[0]);
+        if (!is_op(div_node, typeid(Divide)) || div_node->inputs().size() != 2 ||
+            uses[div_node->id()] != 1 || claimed.count(div_node->id()) ||
+            div_node->dtype() != float32 ||
+            div_node->primitive().stream() != tail.primitive().stream()) {
+          continue;
+        }
+        // x / c: the dividend is any leaf; the divisor is a scalar that
+        // holds the same value as the multiply's other operand — the
+        // one softcap constant, reached as one array or two.
+        const array& cap_in = div_node->inputs()[1];
+        const array& logits = div_node->inputs()[0];
+        if (cap_in.id() == logits.id() ||
+            !host_f32_scalar_equal(cap_in, cap_out)) {
+          continue;
+        }
+        const auto group = tail.id();
+        // lazy_interior: the single-use checks above make both interior
+        // members tape-private, so the dispatch keeps their values in
+        // registers and leaves every binding slot for leaves (a chain
+        // with materialized intermediates may only carry two leaves —
+        // this motif needs three).
+        state->roles.emplace(
+            div_node->id(),
+            EagerRole{group, EagerStep::sigmoid, /*lazy_interior=*/true});
+        state->roles.emplace(
+            tanh_node->id(),
+            EagerRole{group, EagerStep::gate_mul, /*lazy_interior=*/true});
+        state->roles.emplace(
+            tail.id(), EagerRole{group, EagerStep::output_mul});
+        claimed.put_if_absent(div_node->id(), 1);
+        claimed.put_if_absent(tanh_node->id(), 1);
+        claimed.put_if_absent(tail.id(), 1);
+      }
+    }
   }
   // Out-gate prologue plans: tail = Multiply(Sigmoid(gate), out) whose
   // sigmoid the tail alone reads and whose own single consumer is a

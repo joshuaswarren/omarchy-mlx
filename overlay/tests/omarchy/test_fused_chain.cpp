@@ -7738,3 +7738,81 @@ TEST_CASE("eager o_proj conv-norm fold replays or declines off its contract") {
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
 }
+
+TEST_CASE("eager f32 softcap chain folds Divide-Tanh-Multiply to one dispatch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array logits = random::normal(Shape{1, 512}, float32);
+  // The model writes `tanh(logits / c) * c` with a Python float, so each
+  // side materializes its own scalar array holding the same value.
+  array cap_in(15.0f);
+  array cap_out(15.0f);
+  logits.eval();
+  cap_in.eval();
+  cap_out.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_SOFTCAP_CHAIN", "0", 1);
+  array baseline = multiply(tanh(divide(logits, cap_in, stream), stream),
+                            cap_out, stream);
+  baseline.eval();
+  sync_stream(stream);
+
+  unsetenv("MLX_OMARCHY_SOFTCAP_CHAIN");
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = multiply(tanh(divide(logits, cap_in, stream), stream),
+                             cap_out, stream);
+  candidate.eval();
+  sync_stream(stream);
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+  expect_bit_exact(baseline, candidate, stream);
+
+  // One shared cap array (tanh(logits / c) * c with c reused) folds too.
+  before = counters().vk_compute_dispatches.load();
+  array shared = multiply(tanh(divide(logits, cap_in, stream), stream),
+                          cap_in, stream);
+  shared.eval();
+  sync_stream(stream);
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+  expect_bit_exact(baseline, shared, stream);
+}
+
+TEST_CASE("eager f32 softcap chain declines on unequal caps") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array logits = random::normal(Shape{1, 512}, float32);
+  array cap_in(15.0f);
+  array cap_out(30.0f);
+  logits.eval();
+  cap_in.eval();
+  cap_out.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_SOFTCAP_CHAIN", "0", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array baseline = multiply(tanh(divide(logits, cap_in, stream), stream),
+                            cap_out, stream);
+  baseline.eval();
+  sync_stream(stream);
+  const uint64_t unfolded =
+      counters().vk_compute_dispatches.load() - before;
+
+  unsetenv("MLX_OMARCHY_SOFTCAP_CHAIN");
+  before = counters().vk_compute_dispatches.load();
+  array candidate = multiply(tanh(divide(logits, cap_in, stream), stream),
+                             cap_out, stream);
+  candidate.eval();
+  sync_stream(stream);
+  // Unequal caps are not the softcap motif: the fold declines and the
+  // three ops take their own dispatches.
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, unfolded);
+  expect_bit_exact(baseline, candidate, stream);
+}
