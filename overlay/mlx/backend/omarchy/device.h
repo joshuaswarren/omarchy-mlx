@@ -2035,20 +2035,23 @@ inline bool gather_qmm_sub_default_part(
 // unlisted or sha-less build keeps the scalar fp kernels (fails closed
 // to correct output, slower). Same ten-hex prefix protocol as the
 // affine route above.
-// Verified on G18G: git-3f330c9770 (mesa 26.3.0-devel union+,
-// 2026-12-11) — the three gather_qmm fp parity cases run on the M6's
-// real system driver (VK_ICD override; caps.driver_sha=3f330c9770):
-// "gather_qmm mxfp4 decode", "gather_qmm nvfp4 and mxfp8 decode" and
-// "gather_qmm fp_word direct: Inkling-2-Mini shapes" all pass
-// (omarchy_matmul_family_tests, 1790 assertions with the route engaged:
-// subgroup kernel == scalar kernel == f64 host reference). An nvfp4
-// microbench on the M6 (E=32, K=1024, N=256, g16, bf16) also shows
-// the sub route bit-identical to scalar (the #655 ~2^-125 signature
-// absent) and 2.94x faster — it ran on the packaged driver
-// 6f9c4c547a; the doctest battery above is the 3f330c9770 evidence.
+// Verified on G18G, both Borealis builds on the M6 (2026-12-11):
+// - git-3f330c9770 (mesa 26.3.0-devel union+, system ICD via
+//   VK_ICD override): the three gather_qmm fp parity cases pass —
+//   "gather_qmm mxfp4 decode", "gather_qmm nvfp4 and mxfp8 decode",
+//   "gather_qmm fp_word direct: Inkling-2-Mini shapes"
+//   (omarchy_matmul_family_tests, 1790 assertions with the route
+//   engaged: subgroup kernel == scalar kernel == f64 host reference).
+// - git-6f9c4c547a (packaged honeykrisp ICD, the m6 default): the same
+//   battery passes on the packaged driver (1799 assertions, sub route
+//   engaged, sub vs scalar parity in all fp grids). An nvfp4
+//   microbench on the same driver (E=32, K=1024, N=256, g16, bf16)
+//   shows the sub route bit-identical to scalar (the #655 ~2^-125
+//   signature absent) and 2.94x faster.
 // Receipt: receipts/2026-12-11-g18g-subqmm-union.md.
 inline bool gather_qmm_sub_fp_driver_fixed(const std::string& driver_sha) {
-  return driver_sha.rfind("3f330c9770", 0) == 0;
+  return driver_sha.rfind("6f9c4c547a", 0) == 0 ||
+      driver_sha.rfind("3f330c9770", 0) == 0;
 }
 // MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in for bisection; =0 forces off.
 // MLX_OMARCHY_GATHER_QMM_SUB=1/0 stays the umbrella override. Pure.

@@ -7557,11 +7557,13 @@ std::vector<float> alpha1_pattern(size_t count, uint32_t seed) {
 TEST_CASE("gather_qmm fp subgroup decode defaults off on G18G") {
   // omarchy-mlx#655: gather_qmm_sub.comp -DFP_MODE reads the e8m0 scale
   // byte wrong on G18G (outputs ~2^-125 low); the scalar kernel is right.
-  // The fp route admits verified builds by sha (git-3f330c9770: nvfp4
-  // gather bit-identical to scalar on the M6, 2.94x faster).
+  // The fp route admits verified builds by sha (git-3f330c9770 and
+  // packaged git-6f9c4c547a: the fp parity battery passes on both —
+  // sub route engaged, subgroup kernel == scalar kernel on the M6).
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
   CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "3f330c9770"));
+  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "6f9c4c547a"));
   CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", ""));
   CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "439dc032d7"));
   CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M1 (G13G B1)", ""));

@@ -98,9 +98,25 @@ N=256, g16, bf16, 8 index rows; env arms toggled in-process per call,
 
 Note: the microbench ran under the packaged ICD, so its loaded-driver
 sha was `6f9c4c547a`; the doctest battery above is the evidence for the
-`3f330c9770` fp admission (the microbench's parity result held on the
-packaged build too). `3f330c9770` joins
-`gather_qmm_sub_fp_driver_fixed` on the doctest evidence. A full
+`3f330c9770` fp admission.
+
+## fp-mode battery on the packaged driver 6f9c4c547a
+
+Same doctest binary rebuilt with `6f9c4c547a` admitted in
+`gather_qmm_sub_fp_driver_fixed` (post-merge state), run with no
+`VK_ICD_FILENAMES` override — `icd_source=packaged`,
+`caps.driver_sha=6f9c4c547a`. Seven gather cases, 1799 assertions,
+0 failures: the three fp parity cases above plus
+"fp subgroup decode defaults off on G18G", with the subgroup-vs-scalar
+parity lines printing in every fp grid (20 parity rows — the sub route
+genuinely dispatched). Log: m6
+`~/scratch/w95-doctest/doctest-6f9c4c547a.log` (ticket
+`w95-t11-packaged-fp`).
+
+`6f9c4c547a` and `3f330c9770` both join
+`gather_qmm_sub_fp_driver_fixed` on the doctest evidence — the
+packaged sha matters because it is the ICD libmlx loads by default on
+this box. A full
 Inkling-2-Mini end-to-end ABBA is pending a boot whose G18G heap fits
 the model (the dual-GPU union+ boot exposes 15.36GiB to Borealis vs
 the ~15.5GiB the bench needs); the named parity cases stand in for it.
