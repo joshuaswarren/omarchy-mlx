@@ -1999,8 +1999,14 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
 // an unlisted or sha-less build keeps the scalar kernel (fails closed to
 // correct output, slower). driverInfo truncates the commit id to ten hex
 // chars (git-6f9c4c547a), so the match is a prefix on the reported sha.
+//
+// git-3f330c9770 (mesa 26.3.0-devel union+, 2026-12-11): re-verified
+// end-to-end on the M6, Qwen1.5-MoE-A2.7B 4-bit decode — ABBA 3 pairs,
+// greedy ids identical to the scalar route (tokhash 2723557e9d754b9c),
+// tg 1.40 -> 15.72 tok/s (+1019.9% median).
 inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
-  return driver_sha.rfind("6f9c4c547a", 0) == 0;
+  return driver_sha.rfind("6f9c4c547a", 0) == 0 ||
+      driver_sha.rfind("3f330c9770", 0) == 0;
 }
 // MLX_OMARCHY_GATHER_QMM_SUB=1 forces the route on for bisection;
 // =0 forces it off everywhere, as before. Pure.
@@ -2018,17 +2024,33 @@ inline bool gather_qmm_sub_default_part(
 // mxfp4/nvfp4/mxfp8 fp-mode subgroup gather decode (gather_qmm_sub.comp
 // -DFP_MODE): the fp route is the layout mesa#737 measured wrong
 // (omarchy-mlx#655: every output ~2^-125 low). The affine evidence does
-// not cover the fp window/scale read, so G18G keeps the scalar fp
-// kernels until an fp-layout measurement lands;
-// MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in. Pure.
-inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
+// not cover the fp window/scale read, so each Borealis build re-verifies
+// the fp route end to end before its sha joins the fixed set — an
+// unlisted or sha-less build keeps the scalar fp kernels (fails closed
+// to correct output, slower). Same ten-hex prefix protocol as the
+// affine route above.
+// Verified on G18G: (none yet — the set starts empty; see the
+// affine table for builds whose uniform-load defect is dead, which is
+// the defect class the fp measurement must confirm dead per build).
+inline bool gather_qmm_sub_fp_driver_fixed(const std::string& driver_sha) {
+  (void)driver_sha;
+  return false;
+}
+// MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in for bisection; =0 forces off.
+// MLX_OMARCHY_GATHER_QMM_SUB=1/0 stays the umbrella override. Pure.
+inline bool gather_qmm_sub_fp_default_part(
+    const std::string& device_name,
+    const std::string& driver_sha) {
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G18G") == std::string::npos;
+  if (device_name.find("G18G") == std::string::npos) {
+    return true;
+  }
+  return gather_qmm_sub_fp_driver_fixed(driver_sha);
 }
 // Direct tiled sorted-expert FP prefill route (gather_qmm_tile_fp.comp):
 // measured +45.8% on Apple M5 Max (G17C, long512 prefill, index_count=6216)

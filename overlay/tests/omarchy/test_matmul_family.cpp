@@ -7559,15 +7559,15 @@ TEST_CASE("gather_qmm fp subgroup decode defaults off on G18G") {
   // byte wrong on G18G (outputs ~2^-125 low); the scalar kernel is right.
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-  CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)"));
-  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M1 (G13G B1)"));
-  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "3f330c9770"));
+  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M1 (G13G B1)", ""));
+  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M4 (G16G B1)", ""));
   setenv("MLX_OMARCHY_GATHER_QMM_SUB", "0", 1);
-  CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M1 (G13G B1)", ""));
   setenv("MLX_OMARCHY_GATHER_QMM_SUB", "1", 1);
-  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)"));
+  CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "3f330c9770"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
-  CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "3f330c9770"));
 }
 
 TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driver") {
@@ -7580,6 +7580,8 @@ TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driv
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a"));
+  // git-3f330c9770 verified the same way (ABBA ids-match, tg 1.40 -> 15.72).
+  CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "3f330c9770"));
   CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", ""));
   CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "439dc032d7"));
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M1 (G13G B1)", ""));
@@ -8637,7 +8639,7 @@ TEST_CASE("gather_qmm mxfp4 decode: the subgroup kernel matches the scalar kerne
     const bool fp_common =
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         caps.storage_buffer_16bit_access &&
-        omarchy::gather_qmm_sub_fp_default_part(caps.device_name);
+        omarchy::gather_qmm_sub_fp_default_part(caps.device_name, caps.driver_sha);
     has_sub = fp_common &&
         (caps.subgroup_size == 32u ||
          caps.subgroup_size_32_admitted_max_wg >= 256u);
@@ -8794,7 +8796,7 @@ TEST_CASE("gather_qmm nvfp4 and mxfp8 decode: the subgroup kernel matches the sc
     const bool fp_common =
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         caps.storage_buffer_16bit_access &&
-        omarchy::gather_qmm_sub_fp_default_part(caps.device_name);
+        omarchy::gather_qmm_sub_fp_default_part(caps.device_name, caps.driver_sha);
     has_sub = fp_common &&
         (caps.subgroup_size == 32u ||
          caps.subgroup_size_32_admitted_max_wg >= 256u);
@@ -9206,7 +9208,7 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
         (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
         (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         caps.storage_buffer_16bit_access &&
-        omarchy::gather_qmm_sub_fp_default_part(caps.device_name) &&
+        omarchy::gather_qmm_sub_fp_default_part(caps.device_name, caps.driver_sha) &&
         omarchy::device(0).compute().binding_limit() >= 7;
   }
   const bool has_fp4_lut = has_direct_word &&

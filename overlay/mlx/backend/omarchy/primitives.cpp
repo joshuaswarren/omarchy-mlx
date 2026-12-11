@@ -5483,7 +5483,7 @@ void dispatch_gather_qmm(
     const auto& fp_caps = encoder.device().capabilities();
     const auto& fp_hw = encoder.device().hardware_capabilities();
     const bool fp_common =
-        omarchy::gather_qmm_sub_fp_default_part(fp_caps.device_name) &&
+        omarchy::gather_qmm_sub_fp_default_part(fp_caps.device_name, fp_caps.driver_sha) &&
         (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         fp_caps.storage_buffer_16bit_access;
     use_sub_fp = fp_common &&
@@ -20798,7 +20798,7 @@ bool dispatch_gather_qmm_fp_swiglu(
   if (direct_env != nullptr && direct_env[0] == '0') {
     return false;
   }
-  if (!gather_qmm_sub_fp_default_part(fp_caps.device_name) ||
+  if (!gather_qmm_sub_fp_default_part(fp_caps.device_name, fp_caps.driver_sha) ||
       encoder.device().compute().binding_limit() < 7 ||
       !fp_caps.storage_buffer_16bit_access ||
       (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
@@ -21234,7 +21234,7 @@ bool dispatch_gather_qmm_fp_combine(
   if (lut_env != nullptr && lut_env[0] == '0') {
     return false;
   }
-  if (!gather_qmm_sub_fp_default_part(fp_caps.device_name) ||
+  if (!gather_qmm_sub_fp_default_part(fp_caps.device_name, fp_caps.driver_sha) ||
       encoder.device().compute().binding_limit() < 8 ||
       !fp_caps.storage_buffer_16bit_access ||
       (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) ==
