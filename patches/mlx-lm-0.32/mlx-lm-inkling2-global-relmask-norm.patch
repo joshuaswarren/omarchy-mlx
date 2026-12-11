@@ -1,0 +1,61 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -440,6 +440,7 @@
+             value_states = value_states.reshape(B, L, self.num_key_value_heads, -1)
+         relative_states = relative_states.reshape(B, L, self.num_heads, -1)
+         tau_scalar = tau if isinstance(tau, float) else 1.0
++        rel_tau = 1.0
+         if normed:
+             # The caller ran inkling_qkvr_conv_norm, which applies these norms.
+             pass
+@@ -452,6 +453,14 @@
+             and self.q_l2_clip.scale.dtype == mx.bfloat16
+             and self.rel_l2_clip.scale.dtype == mx.bfloat16
+         ):
++            # The rel-logits mask normalizes this raw r itself, so it does not
++            # wait for the head norm; a scalar tau rounds as the norm rounds it.
++            if (
++                rel_raw is None
++                and (tau is None or isinstance(tau, float))
++                and os.environ.get("MLX_OMARCHY_INKLING_GLOBAL_RELMASK_NORM", "1") != "0"
++            ):
++                rel_raw, rel_tau = relative_states, tau_scalar
+             want_tqkv = (B == 1 and L > 1)
+             try:
+                 (
+@@ -564,6 +573,7 @@
+             cache,
+             relative_states=relative_states if use_rel_logits_mask else None,
+             rel_raw=rel_raw if use_rel_logits_mask else None,
++            rel_tau=rel_tau,
+         )
+ 
+         if (
+@@ -581,7 +591,7 @@
+ 
+     def _attention(
+         self, query, key, value, position_bias, sinks, cache, relative_states=None,
+-        rel_raw=None,
++        rel_raw=None, rel_tau=1.0,
+     ) -> mx.array:
+         B, _, L, _ = query.shape
+         if isinstance(key, (tuple, list)):
+@@ -693,14 +703,15 @@
+             )
+             rot_idx = int(cache._idx) if is_rot else 0
+             if rel_raw is not None and hasattr(mx.fast, "inkling_rel_logits_mask_norm"):
+-                # rel_raw is r before inkling_qkvr_conv_norm (tau 1.0). The mask
+-                # normalizes it itself, so it does not wait for that norm.
++                # rel_raw is r before the head norm and rel_tau the norm's
++                # scalar tau. The mask normalizes r itself, so it does not
++                # wait for that norm.
+                 mask = mx.fast.inkling_rel_logits_mask_norm(
+                     rel_raw.squeeze(0),
+                     self.rel_l2_clip.scale,
+                     self.rel_logits_proj.proj,
+                     self.rel_l2_clip.threshold,
+-                    1.0,
++                    rel_tau,
+                     int(end) - L,
+                     int(end),
+                     rot_idx,
