@@ -524,6 +524,8 @@ TEST_CASE("coalesced GDN Sg32 default policy, accuracy, dispatch count, and off-
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M1 (G13G B1)", 16, 32));
   CHECK(omarchy::gdn_conv_coalesced_default("Apple M1 Max (G13C C0)", 16, 16));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M1 Max (G13C C0)", 16, 32));
+  CHECK(omarchy::gdn_conv_coalesced_default("Apple M4 Pro (G16S B1)", 16, 16));
+  CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M4 Pro (G16S B1)", 16, 32));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M6 (G18G B1)", 16, 16));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("", 16, 16));
 
