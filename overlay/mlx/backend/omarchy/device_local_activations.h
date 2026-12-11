@@ -199,20 +199,20 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // Qmm decode geometry: 2x8w2 (2 rows/slot x 8 slots = 256 threads/WG,
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
-// G17C (Apple M5 Max) joins as the SUP-lever3 calibration hypothesis: the M5
-// decode census class (GDN hybrid, ~447 dispatches/token on the 13-inch)
-// runs the wide 2x16 route today, and the 2x8w2-vs-wide ABBA in PR
-// (SUP-lever3's plan) either moves the M5 onto the same geometry that
-// reaches parity on the older chips or restores the wide route with the
-// measured numbers.
+// G17C (Apple M5 Max) is NOT here: the part joined as the SUP-lever3
+// calibration hypothesis, and the 2026-12-11 Inkling-2-Mini-4bit decode
+// A/B falsified it — the plain 2x4 geometry beat 2x8w2 87.60 vs 86.43
+// tok/s mean (+1.4%), every 2x4 leg ahead of every 2x8w2 leg, ids
+// bit-exact (receipts/2026-12-11-g17c-qmm-geom-2x4). G17C defaults to
+// 2x4 word/multi in select_default_qmm_geometry_name below while keeping
+// the 2x8w2 fused aux kernels in qmm_geometry().
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G13D") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
       device_name.find("G16S") != std::string_view::npos ||
-      device_name.find("G18G") != std::string_view::npos ||
-      device_name.find("G17C") != std::string_view::npos;
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Default 2x8w2 selection when MLX_OMARCHY_QMM_GEOM is unset. The capability
@@ -264,6 +264,10 @@ inline const char* select_default_qmm_geometry_name(
     VkPhysicalDeviceType physical_type,
     const QmmWideCaps& caps,
     bool vram_activations_enabled) {
+  if (device_name.find("G17C") != std::string_view::npos) {
+    // M5 Max: plain 2x4 word/multi measured fastest (comment above).
+    return "2x4";
+  }
   if (select_qmm_2x8w2(
           device_name, physical_type, caps, vram_activations_enabled)) {
     return "2x8w2";
