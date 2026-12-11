@@ -53,9 +53,17 @@ of every prompt in the run. At the 4.3 us per wave that #2114 measured, 8 waves 
 0.19%. That is below the resolution of this A/B. All 16 processes gave one token digest per prompt
 (`check_digests.py --across`), and the device reopened after each run.
 
+Past the log-scaling floor (`gr-long.sh`, `gr-long3.log`, same venv): `probe_long.py` compares g against o in one
+process on a 12,289-token prompt in 128-token prefill chunks. The 32 chunks that end past n_floor 8192 get a tau
+array, and the 17 decode steps after the prompt get a scalar tau of about 1.04. The logits of all 17 steps are
+bit-equal, the caches are equal and the tokens are equal. In the second decode step, g runs the mask on the raw r
+(`InklingRelLogitsMask2DNormBF16`) 48 times; o runs it 40 times and runs `InklingRelLogitsMask2DBF16` 8 times.
+
 ## Files
 
 - `gr-ab.sh`, `gr-ab.log`, `cg-apply.log`, `gr-waves-g.log`, `gr-waves-o.log`, `gr-flag3.log`, `gr-i-*.log`: the
   first run, with the venv and tree it builds.
 - `gr-ab2.sh`, `gr-ab2.log`, `gr2-i-*.log`: the second decode run in the same venv.
-- `probe_flag3.py`, `wave_count.py`, `decode_steady.py`, `check_digests.py`: the probes the runs call.
+- `gr-long.sh`, `gr-long3.log`: the long-context run.
+- `probe_flag3.py`, `probe_long.py`, `wave_count.py`, `decode_steady.py`, `check_digests.py`: the probes the runs
+  call.
