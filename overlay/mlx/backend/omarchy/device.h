@@ -2797,7 +2797,7 @@ inline uint32_t sdpa_online_rope_max_keys(
     return 0u;
   }
   // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1, RDNA4 eGPU on
-  // aarch64): HD=256 with fused outgate epilogue (cap 2048 keys; 319 when the
+  // aarch64): HD=256 with fused outgate epilogue (cap 7168 keys; 319 when the
   // native kernel is opted out),
   // and HD=128 without outgate (cap 1792 keys). The HD=256 arm
   // dispatches SdpaDecodeNativeRopeOutgateBF16Hd256
@@ -2805,9 +2805,11 @@ inline uint32_t sdpa_online_rope_max_keys(
   // rope+norm+KV-write+SDPA kernel, verified bit-identical to the
   // unfused FastRopeNormAppleBF16 x2 + SdpaDecodeNativeOutgateBF16Hd256
   // triple (zero differing logits over 40 decode steps, greedy
-  // toksha identical at ctx 512/1024/1792, Qwen3.8-2B-4bit). Matched
-  // ABBA vs env-forced unfused: ~103 -> ~111 tok/s at ctx 512, ~99
-  // -> ~107 at ctx 1792 (+8%). The earlier online-softmax arm it
+  // toksha identical at ctx 512/1024/1792/2048/4096/6144 and across a
+  // mid-run fold disengagement at the 7168 bound, Qwen3.8-2B-4bit).
+  // Matched ABBA vs env-forced unfused: ~103 -> ~111 tok/s at ctx 512,
+  // ~99 -> ~107 at ctx 1792 (+8%), ~87 -> ~114 at ctx 2048 (+30%),
+  // ~39 -> ~47 at ctx 4096 and ~33 -> ~39 at ctx 6144 (+20%). The earlier online-softmax arm it
   // supersedes stayed non-bit-exact past k_len ~540 (~1-2 bf16-ULP
   // reduction deltas flipping near-tie argmax) and was capped at
   // 319 keys. Bit-exactness note: the kernel spells the rope
@@ -2827,11 +2829,12 @@ inline uint32_t sdpa_online_rope_max_keys(
   // dispatches gone. The outgate HD=128 shape stays unmeasured.
   if (device_name.find("RADV GFX1201") != std::string::npos) {
     if (head_dim == 256 && has_outgate)
-      // The cap follows the kernel selection: with the native kernel
-      // opted out (MLX_OMARCHY_SDPA_NATIVE_ROPE=0) the fold would fall
-      // back to the non-bit-exact online-softmax arm, so it keeps the
-      // prior 319-key bound.
-      return sdpa_native_rope_hd256_part(device_name) ? 2048u : 319u;
+      // The cap follows the kernel selection and its shared-array
+      // bound (matrix_k = k_len <= 7168). With the native kernel opted
+      // out (MLX_OMARCHY_SDPA_NATIVE_ROPE=0) the fold would fall back
+      // to the non-bit-exact online-softmax arm, so it keeps the prior
+      // 319-key bound.
+      return sdpa_native_rope_hd256_part(device_name) ? 7168u : 319u;
     if (head_dim == 128 && !has_outgate) return 1792u;
     return 0u;
   }
