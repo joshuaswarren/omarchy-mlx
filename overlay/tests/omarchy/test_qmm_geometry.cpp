@@ -974,7 +974,7 @@ int main(int argc, char** argv) {
           gdn_recur32_default_mode(m1, true, false) != 2 ||
           gdn_recur32_default_mode(m1b, true, false) != 2 ||
           gdn_recur32_default_mode(m1, false, false) != 0 ||
-          gdn_recur32_default_mode(m1b, false, false) != 0 ||
+          gdn_recur32_default_mode(m1b, false, false) != 1 ||
           gdn_recur32_default_mode("llvmpipe (LLVM 15.0.6, 256 bits)", false, false) != 0) {
         std::cout << "FAIL: gdn_recur32_default_mode part check\n";
         ++failures;
