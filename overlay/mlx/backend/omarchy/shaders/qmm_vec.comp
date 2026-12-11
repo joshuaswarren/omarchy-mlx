@@ -4596,18 +4596,18 @@ shared uvec4 s_xstage[2][QMM_VEC_BATCH][64];
       uvec4 xs4 = OUTGATE_XWORDS( \
           params.lhs_offset + sx_t * X_ROW_STRIDE + sx_w * 8u); \
       uvec4 xh; \
-      xh.x = packHalf2x16(vec2( \
+      xh.x = omarchy_pack_f16x2_rne( \
           uintBitsToFloat((xs4.x & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.x & 0xFFFF0000u))); \
-      xh.y = packHalf2x16(vec2( \
+          uintBitsToFloat(xs4.x & 0xFFFF0000u)); \
+      xh.y = omarchy_pack_f16x2_rne( \
           uintBitsToFloat((xs4.y & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.y & 0xFFFF0000u))); \
-      xh.z = packHalf2x16(vec2( \
+          uintBitsToFloat(xs4.y & 0xFFFF0000u)); \
+      xh.z = omarchy_pack_f16x2_rne( \
           uintBitsToFloat((xs4.z & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.z & 0xFFFF0000u))); \
-      xh.w = packHalf2x16(vec2( \
+          uintBitsToFloat(xs4.z & 0xFFFF0000u)); \
+      xh.w = omarchy_pack_f16x2_rne( \
           uintBitsToFloat((xs4.w & 0xFFFFu) << 16u), \
-          uintBitsToFloat(xs4.w & 0xFFFF0000u))); \
+          uintBitsToFloat(xs4.w & 0xFFFF0000u)); \
       s_xstage[xb][sx_t][sx_j] = xh; \
     } \
   } \
