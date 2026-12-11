@@ -6873,11 +6873,17 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       const bool a_log_f32 = gdn.inputs()[5].dtype() == float32;
       auto& dev = device(stream.device.index);
       const auto& caps = dev.capabilities();
+      // RADV equal-head is measured for the decode dispatch itself but
+      // not for this fold, so ba_fold keeps the prior hk != hv admission
+      // on RADV until measured (explicit env still opts in).
       const bool gdn_coal_want = gdn_coal_set
           ? (std::strcmp(gdn_coal_env, "0") != 0)
           : (a_log_f32 ? omarchy::gdn_conv_coalesced_f32a_default(caps.device_name)
                        : omarchy::gdn_conv_coalesced_default(
-                             caps.device_name, gdn_hk, gdn_hv));
+                             caps.device_name, gdn_hk, gdn_hv) &&
+                             (caps.device_name.find("RADV GFX1201") ==
+                                  std::string::npos ||
+                              gdn_hk != gdn_hv));
       if (!gdn_coal_want ||
           (caps.subgroup_size != 32u &&
            caps.subgroup_size_32_admitted_max_wg < 1024u) ||

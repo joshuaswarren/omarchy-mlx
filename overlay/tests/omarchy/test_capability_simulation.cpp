@@ -2945,7 +2945,7 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   // (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md)
   CHECK(gdn_conv_coalesced_default(rx9070, 16, 32));
   CHECK(gdn_conv_coalesced_default(rx9070, 8, 4));
-  CHECK(!gdn_conv_coalesced_default(rx9070, 8, 8));
+  CHECK(gdn_conv_coalesced_default(rx9070, 8, 8));
   CHECK(!gdn_conv_coalesced_default(rx9070_no_drv, 16, 32));
   CHECK(!gdn_conv_coalesced_f32a_default(rx9070));
   CHECK(gdn_conv_sg32_fast_default(rx9070));
