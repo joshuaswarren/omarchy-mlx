@@ -50,6 +50,16 @@ namespace {
 // per token; an early submit there only adds submit cost).
 thread_local int g_first_state = 0;
 
+// Prefill legs do not flag every batch: hybrid stacks like Inkling's
+// record most prefill dispatches under kernel names shared with decode
+// (router, combine, norms), so the per-batch flag leaves a mixed
+// 15000/100000 cadence that measured -15% vs the uniform-15000 shape's
+// +6.6% on G17C (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md).
+// Latch the flag for the rest of the graph once any batch records a
+// flagged kernel; reset in finalize() with g_first_state. Decode evals
+// never flag, so decode is untouched.
+thread_local bool g_prefill_latch = false;
+
 // MLX_OMARCHY_FOLD_TIMING: accumulates eval() host time per phase into
 // omarchy::eval_phase_slots(); the eager-fusion scope dtor prints them.
 struct EvalPhaseTimer {
@@ -347,13 +357,14 @@ void eval(array& arr) {
     if (encoder.nodes() >= budget) {
       g_first_state = 2;
     }
+    g_prefill_latch = g_prefill_latch || encoder.batch_has_prefill();
     if (omarchy::batch_over_budget(
             encoder.nodes(),
             encoder.batch_work(),
             budget,
             omarchy::batch_work_budget(
                 encoder.device().hardware_capabilities().device_name,
-                encoder.batch_has_prefill(),
+                g_prefill_latch,
                 encoder.batch_has_moe_gather(),
                 encoder.batch_has_moe_gather_q4())) ||
         alloc.pending_quarantine_bytes() >=
@@ -393,6 +404,7 @@ void finalize(Stream s) {
     }
   }
   g_first_state = 0;
+  g_prefill_latch = false;
   omarchy::timeline::ScopedEvent tl_fin(
       omarchy::timeline::Kind::StepEnd,
       omarchy::timeline::SubKind::Finalize,

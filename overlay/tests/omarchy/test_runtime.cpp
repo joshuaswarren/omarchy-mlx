@@ -1078,11 +1078,14 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
 
-  // G17C narrows MoE-gather decode batches to 60000 while dense decode and
-  // prefill batches keep 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000).
+  // G17C narrows MoE-gather decode batches to 60000 while dense decode
+  // keeps 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000);
+  // prefill batches cap at 15000 — the prefill flag wins over the MoE
+  // flag, as on G13C (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md).
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
-  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 100000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 20000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true) == 5000);

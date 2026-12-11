@@ -336,6 +336,13 @@ void eval_compiled_tape(
     }
     return true;
   };
+  // Per-tape prefill latch, same contract as eval.cpp's g_prefill_latch:
+  // once any batch in the tape records a flagged kernel, the rest of the
+  // tape's batches take prefill_budget. Kernel-name flagging alone leaves
+  // Inkling-style prefill legs a mixed 15000/100000 cadence (-15% vs the
+  // uniform-15000 shape on G17C); decode tapes never flag, so they are
+  // untouched.
+  bool tape_has_prefill = false;
   for (const auto& node : tape) {
     if (!node.has_primitive()) {
       // A constant the tracer stored in the tape carries its own data.
@@ -484,6 +491,7 @@ void eval_compiled_tape(
     // waits on this stream's previous completion, and the scheduler task
     // opened for the tape's batch in eval() stays balanced (its one
     // completion handler rides the first submission).
+    tape_has_prefill = tape_has_prefill || encoder.batch_has_prefill();
     if (per_node_submit ||
         omarchy::batch_over_budget(
             encoder.nodes(),
@@ -491,7 +499,7 @@ void eval_compiled_tape(
             omarchy::batch_node_budget(),
             omarchy::batch_work_budget(
                 encoder.device().hardware_capabilities().device_name,
-                encoder.batch_has_prefill(),
+                tape_has_prefill,
                 encoder.batch_has_moe_gather(),
                 encoder.batch_has_moe_gather_q4()))) {
       encoder.commit("compiled_batch_over_budget");
