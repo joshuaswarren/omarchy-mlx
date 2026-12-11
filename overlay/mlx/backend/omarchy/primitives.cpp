@@ -21569,6 +21569,187 @@ bool omarchy_col_reduce_enabled() {
   return value == nullptr || std::string(value) != "0";
 }
 
+// The parallel workgroup-per-row / chunked integer, bool, and Any/All suffix
+// reduction route is on unless MLX_OMARCHY_INT_BOOL_ROW_REDUCE=0.
+bool omarchy_int_bool_row_reduce_enabled() {
+  const char* value = omarchy::env_str("MLX_OMARCHY_INT_BOOL_ROW_REDUCE");
+  return value == nullptr || std::string(value) != "0";
+}
+
+// Parallel workgroup-per-row / two-phase chunked suffix reduction for:
+//   - Any/All (operation 4/5) on bool_, int32, uint32, float32, float16, bfloat16
+//   - bool_ Sum -> int32 (operation 0)
+//   - int32 / uint32 Sum/Min/Max (operation 0/2/3)
+// Replaces reduce_general.comp's 1-thread-per-4096-chunk ND-division loop on
+// long trailing-axis rows.
+bool try_dispatch_reduce_row_int_bool(
+    const std::string& operation_name,
+    uint32_t operation,
+    const array& input,
+    array& out,
+    const std::vector<int>& axes,
+    omarchy::CommandEncoder& encoder) {
+  if (!omarchy_int_bool_row_reduce_enabled() || !input.flags().row_contiguous ||
+      input.data_size() != input.size() || out.size() <= 1 ||
+      input.size() == 0) {
+    return false;
+  }
+  int first_row_axis = input.ndim() - static_cast<int>(axes.size());
+  if (first_row_axis < 0) {
+    return false;
+  }
+  size_t row_reduce_size = 1;
+  for (int index = 0; index < static_cast<int>(axes.size()); ++index) {
+    if (axes[index] != first_row_axis + index) {
+      return false;
+    }
+    row_reduce_size *= input.shape(axes[index]);
+  }
+  if (row_reduce_size < 256 ||
+      row_reduce_size >
+          static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1024u)) {
+    return false;
+  }
+  uint32_t output_size = checked_u32(out.size(), operation_name, out);
+  uint32_t lhs_offset =
+      checked_item_offset(input, input.size(), operation_name, out);
+  uint64_t max_index =
+      static_cast<uint64_t>(lhs_offset) + static_cast<uint64_t>(input.size());
+  if (max_index >
+      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 1024u)) {
+    return false;
+  }
+
+  omarchy::ComputeKernel chunk_kernel;
+  omarchy::ComputeKernel combine_kernel;
+  Dtype in_dtype = input.dtype();
+  bool bool_out = out.dtype() == bool_;
+  if (in_dtype == bool_) {
+    if (operation != ReduceAnyOperation && operation != ReduceAllOperation &&
+        !(operation == ReduceSumOperation && out.dtype() == int32)) {
+      return false;
+    }
+    chunk_kernel = omarchy::ComputeKernel::ReduceRowChunkBool;
+    combine_kernel = bool_out ? omarchy::ComputeKernel::ReduceRowCombineU32
+                              : omarchy::ComputeKernel::ReduceRowCombineI32;
+  } else if (in_dtype == int32) {
+    if (operation != ReduceSumOperation && operation != ReduceMinOperation &&
+        operation != ReduceMaxOperation && operation != ReduceAnyOperation &&
+        operation != ReduceAllOperation) {
+      return false;
+    }
+    chunk_kernel = omarchy::ComputeKernel::ReduceRowChunkI32;
+    combine_kernel = bool_out ? omarchy::ComputeKernel::ReduceRowCombineU32
+                              : omarchy::ComputeKernel::ReduceRowCombineI32;
+  } else if (in_dtype == uint32) {
+    if (operation != ReduceSumOperation && operation != ReduceMinOperation &&
+        operation != ReduceMaxOperation && operation != ReduceAnyOperation &&
+        operation != ReduceAllOperation) {
+      return false;
+    }
+    chunk_kernel = omarchy::ComputeKernel::ReduceRowChunkU32;
+    combine_kernel = omarchy::ComputeKernel::ReduceRowCombineU32;
+  } else if (bool_out &&
+             (operation == ReduceAnyOperation ||
+              operation == ReduceAllOperation) &&
+             (in_dtype == float32 || in_dtype == float16 ||
+              in_dtype == bfloat16)) {
+    chunk_kernel = in_dtype == float16
+        ? omarchy::ComputeKernel::ReduceRowChunkAnyAllF16
+        : in_dtype == bfloat16
+            ? omarchy::ComputeKernel::ReduceRowChunkAnyAllBF16
+            : omarchy::ComputeKernel::ReduceRowChunkAnyAllF32;
+    combine_kernel = omarchy::ComputeKernel::ReduceRowCombineU32;
+  } else {
+    return false;
+  }
+
+  out.set_data(allocate_omarchy(out.nbytes()));
+  uint32_t output_offset =
+      checked_item_offset(out, out.size(), operation_name, out);
+  if (bool_out) {
+    // Honeykrisp-safe bool output: clear packed words to 0 before atomicOr.
+    uint32_t zero_words = checked_u32(
+        (static_cast<uint64_t>(output_offset) + output_size + 3) / 4,
+        operation_name,
+        out);
+    omarchy::ComputeParams clear_params;
+    clear_params.count = zero_words;
+    std::array<omarchy::ComputeBinding, 1> clear_bindings{binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::ClearU32,
+        clear_bindings,
+        clear_params,
+        omarchy::compute_dispatch_group_count(zero_words));
+  }
+
+  constexpr uint32_t kRowChunkTarget = 16384u;
+  constexpr uint32_t kRowMaxChunks = 4096u;
+  constexpr uint64_t kRowMaxScratchElems = 1ULL << 25;
+  uint32_t chunks = std::min<uint32_t>(
+      kRowMaxChunks,
+      static_cast<uint32_t>(
+          (row_reduce_size + kRowChunkTarget - 1) / kRowChunkTarget));
+  uint64_t max_chunks_by_scratch = kRowMaxScratchElems / output_size;
+  if (max_chunks_by_scratch < 2) {
+    chunks = 1u;
+  } else if (chunks > max_chunks_by_scratch) {
+    chunks = static_cast<uint32_t>(max_chunks_by_scratch);
+  }
+  if (chunks == 0u) {
+    chunks = 1u;
+  }
+  uint32_t chunk_len =
+      static_cast<uint32_t>((row_reduce_size + chunks - 1) / chunks);
+  chunks = static_cast<uint32_t>((row_reduce_size + chunk_len - 1) / chunk_len);
+  uint32_t row_groups =
+      std::min(output_size, omarchy::kMaxComputeGroupCountX);
+
+  omarchy::ComputeParams params;
+  params.count = output_size;
+  params.operation = operation;
+  params.reduce_size = static_cast<uint32_t>(row_reduce_size);
+  params.output_size = output_size;
+  params.lhs_offset = lhs_offset;
+  params.output_offset = output_offset;
+  params.matrix_m = chunk_len;
+  params.matrix_n = chunks;
+  params.flags = chunks == 1u ? 1u : 0u;
+
+  if (chunks == 1u) {
+    std::array<omarchy::ComputeBinding, 3> bindings{
+        binding(input), binding(out), binding(out)};
+    encoder.dispatch_compute(
+        chunk_kernel, bindings, params, row_groups, 1u, 1u);
+    return true;
+  }
+
+  uint64_t total_partials =
+      static_cast<uint64_t>(output_size) * static_cast<uint64_t>(chunks);
+  array scratch(
+      Shape{static_cast<int>(total_partials)}, uint32, nullptr, {});
+  scratch.set_data(allocate_omarchy(scratch.nbytes()));
+  encoder.add_temporary(scratch);
+
+  std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+      binding(input), binding(scratch), binding(out)};
+  encoder.dispatch_compute(
+      chunk_kernel, chunk_bindings, params, chunks, row_groups, 1u);
+
+  omarchy::ComputeParams combine_params;
+  combine_params.count = output_size;
+  combine_params.operation = operation;
+  combine_params.reduce_size = chunks;
+  combine_params.output_size = output_size;
+  combine_params.lhs_offset = 0u;
+  combine_params.output_offset = output_offset;
+  std::array<omarchy::ComputeBinding, 2> combine_bindings{
+      binding(scratch), binding(out)};
+  encoder.dispatch_compute(
+      combine_kernel, combine_bindings, combine_params, row_groups, 1u, 1u);
+  return true;
+}
+
 void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& input = inputs.at(0);
   auto [reduce_type, axes] = state();
@@ -21599,6 +21780,10 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     uint32_t operation =
         reduce_type == Reduce::Or ? ReduceAnyOperation : ReduceAllOperation;
+    if (try_dispatch_reduce_row_int_bool(
+            operation_name, operation, input, out, axes, encoder)) {
+      return;
+    }
     dispatch_reduce_general(
         operation_name,
         operation,
@@ -21616,10 +21801,15 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (input.dtype() == bool_ && out.dtype() == bool_ &&
       (reduce_type == Reduce::Max || reduce_type == Reduce::Min ||
        reduce_type == Reduce::Prod)) {
+    uint32_t operation = reduce_type == Reduce::Max ? ReduceAnyOperation
+                                                    : ReduceAllOperation;
+    if (try_dispatch_reduce_row_int_bool(
+            operation_name, operation, input, out, axes, encoder)) {
+      return;
+    }
     dispatch_reduce_general(
         operation_name,
-        reduce_type == Reduce::Max ? ReduceAnyOperation
-                                   : ReduceAllOperation,
+        operation,
         input,
         out,
         axes,
@@ -22402,6 +22592,10 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
     default:
       operation = ReduceMaxOperation;
       break;
+  }
+  if (try_dispatch_reduce_row_int_bool(
+          operation_name, operation, input, out, axes, encoder)) {
+    return;
   }
   dispatch_reduce_general(
       operation_name,

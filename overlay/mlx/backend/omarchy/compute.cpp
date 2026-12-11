@@ -1175,6 +1175,14 @@
 #include "reduce_col_combine_f32.h"
 #include "reduce_col_combine_f16.h"
 #include "reduce_col_combine_bf16.h"
+#include "reduce_row_chunk_bool.h"
+#include "reduce_row_chunk_i32.h"
+#include "reduce_row_chunk_u32.h"
+#include "reduce_row_chunk_anyall_f32.h"
+#include "reduce_row_chunk_anyall_f16.h"
+#include "reduce_row_chunk_anyall_bf16.h"
+#include "reduce_row_combine_i32.h"
+#include "reduce_row_combine_u32.h"
 #include "depth_attention_sg32_f32.h"
 #include "depth_attention_vec4_sg32_f32.h"
 #include "depth_attention_norm_vec4_sg32_bf16.h"
@@ -5016,6 +5024,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {reduce_col_combine_f16, reduce_col_combine_f16_size};
     case ComputeKernel::ReduceColCombineBF16:
       return {reduce_col_combine_bf16, reduce_col_combine_bf16_size};
+    case ComputeKernel::ReduceRowChunkBool:
+      return {reduce_row_chunk_bool, reduce_row_chunk_bool_size};
+    case ComputeKernel::ReduceRowChunkI32:
+      return {reduce_row_chunk_i32, reduce_row_chunk_i32_size};
+    case ComputeKernel::ReduceRowChunkU32:
+      return {reduce_row_chunk_u32, reduce_row_chunk_u32_size};
+    case ComputeKernel::ReduceRowChunkAnyAllF32:
+      return {reduce_row_chunk_anyall_f32, reduce_row_chunk_anyall_f32_size};
+    case ComputeKernel::ReduceRowChunkAnyAllF16:
+      return {reduce_row_chunk_anyall_f16, reduce_row_chunk_anyall_f16_size};
+    case ComputeKernel::ReduceRowChunkAnyAllBF16:
+      return {reduce_row_chunk_anyall_bf16, reduce_row_chunk_anyall_bf16_size};
+    case ComputeKernel::ReduceRowCombineI32:
+      return {reduce_row_combine_i32, reduce_row_combine_i32_size};
+    case ComputeKernel::ReduceRowCombineU32:
+      return {reduce_row_combine_u32, reduce_row_combine_u32_size};
     case ComputeKernel::DepthAttentionSg32F32:
       return {depth_attention_sg32_f32, depth_attention_sg32_f32_size};
     case ComputeKernel::DepthAttentionVec4Sg32F32:
