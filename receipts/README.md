@@ -318,4 +318,5 @@ receipt standard.
 - [2026-12-10-inkling-relmask-norm](2026-12-10-inkling-relmask-norm/) — Inkling-2 rel-logits mask on the raw rel head: bit-identical to the head norm
 - [2026-12-10-inkling-conv-sdpa](2026-12-10-inkling-conv-sdpa/) — Inkling-2 decode attention computes its own head norm: 40 fewer waves per token, bit-identical
 - [2026-12-11-w80-g17s-batch-work-5000.md](2026-12-11-w80-g17s-batch-work-5000.md) — Apple M5 Pro (G17S) batch-work calibration: measured flat at every lever, row equals the 5000 fallback
+- [2026-12-11-w80-g17s-gdn-coalesced](2026-12-11-w80-g17s-gdn-coalesced.md) — Apple M5 Pro (G17S): equal-head GDN conv+delta+norm coalesced decode default (+5.24% on Qwen3.8-2B)
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
