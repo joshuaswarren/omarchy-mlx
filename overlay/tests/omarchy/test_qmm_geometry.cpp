@@ -964,6 +964,7 @@ int main(int argc, char** argv) {
       const std::string m2 = "Apple M2 Max (G14C B1)";
       const std::string m1 = "Apple M1 Max (G13C C0)";
       const std::string m1b = "Apple M1 (G13G B1)";
+      const std::string m1u = "Apple M1 Ultra (G13D C0)";
       const std::string m4p = "Apple M4 Pro (G16S B1)";
       if (gdn_recur32_default_mode(m2, false, false) != 1 ||
           gdn_recur32_default_mode(m2, true, false) != 0 ||
@@ -973,8 +974,9 @@ int main(int argc, char** argv) {
           gdn_recur32_default_mode(m4p, false, true) != 0 ||
           gdn_recur32_default_mode(m1, true, false) != 2 ||
           gdn_recur32_default_mode(m1b, true, false) != 2 ||
-          gdn_recur32_default_mode(m1, false, false) != 0 ||
+          gdn_recur32_default_mode(m1, false, false) != 1 ||
           gdn_recur32_default_mode(m1b, false, false) != 1 ||
+          gdn_recur32_default_mode(m1u, false, false) != 0 ||
           gdn_recur32_default_mode("llvmpipe (LLVM 15.0.6, 256 bits)", false, false) != 0) {
         std::cout << "FAIL: gdn_recur32_default_mode part check\n";
         ++failures;
