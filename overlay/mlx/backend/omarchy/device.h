@@ -1999,8 +1999,20 @@ inline int qmv_small_t_default_part(const std::string& device_name) {
 // an unlisted or sha-less build keeps the scalar kernel (fails closed to
 // correct output, slower). driverInfo truncates the commit id to ten hex
 // chars (git-6f9c4c547a), so the match is a prefix on the reported sha.
+//
+// git-3f330c9770 (mesa 26.3.0-devel union+, 2026-12-11): re-verified
+// on the M6's real system driver via the gather_qmm parity battery —
+// "gather qmm subgroup kernel matches scalar at decode shapes",
+// "gather qmm 3-bit f16 decode" and the fixed-driver gate case all
+// pass with the route engaged (omarchy_matmul_family_tests, 1790
+// assertions, sub == scalar == f64 host reference). The end-to-end
+// Qwen1.5-MoE-A2.7B 4-bit ABBA (3 pairs, greedy ids identical,
+// tokhash 2723557e9d754b9c, tg 1.40 -> 15.72 tok/s, +1019.9% median)
+// ran on the packaged driver 6f9c4c547a — evidence for that
+// already-listed build; 3f330c9770's evidence is the doctest battery.
 inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
-  return driver_sha.rfind("6f9c4c547a", 0) == 0;
+  return driver_sha.rfind("6f9c4c547a", 0) == 0 ||
+      driver_sha.rfind("3f330c9770", 0) == 0;
 }
 // MLX_OMARCHY_GATHER_QMM_SUB=1 forces the route on for bisection;
 // =0 forces it off everywhere, as before. Pure.
@@ -2018,10 +2030,53 @@ inline bool gather_qmm_sub_default_part(
 // mxfp4/nvfp4/mxfp8 fp-mode subgroup gather decode (gather_qmm_sub.comp
 // -DFP_MODE): the fp route is the layout mesa#737 measured wrong
 // (omarchy-mlx#655: every output ~2^-125 low). The affine evidence does
-// not cover the fp window/scale read, so G18G keeps the scalar fp
-// kernels until an fp-layout measurement lands;
-// MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in. Pure.
-inline bool gather_qmm_sub_fp_default_part(const std::string& device_name) {
+// not cover the fp window/scale read, so each Borealis build re-verifies
+// the fp route end to end before its sha joins the fixed set — an
+// unlisted or sha-less build keeps the scalar fp kernels (fails closed
+// to correct output, slower). Same ten-hex prefix protocol as the
+// affine route above.
+// Verified on G18G, both Borealis builds on the M6 (2026-12-11):
+// - git-3f330c9770 (mesa 26.3.0-devel union+, system ICD via
+//   VK_ICD override): the three gather_qmm fp parity cases pass —
+//   "gather_qmm mxfp4 decode", "gather_qmm nvfp4 and mxfp8 decode",
+//   "gather_qmm fp_word direct: Inkling-2-Mini shapes"
+//   (omarchy_matmul_family_tests, 1790 assertions with the route
+//   engaged: subgroup kernel == scalar kernel == f64 host reference).
+// - git-6f9c4c547a (packaged honeykrisp ICD, the m6 default): the same
+//   battery passes on the packaged driver (1799 assertions, sub route
+//   engaged, sub vs scalar parity in all fp grids). An nvfp4
+//   microbench on the same driver (E=32, K=1024, N=256, g16, bf16)
+//   shows the sub route bit-identical to scalar (the #655 ~2^-125
+//   signature absent) and 2.94x faster.
+// Receipt: receipts/2026-12-11-g18g-subqmm-union.md.
+inline bool gather_qmm_sub_fp_driver_fixed(const std::string& driver_sha) {
+  return driver_sha.rfind("6f9c4c547a", 0) == 0 ||
+      driver_sha.rfind("3f330c9770", 0) == 0;
+}
+// MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in for bisection; =0 forces off.
+// MLX_OMARCHY_GATHER_QMM_SUB=1/0 stays the umbrella override. Pure.
+inline bool gather_qmm_sub_fp_default_part(
+    const std::string& device_name,
+    const std::string& driver_sha) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (device_name.find("G18G") == std::string::npos) {
+    return true;
+  }
+  return gather_qmm_sub_fp_driver_fixed(driver_sha);
+}
+// The fp swiglu and combine epilogue sites
+// (dispatch_gather_qmm_fp_swiglu / dispatch_gather_qmm_fp_combine) share the
+// env bisection switches but stay fail-closed on G18G for every Borealis
+// build: the 2026-12-11 doctest batteries verified the decode kernels only,
+// so the epilogues keep the pre-admission default until they are measured.
+inline bool gather_qmm_sub_fp_epilogue_default_part(
+    const std::string& device_name,
+    const std::string& /*driver_sha*/) {
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
