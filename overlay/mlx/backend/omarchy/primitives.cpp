@@ -18542,6 +18542,16 @@ bool dispatch_quantized_gemv_group(
     if (res_norm_fn_tree) {
       params.flags |= 0x4000000u;
     }
+    // G18G bit 27: this part's standalone fast_norm_apple module
+    // contracts total/row_length + eps into a single FMA, so the
+    // epilogue mirror must compute mean_square the same way (the
+    // epilogue modules lower div+add separately there). Only G18G
+    // sets it — other parts keep the uncontracted form their
+    // standalone was verified against.
+    if (encoder.device().capabilities().device_name.find("G18G") !=
+        std::string::npos) {
+      params.flags |= 0x8000000u;
+    }
     params.lhs_size = static_cast<uint32_t>(res_norm->weight.size());
     params.rhs_offset = static_cast<uint32_t>(
         res_norm->weight.offset() / res_norm->weight.itemsize());

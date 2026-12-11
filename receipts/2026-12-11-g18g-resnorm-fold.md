@@ -62,12 +62,19 @@ Two independent defects, both required for 0-ULP logits:
    non-dyadic widths (2560 = 5*512; 2048/4096 divide exactly).
    `1.0f/sqrt` is not a substitute for `inversesqrt` either (double
    rounding; diverged on ~15/40 random trials both directions). The
-   fix is the explicit form
-   `inversesqrt(fma(total_sq, 1.0f / float(row_length), eps))` at all
-   seven Apple-mirror epilogue sites in `qmm_vec.comp`. After the fix:
-   **0 real diffs across 102,400 output elements** (40 randomized
-   fold-vs-composed trials at both real fold shapes, K=2560 and
-   K=9728 -> N=2560), including the layer-18 boundary element.
+   The contraction is a codegen property that may differ across the
+   drivers other admitted parts run, so the fma form is **scoped to
+   G18G**: the resnorm dispatch sets `params.flags` bit 27
+   (`0x8000000u`) when `device_name` contains `G18G`, and all seven
+   Apple-mirror epilogue sites in `qmm_vec.comp` keep the original
+   `total/row_length + eps` form unless the flag is set. Other parts'
+   verified output is bit-identical to before this change.
+
+   With the flag armed: **0 real diffs across 102,400 output elements**
+   (40 randomized fold-vs-composed trials at both real fold shapes,
+   K=2560 and K=9728 -> N=2560), including the layer-18 boundary
+   element, and **0.0 max logit diff over a 24-step greedy decode**
+   re-verified on the flag-scoped build.
 
    The same `mean_square + eps` pattern remains in the fn_tree /
    rope-epi sites (`qmm_vec.comp` ~2413, ~3383, ~5209); those mirror

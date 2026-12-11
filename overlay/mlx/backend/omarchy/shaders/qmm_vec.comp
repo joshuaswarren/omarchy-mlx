@@ -2216,10 +2216,14 @@ void main() {
         }
       }
       barrier();
-      // Explicit fma: the standalone module contracts total/row_length + eps
-      // into one FMA (single rounding); a separate div+add here gives a 1-ulp
-      // different mean_square on non-dyadic widths (2560 = 5*512).
-      float norm = inversesqrt(fma(s_resnorm_partial[0], 1.0f / float(row_length), eps));
+      float mean_square = s_resnorm_partial[0] / float(row_length);
+      float norm = inversesqrt(mean_square + eps);
+      if ((params.flags & 0x8000000u) != 0u) {
+        // G18G: the standalone module contracts total/row_length + eps to
+        // one FMA (single rounding); div+add here is 1 ulp off on
+        // non-dyadic widths (2560 = 5*512).
+        norm = inversesqrt(fma(s_resnorm_partial[0], 1.0f / float(row_length), eps));
+      }
       if (reg_path) {
         uint base0 = lane * n_reads;
         uint base1 = (lane + 128u) * n_reads;
@@ -2978,7 +2982,11 @@ void main() {
       if (lane < 256u) {
         float v = (sub_lane < 8u) ? s_resnorm_partial[sub_lane] : 0.0;
         float total_sq = subgroupAdd(v);
-        float norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+        float mean_square = total_sq / float(row_length);
+        float norm = inversesqrt(mean_square + eps);
+        if ((params.flags & 0x8000000u) != 0u) {
+          norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+        }
 #ifndef QMM_RESNORM_EPI_HOIST
         uvec4 wv0 = norm_weight_v4.values[nw_base + lane];
 #endif
@@ -3028,7 +3036,11 @@ void main() {
         if (lane < 512u) {
           float v = (sub_lane < 16u) ? s_resnorm_partial[sub_lane] : 0.0;
           float total_sq = subgroupAdd(v);
-          float norm = inversesqrt(fma(total_sq, 1.0f / 4096.0, eps));
+          float mean_square = total_sq / 4096.0;
+          float norm = inversesqrt(mean_square + eps);
+          if ((params.flags & 0x8000000u) != 0u) {
+            norm = inversesqrt(fma(total_sq, 1.0f / 4096.0, eps));
+          }
           #define RN4S16_PACK_PAIR(sv_w, wv_w, out_u) { \
             precise float _nw0 = norm * uintBitsToFloat(((wv_w) & 0xFFFFu) << 16u); \
             precise float _nw1 = norm * uintBitsToFloat((wv_w) & 0xFFFF0000u); \
@@ -3094,7 +3106,11 @@ void main() {
       if (lane < 256u) {
         float v = (sub_lane < 8u) ? s_resnorm_partial[sub_lane] : 0.0;
         float total_sq = subgroupAdd(v);
-        float norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+        float mean_square = total_sq / float(row_length);
+        float norm = inversesqrt(mean_square + eps);
+        if ((params.flags & 0x8000000u) != 0u) {
+          norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+        }
 #ifndef QMM_RESNORM_EPI_HOIST
         uvec4 wv0 = norm_weight_v4.values[nw_base + vidx];
         uvec4 wv1 = norm_weight_v4.values[nw_base + vidx + 1u];
@@ -3154,7 +3170,11 @@ void main() {
     if (lane < 320u) {
       float v = (sub_lane < 10u) ? s_resnorm_partial[sub_lane] : 0.0;
       float total_sq = subgroupAdd(v);
-      float norm = inversesqrt(fma(total_sq, 1.0f / 2560.0, eps));
+      float mean_square = total_sq / 2560.0;
+      float norm = inversesqrt(mean_square + eps);
+      if ((params.flags & 0x8000000u) != 0u) {
+        norm = inversesqrt(fma(total_sq, 1.0f / 2560.0, eps));
+      }
       #define RNV10_PACK_PAIR(sv_w, wv_w, out_u) { \
         precise float _nw0 = norm * uintBitsToFloat(((wv_w) & 0xFFFFu) << 16u); \
         precise float _nw1 = norm * uintBitsToFloat((wv_w) & 0xFFFF0000u); \
@@ -3224,7 +3244,11 @@ void main() {
     if (lane < 256u) {
       float v = (sub_lane < 8u) ? s_resnorm_partial[sub_lane] : 0.0;
       float total_sq = subgroupAdd(v);
-      float norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+      float mean_square = total_sq / float(row_length);
+      float norm = inversesqrt(mean_square + eps);
+      if ((params.flags & 0x8000000u) != 0u) {
+        norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+      }
       #define RNV_PACK_PAIR(sv_w, wv_w, out_u) { \
         precise float _nw0 = norm * uintBitsToFloat(((wv_w) & 0xFFFFu) << 16u); \
         precise float _nw1 = norm * uintBitsToFloat((wv_w) & 0xFFFF0000u); \
@@ -3289,9 +3313,11 @@ void main() {
       }
     }
     barrier();
-    // Explicit fma matches the standalone's contracted mean_square (see
-    // the RESNORM_VEC epilogue above); div+add rounds differently at 2560.
-    float norm = inversesqrt(fma(s_resnorm_partial[0], 1.0f / float(row_length), eps));
+    float mean_square = s_resnorm_partial[0] / float(row_length);
+    float norm = inversesqrt(mean_square + eps);
+    if ((params.flags & 0x8000000u) != 0u) {
+      norm = inversesqrt(fma(s_resnorm_partial[0], 1.0f / float(row_length), eps));
+    }
     if (lane < 256u) {
       uint base = lane * n_reads;
       uint base_w = base >> 1u;

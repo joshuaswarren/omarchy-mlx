@@ -11916,12 +11916,12 @@ bool qmm_residual_norm_enabled(
   // median (24.62 vs 24.33 tok/s, 8/10 pairs), superseding the DEC-31
   // -1.3% exclusion that predated UpfrontFast. G18G: on M6 the fold
   // collapses 649 standalone FastRmsNormAppleBF16 dispatches per decode
-  // token to 1; 5-pair ABBA (Qwen3-4B-4bit, 64 tokens) scores +2.87%
-  // gen tok/s (35.08 vs 34.10, 4/5 pairs), 0.0 max logit diff over a
+  // token to 1; 5-pair ABBA (Qwen3-4B-4bit, 64 tokens) scores +3.56%
+  // gen tok/s (35.59 vs 34.37, 5/5 pairs), 0.0 max logit diff over a
   // 24-step greedy decode once the epilogue picks the R2S8W2Vec mirror
   // (the fast S10/REG_V4 variants are not bit-exact vs the standalone)
-  // and the mirror computes mean_square via explicit fma to match the
-  // standalone's contracted total/row_length + eps.
+  // and the mirror computes mean_square via flag-guarded fma to match
+  // the standalone's contracted total/row_length + eps (bit 27).
   if (norm_cols == 2560) {
     admitted = caps.device_name.find("G13C") != std::string::npos ||
         caps.device_name.find("G13D") != std::string::npos ||
