@@ -1439,15 +1439,24 @@ inline bool qmm_swiglu_r2s16_default_part(
 // (QmmVecQ4SwigluBF16R2S19W2Fast): enabled strictly when N is a multiple of
 // 1216 (38 cols/WG x 32 cores = exact full waves, matching Qwen3-4B N=9728 at
 // 256 WGs = 8.00 waves and cutting X L1 reads 2.375x vs R2S8W2Fast).
-// 0-ULP bit-identical. Default on G13C for N % 1216 == 0;
-// MLX_OMARCHY_SWIGLU_R2S19=0/1 overrides. Pure.
+// 0-ULP bit-identical (each column keeps its own subgroup reduction tree;
+// only the per-WG column count changes). Default on G13C/G13D for
+// N % 1216 == 0;
+// MLX_OMARCHY_SWIGLU_R2S19=0/1 overrides.
+// G18G (Apple M6, Honeykrisp sg32): admitted for N % 1216 == 0 — bit-exact,
+// pooled +0.3% e2e gen tok/s across 19 packaged-ICD ABBA pairs (11/19
+// positive, within cross-boot noise, non-regressing; identical greedy ids on
+// every arm; receipts/2026-12-11-g18g-swiglu-r2s19).
+// The wider multi-GEMV slot siblings (MULTI_R2S16, MULTI_3M_R2S31) were
+// falsified on this part and stay off. Pure.
 inline bool qmm_swiglu_r2s19_default_part(
     const std::string& device_name,
     uint32_t n) {
   if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && (n % 1216u) == 0u;
+  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos ||
+          device_name.find("G18G") != std::string::npos) && (n % 1216u) == 0u;
 }
 
 // RADV-wave64-exact 1024-thread (64 cols/WG) dedicated SwiGLU decode kernel

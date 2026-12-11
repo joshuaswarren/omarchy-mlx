@@ -850,6 +850,8 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 9728u) ||
         mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 12288u) ||
         mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M2 Max (G14C B1)", 9728u) ||
+        !mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M6 (G18G B1)", 9728u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M6 (G18G B1)", 12288u) ||
         mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 (G13G B1)", 9728u)) {
       std::cout << "FAIL: qmm_swiglu_r2s19_default_part part check\n";
       ++failures;
