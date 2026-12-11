@@ -9484,32 +9484,62 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // Depthwise 2-D (Parakeet frontend convs): same straight-line approach
-  // as ConvDw1d, with stride/pad/dilation carried in params and the pad
-  // taps skipped by bounds guards — the same +0.0 terms conv.comp's
-  // guards add, so the stored bits are identical. The shader indexes x
-  // channels-last linearly, so this is contiguous input only (the same
-  // gate the padded dw1d route carries) (VS-3 residual).
-  if (spatial == 2 && groups_ == in_channels &&
+  // Depthwise 2-D (Parakeet frontend convs) and general depthwise 1-D
+  // (causal/asymmetric padding, strided, dilated, or batched padded 1-D
+  // depthwise convs that do not match the specialized ConvDw1d routes
+  // above): same straight-line approach as ConvDw1d, with stride/pad/
+  // dilation carried in params and out-of-range taps skipped by bounds
+  // guards — the same +0.0 terms conv.comp's guards add, so the stored
+  // bits are identical. A 1-D depthwise conv maps onto the extent-one
+  // height layout [N, 1, W, C] with weight [C, 1, K_w, 1]. Large 1-D
+  // windows (> 4096 taps) keep falling through to conv.comp's chunked
+  // partial-reduction path so shader trip limits cannot fire.
+  constexpr int kMaxDw1dDirectKernel = 4096;
+  const bool dw1d_fits_i32 = spatial != 1 ||
+      (kern_ext[0] <= kMaxDw1dDirectKernel &&
+       static_cast<int64_t>(out.shape(1)) *
+               static_cast<int64_t>(axis_or_one(kernel_strides_, 0)) +
+           static_cast<int64_t>(kern_ext[0]) *
+               static_cast<int64_t>(axis_or_one(kernel_dilation_, 0)) +
+           std::abs(static_cast<int64_t>(padding_lo_[0])) <
+           static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
+  if ((spatial == 1 || spatial == 2) && groups_ == in_channels &&
       out_channels == in_channels && in_channels_per_group == 1 &&
-      !flip_ && x.flags().row_contiguous &&
+      !flip_ && x.flags().row_contiguous && w.flags().row_contiguous &&
+      dw1d_fits_i32 &&
       axis_or_one(input_dilation_, 0) == 1u &&
       axis_or_one(input_dilation_, 1) == 1u) {
     omarchy::ComputeParams dw;
     dw.count = total;
-    dw.operation = checked_u32(kern_ext[1], "Convolution", out);
-    dw.lhs_size = checked_u32(in_ext[0], "Convolution", out);
-    dw.rhs_size = checked_u32(in_ext[1], "Convolution", out);
-    dw.reduce_size = checked_u32(in_channels, "Convolution", out);
-    dw.output_size = checked_u32(out.shape(1), "Convolution", out);
-    dw.matrix_m = checked_u32(out.shape(2), "Convolution", out);
-    dw.aux_offset = checked_u32(kern_ext[0], "Convolution", out);
-    dw.in_strides[0] = axis_or_one(kernel_strides_, 0);
-    dw.in_strides[1] = axis_or_one(kernel_strides_, 1);
-    dw.out_strides[0] = pad_lo_axis(0);
-    dw.out_strides[1] = pad_lo_axis(1);
-    dw.out_strides[2] = axis_or_one(kernel_dilation_, 0);
-    dw.out_strides[3] = axis_or_one(kernel_dilation_, 1);
+    if (spatial == 1) {
+      dw.operation = checked_u32(kern_ext[0], "Convolution", out);
+      dw.lhs_size = 1u;
+      dw.rhs_size = checked_u32(in_ext[0], "Convolution", out);
+      dw.reduce_size = checked_u32(in_channels, "Convolution", out);
+      dw.output_size = 1u;
+      dw.matrix_m = checked_u32(out.shape(1), "Convolution", out);
+      dw.aux_offset = 1u;
+      dw.in_strides[0] = 1u;
+      dw.in_strides[1] = axis_or_one(kernel_strides_, 0);
+      dw.out_strides[0] = 0u;
+      dw.out_strides[1] = pad_lo_axis(0);
+      dw.out_strides[2] = 1u;
+      dw.out_strides[3] = axis_or_one(kernel_dilation_, 0);
+    } else {
+      dw.operation = checked_u32(kern_ext[1], "Convolution", out);
+      dw.lhs_size = checked_u32(in_ext[0], "Convolution", out);
+      dw.rhs_size = checked_u32(in_ext[1], "Convolution", out);
+      dw.reduce_size = checked_u32(in_channels, "Convolution", out);
+      dw.output_size = checked_u32(out.shape(1), "Convolution", out);
+      dw.matrix_m = checked_u32(out.shape(2), "Convolution", out);
+      dw.aux_offset = checked_u32(kern_ext[0], "Convolution", out);
+      dw.in_strides[0] = axis_or_one(kernel_strides_, 0);
+      dw.in_strides[1] = axis_or_one(kernel_strides_, 1);
+      dw.out_strides[0] = pad_lo_axis(0);
+      dw.out_strides[1] = pad_lo_axis(1);
+      dw.out_strides[2] = axis_or_one(kernel_dilation_, 0);
+      dw.out_strides[3] = axis_or_one(kernel_dilation_, 1);
+    }
     dw.lhs_offset = checked_item_offset(x, x.size(), "Convolution", out);
     dw.rhs_offset = checked_item_offset(w, w.size(), "Convolution", out);
     dw.output_offset = checked_item_offset(out, out.size(), "Convolution", out);
