@@ -2553,6 +2553,34 @@ TEST_CASE("apple_gpu_cores covers the M3 family and leaves other parts unchanged
   CHECK(apple_gpu_cores("Apple M5 Max (G17C B1)") == 38u);
 }
 
+// G17S (Apple M5 Pro, t6050) measured exception: the capability-admitted
+// 128-row SG8 K64 coopmat prefill tile loses to the 32-row Xbf16 FullN
+// pick on this part (pf512 587.3 vs 558.1 tok/s on Qwen3-4B-4bit, 4-pair
+// ABBA, identical greedy ids; receipts/2026-12-11-w80-g17s-qmm-prefill-rows.md),
+// so all three requested() gates exclude it and the fallback shapes take
+// the 32-row tile.
+TEST_CASE("G17S declines the coopmat rows128/rows64/SG4 capability fallback") {
+  using omarchy::qmm_coopmat_rows128_requested;
+  using omarchy::qmm_coopmat_rows64_requested;
+  using omarchy::qmm_coopmat_sg4_requested;
+  CapabilityReport caps{};
+  caps.device_name = "Apple M5 Pro (G17S B1)";
+  caps.cooperative_matrix_f32_8 = true;
+  caps.subgroup_size = 32u;
+  caps.max_compute_work_group_invocations = 1024u;
+  caps.max_compute_work_group_size = {1024u, 1024u, 64u};
+  caps.max_compute_shared_memory_size = 96u * 1024u;
+  CHECK(!qmm_coopmat_rows128_requested(caps));
+  CHECK(!qmm_coopmat_rows64_requested(caps));
+  CHECK(!qmm_coopmat_sg4_requested(caps));
+  // A part without a measured exception still takes the capability
+  // default under the same simulated caps.
+  caps.device_name = "some other device";
+  CHECK(qmm_coopmat_rows128_requested(caps));
+  CHECK(qmm_coopmat_rows64_requested(caps));
+  CHECK(qmm_coopmat_sg4_requested(caps));
+}
+
 // M3-04 audit: every chip-gated predicate keeps a designed fallback on the
 // M3 parts (G15G/G15C are unlisted and take the newest-class default; G15S
 // has measured rows in the SDPA split tables) and every lever stays
