@@ -876,6 +876,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
   // receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p (tail/ rework): the
@@ -924,8 +925,12 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G B1)") == 60000);
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G 10)") == 60000);
 
-  // The G17C row (M5 Max) takes 100000 (calibrated mid-band on M5;
-  // MoE-gather decode batches narrow to 60000, pinned below).
+  // The G17C row (M5 Max) takes {100000, 15000, 60000}: decode budget
+  // calibrated mid-band at 100000; the 15000 prefill cap splits prefill
+  // into smaller submissions that pipeline host emit against GPU exec
+  // (+15% Qwen3-4B prefill512, identical greedy ids — the receipt is
+  // receipts/2026-12-10-w80-g17c-prefill-budget-15000.md); MoE-gather
+  // decode batches narrow to 60000 (pinned below).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
@@ -958,7 +963,8 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 80000 (receipts/2026-11-26-g13c-batch-work-80000.md); G14C sits at
   // 200000 (receipts/2026-11-24-g14c-batch-work-200000); G16G sits at
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
-  // 100000 calibrated mid-band; G18G is uncapped
+  // 100000 calibrated mid-band (its prefill cap calibrated at 15000);
+  // G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
   // its ceiling here also repairs the stale bound the row introduced;
   // B60 sits at 120000 (headless 24 GB xe card, +48% Inkling decode at
