@@ -17851,7 +17851,28 @@ bool dispatch_quantized_gemv_group(
     const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
         ? (std::strcmp(sw_r1_env, "0") != 0)
         : omarchy::qmm_swiglu_r1_default(qmm_dev_name);
-    if (sw_r1_on) {
+    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
+        std::strcmp(sw_r1_env, "0") != 0;
+    const uint32_t sw_n =
+        static_cast<uint32_t>(members[0].node.shape(-1));
+    const bool sw_wide_ok =
+        swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S8W2 &&
+        (k % 512 == 0) && (sw_n % 8u) == 0u &&
+        encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
+        encoder.device().capabilities().max_compute_work_group_size[0] >= 512u;
+    // G13C: the 32-col R2S16W2Fast beats R1S8W2 at N % 1024 == 0 (N=12288:
+    // 384 WGs = 12 exact waves on 32 cores, halved X L1 reads; +2.8% median
+    // decode, 4/4 ABBA pairs, identical greedy digest). Checked before the
+    // R1 arm so the shape gate decides; N=9728 (4B) keeps the proven R1S8W2
+    // and SWIGLU_R1=1 still forces R1. G13C/G13D-only: RADV GFX1201 shares
+    // the r2s16 gate but must keep its s32-then-r2s16 order below. Pure.
+    if (sw_wide_ok && !sw_r1_forced &&
+        (qmm_dev_name.find("G13C") != std::string::npos ||
+         qmm_dev_name.find("G13D") != std::string::npos) &&
+        omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
+      swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
+      swiglu_cols = 32u;
+    } else if (sw_r1_on) {
       const char* sw_s4_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R1S4");
       const bool sw_s4_on = (sw_s4_env != nullptr && sw_s4_env[0] != '\0')
           ? (std::strcmp(sw_s4_env, "0") != 0)
@@ -17865,13 +17886,7 @@ bool dispatch_quantized_gemv_group(
         swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R1S8W2;
         swiglu_cols = 8u;
       }
-    } else if (
-        swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S8W2 &&
-        (k % 512 == 0) &&
-        encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
-        encoder.device().capabilities().max_compute_work_group_size[0] >= 512u) {
-      const uint32_t sw_n =
-          static_cast<uint32_t>(members[0].node.shape(-1));
+    } else if (sw_wide_ok) {
       const char* sw_s32_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S32");
       const bool sw_s32_want = (sw_s32_env != nullptr && sw_s32_env[0] != '\0')
           ? (std::strcmp(sw_s32_env, "0") != 0)

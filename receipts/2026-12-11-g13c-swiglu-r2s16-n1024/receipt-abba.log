@@ -1,0 +1,18 @@
+# A=stock lib e657411bc5e84103 (wheel cc3c8fc) B=patched lib 2b3bb9f477f97c
+A 54.8964 ids=d64d44860e7100f5
+B 56.2790 ids=d64d44860e7100f5
+B 56.5590 ids=d64d44860e7100f5
+A 54.7334 ids=d64d44860e7100f5
+B 56.5495 ids=d64d44860e7100f5
+A 54.8445 ids=d64d44860e7100f5
+A 54.9426 ids=d64d44860e7100f5
+B 55.3884 ids=d64d44860e7100f5
+# Qwen3-4B-Instruct-2507-4bit guard (N=9728, R1S8W2 kept)
+A 97.6509 ids=7ead5b1b71ee5ce3
+B 97.6804 ids=7ead5b1b71ee5ce3
+B 98.5589 ids=7ead5b1b71ee5ce3
+A 98.6498 ids=7ead5b1b71ee5ce3
+B 98.7996 ids=7ead5b1b71ee5ce3
+A 98.4329 ids=7ead5b1b71ee5ce3
+A 97.7029 ids=7ead5b1b71ee5ce3
+B 98.7547 ids=7ead5b1b71ee5ce3
