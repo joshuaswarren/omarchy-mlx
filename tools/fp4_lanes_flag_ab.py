@@ -177,7 +177,10 @@ def main():
     device_seen = None
     case_ord = {c[0]: i for i, c in enumerate(cases)}
     for rep in range(a.reps * 2):
-        for arm, env in arm_envs.items():
+        arm_items = list(arm_envs.items())
+        if rep % 2:
+            arm_items.reverse()  # true ABBA: alternate arm order per rotation
+        for arm, env in arm_items:
             for (name, NLc, L, fmt, swiglu) in cases:
                 prov, dev, tj, dig = run_child(
                     a.python,
@@ -189,10 +192,13 @@ def main():
                              f"{a.expected_rev} (arm={arm} case={name})")
                 if device_seen is None:
                     device_seen = dev
-                    if a.expect_device not in str(dev.get("device_name", "")):
-                        sys.exit(f"FAIL CLOSED: device {dev!r} does not match "
-                                 f"--expect-device {a.expect_device!r}")
                     print(f"DEVICE={json.dumps(dev)}", flush=True)
+                elif dev.get("device_name") != device_seen.get("device_name"):
+                    sys.exit(f"FAIL CLOSED: device changed mid-run: first={device_seen!r} "
+                             f"now={dev!r} (arm={arm} case={name})")
+                if a.expect_device not in str(dev.get("device_name", "")):
+                    sys.exit(f"FAIL CLOSED: device {dev!r} does not match "
+                             f"--expect-device {a.expect_device!r}")
                 results[arm].setdefault(name, {"digests": [], "times": []})
                 results[arm][name]["digests"].append(dig)
                 results[arm][name]["times"].append(tj["leg"])
