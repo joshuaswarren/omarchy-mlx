@@ -2881,6 +2881,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4Batch5W2InlineS8BF16,
   QmmVecQ4Batch6W2InlineS8BF16,
   QmmVecQ4Batch7W2InlineS8BF16,
+  // Workgroup-per-row long-axis 64-bit integer scans
+  // (shaders/scan_suffix_rows_ops.comp with -DUSE_I64=1 / -DUSE_U64=1).
+  // Appended before Count so earlier profile ids do not move.
+  ScanRowsI64,
+  ScanRowsU64,
   Count,
 };
 

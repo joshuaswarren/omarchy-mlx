@@ -2726,3 +2726,138 @@ TEST_CASE("coalesced tiled int32 uint32 bool column reduction matches cpu and ki
     }
   }
 }
+TEST_CASE("long-axis int64/uint64, narrow-int, and bool scans match CPU bit-identically") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const int n = 2051;
+  const int cols = 3;
+
+  // 1. int64 & uint64 Sum/Prod/Min/Max across all 4 (reverse, inclusive) modes
+  //    and non-last axis (axis 0), including signed/unsigned extremes and wrap.
+  if (omarchy::get_command_encoder(stream).device().capabilities().shader_int64) {
+    std::vector<int64_t> i64_vals(n * cols);
+    std::vector<uint64_t> u64_vals(n * cols);
+    uint64_t state = 0x123456789abcdef0ULL;
+    for (int i = 0; i < n * cols; ++i) {
+      state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+      i64_vals[i] = static_cast<int64_t>(state);
+      u64_vals[i] = state;
+    }
+    i64_vals[0] = std::numeric_limits<int64_t>::max();
+    i64_vals[1] = std::numeric_limits<int64_t>::min();
+    i64_vals[2] = -1;
+    i64_vals[3] = 0;
+    u64_vals[0] = std::numeric_limits<uint64_t>::max();
+    u64_vals[1] = 0;
+    u64_vals[2] = 1;
+
+    array ai64(i64_vals.data(), {cols, n}, int64);
+    array au64(u64_vals.data(), {cols, n}, uint64);
+    array ai64_ax0(i64_vals.data(), {n, cols}, int64);
+    for (bool rev : {false, true}) {
+      for (bool inc : {false, true}) {
+        for (int op = 0; op < 4; ++op) {
+          auto run_op = [op, rev, inc](const array& a, int ax, StreamOrDevice s) {
+            if (op == 0) return cumsum(a, ax, rev, inc, s);
+            if (op == 1) return cumprod(a, ax, rev, inc, s);
+            if (op == 2) return cummin(a, ax, rev, inc, s);
+            return cummax(a, ax, rev, inc, s);
+          };
+          array gi = run_op(ai64, 1, stream);
+          array ci = run_op(ai64, 1, Device::cpu);
+          array gu = run_op(au64, 1, stream);
+          array cu = run_op(au64, 1, Device::cpu);
+          eval({gi, ci, gu, cu});
+          CHECK_EQ(std::memcmp(gi.data<void>(), ci.data<void>(), gi.nbytes()), 0);
+          CHECK_EQ(std::memcmp(gu.data<void>(), cu.data<void>(), gu.nbytes()), 0);
+        }
+      }
+    }
+    array gi0 = cumsum(ai64_ax0, 0, true, false, stream);
+    array ci0 = cumsum(ai64_ax0, 0, true, false, Device::cpu);
+    array gp0 = cumprod(ai64_ax0, 0, false, true, stream);
+    array cp0 = cumprod(ai64_ax0, 0, false, true, Device::cpu);
+    eval({gi0, ci0, gp0, cp0});
+    CHECK_EQ(std::memcmp(gi0.data<void>(), ci0.data<void>(), gi0.nbytes()), 0);
+    CHECK_EQ(std::memcmp(gp0.data<void>(), cp0.data<void>(), gp0.nbytes()), 0);
+  }
+
+  // 2. Narrow integers (int8/uint8/int16/uint16): Sum/Prod/Min/Max across
+  //    last axis, non-last axis, and unaligned slice offsets (modular wrap).
+  auto check_narrow_dtype = [&](Dtype dt) {
+    const int total = n * cols;
+    std::vector<int32_t> raw(total);
+    uint32_t s = 0x9e3779b9u ^ static_cast<uint32_t>(dt.size());
+    for (int i = 0; i < total; ++i) {
+      s = s * 1664525u + 1013904223u;
+      raw[i] = static_cast<int32_t>(s);
+    }
+    array base_i32(raw.data(), {cols, n}, int32);
+    array a_last = astype(base_i32, dt, Device::cpu);
+    array a_ax0 = reshape(a_last, {n, cols}, Device::cpu);
+    eval({a_last, a_ax0});
+    for (bool rev : {false, true}) {
+      for (bool inc : {false, true}) {
+        for (int op = 0; op < 4; ++op) {
+          auto run_op = [op, rev, inc](const array& a, int ax, StreamOrDevice st) {
+            if (op == 0) return cumsum(a, ax, rev, inc, st);
+            if (op == 1) return cumprod(a, ax, rev, inc, st);
+            if (op == 2) return cummin(a, ax, rev, inc, st);
+            return cummax(a, ax, rev, inc, st);
+          };
+          array gl = run_op(a_last, 1, stream);
+          array cl = run_op(a_last, 1, Device::cpu);
+          array g0 = run_op(a_ax0, 0, stream);
+          array c0 = run_op(a_ax0, 0, Device::cpu);
+          eval({gl, cl, g0, c0});
+          CHECK_EQ(std::memcmp(gl.data<void>(), cl.data<void>(), gl.nbytes()), 0);
+          CHECK_EQ(std::memcmp(g0.data<void>(), c0.data<void>(), g0.nbytes()), 0);
+        }
+      }
+    }
+    // Unaligned slice offset on narrow integer
+    array sl = slice(a_last, {0, 3}, {1, 1028}, stream);
+    array gsl = cumsum(sl, 1, false, true, stream);
+    array csl = cumsum(sl, 1, false, true, Device::cpu);
+    eval({gsl, csl});
+    CHECK_EQ(std::memcmp(gsl.data<void>(), csl.data<void>(), gsl.nbytes()), 0);
+  };
+  for (Dtype dt : {int8, uint8, int16, uint16}) {
+    check_narrow_dtype(dt);
+  }
+
+  // 3. bool cumprod/cummin/cummax across all (reverse, inclusive) modes & axes.
+  std::vector<uint8_t> b_vals(n * cols, 1u);
+  b_vals[10] = 0u;
+  b_vals[n + 1500] = 0u;
+  b_vals[2 * n] = 0u;
+  std::vector<bool> b_vec(n * cols);
+  for (int i = 0; i < n * cols; ++i) {
+    b_vec[i] = b_vals[i] != 0u;
+  }
+  array ab_last(b_vec.begin(), {cols, n}, bool_);
+  array ab_ax0 = transpose(ab_last, Device::cpu);
+  eval({ab_last, ab_ax0});
+  for (bool rev : {false, true}) {
+    for (bool inc : {false, true}) {
+      for (int op = 1; op < 4; ++op) {
+        auto run_op = [op, rev, inc](const array& a, int ax, StreamOrDevice st) {
+          if (op == 1) return cumprod(a, ax, rev, inc, st);
+          if (op == 2) return cummin(a, ax, rev, inc, st);
+          return cummax(a, ax, rev, inc, st);
+        };
+        array gl = run_op(ab_last, 1, stream);
+        array cl = run_op(ab_last, 1, Device::cpu);
+        array g0 = run_op(ab_ax0, 0, stream);
+        array c0 = run_op(ab_ax0, 0, Device::cpu);
+        eval({gl, cl, g0, c0});
+        CHECK_EQ(std::memcmp(gl.data<void>(), cl.data<void>(), gl.nbytes()), 0);
+        CHECK_EQ(std::memcmp(g0.data<void>(), c0.data<void>(), g0.nbytes()), 0);
+      }
+    }
+  }
+
+}
+
