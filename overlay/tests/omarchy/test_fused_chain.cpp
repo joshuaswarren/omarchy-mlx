@@ -7522,3 +7522,213 @@ TEST_CASE("eager conv-norm NormApply fold applies late or declines off its contr
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
 }
+
+namespace {
+
+// A bf16 residual row whose magnitude doubles from one 32-channel subgroup to
+// the next in each group of eight. Every chunk's eight sum-of-squares
+// subgroup partials then span 2^14, so their addition order shows in the RMS
+// scale.
+array subgroup_scaled_res(int C, const Stream& stream) {
+  array sg = bitwise_and(
+      right_shift(arange(C, int32, stream), array(5), stream), array(7), stream);
+  array mult = astype(left_shift(array(1), sg, stream), float32, stream);
+  array row = astype(
+      CombineConvRes::bf16_normal({1, 1, C}, 1.0f, stream), float32, stream);
+  return astype(multiply(row, mult, stream), bfloat16, stream);
+}
+
+// The Inkling decode attention tail: the o_proj (a 4-bit group-64
+// QuantizedMatmul of one token, N == C) feeding
+// fast::inkling_post_attn_conv_norm, whose normed output is the partial row
+// of a depth attention, with or without its RMSNorm.
+struct OprojConvNormDepth {
+  bool with_norm;
+  array attn;
+  std::vector<array> wq;
+  array st;
+  array cw;
+  array res;
+  array blocks;
+  array queries;
+  array nw;
+  float scale;
+
+  OprojConvNormDepth(bool with_norm, int k, int C, int K, int Q, const Stream& stream)
+      : with_norm(with_norm),
+        attn(CombineConvRes::bf16_normal({1, 1, k}, 1.0f, stream)),
+        wq(quantize(
+            CombineConvRes::bf16_normal({C, k}, 0.05f, stream),
+            64,
+            4,
+            "affine",
+            std::nullopt,
+            stream)),
+        st(CombineConvRes::bf16_normal({1, 3, C}, 0.5f, stream)),
+        cw(CombineConvRes::bf16_normal({C, 4, 1}, 0.25f, stream)),
+        res(subgroup_scaled_res(C, stream)),
+        blocks(random::normal(Shape{K, 1, 1, C}, float32, std::nullopt, stream)),
+        queries(random::normal(Shape{Q, C}, float32, std::nullopt, stream)),
+        nw(CombineConvRes::bf16_normal(
+            Q == 1 ? Shape{C} : Shape{Q, C}, 1.0f, stream)),
+        scale(1.0f / std::sqrt(static_cast<float>(C))) {
+    eval({attn, wq[0], wq[1], wq[2], st, cw, res, blocks, queries, nw});
+    sync_stream(stream);
+  }
+
+  // The conv-norm's residual and new state and the consumer output; the
+  // o_proj row last when `keep_x`.
+  std::vector<array> forward(const Stream& stream, bool keep_x) const {
+    array x = quantized_matmul(
+        attn, wq[0], wq[1], wq[2], true, 64, 4, "affine", stream);
+    auto conv = fast::inkling_post_attn_conv_norm(
+        st, x, cw, res, 0.4472136f, 1e-6f, true, stream);
+    std::vector<array> outs{conv[0], conv[2]};
+    const array normed = conv[1];
+    conv.clear();
+    outs.push_back(
+        with_norm ? fast::depth_attention_norm(
+                        blocks, normed, queries, nw, scale, 1e-6f, stream)
+                  : fast::depth_attention(blocks, normed, queries, scale, stream));
+    if (keep_x) {
+      outs.push_back(x);
+    }
+    return outs;
+  }
+
+  // Dispatches of one fused-chain eval of forward(), and its outputs; with
+  // `fold` off, MLX_OMARCHY_INKLING_OPROJ_CONVRES=0. Only the run with the
+  // fold off clears the fold plan cache, so the run with it on after it
+  // takes the fold only when the flag is part of the plan key.
+  std::pair<uint64_t, std::vector<array>> run(
+      const Stream& stream, bool fold, bool keep_x = false) const {
+    enable_fusion();
+    if (fold) {
+      unsetenv("MLX_OMARCHY_INKLING_OPROJ_CONVRES");
+    } else {
+      setenv("MLX_OMARCHY_INKLING_OPROJ_CONVRES", "0", 1);
+    }
+    if (!fold) {
+      omarchy::clear_fold_plan_cache();
+    }
+    auto outs = forward(stream, keep_x);
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(outs);
+    sync_stream(stream);
+    unsetenv("MLX_OMARCHY_INKLING_OPROJ_CONVRES");
+    return {counters().vk_compute_dispatches.load() - before, outs};
+  }
+};
+
+// The fold's GEMV is the R2S4W2 batch-1 column; MLX_OMARCHY_WORD_R2S4=1 and
+// MLX_OMARCHY_G14C_FAST_ONLY=1 make the composed o_proj take it on every
+// part, so both sides of each comparison run the same column.
+bool oproj_convres_route(const Stream& stream) {
+  return combine_convres_split_route(stream) &&
+      omarchy::get_command_encoder(stream).device().compute().binding_limit() >=
+      11u;
+}
+
+struct OprojColumn {
+  OprojColumn() {
+    setenv("MLX_OMARCHY_WORD_R2S4", "1", 1);
+    setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+  }
+  ~OprojColumn() {
+    unsetenv("MLX_OMARCHY_WORD_R2S4");
+    unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+  }
+};
+
+} // namespace
+
+TEST_CASE("eager o_proj GEMV folds the post-attention conv-norm split") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const OprojColumn column;
+  const bool route = oproj_convres_route(stream);
+  // Inkling-2-Mini decode's 9 chunks (C = 2304) with one query (sliding
+  // layers), and a last chunk of 64 channels (C = 2112) with three (full
+  // layers). k = 1024 keeps the o_proj on the B1 column.
+  const int shapes[2][4] = {{1024, 2304, 3, 1}, {1024, 2112, 5, 3}};
+  for (const auto& s : shapes) {
+    OprojConvNormDepth g(false, s[0], s[1], s[2], s[3], stream);
+    // The split pass with a separate NormApply (G13C's default) and the
+    // last-workgroup apply route both fold: the consumer applies the scale.
+    for (const char* apply : {"0", "1"}) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+      for (const bool with_norm : {false, true}) {
+        INFO("norm=", with_norm, " k=", s[0], " C=", s[1], " K=", s[2],
+             " Q=", s[3], " apply=", std::string(apply));
+        g.with_norm = with_norm;
+        auto [unfolded, baseline] = g.run(stream, false);
+        auto [folded, candidate] = g.run(stream, true);
+        if (route) {
+          CHECK_EQ(folded + 1, unfolded);
+        }
+        for (size_t i = 0; i < 3; ++i) {
+          INFO("output ", i);
+          expect_bit_exact(baseline[i], candidate[i], stream);
+        }
+      }
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+    }
+  }
+}
+
+TEST_CASE("eager o_proj conv-norm fold replays or declines off its contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const OprojColumn column;
+  setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
+  OprojConvNormDepth g(true, 1024, 2304, 3, 1, stream);
+  SUBCASE("a consumer off the vec4 route forms the partials by dispatch") {
+    setenv("MLX_OMARCHY_INKLING_DEPTH_VEC4", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("off the split route the o_proj replays") {
+    setenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("off the R2S4W2 batch-1 column the o_proj replays") {
+    setenv("MLX_OMARCHY_WORD_B1", "0", 1);
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    unsetenv("MLX_OMARCHY_WORD_B1");
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("an o_proj row the caller keeps is not folded") {
+    auto [ref_n, ref] = g.run(stream, false, true);
+    auto [n, candidate] = g.run(stream, true, true);
+    CHECK_EQ(n, ref_n);
+    for (size_t i = 0; i < 4; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+}

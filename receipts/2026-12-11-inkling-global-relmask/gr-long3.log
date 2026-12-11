@@ -1,0 +1,29 @@
+7f2cd198f3c82d0f5edc437267c965cd87603b2fec04946ab33463400534ebda  probe_long.py
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+4618c330692471d3a9d1fcf21f69dd8ab9dede21ba2ef5f7fc9e9aea5a4f1c0e  rbw/mlx-0.32.4.dev202612110027+4afd474-py3-none-any.whl
+752afcc765a4f13d987c5c000f40cd39c91406b62d2f020d4254d8eaa03bd779  rbw/mlx_omarchy-0.32.4.dev202612110027+4afd474-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-cg: "verified":"match","dist_version":"0.32.4.dev202612110027+4afd474",
+== long 12289 load 1.00 0.93 1.29; cool: waited 0 s; before: soc_die 67.0 C, max sensor 67.0 C
+after: soc_die 89.7 C, max sensor 89.7 C
+{"tokens": 12289, "chunk": 128, "n_floor": 8192, "alpha": 0.1, "tau_array_chunks_at": [8192, 8320, 8448, 8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472, 9600, 9728, 9856, 9984, 10112, 10240, 10368, 10496, 10624, 10752, 10880, 11008, 11136, 11264, 11392, 11520, 11648, 11776, 11904, 12032, 12160], "first_decode_tau": 1.0405546485005308}
+{"flag": "MLX_OMARCHY_INKLING_GLOBAL_RELMASK_NORM=0", "steps": 17, "cache_states_equal": true, "steps_differ": 0, "first": null, "tokens_equal": true}
+long exit 0
+unset: mask_norm_1438 48 mask_1069 0 qkvr_norm_1068 8
+set: mask_norm_1438 40 mask_1069 8 qkvr_norm_1068 8
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 0.76 0.79 1.12; soc_die 90.3 C, max sensor 90.3 C

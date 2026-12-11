@@ -694,13 +694,16 @@ bool dispatch_gather_qmm_fp_combine(
 // or InklingPostMlpConvRes) skips its NormApply dispatch and leaves the
 // normed output unscaled; the depth-attention consumer applies the RMS
 // scale from the split's per-chunk sum-of-squares partials as it loads the
-// row. `partials` holds rows * chunks float32 values.
+// row. `partials` holds rows * chunks float32 values. With `recompute` the
+// producer wrote no partials (the o_proj conv-res fold), and the consumer
+// forms them from the unscaled row in the split pass's order.
 struct NormApplyDeferral {
   std::optional<array> partials;
   uint32_t rows{0};
   uint32_t cols{0};
   uint32_t chunks{0};
   float eps{0.0f};
+  bool recompute{false};
 };
 // InklingMoeCombine + InklingPostMlpConvRes fold (decode, L == 1): the
 // conv-res split kernel reads the combine's top-k expert rows and routing
@@ -717,6 +720,19 @@ bool dispatch_inkling_post_mlp_conv_res_combine(
     const array& experts,
     const array& route,
     NormApplyDeferral* deferral);
+// QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm fold (decode,
+// B == L == 1): one GEMV dispatch with the split pass as a per-column
+// epilogue writes the conv-norm outputs, and `deferral` asks the
+// depth-attention consumer to form the RMS partials (recompute). Returns
+// false having allocated nothing off the R2S4W2 batch-1 GEMV or the split
+// route.
+bool dispatch_qmm_post_attn_conv_norm(
+    const Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    NormApplyDeferral& deferral);
 // Dispatches an InklingPostAttnConvNorm or InklingPostMlpConvRes. A split
 // route with a separate NormApply skips the NormApply and sets
 // `deferral.partials`; every other route dispatches as eval_gpu does and

@@ -60,7 +60,8 @@ void main() {
   }
   uint CH = params.matrix_k;
   uint p_base = params.lhs_offset + t * CH;
-  float total = 0.0;
+  // precise: the ascending order the depth-attention ApplyFold consumers use.
+  precise float total = 0.0;
   for (uint i = 0u; i < CH; ++i) {
     total += part_data.values[p_base + i];
   }

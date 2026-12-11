@@ -80,6 +80,15 @@
         "DepthAttentionNormVec4ApplyFoldSg32BF16"
       ]
     },
+    "oproj-conv-norm-fold": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager o_proj GEMV folds the post-attention conv-norm split",
+      "kernels": [
+        "QmmVecQ4WordSubgroupBF16R2S4W2FastB1ConvResEpi",
+        "DepthAttentionVec4ApplyFoldRecomputeSg32F32",
+        "DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",

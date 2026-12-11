@@ -1,0 +1,3 @@
+{"prompt": "chat", "flag": "MLX_OMARCHY_INKLING_OPROJ_CONVRES=0", "prompt_tokens": 30, "steps": 65, "steps_differ": 65, "first": {"step": 0, "logits_differ": 118901, "argmax_off": 200001, "argmax_on": 200001}, "tokens_equal": false}
+{"prompt": "code", "flag": "MLX_OMARCHY_INKLING_OPROJ_CONVRES=0", "prompt_tokens": 30, "steps": 65, "steps_differ": 64, "first": {"step": 1, "logits_differ": 94037, "argmax_off": 200008, "argmax_on": 200008}, "tokens_equal": true}
+{"prompt": "eng", "flag": "MLX_OMARCHY_INKLING_OPROJ_CONVRES=0", "prompt_tokens": 46, "steps": 65, "steps_differ": 63, "first": {"step": 2, "logits_differ": 103185, "argmax_off": 371, "argmax_on": 371}, "tokens_equal": true}
