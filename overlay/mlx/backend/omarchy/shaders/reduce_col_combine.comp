@@ -1,0 +1,152 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Coalesced 2-D tiled column reduction, phase 2 of 2: reduces `params.reduce_size`
+// float32 partials laid out as [chunks, C] (C = params.output_size) produced by
+// reduce_col_chunk.comp and writes the rounded output to Output in STORAGE_TYPE.
+//
+// Covers Sum (operation == 0), Min (operation == 2), and Max (operation == 3)
+// with the same contiguous-slice ascending merge so Min/Max preserve exact
+// last-index +0/-0 tie resolution and earliest-NaN poisoning.
+//
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16.
+#version 460
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define STORE_OUTPUT(v) float16_t(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_OUTPUT(v) bf16_store(v)
+#else
+#define STORAGE_TYPE float
+#define STORE_OUTPUT(v) float(v)
+#endif
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Scratch {
+  float values[];
+} scratch_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared float sh_val[8][32];
+shared uint sh_valid[8][32];
+
+float combine_extreme(float acc, float next, uint op) {
+  if (isnan(acc)) {
+    return acc;
+  }
+  if (isnan(next)) {
+    return next;
+  }
+  if (op == 2u) {
+    return acc < next ? acc : next;
+  }
+  return acc > next ? acc : next;
+}
+
+void main() {
+  uint lid_x = gl_LocalInvocationID.x;
+  uint lid_y = gl_LocalInvocationID.y;
+  uint chunks = params.reduce_size;
+  uint C = params.output_size;
+  uint op = params.operation;
+
+  uint sub_rows = (chunks + 7u) >> 3u;
+  uint sub_start = lid_y * sub_rows;
+  uint sub_end = min(sub_start + sub_rows, chunks);
+
+  uint col_stride = gl_NumWorkGroups.x * 32u;
+  for (uint col_base = gl_WorkGroupID.x * 32u; col_base < C;
+       col_base += col_stride) {
+    uint col = col_base + lid_x;
+    bool in_bounds = col < C;
+    if (op == 0u) {
+      float a0 = 0.0;
+      float a1 = 0.0;
+      float a2 = 0.0;
+      float a3 = 0.0;
+      if (in_bounds && sub_start < sub_end) {
+        uint r = sub_start;
+        for (; r + 3u < sub_end; r += 4u) {
+          uint addr = r * C + col;
+          a0 += scratch_data.values[addr];
+          a1 += scratch_data.values[addr + C];
+          a2 += scratch_data.values[addr + 2u * C];
+          a3 += scratch_data.values[addr + 3u * C];
+        }
+        for (; r < sub_end; ++r) {
+          a0 += scratch_data.values[r * C + col];
+        }
+      }
+      sh_val[lid_y][lid_x] = (a0 + a1) + (a2 + a3);
+      barrier();
+      if (lid_y == 0u && in_bounds) {
+        float total = ((sh_val[0][lid_x] + sh_val[1][lid_x]) +
+                       (sh_val[2][lid_x] + sh_val[3][lid_x])) +
+                      ((sh_val[4][lid_x] + sh_val[5][lid_x]) +
+                       (sh_val[6][lid_x] + sh_val[7][lid_x]));
+        output_data.values[params.output_offset + col] = STORE_OUTPUT(total);
+      }
+      barrier();
+    } else {
+      float acc = 0.0;
+      uint valid = 0u;
+      if (in_bounds && sub_start < sub_end) {
+        acc = scratch_data.values[sub_start * C + col];
+        valid = 1u;
+        for (uint r = sub_start + 1u; r < sub_end; ++r) {
+          acc = combine_extreme(acc, scratch_data.values[r * C + col], op);
+        }
+      }
+      sh_val[lid_y][lid_x] = acc;
+      sh_valid[lid_y][lid_x] = valid;
+      barrier();
+      if (lid_y == 0u && in_bounds) {
+        float merged = 0.0;
+        bool has_any = false;
+        for (uint y = 0u; y < 8u; ++y) {
+          if (sh_valid[y][lid_x] != 0u) {
+            float v = sh_val[y][lid_x];
+            merged = has_any ? combine_extreme(merged, v, op) : v;
+            has_any = true;
+          }
+        }
+        output_data.values[params.output_offset + col] = STORE_OUTPUT(merged);
+      }
+      barrier();
+    }
+  }
+}

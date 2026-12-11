@@ -5139,3 +5139,101 @@ TEST_CASE("SDPA handles negative-stride QKV across f32 f16 and bf16") {
     check_sdpa(q_rev_s, k, v, "", m_rev, "additive_mask_rev");
   }
 }
+
+TEST_CASE("Coalesced column reduction handles float sum min max single and multi chunk") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // Exercise single-pass (R <= 512) and two-phase chunked (R > 512) across
+  // odd/non-multiple-of-32 column widths, 2-D axis=0 and 3-D axis=(0, 1),
+  // sliced non-zero lhs_offset, and float32/float16/bfloat16.
+  struct Case {
+    Shape shape;
+    std::vector<int> axes;
+  };
+  const std::vector<Case> cases = {
+      {{32, 1}, {0}},
+      {{65, 31}, {0}},
+      {{512, 33}, {0}},
+      {{513, 37}, {0}},
+      {{2050, 65}, {0}},
+      {{32, 33, 19}, {0, 1}},
+  };
+  const std::vector<Dtype> dtypes = {float32, float16, bfloat16};
+  for (Dtype dt : dtypes) {
+    for (const auto& tc : cases) {
+      size_t total = 1;
+      for (int d : tc.shape) {
+        total *= static_cast<size_t>(d);
+      }
+      std::vector<float> host(total);
+      for (size_t i = 0; i < total; ++i) {
+        host[i] = std::sin(static_cast<float>((i * 13u + 7u) % 251u) * 0.05f) *
+            0.25f;
+      }
+      array x = astype(array(host.data(), tc.shape, float32), dt, Device::cpu);
+      eval(x);
+
+      for (int op = 0; op < 3; ++op) {
+        array g = op == 0 ? sum(x, tc.axes, false, stream)
+            : op == 1     ? min(x, tc.axes, false, stream)
+                          : max(x, tc.axes, false, stream);
+        array c = op == 0 ? sum(x, tc.axes, false, Device::cpu)
+            : op == 1     ? min(x, tc.axes, false, Device::cpu)
+                          : max(x, tc.axes, false, Device::cpu);
+        array gf = astype(g, float32, Device::cpu);
+        array cf = astype(c, float32, Device::cpu);
+        eval({gf, cf});
+        REQUIRE(gf.shape() == cf.shape());
+        float tol = op == 0 ? (dt == float32 ? 2e-3f : 2e-1f) : 0.0f;
+        for (size_t i = 0; i < gf.size(); ++i) {
+          CHECK(std::abs(gf.data<float>()[i] - cf.data<float>()[i]) <= tol);
+        }
+      }
+    }
+  }
+
+  // Sliced non-zero lhs_offset + signed-zero tie-order & NaN propagation.
+  const int rows = 1040;
+  const int cols = 35;
+  std::vector<float> edge(static_cast<size_t>(rows) * cols, 0.0f);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      edge[static_cast<size_t>(r) * cols + c] = (c % 2 == 1) ? -0.0f : +0.0f;
+    }
+  }
+  for (int c = 0; c < cols; ++c) {
+    // Opposite-signed zero in an earlier chunk; the final row's sign must win.
+    edge[static_cast<size_t>(600) * cols + c] = (c % 2 == 1) ? +0.0f : -0.0f;
+    if (c % 5 == 0) {
+      edge[static_cast<size_t>(700) * cols + c] =
+          std::numeric_limits<float>::quiet_NaN();
+    }
+  }
+  array full(edge.data(), {rows, cols}, float32);
+  array sliced = slice(full, {3, 0}, {rows, cols}, stream);
+  array gmax = max(sliced, std::vector<int>{0}, false, stream);
+  array gmin = min(sliced, std::vector<int>{0}, false, stream);
+  array cmax = max(sliced, std::vector<int>{0}, false, Device::cpu);
+  array cmin = min(sliced, std::vector<int>{0}, false, Device::cpu);
+  eval({gmax, gmin, cmax, cmin});
+  for (int c = 0; c < cols; ++c) {
+    float gmv = gmax.data<float>()[c];
+    float cmv = cmax.data<float>()[c];
+    float gnv = gmin.data<float>()[c];
+    float cnv = cmin.data<float>()[c];
+    if (c % 5 == 0) {
+      CHECK(std::isnan(gmv));
+      CHECK(std::isnan(gnv));
+    } else {
+      // Exact sign-bit match with reduce_general.comp (last tie wins).
+      bool expected_neg = (c % 2 == 1);
+      CHECK(gmv == cmv);
+      CHECK(gnv == cnv);
+      CHECK(std::signbit(gmv) == expected_neg);
+      CHECK(std::signbit(gnv) == expected_neg);
+    }
+  }
+}
