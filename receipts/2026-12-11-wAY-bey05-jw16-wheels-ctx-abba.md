@@ -31,7 +31,9 @@ marker but intact `tok_s`/`ids` fields.)
 `b660ab700` reproduces its own 99.39-class number on the **new** boot: ~99.59. Current main
 exceeds 100 (mean 100.64). No boot-state or wheel regression exists at short context.
 
-### 4B@2048 wheel ABBA (3 pairs × 4 arms, earlier run same boot)
+### 4B@2048 4-arm wheel comparison — fixed-order rotation, 3 of 4 planned rounds
+### (run order `vcur-B, vcur-A, v99-B, v85-B` each round; the GPU-timeout kill
+### truncated round 4, so arm ordering is NOT counterbalanced)
 
 | arm | wheel/env | tok/s (mean) |
 |---|---|---|
@@ -40,7 +42,7 @@ exceeds 100 (mean 100.64). No boot-state or wheel regression exists at short con
 | v99-B | `b660ab700` | **82.62** — the R97 wheel is the *slowest* arm at ctx 2048 |
 | vcur-A (BLK4 only) | `9ecfe8e` + `MLX_OMARCHY_SDPA_G13C_BLK=4` | 86.02 |
 
-The 151-commit window `b660ab700 → 9ecfe8e` is net **+4.2%** at ctx 2048 on this boot.
+The 151-commit window `b660ab700 → 9ecfe8e` reads **+4.2%** at ctx 2048 on this boot — an **uncounterbalanced estimate**: the rotation ran every arm in fixed order and stopped after round 3, so drift/thermal ordering effects are not canceled. The qualitative ranking (v99 slowest, no wheel regression) is robust to that; the exact percentage is not.
 
 ### 4B@2048 shipped-vs-pre corrected ABBA (3 pairs, `9ecfe8e`)
 
@@ -83,7 +85,7 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
 
 ## Provenance / artifacts on jw16
 
-- `~/scratch/wAY-bey05-2/receipt-abba.log` — 4-arm wheel ABBA (3 pairs, 4B@2048)
+- `~/scratch/wAY-bey05-2/receipt-abba.log` — 4-arm wheel rotation, fixed order, 3 of 4 rounds (4B@2048)
 - `~/scratch/wAY-bey05-2/receipt-abba2.log` — corrected B-vs-A ABBA + guards
 - `~/scratch/wAY-bey05-2/receipt-shortctx.log` — ptok=11 parity check
 - `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log` — pending era-separating cell (Conclusion 2)
