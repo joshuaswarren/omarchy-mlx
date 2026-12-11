@@ -43,8 +43,11 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-// USE_FP16 swaps io_load/io_round_bits for pack/unpackHalf2x16 (core);
-// no f16 arithmetic extension is needed.
+// USE_FP16: io_round_bits rounds f32->f16 in integer math. On AGX/Asahi
+// a bare OpFConvert (float16_t cast) or packHalf2x16 truncates instead
+// of RTNE — only an FConvert fused into a store gets round-to-nearest —
+// so the prob bits for the sort key and the score store must not go
+// through either conversion instruction.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
@@ -100,13 +103,51 @@ uint f32_to_ord(float v) {
 }
 
 #ifdef USE_FP16
-// f16 storage: pack/unpack give round-to-nearest-even f16, bit-ordered for
-// non-negative probabilities exactly like the bf16 lane.
+// f16 storage: unpack widens exactly, io_round_bits does RTNE in integer
+// math; f16 bits are monotonic for non-negative probabilities exactly
+// like the bf16 lane.
 float io_load(uint16_t raw) {
   return unpackHalf2x16(uint(raw)).x;
 }
 uint io_round_bits(float v) {
-  return packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+  uint b = floatBitsToUint(v);
+  uint sign = (b >> 16u) & 0x8000u;
+  uint mag = b & 0x7fffffffu;
+  uint e8 = (mag >> 23u) & 0xffu;
+  uint m = mag & 0x7fffffu;
+  if (e8 == 0xffu) {
+    return sign | (m != 0u ? 0x7e00u : 0x7c00u);
+  }
+  if (e8 == 0u) {
+    return sign;
+  }
+  int e5 = int(e8) - 112;
+  if (e5 >= 31) {
+    return sign | 0x7c00u;
+  }
+  if (e5 > 0) {
+    uint m2 = m + 0xfffu + ((m >> 13u) & 1u);
+    if ((m2 & 0x800000u) != 0u) {
+      m2 = 0u;
+      e5 += 1;
+      if (e5 >= 31) {
+        return sign | 0x7c00u;
+      }
+    }
+    return sign | (uint(e5) << 10u) | (m2 >> 13u);
+  }
+  if (e8 < 102u) {
+    return sign;
+  }
+  uint mm = 0x800000u | m;
+  uint shift = 126u - e8;
+  uint t = mm >> shift;
+  uint rem = mm & ((1u << shift) - 1u);
+  uint halfb = 1u << (shift - 1u);
+  if (rem > halfb || (rem == halfb && (t & 1u) != 0u)) {
+    t += 1u;
+  }
+  return sign | t;
 }
 #else
 float io_load(uint16_t raw) {
