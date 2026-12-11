@@ -203,11 +203,15 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // calibration hypothesis, and the 2026-12-11 Inkling-2-Mini-4bit decode
 // A/B falsified it — the pure 2x4 bundle beat 2x8w2 87.60 vs 86.43 tok/s
 // mean on the diag wheel, and on the branch-vs-main wheel A/B the pure
-// bundle again won (86.43 vs 85.23 mean) while a hybrid keeping the
-// 2x8w2 fused aux kernels plus the R2S16 carve-out lost (85.07) — the
-// carve-out's R2S16 picks were tuned against 2x8w2 and regress under the
-// 2x4 base. Bit-exact ids on every leg
-// (receipts/2026-12-11-g17c-qmm-geom-2x4).
+// bundle again won (86.43 vs 85.23 mean). A same-wheel dense
+// Qwen3-4B-Instruct-2507-4bit A/B then showed pure 2x4 losing 154.7 vs
+// 159.2 to the 2x8w2 bundle: dense models route through the R2S8W2
+// fused SwiGLU/ResNorm/OutgateResNorm aux kernels that the pure bundle
+// drops. G17C therefore ships "2x4a": the measured-faster plain 2x4
+// word/multi kernels plus the retained 2x8w2 aux kernels, with no
+// R2S16 carve-out — its picks were tuned against 2x8w2 and regress under
+// the 2x4 base (hybrid+carve-out 85.07 < pure 86.43 on Inkling).
+// Bit-exact ids on every leg (receipts/2026-12-11-g17c-qmm-geom-2x4).
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
@@ -252,8 +256,8 @@ inline const char* select_default_qmm_geometry_name(
     const QmmWideCaps& caps,
     bool vram_activations_enabled) {
   if (device_name.find("G17C") != std::string_view::npos) {
-    // M5 Max: plain 2x4 word/multi measured fastest (comment above).
-    return "2x4";
+    // M5 Max: 2x4 word/multi + 2x8w2 fused aux (comment above).
+    return "2x4a";
   }
   if (select_qmm_2x8w2(
           device_name, physical_type, caps, vram_activations_enabled)) {

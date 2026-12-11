@@ -248,6 +248,18 @@ const QmmGeometry& qmm_geometry() {
           dev.physical_type(),
           wide_caps,
           omarchy::device_local_activations_enabled());
+      if (chosen == "2x4a") {
+        // G17C default: plain 2x4 word/multi (measured fastest on
+        // Inkling-2-Mini) on top of the 2x8w2 fused aux kernels (kept for
+        // dense models: SwiGLU/ResNorm/OutgateResNorm still fuse).
+        auto g = make_2x8w2();
+        g.columns = 8u;
+        g.word = K::QmmVecQ4WordSubgroupBF16;
+        g.multi = K::QmmVecQ4MultiSubgroupBF16;
+        g.name = "2x4a";
+        g.word_w2 = false;
+        return g;
+      }
       if (chosen == "2x8w2") {
         return make_2x8w2();
       }
@@ -267,6 +279,17 @@ const QmmGeometry& qmm_geometry() {
     }
     if (v == "2x8w2") {
       return make_2x8w2();
+    }
+    if (v == "2x4a") {
+      // Opt-in alias for the G17C default bundle (2x4 word/multi +
+      // 2x8w2 fused aux), so A/B runs can select it on any part.
+      auto g = make_2x8w2();
+      g.columns = 8u;
+      g.word = K::QmmVecQ4WordSubgroupBF16;
+      g.multi = K::QmmVecQ4MultiSubgroupBF16;
+      g.name = "2x4a";
+      g.word_w2 = false;
+      return g;
     }
     if (v == "1x8w2") {
       // DEC-04 screen geometry (opt-in only, never a default): single-row
@@ -331,7 +354,7 @@ const QmmGeometry& qmm_geometry() {
           K::QmmVecQ4MultiSubgroupBF16R2S4W2, "2x4w2"};
     }
     throw std::invalid_argument(
-        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
+        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4a 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
   }();
   return geometry;
 }
