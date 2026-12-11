@@ -1,14 +1,18 @@
 """The NVFP4 gather's lanes default per part.
 
-The M5 Max (G17C) takes the W2 gather path by default: the 2026-12-08 M5 Max
-lanes A/B (Inkling-2-Mini-4bit, six rounds of three prompts, arms rotated in
-one process) measured the W2 path 1.5-1.8% faster than the lanes-8 default and
-lanes-16 1.4-1.6% slower, so a wider fetch is not the limiter there and the
-M1 Max number does not carry over. The M1 Max (G13C) and G13D keep lanes-8.
+The M5 Max (G17C) takes lanes-16 at the direct gather-QMM site: the
+2026-12-11 G17C same-wheel ABBA (Inkling-2-Mini-4bit decode, index_count=8
+gather-QMMs, ids bit-exact) measured lanes-16 +2.2% decode end-to-end over
+W2R4S8 (86.33 vs 84.46 tok/s mean across three paired reps; lanes-8 flat,
+W2R2 flat-to-negative). That supersedes the 2026-12-08 sweep, which
+predated the moe_decode_budget=60000 calibration and used different
+shapes. The M1 Max (G13C) and G13D keep lanes-8. The fused-SwiGLU and
+combine gather sites keep G17C on the W2 path: those sites were not
+re-measured on the part.
 
-This pins that at every NVFP4 dispatch site: the lanes-8 default must not
-mention the G17C, must keep the G13C, and must still be overridable by the
-environment on any part.
+This pins that at every NVFP4 dispatch site: the direct site must name
+G17C for lanes-16, the other sites must not name G17C, every site must
+keep G13C, and the environment must still override on any part.
 """
 from __future__ import annotations
 
@@ -28,8 +32,10 @@ def _sites():
 
 def test_nvfp4_lanes_default_sites():
     _, matches = _sites()
-    for match in matches:
-        block = match.group(1)
+    direct, swiglu, combine = (m.group(1) for m in matches)
+    assert '"G17C"' in direct, direct
+    assert '"G13C"' in direct, direct
+    for block in (swiglu, combine):
         assert '"G17C"' not in block, block
         assert '"G13C"' in block, block
 
