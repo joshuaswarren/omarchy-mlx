@@ -133,21 +133,44 @@ Qwen3-4B-Instruct-2507-4bit: `2x4am` 160.69, 160.80 (mean **160.75**)
 vs `2x8w2` 160.55, 160.31 (mean **160.43**) — **+0.2% (parity)**, ids
 `b1bf4fc81cd96ba9` both.
 
-The shipped default beats the old bundle on Inkling and matches it on
-dense, bit-exact on every leg.
+### Leg set 6 — `multi_columns` fix re-verification (wheel `+48b9411f9`)
+
+Review found `2x4am` left `multi_columns = 0`, so the 16-column R2S8W2
+multi kernel inherited the word path's 8-column grid and launched twice
+the workgroups it needs (extra half ran full dot loops with stores
+column-suppressed). Leg sets 1-5 above were measured with that defect.
+The shipped head `48b9411f9` sets `multi_columns = 16u` in both `2x4am`
+constructions (and gives the `2x4aw` probe the mirrored 16-column word
+grid + `multi_columns = 8u`). Re-verified on wheel
+`mlx_omarchy 0.32.4.dev202612110632+48b9411f9`, prompt
+"What is the capital of France?", 128 tokens:
+
+Inkling-2-Mini-4bit: `2x4am` (env unset) **85.96** vs `2x8w2`
+85.54, 85.52 (mean **85.53**) — **+0.5%**, ids `91f6f16f0c8a704c` both.
+
+Qwen3-4B-Instruct-2507-4bit: `2x4am` (env unset) 160.02, 160.00 (mean
+**160.01**) vs `2x8w2` 160.17, 160.13 (mean **160.15**) — **parity
+(−0.1%)**, ids `4998d7291c325d61` both.
+
+Halving the wasted multi workgroups is wall-neutral on these benches
+(the suppressed half already overlapped), but the dispatch contract is
+now correct. The shipped default beats the old bundle on Inkling and
+matches it on dense, bit-exact on every leg.
 
 ## Tests
 
 `tests/test_qmm_geom_g17c.py` pins the contract: G17C absent from
 `select_qmm_apple_2x8w2`, `select_default_qmm_geometry_name` returns
 `"2x4am"` for G17C before the 2x8w2 branch, the default-branch `2x4am`
-construction keeps the plain 2x4 word kernel + R2S8W2 multi + the
-R2S8W2 fused aux kernels, and the deleted R2S16 carve-out helper stays
-deleted. `overlay/tests/omarchy/test_vram_activations.cpp` expects
+construction keeps the plain 2x4 word kernel + R2S8W2 multi +
+`multi_columns = 16u` + the R2S8W2 fused aux kernels, and the deleted
+R2S16 carve-out helper stays deleted.
+`overlay/tests/omarchy/test_vram_activations.cpp` expects
 `"2x4am"` for the Apple G17C GeomCase row.
 
-Built and run on the bench host at head `da03a02e4` (test binaries
-compiled from the head's sources against the wheel build's objects):
+Built and run on the bench host at head `48b9411f9` (test binaries
+compiled from the head's sources against the wheel build's objects;
+`.work/mlx` verified sha256-identical to the pushed overlay file):
 `omarchy_vram_activations_tests` all assertions passed;
 `omarchy_runtime_tests` 88/88 cases, 53004 assertions, SUCCESS.
 
