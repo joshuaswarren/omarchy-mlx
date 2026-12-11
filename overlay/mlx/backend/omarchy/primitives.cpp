@@ -35472,6 +35472,45 @@ static void dispatch_conv_norm_apply(
       1u);
 }
 
+// The split pass's per-chunk sum-of-squares partials of `rows` unscaled
+// rows of `normed` (`cols` float32 values) that the o_proj conv-res fold
+// wrote without them (InklingPostAttnConvNormSplitSumSqSg32BF16), for a
+// NormApply off the depth-attention vec4 fold.
+static array dispatch_split_sumsq(
+    omarchy::CommandEncoder& encoder,
+    const array& normed,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t chunks,
+    const std::string& tag) {
+  array partials({static_cast<int>(rows * chunks)}, float32, nullptr, {});
+  partials.set_data(allocate_omarchy(partials.nbytes()));
+  encoder.add_temporary(partials);
+  omarchy::ComputeParams params;
+  params.count = rows;
+  params.matrix_n = cols;
+  params.dims = 1u;
+  params.in_strides[0] = 256u;
+  params.in_strides[1] = chunks;
+  params.out_strides[0] =
+      checked_item_offset(partials, partials.size(), tag, partials);
+  params.shape[1] = checked_item_offset(normed, normed.size(), tag, partials);
+  // Only bindings 5 (the rows) and 7 (the partials) are read or written;
+  // the shader's other bindings take buffers of the same access.
+  std::array<omarchy::ComputeBinding, 8> bindings{
+      binding(normed), binding(normed), binding(normed), binding(normed),
+      binding(partials), binding(normed), binding(partials),
+      binding(partials)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingPostAttnConvNormSplitSumSqSg32BF16,
+      bindings,
+      params,
+      rows,
+      1u,
+      chunks);
+  return partials;
+}
+
 bool DepthAttention::use_fallback(Stream s) {
   const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
@@ -35549,33 +35588,50 @@ static void depth_attention(
       (D & 3) == 0 && (params.lhs_offset & 3u) == 0u &&
       (params.rhs_offset & 3u) == 0u && (params.aux_offset & 3u) == 0u &&
       (params.output_offset & 3u) == 0u;
-  const bool fold_kernel =
-      fold != nullptr && vec4 && inkling_caps_ok(s, 5u, 256u, 1152u);
+  // A recompute deferral (the o_proj conv-res fold) carries no partials:
+  // the vec4 fold kernel forms them from the row, and every other route
+  // has the split pass's sum-of-squares dispatch form them for its
+  // NormApply.
+  const bool recompute = fold != nullptr && fold->recompute;
+  const bool fold_kernel = fold != nullptr && vec4 &&
+      inkling_caps_ok(s, recompute ? 4u : 5u, 256u, recompute ? 1536u : 1152u);
+  std::optional<array> fold_partials;
   if (fold != nullptr) {
+    fold_partials = recompute && !fold_kernel
+        ? std::optional<array>(dispatch_split_sumsq(
+              encoder, partial_in, fold->rows, fold->cols, fold->chunks, tag))
+        : fold->partials;
     // The producer's eval may sit in an earlier command buffer.
-    encoder.add_temporary(*fold->partials);
+    if (fold_partials) {
+      encoder.add_temporary(*fold_partials);
+    }
     if (!fold_kernel) {
       dispatch_conv_norm_apply(
-          encoder, *fold->partials, partial_in, fold->rows, fold->cols,
+          encoder, *fold_partials, partial_in, fold->rows, fold->cols,
           fold->chunks, fold->eps, tag);
     }
   }
+  const bool part_binding = fold_kernel && !recompute;
   if (vec4 && inkling_caps_ok(s, 4u, 256u, 1152u)) {
     const bool q_major = depth_vec4_q_major(N, Q);
     params.flags = q_major ? 4u : 0u;
     std::array<omarchy::ComputeBinding, 5> bindings{
         binding(b), binding(p), binding(q), binding(out),
-        fold_kernel ? binding(*fold->partials) : binding(out)};
+        part_binding ? binding(*fold_partials) : binding(out)};
     if (fold_kernel) {
       params.dims = fold->chunks;
-      params.shape[1] = checked_item_offset(
-          *fold->partials, fold->partials->size(), tag, out);
+      if (part_binding) {
+        params.shape[1] = checked_item_offset(
+            *fold_partials, fold_partials->size(), tag, out);
+      }
       params.shape[2] = std::bit_cast<uint32_t>(fold->eps);
     }
     encoder.dispatch_compute(
-        fold_kernel ? omarchy::ComputeKernel::DepthAttentionVec4ApplyFoldSg32F32
-                    : omarchy::ComputeKernel::DepthAttentionVec4Sg32F32,
-        std::span(bindings).first(fold_kernel ? 5u : 4u),
+        !fold_kernel ? omarchy::ComputeKernel::DepthAttentionVec4Sg32F32
+            : recompute
+            ? omarchy::ComputeKernel::DepthAttentionVec4ApplyFoldRecomputeSg32F32
+            : omarchy::ComputeKernel::DepthAttentionVec4ApplyFoldSg32F32,
+        std::span(bindings).first(part_binding ? 5u : 4u),
         params,
         checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
         q_major ? 1u : checked_u32(Q, tag, out),
@@ -37706,6 +37762,128 @@ static void post_attn_conv_norm(
       1u);
 }
 
+// The o_proj -> InklingPostAttnConvNorm fold at decode (fused_chain): one
+// QmmVecQ4WordSubgroupBF16R2S4W2FastB1ConvResEpi dispatch runs the o_proj
+// GEMV the composed QuantizedMatmul picks and, per column, the split pass's
+// conv, residual, normed-row and new-state stores. It writes no partials:
+// `deferral` asks the depth-attention consumer to form them from the
+// unscaled row. Returns false having allocated nothing unless the o_proj
+// would take the R2S4W2 batch-1 column and the conv-norm the split route.
+static bool post_attn_conv_norm_qmm(
+    const QuantizedMatmul& qmm,
+    const std::vector<array>& qmm_inputs,
+    InklingPostAttnConvNorm& prim,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs,
+    omarchy::NormApplyDeferral& deferral) {
+  const std::string tag = prim.name();
+  auto s = prim.stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto [group_size, bits, mode, transpose] = qmm.state();
+  const array& xq = qmm_inputs.at(0);
+  const array& wq = qmm_inputs.at(1);
+  const array& sq = qmm_inputs.at(2);
+  const array& bq = qmm_inputs.at(3);
+  const array& st = inputs.at(0);
+  const array& x_in = inputs.at(1);
+  const array& wt = inputs.at(2);
+  const array& br = inputs.at(3);
+  if (group_size != 64 || bits != 4 || mode != QuantizationMode::Affine ||
+      !transpose || xq.dtype() != bfloat16 || xq.size() == 0 ||
+      wq.dtype() != uint32 || wq.ndim() != 2 || sq.dtype() != bfloat16 ||
+      sq.ndim() != 2 || bq.dtype() != bfloat16 || bq.ndim() != 2 ||
+      x_in.ndim() != 3 || x_in.shape(0) != 1 || x_in.shape(1) != 1 ||
+      x_in.dtype() != bfloat16 || st.dtype() != bfloat16 ||
+      wt.dtype() != bfloat16 || br.dtype() != bfloat16 ||
+      wt.ndim() != 3 || wt.shape(1) != 4 || st.ndim() != 3 ||
+      st.shape(0) != 1 || st.shape(1) != 3 || br.size() != x_in.size()) {
+    return false;
+  }
+  for (const array* a : {&xq, &wq, &sq, &bq, &st, &wt, &br}) {
+    if (!a->flags().row_contiguous) {
+      return false;
+    }
+  }
+  const uint32_t n = static_cast<uint32_t>(wq.shape(0));
+  const uint32_t k = static_cast<uint32_t>(xq.shape(-1));
+  const size_t C = static_cast<size_t>(x_in.shape(2));
+  if (n != C || xq.size() != k || static_cast<size_t>(st.shape(2)) != C ||
+      static_cast<size_t>(wt.shape(0)) != C ||
+      static_cast<uint32_t>(wq.shape(1)) * 8u != k ||
+      static_cast<uint32_t>(sq.shape(1)) * 64u != k ||
+      sq.shape() != bq.shape() || static_cast<uint32_t>(sq.shape(0)) != n) {
+    return false;
+  }
+  constexpr uint32_t kSplitChunk = 256u;
+  const uint32_t nch = static_cast<uint32_t>((C + kSplitChunk - 1u) / kSplitChunk);
+  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+  const auto& caps = encoder.device().capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (split_off || nch <= 1u || !subgroup_ready ||
+      !inkling_sg32_ok(encoder.device(), 256u) ||
+      !inkling_caps_ok(s, 8u, 256u, 64u) ||
+      encoder.device().compute().binding_limit() < 11u) {
+    return false;
+  }
+  const uint32_t x_off = checked_item_offset(xq, xq.size(), tag, outputs.at(0));
+  const uint32_t w_off = checked_item_offset(wq, wq.size(), tag, outputs.at(0));
+  if ((x_off & 7u) != 0u) {
+    return false;
+  }
+  const auto gemv = lm_head_gemv_pick(encoder, true, n, k, w_off, xq.size());
+  if (gemv.first !=
+          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2FastB1 ||
+      gemv.second > omarchy::kMaxComputeGroupCountX) {
+    return false;
+  }
+  array& ores = outputs.at(0);
+  array& onorm = outputs.at(1);
+  array& nst = outputs.at(2);
+  ores.set_data(allocate_omarchy(ores.nbytes()));
+  onorm.set_data(allocate_omarchy(onorm.nbytes()));
+  nst.set_data(allocate_omarchy(nst.nbytes()));
+  omarchy::ComputeParams params;
+  params.count = n;
+  params.operation = 4u;
+  params.reduce_size = 64u;
+  params.output_size = n;
+  params.lhs_offset = x_off;
+  params.rhs_offset = w_off;
+  params.aux_offset = checked_item_offset(sq, sq.size(), tag, ores);
+  params.aux_size = checked_item_offset(bq, bq.size(), tag, ores);
+  params.matrix_m = 1u;
+  params.matrix_n = n;
+  params.matrix_k = k;
+  params.shape[0] = 1u;
+  params.shape[3] = prim.add_res() ? 1u : 0u;
+  params.alpha = prim.inv_scale();
+  params.in_strides[0] = checked_item_offset(st, st.size(), tag, ores);
+  params.in_strides[1] = checked_item_offset(wt, wt.size(), tag, ores);
+  params.in_strides[2] = checked_item_offset(br, br.size(), tag, ores);
+  params.in_strides[3] = n;
+  params.out_strides[0] = checked_item_offset(ores, ores.size(), tag, ores);
+  params.out_strides[1] = checked_item_offset(onorm, onorm.size(), tag, ores);
+  params.out_strides[2] = checked_item_offset(nst, nst.size(), tag, ores);
+  std::array<omarchy::ComputeBinding, 11> bindings{
+      binding(xq), binding(wq), binding(sq), binding(bq), binding(ores),
+      binding(st), binding(wt), binding(br), binding(ores), binding(onorm),
+      binding(nst)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2FastB1ConvResEpi,
+      bindings,
+      params,
+      gemv.second,
+      1u,
+      1u);
+  deferral = omarchy::NormApplyDeferral{
+      std::nullopt, 1u, static_cast<uint32_t>(C), nch, prim.eps(), true};
+  return true;
+}
+
 void InklingPostAttnConvNorm::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -38523,17 +38701,27 @@ static void depth_attention_norm(
       (D & 3) == 0 && (params.lhs_offset & 3u) == 0u &&
       (params.rhs_offset & 3u) == 0u && (params.aux_offset & 3u) == 0u &&
       (params.shape[0] & 3u) == 0u && (params.output_offset & 3u) == 0u;
-  const bool fold_kernel =
-      fold != nullptr && vec4 && inkling_caps_ok(s, 6u, 256u, 1152u);
+  // A recompute deferral (the o_proj conv-res fold): see depth_attention.
+  const bool recompute = fold != nullptr && fold->recompute;
+  const bool fold_kernel = fold != nullptr && vec4 &&
+      inkling_caps_ok(s, recompute ? 5u : 6u, 256u, recompute ? 1536u : 1152u);
+  std::optional<array> fold_partials;
   if (fold != nullptr) {
+    fold_partials = recompute && !fold_kernel
+        ? std::optional<array>(dispatch_split_sumsq(
+              encoder, partial_in, fold->rows, fold->cols, fold->chunks, tag))
+        : fold->partials;
     // The producer's eval may sit in an earlier command buffer.
-    encoder.add_temporary(*fold->partials);
+    if (fold_partials) {
+      encoder.add_temporary(*fold_partials);
+    }
     if (!fold_kernel) {
       dispatch_conv_norm_apply(
-          encoder, *fold->partials, partial_in, fold->rows, fold->cols,
+          encoder, *fold_partials, partial_in, fold->rows, fold->cols,
           fold->chunks, fold->eps, tag);
     }
   }
+  const bool part_binding = fold_kernel && !recompute;
   if (vec4 && inkling_caps_ok(s, 5u, 256u, 1152u)) {
     const bool q_major = depth_vec4_q_major(N, Q);
     if (q_major) {
@@ -38545,18 +38733,21 @@ static void depth_attention_norm(
         binding(queries),
         binding(nw),
         binding(out),
-        fold_kernel ? binding(*fold->partials) : binding(out)};
+        part_binding ? binding(*fold_partials) : binding(out)};
     if (fold_kernel) {
       params.dims = fold->chunks;
-      params.shape[1] = checked_item_offset(
-          *fold->partials, fold->partials->size(), tag, out);
+      if (part_binding) {
+        params.shape[1] = checked_item_offset(
+            *fold_partials, fold_partials->size(), tag, out);
+      }
       params.shape[2] = std::bit_cast<uint32_t>(fold->eps);
     }
     encoder.dispatch_compute(
-        fold_kernel
-            ? omarchy::ComputeKernel::DepthAttentionNormVec4ApplyFoldSg32BF16
-            : omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16,
-        std::span(bindings).first(fold_kernel ? 6u : 5u),
+        !fold_kernel ? omarchy::ComputeKernel::DepthAttentionNormVec4Sg32BF16
+            : recompute
+            ? omarchy::ComputeKernel::DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16
+            : omarchy::ComputeKernel::DepthAttentionNormVec4ApplyFoldSg32BF16,
+        std::span(bindings).first(part_binding ? 6u : 5u),
         params,
         checked_u32(q_major ? N * static_cast<size_t>(Q) : N, tag, out),
         q_major ? 1u : checked_u32(Q, tag, out),
@@ -39457,6 +39648,28 @@ bool dispatch_inkling_post_mlp_conv_res_combine(
       outputs,
       &experts,
       &route,
+      deferral);
+}
+
+bool dispatch_qmm_post_attn_conv_norm(
+    const Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    NormApplyDeferral& deferral) {
+  if (typeid(qmm_prim) != typeid(QuantizedMatmul) ||
+      typeid(conv_prim) != typeid(fast::InklingPostAttnConvNorm) ||
+      qmm_inputs.size() != 4 || conv_inputs.size() != 4 ||
+      outputs.size() != 3) {
+    return false;
+  }
+  return fast::post_attn_conv_norm_qmm(
+      static_cast<const QuantizedMatmul&>(qmm_prim),
+      qmm_inputs,
+      static_cast<fast::InklingPostAttnConvNorm&>(conv_prim),
+      conv_inputs,
+      outputs,
       deferral);
 }
 

@@ -16,6 +16,12 @@ layout(set = 0, binding = 3, std430) readonly buffer ResBuf { uint16_t values[];
 layout(set = 0, binding = 4, std430) writeonly buffer OutResBuf { float values[]; } ores_data;
 #ifdef USE_LASTWG_APPLY
 layout(set = 0, binding = 5, std430) coherent buffer OutNormBuf { float values[]; } onorm_data;
+#elif defined(SPLIT_SUMSQ)
+// SPLIT_SUMSQ (InklingPostAttnConvNormSplitSumSqSg32BF16): only the split
+// pass's per-chunk sum-of-squares partials, from an unscaled row that the
+// o_proj conv-res fold already wrote, for a NormApply that cannot form them
+// itself. The other bindings go unused.
+layout(set = 0, binding = 5, std430) readonly buffer OutNormBuf { float values[]; } onorm_data;
 #else
 layout(set = 0, binding = 5, std430) writeonly buffer OutNormBuf { float values[]; } onorm_data;
 #endif
@@ -107,6 +113,9 @@ void main() {
   uint nst_b = params.aux_size + b * Km1 * C;
 
   for (uint c = c0 + tid; c < c1; c += 256u) {
+#ifdef SPLIT_SUMSQ
+    float r = onorm_data.values[params.shape[1] + bl * C + c];
+#else
     float r = compute_r(b, l, L, Km1, K, C, c, x_b, br_b, add_res);
     if (l + 1u == L) {
       for (uint k = 0u; k < Km1; ++k) {
@@ -115,6 +124,7 @@ void main() {
     }
     ores_data.values[or_b + c] = r;
     onorm_data.values[params.shape[1] + bl * C + c] = r;
+#endif
     sum_sq = fma(r, r, sum_sq);
   }
 #ifdef USE_SG32

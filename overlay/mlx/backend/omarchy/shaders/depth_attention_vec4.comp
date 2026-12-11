@@ -52,7 +52,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output {
   vec4 values[];
 } output_data;
 
-#ifdef APPLY_FOLD
+#if defined(APPLY_FOLD) && !defined(APPLY_FOLD_RECOMPUTE)
 // The NormApply fold: the producer's split pass left the partial row
 // unscaled, and its per-chunk sum-of-squares partials give the RMS scale.
 layout(set = 0, binding = 4, std430) readonly buffer NormPart {
@@ -86,6 +86,10 @@ layout(push_constant) uniform Params {
 
 shared float s_sg[32][8];
 shared float s_w[32];
+#ifdef APPLY_FOLD_RECOMPUTE
+// One subgroup sum per 32 channels of the row: at most 3072 / 32.
+shared float s_split_sq[96];
+#endif
 
 void main() {
   uint Q = params.matrix_m;
@@ -128,11 +132,39 @@ void main() {
   // InklingNormApplyVec4F32's arithmetic: the ascending chunk sum, then one
   // multiply per element.
   uint CH = params.dims;
+#ifdef APPLY_FOLD_RECOMPUTE
+  // The o_proj conv-res fold writes no partials, so form them from the
+  // unscaled row as InklingPostAttnConvNormSplitSg32BF16 does: chunk j's
+  // subgroup k holds channel 256 j + 32 k + lane, takes fma(r, r, 0.0) per
+  // lane and one subgroupAdd, and the chunk partial adds its eight subgroup
+  // sums in order.
+  uint sq_lane = tid & 31u;
+  for (uint g = tid >> 5u; g < CH * 8u; g += 8u) {
+    uint c = g * 32u + sq_lane;
+    vec4 v = partial_data.values[p4_base + (min(c, D - 1u) >> 2u)];
+    float rv = v[c & 3u];
+    precise float sq = c < D ? fma(rv, rv, 0.0) : 0.0;
+    float sg_sq = subgroupAdd(sq);
+    if (sq_lane == 0u) {
+      s_split_sq[g] = sg_sq;
+    }
+  }
+  barrier();
+  precise float total = 0.0;
+  for (uint i = 0u; i < CH; ++i) {
+    uint g8 = i * 8u;
+    precise float part = s_split_sq[g8] + s_split_sq[g8 + 1u] +
+        s_split_sq[g8 + 2u] + s_split_sq[g8 + 3u] + s_split_sq[g8 + 4u] +
+        s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u] + s_split_sq[g8 + 7u];
+    total += part;
+  }
+#else
   uint part_base = params.shape[1] + t * CH;
   float total = 0.0;
   for (uint i = 0u; i < CH; ++i) {
     total += norm_part.values[part_base + i];
   }
+#endif
   float row_scale =
       inversesqrt(total / float(D) + uintBitsToFloat(params.shape[2]));
   pa *= row_scale;

@@ -1183,6 +1183,19 @@ struct MoeCombineConvResFold {
   array conv_node;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
+// QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm (decode, B == L ==
+// 1): skips the private o_proj node; one GEMV dispatch with the conv-norm
+// split pass as a per-column epilogue writes the conv-norm outputs, and the
+// NormApply fold's consumer forms the RMS partials from the unscaled row
+// (one dispatch and one wave fewer per attention layer, the same bits).
+// MLX_OMARCHY_INKLING_OPROJ_CONVRES=0 disables it.
+struct QmmConvResFold {
+  array qmm_node;
+  std::shared_ptr<Primitive> qmm_prim;
+  std::vector<array> qmm_inputs;
+  array conv_node;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
 // InklingPostAttnConvNorm / InklingPostMlpConvRes + DepthAttention(Norm):
 // the producer's split pass skips its NormApply and the consumer's vec4
 // kernel applies the RMS scale as it loads the row (one dispatch fewer per
@@ -1452,6 +1465,9 @@ struct EagerFusionState {
   TapeIndex<size_t> moe_combine_convres_skip_roles;
   TapeIndex<size_t> moe_combine_convres_roles;
   std::vector<MoeCombineConvResFold> moe_combine_convres_folds;
+  TapeIndex<size_t> qmm_convres_skip_roles;
+  TapeIndex<size_t> qmm_convres_roles;
+  std::vector<QmmConvResFold> qmm_convres_folds;
   TapeIndex<size_t> norm_apply_producer_roles;
   TapeIndex<size_t> norm_apply_consumer_roles;
   std::vector<NormApplyFold> norm_apply_folds;
@@ -1541,6 +1557,8 @@ struct EagerFusionState {
       gather_fp_combine_roles.track_ = &role_members;
       moe_combine_convres_skip_roles.track_ = &role_members;
       moe_combine_convres_roles.track_ = &role_members;
+      qmm_convres_skip_roles.track_ = &role_members;
+      qmm_convres_roles.track_ = &role_members;
       norm_apply_producer_roles.track_ = &role_members;
       norm_apply_consumer_roles.track_ = &role_members;
       grouped_rms_roles.track_ = &role_members;
@@ -1584,6 +1602,8 @@ struct EagerFusionState {
     gather_fp_combine_roles.prepare(tape_size);
     moe_combine_convres_skip_roles.prepare(tape_size);
     moe_combine_convres_roles.prepare(tape_size);
+    qmm_convres_skip_roles.prepare(tape_size);
+    qmm_convres_roles.prepare(tape_size);
     norm_apply_producer_roles.prepare(tape_size);
     norm_apply_consumer_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
@@ -1619,6 +1639,7 @@ struct EagerFusionState {
     gather_fp_swiglu_folds.clear();
     gather_fp_combine_folds.clear();
     moe_combine_convres_folds.clear();
+    qmm_convres_folds.clear();
     norm_apply_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
@@ -1683,6 +1704,29 @@ static const array* norm_apply_fold_input(const array& cons, bool in_tape) {
     return nullptr;
   }
   return &nrm;
+}
+
+// MLX_OMARCHY_INKLING_OPROJ_CONVRES=0 turns off the o_proj conv-res fold.
+static bool qmm_convres_enabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_OPROJ_CONVRES");
+  return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+}
+
+// The o_proj conv-res fold's tape shape: a private 4-input QuantizedMatmul
+// that is the one-row x input of a 4-input InklingPostAttnConvNorm on its
+// stream. Every conv-norm output holds the conv-norm inputs, so the
+// o_proj has one reader edge per output.
+static bool qmm_convres_fold_nodes(const array& qmm, const array& conv_node) {
+  if (!is_op(&qmm, typeid(QuantizedMatmul)) || qmm.inputs().size() != 4 ||
+      !is_op(&conv_node, typeid(fast::InklingPostAttnConvNorm)) ||
+      conv_node.inputs().size() != 4 ||
+      conv_node.inputs()[1].id() != qmm.id() ||
+      qmm.primitive().stream() != conv_node.primitive().stream()) {
+    return false;
+  }
+  const array& x = conv_node.inputs()[1];
+  return x.ndim() == 3 && x.shape(0) == 1 && x.shape(1) == 1 &&
+      rope_norm_fold_node_private(qmm, conv_node.siblings().size() + 1);
 }
 
 // Two RoPE offset inputs can share one buffer binding when they are the
@@ -2930,6 +2974,10 @@ struct MoeCombineConvResTmpl {
   uint32_t combine_idx{0};
   uint32_t conv_idx{0};
 };
+struct QmmConvResTmpl {
+  uint32_t qmm_idx{0};
+  uint32_t conv_idx{0};
+};
 struct NormApplyTmpl {
   uint32_t consumer_idx{0};
   bool normed_in_tape{false};
@@ -3028,6 +3076,7 @@ struct FoldPlanTemplate {
   std::vector<GatherFpSwigluTmpl> gather_fp_swiglu_folds;
   std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
   std::vector<MoeCombineConvResTmpl> moe_combine_convres_folds;
+  std::vector<QmmConvResTmpl> qmm_convres_folds;
   std::vector<NormApplyTmpl> norm_apply_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
@@ -3993,6 +4042,16 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
     }
     tmpl.moe_combine_convres_folds.push_back(
         MoeCombineConvResTmpl{*c_idx, *v_idx});
+  }
+  // 18b. QuantizedMatmul (o_proj) + InklingPostAttnConvNorm folds.
+  tmpl.qmm_convres_folds.reserve(state.qmm_convres_folds.size());
+  for (const auto& f : state.qmm_convres_folds) {
+    auto q_idx = find_tape_pos(f.qmm_node.id(), id_map);
+    auto v_idx = find_tape_pos(f.conv_node.id(), id_map);
+    if (!q_idx || !v_idx) {
+      return std::nullopt;
+    }
+    tmpl.qmm_convres_folds.push_back(QmmConvResTmpl{*q_idx, *v_idx});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -5083,6 +5142,30 @@ bool instantiate_fold_plan(
         combine_node.inputs(),
         conv_node,
         MoeCombineConvResFold::State::pending});
+  }
+  // 18b. QuantizedMatmul (o_proj) + InklingPostAttnConvNorm folds, after
+  // the NormApply folds whose consumer forms the partials.
+  state.qmm_convres_folds.reserve(tmpl.qmm_convres_folds.size());
+  for (size_t fi = 0; fi < tmpl.qmm_convres_folds.size(); ++fi) {
+    const auto& ft = tmpl.qmm_convres_folds[fi];
+    const array& qmm_node = tape[ft.qmm_idx];
+    const array& conv_node = tape[ft.conv_idx];
+    if (!qmm_convres_enabled() ||
+        !qmm_convres_fold_nodes(qmm_node, conv_node) ||
+        state.norm_apply_producer_roles.find(conv_node.id()) == nullptr) {
+      return false;
+    }
+    state.qmm_convres_skip_roles.put_if_absent(qmm_node.id(), fi);
+    state.qmm_convres_roles.put_if_absent(conv_node.id(), fi);
+    for (const auto& sib : conv_node.siblings()) {
+      state.qmm_convres_roles.put_if_absent(sib.id(), fi);
+    }
+    state.qmm_convres_folds.push_back(QmmConvResFold{
+        qmm_node,
+        qmm_node.primitive_ptr(),
+        qmm_node.inputs(),
+        conv_node,
+        QmmConvResFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
   state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
@@ -11456,6 +11539,43 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         conv_node,
         MoeCombineConvResFold::State::pending});
   }
+  // QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm (decode, B == L
+  // == 1): skips the private o_proj node whose output is the conv-norm x
+  // input; one GEMV dispatch with the split pass as a per-column epilogue
+  // writes the conv-norm outputs. Only where the NormApply fold above
+  // owns the conv-norm, since its consumer forms the RMS partials. Off the
+  // R2S4W2 batch-1 GEMV or the split route the dispatch refuses and the
+  // o_proj replays.
+  if (qmm_convres_enabled()) {
+    for (const auto& conv_node : tape) {
+      if (!is_op(&conv_node, typeid(fast::InklingPostAttnConvNorm)) ||
+          claimed.count(conv_node.id()) || conv_node.inputs().size() != 4 ||
+          state->norm_apply_producer_roles.find(conv_node.id()) == nullptr) {
+        continue;
+      }
+      const array* qmm = lookup(conv_node.inputs()[1]);
+      if (qmm == nullptr || claimed.count(qmm->id()) ||
+          uses[qmm->id()] != 1 || !qmm_convres_fold_nodes(*qmm, conv_node)) {
+        continue;
+      }
+      const size_t fi = state->qmm_convres_folds.size();
+      state->qmm_convres_skip_roles.put_if_absent(qmm->id(), fi);
+      // A settle can reach any conv-norm output first, so each one carries
+      // the role.
+      state->qmm_convres_roles.put_if_absent(conv_node.id(), fi);
+      for (const auto& sib : conv_node.siblings()) {
+        state->qmm_convres_roles.put_if_absent(sib.id(), fi);
+      }
+      claimed.put_if_absent(qmm->id(), 1);
+      claimed.put_if_absent(conv_node.id(), 1);
+      state->qmm_convres_folds.push_back(QmmConvResFold{
+          *qmm,
+          qmm->primitive_ptr(),
+          qmm->inputs(),
+          conv_node,
+          QmmConvResFold::State::pending});
+    }
+  }
   // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
   //   r1  = [Reshape](x)                         (..., G, D)
   //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
@@ -13694,6 +13814,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_swiglu_skip_roles, id) ||
         in_idx(es.gather_fp_combine_skip_roles, id) ||
         in_idx(es.moe_combine_convres_skip_roles, id) ||
+        in_idx(es.qmm_convres_skip_roles, id) ||
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
@@ -13715,6 +13836,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_swiglu_roles, id) ||
         in_idx(es.gather_fp_combine_roles, id) ||
         in_idx(es.moe_combine_convres_roles, id) ||
+        in_idx(es.qmm_convres_roles, id) ||
         in_idx(es.norm_apply_producer_roles, id) ||
         in_idx(es.norm_apply_consumer_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
@@ -14524,6 +14646,53 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     }
     return false;
   }
+  if (auto skip = eager_state->qmm_convres_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->qmm_convres_folds[*skip].state !=
+        QmmConvResFold::State::failed;
+  }
+  if (auto cit = eager_state->qmm_convres_roles.find(node.id());
+      cit != nullptr) {
+    auto& fold = eager_state->qmm_convres_folds[*cit];
+    // The planner admits only a conv-norm the NormApply fold owns.
+    auto& na = eager_state->norm_apply_folds
+        [*eager_state->norm_apply_producer_roles.find(node.id())];
+    if (fold.state == QmmConvResFold::State::done) {
+      return true;
+    }
+    if (fold.state == QmmConvResFold::State::failed) {
+      return na.produced;
+    }
+    auto& encoder = get_command_encoder(stream);
+    // The skipped o_proj's inputs are operands of whichever dispatch runs
+    // below, and no eval pins them as its inputs.
+    for (const auto& input : fold.qmm_inputs) {
+      encoder.add_temporary(input);
+    }
+    auto outputs = node.outputs();
+    if (fold.qmm_prim &&
+        dispatch_qmm_post_attn_conv_norm(
+            *fold.qmm_prim, fold.qmm_inputs, node.primitive(), node.inputs(),
+            outputs, na.deferral)) {
+      na.produced = true;
+      fold.state = QmmConvResFold::State::done;
+      fold.qmm_inputs.clear();
+      return true;
+    }
+    fold.state = QmmConvResFold::State::failed;
+    // The skip path passed the o_proj node; eval it into a fresh output and
+    // share the buffer back so the conv-norm reads its x.
+    array tmp(fold.qmm_node.shape(), fold.qmm_node.dtype(), fold.qmm_prim, {});
+    std::vector<array> q_outs{tmp};
+    fold.qmm_prim->eval_gpu(fold.qmm_inputs, q_outs);
+    fold.qmm_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.qmm_node);
+    fold.qmm_inputs.clear();
+    dispatch_inkling_conv_norm(
+        node.primitive(), node.inputs(), outputs, na.deferral);
+    na.produced = true;
+    return true;
+  }
   if (auto pit = eager_state->norm_apply_producer_roles.find(node.id());
       pit != nullptr) {
     auto& fold = eager_state->norm_apply_folds[*pit];
@@ -14538,13 +14707,14 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (auto cit = eager_state->norm_apply_consumer_roles.find(node.id());
       cit != nullptr) {
     auto& fold = eager_state->norm_apply_folds[*cit];
-    if (!fold.deferral.partials) {
+    if (!fold.deferral.partials && !fold.deferral.recompute) {
       return false;
     }
     auto outputs = node.outputs();
     dispatch_depth_attention_apply_fold(
         node.primitive(), node.inputs(), outputs, fold.deferral);
     fold.deferral.partials.reset();
+    fold.deferral.recompute = false;
     return true;
   }
   if (eager_state->gather_wsum_roles.size() != 0) {

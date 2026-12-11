@@ -5302,6 +5302,70 @@ void main() {
 #if defined(QMM_WORD_BATCH1) && (defined(QMM_VEC_MULTI) || defined(QMM_VEC_SWIGLU) || defined(QMM_VEC_RESNORM) || defined(QMM_VEC_TOKENS) || defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS))
 #error "QMM_WORD_BATCH1 is only supported on single-weight word decode"
 #endif
+#if defined(QMM_VEC_INKLING_CONVRES) && \
+    (!defined(QMM_WORD_BATCH1) || !defined(USE_BF16) || ROWS_PER_SLOT != 2)
+#error "QMM_VEC_INKLING_CONVRES builds on the bf16 2-row batch-1 word column"
+#endif
+#ifdef QMM_VEC_INKLING_CONVRES
+// Inkling o_proj -> InklingPostAttnConvNorm split pass at decode (B == L ==
+// 1, 4-tap conv), folded onto the o_proj columns: channel c = column + r
+// takes inkling_post_attn_conv_norm.comp compute_r's expressions over its
+// state window and the bf16 o_proj value, then that kernel's raw residual,
+// unscaled normed and new conv-state stores. No o_proj row and no
+// sum-of-squares partials are written: the depth-attention consumer forms
+// the partials from the unscaled row (APPLY_FOLD_RECOMPUTE). Offsets:
+// in_strides[0] state (row stride in_strides[3]), in_strides[1] conv
+// weight, in_strides[2] residual, out_strides[0..2] residual, normed and
+// new-state rows; params.alpha the conv scale; shape[3] bit 0 adds the
+// residual. Bindings 5-10 ride the free slots above the single-weight set.
+layout(set = 0, binding = 5, std430) readonly buffer CrState {
+  uint16_t values[];
+} cr_state;
+layout(set = 0, binding = 6, std430) readonly buffer CrWeight {
+  uint16_t values[];
+} cr_weight;
+layout(set = 0, binding = 7, std430) readonly buffer CrRes {
+  uint16_t values[];
+} cr_res;
+layout(set = 0, binding = 8, std430) writeonly buffer CrOutRes {
+  float values[];
+} cr_ores;
+layout(set = 0, binding = 9, std430) writeonly buffer CrOutNorm {
+  float values[];
+} cr_onorm;
+layout(set = 0, binding = 10, std430) writeonly buffer CrNewState {
+  uint16_t values[];
+} cr_nst;
+void inkling_convres_store(uint c, float total) {
+  uint16_t x_bits = STORE_VALUE(total);
+  float xv = LOAD_VALUE(x_bits);
+  uint st = params.in_strides[0] + c;
+  uint row = params.in_strides[3];
+  uint16_t s0 = cr_state.values[st];
+  uint16_t s1 = cr_state.values[st + row];
+  uint16_t s2 = cr_state.values[st + 2u * row];
+  uint wb = params.in_strides[1] + c * 4u;
+  // precise keeps fma(s0, w0, 0.0) an fma, as compute_r's loop-carried
+  // first step is.
+  precise float conv = 0.0;
+  conv = fma(LOAD_VALUE(s0), LOAD_VALUE(cr_weight.values[wb]), conv);
+  conv = fma(LOAD_VALUE(s1), LOAD_VALUE(cr_weight.values[wb + 1u]), conv);
+  conv = fma(LOAD_VALUE(s2), LOAD_VALUE(cr_weight.values[wb + 2u]), conv);
+  conv = fma(xv, LOAD_VALUE(cr_weight.values[wb + 3u]), conv);
+  float conv_r = LOAD_VALUE(STORE_VALUE(conv));
+  float h = LOAD_VALUE(STORE_VALUE((conv_r + xv) * params.alpha));
+  float r = (params.shape[3] & 1u) != 0u
+      ? (LOAD_VALUE(cr_res.values[params.in_strides[2] + c]) + h)
+      : h;
+  cr_ores.values[params.out_strides[0] + c] = r;
+  cr_onorm.values[params.out_strides[1] + c] = r;
+  uint ns = params.out_strides[2] + c;
+  uint C = params.matrix_n;
+  cr_nst.values[ns] = s1;
+  cr_nst.values[ns + C] = s2;
+  cr_nst.values[ns + 2u * C] = x_bits;
+}
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
@@ -5335,10 +5399,16 @@ void main() {
     }
     for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
       float total = subgroupAdd(acc[r]);
+#ifdef QMM_VEC_INKLING_CONVRES
+      if (lane_in_slot == r && column + r < n) {
+        inkling_convres_store(column + r, total);
+      }
+#else
       if (lane_in_slot == 0u && column + r < n) {
         output_data.values[params.output_offset + column + r] =
             STORE_VALUE(total);
       }
+#endif
     }
   }
 #else

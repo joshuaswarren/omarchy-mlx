@@ -2831,6 +2831,17 @@ enum class ComputeKernel : uint16_t {
   ArgReduceCombineU32,
   ArgReduceCombineI64,
   ArgReduceCombineU64,
+  // Inkling o_proj -> InklingPostAttnConvNorm fold at decode: the R2S4W2
+  // batch-1 o_proj GEMV with the conv-norm split pass as a per-column
+  // epilogue (qmm_vec.comp QMM_VEC_INKLING_CONVRES), the depth-attention
+  // vec4 folds that form the split partials from the unscaled row
+  // (APPLY_FOLD_RECOMPUTE), and the split pass's sum-of-squares alone
+  // (SPLIT_SUMSQ) for a NormApply off the vec4 route. Appended before Count
+  // so earlier ComputeKernel profile ids stay stable.
+  QmmVecQ4WordSubgroupBF16R2S4W2FastB1ConvResEpi,
+  DepthAttentionVec4ApplyFoldRecomputeSg32F32,
+  DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16,
+  InklingPostAttnConvNormSplitSumSqSg32BF16,
   Count,
 };
 
