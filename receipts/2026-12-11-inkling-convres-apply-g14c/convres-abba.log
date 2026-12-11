@@ -1,0 +1,47 @@
+provenance: dev-overlay libmlx.so sha256:ff92e9cd43571dff wheel:0.32.4 (w7S env-gated A/B, no RECORD check)
+{"mlx": "0.32.4", "mlx_lm": "/tmp/inkling_env/mlx_lm/utils.py", "arms": {"A": {}, "B": {"MLX_OMARCHY_INKLING_CONVRES_FUSED": "0"}}, "tokens": 64, "warm": 8, "rounds": 6}
+Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 3293.01it/s]
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+{"round": 1, "arm": "B", "prompt": "chat", "ms_per_token": 22.691, "digest": "2b2603e91e6a3f46"}
+{"round": 1, "arm": "B", "prompt": "code", "ms_per_token": 22.709, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "B", "prompt": "eng", "ms_per_token": 22.707, "digest": "562158fd0c94d9c1"}
+{"round": 1, "arm": "A", "prompt": "chat", "ms_per_token": 22.982, "digest": "2b2603e91e6a3f46"}
+{"round": 1, "arm": "A", "prompt": "code", "ms_per_token": 22.966, "digest": "0e200c619aa46e3f"}
+{"round": 1, "arm": "A", "prompt": "eng", "ms_per_token": 23.111, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "A", "prompt": "chat", "ms_per_token": 22.989, "digest": "2b2603e91e6a3f46"}
+{"round": 2, "arm": "A", "prompt": "code", "ms_per_token": 23.001, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "A", "prompt": "eng", "ms_per_token": 22.997, "digest": "562158fd0c94d9c1"}
+{"round": 2, "arm": "B", "prompt": "chat", "ms_per_token": 22.661, "digest": "2b2603e91e6a3f46"}
+{"round": 2, "arm": "B", "prompt": "code", "ms_per_token": 22.73, "digest": "0e200c619aa46e3f"}
+{"round": 2, "arm": "B", "prompt": "eng", "ms_per_token": 22.812, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "B", "prompt": "chat", "ms_per_token": 22.767, "digest": "2b2603e91e6a3f46"}
+{"round": 3, "arm": "B", "prompt": "code", "ms_per_token": 22.671, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "B", "prompt": "eng", "ms_per_token": 22.834, "digest": "562158fd0c94d9c1"}
+{"round": 3, "arm": "A", "prompt": "chat", "ms_per_token": 22.985, "digest": "2b2603e91e6a3f46"}
+{"round": 3, "arm": "A", "prompt": "code", "ms_per_token": 22.996, "digest": "0e200c619aa46e3f"}
+{"round": 3, "arm": "A", "prompt": "eng", "ms_per_token": 23.001, "digest": "562158fd0c94d9c1"}
+{"round": 4, "arm": "A", "prompt": "chat", "ms_per_token": 22.977, "digest": "2b2603e91e6a3f46"}
+{"round": 4, "arm": "A", "prompt": "code", "ms_per_token": 23.186, "digest": "0e200c619aa46e3f"}
+{"round": 4, "arm": "A", "prompt": "eng", "ms_per_token": 22.971, "digest": "562158fd0c94d9c1"}
+{"round": 4, "arm": "B", "prompt": "chat", "ms_per_token": 22.643, "digest": "2b2603e91e6a3f46"}
+{"round": 4, "arm": "B", "prompt": "code", "ms_per_token": 22.627, "digest": "0e200c619aa46e3f"}
+{"round": 4, "arm": "B", "prompt": "eng", "ms_per_token": 22.678, "digest": "562158fd0c94d9c1"}
+{"round": 5, "arm": "B", "prompt": "chat", "ms_per_token": 22.638, "digest": "2b2603e91e6a3f46"}
+{"round": 5, "arm": "B", "prompt": "code", "ms_per_token": 22.632, "digest": "0e200c619aa46e3f"}
+{"round": 5, "arm": "B", "prompt": "eng", "ms_per_token": 22.694, "digest": "562158fd0c94d9c1"}
+{"round": 5, "arm": "A", "prompt": "chat", "ms_per_token": 23.008, "digest": "2b2603e91e6a3f46"}
+{"round": 5, "arm": "A", "prompt": "code", "ms_per_token": 23.019, "digest": "0e200c619aa46e3f"}
+{"round": 5, "arm": "A", "prompt": "eng", "ms_per_token": 23.007, "digest": "562158fd0c94d9c1"}
+{"round": 6, "arm": "A", "prompt": "chat", "ms_per_token": 22.987, "digest": "2b2603e91e6a3f46"}
+{"round": 6, "arm": "A", "prompt": "code", "ms_per_token": 23.011, "digest": "0e200c619aa46e3f"}
+{"round": 6, "arm": "A", "prompt": "eng", "ms_per_token": 22.996, "digest": "562158fd0c94d9c1"}
+{"round": 6, "arm": "B", "prompt": "chat", "ms_per_token": 22.666, "digest": "2b2603e91e6a3f46"}
+{"round": 6, "arm": "B", "prompt": "code", "ms_per_token": 22.733, "digest": "0e200c619aa46e3f"}
+{"round": 6, "arm": "B", "prompt": "eng", "ms_per_token": 22.923, "digest": "562158fd0c94d9c1"}
+prompt | arm | median ms/token | B/A | tokens match arm A
+chat | A | 22.986 | 1.0000 | True
+chat | B | 22.664 | 0.9860 | True
+code | A | 23.006 | 1.0000 | True
+code | B | 22.690 | 0.9863 | True
+eng | A | 22.999 | 1.0000 | True
+eng | B | 22.759 | 0.9896 | True

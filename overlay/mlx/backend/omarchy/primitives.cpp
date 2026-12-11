@@ -37656,14 +37656,19 @@ void InklingQkvrConvNorm::eval_gpu(
 // workgroup of a row scales the whole row through coherent buffers. On the
 // 16-inch M1 Max (G13C) the split + NormApply pair runs faster than the fold
 // (Inkling-2-Mini decode 21.6 -> 21.1 ms/token, tokens identical;
-// receipts/2026-12-09-inkling-convres-apply-g13c). Other parts keep the fold.
+// receipts/2026-12-09-inkling-convres-apply-g13c). The M2 Max (G14C) is
+// faster the same way (22.99 -> 22.70 ms/token, tokens identical;
+// receipts/2026-12-11-inkling-convres-apply-g14c). Other parts keep the
+// fold.
 // MLX_OMARCHY_INKLING_CONVRES_FUSED=0/1 forces it either way.
 static bool inkling_convres_apply_fused(omarchy::Device& dev) {
   const int forced = decode_path_override("MLX_OMARCHY_INKLING_CONVRES_FUSED");
   if (forced >= 0) {
     return forced == 1;
   }
-  return dev.capabilities().device_name.find("G13C") == std::string::npos;
+  const std::string& name = dev.capabilities().device_name;
+  return name.find("G13C") == std::string::npos &&
+         name.find("G14C") == std::string::npos;
 }
 
 bool InklingPostAttnConvNorm::use_fallback(Stream s) {
