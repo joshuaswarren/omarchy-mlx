@@ -15518,21 +15518,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         } else {
           vec_kernel = geometry.word;
           qmm_groups = (params.matrix_n + geometry.columns - 1u) / geometry.columns;
-          // Per-shape word override on G17C under the default selection
-          // (MLX_OMARCHY_QMM_GEOM unset): the measured R2S16-winning Ns
-          // take the wide word build; the rest of the bundle is unchanged.
-          static const bool qmm_geom_env_unset =
-              omarchy::env_str("MLX_OMARCHY_QMM_GEOM") == nullptr;
-          if (qmm_geom_env_unset &&
-              vec_kernel ==
-                  omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
-              omarchy::qmm_g17c_wide_word_n(
-                  encoder.device().capabilities().device_name,
-                  params.matrix_n)) {
-            vec_kernel =
-                omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16;
-            qmm_groups = (params.matrix_n + 31u) / 32u;
-          }
         }
         if (params.rhs_offset % 2u == 0u && (params.shape[1] % 2u == 0u) &&
             (params.matrix_n >= 2048u ||

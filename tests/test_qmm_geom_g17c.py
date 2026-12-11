@@ -8,13 +8,15 @@ pure bundle won again (86.43 vs 85.23 mean) while a hybrid keeping the
 carve-out's picks were tuned against 2x8w2 and regress under the 2x4
 base. G17C therefore defaults to the exact pure 2x4 bundle — the same
 QmmGeometry MLX_OMARCHY_QMM_GEOM=2x4 selects — with no part-special
-surgery inside qmm_geometry() and no carve-out under the new default.
+surgery inside qmm_geometry(). The G17C R2S16 word carve-out
+(qmm_g17c_wide_word_n, unreachable under every default once 2x8w2 left
+the part's default) was deleted in the same change.
 
 These pins are source-grep contracts: the Apple 2x8w2 list must not name
 G17C, the default selector must return "2x4" for G17C before the 2x8w2
 branch, the default branch of qmm_geometry() must carry no G17C
-special-case (G17C takes the shared plain 2x4 return), and the R2S16
-word carve-out must not cover the plain 2x4 word kernel.
+special-case (G17C takes the shared plain 2x4 return), and the deleted
+carve-out helper must stay deleted.
 """
 from __future__ import annotations
 
@@ -59,12 +61,7 @@ def test_no_g17c_special_geometry_in_default_branch():
     assert '"G17C"' not in block, block
 
 
-def test_r2s16_carveout_excludes_plain_word_kernel():
-    text = PRIMITIVES.read_text()
-    m = re.search(
-        r"qmm_geom_env_unset &&(.*?)qmm_g17c_wide_word_n", text, re.DOTALL
-    )
-    assert m, "R2S16 carve-out condition not found"
-    block = m.group(1)
-    assert "QmmVecQ4WordSubgroupBF16R2S8W2" in block, block
-    assert "QmmVecQ4WordSubgroupBF16)" not in block, block
+def test_r2s16_carveout_deleted():
+    text = PRIMITIVES.read_text() + DLA.read_text()
+    assert "qmm_g17c_wide_word_n" not in text
+    assert "qmm_geom_env_unset" not in text
