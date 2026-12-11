@@ -3142,6 +3142,18 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   }
 }
 
+TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+
+  // f32-A_log GQA (hk != hv) is the admitted route; bf16 A_log and
+  // equal-head shapes stay off (BMG admission is f32-only, matching
+  // the G13G scoping; receipts comment in device.h).
+  CHECK(gdn_decode_coalesced_default(b60, 8, 4));
+  CHECK(gdn_decode_coalesced_default(b60, 8, 4, true));
+  CHECK(!gdn_decode_coalesced_default(b60, 8, 4, false));
+  CHECK(!gdn_decode_coalesced_default(b60, 8, 8));
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;
