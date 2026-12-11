@@ -11,9 +11,9 @@
 //   K=2304, eliminating the 25% / 10% tail-lane idle waste of 32-lane rows),
 //   coalesces 8 x 8B = 64B weight cache lines, broadcasts input_x 4x across
 //   the subgroup, and keeps ~20 32-bit registers for full occupancy.
-// - Loads the next iteration's weight and scale words before the current
-//   iteration's math, so their latency overlaps that math; the last iteration
-//   reloads its own words.
+// - Loads the next iteration's weight and scale words (and, with
+//   ROWS_PER_LANE > 1, its x words) before the current iteration's math, so
+//   their latency overlaps that math; the last iteration reloads its own words.
 // - ROWS_PER_LANE=2 gives a lane two adjacent rows (a gate/up pair stays in
 //   one lane): one x load per iteration feeds both rows, and each row keeps
 //   the one-row path's per-lane order, reduction and stores, so its bits do
@@ -287,27 +287,17 @@ void main() {
     sw_val[j] = iters > 0u ? scales.values[sw[j]] : uint16_t(0u);
     acc[j] = 0.0;
   }
-#ifdef CMB_CONVRES
-  // A workgroup's subgroups read 8 different x rows, so x misses the cache
-  // that the plain kernel's subgroups share: the next iteration's x words
-  // load before the current iteration's math, as the weight words do.
+  // The next iteration's x words load before the current iteration's math,
+  // as the weight words do.
   uvec4 xb_n = iters > 0u ? input_x.values[xp + 1u] : uvec4(0u);
   uvec4 xa_n = iters > 0u ? input_x.values[xp] : uvec4(0u);
-#endif
   for (uint it = 0u; it < iters; ++it) {
-#ifdef CMB_CONVRES
     uvec4 xb = xb_n;
     uvec4 xa = xa_n;
     bool more = it + 1u < iters;
     xp += more ? xp_step : 0u;
     xb_n = input_x.values[xp + 1u];
     xa_n = input_x.values[xp];
-#else
-    uvec4 xb = input_x.values[xp + 1u];
-    uvec4 xa = input_x.values[xp];
-    xp += xp_step;
-    bool more = it + 1u < iters;
-#endif
     uvec2 ww_n[ROWS_PER_LANE];
     uint16_t sw_n[ROWS_PER_LANE];
     [[unroll]] for (uint j = 0u; j < kRowsPerLane; ++j) {
