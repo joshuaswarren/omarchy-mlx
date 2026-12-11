@@ -1077,6 +1077,22 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
+  // B60 widens nvfp4 MoE-gather decode batches to 240000 (Inkling-2-Mini
+  // folds ~1049 dispatches into ~1 submission per token, +2-9% measured)
+  // while affine-Q4 gather batches stay at the dense 120000 pending their
+  // own sweep, and prefill keeps the 120000 cap.
+  CHECK(omarchy::batch_work_budget(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", false, false) ==
+        120000);
+  CHECK(omarchy::batch_work_budget(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", false, true) ==
+        240000);
+  CHECK(omarchy::batch_work_budget(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", false, true,
+            true) == 120000);
+  CHECK(omarchy::batch_work_budget(
+            "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", true, true) ==
+        120000);
 
   // G17C narrows MoE-gather decode batches to 60000 while dense decode
   // keeps 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000);
