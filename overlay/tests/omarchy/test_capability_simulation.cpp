@@ -2930,6 +2930,31 @@ TEST_CASE("G16C takes the HD128 online-RoPE decode admission") {
   }
 }
 
+// G15S (Apple M3 Pro, 18-core GPU) admissions: the equal-head GDN
+// conv+delta+norm coalesced kernel measured +3.3% decode on
+// Qwen3.8-2B-4bit and Recur32 mode 2 measured +5.3% pf512 prefill
+// (4-pair warm interleaved ABBA, bit-identical greedy digests,
+// receipts/2026-12-11-g15s-gdn-knob-calibration/). Only the measured
+// gates move: the GQA/f32a siblings, the Sg32Fast variant, and the
+// Dv-split pair stay off on this part.
+TEST_CASE("G15S takes the equal-head GDN coalesced + recur32 mode 2 admissions") {
+  using namespace omarchy;
+  const std::string g15s = "Apple M3 Pro (G15S B1)";
+
+  CHECK(gdn_recur32_default_mode(g15s, false, false) == 2);
+  CHECK(gdn_recur32_default_mode(g15s, true, false) == 2);
+  CHECK(gdn_recur32_default_mode(g15s, false, true) == 0);
+
+  CHECK(gdn_conv_coalesced_default(g15s, 8, 8));
+  CHECK(gdn_conv_coalesced_default(g15s, 16, 16));
+  CHECK(!gdn_conv_coalesced_default(g15s, 8, 4));
+  CHECK(!gdn_conv_coalesced_f32a_default(g15s));
+  CHECK(!gdn_conv_sg32_fast_default(g15s));
+  CHECK(!gdn_conv_dvsplit_default(g15s));
+  CHECK(!gdn_decode_coalesced_default(g15s, 8, 4));
+  CHECK(!gdn_decode_coalesced_default(g15s, 8, 8));
+}
+
 // G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
 // R2S19W2Fast tile is default-on for N % 1216 == 0 (receipts/
 // 2026-12-11-g18g-swiglu-r2s19: +1.24% e2e decode, identical greedy ids).
