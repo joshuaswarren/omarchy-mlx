@@ -203,6 +203,14 @@ inline bool qmm_coopmat_rows128_requested(const CapabilityReport& caps) {
       device_name.find("G14C") != std::string::npos) {
     return true;
   }
+  // Measured exception: G17S (Apple M5 Pro, t6050) stays on the 32-row
+  // Xbf16 FullN pick -- the capability-admitted 128-row SG8 K64 tile
+  // loses 5.2% prefill on Qwen3-4B-4bit pf512 (587.3 vs 558.1 tok/s,
+  // 4-pair ABBA, identical greedy ids) and 5.8% on Qwen3.8-2B pf512
+  // (receipts/2026-12-11-w80-g17s-qmm-prefill-rows.md).
+  if (device_name.find("G17S") != std::string::npos) {
+    return false;
+  }
   // Capability default for unlisted parts: the 128-row SG8 build needs a
   // 256-lane workgroup and its K=64 staged tile in shared memory.
   return qmm_coopmat_tile_family_capable(caps) &&
@@ -231,6 +239,11 @@ inline bool qmm_coopmat_rows64_requested(const CapabilityReport& caps) {
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos) {
     return true;
+  }
+  // Measured exception: G17S stays on the 32-row pick (see the
+  // rows128 clause above for the measurement).
+  if (device_name.find("G17S") != std::string::npos) {
+    return false;
   }
   // Capability default for unlisted parts: the 64-row variants are
   // 128-lane workgroups; the K=64 staged tile is the largest they ask
@@ -263,6 +276,11 @@ inline bool qmm_coopmat_sg4_requested(const CapabilityReport& caps) {
   // the family (the probe below would otherwise reroute its measured
   // pick to the SG4 build).
   if (device_name.find("G16S") != std::string::npos) {
+    return false;
+  }
+  // Measured exception: G17S takes the non-SG4 32-row pick with the
+  // 128/64-row exclusions above (same measured arm).
+  if (device_name.find("G17S") != std::string::npos) {
     return false;
   }
   // Capability default: SG4 variants are 128-lane workgroups.
