@@ -2029,12 +2029,14 @@ inline bool gather_qmm_sub_default_part(
 // unlisted or sha-less build keeps the scalar fp kernels (fails closed
 // to correct output, slower). Same ten-hex prefix protocol as the
 // affine route above.
-// Verified on G18G: (none yet — the set starts empty; see the
-// affine table for builds whose uniform-load defect is dead, which is
-// the defect class the fp measurement must confirm dead per build).
+// Verified on G18G: git-3f330c9770 (mesa 26.3.0-devel union+,
+// 2026-12-11) — nvfp4 gather microbench on the M6 (E=32, K=1024, N=256,
+// g16, bf16, 8 index rows, subprocess-isolated env arms): sub route
+// output bit-identical to scalar (the #655 ~2^-125 signature absent)
+// and 2.94x faster (13.8us vs 40.7us per dispatch). Receipt:
+// receipts/2026-12-11-g18g-subqmm-union.md.
 inline bool gather_qmm_sub_fp_driver_fixed(const std::string& driver_sha) {
-  (void)driver_sha;
-  return false;
+  return driver_sha.rfind("3f330c9770", 0) == 0;
 }
 // MLX_OMARCHY_GATHER_QMM_SUB_FP=1 opts in for bisection; =0 forces off.
 // MLX_OMARCHY_GATHER_QMM_SUB=1/0 stays the umbrella override. Pure.

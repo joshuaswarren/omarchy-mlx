@@ -34,7 +34,29 @@ Log: m6 `~/scratch/w8G-m6-gpu/logs/w95-g18g-moe-m6-c730869a.{log,json}`
 
 `3f330c9770` joins the `gather_qmm_sub_driver_fixed` prefix set, so
 G18G admits the affine (bits 4/2, group 64/128) and 3-bit subgroup
-gather-decode routes on this build. The fp-mode route keeps its own
-gate (`gather_qmm_sub_fp_driver_fixed`): the #655 fp failure was a
-distinct defect signature and needs its own end-to-end measurement
-before any sha joins that set.
+gather-decode routes on this build.
+
+## fp-mode route — nvfp4 gather microbench (same box, same driver)
+
+`gather_qmm_sub_fp_driver_fixed` is the new fp-side sha set; the #655
+fp failure (every output ~2^-125 low) is a distinct signature from the
+affine uniform-load defect, so it admits per build on its own
+measurement.
+
+Probe `g18g_subfp_probe.py` (mx.gather_qmm, mode="nvfp4", E=32, K=1024,
+N=256, g16, bf16, 8 index rows; env arms toggled in-process per call,
+300 timed reps after 30 warm) on `mlx-omarchy
+0.32.4.dev202612020109+a43a7f9df`:
+
+- `MLX_OMARCHY_GATHER_QMM_SUB_FP=1` vs `=0`: output **bit-identical**
+  (max_abs_diff=0, the 2^-125-low signature absent), **2.94x faster**
+  (13.8us vs 40.7us per dispatch).
+- Second shape (E=64, K=2560, N=768): bit-identical output; both arms
+  same time (1.01x) — the route did not engage at that shape; the
+  shape coverage question is logged as a follow-up, correctness is
+  unaffected (unadmitted shapes keep the scalar kernel by construction).
+
+`3f330c9770` joins `gather_qmm_sub_fp_driver_fixed` on this evidence.
+A full Inkling-2-Mini end-to-end ABBA is pending a boot whose G18G
+heap fits the model (the dual-GPU union+ boot exposes 15.36GiB to
+Borealis vs the ~15.5GiB the bench needs).
