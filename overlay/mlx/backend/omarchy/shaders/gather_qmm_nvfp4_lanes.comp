@@ -143,44 +143,6 @@ float fp8_decode_scaled(uint bits) {
   return unpackHalf2x16((bits + (bits & 0x80u)) << 7u).x * 4194304.0;
 }
 
-#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
-  float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
-  float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
-  float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
-  float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
-  float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
-  float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
-  float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
-  float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
-
-#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
-  uint _w = (W); \
-  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
-  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
-  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
-  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
-  float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
-  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
-  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
-  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
-  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
-  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
-}
-
-#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
-  uint _w = (W); \
-  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
-  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
-  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
-  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
-  float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
-  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
-  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
-  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
-  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
-  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
-}
-
 #ifdef CMB_CONVRES
 float cr_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -225,6 +187,44 @@ void cmb_convres_store(uint c) {
   cr_norm.values[params.out_strides[1] + c] = cr_load(out_raw);
 }
 #endif
+
+#define UNPACK_BF16_8(XV, X0, X1, X2, X3, X4, X5, X6, X7) \
+  float X0 = uintBitsToFloat(((XV).x & 0xFFFFu) << 16u); \
+  float X1 = uintBitsToFloat((XV).x & 0xFFFF0000u); \
+  float X2 = uintBitsToFloat(((XV).y & 0xFFFFu) << 16u); \
+  float X3 = uintBitsToFloat((XV).y & 0xFFFF0000u); \
+  float X4 = uintBitsToFloat(((XV).z & 0xFFFFu) << 16u); \
+  float X5 = uintBitsToFloat((XV).z & 0xFFFF0000u); \
+  float X6 = uintBitsToFloat(((XV).w & 0xFFFFu) << 16u); \
+  float X7 = uintBitsToFloat((XV).w & 0xFFFF0000u);
+
+#define FP4_DOT8_INIT(W, X0, X1, X2, X3, X4, X5, X6, X7, OUT_D) { \
+  uint _w = (W); \
+  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
+  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
+  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
+  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
+  float _dr = fma((X6), _p26.y, (X7) * _p37.y); \
+  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
+  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
+
+#define FP4_DOT8_CHAIN(W, X0, X1, X2, X3, X4, X5, X6, X7, IN_D, OUT_D) { \
+  uint _w = (W); \
+  uint _o = ((_w >> 3u) & 0x1E1E1E1Eu) + 0x70707070u; \
+  uint _e = ((_w & 0x0F0F0F0Fu) << 1u) + 0x70707070u; \
+  vec2 _p37 = unpackHalf2x16(_o & 0x8E008E00u); \
+  vec2 _p26 = unpackHalf2x16(_e & 0x8E008E00u); \
+  float _dr = fma((X6), _p26.y, fma((X7), _p37.y, (IN_D))); \
+  vec2 _p15 = unpackHalf2x16((_o << 8u) & 0x8E008E00u); \
+  vec2 _p04 = unpackHalf2x16((_e << 8u) & 0x8E008E00u); \
+  _dr = fma((X4), _p04.y, fma((X5), _p15.y, _dr)); \
+  _dr = fma((X2), _p26.x, fma((X3), _p37.x, _dr)); \
+  OUT_D = fma((X0), _p04.x, fma((X1), _p15.x, _dr)); \
+}
 
 void main() {
   uint lid = gl_LocalInvocationID.x;
