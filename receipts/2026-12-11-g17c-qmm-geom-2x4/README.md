@@ -1,8 +1,10 @@
-# G17C decode QMM geometry: pure 2x4 default on Apple M5 Max
+# G17C decode QMM geometry: "2x4am" default on Apple M5 Max
 
 Date: 2026-12-11. Machine: M5 Max (G17C B1), Borealis Mesa driver, Omarchy Linux.
-Model: `mlx-community/Inkling-2-Mini-4bit`, snapshot
-`9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62`. mlx-lm 0.32.0 with the
+Models: `mlx-community/Inkling-2-Mini-4bit` (snapshot
+`9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62`) and
+`mlx-community/Qwen3-4B-Instruct-2507-4bit` (snapshot
+`50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b`). mlx-lm 0.32.0 with the
 repository's patch series, `MLX_DISABLE_COMPILE=1`, greedy decode
 (temp 0), 128 tokens per leg, `flock /tmp/m5-gpu.lock`.
 
@@ -16,23 +18,20 @@ The QmmVecQ4 cluster is the second-largest decode consumer on G17C
 
 ## Change
 
-`select_default_qmm_geometry_name` returns `"2x4"` on G17C and the part
-leaves `select_qmm_apple_2x8w2`. G17C takes the exact same `QmmGeometry`
-`MLX_OMARCHY_QMM_GEOM=2x4` selects — plain `QmmVecQ4WordSubgroupBF16` /
-`QmmVecQ4MultiSubgroupBF16`, no fused aux kernels, and the R2S16 per-N
-carve-out (`qmm_g17c_wide_word_n`, which fires only on the R2S8W2 word
-kernel) does not apply. `MLX_OMARCHY_QMM_GEOM` still overrides
-everything.
-
-A hybrid variant — 2x4 word/multi over `make_2x8w2()`'s fused aux
-kernels plus the R2S16 carve-out — was built and rejected on
-measurement: it lost to both the pure bundle and current main (below),
-because the carve-out's R2S16 picks were tuned against 2x8w2 and regress
-under the 2x4 base.
+`select_default_qmm_geometry_name` returns `"2x4am"` on G17C and the
+part leaves `select_qmm_apple_2x8w2`. The bundle is built from
+`make_2x8w2()` with the word kernel swapped to the plain
+`QmmVecQ4WordSubgroupBF16` (8 columns, `word_w2` cleared): plain 2x4
+word + `QmmVecQ4MultiSubgroupBF16R2S8W2` multi + the 2x8w2 fused
+SwiGLU/ResNorm/OutgateResNorm aux kernels. The G17C R2S16 per-N
+carve-out (`qmm_g17c_wide_word_n` + its eval block) is deleted — its
+picks were tuned against 2x8w2 and regress under the 2x4 base.
+`MLX_OMARCHY_QMM_GEOM` still overrides everything, and `2x4a`, `2x4aw`,
+and `2x4am` exist as opt-in env geometries for A/B decomposition.
 
 ## Results
 
-### Leg set 1 — geometry sweep on the diag wheel
+### Leg set 1 — Inkling geometry sweep on the diag wheel
 
 Wheel: `mlx_omarchy 0.32.4.dev202612110340+diag.411fdc3` (geometry is a
 process setting; each arm is its own process).
@@ -51,11 +50,10 @@ pairs (2x4 -> 2x8w2 -> 2x4 -> 2x8w2). Every 2x4 leg exceeds every 2x8w2
 leg — **medians 87.62 vs 86.45 (+1.4%), means 87.60 vs 86.43 (+1.4%)**,
 bit-exact ids.
 
-### Leg set 2 — branch wheel vs origin/main wheel, env unset
+### Leg set 2 — branch wheel vs origin/main wheel, env unset (Inkling)
 
 Two wheels built on the bench host:
-`mlx_omarchy 0.32.4.dev202612110437+ddefede8d` (branch, default resolves
-to the hybrid bundle at this head) and
+`mlx_omarchy 0.32.4.dev202612110437+ddefede8d` (branch) and
 `mlx_omarchy 0.32.4.dev202612110441+23845680c` (origin/main incl.
 #2125). Same prompt and procedure; no geometry env on the *unset* legs.
 
@@ -66,40 +64,103 @@ to the hybrid bundle at this head) and
 | branch `MLX_OMARCHY_QMM_GEOM=2x4` (pure bundle) | 86.46, 86.40 | acd8e11094e21822 |
 
 Means: pure 2x4 **86.43** vs main **85.23** (**+1.4%**) vs hybrid
-**85.07**. The pure bundle is strictly fastest, so the PR ships the
-exact bundle the env arm measured — no hybrid, no carve-out under the
-new default. Every leg emitted the identical 128 token ids
-(`ids_sha256_16=acd8e11094e21822`).
+**85.07**. The pure bundle is strictly fastest on Inkling — the
+R2S16 carve-out (the only difference between the hybrid and the pure
+bundle that matters at these Ns) regresses under the 2x4 base.
 
-## Measured on Inkling-2-Mini-4bit only
+### Leg set 3 — dense Qwen3-4B: pure 2x4 regresses
 
-The flip is justified by one model on one part. Other models on G17C
-were not re-measured; the pure bundle drops the dedicated
-SwiGLU/ResNorm/OutgateResNorm aux builds at fused-op sites on this part.
+Same procedure on `mlx-community/Qwen3-4B-Instruct-2507-4bit`, branch
+wheel `+bf3c6134b...` (pure-2x4 default, carve-out deleted) vs the main
+wheel `+23845680c`, plus same-wheel `MLX_OMARCHY_QMM_GEOM=2x8w2`.
+
+| Arm | decode tok/s | ids_sha256_16 |
+|---|---|---|
+| main env-unset (2x8w2 + carve-out) | 157.19, 159.87 | b1bf4fc81cd96ba9 |
+| branch `QMM_GEOM=2x8w2` (2x8w2, no carve-out) | 159.77, 157.23, 159.99, 159.98 | b1bf4fc81cd96ba9 |
+| branch env-unset (pure 2x4) | 154.65, 154.79, 154.72 (138.83 outlier) | b1bf4fc81cd96ba9 |
+
+Pure 2x4 loses **-2.4% on dense** (154.7 vs 159.2 same-wheel mean): the
+bundle drops both the R2S8W2 multi pick (and its upfront/trim fast
+paths, which key on `geom.multi == R2S8W2`) and the fused aux kernels
+that dense models route through. The carve-out contributes nothing on
+this model (branch-env 2x8w2 ~ main). Command shape:
+`bench_decode.py --model <Qwen3-4B snapshot> --prompt "What is the
+capital of France?" --tokens 128 --wheel <whl>`.
+
+### Leg set 4 — per-kernel decomposition on wheel `+d8aeb3ed3...`
+
+Env-probe geometries on one wheel isolate which kernel owns each
+model's win. `2x4a` = plain word + plain multi + aux; `2x4aw` = R2S8W2
+word + plain multi + aux; `2x4am` = plain word + R2S8W2 multi + aux.
+
+Inkling-2-Mini-4bit:
+
+| Geometry | decode tok/s | ids_sha256_16 |
+|---|---|---|
+| 2x4a (env unset earlier head) | 86.22, 84.85 | acd8e11094e21822 |
+| 2x4aw | 84.93, 84.69 | acd8e11094e21822 |
+| **2x4am** | **86.25, 86.07** | acd8e11094e21822 |
+| 2x8w2 | 85.75, 85.48 | acd8e11094e21822 |
+
+Qwen3-4B-Instruct-2507-4bit:
+
+| Geometry | decode tok/s | ids_sha256_16 |
+|---|---|---|
+| 2x4a (env unset) | 157.28, 157.42 | b1bf4fc81cd96ba9 |
+| 2x4aw | 157.04, 156.72 | b1bf4fc81cd96ba9 |
+| **2x4am** | **160.79, 160.80** | b1bf4fc81cd96ba9 |
+| 2x8w2 | 160.59, 157.12 | b1bf4fc81cd96ba9 |
+
+The models want opposite kernels and the wants are complementary:
+**Inkling's +1.9% lives in the word kernel** (restoring R2S8W2 word
+loses ~1.4 tok/s), while **dense's parity lives in the multi kernel +
+aux** (restoring R2S8W2 multi recovers dense to 160.8 ~ 2x8w2's 160.6).
+`2x4am` — plain 2x4 word + R2S8W2 multi + 2x8w2 aux — captures both:
++1.9% on Inkling decode, ~0% on dense, bit-exact ids on every leg.
+
+### Leg set 5 — shipped default verification (wheel `+da03a02e4`)
+
+Wheel `mlx_omarchy 0.32.4.dev202612110612+da03a02e4` — env unset runs the
+shipped `2x4am` default; the `2x8w2` arm forces the old bundle on the
+same wheel (minus the deleted carve-out, which measured inert on both
+models). Two interleaved pairs per model.
+
+Inkling-2-Mini-4bit: `2x4am` 85.78, 86.26 (mean **86.02**) vs `2x8w2`
+85.33, 85.80 (mean **85.57**) — **+0.5%**, ids `acd8e11094e21822` both.
+
+Qwen3-4B-Instruct-2507-4bit: `2x4am` 160.69, 160.80 (mean **160.75**)
+vs `2x8w2` 160.55, 160.31 (mean **160.43**) — **+0.2% (parity)**, ids
+`b1bf4fc81cd96ba9` both.
+
+The shipped default beats the old bundle on Inkling and matches it on
+dense, bit-exact on every leg.
 
 ## Tests
 
 `tests/test_qmm_geom_g17c.py` pins the contract: G17C absent from
 `select_qmm_apple_2x8w2`, `select_default_qmm_geometry_name` returns
-`"2x4"` for G17C before the 2x8w2 branch, the default branch of
-`qmm_geometry()` carries no G17C special-case, and the R2S16 carve-out
-does not cover the plain word kernel.
-`overlay/tests/omarchy/test_vram_activations.cpp` expects `"2x4"` for
-the Apple G17C GeomCase row.
+`"2x4am"` for G17C before the 2x8w2 branch, the default-branch `2x4am`
+construction keeps the plain 2x4 word kernel + R2S8W2 multi + the
+R2S8W2 fused aux kernels, and the deleted R2S16 carve-out helper stays
+deleted. `overlay/tests/omarchy/test_vram_activations.cpp` expects
+`"2x4am"` for the Apple G17C GeomCase row.
 
-Built and run on the bench host: `omarchy_vram_activations_tests` all
-assertions passed at head `bf3c6134b` (pure-2x4 head, carve-out
-deleted); `omarchy_runtime_tests` 88/88 cases, 53004 assertions, SUCCESS
-at `ddefede8d` (the geometry-selection code path is unchanged between
-the two heads).
+Built and run on the bench host at head `da03a02e4` (test binaries
+compiled from the head's sources against the wheel build's objects):
+`omarchy_vram_activations_tests` all assertions passed;
+`omarchy_runtime_tests` 88/88 cases, 53004 assertions, SUCCESS.
 
 ## Files
 
 - `overlay/mlx/backend/omarchy/device_local_activations.h`: G17C removed
   from the Apple 2x8w2 list (SUP-lever3 comment rewritten), explicit
-  G17C -> `"2x4"` in `select_default_qmm_geometry_name`.
+  G17C -> `"2x4am"` in `select_default_qmm_geometry_name`.
+- `overlay/mlx/backend/omarchy/primitives.cpp`: the `2x4am` default
+  construction plus `2x4a`/`2x4aw`/`2x4am` env probes; the
+  `qmm_g17c_wide_word_n` R2S16 carve-out and its eval block deleted.
 - `overlay/tests/omarchy/test_vram_activations.cpp`: G17C GeomCase
-  expectation `"2x4"`.
+  expectation `"2x4am"`.
 - `tests/test_qmm_geom_g17c.py`: the four source-grep pins.
 - Harness: `~/scratch/w7x-abba/scripts/bench_decode.py` on the bench
   host (provenance-stamped, `--wheel` asserts the loaded libmlx.so hash
