@@ -113,11 +113,14 @@ Qwen3-4B-Instruct-2507-4bit:
 | 2x8w2 | 160.59, 157.12 | b1bf4fc81cd96ba9 |
 
 The models want opposite kernels and the wants are complementary:
-**Inkling's +1.9% lives in the word kernel** (restoring R2S8W2 word
+**Inkling's gain lives in the word kernel** (restoring R2S8W2 word
 loses ~1.4 tok/s), while **dense's parity lives in the multi kernel +
 aux** (restoring R2S8W2 multi recovers dense to 160.8 ~ 2x8w2's 160.6).
 `2x4am` — plain 2x4 word + R2S8W2 multi + 2x8w2 aux — captures both:
-+1.9% on Inkling decode, ~0% on dense, bit-exact ids on every leg.
++0.6% on Inkling decode (86.16 vs 85.61 means above), ~0% on dense,
+bit-exact ids on every leg. Note these probe arms and the shipped
+default differ (the probes run more workgroups until the multi_columns
+fix) — sets 5-6 carry the shipped-default numbers.
 
 ### Leg set 5 — shipped default verification (wheel `+da03a02e4`)
 
@@ -148,14 +151,39 @@ grid + `multi_columns = 8u`). Re-verified on wheel
 Inkling-2-Mini-4bit: `2x4am` (env unset) **85.96** vs `2x8w2`
 85.54, 85.52 (mean **85.53**) — **+0.5%**, ids `91f6f16f0c8a704c` both.
 
+Ids-hash note: set 6's harness invocation mangled the `--prompt` arg
+(a bash quoting bug fed the single word "What"), so its ids
+(`91f6f16f0c8a704c` / `4998d7291c325d61`) differ from sets 1-5's
+(`acd8e11094e21822` / `b1bf4fc81cd96ba9`) on BOTH arms — a prompt
+difference, not a kernel difference. Both arms within set 6 still match
+each other, so the pairing is valid; set 7 reruns under the exact
+set 1-5 settings.
+
 Qwen3-4B-Instruct-2507-4bit: `2x4am` (env unset) 160.02, 160.00 (mean
 **160.01**) vs `2x8w2` 160.17, 160.13 (mean **160.15**) — **parity
 (−0.1%)**, ids `4998d7291c325d61` both.
 
 Halving the wasted multi workgroups is wall-neutral on these benches
 (the suppressed half already overlapped), but the dispatch contract is
-now correct. The shipped default is ahead of the old bundle by +0.5%
-on Inkling and at parity on dense, bit-exact on every leg.
+now correct.
+
+### Leg set 7 — set-6 rerun under set 1-5 settings (wheel `+48b9411f9`)
+
+Same wheel, same France prompt as sets 1-5, three interleaved legs per
+arm (A B A B A B):
+
+Inkling-2-Mini-4bit: `2x4am` (env unset) 86.33, 84.96, 86.14 vs `2x8w2`
+85.69, 85.76, 85.39 — medians **86.14 vs 85.69 (+0.5%)**, means
+**85.81 vs 85.61 (+0.2%)**, ids `acd8e11094e21822` on every leg —
+matching sets 1-5 exactly.
+
+Qwen3-4B-Instruct-2507-4bit: `2x4am` (env unset) 160.13, 160.13, 160.22
+vs `2x8w2` 160.06, 160.12, 160.11 — **parity (160.16 vs 160.10)**,
+ids `b1bf4fc81cd96ba9` on every leg — matching sets 1-5 exactly.
+
+Ship claim: the shipped default is ahead on Inkling by ~+0.2-0.5%
+(median/mean spread; the two arms overlap in run spread) and at parity
+on dense, bit-exact ids on every leg.
 
 ## Tests
 

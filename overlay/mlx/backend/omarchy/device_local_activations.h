@@ -208,7 +208,7 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // fused SwiGLU/ResNorm/OutgateResNorm aux kernels carry 2x8w2's lead
 // (2x4am 160.8 ~ 2x8w2 160.6 vs 2x4a/2x4aw ~157 and pure-2x4 154.7
 // tok/s). G17C therefore ships "2x4am": plain 2x4 word + R2S8W2 multi +
-// the retained 2x8w2 aux kernels — strictly matching or beating every
+// the retained 2x8w2 aux kernels — +0.5% Inkling and dense parity
 // alternative on both model families, with no R2S16 carve-out (tuned
 // against 2x8w2; regressed under the 2x4 base). Bit-exact ids on every
 // leg (receipts/2026-12-11-g17c-qmm-geom-2x4).

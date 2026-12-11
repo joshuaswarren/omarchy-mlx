@@ -1,9 +1,10 @@
 """The M5 Max (G17C) decode QMM geometry default.
 
 The 2026-12-11 A/Bs on the bench host settled the geometry in both
-directions. On Inkling-2-Mini-4bit decode the pure 2x4 bundle beat the
-2x8w2 default in shipped-default same-wheel legs (85.96 vs 85.53 tok/s
-on Inkling, 160.0 vs 160.2 parity on Qwen3-4B, ids bit-exact). A same-wheel dense
+directions. The shipped "2x4am" default beats the 2x8w2 default in
+shipped-default same-wheel legs (+0.5% on Inkling-2-Mini-4bit at 85.96
+vs 85.53 tok/s, dense parity on Qwen3-4B at 160.0 vs 160.2, ids
+bit-exact). A same-wheel dense
 Qwen3-4B-Instruct-2507-4bit A/B then measured pure 2x4 losing 154.7 vs
 159.2 tok/s to the 2x8w2 bundle: dense models route through the R2S8W2
 fused SwiGLU/ResNorm/OutgateResNorm aux kernels that the pure bundle
