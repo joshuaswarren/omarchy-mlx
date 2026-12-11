@@ -2906,28 +2906,22 @@ TEST_CASE("G17S takes the equal-head GDN coalesced admission") {
   CHECK(!gdn_decode_coalesced_default(g17s, 8, 8));
 }
 
-// G16C (Apple M4 Max) admission: the fused online-RoPE decode kernel
-// measured +4.97% on Qwen3-4B-4bit decode (103.09 vs 98.20 tok/s,
-// 4-pair interleaved ABBA, identical greedy ids through 913 keys; the
-// win decays to flat by ~2100 keys so the HD=128 cap is 1024).
-// HD=256 (Qwen3.8-2B outgate) measured +1.8% — under the bar, stays
-// unadmitted. receipts/2026-12-11-w80-g16c-sdpa-online-rope.md
-TEST_CASE("G16C takes the HD128 online-RoPE decode admission") {
+// G16C (Apple M4 Max) admission: maskless GDN prefill takes recur32
+// mode 2 — Qwen3.8-2B-4bit pf512 1651.5 vs 1588.4 tok/s (+3.97%, 3-pair
+// interleaved ABBA, identical greedy ids), pf2048 +2.9%; masked prefill
+// stays 0 (unmeasured). receipts/2026-12-11-w80-g16c-gdn-recur32.md
+TEST_CASE("G16C takes recur32 mode 2 on maskless GDN prefill") {
   using namespace omarchy;
   const std::string g16c = "Apple M4 Max (G16C B1)";
 
-  CHECK(sdpa_online_rope_max_keys(g16c, 128) == 1024u);
-  CHECK(sdpa_online_rope_max_keys(g16c, 256, true) == 0u);
-  CHECK(sdpa_online_rope_max_keys(g16c, 256, false) == 0u);
-  CHECK(sdpa_online_rope_default(g16c, 512u));
-  CHECK(!sdpa_online_rope_default(g16c, 2048u));
-
-  // The env lever still reaches the row.
-  {
-    EnvScope scope("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
-    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "777", 1);
-    CHECK(sdpa_online_rope_max_keys(g16c, 128) == 777u);
-  }
+  CHECK(gdn_recur32_default_mode(g16c, false, false) == 2);
+  CHECK(gdn_recur32_default_mode(g16c, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g16c, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g16c, true, true) == 0);
+  // Sibling parts keep their measured modes.
+  CHECK(gdn_recur32_default_mode("Apple M4 Pro (G16S B1)", false, false) == 2);
+  CHECK(gdn_recur32_default_mode("Apple M4 Pro (G16S B1)", true, false) == 2);
+  CHECK(gdn_recur32_default_mode("Apple M5 Pro (G17S B1)", false, false) == 0);
 }
 
 // G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
