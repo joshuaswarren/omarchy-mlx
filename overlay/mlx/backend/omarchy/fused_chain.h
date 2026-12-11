@@ -737,9 +737,10 @@ bool dispatch_qmm_post_attn_conv_norm(
 // The expert output GEMM (a private nvfp4 GatherQMM) + InklingMoeCombine +
 // InklingPostMlpConvRes fold (decode, B == L == 1, 8 index rows): one
 // lanes-8 gather dispatch with the combine and the split pass as an
-// epilogue writes the conv-res outputs, and `deferral` asks the
-// depth-attention consumer to form the RMS partials (recompute). `route`
-// is the combine's routing weights. Returns false having allocated
+// epilogue writes the conv-res outputs. With `deferral` set the
+// depth-attention consumer forms the RMS partials (recompute); without it
+// one NormApply workgroup forms them and scales the normed row in place.
+// `route` is the combine's routing weights. Returns false having allocated
 // nothing unless the gather would take the lanes-8 two-rows-per-lane
 // kernel and the conv-res the split route.
 bool dispatch_gather_post_mlp_conv_res(
@@ -749,7 +750,7 @@ bool dispatch_gather_post_mlp_conv_res(
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     const array& route,
-    NormApplyDeferral& deferral);
+    NormApplyDeferral* deferral);
 // Dispatches an InklingPostAttnConvNorm or InklingPostMlpConvRes. A split
 // route with a separate NormApply skips the NormApply and sets
 // `deferral.partials`; every other route dispatches as eval_gpu does and

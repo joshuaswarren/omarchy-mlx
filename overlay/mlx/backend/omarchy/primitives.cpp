@@ -38153,10 +38153,11 @@ static bool post_mlp_conv_res(
 // runs the nvfp4 lanes-8 two-rows-per-lane gather the GatherQMM takes at 8
 // index rows, one subgroup per index row for 8 channels, then per channel
 // the combine and the split pass's conv, residual, normed-row and new-state
-// stores. It writes no expert rows and no partials: `deferral` asks the
-// depth-attention consumer to form them from the unscaled row. Returns
-// false having allocated nothing unless the gather would take that kernel
-// and the conv-res the split route.
+// stores. It writes no expert rows and no partials: with `deferral` set it
+// asks the depth-attention consumer to form them from the unscaled row, and
+// without it one InklingNormApplyVec4RecomputeSg32F32 workgroup forms them
+// and scales the row in place. Returns false having allocated nothing
+// unless the gather would take that kernel and the conv-res the split route.
 static bool gather_post_mlp_conv_res(
     const GatherQMM& gather,
     const std::vector<array>& g_inputs,
@@ -38164,7 +38165,7 @@ static bool gather_post_mlp_conv_res(
     const std::vector<array>& inputs,
     std::vector<array>& outputs,
     const array& route,
-    omarchy::NormApplyDeferral& deferral) {
+    omarchy::NormApplyDeferral* deferral) {
   // The kernel's subgroups: one per index row.
   constexpr size_t kRows = 8u;
   const auto [group_size, bits, mode, transpose, left_sorted, right_sorted] =
@@ -38266,6 +38267,16 @@ static bool gather_post_mlp_conv_res(
       !inkling_caps_ok(s, 8u, 256u, 64u)) {
     return false;
   }
+  // Without a deferring consumer, only where the split route takes a
+  // separate NormApply (the fold saves that dispatch), and within the
+  // recompute NormApply's vec4 row, 96 shared subgroup sums and the vec4
+  // NormApply override.
+  if (deferral == nullptr &&
+      (inkling_convres_apply_fused(encoder.device()) || (C & 3u) != 0u ||
+       nch * 8u > 96u ||
+       decode_path_override("MLX_OMARCHY_INKLING_NORM_APPLY_VEC4") == 0)) {
+    return false;
+  }
   const std::string tag = prim.name();
   nh.set_data(allocate_omarchy(nh.nbytes()));
   nst.set_data(allocate_omarchy(nst.nbytes()));
@@ -38307,8 +38318,28 @@ static bool gather_post_mlp_conv_res(
       1u,
       (wgs + omarchy::kMaxComputeGroupCountX - 1u) /
           omarchy::kMaxComputeGroupCountX);
-  deferral = omarchy::NormApplyDeferral{
-      std::nullopt, 1u, static_cast<uint32_t>(C), nch, prim.eps(), true};
+  if (deferral != nullptr) {
+    *deferral = omarchy::NormApplyDeferral{
+        std::nullopt, 1u, static_cast<uint32_t>(C), nch, prim.eps(), true};
+    return true;
+  }
+  omarchy::ComputeParams norm_params;
+  norm_params.count = 1u;
+  norm_params.matrix_n = static_cast<uint32_t>(C);
+  norm_params.matrix_k = nch;
+  norm_params.alpha = prim.eps();
+  norm_params.rhs_offset = checked_item_offset(nn, nn.size(), tag, nn);
+  // The recompute kernel uses only binding 1, the row; binding 0, the plain
+  // kernel's partials, takes the row too.
+  std::array<omarchy::ComputeBinding, 2> norm_bindings{
+      binding(nn), binding(nn)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::InklingNormApplyVec4RecomputeSg32F32,
+      norm_bindings,
+      norm_params,
+      1u,
+      1u,
+      1u);
   return true;
 }
 
@@ -39923,7 +39954,7 @@ bool dispatch_gather_post_mlp_conv_res(
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     const array& route,
-    NormApplyDeferral& deferral) {
+    NormApplyDeferral* deferral) {
   if (typeid(gather_prim) != typeid(GatherQMM) ||
       typeid(conv_prim) != typeid(fast::InklingPostMlpConvRes)) {
     return false;

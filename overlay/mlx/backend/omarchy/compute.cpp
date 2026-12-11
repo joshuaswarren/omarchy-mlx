@@ -1207,6 +1207,7 @@
 #include "inkling_moe_router_fused_batch4_vec4_sg32_f32.h"
 #include "inkling_moe_router_scores_batch8_vec4_sg32_f32.h"
 #include "inkling_norm_apply_vec4_f32.h"
+#include "inkling_norm_apply_vec4_recompute_sg32_f32.h"
 #include "inkling_qkvr_norm_sg32_bf16.h"
 #include "inkling_qkvr_norm_sg32_kvconv_bf16.h"
 #include "inkling_rel_logits_mask_2d_bf16.h"
@@ -2003,6 +2004,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::DepthAttentionNormVec4ApplyFoldSg32BF16:
     case ComputeKernel::DepthAttentionVec4ApplyFoldRecomputeSg32F32:
     case ComputeKernel::DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16:
+    case ComputeKernel::InklingNormApplyVec4RecomputeSg32F32:
     case ComputeKernel::InklingRmsNormCastVec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePreDownVec4Sg32BF16:
     case ComputeKernel::InklingMessageGatePreDownBatch4Vec4Sg32BF16:
@@ -5118,6 +5120,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           inkling_moe_router_scores_batch8_vec4_sg32_f32_size};
     case ComputeKernel::InklingNormApplyVec4F32:
       return {inkling_norm_apply_vec4_f32, inkling_norm_apply_vec4_f32_size};
+    case ComputeKernel::InklingNormApplyVec4RecomputeSg32F32:
+      return {
+          inkling_norm_apply_vec4_recompute_sg32_f32,
+          inkling_norm_apply_vec4_recompute_sg32_f32_size};
     case ComputeKernel::InklingQkvrNormSg32BF16:
       return {inkling_qkvr_norm_sg32_bf16, inkling_qkvr_norm_sg32_bf16_size};
     case ComputeKernel::InklingRelLogitsMask2DBF16:

@@ -2853,8 +2853,12 @@ enum class ComputeKernel : uint16_t {
   // Inkling expert output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes
   // fold at decode: the nvfp4 lanes-8 two-rows-per-lane gather, one subgroup
   // per index row, with the combine and the conv-res split pass as an
-  // epilogue (gather_qmm_nvfp4_lanes.comp CMB_CONVRES).
+  // epilogue (gather_qmm_nvfp4_lanes.comp CMB_CONVRES), and the NormApply
+  // that forms the split partials from the unscaled row where no
+  // depth-attention consumer does (inkling_norm_apply_vec4_f32.comp
+  // RECOMPUTE).
   GatherQmmNvfp4L8S8R2ConvResEpiBF16,
+  InklingNormApplyVec4RecomputeSg32F32,
   Count,
 };
 

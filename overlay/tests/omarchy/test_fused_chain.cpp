@@ -7874,9 +7874,11 @@ struct ExpertsConvNormDepth {
     sync_stream(stream);
   }
 
-  // The conv-res's residual and new state and the consumer output; the
-  // expert rows last when `keep_rows`.
-  std::vector<array> forward(const Stream& stream, bool keep_rows) const {
+  // The conv-res's residual and new state and the consumer output; then the
+  // expert rows when `keep_rows`, and the normed row when `keep_normed` (a
+  // second reader, so no NormApply fold).
+  std::vector<array> forward(
+      const Stream& stream, bool keep_rows, bool keep_normed) const {
     array rows = gather_qmm(
         x, w, scales, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4", gs, false,
         stream);
@@ -7894,6 +7896,9 @@ struct ExpertsConvNormDepth {
     if (keep_rows) {
       outs.push_back(rows);
     }
+    if (keep_normed) {
+      outs.push_back(normed);
+    }
     return outs;
   }
 
@@ -7902,7 +7907,10 @@ struct ExpertsConvNormDepth {
   // fold off clears the fold plan cache, so the run with it on after it
   // takes the fold only when the flag is part of the plan key.
   std::pair<uint64_t, std::vector<array>> run(
-      const Stream& stream, bool fold, bool keep_rows = false) const {
+      const Stream& stream,
+      bool fold,
+      bool keep_rows = false,
+      bool keep_normed = false) const {
     enable_fusion();
     if (fold) {
       unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
@@ -7910,7 +7918,7 @@ struct ExpertsConvNormDepth {
       setenv("MLX_OMARCHY_INKLING_GATHER_CONVRES", "0", 1);
       omarchy::clear_fold_plan_cache();
     }
-    auto outs = forward(stream, keep_rows);
+    auto outs = forward(stream, keep_rows, keep_normed);
     const uint64_t before = counters().vk_compute_dispatches.load();
     eval(outs);
     sync_stream(stream);
@@ -7986,6 +7994,40 @@ TEST_CASE("eager expert output GEMM folds the post-mlp combine conv-res split") 
         }
       }
       unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+    }
+  }
+}
+
+TEST_CASE("eager expert output GEMM fold forms the partials of a normed row with two readers") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const ExpertsLanes8 lanes;
+  const bool route = gather_convres_route(stream);
+  // Inkling-2-Mini decode's block-boundary sites: a second reader of the
+  // normed row leaves no NormApply fold, so the fold's NormApply forms the
+  // partials from the unscaled row. With the split pass's separate NormApply
+  // (G13C's default) that saves a dispatch; the last-workgroup apply route
+  // already has none, so there the gather replays.
+  const int shapes[2][4] = {{512, 2304, 3, 1}, {256, 2112, 5, 3}};
+  for (const auto& s : shapes) {
+    ExpertsConvNormDepth g(true, s[0], s[1], s[2], s[3], stream);
+    for (const char* apply : {"0", "1"}) {
+      INFO("k=", s[0], " C=", s[1], " K=", s[2], " Q=", s[3],
+           " apply=", std::string(apply));
+      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+      auto [unfolded, baseline] = g.run(stream, false, false, true);
+      auto [folded, candidate] = g.run(stream, true, false, true);
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+      if (route) {
+        CHECK_EQ(folded + (apply[0] == '0' ? 1u : 0u), unfolded);
+      }
+      for (size_t i = 0; i < 4; ++i) {
+        INFO("output ", i);
+        expect_same_bits(baseline[i], candidate[i], stream);
+      }
     }
   }
 }

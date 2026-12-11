@@ -103,6 +103,14 @@
         "GatherQmmNvfp4L8S8R2ConvResEpiBF16"
       ]
     },
+    "experts-conv-res-fold-norm-apply": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager expert output GEMM fold forms the partials of a normed row with two readers",
+      "kernels": [
+        "GatherQmmNvfp4L8S8R2ConvResEpiBF16",
+        "InklingNormApplyVec4RecomputeSg32F32"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",

@@ -1176,11 +1176,12 @@ struct GatherFpCombineFold {
 // private combine node; the conv-res split kernel forms x from the combine's
 // expert rows and routing weights (one dispatch fewer per MoE layer, the
 // same bits). Where the expert rows come from a private nvfp4 GatherQMM (the
-// expert output GEMM) through private views and the NormApply fold owns the
-// conv-res, the fold skips the gather and the views too: one lanes-8 gather
-// dispatch with the combine and the split pass as an epilogue writes the
-// conv-res outputs, and the NormApply fold's consumer forms the RMS
-// partials from the unscaled row (one dispatch and one wave fewer again).
+// expert output GEMM) through private views, the fold skips the gather and
+// the views too: one lanes-8 gather dispatch with the combine and the split
+// pass as an epilogue writes the conv-res outputs, and the NormApply fold's
+// consumer forms the RMS partials from the unscaled row, or without that
+// fold one NormApply workgroup forms them and scales the row in place (one
+// dispatch and one wave fewer again).
 // MLX_OMARCHY_INKLING_GATHER_CONVRES=0 keeps the gather.
 struct MoeCombineConvResFold {
   array combine_node;
@@ -11690,10 +11691,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // private combine node that feeds the conv-res x input; the conv-res split
   // kernel forms x per channel from the combine's expert rows and routing
   // weights. Off the split route the dispatch refuses and the combine
-  // replays. Where the NormApply fold above owns the conv-res and the
-  // expert rows come from a private nvfp4 GatherQMM through private views,
-  // the fold skips those too; off the gather's lanes-8 two-rows-per-lane
-  // kernel the dispatch refuses and the gather and the views replay.
+  // replays. Where the expert rows come from a private nvfp4 GatherQMM
+  // through private views, the fold skips those too; off the gather's
+  // lanes-8 two-rows-per-lane kernel the dispatch refuses and the gather and
+  // the views replay.
   for (const auto& conv_node : tape) {
     if (!is_op(&conv_node, typeid(fast::InklingPostMlpConvRes)) ||
         claimed.count(conv_node.id()) || conv_node.inputs().size() != 4) {
@@ -11715,8 +11716,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     // The expert output GEMM behind the combine's expert rows, through at
     // most four views (the model's m == 1 squeeze).
     std::vector<GatherFpCombineFold::ReplayStep> gather_steps;
-    if (gather_convres_enabled() &&
-        state->norm_apply_producer_roles.find(conv_node.id()) != nullptr) {
+    if (gather_convres_enabled()) {
       std::vector<const array*> views;
       const array* g = lookup(combine->inputs()[0]);
       while (g != nullptr && views.size() < 4 && !claimed.count(g->id()) &&
@@ -14841,9 +14841,9 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       for (const auto& input : gather.inputs) {
         encoder.add_temporary(input);
       }
-      // The planner admits the gather only where the NormApply fold owns
-      // the conv-res, since its consumer forms the RMS partials.
-      if (na != nullptr && gather.prim && fold.combine_inputs.size() == 2 &&
+      // Without the NormApply fold the dispatch forms the RMS partials
+      // itself and scales the normed row.
+      if (gather.prim && fold.combine_inputs.size() == 2 &&
           dispatch_gather_post_mlp_conv_res(
               *gather.prim,
               gather.inputs,
@@ -14851,8 +14851,10 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
               node.inputs(),
               outputs,
               fold.combine_inputs[1],
-              na->deferral)) {
-        na->produced = true;
+              na != nullptr ? &na->deferral : nullptr)) {
+        if (na != nullptr) {
+          na->produced = true;
+        }
         fold.state = MoeCombineConvResFold::State::done;
         fold.combine_inputs.clear();
         fold.gather_steps.clear();
