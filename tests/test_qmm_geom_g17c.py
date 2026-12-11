@@ -68,9 +68,12 @@ def test_2x4am_bundle_keeps_2x4_word_8w2_multi_and_aux():
     assert "make_2x8w2()" in block, block
     # Word is the plain 2x4 kernel and word_w2 must be cleared (the
     # plain word kernel does not need even-offset N); multi is NOT
-    # reassigned — it keeps the 2x8w2 pick from the base bundle.
+    # reassigned — it keeps the 2x8w2 pick from the base bundle, and
+    # multi_columns must be 16 so the R2S8W2 multi kernel gets its
+    # 16-column workgroup grid rather than inheriting the word path's 8.
     assert "g.word = K::QmmVecQ4WordSubgroupBF16;" in block, block
     assert "g.multi =" not in block, block
+    assert "g.multi_columns = 16u;" in block, block
     assert "g.word_w2 = false;" in block, block
     assert 'g.name = "2x4am";' in block, block
 

@@ -252,9 +252,13 @@ const QmmGeometry& qmm_geometry() {
         // G17C default: plain 2x4 word (measured fastest on
         // Inkling-2-Mini) + R2S8W2 multi (measured fastest on dense
         // Qwen3-4B) on top of the 2x8w2 fused aux kernels.
+        // multi_columns=16 keeps the R2S8W2 multi kernel's 16-column
+        // workgroup grid; leaving it 0 would inherit the word path's 8
+        // and double the multi workgroup count.
         auto g = make_2x8w2();
         g.columns = 8u;
         g.word = K::QmmVecQ4WordSubgroupBF16;
+        g.multi_columns = 16u;
         g.name = "2x4am";
         g.word_w2 = false;
         return g;
@@ -294,17 +298,22 @@ const QmmGeometry& qmm_geometry() {
       // Probe-only geometries (never a default): decompose the 2x4a
       // dense-model gap by restoring the R2S8W2 pick on exactly one of
       // word ("2x4aw") or multi ("2x4am") while the other stays on the
-      // plain 2x4 kernel.
+      // plain 2x4 kernel. Each side's grid column count must follow its
+      // kernel: R2S8W2 covers 16 columns per workgroup, the plain
+      // kernels cover 8.
       auto g = make_2x8w2();
       g.columns = 8u;
       g.word = K::QmmVecQ4WordSubgroupBF16;
       g.multi = K::QmmVecQ4MultiSubgroupBF16;
       g.word_w2 = false;
       if (v == "2x4aw") {
+        g.columns = 16u;
         g.word = K::QmmVecQ4WordSubgroupBF16R2S8W2;
+        g.multi_columns = 8u;
         g.name = "2x4aw";
       } else {
         g.multi = K::QmmVecQ4MultiSubgroupBF16R2S8W2;
+        g.multi_columns = 16u;
         g.name = "2x4am";
       }
       return g;
