@@ -154,8 +154,8 @@ Qwen3-4B-Instruct-2507-4bit: `2x4am` (env unset) 160.02, 160.00 (mean
 
 Halving the wasted multi workgroups is wall-neutral on these benches
 (the suppressed half already overlapped), but the dispatch contract is
-now correct. The shipped default beats the old bundle on Inkling and
-matches it on dense, bit-exact on every leg.
+now correct. The shipped default is ahead of the old bundle by +0.5%
+on Inkling and at parity on dense, bit-exact on every leg.
 
 ## Tests
 
