@@ -6,9 +6,12 @@ gather-QMMs, ids bit-exact) measured lanes-16 over W2R4S8 at medians
 86.66 vs 84.45 tok/s (+2.6% on medians, +2.5% on means; one kernel sweep
 plus two AB-ordered pairs; lanes-8 flat, W2R2 flat-to-negative). That supersedes the 2026-12-08 sweep, which
 predated the moe_decode_budget=60000 calibration and used different
-shapes. The M1 Max (G13C) and G13D keep lanes-8. The fused-SwiGLU and
-combine gather sites keep G17C on the W2 path: those sites were not
-re-measured on the part.
+shapes. The M1 Max (G13C) and G13D keep lanes-8. The G17C Group4 site
+(index_count>=16 gather shapes: prefill and MTP draft-verify batches)
+defaults to lanes-16 too: the 2026-12-11 same-wheel MTP decode A/B
+(8 interleaved legs) measured Group4L16 at 71.58 vs W2Group4's 70.97
+tok/s mean (+0.9%, within run spread), MTP ids bit-exact. The fused-SwiGLU and combine gather sites keep G17C on the
+W2 path: those sites were not re-measured on the part.
 
 This pins that at every NVFP4 dispatch site: the direct site must name
 G17C for lanes-16, the other sites must not name G17C, every site must
@@ -53,7 +56,9 @@ def test_g17c_group4_pin_yields_to_env():
     assert m, "fp4_g4_lanes_mode site not found"
     block = m.group(1)
     assert '"G17C"' in block, block
-    # The G17C W2Group4 pin applies only when
+    # The G17C pin resolves to lanes-16 when the env is unset.
+    assert re.search(r'"G17C".*?\?\s*16\s*:', block, re.DOTALL), block
+    # The G17C Group4 pin applies only when
     # MLX_OMARCHY_GATHER_NVFP4_LANES is unset: the block must test
     # fp4_lanes_str so an env-forced lanes mode still reaches the
     # index_count>=16 site for A/B runs.

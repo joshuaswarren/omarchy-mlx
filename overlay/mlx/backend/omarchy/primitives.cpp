@@ -6492,8 +6492,9 @@ void dispatch_gather_qmm(
     // 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
     // flat-to-negative) — supersedes the
     // 2026-12-08 sweep, which predated the moe_decode_budget=60000
-    // calibration and used different shapes. The Group4 site stays on
-    // W2Group4 below: G17C index_count>=16 shapes were not re-measured.
+    // calibration and used different shapes. The G17C Group4 site below
+    // defaults to lanes-16 (separate pin): its index_count 16-128
+    // draft-verify shapes measured +0.9% MTP decode, ids bit-exact.
     // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
     // keeps the W2 kernels, on any part.
     int fp4_lanes_mode = (fp_caps.device_name.find("G13C") !=
@@ -6522,8 +6523,11 @@ void dispatch_gather_qmm(
     // I64/K2048/N768; lanes-16 is 3987us and loses badly), while the nvfp4
     // direct lanes site loses on G13G. Default Group4 lanes-8 on G13G
     // regardless of what the direct site resolved. Apple G17C (M5 Max)
-    // stays on W2Group4 even though its direct site defaults to lanes-16:
-    // the index_count>=16 gather shapes were not re-measured on this part.
+    // defaults to lanes-16 at the Group4 site too: the 2026-12-11
+    // same-wheel MTP decode A/B measured Group4L16 at 71.58 vs
+    // W2Group4's 70.97 tok/s mean (+0.9%) over 8 interleaved legs on the
+    // index_count 16-128 draft-verify shapes, ids bit-exact
+    // (receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16).
     // The pin applies only when MLX_OMARCHY_GATHER_NVFP4_LANES is unset,
     // so an env-forced lanes mode still reaches the Group4 site for A/B.
     int fp4_g4_lanes_mode =
@@ -6531,7 +6535,7 @@ void dispatch_gather_qmm(
         ? 8
         : (fp_caps.device_name.find("G17C") != std::string::npos &&
                    !(fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0')
-               ? 32
+               ? 16
                : fp4_lanes_mode);
     const char* fp4_g4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES");
