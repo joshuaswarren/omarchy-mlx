@@ -291,6 +291,25 @@ const QmmGeometry& qmm_geometry() {
       g.word_w2 = false;
       return g;
     }
+    if (v == "2x4aw" || v == "2x4am") {
+      // Probe-only geometries (never a default): decompose the 2x4a
+      // dense-model gap by restoring the R2S8W2 pick on exactly one of
+      // word ("2x4aw") or multi ("2x4am") while the other stays on the
+      // plain 2x4 kernel.
+      auto g = make_2x8w2();
+      g.columns = 8u;
+      g.word = K::QmmVecQ4WordSubgroupBF16;
+      g.multi = K::QmmVecQ4MultiSubgroupBF16;
+      g.word_w2 = false;
+      if (v == "2x4aw") {
+        g.word = K::QmmVecQ4WordSubgroupBF16R2S8W2;
+        g.name = "2x4aw";
+      } else {
+        g.multi = K::QmmVecQ4MultiSubgroupBF16R2S8W2;
+        g.name = "2x4am";
+      }
+      return g;
+    }
     if (v == "1x8w2") {
       // DEC-04 screen geometry (opt-in only, never a default): single-row
       // 8-col 256-thread word QMV for matrix_n <= 2560, doubling workgroup
@@ -354,7 +373,7 @@ const QmmGeometry& qmm_geometry() {
           K::QmmVecQ4MultiSubgroupBF16R2S4W2, "2x4w2"};
     }
     throw std::invalid_argument(
-        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4a 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
+        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4a 2x4aw 2x4am 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
   }();
   return geometry;
 }
