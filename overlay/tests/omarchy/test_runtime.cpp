@@ -2823,6 +2823,40 @@ TEST_CASE("a deferred producer on another thread is flushed by the waiter") {
   CHECK(e.is_signaled());
 }
 
+TEST_CASE("wait_outstanding_submissions flushes deferred signal producers") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  DeferOverride defer(1);
+  Stream a = new_stream(Device::gpu);
+  Stream b = new_stream(Device::gpu);
+  auto& enc_a = omarchy::get_command_encoder(a);
+  auto& enc_b = omarchy::get_command_encoder(b);
+  Event e{a};
+  e.set_value(1);
+  auto buf = omarchy::allocator().malloc(4096);
+  enc_a.fill_buffer(
+      static_cast<omarchy::VulkanBuffer*>(buf.ptr())->buffer, 0x22, 4096);
+  e.signal(a); // non-idle encoder, no waiters yet: the signal defers
+  CHECK(enc_a.deferred_signals_pending());
+  // The recycled-fill ordering wait rides stream b's next submission, and
+  // on a single in-order queue a wait that lands ahead of its producer's
+  // submission deadlocks the queue. The wait must therefore flush the
+  // deferred producer first, exactly like Event::wait does.
+  enc_b.wait_outstanding_submissions();
+  CHECK_FALSE(enc_a.deferred_signals_pending());
+  CHECK(enc_a.last_submitted_completion() != 0);
+  auto buf_b = omarchy::allocator().malloc(4096);
+  enc_b.fill_buffer(
+      static_cast<omarchy::VulkanBuffer*>(buf_b.ptr())->buffer, 0x33, 4096);
+  enc_b.commit();
+  enc_b.synchronize();
+  CHECK(e.is_signaled());
+  omarchy::allocator().free(buf);
+  omarchy::allocator().free(buf_b);
+}
+
 TEST_CASE("coalesced signals on one event dedup to a single submission") {
   if (!gpu::is_available()) {
     skip("no qualifying Vulkan device.");

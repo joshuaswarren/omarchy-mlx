@@ -1875,7 +1875,18 @@ void CommandEncoder::synchronize(const char* reason) {
 }
 
 void CommandEncoder::wait_outstanding_submissions() {
-    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+  // A deferred-signal producer on another stream may still hold an
+  // uncommitted batch; flush it before snapshotting so its submission is
+  // queued ahead of ours and its reserved value is included in the wait.
+  // The flush runs before op_mutex_ for the same reason Event::wait does
+  // it before recording: a flush on a foreign encoder can take that
+  // encoder's op_mutex_, so holding ours here would let two encoders
+  // deadlock each other's flush. Device-side waits written into a
+  // submission get no later chance to flush - on a single in-order
+  // queue a wait that lands ahead of its producer's submission blocks
+  // the queue forever.
+  flush_deferred_signal_encoders();
+  std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
   // Timeline wait on the device completion semaphore at the newest
   // reserved value: the next submission this encoder commits starts only
@@ -2280,6 +2291,16 @@ void CommandEncoder::submit(const char* reason) {
     }
     trace::counters().vk_submissions++;
     if (env_set("MLX_OMARCHY_TRACE_DISPATCH")) {
+      for (size_t wi = 0; wi < wait_sems.size(); ++wi) {
+        uint64_t cnt = 0;
+        dt.GetSemaphoreCounterValue(device_.handle(), wait_sems[wi], &cnt);
+        fprintf(stderr,
+                "[rtmod]   wait[%lu] sem=%p val=%lu cnt=%llu\n",
+                (unsigned long)wi,
+                (void*)wait_sems[wi],
+                (unsigned long)wait_values[wi],
+                (unsigned long long)cnt);
+      }
       fprintf(stderr,
               "[rtmod] SUBMIT t=%lu tid=%lu cv=%lu waits=%lu sigs=%lu cmds=%u reason=%s\n",
               (unsigned long)std::chrono::duration_cast<std::chrono::nanoseconds>(
