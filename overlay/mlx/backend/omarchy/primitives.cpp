@@ -31424,8 +31424,15 @@ void ScaledDotProductAttention::eval_gpu(
                 (rot_half & 1u) == 0u &&
                 omarchy::sdpa_g14c_hd256_fast_default_part(
                     encoder.device().capabilities().device_name);
+            const bool sdpa_native_rope = is_hd256 &&
+                rp.matrix_k <= 7168u &&
+                omarchy::sdpa_native_rope_hd256_part(
+                    encoder.device().capabilities().device_name);
             const auto og_kernel = is_hd256
-                ? (sdpa_hd256_fast
+                ? (sdpa_native_rope
+                       ? omarchy::ComputeKernel::
+                             SdpaDecodeNativeRopeOutgateBF16Hd256
+                       : sdpa_hd256_fast
                        ? omarchy::ComputeKernel::
                              SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast
                        : omarchy::ComputeKernel::

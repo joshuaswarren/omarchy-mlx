@@ -2981,8 +2981,9 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   // sdpa_outgate_head_dim_ok keeps HD=128 tails on their old routes
   // (GEMV fold included) unless an explicit MLX_OMARCHY_SDPA_OUTGATE
   // request bypasses the scope. The online-rope cap admits HD=256 only
-  // with the outgate epilogue, capped at 319 keys - the measured
-  // regime; split-K needs a native 32-lane subgroup (unreachable on
+  // with the outgate epilogue, capped at 2048 keys while the
+  // composition-exact SdpaDecodeNativeRopeOutgateBF16Hd256 arm is
+  // selected; split-K needs a native 32-lane subgroup (unreachable on
   // wave64), so longer contexts fall to the native one-pass arm which
   // keeps the outgate epilogue. The outgate-less HD=256 shape stays
   // off (unmeasured), while HD=128 without outgate is admitted at 1792 keys
@@ -2995,7 +2996,18 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!sdpa_outgate_head_dim_ok(rx9070, 128));
   CHECK(!sdpa_outgate_head_dim_ok(rx9070, -1));
   CHECK(sdpa_outgate_head_dim_ok(rx9070_no_drv, 128));
-  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 2048u);
+
+  // The 2048-key HD=256+outgate cap follows the kernel selection:
+  // opting the native rope arm out restores the online-softmax
+  // regime's 319-key bound, and forcing it on keeps 2048.
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_NATIVE_ROPE");
+    setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "0", 1);
+    CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
+    setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "1", 1);
+    CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 2048u);
+  }
   CHECK(sdpa_online_rope_max_keys(rx9070, 256, false) == 0u);
   CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 1792u);
   CHECK(sdpa_online_rope_max_keys(rx9070, 128, true) == 0u);

@@ -802,6 +802,7 @@ omarchy_shader(sdpa_decode_native_outgate_bf16_hd160 shaders/sdpa_decode_native.
 omarchy_shader(sdpa_decode_native_outgate_bf16_hd192 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=192 -DSDPA_OUTGATE=1)
 omarchy_shader(sdpa_decode_native_outgate_bf16_hd224 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=224 -DSDPA_OUTGATE=1)
 omarchy_shader(sdpa_decode_native_outgate_bf16_hd256 shaders/sdpa_decode_native.comp -DBF16_IO=1 -DSDPA_DIM=256 -DSDPA_OUTGATE=1)
+omarchy_shader(sdpa_decode_native_rope_outgate_bf16_hd256 shaders/sdpa_decode_native_rope.comp)
 omarchy_shader(sdpa_decode_native_f16_hd128 shaders/sdpa_decode_native.comp -DSDPA_DIM=128)
 omarchy_shader(sdpa_decode_native_p1_f16 shaders/sdpa_decode_native_p1.comp)
 omarchy_shader(sdpa_decode_native_p2_f16 shaders/sdpa_decode_native_p2.comp)

@@ -2842,6 +2842,14 @@ enum class ComputeKernel : uint16_t {
   DepthAttentionVec4ApplyFoldRecomputeSg32F32,
   DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16,
   InklingPostAttnConvNormSplitSumSqSg32BF16,
+  // Composition-exact fused Q/K norm+rope+KV-write+SDPA+outgate decode
+  // kernel for HD=256 bf16 (shaders/sdpa_decode_native_rope.comp): replaces
+  // FastRopeNorm* x2 + SdpaDecodeNativeOutgateBF16Hd256 bit-identically
+  // (native f32-score composition + fast_rope_norm-comp prologue), unlike
+  // the online-softmax fused kernel it supersedes. 256-lane workgroup,
+  // 9 bindings, k_len <= 7168 (s_stream bound). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  SdpaDecodeNativeRopeOutgateBF16Hd256,
   Count,
 };
 
