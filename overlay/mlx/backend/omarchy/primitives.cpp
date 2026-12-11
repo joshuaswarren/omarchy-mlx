@@ -248,15 +248,14 @@ const QmmGeometry& qmm_geometry() {
           dev.physical_type(),
           wide_caps,
           omarchy::device_local_activations_enabled());
-      if (chosen == "2x4a") {
-        // G17C default: plain 2x4 word/multi (measured fastest on
-        // Inkling-2-Mini) on top of the 2x8w2 fused aux kernels (kept for
-        // dense models: SwiGLU/ResNorm/OutgateResNorm still fuse).
+      if (chosen == "2x4am") {
+        // G17C default: plain 2x4 word (measured fastest on
+        // Inkling-2-Mini) + R2S8W2 multi (measured fastest on dense
+        // Qwen3-4B) on top of the 2x8w2 fused aux kernels.
         auto g = make_2x8w2();
         g.columns = 8u;
         g.word = K::QmmVecQ4WordSubgroupBF16;
-        g.multi = K::QmmVecQ4MultiSubgroupBF16;
-        g.name = "2x4a";
+        g.name = "2x4am";
         g.word_w2 = false;
         return g;
       }

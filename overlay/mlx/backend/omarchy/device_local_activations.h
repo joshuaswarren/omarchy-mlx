@@ -200,18 +200,18 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
 // G17C (Apple M5 Max) is NOT here: the part joined as the SUP-lever3
-// calibration hypothesis, and the 2026-12-11 Inkling-2-Mini-4bit decode
-// A/B falsified it — the pure 2x4 bundle beat 2x8w2 87.60 vs 86.43 tok/s
-// mean on the diag wheel, and on the branch-vs-main wheel A/B the pure
-// bundle again won (86.43 vs 85.23 mean). A same-wheel dense
-// Qwen3-4B-Instruct-2507-4bit A/B then showed pure 2x4 losing 154.7 vs
-// 159.2 to the 2x8w2 bundle: dense models route through the R2S8W2
-// fused SwiGLU/ResNorm/OutgateResNorm aux kernels that the pure bundle
-// drops. G17C therefore ships "2x4a": the measured-faster plain 2x4
-// word/multi kernels plus the retained 2x8w2 aux kernels, with no
-// R2S16 carve-out — its picks were tuned against 2x8w2 and regress under
-// the 2x4 base (hybrid+carve-out 85.07 < pure 86.43 on Inkling).
-// Bit-exact ids on every leg (receipts/2026-12-11-g17c-qmm-geom-2x4).
+// calibration hypothesis, and the 2026-12-11 same-wheel A/Bs falsified
+// it per-kernel. On Inkling-2-Mini-4bit decode the plain 2x4 WORD kernel
+// carries the win over 2x8w2 (env-probe decomposition: 2x4a 86.2 / 2x4am
+// 86.2 vs 2x4aw 84.8 / 2x8w2 85.6 tok/s). On dense
+// Qwen3-4B-Instruct-2507-4bit the R2S8W2 MULTI kernel and the 2x8w2
+// fused SwiGLU/ResNorm/OutgateResNorm aux kernels carry 2x8w2's lead
+// (2x4am 160.8 ~ 2x8w2 160.6 vs 2x4a/2x4aw ~157 and pure-2x4 154.7
+// tok/s). G17C therefore ships "2x4am": plain 2x4 word + R2S8W2 multi +
+// the retained 2x8w2 aux kernels — strictly matching or beating every
+// alternative on both model families, with no R2S16 carve-out (tuned
+// against 2x8w2; regressed under the 2x4 base). Bit-exact ids on every
+// leg (receipts/2026-12-11-g17c-qmm-geom-2x4).
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
@@ -256,8 +256,8 @@ inline const char* select_default_qmm_geometry_name(
     const QmmWideCaps& caps,
     bool vram_activations_enabled) {
   if (device_name.find("G17C") != std::string_view::npos) {
-    // M5 Max: 2x4 word/multi + 2x8w2 fused aux (comment above).
-    return "2x4a";
+    // M5 Max: 2x4 word + 2x8w2 multi + 2x8w2 fused aux (comment above).
+    return "2x4am";
   }
   if (select_qmm_2x8w2(
           device_name, physical_type, caps, vram_activations_enabled)) {
