@@ -238,6 +238,12 @@ A/B gating and qualification, not for normal operation.
   or `MLX_OMARCHY_INKLING_QKVR_SG32=0`, `MLX_OMARCHY_SDPA_SINGLE_MS=0` or
   `MLX_OMARCHY_SDPA_SPLIT_MS=1`, composes the unfused ops inside the same call.
   `MLX_OMARCHY_INKLING_CONV_SDPA=0` keeps the unfused path.
+- `mlx-lm-inkling2-global-relmask-norm.patch` (both series): the full-attention layers' decode and
+  verify rel-logits mask also calls `mx.fast.inkling_rel_logits_mask_norm` on the raw r, with the
+  scalar tau the head norm applies (`inkling_qkvr_norm`), so the mask no longer waits for that
+  norm: one wave less per full-attention layer and decode token. A tau array (positions past
+  `log_scaling_n_floor` in a multi-token step) keeps the mask on the normed r, and so does
+  `MLX_OMARCHY_INKLING_GLOBAL_RELMASK_NORM=0` (read per call).
 - The patches are idempotent and fail loudly on mlx-lm version drift.
 
 ## Acceptance bar
