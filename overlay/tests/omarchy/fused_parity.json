@@ -71,6 +71,13 @@
         "QmmVecQ4ResNormBF16R2S19W2Vec"
       ]
     },
+    "moe-router-f16-neg-partition": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager f16 moe router neg-partition fold is bit-exact",
+      "kernels": [
+        "MoeRegTopkRenormF16"
+      ]
+    },
     "moe-router-topk": {
       "binary": "omarchy_sdpa_split_tests",
       "case": "InklingMoeRouterTopK handles top_k > E without OOB access",

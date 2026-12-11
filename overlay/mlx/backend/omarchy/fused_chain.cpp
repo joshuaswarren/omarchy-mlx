@@ -1058,6 +1058,9 @@ struct MoeRouterFold {
   uint32_t top_k{0};
   bool renorm{false};
   bool f32_topk_softmax{false};
+  // Descending index order: inds = argpartition(-probs, K-1)[..., :K]
+  // (qwen2_moe router shape) instead of the ascending tail slice.
+  bool desc_inds{false};
   // Pre-fire skipped nodes (Softmax, ArgPartition) replayed if dispatch fails.
   std::vector<ReplayStep> pre_replay;
   // Post-fire skipped nodes (GatherAxis [, Reduce, Broadcast, Divide]).
@@ -3011,6 +3014,7 @@ struct MoeRouterTmpl {
   uint32_t top_k{0};
   bool renorm{false};
   bool f32_topk_softmax{false};
+  bool desc_inds{false};
   std::vector<uint32_t> pre_replay_indices;
   std::vector<uint32_t> post_skip_indices;
 };
@@ -3942,6 +3946,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.top_k,
         f.renorm,
         f.f32_topk_softmax,
+        f.desc_inds,
         std::move(pre_indices),
         std::move(post_indices)});
   }
@@ -5008,6 +5013,7 @@ bool instantiate_fold_plan(
         rt.top_k,
         rt.renorm,
         rt.f32_topk_softmax,
+        rt.desc_inds,
         std::move(pre_replay),
         std::move(post_skips),
         MoeRouterFold::State::pending});
@@ -10947,6 +10953,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<uint32_t>(top_k),
             renorm,
             false,
+            false,
             std::move(pre_replay),
             std::move(post_skips),
             MoeRouterFold::State::pending});
@@ -11105,6 +11112,191 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             static_cast<uint32_t>(n_rows),
             static_cast<uint32_t>(num_experts),
             static_cast<uint32_t>(top_k),
+            false,
+            true,
+            false,
+            std::move(pre_replay),
+            std::move(post_skips),
+            MoeRouterFold::State::pending});
+      }
+      // f16 negative-probs variant (qwen2_moe family):
+      //   probs  = Softmax(logits, precise=true)                       [f16]
+      //   inds   = [StopGradient](Slice(ArgPartition(Negative(probs),
+      //                              K-1, -1), [..., 0:K]))           [u32]
+      //   scores = GatherAxis(probs, inds, axis=-1)                    [f16]
+      // The f16 softmax replays the same 256-thread halving tree
+      // lane-locally as the bf16 form, so the fold is 0-ULP identical to
+      // the unfused Softmax+Negative+ArgPartition+Slice+GatherAxis chain.
+      // Reg-kernel only (32-lane): no 256-thread f16 variant exists.
+      for (const auto& sm : tape) {
+        if (!is_op(&sm, typeid(Softmax)) || sm.dtype() != float16 ||
+            claimed.count(sm.id()) || sm.ndim() < 1 ||
+            sm.inputs().size() != 1) {
+          continue;
+        }
+        if (!static_cast<const Softmax&>(sm.primitive()).state()) {
+          continue;
+        }
+        const Stream st = sm.primitive().stream();
+        const array& logits = sm.inputs()[0];
+        if (logits.dtype() != float16 || logits.shape() != sm.shape()) {
+          continue;
+        }
+        const int64_t num_experts = sm.shape(-1);
+        if (num_experts < 2 || num_experts > 256) {
+          continue;
+        }
+        const int64_t n_rows = sm.size() / num_experts;
+        if (n_rows < 1 ||
+            static_cast<uint64_t>(n_rows) > kMaxComputeGroupCountX) {
+          continue;
+        }
+        if (use_count(sm) != 2 || !rope_norm_fold_node_private(sm, 2)) {
+          continue;
+        }
+        const Device* dev = stream_device(sm);
+        if (dev == nullptr) {
+          continue;
+        }
+        const auto& caps = dev->capabilities();
+        if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (caps.subgroup_size != 32u && !caps.subgroup_size_32_wide_admitted &&
+             caps.subgroup_size_32_admitted_max_wg < 32u) ||
+            (caps.subgroup_operations & kMrSgOps) != kMrSgOps ||
+            caps.max_compute_work_group_invocations < 32u ||
+            caps.max_compute_work_group_size[0] < 32u) {
+          continue;
+        }
+        const auto* sm_cons = get_consumers(sm);
+        if (sm_cons == nullptr || sm_cons->size() != 2) {
+          continue;
+        }
+        const array* neg = nullptr;
+        const array* ga = nullptr;
+        for (const array* c : *sm_cons) {
+          if (is_op(c, typeid(Negative))) {
+            neg = c;
+          } else if (is_op(c, typeid(GatherAxis))) {
+            ga = c;
+          }
+        }
+        if (neg == nullptr || ga == nullptr || claimed.count(neg->id()) ||
+            claimed.count(ga->id()) || use_count(*neg) != 1 ||
+            neg->primitive().stream() != st ||
+            !rope_norm_fold_node_private(*neg, 1) ||
+            neg->dtype() != float16 || neg->shape() != sm.shape() ||
+            neg->inputs().size() != 1 || neg->inputs()[0].id() != sm.id()) {
+          continue;
+        }
+        const auto* neg_cons = get_consumers(*neg);
+        if (neg_cons == nullptr || neg_cons->size() != 1) {
+          continue;
+        }
+        const array* argp = (*neg_cons)[0];
+        if (!is_op(argp, typeid(ArgPartition)) || claimed.count(argp->id()) ||
+            argp->primitive().stream() != st ||
+            argp->inputs().size() != 1 ||
+            argp->inputs()[0].id() != neg->id() || use_count(*argp) != 1 ||
+            !rope_norm_fold_node_private(*argp, 1)) {
+          continue;
+        }
+        const auto [kth, ap_axis] =
+            static_cast<const ArgPartition&>(argp->primitive()).state();
+        if (ap_axis != static_cast<int>(sm.ndim()) - 1) {
+          continue;
+        }
+        const int64_t top_k = static_cast<int64_t>(kth) + 1;
+        if (top_k < 1 || top_k > 16 || top_k >= num_experts) {
+          continue;
+        }
+        const auto* ap_cons = get_consumers(*argp);
+        if (ap_cons == nullptr || ap_cons->size() != 1) {
+          continue;
+        }
+        const array* sl = (*ap_cons)[0];
+        if (!is_op(sl, typeid(Slice)) || claimed.count(sl->id()) ||
+            sl->primitive().stream() != st ||
+            sl->dtype() != uint32 || sl->ndim() != sm.ndim()) {
+          continue;
+        }
+        const auto [sl_start, sl_stop, sl_strides] =
+            static_cast<const Slice&>(sl->primitive()).state();
+        bool sl_ok = (sl_start.size() == sm.ndim() &&
+                      sl_stop.size() == sm.ndim() &&
+                      sl_strides.size() == sm.ndim());
+        for (size_t d = 0; sl_ok && d < sm.ndim(); ++d) {
+          if (sl_strides[d] != 1) {
+            sl_ok = false;
+          } else if (d + 1 < sm.ndim()) {
+            if (sl_start[d] != 0 || sl_stop[d] != sm.shape(d)) {
+              sl_ok = false;
+            }
+          } else {
+            if (sl_start[d] != 0 || sl_stop[d] != top_k) {
+              sl_ok = false;
+            }
+          }
+        }
+        if (!sl_ok) {
+          continue;
+        }
+        if (ga->inputs().size() != 2 || ga->inputs()[0].id() != sm.id() ||
+            ga->primitive().stream() != st || ga->dtype() != float16 ||
+            static_cast<const GatherAxis&>(ga->primitive()).state() !=
+                static_cast<int>(sm.ndim()) - 1) {
+          continue;
+        }
+        // The gather's index operand is the slice or stop_gradient(slice).
+        const array* inds_node = &ga->inputs()[1];
+        bool sl_skipped = false;
+        if (inds_node->id() != sl->id()) {
+          if (!is_op(inds_node, typeid(StopGradient)) ||
+              inds_node->inputs().size() != 1 ||
+              inds_node->inputs()[0].id() != sl->id() ||
+              inds_node->primitive().stream() != st ||
+              claimed.count(inds_node->id())) {
+            continue;
+          }
+          sl_skipped = true;
+        }
+        if (claimed.count(inds_node->id()) || inds_node->dtype() != uint32 ||
+            inds_node->shape() != sl->shape() ||
+            ga->shape() != sl->shape()) {
+          continue;
+        }
+        const size_t fi = state->moe_router_folds.size();
+        std::vector<MoeRouterFold::ReplayStep> pre_replay;
+        pre_replay.reserve(sl_skipped ? 4 : 3);
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            sm, sm.primitive_ptr(), sm.inputs()});
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *neg, neg->primitive_ptr(), neg->inputs()});
+        pre_replay.push_back(MoeRouterFold::ReplayStep{
+            *argp, argp->primitive_ptr(), argp->inputs()});
+        if (sl_skipped) {
+          pre_replay.push_back(MoeRouterFold::ReplayStep{
+              *sl, sl->primitive_ptr(), sl->inputs()});
+        }
+        std::vector<array> post_skips;
+        post_skips.push_back(*ga);
+        for (const auto& step : pre_replay) {
+          state->moe_router_skip_roles.put_if_absent(step.node.id(), fi);
+          claimed.put_if_absent(step.node.id(), 1);
+        }
+        for (const auto& ps : post_skips) {
+          state->moe_router_skip_roles.put_if_absent(ps.id(), fi);
+          claimed.put_if_absent(ps.id(), 1);
+        }
+        state->moe_router_roles.put_if_absent(inds_node->id(), fi);
+        claimed.put_if_absent(inds_node->id(), 1);
+        state->moe_router_folds.push_back(MoeRouterFold{
+            logits,
+            *inds_node,
+            *ga,
+            static_cast<uint32_t>(n_rows),
+            static_cast<uint32_t>(num_experts),
+            static_cast<uint32_t>(top_k),
+            false,
             false,
             true,
             std::move(pre_replay),
@@ -13528,7 +13720,8 @@ bool dispatch_moe_router_fold(
   params.matrix_m = fold.n_rows;
   params.matrix_n = fold.num_experts;
   params.matrix_k = fold.top_k;
-  params.flags = fold.f32_topk_softmax ? 2u : (fold.renorm ? 1u : 0u);
+  params.flags = (fold.f32_topk_softmax ? 2u : 0u) |
+      (fold.renorm ? 1u : 0u) | (fold.desc_inds ? 4u : 0u);
   std::array<ComputeBinding, 3> bindings{
       binding(logits),
       binding(node),
@@ -13544,9 +13737,17 @@ bool dispatch_moe_router_fold(
        std::strcmp(rr_env, "0") != 0) &&
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
        caps.subgroup_size_32_admitted_max_wg >= 32u);
+  // The f16 fold is register-kernel only; without a 32-lane group the
+  // matcher cannot have admitted it, but re-check so a stale fold still
+  // fails closed to the unfused replay.
+  if (logits.dtype() == float16 && !reg_kernel) {
+    return false;
+  }
   encoder.dispatch_compute(
-      reg_kernel ? ComputeKernel::MoeRegTopkRenormBF16
-                 : ComputeKernel::MoeSoftmaxTopkRenormBF16,
+      logits.dtype() == float16
+          ? ComputeKernel::MoeRegTopkRenormF16
+          : (reg_kernel ? ComputeKernel::MoeRegTopkRenormBF16
+                        : ComputeKernel::MoeSoftmaxTopkRenormBF16),
       bindings,
       params,
       fold.n_rows,

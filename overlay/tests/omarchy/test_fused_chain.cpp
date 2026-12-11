@@ -2915,6 +2915,63 @@ TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exac
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager f16 moe router neg-partition fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // qwen2_moe router shape: softmax(precise) -> argpartition(-probs, K-1)
+  // on the last axis -> slice [..., :K] -> stop_gradient ->
+  // take_along_axis. The f16 fold collapses the five-node chain into one
+  // MoeRegTopkRenormF16 dispatch; MLX_OMARCHY_MOE_ROUTER_FUSE=0 keeps the
+  // unfused chain. Both arms must produce identical bits on any part
+  // that admits a 32-lane workgroup.
+  const int e = 60;
+  const int k = 4;
+  array logits = astype(
+      random::normal(Shape{2, 1, e}, float32, std::nullopt, stream),
+      float16, stream);
+  logits.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array probs = softmax(logits, -1, true, stream);
+    array part = argpartition(negative(probs, stream), k - 1, -1, stream);
+    array inds = stop_gradient(
+        slice(part, Shape{0, 0, 0}, Shape{2, 1, k}, stream), stream);
+    array scores = take_along_axis(probs, inds, -1, stream);
+    return std::vector<array>{inds, scores};
+  };
+
+  setenv("MLX_OMARCHY_MOE_ROUTER_FUSE", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MOE_ROUTER_FUSE", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t fused_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(fused_dispatches, 1);
+  CHECK_LT(fused_dispatches, base_dispatches);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_MOE_ROUTER_FUSE");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("greedy prune default: the part rule and overrides") {
   CHECK_FALSE(omarchy::greedy_prune_off_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::greedy_prune_off_default_part("Apple M1 Max (G13C C0)"));
