@@ -71,14 +71,14 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
    Mesa. The wiring remains correct to keep (zero-regression, bit-exact digests).
 2. **`>100 tok/s` is only real at short context on this host**: ptok=11 hits 100.64 on current
    main. At `4B@2048` the wheel-side ceiling on this boot is ~86 vs the 96–99 quoted in the
-   `#1135`-era stack (`7.3.0-2-lab` + unified Mesa). **Hypothesis, not yet measured**: the ~12%
-   long-context delta sits in kernel/Mesa rather than `mlx-omarchy` source — but no pre-#1135
-   wheel has been run at `4B@2048` on boot `b8007c71`, so a code-side component is not yet
-   excluded. The separating cell — `~/venvs/w7w-2085` (wheel `c1af0b1`, Nov-24, predates the
-   Nov-27 `#1135` merge) vs `9ecfe8e`, 4B@2048, BABA on `b8007c71` — is queued as
-   `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log`. Any kernel/Mesa decision should
-   wait on that cell: parity at ~86 confirms host-stack; ~96+ on the old wheel revives a
-   wheel-regression bisect inside Nov-24→Dec-9.
+   `#1135`-era stack (`7.3.0-2-lab` + unified Mesa). The ~12% long-context delta is in the
+   host stack, not `mlx-omarchy` source — confirmed by the separating cell: pre-#1135 wheel
+   `c1af0b1` (Nov-24, predates the Nov-27 `#1135` merge) measures **86.11–86.13** at 4B@2048
+   on boot `b8007c71` (vs `9ecfe8e` 86.12, identical token ids `047c270fb3c53aae`), logged in
+   `receipt-era.log`. A wheel from the 96–99 era drops to the same ~86 on this kernel/Mesa,
+   so the residual is host-side; a >100@2048 fix is a kernel/Mesa change (Main's call), not a
+   wheel edit. Caveat: the era run logged 2 clean pairs before a `VOID-FOREIGN` abort on an
+   unrelated lane's GPU job — direction is unambiguous, count is small.
 3. **Measurement hygiene**: any future "regression" claim must quote `prompt_tokens` (or ptok)
    next to the rate. An 11-token-prompt decode rate and a 2048-token-prompt decode rate differ
    by ~15% on identical code.
@@ -88,7 +88,7 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
 - `~/scratch/wAY-bey05-2/receipt-abba.log` — 4-arm wheel rotation, fixed order, 3 of 4 rounds (4B@2048)
 - `~/scratch/wAY-bey05-2/receipt-abba2.log` — corrected B-vs-A ABBA + guards
 - `~/scratch/wAY-bey05-2/receipt-shortctx.log` — ptok=11 parity check
-- `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log` — pending era-separating cell (Conclusion 2)
+- `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log` — era-separating cell result (Conclusion 2)
 - `~/scratch/wAY-bey05-2/{run-abba,run-abba2,run-shortctx}.sh`, `dec_cell.py`
 - venvs: `venv-v99` (b660ab700), `venv-vcur` (9ecfe8e), `~/venvs/w70-bey05` (4764b4f),
   `~/venvs/w7w-2085` (c1af0b1, pre-#1135 era)
