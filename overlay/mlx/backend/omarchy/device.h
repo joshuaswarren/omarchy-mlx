@@ -1255,15 +1255,17 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
 // yields 128 WGs (4.00 exact waves on 32 cores, -20% x reads & ticket atomics)
 // and an exact 1-uvec4/thread zero-shmem RMSNorm epilogue for D=2560 (n_v4=320)
 // with zero sv1/wv1 tail registers.
-// Default on G13C, G13G, G14C, and G18G; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1
+// Default on G13C, G13G, G14C, and G16S; MLX_OMARCHY_RESNORM_D2560_R2S10=0/1
 // overrides. G13G (13-inch M1) measured on Qwen3-4B 4-bit decode
 // DEFER_TOKENS=0 ctx=512, 5-pair interleaved ABBA on one wheel with the
 // env pair (MLX_OMARCHY_RESNORM_VEC=1 + MLX_OMARCHY_RESNORM_D2560_R2S10=1)
 // vs both unset: +0.32% median-of-medians (3/3 clean pairs +0.46..+1.08%
 // before passive-cooling throttle cut the window; 2x8w2 vs 2x16 +1.09% on
 // Qwen3.8-2B, +0.00% on Qwen3-4B), identical greedy token digests on every
-// arm; receipts/2026-11-28-g13g-resnorm.md. G18G measured in the M6 2B/9B
-// fast-decode ABBA, receipts/2026-11-29-g18g-fastdecode. Pure.
+// arm; receipts/2026-11-28-g13g-resnorm.md. G18G excluded: its standalone
+// 2560 norm is FastRmsNormAppleBF16 (256-thread x10 tree), which the
+// 320-thread x8 S10 epilogue does not reproduce bit-for-bit (1-ulp logit
+// diffs at boundary elements); G18G keeps the R2S8W2Vec mirror. Pure.
 inline bool qmm_resnorm_d2560_r2s10_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
@@ -1272,8 +1274,7 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
-      device_name.find("G16S") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G16S") != std::string::npos;
 }
 
 // G14C-gated 608-thread (19 subgroups, 38 cols/WG) upfront 8-load D=2560
