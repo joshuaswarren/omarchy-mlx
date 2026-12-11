@@ -2850,6 +2850,11 @@ enum class ComputeKernel : uint16_t {
   // 9 bindings, k_len <= 7168 (s_stream bound). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   SdpaDecodeNativeRopeOutgateBF16Hd256,
+  // Inkling expert output GEMM -> InklingMoeCombine -> InklingPostMlpConvRes
+  // fold at decode: the nvfp4 lanes-8 two-rows-per-lane gather, one subgroup
+  // per index row, with the combine and the conv-res split pass as an
+  // epilogue (gather_qmm_nvfp4_lanes.comp CMB_CONVRES).
+  GatherQmmNvfp4L8S8R2ConvResEpiBF16,
   Count,
 };
 

@@ -1,0 +1,97 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+24585207897a6badfe4aa9983a65922588c6d4b9510efd1480023ef16a4dd101  probe_flag3.py
+fadf03c20dbcc1e3a1c0be9c836c1356501da1275c2ce9f35b6d87ba54eb1ffc  wave_count.py
+9d55edb88a909450e2500306b0eb11dc6a6be9817f566cec101ae08b7957c06c  rbw/mlx-0.32.4.dev202612110819+527587b-py3-none-any.whl
+f3c7905a5e2410e4c048a52961287d844a92463ba5542534f7a99402a77dd7da  rbw/mlx_omarchy-0.32.4.dev202612110819+527587b-cp314-cp314-linux_aarch64.whl
+phase 2 kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+venv-gc: "verified":"match","dist_version":"0.32.4.dev202612110819+527587b",
+== decode 9 arm o load 1.29 0.93 1.97; cool: waited 0 s; before: soc_die 73.4 C, max sensor 73.4 C
+after: soc_die 86.5 C, max sensor 86.5 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 17.996 | 1.0000 | True
+code | A | 17.947 | 1.0000 | True
+eng | A | 17.968 | 1.0000 | True
+decode exit 0
+== decode 10 arm f load 1.87 1.11 2.01; cool: waited 10 s; before: soc_die 75.8 C, max sensor 75.8 C
+after: soc_die 98.0 C, max sensor 98.0 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 17.711 | 1.0000 | True
+code | A | 17.706 | 1.0000 | True
+eng | A | 17.821 | 1.0000 | True
+decode exit 0
+== decode 11 arm f load 2.36 1.33 2.04; cool: waited 20 s; before: soc_die 79.8 C, max sensor 79.8 C
+after: soc_die 97.1 C, max sensor 97.1 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 17.713 | 1.0000 | True
+code | A | 17.698 | 1.0000 | True
+eng | A | 17.771 | 1.0000 | True
+decode exit 0
+== decode 12 arm o load 2.20 1.43 2.03; cool: waited 240 s; before: soc_die 95.6 C, max sensor 95.6 C
+after: soc_die 102.7 C, max sensor 102.7 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 18.479 | 1.0000 | True
+code | A | 20.959 | 1.0000 | True
+eng | A | 18.928 | 1.0000 | True
+decode exit 0
+== decode 13 arm o load 7.18 4.38 3.09; cool: waited 240 s; before: soc_die 82.7 C, max sensor 82.7 C
+after: soc_die 98.3 C, max sensor 98.3 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 17.969 | 1.0000 | True
+code | A | 17.959 | 1.0000 | True
+eng | A | 17.955 | 1.0000 | True
+decode exit 0
+== decode 14 arm f load 5.94 5.70 4.03; cool: waited 30 s; before: soc_die 78.2 C, max sensor 78.2 C
+after: soc_die 91.7 C, max sensor 91.7 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 17.814 | 1.0000 | True
+code | A | 17.818 | 1.0000 | True
+eng | A | 17.823 | 1.0000 | True
+decode exit 0
+== decode 15 arm f load 3.44 5.02 3.89; cool: waited 10 s; before: soc_die 79.2 C, max sensor 79.2 C
+after: soc_die 91.7 C, max sensor 91.7 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 17.826 | 1.0000 | True
+code | A | 17.821 | 1.0000 | True
+eng | A | 17.857 | 1.0000 | True
+decode exit 0
+== decode 16 arm o load 2.41 4.54 3.78; cool: waited 10 s; before: soc_die 79.4 C, max sensor 79.4 C
+after: soc_die 91.6 C, max sensor 91.6 C
+provenance: mlx-omarchy 0.32.4.dev202612110819+527587b mx=0.32.4.dev202612110819+527587b verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:3a36261f57d81c2e
+chat | A | 18.073 | 1.0000 | True
+code | A | 18.076 | 1.0000 | True
+eng | A | 18.087 | 1.0000 | True
+decode exit 0
+== arms f and o across
+[home]/scratch/work/gcb-i-1-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-10-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-11-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-12-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-13-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-14-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-15-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-16-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-2-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-3-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-4-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-5-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-6-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-7-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-8-f.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/gcb-i-9-o.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 2.03 4.21 3.70; soc_die 91.6 C, max sensor 91.6 C
