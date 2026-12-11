@@ -17,6 +17,7 @@
 
 #version 460
 #ifdef RECOMPUTE
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
@@ -71,19 +72,29 @@ void main() {
   // Chunk j's subgroup k holds channel 256 j + 32 k + lane, takes
   // fma(r, r, 0.0) per lane and one subgroupAdd, and the chunk partial adds
   // its eight subgroup sums in the split pass's pinned order: 0, 1, 2, 3, 7,
-  // 4, 5, 6. The workgroup reads the whole row before it scales any of it.
+  // 4, 5, 6. A subgroup takes at most 12 of the row's 32-channel groups, and
+  // all its loads issue before its first subgroupAdd. The workgroup reads the
+  // whole row before it scales any of it.
   uint tid = gl_LocalInvocationID.x;
   uint CH = params.matrix_k;
   uint d4_base = (params.rhs_offset >> 2u) + t * D4;
   uint sq_lane = tid & 31u;
-  for (uint g = tid >> 5u; g < CH * 8u; g += 8u) {
-    uint c = g * 32u + sq_lane;
+  uint sq_sg = tid >> 5u;
+  float sq_r[12];
+  [[unroll]] for (uint i = 0u; i < 12u; ++i) {
+    uint c = (sq_sg + i * 8u) * 32u + sq_lane;
     vec4 v = data_buf.values[d4_base + (min(c, D - 1u) >> 2u)];
-    float rv = v[c & 3u];
-    precise float sq = c < D ? fma(rv, rv, 0.0) : 0.0;
-    float sg_sq = subgroupAdd(sq);
-    if (sq_lane == 0u) {
-      s_split_sq[g] = sg_sq;
+    sq_r[i] = v[c & 3u];
+  }
+  [[unroll]] for (uint i = 0u; i < 12u; ++i) {
+    uint g = sq_sg + i * 8u;
+    if (g < CH * 8u) {
+      uint c = g * 32u + sq_lane;
+      precise float sq = c < D ? fma(sq_r[i], sq_r[i], 0.0) : 0.0;
+      float sg_sq = subgroupAdd(sq);
+      if (sq_lane == 0u) {
+        s_split_sq[g] = sg_sq;
+      }
     }
   }
   barrier();
