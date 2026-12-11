@@ -1552,9 +1552,12 @@ inline bool qmm_swiglu_r2s32_default_part(
 // on G18G under the env arm the kernel miscomputes in ordinary decode
 // (Qwen3-4B step-1 logits diverge up to 35.3 absolute from the R2S16
 // route, which is bit-identical to default), so no env or future
-// admission path may arm it there. Pure.
+// admission path may arm it there. G13C is fail-closed for the same
+// reason: MLX_OMARCHY_MULTI_R2S32=1 on Honeykrisp Qwen3.8-9B-4bit decode
+// produces all-zero token ids from the first step. Pure.
 inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
-  if (device_name.find("G18G") != std::string::npos) {
+  if (device_name.find("G18G") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos) {
     return false;
   }
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
