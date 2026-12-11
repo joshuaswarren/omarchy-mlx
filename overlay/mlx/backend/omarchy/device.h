@@ -855,6 +855,9 @@ inline size_t resolve_gpu_cores(
 // G13D is not admitted: unmeasured there.
 // G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
 // arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
+// G15S (Apple M3 Pro, 18-core GPU, kernel 7.3.0-11-1, mesa a47a8a6766) takes mode 2 as well: 4-pair interleaved ABBA on
+// Qwen3.8-2B-4bit pf512 gave +5.3% prefill tok/s (med 915.8 vs 869.5, every recur32 leg above every default leg,
+// identical greedy decode digest; receipts/2026-12-11-g15s-gdn-knob-calibration/).
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,
@@ -863,7 +866,8 @@ inline int gdn_recur32_default_mode(
   if (coopmat_gdn_disabled) {
     return 0;
   }
-  if (device_name.find("G16S") != std::string::npos) {
+  if (device_name.find("G16S") != std::string::npos ||
+      device_name.find("G15S") != std::string::npos) {
     return 2;
   }
   if (has_mask && device_name.find("G13") != std::string::npos) {
@@ -985,9 +989,14 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // same numeric class as the shipped RADV equal-head admission below,
 // ~0.19): the fused kernel is bit-equal in state math but an occasional
 // greedy near-tie still picks the other token, as on RADV.
-// Default on G14C, G13G, G13C, G16G, G16C, G17C, and G17S equal-head (hk == hv);
+// Default on G14C, G13G, G13C, G15S, G16G, G16C, G17C, and G17S equal-head (hk == hv);
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
+// G15S (Apple M3 Pro, 18-core GPU, MacLab V2 volunteer Mac, kernel
+// 7.3.0-11-1, mesa a47a8a6766): warm 4-pair interleaved ABBA on
+// Qwen3.8-2B-4bit (hk = hv = 16) gives 102.6 vs 99.3 tok/s decode
+// (+3.3%, every coalesced leg above every default leg), identical
+// greedy ids (receipts/2026-12-11-g15s-gdn-knob-calibration/).
 // G16C (Apple M4 Max, MacLab V2 m4-max-16): env-forced sweep on
 // Qwen3.8-2B-4bit (hk = hv = 16) gives 218.5 vs 199.2 tok/s decode
 // (+9.7%), identical greedy ids (receipts/2026-12-11-g16c-gdn-coalesced.md).
@@ -1014,6 +1023,7 @@ inline bool gdn_conv_coalesced_default(
           device_name.find("G13G") != std::string::npos ||
           (device_name.find("G13C") != std::string::npos ||
            device_name.find("G13D") != std::string::npos) ||
+          device_name.find("G15S") != std::string::npos ||
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16C") != std::string::npos ||
           device_name.find("G17C") != std::string::npos ||
