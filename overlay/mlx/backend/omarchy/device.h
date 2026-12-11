@@ -842,6 +842,9 @@ inline size_t resolve_gpu_cores(
 // part. G16S (Apple M4 Pro) takes mode 2 for both maskless and masked prefill (receipts/2026-12-05-m4-pro-g16s-gdn-recur32.md).
 // Maskless prefill takes mode 1 on G14C (Apple M2 Max, G14C B1, mesa-1 53ad9af1, 3 interleaved legs each, prefill tokens/s and
 // 64-token decode digest equal to the default on every cell): Qwen3.8-2B pp512 +5.83%, pp2048 +7.04%; Qwen3.5-9B pp512 +4.22%.
+// Maskless prefill takes mode 1 on G13G too (13-inch Apple M1, 4-pair ABBA on qwen35-0.8b-4bit at pf~1600: med 1032.3 vs
+// 936.7 tok/s = +10.2%, identical greedy ids on all 8 legs; receipts/2026-12-11-g13g-gdn-recur32/). H392 caveat: recur32
+// flipped Qwen3.5-9B tokens on this part at pf512 — model-dependent, recheck before admitting larger GDN models.
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,
@@ -856,7 +859,9 @@ inline int gdn_recur32_default_mode(
   if (has_mask && device_name.find("G13") != std::string::npos) {
     return 2;
   }
-  if (!has_mask && device_name.find("G14C") != std::string::npos) {
+  if (!has_mask &&
+      (device_name.find("G14C") != std::string::npos ||
+       device_name.find("G13G") != std::string::npos)) {
     return 1;
   }
   return 0;
