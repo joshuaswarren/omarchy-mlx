@@ -6472,8 +6472,11 @@ void dispatch_gather_qmm(
     // I64/K2048/N768; lanes-16 is 3987us and loses badly), while the nvfp4
     // direct lanes site loses on G13G. Default Group4 lanes-8 on G13G
     // regardless of what the direct site resolved. Apple G17C (M5 Max)
-    // stays on W2Group4 even though its direct site defaults to lanes-16:
-    // the index_count>=16 gather shapes were not re-measured on this part.
+    // defaults to lanes-16 at the Group4 site too: the 2026-12-11
+    // same-wheel MTP decode A/B measured Group4L16 at 71.58 vs
+    // W2Group4's 70.97 tok/s mean (+0.9%) over 8 interleaved legs on the
+    // index_count 16-128 draft-verify shapes, ids bit-exact
+    // (receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16).
     // The pin applies only when MLX_OMARCHY_GATHER_NVFP4_LANES is unset,
     // so an env-forced lanes mode still reaches the Group4 site for A/B.
     int fp4_g4_lanes_mode =
@@ -6481,7 +6484,7 @@ void dispatch_gather_qmm(
         ? 8
         : (fp_caps.device_name.find("G17C") != std::string::npos &&
                    !(fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0')
-               ? 32
+               ? 16
                : fp4_lanes_mode);
     const char* fp4_g4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES");

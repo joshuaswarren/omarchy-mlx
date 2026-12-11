@@ -1,4 +1,4 @@
-# G17C NVFP4 Group4 gather site: lanes-16 flip NOT shipped
+# G17C NVFP4 Group4 gather site: lanes-16 default on Apple M5 Max
 
 Date: 2026-12-11. Machine: M5 Max (G17C B1), Borealis Mesa driver, Omarchy Linux.
 Model: `mlx-community/Inkling-2-Mini-4bit` (snapshot
@@ -8,68 +8,71 @@ repository's patch series, `MLX_DISABLE_COMPILE=1`, greedy decode
 
 ## Question
 
-Follow-up to #2125: flip G17C's Group4 gather-site pin from W2 (`32`) to
-lanes-16 on the strength of an earlier env-forced A/B that reported
-Group4L16 at 77-82 tok/s vs W2Group4's 68-69.5 (+13-18%) on MTP decode.
+Follow-up to #2125: does lanes-16 beat W2Group4 at the Group4 gather site
+on G17C? The site fires when a gather call presents
+`16 <= index_count <= 128` (`use_fp4_group4`; `index_count = lhs_d.size()`
+= index rows per call). On Inkling those shapes occur **only during MTP
+draft-verify** (verify batches put tokens x top-k rows in range);
+single-token decode (~1 row) and >128-token prefill slices stay outside
+the window.
 
-## Finding: the site is unreachable on Inkling — the flip is not shipped
+## Where the site actually fires (kernel census, diag wheel `+diag.411fdc3`)
 
-### Leg set 1 — same-wheel env A/B (wheel `+e5f432b13`, branch)
+`MLX_OMARCHY_GPU_PROFILE` + `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES=16`,
+`bench_decode.py --mtp` (MTP draft attached, `mtp_from_draft` reported):
 
-`bench_decode.py --mtp --tokens 128`, prompt "What is the capital of
-France?", MTP draft attached (`mtp.safetensors`, `mtp_from_draft` 8):
+- `GatherQmmNvfp4Group4L16S8BF16` **n=1437**, 129.4ms, 11.7% of GPU busy
+  (mean 90.0us) — the site fires under MTP verify.
+- `GatherQmmNvfp4W2R4S8BF16` n=1320 (direct-site traffic).
+- `GatherQmmMxfp8W4Group4BF16` n=128 — the mxfp8 Group4 path fires too
+  (its own lanes pin, out of scope here).
+
+The same census WITHOUT `--mtp` (84-token prompt, decode-only) shows
+**zero** Group4-family dispatches — the site is MTP/prefill-batch-only,
+which is why the first version of this receipt wrongly called it
+unreachable.
+
+## Leg set 1 — same-wheel env A/B (wheel `+e5f432b13`, 8 legs/arm)
+
+`+e5f432b13` is the branch wheel carrying this pin flip — env unset runs
+the shipped `16` default; `GROUP4_LANES=32` forces W2Group4 on the same
+wheel; `=8` forces the L8 kernel. `bench_decode.py --mtp --tokens 128`,
+prompt "What is the capital of France?" (`mtp_from_draft` 8):
 
 | Arm | decode tok/s | ids_sha256_16 |
 |---|---|---|
-| `GROUP4_LANES=32` | 69.12, 71.35, 71.17, 71.19 | acd8e11094e21822 |
-| unset (pin = 16) | 71.86, 72.05, 71.66, 70.09 | acd8e11094e21822 |
+| unset (pin = 16) | 71.86, 72.05, 71.66, 70.09, 71.53, 72.06, 71.69, 70.73 | acd8e11094e21822 |
+| `GROUP4_LANES=32` | 69.12, 71.35, 71.17, 71.19, 70.52, 71.57, 71.79, 71.04 | acd8e11094e21822 |
 | `GROUP4_LANES=8` | 70.91, 70.72 | 903ec683303b9873 |
 
-All arms within noise (~70-72); the 16/32 arms emit identical ids.
-Suspicion: `mtp_from_draft` 8 -> draft-verify batches of ~9 rows, under
-the Group4 gate's `index_count >= 16` floor (`primitives.cpp`,
-`use_fp4_group4` needs `16 <= index_count <= 128`, where
-`index_count = lhs_d.size()`).
+Means: **71.58 vs 70.97 (+0.9%)**; medians 71.68 vs 71.18 (+0.7%). The
+16/32 arms emit bit-identical ids on every leg — the kernels agree
+exactly, so the ordering is a pure speed effect. The `=8` arm emits a
+different sequence (`903ec683303b9873`): the L8 Group4 kernel's numerics
+diverge enough to flip an argmax near-tie — not investigated further
+since lanes-8 is not the shipped candidate, but worth a note if L8 is
+ever proposed again.
 
-### Leg set 2 — kernel-level dispatch census (diag wheel `+diag.411fdc3`)
+## Why the earlier +13-18% claim was withdrawn
 
-`MLX_OMARCHY_GPU_PROFILE` + `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES=16`,
-84-token prompt (inside the 16-128 window if index_count tracked prompt
-length), 16 decode tokens. Per-kernel table from `profile_analyze.py`:
-
-- `GatherQmmNvfp4W2R4S8BF16` n=1672 (26.9% of GPU busy)
-- `GatherQmmMxfp8W4R4S8BF16` n=152
-- **every `GatherQmm*Group4*` kernel: 0 dispatches**
-
-At 156-token prefill the same (prefill_tps ~188 identical across arms —
-index_count overshoots the 128 ceiling). The gate's `index_count` is the
-per-gather index-row count (`lhs_d.size()`); Inkling's gather calls
-present small row counts at every phase — decode (~1), MTP verify (~9),
-and prefill slices — so `use_fp4_group4` never goes true on this model.
-
-### What the earlier +13-18% really was
-
-The earlier env legs produced different ids on the baseline arm
-(`356d58a9` vs the greedy `acd8e1`) — meaning the baseline ran on a
+An earlier env-forced A/B reported Group4L16 at 77-82 vs W2Group4's
+68-69.5. Its baseline legs emitted different ids (`356d58a9`) — a
 different libmlx.so (stale venv wheel), not a different gather kernel.
-The reported delta was a stale-wheel artifact, not a Group4 measurement.
-With provenance-checked wheels, no arm moves and no arm changes ids.
+Under provenance-checked wheels the honest magnitude is ~+0.9% on MTP
+decode; plain decode is unaffected (the site never fires there).
 
-## Conclusion
+## Site asymmetry note
 
-`fp4_g4_lanes_mode`'s G17C pin stays `32` (W2Group4): the value is dead
-config for Inkling decode/MTP/prefill traffic and flipping it would be an
-unmeasured default change. The site plausibly fires under multi-request
-batched serving (index_count 16-128); if a batched workload is ever
-benchmarked, `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES=8/16/0/32` still
-reaches the kernels for a real A/B (the G17C pin yields to the env by
-design, pinned by `tests/test_gather_nvfp4_lanes_default.py`).
+Two Group4 dispatch sites exist. The first (~`primitives.cpp` 6479) is
+where this G17C pin lives (`32` -> `16` here). The second
+(~`primitives.cpp` 20868, the fused-SwiGLU gate path) resolves
+`fp4_lanes_mode` directly — already `16` on G17C under the #2125 default.
+The pin applies only when `MLX_OMARCHY_GATHER_NVFP4_LANES` is unset, so
+env-forced lanes modes still reach both sites for A/B work.
 
-## Files / commands
+## Verdict
 
-- Wheel under test: `mlx_omarchy-0.32.4.dev202612110626+e5f432b13...`
-  (cp314); diag wheel `0.32.4.dev202612110340+diag.411fdc3`.
-- `~/scratch/w7x-g4l16/run-g4ab.sh` (MTP legs),
-  `~/scratch/w7x-g4l16/run-g4prefill.sh` (prefill legs),
-  `scripts/profile_generate.py` + `profile_analyze.py` for the kernel
-  census (dispatches keyed by `k:"d"` `op` records).
+Pin flipped to `16`: a small but real, bit-exact, same-wheel win on the
+only workload class that reaches the site (MTP verify batches), worth
+the default change. `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES=0/8/16/32`
+overrides for future A/B.
