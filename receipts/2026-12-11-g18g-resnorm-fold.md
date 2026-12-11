@@ -93,7 +93,28 @@ one wheel, token ids compared): `resnorm_on` mean 35.59 gen tok/s vs
 `resnorm_off` 34.37 -> **+3.56%**, B>A in 5/5 pairs, identical greedy
 ids `fb4655112e59e156` on every arm
 (`w95-resnorm-sweep-v2.log`; an earlier 5-pair run pre-FMA-fix scored
-+2.87% with the same ids).
++2.87% with the same ids). Re-run on the shipped flag-scoped build
+(bit 27): `resnorm_on` 35.22 vs `resnorm_off` 34.20 -> **+2.97%**,
+5/5 pairs, identical ids (`w95-resnorm-sweep-v3.log`).
+
+## Packaged-ICD leg
+
+The header measurements ran under the system ICD
+(`VK_ICD_FILENAMES` override, `git-3f330c9770`); the wheel's default
+on this host is the packaged ICD (`icd_source: packaged`,
+`icd_path /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json`,
+driverInfo `Mesa 26.3.0-devel (git-6f9c4c547a)`, `driver_sha
+6f9c4c547a`). The parity probe and the 40-trial randomized
+fold-vs-composed sweep were re-run with `VK_ICD_FILENAMES` /
+`VK_DRIVER_FILES` unset on the flag-scoped build:
+
+- 24-step greedy decode logits: **max diff 0.0** (24 x 151936 fp32)
+- 40-trial randomized sweep, K=2560 and K=9728 -> N=2560:
+  **0 bit diffs / 102,400 elements**
+
+The packaged driver contracts the standalone's mean_square the same
+way, so bit 27 mirrors the standalone on both Borealis builds on this
+host.
 
 ## Test
 
