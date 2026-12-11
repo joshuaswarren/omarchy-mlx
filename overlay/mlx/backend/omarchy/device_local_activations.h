@@ -199,20 +199,26 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
 // Qmm decode geometry: 2x8w2 (2 rows/slot x 8 slots = 256 threads/WG,
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
-// G17C (Apple M5 Max) joins as the SUP-lever3 calibration hypothesis: the M5
-// decode census class (GDN hybrid, ~447 dispatches/token on the 13-inch)
-// runs the wide 2x16 route today, and the 2x8w2-vs-wide ABBA in PR
-// (SUP-lever3's plan) either moves the M5 onto the same geometry that
-// reaches parity on the older chips or restores the wide route with the
-// measured numbers.
+// G17C (Apple M5 Max) is NOT here: the part joined as the SUP-lever3
+// calibration hypothesis, and the 2026-12-11 same-wheel A/Bs falsified
+// it per-kernel. On Inkling-2-Mini-4bit decode the plain 2x4 WORD kernel
+// carries the win over 2x8w2 (env-probe decomposition: 2x4a 86.2 / 2x4am
+// 86.2 vs 2x4aw 84.8 / 2x8w2 85.6 tok/s). On dense
+// Qwen3-4B-Instruct-2507-4bit the R2S8W2 MULTI kernel and the 2x8w2
+// fused SwiGLU/ResNorm/OutgateResNorm aux kernels carry 2x8w2's lead
+// (2x4am 160.8 ~ 2x8w2 160.6 vs 2x4a/2x4aw ~157 and pure-2x4 154.7
+// tok/s). G17C therefore ships "2x4am": plain 2x4 word + R2S8W2 multi +
+// the retained 2x8w2 aux kernels — +0.5% Inkling and dense parity
+// alternative on both model families, with no R2S16 carve-out (tuned
+// against 2x8w2; regressed under the 2x4 base). Bit-exact ids on every
+// leg (receipts/2026-12-11-g17c-qmm-geom-2x4).
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G13D") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
       device_name.find("G16S") != std::string_view::npos ||
-      device_name.find("G18G") != std::string_view::npos ||
-      device_name.find("G17C") != std::string_view::npos;
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Default 2x8w2 selection when MLX_OMARCHY_QMM_GEOM is unset. The capability
@@ -238,21 +244,6 @@ inline bool select_qmm_2x8w2(
       vram_activations_enabled;
 }
 
-// G17C per-shape word-geometry calibration (w80, 2026-12-10): GPU-profiled
-// per-N deltas of the R2S16 word build against the 2x8w2 default on the
-// 26B-hybrid decode word shapes measured on M5 Max Borealis:
-//   N=1024 -13.7%, N=6552 -13.0% GPU time (6552 = Inkling's fused
-//   qkv/r/gate/sinks projection; padded dispatch gx showed it as 6560);
-//   wash at N<=2304; +5.4% SLOWER at N=8600. Only the two measured
-//   winners route to R2S16; every other N
-// and the multi/swiglu/resnorm picks keep the 2x8w2 kernels (the R2S16
-// multi build drops the Fast3w/Upfront variants: measured -47% GPU time
-// at the dense-model multi site on Qwen3-4B).
-inline bool qmm_g17c_wide_word_n(
-    std::string_view device_name, uint32_t matrix_n) {
-  return device_name.find("G17C") != std::string_view::npos &&
-      (matrix_n == 1024u || matrix_n == 6552u);
-}
 
 // Default decode QMM geometry name when MLX_OMARCHY_QMM_GEOM is unset.
 // Every default-eligible geometry keeps the strided per-lane summation order
@@ -264,6 +255,10 @@ inline const char* select_default_qmm_geometry_name(
     VkPhysicalDeviceType physical_type,
     const QmmWideCaps& caps,
     bool vram_activations_enabled) {
+  if (device_name.find("G17C") != std::string_view::npos) {
+    // M5 Max: 2x4 word + 2x8w2 multi + 2x8w2 fused aux (comment above).
+    return "2x4am";
+  }
   if (select_qmm_2x8w2(
           device_name, physical_type, caps, vram_activations_enabled)) {
     return "2x8w2";

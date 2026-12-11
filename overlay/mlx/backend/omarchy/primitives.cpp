@@ -248,6 +248,21 @@ const QmmGeometry& qmm_geometry() {
           dev.physical_type(),
           wide_caps,
           omarchy::device_local_activations_enabled());
+      if (chosen == "2x4am") {
+        // G17C default: plain 2x4 word (measured fastest on
+        // Inkling-2-Mini) + R2S8W2 multi (measured fastest on dense
+        // Qwen3-4B) on top of the 2x8w2 fused aux kernels.
+        // multi_columns=16 keeps the R2S8W2 multi kernel's 16-column
+        // workgroup grid; leaving it 0 would inherit the word path's 8
+        // and double the multi workgroup count.
+        auto g = make_2x8w2();
+        g.columns = 8u;
+        g.word = K::QmmVecQ4WordSubgroupBF16;
+        g.multi_columns = 16u;
+        g.name = "2x4am";
+        g.word_w2 = false;
+        return g;
+      }
       if (chosen == "2x8w2") {
         return make_2x8w2();
       }
@@ -267,6 +282,41 @@ const QmmGeometry& qmm_geometry() {
     }
     if (v == "2x8w2") {
       return make_2x8w2();
+    }
+    if (v == "2x4a") {
+      // Opt-in alias for the G17C default bundle (2x4 word/multi +
+      // 2x8w2 fused aux), so A/B runs can select it on any part.
+      auto g = make_2x8w2();
+      g.columns = 8u;
+      g.word = K::QmmVecQ4WordSubgroupBF16;
+      g.multi = K::QmmVecQ4MultiSubgroupBF16;
+      g.name = "2x4a";
+      g.word_w2 = false;
+      return g;
+    }
+    if (v == "2x4aw" || v == "2x4am") {
+      // Probe-only geometries (never a default): decompose the 2x4a
+      // dense-model gap by restoring the R2S8W2 pick on exactly one of
+      // word ("2x4aw") or multi ("2x4am") while the other stays on the
+      // plain 2x4 kernel. Each side's grid column count must follow its
+      // kernel: R2S8W2 covers 16 columns per workgroup, the plain
+      // kernels cover 8.
+      auto g = make_2x8w2();
+      g.columns = 8u;
+      g.word = K::QmmVecQ4WordSubgroupBF16;
+      g.multi = K::QmmVecQ4MultiSubgroupBF16;
+      g.word_w2 = false;
+      if (v == "2x4aw") {
+        g.columns = 16u;
+        g.word = K::QmmVecQ4WordSubgroupBF16R2S8W2;
+        g.multi_columns = 8u;
+        g.name = "2x4aw";
+      } else {
+        g.multi = K::QmmVecQ4MultiSubgroupBF16R2S8W2;
+        g.multi_columns = 16u;
+        g.name = "2x4am";
+      }
+      return g;
     }
     if (v == "1x8w2") {
       // DEC-04 screen geometry (opt-in only, never a default): single-row
@@ -331,7 +381,7 @@ const QmmGeometry& qmm_geometry() {
           K::QmmVecQ4MultiSubgroupBF16R2S4W2, "2x4w2"};
     }
     throw std::invalid_argument(
-        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
+        "[mlx-omarchy] MLX_OMARCHY_QMM_GEOM must be one of 2x4 2x4a 2x4aw 2x4am 2x4w2 2x8w2 1x8w2 2x16 2x16w2 2x16kcont 2x16kcs16");
   }();
   return geometry;
 }
@@ -15518,21 +15568,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         } else {
           vec_kernel = geometry.word;
           qmm_groups = (params.matrix_n + geometry.columns - 1u) / geometry.columns;
-          // Per-shape word override on G17C under the default selection
-          // (MLX_OMARCHY_QMM_GEOM unset): the measured R2S16-winning Ns
-          // take the wide word build; the rest of the bundle is unchanged.
-          static const bool qmm_geom_env_unset =
-              omarchy::env_str("MLX_OMARCHY_QMM_GEOM") == nullptr;
-          if (qmm_geom_env_unset &&
-              vec_kernel ==
-                  omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
-              omarchy::qmm_g17c_wide_word_n(
-                  encoder.device().capabilities().device_name,
-                  params.matrix_n)) {
-            vec_kernel =
-                omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16;
-            qmm_groups = (params.matrix_n + 31u) / 32u;
-          }
         }
         if (params.rhs_offset % 2u == 0u && (params.shape[1] % 2u == 0u) &&
             (params.matrix_n >= 2048u ||
