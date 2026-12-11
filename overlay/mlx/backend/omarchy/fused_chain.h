@@ -652,6 +652,16 @@ bool dispatch_rope_pair(std::array<array, 2>& nodes, const Stream& stream);
 // primitives.cpp beside dispatch_rope_pair.
 bool dispatch_add_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
 bool dispatch_norm_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
+// AsType(bf16 -> f32) -> RMSNorm pair fold: one
+// FastRmsNormBF16InF32Vec4 dispatch at nodes[1]'s tape position binds
+// the cast's bf16 input, widens in-register, and writes only the normed
+// f32 output (nodes[0]'s single-consumer cast never materializes).
+// Returns false having allocated nothing when anything refuses; both
+// nodes then take their ordinary paths unchanged. Defined in
+// primitives.cpp beside dispatch_add_norm_pair.
+bool dispatch_cast_norm_pair(
+    std::array<array, 2>& nodes,
+    const Stream& stream);
 
 // Unit-offset RMSNorm weight fusion (Gemma-2/Gemma-3 `rms_norm(x, 1.0 + w)`):
 // eager fusion skips private `Add(base_w, 1.0)` nodes feeding eligible bf16

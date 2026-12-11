@@ -7816,3 +7816,153 @@ TEST_CASE("eager f32 softcap chain declines on unequal caps") {
   CHECK_EQ(counters().vk_compute_dispatches.load() - before, unfolded);
   expect_bit_exact(baseline, candidate, stream);
 }
+
+TEST_CASE("eager AsType(bf16->f32) -> rms_norm fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The model motif: hidden_states.astype(float32) feeds an unweighted
+  // f32 fast::rms_norm; the fold binds the bf16 source and widens
+  // in-register, erasing the standalone Cast dispatch bit-identically.
+  const int n = 2304;
+  array x = astype(
+      random::normal(Shape{4, n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  x.eval();
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), float32,
+      stream);
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array xf = astype(x, float32, stream);
+    return fast::rms_norm(xf, nw, 1e-5f, stream);
+  };
+  const auto& caps = omarchy::device().capabilities();
+  const bool fold_admits =
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+
+  setenv("MLX_OMARCHY_CAST_NORM_BF16IN", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_CAST_NORM_BF16IN", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+
+  if (fold_admits) {
+    CHECK_EQ(per_node, 2);
+    CHECK_EQ(fused, 1);
+  } else {
+    CHECK_EQ(fused, per_node);
+  }
+  INFO("folded output");
+  expect_bit_exact(baseline, candidate, stream);
+  unsetenv("MLX_OMARCHY_CAST_NORM_BF16IN");
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("eager AsType(bf16->f32) -> rms_norm fold declines a shared cast") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int n = 2304;
+  array x = astype(
+      random::normal(Shape{4, n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  x.eval();
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), float32,
+      stream);
+  nw.eval();
+  sync_stream(stream);
+  // The cast has two consumers (the norm plus an external root), so the
+  // fold must decline: the f32 intermediate has to materialize.
+  auto forward = [&] {
+    array xf = astype(x, float32, stream);
+    array normed = fast::rms_norm(xf, nw, 1e-5f, stream);
+    return std::vector<array>{xf, normed};
+  };
+  setenv("MLX_OMARCHY_CAST_NORM_BF16IN", "1", 1);
+  omarchy::env_note_eval();
+  auto outs = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({outs[0], outs[1]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(fused, 2);
+  INFO("cast copy");
+  expect_bit_exact(outs[0], astype(x, float32, stream), stream);
+  unsetenv("MLX_OMARCHY_CAST_NORM_BF16IN");
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("eager AsType(bf16->f32) -> rms_norm fold honors the vec4 norm opt-out") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int n = 2304;
+  array x = astype(
+      random::normal(Shape{4, n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  x.eval();
+  // Full-width weight: the scalar FastRmsNormF32 fallback rejects a unit
+  // weight, so the opt-out baseline needs the per-channel form.
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), float32,
+      stream);
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array xf = astype(x, float32, stream);
+    return fast::rms_norm(xf, nw, 1e-5f, stream);
+  };
+  // Scalar-norm baseline: the vec4 f32 path is opted out, so the unfused
+  // pair runs Cast + scalar FastRmsNormF32 (2 dispatches).
+  setenv("MLX_OMARCHY_NORM_F32_VEC4", "0", 1);
+  setenv("MLX_OMARCHY_CAST_NORM_BF16IN", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline});
+  sync_stream(stream);
+  const uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(per_node, 2);
+  // With the fold allowed — and even under force-admit — the same opt-out
+  // must decline it: the fold runs the vec4 math the flag turns off.
+  for (const char* mode : {"1", "2"}) {
+    setenv("MLX_OMARCHY_CAST_NORM_BF16IN", mode, 1);
+    omarchy::env_note_eval();
+    auto candidate = forward();
+    before = counters().vk_compute_dispatches.load();
+    eval({candidate});
+    sync_stream(stream);
+    CHECK_EQ(counters().vk_compute_dispatches.load() - before, 2);
+    INFO("vec4 opt-out, mode ", mode);
+    expect_bit_exact(baseline, candidate, stream);
+  }
+  unsetenv("MLX_OMARCHY_CAST_NORM_BF16IN");
+  unsetenv("MLX_OMARCHY_NORM_F32_VEC4");
+  omarchy::env_note_eval();
+}

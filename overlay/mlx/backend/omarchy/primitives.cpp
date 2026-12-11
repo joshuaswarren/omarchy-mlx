@@ -20568,6 +20568,119 @@ bool dispatch_add_norm_pair(
   return true;
 }
 
+// AsType(bf16 -> f32) -> RMSNorm fold: nodes[0] is a single-consumer
+// AsType widening a bf16 tensor to f32, nodes[1] the fast::RMSNorm
+// (f32 out) that reads exactly it. One FastRmsNormBF16InF32Vec4
+// dispatch binds the bf16 source and widens in-register (x << 16, the
+// exact bits the standalone Cast kernel emits), so the cast dispatch
+// and the f32 intermediate's round trip disappear bit-identically.
+// Contract mirrors the plan-time guards; any refusal leaves the norm
+// unallocated and both nodes take their ordinary paths.
+bool dispatch_cast_norm_pair(
+    std::array<array, 2>& nodes,
+    const Stream& stream) {
+  auto& encoder = get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  array& cast_node = nodes[0];
+  array& norm_node = nodes[1];
+  if (norm_node.dtype() != float32 || cast_node.dtype() != float32 ||
+      cast_node.shape() != norm_node.shape() ||
+      cast_node.primitive().stream() != norm_node.primitive().stream() ||
+      typeid(norm_node.primitive()) != typeid(mlx::core::fast::RMSNorm) ||
+      typeid(cast_node.primitive()) != typeid(AsType)) {
+    return false;
+  }
+  const auto& cast_in = cast_node.inputs();
+  const auto& norm_in = norm_node.inputs();
+  if (cast_in.size() != 1 || norm_in.size() != 2 ||
+      norm_in[0].id() != cast_node.id() ||
+      cast_in[0].dtype() != bfloat16 ||
+      cast_in[0].shape() != cast_node.shape() || norm_node.ndim() == 0) {
+    return false;
+  }
+  const size_t row_length = norm_node.shape(-1);
+  const size_t rows = row_length == 0 ? 0 : norm_node.size() / row_length;
+  // Vec4 admission mirrors RMSNorm::eval_gpu's f32 vec4 arm.
+  if (rows == 0 || row_length < 256u || (row_length & 15u) != 0u ||
+      encoder.device().compute().binding_limit() < 4) {
+    return false;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_CAST_NORM_BF16IN");
+  const bool env_forced = env != nullptr && env[0] == '2' && env[1] == '\0';
+  const bool env_allowed = env_forced || env == nullptr || env[0] != '0';
+  // MLX_OMARCHY_NORM_F32_VEC4=0 restores scalar FastRmsNormF32 on the
+  // unfused path (RMSNorm::eval_gpu); the fold runs the same vec4 math,
+  // so the opt-out declines it too — even under CAST_NORM_BF16IN=2
+  // force-admit (w7K review on #2140).
+  const char* f32_vec4_env = omarchy::env_str("MLX_OMARCHY_NORM_F32_VEC4");
+  const bool vec4_allowed =
+      f32_vec4_env == nullptr || f32_vec4_env[0] != '0';
+  const bool sg_ok = caps.subgroup_size == 32u ||
+      caps.subgroup_size_32_admitted_max_wg >= 256u;
+  const bool caps_ok = sg_ok &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (!vec4_allowed || !env_allowed || !(env_forced || caps_ok)) {
+    return false;
+  }
+  const array& x = cast_in[0];
+  omarchy::replay_unit_weight(norm_in[1], stream);
+  const array& w = norm_in[1];
+  if (w.dtype() != float32 ||
+      (w.size() != 1 && w.size() != row_length) ||
+      !whole_dense(x, x.size()) || !whole_dense(w, w.size()) ||
+      !input_ready(x, stream) || !input_ready(w, stream)) {
+    return false;
+  }
+  // Byte offsets must keep the packed slots aligned: each uvec2 input
+  // slot reads 4 bf16 (8 bytes) and each vec4 weight slot 4 f32 (16).
+  if ((x.offset() & 7u) != 0 ||
+      (w.size() == row_length && (w.offset() & 15u) != 0)) {
+    return false;
+  }
+  const auto& norm_prim =
+      static_cast<const mlx::core::fast::RMSNorm&>(norm_node.primitive());
+  const float eps = norm_prim.state().second;
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "FastRmsNormBF16InF32Vec4",
+      "subgroup_size==32||pin32_wg>=256+subgroup_arithmetic+wg>=256",
+      (hw.subgroup_size == 32u ||
+       hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+              0 &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u);
+  const std::string tag = "cast_rms_norm_pair";
+  norm_node.set_data(allocate_omarchy(norm_node.nbytes()));
+  omarchy::ComputeParams params;
+  params.count = checked_u32(x.size(), tag, norm_node);
+  params.reduce_size = checked_u32(row_length, tag, norm_node);
+  params.output_size = checked_u32(x.size() / row_length, tag, norm_node);
+  params.lhs_offset = checked_item_offset(x, x.size(), tag, norm_node);
+  params.alpha = eps;
+  params.rhs_offset = checked_item_offset(w, w.size(), tag, norm_node);
+  params.output_offset =
+      checked_item_offset(norm_node, norm_node.size(), tag, norm_node);
+  params.lhs_size = checked_u32(w.size(), tag, norm_node);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(x), binding(w), binding(w), binding(norm_node)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::FastRmsNormBF16InF32Vec4,
+      bindings,
+      params,
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
+  // The cast output has no other readers (plan gate); the fused
+  // dispatch computes everything its consumers needed, so the node is
+  // done without a materialized f32 copy.
+  cast_node.set_status(array::Status::evaluated);
+  return true;
+}
+
 // Paired RMSNorm dispatch (DEC-29): nodes = two same-shape same-eps
 // bf16 RMSNorm nodes with row_length <= 128. One
 // FastRmsNormPair128BF16 workgroup normalizes row r of nodes[0] on

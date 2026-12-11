@@ -2850,6 +2850,12 @@ enum class ComputeKernel : uint16_t {
   // 9 bindings, k_len <= 7168 (s_stream bound). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   SdpaDecodeNativeRopeOutgateBF16Hd256,
+  // fast_rms_norm_f32_vec4.comp -DBF16_IN=1: the f32 vec4 RMSNorm with a
+  // packed-bf16 input row widened in-register (x << 16, the exact bits
+  // the standalone Cast kernel emits). Folds AsType(bf16 -> f32) ->
+  // RMSNorm into one dispatch, bit-identical. Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  FastRmsNormBF16InF32Vec4,
   Count,
 };
 

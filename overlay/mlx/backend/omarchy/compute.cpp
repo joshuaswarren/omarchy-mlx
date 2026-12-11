@@ -1279,6 +1279,7 @@
 #include "fast_add_rms_norm_f32_sg.h"
 #include "fast_add_layer_norm_f32_sg.h"
 #include "fast_rms_norm_f32_vec4.h"
+#include "fast_rms_norm_bf16in_f32_vec4.h"
 #include "fast_rms_norm_f32_sg128.h"
 #include "fast_add_rms_norm_bf16_vec4.h"
 #include "fast_rms_norm_bf16_vec4.h"
@@ -2047,6 +2048,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
     case ComputeKernel::GatherQmmFp4W2R4S8BF16:
     case ComputeKernel::FastRmsNormF32Vec4:
+    case ComputeKernel::FastRmsNormBF16InF32Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
     case ComputeKernel::GatherQmmNvfp4L8S8BF16:
@@ -2919,6 +2921,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_add_layer_norm_f32_sg, fast_add_layer_norm_f32_sg_size};
     case ComputeKernel::FastRmsNormF32Vec4:
       return {fast_rms_norm_f32_vec4, fast_rms_norm_f32_vec4_size};
+    case ComputeKernel::FastRmsNormBF16InF32Vec4:
+      return {fast_rms_norm_bf16in_f32_vec4,
+              fast_rms_norm_bf16in_f32_vec4_size};
     case ComputeKernel::FastRmsNormF32Sg128:
       return {fast_rms_norm_f32_sg128, fast_rms_norm_f32_sg128_size};
     case ComputeKernel::FastAddRmsNormBF16Vec4:
