@@ -2842,6 +2842,7 @@ enum class ComputeKernel : uint16_t {
   DepthAttentionVec4ApplyFoldRecomputeSg32F32,
   DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16,
   InklingPostAttnConvNormSplitSumSqSg32BF16,
+  QmmVecQ4WordSubgroupBF16R2S8W2NormCastPro,
   Count,
 };
 

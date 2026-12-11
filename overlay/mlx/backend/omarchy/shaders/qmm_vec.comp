@@ -2514,10 +2514,94 @@ void main() {
     acc[r] = 0.0; \
   } \
 }
+#if defined(QMM_VEC_INKLING_NORMCAST) && \
+    (defined(QMM_VEC_MULTI) || defined(QMM_VEC_SWIGLU) || \
+     defined(QMM_VEC_RESNORM) || defined(QMM_VEC_TOKENS) || \
+     defined(QMM_VEC_BATCH) || defined(QMM_W2_UPFRONT) || \
+     defined(QMM_VEC_OUTGATE) || defined(QMM_FAST_ONLY) || \
+     defined(QMM_WORD_BATCH1) || !defined(USE_BF16) || \
+     !defined(USE_SUBGROUP) || !defined(QMM_W2) || \
+     ROWS_PER_SLOT != 2 || SLOTS_PER_GROUP != 8)
+#error "QMM_VEC_INKLING_NORMCAST is the bf16 R2S8W2 single-weight column"
+#endif
+#ifdef QMM_VEC_INKLING_NORMCAST
+// InklingRmsNormCast -> q4 GEMV prologue fold (decode, one row): the
+// standalone InklingRmsNormCastVec4Sg32BF16 dispatch is folded into this
+// kernel. Every workgroup forms the input row's identical bf16 elements
+// inline -- same vec4 f32 loads, per-thread 3-slot partials, subgroupAdd
+// and sequential 8-subgroup fold -- so the dot reads bit-identical
+// values. params.lhs_offset is the raw f32 row's element offset; binding
+// 5 aliases it (vec4 f32), binding 6 is the norm weight (uvec2 bf16
+// pairs), in_strides[0] the weight's element offset, params.alpha eps
+// and flag bit 17 the weighted switch. input_x at binding 0 is bound to
+// the same raw buffer and never read: OUTGATE_* redirect every x load.
+layout(set = 0, binding = 5, std430) readonly buffer NcRaw {
+  vec4 values[];
+} nc_raw;
+layout(set = 0, binding = 6, std430) readonly buffer NcW {
+  uvec2 words[];
+} nc_w;
+shared float nc_sg[8];
+float nc_inv_rms;
+vec4 nc_wvec4(uint i) {
+  uvec2 w = nc_w.words[i];
+  return vec4(
+      uintBitsToFloat((w.x & 0xffffu) << 16u),
+      uintBitsToFloat(w.x & 0xffff0000u),
+      uintBitsToFloat((w.y & 0xffffu) << 16u),
+      uintBitsToFloat(w.y & 0xffff0000u));
+}
+uvec4 nc_xquad(uint abs_q) {
+  const uint x4 = abs_q * 2u;
+  const uint w4 =
+      (params.in_strides[0] >> 2u) + x4 - (params.lhs_offset >> 2u);
+  vec4 r0 = nc_raw.values[x4] * nc_inv_rms;
+  vec4 r1 = nc_raw.values[x4 + 1u] * nc_inv_rms;
+  if ((params.flags & 131072u) != 0u) {
+    r0 = r0 * nc_wvec4(w4);
+    r1 = r1 * nc_wvec4(w4 + 1u);
+  }
+  return uvec4(
+      uint(bf16_store(r0.x)) | (uint(bf16_store(r0.y)) << 16u),
+      uint(bf16_store(r0.z)) | (uint(bf16_store(r0.w)) << 16u),
+      uint(bf16_store(r1.x)) | (uint(bf16_store(r1.y)) << 16u),
+      uint(bf16_store(r1.z)) | (uint(bf16_store(r1.w)) << 16u));
+}
+#undef OUTGATE_XQUAD
+#undef OUTGATE_XWORDS
+#define OUTGATE_XQUAD(q_idx) nc_xquad(q_idx)
+#define OUTGATE_XWORDS(x_base) nc_xquad((x_base) >> 3u)
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
   uint lane_in_slot = lane % LANES;
+#ifdef QMM_VEC_INKLING_NORMCAST
+  {
+    const uint nc_D4 = params.matrix_k >> 2u;
+    const uint nc_x4b = params.lhs_offset >> 2u;
+    const vec4 nc_x0 =
+        (lane < nc_D4) ? nc_raw.values[nc_x4b + lane] : vec4(0.0);
+    const vec4 nc_x1 = (lane + 256u < nc_D4)
+        ? nc_raw.values[nc_x4b + lane + 256u]
+        : vec4(0.0);
+    const vec4 nc_x2 = (lane + 512u < nc_D4)
+        ? nc_raw.values[nc_x4b + lane + 512u]
+        : vec4(0.0);
+    const float nc_sum_sq =
+        dot(nc_x0, nc_x0) + dot(nc_x1, nc_x1) + dot(nc_x2, nc_x2);
+    const float nc_sg_sum = subgroupAdd(nc_sum_sq);
+    if ((lane & 31u) == 0u) {
+      nc_sg[lane >> 5u] = nc_sg_sum;
+    }
+    barrier();
+    nc_inv_rms = inversesqrt(
+        (nc_sg[0] + nc_sg[1] + nc_sg[2] + nc_sg[3] + nc_sg[4] + nc_sg[5] +
+         nc_sg[6] + nc_sg[7]) /
+            float(params.matrix_k) +
+        params.alpha);
+  }
+#endif
   uint n0 = params.shape[0];
   uint n1 = params.shape[1];
   uint n2 = params.shape[2];

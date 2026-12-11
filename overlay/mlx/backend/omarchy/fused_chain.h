@@ -733,6 +733,18 @@ bool dispatch_qmm_post_attn_conv_norm(
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     NormApplyDeferral& deferral);
+// The InklingRmsNormCast -> QuantizedMatmul prologue fold (decode): one
+// QmmVecQ4WordSubgroupBF16R2S8W2NormCastPro dispatch forms the normed
+// bf16 input row inline -- identical loads, subgroup reduction order and
+// rounding to the standalone InklingRmsNormCastVec4Sg32BF16 -- so the
+// norm dispatch and its output row go away, bit-identical. Refuses
+// anything off that column so the caller replays the pair.
+bool dispatch_normcast_qmm(
+    Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& norm_prim,
+    const std::vector<array>& norm_inputs,
+    std::vector<array>& outputs);
 // Dispatches an InklingPostAttnConvNorm or InklingPostMlpConvRes. A split
 // route with a separate NormApply skips the NormApply and sets
 // `deferral.partials`; every other route dispatches as eval_gpu does and

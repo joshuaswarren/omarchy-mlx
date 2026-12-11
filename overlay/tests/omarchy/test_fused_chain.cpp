@@ -7282,6 +7282,72 @@ TEST_CASE("eager moe combine folds into the post-mlp conv-res split") {
   }
 }
 
+TEST_CASE("eager rms-norm-cast folds into the consumer qmm") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  // The vec4 norm prologue needs subgroup-32 arithmetic and 7 bindings.
+  {
+    auto& dev = omarchy::get_command_encoder(stream).device();
+    const auto& caps = dev.capabilities();
+    const bool ok =
+        (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+            0u &&
+        dev.compute().binding_limit() >= 7u;
+    if (!ok) {
+      return;
+    }
+  }
+  const int D = 2048;
+  array raw = multiply(
+      random::normal(Shape{1, 1, D}, float32, std::nullopt, stream),
+      array(0.1f),
+      stream);
+  array nw = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  QuantizedLinear q = make_linear(256, D, bfloat16, stream);
+  QuantizedLinear k_ = make_linear(256, D, bfloat16, stream);
+  QuantizedLinear v = make_linear(256, D, bfloat16, stream);
+  raw.eval();
+  nw.eval();
+  sync_stream(stream);
+
+  auto run = [&](bool fused, bool weighted) {
+    setenv(
+        "MLX_OMARCHY_INKLING_NORMCAST_PRO", fused ? "1" : "0", 1);
+    omarchy::clear_fold_plan_cache();
+    array xn = fast::inkling_rms_norm_cast(
+        raw, weighted ? std::optional<array>(nw) : std::nullopt, 1e-6f,
+        stream);
+    std::vector<array> outs{
+        project(xn, q, stream), project(xn, k_, stream), project(xn, v, stream)};
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(outs);
+    sync_stream(stream);
+    return std::pair{
+        counters().vk_compute_dispatches.load() - before, outs};
+  };
+  for (const bool weighted : {true, false}) {
+    INFO("weighted=", weighted);
+    auto [unfused_n, base] = run(false, weighted);
+    auto [fused_n, cand] = run(true, weighted);
+    // Bit-identical either way; the folded norm is one dispatch fewer
+    // where the part picks the R2S8W2 column.
+    CHECK(fused_n <= unfused_n);
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_bit_exact(base[i], cand[i], stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_INKLING_NORMCAST_PRO");
+}
+
 TEST_CASE("eager moe combine fold replays or declines off its contract") {
   if (!compute_available()) {
     return;

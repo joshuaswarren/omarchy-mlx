@@ -39664,6 +39664,134 @@ bool dispatch_inkling_post_mlp_conv_res_combine(
       deferral);
 }
 
+// The InklingRmsNormCast -> QuantizedMatmul prologue fold (decode): the
+// consumer's QmmVecQ4WordSubgroupBF16R2S8W2NormCastPro workgroups each
+// form the input row's normed bf16 elements inline -- the same vec4
+// loads, per-thread 3-slot partials, subgroupAdd and sequential
+// 8-subgroup fold as the standalone InklingRmsNormCastVec4Sg32BF16 -- so
+// the GEMV reads bit-identical values and the norm dispatch plus its
+// output row go away. Binding 0 aliases the raw f32 row (unread by the
+// redirected x loads), bindings 5/6 the raw row and the norm weight.
+// Refuses anything off the R2S8W2 column so the caller replays the pair.
+bool dispatch_normcast_qmm(
+    Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& norm_prim,
+    const std::vector<array>& norm_inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = "normcast_qmm";
+  if (typeid(qmm_prim) != typeid(QuantizedMatmul) ||
+      typeid(norm_prim) != typeid(fast::InklingRmsNormCast) ||
+      qmm_inputs.size() != 4 || norm_inputs.empty() ||
+      norm_inputs.size() > 2 || outputs.size() != 1) {
+    return false;
+  }
+  auto& encoder = omarchy::get_command_encoder(qmm_prim.stream());
+  const auto& caps = encoder.device().capabilities();
+  const bool subgroup_ready =
+      (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  if (!subgroup_ready || encoder.device().compute().binding_limit() < 7u) {
+    return false;
+  }
+  auto [group_size, bits, mode, transpose] =
+      static_cast<const QuantizedMatmul&>(qmm_prim).state();
+  const auto& nrm = static_cast<const fast::InklingRmsNormCast&>(norm_prim);
+  if (mode != QuantizationMode::Affine || !transpose || bits != 4 ||
+      group_size != 64 ||
+      nrm.has_weight() != (norm_inputs.size() == 2)) {
+    return false;
+  }
+  array& out = outputs.at(0);
+  const array& xn = qmm_inputs[0];
+  const array& w = qmm_inputs[1];
+  const array& scales = qmm_inputs[2];
+  const array& biases = qmm_inputs[3];
+  const array& raw = norm_inputs[0];
+  if (xn.dtype() != bfloat16 || xn.ndim() != 3 || xn.shape(0) != 1 ||
+      xn.shape(1) != 1 || w.dtype() != uint32 || w.ndim() != 2 ||
+      scales.dtype() != bfloat16 || biases.dtype() != bfloat16 ||
+      scales.shape() != biases.shape() || scales.ndim() != 2 ||
+      raw.dtype() != float32 || raw.shape() != xn.shape() ||
+      !raw.flags().row_contiguous || (raw.offset() & 31u) != 0u ||
+      !w.flags().row_contiguous || (w.offset() & 7u) != 0u ||
+      !scales.flags().row_contiguous || !biases.flags().row_contiguous ||
+      out.dtype() != bfloat16) {
+    return false;
+  }
+  const uint32_t k = static_cast<uint32_t>(raw.shape(-1));
+  const uint32_t n = static_cast<uint32_t>(w.shape(0));
+  if (k == 0u || k > 3072u || (k & 63u) != 0u ||
+      static_cast<size_t>(w.shape(1)) * 8u != static_cast<size_t>(k) ||
+      xn.shape(-1) != static_cast<int>(k) ||
+      scales.shape(0) != static_cast<int>(n) ||
+      scales.shape(1) != static_cast<int>(k / 64u) ||
+      out.size() != static_cast<size_t>(n)) {
+    return false;
+  }
+  const array* wv = &raw;
+  if (nrm.has_weight()) {
+    const array& nw = norm_inputs[1];
+    if (nw.dtype() != bfloat16 || nw.size() != static_cast<size_t>(k) ||
+        !nw.flags().row_contiguous || (nw.offset() & 7u) != 0u) {
+      return false;
+    }
+    wv = &nw;
+  }
+  const uint32_t raw_off = checked_item_offset(raw, raw.size(), tag, out);
+  const uint32_t w_off = checked_item_offset(w, w.size(), tag, out);
+  const uint32_t s_off = checked_item_offset(scales, scales.size(), tag, out);
+  const uint32_t b_off = checked_item_offset(biases, biases.size(), tag, out);
+  const uint32_t nw_off = nrm.has_weight()
+      ? checked_item_offset(*wv, wv->size(), tag, out)
+      : 0u;
+  // The variant's vec4 raw loads want an 8-element row offset and a
+  // 4-element weight offset (uvec4 = 2 vec4, uvec2 = 4 bf16).
+  if ((raw_off & 7u) != 0u || (nw_off & 3u) != 0u) {
+    return false;
+  }
+  const auto gemv = fast::lm_head_gemv_pick(encoder, true, n, k, w_off, raw.size());
+  if (gemv.first !=
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2) {
+    return false;
+  }
+  omarchy::ComputeParams params;
+  params.count = gemv.second;
+  params.operation = 4u;
+  params.reduce_size = 64u;
+  params.output_size = n;
+  params.lhs_offset = raw_off;
+  params.rhs_offset = w_off;
+  params.aux_offset = s_off;
+  params.aux_size = b_off;
+  params.matrix_m = 1u;
+  params.matrix_n = n;
+  params.matrix_k = k;
+  params.dims = 1u;
+  params.shape[0] = n;
+  params.in_strides[0] = nw_off;
+  params.alpha = nrm.eps();
+  params.flags = nrm.has_weight() ? 131072u : 0u;
+  out.set_data(allocate_omarchy(out.nbytes()));
+  std::array<omarchy::ComputeBinding, 7> bindings{
+      binding(raw),
+      binding(w),
+      binding(scales),
+      binding(biases),
+      binding(out),
+      binding(raw),
+      binding(*wv)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2NormCastPro,
+      bindings,
+      params,
+      gemv.second,
+      1u,
+      1u);
+  return true;
+}
+
 bool dispatch_qmm_post_attn_conv_norm(
     const Primitive& qmm_prim,
     const std::vector<array>& qmm_inputs,

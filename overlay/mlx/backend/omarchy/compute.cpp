@@ -1418,6 +1418,7 @@
 #include "qmm_vec_q4_word_subgroup_bf16_r2s16w2_fast_midsb_b1.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1_convres_epi.h"
+#include "qmm_vec_q4_word_subgroup_bf16_r2s8w2_normcast_pro.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1.h"
 #include "qmm_prefill_fp_coopmat16_nax_f16.h"
 #include "gather_mm_tile_coopmat16_f16.h"
@@ -1777,6 +1778,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ3WordSubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiSubgroupF32:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2NormCastPro:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
@@ -5451,6 +5453,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_bf16_r2s8w2,
           qmm_vec_q4_word_subgroup_bf16_r2s8w2_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2NormCastPro:
+      return {
+          qmm_vec_q4_word_subgroup_bf16_r2s8w2_normcast_pro,
+          qmm_vec_q4_word_subgroup_bf16_r2s8w2_normcast_pro_size};
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2,

@@ -1196,6 +1196,22 @@ struct QmmConvResFold {
   array conv_node;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
+// InklingRmsNormCast -> QuantizedMatmul prologue fold (decode): every
+// consumer of the norm node is a claimed foldable QMM, so the norm
+// dispatch is skipped and each consumer's variant kernel forms the
+// normed bf16 row inline (the same bits). Pending until that consumer's
+// eval, then done (variant dispatch) or failed (the norm node replays
+// and the QMM takes its own path). MLX_OMARCHY_INKLING_NORMCAST_PRO=1
+// opts in while the B60 ABBA runs.
+struct NormCastProFold {
+  array norm_node;
+  std::shared_ptr<Primitive> norm_prim;
+  std::vector<array> norm_inputs;
+  array qmm_node;
+  std::shared_ptr<Primitive> qmm_prim;
+  std::vector<array> qmm_inputs;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
 // InklingPostAttnConvNorm / InklingPostMlpConvRes + DepthAttention(Norm):
 // the producer's split pass skips its NormApply and the consumer's vec4
 // kernel applies the RMS scale as it loads the row (one dispatch fewer per
@@ -1468,6 +1484,9 @@ struct EagerFusionState {
   TapeIndex<size_t> qmm_convres_skip_roles;
   TapeIndex<size_t> qmm_convres_roles;
   std::vector<QmmConvResFold> qmm_convres_folds;
+  TapeIndex<size_t> normcast_pro_skip_roles;
+  TapeIndex<size_t> normcast_pro_roles;
+  std::vector<NormCastProFold> normcast_pro_folds;
   TapeIndex<size_t> norm_apply_producer_roles;
   TapeIndex<size_t> norm_apply_consumer_roles;
   std::vector<NormApplyFold> norm_apply_folds;
@@ -1559,6 +1578,8 @@ struct EagerFusionState {
       moe_combine_convres_roles.track_ = &role_members;
       qmm_convres_skip_roles.track_ = &role_members;
       qmm_convres_roles.track_ = &role_members;
+      normcast_pro_skip_roles.track_ = &role_members;
+      normcast_pro_roles.track_ = &role_members;
       norm_apply_producer_roles.track_ = &role_members;
       norm_apply_consumer_roles.track_ = &role_members;
       grouped_rms_roles.track_ = &role_members;
@@ -1604,6 +1625,8 @@ struct EagerFusionState {
     moe_combine_convres_roles.prepare(tape_size);
     qmm_convres_skip_roles.prepare(tape_size);
     qmm_convres_roles.prepare(tape_size);
+    normcast_pro_skip_roles.prepare(tape_size);
+    normcast_pro_roles.prepare(tape_size);
     norm_apply_producer_roles.prepare(tape_size);
     norm_apply_consumer_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
@@ -1640,6 +1663,7 @@ struct EagerFusionState {
     gather_fp_combine_folds.clear();
     moe_combine_convres_folds.clear();
     qmm_convres_folds.clear();
+    normcast_pro_folds.clear();
     norm_apply_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
@@ -1727,6 +1751,25 @@ static bool qmm_convres_fold_nodes(const array& qmm, const array& conv_node) {
   const array& x = conv_node.inputs()[1];
   return x.ndim() == 3 && x.shape(0) == 1 && x.shape(1) == 1 &&
       rope_norm_fold_node_private(qmm, conv_node.siblings().size() + 1);
+}
+
+// MLX_OMARCHY_INKLING_NORMCAST_PRO=1 opts in to the norm-cast prologue
+// fold while its B60 ABBA runs.
+static bool normcast_pro_enabled() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_NORMCAST_PRO");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+// The norm-prologue fold's tape shape: a 4-input QuantizedMatmul whose x
+// input is an InklingRmsNormCast node on its stream (decode row).
+static bool normcast_pro_fold_nodes(const array& qmm, const array& norm_node) {
+  return is_op(&qmm, typeid(QuantizedMatmul)) && qmm.inputs().size() == 4 &&
+      is_op(&norm_node, typeid(fast::InklingRmsNormCast)) &&
+      (norm_node.inputs().size() == 1 || norm_node.inputs().size() == 2) &&
+      qmm.inputs()[0].id() == norm_node.id() &&
+      qmm.primitive().stream() == norm_node.primitive().stream() &&
+      norm_node.ndim() == 3 && norm_node.shape(0) == 1 &&
+      norm_node.shape(1) == 1;
 }
 
 // Two RoPE offset inputs can share one buffer binding when they are the
@@ -2979,6 +3022,10 @@ struct QmmConvResTmpl {
   uint32_t qmm_idx{0};
   uint32_t conv_idx{0};
 };
+struct NormCastProTmpl {
+  uint32_t norm_idx{0};
+  uint32_t qmm_idx{0};
+};
 struct NormApplyTmpl {
   uint32_t consumer_idx{0};
   bool normed_in_tape{false};
@@ -3078,6 +3125,7 @@ struct FoldPlanTemplate {
   std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
   std::vector<MoeCombineConvResTmpl> moe_combine_convres_folds;
   std::vector<QmmConvResTmpl> qmm_convres_folds;
+  std::vector<NormCastProTmpl> normcast_pro_folds;
   std::vector<NormApplyTmpl> norm_apply_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
@@ -4053,6 +4101,16 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.qmm_convres_folds.push_back(QmmConvResTmpl{*q_idx, *v_idx});
+  }
+  // 18c. InklingRmsNormCast -> QuantizedMatmul prologue folds.
+  tmpl.normcast_pro_folds.reserve(state.normcast_pro_folds.size());
+  for (const auto& f : state.normcast_pro_folds) {
+    auto n_idx = find_tape_pos(f.norm_node.id(), id_map);
+    auto q_idx = find_tape_pos(f.qmm_node.id(), id_map);
+    if (!n_idx || !q_idx) {
+      return std::nullopt;
+    }
+    tmpl.normcast_pro_folds.push_back(NormCastProTmpl{*n_idx, *q_idx});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -5167,6 +5225,30 @@ bool instantiate_fold_plan(
         qmm_node.inputs(),
         conv_node,
         QmmConvResFold::State::pending});
+  }
+  // 18c. InklingRmsNormCast -> QuantizedMatmul prologue folds.
+  state.normcast_pro_folds.reserve(tmpl.normcast_pro_folds.size());
+  for (size_t fi = 0; fi < tmpl.normcast_pro_folds.size(); ++fi) {
+    const auto& ft = tmpl.normcast_pro_folds[fi];
+    const array& norm_node = tape[ft.norm_idx];
+    const array& qmm_node = tape[ft.qmm_idx];
+    if (!normcast_pro_enabled() ||
+        !normcast_pro_fold_nodes(qmm_node, norm_node)) {
+      return false;
+    }
+    state.normcast_pro_skip_roles.put_if_absent(norm_node.id(), fi);
+    state.normcast_pro_roles.put_if_absent(qmm_node.id(), fi);
+    for (const auto& sib : qmm_node.siblings()) {
+      state.normcast_pro_roles.put_if_absent(sib.id(), fi);
+    }
+    state.normcast_pro_folds.push_back(NormCastProFold{
+        norm_node,
+        norm_node.primitive_ptr(),
+        norm_node.inputs(),
+        qmm_node,
+        qmm_node.primitive_ptr(),
+        qmm_node.inputs(),
+        NormCastProFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
   state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
@@ -11577,6 +11659,58 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           QmmConvResFold::State::pending});
     }
   }
+  // InklingRmsNormCast -> QuantizedMatmul prologue folds (decode): a norm
+  // node whose every consumer edge is a foldable QuantizedMatmul is
+  // skipped; each consumer's variant kernel forms the normed bf16 row
+  // inline. The q/k/v triple lands one fold per projection. Opt-in via
+  // MLX_OMARCHY_INKLING_NORMCAST_PRO until the B60 ABBA lands.
+  if (normcast_pro_enabled()) {
+    std::unordered_map<
+        std::uintptr_t,
+        std::pair<const array*, std::vector<const array*>>>
+        norm_cand;
+    for (const auto& qmm_node : tape) {
+      if (!is_op(&qmm_node, typeid(QuantizedMatmul)) ||
+          claimed.count(qmm_node.id()) || qmm_node.inputs().size() != 4) {
+        continue;
+      }
+      const array* norm = lookup(qmm_node.inputs()[0]);
+      if (norm == nullptr || claimed.count(norm->id()) ||
+          !normcast_pro_fold_nodes(qmm_node, *norm)) {
+        continue;
+      }
+      norm_cand[norm->id()].first = norm;
+      norm_cand[norm->id()].second.push_back(&qmm_node);
+    }
+    for (auto& cand : norm_cand) {
+      const array* norm = cand.second.first;
+      const auto& qmms = cand.second.second;
+      // Every use of the norm node must be a claimed fold, or skipping
+      // the dispatch would starve an un-folded consumer.
+      if (uses[norm->id()] != qmms.size() ||
+          !rope_norm_fold_node_private(*norm, qmms.size())) {
+        continue;
+      }
+      for (const array* qmm : qmms) {
+        const size_t fi = state->normcast_pro_folds.size();
+        state->normcast_pro_skip_roles.put_if_absent(norm->id(), fi);
+        state->normcast_pro_roles.put_if_absent(qmm->id(), fi);
+        for (const auto& sib : qmm->siblings()) {
+          state->normcast_pro_roles.put_if_absent(sib.id(), fi);
+        }
+        claimed.put_if_absent(qmm->id(), 1);
+        state->normcast_pro_folds.push_back(NormCastProFold{
+            *norm,
+            norm->primitive_ptr(),
+            norm->inputs(),
+            *qmm,
+            qmm->primitive_ptr(),
+            qmm->inputs(),
+            NormCastProFold::State::pending});
+      }
+      claimed.put_if_absent(norm->id(), 1);
+    }
+  }
   // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
   //   r1  = [Reshape](x)                         (..., G, D)
   //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
@@ -13816,6 +13950,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_combine_skip_roles, id) ||
         in_idx(es.moe_combine_convres_skip_roles, id) ||
         in_idx(es.qmm_convres_skip_roles, id) ||
+        in_idx(es.normcast_pro_skip_roles, id) ||
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
@@ -13838,6 +13973,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_combine_roles, id) ||
         in_idx(es.moe_combine_convres_roles, id) ||
         in_idx(es.qmm_convres_roles, id) ||
+        in_idx(es.normcast_pro_roles, id) ||
         in_idx(es.norm_apply_producer_roles, id) ||
         in_idx(es.norm_apply_consumer_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
@@ -14693,6 +14829,56 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
         node.primitive(), node.inputs(), outputs, na.deferral);
     na.produced = true;
     return true;
+  }
+  if (auto skip = eager_state->normcast_pro_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->normcast_pro_folds[*skip].state !=
+        NormCastProFold::State::failed;
+  }
+  if (auto cit = eager_state->normcast_pro_roles.find(node.id());
+      cit != nullptr) {
+    auto& fold = eager_state->normcast_pro_folds[*cit];
+    if (fold.state == NormCastProFold::State::done) {
+      return true;
+    }
+    if (fold.state == NormCastProFold::State::failed) {
+      return false;
+    }
+    auto& encoder = get_command_encoder(stream);
+    // The skipped norm's inputs and the QMM's are operands of whichever
+    // dispatch runs below, and no eval pins them as its inputs.
+    for (const auto& input : fold.qmm_inputs) {
+      encoder.add_temporary(input);
+    }
+    for (const auto& input : fold.norm_inputs) {
+      encoder.add_temporary(input);
+    }
+    auto outputs = node.outputs();
+    if (fold.qmm_prim && fold.norm_prim &&
+        dispatch_normcast_qmm(
+            *fold.qmm_prim,
+            fold.qmm_inputs,
+            *fold.norm_prim,
+            fold.norm_inputs,
+            outputs)) {
+      fold.state = NormCastProFold::State::done;
+      fold.qmm_inputs.clear();
+      fold.norm_inputs.clear();
+      return true;
+    }
+    fold.state = NormCastProFold::State::failed;
+    // The skip path passed the norm node; eval it into a fresh output
+    // and share the buffer back so this QMM reads its normed x. Other
+    // claimed folds keep their own states and dispatch or replay on
+    // their own eval.
+    array tmp(
+        fold.norm_node.shape(), fold.norm_node.dtype(), fold.norm_prim, {});
+    std::vector<array> n_outs{tmp};
+    fold.norm_prim->eval_gpu(fold.norm_inputs, n_outs);
+    fold.norm_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.norm_node);
+    fold.norm_inputs.clear();
+    return false;
   }
   if (auto pit = eager_state->norm_apply_producer_roles.find(node.id());
       pit != nullptr) {
