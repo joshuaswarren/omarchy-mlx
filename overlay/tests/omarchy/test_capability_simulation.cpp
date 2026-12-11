@@ -2981,7 +2981,7 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   // sdpa_outgate_head_dim_ok keeps HD=128 tails on their old routes
   // (GEMV fold included) unless an explicit MLX_OMARCHY_SDPA_OUTGATE
   // request bypasses the scope. The online-rope cap admits HD=256 only
-  // with the outgate epilogue, capped at 2048 keys while the
+  // with the outgate epilogue, capped at 7168 keys while the
   // composition-exact SdpaDecodeNativeRopeOutgateBF16Hd256 arm is
   // selected; split-K needs a native 32-lane subgroup (unreachable on
   // wave64), so longer contexts fall to the native one-pass arm which
@@ -2996,17 +2996,22 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!sdpa_outgate_head_dim_ok(rx9070, 128));
   CHECK(!sdpa_outgate_head_dim_ok(rx9070, -1));
   CHECK(sdpa_outgate_head_dim_ok(rx9070_no_drv, 128));
-  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 2048u);
+  // kSdpaNativeRopeHd256MaxKeys is the kernel's own dispatch bound
+  // (matrix_k = k_len, primitives.cpp); the cap never exceeds it.
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) ==
+        kSdpaNativeRopeHd256MaxKeys);
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) <= 7168u);
 
-  // The 2048-key HD=256+outgate cap follows the kernel selection:
+  // The 7168-key HD=256+outgate cap follows the kernel selection:
   // opting the native rope arm out restores the online-softmax
-  // regime's 319-key bound, and forcing it on keeps 2048.
+  // regime's 319-key bound, and forcing it on keeps 7168.
   {
     EnvScope scope("MLX_OMARCHY_SDPA_NATIVE_ROPE");
     setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "0", 1);
     CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
     setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "1", 1);
-    CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 2048u);
+    CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) ==
+          kSdpaNativeRopeHd256MaxKeys);
   }
   CHECK(sdpa_online_rope_max_keys(rx9070, 256, false) == 0u);
   CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 1792u);
