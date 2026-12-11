@@ -7525,6 +7525,19 @@ TEST_CASE("eager conv-norm NormApply fold applies late or declines off its contr
 
 namespace {
 
+// A bf16 residual row whose magnitude doubles from one 32-channel subgroup to
+// the next in each group of eight. Every chunk's eight sum-of-squares
+// subgroup partials then span 2^14, so their addition order shows in the RMS
+// scale.
+array subgroup_scaled_res(int C, const Stream& stream) {
+  array sg = bitwise_and(
+      right_shift(arange(C, int32, stream), array(5), stream), array(7), stream);
+  array mult = astype(left_shift(array(1), sg, stream), float32, stream);
+  array row = astype(
+      CombineConvRes::bf16_normal({1, 1, C}, 1.0f, stream), float32, stream);
+  return astype(multiply(row, mult, stream), bfloat16, stream);
+}
+
 // The Inkling decode attention tail: the o_proj (a 4-bit group-64
 // QuantizedMatmul of one token, N == C) feeding
 // fast::inkling_post_attn_conv_norm, whose normed output is the partial row
@@ -7553,7 +7566,7 @@ struct OprojConvNormDepth {
             stream)),
         st(CombineConvRes::bf16_normal({1, 3, C}, 0.5f, stream)),
         cw(CombineConvRes::bf16_normal({C, 4, 1}, 0.25f, stream)),
-        res(CombineConvRes::bf16_normal({1, 1, C}, 1.0f, stream)),
+        res(subgroup_scaled_res(C, stream)),
         blocks(random::normal(Shape{K, 1, 1, C}, float32, std::nullopt, stream)),
         queries(random::normal(Shape{Q, C}, float32, std::nullopt, stream)),
         nw(CombineConvRes::bf16_normal(
@@ -7637,19 +7650,20 @@ TEST_CASE("eager o_proj GEMV folds the post-attention conv-norm split") {
   set_compile_mode(CompileMode::disabled);
   const OprojColumn column;
   const bool route = oproj_convres_route(stream);
-  // Inkling-2-Mini decode (k = 3072, C = 2304, 9 chunks) with one query
-  // (sliding layers) and three (full layers), and a last chunk of 64
-  // channels (C = 2112).
-  const int shapes[3][4] = {{3072, 2304, 3, 1}, {3072, 2304, 5, 3}, {1024, 2112, 2, 1}};
-  // The split pass with a separate NormApply (G13C's default) and the
-  // last-workgroup apply route both fold: the consumer applies the scale.
-  for (const char* apply : {"0", "1"}) {
-    setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
-    for (const bool with_norm : {false, true}) {
-      for (const auto& s : shapes) {
+  // Inkling-2-Mini decode's 9 chunks (C = 2304) with one query (sliding
+  // layers), and a last chunk of 64 channels (C = 2112) with three (full
+  // layers). k = 1024 keeps the o_proj on the B1 column.
+  const int shapes[2][4] = {{1024, 2304, 3, 1}, {1024, 2112, 5, 3}};
+  for (const auto& s : shapes) {
+    OprojConvNormDepth g(false, s[0], s[1], s[2], s[3], stream);
+    // The split pass with a separate NormApply (G13C's default) and the
+    // last-workgroup apply route both fold: the consumer applies the scale.
+    for (const char* apply : {"0", "1"}) {
+      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+      for (const bool with_norm : {false, true}) {
         INFO("norm=", with_norm, " k=", s[0], " C=", s[1], " K=", s[2],
              " Q=", s[3], " apply=", std::string(apply));
-        OprojConvNormDepth g(with_norm, s[0], s[1], s[2], s[3], stream);
+        g.with_norm = with_norm;
         auto [unfolded, baseline] = g.run(stream, false);
         auto [folded, candidate] = g.run(stream, true);
         if (route) {
@@ -7660,8 +7674,8 @@ TEST_CASE("eager o_proj GEMV folds the post-attention conv-norm split") {
           expect_bit_exact(baseline[i], candidate[i], stream);
         }
       }
+      unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
     }
-    unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
   }
 }
 
@@ -7673,7 +7687,7 @@ TEST_CASE("eager o_proj conv-norm fold replays or declines off its contract") {
   set_compile_mode(CompileMode::disabled);
   const OprojColumn column;
   setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", "0", 1);
-  OprojConvNormDepth g(true, 3072, 2304, 3, 1, stream);
+  OprojConvNormDepth g(true, 1024, 2304, 3, 1, stream);
   SUBCASE("a consumer off the vec4 route forms the partials by dispatch") {
     setenv("MLX_OMARCHY_INKLING_DEPTH_VEC4", "0", 1);
     auto [ref_n, ref] = g.run(stream, false);

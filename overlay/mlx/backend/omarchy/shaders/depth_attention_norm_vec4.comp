@@ -178,7 +178,7 @@ void main() {
   // unscaled row as InklingPostAttnConvNormSplitSg32BF16 does: chunk j's
   // subgroup k holds channel 256 j + 32 k + lane, takes fma(r, r, 0.0) per
   // lane and one subgroupAdd, and the chunk partial adds its eight subgroup
-  // sums in order.
+  // sums in that kernel's pinned order: 0, 1, 2, 3, 7, 4, 5, 6.
   uint sq_lane = tid & 31u;
   for (uint g = tid >> 5u; g < CH * 8u; g += 8u) {
     uint c = g * 32u + sq_lane;
@@ -195,13 +195,13 @@ void main() {
   for (uint i = 0u; i < CH; ++i) {
     uint g8 = i * 8u;
     precise float part = s_split_sq[g8] + s_split_sq[g8 + 1u] +
-        s_split_sq[g8 + 2u] + s_split_sq[g8 + 3u] + s_split_sq[g8 + 4u] +
-        s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u] + s_split_sq[g8 + 7u];
+        s_split_sq[g8 + 2u] + s_split_sq[g8 + 3u] + s_split_sq[g8 + 7u] +
+        s_split_sq[g8 + 4u] + s_split_sq[g8 + 5u] + s_split_sq[g8 + 6u];
     total += part;
   }
 #else
   uint part_base = params.shape[1] + t * CH;
-  float total = 0.0;
+  precise float total = 0.0;
   for (uint i = 0u; i < CH; ++i) {
     total += norm_part.values[part_base + i];
   }

@@ -131,7 +131,11 @@ void main() {
   float sg_s = subgroupAdd(sum_sq);
   if ((tid & 31u) == 0u) s_sg[tid >> 5u] = sg_s;
   barrier();
-  float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[4] + s_sg[5] + s_sg[6] + s_sg[7];
+  // Borealis compiled this sum, written inexact, as s0..s3, s7, s4, s5, s6
+  // (nir_opt_reassociate). precise pins that order, so the partials keep
+  // their bits and APPLY_FOLD_RECOMPUTE consumers can replay them.
+  precise float total_sq = s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3] + s_sg[7] +
+      s_sg[4] + s_sg[5] + s_sg[6];
 #else
   s_red[tid] = sum_sq;
   barrier();
@@ -160,7 +164,7 @@ void main() {
   memoryBarrierBuffer();
   if (tid == 0u) {
     ticket.values[bl] = 0u;
-    float total = 0.0;
+    precise float total = 0.0;
     for (uint i = 0u; i < nch; ++i) {
       total += part_data.values[params.out_strides[0] + bl * nch + i];
     }
