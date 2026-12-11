@@ -1,0 +1,16 @@
+host [host] kernel 7.3.0-6-1-ARCH disk avail 10 GiB jobs 4
+gcc 16.1.1+r12+g301eb08fa2c5-1
+cmake 4.5.1-1
+shaderc 2026.4-1
+glslang 1:1.4.363.0-1
+ninja 1.13.2-3
+python 3.14.10-1
+source head 66561d4d22769075616e8bb3fa4d3abd17c00018 receipts: #2112 rel-logits mask exactness fix on the 13-inch M1 and 16-inch M1 Max (#2115) at 23:11:42
+built 66561d4 at 23:17:06
+source head 4093d9dc934d0af618ae18cecafa24e550598697 omarchy: one shared order for the Inkling head norms' sums of squares at 23:17:09
+built 4093d9d at 23:22:33
+d481d1ed669d2aa9aedab3cb242e3972463f675483274d602b380c246024d72d  [home]/scratch/work/rb-cs2/wheels/mlx-0.32.4.dev202612102311+66561d4-py3-none-any.whl
+f15f5e171adae0fd54ec52fb22d6810783cbcb549bc85bfbf83ca78599ad89c9  [home]/scratch/work/rb-cs2/wheels/mlx-0.32.4.dev202612102317+4093d9d-py3-none-any.whl
+4c8c6fcc94ffe559066df601e6fe0ac97fbd44b3b4c830d92771be579b8825f2  [home]/scratch/work/rb-cs2/wheels/mlx_omarchy-0.32.4.dev202612102311+66561d4-cp314-cp314-linux_aarch64.whl
+2fd10c1b09a74e138b9ae7ba477544b1b8d6b369a59424742bbc11f47fca57ef  [home]/scratch/work/rb-cs2/wheels/mlx_omarchy-0.32.4.dev202612102317+4093d9d-cp314-cp314-linux_aarch64.whl
+== build done

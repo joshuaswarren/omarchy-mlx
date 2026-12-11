@@ -440,10 +440,17 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 
 # InklingRelLogitsMask on raw relative states with the rel-head norm folded in
 # (fast::inkling_rel_logits_mask_norm), so the mask does not wait for
-# InklingQkvrConvNorm. Last in the series: written against the tree above;
-# the omarchy eval and the kernel live in overlay/.
+# InklingQkvrConvNorm. Written against the tree above; the omarchy eval and
+# the kernel live in overlay/.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-relmask-norm.patch"
+
+# One Inkling sliding-attention decode token from its raw projections
+# (fast::inkling_conv_sdpa_decode): the head norm, K/V conv, rel-logits mask,
+# decode SDPA and gate in one dispatch that waits only for the projection.
+# Last in the series; the omarchy eval and the kernel live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-conv-sdpa.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

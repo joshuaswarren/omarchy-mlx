@@ -1,0 +1,174 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -738,6 +738,38 @@
+     bool is_rotating,
+     StreamOrDevice s = {});
+ 
++// One Inkling sliding-attention decode token (B == 1, L == 1) from its raw
++// q [1, 1, Hq, 128], k_raw and v_raw [1, 1, Hkv, 128] and r [1, 1, Hq, Dr]
++// projections: inkling_qkvr_conv_norm (tau 1), the current key and value
++// after the cache's past_keys and past_values [1, Hkv, S - 1, 128], the
++// rel-logits mask of query position S - 1, scaled_dot_product_attention with
++// sinks [Hq], and inkling_gated_mul with gate [..., Hq * 128]. Returns
++// [1, 1, Hq * 128]. The fused kernel waits only for the projections; the
++// caller still runs inkling_qkvr_conv_norm for the cache row and conv states.
++MLX_API array inkling_conv_sdpa_decode(
++    const array& q,
++    const array& q_scale,
++    const array& k_raw,
++    const array& v_raw,
++    const array& r,
++    const array& r_scale,
++    const array& k_state,
++    const array& k_weight,
++    const array& v_state,
++    const array& v_weight,
++    const array& past_keys,
++    const array& past_values,
++    const array& proj,
++    const array& sinks,
++    const array& gate,
++    float qk_threshold,
++    float rel_threshold,
++    float conv_inv_scale,
++    float eps,
++    float scale,
++    int sliding_window,
++    StreamOrDevice s = {});
++
+ MLX_API array inkling_message_gate_pre_down(
+     const array& h,
+     const array& msg,
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -4380,6 +4380,12 @@
+       p.rot_idx_ == rot_idx_ && p.num_keys_ == num_keys_ &&
+       p.sliding_window_ == sliding_window_ && p.is_rotating_ == is_rotating_;
+ }
++bool InklingConvSdpaDecode::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const InklingConvSdpaDecode&>(other);
++  return p.qk_threshold_ == qk_threshold_ && p.rel_threshold_ == rel_threshold_ &&
++      p.conv_inv_scale_ == conv_inv_scale_ && p.eps_ == eps_ && p.scale_ == scale_ &&
++      p.sliding_window_ == sliding_window_;
++}
+ bool InklingMessageGatePreDown::is_equivalent(const Primitive& other) const {
+   return static_cast<const InklingMessageGatePreDown&>(other).eps_ == eps_;
+ }
+@@ -4435,6 +4441,61 @@
+       {rel_states, rel_scale, proj})[0];
+ }
+ 
++array inkling_conv_sdpa_decode(
++    const array& q, const array& q_scale, const array& k_raw, const array& v_raw,
++    const array& r, const array& r_scale, const array& k_state, const array& k_weight,
++    const array& v_state, const array& v_weight, const array& past_keys,
++    const array& past_values, const array& proj, const array& sinks, const array& gate,
++    float qk_threshold, float rel_threshold, float conv_inv_scale, float eps, float scale,
++    int sliding_window, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  // The model's decode step: the head norm, the cache rows after the past
++  // keys and values, the mask on the normed r, attention with sinks, the gate.
++  auto fallback = [qk_threshold, rel_threshold, conv_inv_scale, eps, scale, sliding_window, s](std::vector<array> in) {
++    auto n = inkling_qkvr_conv_norm(
++        in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9], qk_threshold,
++        rel_threshold, conv_inv_scale, 1.0f, eps, false, s);
++    auto keys = concatenate({in[10], transpose(n[1], {0, 2, 1, 3}, s)}, 2, s);
++    auto values = concatenate({in[11], transpose(n[2], {0, 2, 1, 3}, s)}, 2, s);
++    const int S = keys.shape(2);
++    auto mask = inkling_rel_logits_mask(
++        squeeze(n[3], 0, s), in[12], S - 1, S, 0, S, sliding_window, false, s);
++    auto o = transpose(
++        scaled_dot_product_attention(
++            transpose(n[0], {0, 2, 1, 3}, s), keys, values, scale, "", mask, in[13], false, s),
++        {0, 2, 1, 3}, s);
++    return std::vector<array>{
++        reshape(inkling_gated_mul(o, reshape(in[14], o.shape(), s), s), {1, 1, -1}, s)};
++  };
++  std::vector<array> inputs{q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight,
++                            v_state, v_weight, past_keys, past_values, proj, sinks, gate};
++  // The kernel is the single-ms decode SDPA (head_dim 128, 2 <= S <= 256).
++  bool fused = q.ndim() == 4 && k_raw.ndim() == 4 && r.ndim() == 4 && past_keys.ndim() == 4 &&
++      q.shape(0) == 1 && q.shape(1) == 1 && q.shape(3) == 128 && k_raw.shape(0) == 1 &&
++      k_raw.shape(1) == 1 && k_raw.shape(2) >= 1 && k_raw.shape(3) == 128 &&
++      v_raw.shape() == k_raw.shape() && q.shape(2) % k_raw.shape(2) == 0 &&
++      r.shape(0) == 1 && r.shape(1) == 1 && r.shape(2) == q.shape(2) && r.shape(3) >= 1 &&
++      r.shape(3) <= 32 && q_scale.shape() == Shape{q.shape(2), 128} &&
++      r_scale.shape() == Shape{r.shape(2), r.shape(3)} &&
++      k_state.shape() == Shape{1, 3, k_raw.shape(2) * 128} && v_state.shape() == k_state.shape() &&
++      k_weight.shape() == Shape{k_raw.shape(2) * 128, 4, 1} && v_weight.shape() == k_weight.shape() &&
++      past_keys.shape(0) == 1 && past_keys.shape(1) == k_raw.shape(2) && past_keys.shape(2) >= 1 &&
++      past_keys.shape(2) <= 255 && past_keys.shape(3) == 128 &&
++      past_values.shape() == past_keys.shape() && proj.ndim() == 2 && proj.shape(0) == r.shape(3) &&
++      proj.shape(1) >= 1 && sinks.ndim() == 1 && sinks.shape(0) == q.shape(2) &&
++      gate.size() == static_cast<size_t>(q.shape(2)) * 128u;
++  for (const auto& a : inputs) {
++    fused = fused && a.dtype() == bfloat16;
++  }
++  if (!fused || InklingConvSdpaDecode::use_fallback(s)) {
++    return fallback(inputs)[0];
++  }
++  return array::make_arrays(
++      {Shape{1, 1, q.shape(2) * 128}}, {bfloat16},
++      std::make_shared<InklingConvSdpaDecode>(s, fallback, qk_threshold, rel_threshold, conv_inv_scale, eps, scale, sliding_window),
++      inputs)[0];
++}
++
+ array inkling_message_gate_pre_down(
+     const array& h, const array& msg, const array& down_w, float eps, StreamOrDevice s_) {
+   auto s = to_stream(s_);
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1992,6 +1992,32 @@
+   bool is_rotating_;
+ };
+ 
++// One Inkling sliding-attention decode token from its raw projections: the
++// QKVR head norm with the K/V short conv, the rel-logits mask, decode SDPA
++// with sinks and InklingGatedMul in one kernel. Inputs: q [1, 1, Hq, 128],
++// q_scale [Hq, 128], k_raw and v_raw [1, 1, Hkv, 128], r [1, 1, Hq, Dr],
++// r_scale [Hq, Dr], k_state, k_weight, v_state, v_weight (the conv operands
++// of InklingQkvrConvNorm), past_keys and past_values [1, Hkv, S - 1, 128],
++// proj [Dr, R], sinks [Hq], gate [..., Hq * 128].
++class InklingConvSdpaDecode : public Custom {
++ public:
++  InklingConvSdpaDecode(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float qk_threshold, float rel_threshold, float conv_inv_scale, float eps, float scale, int sliding_window)
++      : Custom(stream, std::move(fallback)), qk_threshold_(qk_threshold), rel_threshold_(rel_threshold), conv_inv_scale_(conv_inv_scale), eps_(eps), scale_(scale), sliding_window_(sliding_window) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingConvSdpaDecode);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, qk_threshold_, rel_threshold_, conv_inv_scale_, eps_, scale_, sliding_window_); }
++ private:
++  float qk_threshold_;
++  float rel_threshold_;
++  float conv_inv_scale_;
++  float eps_;
++  float scale_;
++  int sliding_window_;
++};
++
+ class InklingMessageGatePreDown : public Custom {
+  public:
+   InklingMessageGatePreDown(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -234,6 +234,7 @@
+ NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMaskNorm)
++NO_GPU_USE_FALLBACK(InklingConvSdpaDecode)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1425,6 +1425,8 @@
+         "rel_states"_a, "proj"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_rel_logits_mask_norm", &mlx::core::fast::inkling_rel_logits_mask_norm,
+         "rel_states"_a, "rel_scale"_a, "proj"_a, "rel_threshold"_a, "tau"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("inkling_conv_sdpa_decode", &mlx::core::fast::inkling_conv_sdpa_decode,
++        "q"_a, "q_scale"_a, "k_raw"_a, "v_raw"_a, "r"_a, "r_scale"_a, "k_state"_a, "k_weight"_a, "v_state"_a, "v_weight"_a, "past_keys"_a, "past_values"_a, "proj"_a, "sinks"_a, "gate"_a, "qk_threshold"_a, "rel_threshold"_a, "conv_inv_scale"_a, "eps"_a, "scale"_a, "sliding_window"_a, nb::kw_only(), "stream"_a = nb::none());
+   m.def("inkling_message_gate_pre_down", &mlx::core::fast::inkling_message_gate_pre_down,
+         "h"_a, "msg"_a, "down_w"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
+ 

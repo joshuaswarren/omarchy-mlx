@@ -1,0 +1,50 @@
+997be3706311c4e8dc3a52287fe4411ec65d5576b313af4330a412007a1230b2  mtp_profile.py
+103ba7110895920a0e45640f2dd13d406691b7b61148bc4018b8f8038f0566dd  profile_analyze.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+e4bc938d2cd27c6f1104672f3ca7f379fde327f021a3224531fcdf0199ad0d2e  rbw/mlx-0.32.4.dev202612102254+diag.8b17dcf-py3-none-any.whl
+4f0aade1ccbed8d9663d6a3d28e279c9d4e3d308f0948ba47ae1bfd1773621aa  rbw/mlx_omarchy-0.32.4.dev202612102254+diag.8b17dcf-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+
+patched: [home]/scratch/work/cra/venv-csd/lib/python3.14/site-packages/mlx_lm/server.py
+venv-csd: "verified":"match","dist_version":"0.32.4.dev202612102254+diag.8b17dcf",
+== buf profile arm d load 0.47 0.75 1.02
+provenance: mlx-omarchy 0.32.4.dev202612102254+diag.8b17dcf mx=0.32.4.dev202612102254+diag.8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:4a1ea585fdefb29a
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+{"mode": "plain", "tokens": 96, "skip": 32, "ids_head": [200001, 200008, 371, 150409, 171960, 149887, 149878, 151537, 155750, 161043, 149879, 150202]}
+profile exit 0
+== disp profile arm d load 0.63 0.78 1.03
+provenance: mlx-omarchy 0.32.4.dev202612102254+diag.8b17dcf mx=0.32.4.dev202612102254+diag.8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:4a1ea585fdefb29a
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+{"mode": "plain", "tokens": 96, "skip": 32, "ids_head": [200001, 200008, 371, 150409, 171960, 149887, 149878, 151537, 155750, 161043, 149879, 150202]}
+profile exit 0
+== GPU busy fraction: 30.31% (busy 3744.053ms / span 12351.071ms)
+   raw intra-submission timestamp intervals (included in dt1 busy): n=95173 total=990.483ms p50=9.1us p90=12.0us p99=33.6us max=201.7us
+   gaps inter-submission: n=246 total=8607.018ms p50=376.1us p90=9.982ms p99=192.494ms max=6763.581ms
+   gap histogram (ns decade: count): {'1e10': 1, '1e6': 140, '1e7': 82, '1e8': 21, '1e9': 2}
+   decode: dispatches=56758 gpu_busy=2027.707ms joins=0 join_wait_total=0ns
+   SdpaDecodeSingleMsSelfNormBF16Hd128 n=3720   total=249.823ms  share=  6.7% mean=67.2us    p50=63.3us
+   InklingQkvrNormSg32KvConvBF16 n=3680   total=126.668ms  share=  3.4% mean=34.4us    p50=24.6us
+   SdpaDecodeSingleMsOutgateBF16Hd128 n=744    total=23.762ms   share=  0.6% mean=31.9us    p50=30.8us
+   InklingQkvrNormSg32BF16    n=792    total=15.901ms   share=  0.4% mean=20.1us    p50=19.2us
+   InklingRelLogitsMask2DBF16 n=744    total=13.773ms   share=  0.4% mean=18.5us    p50=18.2us
+== buf profile arm e load 1.28 0.92 1.07
+provenance: mlx-omarchy 0.32.4.dev202612102254+diag.8b17dcf mx=0.32.4.dev202612102254+diag.8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:4a1ea585fdefb29a
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+{"mode": "plain", "tokens": 96, "skip": 32, "ids_head": [200001, 200008, 371, 150409, 171960, 149887, 149878, 151537, 155750, 161043, 149879, 150202]}
+profile exit 0
+== disp profile arm e load 1.23 0.93 1.07
+provenance: mlx-omarchy 0.32.4.dev202612102254+diag.8b17dcf mx=0.32.4.dev202612102254+diag.8b17dcf verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:4a1ea585fdefb29a
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+{"mode": "plain", "tokens": 96, "skip": 32, "ids_head": [200001, 200008, 371, 150409, 171960, 149887, 149878, 151537, 155750, 161043, 149879, 150202]}
+profile exit 0
+== GPU busy fraction: 33.17% (busy 3777.680ms / span 11388.108ms)
+   raw intra-submission timestamp intervals (included in dt1 busy): n=98933 total=1077.138ms p50=9.2us p90=12.4us p99=60.5us max=169.6us
+   gaps inter-submission: n=246 total=7610.428ms p50=365.7us p90=12.894ms p99=274.918ms max=5629.798ms
+   gap histogram (ns decade: count): {'1e10': 1, '1e6': 140, '1e7': 74, '1e8': 29, '1e9': 2}
+   decode: dispatches=59118 gpu_busy=2047.953ms joins=0 join_wait_total=0ns
+   SdpaDecodeSingleMsOutgateBF16Hd128 n=4464   total=153.278ms  share=  4.1% mean=34.3us    p50=31.2us
+   InklingRelLogitsMask2DNormBF16 n=3720   total=111.726ms  share=  3.0% mean=30.0us    p50=29.2us
+   InklingQkvrNormSg32KvConvBF16 n=3720   total=98.260ms   share=  2.6% mean=26.4us    p50=24.8us
+   InklingQkvrNormSg32BF16    n=792    total=17.746ms   share=  0.5% mean=22.4us    p50=19.5us
+   InklingRelLogitsMask2DBF16 n=744    total=14.478ms   share=  0.4% mean=19.5us    p50=18.5us
+== done

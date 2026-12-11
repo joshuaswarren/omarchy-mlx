@@ -2801,6 +2801,13 @@ enum class ComputeKernel : uint16_t {
   // -DREL_NORM=1, 32 lanes). Appended before Count so earlier ComputeKernel
   // profile ids stay stable.
   InklingRelLogitsMask2DNormBF16,
+  // SdpaDecodeSingleMsOutgateBF16Hd128 for one Inkling sliding-attention
+  // decode token from its raw q, k, v and rel projections, with the QKVR head
+  // norm, the K/V short conv and the rel-logits mask computed in the dispatch
+  // (shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_SELFNORM=1,
+  // fast::InklingConvSdpaDecode). Appended before Count so earlier
+  // ComputeKernel profile ids stay stable.
+  SdpaDecodeSingleMsSelfNormBF16Hd128,
   Count,
 };
 

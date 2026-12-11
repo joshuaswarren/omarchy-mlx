@@ -226,6 +226,18 @@ A/B gating and qualification, not for normal operation.
   for the norm: one wave less per sliding layer and decode token. A device without that norm
   kernel, or `MLX_OMARCHY_INKLING_QKVR_SG32=0`, composes `inkling_l2_clip` and
   `inkling_rel_logits_mask` inside the same call.
+- `mlx-lm-inkling2-conv-sdpa.patch` (both series): a sliding-attention decode token whose
+  cache holds 1 to 255 keys and has not wrapped takes its gated attention output from
+  `mx.fast.inkling_conv_sdpa_decode`. Its kernel (`SdpaDecodeSingleMsSelfNormBF16Hd128`) is the
+  single-ms decode SDPA with the token's Q/K/V/Rel head norm, K/V short conv and rel-logits mask
+  computed in front, with the arithmetic of `InklingQkvrNormSg32KvConvBF16` and
+  `InklingRelLogitsMask2DBF16`, and it reads only the cache rows before the token. The output is
+  bit-identical to norm -> mask -> SDPA -> `inkling_gated_mul`, and the attention no longer waits
+  for the head norm, which still writes the token's cache row and conv states: one wave less per
+  sliding layer and decode token. A device without the subgroup-32 norm or the single-ms SDPA,
+  or `MLX_OMARCHY_INKLING_QKVR_SG32=0`, `MLX_OMARCHY_SDPA_SINGLE_MS=0` or
+  `MLX_OMARCHY_SDPA_SPLIT_MS=1`, composes the unfused ops inside the same call.
+  `MLX_OMARCHY_INKLING_CONV_SDPA=0` keeps the unfused path.
 - The patches are idempotent and fail loudly on mlx-lm version drift.
 
 ## Acceptance bar

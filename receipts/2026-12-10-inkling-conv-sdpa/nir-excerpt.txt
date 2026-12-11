@@ -1,0 +1,30 @@
+NIR of the Q head norm's sum of squares, from an AGX_MESA_DEBUG=shaders MESA_SHADER_CACHE_DISABLE=true dump of
+one Inkling-2-Mini decode step on the 13-inch M1 at 8b17dcf (before the shared helper). v0 and v1 are a lane's
+two vec4s of products x * scale; %54-%57 are v0.x-w and %78-%81 are v1.x-w in the head norm.
+
+InklingQkvrNormSg32KvConvBF16 (dump lines 9846-9854): one fma chain v0.w, v0.z, v0.y, v0.x, v1.w, v1.z, v1.y, v1.x.
+
+            div 32      %82 = fmul %57, %57
+            div 32      %83 = ffma %56, %56, %82
+            div 32      %84 = ffma %55, %55, %83
+            div 32      %85 = ffma %54, %54, %84
+            div 32      %86 = ffma %81, %81, %85
+            div 32      %87 = ffma %80, %80, %86
+            div 32      %88 = ffma %79, %79, %87
+            div 32      %89 = ffma %78, %78, %88
+            con 32      %90 = @reduce (%89) (reduction_op=fadd, cluster_size=0)
+
+SdpaDecodeSingleMsSelfNormBF16Hd128 prologue (dump lines 19267-19276): every value is marked exact (glslang
+propagates `precise` backward from the SDPA tail), so each dot product keeps its source order x, y, z, w and the
+two are added at the end. %65-%68 are v0.x-w and %97-%100 are v1.x-w.
+
+        div 32     %101 = fmul %65, %65 // exact
+        div 32     %102 = ffma %66, %66, %101 // exact
+        div 32     %103 = ffma %67, %67, %102 // exact
+        div 32     %104 = ffma %68, %68, %103 // exact
+        div 32     %105 = fmul %97, %97 // exact
+        div 32     %106 = ffma %98, %98, %105 // exact
+        div 32     %107 = ffma %99, %99, %106 // exact
+        div 32     %108 = ffma %100, %100, %107 // exact
+        div 32     %109 = fadd %104, %108 // exact
+        con 32     %110 = @reduce (%109) (reduction_op=fadd, cluster_size=0)

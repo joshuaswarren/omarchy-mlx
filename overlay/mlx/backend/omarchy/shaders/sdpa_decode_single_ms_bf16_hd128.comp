@@ -20,6 +20,21 @@
 // - Warps are slices of the invocation index, not subgroups: the block max
 //   and sum fold gl_NumSubgroups partials, because llvmpipe runs this
 //   workgroup as eight 16-lane subgroups while it reports 32-lane ones.
+//
+// -DSDPA_SELFNORM=1 (with -DSDPA_OUTGATE=1, SdpaDecodeSingleMsSelfNormBF16Hd128,
+// mx.fast.inkling_conv_sdpa_decode): one Inkling sliding-attention decode token
+// (q_len 1) straight from its raw q, k, v and rel projections. Before the key
+// loop, warp 0 applies InklingQkvrNormSg32KvConv's q-head ScaledL2Clip to this
+// head, warp 1 runs the 4-tap K conv and L2Clip of kv_head, warp 2 the V conv
+// and RMSNorm, and warp 3 the rel-head ScaledL2Clip, each with that kernel's
+// lanes, subgroupAdd and expressions, and the sums of squares of
+// inkling_sum_sq.h, which both kernels share. The current token (key
+// k_len - 1) takes K and V from them; the past keys come from the cache,
+// which holds k_len - 1 keys; every key adds the value
+// InklingRelLogitsMask2DBF16 stores for it. The
+// output equals norm -> mask -> SDPA -> InklingGatedMul bit for bit, but the
+// dispatch waits only for the projection. Needs 32-lane subgroups (pinned), so
+// warp w is subgroup w.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -27,6 +42,10 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef SDPA_SELFNORM
+#extension GL_GOOGLE_include_directive : require
+#include "inkling_sum_sq.h"
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -42,9 +61,15 @@ layout(set = 0, binding = 2, std430) readonly buffer Value {
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   uint16_t values[];
 } output_data;
+#ifdef SDPA_SELFNORM
+layout(set = 0, binding = 4, std430) readonly buffer QScale {
+  uint16_t values[];
+} qs_data;
+#else
 layout(set = 0, binding = 4, std430) readonly buffer Mask {
   uint16_t values[];
 } mask_data;
+#endif
 layout(set = 0, binding = 5, std430) readonly buffer Sinks {
   uint16_t values[];
 } sinks_data;
@@ -53,8 +78,53 @@ layout(set = 0, binding = 6, std430) readonly buffer Gate {
   uint16_t values[];
 } gate_data;
 #endif
+#ifdef SDPA_SELFNORM
+layout(set = 0, binding = 7, std430) readonly buffer KRaw { uint16_t values[]; } kraw_data;
+layout(set = 0, binding = 8, std430) readonly buffer VRaw { uint16_t values[]; } vraw_data;
+layout(set = 0, binding = 9, std430) readonly buffer RRaw { uint16_t values[]; } rraw_data;
+layout(set = 0, binding = 10, std430) readonly buffer RScale { uint16_t values[]; } rs_data;
+layout(set = 0, binding = 11, std430) readonly buffer KState { uvec2 values[]; } kst_data;
+layout(set = 0, binding = 12, std430) readonly buffer VState { uvec2 values[]; } vst_data;
+layout(set = 0, binding = 13, std430) readonly buffer KWeight { uvec2 values[]; } kw_data;
+layout(set = 0, binding = 14, std430) readonly buffer VWeight { uvec2 values[]; } vw_data;
+layout(set = 0, binding = 15, std430) readonly buffer Proj { uint16_t values[]; } proj_data;
 
-
+layout(push_constant) uniform Params {
+  uint qs_offset;      // q_scale element offset ((heads, 128) dense)
+  uint operation;      // gate q_row stride (0: q_len 1)
+  uint lhs_size;       // sinks bf16 element offset
+  uint rhs_size;       // gate element offset
+  uint reduce_size;    // sinks q_row stride (0)
+  uint output_size;    // gate head stride
+  uint lhs_offset;     // raw q element offset (heads dense)
+  uint rhs_offset;     // past k element offset (multiple of 8)
+  uint output_offset;  // out element offset
+  uint kraw_offset;    // raw k element offset (heads dense)
+  uint aux_offset;     // past v element offset (multiple of 4)
+  uint matrix_m;       // heads
+  uint matrix_n;       // kv_heads
+  uint matrix_k;       // k_len: the past keys and the current one (2..256)
+  uint flags;          // bit 1: has_sinks, bit 2: InklingGatedMul tail
+  float alpha;         // scale
+  float qk_threshold;
+  uint dims;           // sinks head stride
+  uint shape[4];       // [1]=k head stride, [2]=k key stride, [3]=raw v element offset
+  uint in_strides[4];  // [0]=raw r element offset, [1]=v head stride, [2]=v key stride, [3]=r_scale element offset
+  uint out_strides[4]; // [0]=out head stride, [1]=proj element offset, [2]=out q stride, [3]=gqa_group
+  uint kst_offset;     // K conv state element offset ((3, kv_heads * 128) dense, multiple of 4)
+  uint vst_offset;     // V conv state element offset
+  uint kw_offset;      // K conv weight element offset ((kv_heads * 128, 4) dense, multiple of 4)
+  uint vw_offset;      // V conv weight element offset
+  uint rel_dim;        // Dr (<= 32; raw r and r_scale heads dense)
+  uint rel_extent;     // R (proj row length)
+  uint window;         // sliding window (0: none)
+  uint conv_scale_bits;
+  uint eps_bits;       // V RMSNorm eps
+  uint rel_threshold_bits;
+  uint head_dim;       // 128, read at run time as InklingQkvrNormSg32 reads Dq
+  uint reserved;
+} params;
+#else
 layout(push_constant) uniform Params {
   uint count;
   uint operation;
@@ -78,6 +148,7 @@ layout(push_constant) uniform Params {
   uint in_strides[4];  // [0]=mask_key_stride, [1]=v_head_stride, [2]=v_key_stride, [3]=q_row_stride
   uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride, [2]=out_q_stride, [3]=gqa_group
 } params;
+#endif
 
 const uint D = 128u;
 const uint BK = 128u;
@@ -118,6 +189,121 @@ uint16_t apply_outgate(float val, uint gate_idx) {
 }
 #endif
 
+#ifdef SDPA_SELFNORM
+shared uint s_kc[D / 2u];  // current-token K, bf16 pairs: lane l holds dims 4l..4l+3
+shared uint s_vc[D / 2u];  // current-token V, same layout
+shared uint s_rel[32];     // this head's normed rel row (bf16 bits)
+
+// InklingQkvrNormSg32's rounding and packing helpers.
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+float bf16_round_f32(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uintBitsToFloat((bits + rb) & 0xffff0000u);
+}
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+uvec2 pack_bf16_vec4(vec4 v) {
+  uint b0 = bf16_bits(v.x);
+  uint b1 = bf16_bits(v.y);
+  uint b2 = bf16_bits(v.z);
+  uint b3 = bf16_bits(v.w);
+  return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+vec4 raw_q4(uint i) {
+  return vec4(bf16_load(query_data.values[i]), bf16_load(query_data.values[i + 1u]),
+              bf16_load(query_data.values[i + 2u]), bf16_load(query_data.values[i + 3u]));
+}
+
+vec4 q_scale4(uint i) {
+  return vec4(bf16_load(qs_data.values[i]), bf16_load(qs_data.values[i + 1u]),
+              bf16_load(qs_data.values[i + 2u]), bf16_load(qs_data.values[i + 3u]));
+}
+
+// InklingQkvrNormSg32KvConv's kv_conv4 for token 0 of 1: the taps are the
+// three conv-state rows and the raw row. The state store stays with that kernel.
+vec4 conv4(bool is_v, uint h, uint d4, uint Dq4) {
+  uint C4 = (params.matrix_n * params.head_dim) >> 2u;
+  uint c4 = h * Dq4 + d4;
+  uint sb = (is_v ? params.vst_offset : params.kst_offset) >> 2u;
+  uint wb = (is_v ? params.vw_offset : params.kw_offset) >> 2u;
+  uvec2 r0 = is_v ? vst_data.values[sb + c4] : kst_data.values[sb + c4];
+  uvec2 r1 = is_v ? vst_data.values[sb + C4 + c4] : kst_data.values[sb + C4 + c4];
+  uvec2 r2 = is_v ? vst_data.values[sb + 2u * C4 + c4] : kst_data.values[sb + 2u * C4 + c4];
+  uint xb = (is_v ? params.shape[3] : params.kraw_offset) + h * params.head_dim + 4u * d4;
+  vec4 s0 = unpack_bf16_vec4(r0);
+  vec4 s1 = unpack_bf16_vec4(r1);
+  vec4 s2 = unpack_bf16_vec4(r2);
+  vec4 x = is_v
+      ? vec4(bf16_load(vraw_data.values[xb]), bf16_load(vraw_data.values[xb + 1u]),
+             bf16_load(vraw_data.values[xb + 2u]), bf16_load(vraw_data.values[xb + 3u]))
+      : vec4(bf16_load(kraw_data.values[xb]), bf16_load(kraw_data.values[xb + 1u]),
+             bf16_load(kraw_data.values[xb + 2u]), bf16_load(kraw_data.values[xb + 3u]));
+  float alpha = uintBitsToFloat(params.conv_scale_bits);
+  vec4 conv_out;
+  for (uint i = 0u; i < 4u; ++i) {
+    vec4 w = unpack_bf16_vec4(
+        is_v ? vw_data.values[wb + 4u * c4 + i] : kw_data.values[wb + 4u * c4 + i]);
+    float conv = fma(s0[i], w.x, 0.0);
+    conv = fma(s1[i], w.y, conv);
+    conv = fma(s2[i], w.z, conv);
+    conv = fma(x[i], w.w, conv);
+    conv_out[i] = bf16_round_f32((bf16_round_f32(conv) + x[i]) * alpha);
+  }
+  return conv_out;
+}
+
+// The bf16 value InklingRelLogitsMask2DBF16 stores for key `key` of the one
+// query row at position k_len - 1 (no rotation: the cache has not wrapped).
+uint16_t rel_mask(uint key, uint k_len) {
+  int dist = int(k_len) - 1 - int(key);
+  int window = int(params.window);
+  if (!(dist >= 0 && (window == 0 || dist < window))) {
+    return uint16_t(0xff80u);  // -inf in bf16
+  }
+  uint R = params.rel_extent;
+  if (dist >= int(R)) {
+    return uint16_t(0x0000u);
+  }
+  uint p_col = params.out_strides[1] + uint(dist);
+  float acc = 0.0;
+  if (params.rel_dim == 16u) {
+    // Inkling-2's rel width: all 16 loads issue before the first add.
+    float pv[16];
+    [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+      pv[d] = bf16_load(proj_data.values[p_col + d * R]);
+    }
+    [[unroll]] for (uint d = 0u; d < 16u; ++d) {
+      acc = fma(bf16_load(uint16_t(s_rel[d])), pv[d], acc);
+    }
+  } else {
+    for (uint d = 0u; d < params.rel_dim; ++d) {
+      acc = fma(bf16_load(uint16_t(s_rel[d])), bf16_load(proj_data.values[p_col + d * R]), acc);
+    }
+  }
+  return bf16_store(acc);
+}
+#endif
+
 void main() {
   uint t = gl_LocalInvocationID.x;
   uint head = gl_WorkGroupID.x;
@@ -133,18 +319,85 @@ void main() {
   const float NEGINF = uintBitsToFloat(0xff800000u);
   const float POSINF = uintBitsToFloat(0x7f800000u);
 
+#ifdef SDPA_SELFNORM
+  // 1. The current token's normed q (scaled into s_q), K, V and rel row.
+  uint Dq = params.head_dim;
+  uint Dq4 = Dq >> 2u;
+  bool in0 = wlane < Dq4;
+  bool in1 = (wlane + 32u) < Dq4;
+  if (warp == 0u) {
+    // Q: ScaledL2Clip.
+    uint x_base = params.lhs_offset + head * Dq;
+    uint s_base = params.qs_offset + head * Dq;
+    vec4 v0 = in0 ? (raw_q4(x_base + 4u * wlane) * q_scale4(s_base + 4u * wlane)) : vec4(0.0);
+    vec4 v1 = in1
+        ? (raw_q4(x_base + 4u * (wlane + 32u)) * q_scale4(s_base + 4u * (wlane + 32u)))
+        : vec4(0.0);
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
+    float factor = min(params.qk_threshold / (sqrt(tot) + 1e-6), 1.0);
+    if (in0) {
+      uvec2 qb = pack_bf16_vec4(v0 * factor);
+      s_q[4u * wlane + 0u] = params.alpha * uintBitsToFloat((qb.x & 0xffffu) << 16u);
+      s_q[4u * wlane + 1u] = params.alpha * uintBitsToFloat(qb.x & 0xffff0000u);
+      s_q[4u * wlane + 2u] = params.alpha * uintBitsToFloat((qb.y & 0xffffu) << 16u);
+      s_q[4u * wlane + 3u] = params.alpha * uintBitsToFloat(qb.y & 0xffff0000u);
+    }
+  } else if (warp == 1u) {
+    // K: L2Clip of the conv output.
+    vec4 v0 = in0 ? conv4(false, kv_head, wlane, Dq4) : vec4(0.0);
+    vec4 v1 = in1 ? conv4(false, kv_head, wlane + 32u, Dq4) : vec4(0.0);
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
+    float factor = min(params.qk_threshold / (sqrt(tot) + 1e-6), 1.0);
+    if (in0) {
+      uvec2 kb = pack_bf16_vec4(v0 * factor);
+      s_kc[2u * wlane] = kb.x;
+      s_kc[2u * wlane + 1u] = kb.y;
+    }
+  } else if (warp == 2u) {
+    // V: unweighted RMSNorm(eps) of the conv output.
+    float eps = uintBitsToFloat(params.eps_bits);
+    vec4 v0 = in0 ? conv4(true, kv_head, wlane, Dq4) : vec4(0.0);
+    vec4 v1 = in1 ? conv4(true, kv_head, wlane + 32u, Dq4) : vec4(0.0);
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
+    float inv_rms = inversesqrt(tot / float(Dq) + eps);
+    if (in0) {
+      uvec2 vb = pack_bf16_vec4(v0 * inv_rms);
+      s_vc[2u * wlane] = vb.x;
+      s_vc[2u * wlane + 1u] = vb.y;
+    }
+  } else {
+    // Rel: ScaledL2Clip.
+    uint Dr = params.rel_dim;
+    float rel_thresh = uintBitsToFloat(params.rel_threshold_bits);
+    bool ar = wlane < Dr;
+    float v = ar
+        ? (bf16_load(rraw_data.values[params.in_strides[0] + head * Dr + wlane]) *
+           bf16_load(rs_data.values[params.in_strides[3] + head * Dr + wlane]))
+        : 0.0;
+    float tot = subgroupAdd(v * v);
+    float factor = min(rel_thresh / (sqrt(tot) + 1e-6), 1.0);
+    if (ar) {
+      s_rel[wlane] = bf16_bits(v * factor);
+    }
+  }
+#else
   // 1. Load & scale Q[head, q_row, 0..127] into shared memory once.
   s_q[t] = params.alpha * bf16_load(
       query_data.values[params.lhs_offset + head * params.shape[0] +
                         q_row * params.in_strides[3] + t]);
+#endif
   barrier();
 
+#ifndef SDPA_SELFNORM
   bool has_mask = (params.flags & 1u) != 0u;
+#endif
   bool has_sinks = (params.flags & 2u) != 0u;
   uint k_head_off = params.rhs_offset + kv_head * params.shape[1];
   uint v_head_off = params.aux_offset + kv_head * params.in_strides[1];
   uint v_stride4 = params.in_strides[2] >> 2u;
+#ifndef SDPA_SELFNORM
   uint mk_head_base = params.aux_size + q_row * params.out_strides[1] + head * params.shape[3];
+#endif
 
   // Per-block max, exp-sum and this thread's dim of the warp-folded values:
   // exactly what split-ms pass 1 writes for the same 128-key chunk.
@@ -165,9 +418,22 @@ void main() {
     bool valid = key < k_len;
     float score = 0.0;
     if (valid) {
+#ifdef SDPA_SELFNORM
+      // The cache holds the past keys (at least one); the current one is in
+      // s_kc. The current key loads cache row 0 and drops it, so every
+      // thread's 16 cache loads stay unconditional and issue together.
+      bool cur = key + 1u == k_len;
+      uint k_base = (k_head_off + (cur ? 0u : key) * params.shape[2]) >> 3u;
+#else
       uint k_base = (k_head_off + key * params.shape[2]) >> 3u;
+#endif
       [[unroll]] for (uint c = 0u; c < D / 8u; ++c) {
         uvec4 w = key_data.values[k_base + c];
+#ifdef SDPA_SELFNORM
+        if (cur) {
+          w = uvec4(s_kc[4u * c], s_kc[4u * c + 1u], s_kc[4u * c + 2u], s_kc[4u * c + 3u]);
+        }
+#endif
         uint qb = c * 8u;
         score = fma(s_q[qb + 0u], uintBitsToFloat(w.x << 16u), score);
         score = fma(s_q[qb + 1u], uintBitsToFloat(w.x & 0xffff0000u), score);
@@ -178,9 +444,13 @@ void main() {
         score = fma(s_q[qb + 6u], uintBitsToFloat(w.w << 16u), score);
         score = fma(s_q[qb + 7u], uintBitsToFloat(w.w & 0xffff0000u), score);
       }
+#ifdef SDPA_SELFNORM
+      score += bf16_load(rel_mask(key, k_len));
+#else
       if (has_mask) {
         score += bf16_load(mask_data.values[mk_head_base + key * params.in_strides[0]]);
       }
+#endif
     } else {
       score = NEGINF;
     }
@@ -215,6 +485,30 @@ void main() {
     uint k_end = min(nk, k_start + 32u);
     uint v_base4 = ((v_head_off + block * BK * params.in_strides[2]) >> 2u) + wlane;
     vec4 o_blk = vec4(0.0);
+#ifdef SDPA_SELFNORM
+    // The current key is the last key: the warp that owns it reads its cache
+    // rows first, unconditionally, then adds s_vc in the same order.
+    bool own_cur = k_start < k_end && block * BK + k_end == k_len;
+    uint kc_end = own_cur ? k_end - 1u : k_end;
+    for (uint kk = k_start; kk < kc_end; ++kk) {
+      uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
+      vec4 vv = vec4(
+          uintBitsToFloat(vw.x << 16u),
+          uintBitsToFloat(vw.x & 0xffff0000u),
+          uintBitsToFloat(vw.y << 16u),
+          uintBitsToFloat(vw.y & 0xffff0000u));
+      o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+    }
+    if (own_cur) {
+      uvec2 vw = uvec2(s_vc[2u * wlane], s_vc[2u * wlane + 1u]);
+      vec4 vv = vec4(
+          uintBitsToFloat(vw.x << 16u),
+          uintBitsToFloat(vw.x & 0xffff0000u),
+          uintBitsToFloat(vw.y << 16u),
+          uintBitsToFloat(vw.y & 0xffff0000u));
+      o_blk = fma(vec4(s_p[k_end - 1u]), vv, o_blk);
+    }
+#else
     for (uint kk = k_start; kk < k_end; ++kk) {
       uvec2 vw = value_data.values[v_base4 + kk * v_stride4];
       vec4 vv = vec4(
@@ -224,6 +518,7 @@ void main() {
           uintBitsToFloat(vw.y & 0xffff0000u));
       o_blk = fma(vec4(s_p[kk]), vv, o_blk);
     }
+#endif
 
     // Fold the 4 warp partials into this thread's dim, as pass 1 does.
     uint dst = warp * D + wlane * 4u;
