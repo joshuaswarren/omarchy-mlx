@@ -6436,10 +6436,11 @@ void dispatch_gather_qmm(
     // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
     // slower" sweep predates the Group4 split and used different shapes).
     // Apple G17C (M5 Max) default on lanes-16 at the direct site: the
-    // 2026-12-11 G17C same-wheel ABBA (Inkling-2-Mini-4bit decode,
-    // index_count=8 gather-QMMs, ids bit-exact) measured lanes-16 +2.2%
-    // decode end-to-end over W2R4S8 (86.33 vs 84.46 tok/s mean, three
-    // paired reps; lanes-8 flat, W2R2 flat-to-negative) — supersedes the
+    // 2026-12-11 G17C same-wheel A/B (Inkling-2-Mini-4bit decode,
+    // index_count=8 gather-QMMs, ids bit-exact; one kernel sweep plus two
+    // AB-ordered pairs) measured lanes-16 over W2R4S8 at medians 86.66 vs
+    // 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
+    // flat-to-negative) — supersedes the
     // 2026-12-08 sweep, which predated the moe_decode_budget=60000
     // calibration and used different shapes. The Group4 site stays on
     // W2Group4 below: G17C index_count>=16 shapes were not re-measured.
@@ -6473,10 +6474,13 @@ void dispatch_gather_qmm(
     // regardless of what the direct site resolved. Apple G17C (M5 Max)
     // stays on W2Group4 even though its direct site defaults to lanes-16:
     // the index_count>=16 gather shapes were not re-measured on this part.
+    // The pin applies only when MLX_OMARCHY_GATHER_NVFP4_LANES is unset,
+    // so an env-forced lanes mode still reaches the Group4 site for A/B.
     int fp4_g4_lanes_mode =
         (fp_caps.device_name.find("G13G") != std::string::npos)
         ? 8
-        : (fp_caps.device_name.find("G17C") != std::string::npos
+        : (fp_caps.device_name.find("G17C") != std::string::npos &&
+                   !(fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0')
                ? 32
                : fp4_lanes_mode);
     const char* fp4_g4_lanes_str =

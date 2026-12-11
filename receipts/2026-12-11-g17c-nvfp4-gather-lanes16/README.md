@@ -26,10 +26,11 @@ shapes. Which kernel wins now?
 site only (was 32 = W2), so decode gathers dispatch
 `GatherQmmNvfp4L16S8BF16` (16 lanes/row) instead of
 `GatherQmmNvfp4W2R4S8BF16` (32 cols/WG, word-per-lane). The Group4 site
-(`fp4_g4_lanes_mode`, index_count 16..128) is pinned at 32 on G17C so
-index_count>=16 batches keep `GatherQmmNvfp4W2Group4BF16`; the
-fused-SwiGLU and combine sites keep G17C on the W2 path — none of those
-shapes were re-measured. `MLX_OMARCHY_GATHER_NVFP4_LANES=8/16/0/32`
+(`fp4_g4_lanes_mode`, index_count 16..128) is pinned at 32 on G17C when
+`MLX_OMARCHY_GATHER_NVFP4_LANES` is unset, so index_count>=16 batches
+keep `GatherQmmNvfp4W2Group4BF16` while an env-forced lanes mode still
+reaches the site for A/B runs; the fused-SwiGLU and combine sites keep
+G17C on the W2 path — none of those shapes were re-measured. `MLX_OMARCHY_GATHER_NVFP4_LANES=8/16/0/32`
 still overrides every site, and `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES`
 still steers Group4 independently.
 
@@ -58,8 +59,9 @@ exceeds every default leg (84.47 / 84.45 / 84.44 / 84.37 / 83.31) and
 every lanes-8 / W2R2 leg, so the ranking does not depend on ordering
 or thermal drift within the run.
 
-Median lanes-16: 86.66 vs 84.45 W2 — **+2.2% decode**, and every arm
-emitted the identical 128 token ids (`ids_sha256_16=acd8e11094e21822`).
+Median lanes-16: 86.66 vs 84.45 W2 — **+2.6% on medians, +2.5% on
+means** (86.33 vs 84.21) — and every arm emitted the identical 128
+token ids (`ids_sha256_16=acd8e11094e21822`).
 The win is consistent with the kernel shape: 16 lanes per row doubles
 the rows in flight per subgroup and halves the per-row tail latency on
 a latency-bound kernel, while the 32-lane W2 fetch was never bandwidth-
