@@ -1443,9 +1443,10 @@ inline bool qmm_swiglu_r2s16_default_part(
 // only the per-WG column count changes). Default on G13C/G13D for
 // N % 1216 == 0;
 // MLX_OMARCHY_SWIGLU_R2S19=0/1 overrides.
-// G18G (Apple M6, Honeykrisp sg32): admitted for N % 1216 == 0 after the
-// same-process ABBA on Qwen3-4B-4bit decode measured +1.24% e2e gen tok/s
-// (4/4 pairs, identical greedy ids; receipts/2026-12-11-g18g-swiglu-r2s19).
+// G18G (Apple M6, Honeykrisp sg32): admitted for N % 1216 == 0 — bit-exact,
+// pooled +0.3% e2e gen tok/s across 19 packaged-ICD ABBA pairs (11/19
+// positive, within cross-boot noise, non-regressing; identical greedy ids on
+// every arm; receipts/2026-12-11-g18g-swiglu-r2s19).
 // The wider multi-GEMV slot siblings (MULTI_R2S16, MULTI_3M_R2S31) were
 // falsified on this part and stay off. Pure.
 inline bool qmm_swiglu_r2s19_default_part(
