@@ -74,12 +74,14 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
    `#1135`-era stack (`7.3.0-2-lab` + unified Mesa). **Hypothesis**: the ~12% long-context
    delta sits in kernel/Mesa rather than `mlx-omarchy` source. Preliminary but
    VOID-contaminated support: the separating cell (pre-#1135 wheel `c1af0b1`, Nov-24, predates
-   the Nov-27 `#1135` merge, vs `9ecfe8e` at 4B@2048 on `b8007c71`) logged **1 complete BABA
-   pair plus one extra old-B leg** — old-B 86.07 / 86.13 / 86.11 vs vcur-B 85.88 / 86.12,
-   identical token ids `047c270fb3c53aae` — before a `VOID-FOREIGN` abort (foreign-used=2,
-   another lane's GPU job). Parity at ~86 is the expected signature of a host-stack residual,
-   but the run is contaminated and truncated; a clean 3-pair rerun is queued and this
-   hypothesis must not be treated as measured until it lands.
+   the Nov-27 `#1135` merge, vs `9ecfe8e` at 4B@2048 on `b8007c71`) was attempted **three
+   times** and every run hit `VOID-FOREIGN` (foreign-used=2, =2, =3 — other lanes' GPU jobs on
+   this shared host). Each attempt still logged ~1 complete BABA pair with identical token ids
+   `047c270fb3c53aae`, and all three are consistent — era1: old-B 86.07 / 86.13 / 86.11 vs
+   vcur-B 85.88 / 86.12; era2: old-B 85.94 vs vcur-B 85.83 / 86.03; era3: old-B 85.48 vs
+   vcur-B 85.58 / 85.38. Parity at ~86 across three independent contaminated runs is the
+   expected signature of a host-stack residual, but all runs are contaminated and truncated;
+   this hypothesis must not be treated as measured until a clean uncontaminated run lands.
 3. **Measurement hygiene**: any future "regression" claim must quote `prompt_tokens` (or ptok)
    next to the rate. An 11-token-prompt decode rate and a 2048-token-prompt decode rate differ
    by ~15% on identical code.
@@ -89,7 +91,7 @@ cells followed — retirement hold released with `gpu_queue_supervisor release` 
 - `~/scratch/wAY-bey05-2/receipt-abba.log` — 4-arm wheel rotation, fixed order, 3 of 4 rounds (4B@2048)
 - `~/scratch/wAY-bey05-2/receipt-abba2.log` — corrected B-vs-A ABBA + guards
 - `~/scratch/wAY-bey05-2/receipt-shortctx.log` — ptok=11 parity check
-- `~/scratch/wAY-bey05-2/run-era.sh` → `receipt-era.log` — era-separating cell, VOID-FOREIGN after 1 pair + 1 leg (Conclusion 2)
+- `~/scratch/wAY-bey05-2/run-era{,2,3}.sh` → `receipt-era{,2,3}.log` — era-separating cell ×3, all VOID-FOREIGN (Conclusion 2)
 - `~/scratch/wAY-bey05-2/{run-abba,run-abba2,run-shortctx}.sh`, `dec_cell.py`
 - venvs: `venv-v99` (b660ab700), `venv-vcur` (9ecfe8e), `~/venvs/w70-bey05` (4764b4f),
   `~/venvs/w7w-2085` (c1af0b1, pre-#1135 era)
