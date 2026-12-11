@@ -40,7 +40,19 @@ paint, at least 200 words." (36 prompt tokens), 128 greedy tokens.
 | 60000 | 85.25, 85.27, 85.01 | 4ef7c3c89e2ea9d4 |
 | 40000 | 85.08 | 4ef7c3c89e2ea9d4 |
 | 20000 | 84.04 | 4ef7c3c89e2ea9d4 |
-| 0 (cap off) | 83.03, 82.54 | 4ef7c3c89e2ea9d4 |
+
+(The cap-off arm was swept earlier in the session on a different
+prompt and is not comparable here.)
+
+Leg order (each leg its own process under `/tmp/m5-gpu.lock`,
+`MLX_DISABLE_COMPILE=1`): the default legs 83.58 and 82.26 flank an
+unrelated `MLX_OMARCHY_INKLING_MG_BATCH` experiment on the same wheel
+and prompt earlier in the session; the budget sweep then ran forward
+60000 -> 40000 -> 20000, followed by 80000 -> 60000 -> default -> 60000
+(second and third 60000 legs). Every 60000 leg
+(85.25 / 85.27 / 85.01) exceeds every default leg
+(83.58 / 82.26 / 82.54) and every >= 80000 leg, so the ranking does not
+depend on ordering or thermal drift within the run.
 
 Median 60000: 85.25 vs 82.54-83.58 at 100000 — **+2.8% decode**, and
 every arm emitted the identical 128 token ids
