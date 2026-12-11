@@ -447,7 +447,8 @@ void CommandEncoder::join_last_completion(const char* reason) {
         timeline::SubKind::InvalidateNoncoherent,
         encoder_id_,
         value);
-    omarchy::allocator().invalidate_noncoherent(device_.handle());
+    device_.completions().invalidate_batch_writes_through(
+        device_.handle(), value);
   }
   uint64_t inval_t2 = prof::get().profiling() ? prof::host_ns() : 0;
   prof::get().on_join(this, value, join_t0, wait_t1, inval_t2, reason);
@@ -2063,6 +2064,14 @@ void CommandEncoder::submit(const char* reason) {
       omarchy::allocator().flush_noncoherent(device_.handle());
     }
     uint64_t completion_value = device_.completions().reserve();
+    // Hand the batch's write set to the dispatcher so completion-time
+    // invalidation only touches the buffers this submission wrote. The
+    // same set rides the resubmit record so a recovery resubmission at a
+    // fresh completion value re-notes it.
+    std::vector<VkBuffer> batch_writes(
+        pending_write_bufs_.begin(), pending_write_bufs_.end());
+    device_.completions().note_batch_writes(
+        completion_value, std::vector<VkBuffer>(batch_writes));
     // GPU work is now in flight: keep the CPU complex out of the deep idle
     // state while it runs (T8103 GPU performance state; cpu_pd_hold.h).
     cpu_pd_hold_note_submit(device_, completion_value);
@@ -2236,6 +2245,7 @@ void CommandEncoder::submit(const char* reason) {
       batch.wait_values = wait_values;
       batch.signal_sems = signal_sems;
       batch.signal_values = signal_values;
+      batch.writes = batch_writes;
       device_.completions().retain_for_resubmit(
           completion_value, std::move(batch));
     }

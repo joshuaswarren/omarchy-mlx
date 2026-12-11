@@ -218,10 +218,12 @@ void Event::wait() {
         &event.gpu->device.completions(),
         [&event, target = value_] { return event.completion_for(target); },
         &event.gpu->device);
+    uint64_t waited_generation = 0;
     for (int join_attempt = 0; join_attempt < 8; ++join_attempt) {
       uint64_t generation = event.completion_for(value_);
       if (generation != 0) {
         event.gpu->device.completions().wait(generation);
+        waited_generation = generation;
       }
       if (event.completion_for(value_) == generation) {
         break;
@@ -235,7 +237,13 @@ void Event::wait() {
           omarchy::timeline::SubKind::InvalidateNoncoherent,
           0,
           value_);
-      omarchy::allocator().invalidate_noncoherent(event.gpu->device.handle());
+      if (waited_generation != 0) {
+        event.gpu->device.completions().invalidate_batch_writes_through(
+            event.gpu->device.handle(), waited_generation);
+      } else {
+        omarchy::allocator().invalidate_noncoherent(
+            event.gpu->device.handle());
+      }
     }
   }
   check_error();

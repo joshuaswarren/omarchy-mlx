@@ -1189,6 +1189,38 @@ void VulkanAllocator::invalidate_noncoherent(VkDevice device) {
   }
 }
 
+void VulkanAllocator::invalidate_noncoherent(
+    VkDevice device,
+    const std::unordered_set<VkBuffer>& written) {
+  std::vector<VkMappedMemoryRange> ranges;
+  std::unordered_set<VkDeviceMemory> seen;
+  {
+    std::lock_guard lk(mutex_);
+    ranges.reserve(written.size());
+    for (VkBuffer handle : written) {
+      auto it = live_by_handle_.find(handle);
+      if (it == live_by_handle_.end()) {
+        continue;
+      }
+      VulkanBuffer* buf = it->second;
+      if (!buf || !buf->memory || buf->device_local || buf->coherent ||
+          !seen.insert(buf->memory).second) {
+        continue;
+      }
+      VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+      range.memory = buf->memory;
+      range.offset = 0;
+      range.size = VK_WHOLE_SIZE;
+      ranges.push_back(range);
+    }
+  }
+  if (!ranges.empty()) {
+    VKX_CHECK(
+        vk::device_table().InvalidateMappedMemoryRanges(
+            device, static_cast<uint32_t>(ranges.size()), ranges.data()));
+  }
+}
+
 VulkanAllocator& allocator() {
   // Deliberately never destroyed. The completion dispatcher drains
   // whenever a submission retires - including during static destruction,
