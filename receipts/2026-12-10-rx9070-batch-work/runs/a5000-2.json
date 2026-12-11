@@ -1,0 +1,64 @@
+{
+  "schema_version": "A4",
+  "hf_repo": "SiddhJagani/Qwen3.8-2B-mlx-4Bit",
+  "snapshot": "0867d98bfb174b042d88461c0e7c97b86b34b381",
+  "snapshot_dir": "/home/joshuawarren/.cache/huggingface/hub/models--SiddhJagani--Qwen3.8-2B-mlx-4Bit/snapshots/0867d98bfb174b042d88461c0e7c97b86b34b381",
+  "ctx": 512,
+  "max_tokens": 128,
+  "prompt": "The history of France begins in antiquity. ",
+  "prompt_ids_count": 512,
+  "prompt_ids_sha256": "6286b3afdbeb3d389a11e1817d9536387f140c4c5bee6c2f57d8d1a73c98fd32",
+  "greedy": true,
+  "rounds": [
+    {
+      "round": 1,
+      "decode_tps": 90.20421976925117,
+      "n_tokens": 128,
+      "t_first": 281543.274404526,
+      "t_last": 281544.682320922
+    },
+    {
+      "round": 2,
+      "decode_tps": 88.18399084468102,
+      "n_tokens": 128,
+      "t_first": 281544.8658553,
+      "t_last": 281546.306026002
+    },
+    {
+      "round": 3,
+      "decode_tps": 88.13603082190743,
+      "n_tokens": 128,
+      "t_first": 281546.491244218,
+      "t_last": 281547.932198602
+    },
+    {
+      "round": 4,
+      "decode_tps": 87.31010128535311,
+      "n_tokens": 128,
+      "t_first": 281548.11870578,
+      "t_last": 281549.573291196
+    },
+    {
+      "round": 5,
+      "decode_tps": 74.36885673478021,
+      "n_tokens": 128,
+      "t_first": 281549.757320622,
+      "t_last": 281551.465024701
+    }
+  ],
+  "median_decode_tps": 88.13603082190743,
+  "rate_formula": "127/(t_last - t_first)",
+  "argv": [
+    "/home/joshuawarren/scratch/w9c-p02-linux-20261207/decode_harness.py",
+    "run",
+    "--ctx",
+    "512",
+    "--max-tokens",
+    "128",
+    "--rounds",
+    "5",
+    "--out",
+    "/tmp/gfx1201-abba/a5000-2.json"
+  ],
+  "started": "2026-12-11T01:15:14Z"
+}
