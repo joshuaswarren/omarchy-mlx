@@ -960,9 +960,12 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // 5/5 wins) and +11.38% at ctx=2048 stacked (144.17 -> 160.57 tok/s, 5/5 wins).
 // Measured on Apple M1 (G13G B1) Qwen3.8-2B (DEFER_TOKENS=0, bit-exact IDs
 // 4784df039da0): +3.31% solo at ctx=512 (42.13 -> 43.52 tok/s, 3/3 rounds).
-// Default on G14C, G13G, G13C, G16G, and G17C equal-head (hk == hv);
+// Default on G14C, G13G, G13C, G16G, G16C, and G17C equal-head (hk == hv);
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
+// G16C (Apple M4 Max, MacLab V2 m4-max-16): env-forced sweep on
+// Qwen3.8-2B-4bit (hk = hv = 16) gives 218.5 vs 199.2 tok/s decode
+// (+9.7%), identical greedy ids (receipts/2026-12-11-g16c-gdn-coalesced.md).
 // RADV GFX1201 (RX 9070, Mesa 26.3.1) is admitted for the GQA (hk != hv)
 // route: paired same-process GPU dispatch trace on Qwen3.8-9B-4bit
 // (hk=16, hv=32, bf16 A_log) shows the fused conv+delta+norm family at
@@ -987,6 +990,7 @@ inline bool gdn_conv_coalesced_default(
           (device_name.find("G13C") != std::string::npos ||
            device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
+          device_name.find("G16C") != std::string::npos ||
           device_name.find("G17C") != std::string::npos) &&
              hk == hv ||
          device_name.find("RADV GFX1201") != std::string::npos;
@@ -1015,9 +1019,11 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 // Measured on Apple M2 Max (G14C B1, DEFER_TOKENS=0, identical greedy token IDs):
 // Qwen3.8-2B ctx=512 +0.85% (190.79 -> 192.17 tok/s, -37.5 us/tok, 4/5 pairs),
 // Qwen3.5-9B ctx=512 +0.08% (62.31 -> 62.47 tok/s, -42 us/tok, 2/3 pairs).
-// Default on G14C, G13G, G13C, G16G, G16S, and G17C;
+// Default on G14C, G13G, G13C, G16G, G16S, G16C, and G17C;
 // MLX_OMARCHY_GDN_SG32_FAST=0/1 overrides. G17C (Apple M5 Max) is
 // admitted ahead of its ABBA for the w7C verification pass. Pure.
+// G16C: stacks +0.2% on the same 2B sweep (218.9 vs 218.5 tok/s),
+// identical greedy ids (receipts/2026-12-11-g16c-gdn-coalesced.md).
 // RADV GFX1201 (RX 9070): paired same-process trace with COALESCED on
 // shows Sg32Fast at 11.3 ms/96-tok gen vs Sg32 15.9 ms (-29%, 4/4 clean
 // reps, identical greedy digest) - stacks on the Sg32 admission above
@@ -1028,6 +1034,7 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
+      device_name.find("G16C") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("RADV GFX1201") != std::string::npos;
 }
@@ -1041,6 +1048,8 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
 // the exact stride-64..1 reduction order). MLX_OMARCHY_GDN_DVSPLIT=0/1
 // overrides. G17C (Apple M5 Max) is admitted ahead of its ABBA for the
 // w7C verification pass — the wider part needs the split more, not less.
+// G16C (Apple M4 Max) is measured regressive on Qwen3.8-2B (215.2 vs
+// 218.9 tok/s stacked on coalesced+sg32fast) and is not admitted.
 inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
   return device_name.find("G13C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||

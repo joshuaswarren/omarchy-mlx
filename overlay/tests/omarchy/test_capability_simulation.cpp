@@ -2549,6 +2549,7 @@ TEST_CASE("apple_gpu_cores covers the M3 family and leaves other parts unchanged
   CHECK(apple_gpu_cores("Apple M1 Ultra (G13D C0)") == 64u);
   CHECK(apple_gpu_cores("Apple M2 Max (G14C B1)") == 38u);
   CHECK(apple_gpu_cores("Apple M4 Pro (G16S B1)") == 20u);
+  CHECK(apple_gpu_cores("Apple M4 Max (G16C B1)") == 40u);
   CHECK(apple_gpu_cores("Apple M5 Max (G17C B1)") == 38u);
 }
 
