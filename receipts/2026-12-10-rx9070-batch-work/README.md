@@ -62,12 +62,13 @@ Decode medians per leg (5 rounds each, tok/s):
 | b40000-2 | 79.81 | heavy-ambient window |
 
 Arm medians overlap across legs (a5000: 71.4-88.1; b40000: 68.3-79.8;
-crow: 70.1-101.5) because the ambient wave dominates. Adjacent
-comparisons inside the interleave: a5000-1 75.8 -> crow-0 84.3 (+11%),
-a5000-2 88.1 -> crow-2 101.5 (+15%), a5000-3 74.9 -> b40000-2 79.8
-(+7%), crow-bw5000 67.5-71.7 -> crow 70.1-101.5 (same wheel, budget
-only). The two lightest-ambient legs (crow-1, crow-2) hold ~101 tok/s;
-no 5000 arm exceeded 88.1 in any leg.
+crow: 70.1-101.5) because the ambient wave dominates. Same-wheel
+adjacent pairs only: a5000-0 -> b40000-0 (-4.3%), a5000-1 -> b40000-1
+(+3.4%), a5000-3 -> b40000-2 (+6.6%), crow-bw5000b -> crow-3 (+3.7%).
+The two lightest-ambient legs (crow-1, crow-2) hold ~101 tok/s; no 5000
+arm exceeded 88.1 in any leg, and crow-bw5000 (row wheel at the 5000
+fallback) returns to the a5000 band, confirming the delta is the
+budget, not the wheel.
 
 ## Earlier quiet-window env sweep (pre-interleave, runs/bw-*.json)
 
