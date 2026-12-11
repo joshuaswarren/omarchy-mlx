@@ -6435,19 +6435,23 @@ void dispatch_gather_qmm(
     // 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
     // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
     // slower" sweep predates the Group4 split and used different shapes).
-    // Apple G17C (M5 Max) keeps the W2 path: the 2026-12-08 M5 Max lanes
-    // A/B (Inkling-2-Mini-4bit, 6 rounds x 3 prompts, rotated arms in one
-    // process) measured lanes-8 as the device default and the W2 path
-    // 1.5-1.8% faster, with lanes-16 1.4-1.6% slower, so a wider fetch is
-    // not the limiter on that part and the M1 Max number does not carry
-    // over. MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
+    // Apple G17C (M5 Max) default on lanes-16 at the direct site: the
+    // 2026-12-11 G17C same-wheel A/B (Inkling-2-Mini-4bit decode,
+    // index_count=8 gather-QMMs, ids bit-exact; one kernel sweep plus two
+    // AB-ordered pairs) measured lanes-16 over W2R4S8 at medians 86.66 vs
+    // 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
+    // flat-to-negative) — supersedes the
+    // 2026-12-08 sweep, which predated the moe_decode_budget=60000
+    // calibration and used different shapes. The Group4 site stays on
+    // W2Group4 below: G17C index_count>=16 shapes were not re-measured.
+    // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
     // keeps the W2 kernels, on any part.
     int fp4_lanes_mode = (fp_caps.device_name.find("G13C") !=
                                 std::string::npos ||
                             fp_caps.device_name.find("G13D") !=
                                 std::string::npos)
         ? 8
-        : 32;
+        : (fp_caps.device_name.find("G17C") != std::string::npos ? 16 : 32);
     if (fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0') {
       if (std::strcmp(fp4_lanes_str, "0") == 0 ||
           std::strcmp(fp4_lanes_str, "32") == 0) {
@@ -6467,11 +6471,18 @@ void dispatch_gather_qmm(
     // measured ~2.1x faster than W2Group4 on G13G (782us vs 1635us at
     // I64/K2048/N768; lanes-16 is 3987us and loses badly), while the nvfp4
     // direct lanes site loses on G13G. Default Group4 lanes-8 on G13G
-    // regardless of what the direct site resolved.
+    // regardless of what the direct site resolved. Apple G17C (M5 Max)
+    // stays on W2Group4 even though its direct site defaults to lanes-16:
+    // the index_count>=16 gather shapes were not re-measured on this part.
+    // The pin applies only when MLX_OMARCHY_GATHER_NVFP4_LANES is unset,
+    // so an env-forced lanes mode still reaches the Group4 site for A/B.
     int fp4_g4_lanes_mode =
         (fp_caps.device_name.find("G13G") != std::string::npos)
         ? 8
-        : fp4_lanes_mode;
+        : (fp_caps.device_name.find("G17C") != std::string::npos &&
+                   !(fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0')
+               ? 32
+               : fp4_lanes_mode);
     const char* fp4_g4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES");
     if (fp4_g4_lanes_str != nullptr && fp4_g4_lanes_str[0] != '\0') {
