@@ -2955,6 +2955,26 @@ TEST_CASE("G15S takes the equal-head GDN coalesced + recur32 mode 2 admissions")
   CHECK(!gdn_decode_coalesced_default(g15s, 8, 8));
 }
 
+// G16G (Apple M4) admission: maskless GDN prefill takes Recur32 mode 1
+// — +5.6% pf512 prefill on Qwen3.8-2B-mlx-4Bit, every recur32 leg above
+// every default leg, identical greedy digest (warm interleaved ABBA on
+// MacLab V2 m4base14, receipts/2026-12-11-g16g-gdn-recur32/). Masked
+// prefill is unmeasured and keeps the default; the already-admitted
+// coalesced/Sg32Fast decode rows are pinned unchanged.
+TEST_CASE("G16G takes the maskless GDN recur32 mode 1 admission") {
+  using namespace omarchy;
+  const std::string g16g = "Apple M4 (G16G B0)";
+
+  CHECK(gdn_recur32_default_mode(g16g, false, false) == 1);
+  CHECK(gdn_recur32_default_mode(g16g, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g16g, false, true) == 0);
+
+  CHECK(gdn_conv_coalesced_default(g16g, 8, 8));
+  CHECK(!gdn_conv_coalesced_default(g16g, 8, 4));
+  CHECK(gdn_conv_sg32_fast_default(g16g));
+  CHECK(!gdn_conv_dvsplit_default(g16g));
+}
+
 // G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
 // R2S19W2Fast tile is default-on for N % 1216 == 0 (receipts/
 // 2026-12-11-g18g-swiglu-r2s19: +1.24% e2e decode, identical greedy ids).

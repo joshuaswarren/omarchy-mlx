@@ -858,6 +858,10 @@ inline size_t resolve_gpu_cores(
 // G15S (Apple M3 Pro, 18-core GPU, kernel 7.3.0-11-1, mesa a47a8a6766) takes mode 2 as well: 4-pair interleaved ABBA on
 // Qwen3.8-2B-4bit pf512 gave +5.3% prefill tok/s (med 915.8 vs 869.5, every recur32 leg above every default leg,
 // identical greedy decode digest; receipts/2026-12-11-g15s-gdn-knob-calibration/).
+// G16G (Apple M4, 10-core GPU, MacLab V2 m4base14, kernel 7.3.0-11-1, mesa 78d870ebcc) maskless prefill takes mode 1:
+// warm interleaved ABBA on Qwen3.8-2B-mlx-4Bit pf512 gave +5.6% prefill tok/s (med 413.6 vs 391.8 across 10 clean
+// interleaved legs, every recur32 leg above every default leg, identical greedy digest; a second ABBA run under
+// host load reproduced the gap; receipts/2026-12-11-g16g-gdn-recur32/).
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,
@@ -877,6 +881,7 @@ inline int gdn_recur32_default_mode(
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
        device_name.find("G13C") != std::string::npos ||
+       device_name.find("G16G") != std::string::npos ||
        device_name.find("G17P") != std::string::npos)) {
     return 1;
   }
