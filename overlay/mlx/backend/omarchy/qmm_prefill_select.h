@@ -91,6 +91,11 @@ inline uint32_t apple_gpu_cores(const std::string& device_name) {
     // clears the floor sooner, same conservative direction.
     return 40u;
   }
+  if (device_name.find("G16C") != std::string::npos) {
+    // Apple M4 Max (t6041): 40-core top bin; the 32-core part clears the
+    // floor sooner, same conservative direction.
+    return 40u;
+  }
   if (device_name.find("G17C") != std::string::npos) {
     // M5 Max: initial value matching G14C (same Max class) pending calibration on M5
     return 38u;
