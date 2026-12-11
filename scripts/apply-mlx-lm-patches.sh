@@ -640,10 +640,10 @@ apply mlx-lm-inkling2-kv-conv-norm.patch
 # wait for the head norm: one wave less per sliding layer and token.
 apply mlx-lm-inkling2-relmask-norm.patch
 # A sliding-attention decode token with at most 255 cached keys takes its
-# attention from mx.fast.inkling_conv_sdpa_decode, which reads the raw
-# projections and the cache rows before it, so it does not wait for
-# inkling_qkvr_conv_norm; that norm still writes the token's cache row and the
-# conv states. Opt out: MLX_OMARCHY_INKLING_CONV_SDPA=0.
+# attention, its cache rows and its conv states from
+# mx.fast.inkling_conv_sdpa_decode, which reads the raw projections and the
+# cache rows before it, so it runs no inkling_qkvr_conv_norm.
+# Opt out: MLX_OMARCHY_INKLING_CONV_SDPA=0.
 apply mlx-lm-inkling2-conv-sdpa.patch
 # Honest rates under deferred token yield: generate_step stamps each token when the reader
 # thread reads it back (token_ready_times), and stream_generate times prompt and generation

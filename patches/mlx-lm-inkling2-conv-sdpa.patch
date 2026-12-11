@@ -1,13 +1,14 @@
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -942,6 +942,56 @@
+@@ -942,6 +942,57 @@
              mtp_cap,
          )
  
 +    def _conv_sdpa_decode(
 +        self, q4, k4, v4, r4, k_state, k_weight, v_state, v_weight, cache, K, kwargs
 +    ):
-+        """This decode token's gated attention output straight from the raw
++        """This decode token's gated attention output, its normed K and V
++        cache rows and its new K and V conv states, straight from the raw
 +        projections and the cache rows before it, or None where
 +        mx.fast.inkling_conv_sdpa_decode does not apply."""
 +        gate = kwargs.get("gate")
@@ -57,29 +58,22 @@
      def _conv_attend(
          self,
          hidden_states: mx.array,
-@@ -994,6 +1044,15 @@
+@@ -994,6 +1045,18 @@
              v4 = value_raw.reshape(1, L, self.num_key_value_heads, -1)
              r4 = relative_states.reshape(1, L, self.num_heads, -1)
              want_tqkv = L > 1
 +            # A decode token with a short cache: one kernel computes its
-+            # attention from the raw projections and the cache rows before it,
-+            # so it does not wait for the head norm, which still writes this
-+            # token's cache row and the conv states.
-+            attn = None
++            # attention, its cache rows and its conv states from the raw
++            # projections and the cache rows before it, so nothing waits for
++            # a head norm.
 +            if not mtp_cap:
-+                attn = self._conv_sdpa_decode(
++                fused = self._conv_sdpa_decode(
 +                    q4, k4, v4, r4, k_state, k_weight, v_state, v_weight, kv_cache, K, kwargs
 +                )
++                if fused is not None:
++                    attn, k, v, conv_states[0], conv_states[1] = fused
++                    kv_cache.update_and_fetch(k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3))
++                    return self.o_proj(attn)
              try:
                  q, k, v, r, k_new, v_new = mx.fast.inkling_qkvr_conv_norm(
                      q4,
-@@ -1036,6 +1095,9 @@
-             # The MTP capture keeps what ShortConvolution keeps for a rollback.
-             conv_states[0] = (k_state, key_raw, k_new) if mtp_cap else k_new
-             conv_states[1] = (v_state, value_raw, v_new) if mtp_cap else v_new
-+            if attn is not None:
-+                kv_cache.update_and_fetch(k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3))
-+                return self.o_proj(attn)
-             return self._attend(
-                 hidden_states,
-                 q,

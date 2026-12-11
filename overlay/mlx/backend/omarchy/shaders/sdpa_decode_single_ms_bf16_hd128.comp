@@ -31,7 +31,9 @@
 // inkling_sum_sq.h, which both kernels share. The current token (key
 // k_len - 1) takes K and V from them; the past keys come from the cache,
 // which holds k_len - 1 keys; every key adds the value
-// InklingRelLogitsMask2DBF16 stores for it. The
+// InklingRelLogitsMask2DBF16 stores for it. The first head of each KV group
+// also writes the token's normed K and V rows and the new K and V conv states
+// as InklingQkvrNormSg32KvConv stores them, so no head norm runs. The
 // output equals norm -> mask -> SDPA -> InklingGatedMul bit for bit, but the
 // dispatch waits only for the projection. Needs 32-lane subgroups (pinned), so
 // warp w is subgroup w.
@@ -88,6 +90,12 @@ layout(set = 0, binding = 12, std430) readonly buffer VState { uvec2 values[]; }
 layout(set = 0, binding = 13, std430) readonly buffer KWeight { uvec2 values[]; } kw_data;
 layout(set = 0, binding = 14, std430) readonly buffer VWeight { uvec2 values[]; } vw_data;
 layout(set = 0, binding = 15, std430) readonly buffer Proj { uint16_t values[]; } proj_data;
+// The outputs below start at element 0: [1, 1, kv_heads, 128] K and V rows and
+// [1, 3, kv_heads * 128] K and V conv states.
+layout(set = 0, binding = 16, std430) writeonly buffer KRow { uvec2 values[]; } krow_data;
+layout(set = 0, binding = 17, std430) writeonly buffer VRow { uvec2 values[]; } vrow_data;
+layout(set = 0, binding = 18, std430) writeonly buffer KNewState { uvec2 values[]; } knst_data;
+layout(set = 0, binding = 19, std430) writeonly buffer VNewState { uvec2 values[]; } vnst_data;
 
 layout(push_constant) uniform Params {
   uint qs_offset;      // q_scale element offset ((heads, 128) dense)
@@ -240,8 +248,9 @@ vec4 q_scale4(uint i) {
 }
 
 // InklingQkvrNormSg32KvConv's kv_conv4 for token 0 of 1: the taps are the
-// three conv-state rows and the raw row. The state store stays with that kernel.
-vec4 conv4(bool is_v, uint h, uint d4, uint Dq4) {
+// three conv-state rows and the raw row. With `store`, it also writes that
+// kernel's new state: rows 1 and 2 of the old one and the raw row.
+vec4 conv4(bool is_v, uint h, uint d4, uint Dq4, bool store) {
   uint C4 = (params.matrix_n * params.head_dim) >> 2u;
   uint c4 = h * Dq4 + d4;
   uint sb = (is_v ? params.vst_offset : params.kst_offset) >> 2u;
@@ -253,11 +262,23 @@ vec4 conv4(bool is_v, uint h, uint d4, uint Dq4) {
   vec4 s0 = unpack_bf16_vec4(r0);
   vec4 s1 = unpack_bf16_vec4(r1);
   vec4 s2 = unpack_bf16_vec4(r2);
-  vec4 x = is_v
-      ? vec4(bf16_load(vraw_data.values[xb]), bf16_load(vraw_data.values[xb + 1u]),
-             bf16_load(vraw_data.values[xb + 2u]), bf16_load(vraw_data.values[xb + 3u]))
-      : vec4(bf16_load(kraw_data.values[xb]), bf16_load(kraw_data.values[xb + 1u]),
-             bf16_load(kraw_data.values[xb + 2u]), bf16_load(kraw_data.values[xb + 3u]));
+  uint16_t x0 = is_v ? vraw_data.values[xb] : kraw_data.values[xb];
+  uint16_t x1 = is_v ? vraw_data.values[xb + 1u] : kraw_data.values[xb + 1u];
+  uint16_t x2 = is_v ? vraw_data.values[xb + 2u] : kraw_data.values[xb + 2u];
+  uint16_t x3 = is_v ? vraw_data.values[xb + 3u] : kraw_data.values[xb + 3u];
+  vec4 x = vec4(bf16_load(x0), bf16_load(x1), bf16_load(x2), bf16_load(x3));
+  if (store) {
+    uvec2 xraw = uvec2(uint(x0) | (uint(x1) << 16u), uint(x2) | (uint(x3) << 16u));
+    if (is_v) {
+      vnst_data.values[c4] = r1;
+      vnst_data.values[C4 + c4] = r2;
+      vnst_data.values[2u * C4 + c4] = xraw;
+    } else {
+      knst_data.values[c4] = r1;
+      knst_data.values[C4 + c4] = r2;
+      knst_data.values[2u * C4 + c4] = xraw;
+    }
+  }
   float alpha = uintBitsToFloat(params.conv_scale_bits);
   vec4 conv_out;
   for (uint i = 0u; i < 4u; ++i) {
@@ -325,6 +346,7 @@ void main() {
   uint Dq4 = Dq >> 2u;
   bool in0 = wlane < Dq4;
   bool in1 = (wlane + 32u) < Dq4;
+  bool kv_first = head % gqa_group == 0u;
   if (warp == 0u) {
     // Q: ScaledL2Clip.
     uint x_base = params.lhs_offset + head * Dq;
@@ -344,26 +366,32 @@ void main() {
     }
   } else if (warp == 1u) {
     // K: L2Clip of the conv output.
-    vec4 v0 = in0 ? conv4(false, kv_head, wlane, Dq4) : vec4(0.0);
-    vec4 v1 = in1 ? conv4(false, kv_head, wlane + 32u, Dq4) : vec4(0.0);
+    vec4 v0 = in0 ? conv4(false, kv_head, wlane, Dq4, kv_first) : vec4(0.0);
+    vec4 v1 = in1 ? conv4(false, kv_head, wlane + 32u, Dq4, false) : vec4(0.0);
     float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.qk_threshold / (sqrt(tot) + 1e-6), 1.0);
     if (in0) {
       uvec2 kb = pack_bf16_vec4(v0 * factor);
       s_kc[2u * wlane] = kb.x;
       s_kc[2u * wlane + 1u] = kb.y;
+      if (kv_first) {
+        krow_data.values[kv_head * Dq4 + wlane] = kb;
+      }
     }
   } else if (warp == 2u) {
     // V: unweighted RMSNorm(eps) of the conv output.
     float eps = uintBitsToFloat(params.eps_bits);
-    vec4 v0 = in0 ? conv4(true, kv_head, wlane, Dq4) : vec4(0.0);
-    vec4 v1 = in1 ? conv4(true, kv_head, wlane + 32u, Dq4) : vec4(0.0);
+    vec4 v0 = in0 ? conv4(true, kv_head, wlane, Dq4, kv_first) : vec4(0.0);
+    vec4 v1 = in1 ? conv4(true, kv_head, wlane + 32u, Dq4, false) : vec4(0.0);
     float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float inv_rms = inversesqrt(tot / float(Dq) + eps);
     if (in0) {
       uvec2 vb = pack_bf16_vec4(v0 * inv_rms);
       s_vc[2u * wlane] = vb.x;
       s_vc[2u * wlane + 1u] = vb.y;
+      if (kv_first) {
+        vrow_data.values[kv_head * Dq4 + wlane] = vb;
+      }
     }
   } else {
     // Rel: ScaledL2Clip.

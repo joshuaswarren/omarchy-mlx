@@ -1,6 +1,6 @@
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -738,6 +738,38 @@
+@@ -738,6 +738,40 @@
      bool is_rotating,
      StreamOrDevice s = {});
  
@@ -9,10 +9,12 @@
 +// projections: inkling_qkvr_conv_norm (tau 1), the current key and value
 +// after the cache's past_keys and past_values [1, Hkv, S - 1, 128], the
 +// rel-logits mask of query position S - 1, scaled_dot_product_attention with
-+// sinks [Hq], and inkling_gated_mul with gate [..., Hq * 128]. Returns
-+// [1, 1, Hq * 128]. The fused kernel waits only for the projections; the
-+// caller still runs inkling_qkvr_conv_norm for the cache row and conv states.
-+MLX_API array inkling_conv_sdpa_decode(
++// sinks [Hq], and inkling_gated_mul with gate [..., Hq * 128]. Returns the
++// gated output [1, 1, Hq * 128], the token's normed k and v cache rows
++// [1, 1, Hkv, 128] and the new k and v conv states [1, 3, Hkv * 128]: what
++// the decode step keeps from inkling_qkvr_conv_norm. The fused kernel waits
++// only for the projections.
++MLX_API std::vector<array> inkling_conv_sdpa_decode(
 +    const array& q,
 +    const array& q_scale,
 +    const array& k_raw,
@@ -54,11 +56,11 @@
  bool InklingMessageGatePreDown::is_equivalent(const Primitive& other) const {
    return static_cast<const InklingMessageGatePreDown&>(other).eps_ == eps_;
  }
-@@ -4435,6 +4441,61 @@
+@@ -4435,6 +4441,64 @@
        {rel_states, rel_scale, proj})[0];
  }
  
-+array inkling_conv_sdpa_decode(
++std::vector<array> inkling_conv_sdpa_decode(
 +    const array& q, const array& q_scale, const array& k_raw, const array& v_raw,
 +    const array& r, const array& r_scale, const array& k_state, const array& k_weight,
 +    const array& v_state, const array& v_weight, const array& past_keys,
@@ -67,7 +69,8 @@
 +    int sliding_window, StreamOrDevice s_) {
 +  auto s = to_stream(s_);
 +  // The model's decode step: the head norm, the cache rows after the past
-+  // keys and values, the mask on the normed r, attention with sinks, the gate.
++  // keys and values, the mask on the normed r, attention with sinks, the gate;
++  // with the head norm's cache rows and conv states.
 +  auto fallback = [qk_threshold, rel_threshold, conv_inv_scale, eps, scale, sliding_window, s](std::vector<array> in) {
 +    auto n = inkling_qkvr_conv_norm(
 +        in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9], qk_threshold,
@@ -82,7 +85,8 @@
 +            transpose(n[0], {0, 2, 1, 3}, s), keys, values, scale, "", mask, in[13], false, s),
 +        {0, 2, 1, 3}, s);
 +    return std::vector<array>{
-+        reshape(inkling_gated_mul(o, reshape(in[14], o.shape(), s), s), {1, 1, -1}, s)};
++        reshape(inkling_gated_mul(o, reshape(in[14], o.shape(), s), s), {1, 1, -1}, s), n[1],
++        n[2], n[4], n[5]};
 +  };
 +  std::vector<array> inputs{q, q_scale, k_raw, v_raw, r, r_scale, k_state, k_weight,
 +                            v_state, v_weight, past_keys, past_values, proj, sinks, gate};
@@ -105,12 +109,13 @@
 +    fused = fused && a.dtype() == bfloat16;
 +  }
 +  if (!fused || InklingConvSdpaDecode::use_fallback(s)) {
-+    return fallback(inputs)[0];
++    return fallback(inputs);
 +  }
 +  return array::make_arrays(
-+      {Shape{1, 1, q.shape(2) * 128}}, {bfloat16},
++      {Shape{1, 1, q.shape(2) * 128}, k_raw.shape(), k_raw.shape(), k_state.shape(), v_state.shape()},
++      {bfloat16, bfloat16, bfloat16, bfloat16, bfloat16},
 +      std::make_shared<InklingConvSdpaDecode>(s, fallback, qk_threshold, rel_threshold, conv_inv_scale, eps, scale, sliding_window),
-+      inputs)[0];
++      inputs);
 +}
 +
  array inkling_message_gate_pre_down(
@@ -118,7 +123,7 @@
    auto s = to_stream(s_);
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1992,6 +1992,32 @@
+@@ -1992,6 +1992,34 @@
    bool is_rotating_;
  };
  
@@ -128,7 +133,9 @@
 +// q_scale [Hq, 128], k_raw and v_raw [1, 1, Hkv, 128], r [1, 1, Hq, Dr],
 +// r_scale [Hq, Dr], k_state, k_weight, v_state, v_weight (the conv operands
 +// of InklingQkvrConvNorm), past_keys and past_values [1, Hkv, S - 1, 128],
-+// proj [Dr, R], sinks [Hq], gate [..., Hq * 128].
++// proj [Dr, R], sinks [Hq], gate [..., Hq * 128]. Outputs: the gated
++// attention [1, 1, Hq * 128], the normed k and v cache rows [1, 1, Hkv, 128]
++// and the new k and v conv states [1, 3, Hkv * 128].
 +class InklingConvSdpaDecode : public Custom {
 + public:
 +  InklingConvSdpaDecode(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float qk_threshold, float rel_threshold, float conv_inv_scale, float eps, float scale, int sliding_window)

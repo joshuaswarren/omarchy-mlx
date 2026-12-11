@@ -447,7 +447,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 
 # One Inkling sliding-attention decode token from its raw projections
 # (fast::inkling_conv_sdpa_decode): the head norm, K/V conv, rel-logits mask,
-# decode SDPA and gate in one dispatch that waits only for the projection.
+# decode SDPA, gate, cache rows and conv states in one dispatch that waits only
+# for the projection.
 # Last in the series; the omarchy eval and the kernel live in overlay/.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-conv-sdpa.patch"

@@ -6,12 +6,12 @@ A sliding-attention decode token used to run inkling_qkvr_conv_norm, the rel-log
 mask, decode SDPA and InklingGatedMul one after another. inkling_conv_sdpa_decode
 computes the head norm, the K/V conv and the mask of that token inside the SDPA
 dispatch (SdpaDecodeSingleMsSelfNormBF16Hd128) and reads only the cache rows before
-it. Its output must equal that chain for every cache length the kernel serves, with
-the cache rows as views of a larger cache, sliding windows that hide keys, rel
-distances past the projection, clipped and unclipped heads, the rel row whose
-(r * s) * factor sits on a bf16 rounding boundary, and the q row whose q * factor
-sits on a bf16 rounding tie, which only the head norm's order of the sum of
-squares rounds the same way.
+it. Its output must equal that chain, and its K and V cache rows and new conv states
+must equal the head norm's, for every cache length the kernel serves, with the cache
+rows as views of a larger cache, sliding windows that hide keys, rel distances past
+the projection, clipped and unclipped heads, the rel row whose (r * s) * factor sits
+on a bf16 rounding boundary, and the q row whose q * factor sits on a bf16 rounding
+tie, which only the head norm's order of the sum of squares rounds the same way.
 """
 
 import json
@@ -154,10 +154,10 @@ def compare(S, window, R, boundary=False, q_tie=False):
         proj = mx.array(proj).astype(mx.bfloat16)
     else:
         proj = bf16((Dr, R), 0.2)
-    got = mx.fast.inkling_conv_sdpa_decode(
+    got, got_k, got_v, got_ks, got_vs = mx.fast.inkling_conv_sdpa_decode(
         q4, qs, k4, v4, r4, rs, k_state, k_weight, v_state, v_weight, past_k, past_v,
         proj, sinks, gate, QK_T, REL_T, CONV, EPS, SCALE, window)
-    qn, kn, vn, rn, _, _ = mx.fast.inkling_qkvr_conv_norm(
+    qn, kn, vn, rn, kns, vns = mx.fast.inkling_qkvr_conv_norm(
         q4, qs, k4, v4, r4, rs, k_state, k_weight, v_state, v_weight, QK_T, REL_T, CONV, 1.0, EPS)
     keys = mx.concatenate([past_k, kn.transpose(0, 2, 1, 3)], axis=2)
     values = mx.concatenate([past_v, vn.transpose(0, 2, 1, 3)], axis=2)
@@ -166,10 +166,12 @@ def compare(S, window, R, boundary=False, q_tie=False):
         qn.transpose(0, 2, 1, 3), keys, values, scale=SCALE, mask=mask, sinks=sinks)
     o = o.transpose(0, 2, 1, 3)
     ref = mx.fast.inkling_gated_mul(o, gate.reshape(o.shape)).reshape(1, 1, -1)
-    mx.eval(got, ref)
+    mx.eval(got, got_k, got_v, got_ks, got_vs, ref, kn, vn, kns, vns)
     g, f = bits(got), bits(ref)
+    rows = [name for name, a, b in (("k", got_k, kn), ("v", got_v, vn), ("k_state", got_ks, kns),
+                                     ("v_state", got_vs, vns)) if not np.array_equal(bits(a), bits(b))]
     return {"S": S, "window": window, "R": R, "boundary": boundary, "q_tie": q_tie,
-            "equal": bool(np.array_equal(g, f)), "differ": int((g != f).sum()),
+            "equal": bool(np.array_equal(g, f)), "differ": int((g != f).sum()), "rows_differ": rows,
             "finite": int(np.isfinite(np.array(got.astype(mx.float32))).sum()),
             "qn_16_1": int(bits(qn).reshape(Hq, D)[16, 1])}
 
@@ -203,6 +205,7 @@ def test_conv_sdpa_decode_matches_the_unfused_step_bit_for_bit():
         if case["q_tie"]:
             assert case["qn_16_1"] == 0xBEB6, f"the head norm no longer rounds the q tie row to 0xbeb6: {case}"
         assert case["equal"], f"inkling_conv_sdpa_decode differs from the unfused step: {case}"
+        assert not case["rows_differ"], f"the cache rows or conv states differ from the head norm's: {case}"
         assert case["finite"] == 24 * 128, f"non-finite output: {case}"
 
 

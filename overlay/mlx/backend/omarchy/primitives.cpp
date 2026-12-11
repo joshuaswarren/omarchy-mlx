@@ -37688,8 +37688,12 @@ void InklingConvSdpaDecode::eval_gpu(
   const std::string tag = name();
   auto s = stream();
   auto& encoder = omarchy::get_command_encoder(s);
+  // Outputs: the gated attention, the k and v cache rows and the new k and v
+  // conv states. The kernel writes each from offset 0.
+  for (array& o : outputs) {
+    o.set_data(allocate_omarchy(o.nbytes()));
+  }
   array& out = outputs.at(0);
-  out.set_data(allocate_omarchy(out.nbytes()));
   // Operands the kernel cannot index in place are copied first: dense rows
   // for q, k, v, r, the scales, proj and gate; dense 4-aligned rows for the
   // conv states and weights; the single-ms SDPA alignment for the cache views.
@@ -37792,10 +37796,11 @@ void InklingConvSdpaDecode::eval_gpu(
           hw.max_compute_work_group_invocations >= 128u &&
           hw.max_compute_work_group_size[0] >= 128u &&
           hw.max_compute_shared_memory_size >= 4096u);
-  std::array<omarchy::ComputeBinding, 16> bindings{
+  std::array<omarchy::ComputeBinding, 20> bindings{
       binding(q), binding(pk), binding(pv), binding(out), binding(qs), binding(sinks),
       binding(gate), binding(kr), binding(vr), binding(r), binding(rs), binding(kst),
-      binding(vst), binding(kw), binding(vw), binding(proj)};
+      binding(vst), binding(kw), binding(vw), binding(proj), binding(outputs.at(1)),
+      binding(outputs.at(2)), binding(outputs.at(3)), binding(outputs.at(4))};
   encoder.dispatch_compute(
       omarchy::ComputeKernel::SdpaDecodeSingleMsSelfNormBF16Hd128,
       bindings,
