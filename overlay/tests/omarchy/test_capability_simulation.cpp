@@ -2996,7 +2996,11 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!sdpa_outgate_head_dim_ok(rx9070, 128));
   CHECK(!sdpa_outgate_head_dim_ok(rx9070, -1));
   CHECK(sdpa_outgate_head_dim_ok(rx9070_no_drv, 128));
-  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 7168u);
+  // kSdpaNativeRopeHd256MaxKeys is the kernel's own dispatch bound
+  // (matrix_k = k_len, primitives.cpp); the cap never exceeds it.
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) ==
+        kSdpaNativeRopeHd256MaxKeys);
+  CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) <= 7168u);
 
   // The 7168-key HD=256+outgate cap follows the kernel selection:
   // opting the native rope arm out restores the online-softmax
@@ -3006,7 +3010,8 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "0", 1);
     CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
     setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "1", 1);
-    CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 7168u);
+    CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) ==
+          kSdpaNativeRopeHd256MaxKeys);
   }
   CHECK(sdpa_online_rope_max_keys(rx9070, 256, false) == 0u);
   CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 1792u);

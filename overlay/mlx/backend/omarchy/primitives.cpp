@@ -31425,7 +31425,7 @@ void ScaledDotProductAttention::eval_gpu(
                 omarchy::sdpa_g14c_hd256_fast_default_part(
                     encoder.device().capabilities().device_name);
             const bool sdpa_native_rope = is_hd256 &&
-                rp.matrix_k <= 7168u &&
+                rp.matrix_k <= omarchy::kSdpaNativeRopeHd256MaxKeys &&
                 omarchy::sdpa_native_rope_hd256_part(
                     encoder.device().capabilities().device_name);
             const auto og_kernel = is_hd256

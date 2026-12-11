@@ -1794,6 +1794,11 @@ inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
 // variant over the online-softmax one. Default on strictly where the
 // bit-exact fused triple is measured; MLX_OMARCHY_SDPA_NATIVE_ROPE=0/1
 // overrides. Pure.
+// Shared-array bound of SdpaDecodeNativeRopeOutgateBF16Hd256
+// (kStreamKeys in sdpa_decode_native_rope.comp): the dispatch admits
+// matrix_k = k_len up to this, so the fold cap must never exceed it.
+inline constexpr uint32_t kSdpaNativeRopeHd256MaxKeys = 7168u;
+
 inline bool sdpa_native_rope_hd256_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_NATIVE_ROPE")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
@@ -2834,7 +2839,9 @@ inline uint32_t sdpa_online_rope_max_keys(
       // out (MLX_OMARCHY_SDPA_NATIVE_ROPE=0) the fold would fall back
       // to the non-bit-exact online-softmax arm, so it keeps the prior
       // 319-key bound.
-      return sdpa_native_rope_hd256_part(device_name) ? 7168u : 319u;
+      return sdpa_native_rope_hd256_part(device_name)
+          ? kSdpaNativeRopeHd256MaxKeys
+          : 319u;
     if (head_dim == 128 && !has_outgate) return 1792u;
     return 0u;
   }
