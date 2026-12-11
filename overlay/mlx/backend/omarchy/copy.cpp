@@ -762,6 +762,26 @@ void copy_gpu_inplace(
     for (size_t axis = 0; axis < rank; ++axis) {
       total *= static_cast<size_t>(collapsed_shape[axis]);
     }
+    // A strided copy that collapses to one dense run is a raw byte move:
+    // vkCmdCopyBuffer beats a compute dispatch for it. Same bytes land,
+    // so the transfer path is bit-exact with the shader it replaces.
+    // MLX_OMARCHY_COPY_VKCMD=0 restores the compute path.
+    const bool copy_vkcmd =
+        !omarchy::env_set("MLX_OMARCHY_COPY_VKCMD") ||
+        omarchy::env_flag("MLX_OMARCHY_COPY_VKCMD");
+    if (copy_vkcmd && in.dtype() == out.dtype() && rank == 1 &&
+        collapsed_strides[0][0] == 1 && collapsed_strides[1][0] == 1 &&
+        total > 0 && buffer_handle(in) != buffer_handle(out)) {
+      encoder.add_temporary(in);
+      encoder.add_temporary(out);
+      encoder.copy_buffer(
+          buffer_handle(in),
+          buffer_handle(out),
+          static_cast<VkDeviceSize>(total) * in.itemsize(),
+          byte_offset(in, i_offset),
+          byte_offset(out, o_offset));
+      return;
+    }
     uint32_t count = checked_u32(total, "strided copy", out);
     omarchy::ComputeParams params;
     params.count = count;
