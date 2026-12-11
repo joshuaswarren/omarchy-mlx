@@ -892,6 +892,12 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M2 (G14G B0)") == 8000);
   CHECK(omarchy::calibrated_batch_work("Apple A18 Pro (G17P B1)") == 5000);
 
+  // The G17S row (M5 Pro) equals the fallback: batch-work, prefill-budget,
+  // defer-commit, and synthetic gather-MoE sweeps all measured flat on the
+  // real board, so the smallest submissions stay (the G17C values do not
+  // transfer — receipts/2026-12-11-w80-g17s-batch-work-5000.md).
+  CHECK(omarchy::calibrated_batch_work("Apple M5 Pro (G17S B1)") == 5000);
+
   // The M2 base row does not shadow the M2 Max row, nor the reverse.
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C B1)") == 200000);
 
