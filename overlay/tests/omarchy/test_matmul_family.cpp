@@ -7554,7 +7554,7 @@ std::vector<float> alpha1_pattern(size_t count, uint32_t seed) {
 
 }  // namespace
 
-TEST_CASE("gather_qmm fp subgroup decode defaults off on G18G") {
+TEST_CASE("gather_qmm fp subgroup decode gates G18G on the fixed driver") {
   // omarchy-mlx#655: gather_qmm_sub.comp -DFP_MODE reads the e8m0 scale
   // byte wrong on G18G (outputs ~2^-125 low); the scalar kernel is right.
   // The fp route admits verified builds by sha (git-3f330c9770 and
@@ -7587,7 +7587,8 @@ TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driv
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "6f9c4c547a"));
-  // git-3f330c9770 verified the same way (ABBA ids-match, tg 1.40 -> 15.72).
+  // git-3f330c9770 admitted on the doctest battery (1790 assertions,
+  // sub == scalar == host ref); the ABBA ran on 6f9c4c547a.
   CHECK(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "3f330c9770"));
   CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", ""));
   CHECK_FALSE(omarchy::gather_qmm_sub_default_part("Apple M6 (G18G B1)", "439dc032d7"));
