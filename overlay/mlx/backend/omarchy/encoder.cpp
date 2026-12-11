@@ -3,9 +3,11 @@
 
 #include "mlx/backend/omarchy/encoder.h"
 #include <algorithm>
+#include <vector>
 #include <limits>
 #include <map>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -938,6 +940,28 @@ void CommandEncoder::dispatch_compute(
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
   if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0) {
+    return;
+  }
+  // MLX_OMARCHY_DIAG_SKIP_KERNELS=<id>[,<id>...] (census diagnostic): drops
+  // the dispatches of those kernels, so a decode A/B prices their removal.
+  // The results are wrong; only the timing is meaningful.
+  static const std::vector<uint32_t> diag_skip = [] {
+    std::vector<uint32_t> ids;
+    const char* s = std::getenv("MLX_OMARCHY_DIAG_SKIP_KERNELS");
+    for (const char* p = s; p != nullptr && *p != '\0';) {
+      char* end = nullptr;
+      const unsigned long v = std::strtoul(p, &end, 10);
+      if (end == p) {
+        break;
+      }
+      ids.push_back(static_cast<uint32_t>(v));
+      p = *end == ',' ? end + 1 : end;
+    }
+    return ids;
+  }();
+  if (!diag_skip.empty() &&
+      std::find(diag_skip.begin(), diag_skip.end(),
+                static_cast<uint32_t>(kernel)) != diag_skip.end()) {
     return;
   }
   auto& compute = device_.compute();
