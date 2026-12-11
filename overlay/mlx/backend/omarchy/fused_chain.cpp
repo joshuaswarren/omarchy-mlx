@@ -792,6 +792,18 @@ struct NormNormPair {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// A planned AsType(bf16 -> f32) -> RMSNorm fold: a private single-use
+// cast widening a bf16 tensor feeds an f32 fast::RMSNorm. One
+// FastRmsNormBF16InF32Vec4 dispatch binds the bf16 source and widens
+// in-register, bit-identical to the cast + f32 norm pair it replaces;
+// the cast never materializes. Pending until the dispatch fires at
+// the first member's eval; failed un-plans and both nodes take their
+// ordinary paths.
+struct CastNormPair {
+  std::array<array, 2> nodes;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 // A planned MessageGate channel batch: the three pre/post pairs of one
 // gate triple, pending until the first pre's eval fires both x3
 // dispatches, then done; failed un-plans and every node takes the
@@ -1425,6 +1437,8 @@ struct EagerFusionState {
   std::vector<AddNormPair> add_norm_pairs;
   TapeIndex<size_t> norm_norm_roles;
   std::vector<NormNormPair> norm_norm_pairs;
+  TapeIndex<size_t> cast_norm_roles;
+  std::vector<CastNormPair> cast_norm_pairs;
   TapeIndex<size_t> rope_norm_skip_roles;
   TapeIndex<size_t> rope_norm_roles;
   std::vector<RopeNormFold> rope_norms;
@@ -1533,6 +1547,7 @@ struct EagerFusionState {
       rope_pair_roles.track_ = &role_members;
       add_norm_roles.track_ = &role_members;
       norm_norm_roles.track_ = &role_members;
+      cast_norm_roles.track_ = &role_members;
       rope_norm_skip_roles.track_ = &role_members;
       rope_norm_roles.track_ = &role_members;
       prologue_skip_roles.track_ = &role_members;
@@ -1613,6 +1628,7 @@ struct EagerFusionState {
     gdn_conv_skip_roles.prepare(tape_size);
     gdn_conv_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
+    cast_norm_roles.prepare(tape_size);
   }
 
   // Called when the scope ends and the state returns to the pool: drops
@@ -1627,6 +1643,7 @@ struct EagerFusionState {
     rope_pairs.clear();
     add_norm_pairs.clear();
     norm_norm_pairs.clear();
+    cast_norm_pairs.clear();
     rope_norms.clear();
     prologue_folds.clear();
     gdn_ba_folds.clear();
@@ -2883,6 +2900,11 @@ struct NormNormPairTmpl {
   uint32_t second_idx{0};
 };
 
+struct CastNormPairTmpl {
+  uint32_t cast_idx{0};
+  uint32_t norm_idx{0};
+};
+
 struct RopeNormTmpl {
   uint32_t norm_idx{0};
   uint32_t rope_idx{0};
@@ -3097,6 +3119,7 @@ struct FoldPlanTemplate {
   std::vector<RopePairTmpl> rope_pairs;
   std::vector<AddNormPairTmpl> add_norm_pairs;
   std::vector<NormNormPairTmpl> norm_norm_pairs;
+  std::vector<CastNormPairTmpl> cast_norm_pairs;
   std::vector<RopeNormTmpl> rope_norms;
   std::vector<PrologueFoldTmpl> prologue_folds;
   std::vector<GdnInProjBaTmpl> gdn_ba_folds;
@@ -3557,6 +3580,17 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.norm_norm_pairs.push_back(NormNormPairTmpl{*a_idx, *b_idx});
+  }
+
+  // 7c. AsType(bf16 -> f32) -> RMSNorm pairs.
+  tmpl.cast_norm_pairs.reserve(state.cast_norm_pairs.size());
+  for (const auto& p : state.cast_norm_pairs) {
+    auto c_idx = find_tape_pos(p.nodes[0].id(), id_map);
+    auto n_idx = find_tape_pos(p.nodes[1].id(), id_map);
+    if (!c_idx || !n_idx) {
+      return std::nullopt;
+    }
+    tmpl.cast_norm_pairs.push_back(CastNormPairTmpl{*c_idx, *n_idx});
   }
 
   // 8. RMSNorm -> RoPE folds.
@@ -4627,6 +4661,22 @@ bool instantiate_fold_plan(
     state.norm_norm_roles.put_if_absent(first.id(), pi);
     state.norm_norm_roles.put_if_absent(second.id(), pi);
     state.norm_norm_pairs.push_back(NormNormPair{{first, second}});
+  }
+
+  // 7c replay. AsType(bf16 -> f32) -> RMSNorm pairs: the fold's
+  // single-consumer claim is re-checked at fire time too, but replay
+  // refuses the whole template when a cast grew a second reader.
+  state.cast_norm_pairs.reserve(tmpl.cast_norm_pairs.size());
+  for (size_t pi = 0; pi < tmpl.cast_norm_pairs.size(); ++pi) {
+    const auto& pt = tmpl.cast_norm_pairs[pi];
+    const array& cast = tape[pt.cast_idx];
+    const array& norm = tape[pt.norm_idx];
+    if (!rope_norm_fold_node_private(cast, 1)) {
+      return false;
+    }
+    state.cast_norm_roles.put_if_absent(cast.id(), pi);
+    state.cast_norm_roles.put_if_absent(norm.id(), pi);
+    state.cast_norm_pairs.push_back(CastNormPair{{cast, norm}});
   }
 
   // 8. RMSNorm -> RoPE folds (revalidate view contiguity/offset).
@@ -9047,6 +9097,53 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       state->add_norm_roles.put_if_absent(norm->id(), index);
       state->add_norm_pairs.push_back(AddNormPair{{node, *norm}});
       claimed.put_if_absent(norm->id(), 1);
+    }
+  }
+
+  // AsType(bf16 -> f32) -> RMSNorm fold: an unclaimed f32
+  // fast::RMSNorm whose input is a private single-use AsType widening
+  // bf16 to f32 folds into ONE FastRmsNormBF16InF32Vec4 dispatch; the
+  // kernel binds the cast's bf16 source and widens in-register
+  // (x << 16, the exact bits the standalone Cast kernel emits), so the
+  // cast's dispatch and the f32 intermediate's round trip disappear
+  // bit-identically. The claim marks the cast single-consumer, so it
+  // never materializes. Layout, weight readiness, and the device gate
+  // all check at fire time; a refusal un-plans the pair and both nodes
+  // take their ordinary paths. MLX_OMARCHY_CAST_NORM_BF16IN=0 refuses
+  // the fold at dispatch; =2 force-admits.
+  {
+    for (const auto& node : tape) {
+      if (!is_op(&node, typeid(fast::RMSNorm)) ||
+          node.dtype() != float32 || node.ndim() == 0 ||
+          node.shape(-1) < 256 || (node.shape(-1) & 15) != 0 ||
+          node.size() % node.shape(-1) != 0 ||
+          node.inputs().size() != 2 || claimed.count(node.id())) {
+        continue;
+      }
+      const array& in = node.inputs()[0];
+      if (!is_op(&in, typeid(AsType)) || in.inputs().size() != 1 ||
+          in.dtype() != float32 || in.shape() != node.shape() ||
+          in.inputs()[0].dtype() != bfloat16 ||
+          in.inputs()[0].shape() != in.shape() ||
+          in.primitive().stream() != node.primitive().stream() ||
+          claimed.count(in.id())) {
+        continue;
+      }
+      auto* u = uses.find(in.id());
+      if (u == nullptr || *u != 1 || !rope_norm_fold_node_private(in, 1)) {
+        continue;
+      }
+      const array& w = node.inputs()[1];
+      if (w.dtype() != float32 ||
+          (w.size() != 1 && w.size() != node.shape(-1))) {
+        continue;
+      }
+      const size_t index = state->cast_norm_pairs.size();
+      state->cast_norm_roles.put_if_absent(in.id(), index);
+      state->cast_norm_roles.put_if_absent(node.id(), index);
+      state->cast_norm_pairs.push_back(CastNormPair{{in, node}});
+      claimed.put_if_absent(in.id(), 1);
+      claimed.put_if_absent(node.id(), 1);
     }
   }
 
@@ -13937,7 +14034,8 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.rope_redirect_roles, id) ||
         in_idx(es.reshape_redirect_roles, id) ||
         in_idx(es.rope_pair_roles, id) || in_idx(es.add_norm_roles, id) ||
-        in_idx(es.norm_norm_roles, id) || in_idx(es.rope_norm_roles, id) ||
+        in_idx(es.norm_norm_roles, id) || in_idx(es.cast_norm_roles, id) ||
+        in_idx(es.rope_norm_roles, id) ||
         in_idx(es.prologue_fold_roles, id) || in_idx(es.gdn_ba_roles, id) ||
         in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
         in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
@@ -15248,6 +15346,26 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       std::fprintf(stderr, "[nn-pair] dispatch fired=%d\n", fired ? 1 : 0);
     }
     return pair.state == NormNormPair::State::done;
+  }
+  if (auto cast_norm = eager_state->cast_norm_roles.find(node.id());
+      cast_norm != nullptr) {
+    auto& pair = eager_state->cast_norm_pairs[*cast_norm];
+    if (pair.state == CastNormPair::State::done) {
+      return true;
+    }
+    if (pair.state == CastNormPair::State::failed) {
+      return false;
+    }
+    if (pair.nodes[0].status() == array::Status::evaluated &&
+        pair.nodes[1].status() == array::Status::evaluated) {
+      // A settle pass already evaluated both members; one dispatch
+      // covered both, re-firing would only rewrite the norm.
+      pair.state = CastNormPair::State::done;
+      return true;
+    }
+    bool fired = dispatch_cast_norm_pair(pair.nodes, stream);
+    pair.state = fired ? CastNormPair::State::done : CastNormPair::State::failed;
+    return pair.state == CastNormPair::State::done;
   }
   if (auto rope_pair = eager_state->rope_pair_roles.find(node.id());
       rope_pair != nullptr) {

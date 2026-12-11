@@ -10,6 +10,10 @@
 // - Default (256-thread WG = 8 subgroups = 1 row/WG): coalesced vec4 loads
 //   and stores, 2-barrier subgroupAdd reduction (vs 10 barriers in scalar
 //   fast_norm.comp), and single-pass register caching up to row_length == 8192.
+// - BF16_IN=1 reads the input row as packed bf16 (uvec2 per vec4 slot) and
+//   widens in-register (x << 16 = the exact bf16->f32 cast the standalone
+//   AsType kernel emits). Arithmetic and f32 outputs are identical, so the
+//   AsType -> RMSNorm pair folds into this one dispatch bit-exactly.
 
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
@@ -21,9 +25,15 @@ layout(local_size_x = 128) in;
 layout(local_size_x = 256) in;
 #endif
 
+#ifdef BF16_IN
+layout(set = 0, binding = 0, std430) readonly buffer InputV {
+  uvec2 values[];
+} input_vec;
+#else
 layout(set = 0, binding = 0, std430) readonly buffer InputV {
   vec4 values[];
 } input_vec;
+#endif
 layout(set = 0, binding = 1, std430) readonly buffer WeightV {
   vec4 values[];
 } weight_vec;
@@ -58,6 +68,19 @@ layout(push_constant) uniform Params {
 shared float s_partial[8];
 #endif
 
+vec4 load_x(uint idx) {
+#ifdef BF16_IN
+  uvec2 p = input_vec.values[idx];
+  return vec4(
+      uintBitsToFloat(p.x << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat(p.y << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+#else
+  return input_vec.values[idx];
+#endif
+}
+
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint lane = tid & 31u;
@@ -76,7 +99,7 @@ void main() {
   for (uint row = gl_WorkGroupID.x * 4u + sg; row < total_rows; row += row_stride) {
     uint in_idx = (params.lhs_offset >> 2u) + row * 32u + lane;
     uint out_idx = (params.output_offset >> 2u) + row * 32u + lane;
-    vec4 v = input_vec.values[in_idx];
+    vec4 v = load_x(in_idx);
     precise float sq = (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
     float total = subgroupAdd(sq);
     float inv_rms = inversesqrt(total / 128.0 + eps);
@@ -97,7 +120,7 @@ void main() {
       for (uint it = 0u; it < n_iters; ++it) {
         uint idx = tid + (it << 8u);
         if (idx < vecs_per_row) {
-          vec4 v = input_vec.values[in_base + idx];
+          vec4 v = load_x(in_base + idx);
           rx[it] = v;
           local_sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
         }
@@ -125,7 +148,7 @@ void main() {
       }
     } else {
       for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
-        vec4 v = input_vec.values[in_base + idx];
+        vec4 v = load_x(in_base + idx);
         local_sq += (v.x * v.x + v.y * v.y) + (v.z * v.z + v.w * v.w);
       }
       float sub_sum = subgroupAdd(local_sq);
@@ -143,7 +166,7 @@ void main() {
       barrier();
       float inv_rms = inversesqrt(s_partial[0] / float(row_length) + eps);
       for (uint idx = tid; idx < vecs_per_row; idx += 256u) {
-        vec4 v = input_vec.values[in_base + idx];
+        vec4 v = load_x(in_base + idx);
         vec4 w = scalar_w ? vec4(w_scalar) : weight_vec.values[w_vec_base + idx];
         output_vec.values[out_base + idx] = (v * inv_rms) * w;
       }
