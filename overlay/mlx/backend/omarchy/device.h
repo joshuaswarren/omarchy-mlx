@@ -1466,19 +1466,24 @@ inline bool qmm_swiglu_r2s32_default_part(
 }
 
 // 1024-thread (64 cols/WG) upfront fast-tile-only Multi GEMV probe
-// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast): same SLOTS_PER_GROUP=32
-// wave64-exact tile that shipped for SwiGLU and ResNormVec4 on RADV GFX1201,
-// applied to the 3-member fused QKV/decode Multi pick. 0-ULP same-FMA-order
-// as the R2S16W2 build. Shipped default on RADV GFX1201: paired kernel
-// trace −8.6% vs R2S16W2 (39.6 vs 43.3 ms/round), dispatch legs 9468 vs
-// 9892 us, e2e +0.4% at identical digest (receipt
-// 2026-12-10-w7y-multi-r2s32-radv-gfx1201.md). MLX_OMARCHY_MULTI_R2S32=0/1
-// overrides. Pure.
+// (QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast): the SLOTS_PER_GROUP=32
+// wave64-exact tile applied to the fused decode Multi pick.
+// FALSIFIED 2026-12-11: on the Qwen3.8-2B-4bit hybrid-GDN decode groups
+// (members n=[6144,16,16,2048], k=2048) the kernel writes deterministic
+// garbage - layer-0 activations explode to ~3e5 then NaN and greedy
+// decode degenerates to token-0 after two steps. Forcing the same
+// kernel on Honeykrisp reproduces the identical wrong ids, so the
+// defect is in the S32 build itself, not the RADV driver. The
+// R2S16W2UpfrontFast fallback verifies clean on the same groups.
+// Reachable via MLX_OMARCHY_MULTI_R2S32=1 while the shader is under
+// bisect; the 2026-12-10-w7y receipt validated a group shape that does
+// not reproduce the defect. Pure.
 inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return false;
 }
 
 // G13C-gated 512-thread (32 cols/WG) large-vocab lm_head Q4 word decode kernel
