@@ -2874,6 +2874,13 @@ enum class ComputeKernel : uint16_t {
   // family, argpartition on -probs -> descending inds via flags bit 2).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   MoeRegTopkRenormF16,
+  // Coalesced uvec2/uvec4 inline-decode Q4 group-64 bf16 batch-5/6/7 GEMV
+  // (same kernel family as QmmVecQ4Batch8W2InlineS8BF16, 0-ULP bit-identical
+  // to the QmmVecQ4WordSubgroupBatch{5,6,7}R2S8BF16 routes). Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4Batch5W2InlineS8BF16,
+  QmmVecQ4Batch6W2InlineS8BF16,
+  QmmVecQ4Batch7W2InlineS8BF16,
   Count,
 };
 

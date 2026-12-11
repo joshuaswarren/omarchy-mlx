@@ -7655,7 +7655,7 @@ static bool qmv_q4_b8_w2_inline_ok(
     uint32_t lhs_offset,
     uint32_t rhs_offset,
     uint32_t in_stride0) {
-  if (rows != 8u || f32 || !fast_2w ||
+  if (rows < 5u || rows > 8u || f32 || !fast_2w ||
       (lhs_offset & 7u) != 0u || (rhs_offset & 1u) != 0u ||
       (in_stride0 & 7u) != 0u) {
     return false;
@@ -7680,7 +7680,7 @@ static bool qmv_q4_b8_w2_inline_ok(
       encoder.device(),
       caps,
       true,
-      "QmmVecQ4Batch8W2InlineS8BF16",
+      "QmmVecQ4Batch{5..8}W2InlineS8BF16",
       "16bit_storage+shaderInt16+subgroup_arithmetic+subgroup32_wg>=256+max_wg>=256",
       hw.storage_buffer_16bit_access && hw.shader_int16 &&
           (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
@@ -7716,8 +7716,17 @@ static omarchy::ComputeKernel select_qmv_batch8_wide_kernel(
       decode_path_override("MLX_OMARCHY_QMV_B8_XSTAGE") > 0) {
     return omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8XsBF16;
   }
-  if (!f32 && fast_2w && rows == 8u && b8_w2_inline_ok) {
-    return omarchy::ComputeKernel::QmmVecQ4Batch8W2InlineS8BF16;
+  if (!f32 && fast_2w && b8_w2_inline_ok) {
+    switch (rows) {
+      case 5u:
+        return omarchy::ComputeKernel::QmmVecQ4Batch5W2InlineS8BF16;
+      case 6u:
+        return omarchy::ComputeKernel::QmmVecQ4Batch6W2InlineS8BF16;
+      case 7u:
+        return omarchy::ComputeKernel::QmmVecQ4Batch7W2InlineS8BF16;
+      default:
+        return omarchy::ComputeKernel::QmmVecQ4Batch8W2InlineS8BF16;
+    }
   }
   if (f32) {
     switch (rows) {
