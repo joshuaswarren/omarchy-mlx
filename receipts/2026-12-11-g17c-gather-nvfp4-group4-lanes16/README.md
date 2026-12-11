@@ -72,7 +72,10 @@ env-forced lanes modes still reach both sites for A/B work.
 
 ## Verdict
 
-Pin flipped to `16`: a small but real, bit-exact, same-wheel win on the
-only workload class that reaches the site (MTP verify batches), worth
-the default change. `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES=0/8/16/32`
+Pin flipped to `16`: +0.7 to +0.9% MTP decode within run spread on 8
+interleaved legs, ids bit-exact — a modest measured win on the only
+workload this bench reaches (MTP verify batches). Other traffic that
+also presents index_count 16-128 — short-prompt prefill batches and
+models with different top-k — was not measured; those keep whatever
+behaviour the flip implies for them. `MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES=0/8/16/32`
 overrides for future A/B.

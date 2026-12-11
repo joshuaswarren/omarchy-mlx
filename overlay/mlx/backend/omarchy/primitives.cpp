@@ -6442,8 +6442,9 @@ void dispatch_gather_qmm(
     // 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
     // flat-to-negative) — supersedes the
     // 2026-12-08 sweep, which predated the moe_decode_budget=60000
-    // calibration and used different shapes. The Group4 site stays on
-    // W2Group4 below: G17C index_count>=16 shapes were not re-measured.
+    // calibration and used different shapes. The G17C Group4 site below
+    // defaults to lanes-16 (separate pin): its index_count 16-128
+    // draft-verify shapes measured +0.9% MTP decode, ids bit-exact.
     // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel, =0/32
     // keeps the W2 kernels, on any part.
     int fp4_lanes_mode = (fp_caps.device_name.find("G13C") !=

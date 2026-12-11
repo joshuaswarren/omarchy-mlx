@@ -8,9 +8,9 @@ plus two AB-ordered pairs; lanes-8 flat, W2R2 flat-to-negative). That supersedes
 predated the moe_decode_budget=60000 calibration and used different
 shapes. The M1 Max (G13C) and G13D keep lanes-8. The G17C Group4 site
 (index_count>=16 gather shapes: prefill and MTP draft-verify batches)
-defaults to lanes-16 too: the 2026-12-11 MTP decode A/B measured
-Group4L16 at 77-82 tok/s vs W2Group4's 68-69.5 (+13-18%), MTP ids
-bit-exact. The fused-SwiGLU and combine gather sites keep G17C on the
+defaults to lanes-16 too: the 2026-12-11 same-wheel MTP decode A/B
+(8 interleaved legs) measured Group4L16 at 71.58 vs W2Group4's 70.97
+tok/s mean (+0.9%, within run spread), MTP ids bit-exact. The fused-SwiGLU and combine gather sites keep G17C on the
 W2 path: those sites were not re-measured on the part.
 
 This pins that at every NVFP4 dispatch site: the direct site must name
