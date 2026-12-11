@@ -7562,6 +7562,7 @@ TEST_CASE("gather_qmm fp subgroup decode gates G18G on the fixed driver") {
   // sub route engaged, subgroup kernel == scalar kernel on the M6).
   EnvGuard guard("MLX_OMARCHY_GATHER_QMM_SUB");
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SUB_FP");
   CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "3f330c9770"));
   CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "6f9c4c547a"));
   CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", ""));
@@ -7575,6 +7576,18 @@ TEST_CASE("gather_qmm fp subgroup decode gates G18G on the fixed driver") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
   CHECK(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", "3f330c9770"));
   CHECK_FALSE(omarchy::gather_qmm_sub_fp_default_part("Apple M6 (G18G B1)", ""));
+  // The swiglu and combine epilogue dispatch sites share the env switches
+  // but stay fail-closed on G18G for every build until they are measured.
+  CHECK_FALSE(omarchy::gather_qmm_sub_fp_epilogue_default_part(
+      "Apple M6 (G18G B1)", "3f330c9770"));
+  CHECK_FALSE(omarchy::gather_qmm_sub_fp_epilogue_default_part(
+      "Apple M6 (G18G B1)", "6f9c4c547a"));
+  CHECK(omarchy::gather_qmm_sub_fp_epilogue_default_part(
+      "Apple M4 (G16G B1)", ""));
+  setenv("MLX_OMARCHY_GATHER_QMM_SUB_FP", "1", 1);
+  CHECK(omarchy::gather_qmm_sub_fp_epilogue_default_part(
+      "Apple M6 (G18G B1)", "3f330c9770"));
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SUB_FP");
 }
 
 TEST_CASE("gather_qmm affine and q3 subgroup decodes gate G18G on the fixed driver") {
