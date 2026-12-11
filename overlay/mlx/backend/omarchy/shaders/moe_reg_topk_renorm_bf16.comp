@@ -3,9 +3,12 @@
 //
 // Register-resident variant of moe_softmax_topk_renorm_bf16.comp: fused
 // MoE softmax + top-K selection + optional top-K renormalization in ONE
-// 32-lane workgroup per token row — no shared memory, no barriers, K
-// rounds of subgroup ops only (port of the register-resident router
-// pattern, uzu moe_common.h route_token_reg).
+// 32-lane workgroup per token row — on hardware where the workgroup is
+// one subgroup (gl_NumSubgroups == 1) it is all subgroup ops, no
+// barriers; llvmpipe runs the workgroup as two 16-lane subgroups, so
+// each cross-lane op falls back to a shared-memory replay in the same
+// operand order (port of the register-resident router pattern, uzu
+// moe_common.h route_token_reg).
 //
 // Lane L owns elements {L, L+32, L+64, ..., L+224} (stride-32, eight
 // registers), so the exact 256-thread halving tree of the reference
@@ -13,14 +16,20 @@
 // slot 4, and so on. All reductions, roundings, and selection orders
 // match bit-for-bit — the kernel is 0-ULP identical to
 // MoeSoftmaxTopkRenormBF16 on every input, including NaN ordinals and
-// probability ties.
+// probability ties. The -DUSE_FP16 build (moe_reg_topk_renorm_f16) swaps
+// the bf16 load/rounding for f16 and is 0-ULP identical to the unfused
+// f16 Softmax+ArgPartition+GatherAxis chain the same way.
 //
-//   Mode 0 (flags & 2 == 0, bf16):
-//     logits: (N, E) bf16, row-contiguous, 1 <= E <= 256, 1 <= K <= 16, K < E
+//   Mode 0 (flags & 2 == 0, bf16/f16 probs top-K):
+//     logits: (N, E) bf16 (or f16 with -DUSE_FP16), row-contiguous,
+//             1 <= E <= 256, 1 <= K <= 16, K < E
 //     inds:   (N, K) uint32, row-contiguous
-//     scores: (N, K) bf16, row-contiguous
+//     scores: (N, K) same dtype as logits, row-contiguous
 //     gates  = softmax(logits, axis=-1, precise=True)
-//     inds   = argpartition(gates, kth=-K, axis=-1)[..., -K:]
+//     flags & 4 == 0: inds = argpartition(gates, kth=E-K, axis=-1)[..., -K:]
+//     flags & 4 != 0: inds = argpartition(-gates, kth=K-1, axis=-1)[..., :K]
+//                     (descending prob, ascending element index on ties —
+//                     the qwen2_moe router shape)
 //     scores = take_along_axis(gates, inds, axis=-1)
 //     if (flags & 1) scores = scores / sum(scores, axis=-1, keepdims=True)
 //
@@ -34,6 +43,8 @@
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+// USE_FP16 swaps io_load/io_round_bits for pack/unpackHalf2x16 (core);
+// no f16 arithmetic extension is needed.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
@@ -67,7 +78,8 @@ layout(push_constant) uniform Params {
   uint matrix_m;     // N
   uint matrix_n;     // E (1..256)
   uint matrix_k;     // K (1..16)
-  uint flags;        // bit 0: renorm top-K (bf16); bit 1: f32 top-K -> softmax
+  uint flags;        // bit 0: renorm top-K; bit 1: f32 top-K -> softmax;
+                     // bit 2: descending-inds (argpartition on -probs)
   float alpha;
   float beta;
   uint dims;
@@ -87,11 +99,20 @@ uint f32_to_ord(float v) {
   return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
 }
 
-float bf16_load(uint16_t raw) {
+#ifdef USE_FP16
+// f16 storage: pack/unpack give round-to-nearest-even f16, bit-ordered for
+// non-negative probabilities exactly like the bf16 lane.
+float io_load(uint16_t raw) {
+  return unpackHalf2x16(uint(raw)).x;
+}
+uint io_round_bits(float v) {
+  return packHalf2x16(vec2(v, 0.0)) & 0xffffu;
+}
+#else
+float io_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
 }
-
-uint bf16_round_bits(float v) {
+uint io_round_bits(float v) {
   uint bits = floatBitsToUint(v);
   if ((bits & 0x7fffffffu) > 0x7f800000u) {
     return (bits >> 16u) | 0x0040u;
@@ -99,13 +120,98 @@ uint bf16_round_bits(float v) {
   uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
   return (bits + rb) >> 16u;
 }
+#endif
+
+// Only touched when gl_NumSubgroups != 1 (llvmpipe's 16-lane subgroups
+// under LP_NATIVE_VECTOR_WIDTH=1024); single-subgroup workgroups take
+// the register path.
+shared float s_f32[32];
+shared uint s_u32[32];
+
+float wg_max_f32(float v, uint lane) {
+  if (gl_NumSubgroups == 1u) {
+    return subgroupMax(v);
+  }
+  s_f32[lane] = v;
+  barrier();
+  float r = s_f32[0];
+  [[unroll]] for (uint i = 1u; i < 32u; ++i) {
+    r = max(r, s_f32[i]);
+  }
+  barrier();
+  return r;
+}
+
+uint wg_max_u32(uint v, uint lane) {
+  if (gl_NumSubgroups == 1u) {
+    return subgroupMax(v);
+  }
+  s_u32[lane] = v;
+  barrier();
+  uint r = s_u32[0];
+  [[unroll]] for (uint i = 1u; i < 32u; ++i) {
+    r = max(r, s_u32[i]);
+  }
+  barrier();
+  return r;
+}
+
+uint wg_min_u32(uint v, uint lane) {
+  if (gl_NumSubgroups == 1u) {
+    return subgroupMin(v);
+  }
+  s_u32[lane] = v;
+  barrier();
+  uint r = s_u32[0];
+  [[unroll]] for (uint i = 1u; i < 32u; ++i) {
+    r = min(r, s_u32[i]);
+  }
+  barrier();
+  return r;
+}
+
+float wg_fetch_f32(float v, uint src, uint lane) {
+  if (gl_NumSubgroups == 1u) {
+    return subgroupShuffle(v, src);
+  }
+  s_f32[lane] = v;
+  barrier();
+  float r = s_f32[src];
+  barrier();
+  return r;
+}
+
+// Halving tree at strides 16..1 (subgroupShuffleDown order at lane 0),
+// broadcast to every lane like subgroupShuffle(., 0).
+float wg_sum_f32(float v, uint lane) {
+  if (gl_NumSubgroups == 1u) {
+    v = v + subgroupShuffleDown(v, 16u);
+    v = v + subgroupShuffleDown(v, 8u);
+    v = v + subgroupShuffleDown(v, 4u);
+    v = v + subgroupShuffleDown(v, 2u);
+    v = v + subgroupShuffleDown(v, 1u);
+    return subgroupShuffle(v, 0u);
+  }
+  s_f32[lane] = v;
+  barrier();
+  [[unroll]] for (uint d = 16u; d != 0u; d >>= 1u) {
+    precise float nv =
+        (lane + d < 32u) ? s_f32[lane] + s_f32[lane + d] : s_f32[lane];
+    barrier();
+    s_f32[lane] = nv;
+    barrier();
+  }
+  float r = s_f32[0];
+  barrier();
+  return r;
+}
 
 void main() {
   uint row = gl_WorkGroupID.x;
   if (row >= params.matrix_m) {
     return;
   }
-  uint lane = gl_SubgroupInvocationID;
+  uint lane = gl_LocalInvocationID.x;
   uint E = params.matrix_n;
   uint K = params.matrix_k;
 
@@ -147,25 +253,20 @@ void main() {
           }
         }
       }
-      uint best_ord = subgroupMax(lo);
+      uint best_ord = wg_max_u32(lo, lane);
       uint best_i =
-          subgroupMin((lo == best_ord) ? li : 0xffffffffu);
+          wg_min_u32((lo == best_ord) ? li : 0xffffffffu, lane);
       if (li == best_i) {
         taken[ls] = true;
       }
-      float wv = subgroupShuffle(
-          (li == best_i) ? x[ls] : 0.0, best_i & 31u);
+      float wv = wg_fetch_f32(
+          (li == best_i) ? x[ls] : 0.0, best_i & 31u, lane);
       top_idx[r] = best_i;
       top_val[r] = wv;
     }
     float vmax = top_val[0];
     float ex = (lane < K) ? exp(top_val[lane] - vmax) : 0.0;
-    precise float ssum = ex;
-    ssum = ssum + subgroupShuffleDown(ssum, 8u);
-    ssum = ssum + subgroupShuffleDown(ssum, 4u);
-    ssum = ssum + subgroupShuffleDown(ssum, 2u);
-    ssum = ssum + subgroupShuffleDown(ssum, 1u);
-    precise float normalizer = 1.0 / subgroupShuffle(ssum, 0u);
+    precise float normalizer = 1.0 / wg_sum_f32(ex, lane);
     if (lane < K) {
       float sc = ex * normalizer;
       inds_data.values[params.rhs_offset + row * K + lane] =
@@ -178,19 +279,19 @@ void main() {
     return;
   }
 
-  // Mode 0: exact fp32 softmax, bf16 probability rounding, then K rounds
-  // of key-packed subgroupMax selection.
+  // Mode 0: exact fp32 softmax, storage-dtype probability rounding, then
+  // K rounds of key-packed subgroupMax selection.
   [[unroll]] for (uint s = 0u; s < 8u; ++s) {
     uint i = lane + (s << 5u);
     x[s] = (i < E)
-        ? bf16_load(logit_data.values[params.lhs_offset + row * E + i])
+        ? io_load(logit_data.values[params.lhs_offset + row * E + i])
         : uintBitsToFloat(0xff800000u);
   }
   float m = x[0];
   [[unroll]] for (uint s = 1u; s < 8u; ++s) {
     m = max(m, x[s]);
   }
-  float row_max = subgroupMax(m);
+  float row_max = wg_max_f32(m, lane);
 
   precise float ex[8];
   [[unroll]] for (uint s = 0u; s < 8u; ++s) {
@@ -207,21 +308,21 @@ void main() {
   precise float b0 = a0 + a2;
   precise float b1 = a1 + a3;
   precise float col_sum = b0 + b1;
-  col_sum = col_sum + subgroupShuffleDown(col_sum, 16u);
-  col_sum = col_sum + subgroupShuffleDown(col_sum, 8u);
-  col_sum = col_sum + subgroupShuffleDown(col_sum, 4u);
-  col_sum = col_sum + subgroupShuffleDown(col_sum, 2u);
-  col_sum = col_sum + subgroupShuffleDown(col_sum, 1u);
-  precise float normalizer = 1.0 / subgroupShuffle(col_sum, 0u);
+  precise float normalizer = 1.0 / wg_sum_f32(col_sum, lane);
 
-  // Pack ((p_bits << 16) | (i + 1)) so larger probability wins and equal
-  // probabilities pick the larger element index first; the winner of
-  // round r lands at slot K-1-r -> ascending (prob, idx) matching ArgSort.
+  // Pack ((p_bits << 16) | tie_key) so larger probability wins; the tie
+  // key and the destination slot follow the emitting pattern: the
+  // ascending-partition form (flags & 4 == 0) prefers the larger index on
+  // ties and lands the winner of round r at slot K-1-r, while the
+  // negated-partition form (flags & 4 != 0) prefers the smaller index and
+  // lands at slot r — both matching ArgSort's stable ordering.
+  const bool desc_inds = (params.flags & 4u) != 0u;
   [[unroll]] for (uint s = 0u; s < 8u; ++s) {
     uint i = lane + (s << 5u);
     if (i < E) {
-      uint p_bits = bf16_round_bits(ex[s] * normalizer);
-      key[s] = (p_bits << 16u) | (i + 1u);
+      uint p_bits = io_round_bits(ex[s] * normalizer);
+      key[s] =
+          (p_bits << 16u) | (desc_inds ? (0xffffu - i) : (i + 1u));
       taken[s] = false;
     } else {
       key[s] = 0u;
@@ -237,13 +338,14 @@ void main() {
         ls = s;
       }
     }
-    uint best = subgroupMax(lo);
+    uint best = wg_max_u32(lo, lane);
     if (lo == best) {
       taken[ls] = true;
     }
-    uint dst = K - 1u - r;
-    top_idx[dst] = (best & 0xffffu) - 1u;
-    top_val[dst] = uintBitsToFloat((best >> 16u) << 16u);
+    uint dst = desc_inds ? r : (K - 1u - r);
+    top_idx[dst] = desc_inds ? (0xffffu - (best & 0xffffu))
+                           : ((best & 0xffffu) - 1u);
+    top_val[dst] = io_load(uint16_t(best >> 16u));
   }
 
   if (lane < K) {
@@ -254,12 +356,11 @@ void main() {
       for (uint i = 0u; i < K; ++i) {
         ssum += top_val[i];
       }
-      float ssum_bf16 =
-          uintBitsToFloat(bf16_round_bits(ssum) << 16u);
-      sc = sc / ssum_bf16;
+      float ssum_io = io_load(uint16_t(io_round_bits(ssum)));
+      sc = sc / ssum_io;
     }
     inds_data.values[params.rhs_offset + row * K + lane] = idx_val;
     score_data.values[params.output_offset + row * K + lane] =
-        uint16_t(bf16_round_bits(sc));
+        uint16_t(io_round_bits(sc));
   }
 }

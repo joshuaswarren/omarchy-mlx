@@ -2869,6 +2869,11 @@ enum class ComputeKernel : uint16_t {
   // Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w,
   QmmVecQ4ResNormBF16R2S19W2Vec,
+  // f16 build of moe_reg_topk_renorm_bf16.comp (-DUSE_FP16): same fused
+  // softmax+top-K+renorm fold for f16-activation MoE routers (qwen2_moe
+  // family, argpartition on -probs -> descending inds via flags bit 2).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  MoeRegTopkRenormF16,
   Count,
 };
 
