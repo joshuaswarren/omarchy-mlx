@@ -26,7 +26,11 @@ MLX_OMARCHY_RESNORM_D2560_R2S19_VEC=0/1.
 
 ## Environment
 
-- source commit: w95/g18g-s19-siblings @ 14150b6d6 (post-#2142 main)
+- source commit: w95/g18g-s19-siblings @ 4736afac4 (post-#2142 main);
+  numbers above were measured on that build. Later commits added the
+  lavapipe parity-gate cases and switched the resnorm sibling's env
+  width admission to env_flag value parsing — dispatch semantics
+  unchanged on G18G.
 - device: Apple M6 (G18G B1), renderD128
 - kernel: 7.3.0-m6-union+ (sweeps 1-2 on boot_id
   2b398867-7c6a-4f5e-9c8f-69ecb1f85e9c; confirm sweep 3 on boot_id
