@@ -845,6 +845,9 @@ inline size_t resolve_gpu_cores(
 // Maskless prefill takes mode 1 on G13G too (13-inch Apple M1, 4-pair ABBA on qwen35-0.8b-4bit at pf~1600: med 1032.3 vs
 // 936.7 tok/s = +10.2%, identical greedy ids on all 8 legs; receipts/2026-12-11-g13g-gdn-recur32/). H392 caveat: recur32
 // flipped Qwen3.5-9B tokens on this part at pf512 — model-dependent, recheck before admitting larger GDN models.
+// Maskless prefill takes mode 1 on G17P too (MacBook Neo A18 Pro t8140, Borealis mesa-3f330c9770, 4-pair ABBA on
+// qwen38-2b-4bit at pf~640: med 303.0 vs 290.8 tok/s = +4.18%, identical greedy ids on all 8 legs, dispatch swap
+// kernel 458 -> 461 verified; receipts/2026-12-11-g17p-gdn-recur32/). Same H392 model-dependent caveat applies.
 // Maskless prefill takes mode 1 on G13C too (Apple M1 Max, 4-pair
 // ABBA pf482 on Qwen3.8-9B-4bit: med 345.0 vs 337.9 tok/s = +2.1%, every
 // recur32 leg above every default leg, identical 32-token decode digest;
@@ -867,7 +870,8 @@ inline int gdn_recur32_default_mode(
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
-       device_name.find("G13C") != std::string::npos)) {
+       device_name.find("G13C") != std::string::npos ||
+       device_name.find("G17P") != std::string::npos)) {
     return 1;
   }
   return 0;
