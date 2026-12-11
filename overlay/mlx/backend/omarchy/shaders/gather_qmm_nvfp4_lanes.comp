@@ -83,7 +83,8 @@ layout(set = 0, binding = 6, std430) readonly buffer OutGlobalScale {
 // shape[1] routing weights, in_strides[1] conv state (3 rows of n),
 // in_strides[2] conv weight (n x 4), in_strides[3] the f32 residual,
 // output_offset the residual row, out_strides[1] the unscaled normed row,
-// out_strides[2] the new conv state; alpha the conv scale.
+// out_strides[2] the new conv state; alpha the conv scale; beta +0.0, the
+// start of the combine and conv sums.
 layout(set = 0, binding = 7, std430) readonly buffer CrRoute {
   float values[];
 } cr_route;
@@ -187,13 +188,15 @@ float cr_load(uint16_t raw) {
 
 // Channel c of inkling_post_mlp_conv_res.comp's split pass with the
 // combine (B == L == 1, 4 taps): combine_x's precise products and
-// index-order adds, then compute_out_raw and the stores. precise keeps
-// fma(s0, w0, 0.0) an fma and 0.0 + p0 an add, as the loop-carried first
-// steps there are.
+// index-order adds, then compute_out_raw and the stores. Both sums there
+// start from a loop-carried +0.0, so 0.0 + p0 and fma(s0, w0, 0.0) run and
+// turn an exact -0.0 into +0.0. Borealis folds a literal 0.0 start to p0
+// and s0 * w0 even when precise, so the sums start from params.beta, a
+// +0.0 the host sets.
 void cmb_convres_store(uint c) {
   uint n = params.matrix_n;
   uint rb = params.shape[1];
-  precise float acc = 0.0;
+  precise float acc = params.beta;
   [[unroll]] for (uint e = 0u; e < uint(SUBGROUPS); ++e) {
     precise float prod =
         cr_load(uint16_t(s_cmb[e * ROWS_PER_SG + (c & 7u)])) * cr_route.values[rb + e];
@@ -206,7 +209,7 @@ void cmb_convres_store(uint c) {
   uint16_t s1 = cr_state.values[st + n];
   uint16_t s2 = cr_state.values[st + 2u * n];
   uint wb = params.in_strides[2] + c * 4u;
-  precise float conv = 0.0;
+  precise float conv = params.beta;
   conv = fma(cr_load(s0), cr_load(cr_weight.values[wb]), conv);
   conv = fma(cr_load(s1), cr_load(cr_weight.values[wb + 1u]), conv);
   conv = fma(cr_load(s2), cr_load(cr_weight.values[wb + 2u]), conv);

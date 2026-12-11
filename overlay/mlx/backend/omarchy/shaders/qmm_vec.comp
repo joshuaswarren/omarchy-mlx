@@ -5316,8 +5316,9 @@ void main() {
 // the partials from the unscaled row (APPLY_FOLD_RECOMPUTE). Offsets:
 // in_strides[0] state (row stride in_strides[3]), in_strides[1] conv
 // weight, in_strides[2] residual, out_strides[0..2] residual, normed and
-// new-state rows; params.alpha the conv scale; shape[3] bit 0 adds the
-// residual. Bindings 5-10 ride the free slots above the single-weight set.
+// new-state rows; params.alpha the conv scale; params.beta +0.0, the conv
+// sum's start; shape[3] bit 0 adds the residual. Bindings 5-10 ride the
+// free slots above the single-weight set.
 layout(set = 0, binding = 5, std430) readonly buffer CrState {
   uint16_t values[];
 } cr_state;
@@ -5345,9 +5346,11 @@ void inkling_convres_store(uint c, float total) {
   uint16_t s1 = cr_state.values[st + row];
   uint16_t s2 = cr_state.values[st + 2u * row];
   uint wb = params.in_strides[1] + c * 4u;
-  // precise keeps fma(s0, w0, 0.0) an fma, as compute_r's loop-carried
-  // first step is.
-  precise float conv = 0.0;
+  // compute_r's conv starts from a loop-carried +0.0, so fma(s0, w0, 0.0)
+  // runs and turns an exact -0.0 product into +0.0. Borealis folds a
+  // literal 0.0 start to s0 * w0 even when precise, so the sum starts from
+  // params.beta, a +0.0 the host sets.
+  precise float conv = params.beta;
   conv = fma(LOAD_VALUE(s0), LOAD_VALUE(cr_weight.values[wb]), conv);
   conv = fma(LOAD_VALUE(s1), LOAD_VALUE(cr_weight.values[wb + 1u]), conv);
   conv = fma(LOAD_VALUE(s2), LOAD_VALUE(cr_weight.values[wb + 2u]), conv);

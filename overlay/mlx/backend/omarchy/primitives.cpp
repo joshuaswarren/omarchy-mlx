@@ -37913,6 +37913,8 @@ static bool post_attn_conv_norm_qmm(
   params.shape[0] = 1u;
   params.shape[3] = prim.add_res() ? 1u : 0u;
   params.alpha = prim.inv_scale();
+  // The conv sum's +0.0 start (qmm_vec.comp QMM_VEC_INKLING_CONVRES).
+  params.beta = 0.0f;
   params.in_strides[0] = checked_item_offset(st, st.size(), tag, ores);
   params.in_strides[1] = checked_item_offset(wt, wt.size(), tag, ores);
   params.in_strides[2] = checked_item_offset(br, br.size(), tag, ores);
@@ -38260,6 +38262,8 @@ static bool gather_post_mlp_conv_res(
   params.flags = (gs.size() > 1 ? 2u : 0u) | 4u;
   params.aux_size = checked_u32(gs.offset() / 4, tag, nh);
   params.alpha = prim.inv_scale();
+  // The combine and conv sums' +0.0 start (CMB_CONVRES).
+  params.beta = 0.0f;
   params.in_strides[1] = checked_item_offset(st, st.size(), tag, nh);
   params.in_strides[2] = checked_item_offset(cw, cw.size(), tag, nh);
   params.in_strides[3] = checked_item_offset(res, res.size(), tag, nh);

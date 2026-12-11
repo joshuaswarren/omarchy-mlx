@@ -7858,6 +7858,15 @@ bool gather_convres_route(const Stream& stream) {
       dev.compute().binding_limit() >= 13u;
 }
 
+// Bitwise equality, signed zeros included (expect_bit_exact compares
+// values, and +0.0 == -0.0).
+void expect_same_bits(const array& a, const array& b, const Stream& stream) {
+  const Dtype bits = a.itemsize() == 2 ? uint16 : uint32;
+  array same = array_equal(view(a, bits, stream), view(b, bits, stream), false, stream);
+  same.eval();
+  CHECK(same.item<bool>());
+}
+
 } // namespace
 
 TEST_CASE("eager expert output GEMM folds the post-mlp combine conv-res split") {
@@ -7945,6 +7954,22 @@ TEST_CASE("eager expert output GEMM fold replays or declines off its contract") 
     for (size_t i = 0; i < 4; ++i) {
       INFO("output ", i);
       expect_bit_exact(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("zero routing weights keep the split kernel's signed zeros") {
+    // Every expert product is a signed zero. The split kernel's sum starts
+    // from +0.0, so x is +0.0 even where all eight rows are negative, and
+    // the new-state row stores x.
+    g.route = zeros_like(g.route, stream);
+    eval({g.route});
+    auto [ref_n, ref] = g.run(stream, false);
+    auto [n, candidate] = g.run(stream, true);
+    if (gather_convres_route(stream)) {
+      CHECK_EQ(n + 1, ref_n);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      INFO("output ", i);
+      expect_same_bits(ref[i], candidate[i], stream);
     }
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
