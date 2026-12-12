@@ -115,3 +115,26 @@ coopmat pick (worth ~35% of the prefill GPU time, ~14% of decode span),
 (3) batched-x resnorm epilogue contract (~49/step). Each is real
 fused-chain work, ordered by measured weight. No bit-exact env lever
 moves B=4 on G16G today — falsified `COOPMAT_ROWS` ladder above.
+
+## Round 2d — prefer-16 patch built and falsified (m4base14)
+
+Built `+diag.2041b25` (dev202612121047) on-box with
+`QMM_COOPMAT_ROWS=16|32` env arms + `qmm_coopmat_pref16_part` in the
+coopmat_tile_rows tail, and ran the matched same-wheel B=4 ABBA:
+
+- `ROWS=16` verifiably switches the pick (profile: 145 dispatches land
+  on `QmmPrefillCoopmatM16BF16Xbf16FullN`) and stays **bit-exact**
+  (sha `8691241b`/`701f7b7a` identical across arms).
+- But the M16 build at the real batched matrix_m is **not faster**:
+  profile GPU totals — M16 594.2ms vs the default 32-row pick's
+  531.8ms (plus M16X32 23.9 vs 38.0). 4-pair ABBA wall identical
+  (1.35s, agg_tps 94.6-95.1 both arms).
+- Conclusion: the 39.6% prefill share is genuine 4x work at ~1.04us/row
+  on BOTH tiles vs B=1's 232ns/row -- the per-row slowdown lives in the
+  batched prefill path (x layout / staging / cache pattern), not the
+  tile pick. The arm is reverted; G16G keeps the default tail.
+
+Remaining B=4 cells ranked by measured weight: GDN conv-state
+CopyGeneralU128 handoff (594, ~18/step), resnorm epilogue unfused at
+B=4 (1584), SwiGLU fold-off (815). All need fused-chain kernel work
+with ceilings under ~4% wall each.
