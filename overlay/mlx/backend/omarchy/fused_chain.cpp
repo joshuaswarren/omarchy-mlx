@@ -514,7 +514,13 @@ bool FusedChain::try_add(
     auto* leaf_vk = static_cast<const VulkanBuffer*>(in.buffer().ptr());
     const uint64_t byte_end =
         item_offset * in.itemsize() + span * in.itemsize();
-    if (byte_end > leaf_vk->size) {
+    // Slots 0-1 read through the uint-word decode, so the last byte of a
+    // sub-word element can sit up to 3 bytes before the containing
+    // word's end; robustBufferAccess is not enabled, so the buffer must
+    // cover the padded span. Slot 2 reads exact STORAGE_TYPE elements.
+    const uint64_t read_end = byte_end +
+        (impl_->leaves.size() < 2 && in.itemsize() < 4 ? 3u : 0u);
+    if (read_end > leaf_vk->size) {
       return std::nullopt;
     }
     impl_->leaves.push_back(in);
