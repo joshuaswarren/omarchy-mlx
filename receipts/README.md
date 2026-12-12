@@ -325,3 +325,5 @@ receipt standard.
 - [2026-12-11-w80-g15s-m3pro-audit](2026-12-11-w80-g15s-m3pro-audit.md) — Apple M3 Pro (G15S) gate audit: recur32 mode 2 +4.2% pf512 but pp2048 digest diverges (opt-in), rest flat
 - [2026-12-11-w80-g16g-gdn-recur32](2026-12-11-w80-g16g-gdn-recur32.md) — Apple M4 (G16G): maskless GDN prefill recur32 mode 1 (+4.6% pf512 / +6.6% pf2048 on Qwen3.8-2B, ids identical)
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
+- [2026-12-12-w80-radv-navi33-gdn-coalesced](2026-12-12-w80-radv-navi33-gdn-coalesced.md) — RX 7600 (RADV NAVI33): equal-head GDN decode coalesced admission (+3.7% decode on Qwen3.8-2B, ids identical)
+- [2026-12-12-w80-radv-navi33-gdn-recur32](2026-12-12-w80-radv-navi33-gdn-recur32.md) — RX 7600 (RADV NAVI33): maskless GDN prefill recur32 mode 2 (+6.6% pf512 / +8.4% pf2048 on Qwen3.8-2B, ids identical)

@@ -883,6 +883,14 @@ inline int gdn_recur32_default_mode(
   if (!has_mask && device_name.find("G16C") != std::string::npos) {
     return 2;
   }
+  // RADV NAVI33 (RX 7600, eGPU on M6): maskless prefill takes mode 2 —
+  // Qwen3.8-2B-4bit pf512 725.5 vs 680.5 tok/s (+6.6%, 4-pair
+  // interleaved ABBA, identical greedy ids), pf2048 +8.4% ids
+  // identical; masked prefill stays 0 (unmeasured).
+  // receipts/2026-12-12-w80-radv-navi33-gdn-recur32.md
+  if (!has_mask && device_name.find("RADV NAVI33") != std::string::npos) {
+    return 2;
+  }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G16G") != std::string::npos ||
@@ -1027,6 +1035,11 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // kernel unconditionally on the unpatched mlx-lm route).
 // (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md,
 //  receipts/2026-12-11-w9s-radv-gdn-eqhead-sg32.md).
+// RADV NAVI33 (RX 7600 eGPU, Mesa RADV on M6): equal-head (hk == hv)
+// admitted — Qwen3.8-2B-4bit decode 60.8 vs 58.6 tok/s (+3.7%, 4-pair
+// interleaved ABBA, identical greedy ids on all 8 legs); the hk != hv
+// route is unmeasured there and stays gated off.
+// (receipts/2026-12-12-w80-radv-navi33-gdn-coalesced.md).
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
   return (device_name.find("G14C") != std::string::npos ||
@@ -1039,6 +1052,8 @@ inline bool gdn_conv_coalesced_default(
           device_name.find("G17C") != std::string::npos ||
           device_name.find("G17S") != std::string::npos) &&
              hk == hv ||
+         (device_name.find("RADV NAVI33") != std::string::npos &&
+          hk == hv) ||
          device_name.find("RADV GFX1201") != std::string::npos;
 }
 
