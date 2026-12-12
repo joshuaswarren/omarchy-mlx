@@ -7038,6 +7038,27 @@ def _fillv(a, v):
 _IP_OWN = ("zero_", "fill_", "trunc_", "fix_", "index_reduce_")
 
 
+def _elu(a, alpha=1.0, scale=1.0, input_scale=1.0):
+    """aten.elu: scale * max(0, x) + scale * min(0, alpha * (exp(input_scale * x) - 1))."""
+    x = _mx(a)
+    zero = x * 0
+    return (mx.maximum(x, zero) + mx.minimum(alpha * (mx.exp(x * input_scale) - 1), zero)) * scale
+
+
+def _selu(a, scale=1.0507009873554804934193349852946, alpha=1.6732632423543772848170429916717):
+    """aten.selu: scale * max(0, x) + min(0, alpha * (exp(x) - 1)) — the documented constants as defaults."""
+    x = _mx(a)
+    zero = x * 0
+    return (mx.maximum(x, zero) + mx.minimum(alpha * (mx.exp(x) - 1), zero)) * scale
+
+
+def _celu(a, alpha=1.0):
+    """aten.celu: max(0, x) + min(0, alpha * (exp(x / alpha) - 1))."""
+    x = _mx(a)
+    zero = x * 0
+    return mx.maximum(x, zero) + mx.minimum(alpha * (mx.exp(x / alpha) - 1), zero)
+
+
 _FUNC_SPECS = {
     "linear": _linear,
     "matmul": lambda a, b: mx.matmul(_mx(a), _mx(b)).astype(_mx(a).dtype),
@@ -7084,6 +7105,8 @@ _FUNC_SPECS = {
     "scatter_reduce": _scatter_reduce,
     "reciprocal_": mx.reciprocal, "frac_": _frac,
     "sigmoid": mx.sigmoid, "tanh": mx.tanh, "erf": mx.erf,
+    # PT-AL-a: the elu family per the aten spec (alpha/scale/input_scale).
+    "elu": _elu, "selu": _selu, "celu": _celu,
     "transpose": lambda a, d0, d1: mx.transpose(a, axes=_perm_swap(a, d0, d1)),
     "permute": lambda a, *d: mx.transpose(a, axes=tuple(d[0]) if len(d) == 1 else tuple(d)),
     "flatten": lambda a, start=0, end=-1: mx.reshape(a, (*a.shape[:start], int(np.prod(a.shape[start:end + 1])), *a.shape[end + 1:]) if end != -1 else (*a.shape[:start], int(np.prod(a.shape[start:])))),
