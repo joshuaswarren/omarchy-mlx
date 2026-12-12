@@ -541,6 +541,9 @@ int main(int argc, char** argv) {
         !mlx::core::omarchy::qmm_lm_r2s32_default("Apple M1 (G13G B1)") ||
         !mlx::core::omarchy::qmm_lm_r2s32_default("Apple M5 Max (G17C B1)") ||
         !mlx::core::omarchy::qmm_lm_r2s32_default("Apple M1 Max (G13C C0)") ||
+        !mlx::core::omarchy::qmm_lm_r2s32_default(
+            "AMD Radeon RX 9070 (RADV GFX1201)") ||
+        mlx::core::omarchy::qmm_lm_r2s32_default("AMD Radeon RX 9070") ||
         mlx::core::omarchy::qmm_lm_r2s32_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_lm_r2s32_default part check\n";
       ++failures;
