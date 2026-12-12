@@ -15353,14 +15353,37 @@ std::vector<array> call_chain(
       return {};
     }
   }
+  // Copy-node detection only finds state outputs produced by an "out =
+  // in" init copy (the non-donated slice_update pattern, e.g. KV pairs).
+  // A state output written into its held buffer by a fused op leaves no
+  // leaf edge and would stay frozen at the caller's value for every
+  // copy — a deterministic wrong-token map. The imported step contract
+  // is ins = (tok, pos, *state), outs = (tok, *state), so undetected
+  // state inputs pair positionally with held output i-1 when shape and
+  // dtype agree; mismatches keep the caller's input (chain stays wrong
+  // rather than silently mis-binding).
+  std::vector<int> carry(entry->in_state.begin(), entry->in_state.end());
+  for (size_t i = 0; i < carry.size(); ++i) {
+    if (carry[i] != -1 || static_cast<int>(i) == tok_in ||
+        static_cast<int>(i) == pos_in || i < 1 ||
+        i - 1 >= entry->held_outputs.size() ||
+        entry->out_src[i - 1] >= 0) {
+      continue;
+    }
+    const array& held = entry->held_outputs[i - 1];
+    if (held.shape() == inputs[i].shape() &&
+        held.dtype() == inputs[i].dtype()) {
+      carry[i] = static_cast<int>(i - 1);
+    }
+  }
   std::vector<std::vector<array>> inputs_k(chain_len, inputs);
   for (int k = 1; k < chain_len; ++k) {
     // Every copy writes the same captured output buffers, so a state
     // input reads the prior copies' accumulated writes from the held
     // buffer rather than the caller's input — sequential semantics.
-    for (size_t i = 0; i < entry->in_state.size(); ++i) {
-      if (entry->in_state[i] >= 0) {
-        inputs_k[k][i] = entry->held_outputs[entry->in_state[i]];
+    for (size_t i = 0; i < carry.size(); ++i) {
+      if (carry[i] >= 0) {
+        inputs_k[k][i] = entry->held_outputs[carry[i]];
       }
     }
     inputs_k[k][tok_in] = held_tok;
