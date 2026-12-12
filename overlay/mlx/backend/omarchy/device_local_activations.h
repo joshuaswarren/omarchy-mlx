@@ -168,6 +168,7 @@ inline bool select_qmm_wide_2x16(
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G13D") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G15S") != std::string_view::npos ||
       device_name.find("G16S") != std::string_view::npos ||
       device_name.find("G18G") != std::string_view::npos) {
     return false;
@@ -195,10 +196,15 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
       caps.max_workgroup_size_x >= 256u;
 }
 
-// G13G (13-inch M1), G13C (16-inch M1 Max), and G14C (14-inch M2 Max) default
+// G13G (13-inch M1), G13C (16-inch M1 Max), G14C (14-inch M2 Max), and
+// G15S (14-inch M3 Pro) default
 // Qmm decode geometry: 2x8w2 (2 rows/slot x 8 slots = 256 threads/WG,
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
+// G15S joined on a measured Qwen3.8-2B-4bit decode A/B: 2x8w2 median
+// 104.55 vs 2x16 median 100.75 gen tok/s (+3.8%) over a 4-pair ABBA at
+// pf128/gen128, all eight legs token-sha identical
+// (receipts/2026-12-12-w9d-g15s-decode-census.md).
 // G17C (Apple M5 Max) is NOT here: the part joined as the SUP-lever3
 // calibration hypothesis, and the 2026-12-11 same-wheel A/Bs falsified
 // it per-kernel. On Inkling-2-Mini-4bit decode the plain 2x4 WORD kernel
@@ -217,6 +223,7 @@ inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G13D") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G15S") != std::string_view::npos ||
       device_name.find("G16S") != std::string_view::npos ||
       device_name.find("G18G") != std::string_view::npos;
 }
