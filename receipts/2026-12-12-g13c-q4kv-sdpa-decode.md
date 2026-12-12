@@ -41,7 +41,7 @@ replacing dequantize + reference SDPA for `--kv-bits 4` callers.
 
 ## Method
 
-Single jw16 GPU leg (`run_q4kv_verify_jw16.sh`, edited for the leg:
+Single 16-inch M1 Max GPU leg (`run_q4kv_verify.sh`, edited for the leg:
 base venv `scratch/w7z-5060/venv`, `DEV_RELEASE=1` +
 `MLX_OMARCHY_LOCAL_VERSION=6675ee1b8` for the no-`.git` archive build,
 `MLX_OMARCHY_WHOLE_BUNDLE_DIR=~/w7w-bundle`):
@@ -157,9 +157,9 @@ matches `gs64` boundaries. Zero mismatches. This is empirical proof of
 the lane→dim mapping that the q8 sibling's `lane` word index inherited
 for free.
 
-## jw16 leg restaged (2026-12-11)
+## 16-inch M1 Max leg restaged (2026-12-11)
 
-The pre-staged tree on jw16 held the pre-restack archive `53c591bf9`
+The pre-staged tree on the 16-inch M1 Max held the pre-restack archive `53c591bf9`
 (which carried 7 already-merged commits above the real delta). Re-shipped
 `git archive HEAD` of the restacked branch `w7Z/q4-kv-sdpa-v2` at
 `6675ee1b8` (e07d2443b + 6675ee1b8 on aa4f995a6); the leg now verifies
@@ -171,7 +171,7 @@ host.
 - **bench bug caught before leg ran:** `kv_nbytes = sum(c[0].nbytes for c in cache)` —
   per-layer `KVCache`/`QuantizedKVCache` objects are NOT subscriptable (no `__getitem__`
   on `_BaseCache`; only `BatchKVCache`-style wrappers and `CacheList` define it).
-  Verified on jw16: `c[0]` raises TypeError on a live `QuantizedKVCache`. The leg would
+  Verified on the 16-inch M1 Max: `c[0]` raises TypeError on a live `QuantizedKVCache`. The leg would
   have crashed at arm 1 (bf16_1) after all timing work, writing zero JSONs.
   Fixed to `sum(c.nbytes for c in cache)` — `QuantizedKVCache.nbytes` is a
   `tree_reduce` over keys+values covering packed arrays AND scale/bias tensors
@@ -188,17 +188,17 @@ host.
   conv-state arrays.
 - **manifest/preflight fix:** SHA256SUMS carried a pseudo-entry
   `staged-patch:mlx-lm-inkling2-q8kv.patch` (documentation, not a file) —
-  `sha256sum -c` on jw16 FAILED on it, so the queued leg's preflight
+  `sha256sum -c` on the 16-inch M1 Max FAILED on it, so the queued leg's preflight
   would have refused the leg silently. Removed the pseudo-line; verified
   remote `sha256sum -c` = 2/2 OK.
 - **shader compile battery (exact build flags, `omarchy_shader(... -DSUBGROUPS=32)`):**
   studio glslc `-O --target-env=vulkan1.3 -DSUBGROUPS=32` clean, `spirv-val` clean,
-  glslangValidator `-V --target-env vulkan1.3` clean; jw16 glslc same flags +
+  glslangValidator `-V --target-env vulkan1.3` clean; the 16-inch M1 Max glslc same flags +
   `spirv-val` clean (`sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128` registered
   at CMakeLists.txt:852 in branch). Note: bare `glslangValidator -V` without
   `--target-env` rejects subgroup ops (defaults to SPIR-V 1.0) — the CMake
   fallback always passes the flag, and the shipped q8 sibling has the same
-  requirement. jw16 has glslc anyway (preferred path).
+  requirement. The 16-inch M1 Max has glslc anyway (preferred path).
 - **leg-run glue fixes (2026-12-12, hit by the actual leg):**
   - `setup.py get_version()` runs `git rev-parse --short HEAD`; the staged
     tree is a `git archive` (no `.git`), so metadata generation failed.
