@@ -11,15 +11,17 @@
 # faster than that calibration lift the cap per device_name tag - G17S (M5 Pro)
 # submits whole-2048 prefill evals with no fence event across matched ABBA legs
 # (receipts/2026-12-12-w95-g17s-fence-cap.md), and G15G (M3) does the same
-# (+16.5% pf512, +17.1% pf2048, receipts/2026-12-12-w9d-g15g-fence-cap.md), so
-# both caps are the ladder top; every unmeasured part keeps 64. Applies only where the Honeykrisp heap
+# (+16.5% pf512, +17.1% pf2048, receipts/2026-12-12-w9d-g15g-fence-cap.md), and
+# G16S (M4 Pro) too (+57.8% pf512, +86.0% pf2048,
+# receipts/2026-12-12-w9d-g16s-fence-cap.md), so all three get the ladder
+# top; every unmeasured part keeps 64. Applies only where the Honeykrisp heap
 # applies - _omarchy_prefill_headroom_bytes already returns None off the
 # omarchy Vulkan build, and headroom_bytes is None there, so Metal keeps
 # upstream behavior. An explicit prefill_step_size still wins.
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -68,11 +68,43 @@
+@@ -68,11 +68,44 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -34,10 +36,11 @@
 +# submits whole-2048 prefill evals without a fence event (measured 2026-12-12,
 +# matched ABBA legs, receipts/2026-12-12-w95-g17s-fence-cap.md); G15G (M3)
 +# submits whole-2048 evals fence-free too (+16.5% pf512, +17.1% pf2048,
-+# receipts/2026-12-12-w9d-g15g-fence-cap.md), so both get the ladder top;
-+# every other part keeps 64 until it is measured.
++# receipts/2026-12-12-w9d-g15g-fence-cap.md); G16S (M4 Pro) gains more
++# (+57.8% pf512, +86.0% pf2048, receipts/2026-12-12-w9d-g16s-fence-cap.md),
++# so all three get the ladder top; every other part keeps 64 until measured.
 +_OMARCHY_FENCE_STEP_CAP = 64
-+_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048), ("G15G", 2048))
++_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048), ("G15G", 2048), ("G16S", 2048))
  
  
  def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
