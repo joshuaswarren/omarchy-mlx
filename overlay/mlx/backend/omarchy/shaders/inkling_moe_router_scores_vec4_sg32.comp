@@ -22,6 +22,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef FUSED_TOPK
+// The fused TopK pass is elected by a last-workgroup counter below. Each
+// scores workgroup releases its row before incrementing and the winner
+// acquires the rest: a relaxed atomic creates no synchronizes-with edge, so
+// the winner was never guaranteed to see the rows it reduces.
+#extension GL_KHR_memory_scope_semantics : require
+#endif
 
 #ifndef BATCH_MAX
 #define BATCH_MAX 1
@@ -147,7 +154,11 @@ void main() {
   barrier();
   if (tid == 0u) {
     s_is_last =
-        (atomicAdd(ticket.values[t], 1u) == gl_NumWorkGroups.x - 1u) ? 1u : 0u;
+        (atomicAdd(ticket.values[t], 1u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+         gl_NumWorkGroups.x - 1u)
+        ? 1u
+        : 0u;
   }
   barrier();
   if (s_is_last == 0u) {
@@ -381,7 +392,11 @@ void main() {
   barrier();
   if (tid == 0u) {
     s_is_last =
-        (atomicAdd(ticket.values[0], 1u) == gl_NumWorkGroups.x - 1u) ? 1u : 0u;
+        (atomicAdd(ticket.values[0], 1u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+         gl_NumWorkGroups.x - 1u)
+        ? 1u
+        : 0u;
   }
   barrier();
   if (s_is_last == 0u) {

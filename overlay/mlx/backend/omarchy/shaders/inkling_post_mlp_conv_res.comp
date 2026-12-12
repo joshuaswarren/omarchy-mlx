@@ -8,6 +8,16 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
+#ifdef USE_LASTWG_APPLY
+// The last-workgroup election below hand-rolls a release/acquire handoff:
+// each chunk stores its partial, then bumps a ticket; the chunk that sees
+// nch-1 folds the norm. A relaxed atomic creates no synchronizes-with edge,
+// so the winner was never guaranteed to observe the partials it sums - real
+// hardware usually hides that, a software rasteriser does not. These
+// explicit scopes/semantics are what make the handoff correct.
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer StateBuf { uint16_t values[]; } state_data;
@@ -212,7 +222,12 @@ void main() {
   memoryBarrierBuffer();
   barrier();
   if (tid == 0u) {
-    s_is_last = (atomicAdd(ticket.values[bl], 1u) == nch - 1u) ? 1u : 0u;
+    s_is_last =
+        (atomicAdd(ticket.values[bl], 1u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+         nch - 1u)
+        ? 1u
+        : 0u;
   }
   barrier();
   if (s_is_last == 0u) {
@@ -220,7 +235,10 @@ void main() {
   }
   memoryBarrierBuffer();
   if (tid == 0u) {
-    ticket.values[bl] = 0u;
+    // Release store: the next dispatch must observe the reset, or the
+    // election starts from a stale count.
+    atomicStore(ticket.values[bl], 0u, gl_ScopeDevice,
+                gl_StorageSemanticsBuffer, gl_SemanticsRelease);
     float total = 0.0;
     for (uint i = 0u; i < nch; ++i) {
       total += part_data.values[params.out_strides[0] + bl * nch + i];
