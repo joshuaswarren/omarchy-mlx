@@ -233,6 +233,13 @@
     "ReduceRowCombineI32",
     "ReduceRowCombineU32"
    ]
+  },
+  "sdpa-online-q4-mask-sinks": {
+   "binary": "omarchy_sdpa_split_tests",
+   "case": "sdpa decode online q4 mask sinks matches float64 reference",
+   "kernels": [
+    "SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128"
+   ]
   }
  },
  "tolerances": {
