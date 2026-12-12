@@ -1042,16 +1042,20 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13G, G13C, G16G, G16S, and G17C;
+// Default on G14C, G13G, G13C, G16G, G16S, G17C, and BMG;
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
+// BMG (Arc Pro B60, ANV): measured with the Sg32Fast variant on
+// Qwen3.5-9B-MLX-4bit (4-pair interleaved ABBA, identical greedy ids sha
+// 394624c59cb39633 on all 8 legs): 44.97 -> 48.00 tok/s (+6.7%, 4/4 pairs).
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
-      device_name.find("G17C") != std::string::npos;
+      device_name.find("G17C") != std::string::npos ||
+      device_name.find("BMG") != std::string::npos;
 }
 
 // Fast Sg32 coalesced GDN conv + delta + gated-RMSNorm variant
@@ -1070,6 +1074,9 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 // shows Sg32Fast at 11.3 ms/96-tok gen vs Sg32 15.9 ms (-29%, 4/4 clean
 // reps, identical greedy digest) - stacks on the Sg32 admission above
 // (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md).
+// BMG (Arc Pro B60, ANV): Sg32Fast runs 50.7 us/dispatch vs 74.3 us plain
+// Sg32 vs 103 us for the composed conv+delta+norm chain it replaces
+// (Qwen3.5-9B-4bit, n=1776; e2e +6.7% ABBA above).
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
@@ -1078,7 +1085,8 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G16C") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
-      device_name.find("RADV GFX1201") != std::string::npos;
+      device_name.find("RADV GFX1201") != std::string::npos ||
+      device_name.find("BMG") != std::string::npos;
 }
 
 // 4-way Dv-split GDN decode conv+delta+norm pair

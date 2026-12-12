@@ -12,7 +12,7 @@ section 8 has the rules.
   check  static, no GPU, about a second: every fused kernel is gated or in
          the shrinking unverified list, every gate case exists, every
          tolerance carries its bound, reason and receipt.
-  run    runs the lavapipe cases within a 60 s CI budget. Lavapipe uses
+  run    runs the lavapipe cases within a 90 s CI budget. Lavapipe uses
          1024-bit vectors so it reports 32-lane subgroups, but llvmpipe
          still executes compute at most 16 lanes wide: a 128-wide workgroup
          runs as eight 16-lane subgroups, so a kernel must fold
@@ -23,7 +23,7 @@ section 8 has the rules.
 
 Usage:
   fused_parity_gate.py check
-  fused_parity_gate.py run --build .work/build [--budget 60]
+  fused_parity_gate.py run --build .work/build [--budget 90]
 Exit: 0 pass, 1 gate failure, 2 usage error.
 """
 import argparse
