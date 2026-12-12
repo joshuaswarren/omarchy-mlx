@@ -250,6 +250,10 @@ struct FusedChainImpl {
   Shape eval_shape;
   Dtype dtype = float32;
   std::optional<array> tail_array;
+  // Member stream, captured at head-join so a scope-boundary flush can
+  // drain an open chain on the right stream (the tail node may already
+  // be detached, so it cannot be re-derived from tail_array then).
+  std::optional<Stream> stream;
   bool gate_enabled = false;
   // Eager scans that admit only tape-private interior members (no
   // outside references) skip intermediate materialization: their
@@ -316,6 +320,10 @@ bool FusedChain::is_open() const {
   return impl_->open;
 }
 
+const Stream* FusedChain::open_stream() const {
+  return impl_->stream ? &*impl_->stream : nullptr;
+}
+
 void FusedChain::reset_for_eval() {
   // Pooled slots keep their container capacity across evals; every
   // array reference and plan scratch resets so a stale chain can
@@ -332,6 +340,7 @@ void FusedChain::reset_for_eval() {
   impl_->eval_shape.clear();
   impl_->dtype = float32;
   impl_->tail_array.reset();
+  impl_->stream.reset();
   impl_->open = false;
   impl_->saw_tape_output = false;
 }
@@ -599,6 +608,7 @@ bool FusedChain::try_add(
     impl_->count = count;
     impl_->last_dim = last_dim;
     impl_->eval_shape = eval_shape;
+    impl_->stream = node.primitive().stream();
     impl_->open = true;
   }
   if (is_tape_output) {
@@ -1698,7 +1708,7 @@ struct EagerFusionState {
   TapeIndex<std::uint8_t> role_members;
 
   void prepare(std::size_t tape_size) {
-    if (role_prefilter_on) {
+    {
       role_members.prepare(tape_size);
       roles.track_ = &role_members;
       gemv_roles.track_ = &role_members;
@@ -4786,9 +4796,19 @@ bool instantiate_fold_plan(
         (rt.step == EagerStep::skip || is_elem_chain_step(rt.step))
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
-    if (rt.step == EagerStep::elem_head) {
+    if (is_elem_chain_step(rt.step)) {
       while (state.elem_chains.size() <= rt.group_ref) {
         state.elem_chains.emplace_back(true, false);
+      }
+      // Head/mid members fold without materializing; if the replayed
+      // tape grew an outside desc reference on one, that reader gets a
+      // buffer-less array. Recheck the plan-time tape-privacy bound and
+      // fall back to a fresh plan on drift (the lazy_interior recheck
+      // above covers the same gap for the swiglu-family roles).
+      if (rt.step != EagerStep::elem_tail &&
+          tape[rt.node_idx].desc_use_count() !=
+              static_cast<long>(2 + tape[rt.node_idx].siblings().size())) {
+        return false;
       }
     }
     state.roles.emplace(
@@ -5768,6 +5788,26 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     : previous_(eager_state), t0_(std::chrono::steady_clock::now()) {
   eager_state = nullptr;
   env_note_eval();
+  if (previous_ != nullptr) {
+    // A nested eval (the rope-pair pre-settle and friends) shadows the
+    // outer state for its own tape. A consumer pulled into the nested
+    // tape hits no role and evaluates ordinarily over a folded member,
+    // so drain every open elementwise chain into its tail first.
+    auto flush_open = [](FusedChain& chain) {
+      if (chain.is_open()) {
+        if (const Stream* chain_stream = chain.open_stream()) {
+          chain.evaluate_tail(*chain_stream);
+        }
+      }
+    };
+    auto* outer = static_cast<EagerFusionState*>(previous_);
+    for (auto& chain : outer->elem_chains) {
+      flush_open(chain);
+    }
+    for (auto& kv : outer->chains) {
+      flush_open(kv.second);
+    }
+  }
   if (!fused_chain_enabled()) {
     return;
   }
@@ -7488,6 +7528,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     state->roles.emplace(
         plan.sigmoid_id, EagerRole{gi, EagerStep::skip});
     state->roles.emplace(plan.x.id(), EagerRole{gi, EagerStep::skip});
+    claimed.put_if_absent(plan.sigmoid_id, 1);
+    claimed.put_if_absent(plan.x.id(), 1);
   }
   // SwiGLU store epilogue fold. When a planned group is exactly the
   // gate and up projections of a planned swiglu chain — two members,
@@ -12568,7 +12610,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   if (!elem_chain_off &&
       device().compute().binding_limit() >= kMaxChainLeaves + 3) {
     auto chainable = [&](const array* n) -> bool {
+      // roles.emplace is insert-or-ignore: a node that already carries a
+      // roles entry (an adopted out-gate skip, or any earlier fold that
+      // skipped the claimed mark) keeps it, and the elem plan would
+      // print the member into a group whose eval-time role diverges.
       return n != nullptr && !claimed.count(n->id()) &&
+          !state->role_members.count(n->id()) &&
           FusedChain::can_start(*n);
     };
     // Tape-private: desc refs are exactly the tape entry, the single

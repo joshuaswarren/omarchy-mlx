@@ -8854,3 +8854,37 @@ TEST_CASE("eager cast-edge f32->f16 narrowing keeps its own dispatch") {
   sync_stream(stream);
   expect_bit_exact(ref, out, stream);
 }
+
+TEST_CASE("eager chain leaves fold-claimed nodes to their own roles") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array x = random::normal(Shape{256}, float32);
+  array w = random::normal(Shape{256}, float32);
+  x.eval();
+  w.eval();
+  sync_stream(stream);
+  // The multiply is claimed by another fold role (registered through the
+  // test hook). The elem-chain scan must not scoop it into a group:
+  // folding its AsType producer would strand the chain head without a
+  // materialized buffer when the claimed member evaluates through its
+  // own role instead of the chain (the add_norm double-claim crash).
+  array mask = astype(greater(x, array(0.0f), stream), float32, stream);
+  array out = multiply(mask, w, stream);
+  omarchy::register_skip_claim_for_test(out);
+  array out_ref = multiply(
+      astype(greater(x, array(0.0f), stream), float32, stream),
+      w,
+      stream);
+  out_ref.eval();
+  sync_stream(stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(n, 3);  // Greater + AsType + Multiply: no chain may form
+  expect_bit_exact(out_ref, out, stream);
+}
