@@ -64,6 +64,13 @@
     "QmmVecQ4MultiSubgroupF16R2S4W2"
    ]
   },
+  "gemv-f16-gather-swiglu": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "f16 gather_qmm swiglu fold is bit-exact",
+   "kernels": [
+    "GatherQmmQ4W2R2S8SwigluF16"
+   ]
+  },
   "gemv-3w-r2s19-sibling": {
    "binary": "omarchy_fused_chain_tests",
    "case": "eager q4 decode gemv group r2s19 fast3w sibling is bit-exact",
