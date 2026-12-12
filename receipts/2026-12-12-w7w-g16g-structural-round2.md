@@ -138,3 +138,18 @@ Remaining B=4 cells ranked by measured weight: GDN conv-state
 CopyGeneralU128 handoff (594, ~18/step), resnorm epilogue unfused at
 B=4 (1584), SwiGLU fold-off (815). All need fused-chain kernel work
 with ceilings under ~4% wall each.
+
+## Round 2e — batched-prefill mechanism (gy-folded batch, weight re-read)
+
+Dispatch-parameter comparison (diag profile, same QuantizedMatmul op):
+
+- B=1: `QmmPrefillCoopmatM16BF16Xbf16FullN` gx=192 gy=1, 430us.
+- B=4: `QmmPrefillCoopmatBF16Xbf16FullN` gx=192 **gy=4**, 9300us —
+  21.6x the time for 4x the workgroups (~5.4x per-WG).
+- The batch axis folds into grid-Y; each y-slice re-walks the shared
+  weight tile, and at these K x N sizes the weight read dominates
+  kernel time — so B=4 pays ~4x weight traffic plus contention instead
+  of amortizing one read across packed M rows. The fix direction is
+  pack-batch-into-M (one gy, 512 contiguous rows, one weight walk) or a
+  batched-x shared-weight tile; a tile-name change cannot reach it
+  (prefer-16 falsified in r2d).
