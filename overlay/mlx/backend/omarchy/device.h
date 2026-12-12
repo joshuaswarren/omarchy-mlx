@@ -1081,7 +1081,7 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13G, G13C, G16G, G16S, G16C, G17C, and BMG;
+// Default on G14C, G13G, G13C, G16G, G16S, G16C, G17C, G17S, and BMG;
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
 // BMG (Arc Pro B60, ANV): measured with the Sg32Fast variant on
