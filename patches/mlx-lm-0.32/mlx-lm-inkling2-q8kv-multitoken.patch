@@ -16,7 +16,8 @@
 -                L == 1
 +                1 <= L <= 8
                  and B == 1
-                 and bits == 8
+-                and bits == 8
++                and bits in (4, 8)
                  and group_size == 64
 @@ -514,18 +514,66 @@
              ):
