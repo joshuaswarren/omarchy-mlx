@@ -13015,7 +13015,9 @@ bool rope_norm_pair_enabled(
   if (env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "0") != 0;
   }
-  return seq_len >= 16 && rope_norm_pair_sg128_default_part(device_name);
+  return (seq_len >= 16 &&
+          rope_norm_pair_sg128_default_part(device_name)) ||
+      (seq_len == 1 && rope_norm_pair_decode_default_part(device_name));
 }
 
 // The paired 128-half-workgroup RMSNorm dispatch defaults on where its

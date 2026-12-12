@@ -3342,6 +3342,17 @@ inline bool rope_norm_pair_sg128_default_part(const std::string& device_name) {
   return device_name.find("G16S") != std::string::npos;
 }
 
+// Paired bf16 rope+RMSNorm at decode rows (seq_len == 1) — including the
+// partial-rotary passthrough (dims < D). On the RTX 5060 Ti the 12 -> 6
+// rope-norm dispatch cut lands on the Thunderbolt-bound host-emit path:
+// matched 4-pair ABBA MLX_OMARCHY_ROPE_NORM_PAIR=1 vs =0 on
+// Qwen3.8-2B-4bit measured ~209.2 vs ~207.2 med decode_tps (+~1%) with
+// ids_sha256_16 identical on every leg. Default on only where verified;
+// MLX_OMARCHY_ROPE_NORM_PAIR=0/1 overrides on any part. Pure.
+inline bool rope_norm_pair_decode_default_part(const std::string& device_name) {
+  return device_name.find("NVIDIA GeForce RTX 5060 Ti") != std::string::npos;
+}
+
 // Zero-barrier 256-thread (8x subgroup-32) single-input fused bf16 RMSNorm +
 // full-width half-split RoPE for head_dim == 128 (FastRopeNormSg128BF16):
 // the same subgroupShuffleXor 128-element tree, 0-ULP bit-identical to
