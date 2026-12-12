@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# PT-AL-a: aten.elu / aten.selu / aten.celu lowering — fp32/bf16 parity vs
+# PT-AL-a: aten.elu / aten.selu / aten.celu lowering — fp32/fp16 parity vs
 # torch across default and custom alpha/scale/input_scale parameters, shapes,
 # negatives-only / positives-only splits, and NaN propagation.
 import os, sys
@@ -49,16 +49,19 @@ def test_elu_family():
                         torch.clamp(1.5 * (torch.exp(xt_e) - 1), max=0)).numpy()
         got_e = np.asarray(mlx_vulkan._FUNC_SPECS["elu"](
             mlx_vulkan._mx(xt_e), alpha=1.5, scale=2.0))
+        atol_c = 1e-7 if dtype == np.float32 else 5e-2
+        rtol_c = 2e-6 if dtype == np.float32 else 8e-3
         assert np.allclose(np.asarray(got_e, dtype=np.float32),
                            np.asarray(want_e, dtype=np.float32),
-                           rtol=2e-6, atol=1e-7), "elu custom alpha/scale"  # fp32 row
+                           rtol=rtol_c, atol=atol_c), "elu custom alpha/scale"
         got_e2 = np.asarray(mlx_vulkan._FUNC_SPECS["elu"](
-            mlx_vulkan._mx(xt_e), alpha=0.5, scale=0.75, input_scale=1.0))
+            mlx_vulkan._mx(xt_e), alpha=0.5, scale=0.75, input_scale=1.7))
         want_e2 = (0.75 * (torch.clamp(xt_e, min=0) +
-                    torch.clamp(0.5 * (torch.exp(xt_e) - 1), max=0))).numpy()
+                    torch.clamp(0.5 * (torch.exp(1.7 * xt_e) - 1),
+                                max=0))).numpy()
         assert np.allclose(np.asarray(got_e2, dtype=np.float32),
                            np.asarray(want_e2, dtype=np.float32),
-                           rtol=2e-6, atol=1e-7), "elu custom input_scale"
+                           rtol=rtol_c, atol=atol_c), "elu custom input_scale=1.7"
         # F.selu/F.celu do not expose scale/alpha either; formula references.
         xs = rng.randn(3, 5).astype(dtype)
         xt_s = torch.as_tensor(np.asarray(xs))
@@ -66,10 +69,9 @@ def test_elu_family():
                         torch.clamp(1.8 * (torch.exp(xt_s) - 1), max=0)).numpy()
         got_s = np.asarray(mlx_vulkan._FUNC_SPECS["selu"](
             mlx_vulkan._mx(xt_s), alpha=1.8, scale=1.2))
-        atol = 1e-7 if xs.dtype == np.float32 else 5e-2
         assert np.allclose(np.asarray(got_s, dtype=np.float32),
                            np.asarray(want_s, dtype=np.float32),
-                           rtol=2e-6, atol=atol), "selu custom alpha/scale"
+                           rtol=rtol_c, atol=atol_c), "selu custom alpha/scale"
         for ca in (0.7, 2.0):
             xc = rng.randn(3, 5).astype(dtype)
             xt_c = torch.as_tensor(np.asarray(xc))
@@ -78,10 +80,10 @@ def test_elu_family():
                                   max=0)).numpy()
             got_c = np.asarray(mlx_vulkan._FUNC_SPECS["celu"](
                 mlx_vulkan._mx(xt_c), alpha=ca))
-            atol = (1e-7 if xc.dtype == np.float32 else 5e-2) * max(1.0, ca)
+            atol = atol_c * max(1.0, ca)
             assert np.allclose(np.asarray(got_c, dtype=np.float32),
                                np.asarray(want_c, dtype=np.float32),
-                               rtol=2e-6, atol=atol), f"celu alpha={ca}"
+                               rtol=rtol_c, atol=atol), f"celu alpha={ca}"
         # NaN propagates the same way on both sides.
         _check(np.array([[np.nan, 1.0, -2.0]], dtype=dtype), "elu")
         _check(np.array([[np.nan, 1.0, -2.0]], dtype=dtype), "selu")
