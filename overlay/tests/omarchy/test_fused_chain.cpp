@@ -3655,6 +3655,75 @@ TEST_CASE("rope norm pair covers unequal heads and the kv window") {
 // part admits it (here forced by MLX_OMARCHY_NORM_APPLE_128); the shared
 // guard alone never serves 128. 32 q heads + 8 kv heads is the 4B
 // decode shape.
+// Partial rotary (dims < D): the pair kernel's passthrough tail passes
+// the normalized values beyond 2*half_dims straight through, matching
+// the solo FastRopeNorm dispatch bit for bit. The host gates admit it:
+// D even, half_dims even, weight covers the full row. D=256/dims=64 is
+// the 2B decode qk-norm shape (25% rotary).
+TEST_CASE("rope norm pair covers partial rotary dims < D") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int D = 256;
+  const int dims = 64;
+  array xq = astype(
+      random::normal(Shape{1, 8, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array xk = astype(
+      random::normal(Shape{1, 2, 1, D}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array wq = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array wk = astype(
+      random::normal(Shape{D}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array offset = array(17, int32);
+  const int64_t norm_pair_a = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16);
+  const int64_t norm_pair_b = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairAppleBF16);
+  const int64_t norm_pair_w64 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairBF16W64);
+  const int64_t norm_pair_sg128 = static_cast<int64_t>(
+      omarchy::ComputeKernel::FastRopeNormPairSg128BF16);
+  auto pair_kernel_seen = [&](int64_t last) {
+    return last == norm_pair_a || last == norm_pair_b ||
+        last == norm_pair_w64 || last == norm_pair_sg128;
+  };
+  auto run_pair = [&](const char* trio) {
+    setenv("MLX_OMARCHY_FUSED_GEMV", "0", 1);
+    setenv("MLX_OMARCHY_FUSED_TRIO", trio, 1);
+    setenv("MLX_OMARCHY_ROPE_NORM_PAIR", trio, 1);
+    array qr = fast::rope_rms_norm(
+        xq, dims, wq, 1e-5f, false, 10000.0f, 1.0f, offset, stream);
+    array kr = fast::rope_rms_norm(
+        xk, dims, wk, 1e-5f, false, 10000.0f, 1.0f, offset, stream);
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({qr, kr});
+    sync_stream(stream);
+    return std::make_tuple(
+        qr, kr, counters().vk_compute_dispatches.load() - before,
+        counters().last_dispatched_kernel.load());
+  };
+  eval({xq, xk, wq, wk, offset});
+  sync_stream(stream);
+  auto [q_pair, k_pair, n_pair, last_pair] = run_pair("1");
+  auto [q_solo, k_solo, n_solo, last_solo] = run_pair("0");
+  unsetenv("MLX_OMARCHY_FUSED_TRIO");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  unsetenv("MLX_OMARCHY_ROPE_NORM_PAIR");
+  CHECK_EQ(n_pair, 1);
+  CHECK(pair_kernel_seen(last_pair));
+  CHECK_EQ(n_solo, 2);
+  CHECK_FALSE(pair_kernel_seen(last_solo));
+  expect_bit_exact(q_solo, q_pair, stream);
+  expect_bit_exact(k_solo, k_pair, stream);
+}
+
 TEST_CASE("rope norm pair D=128 picks the Apple build on admitted parts") {
   if (!compute_available()) {
     return;

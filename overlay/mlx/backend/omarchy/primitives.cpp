@@ -19902,16 +19902,19 @@ bool dispatch_rope_pair(
       // through (matrix, time) strides only, so any W works; the
       // feature stride must stay 1. Row-contiguous inputs never reach
       // this branch (resolved above).
-      if (in.strides()[1] == D && in.strides()[3] == 1 &&
+      if (in.strides()[1] > 0 && in.strides()[1] % D == 0 &&
+          in.strides()[3] == 1 &&
           in.strides()[2] >= 0 &&
           static_cast<uint64_t>(in.strides()[2]) <=
+              std::numeric_limits<uint32_t>::max() &&
+          static_cast<uint64_t>(in.strides()[1]) <=
               std::numeric_limits<uint32_t>::max() &&
           in.strides()[2] % D == 0 &&
           (in.shape(0) == 1 ||
            in.strides()[0] ==
                static_cast<int64_t>(T) * in.strides()[2])) {
         return std::make_pair(
-            static_cast<uint32_t>(D),
+            static_cast<uint32_t>(in.strides()[1]),
             static_cast<uint32_t>(in.strides()[2]));
       }
     }
@@ -19945,8 +19948,12 @@ bool dispatch_rope_pair(
   }
   const bool q_transposed = !q_in.flags().row_contiguous;
   const bool k_transposed = !k_in.flags().row_contiguous;
+  const bool passthrough = dims < D;
   if (q_in.ndim() != k_in.ndim() || k_in.shape(-1) != D ||
-      k_in.shape(-2) != T || D != dims || dims % 2 != 0) {
+      k_in.shape(-2) != T || dims > D || dims % 2 != 0 ||
+      (!norm_pair && dims != D) ||
+      (passthrough &&
+       (T != 1 || (D % 2) != 0 || ((dims / 2) % 2) != 0))) {
     return refuse("shape mismatch");
   }
   int64_t heads_q = 1;
@@ -19958,10 +19965,11 @@ bool dispatch_rope_pair(
     heads_k *= k_in.shape(i);
   }
   const uint32_t half = static_cast<uint32_t>(dims / 2);
+  const uint64_t row_half = static_cast<uint64_t>(D) / 2u;
   const uint64_t cnt_q =
-      static_cast<uint64_t>(q_in.shape(0)) * heads_q * T * half;
+      static_cast<uint64_t>(q_in.shape(0)) * heads_q * T * row_half;
   const uint64_t cnt_k =
-      static_cast<uint64_t>(k_in.shape(0)) * heads_k * T * half;
+      static_cast<uint64_t>(k_in.shape(0)) * heads_k * T * row_half;
   const uint64_t total = cnt_q + cnt_k;
   if (cnt_q == 0 || cnt_k == 0 ||
       q_node.size() != static_cast<size_t>(2 * cnt_q) ||
@@ -20081,7 +20089,8 @@ bool dispatch_rope_pair(
         offset.size() == 1 || offset.ndim() == 0 ? 0 : offset.strides()[0]);
     params.matrix_n = static_cast<uint32_t>(wq_off);
     params.matrix_k = static_cast<uint32_t>(wk_off);
-    params.flags = 1u | (q_transposed ? 4u : 0u) | (k_transposed ? 8u : 0u) |
+    params.flags = 1u | (passthrough ? 2u : 0u) |
+        (q_transposed ? 4u : 0u) | (k_transposed ? 8u : 0u) |
         (uw_q ? 16u : 0u) | (uw_k ? 32u : 0u);
     params.alpha = scale;
     params.beta = static_cast<float>(std::log(base) / half);

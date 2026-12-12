@@ -10051,10 +10051,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         i += 1;
         continue;
       }
+      const int pair_dims = std::get<1>(rope_first.state());
       if (first.shape().size() != second.shape().size() ||
           first.shape(-1) != second.shape(-1) ||
           first.shape(-2) != second.shape(-2) ||
-          first.shape(-1) != std::get<1>(rope_first.state())) {
+          pair_dims > first.shape(-1) ||
+          (pair_dims < first.shape(-1) &&
+           (first.shape(-2) != 1 || (first.shape(-1) % 2) != 0 ||
+            (pair_dims / 2) % 2 != 0))) {
         trace.rej_shape += 2;
         i += 1;
         continue;
