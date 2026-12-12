@@ -23,12 +23,15 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/sdpa_prefill_select.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
@@ -296,6 +299,27 @@ TEST_CASE("sdpa f16 causal ragged shapes match host math and keep masked rows ze
 TEST_CASE("sdpa bf16 decode rows are per-row bit-identical to single-query over the visible prefix") {
   if (!compute_available()) {
     return;
+  }
+  // The premise is the rows arm, which the dispatch only engages while the
+  // composed route keeps the f32-score chain (primitives.cpp
+  // sdpa_rows_composed_f32): cooperative_matrix_f32_8, a 32-lane subgroup,
+  // NO_COOPMAT unset and bf16_fast off. bf16_fast defaults ON for
+  // multi-query calls wherever the coopmat chain is missing, so this gate
+  // also covers lavapipe, where the composed bf16-score intermediates
+  // legitimately differ ~1 ulp from the fused single-query arm.
+  {
+    const auto& caps = omarchy::capability_report(0);
+    const bool coopmat_composed_capable =
+        caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+    const bool bf16_fast = omarchy::sdpa_bf16_fast_enabled(
+        std::getenv("MLX_OMARCHY_SDPA_BF16_FAST"),
+        coopmat_composed_capable,
+        /*prefill_shaped=*/true);
+    if (!coopmat_composed_capable || bf16_fast) {
+      skip("rows arm gated off: no composed f32-score chain on this part");
+      return;
+    }
   }
   Stream stream = gpu_stream();
   const int head_dim = 128;
