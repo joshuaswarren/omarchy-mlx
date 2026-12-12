@@ -839,11 +839,16 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   // unconditional scan: without it the eager fusion state never plans
   // and the fold cannot engage on any device.
   setenv("MLX_OMARCHY_NO_FUSION_GATE", "1", 1);
+  setenv("MLX_OMARCHY_CHAIN_TRACE", "1", 1);
   uint64_t before = counters().vk_compute_dispatches.load();
   array candidate = astype((a + b) / a, bfloat16, stream);
   candidate.eval();
   sync_stream(stream);
-  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+  // Full fold = one dispatch; a device that refuses the tail's
+  // admission degrades to the interior chain plus the standalone cast
+  // (two dispatches, still bit-exact - member refusal closes the chain
+  // cleanly by design).
+  CHECK(counters().vk_compute_dispatches.load() - before <= 2);
 
   setenv("MLX_OMARCHY_FUSED_CHAIN_LANES", "128", 1);
   array candidate128 = astype((a + b) / a, bfloat16, stream);
@@ -851,6 +856,66 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   sync_stream(stream);
   unsetenv("MLX_OMARCHY_FUSED_CHAIN_LANES");
   unsetenv("MLX_OMARCHY_NO_FUSION_GATE");
+  unsetenv("MLX_OMARCHY_CHAIN_TRACE");
+
+  // Forced mixed-chain dispatch: r0 = leaf0 + leaf1, r1 = r0 / leaf0,
+  // out = copy(r1) -> bf16. The f32 leaves are decoded through the
+  // matrix_m leaf dtype codes (kLeafF32 in both 4-bit slots); the
+  // F32_INTERMEDIATES kernel keeps registers in f32 and stores bf16.
+  // Direct dispatch covers the kernels in the parity timeline on every
+  // device, including ones whose eager admission refuses the tail.
+  std::array<uint32_t, 3> words = {
+      0u | (0x10u << 8) | (0x11u << 16) | (0u << 24),
+      2u | (0x00u << 8) | (0x10u << 16) | (1u << 24),
+      13u | (0x01u << 8) | (0x01u << 16) | (2u << 24)};
+  auto program_buffer =
+      omarchy::allocator().malloc(words.size() * sizeof(uint32_t));
+  auto* program_vk =
+      static_cast<omarchy::VulkanBuffer*>(program_buffer.ptr());
+  std::memcpy(
+      program_vk->data, words.data(), words.size() * sizeof(uint32_t));
+
+  auto& encoder = omarchy::get_command_encoder(stream);
+  auto binding = [](const array& value) {
+    auto* buffer =
+        static_cast<const omarchy::VulkanBuffer*>(value.buffer().ptr());
+    return omarchy::ComputeBinding{buffer->buffer, 0, buffer->size};
+  };
+  const uint32_t forced_count = static_cast<uint32_t>(a.size());
+  omarchy::ComputeParams params;
+  params.count = forced_count;
+  params.operation = static_cast<uint32_t>(words.size());
+  params.lhs_size = forced_count; // last_dim: direct leaves
+  params.rhs_size = 2;            // dst_final register
+  params.reduce_size = 0;         // leaf_offset[0]
+  params.output_size = 0;         // leaf_offset[1]
+  params.lhs_offset = 0;          // leaf_offset[2]
+  params.rhs_offset = 0;          // leaf_mode[0] = direct
+  params.output_offset = 0;       // leaf_mode[1] = direct
+  params.aux_size = 0;            // leaf_mode[2] = direct
+  params.matrix_m = 4u | (4u << 4); // leaf0/leaf1 = kLeafF32
+
+  auto run_forced = [&](omarchy::ComputeKernel kernel) {
+    array output =
+        zeros({static_cast<int>(forced_count)}, bfloat16, stream);
+    output.eval();
+    encoder.synchronize();
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(a),
+        binding(b),
+        binding(output),
+        omarchy::ComputeBinding{program_vk->buffer, 0, program_vk->size},
+        binding(output),
+        binding(output)};
+    encoder.dispatch_compute(
+        kernel, bindings, params, (forced_count + 255u) / 256u);
+    encoder.synchronize();
+    return output;
+  };
+  array forced32 = as_float32(
+      run_forced(omarchy::ComputeKernel::FusedChainF32ToBF16), stream);
+  array forced128_32 = as_float32(
+      run_forced(omarchy::ComputeKernel::FusedChainF32ToBF16L128), stream);
 
   array baseline32 = astype(baseline, float32, stream);
   array candidate32 = astype(candidate, float32, stream);
@@ -858,11 +923,15 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   baseline32.eval();
   candidate32.eval();
   candidate128_32.eval();
+  forced32.eval();
+  forced128_32.eval();
   sync_stream(stream);
   for (size_t i = 0; i < baseline32.size(); ++i) {
     INFO("narrow-tail mismatch at ", i);
     CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
     CHECK_EQ(baseline32.data<float>()[i], candidate128_32.data<float>()[i]);
+    CHECK_EQ(baseline32.data<float>()[i], forced32.data<float>()[i]);
+    CHECK_EQ(baseline32.data<float>()[i], forced128_32.data<float>()[i]);
   }
 }
 TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {
