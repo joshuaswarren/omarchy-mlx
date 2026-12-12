@@ -1088,7 +1088,7 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13G, G13C, G16G, G16S, G16C, G17C, and BMG;
+// Default on G14C, G13G, G13C, G16G, G16S, G16C, G17C, G17S, and BMG;
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
 // BMG (Arc Pro B60, ANV): measured with the Sg32Fast variant on
@@ -1099,6 +1099,11 @@ inline bool gdn_conv_coalesced_default(
 // 4-pair interleaved ABBA, identical greedy ids sha c6b125695a910261 on
 // all 8 legs: 63.57 -> 65.54 tok/s (+3.1%, 4/4 pairs);
 // receipts/2026-12-12-w85-g16c-gdn-coalesced-f32a.md.
+// G17S (Apple M5 Pro): measured on mlx-community/Qwen3.5-9B-MLX-4bit
+// (f32 A_log, ctx~512) flock-serialized 5-cycle env-forced ABBA,
+// identical ids_sha256_16 71fae1dc070d91b3 on all 20 legs, zero arm
+// overlap (min-B 52.45 > max-A 51.39): 51.31 -> 52.83 tok/s (+3.0%);
+// receipts/2026-12-12-w7w-g17s-gdn-coalesced-f32a.md.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
@@ -1107,6 +1112,7 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G16C") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
+      device_name.find("G17S") != std::string::npos ||
       device_name.find("BMG") != std::string::npos;
 }
 

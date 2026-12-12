@@ -2891,15 +2891,17 @@ TEST_CASE("G17C takes the measured-winner fold admissions, outgate fold off") {
 // coalesced kernel measured +5.4% decode on Qwen3.8-2B-mlx-4Bit with
 // identical 64-token greedy ids (4-pair ABBA,
 // receipts/2026-12-11-w80-g17s-gdn-coalesced.md). Only the measured
-// gate moves: the GQA/f32a siblings, the Sg32Fast variant, and the
-// Dv-split pair stay off on this part.
+// gates move: the GQA coalesced sibling, the Sg32Fast variant, and the
+// Dv-split pair stay off on this part; the f32a coalesced gate moved on
+// receipts/2026-12-12-w7w-g17s-gdn-coalesced-f32a.md (+3.0% on
+// Qwen3.5-9B-MLX-4bit, ids identical, zero arm overlap).
 TEST_CASE("G17S takes the equal-head GDN coalesced admission") {
   using namespace omarchy;
   const std::string g17s = "Apple M5 Pro (G17S B1)";
 
   CHECK(gdn_conv_coalesced_default(g17s, 8, 8));
   CHECK(!gdn_conv_coalesced_default(g17s, 8, 4));
-  CHECK(!gdn_conv_coalesced_f32a_default(g17s));
+  CHECK(gdn_conv_coalesced_f32a_default(g17s));
   CHECK(!gdn_conv_sg32_fast_default(g17s));
   CHECK(!gdn_conv_dvsplit_default(g17s));
   CHECK(!gdn_decode_coalesced_default(g17s, 8, 4));
