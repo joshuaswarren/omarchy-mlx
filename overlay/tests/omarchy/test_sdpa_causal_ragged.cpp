@@ -23,12 +23,15 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/sdpa_prefill_select.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
@@ -297,6 +300,27 @@ TEST_CASE("sdpa bf16 decode rows are per-row bit-identical to single-query over 
   if (!compute_available()) {
     return;
   }
+  // The premise is the rows arm, which the dispatch only engages while the
+  // composed route keeps the f32-score chain (primitives.cpp
+  // sdpa_rows_composed_f32): cooperative_matrix_f32_8, a 32-lane subgroup,
+  // NO_COOPMAT unset and bf16_fast off. bf16_fast defaults ON for
+  // multi-query calls wherever the coopmat chain is missing, so this gate
+  // also covers lavapipe, where the composed bf16-score intermediates
+  // legitimately differ ~1 ulp from the fused single-query arm.
+  {
+    const auto& caps = omarchy::capability_report(0);
+    const bool coopmat_composed_capable =
+        caps.cooperative_matrix_f32_8 && caps.subgroup_size == 32u &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT");
+    const bool bf16_fast = omarchy::sdpa_bf16_fast_enabled(
+        std::getenv("MLX_OMARCHY_SDPA_BF16_FAST"),
+        coopmat_composed_capable,
+        /*prefill_shaped=*/true);
+    if (!coopmat_composed_capable || bf16_fast) {
+      skip("rows arm gated off: no composed f32-score chain on this part");
+      return;
+    }
+  }
   Stream stream = gpu_stream();
   const int head_dim = 128;
   const float scale = 0.08838834764831845f;  // 1/sqrt(128), the Qwen3 value
@@ -422,4 +446,127 @@ TEST_CASE("sdpa bf16 decode rows kill switch restores the composed route") {
   for (size_t i = 0; i < a.size(); ++i) {
     CHECK_EQ(a[i], b[i]);
   }
+}
+
+// The chunked coopmat PV kernel stores flat row-major into its output view
+// (joshuaswarren/omarchy-mlx#2268), so a packed (B,H,1,D) GQA decode
+// destination is written directly while a strided multi-chunk prefill view
+// still takes the result + copy fallback. Both layouts must agree with the
+// fp64 host composition at bf16 storage granularity; a misplaced row shows
+// up orders of magnitude above the tolerance.
+void run_out_layout_case(
+    Stream stream,
+    int batch,
+    int q_heads,
+    int kv_heads,
+    int q_len,
+    int kv_len,
+    int head_dim,
+    uint32_t seed,
+    const std::string& label) {
+  const int repeats = q_heads / kv_heads;
+  double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
+  auto q_data = unit_pattern(batch * q_heads * q_len * head_dim, seed);
+  auto k_data = unit_pattern(batch * kv_heads * kv_len * head_dim, seed + 1u);
+  auto v_data = unit_pattern(batch * kv_heads * kv_len * head_dim, seed + 2u);
+  const float v_scale = static_cast<float>(scale);
+  for (auto& value : v_data) {
+    value *= v_scale;
+  }
+  std::vector<double> q_host(q_data.begin(), q_data.end());
+  std::vector<double> k_host(k_data.begin(), k_data.end());
+  std::vector<double> v_host(v_data.begin(), v_data.end());
+
+  array q = astype(
+      array(q_data.begin(), Shape{batch, q_heads, q_len, head_dim}, float32),
+      bfloat16, stream);
+  array k = astype(
+      array(k_data.begin(), Shape{batch, kv_heads, kv_len, head_dim}, float32),
+      bfloat16, stream);
+  array v = astype(
+      array(v_data.begin(), Shape{batch, kv_heads, kv_len, head_dim}, float32),
+      bfloat16, stream);
+  q.eval();
+  k.eval();
+  v.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+
+  // bf16 inputs widen exactly; two runs must agree bit for bit.
+  array out = fast::scaled_dot_product_attention(
+      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      false, stream);
+  out.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  array out2 = fast::scaled_dot_product_attention(
+      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      false, stream);
+  out2.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  std::vector<float> a = flat(out, stream);
+  std::vector<float> b = flat(out2, stream);
+  REQUIRE_EQ(a.size(), b.size());
+  for (size_t i = 0; i < a.size(); ++i) {
+    CHECK_EQ(a[i], b[i]);
+  }
+
+  double err_sq = 0.0, ref_sq = 0.0;
+  size_t nans = 0;
+  for (int bi = 0; bi < batch; ++bi) {
+    for (int h = 0; h < q_heads; ++h) {
+      const int kv = h / repeats;
+      const double* k_head =
+          k_host.data() +
+          (static_cast<size_t>(bi) * kv_heads + kv) * kv_len * head_dim;
+      const double* v_head =
+          v_host.data() +
+          (static_cast<size_t>(bi) * kv_heads + kv) * kv_len * head_dim;
+      for (int l = 0; l < q_len; ++l) {
+        std::vector<double> q_row(
+            q_host.begin() +
+                ((static_cast<size_t>(bi) * q_heads + h) * q_len + l) *
+                    head_dim,
+            q_host.begin() +
+                ((static_cast<size_t>(bi) * q_heads + h) * q_len + l + 1) *
+                    head_dim);
+        auto want = host_attention(
+            q_row, k_head, v_head, q_len, kv_len, head_dim, scale, l);
+        size_t base =
+            ((static_cast<size_t>(bi) * q_heads + h) * q_len + l) * head_dim;
+        for (int d = 0; d < head_dim; ++d) {
+          double g = static_cast<double>(a[base + d]);
+          if (std::isnan(g)) {
+            ++nans;
+          }
+          err_sq += (g - want[d]) * (g - want[d]);
+          ref_sq += want[d] * want[d];
+        }
+      }
+    }
+  }
+  double rel_l2 = std::sqrt(err_sq / std::max(ref_sq, 1e-12));
+  CHECK_MESSAGE(nans == 0, label, ": ", nans, " NaN elements");
+  CHECK_MESSAGE(
+      rel_l2 < 0.01,
+      label,
+      ": rel_l2=",
+      rel_l2,
+      " vs fp64 host composition");
+}
+
+TEST_CASE("sdpa bf16 coopmat PV out layouts match host composition") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // Packed (B,H,1,D) GQA decode destinations - the direct-store case.
+  run_out_layout_case(stream, 1, 8, 2, 1, 37, 128, 2101u, "packed B1 H8/2 L1");
+  run_out_layout_case(stream, 2, 16, 4, 1, 128, 128, 2201u, "packed B2 H16/4");
+  run_out_layout_case(stream, 4, 8, 1, 1, 512, 128, 2301u, "packed B4 MQA");
+
+  // Strided multi-chunk destinations (q_len > 64 rows per chunk) - the
+  // copy fallback must land the same values.
+  run_out_layout_case(stream, 1, 8, 2, 96, 200, 128, 2401u, "strided q96");
+  run_out_layout_case(stream, 2, 8, 2, 150, 300, 128, 2501u, "strided B2 q150");
+  run_out_layout_case(stream, 1, 16, 4, 257, 257, 128, 2601u, "strided q257");
 }

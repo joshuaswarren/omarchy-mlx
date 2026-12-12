@@ -154,6 +154,7 @@ jobs:
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
+            omarchy_sdpa_causal_ragged_tests \
             omarchy_conv_gemm_decomp_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
         # The static check validates G14C-only records. This step runs every
@@ -184,6 +185,17 @@ jobs:
         run: ctest --test-dir .work/build -R '^omarchy_sdpa_decode_mask_layout_tests$' --no-tests=error --output-on-failure
       - name: Run standalone split-K decode unit tests
         run: ctest --test-dir .work/build -R '^omarchy_sdpa_split_tests$' --no-tests=error --output-on-failure
+      - name: Run standalone causal-ragged SDPA unit tests (software Vulkan)
+        # Covers the coopmat PV out-layout contract (#2268): packed GQA
+        # decode destinations and strided multi-chunk fallbacks vs the fp64
+        # host composition, on lavapipe.
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build -R '^omarchy_sdpa_causal_ragged_tests$' --no-tests=error --output-on-failure
       - name: Run standalone step-timeline unit tests
         run: ctest --test-dir .work/build -R '^omarchy_step_timeline_tests$' --no-tests=error --output-on-failure
       - name: Run standalone vram-activations unit tests
