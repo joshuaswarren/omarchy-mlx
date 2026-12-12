@@ -817,6 +817,184 @@ TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (gate, bit-exact)")
   }
 }
 
+TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array a = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
+  array b = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
+  a.eval();
+  b.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  array baseline = astype((a + b) / a, bfloat16, stream);
+  baseline.eval();
+  sync_stream(stream);
+
+  enable_fusion();
+  // This tape holds no prescan anchor primitive, so restore the
+  // unconditional scan: without it the eager fusion state never plans
+  // and the fold cannot engage on any device.
+  setenv("MLX_OMARCHY_NO_FUSION_GATE", "1", 1);
+  // Engagement is asserted per admission class through
+  // last_dispatched_kernel (stored unconditionally at dispatch). Tail
+  // admitted: the tape's last dispatch is a FusedChainF32ToBF16 variant
+  // and the whole tape folds to one dispatch. Tail refused: the
+  // interior chain folds and the AsType evaluates as a standalone cast
+  // - two dispatches with a non-chain kernel last. Both classes are
+  // correct (member refusal closes the chain cleanly); a count that
+  // matches neither - e.g. 3, the fold never engaged - fails.
+  auto check_fold_class = [](uint64_t before) {
+    const uint64_t delta =
+        counters().vk_compute_dispatches.load() - before;
+    const int64_t last = counters().last_dispatched_kernel.load();
+    const bool tail_folded =
+        last == static_cast<int64_t>(
+                    omarchy::ComputeKernel::FusedChainF32ToBF16) ||
+        last == static_cast<int64_t>(
+                    omarchy::ComputeKernel::FusedChainF32ToBF16L128);
+    INFO("last_dispatched_kernel=", last, " delta=", delta);
+    CHECK_EQ(delta, static_cast<uint64_t>(tail_folded ? 1 : 2));
+  };
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = astype((a + b) / a, bfloat16, stream);
+  candidate.eval();
+  sync_stream(stream);
+  check_fold_class(before);
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN_LANES", "128", 1);
+  uint64_t before128 = counters().vk_compute_dispatches.load();
+  array candidate128 = astype((a + b) / a, bfloat16, stream);
+  candidate128.eval();
+  sync_stream(stream);
+  check_fold_class(before128);
+  unsetenv("MLX_OMARCHY_FUSED_CHAIN_LANES");
+  unsetenv("MLX_OMARCHY_NO_FUSION_GATE");
+
+  // Forced mixed-chain dispatch: r0 = leaf0 + leaf1, r1 = r0 / leaf0,
+  // out = copy(r1) -> bf16. The f32 leaves are decoded through the
+  // matrix_m leaf dtype codes (kLeafF32 in both 4-bit slots); the
+  // F32_INTERMEDIATES kernel keeps registers in f32 and stores bf16.
+  // Direct dispatch covers the kernels in the parity timeline on every
+  // device, including ones whose eager admission refuses the tail.
+  std::array<uint32_t, 3> words = {
+      0u | (0x10u << 8) | (0x11u << 16) | (0u << 24),
+      2u | (0x00u << 8) | (0x10u << 16) | (1u << 24),
+      13u | (0x01u << 8) | (0x01u << 16) | (2u << 24)};
+  auto program_buffer =
+      omarchy::allocator().malloc(words.size() * sizeof(uint32_t));
+  auto* program_vk =
+      static_cast<omarchy::VulkanBuffer*>(program_buffer.ptr());
+  std::memcpy(
+      program_vk->data, words.data(), words.size() * sizeof(uint32_t));
+
+  auto& encoder = omarchy::get_command_encoder(stream);
+  auto binding = [](const array& value) {
+    auto* buffer =
+        static_cast<const omarchy::VulkanBuffer*>(value.buffer().ptr());
+    return omarchy::ComputeBinding{buffer->buffer, 0, buffer->size};
+  };
+  const uint32_t forced_count = static_cast<uint32_t>(a.size());
+  omarchy::ComputeParams params;
+  params.count = forced_count;
+  params.operation = static_cast<uint32_t>(words.size());
+  params.lhs_size = forced_count; // last_dim: direct leaves
+  params.rhs_size = 2;            // dst_final register
+  params.reduce_size = 0;         // leaf_offset[0]
+  params.output_size = 0;         // leaf_offset[1]
+  params.lhs_offset = 0;          // leaf_offset[2]
+  params.rhs_offset = 0;          // leaf_mode[0] = direct
+  params.output_offset = 0;       // leaf_mode[1] = direct
+  params.aux_size = 0;            // leaf_mode[2] = direct
+  params.matrix_m = 4u | (4u << 4); // leaf0/leaf1 = kLeafF32
+
+  auto run_forced = [&](omarchy::ComputeKernel kernel) {
+    array output =
+        zeros({static_cast<int>(forced_count)}, bfloat16, stream);
+    output.eval();
+    encoder.synchronize();
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(a),
+        binding(b),
+        binding(output),
+        omarchy::ComputeBinding{program_vk->buffer, 0, program_vk->size},
+        binding(output),
+        binding(output)};
+    encoder.dispatch_compute(
+        kernel, bindings, params, (forced_count + 255u) / 256u);
+    encoder.synchronize();
+    return output;
+  };
+  array forced32 = as_float32(
+      run_forced(omarchy::ComputeKernel::FusedChainF32ToBF16), stream);
+  array forced128_32 = as_float32(
+      run_forced(omarchy::ComputeKernel::FusedChainF32ToBF16L128), stream);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  array candidate128_32 = astype(candidate128, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  candidate128_32.eval();
+  forced32.eval();
+  forced128_32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("narrow-tail mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+    CHECK_EQ(baseline32.data<float>()[i], candidate128_32.data<float>()[i]);
+    CHECK_EQ(baseline32.data<float>()[i], forced32.data<float>()[i]);
+    CHECK_EQ(baseline32.data<float>()[i], forced128_32.data<float>()[i]);
+  }
+}
+TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  // The slot-0/1 uint-word leaf decode reads up to 3 bytes past the
+  // last bf16 element; encode_leaf enforces this as read_end = byte_end
+  // + 3 against the VkBuffer's true size (robustBufferAccess is off),
+  // so an exact-size w buffer refuses the fold on devices that report
+  // real allocation sizes. Back w with a larger buffer so the padded
+  // read stays in bounds everywhere.
+  array wbuf = astype(random::normal(Shape{2080}), bfloat16, stream);
+  array a = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
+  wbuf.eval();
+  a.eval();
+  sync_stream(stream);
+  array w = reshape(slice(wbuf, {0}, {2048}, stream), Shape{32, 64}, stream);
+  w.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  array baseline = (astype(w, float32, stream) + a) / a;
+  baseline.eval();
+  sync_stream(stream);
+
+  enable_fusion();
+  setenv("MLX_OMARCHY_NO_FUSION_GATE", "1", 1);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = (astype(w, float32, stream) + a) / a;
+  candidate.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_NO_FUSION_GATE");
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = as_float32(baseline, stream);
+  array candidate32 = as_float32(candidate, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("dead-cast leaf mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
 TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (silu, bit-exact)") {
   if (!compute_available()) {
     return;

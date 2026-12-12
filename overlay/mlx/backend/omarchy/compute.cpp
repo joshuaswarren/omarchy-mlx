@@ -333,6 +333,8 @@
 #include "fused_chain_f32_l128.h"
 #include "fused_chain_f16_l128.h"
 #include "fused_chain_bf16_l128.h"
+#include "fused_chain_f32_to_bf16.h"
+#include "fused_chain_f32_to_bf16_l128.h"
 #include "fast_rope_bf16.h"
 #include "fast_rope_halfsplit_bf16.h"
 #include "fast_rope_halfsplit_f16.h"
@@ -3718,6 +3720,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fused_chain_f16_l128, fused_chain_f16_l128_size};
     case ComputeKernel::FusedChainBF16L128:
       return {fused_chain_bf16_l128, fused_chain_bf16_l128_size};
+    case ComputeKernel::FusedChainF32ToBF16:
+      return {fused_chain_f32_to_bf16, fused_chain_f32_to_bf16_size};
+    case ComputeKernel::FusedChainF32ToBF16L128:
+      return {fused_chain_f32_to_bf16_l128, fused_chain_f32_to_bf16_l128_size};
     case ComputeKernel::BinaryVecF16:
       return {binary_vec_f16, binary_vec_f16_size};
     case ComputeKernel::BinaryVecBF16:

@@ -262,6 +262,7 @@ struct FusedChainImpl {
   bool materialize_intermediates = true;
   bool open = false;
   bool saw_tape_output = false;
+  bool terminal_cast = false;
 };
 
 FusedChain::FusedChain(bool gate_enabled, bool materialize_intermediates)
@@ -343,6 +344,7 @@ void FusedChain::reset_for_eval() {
   impl_->stream.reset();
   impl_->open = false;
   impl_->saw_tape_output = false;
+  impl_->terminal_cast = false;
 }
 
 bool FusedChain::carries(std::uintptr_t id) const {
@@ -359,7 +361,7 @@ bool FusedChain::try_add(
     const std::vector<array>& node_inputs,
     bool is_tape_output,
     bool allow_sibling) {
-  if (impl_->saw_tape_output) {
+  if (impl_->saw_tape_output || impl_->terminal_cast) {
     return false;
   }
   if (impl_->node_ids.size() >= kMaxChainInstrs) {
@@ -402,7 +404,21 @@ bool FusedChain::try_add(
     }
   }
   if (impl_->open) {
-    if (eval_shape != impl_->eval_shape || node.dtype() != impl_->dtype) {
+    // The narrowing-tail exception mirrors the planner: an f32 chain may
+    // close on an AsType whose bf16 output the FusedChainBF16 store
+    // writes with CastF32BF16-identical round-to-nearest-even math.
+    bool slot2_bf16_ok = true;
+    for (size_t li = 2; li < impl_->leaves.size(); ++li) {
+      if (impl_->leaves[li].dtype() != bfloat16) {
+        slot2_bf16_ok = false;
+        break;
+      }
+    }
+    const bool narrowing_tail =
+        slot2_bf16_ok && op == ChainCopy &&
+        impl_->dtype == float32 && node.dtype() == bfloat16;
+    if (eval_shape != impl_->eval_shape ||
+        (!narrowing_tail && node.dtype() != impl_->dtype)) {
       return false;
     }
   }
@@ -468,9 +484,17 @@ bool FusedChain::try_add(
     // integer targets of a float chain - keeps its own dispatch.
     // Slot 2's buffer doubles as the first-intermediate writeback, so
     // only storage-typed leaves may sit there.
-    uint32_t leaf_dtype = kLeafStorage;
+    uint32_t leaf_dtype =
+        leaf_dtype_code_for(in.dtype()).value_or(kLeafStorage);
     if (in.dtype() != node.dtype()) {
-      if (op != ChainCopy) {
+      // A leaf absent from node_inputs is the pre-cast source bound in
+      // place of a skipped widening AsType: the decode widens it to
+      // exactly the values the node asked for, so the ChainCopy-only
+      // restriction does not apply.
+      const bool via_dead_cast =
+          std::none_of(node.inputs().begin(), node.inputs().end(),
+                       [&in](const array& x) { return x.id() == in.id(); });
+      if (op != ChainCopy && !via_dead_cast) {
         // A promoted operand arrives through its own AsType member;
         // any other dtype mismatch means the decode would apply a cast
         // the node never asked for.
@@ -599,6 +623,10 @@ bool FusedChain::try_add(
 
   impl_->program.push_back(pack_instruction(op, a.value(), b.value(), dst));
   impl_->node_ids.push_back(node.id());
+  if (impl_->open && op == ChainCopy && impl_->dtype == float32 &&
+      node.dtype() == bfloat16) {
+    impl_->terminal_cast = true;
+  }
   if (impl_->materialize_intermediates) {
     impl_->node_arrays.push_back(node);
   }
@@ -838,8 +866,13 @@ void dispatch_chain(
     kernel = lanes128 ? ComputeKernel::FusedChainF16L128
                       : ComputeKernel::FusedChainF16;
   } else if (out.dtype() == bfloat16) {
-    kernel = lanes128 ? ComputeKernel::FusedChainBF16L128
-                      : ComputeKernel::FusedChainBF16;
+    if (chain.terminal_cast) {
+      kernel = lanes128 ? ComputeKernel::FusedChainF32ToBF16L128
+                        : ComputeKernel::FusedChainF32ToBF16;
+    } else {
+      kernel = lanes128 ? ComputeKernel::FusedChainBF16L128
+                        : ComputeKernel::FusedChainBF16;
+    }
   }
   encoder.dispatch_compute(
       kernel,
@@ -1590,6 +1623,17 @@ struct EagerFusionState {
   // carry the slot), avoiding per-member map lookups and per-chain
   // node allocation on the eval hot path.
   std::vector<FusedChain> elem_chains;
+  // Widening AsType (bf16/f16/etc -> f32) whose only tape consumer is an
+  // elem-chain member: the chain binds the pre-cast buffer as its leaf
+  // and the cast is skip-evaluated. If the member's try_add fails, the
+  // eval-side settle hook materializes the skipped cast on demand.
+  // as_node.id() -> index into chain_dead_cast_nodes.
+  TapeIndex<size_t> chain_dead_casts;
+  std::vector<array> chain_dead_cast_nodes;
+  // Pre-cast source and primitive captured at plan time: the tape loop
+  // detaches the skipped node, so eval must never read its inputs.
+  std::vector<array> chain_dead_cast_sources;
+  std::vector<std::shared_ptr<Primitive>> chain_dead_cast_prims;
   TapeIndex<size_t> gemv_roles;
   std::vector<GemvGroup> gemv_groups;
   TapeIndex<size_t> res_norm_skip_roles;
@@ -1764,8 +1808,13 @@ struct EagerFusionState {
       gather_wsum_roles.track_ = &role_members;
       gdn_conv_skip_roles.track_ = &role_members;
       gdn_conv_roles.track_ = &role_members;
+      chain_dead_casts.track_ = &role_members;
     }
 
+    chain_dead_casts.prepare(tape_size * 2);
+    chain_dead_cast_nodes.clear();
+    chain_dead_cast_sources.clear();
+    chain_dead_cast_prims.clear();
     gemv_roles.prepare(tape_size);
     res_norm_skip_roles.prepare(tape_size);
     dense_gemv_roles.prepare(tape_size);
@@ -1847,6 +1896,9 @@ struct EagerFusionState {
     norm_gated_folds.clear();
     gather_wsum_folds.clear();
     gdn_conv_folds.clear();
+    chain_dead_cast_nodes.clear();
+    chain_dead_cast_sources.clear();
+    chain_dead_cast_prims.clear();
     sdpa_transpose_folds.clear();
     sdpa_transpose_plans.clear();
     sdpa_transpose_skip_roles.clear();
@@ -12628,6 +12680,50 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       return n.desc_use_count() ==
           static_cast<long>(2 + n.siblings().size());
     };
+    // Dead widening cast: an AsType whose only tape consumer is the
+    // member being added can be folded away entirely - the chain binds
+    // the pre-cast buffer as the leaf and the cast's eval is skipped.
+    // The eval-side settle hook re-materializes it if the member is
+    // refused. Only widenings whose source the uint-word leaf decode
+    // covers qualify (leaf_dtype_code_for set).
+    auto dead_cast_source = [&](const array& in,
+                                const array& member) -> const array* {
+      if (!in.has_primitive() ||
+          typeid(in.primitive()) != typeid(AsType) ||
+          in.inputs().size() != 1 || in.dtype() != float32 ||
+          !leaf_dtype_code_for(in.inputs()[0].dtype()).has_value() ||
+          claimed.count(in.id()) || state->role_members.count(in.id()) ||
+          !chain_private(in)) {
+        return nullptr;
+      }
+      // The pre-cast source must produce a real buffer: a chainable
+      // source could be claimed later as an interior member (never
+      // materialized), and an already role-marked source's residency
+      // depends on that fold's contract. Both would leave the leaf
+      // binding and the settle fallback reading a null buffer.
+      const array& src = in.inputs()[0];
+      if (FusedChain::can_start(src) ||
+          state->role_members.count(src.id()) ||
+          claimed.count(src.id())) {
+        return nullptr;
+      }
+      const size_t* u = uses.find(in.id());
+      if (u == nullptr || *u != 1) {
+        return nullptr;
+      }
+      const array* const* c = consumer_of.find(in.id());
+      if (c == nullptr || *c == nullptr || (*c)->id() != member.id()) {
+        return nullptr;
+      }
+      return &in.inputs()[0];
+    };
+    // Marks are speculative during member collection: a chain that
+    // never reaches two members must not leave a skipped AsType behind,
+    // so commit applies them only once the group is created.
+    std::vector<const array*> pending_dead_casts;
+    auto mark_dead_cast = [&](const array& as_node) {
+      pending_dead_casts.push_back(&as_node);
+    };
     // The node's only tape consumer when it is a chainable node that
     // reads it on the same stream and produces the same shape and
     // dtype. uses==1 makes consumer_of that sole consumer.
@@ -12642,8 +12738,19 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       const array& cons = **c;
       if (cons.primitive().stream() != n.primitive().stream() ||
-          cons.dtype() != n.dtype() || cons.shape() != n.shape()) {
+          cons.shape() != n.shape()) {
         return nullptr;
+      }
+      if (cons.dtype() != n.dtype()) {
+        // Narrowing tail edge: an f32 member's output narrowed to bf16 by
+        // a sole-consumer AsType joins as the terminal member; the
+        // FusedChainBF16 store rounds f32->bf16 with the same
+        // round-to-nearest-even math the CastF32BF16 kernel uses.
+        if (!(n.dtype() == float32 &&
+              cons.dtype() == bfloat16 &&
+              typeid(cons.primitive()) == typeid(AsType))) {
+          return nullptr;
+        }
       }
       for (const auto& in : cons.inputs()) {
         if (in.id() == n.id()) {
@@ -12759,7 +12866,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       };
       bool seed_ok = plan_count != 0;
       for (const auto& in : cur->inputs()) {
-        if (!seed_ok || !leaf_fits(in)) {
+        if (!seed_ok) {
+          break;
+        }
+        if (const array* dsrc = dead_cast_source(in, *cur)) {
+          if (leaf_fits(*dsrc)) {
+            mark_dead_cast(in);
+            continue;
+          }
+        }
+        if (!leaf_fits(in)) {
           seed_ok = false;
           break;
         }
@@ -12773,7 +12889,16 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           }
           bool fits = true;
           for (const auto& in : next->inputs()) {
-            if (in.id() != cur->id() && !leaf_fits(in)) {
+            if (in.id() == cur->id()) {
+              continue;
+            }
+            if (const array* dsrc = dead_cast_source(in, *next)) {
+              if (leaf_fits(*dsrc)) {
+                mark_dead_cast(in);
+                continue;
+              }
+            }
+            if (!leaf_fits(in)) {
               fits = false;
               break;
             }
@@ -12783,11 +12908,28 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           }
           cur = next;
           members[n_members++] = cur;
+          // A dtype-changing member (narrowing AsType) is terminal:
+          // letting a further member continue across the cast boundary
+          // would evaluate its inputs at f32 precision while the
+          // interpreter reads the rounded bf16 materialization.
+          if (cur->dtype() != members[0]->dtype()) {
+            break;
+          }
         }
       }
       if (n_members < 2) {
+        pending_dead_casts.clear();
         continue;
       }
+      for (const array* as_node : pending_dead_casts) {
+        state->chain_dead_cast_nodes.push_back(*as_node);
+        state->chain_dead_cast_sources.push_back(as_node->inputs()[0]);
+        state->chain_dead_cast_prims.push_back(as_node->primitive_ptr());
+        state->chain_dead_casts.put_if_absent(
+            as_node->id(), state->chain_dead_cast_nodes.size() - 1);
+        claimed.put_if_absent(as_node->id(), 1);
+      }
+      pending_dead_casts.clear();
       if (elem_chain_trace) {
         std::fprintf(stderr, "[elem-chain] grp:");
         for (size_t mi = 0; mi < n_members; ++mi) {
@@ -12826,7 +12968,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
   }
   }
-  if (use_cache) {
+    if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
       fold_plan_cache_insert(plan_key, std::move(*tmpl));
     }
@@ -15377,6 +15519,9 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     step.node.copy_shared_buffer(tmp);
     encoder.add_temporary(step.node);
   };
+  if (eager_state->chain_dead_casts.find(node.id()) != nullptr) {
+    return true;
+  }
   if (auto skip = eager_state->res_norm_skip_roles.find(node.id());
       skip != nullptr) {
     return eager_state->gemv_groups[*skip].res_norm_done;
@@ -16464,6 +16609,37 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return true;
   }
 
+  auto resolve_dead_cast_inputs = [&](const array& n) {
+    std::vector<array> ins = n.inputs();
+    for (auto& in : ins) {
+      if (auto* di = eager_state->chain_dead_casts.find(in.id())) {
+        in = eager_state->chain_dead_cast_sources[*di];
+      }
+    }
+    return ins;
+  };
+  auto settle_dead_cast_inputs = [&](const array& n) {
+    for (const auto& in : n.inputs()) {
+      auto* di = eager_state->chain_dead_casts.find(in.id());
+      if (di == nullptr) {
+        continue;
+      }
+      array& dead = eager_state->chain_dead_cast_nodes[*di];
+      if (dead.data_shared_ptr() != nullptr) {
+        continue;
+      }
+      // The consuming member was refused and is about to evaluate
+      // normally: run the skipped cast so its real input exists.
+      array tmp(
+          dead.shape(),
+          dead.dtype(),
+          eager_state->chain_dead_cast_prims[*di], {});
+      std::vector<array> outs{tmp};
+      eager_state->chain_dead_cast_prims[*di]->eval_gpu(
+          {eager_state->chain_dead_cast_sources[*di]}, outs);
+      dead.copy_shared_buffer(tmp);
+    }
+  };
   if (role.step == EagerStep::elem_head) {
     // The chain interpreter binds up to kMaxChainLeaves + 3 buffers.
     if (device().compute().binding_limit() < kMaxChainLeaves + 3) {
@@ -16473,7 +16649,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       return false;
     }
     auto& chain = eager_state->elem_chains[role.group];
-    if (!chain.try_add(node, node.inputs(), false)) {
+    if (!chain.try_add(node, resolve_dead_cast_inputs(node), false)) {
+      settle_dead_cast_inputs(node);
       if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
         std::fprintf(
             stderr, "[elem-chain] head FAIL %s#%zu\n",
@@ -16494,7 +16671,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       // slot is closed. Let this member re-head it: the rest of the
       // planned chain still fuses instead of every member falling
       // back to per-node dispatch.
-      if (!chain.try_add(node, node.inputs(), false)) {
+      if (!chain.try_add(node, resolve_dead_cast_inputs(node), false)) {
+        settle_dead_cast_inputs(node);
         if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
           std::fprintf(
               stderr, "[elem-chain] orphan member %s#%zu\n",
@@ -16507,7 +16685,8 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       }
       return true;
     }
-    if (!chain.try_add(node, node.inputs(), false)) {
+    if (!chain.try_add(node, resolve_dead_cast_inputs(node), false)) {
+      settle_dead_cast_inputs(node);
       if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
         std::fprintf(
             stderr, "[elem-chain] try_add FAIL %s#%zu -> partial tail\n",

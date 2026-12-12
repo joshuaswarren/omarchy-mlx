@@ -2911,6 +2911,12 @@ enum class ComputeKernel : uint16_t {
   // f16 inputs, arbitrary batch, strides, and kernel dilations. Appended
   // before Count so earlier ComputeKernel profile ids stay stable.
   ConvTranspose2dOlaF16,
+  // fused_chain.comp with -DUSE_BF16 -DF32_INTERMEDIATES: bf16 store but
+  // f32 intermediate registers, for chains closed by a narrowing
+  // f32->bf16 AsType tail. Appended before Count so earlier profile
+  // kernel ids do not move.
+  FusedChainF32ToBF16,
+  FusedChainF32ToBF16L128,
   Count,
 };
 
