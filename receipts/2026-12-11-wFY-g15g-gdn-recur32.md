@@ -162,3 +162,29 @@ budget.
   these cells; five cells were contaminated (one out-of-memory) and were
   discarded, then rerun alone. Every cell in this receipt ran with no other
   bench on the box; the driver checks for one between legs.
+
+
+## Probe naming and scope (review fix)
+
+The `pf512` / `pf2048` labels in the tables above are the **464-token
+and 1974-token standard bench prompts** of this session, not the
+arithmetic-prompt series of
+`receipts/2026-12-11-g15g-m3air-audit.md` (its `p512 arith` /
+`p2048 arith` cells). The two series are different probes.
+
+Consequences, stated plainly:
+
+- The audit's recorded objection — the **p2048 arithmetic-prompt digest
+  divergence under recur32** (where mode 1 and mode 2 legs agreed with
+  each other on every cell) — has **not** been re-run on the admission
+  wheel in this session. It stands as recorded, and mode 1 keeps its
+  opt-in.
+- Mode 2's admission here rests on the 464- and 1974-token standard
+  prompts only (8/8 interleaved legs, identical ids per length). Until
+  the arithmetic-p2048 cell is re-run on the admission wheel, mode 2's
+  parity claim is scoped to those standard-prompt lengths.
+- The audit's `p512 arith` cell was digest-equal on the old wheel while
+  this session's 464-token standard prompt diverges on mode 1 against
+  the main wheel (`4efca91c` -> `b466b749`) — different prompt series
+  and different wheels; the records disagree with each other rather than
+  with themselves, and both are kept as written.

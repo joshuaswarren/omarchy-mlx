@@ -860,8 +860,12 @@ inline size_t resolve_gpu_cores(
 // H392-caveat model Qwen3.5-9B +1.2% pf with identical ids — no flip;
 // receipts/2026-12-11-w8a-g13s-part-pass/).
 // G13D is not admitted: unmeasured there.
-// G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
-// arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
+// G15G: maskless takes mode 2 (see the G15G clause below). MODE 1 stays
+// opt-in: the p2048 arithmetic-prompt digest diverged under mode 1 on the
+// audited wheel (receipts/2026-12-11-g15g-m3air-audit.md), and that
+// arithmetic probe has not been re-run on the admission wheel, so mode 1
+// keeps its recorded objection. Mode 2 admission rests on the standard
+// 464/1974-token prompt cells in receipts/2026-12-11-wFY-g15g-gdn-recur32.md.
 // G15S is not admitted: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
 // ids identical at pf512 (8/8 interleaved legs) but the pp2048 32-token digest diverged, so it stays opt-in under
 // the same parity rule (receipts/2026-12-11-w80-g15s-m3pro-audit.md).
@@ -891,11 +895,14 @@ inline int gdn_recur32_default_mode(
     return 2;
   }
   // G15G (Apple M3, 10-core): maskless prefill takes mode 2 —
-  // Qwen3.8-2B-4bit pf512 257.0 vs 247.1 tok/s (+3.99%) and pf2048
-  // 268.9 vs 258.8 (+3.90%), 8/8 interleaved legs each, identical greedy
-  // ids at both lengths. Mode 1 is as fast but moves the pf512 digest
-  // (4efca91c -> b466b749), so it stays opt-in; masked prefill stays 0
-  // (unmeasured).
+  // Qwen3.8-2B-4bit 257.0 vs 247.1 tok/s (+3.99%) at the 464-token
+  // standard prompt and 268.9 vs 258.8 (+3.90%) at the 1974-token
+  // standard prompt, 8/8 interleaved legs each, identical greedy ids at
+  // both lengths. Mode 1 is as fast but moves the 464-token digest
+  // (4efca91c -> b466b749), so it stays opt-in. Scope: the audit's p2048
+  // ARITHMETIC-prompt probe (the recorded mode-1 objection) is a
+  // different series and has not been re-run on this wheel; mode 1 keeps
+  // its opt-in. Masked prefill stays 0 (unmeasured).
   // receipts/2026-12-11-wFY-g15g-gdn-recur32.md
   if (!has_mask && device_name.find("G15G") != std::string::npos) {
     return 2;
