@@ -1022,6 +1022,9 @@ enum class ComputeKernel : uint16_t {
   Exl3DecodeF32,
   Exl3DecodeF16,
   Exl3DecodeBF16,
+  // EXL3 fused multi-row GEMV (fast::Exl3GemvMr;
+  // shaders/exl3_gemv_mr.comp).
+  Exl3GemvMrF32,
   // Decode gather_qmm_sub reading the scales, biases and index arrays in
   // place (no per-call staging copy). Append-only profile id.
   GatherQmmSubDirectF16,
