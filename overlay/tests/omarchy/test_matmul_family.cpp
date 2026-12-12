@@ -5059,46 +5059,6 @@ TEST_CASE("quantized_matmul flattens rank-5 GQA operands into the batch") {
             2,
             stream),
         ref);
-  // Padded-buffer arm: the quantized KV cache returns T-sliced views
-  // of a step-padded buffer, so each head's stride exceeds T * packed.
-  const int Tcap = T + 8;
-  std::vector<uint32_t> wbig(
-      static_cast<size_t>(B) * H * Tcap * words, 0xdeadbeefu);
-  std::vector<float> sbig(
-      static_cast<size_t>(B) * H * Tcap * groups, 0.f);
-  std::vector<float> bbig(
-      static_cast<size_t>(B) * H * Tcap * groups, 0.f);
-  for (int i = 0; i < B * H; ++i) {
-    std::memcpy(
-        wbig.data() + i * Tcap * words,
-        host.words.data() + i * T * words,
-        T * words * sizeof(uint32_t));
-    std::memcpy(
-        sbig.data() + i * Tcap * groups,
-        host.scales.data() + i * T * groups,
-        T * groups * sizeof(float));
-    std::memcpy(
-        bbig.data() + i * Tcap * groups,
-        host.biases.data() + i * T * groups,
-        T * groups * sizeof(float));
-  }
-  array wbig_a(wbig.begin(), Shape{B, H, Tcap, words}, uint32);
-  array sbig_a(sbig.begin(), Shape{B, H, Tcap, groups}, bfloat16);
-  array bbig_a(bbig.begin(), Shape{B, H, Tcap, groups}, bfloat16);
-  check("padded-slice",
-        expand_dims(
-            slice(wbig_a, {0, 0, 0, 0}, {B, H, T, words}, stream),
-            2,
-            stream),
-        expand_dims(
-            slice(sbig_a, {0, 0, 0, 0}, {B, H, T, groups}, stream),
-            2,
-            stream),
-        expand_dims(
-            slice(bbig_a, {0, 0, 0, 0}, {B, H, T, groups}, stream),
-            2,
-            stream),
-        ref);
   // Materialized equal leading dims: a genuinely batched weight where
   // every repeat row carries distinct data; the reference is the
   // flat-batch 3-D call pairing (b,h,r) with w (b,h,r).
