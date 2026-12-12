@@ -62,13 +62,37 @@ one-at-a-time.
 
 ## Matched-wheel verification
 
-TBD — wheel A (main) vs wheel B (main + this row) interleaved
-ABBA on the same model, plus a dense decode control.
+- Engagement census (contention-immune): same-wheel B
+  `MLX_OMARCHY_TRACE_DISPATCH=1`, pf64 gen16, identical run —
+  no env (row default): 230 SUBMITs, 210 `batch_over_budget`;
+  `MLX_OMARCHY_BATCH_WORK=5000` (faithful moe_q4=0 fallback
+  proxy): 447 SUBMITs, 427 `batch_over_budget`. The row's
+  gather batches pack ~2x more work per submission — the
+  post-#2196 flag routing reaches `moe_q4` on this board.
+- Same-wheel ABBA (arm A = `MLX_OMARCHY_BATCH_WORK=5000`
+  fallback proxy on the identical binary, arm B = row default,
+  5 pairs, pf512 gen64, quiet box, wheel
+  `0.32.4.dev202612120451+34387a232`):
+
+  | arm | gen_tps legs (sorted) | med |
+  |-----|-----------------------|-----|
+  | A (env=5000) | 138.13, 139.52, 139.66, 139.67, 139.80, 139.95, 139.95, 140.10, 140.14, 140.28 | 139.88 |
+  | B (row) | 141.77, 142.68, 142.68, 142.74, 142.84, 142.88, 142.89, 142.92, 142.92, 142.98 | 142.86 |
+
+  Decode **+2.13%**, min-B 141.77 > max-A 140.28 on all 20 legs,
+  greedy `ids_sha` `58d99afd6ac58d90` identical everywhere.
+  Prefill flat (pp med 336.2 A vs 336.5 B) — the flag routing
+  keeps real prefill on `prefill_budget`. Dense control:
+  trivially identical — both arms route dense batches to the
+  same `budget=5000` on the identical binary.
 
 ## Kernel/driver identity
 
 - Vulkan device: `Apple M5 Pro (G17S)` (Borealis driver)
 - Kernel: `7.3.0-17.v272-28-ARCH`
-- Wheel A provenance: `mlx-omarchy 0.32.4.dev…+<main>` (verified
-  `match` via `mlx_provenance.py`)
-- Wheel B provenance: `mlx-omarchy 0.32.4.dev…+<pr head>`
+- Measurement wheel provenance:
+  `mlx-omarchy 0.32.4.dev202612120451+34387a232` (this branch's
+  head commit; sha256 `1817449d…`), installed in a second venv
+  on-device. The env-sweep and confirm legs ran on release wheel
+  `0.32.4.dev202612120111+diag.f7c556d` (env proxy only needs
+  the dose-override path, present there).
