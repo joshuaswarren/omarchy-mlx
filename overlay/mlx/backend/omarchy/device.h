@@ -2377,14 +2377,19 @@ inline bool inkling_rel_attention_coopmat8_default_part(
 }
 // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
 // gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128): default on only on
-// Apple G17C (M5 Max NAX fGeMM16x16x16).
+// Apple G17C (M5 Max NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070,
+// Mesa 26.3.1): Qwen3.8-9B-4bit pp~2400 4-pair ABBA +10.0% prefill
+// (1657.3 vs 1506.9 ppts), identical greedy ids in all 16 legs; the
+// 32-lane-subgroup WG runs under the requiredSubgroupSize=32 pin
+// (receipts/2026-12-11-w8y-radv-gdn-prefill-nax.md).
 // MLX_OMARCHY_GDN_PREFILL_NAX_BF16=1/0 overrides for tests and bisection. Pure.
 inline bool gdn_prefill_coopmat16_nax_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 // Dense 16x16x16 float16 cooperative-matrix GEMM (matmul_coopmat16_nax_f16.comp):
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
