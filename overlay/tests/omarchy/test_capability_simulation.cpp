@@ -2924,6 +2924,24 @@ TEST_CASE("G16C takes recur32 mode 2 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode("Apple M5 Pro (G17S B1)", false, false) == 0);
 }
 
+// G16G (Apple M4) admission: maskless GDN prefill takes recur32 mode 1
+// — Qwen3.8-2B-4bit pf512 +4.6% (8/8 interleaved legs, ids identical),
+// pf2048 +6.6% ids identical; masked stays 0 (unmeasured).
+// receipts/2026-12-11-w80-g16g-gdn-recur32.md
+TEST_CASE("G16G takes recur32 mode 1 on maskless GDN prefill") {
+  using namespace omarchy;
+  const std::string g16g = "Apple M4 (G16G B0)";
+
+  CHECK(gdn_recur32_default_mode(g16g, false, false) == 1);
+  CHECK(gdn_recur32_default_mode(g16g, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g16g, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g16g, true, true) == 0);
+  // Sibling parts keep their measured modes.
+  CHECK(gdn_recur32_default_mode("Apple M2 Max (G14C B1)", false, false) == 1);
+  CHECK(gdn_recur32_default_mode("Apple M3 Pro (G15S B1)", false, false) == 0);
+  CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 0);
+}
+
 // G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
 // R2S19W2Fast tile is default-on for N % 1216 == 0 (receipts/
 // 2026-12-11-g18g-swiglu-r2s19: +1.24% e2e decode, identical greedy ids).

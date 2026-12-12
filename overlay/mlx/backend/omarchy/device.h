@@ -858,6 +858,9 @@ inline size_t resolve_gpu_cores(
 // G15S is not admitted: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
 // ids identical at pf512 (8/8 interleaved legs) but the pp2048 32-token digest diverged, so it stays opt-in under
 // the same parity rule (receipts/2026-12-11-w80-g15s-m3pro-audit.md).
+// G16G joins the maskless mode-1 parts: Apple M4 (10-core) measured +4.6% pf512 (8/8 interleaved legs,
+// ids identical) and +6.6% pf2048 on Qwen3.8-2B-4bit, digests identical at both lengths
+// (receipts/2026-12-11-w80-g16g-gdn-recur32.md). Masked stays 0 (unmeasured).
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,
@@ -882,6 +885,7 @@ inline int gdn_recur32_default_mode(
   }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
+       device_name.find("G16G") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
        device_name.find("G13C") != std::string::npos ||
        device_name.find("G17P") != std::string::npos)) {
