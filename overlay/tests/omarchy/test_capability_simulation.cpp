@@ -2563,7 +2563,7 @@ TEST_CASE("G17S declines the coopmat rows128/rows64/SG4 capability fallback") {
   using omarchy::qmm_coopmat_rows128_requested;
   using omarchy::qmm_coopmat_rows64_requested;
   using omarchy::qmm_coopmat_sg4_requested;
-  CapabilityReport caps{};
+  omarchy::CapabilityReport caps{};
   caps.device_name = "Apple M5 Pro (G17S B1)";
   caps.cooperative_matrix_f32_8 = true;
   caps.subgroup_size = 32u;
@@ -3333,6 +3333,7 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
 }
 
 TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
+  using namespace omarchy;
   const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
 
   // f32-A_log GQA (hk != hv) is the admitted route; bf16 A_log and
@@ -3424,13 +3425,21 @@ TEST_CASE("capsim cmat16 min_m per-device floors") {
         1024u);
   {
     EnvScope scope("MLX_OMARCHY_QMM_CMAT16_MIN_M");
+    // Env reads are cached per eval boundary (device.h env_str/env_note_eval):
+    // the default checks above populated this epoch's entry for the variable,
+    // so a bare setenv() here is invisible and both arms would read the
+    // default back. Cross the boundary after each change, and once more after
+    // the scope restores, so the override cannot leak into later cases.
     setenv("MLX_OMARCHY_QMM_CMAT16_MIN_M", "1", 1);
+    omarchy::env_note_eval();
     CHECK(omarchy::qmm_cmat16_min_m_requested(
               "NVIDIA GeForce RTX 5060 Ti") == 1u);
     setenv("MLX_OMARCHY_QMM_CMAT16_MIN_M", "99999", 1);
+    omarchy::env_note_eval();
     CHECK(omarchy::qmm_cmat16_min_m_requested(
               "AMD Radeon RX 9070 (RADV GFX1201)") == 99999u);
   }
+  omarchy::env_note_eval();
 }
 
 // RTX 5060 Ti NAX prefill admissions (receipts/

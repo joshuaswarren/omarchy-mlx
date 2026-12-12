@@ -111,8 +111,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Long part: CPU-only libmlx plus the translator/vocab test targets.
     # Last 20 merged-job runs measured 6.3-17.5 min for this half on top of
-    # shared setup; 30 covers the worst case with margin.
-    timeout-minutes: 30
+    # shared setup; 30 covers the worst case with margin. The
+    # capability-simulation matrix (16 simulated profiles, 24 cases and
+    # ~6.9k assertions each) runs here too, so 45 keeps margin after it.
+    timeout-minutes: 45
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 2
     steps:
@@ -143,7 +145,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
-      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce and fused-parity unit tests
+      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce, fused-parity and capability-simulation unit tests
         run: |
           cmake --build .work/build --target omarchy_custom_kernel_translate_tests \
             omarchy_vocab_tail_tests omarchy_sdpa_decode_mask_layout_tests \
@@ -151,7 +153,7 @@ jobs:
             omarchy_vram_activations_tests omarchy_runtime_tests \
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
-            omarchy_sg8_prefill_swiglu_tests
+            omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
         # The static check validates G14C-only records. This step runs every
         # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
@@ -160,6 +162,21 @@ jobs:
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
           python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 90
+      - name: Run the capability-simulation unit tests (software Vulkan, every simulated profile)
+        # test_capability_simulation.cpp pins which part takes which device.h
+        # route (greedy word, qmm_*, sdpa_*, gdn_*) and asserts the gate-chosen
+        # fallback or the loud named refusal under each simulated capability
+        # profile. The target was built by no workflow and run by none, so all
+        # of those pins were unenforced here: a stale row could ship green.
+        # CMake already registers one ctest per profile with
+        # MLX_OMARCHY_ALLOW_NON_APPLE=1; this runs all of them on lavapipe.
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build \
+            -R '^omarchy_capability_sim_tests/' \
+            --no-tests=error --output-on-failure --timeout 600 -j2
       - name: Run the translator unit tests
         run: ctest --test-dir .work/build -R omarchy_custom_kernel_translate_tests --output-on-failure
       - name: Run standalone mask-layout unit tests
