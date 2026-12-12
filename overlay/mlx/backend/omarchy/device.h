@@ -2150,9 +2150,14 @@ inline bool qmm_bf16w_default_part(const CapabilityReport& caps) {
 // bf16 matmul instead: matched ABBA on m4base14 pf2048/gen4 B=4 9.1 s vs
 // 11.2 s wall (-19%), B=1 unchanged on the coopmat route, greedy token
 // digests identical (receipts/2026-12-12-w99-g16g-bf16w-batch4.md).
+// G17S (Apple M5 Pro, m5pro14): same shape, smaller margin - matched
+// ABBA on main +2041b25, B=4 pf2048/gen4: bf16w beats the coopmat route
+// and B=1 mildly prefers coopmat, so it joins the batched-only table
+// (receipts/2026-12-12-w99-g17s-bf16w-batch4.md).
 // The unbatched capability default above still governs batch == 1 calls.
 inline bool qmm_bf16w_batch_part(const std::string& device_name) {
-  return device_name.find("G16G") != std::string::npos;
+  return device_name.find("G16G") != std::string::npos ||
+         device_name.find("G17S") != std::string::npos;
 }
 
 // Intel-shaped bf16 cooperative-matrix prefill (MLX_OMARCHY_QMM_INTEL
