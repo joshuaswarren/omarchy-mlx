@@ -64,6 +64,8 @@ signal — **do not admit**:
 | mult32 | `MLX_OMARCHY_MULTI_R2S32=1` | +6.22% | -0.22% | artifact |
 | mult3w | `MLX_OMARCHY_MULTI_3W_R2S19=1` | +5.03% | -0.21% | artifact |
 | gdn-coal-dv | `COALESCED=1,DVSPLIT=1` | +3.30% | +0.15% | artifact |
+| gdn-cd2 | `MLX_OMARCHY_GDN_CONV_DELTA=2` | +3.37% | -0.12% | artifact |
+| sw-16 | `MLX_OMARCHY_SWIGLU_R2S16=1` | +3.03% | +0.11% | artifact |
 | gw | `MLX_OMARCHY_GREEDY_WORD=1` | +18.37% | **+11.38%** | admitted |
 
 All verify arms digest-identical to base. Prefill numbers in the
