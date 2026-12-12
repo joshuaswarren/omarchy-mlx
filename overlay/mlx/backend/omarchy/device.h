@@ -852,6 +852,13 @@ inline size_t resolve_gpu_cores(
 // ABBA pf482 on Qwen3.8-9B-4bit: med 345.0 vs 337.9 tok/s = +2.1%, every
 // recur32 leg above every default leg, identical 32-token decode digest;
 // Qwen3.5-9B digest-equal; receipts/2026-12-11-g13c-gdn-recur32/).
+// Maskless prefill takes mode 1 on G13S too (Apple M1 Pro 14-inch, MacLab
+// m1-pro, j314s, Borealis 78d870ebcc3, kernel 7.3.0-11: 4-pair ABBA on
+// Qwen3.8-2B-4bit pf512 med 559.4 vs 548.2 tok/s = +2.0%, every recur32 leg
+// above every default leg, ids identical on all 8 legs and equal to the
+// platform default digest; Qwen3-4B pf-neutral with identical ids; the
+// H392-caveat model Qwen3.5-9B +1.2% pf with identical ids — no flip;
+// receipts/2026-12-11-w8a-g13s-part-pass/).
 // G13D is not admitted: unmeasured there.
 // G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
 // arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
@@ -896,6 +903,7 @@ inline int gdn_recur32_default_mode(
        device_name.find("G16G") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
        device_name.find("G13C") != std::string::npos ||
+       device_name.find("G13S") != std::string::npos ||
        device_name.find("G17P") != std::string::npos)) {
     return 1;
   }
