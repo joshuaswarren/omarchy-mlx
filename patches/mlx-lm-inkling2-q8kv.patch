@@ -178,7 +178,7 @@
      expand_shifts = (...,) + (None,) * (x.ndim - axis)
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -439,6 +439,48 @@
+@@ -439,6 +439,50 @@
          self, query, key, value, position_bias, sinks, cache, relative_states=None
      ) -> mx.array:
          B, _, L, _ = query.shape
@@ -198,6 +198,8 @@
 +                query_positions = _positions(end - L, L)
 +                key_positions = _key_positions(cache, S, L, end)
 +                distance = query_positions.reshape(1) - key_positions.reshape(S)
++                if position_bias is None:
++                    position_bias = self.rel_logits_proj(relative_states)
 +                R = position_bias.shape[-1]
 +                bias = mx.take(
 +                    position_bias[0, 0], mx.clip(distance, 0, R - 1), axis=-1
