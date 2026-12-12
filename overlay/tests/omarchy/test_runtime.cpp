@@ -1010,10 +1010,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
       CHECK(row.prefill_budget <= row.budget);
     }
     // Either direction is legal: MoE decode wants WIDER submissions where
-    // its per-expert work-groups are tiny (G16S 60000 > 15000) or where one
-    // submission per decode token keeps the step whole (G13C 160000 > 80000,
-    // receipts/2026-12-09-g13c-moe-decode-budget-160000), and a NARROWER cap
-    // where a dense step needs a mid-eval submit to keep the GPU fed.
+    // its per-expert work-groups are tiny (G16S 60000 > 15000), and a
+    // NARROWER cap where a dense step needs a mid-eval submit to keep the
+    // GPU fed — the optimum tracks the per-token dispatch count (G13C
+    // moved 60000 -> 160000 -> 40000 as decode steps got leaner,
+    // receipts/2026-12-12-w7x-g13c-moe-decode-budget-40000.md).
     if (row.moe_decode_budget > 0) {
       CHECK(row.moe_decode_budget >= 5000);
     }
@@ -1088,7 +1089,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true) == 60000);
-  // G13C widens MoE-gather decode batches to 160000 while dense decode
+  // G13C widens MoE-gather decode batches to 40000 while dense decode
   // stays at 80000 and prefill batches keep the 15000 cap. A batch
   // holding a 1-token gather decode kernel is decode work even when a
   // tiled prefill-named kernel shares the batch — MoE models dispatch
@@ -1097,18 +1098,18 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // eval at the prefill budget through the eval latch
   // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, false) == 80000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 160000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 160000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 40000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 40000);
   // G13C splits MoE decode budget by gather family: affine-4-bit
   // GatherQmmQ4* batches narrow to 20000 (Qwen4-35B-A3B) while nvfp4
-  // gather batches take 160000 (Inkling-2-Mini). A board without the
+  // gather batches take 40000 (Inkling-2-Mini). A board without the
   // q4 field falls back to its moe_decode budget, and the flag name
   // predicate keeps nvfp4/tile families out.
   CHECK(omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmQ4W2R4S8BF16"));
   CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmNbFpBF16"));
   CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmTileBF16"));
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 160000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 40000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 20000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 60000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
