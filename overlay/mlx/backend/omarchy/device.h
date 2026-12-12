@@ -1206,14 +1206,17 @@ inline bool gdn_decode_coalesced_default(
 
 // Low-register dedicated SwiGLU (QmmVecQ4SwigluBF16R1S8W2: ROWS_PER_SLOT=1,
 // 8 subgroups, uvec2 weight loads — 2 live rows/SG across gate+up instead of 4,
-// bit-identical to R2S8W2). Default on G14C, G13G, G13C, G16G, and G16S (Apple
-// M1: +0.37% on 4B ctx512 and contributes to +8.19%/+8.23% stacked 5/5 ABBA on
-// 2B; Apple M1 Max 16-inch: +1.61% median on 4B ctx512, 5/5 pairs, identical
-// tokens; Apple M4 Pro G16S: paired with R1S4W2Fast below);
+// bit-identical to R2S8W2). Default on G14C, G13C, G16G, and G16S (Apple
+// M1 Max 16-inch: +1.61% median on 4B ctx512, 5/5 pairs, identical
+// tokens; Apple M4 Pro G16S: paired with R1S4W2Fast below).
+// G13G retracted 2026-12-12: the original +0.37% 4B measurement does not
+// reproduce on current main — R2S8W2 beats R1S8W2 by +2.89% decode on
+// Qwen3.8-2B-4bit ctx512, 4/4 warm ABBA pairs (50.14 vs 48.74 tok/s,
+// min-arm > max-base), identical greedy ids
+// (receipts/2026-12-12-w99-g13g-swiglu-r1-retract.md).
 // MLX_OMARCHY_SWIGLU_R1=0 disables.
 inline bool qmm_swiglu_r1_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos;
