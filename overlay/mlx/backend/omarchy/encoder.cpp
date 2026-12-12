@@ -2536,6 +2536,67 @@ void CommandEncoder::capture_abort() {
   }
 }
 
+bool CommandEncoder::Capture::plan_write_sinks(
+    const std::vector<int>& out_src,
+    std::unordered_set<uint32_t>& pin_inputs) {
+  std::unordered_set<uint32_t> donated(out_src.begin(), out_src.end());
+  // A captured node's write binding that covers a caller input's window
+  // is a dead store into donated storage: the tape consumed the input,
+  // the allocator reissued its bytes, and no output carries the write
+  // back. Rebinding such a binding at replay would scribble on the
+  // caller's live array, so write leaves — and reads of that window
+  // after the first write — keep the captured buffer, which the caller
+  // pins in |held|.
+  auto writes_leaf = [&](const ReplayLeaf& leaf) {
+    if (leaf.slot == kReplayDstSlot) {
+      return true;
+    }
+    if (leaf.slot == kReplaySrcSlot) {
+      return false;
+    }
+    const PendingNode& node = nodes[leaf.node_idx];
+    for (uint32_t w = 0; w < node.nw; ++w) {
+      if (node.wr[w].buffer == leaf.old_buffer &&
+          node.wr[w].offset == leaf.old_range.offset &&
+          node.wr[w].end == leaf.old_range.end) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::unordered_map<uint32_t, uint32_t> first_write;
+  for (const auto& leaf : leaves) {
+    if (!writes_leaf(leaf) || donated.count(leaf.input_idx)) {
+      continue;
+    }
+    const PendingNode& node = nodes[leaf.node_idx];
+    for (uint32_t r = 0; r < node.nr; ++r) {
+      if (node.rd[r].buffer == leaf.old_buffer &&
+          node.rd[r].offset == leaf.old_range.offset &&
+          node.rd[r].end == leaf.old_range.end) {
+        // One binding read and written by its own node cannot split
+        // into a read rebind plus a write sink — refuse the recipe.
+        return false;
+      }
+    }
+    auto it = first_write.find(leaf.input_idx);
+    if (it == first_write.end() || leaf.node_idx < it->second) {
+      first_write[leaf.input_idx] = leaf.node_idx;
+    }
+  }
+  for (auto& leaf : leaves) {
+    auto it = first_write.find(leaf.input_idx);
+    if (it == first_write.end()) {
+      continue;
+    }
+    pin_inputs.insert(leaf.input_idx);
+    if (writes_leaf(leaf) || leaf.node_idx > it->second) {
+      leaf.sink = true;
+    }
+  }
+  return true;
+}
+
 void CommandEncoder::capture_hold(const array& arr) {
   if (!capture_) {
     return;
@@ -2678,6 +2739,11 @@ bool CommandEncoder::replay(
   }
   std::vector<PendingNode> nodes = cap.nodes;
   for (const auto& leaf : cap.leaves) {
+    if (leaf.sink) {
+      // The binding keeps its captured buffer — pinned in cap.held — so
+      // the recipe's writes never touch a live caller input.
+      continue;
+    }
     auto& node = nodes[leaf.node_idx];
     auto* vb = static_cast<const VulkanBuffer*>(
         inputs[leaf.input_idx].buffer().ptr());

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 #include "mlx/types/complex.h"
@@ -1755,6 +1756,99 @@ TEST_CASE("replay output-offset patch honors the eager destination span") {
   CHECK_FALSE(replay_with(0, -1, 0));
   // A negative re-derived offset stays refused with a zero span.
   CHECK_FALSE(replay_with(-1, 0, 0));
+}
+
+TEST_CASE("replay write leaves keep their captured buffer") {
+  // plan_write_sinks restricts leaf rebinds to read bindings: a write
+  // binding covering a caller input's window is a dead store into
+  // donated storage, and rebinding it would scribble on a live array
+  // the graph never returns. Write leaves on inputs the output list
+  // does not hand back keep their captured buffer — maybe_capture pins
+  // it in Capture::held — and reads of that window after the first
+  // write follow the sink so the recipe's dataflow stays consistent.
+  using CmdEnc = omarchy::CommandEncoder;
+  const VkBuffer in_buf =
+      reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x1000));
+  const omarchy::TrackedRange win{in_buf, 0, 16};
+  auto leaf = [&](uint32_t node, uint32_t slot, uint32_t input) {
+    return CmdEnc::ReplayLeaf{node, slot, input, in_buf, win};
+  };
+  // PendingNode is private to the encoder; fabricate through the
+  // capture's own node list and write the hazard sets directly.
+  auto add_node = [&](CmdEnc::Capture& cap, bool reads, bool writes) {
+    cap.nodes.emplace_back();
+    auto& n = cap.nodes.back();
+    if (writes) {
+      n.nw = 1;
+      n.wr[0] = win;
+    }
+    if (reads) {
+      n.nr = 1;
+      n.rd[0] = win;
+    }
+  };
+
+  {
+    // Read at node 0 sees the caller's bytes, write at node 1 sinks,
+    // and the read at node 2 follows the write onto the pinned buffer.
+    CmdEnc::Capture cap;
+    add_node(cap, true, false);
+    add_node(cap, false, true);
+    add_node(cap, true, false);
+    cap.leaves = {
+        leaf(0, CmdEnc::kReplaySrcSlot, 0),
+        leaf(1, CmdEnc::kReplayDstSlot, 0),
+        leaf(2, CmdEnc::kReplaySrcSlot, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({}, pins));
+    CHECK_FALSE(cap.leaves[0].sink);
+    CHECK(cap.leaves[1].sink);
+    CHECK(cap.leaves[2].sink);
+    CHECK(pins == std::unordered_set<uint32_t>{0});
+  }
+  {
+    // A dispatch binding in the node's write set is a write leaf too.
+    CmdEnc::Capture cap;
+    add_node(cap, false, true);
+    cap.leaves = {leaf(0, 0, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({}, pins));
+    CHECK(cap.leaves[0].sink);
+    CHECK(pins == std::unordered_set<uint32_t>{0});
+  }
+  {
+    // One binding read and written by its own node cannot split a read
+    // rebind from a write sink — the recipe must stay eager.
+    CmdEnc::Capture cap;
+    add_node(cap, true, true);
+    cap.leaves = {leaf(0, 0, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK_FALSE(cap.plan_write_sinks({}, pins));
+  }
+  {
+    // An input the graph returns as an output takes the in-place
+    // donation contract — its write leaf rebinds normally.
+    CmdEnc::Capture cap;
+    add_node(cap, false, true);
+    cap.leaves = {leaf(0, CmdEnc::kReplayDstSlot, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({0}, pins));
+    CHECK_FALSE(cap.leaves[0].sink);
+    CHECK(pins.empty());
+  }
+  {
+    // Reads on a different input are untouched by another input's sink.
+    CmdEnc::Capture cap;
+    add_node(cap, false, true);
+    add_node(cap, true, false);
+    cap.leaves = {
+        leaf(0, CmdEnc::kReplayDstSlot, 0),
+        leaf(1, CmdEnc::kReplaySrcSlot, 1)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({}, pins));
+    CHECK(cap.leaves[0].sink);
+    CHECK_FALSE(cap.leaves[1].sink);
+  }
 }
 
 TEST_CASE(

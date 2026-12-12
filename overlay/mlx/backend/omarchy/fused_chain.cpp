@@ -17122,6 +17122,22 @@ void maybe_capture(
     entry.out_src.push_back(src);
     entry.held_outputs.push_back(outs[j]);
   }
+  if (!reject) {
+    // A write binding leaf-rebound onto the caller's input scribbles on
+    // a live array the graph never hands back — restrict leaf rebinds
+    // to read bindings: write leaves on non-donated inputs (and reads
+    // after the first write) keep their captured buffer, pinned here
+    // so the recipe's stores land on private scratch.
+    std::unordered_set<uint32_t> sink_pins;
+    if (!cap->plan_write_sinks(entry.out_src, sink_pins)) {
+      reject = true;
+    }
+    for (const uint32_t i : sink_pins) {
+      if (auto data = inputs[i].data_shared_ptr()) {
+        cap->held.push_back(std::move(data));
+      }
+    }
+  }
   if (reject) {
     if (replay_dbg) {
       std::fprintf(
