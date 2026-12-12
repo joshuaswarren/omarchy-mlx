@@ -3235,6 +3235,7 @@ TEST_CASE("greedy prune default: the part rule and overrides") {
 TEST_CASE("greedy word over staged default: the part rule and overrides") {
   CHECK(omarchy::greedy_word_over_staged_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::greedy_word_over_staged_part("Apple M1 Pro (G13S C0)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M6 (G18G B1)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M5 Max (G17C B1)"));
