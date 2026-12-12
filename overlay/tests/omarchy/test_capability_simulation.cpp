@@ -2712,10 +2712,12 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(sdpa_split_pv_wide_max_workgroups(g15s) == 36u);
   CHECK(sdpa_split_pv_wide_max_workgroups(g15c) == 68u);
   CHECK(sdpa_g13c_blk_setting() == 0u);
-  // The 2x8w2/2x16 select tables list no M3 part (QMM_GEOM overrides
-  // upstream of the selects).
+  // The 2x8w2 select table lists no M3 part except G15S, which joined the
+  // Apple list on its own measured decode A/B (+3.8%, ids identical;
+  // receipts/2026-12-12-w9d-g15s-qmm-geom-2x8w2.md). QMM_GEOM overrides
+  // upstream of the selects.
   CHECK(!select_qmm_apple_2x8w2(g15g));
-  CHECK(!select_qmm_apple_2x8w2(g15s));
+  CHECK(select_qmm_apple_2x8w2(g15s));
   CHECK(!select_qmm_apple_2x8w2(g15c));
   // COMPUTE_BARRIER resolves the setting arg upstream; -1 is unset.
   CHECK(!select_compute_barrier(g15g, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1));
