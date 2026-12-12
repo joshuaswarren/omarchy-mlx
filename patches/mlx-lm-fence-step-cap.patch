@@ -24,7 +24,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -68,11 +68,48 @@
+@@ -68,11 +68,52 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -44,10 +44,14 @@
 +# G15S (M3 Pro) is fence-free too but its ladder peaks at cap 512 - a
 +# single-2048 eval regresses ~22% vs 4x512 chunks there (+35.9% vs +6.3%,
 +# receipts/2026-12-12-w9d-g15s-fence-cap.md) - so it gets 512, not the top.
++# G16G (M4) also knees early: cap 512 is the measured best on both
++# shapes (+21.8% pf512, +25.7% pf2048) with a flat plateau after, so
++# it gets 512 too (receipts/2026-12-12-w9d-g16g-fence-cap.md).
 +# Every other part keeps 64 until measured.
 +_OMARCHY_FENCE_STEP_CAP = 64
 +_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048), ("G15G", 2048),
-+                                        ("G16S", 2048), ("G15S", 512))
++                                        ("G16S", 2048), ("G15S", 512),
++                                        ("G16G", 512))
  
  
  def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
@@ -73,7 +77,7 @@
      if headroom_bytes is None:
          return _OMARCHY_PREFILL_STEPS[0]
      for step in _OMARCHY_PREFILL_STEPS:
-@@ -85,7 +122,7 @@
+@@ -85,7 +126,7 @@
              * _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
          ) * _OMARCHY_PREFILL_MARGIN
          if scratch <= headroom_bytes:
