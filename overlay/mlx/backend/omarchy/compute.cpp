@@ -953,6 +953,7 @@
 #include "conv_transpose1d_ola_f32.h"
 #include "conv_transpose1d_ola_f16.h"
 #include "conv_transpose1d_ola_bf16.h"
+#include "conv_transpose2d_ola_f16.h"
 #include "matmul_f32_coopmat_qk.h"
 #include "matmul_f32_coopmat_pv.h"
 #include "clear_u32.h"
@@ -3761,6 +3762,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {conv_transpose1d_ola_f16, conv_transpose1d_ola_f16_size};
     case ComputeKernel::ConvTranspose1dOlaBF16:
       return {conv_transpose1d_ola_bf16, conv_transpose1d_ola_bf16_size};
+    case ComputeKernel::ConvTranspose2dOlaF16:
+      return {conv_transpose2d_ola_f16, conv_transpose2d_ola_f16_size};
     case ComputeKernel::MatmulF32CoopmatQkBF16:
       return {matmul_f32_coopmat_qk, matmul_f32_coopmat_qk_size};
     case ComputeKernel::MatmulF32CoopmatPvBF16:

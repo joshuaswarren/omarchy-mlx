@@ -1,0 +1,170 @@
+#version 460
+
+// Overlap-add gather for 2-D transposed convolution (flip=true, groups=1,
+// kernel_strides=(1, 1), input_dilation=(sh, sw) with sh > 1 or sw > 1,
+// kernel_dilation=(dh, dw) >= 1).
+//
+// Preceded by a single float32 GEMM:
+//   Y[((b * H_in + th) * W_in + tw), ((o * Kh + kh) * Kw + kw)]
+//     = sum_c float(X[b, th, tw, c]) * float(W[o, kh, kw, c])
+// with shape [B * H_in * W_in, C_out * Kh * Kw], row-major, stored in float32
+// so intermediate taps cannot overflow fp16 or lose precision in bf16 before
+// overlap-add cancellation.
+//
+// Each output element out[b, ph, pw, o] sums every contributing (th, kh) and
+// (tw, kw) pair that satisfies the exact conv.comp tap_input_index mapping:
+//   th * sh = ph - pad_h + (Kh - 1 - kh) * dh
+//   tw * sw = pw - pad_w + (Kw - 1 - kw) * dw
+// for 0 <= th < H_in, 0 <= kh < Kh, 0 <= tw < W_in, 0 <= kw < Kw.
+// Taps are accumulated in ascending (kh, kw) order (matching conv.comp) in
+// float32 until the single final store to out.dtype().
+//
+// Push constants (fixed omarchy::ComputeParams layout):
+//   count         B * H_out * W_out * C_out output elements
+//   operation     Kh kernel height
+//   lhs_size      Kw kernel width
+//   rhs_size      H_in input height
+//   reduce_size   W_in input width
+//   output_size   C_out output channels
+//   lhs_offset    Y element offset
+//   rhs_offset    H_out output height
+//   output_offset out element offset
+//   aux_size      W_out output width
+//   aux_offset    sh input dilation height (conv_transpose2d stride[0])
+//   matrix_m      sw input dilation width (conv_transpose2d stride[1])
+//   matrix_n      dh kernel dilation height
+//   matrix_k      dw kernel dilation width
+//   shape[0]      pad_h (padding_lo[0])
+//   shape[1]      pad_w (padding_lo[1])
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+#else
+#define STORAGE_TYPE float
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputY {
+  float values[];
+} input_y;
+layout(set = 0, binding = 1, std430) readonly buffer Unused {
+  float values[];
+} unused_buf;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+} params;
+
+void main() {
+  const uint kh_ext = params.operation;
+  const uint kw_ext = params.lhs_size;
+  const uint h_in = params.rhs_size;
+  const uint w_in = params.reduce_size;
+  const uint co = params.output_size;
+  const uint h_out = params.rhs_offset;
+  const uint w_out = params.aux_size;
+  const uint sh = params.aux_offset;
+  const uint sw = params.matrix_m;
+  const uint dh = params.matrix_n;
+  const uint dw = params.matrix_k;
+  const int pad_h = int(params.shape[0]);
+  const int pad_w = int(params.shape[1]);
+  const uint k_area = kh_ext * kw_ext;
+  const uint row_stride = co * k_area;
+  const uint plane_stride = h_in * w_in * row_stride;
+  const uint stride_threads = gl_NumWorkGroups.x * 256u;
+
+  for (uint index = gl_GlobalInvocationID.x; index < params.count;
+       index += stride_threads) {
+    uint o = index % co;
+    uint tmp = index / co;
+    uint pw = tmp % w_out;
+    tmp /= w_out;
+    uint ph = tmp % h_out;
+    uint b = tmp / h_out;
+
+    int uh = int(ph) - pad_h + int((kh_ext - 1u) * dh);
+    int uw = int(pw) - pad_w + int((kw_ext - 1u) * dw);
+    uint base = params.lhs_offset + b * plane_stride + o * k_area;
+    float acc = 0.0;
+
+    if (dh == 1u && dw == 1u) {
+      if (uh >= 0 && uw >= 0) {
+        int num_h = uh - int(kh_ext) + 1;
+        int th_min = num_h > 0 ? (num_h + int(sh) - 1) / int(sh) : 0;
+        int th_max = min(int(h_in) - 1, uh / int(sh));
+        int num_w = uw - int(kw_ext) + 1;
+        int tw_min = num_w > 0 ? (num_w + int(sw) - 1) / int(sw) : 0;
+        int tw_max = min(int(w_in) - 1, uw / int(sw));
+        for (int th = th_max; th >= th_min; --th) {
+          uint kh = uint(uh - th * int(sh));
+          uint row_h_base =
+              base + uint(th) * w_in * row_stride + kh * kw_ext;
+          for (int tw = tw_max; tw >= tw_min; --tw) {
+            uint kw = uint(uw - tw * int(sw));
+            acc += input_y.values[row_h_base + uint(tw) * row_stride + kw];
+          }
+        }
+      }
+    } else {
+      int in_h_dil = int((h_in - 1u) * sh + 1u);
+      int in_w_dil = int((w_in - 1u) * sw + 1u);
+      for (uint kh = 0u; kh < kh_ext; ++kh) {
+        int in_h = uh - int(kh * dh);
+        if (in_h < 0 || in_h >= in_h_dil || (in_h % int(sh)) != 0) {
+          continue;
+        }
+        uint th = uint(in_h) / sh;
+        uint row_h_base = base + th * w_in * row_stride + kh * kw_ext;
+        for (uint kw = 0u; kw < kw_ext; ++kw) {
+          int in_w = uw - int(kw * dw);
+          if (in_w < 0 || in_w >= in_w_dil || (in_w % int(sw)) != 0) {
+            continue;
+          }
+          uint tw = uint(in_w) / sw;
+          acc += input_y.values[row_h_base + tw * row_stride + kw];
+        }
+      }
+    }
+
+    output_data.values[params.output_offset + index] = STORE_VALUE(acc);
+  }
+}
