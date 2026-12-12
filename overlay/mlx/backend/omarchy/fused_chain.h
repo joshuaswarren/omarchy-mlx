@@ -91,6 +91,11 @@ class FusedChain {
   // Tracing-graph id of the chain's last member (size() > 0).
   std::uintptr_t tail_id() const;
 
+  // True between the first accepted member and evaluate_tail.
+  bool is_open() const;
+  // Drops all carried members, leaves and the bound tail while keeping
+  // container capacity; pooled states call this between evals.
+  void reset_for_eval();
   // True when `id` is one of the carried members (interior members have
   // no materialized output; consumers of one must close the chain).
   bool carries(std::uintptr_t id) const;

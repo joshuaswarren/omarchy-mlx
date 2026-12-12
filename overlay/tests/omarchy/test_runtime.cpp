@@ -852,6 +852,12 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // decode step in a single submission (the 100000 row split it mid-eval
   // into two; receipts/2026-11-24-g14c-batch-work-200000).
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C)") == 200000);
+  // ... and moe_decode_budget=80000 for nvfp4 gather-MoE decode batches
+  // (Inkling-2-Mini +4.2% med, ids identical); the unset q4 field
+  // inherits it, which measured flat on Qwen1.5-MoE
+  // (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md).
+  CHECK(omarchy::calibrated_moe_decode_batch_work("Apple M2 Max (G14C)") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M2 Max (G14C)") == 80000);
 
   // The G13C row (16-inch M1 Max) takes 80000
   // (receipts/2026-11-26-g13c-batch-work-80000.md): the 40000 row split every
@@ -876,6 +882,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 (G14G B0)") == 30000);  // row carries prefill_budget=30000 (receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 (G16G B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 (G16G B1)") == 40000);  // row carries moe_q4_decode_budget=40000 (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
@@ -899,6 +906,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // real board, so the smallest submissions stay (the G17C values do not
   // transfer — receipts/2026-12-11-w80-g17s-batch-work-5000.md).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Pro (G17S B1)") == 5000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Pro (G17S B1)") == 30000);  // row carries moe_q4_decode_budget=30000 (receipts/2026-12-12-w7x-g17s-moe-q4-decode-budget.md)
 
   // The M2 base row does not shadow the M2 Max row, nor the reverse.
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C B1)") == 200000);
@@ -960,9 +968,15 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
-  // activations) takes 40000: one command buffer per Qwen3-4B decode token.
-  // The receipt is receipts/2026-11-21-rtx-5060ti-batch-work.
-  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 40000);
+  // activations) takes 20000 for dense decode (mid-size submits pipeline host
+  // emit against GPU exec on the host-bound eGPU path, +39% Qwen3.8-2B
+  // decode), 10000 for prefill (+63% on ~1024-token prefill), 80000 for nvfp4
+  // MoE decode, and 20000 for affine-Q4 MoE decode.
+  // The receipt is receipts/2026-12-12-w7z-rtx-5060ti-batch-work-20000.md.
+  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
+  CHECK(omarchy::calibrated_prefill_batch_work("NVIDIA GeForce RTX 5060 Ti") == 10000);
+  CHECK(omarchy::calibrated_moe_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
 
   // The B60 row (Intel Arc Pro B60, xe, headless 24 GB compute card)
@@ -1009,10 +1023,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
       CHECK(row.prefill_budget <= row.budget);
     }
     // Either direction is legal: MoE decode wants WIDER submissions where
-    // its per-expert work-groups are tiny (G16S 60000 > 15000) or where one
-    // submission per decode token keeps the step whole (G13C 160000 > 80000,
-    // receipts/2026-12-09-g13c-moe-decode-budget-160000), and a NARROWER cap
-    // where a dense step needs a mid-eval submit to keep the GPU fed.
+    // its per-expert work-groups are tiny (G16S 60000 > 15000), and a
+    // NARROWER cap where a dense step needs a mid-eval submit to keep the
+    // GPU fed — the optimum tracks the per-token dispatch count (G13C
+    // moved 60000 -> 160000 -> 40000 as decode steps got leaner,
+    // receipts/2026-12-12-w7x-g13c-moe-decode-budget-40000.md).
     if (row.moe_decode_budget > 0) {
       CHECK(row.moe_decode_budget >= 5000);
     }
@@ -1087,7 +1102,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true) == 60000);
-  // G13C widens MoE-gather decode batches to 160000 while dense decode
+  // G13C widens MoE-gather decode batches to 40000 while dense decode
   // stays at 80000 and prefill batches keep the 15000 cap. A batch
   // holding a 1-token gather decode kernel is decode work even when a
   // tiled prefill-named kernel shares the batch — MoE models dispatch
@@ -1096,20 +1111,21 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // eval at the prefill budget through the eval latch
   // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, false) == 80000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 160000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 160000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 40000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 40000);
   // G13C splits MoE decode budget by gather family: affine-4-bit
   // GatherQmmQ4* batches narrow to 20000 (Qwen4-35B-A3B) while nvfp4
-  // gather batches take 160000 (Inkling-2-Mini). A board without the
+  // gather batches take 40000 (Inkling-2-Mini). A board without the
   // q4 field falls back to its moe_decode budget, and the flag name
   // predicate keeps nvfp4/tile families out.
   CHECK(omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmQ4W2R4S8BF16"));
   CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmNbFpBF16"));
   CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmTileBF16"));
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 160000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 40000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 30000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 Pro (G16S B1)") == 30000);  // row carries moe_q4_decode_budget=30000 (receipts/2026-12-12-w94-g16s-batch-work-row.md)
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 60000);
@@ -1136,6 +1152,15 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true, false) == 80000);
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, false) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, true) == 80000);
+
+  // G14C keeps dense decode at 200000 and prefill at 50000 while MoE
+  // gather decode batches take moe_decode_budget=80000; the unset q4
+  // field inherits it (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md).
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, false) == 200000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, true, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", true, false) == 50000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", true, true) == 80000);
 
   // G15S keeps dense/prefill/nvfp4-MoE at the 15000 row value (moe_decode
   // unset falls back to budget) and widens only affine-Q4 GatherQmmQ4*
@@ -2213,6 +2238,21 @@ TEST_CASE("wave scheduling is on for every part") {
   CHECK(omarchy::wave_sched_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::wave_sched_default_part("Apple M6 (G18G B1)"));
   CHECK(omarchy::wave_sched_default_part("llvmpipe (LLVM 15.0.6, 256 bits)"));
+}
+
+// The Inkling-2 relative-bias prefill coopmat8 route defaults on for G16S
+// and G14C (env-forced +50% med, +42%..+64% per-pair pp2048 e2e on
+// M2 Max, bit-identical
+// greedy ids — receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md);
+// every other part keeps the composed f32 route, and the 16x16x16 gate
+// stays G17C-only.
+TEST_CASE("inkling rel-attention coopmat8 admits G16S and G14C") {
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M2 Max (G14C)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M1 Max (G13C)"));
+  CHECK(omarchy::inkling_rel_attention_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_default_part("Apple M2 Max (G14C)"));
 }
 
 // The fused f16 decode SDPA arm drops its cooperative-matrix clause on G16S at

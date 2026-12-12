@@ -570,6 +570,7 @@
 #include "qmm_vec_q4_multi_token4_rope_epi_subgroup_bf16.h"
 #include "qmm_vec_q4_multi_subgroup_f16.h"
 #include "qmm_vec_q4_multi_subgroup_f16_r2s4w2.h"
+#include "qmm_vec_q4_multi_subgroup_f16_r2s8w2.h"
 #include "qmm_vec_q4_multi_subgroup_f32.h"
 #include "sdpa_decode_native_f16.h"
 #include "sdpa_decode_native_bf16.h"
@@ -1274,6 +1275,7 @@
 #include "gather_qmm_q4_w2_r4s8_bf16.h"
 #include "gather_qmm_q4_w2_r4s8_f16.h"
 #include "gather_qmm_q4_w2_r2s8_swiglu_bf16.h"
+#include "gather_qmm_q4_w2_r2s8_swiglu_f16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
@@ -1910,6 +1912,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
+    case ComputeKernel::QmmVecQ4MultiSubgroupF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
@@ -2061,6 +2064,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
     case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
+    case ComputeKernel::GatherQmmQ4W2R2S8SwigluF16:
     case ComputeKernel::GatherQmmFp4W2R4S8BF16:
     case ComputeKernel::FastRmsNormF32Vec4:
     case ComputeKernel::FastRmsNormBF16InF32Vec4:
@@ -3800,6 +3804,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_f16_r2s4w2,
           qmm_vec_q4_multi_subgroup_f16_r2s4w2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupF16R2S8W2:
+      return {
+          qmm_vec_q4_multi_subgroup_f16_r2s8w2,
+          qmm_vec_q4_multi_subgroup_f16_r2s8w2_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
       return {
           qmm_vec_q4_word_subgroup_bf16_r2s16,
@@ -5409,6 +5417,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_q4_w2_r2s8_swiglu_bf16,
           gather_qmm_q4_w2_r2s8_swiglu_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2R2S8SwigluF16:
+      return {
+          gather_qmm_q4_w2_r2s8_swiglu_f16,
+          gather_qmm_q4_w2_r2s8_swiglu_f16_size};
     case ComputeKernel::ArgReduceChunkF32:
       return {argreduce_chunk_f32, argreduce_chunk_f32_size};
     case ComputeKernel::ArgReduceChunkF16:
