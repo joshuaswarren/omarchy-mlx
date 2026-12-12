@@ -26,8 +26,25 @@ import mlx.core as mx
 
 DEFAULT_PROMPT = "The quick brown fox jumps over the lazy dog."
 
+def _arrays_in(state):
+    """Ordered mx.array leaves of a cache .state: nested lists flatten,
+    scalar/meta entries (ints, Nones, strings) drop. mlx-lm cache states
+    are tuples that can carry non-array members — KVCache ends
+    (keys, values, offset) and ArraysCache is (list, left_padding,
+    lengths)."""
+    out = []
+    def walk(x):
+        if isinstance(x, mx.array):
+            out.append(x)
+        elif isinstance(x, (list, tuple)):
+            for y in x:
+                walk(y)
+    walk(state)
+    return out
+
+
 def _flat(cache):
-    return [x for c in cache for x in c.state]
+    return [x for c in cache for x in _arrays_in(c.state)]
 
 
 def _assign(cache, st):
@@ -189,9 +206,8 @@ def _cap_state(caches, flat, cap):
     st = []
     it = iter(flat)
     for c in caches:
-        n = len(c.state)
-        if n == 2 and c.state[0] is not None and c.state[0].ndim == 4 \
-                and _is_kvcache(c):
+        arrs = _arrays_in(c.state)
+        if _is_kvcache(c) and arrs and arrs[0].ndim == 4:
             for _ in range(2):
                 x = next(it)
                 sh = list(x.shape)
@@ -199,8 +215,8 @@ def _cap_state(caches, flat, cap):
                 z = mx.zeros(sh, x.dtype)
                 st.append(mx.slice_update(
                     z, x, mx.array([0], mx.int32), axes=(2,)))
-        else:
-            st.extend(next(it) for _ in range(n))
+            arrs = arrs[2:]
+        st.extend(next(it) for _ in arrs)
     return st
 
 
@@ -255,7 +271,7 @@ def _export(model_dir, prefill_path, step_path, ids_out, cap, pick):
                 nc = _StepKV(pos, cap)
                 nc.keys, nc.values = next(it), next(it)
             else:
-                nc = _StepArrays(len(c.state))
+                nc = _StepArrays(len(_arrays_in(c.state)))
                 nc.state = [next(it) for _ in nc.state]
             caches.append(nc)
         logits = model(t.reshape(1, 1), cache=caches)
