@@ -2924,6 +2924,26 @@ TEST_CASE("G16C takes recur32 mode 2 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode("Apple M5 Pro (G17S B1)", false, false) == 0);
 }
 
+// G16C (Apple M4 Max) admission: the f32-A_log fused GDN conv+delta+norm
+// coalesced kernel measured +3.1% decode on
+// nvythong/Qwen3.8-9B-Distill-mlx-4Bit (native-GQA, 16 k-heads/32
+// v-heads, ctx~1100) with identical 64-token greedy ids (4-pair ABBA,
+// receipts/2026-12-12-w85-g16c-gdn-coalesced-f32a.md). The equal-head
+// and Sg32Fast siblings were already admitted; the standalone GQA
+// decode coalesced and Dv-split gates stay off on this part.
+TEST_CASE("G16C takes the f32-A_log GDN coalesced admission") {
+  using namespace omarchy;
+  const std::string g16c = "Apple M4 Max (G16C B1)";
+
+  CHECK(gdn_conv_coalesced_f32a_default(g16c));
+  CHECK(gdn_conv_coalesced_default(g16c, 8, 8));
+  CHECK(!gdn_conv_coalesced_default(g16c, 8, 4));
+  CHECK(gdn_conv_sg32_fast_default(g16c));
+  CHECK(!gdn_conv_dvsplit_default(g16c));
+  CHECK(!gdn_decode_coalesced_default(g16c, 8, 4));
+  CHECK(!gdn_decode_coalesced_default(g16c, 8, 8));
+}
+
 // G16G (Apple M4) admission: maskless GDN prefill takes recur32 mode 1
 // — Qwen3.8-2B-4bit pf512 +4.6% (8/8 interleaved legs, ids identical),
 // pf2048 +6.6% ids identical; masked stays 0 (unmeasured).
