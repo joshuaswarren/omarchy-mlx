@@ -11798,6 +11798,15 @@ TEST_CASE("bf16 Q4 two-pass prefill: the part and row rules") {
     omarchy::CapabilityReport bare;
     CHECK(omarchy::qmm_bf16w_default_part(bare));
   }
+  // Batched-only bf16w admission (batch > 1): G16G routes batched
+  // prefill through the two-pass path while B=1 keeps the coopmat
+  // route - a blanket admission regressed B=1 pf2048 ~2x
+  // (receipts/2026-12-12-w99-g16g-bf16w-batch4.md).
+  CHECK(omarchy::qmm_bf16w_batch_part("Apple M4 (G16G B1)"));
+  CHECK(omarchy::qmm_bf16w_batch_part("Apple M5 Pro (G17S B1)"));
+  CHECK_FALSE(omarchy::qmm_bf16w_batch_part("Apple M4 Pro (G16S B1)"));
+  CHECK_FALSE(omarchy::qmm_bf16w_batch_part("Apple M1 (G13G B1)"));
+  CHECK_FALSE(omarchy::qmm_bf16w_batch_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::qmm_bf16w_rows_ok(511, 4096, 4096));
   CHECK(omarchy::qmm_bf16w_rows_ok(512, 4096, 4096));
   CHECK(omarchy::qmm_bf16w_rows_ok(512, 12288, 4096));

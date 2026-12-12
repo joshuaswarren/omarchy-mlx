@@ -13332,6 +13332,26 @@ uint32_t qmm_tile_columns_per_piece(
 // Anything the split cannot serve (a single out row over the limit, or
 // a batched-params dispatch whose weight offsets differ per row) keeps
 // the unchunked call and its exact refusal.
+// Batched calls with broadcast operands fold into one logical matrix:
+// the shaders already address x as [B,M,K] contiguous (batch b = rows
+// b*M..b*M+M-1) and out as [B,M,N] contiguous, so when w/scales/biases
+// are shared (shape[1] == shape[2] == 0) packing the batch into
+// matrix_m spreads the same tile visits across B*M grid rows - each
+// workgroup walks the shared weight tile once instead of looping b in
+// the WG and re-walking it per batch (G16G B=4: ~9.3 ms -> ~0.43 ms per
+// WG, w7W). Calls with per-batch w/scales keep the inner b loop.
+inline omarchy::ComputeParams qmm_pack_batch_rows(
+    const omarchy::ComputeParams& params) {
+  if (params.shape[0] <= 1u || params.shape[1] != 0u ||
+      params.shape[2] != 0u) {
+    return params;
+  }
+  omarchy::ComputeParams packed = params;
+  packed.matrix_m = params.matrix_m * params.shape[0];
+  packed.shape[0] = 1u;
+  return packed;
+}
+
 template <typename Fire>
 void dispatch_qmm_out_rows(
     omarchy::CommandEncoder& encoder,
@@ -13342,40 +13362,42 @@ void dispatch_qmm_out_rows(
   const auto& caps = encoder.device().capabilities();
   const uint64_t align = std::max<uint64_t>(
       16ull, caps.min_storage_buffer_offset_alignment);
-  const uint64_t row_bytes = uint64_t(params.matrix_n) * out.itemsize();
+  const omarchy::ComputeParams packed = qmm_pack_batch_rows(params);
+  const uint64_t row_bytes = uint64_t(packed.matrix_n) * out.itemsize();
   const uint64_t out_byte_start =
       bindings.empty()
           ? 0u
-          : bindings.back().offset + uint64_t(params.output_offset) * out.itemsize();
+          : bindings.back().offset + uint64_t(packed.output_offset) * out.itemsize();
   const uint32_t rows_per = omarchy::qmm_out_row_split(
-      params.matrix_m,
+      packed.matrix_m,
       row_bytes,
       out_byte_start,
       caps.max_storage_buffer_range,
       align);
-  // Batched calls (shape[0] > 1) address output by batch strides, not rows, so row
-  // chunking cannot apply; they fall through to the unsplit dispatch below.
-  if (rows_per == 0u || params.shape[0] > 1u || bindings.empty()) {
-    fire(bindings, params);
+  // Calls that still carry a batch here have per-batch w/scales and
+  // address output by batch strides, not rows, so row chunking cannot
+  // apply; they fall through to the unsplit dispatch below.
+  if (rows_per == 0u || packed.shape[0] > 1u || bindings.empty()) {
+    fire(bindings, packed);
     return;
   }
   std::vector<omarchy::ComputeBinding> chunk_bindings(
       bindings.begin(), bindings.end());
-  for (uint32_t r0 = 0u; r0 < params.matrix_m; r0 += rows_per) {
-    const uint32_t rows = std::min(rows_per, params.matrix_m - r0);
+  for (uint32_t r0 = 0u; r0 < packed.matrix_m; r0 += rows_per) {
+    const uint32_t rows = std::min(rows_per, packed.matrix_m - r0);
     const omarchy::QmmOutChunk c = omarchy::qmm_out_chunk(
         r0,
         rows,
         row_bytes,
         out_byte_start,
-        params.matrix_n,
-        params.matrix_k,
+        packed.matrix_n,
+        packed.matrix_k,
         caps.max_storage_buffer_range);
-    omarchy::ComputeParams pc = params;
+    omarchy::ComputeParams pc = packed;
     pc.matrix_m = c.rows;
     pc.count = c.count;
     pc.output_size = c.count;
-    pc.lhs_offset = params.lhs_offset + c.lhs_offset_add;
+    pc.lhs_offset = packed.lhs_offset + c.lhs_offset_add;
     // The bound range begins at the chunk's first out byte, so the
     // shader's element index starts at 0 there.
     pc.output_offset = 0u;
@@ -13401,14 +13423,15 @@ void dispatch_qmm_tile(
       : omarchy::batch_work_budget(
             encoder.device().hardware_capabilities().device_name,
             /*has_prefill=*/true);
+  const omarchy::ComputeParams packed = qmm_pack_batch_rows(params);
   const uint32_t m_groups =
-      (params.matrix_m + m_tile_rows - 1u) / m_tile_rows;
+      (packed.matrix_m + m_tile_rows - 1u) / m_tile_rows;
   const uint32_t piece = qmm_tile_columns_per_piece(n_groups, m_groups, budget);
   dispatch_qmm_out_rows(
       encoder,
       out,
       bindings,
-      params,
+      packed,
       [&](std::span<const omarchy::ComputeBinding> cb,
           const omarchy::ComputeParams& cp) {
         const uint32_t chunk_m_groups =
@@ -14842,7 +14865,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int bf16w_env = decode_path_override("MLX_OMARCHY_QMM_BF16W");
     if (bf16w_env > 0 ||
         (!use_qmm_nax_bf16 && bf16w_env < 0 &&
-            omarchy::qmm_bf16w_default_part(coopmat_caps))) {
+            (omarchy::qmm_bf16w_default_part(coopmat_caps) ||
+                (batch > 1 &&
+                    omarchy::qmm_bf16w_batch_part(
+                        coopmat_caps.device_name))))) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
       // One-pass route (omarchy::qmm_fused_q4_use): opt-in via
       // MLX_OMARCHY_QMM_FUSED_Q4=1; superseded as default on G16S by the
