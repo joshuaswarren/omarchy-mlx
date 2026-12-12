@@ -34,20 +34,22 @@ for both.
 - mlx-lm: vendored patched 0.31.3 (`scripts/apply-mlx-lm-patches.sh`).
 - Harness: `scripts/bench_decode.py` — `--temp 0 --seed 0 --tokens 64
   --raw-prompt`, `MLX_OMARCHY_DEFER_TOKENS=0`, `HF_HUB_OFFLINE=1`.
-  4-pair ABBA = 8 interleaved legs (A B B A A B B A), one process per leg;
-  the metric is the greedy `ids_sha256_16` digest plus decode/prefill tok/s.
+  4-pair ABBA = 8 interleaved legs (4 per arm, order A B B A A B B A), one
+  process per leg; the gate is the greedy `ids_sha256_16` digest, identical
+  on every leg; decode/prefill tok/s per leg are in "Raw legs" below.
 - Models: SiddhJagani/Qwen3.8-2B-mlx-4Bit,
   mlx-community/Qwen3-4B-Instruct-2507-4bit, mlx-community/Qwen3.5-9B-MLX-4bit
   (all into the fresh HF cache on the Mac).
 
 ## recur32 mode 1 (the admission)
 
-Qwen3.8-2B-4bit, 512-token raw prompt, pf512 medians (8 legs per arm):
+Qwen3.8-2B-4bit, 512-token raw prompt, pf512 medians (4 legs per arm, 8
+interleaved legs):
 
 | | default (mode 0) | mode 1 |
 |---|---|---|
-| pf512, 8 interleaved legs | 548.2 tok/s | 559.4 (**+2.0%**, every B leg above every A leg, 8/8) |
-| pf2048, 8 interleaved legs | 542.2 tok/s | 557.4 (**+2.8%**, every B leg above every A leg, 8/8) |
+| pf512, 8 interleaved legs | 548.14 tok/s (med of 4) | 559.58 (**+2.08%**, every B leg above every A leg) |
+| pf2048, 8 interleaved legs | 541.97 | 557.28 (**+2.83%**) |
 | decode guard (64 tok) | 74.7 | 74.7 (flat) |
 
 - Greedy ids `05eeda285771596e` on **every leg of every arm of every phase**
@@ -60,9 +62,95 @@ Qwen3.8-2B-4bit, 512-token raw prompt, pf512 medians (8 legs per arm):
   recur32 on G13G — the H392 caveat): pf 132.4 -> 133.7 (**+1.2%**, every B
   leg above every A leg), decode flat, ids `641e47f8401b14c7` identical on
   all 8 legs — **no flip on G13S**.
-- pf2048 (Qwen3.8-2B-4bit, 8 legs): pf 542.2 -> 557.4 (**+2.8%**, every B
+- pf2048 (Qwen3.8-2B-4bit, 8 legs): pf 541.97 -> 557.28 (**+2.83%**, every B
   leg above every A leg), decode flat, ids `2311307591f5338f` identical on
   all 8 legs — the same digest the pf2048 default produces.
+
+## Raw legs
+
+Every leg line below is the verbatim bench output (LEG|pair-arm-index|arm|
+dec=decode tok/s|pf=prefill512 tok/s|ids=ids_sha256_16); the leg order is
+the run order. Job logs on the lab: j1212-120914-5b70 (batch-work),
+j1212-121810-e8ff (recur512), j1212-123116-d1b4 (recur4b),
+j1212-123117-254f (qmm2048), j1212-122554-acba (qmm512),
+j1212-124012-369e (recur4b + recur9b parity, after the model downloads),
+j1212-125655-425a (recur2048).
+
+### recur512 — Qwen3.8-2B-4bit, mode 0 vs mode 1, ids 05eeda285771596e on all 8
+
+| leg | arm | dec | pf512 |
+|---|---|---|---|
+| pair1-A-0 | default | 74.6620 | 548.2170 |
+| pair1-B-1 | mode 1 | 74.8163 | 558.4211 |
+| pair2-B-2 | mode 1 | 74.7572 | 562.4438 |
+| pair2-A-3 | default | 74.8229 | 548.9164 |
+| pair3-A-4 | default | 74.2291 | 546.1371 |
+| pair3-B-5 | mode 1 | 74.6395 | 558.8034 |
+| pair4-B-6 | mode 1 | 74.7404 | 560.3616 |
+| pair4-A-7 | default | 74.8403 | 548.0603 |
+
+### recur2048 — Qwen3.8-2B-4bit, mode 0 vs mode 1, ids 2311307591f5338f on all 8
+
+| leg | arm | dec | pf2048 |
+|---|---|---|---|
+| pair1-A-0 | default | 74.4273 | 538.4443 |
+| pair1-B-1 | mode 1 | 74.5165 | 557.1947 |
+| pair2-B-2 | mode 1 | 74.7066 | 557.3736 |
+| pair2-A-3 | default | 74.6661 | 542.1721 |
+| pair3-A-4 | default | 74.6063 | 541.7713 |
+| pair3-B-5 | mode 1 | 74.5888 | 556.0379 |
+| pair4-B-6 | mode 1 | 74.5526 | 557.5910 |
+| pair4-A-7 | default | 74.5863 | 543.2133 |
+
+### recur parity — Qwen3-4B-4bit pf512, ids b0f439de154a5760 on all 8
+
+| leg | arm | dec | pf512 |
+|---|---|---|---|
+| pair1-A-0 | default | 43.3396 | 251.5809 |
+| pair1-B-1 | mode 1 | 43.6285 | 251.3411 |
+| pair2-B-2 | mode 1 | 43.5956 | 251.2211 |
+| pair2-A-3 | default | 43.6358 | 251.1328 |
+| pair3-A-4 | default | 43.5353 | 251.1106 |
+| pair3-B-5 | mode 1 | 43.5654 | 251.0796 |
+| pair4-B-6 | mode 1 | 43.5258 | 251.1236 |
+| pair4-A-7 | default | 43.4290 | 251.0225 |
+
+### recur parity — Qwen3.5-9B-4bit pf512, ids 641e47f8401b14c7 on all 8
+
+| leg | arm | dec | pf512 |
+|---|---|---|---|
+| pair1-A-0 | default | 25.3860 | 132.4449 |
+| pair1-B-1 | mode 1 | 25.3761 | 133.8571 |
+| pair2-B-2 | mode 1 | 25.3832 | 134.2271 |
+| pair2-A-3 | default | 25.3680 | 132.8413 |
+| pair3-A-4 | default | 25.4243 | 132.5297 |
+| pair3-B-5 | mode 1 | 25.3695 | 133.7497 |
+| pair4-B-6 | mode 1 | 25.3652 | 134.3725 |
+| pair4-A-7 | default | 25.4149 | 132.3640 |
+
+### batch-work — Qwen3.8-2B-4bit pf512, 16 A legs + 4 B legs per arm, ids 05eeda285771596e on all 32
+
+Arm A = the shipped row (env unset). B arms set `MLX_OMARCHY_BATCH_WORK`.
+Per-leg order within each ABBA: A B B A A B B A.
+
+| arm | B dec legs | B pf legs | A dec (16 legs) | A pf (16 legs) |
+|---|---|---|---|---|
+| row 10000 (A) | — | — | 74.8648 74.7624 74.4015 74.8095 75.2373 74.8816 74.9106 74.9150 75.0282 74.8950 74.9582 74.5102 74.7426 75.0559 74.7422 74.9483 | 546.9781 547.1043 547.6153 547.2235 548.0450 548.1788 547.1731 546.2934 545.8535 546.3022 546.8186 547.2242 547.6021 548.8440 547.0285 547.5574 |
+| 5000 | 74.9779 75.0995 74.9768 74.9013 | 533.7166 534.8930 536.5014 536.3803 | | |
+| 15000 | 73.3179 72.9215 73.4773 73.0974 | 553.9490 552.3045 553.4727 554.1604 | | |
+| 20000 | 69.8808 71.8169 71.6242 71.6452 | 556.7268 558.9638 558.2750 558.3121 | | |
+| 40000 | 71.5882 71.8874 71.7434 71.6931 | 519.5671 517.2884 515.2888 518.8353 | | |
+
+Medians: decode 74.90 (A) / 74.98 / 73.21 / 71.73 / 71.72; pf512 547.20 /
+535.64 / 553.71 / 558.29 / 518.06.
+
+### QMM — Qwen3.8-2B-4bit, rows32 vs default, ids on all legs
+
+pf512, ids 05eeda285771596e: A 74.5734/545.7069, 74.9916/547.7018,
+73.6376/546.4978, 74.9252/547.3394; B 74.8631/544.1951, 74.8471/548.6938,
+74.9741/547.1854, 74.8704/547.2966. pf2048, ids 2311307591f5338f:
+A 74.5128/540.3400, 74.6700/541.9931, 74.3973/542.8506, 74.5267/542.5316;
+B 74.6091/543.2715, 74.6306/542.5240, 74.4998/541.8039, 74.5547/542.4517.
 
 ## batch-work: keep the shipped row {10000}
 
