@@ -68,7 +68,44 @@ enum ChainOperation : uint32_t {
   ChainNegative = 10,
   ChainMinimum = 11,
   ChainTanh = 12,
+  // Unary leaf->register move: the cast-edge member of a chain. The input
+  // dtype rides the leaf's dtype code; the chain's storage dtype applies
+  // the destination rounding, so the member is only admitted when the
+  // source dtype decodes exactly under the leaf-load path and the
+  // destination rounding matches the standalone cast kernel's.
+  ChainCopy = 13,
 };
+
+// leaf_dtype codes (4 bits per slot-0/1 leaf in the leaf_dtype push word).
+constexpr uint32_t kLeafStorage = 0;
+constexpr uint32_t kLeafBool = 1;
+constexpr uint32_t kLeafF16 = 2;
+constexpr uint32_t kLeafBF16 = 3;
+constexpr uint32_t kLeafF32 = 4;
+constexpr uint32_t kLeafI32 = 5;
+constexpr uint32_t kLeafU32 = 6;
+
+std::optional<uint32_t> leaf_dtype_code_for(const Dtype dtype) {
+  if (dtype == bool_) {
+    return kLeafBool;
+  }
+  if (dtype == float16) {
+    return kLeafF16;
+  }
+  if (dtype == bfloat16) {
+    return kLeafBF16;
+  }
+  if (dtype == float32) {
+    return kLeafF32;
+  }
+  if (dtype == int32) {
+    return kLeafI32;
+  }
+  if (dtype == uint32) {
+    return kLeafU32;
+  }
+  return std::nullopt;
+}
 
 // Instruction packing: op[7:0] | a[15:8] | b[23:16] | dst[31:24].
 constexpr uint8_t kChainLeafBase = 0x10;
@@ -122,6 +159,9 @@ std::optional<uint32_t> chain_op_for(const Primitive& p) {
   }
   if (t == typeid(Tanh)) {
     return ChainTanh;
+  }
+  if (t == typeid(AsType)) {
+    return ChainCopy;
   }
   return std::nullopt;
 }
@@ -201,11 +241,19 @@ struct FusedChainImpl {
   std::vector<array> leaves;
   std::vector<uint32_t> leaf_offsets;
   std::vector<uint32_t> leaf_modes;
+  // Parallel to leaves: element dtype code for the uint-typed slot-0/1
+  // buffers. kLeafStorage (0) is the common case; a nonzero code rides an
+  // AsType member's source buffer.
+  std::vector<uint32_t> leaf_dtypes;
   uint32_t count = 0;
   uint32_t last_dim = 0;
   Shape eval_shape;
   Dtype dtype = float32;
   std::optional<array> tail_array;
+  // Member stream, captured at head-join so a scope-boundary flush can
+  // drain an open chain on the right stream (the tail node may already
+  // be detached, so it cannot be re-derived from tail_array then).
+  std::optional<Stream> stream;
   bool gate_enabled = false;
   // Eager scans that admit only tape-private interior members (no
   // outside references) skip intermediate materialization: their
@@ -230,6 +278,7 @@ FusedChain::FusedChain(bool gate_enabled, bool materialize_intermediates)
   impl_->leaves.reserve(kMaxChainLeaves);
   impl_->leaf_offsets.reserve(kMaxChainLeaves);
   impl_->leaf_modes.reserve(kMaxChainLeaves);
+  impl_->leaf_dtypes.reserve(kMaxChainLeaves);
 }
 FusedChain::~FusedChain() = default;
 FusedChain::FusedChain(FusedChain&& other)
@@ -271,6 +320,10 @@ bool FusedChain::is_open() const {
   return impl_->open;
 }
 
+const Stream* FusedChain::open_stream() const {
+  return impl_->stream ? &*impl_->stream : nullptr;
+}
+
 void FusedChain::reset_for_eval() {
   // Pooled slots keep their container capacity across evals; every
   // array reference and plan scratch resets so a stale chain can
@@ -281,11 +334,13 @@ void FusedChain::reset_for_eval() {
   impl_->leaves.clear();
   impl_->leaf_offsets.clear();
   impl_->leaf_modes.clear();
+  impl_->leaf_dtypes.clear();
   impl_->count = 0;
   impl_->last_dim = 0;
   impl_->eval_shape.clear();
   impl_->dtype = float32;
   impl_->tail_array.reset();
+  impl_->stream.reset();
   impl_->open = false;
   impl_->saw_tape_output = false;
 }
@@ -402,6 +457,36 @@ bool FusedChain::try_add(
     } else if (mode.value() != kLeafScalar && !in.flags().contiguous) {
       return std::nullopt;
     }
+    // A leaf whose dtype differs from the chain's is an AsType member's
+    // source buffer. The uint-typed slot-0/1 decode covers only source
+    // dtypes whose standalone cast kernel rounds exactly like
+    // ROUND_INTERMEDIATE: widenings to float32 (bool/f16/bf16/i32/u32
+    // all land in f32 exactly as the Cast* kernels produce), f32->bf16
+    // (same round-to-nearest-even word math), and bool->bf16/f16 (the
+    // 0/1 values are exact in every storage dtype). Everything else -
+    // any narrowing into float16, the f16/bf16 cross-conversions, and
+    // integer targets of a float chain - keeps its own dispatch.
+    // Slot 2's buffer doubles as the first-intermediate writeback, so
+    // only storage-typed leaves may sit there.
+    uint32_t leaf_dtype = kLeafStorage;
+    if (in.dtype() != node.dtype()) {
+      if (op != ChainCopy) {
+        // A promoted operand arrives through its own AsType member;
+        // any other dtype mismatch means the decode would apply a cast
+        // the node never asked for.
+        return std::nullopt;
+      }
+      const auto code = leaf_dtype_code_for(in.dtype());
+      const bool dtype_ok = code.has_value() &&
+          (node.dtype() == float32 ||
+           (node.dtype() == bfloat16 &&
+            (*code == kLeafBool || *code == kLeafF32)) ||
+           (node.dtype() == float16 && *code == kLeafBool));
+      if (!dtype_ok || impl_->leaves.size() >= 2) {
+        return std::nullopt;
+      }
+      leaf_dtype = *code;
+    }
     const size_t item_offset = in.offset() / in.itemsize();
     if (item_offset > std::numeric_limits<uint32_t>::max() / 2) {
       return std::nullopt;
@@ -409,7 +494,8 @@ bool FusedChain::try_add(
     for (size_t i = 0; i < impl_->leaves.size(); ++i) {
       if (impl_->leaves[i].id() == in.id() &&
           impl_->leaf_offsets[i] == item_offset &&
-          impl_->leaf_modes[i] == mode.value()) {
+          impl_->leaf_modes[i] == mode.value() &&
+          impl_->leaf_dtypes[i] == leaf_dtype) {
         return kChainLeafBase + static_cast<uint32_t>(i);
       }
     }
@@ -437,12 +523,19 @@ bool FusedChain::try_add(
     auto* leaf_vk = static_cast<const VulkanBuffer*>(in.buffer().ptr());
     const uint64_t byte_end =
         item_offset * in.itemsize() + span * in.itemsize();
-    if (byte_end > leaf_vk->size) {
+    // Slots 0-1 read through the uint-word decode, so the last byte of a
+    // sub-word element can sit up to 3 bytes before the containing
+    // word's end; robustBufferAccess is not enabled, so the buffer must
+    // cover the padded span. Slot 2 reads exact STORAGE_TYPE elements.
+    const uint64_t read_end = byte_end +
+        (impl_->leaves.size() < 2 && in.itemsize() < 4 ? 3u : 0u);
+    if (read_end > leaf_vk->size) {
       return std::nullopt;
     }
     impl_->leaves.push_back(in);
     impl_->leaf_offsets.push_back(static_cast<uint32_t>(item_offset));
     impl_->leaf_modes.push_back(mode.value());
+    impl_->leaf_dtypes.push_back(leaf_dtype);
     return kChainLeafBase + static_cast<uint32_t>(impl_->leaves.size() - 1);
   };
 
@@ -499,6 +592,7 @@ bool FusedChain::try_add(
         impl_->leaves.end());
     impl_->leaf_offsets.resize(leaf_base);
     impl_->leaf_modes.resize(leaf_base);
+    impl_->leaf_dtypes.resize(leaf_base);
     return false;
   }
 
@@ -514,6 +608,7 @@ bool FusedChain::try_add(
     impl_->count = count;
     impl_->last_dim = last_dim;
     impl_->eval_shape = eval_shape;
+    impl_->stream = node.primitive().stream();
     impl_->open = true;
   }
   if (is_tape_output) {
@@ -710,6 +805,10 @@ void dispatch_chain(
   const bool write_intermediates =
       materialize_intermediates && chain.leaves.size() < kMaxChainLeaves;
   params.aux_offset = write_intermediates ? 1u : 0u;
+  // Slot-0/1 leaf element dtype codes (4 bits each) for cast-edge
+  // members; slot 2 stays storage-typed.
+  params.matrix_m = (chain.leaf_dtypes.size() > 0 ? chain.leaf_dtypes[0] : 0u) |
+      ((chain.leaf_dtypes.size() > 1 ? chain.leaf_dtypes[1] : 0u) << 4u);
 
   std::array<ComputeBinding, kMaxChainLeaves + 3> bindings{
       binding(out),
@@ -1609,7 +1708,7 @@ struct EagerFusionState {
   TapeIndex<std::uint8_t> role_members;
 
   void prepare(std::size_t tape_size) {
-    if (role_prefilter_on) {
+    {
       role_members.prepare(tape_size);
       roles.track_ = &role_members;
       gemv_roles.track_ = &role_members;
@@ -4697,9 +4796,19 @@ bool instantiate_fold_plan(
         (rt.step == EagerStep::skip || is_elem_chain_step(rt.step))
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
-    if (rt.step == EagerStep::elem_head) {
+    if (is_elem_chain_step(rt.step)) {
       while (state.elem_chains.size() <= rt.group_ref) {
         state.elem_chains.emplace_back(true, false);
+      }
+      // Head/mid members fold without materializing; if the replayed
+      // tape grew an outside desc reference on one, that reader gets a
+      // buffer-less array. Recheck the plan-time tape-privacy bound and
+      // fall back to a fresh plan on drift (the lazy_interior recheck
+      // above covers the same gap for the swiglu-family roles).
+      if (rt.step != EagerStep::elem_tail &&
+          tape[rt.node_idx].desc_use_count() !=
+              static_cast<long>(2 + tape[rt.node_idx].siblings().size())) {
+        return false;
       }
     }
     state.roles.emplace(
@@ -5679,6 +5788,26 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     : previous_(eager_state), t0_(std::chrono::steady_clock::now()) {
   eager_state = nullptr;
   env_note_eval();
+  if (previous_ != nullptr) {
+    // A nested eval (the rope-pair pre-settle and friends) shadows the
+    // outer state for its own tape. A consumer pulled into the nested
+    // tape hits no role and evaluates ordinarily over a folded member,
+    // so drain every open elementwise chain into its tail first.
+    auto flush_open = [](FusedChain& chain) {
+      if (chain.is_open()) {
+        if (const Stream* chain_stream = chain.open_stream()) {
+          chain.evaluate_tail(*chain_stream);
+        }
+      }
+    };
+    auto* outer = static_cast<EagerFusionState*>(previous_);
+    for (auto& chain : outer->elem_chains) {
+      flush_open(chain);
+    }
+    for (auto& kv : outer->chains) {
+      flush_open(kv.second);
+    }
+  }
   if (!fused_chain_enabled()) {
     return;
   }
@@ -7399,6 +7528,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     state->roles.emplace(
         plan.sigmoid_id, EagerRole{gi, EagerStep::skip});
     state->roles.emplace(plan.x.id(), EagerRole{gi, EagerStep::skip});
+    claimed.put_if_absent(plan.sigmoid_id, 1);
+    claimed.put_if_absent(plan.x.id(), 1);
   }
   // SwiGLU store epilogue fold. When a planned group is exactly the
   // gate and up projections of a planned swiglu chain — two members,
@@ -12483,7 +12614,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   if (!elem_chain_off &&
       device().compute().binding_limit() >= kMaxChainLeaves + 3) {
     auto chainable = [&](const array* n) -> bool {
+      // roles.emplace is insert-or-ignore: a node that already carries a
+      // roles entry (an adopted out-gate skip, or any earlier fold that
+      // skipped the claimed mark) keeps it, and the elem plan would
+      // print the member into a group whose eval-time role diverges.
       return n != nullptr && !claimed.count(n->id()) &&
+          !state->role_members.count(n->id()) &&
           FusedChain::can_start(*n);
     };
     // Tape-private: desc refs are exactly the tape entry, the single

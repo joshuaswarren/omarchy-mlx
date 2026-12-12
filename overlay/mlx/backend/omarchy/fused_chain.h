@@ -93,6 +93,8 @@ class FusedChain {
 
   // True between the first accepted member and evaluate_tail.
   bool is_open() const;
+  // The member stream recorded at head-join, while is_open().
+  const Stream* open_stream() const;
   // Drops all carried members, leaves and the bound tail while keeping
   // container capacity; pooled states call this between evals.
   void reset_for_eval();
