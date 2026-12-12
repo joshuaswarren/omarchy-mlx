@@ -149,6 +149,9 @@ int main() {
       select_qmm_2x8w2("Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
       "Apple G14C C0 selects 2x8w2");
   fails += check(
+      select_qmm_2x8w2("Apple M3 Pro (G15S B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
+      "Apple G15S selects 2x8w2 (2026-12-12 w9d A/B, +3.8% decode bit-exact)");
+  fails += check(
       !select_qmm_2x8w2("Apple M2 (G14G B0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
       "Apple G14G does not select 2x8w2");
   fails += check(
@@ -207,6 +210,7 @@ int main() {
         {"Apple G13C", "Apple M1 Max (G13C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G14C", "Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G16S", "Apple M4 Pro (G16S B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
+        {"Apple G15S", "Apple M3 Pro (G15S B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G18G", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         // #1323 admitted G17C (M5 Max) to the 2x8w2 decode geometry as an
         // unmeasured hypothesis; the 2026-12-11 per-kernel A/Bs falsified
