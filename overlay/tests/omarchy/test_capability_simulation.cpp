@@ -2973,7 +2973,28 @@ TEST_CASE("G16G takes recur32 mode 1 on maskless GDN prefill") {
   // Sibling parts keep their measured modes.
   CHECK(gdn_recur32_default_mode("Apple M2 Max (G14C B1)", false, false) == 1);
   CHECK(gdn_recur32_default_mode("Apple M3 Pro (G15S B1)", false, false) == 0);
-  CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 0);
+  // G15G moved to mode 2 with its own measured admission (next case).
+  CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 2);
+}
+
+// G15G (Apple M3, 10-core) admission: maskless GDN prefill takes recur32 mode 2
+// — Qwen3.8-2B-4bit pf512 +3.99% and pf2048 +3.90% (8/8 interleaved legs each,
+// ids identical at both lengths). Mode 1 is as fast but moves the pf512 digest
+// (4efca91c -> b466b749), so G15G joins the mode-2 parts, not the mode-1 list.
+// Masked stays 0 (unmeasured).
+// receipts/2026-12-11-wFY-g15g-gdn-recur32.md
+TEST_CASE("G15G takes recur32 mode 2 on maskless GDN prefill") {
+  using namespace omarchy;
+  const std::string g15g = "Apple M3 (G15G C0)";
+
+  CHECK(gdn_recur32_default_mode(g15g, false, false) == 2);
+  CHECK(gdn_recur32_default_mode(g15g, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g15g, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g15g, true, true) == 0);
+  // Sibling parts keep their measured modes.
+  CHECK(gdn_recur32_default_mode("Apple M3 Pro (G15S B1)", false, false) == 0);
+  CHECK(gdn_recur32_default_mode("Apple M4 (G16G B0)", false, false) == 1);
+  CHECK(gdn_recur32_default_mode("Apple M4 Max (G16C B1)", false, false) == 2);
 }
 
 // G13S (Apple M1 Pro) admission: maskless GDN prefill takes recur32 mode 1
