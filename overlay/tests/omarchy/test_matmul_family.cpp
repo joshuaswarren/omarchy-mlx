@@ -133,7 +133,8 @@ omarchy::ComputeKernel expected_fp4_word_kernel(int bits, int group_size, int k,
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
   const bool arithmetic_ok =
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
-  const bool w2_r4_part = omarchy::gather_qmm_fp4_w2_default_part(caps.device_name);
+  const bool w2_r4_part =
+      omarchy::gather_qmm_fp4_w2_default_part(caps.device_name, index_count);
   const auto& dev = caps.device_name;
   const auto is = [&dev](const char* part) {
     return dev.find(part) != std::string::npos;
@@ -9266,6 +9267,14 @@ TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonze
   CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M1 Max (G13C B1)"));
+  // G16C is shape-gated: R4S8 only at prefill-scale fan-out; decode and
+  // draft-verify index counts stay on R2S8 (w85 Dec-12 Inkling-2-Mini
+  // ABBA: +3.56% pf / -5.98% dec, ids bit-exact).
+  CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M4 Max (G16C B1)", 64u));
+  CHECK(omarchy::gather_qmm_fp4_w2_default_part("Apple M4 Max (G16C B1)", 9328u));
+  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M4 Max (G16C B1)", 8u));
+  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M4 Max (G16C B1)", 32u));
+  CHECK_FALSE(omarchy::gather_qmm_fp4_w2_default_part("Apple M4 Max (G16C B1)"));
   std::mt19937 gen(93);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
   std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
