@@ -5021,6 +5021,8 @@ TEST_CASE("quantized_matmul flattens rank-5 GQA operands into the batch") {
         ref);
   // Padded-buffer arm: the quantized KV cache returns T-sliced views
   // of a step-padded buffer, so each head's stride exceeds T * packed.
+  // The flatten forwards each operand's real batch stride, so the
+  // sliced views keep their padded head gap end to end.
   const int Tcap = T + 8;
   std::vector<uint32_t> wbig(
       static_cast<size_t>(B) * H * Tcap * words, 0xdeadbeefu);
