@@ -3289,6 +3289,38 @@ TEST_CASE("capsim cmat16 min_m per-device floors") {
   }
 }
 
+// RTX 5060 Ti NAX prefill admissions (receipts/
+// 2026-12-11-rtx-5060ti-nax-prefill.md): the fused bf16 16x16x16
+// coopmat qmm and GDN prefill arms, measured +31.7%/+43% e2e prefill
+// bit-exact vs the CMAT16 arm at pp=1024/1537. Other NVIDIA parts stay
+// unadmitted (unmeasured).
+TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
+  using namespace omarchy;
+  const std::string nv = "NVIDIA GeForce RTX 5060 Ti";
+  const std::string nv_other = "NVIDIA GeForce RTX 4090";
+
+  CHECK(qmm_prefill_nax_bf16_default_part(nv));
+  CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
+  CHECK(gdn_prefill_coopmat16_nax_default_part(nv));
+  CHECK(!gdn_prefill_coopmat16_nax_default_part(nv_other));
+
+  // Both rows stay env-vetoable.
+  {
+    EnvScope scope("MLX_OMARCHY_QMM_NAX_BF16");
+    setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
+    CHECK(!qmm_prefill_nax_bf16_default_part(nv));
+    setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
+    CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
+  }
+  {
+    EnvScope scope("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
+    setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "0", 1);
+    CHECK(!gdn_prefill_coopmat16_nax_default_part(nv));
+    setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "1", 1);
+    CHECK(gdn_prefill_coopmat16_nax_default_part(nv_other));
+  }
+}
+
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
 // MLX_OMARCHY_MG_PREDOWN pins row|token|tile|pair; unset picks pair when
 // the R/D/shared-memory floors are met, then token, then the row kernel;
