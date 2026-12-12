@@ -2900,6 +2900,10 @@ enum class ComputeKernel : uint16_t {
   // with -DUSE_FP16): fused GatherQMM(gate)+GatherQMM(up)+SwiGLU for f16
   // affine-q4 MoE decode. Appended before Count so earlier ids stay stable.
   GatherQmmQ4W2R2S8SwigluF16,
+  // f16 multi decode GEMV widened to 8 slots (16 columns, 256-lane
+  // workgroup) with the same per-slot row-pair accumulation chain as
+  // R2S4W2. Appended before Count so earlier ids stay stable.
+  QmmVecQ4MultiSubgroupF16R2S8W2,
   Count,
 };
 

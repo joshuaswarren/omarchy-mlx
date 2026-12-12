@@ -570,6 +570,7 @@
 #include "qmm_vec_q4_multi_token4_rope_epi_subgroup_bf16.h"
 #include "qmm_vec_q4_multi_subgroup_f16.h"
 #include "qmm_vec_q4_multi_subgroup_f16_r2s4w2.h"
+#include "qmm_vec_q4_multi_subgroup_f16_r2s8w2.h"
 #include "qmm_vec_q4_multi_subgroup_f32.h"
 #include "sdpa_decode_native_f16.h"
 #include "sdpa_decode_native_bf16.h"
@@ -1911,6 +1912,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member1:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Member3:
+    case ComputeKernel::QmmVecQ4MultiSubgroupF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
@@ -3802,6 +3804,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_f16_r2s4w2,
           qmm_vec_q4_multi_subgroup_f16_r2s4w2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupF16R2S8W2:
+      return {
+          qmm_vec_q4_multi_subgroup_f16_r2s8w2,
+          qmm_vec_q4_multi_subgroup_f16_r2s8w2_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
       return {
           qmm_vec_q4_word_subgroup_bf16_r2s16,
