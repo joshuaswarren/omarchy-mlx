@@ -891,6 +891,14 @@ inline int gdn_recur32_default_mode(
   if (!has_mask && device_name.find("RADV NAVI33") != std::string::npos) {
     return 2;
   }
+  // G17S (Apple M5 Pro, m5pro14): maskless prefill takes mode 2 —
+  // Qwen3.8-2B-4bit pf512 724.3 vs 710.6 tok/s (+1.93%, 4-pair
+  // interleaved ABBA, 16/16 ids identical), pf2048 1154.2 vs 1119.7
+  // (+3.08%, 16/16 ids identical); masked prefill stays 0 (unmeasured).
+  // receipts/2026-12-12-w7x-g17s-gdn-recur32.md
+  if (!has_mask && device_name.find("G17S") != std::string::npos) {
+    return 2;
+  }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G16G") != std::string::npos ||

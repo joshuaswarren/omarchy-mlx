@@ -2921,7 +2921,21 @@ TEST_CASE("G16C takes recur32 mode 2 on maskless GDN prefill") {
   // Sibling parts keep their measured modes.
   CHECK(gdn_recur32_default_mode("Apple M4 Pro (G16S B1)", false, false) == 2);
   CHECK(gdn_recur32_default_mode("Apple M4 Pro (G16S B1)", true, false) == 2);
-  CHECK(gdn_recur32_default_mode("Apple M5 Pro (G17S B1)", false, false) == 0);
+}
+
+// G17S (Apple M5 Pro) admission: maskless GDN prefill takes recur32
+// mode 2 — Qwen3.8-2B-4bit pf512 +1.93% and pf2048 +3.08%, both 4-pair
+// interleaved ABBA with identical greedy ids on every leg; masked
+// prefill stays 0 (unmeasured).
+// receipts/2026-12-12-w7x-g17s-gdn-recur32.md
+TEST_CASE("G17S takes recur32 mode 2 on maskless GDN prefill") {
+  using namespace omarchy;
+  const std::string g17s = "Apple M5 Pro (G17S B1)";
+
+  CHECK(gdn_recur32_default_mode(g17s, false, false) == 2);
+  CHECK(gdn_recur32_default_mode(g17s, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g17s, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g17s, true, true) == 0);
 }
 
 // G16C (Apple M4 Max) admission: the f32-A_log fused GDN conv+delta+norm
