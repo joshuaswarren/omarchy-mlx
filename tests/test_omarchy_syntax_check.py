@@ -20,8 +20,10 @@ class OmarchySyntaxCheckTests(unittest.TestCase):
         self.backend = self.root / "mlx/backend/omarchy"
         self.backend.mkdir(parents=True)
 
-    def entry(self, name, source, *, arguments=False):
-        path = self.backend / name
+    def entry(self, name, source, *, arguments=False, subdir="mlx/backend/omarchy"):
+        directory = self.root / subdir
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
         path.write_text(source)
         command = [
             shutil.which("c++"), "-DVALUE=7", "-c", str(path),
@@ -74,6 +76,15 @@ class OmarchySyntaxCheckTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL valid.cpp", result.stdout)
+
+    def test_test_translation_units_are_selected_too(self):
+        # Test sources live at mlx/tests/omarchy, outside the backend marker, and
+        # were never compiled by any gate: only 22 of 88 test targets are built by
+        # a workflow, so the rest could rot into not compiling, as one did.
+        result = self.run_checker([self.entry(
+            "checks.cpp", "static_assert(VALUE == 7);\n", subdir="mlx/tests/omarchy")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("tests/checks.cpp", result.stdout)
 
     def test_empty_backend_selection_fails_closed(self):
         result = self.run_checker([])

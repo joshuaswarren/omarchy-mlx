@@ -2,7 +2,7 @@
 """omarchy_syntax_check: compile-gate driver for CI.
 
 Configures nothing and links nothing: it reads compile_commands.json from
-a configured build dir, selects the omarchy backend translation units,
+a configured build dir, selects the omarchy backend and test translation units,
 rewrites each compile to -fsyntax-only, and runs them in parallel. This
 is the deep counterpart of scripts/check_compute_kernel_wiring.py: the
 text gate catches enum/dispatch/shader drift in about a second; this
@@ -29,6 +29,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 OMARCHY_MARKER = "/mlx/backend/omarchy/"
+# Test translation units were outside this sweep until a 3870-line test file
+# was found to have stopped compiling with nothing able to notice: only 22 of
+# the 88 test targets are built by any workflow, so the rest are never compiled.
+TESTS_MARKER = "/mlx/tests/omarchy/"
 
 
 def syntax_only_command(entry, cxx=None):
@@ -63,7 +67,7 @@ def main():
         sys.exit("omarchy-syntax-check: %s not found (configure first)" % db_path)
     entries = [
         e for e in json.loads(db_path.read_text())
-        if OMARCHY_MARKER in e["file"]
+        if OMARCHY_MARKER in e["file"] or TESTS_MARKER in e["file"]
     ]
     if not entries:
         sys.exit("omarchy-syntax-check: no omarchy translation units in %s"
@@ -82,7 +86,8 @@ def main():
     failures = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for src, rc, err in pool.map(run, jobs):
-            name = src.split(OMARCHY_MARKER)[-1]
+            name = (src.split(OMARCHY_MARKER)[-1] if OMARCHY_MARKER in src
+                    else "tests/" + src.split(TESTS_MARKER)[-1])
             if rc == 0:
                 print("ok   %s" % name)
             else:
