@@ -3241,6 +3241,8 @@ TEST_CASE("greedy word over staged default: the part rule and overrides") {
   CHECK(omarchy::greedy_word_over_staged_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::greedy_word_over_staged_part("Apple M4 (G16G B1)"));
   CHECK(omarchy::greedy_word_over_staged_part("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::greedy_word_over_staged_part("NVIDIA GeForce RTX 5060 Ti"));
+  CHECK_FALSE(omarchy::greedy_word_over_staged_part("NVIDIA GeForce RTX 4090"));
   CHECK_FALSE(omarchy::greedy_word_over_staged_part(""));
 
   const char* prev = std::getenv("MLX_OMARCHY_GREEDY_WORD");

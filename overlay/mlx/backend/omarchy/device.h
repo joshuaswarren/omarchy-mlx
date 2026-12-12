@@ -3504,7 +3504,8 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // greedy ids_sha identical on every leg (receipts/2026-12-12-w95-g16g-rsi1/).
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
-  return device_name.find("G14C") != std::string::npos ||
+  return device_name.find("NVIDIA GeForce RTX 5060 Ti") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13S") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
