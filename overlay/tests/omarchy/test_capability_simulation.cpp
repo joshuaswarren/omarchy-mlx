@@ -2942,6 +2942,26 @@ TEST_CASE("G16G takes recur32 mode 1 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 0);
 }
 
+// RADV NAVI33 (RX 7600 eGPU) admissions: equal-head GDN decode takes
+// the coalesced conv+delta+norm kernel (+3.7% decode, identical greedy
+// ids, 4-pair ABBA) and maskless GDN prefill takes recur32 mode 2
+// (+6.6% pf512 / +8.4% pf2048, ids identical at both lengths).
+// receipts/2026-12-12-w80-radv-navi33-*.md
+TEST_CASE("RADV NAVI33 takes eqhead coalesced and recur32 mode 2") {
+  using namespace omarchy;
+  const std::string navi33 = "AMD Radeon RX 7600 (RADV NAVI33)";
+
+  CHECK(gdn_conv_coalesced_default(navi33, 16, 16));
+  CHECK(!gdn_conv_coalesced_default(navi33, 16, 32));
+  CHECK(gdn_recur32_default_mode(navi33, false, false) == 2);
+  CHECK(gdn_recur32_default_mode(navi33, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(navi33, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(navi33, true, true) == 0);
+  // Sibling discrete parts keep their measured rows.
+  CHECK(gdn_conv_coalesced_default("AMD Radeon RX 9070 (RADV GFX1201)", 16, 32));
+  CHECK(gdn_recur32_default_mode("AMD Radeon RX 9070 (RADV GFX1201)", false, false) == 0);
+}
+
 // G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
 // R2S19W2Fast tile is default-on for N % 1216 == 0 (receipts/
 // 2026-12-11-g18g-swiglu-r2s19: +1.24% e2e decode, identical greedy ids).
