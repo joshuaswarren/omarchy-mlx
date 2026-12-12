@@ -678,8 +678,9 @@ TEST_CASE("fused rope_rms_norm is bit-exact against the composed chain") {
         0);
     INFO("cell width=", cell.width, " rows=", cell.rows);
     // The bf16 flat views of the inputs feed the host-double tie check.
-    array xf = reshape(astype(x, float32), {x.size()});
-    array wf = reshape(astype(w, float32), {w.size()});
+    // clang rejects size_t -> int narrowing in a braced Shape.
+    array xf = reshape(astype(x, float32), {static_cast<int>(x.size())});
+    array wf = reshape(astype(w, float32), {static_cast<int>(w.size())});
     eval(xf);
     eval(wf);
     std::vector<double> ref = identity_rope_norm_ref(

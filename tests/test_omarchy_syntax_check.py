@@ -20,8 +20,10 @@ class OmarchySyntaxCheckTests(unittest.TestCase):
         self.backend = self.root / "mlx/backend/omarchy"
         self.backend.mkdir(parents=True)
 
-    def entry(self, name, source, *, arguments=False):
-        path = self.backend / name
+    def entry(self, name, source, *, arguments=False, subdir="mlx/backend/omarchy"):
+        directory = self.root / subdir
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
         path.write_text(source)
         command = [
             shutil.which("c++"), "-DVALUE=7", "-c", str(path),
@@ -75,10 +77,45 @@ class OmarchySyntaxCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL valid.cpp", result.stdout)
 
+    def test_test_translation_units_are_selected_too(self):
+        # Test sources live at mlx/tests/omarchy, outside the backend marker, and
+        # were never compiled by any gate: only 22 of 88 test targets are built by
+        # a workflow, so the rest could rot into not compiling, as one did.
+        result = self.run_checker([self.entry(
+            "checks.cpp", "static_assert(VALUE == 7);\n", subdir="mlx/tests/omarchy")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("tests/checks.cpp", result.stdout)
+
     def test_empty_backend_selection_fails_closed(self):
         result = self.run_checker([])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no omarchy translation units", result.stderr)
+
+    def test_require_tests_fails_closed_on_a_backend_only_database(self):
+        # A configured build can carry backend units and no test units at all.
+        # Before the flag that printed "1/1 ... pass" and exited 0, so the test
+        # sweep this gate exists to run could be empty and still look green.
+        result = self.run_checker(
+            [self.entry("valid.cpp", "static_assert(VALUE == 7);\n")],
+            ["--require-tests"],
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("--require-tests", result.stderr)
+        self.assertNotIn("translation units pass", result.stdout)
+
+    def test_require_tests_passes_when_a_test_unit_is_present(self):
+        # The flag must not be so strict that a real build with tests fails: one
+        # backend unit plus one test unit is the shape CI actually configures.
+        result = self.run_checker(
+            [
+                self.entry("valid.cpp", "static_assert(VALUE == 7);\n"),
+                self.entry("checks.cpp", "static_assert(VALUE == 7);\n",
+                           subdir="mlx/tests/omarchy"),
+            ],
+            ["--require-tests"],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("2/2 translation units pass", result.stdout)
 
     def test_missing_database_requests_configuration(self):
         result = subprocess.run(

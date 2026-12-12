@@ -2587,6 +2587,10 @@ TEST_CASE("workgroup-parallel and chunked float Prod and int64/uint64 row reduct
         verify_all_ops(xvi, expect_i64);
         verify_all_ops(xvu, expect_u64);
       }
+    }
+  }
+}
+
 TEST_CASE("coalesced tiled int32 uint32 bool column reduction matches cpu and kill switch") {
   if (!compute_available()) {
     return;
