@@ -1,194 +1,140 @@
-# wFY: G15G (Apple M3) maskless GDN prefill -> recur32 mode 2
+# wFY: G15G (Apple M3) recur32 modes 1 and 2 stay opt-in — about 4% faster prefill, not token-safe
 
 ## Claim
 
-G15G fell to `gdn_recur32_default_mode`'s zero default for maskless prefill.
-Measured on the real part: mode 2 gives **+4.15% pf512 and +3.93% pf2048**
-prefill on Qwen3.8-2B-4bit wheel against wheel (env arms: +3.99% / +3.90%),
-8/8 interleaved legs per cell, identical greedy ids at both lengths, every
-B leg above every A leg.
+Maskless GDN prefill recur32 is 3.5% to 4.2% faster in prefill on G15G
+(`m3air`, "Apple M3 (G15G C0)", 10 GPU cores) and is **not admitted**: on the
+same wheel and box each mode changes some model's 64-token greedy digest at
+a 464-token prompt.
 
-Mode 1 is as fast (+3.49% / +3.64%) but changes the greedy ids of the
-464-token prompt (`4efca91cfe606e7b` -> `b466b7494de17dbc`), so it stays
-opt-in, as #2169 left it for this part.
+| mode | Qwen3.8-2B-4bit | Qwen3.5-2B-4bit |
+|---|---|---|
+| default (chunked scan) | `4efca91c` @464, `bb824943` @1974 | `0f8e3e5f` @464, `696c8983` @1974 |
+| 1 | `b466b749` @464 (**moves**), equal @1974 | `2ee64bb2` @464 (**moves**), not run @1974 |
+| 2 | equal @464 and @1974 | `0c7fa036` @464 (**moves**), equal @1974 |
 
-Admission: `!has_mask && G15G -> 2`. Masked prefill stays 0 (unmeasured).
-`MLX_OMARCHY_GDN_RECUR32` is unchanged as the override.
+Token parity ranks above prefill, so neither mode becomes the default. The
+gate in `device.h` is unchanged; only its G15G comment is rewritten to carry
+this record instead of the earlier one-line exclusion.
 
-## Environment
+This PR started as an admission of mode 2 (it keeps Qwen3.8-2B's digest on
+every prompt tried) and was converted to this record when the review asked
+for the standing arithmetic-prompt parity probe and a second model: the
+second model moves.
 
-- Board: MacLab V2 `m3air`, "Apple M3 (G15G C0)" (`vulkaninfo` deviceName;
-  `gpu_cores` 10), 8 CPU cores, 15 GB RAM, on AC. Kernel
-  `7.3.0-11-1-ARCH`, boot `d056aa63-a0af-4b13-a27c-65760ba496d8`.
-- Mesa: Borealis `26.3.0-devel (git-78d870ebcc3)`, packages `mesa-aurora`
-  and `vulkan-aurora` `1:26.3.0_devel.20261208.236031.78d870ebcc3-1`.
-- A wheel: `mlx_omarchy-0.32.4.dev202612120330+4b782fd-cp314-cp314-linux_aarch64.whl`,
-  sha256 `776ef002c81905de8d7e48646e1b62768ddabcb74e76301c2d2d4ff82acb7270`,
-  origin/main `4b782fd6b68481cdaadda9ff9c1416d7fd50f162`.
-- B wheel: `mlx_omarchy-0.32.4.dev202612120409+2cffa5c-cp314-cp314-linux_aarch64.whl`,
-  sha256 `df5343bd8d06f45d97cf030381b5bcedfef6682e357bbd2b363c2dac9c80d43b`,
-  A's tree plus exactly this PR's test and gate commits, applied on the build
-  host with `git am` (which re-commits them, hence the `2cffa5c` in the name).
-  Its `overlay/mlx/backend/omarchy/device.h` is byte-identical to this PR
-  head's: sha256
-  `659a87210e8f2362adbb5918a33d4abbef0c1b930d8bbf371d9ed45bd14437ae`.
-  The branch was rebased onto main `957939c` before the PR was opened; the
-  two commits main gained in between touch none of the four files changed
-  here.
-- Both wheels: `scripts/build-wheel.sh`, clean trees, built on jwm1 (13-inch
-  M1, kernel `7.3.0-6-1-ARCH`) because the Air has no ninja, Vulkan headers or
-  OpenBLAS and is left untouched; carried to the Mac over the HF transport
-  dataset with the sha256 checked at every hop. Each venv: the wheel,
-  `mlx-lm==0.31.3` with the vendored serve patches, `transformers==5.16.1`.
-- Model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit`
-  `0867d98bfb174b042d88461c0e7c97b86b34b381`.
-- Harness: `scripts/bench_decode.py`, `--temp 0`, 64 generated tokens,
-  `MLX_DISABLE_COMPILE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1`, one fresh
-  process per leg with `--wheel` pinning provenance (the bench refuses to emit
-  a rate against another binary), one discarded warm-up leg per arm, then 8
-  measured legs in order A B B A A B B A. The driver is archived with the
-  run's notebook entry.
-- Prompts: 464 and 1974 prompt tokens after the chat template, built by
-  joining fixed records of one prompt set with newlines.
+## Numbers — speed
 
-## Numbers (prefill tok/s, interleaved ABBA)
+### Wheel against wheel (first run, 8 measured legs per cell, 4 per arm)
 
-Env arms on the A wheel, B adds `MLX_OMARCHY_GDN_RECUR32=2`:
+Arm A = unmodified main `4b782fd`, arm B = the same source with the G15G
+mode-2 clause added to `gdn_recur32_default_mode`.
 
-pf512 (464 prompt tokens), 4 pairs:
+| prompt tokens | prefill tok/s A -> B | delta | every B leg above every A leg |
+|---|---|---|---|
+| 464 | 246.85 -> 257.11 | +4.15% | yes |
+| 1974 | 258.63 -> 268.79 | +3.93% | yes |
 
-| pair | A mode 0 | B mode 2 |
-|-----|----------|----------|
-| 1   | 247.4194 | 256.6390 |
-| 2   | 247.2051 | 257.1784 |
-| 3   | 247.0358 | 256.9680 |
-| 4   | 246.5237 | 257.0024 |
+Decode is unchanged (+0.10% / -0.08%). Greedy ids identical on all 8 legs.
 
-median 247.1205 -> 256.9852 = **+3.99%**, 8/8 legs, decode 18.0527 -> 18.0431.
+### By env on one wheel (first run, `MLX_OMARCHY_GDN_RECUR32` against unset)
 
-pf2048 (1974 prompt tokens), 4 pairs:
+| mode | 464 tokens | 1974 tokens |
+|---|---|---|
+| 1 | +3.49% (digest `b466b749`, differs) | +3.64% (digest equal) |
+| 2 | +3.99% (digest equal) | +3.90% (digest equal) |
 
-| pair | A mode 0 | B mode 2 |
-|-----|----------|----------|
-| 1   | 258.8561 | 269.1952 |
-| 2   | 258.6914 | 269.0898 |
-| 3   | 258.5175 | 268.6318 |
-| 4   | 258.9466 | 268.5463 |
+### Parity run (second run, 2 pairs, 4 legs per cell, wheel `a439cf4f8`)
 
-median 258.7738 -> 268.8608 = **+3.90%**, 8/8 legs, decode 17.5871 -> 17.5678.
+Mode 2 against the default: +4.34% @464, +4.00% @1974 (Qwen3.8-2B);
++3.91% @464, +4.10% @1974 (Qwen3.5-2B); +3.80% and +3.57% on the two
+arithmetic drills (mode 2 and mode 1). The arithmetic drill cell for mode 2
+has a power-state dip in its first pair (178.7 and 173.1 against 259.5 and
+268.2 tok/s in its second), so its median is not a speed figure.
 
-Matched wheels, no env overrides (A venv on the A wheel, B venv on the B wheel):
+## Numbers — parity, the probe the review asked for
 
-pf512:
+64 generated tokens, greedy, fresh process per leg, 2 pairs (4 legs) per
+cell on wheel `a439cf4f8`. Every leg of a cell agrees with the other legs of
+its arm; "moves" means arm B's digest differs from arm A's on every leg.
 
-| pair | A wheel 4b782fd | B wheel PR head |
-|-----|-----------------|-----------------|
-| 1   | 246.5109 | 257.1701 |
-| 2   | 246.7329 | 256.3468 |
-| 3   | 247.3773 | 257.0688 |
-| 4   | 246.9656 | 257.1426 |
+| cell | model | prompt (tokens) | A -> B | digest |
+|---|---|---|---|---|
+| arith2048_m2 | Qwen3.8-2B | arithmetic drill 1 (2007; 2017 with template) | default -> mode 2 | `ca6c9714` on all 4 legs, equal |
+| arith2048_m1 | Qwen3.8-2B | arithmetic drill 1 | default -> mode 1 | `ca6c9714` on all 4 legs, equal |
+| arith2_2048_m2 | Qwen3.8-2B | arithmetic drill 2 (2009; 2019 with template) | default -> mode 2 | `e381a034` on all 4 legs, equal |
+| arith2_2048_m1 | Qwen3.8-2B | arithmetic drill 2 | default -> mode 1 | `e381a034` on all 4 legs, equal |
+| my512_m2 | Qwen3.8-2B | natural language, 464 | default -> mode 2 | `4efca91c`, equal |
+| my2048_m2 | Qwen3.8-2B | natural language, 1974 | default -> mode 2 | `bb824943`, equal |
+| my512_m1vsm2 | Qwen3.8-2B | natural language, 464 | mode 1 -> mode 2 | `b466b749` -> `4efca91c`, **moves** |
+| q35_512_m2 | Qwen3.5-2B | natural language, 464 | default -> mode 2 | `0f8e3e5f` -> `0c7fa036`, **moves** |
+| q35_512_m1 | Qwen3.5-2B | natural language, 464 | default -> mode 1 | `0f8e3e5f` -> `2ee64bb2`, **moves** |
+| q35_2048_m2 | Qwen3.5-2B | natural language, 1974 | default -> mode 2 | `696c8983`, equal |
 
-median 246.8492 -> 257.1057 = **+4.15%**, min-B above max-A, decode
-17.9245 -> 17.9433 (+0.10%).
+### What this does and does not reproduce
 
-pf2048:
+- The probe that excluded G15G in #2169 is an arithmetic prompt of about
+  2048 tokens with a 64-token digest. **Its exact text was not available**:
+  no lab Mac within reach still holds the audit kit's prompt files
+  (`/root/omx` on `m3air` held only this lane's directory). The two drills
+  above were generated with the model's tokenizer (`genarith.py`, fixed
+  seeds 20261211 and 2; question-answer lines of three operations each;
+  sha256 `13464709af4d1d2d` and `2f88ba0c195d60fe`). On both, modes 1 and 2
+  keep Qwen3.8-2B's digest on main `a439cf4f8` and Mesa
+  `26.3.0_devel.20261208.236031.78d870ebcc3`. That is evidence the audit's
+  divergence does not follow from "arithmetic" or "about 2048 tokens"; it is
+  not a rerun of the audit's prompt, and it does not explain the audit's
+  result (different wheel `405a8ae` + diagnostics build, different day).
+- "pf512 / pf2048" in this receipt are this lane's two natural-language
+  prompts (464 and 1974 tokens). "pp512 / pp2048" in the audit are the
+  audit kit's own prompts. They are different probe sets. `4efca91cfe606e7b`
+  is the digest of this lane's 464-token prompt under the default and mode 2;
+  `b466b7494de17dbc` is the same prompt under mode 1.
+- Modes 1 and 2 differ only on prefill calls with 2 <= T < 64 tokens
+  (`gdn_recur32_min_t` is 64 or 2; every longer call takes the same kernel).
+  This mlx-lm processes a prompt in auto-sized steps
+  (`_omarchy_prefill_step` in `generate.py`), so a short tail step is where
+  the two modes can part. That fits the table: they differ at 464 tokens and
+  agree at 1974 and on both drills. The step sizes actually used were not
+  captured.
 
-| pair | A wheel 4b782fd | B wheel PR head |
-|-----|-----------------|-----------------|
-| 1   | 258.4764 | 268.6136 |
-| 2   | 258.6166 | 268.4657 |
-| 3   | 258.6485 | 268.9691 |
-| 4   | 258.7262 | 269.0138 |
+## Not measured
 
-median 258.6326 -> 268.7914 = **+3.93%**, min-B above max-A, decode
-17.5755 -> 17.5622 (-0.08%).
+- The audit kit's own arithmetic prompt (text unavailable; see above).
+- Qwen3.5-2B under mode 1 at 1974 tokens; any Qwen3.5-9B (the box has 15 GB
+  of RAM and a device heap of about 5.4 GB); masked prefill.
+- Where in the 64 tokens the moved digests first differ.
 
-`ids_sha256_16` in all four cells: `4efca91cfe606e7b` at 464 prompt tokens
-and `bb824943fe8ecb90` at 1974, on every leg of every cell, A and B alike.
+## Next lane
 
-## Mode 1 on the same part (not admitted)
+1. To close the #2169 probe exactly: get the audit kit's prompt files from
+   the lane that wrote them and rerun `arith` at 2048 tokens for modes 1 and
+   2 on current main.
+2. A part-wide default needs a mode that keeps the digest on both models at
+   short prompts. Neither mode does on G15G today.
 
-| arms | pf512 | pf2048 | ids |
-|------|-------|--------|-----|
-| mode 0 -> mode 1, A wheel | 247.0742 -> 255.697 (+3.49%) | 258.5122 -> 267.9288 (+3.64%) | pf512 diverges (`4efca91c` -> `b466b749`), pf2048 identical |
+## Provenance
 
-## Under the bar on this part (same session, 8/8 legs, ids identical)
-
-Uniform `MLX_OMARCHY_BATCH_WORK` over the shipped G15G row `{8000}`:
-
-| model, prompt | dose | decode | prefill |
-|---------------|------|--------|---------|
-| Qwen3.8-2B-4bit, 464 | 5000 | -0.40% | -2.85% |
-| Qwen3.8-2B-4bit, 464 | 15000 | +0.52% | +1.90% |
-| Qwen3.8-2B-4bit, 1974 | 15000 | +0.09% | +1.66% |
-| Qwen3.8-2B-4bit, 1974 | 25000 | +0.83% | +2.55% |
-| granite-4.0-1b-4bit, 457 | 5000 | -0.39% | -1.95% |
-| granite-4.0-1b-4bit, 457 | 20000 | +0.61% | +1.51% |
-| granite-4.0-1b-4bit, 457 | 40000 | -0.19% | +1.23% |
-| granite-4.0-1b-4bit, 457 | 80000 | +0.09% | +0.64% |
-
-So the G15G row keeps `{8000}` and its unset fields. `Qwen1.5-MoE-A2.7B-Chat-4bit`
-could not run here: 8.50 GB of weights fail with
-`VK_ERROR_OUT_OF_DEVICE_MEMORY` at 7996526592 bytes active, so the MoE doses
-were read on granite-4.0-1b-4bit instead, which is too small to stress the
-budget.
-
-## Verification
-
-- Standalone compile of `gdn_recur32_default_mode` out of this PR's
-  `device.h` (g++ -std=c++20): 16/16 truth-table rows (G15G maskless 2,
-  masked 0, coopmat-disabled 0; G15S 0; G16G 1; G16C and G16S 2; G13C 1
-  maskless and 2 masked; G13G 1; G14C 1; G17S 0; RADV NAVI33 2; llvmpipe 0).
-  The same harness on main's header fails on both G15G rows.
-- `test_capability_simulation.cpp`: case `G15G takes recur32 mode 2 on
-  maskless GDN prefill` added; the G16G case's G15G sibling assertion moved
-  from 0 to 2.
-- The whole simulation-test unit does not compile on main at 4b782fd: a
-  syntax-only compile of the unit lists 20 error lines, all in two other
-  cases (lines 2566-2581 and 3248-3257, names missing their `omarchy`
-  qualification), and none inside the G15G case (lines 2972-2984). The
-  workflow does not build this target, which is how that went unnoticed.
-- So the new case was run for real outside the unit: its exact text plus the
-  gate's exact text, compiled as a standalone doctest program on jwm1.
-  Against this PR's gate: 1 case, 7/7 assertions, SUCCESS. Against main's
-  gate: the same program fails on `CHECK(gdn_recur32_default_mode(g15g,
-  false, false) == 2)` with `0 == 2`.
-
-## Protocol notes
-
-- 21:54-21:55 CST: the lab API returned 502 four times; two cells overlapped
-  on the GPU and were discarded, then rerun alone.
-- 22:03-22:09 CST: another lane's sweep ran on the same leased Mac beside
-  these cells; five cells were contaminated (one out-of-memory) and were
-  discarded, then rerun alone. Every cell in this receipt ran with no other
-  bench on the box; the driver checks for one between legs.
-
-
-## Probe naming and scope (review fix)
-
-The `pf512` / `pf2048` labels in the tables above are the **464-token
-and 1974-token standard bench prompts** of this session, not the
-arithmetic-prompt series of
-`receipts/2026-12-11-g15g-m3air-audit.md` (its `p512 arith` /
-`p2048 arith` cells). The two series are different probes.
-
-Consequences, stated plainly:
-
-- The audit's recorded objection — the **p2048 arithmetic-prompt digest
-  divergence under recur32** (where mode 1 and mode 2 legs agreed with
-  each other on every cell) — has **not** been re-run on the admission
-  wheel in this session. It stands as recorded, and mode 1 keeps its
-  opt-in.
-- Mode 2's admission here rests on the 464- and 1974-token standard
-  prompts only (8/8 interleaved legs, identical ids per length). Until
-  the arithmetic-p2048 cell is re-run on the admission wheel, mode 2's
-  parity claim is scoped to those standard-prompt lengths.
-- The audit's `p512 arith` cell was digest-equal on the old wheel while
-  this session's 464-token standard prompt diverges on mode 1 against
-  the main wheel (`4efca91c` -> `b466b749`) — different prompt series
-  and different wheels; the records disagree with each other rather than
-  with themselves, and both are kept as written.
-- Untested model: everything above is SiddhJagani/Qwen3.8-2B-mlx-4Bit.
-  Qwen3.5-9B (the H392 path) flipped tokens under recur32 on G13G and
-  G17P; it is untested on G15G, so the admission and the scoping above
-  cover Qwen3.8-2B-4bit only until a second-model digest lands.
+- First run: wheels `mlx_omarchy-0.32.4.dev202612120330+4b782fd` (A, sha256
+  `776ef002c81905de8d7e48646e1b62768ddabcb74e76301c2d2d4ff82acb7270`) and
+  `...dev202612120409+2cffa5c` (B, A plus the clause; `device.h` sha256
+  `659a87210e8f2362adbb5918a33d4abbef0c1b930d8bbf371d9ed45bd14437ae`),
+  built by `scripts/build-wheel.sh` on jwm1; `libmlx.so` and `core.so`
+  sha256 equal across the legs of each cell.
+- Parity run: `mlx_omarchy-0.32.4.dev202612120522+a439cf4`, sha256
+  `3781fa22ee0bb53c8c87eaf44b93f1c242756e0132a7964e70ed04bb6cd6cdb4`,
+  unmodified main `a439cf4f8dc655afe3ff88e78359204ce8de8634`, checked again on
+  the Mac after download.
+- Harness: `wfy_abba.py` over `scripts/bench_decode.py`, `mlx-lm 0.31.3` with
+  the vendored patches, `transformers 5.16.1`; a foreign-bench check before
+  and after every leg (0 on every leg of every cell).
+- Box: kernel `7.3.0-11-1-ARCH`, mesa-aurora
+  `26.3.0_devel.20261208.236031.78d870ebcc3`, 15 GB RAM. First run: boot
+  `d056aa63`, 21:26-22:41 CST. Parity run: a different boot (uptime 1 min at
+  01:57 CST), 01:57-02:18 CST.
+- Models (pinned): `SiddhJagani/Qwen3.8-2B-mlx-4Bit`
+  `0867d98bfb174b042d88461c0e7c97b86b34b381`;
+  `mlx-community/Qwen3.5-2B-4bit`
+  `674aaa7240b91e8012fcad5d791b7dfe5ba90207`.
+- Per-leg rows, summaries and both drills: `artifacts/wFY/20261212T0325Z-g15g-m3air/`
+  and `artifacts/wFY/20261212T0757Z-g15g-parity-m3air/` in the private
+  research notebook (not published).
