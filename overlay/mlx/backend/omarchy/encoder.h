@@ -1027,6 +1027,16 @@ class MLX_API CommandEncoder
   // now (same readiness gate as DynamicSliceUpdate::eval_gpu's host
   // read); nothing is emitted on failure, so the caller runs eager.
   bool replay(const Capture& cap, const std::vector<array>& inputs);
+  // The exact gate set replay() applies before emitting anything:
+  // every patch-referenced index input must pass the host-words
+  // readiness check and every leaf input must carry a real VkBuffer.
+  // import_replay::call_chain runs it once per chained copy up front —
+  // replay() emits straight into the open command buffer, so a failure
+  // discovered mid-chain could not be rolled back; with all copies
+  // pre-flighted the loop below cannot fail.
+  bool replay_preflight(
+      const Capture& cap,
+      const std::vector<array>& inputs);
   void capture_note(const PendingNode& node);
   // Emit any buffered PendingNodes into the current command buffer now
   // (replay() uses it to order output copies after the replayed list).
