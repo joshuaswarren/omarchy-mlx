@@ -33,7 +33,14 @@ uint16_t bf16_store(float value) {
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 #define STORE_VALUE(f) bf16_store(f)
+#ifdef F32_INTERMEDIATES
+// Mixed f32-interior / bf16-store chain (a narrowing f32->bf16 AsType
+// tail): interior members would materialize f32 unfused, so intermediate
+// registers keep f32 precision and only the final store rounds.
+#define ROUND_INTERMEDIATE(f) (f)
+#else
 #define ROUND_INTERMEDIATE(f) LOAD_VALUE(bf16_store(f))
+#endif
 #else
 #define STORAGE_TYPE float
 #define LOAD_VALUE(x) float(x)
