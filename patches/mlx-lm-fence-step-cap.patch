@@ -18,7 +18,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -68,11 +68,44 @@
+@@ -68,11 +68,47 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -34,10 +34,13 @@
 +# matched ABBA legs, receipts/2026-12-12-w95-g17s-fence-cap.md), so its cap is
 +# the ladder top. G16G (M4, m4base14) peaks at 512 -- pf2048 718.4 -> 908.5
 +# pp tps (+26.4%) and dose 2048 regresses to 867.6, so its cap is the
-+# measured knee, not the ladder top (receipts/2026-12-12-w7w-g16g-fence-cap.md);
++# measured knee, not the ladder top (receipts/2026-12-12-w7w-g16g-fence-cap.md).
++# G13S (M1 Pro, m1-pro) peaks at 1024 -- pf2048 537.2 -> 941.5 pp tps
++# (+75.3%) and dose 2048 regresses to 914.6, so its cap is likewise the
++# measured knee (receipts/2026-12-12-w7w-g13s-fence-cap.md);
 +# every other part keeps 64 until it is measured.
 +_OMARCHY_FENCE_STEP_CAP = 64
-+_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048), ("G16G", 512))
++_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048), ("G16G", 512), ("G13S", 1024))
  
  
  def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
