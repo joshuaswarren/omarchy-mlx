@@ -194,6 +194,11 @@ def test_series_markers_per_line(venv):
         assert "MLX_OMARCHY_KV_MASKLESS" not in cache
         assert kv_switch not in cache
         assert "MLX_OMARCHY_BATCH_GREEDY" not in generate
+    # Both lines route decode-shaped quantized attention to the fused
+    # mx.fast.quantized_sdpa_decode primitive (MLX_OMARCHY_Q8_SDPA switch).
+    base = (models / "base.py").read_text()
+    assert "_q8_sdpa_decode_ok" in base
+    assert "MLX_OMARCHY_Q8_SDPA" in base
 
 
 def test_batched_decode_mask_behavior(venv, tmp_path):
