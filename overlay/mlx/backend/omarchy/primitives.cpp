@@ -14281,6 +14281,175 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
   auto& encoder = omarchy::get_command_encoder(stream());
   require_float_dtype(tag, x, out, encoder);
+  // Rank >3 batched operands arrive from the GQA-expanded quantized
+  // SDPA: n_repeats rides as an extra leading axis on queries while the
+  // quantized keys/values broadcast it (a size-1 or stride-0 axis).
+  // Leading axes that agree collapse into one batch axis; leading axes
+  // where w broadcasts x fold into x's row axis instead - the repeats
+  // and L dims are adjacent in memory and in the output - and drop from
+  // w, scales and biases. All of this is zero-copy views; the eval then
+  // re-enters on 3-D operands. Broadcasts a strided view cannot express
+  // stay refused.
+  if (x.ndim() > 3 || w.ndim() > 3) {
+    auto fail = [&]() {
+      omarchy::unsupported(tag + " weight layout", out);
+    };
+    if (scales.ndim() != w.ndim() || biases.ndim() != w.ndim()) {
+      fail();
+    }
+    for (int d = 0; d + 2 < w.ndim(); ++d) {
+      if (scales.shape(d) != w.shape(d) || biases.shape(d) != w.shape(d)) {
+        fail();
+      }
+    }
+    // x must be plain C-order: kept leading axes stay batch, broadcast
+    // ones fold into the row axis, and only C-order axes fold.
+    {
+      int64_t expect = 1;
+      for (int d = x.ndim() - 1; d >= 0; --d) {
+        if (x.shape(d) > 1 && x.strides(d) != expect) {
+          fail();
+        }
+        expect *= x.shape(d);
+      }
+    }
+    const int64_t m = x.shape(-2);
+    const int64_t k = x.shape(-1);
+    const int64_t n = transpose_ ? w.shape(-2) : w.shape(-1) * 32 / bits_;
+    // Pair leading axes innermost-first. Once a shared batch axis is
+    // seen a later broadcast would reorder memory, so folds are only
+    // allowed in the inner contiguous run.
+    int64_t x_batch = 1, w_batch = 1, x_fold = 1;
+    bool batch_phase = false;
+    int i = x.ndim() - 3, j = w.ndim() - 3;
+    std::vector<char> w_keep(w.ndim() - 2, 1);
+    while (i >= 0 || j >= 0) {
+      const int64_t xs = i >= 0 ? x.shape(i) : 1;
+      const int64_t ws = j >= 0 ? w.shape(j) : 1;
+      const bool w_bcast =
+          j >= 0 && xs > 1 && (ws == 1 || w.strides(j) == 0);
+      if (!w_bcast && xs == ws) {
+        batch_phase = true;
+        x_batch *= xs;
+        w_batch *= ws;
+        i--;
+        j--;
+      } else if (w_bcast && !batch_phase) {
+        x_fold *= xs;
+        w_keep[j] = 0;
+        i--;
+        j--;
+      } else {
+        fail();
+      }
+    }
+    // Kept w/scales/biases leading axes need only be C-order among
+    // themselves - the quantized KV cache returns T-sliced views of a
+    // step-padded buffer, so the per-head stride exceeds T * packed.
+    // Size-1 kept axes carry no stride information and are skipped.
+    auto padded_layout_ok = [&](const array& a) {
+      if (a.ndim() != w.ndim()) {
+        return false;
+      }
+      int prev = -1;
+      for (int d = 0; d + 2 < a.ndim(); ++d) {
+        if (!w_keep[d] || a.shape(d) <= 1) {
+          continue;
+        }
+        if (prev >= 0 && a.strides(prev) != a.shape(d) * a.strides(d)) {
+          return false;
+        }
+        prev = d;
+      }
+      // ops.cpp broadcasts size-1 axes to stride 0: a size-1 last
+      // axis (one scale group) arrives as stride-0, which reads the
+      // same element a stride-1 axis would.
+      return (a.shape(-1) == 1 || a.strides(-1) == 1) &&
+          (a.shape(-2) == 1 || a.strides(-2) == a.shape(-1));
+    };
+    if (!padded_layout_ok(w) || !padded_layout_ok(scales) ||
+        !padded_layout_ok(biases)) {
+      fail();
+    }
+    auto view3 = [&](const array& a, bool force_undense) {
+      int64_t bstride = a.shape(-2) * a.shape(-1);
+      for (int d = a.ndim() - 3; d >= 0; --d) {
+        if (w_keep[d] && a.shape(d) > 1) {
+          bstride = a.strides(d);
+          break;
+        }
+      }
+      // The kernel's per-batch step is params.shape[1]/[2], a real
+      // stride, so a padded batch axis (step-padded KV cache slices)
+      // passes through without a copy. padded_layout_ok above already
+      // guarantees a dense inner plane; force_undense sends the operand
+      // through ensure_dense's repack instead.
+      const bool rows_ok = !force_undense;
+      const bool dense =
+          w_batch == 1 || bstride == a.shape(-2) * a.shape(-1);
+      array v(
+          Shape{static_cast<int>(w_batch), a.shape(-2), a.shape(-1)},
+          a.dtype(),
+          nullptr,
+          {});
+      v.copy_shared_buffer(
+          a,
+          Strides{bstride, a.shape(-1), 1},
+          array::Flags{
+              dense, rows_ok, a.shape(-2) == 1 || a.shape(-1) == 1},
+          a.data_size(),
+          a.offset() / a.itemsize());
+      return v;
+    };
+    array x_f(
+        Shape{static_cast<int>(x_batch),
+              static_cast<int>(x_fold * m),
+              static_cast<int>(k)},
+        x.dtype(),
+        nullptr,
+        {});
+    x_f.copy_shared_buffer(
+        x,
+        Strides{x_fold * m * k, k, 1},
+        array::Flags{true, true, x_fold * m == 1 || k == 1},
+        x.data_size(),
+        x.offset() / x.itemsize());
+    array w_f = view3(w, false);
+    array scales_f = view3(scales, false);
+    array biases_f = view3(biases, false);
+    // params.shape[2] is one shared scales/biases batch stride, so
+    // mismatched strides must repack to a packed layout.
+    if (scales_f.strides(0) != biases_f.strides(0)) {
+      scales_f = view3(scales, true);
+      biases_f = view3(biases, true);
+    }
+    array out_f(
+        Shape{static_cast<int>(x_batch),
+              static_cast<int>(x_fold * m),
+              static_cast<int>(n)},
+        out.dtype(),
+        nullptr,
+        {});
+    eval_gpu({x_f, w_f, scales_f, biases_f}, out_f);
+    encoder.add_temporary(x_f);
+    encoder.add_temporary(w_f);
+    encoder.add_temporary(scales_f);
+    encoder.add_temporary(biases_f);
+    encoder.add_temporary(out_f);
+    Strides out_strides(out.ndim(), 0);
+    int64_t stride = 1;
+    for (int d = out.ndim() - 1; d >= 0; --d) {
+      out_strides[d] = stride;
+      stride *= out.shape(d);
+    }
+    out.copy_shared_buffer(
+        out_f,
+        out_strides,
+        {true, true, out.size() == 1 || n == 1},
+        out.size(),
+        0);
+    return;
+  }
   if (w.dtype() != uint32 || w.ndim() < 2 || w.ndim() > 3) {
     omarchy::unsupported(tag + " weight layout", out);
   }
@@ -15180,10 +15349,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   params.shape[0] = checked_u32(batch, tag, out);
   // A 2D w or 2D scales is shared across the x batch (stride 0);
   // broadcast 3D operands pair one slice per batch index.
-  params.shape[1] =
-      checked_u32(w.ndim() == 3 ? w_d.size() / batch : 0, tag, out);
-  params.shape[2] =
-      checked_u32(scales.ndim() == 3 ? scales_d.size() / batch : 0, tag, out);
+  params.shape[1] = checked_u32(
+      w.ndim() == 3 && (w.shape(0) != 1 || batch == 1) ? w_d.strides(0)
+                                                     : 0,
+      tag,
+      out);
+  params.shape[2] = checked_u32(
+      scales.ndim() == 3 && (scales.shape(0) != 1 || batch == 1)
+          ? scales_d.strides(0)
+          : 0,
+      tag,
+      out);
   params.flags = transpose_ ? 0u : 1u;
   // Element row gap for the batch-8 wide kernels (0 = packed row width).
   params.in_strides[0] = x_b8_row_stride;
