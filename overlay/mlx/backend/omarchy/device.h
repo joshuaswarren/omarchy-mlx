@@ -908,6 +908,7 @@ inline int gdn_recur32_default_mode(
   }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
+       device_name.find("G14G") != std::string::npos ||
        device_name.find("G16G") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
        device_name.find("G13C") != std::string::npos ||
