@@ -648,6 +648,7 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4MultiBF16,
   QmmVecQ4MultiSubgroupF32,
   QmmVecQ4MultiSubgroupF16,
+  QmmVecQ4MultiSubgroupF16R2S4W2,
   QmmVecQ4MultiSubgroupBF16,
   // Non-contracted large-prefill fallback; appended to preserve profile ids.
   QmmTileRbPreciseF16,
