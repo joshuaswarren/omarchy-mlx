@@ -11,7 +11,7 @@
 # faster than that calibration lift the cap per device_name tag: G17S, G15G,
 # G14G, G13C, G14C and G16S submit whole-2048 prefill evals with no fence event
 # across matched ABBA legs, so their cap is the ladder top; G13S holds 1024 and
-# G15S/G16G hold 512 at their measured knee; every unmeasured part keeps 64
+# G15S/G16G/G13G hold 512 at their measured knee; every unmeasured part keeps 64
 # (receipts/2026-12-12-*-fence-cap.md). Applies only where the Honeykrisp heap
 # applies - _omarchy_prefill_headroom_bytes already returns None off the
 # omarchy Vulkan build, and headroom_bytes is None there, so Metal keeps
@@ -19,7 +19,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -67,11 +67,46 @@
+@@ -67,11 +67,49 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -34,13 +34,16 @@
 +# legs, bit-exact digests, zero fence events; receipts/2026-12-12-*-fence-cap.md):
 +# G17S, G15G, G14G, G13C, G14C and G16S submit whole-2048 prefill evals without
 +# a fence event, so their cap is the ladder top; G13S holds 1024 and G15S/G16G
-+# hold 512 at their measured knee. Every unlisted part keeps 64 until measured.
++# hold 512 at their measured knee; G13G joins the 512 knee on its own
++# re-measurement (receipts/2026-12-12-w99-g13g-fence-cap.md). Every unlisted
++# part keeps 64 until measured.
 +_OMARCHY_FENCE_STEP_CAP = 64
 +_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (
 +    ("G17S", 2048), ("G14G", 2048), ("G13C", 2048), ("G14C", 2048),
 +    ("G15G", 2048), ("G16S", 2048), ("G15S", 512), ("G16G", 512),
-+    ("G13S", 1024),
++    ("G13G", 512), ("G13S", 1024),
 +)
++
  
  
  def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
