@@ -111,14 +111,16 @@ def ns_fence_cap_by_device(source):
 FULL_TABLE = (
     ("G17S", 2048), ("G14G", 2048), ("G13C", 2048), ("G14C", 2048),
     ("G15G", 2048), ("G16S", 2048), ("G15S", 512), ("G16G", 512),
-    ("G13S", 1024),
+    ("G13G", 512), ("G13S", 1024),
 )
 
 
 def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
     # G17S (M5 Pro) submits whole-2048 prefill evals with no fence event - the
     # G13G 4.5 ms/token + 583 ms model does not apply; the measured cap is the
-    # ladder top (receipts/2026-12-12-w95-g17s-fence-cap.md).
+    # ladder top (receipts/2026-12-12-w95-g17s-fence-cap.md). G13G itself
+    # re-measured clean through whole-2048 submits (+76%/+70% matched ABBA
+    # prefill at cap 512, receipts/2026-12-12-w99-g13g-fence-cap.md).
     assert ns_fence_cap_by_device(patched[1]) == FULL_TABLE
     mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M5 Pro (G17S B1)"})
     step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
@@ -138,6 +140,10 @@ def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
         ("Apple M4 Max (G16S)", 2048),
         ("Apple M4 Pro (G15S)", 512),
         ("Apple M4 (G16G)", 512),
+        # Dec-9 calibration is stale: matched ABBA on jwm1 shows +76%/+70%
+        # prefill at cap 512 with zero fence events
+        # (receipts/2026-12-12-w99-g13g-fence-cap.md).
+        ("Apple M1 (G13G)", 512),
         ("Apple M1 Pro (G13S)", 1024),
     ],
 )
@@ -148,7 +154,7 @@ def test_measured_devices_lift_the_cap(patched, dev_name, expected):
 
 
 def test_unlisted_devices_keep_the_g13g_cap(patched):
-    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M1 (G13G)"})
+    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M4 Max (G16C)"})
     step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
     assert step(None, 8192, 16 * GIB) == 64
 
