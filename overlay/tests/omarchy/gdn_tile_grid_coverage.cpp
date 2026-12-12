@@ -79,13 +79,13 @@ TEST_CASE("tiled gdn decode covers every state row") {
 
   random::seed(1234);
 
-  array q = multiply(random::normal({kB, 1, kHk, kD}, float32), 0.2f);
-  array k = multiply(random::normal({kB, 1, kHk, kD}, float32), 0.2f);
-  array v = multiply(random::normal({kB, 1, kHv, kD}, float32), 0.2f);
-  array gates = multiply(random::normal({kB, 1, kHv}, float32), 0.05f);
-  array beta = multiply(random::normal({kB, 1, kHv}, float32), 0.05f);
+  array q = multiply(random::normal({kB, 1, kHk, kD}, float32), array(0.2f));
+  array k = multiply(random::normal({kB, 1, kHk, kD}, float32), array(0.2f));
+  array v = multiply(random::normal({kB, 1, kHv, kD}, float32), array(0.2f));
+  array gates = multiply(random::normal({kB, 1, kHv}, float32), array(0.05f));
+  array beta = multiply(random::normal({kB, 1, kHv}, float32), array(0.05f));
   array state_in =
-      multiply(random::normal({kB, kHv, kD, kD}, float32), 0.2f);
+      multiply(random::normal({kB, kHv, kD, kD}, float32), array(0.2f));
   eval(q, k, v, gates, beta, state_in);
 
   // Host views: mlx's array has no operator[] and item<T>() takes no indices,
