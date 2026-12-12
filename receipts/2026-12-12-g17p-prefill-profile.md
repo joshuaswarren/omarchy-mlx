@@ -64,6 +64,29 @@ not replicate under interleaved ABBA on the release wheel
 (`+5caa93e7ca`, `--pf-reps 4`); the single-leg reading was a
 warmup/rep-count artifact.
 
+## Fence-step-cap ladder (mlx-lm `_OMARCHY_FENCE_STEP_CAP`)
+
+w95's G17S win (#2240, +26% pf512 / +63% pf2048 at cap 2048) was
+transfer-tested here on the same release wheel. G17P submits 2048-token
+chunks with **zero drm_sched fence events** (dmesg count 0 before and
+after every cap leg) — the part never nears the 1000 ms fence the cap
+exists to avoid, so lifting it buys nothing.
+
+Matched ladder (`sed` on the installed `_OMARCHY_FENCE_STEP_CAP`, then
+a 3-pair interleaved ABBA of the env-expressible endpoints
+`MLX_OMARCHY_FENCE_CAP` on vs `=0` (= cap 2048), pf2048, release wheel
+`+5caa93e7ca`; all legs digest-identical `b356e8c98b75`):
+
+| cap | pf512 tok/s | pf2048 tok/s (median per leg) |
+|----:|------------:|------------------------------|
+| 64 (base) | 415.87 / 416.00 | 338.4 / 307.4 / 304.7 |
+| 2048 (or `FENCE_CAP=0`) | 416.18 / 415.59 | 316.0 / 313.0 |
+
+pf2048 pair deltas: -6.6%, +1.8%, (base-only leg 304.7) — mixed noise,
+no consistent direction; pf512 flat ±0.3 tok/s. Mid-rungs 512/1024
+landed inside the same thermal noise band (398.7 cold-start / 347.4).
+**G17P does not join `_OMARCHY_FENCE_STEP_CAP_BY_DEVICE`.**
+
 ## Verdict
 
 G17P reaches the 128-row SG8 K64 tile through the unlisted-part
