@@ -817,6 +817,74 @@ TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (gate, bit-exact)")
   }
 }
 
+TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array a = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
+  array b = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
+  a.eval();
+  b.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  array baseline = astype((a + b) / a, bfloat16, stream);
+  baseline.eval();
+  sync_stream(stream);
+
+  enable_fusion();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = astype((a + b) / a, bfloat16, stream);
+  candidate.eval();
+  sync_stream(stream);
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = astype(baseline, float32, stream);
+  array candidate32 = astype(candidate, float32, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("narrow-tail mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
+TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  array w = astype(random::normal(Shape{32, 64}), bfloat16, stream);
+  array a = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
+  w.eval();
+  a.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  array baseline = (astype(w, float32, stream) + a) / a;
+  baseline.eval();
+  sync_stream(stream);
+
+  enable_fusion();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array candidate = (astype(w, float32, stream) + a) / a;
+  candidate.eval();
+  sync_stream(stream);
+  CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+  array baseline32 = as_float32(baseline, stream);
+  array candidate32 = as_float32(candidate, stream);
+  baseline32.eval();
+  candidate32.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline32.size(); ++i) {
+    INFO("dead-cast leaf mismatch at ", i);
+    CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+  }
+}
 TEST_CASE("eager bf16 sigmoid-mul pair folds to one dispatch (silu, bit-exact)") {
   if (!compute_available()) {
     return;
