@@ -328,3 +328,4 @@ receipt standard.
 - [2026-12-12-w80-radv-navi33-gdn-coalesced](2026-12-12-w80-radv-navi33-gdn-coalesced.md) — RX 7600 (RADV NAVI33): equal-head GDN decode coalesced admission (+3.7% decode on Qwen3.8-2B, ids identical)
 - [2026-12-12-w80-radv-navi33-gdn-recur32](2026-12-12-w80-radv-navi33-gdn-recur32.md) — RX 7600 (RADV NAVI33): maskless GDN prefill recur32 mode 2 (+6.6% pf512 / +8.4% pf2048 on Qwen3.8-2B, ids identical)
 - [2026-12-11-w8a-g13s-part-pass](2026-12-11-w8a-g13s-part-pass.md) — Apple M1 Pro (G13S): maskless GDN prefill recur32 mode 1 (+2.0% pf512 / +2.8% pf2048, 8/8 ids identical); batch-work row {10000} and the QMM capability default re-validated as shipped
+- [2026-12-11-wFY-g15g-gdn-recur32](2026-12-11-wFY-g15g-gdn-recur32.md) — Apple M3 (G15G): maskless GDN prefill recur32 mode 2 (+4.15% pf512 / +3.93% pf2048 on Qwen3.8-2B, matched wheels, ids identical; mode 1 moves the pf512 digest)
