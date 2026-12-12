@@ -3401,13 +3401,21 @@ TEST_CASE("capsim cmat16 min_m per-device floors") {
         1024u);
   {
     EnvScope scope("MLX_OMARCHY_QMM_CMAT16_MIN_M");
+    // Env reads are cached per eval boundary (device.h env_str/env_note_eval):
+    // the default checks above populated this epoch's entry for the variable,
+    // so a bare setenv() here is invisible and both arms would read the
+    // default back. Cross the boundary after each change, and once more after
+    // the scope restores, so the override cannot leak into later cases.
     setenv("MLX_OMARCHY_QMM_CMAT16_MIN_M", "1", 1);
+    omarchy::env_note_eval();
     CHECK(omarchy::qmm_cmat16_min_m_requested(
               "NVIDIA GeForce RTX 5060 Ti") == 1u);
     setenv("MLX_OMARCHY_QMM_CMAT16_MIN_M", "99999", 1);
+    omarchy::env_note_eval();
     CHECK(omarchy::qmm_cmat16_min_m_requested(
               "AMD Radeon RX 9070 (RADV GFX1201)") == 99999u);
   }
+  omarchy::env_note_eval();
 }
 
 // RTX 5060 Ti NAX prefill admissions (receipts/
