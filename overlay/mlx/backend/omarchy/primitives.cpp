@@ -14865,7 +14865,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const int bf16w_env = decode_path_override("MLX_OMARCHY_QMM_BF16W");
     if (bf16w_env > 0 ||
         (!use_qmm_nax_bf16 && bf16w_env < 0 &&
-            omarchy::qmm_bf16w_default_part(coopmat_caps))) {
+            (omarchy::qmm_bf16w_default_part(coopmat_caps) ||
+                (batch > 1 &&
+                    omarchy::qmm_bf16w_batch_part(
+                        coopmat_caps.device_name))))) {
 #ifdef MLX_OMARCHY_BF16_DIRECT
       // One-pass route (omarchy::qmm_fused_q4_use): opt-in via
       // MLX_OMARCHY_QMM_FUSED_Q4=1; superseded as default on G16S by the
