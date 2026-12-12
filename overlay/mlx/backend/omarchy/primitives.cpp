@@ -35167,6 +35167,41 @@ void ScaledDotProductAttention::eval_gpu(
               causal_fast,
               static_cast<int>(chunk_causal_offset));
           encoder.add_temporary(probs_c);
+          // result_c is (batch, kv, repeat, rows, v_dim) when GQA regroups q;
+          // the destination view must carry the same five axes, otherwise
+          // copy_gpu_inplace pairs result_c's five dims with four strides
+          // and every GQA row lands in the wrong place (MatmulGap H47).
+          array out_c =
+              row_chunk_view(repeats > 1 ? regroup_view(out) : out, row0, rows);
+          // When the destination view is packed row-major (every
+          // single-chunk decode regroup of the contiguous output is),
+          // the coopmat PV store layout - output_offset +
+          // batch_index * (m*n) + row*n + col - is already the view's
+          // layout, so the matmul lands in `out` directly and the
+          // standalone CopyGeneralU128 disappears (~27 dispatches/token,
+          // ~8% of G17S decode GPU; the view's flags stay false because
+          // regroup_view hard-codes them, hence the manual stride check;
+          // receipts/2026-12-12-w99-g17s-copy-elimination).
+          bool out_dense = out_c.strides().back() == 1;
+          int64_t packed = out_c.shape(-1);
+          for (int axis = out_c.ndim() - 2; out_dense && axis >= 0; --axis) {
+            out_dense = out_c.strides()[axis] == packed;
+            packed *= out_c.shape(axis);
+          }
+          if (out_dense) {
+            dispatch_matmul(
+                tag,
+                {probs_c, v32},
+                out_c,
+                1.0f,
+                0.0f,
+                false,
+                s,
+                {chunk_causal_offset,
+                 causal_fast ? CausalSkip::K : CausalSkip::None},
+                omarchy::ComputeKernel::MatmulF32CoopmatPvBF16);
+            continue;
+          }
           // PV lands in a fresh contiguous chunk matrix; the strided
           // inplace copy then writes it into the output rows through the
           // row view. The coopmat matmul shader stores at
@@ -35191,12 +35226,6 @@ void ScaledDotProductAttention::eval_gpu(
                causal_fast ? CausalSkip::K : CausalSkip::None},
               omarchy::ComputeKernel::MatmulF32CoopmatPvBF16);
           encoder.add_temporary(result_c);
-          // result_c is (batch, kv, repeat, rows, v_dim) when GQA regroups q;
-          // the destination view must carry the same five axes, otherwise
-          // copy_gpu_inplace pairs result_c's five dims with four strides
-          // and every GQA row lands in the wrong place (MatmulGap H47).
-          array out_c =
-              row_chunk_view(repeats > 1 ? regroup_view(out) : out, row0, rows);
           // General, not Vector: the row view is strided (the parent's
           // head stride exceeds the chunk's), and a Vector copy writes
           // the destination flat - the same linear scatter the coopmat
