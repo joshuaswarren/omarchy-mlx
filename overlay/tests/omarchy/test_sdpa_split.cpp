@@ -3883,6 +3883,21 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
       caps.max_compute_work_group_size[0] >= kQ4Threads &&
       caps.max_compute_shared_memory_size >= kQ4Shared &&
       (caps.subgroup_operations & kQ4Features) == kQ4Features;
+  // The fused q4 kernel is shift-heavy nibble decode — the class stock Mesa
+  // (< 26.2.4) miscompiles (the backend records the warning at init). Gate
+  // only the numeric checks on it: finiteness, all-masked and dispatch
+  // assertions still run; every assertion runs on >= 26.2.4, the packaged
+  // fork, and non-stock drivers.
+  bool q4_shift_unsafe = false;
+  {
+    const auto& info = gpu::device_info(0);
+    auto warn = info.find("stock_driver_warning");
+    if (warn != info.end()) {
+      if (auto* w = std::get_if<std::string>(&warn->second)) {
+        q4_shift_unsafe = !w->empty();
+      }
+    }
+  }
 
   struct Case {
     int heads;
@@ -4088,7 +4103,7 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
     }
     if (c.all_masked) {
       CHECK(e_fast.max == 0.0);
-    } else {
+    } else if (!q4_shift_unsafe) {
       CHECK(e_fast.max <= e_base.max + 2.0 * rounding + 1e-6);
       CHECK(e_fast.mean <= e_base.mean + 0.25 * rounding + 1e-7);
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
