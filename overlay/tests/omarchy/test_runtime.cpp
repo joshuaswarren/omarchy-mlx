@@ -1111,7 +1111,8 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, true) == 20000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 40000);
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 30000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 Pro (G16S B1)") == 30000);  // row carries moe_q4_decode_budget=30000 (receipts/2026-12-12-w94-g16s-batch-work-row.md)
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 60000);
