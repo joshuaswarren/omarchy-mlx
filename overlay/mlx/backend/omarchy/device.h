@@ -863,8 +863,15 @@ inline size_t resolve_gpu_cores(
 // H392-caveat model Qwen3.5-9B +1.2% pf with identical ids — no flip;
 // receipts/2026-12-11-w8a-g13s-part-pass/).
 // G13D is not admitted: unmeasured there.
-// G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
-// arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
+// G15G is not admitted: recur32 is about 4% faster in prefill there but is not token-safe.
+// Mode 2 on Qwen3.8-2B-4bit (Apple M3, m3air, wheel against wheel, 8/8 legs): pf512 +4.15%, pf2048
+// +3.93%, digest equal on both prompts and on two generated ~2000-token arithmetic drills. But on
+// Qwen3.5-2B-4bit mode 2 changes the 64-token digest at pf512 (0f8e3e5f -> 0c7fa036; equal at
+// pf2048), and mode 1 changes the Qwen3.8-2B digest at pf512 (4efca91c -> b466b749; equal at pf2048
+// and on both drills). Token parity ranks above prefill, so both modes stay opt-in. The
+// arithmetic-prompt divergence of receipts/2026-12-11-g15g-m3air-audit.md did not reproduce on main
+// a439cf4f8 with those drills; the audit's own prompt text was not available to rerun
+// (receipts/2026-12-11-wFY-g15g-gdn-recur32.md).
 // G15S is not admitted: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
 // ids identical at pf512 (8/8 interleaved legs) but the pp2048 32-token digest diverged, so it stays opt-in under
 // the same parity rule (receipts/2026-12-11-w80-g15s-m3pro-audit.md).
