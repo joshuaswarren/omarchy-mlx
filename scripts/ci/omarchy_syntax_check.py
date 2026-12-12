@@ -16,9 +16,14 @@ validated only by real shaderc/glslc builds (dev boxes, the 16-inch M1 Max gates
 
 Usage:
   omarchy_syntax_check.py <build_dir> [--jobs N] [--cxx COMPILER]
+                          [--require-tests]
   --cxx substitutes its value for the compiler token compile_commands
   recorded, so one configured build can gate both g++ and clang++.
-Exit: 0 all translation units pass, 1 any failure / no units found.
+  --require-tests fails when the database carries no test translation unit:
+  a build configured without the test target leaves the test sweep empty, and
+  an empty sweep must not report success. CI passes it for that reason.
+Exit: 0 all translation units pass, 1 any failure / no units found / (with
+--require-tests) no test units found.
 """
 import argparse
 import json
@@ -60,6 +65,12 @@ def main():
         "--cxx",
         help="check with this compiler instead of the one compile_commands "
              "recorded (e.g. clang++ on a g++-configured build)")
+    ap.add_argument(
+        "--require-tests",
+        action="store_true",
+        help="fail when no %s translation unit is in the database, so a build "
+             "without the test target cannot pass with the test sweep empty"
+             % TESTS_MARKER.rstrip("/"))
     args = ap.parse_args()
 
     db_path = Path(args.build_dir) / "compile_commands.json"
@@ -72,6 +83,10 @@ def main():
     if not entries:
         sys.exit("omarchy-syntax-check: no omarchy translation units in %s"
                  % db_path)
+    if args.require_tests and not any(TESTS_MARKER in e["file"] for e in entries):
+        sys.exit("omarchy-syntax-check: --require-tests but no %s translation "
+                 "units in %s (configure a build that compiles the test target; "
+                 "an empty test sweep must not pass)" % (TESTS_MARKER, db_path))
 
     jobs = [
         (e["file"],) + syntax_only_command(e, args.cxx) for e in entries
