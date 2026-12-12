@@ -1061,18 +1061,24 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13G, G13C, G16G, G16S, G17C, and BMG;
+// Default on G14C, G13G, G13C, G16G, G16S, G16C, G17C, and BMG;
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
 // BMG (Arc Pro B60, ANV): measured with the Sg32Fast variant on
 // Qwen3.5-9B-MLX-4bit (4-pair interleaved ABBA, identical greedy ids sha
 // 394624c59cb39633 on all 8 legs): 44.97 -> 48.00 tok/s (+6.7%, 4/4 pairs).
+// G16C (Apple M4 Max): measured on nvythong/Qwen3.8-9B-Distill-mlx-4Bit
+// (native-GQA GDN hybrid, 16 k-heads/32 v-heads, f32 A_log, ctx~1100)
+// 4-pair interleaved ABBA, identical greedy ids sha c6b125695a910261 on
+// all 8 legs: 63.57 -> 65.54 tok/s (+3.1%, 4/4 pairs);
+// receipts/2026-12-12-w85-g16c-gdn-coalesced-f32a.md.
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
+      device_name.find("G16C") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("BMG") != std::string::npos;
 }
