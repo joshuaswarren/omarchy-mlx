@@ -411,6 +411,7 @@ bool FusedChain::try_add(
     for (size_t li = 2; li < impl_->leaves.size(); ++li) {
       if (impl_->leaves[li].dtype() != bfloat16) {
         slot2_bf16_ok = false;
+        break;
       }
     }
     const bool narrowing_tail =

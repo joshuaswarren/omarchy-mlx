@@ -835,6 +835,10 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   sync_stream(stream);
 
   enable_fusion();
+  // This tape holds no prescan anchor primitive, so restore the
+  // unconditional scan: without it the eager fusion state never plans
+  // and the fold cannot engage on any device.
+  setenv("MLX_OMARCHY_NO_FUSION_GATE", "1", 1);
   uint64_t before = counters().vk_compute_dispatches.load();
   array candidate = astype((a + b) / a, bfloat16, stream);
   candidate.eval();
@@ -846,6 +850,7 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   candidate128.eval();
   sync_stream(stream);
   unsetenv("MLX_OMARCHY_FUSED_CHAIN_LANES");
+  unsetenv("MLX_OMARCHY_NO_FUSION_GATE");
 
   array baseline32 = astype(baseline, float32, stream);
   array candidate32 = astype(candidate, float32, stream);
@@ -866,10 +871,17 @@ TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {
   }
   Stream stream = gpu_stream();
   set_compile_mode(CompileMode::disabled);
-  array w = astype(random::normal(Shape{32, 64}), bfloat16, stream);
+  // The slot-0/1 uint-word leaf decode reads up to 3 bytes past the
+  // last bf16 element, so an exact-size w buffer refuses the fold on
+  // devices that report the true allocation size. Back w with a larger
+  // buffer so the padded read stays in bounds everywhere.
+  array wbuf = astype(random::normal(Shape{2080}), bfloat16, stream);
   array a = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
-  w.eval();
+  wbuf.eval();
   a.eval();
+  sync_stream(stream);
+  array w = reshape(slice(wbuf, {0}, {2048}, stream), Shape{32, 64}, stream);
+  w.eval();
   sync_stream(stream);
 
   setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
@@ -878,10 +890,12 @@ TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {
   sync_stream(stream);
 
   enable_fusion();
+  setenv("MLX_OMARCHY_NO_FUSION_GATE", "1", 1);
   uint64_t before = counters().vk_compute_dispatches.load();
   array candidate = (astype(w, float32, stream) + a) / a;
   candidate.eval();
   sync_stream(stream);
+  unsetenv("MLX_OMARCHY_NO_FUSION_GATE");
   CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
 
   array baseline32 = as_float32(baseline, stream);
