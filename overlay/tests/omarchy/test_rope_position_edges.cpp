@@ -96,7 +96,8 @@ std::vector<float> rope_ref(
 
 bool finite_and_close(
     const array& got, const std::vector<float>& ref, float tol) {
-  auto flat = reshape(astype(got, float32), {got.size()});
+  // clang rejects size_t -> int narrowing in a braced Shape.
+  auto flat = reshape(astype(got, float32), {static_cast<int>(got.size())});
   eval(flat);
   auto data = flat.data<float>();
   if (flat.size() != ref.size()) return false;
@@ -155,7 +156,8 @@ TEST_CASE("rope position-index edge cases: 0, 1, max_ctx") {
     omarchy::get_command_encoder(stream).synchronize();
 
     auto readback = [](const array& a) {
-      auto flat = reshape(astype(a, float32), {a.size()});
+      auto flat =
+          reshape(astype(a, float32), {static_cast<int>(a.size())});
       eval(flat);
       return std::vector<float>(
           flat.data<float>(), flat.data<float>() + flat.size());

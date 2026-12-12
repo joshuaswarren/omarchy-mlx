@@ -1790,7 +1790,10 @@ TEST_CASE(
     std::vector<uint16_t> dst_bits(len, 0x7c00u);
     array dst_raw(dst_bits.begin(), Shape{static_cast<int>(len)}, uint16);
     array dst = view(dst_raw, float16, s);
-    array v = slice(src, {c.start}, {c.stop}, {1}, s);
+    // clang rejects the implicit int64_t -> int narrowing in a braced Shape;
+    // the slice bounds here are small by construction.
+    array v = slice(src, {static_cast<int>(c.start)},
+                    {static_cast<int>(c.stop)}, {1}, s);
 
     uint64_t before = copies();
     copy_gpu_inplace(
