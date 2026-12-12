@@ -4948,6 +4948,180 @@ TEST_CASE("batched quantized_matmul matches host on every batch row") {
 // beside it, so [batch, m, k] must be bit-identical to each [1, m, k]
 // slice run alone. bf16/f16 widen exactly into f32, so memcmp on the
 // f32 readback is storage-bit equality.
+TEST_CASE("quantized_matmul flattens rank-5 GQA operands into the batch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 gen(2026);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  // The GQA quantized-SDPA shape: queries carry n_repeats as a real
+  // leading axis while keys/values broadcast it - either a size-1
+  // expand_dims axis or a stride-0 broadcast_to axis. The backend
+  // folds the broadcast axis into x's row axis and drops it from the
+  // weights; the result must be bit-identical to folding it by hand
+  // and running the 3-D batched call over the same buffers.
+  const int B = 1, H = 8, R = 4, T = 4, L = 1, K = 128;
+  const int group_size = 64, bits = 8;
+  const int groups = K / group_size;
+  const int words = K * bits / 32;
+
+  std::vector<float> wv(static_cast<size_t>(B) * H * T * K);
+  for (auto& v : wv) {
+    v = dist(gen);
+  }
+  HostQuantizedWeights host =
+      host_affine_quantize(wv, B * H * T, K, group_size, bits);
+  std::vector<float> xv(static_cast<size_t>(B) * H * R * L * K);
+  for (auto& v : xv) {
+    v = dist(gen);
+  }
+  array x5(xv.begin(), Shape{B, H, R, L, K}, bfloat16);
+  array w4(host.words.begin(), Shape{B, H, T, words}, uint32);
+  array s4(host.scales.begin(), Shape{B, H, T, groups}, bfloat16);
+  array b4(host.biases.begin(), Shape{B, H, T, groups}, bfloat16);
+
+  array xr = reshape(x5, Shape{B * H, R * L, K}, stream);
+  array out_ref = quantized_matmul(
+      xr, w4, s4, b4, true, group_size, bits, "affine", stream);
+  std::vector<float> ref = readback_f32(stream, out_ref);
+
+  auto check = [&](const char* name,
+                   const array& w5,
+                   const array& s5,
+                   const array& b5,
+                   const std::vector<float>& want) {
+    INFO(name);
+    array out = quantized_matmul(
+        x5, w5, s5, b5, true, group_size, bits, "affine", stream);
+    REQUIRE(evaluation_error(out).empty());
+    REQUIRE_EQ(out.shape(), Shape({B, H, R, L, T}));
+    std::vector<float> got = readback_f32(stream, out);
+    REQUIRE_EQ(got.size(), want.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      INFO(name, " element ", i);
+      CHECK_EQ(got[i], want[i]);
+    }
+  };
+
+  // size-1 expand_dims axis
+  check("expand_dims",
+        expand_dims(w4, 2, stream),
+        expand_dims(s4, 2, stream),
+        expand_dims(b4, 2, stream),
+        ref);
+  // stride-0 broadcast_to axis
+  check("broadcast_to",
+        broadcast_to(
+            expand_dims(w4, 2, stream), Shape{B, H, R, T, words}, stream),
+        broadcast_to(
+            expand_dims(s4, 2, stream), Shape{B, H, R, T, groups}, stream),
+        broadcast_to(
+            expand_dims(b4, 2, stream), Shape{B, H, R, T, groups}, stream),
+        ref);
+  // Padded-buffer arm: the quantized KV cache returns T-sliced views
+  // of a step-padded buffer, so each head's stride exceeds T * packed.
+  // The flatten forwards each operand's real batch stride, so the
+  // sliced views keep their padded head gap end to end.
+  const int Tcap = T + 8;
+  std::vector<uint32_t> wbig(
+      static_cast<size_t>(B) * H * Tcap * words, 0xdeadbeefu);
+  std::vector<float> sbig(
+      static_cast<size_t>(B) * H * Tcap * groups, 0.f);
+  std::vector<float> bbig(
+      static_cast<size_t>(B) * H * Tcap * groups, 0.f);
+  for (int i = 0; i < B * H; ++i) {
+    std::memcpy(
+        wbig.data() + i * Tcap * words,
+        host.words.data() + i * T * words,
+        T * words * sizeof(uint32_t));
+    std::memcpy(
+        sbig.data() + i * Tcap * groups,
+        host.scales.data() + i * T * groups,
+        T * groups * sizeof(float));
+    std::memcpy(
+        bbig.data() + i * Tcap * groups,
+        host.biases.data() + i * T * groups,
+        T * groups * sizeof(float));
+  }
+  array wbig_a(wbig.begin(), Shape{B, H, Tcap, words}, uint32);
+  array sbig_a(sbig.begin(), Shape{B, H, Tcap, groups}, bfloat16);
+  array bbig_a(bbig.begin(), Shape{B, H, Tcap, groups}, bfloat16);
+  check("padded-slice",
+        expand_dims(
+            slice(wbig_a, {0, 0, 0, 0}, {B, H, T, words}, stream),
+            2,
+            stream),
+        expand_dims(
+            slice(sbig_a, {0, 0, 0, 0}, {B, H, T, groups}, stream),
+            2,
+            stream),
+        expand_dims(
+            slice(bbig_a, {0, 0, 0, 0}, {B, H, T, groups}, stream),
+            2,
+            stream),
+        ref);
+  // Materialized equal leading dims: a genuinely batched weight where
+  // every repeat row carries distinct data; the reference is the
+  // flat-batch 3-D call pairing (b,h,r) with w (b,h,r).
+  std::vector<float> wv2(static_cast<size_t>(B) * H * R * T * K);
+  for (auto& v : wv2) {
+    v = dist(gen);
+  }
+  HostQuantizedWeights host2 =
+      host_affine_quantize(wv2, B * H * R * T, K, group_size, bits);
+  array w5m(host2.words.begin(), Shape{B, H, R, T, words}, uint32);
+  array s5m(host2.scales.begin(), Shape{B, H, R, T, groups}, bfloat16);
+  array b5m(host2.biases.begin(), Shape{B, H, R, T, groups}, bfloat16);
+  array xf(xv.begin(), Shape{B * H * R, L, K}, bfloat16);
+  array w3m(host2.words.begin(), Shape{B * H * R, T, words}, uint32);
+  array s3m(host2.scales.begin(), Shape{B * H * R, T, groups}, bfloat16);
+  array b3m(host2.biases.begin(), Shape{B * H * R, T, groups}, bfloat16);
+  array out_ref2 = quantized_matmul(
+      xf, w3m, s3m, b3m, true, group_size, bits, "affine", stream);
+  check("materialized", w5m, s5m, b5m, readback_f32(stream, out_ref2));
+
+  // Negative pins: layouts the flatten must refuse rather than
+  // silently misinterpret.
+  auto check_fail = [&](const char* name,
+                       const array& x,
+                       const array& w5,
+                       const array& s5,
+                       const array& b5) {
+    INFO(name);
+    array out = quantized_matmul(
+        x, w5, s5, b5, true, group_size, bits, "affine", stream);
+    CHECK_FALSE(evaluation_error(out).empty());
+  };
+  // A non-C-order x (transposed leading axes) fails the C-order scan.
+  check_fail(
+      "non-c-order x",
+      transpose(x5, {0, 2, 1, 3, 4}, stream),
+      broadcast_to(
+          expand_dims(w4, 1, stream), Shape{B, R, H, T, words}, stream),
+      broadcast_to(
+          expand_dims(s4, 1, stream), Shape{B, R, H, T, groups}, stream),
+      broadcast_to(
+          expand_dims(b4, 1, stream), Shape{B, R, H, T, groups}, stream));
+  // A broadcast axis behind a shared batch axis would reorder memory;
+  // folds are only allowed in the inner contiguous run.
+  check_fail(
+      "broadcast outside inner run",
+      x5,
+      broadcast_to(
+          slice(w5m, {0, 0, 0, 0, 0}, {B, 1, R, T, words}, stream),
+          Shape{B, H, R, T, words},
+          stream),
+      broadcast_to(
+          slice(s5m, {0, 0, 0, 0, 0}, {B, 1, R, T, groups}, stream),
+          Shape{B, H, R, T, groups},
+          stream),
+      broadcast_to(
+          slice(b5m, {0, 0, 0, 0, 0}, {B, 1, R, T, groups}, stream),
+          Shape{B, H, R, T, groups},
+          stream));
+}
+
 TEST_CASE("batched quantized_matmul is bit-identical per batch row alone") {
   if (!compute_available()) {
     return;
