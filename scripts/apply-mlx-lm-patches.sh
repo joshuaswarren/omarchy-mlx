@@ -112,6 +112,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-global-relmask-norm.patch
   mlx-lm-deferred-yield-timing.patch
   mlx-lm-q8-sdpa-decode.patch
+  mlx-lm-inkling2-q4kv-decode.patch
 )
 series_already_applied() {
   local name="$1"
@@ -673,6 +674,11 @@ fi
 # shapes keep the upstream quantized_matmul route. Opt out:
 # MLX_OMARCHY_Q8_SDPA=0.
 apply mlx-lm-q8-sdpa-decode.patch
+# Admit affine-q4 KV caches (bits == 4) into the fused
+# mx.fast.quantized_sdpa_decode decode block: the C++ kernel family gained
+# the bits==4 sibling this cycle (SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128),
+# and the multitoken block already passes bits through to the same entry.
+apply mlx-lm-inkling2-q4kv-decode.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
