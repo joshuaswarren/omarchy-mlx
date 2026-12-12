@@ -1,4 +1,4 @@
-# Receipt: G16G (MacBook Air 13-inch M4) lever sweep — calibrated row verified, all env arms inside noise
+# Receipt: G16G (MacBook Air 13-inch M4) lever sweep — calibrated row verified, env arms inside noise, one reject
 
 Date: 2026-12-12. Hardware: Apple M4 (`Apple M4 (G16G B0)`, j713/t8132,
 MacBook Air 13-inch 2025, 30 GB unified memory; the board's Vulkan
@@ -31,6 +31,14 @@ prompt 427 tokens):
 
 40000 stays the pick; the MacBook Pro calibration transfers to the
 Air unchanged.
+
+Mechanism note: `MLX_OMARCHY_BATCH_WORK` is a flat whole-table
+override — `batch_work_budget()` (encoder.h) returns the env value
+for every batch class before the per-cell dispatch, so each dose
+leg caps the MoE decode batches (and all other batches) at the arm
+value. The arms do exercise the `moe_q4_decode_budget` path; only
+the relative-to-row claim rests on the proxy, which is the same
+env-proxy convention the w7z G16G calibration used.
 
 ## Lever sweeps (Qwen3.8-2B-mlx-4Bit, p512 → prompt 418 tokens, 64-token decode)
 
