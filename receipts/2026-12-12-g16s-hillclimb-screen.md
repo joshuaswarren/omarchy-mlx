@@ -56,7 +56,7 @@ pair1 tile0:    5.859 / 1776.0   pair2 tile0:    5.842 / 1781.3
 Median deltas: pf-wide -0.14%, pf-gqa-off -0.02%, tile1 -0.31%, tile0 -0.21%. The equal-head-count `gdn_pf_wide` default (G14C/G13C only) does not extend profitably to G16S, and the G16S-included `gdn_pf_gqa` default stays the faster arm.
 
 ## Verdict
-**15 route arms falsified** (11 screen-1 arms + 4 screen-2 toggles; base is the reference, not an arm). G16S decode for Qwen3.8-2B is saturated at ~5.85 ms/token with the shipped defaults; no gate widening is justified; no production change ships. The G17S +11.4% decode default is the one shipped win of this climb (via #2208).
+**15 route arms falsified** (11 screen-1 arms + 4 screen-2 toggles; base is the reference, not an arm). No improvement detected in this screen for G16S decode on Qwen3.8-2B (~5.85-5.88 ms/token across every arm); no gate widening is justified; no production change ships. The G17S +11.4% decode default is the one shipped win of this climb (via #2208).
 
 ## Ops notes
 - `lab lease` + `lab exec` (root) on Volunteer Macs: stage everything under `/var/tmp` (`/var/tmp/omxstage` on the M4 Pro 14: venv + main-based wheel + Qwen3.8-2B-mlx-4Bit HF snapshot); release leases when done.
