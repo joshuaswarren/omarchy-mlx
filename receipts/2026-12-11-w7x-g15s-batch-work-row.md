@@ -71,18 +71,33 @@ sides, ids identical. `MLX_OMARCHY_TRACE_DISPATCH` explained it:
 - Submit census: env=30000 → 81 submits per eval; wheel B → 153,
   identical to wheel A. The row's moe_q4 never engaged.
 
-Fix (same commit): `batch_work_budget()` now checks
-`has_moe_gather_q4` → `has_moe_gather` → `has_prefill` — a batch
-holding a 1-token gather decode kernel is decode work by the
-predicate's own definition. MoE *prefill* is unaffected: it
-routes through `GatherQmmTile*` kernels, which both gather
-predicates exclude. The per-dispatch pre-check in encoder.cpp
-now also passes `batch_has_moe_gather_q4_` so it budgets
-identically to the node-level flush. This reverses the
-previously documented "prefill flag wins" contract; the
-justification is that every MoE dose on every board was
-env-calibrated (all-forced), i.e. the calibrated optimum assumes
-gather-containing batches see the MoE budget.
+Fix: two coordinated changes.
+
+1. `batch_work_budget()` checks `has_moe_gather_q4` →
+   `has_moe_gather` → `has_prefill` — a batch holding a 1-token
+   gather decode kernel is decode work by the predicate's own
+   definition. The per-dispatch pre-check in encoder.cpp now also
+   passes `batch_has_moe_gather_q4_` so it budgets identically to
+   the node-level flush.
+2. The prefill latches (`g_prefill_latch` in eval.cpp,
+   `tape_has_prefill` in compiled.cpp) arm only on a
+   **pure-prefill** batch — one with a prefill flag and no gather
+   flags. The flag swap alone still leaked: prefill evals of this
+   model also carry `GatherQmmQ4*` kernels (multi-token expert FF
+   through the same gather), so their gather batches took the
+   moe_q4 budget and prefill fell to 94 tok/s (−69%). Decode
+   evals never produce a pure-prefill batch (every flagged batch
+   holds a gather) and stay unlatched; prefill evals latch on
+   their first tile batch and route the whole eval to
+   `prefill_budget`, restoring the uniform cadence.
+
+This reverses the previously documented "prefill flag wins"
+contract; the justification is that every MoE dose on every
+board was env-calibrated (all-forced), i.e. the calibrated
+optimum assumes gather-containing batches see the MoE budget.
+MoE prefill is unaffected: it routes through `GatherQmmTile*`
+kernels, which both gather predicates exclude, and the latch
+keeps flagged batches on the prefill cadence.
 
 ## Provenance
 
@@ -90,10 +105,12 @@ gather-containing batches see the MoE budget.
   built from unmodified `origin/main` `f7c556d0e`, sha256
   `86ba5177…`, installed in `/root/omx/vm`;
   `scripts/mlx_provenance.py` `verified=match`.
-- Wheel B (row): built from `f7c556d0e` plus the G15S row edit
-  and the flag-priority fix (commit `88f670732`; the flat-run
-  wheel was `08ff17932`), installed in `/root/omx/vm2`. The two
-  stamps differ, so the A/B run compares different builds.
+- Wheel B (row + fixes): built from `f7c556d0e` plus the G15S
+  row edit, the flag-priority swap, and the pure-prefill latch
+  arming (commits `88f670732`, `e2fb5f883`; the flat-run wheel
+  was `08ff17932`, the prefill-regressing wheel `+88f670732`),
+  installed in `/root/omx/vm2`, wheel sha256 `1afb3add…`. The
+  two stamps differ, so the A/B run compares different builds.
 - Harness: `scripts/bench_decode.py` + `abba.sh`, interleaved
   warm legs, one fresh process per leg, greedy decode; reported
   figures are `decode_tps` / `prefill_tps` medians plus
@@ -106,12 +123,29 @@ gather-containing batches see the MoE budget.
 
 ## Matched-wheel verification
 
-First wheel B (`+08ff17932`, row-only): interleaved A/B legs on
-Qwen1.5-MoE-A2.7B-Chat-4bit gave decode −0.4% and prefill flat
-(~302 tok/s) — the masking bug above, ids identical. Re-run with
-the routing-fix wheel (`+88f670732`): expected MoE decode ≈ +7%,
-MoE prefill flat ~302 tok/s, Qwen3.8-2B dense control ≈ 0%, ids
-identical everywhere. Result: filled in after the ABBA completes.
+Three wheel-B iterations on the same interleaved A(vm)/B(vm2)
+protocol, 4 pairs each, greedy:
+
+- `+08ff17932` (row only): decode −0.4%, prefill flat — the
+  latch-masking bug, moe_q4 never engaged (submit census 153 =
+  baseline).
+- `+88f670732` (row + flag-priority swap): decode +5.3% (77.05
+  vs 73.2 tok/s) but prefill collapsed 302 → 94.5 tok/s — the
+  swap leaked into prefill evals (see fix item 2).
+- `+e2fb5f883` (row + swap + pure-prefill latch arming):
+  **decode +5.52%** (B median 77.21 vs A 73.17 tok/s; all four
+  pairs B>A; min-B 77.08 > max-A 73.29), **prefill +0.30%**
+  (303.1 vs 302.2 median — flat), greedy `ids_sha256_16`
+  `a0955359bba4199f` identical on every leg.
+- Dense control (Qwen3.8-2B-4bit) on the same wheels:
+  decode −0.82% (noise; the dense path cannot flag gather or
+  latch differently between the wheels), prefill +0.05%, ids
+  `faaae9b1b9f6f825` identical.
+
+The +5.5% matched-wheel result vs the +6.9% env arm is the
+expected gap: the env forced *all* budget kinds to 30000, while
+the row routes only gather-flagged batches there — decode
+batches carrying no gather kernel keep 15000.
 
 ## recur32 status (unchanged, confirmed opt-in)
 
