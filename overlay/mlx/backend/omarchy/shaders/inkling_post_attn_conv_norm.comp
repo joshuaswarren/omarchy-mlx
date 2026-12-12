@@ -15,6 +15,12 @@ layout(set = 0, binding = 2, std430) readonly buffer WeightBuf { uint16_t values
 layout(set = 0, binding = 3, std430) readonly buffer ResBuf { uint16_t values[]; } bres_data;
 layout(set = 0, binding = 4, std430) writeonly buffer OutResBuf { float values[]; } ores_data;
 #ifdef USE_LASTWG_APPLY
+// The last-workgroup election below releases each chunk's partial and then
+// acquires the ones already published. A relaxed atomic creates no
+// synchronizes-with edge, so the winner was never guaranteed to observe the
+// partials it sums - real hardware usually hides that, a software rasteriser
+// does not. These explicit scopes/semantics are what make the handoff correct.
+#extension GL_KHR_memory_scope_semantics : require
 layout(set = 0, binding = 5, std430) coherent buffer OutNormBuf { float values[]; } onorm_data;
 #elif defined(SPLIT_SUMSQ)
 // SPLIT_SUMSQ (InklingPostAttnConvNormSplitSumSqSg32BF16): only the split
@@ -162,7 +168,12 @@ void main() {
   memoryBarrierBuffer();
   barrier();
   if (tid == 0u) {
-    s_is_last = (atomicAdd(ticket.values[bl], 1u) == nch - 1u) ? 1u : 0u;
+    s_is_last =
+        (atomicAdd(ticket.values[bl], 1u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+         nch - 1u)
+        ? 1u
+        : 0u;
   }
   barrier();
   if (s_is_last == 0u) {

@@ -44,7 +44,9 @@ constexpr int kKvHeads = 2;
 constexpr int kKeys = 263;
 constexpr int kCapacity = 320;
 constexpr int kWidth = 64;
-constexpr float kScale = 1.0f / std::sqrt(float(kWidth));
+// std::sqrt is not a constant expression, so this cannot be constexpr under
+// clang; it is read-only either way.
+const float kScale = 1.0f / std::sqrt(float(kWidth));
 
 bool compute_available() {
   if (!gpu::is_available()) {
@@ -449,7 +451,7 @@ namespace {
 constexpr int kHd = 128;
 constexpr int kHdHeads = 16;
 constexpr int kHdKvHeads = 8;
-constexpr float kHdScale = 1.0f / std::sqrt(float(kHd));
+const float kHdScale = 1.0f / std::sqrt(float(kHd));
 
 struct HdCacheInputs {
   array q;

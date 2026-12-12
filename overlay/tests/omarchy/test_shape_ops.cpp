@@ -323,7 +323,7 @@ TEST_CASE("DynamicSlice and DynamicSliceUpdate resolve negative-stride input vie
   for (size_t i = 0; i < x_vals.size(); ++i) {
     x_vals[i] = static_cast<float>(i) * 0.5f - 3.0f;
   }
-  array x = array(x_vals.data(), Shape{4, 6}, float32, stream);
+  array x = array(x_vals.data(), Shape{4, 6}, float32);
   array x_rev = slice(x, Shape{3, 5}, Shape{-5, -7}, Shape{-1, -1}, stream);
   array start = array({1, 2}, int32);
   eval({x, x_rev, start});
@@ -332,7 +332,8 @@ TEST_CASE("DynamicSlice and DynamicSliceUpdate resolve negative-stride input vie
       slice(x_rev, start, {0, 1}, Shape{2, 2}, stream),
       {4.5f, 4.0f, 1.5f, 1.0f});
 
-  array upd = array({10.0f, 20.0f, 30.0f, 40.0f}, Shape{2, 2}, float32, stream);
+  std::vector<float> upd_vals{10.0f, 20.0f, 30.0f, 40.0f};
+  array upd = array(upd_vals.data(), Shape{2, 2}, float32);
   check_values(
       slice_update(x_rev, upd, start, {0, 1}, stream),
       {8.5f, 8.0f, 7.5f, 7.0f, 6.5f, 6.0f,

@@ -32,6 +32,11 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+// The last-workgroup election below releases this workgroup's y_scratch rows
+// and then acquires the other workgroups' rows before the RmsNormCastVec4
+// tail reads them. A relaxed atomic creates no synchronizes-with edge, so the
+// election alone never guaranteed those writes were visible.
+#extension GL_KHR_memory_scope_semantics : require
 
 #ifndef BATCH_MODE
 #define BATCH_MODE 0
@@ -237,7 +242,12 @@ void main() {
   memoryBarrierBuffer();
   barrier();
   if (tid == 0u) {
-    s_is_last = (atomicAdd(ticket.values[yg], 1u) == nwg - 1u) ? 1u : 0u;
+    s_is_last =
+        (atomicAdd(ticket.values[yg], 1u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+         nwg - 1u)
+        ? 1u
+        : 0u;
   }
   barrier();
   if (s_is_last == 0u) {

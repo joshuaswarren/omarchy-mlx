@@ -9779,6 +9779,185 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
 
+  // 2-D transposed convolution single-GEMM + overlap-add:
+  //   Y[(b * H_in + th) * W_in + tw, (o * Kh + kh) * Kw + kw]
+  //     = float(X[b, th, tw, :]) @ float(W[o, kh, kw, :])^T
+  //   out[b, ph, pw, o] = sum_{valid (th, kh, tw, kw)} Y[...]
+  // Replaces im2col + GEMM (~sh * sw = 4x-16x redundant zero-row MACs and
+  // oversized im2col allocation) with one dense float32 dispatch_matmul plus
+  // one linear 2-D overlap-add pass for f16 inputs, arbitrary batch,
+  // symmetric/asymmetric strides, and kernel dilations. Set
+  // MLX_OMARCHY_NO_CONV_TRANSPOSE2D_OLA=1 to force the im2col/direct path.
+  //
+  // f16 inputs only: Y stores each (tap, channel-block) dot in float32, so
+  // a single tap's dot must not be able to overflow where the direct
+  // kernel's flat tap-by-channel accumulation would stay finite after
+  // cancellation. f16 products are bounded by 65504^2 * C_in (~4.3e9 *
+  // C_in, far under float32 max); f32 and bf16 inputs can legitimately
+  // reach +/-3.4e38 per tap (e.g. products {-1e38, -1e38} then
+  // {2e38, 2e38} sum to a finite 2e38 in flat order but leave +Inf in Y).
+  if (!omarchy::env_flag("MLX_OMARCHY_NO_CONV_TRANSPOSE2D_OLA") &&
+      x.dtype() == float16 && w.dtype() == float16 &&
+      out.dtype() == float16 &&
+      spatial == 2 && groups_ == 1 && flip_ &&
+      axis_or_one(kernel_strides_, 0) == 1u &&
+      axis_or_one(kernel_strides_, 1) == 1u &&
+      (axis_or_one(input_dilation_, 0) > 1u ||
+       axis_or_one(input_dilation_, 1) > 1u) &&
+      kern_ext[0] >= 1 && kern_ext[1] >= 1 &&
+      in_ext[0] > 0 && in_ext[1] > 0 &&
+      in_channels > 0 && out_channels > 0 &&
+      padding_lo_[0] >= 0 && padding_lo_[1] >= 0 &&
+      x.flags().row_contiguous && w.flags().row_contiguous &&
+      x.data_size() == x.size() && w.data_size() == w.size()) {
+    const int H_in = in_ext[0];
+    const int W_in = in_ext[1];
+    const int H_out = out.shape(1);
+    const int W_out = out.shape(2);
+    const int Kh = kern_ext[0];
+    const int Kw = kern_ext[1];
+    const int pad_h = padding_lo_[0];
+    const int pad_w = padding_lo_[1];
+    const int ci = in_channels;
+    const int co = out_channels;
+    const int sh = static_cast<int>(axis_or_one(input_dilation_, 0));
+    const int sw = static_cast<int>(axis_or_one(input_dilation_, 1));
+    const int dh = static_cast<int>(axis_or_one(kernel_dilation_, 0));
+    const int dw = static_cast<int>(axis_or_one(kernel_dilation_, 1));
+    const bool widen_f32 = out.dtype() != float32;
+    const int64_t M =
+        static_cast<int64_t>(batch) * static_cast<int64_t>(H_in) * W_in;
+    const int64_t N =
+        static_cast<int64_t>(co) * static_cast<int64_t>(Kh) * Kw;
+    const int64_t y_elems =
+        (M <= std::numeric_limits<int>::max() &&
+         N <= std::numeric_limits<int>::max())
+            ? M * N
+            : std::numeric_limits<int64_t>::max();
+    int64_t cap = 1ll << 30;
+    if (const char* v =
+            omarchy::env_str("MLX_OMARCHY_CONV_GEMM_MAX_SCRATCH_BYTES")) {
+      cap = std::atoll(v);
+    }
+    const uint64_t max_buf_range =
+        encoder.device().capabilities().max_storage_buffer_range;
+    const bool fits_dims =
+        M <= std::numeric_limits<int>::max() &&
+        N <= std::numeric_limits<int>::max() &&
+        y_elems <= std::numeric_limits<uint32_t>::max() &&
+        omarchy::compute_index_span_fits(0u, static_cast<size_t>(y_elems)) &&
+        static_cast<uint64_t>(y_elems) * sizeof(float) <= max_buf_range &&
+        (!widen_f32 ||
+         (x.size() <= std::numeric_limits<uint32_t>::max() &&
+          w.size() <= std::numeric_limits<uint32_t>::max() &&
+          static_cast<uint64_t>(x.size()) * sizeof(float) <= max_buf_range &&
+          static_cast<uint64_t>(w.size()) * sizeof(float) <= max_buf_range)) &&
+        static_cast<int64_t>(H_out) + static_cast<int64_t>(Kh) * dh + sh <=
+            std::numeric_limits<int>::max() &&
+        static_cast<int64_t>(W_out) + static_cast<int64_t>(Kw) * dw + sw <=
+            std::numeric_limits<int>::max() &&
+        static_cast<int64_t>(H_in - 1) * sh + 1 <=
+            std::numeric_limits<int>::max() &&
+        static_cast<int64_t>(W_in - 1) * sw + 1 <=
+            std::numeric_limits<int>::max();
+    const int64_t scratch_bytes = fits_dims
+        ? (y_elems +
+           (widen_f32 ? static_cast<int64_t>(x.size()) +
+                            static_cast<int64_t>(w.size())
+                      : 0ll)) *
+              static_cast<int64_t>(sizeof(float))
+        : std::numeric_limits<int64_t>::max();
+    if (fits_dims && scratch_bytes <= cap) {
+      auto cast_to_f32 = [&](const array& src, Shape shape) {
+        array dst(std::move(shape), float32, nullptr, {});
+        dst.set_data(allocate_omarchy(dst.nbytes()));
+        encoder.add_temporary(dst);
+        omarchy::ComputeParams cparams;
+        cparams.count = checked_u32(src.size(), "Convolution", out);
+        cparams.lhs_offset =
+            checked_item_offset(src, src.size(), "Convolution", out);
+        cparams.output_offset = 0u;
+        std::array<omarchy::ComputeBinding, 3> cbindings{
+            binding(src), binding(src), binding(dst)};
+        encoder.dispatch_compute(
+            src.dtype() == float16 ? omarchy::ComputeKernel::CastF16F32
+                                   : omarchy::ComputeKernel::CastBF16F32,
+            cbindings,
+            cparams,
+            omarchy::compute_dispatch_group_count(cparams.count));
+        return dst;
+      };
+      array x_2d = widen_f32
+          ? cast_to_f32(x, Shape{static_cast<int>(M), ci})
+          : [&]() {
+              array v(Shape{static_cast<int>(M), ci}, float32, nullptr, {});
+              v.copy_shared_buffer(
+                  x,
+                  Strides{ci, 1},
+                  {true, true, ci == 1 || M == 1},
+                  x.size(),
+                  0);
+              encoder.add_temporary(v);
+              return v;
+            }();
+      array w_2d_t = [&]() {
+        array w_src = widen_f32
+            ? cast_to_f32(w, Shape{static_cast<int>(N), ci})
+            : w;
+        array v(Shape{ci, static_cast<int>(N)}, float32, nullptr, {});
+        v.copy_shared_buffer(
+            w_src,
+            Strides{1, ci},
+            {true, ci == 1 || N == 1, true},
+            w_src.size(),
+            0);
+        encoder.add_temporary(v);
+        return v;
+      }();
+      array y(
+          Shape{static_cast<int>(M), static_cast<int>(N)},
+          float32,
+          nullptr,
+          {});
+      y.set_data(allocate_omarchy(y.nbytes()));
+      encoder.add_temporary(y);
+      dispatch_matmul(
+          name(),
+          {x_2d, w_2d_t},
+          y,
+          1.0f,
+          0.0f,
+          false,
+          out.primitive().stream());
+      omarchy::ComputeParams ola;
+      ola.count = total;
+      ola.operation = checked_u32(Kh, "Convolution", out);
+      ola.lhs_size = checked_u32(Kw, "Convolution", out);
+      ola.rhs_size = checked_u32(H_in, "Convolution", out);
+      ola.reduce_size = checked_u32(W_in, "Convolution", out);
+      ola.output_size = checked_u32(co, "Convolution", out);
+      ola.lhs_offset = checked_item_offset(y, y.size(), "Convolution", out);
+      ola.rhs_offset = checked_u32(H_out, "Convolution", out);
+      ola.output_offset =
+          checked_item_offset(out, out.size(), "Convolution", out);
+      ola.aux_size = checked_u32(W_out, "Convolution", out);
+      ola.aux_offset = checked_u32(sh, "Convolution", out);
+      ola.matrix_m = checked_u32(sw, "Convolution", out);
+      ola.matrix_n = checked_u32(dh, "Convolution", out);
+      ola.matrix_k = checked_u32(dw, "Convolution", out);
+      ola.shape[0] = checked_u32(pad_h, "Convolution", out);
+      ola.shape[1] = checked_u32(pad_w, "Convolution", out);
+      std::array<omarchy::ComputeBinding, 3> ola_bindings{
+          binding(y), binding(y), binding(out)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::ConvTranspose2dOlaF16,
+          ola_bindings,
+          ola,
+          omarchy::compute_dispatch_group_count(total));
+      return;
+    }
+  }
+
   // 1-D k-tap GEMM decomposition (2026-10-01 OpCost receipt): the direct
   // conv.comp kernel is memory-bound per output element and measured
   // 22-121 ms on the Kokoro vocoder shapes while the same convolution as

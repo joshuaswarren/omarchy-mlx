@@ -97,14 +97,14 @@ jobs:
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
       - name: Syntax-check omarchy translation units
-        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2
+        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --require-tests
       - name: Syntax-check omarchy translation units (clang)
         # Same compile lines under the clang frontend: clang rejects
         # constructs gcc only warns on (varargs non-POD, brace narrowing),
         # and the package host builds with the distro default, so a
         # clang-only break would ship until someone built with clang
         # locally. ~12 s at -j2 on the runner.
-        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --cxx clang++
+        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --cxx clang++ --require-tests
 
   tests:
     needs: gate
@@ -155,6 +155,7 @@ jobs:
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
             omarchy_sdpa_causal_ragged_tests
+            omarchy_conv_gemm_decomp_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
         # The static check validates G14C-only records. This step runs every
         # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
@@ -197,6 +198,15 @@ jobs:
         run: ctest --test-dir .work/build -R '^omarchy_step_timeline_tests$' --no-tests=error --output-on-failure
       - name: Run standalone vram-activations unit tests
         run: ctest --test-dir .work/build -R '^omarchy_vram_activations_tests$' --no-tests=error --output-on-failure
+      - name: Run standalone conv-gemm-decomp unit tests (software Vulkan)
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          set -o pipefail
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build -R '^omarchy_conv_gemm_decomp_tests$' --no-tests=error --output-on-failure
       - name: Build and run the mask-route option test
         run: |
           cmake --build .work/build --target omarchy_sdpa_decode_mask_flag_tests
