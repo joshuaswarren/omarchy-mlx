@@ -44,6 +44,19 @@ G17S entry. Every unmeasured part keeps 64.
 - **dmesg fence sweep: zero fence/drm/gpu-reset lines** over all 30
   ladder legs including the 2048-token whole-eval submissions.
 
+## Disclosure
+
+Parity here is measured at gen16 only. #2240 documents the boundary
+mechanism: a larger cap changes prefill chunk boundaries, which
+reorders FP accumulation in the low bits, and at pf2048/gen128 a
+near-tie argmax can flip partway through generation — the same
+variance the memory ladder already produces between hosts with
+different headroom. No kernel or graph change. On G16G every dose
+arm in this ladder, including the whole-eval 2048 dose, produced an
+identical digest at both pf512/gen16 and pf2048/gen16; a gen128
+reassociation check was not run on m4base14 and remains open like
+every other admitted part's.
+
 ## Dose choice
 
 512, not the ladder top: it is the pf2048 argmax and within noise of
