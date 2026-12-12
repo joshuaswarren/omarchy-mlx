@@ -2887,6 +2887,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier profile ids do not move.
   ScanRowsI64,
   ScanRowsU64,
+  // Intel/ANV 8x16x16 f16 DPAS q4-g64-transposed prefill, f16 twin of
+  // QmmPrefillIntelBF16 (shaders/qmm_intel_f16.comp; f16 x f16 -> f32,
+  // 64 lanes = 2 subgroups, 16x32 tile). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  QmmPrefillIntelF16,
   Count,
 };
 

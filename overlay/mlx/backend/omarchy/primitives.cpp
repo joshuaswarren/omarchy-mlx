@@ -17136,6 +17136,73 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           });
       return;
     }
+    // Intel-shaped f16 cooperative-matrix prefill (qmm_intel_f16.comp):
+    // the 8x16x16 f16 x f16 -> f32 subgroup shape ANV advertises next to
+    // the bf16 one on BMG. Same dispatch contract as QmmPrefillIntelBF16
+    // (Q4 group-64 transposed, whole 16-row tiles); scales and biases
+    // are native f16 in this route. Default-on through the shared
+    // qmm_intel_default_part switch; the advertised-shape probe still
+    // confines dispatch to parts that carry the shape.
+    if (rb_enabled && out.dtype() == float16 &&
+        omarchy::qmm_intel_default_part(coopmat_caps.device_name) &&
+        !coopmat_disabled && !coopmat_reachable && q4_g64_transpose &&
+        x.ndim() >= 2 && x.shape(-2) > 1 && (params.matrix_k % 64u) == 0u &&
+        (params.matrix_m % 16u) == 0u) {
+      const auto& icaps = encoder.device().capabilities();
+      omarchy::CoopmatShape intel_f16_shape;
+      intel_f16_shape.m = 8u;
+      intel_f16_shape.n = 16u;
+      intel_f16_shape.k = 16u;
+      intel_f16_shape.a = omarchy::CoopmatType::Float16;
+      intel_f16_shape.b = omarchy::CoopmatType::Float16;
+      intel_f16_shape.c = omarchy::CoopmatType::Float32;
+      intel_f16_shape.result = omarchy::CoopmatType::Float32;
+      intel_f16_shape.scope = omarchy::CoopmatScope::Subgroup;
+      intel_f16_shape.saturating = false;
+      const uint64_t out_align = std::max<uint64_t>(
+          16ull, icaps.min_storage_buffer_offset_alignment);
+      const uint64_t out_byte_start =
+          bindings.empty()
+              ? 0u
+              : bindings.back().offset +
+                    uint64_t(params.output_offset) * out.itemsize();
+      const uint32_t rows_per = omarchy::qmm_out_row_split(
+          params.matrix_m,
+          uint64_t(params.matrix_n) * out.itemsize(),
+          out_byte_start,
+          icaps.max_storage_buffer_range,
+          out_align);
+      const bool intel_f16_reachable =
+          icaps.subgroup_size == 32u &&
+          omarchy::cooperative_matrix_advertises(
+              icaps.cooperative_matrix_shapes, intel_f16_shape) &&
+          (params.shape[0] > 1u || rows_per == 0u ||
+           (rows_per % 16u) == 0u) &&
+          (16u * 32u * 2u + 8u * 16u * 4u) <=
+              icaps.max_compute_shared_memory_size &&
+          (params.lhs_offset & 7u) == 0u &&
+          (params.output_offset & 1u) == 0u;
+      if (intel_f16_reachable) {
+        dispatch_qmm_out_rows(
+            encoder,
+            out,
+            bindings,
+            params,
+            [&](std::span<const omarchy::ComputeBinding> cb,
+                const omarchy::ComputeParams& cp) {
+              encoder.dispatch_compute(
+                  omarchy::ComputeKernel::QmmPrefillIntelF16,
+                  cb,
+                  cp,
+                  std::min((cp.matrix_n + 31u) / 32u,
+                           omarchy::kMaxComputeGroupCountX),
+                  std::min((cp.matrix_m + 15u) / 16u,
+                           omarchy::kMaxComputeGroupCountX),
+                  1u);
+            });
+        return;
+      }
+    }
     if (rb_enabled && out.dtype() == float16 &&
         (q4_g64_transpose || coopmat_reachable)) {
       if (qmm_fma_reachable) {

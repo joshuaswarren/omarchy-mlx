@@ -2117,6 +2117,9 @@ inline bool qmm_bf16w_default_part(const CapabilityReport& caps) {
 //   prefill on jw16: kernel time 1649.6 -> ~770 ms (2.10x); quiet-host
 //   5-pair ABBA wall +54% pp512, +94% pp2048, 5/5, PRED_SHA identical
 //   (PAR-28, PR #836).
+//   The same switch also admits QmmPrefillIntelF16, the f16-operand
+//   twin serving f16-activation models through the advertised
+//   8x16x16 f16 x f16 -> f32 shape (the FMA route otherwise).
 // Apple and NVIDIA parts keep the shipped default. Pure.
 inline bool qmm_intel_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_INTEL")) {
