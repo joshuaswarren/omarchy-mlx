@@ -1475,6 +1475,7 @@
 #include "qmm_prefill_fp_coopmat16_nax_bf16.h"
 #include "gather_mm_tile_coopmat16_bf16.h"
 #include "gated_delta_prefill_coopmat16_nax_bf16.h"
+#include "gated_delta_prefill_coopmat16_xe_bf16.h"
 #include "qmm_prefill_coopmat16_nax_bf16.h"
 #include "qmm_prefill_coopmat16_nax_m16_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16.h"
@@ -4303,6 +4304,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_coopmat16_nax_bf16,
           gated_delta_prefill_coopmat16_nax_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillCoopmat16XeBF16:
+      return {
+          gated_delta_prefill_coopmat16_xe_bf16,
+          gated_delta_prefill_coopmat16_xe_bf16_size};
     case ComputeKernel::QmmPrefillCoopmat16NaxBF16:
       return {
           qmm_prefill_coopmat16_nax_bf16,

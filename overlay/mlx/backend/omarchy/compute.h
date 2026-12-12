@@ -2881,6 +2881,11 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4Batch5W2InlineS8BF16,
   QmmVecQ4Batch6W2InlineS8BF16,
   QmmVecQ4Batch7W2InlineS8BF16,
+  // Intel/ANV 8x16x16 bf16 DPAS chunked GDN prefill (C=16,
+  // shaders/gated_delta_prefill_coopmat16_xe.comp, Dk=Dv=128, 12.4 KiB
+  // shmem): each 16x16 NAX product as two 8-row halves. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaPrefillCoopmat16XeBF16,
   Count,
 };
 

@@ -26444,6 +26444,97 @@ void GatedDeltaUpdate::eval_gpu(
       return;
     }
   }
+  // Intel/ANV 8x16x16 bf16 DPAS chunked GDN prefill
+  // (shaders/gated_delta_prefill_coopmat16_xe.comp, Dk=Dv=128): one 32-lane
+  // subgroup per (head, Dv/16) slice, 12.4 KiB shared memory, float32 state +
+  // exact float32 Tinv + hi+lo bf16 split DPAS matmuls, each 16x16 NAX
+  // product as two 8-row halves. Opt-in only: on Arc Pro B60 it is bit-exact
+  // but ~3x slower than the scalar fallback (serial chunk-walk is
+  // latency-bound under ANV DPAS lowering).
+  // MLX_OMARCHY_NO_COOPMAT_GDN=1 or MLX_OMARCHY_GDN_PREFILL_XE_BF16=0
+  // disables; MLX_OMARCHY_GDN_PREFILL_XE_BF16=1 forces on for testing.
+  {
+    constexpr uint32_t kGdnXeSharedBytes = 12416u;
+    constexpr VkSubgroupFeatureFlags kGdnXeSgFeatures =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const bool gdn_xe_shape = omarchy::cooperative_matrix_advertises(
+        gdn_caps.cooperative_matrix_shapes,
+        omarchy::gdn_prefill_coopmat16_xe_shape());
+    const bool gdn_xe_sg32 = (gdn_caps.subgroup_size == 32u ||
+                              gdn_caps.subgroup_size_32_admitted_max_wg >= 32u) &&
+        (gdn_caps.subgroup_operations & kGdnXeSgFeatures) == kGdnXeSgFeatures;
+    if (fused_ready && T >= kGdnCoopmatMinTokens && !has_mask &&
+        g.ndim() == 3 && !coopmat_gdn_disabled &&
+        h0.dtype() == float32 && hf.dtype() == float32 &&
+        Dk == 128 && Dv == 128 && Hv > 0 &&
+        static_cast<uint64_t>(Hv) <= omarchy::kMaxComputeGroupCountX &&
+        static_cast<uint64_t>(T) * Hv * 128ull < (1ull << 31) &&
+        static_cast<uint64_t>(Hv) * 128ull * 128ull < (1ull << 31) &&
+        omarchy::gdn_prefill_coopmat16_xe_default_part(gdn_caps.device_name) &&
+        gdn_caps.storage_buffer_16bit_access &&
+        gdn_caps.cooperative_matrix_bf16 && gdn_caps.vulkan_memory_model &&
+        gdn_xe_shape && gdn_xe_sg32 &&
+        gdn_caps.max_compute_work_group_invocations >= 32u &&
+        gdn_caps.max_compute_work_group_size[0] >= 32u &&
+        gdn_caps.max_compute_shared_memory_size >= kGdnXeSharedBytes) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          gdn_caps,
+          true,
+          "GatedDeltaPrefillCoopmat16XeBF16",
+          "cooperative_matrix_bf16_8x16x16+subgroup_size==32+ARITHMETIC",
+          hw.storage_buffer_16bit_access && hw.cooperative_matrix_bf16 &&
+              hw.vulkan_memory_model &&
+              omarchy::cooperative_matrix_advertises(
+                  hw.cooperative_matrix_shapes,
+                  omarchy::gdn_prefill_coopmat16_xe_shape()) &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 32u) &&
+              (hw.subgroup_operations & kGdnXeSgFeatures) == kGdnXeSgFeatures &&
+              hw.max_compute_work_group_invocations >= 32u &&
+              hw.max_compute_work_group_size[0] >= 32u &&
+              hw.max_compute_shared_memory_size >= kGdnXeSharedBytes);
+      omarchy::ComputeParams params;
+      params.count = Dv;
+      params.lhs_size = checked_u32(q.data_size(), tag, out);
+      params.rhs_size = checked_u32(h0.data_size(), tag, out);
+      params.output_size = checked_u32(hf.data_size(), tag, out);
+      params.matrix_m = checked_u32(Dk, tag, out);
+      params.matrix_n = checked_u32(Dv, tag, out);
+      params.matrix_k = checked_u32(Hv, tag, out);
+      params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+      params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+      params.aux_size = checked_item_offset(v, v.size(), tag, out);
+      params.aux_offset = checked_item_offset(beta, beta.size(), tag, out);
+      params.output_offset = checked_item_offset(out, out.size(), tag, out);
+      params.shape[0] = checked_item_offset(g, g.size(), tag, out);
+      params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
+      params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
+      params.dims = static_cast<uint32_t>(T);
+      params.flags = (g.dtype() == float32 ? 4u : 0u);
+      std::array<omarchy::ComputeBinding, 11> bindings{
+          binding(q),      // 0 QBuf
+          binding(k),      // 1 KBuf
+          binding(v),      // 2 VBuf
+          binding(g),      // 3 GBuf
+          binding(beta),   // 4 BBuf
+          binding(h0),     // 5 SIn
+          binding(out),    // 6 YBuf
+          binding(hf),     // 7 SOut
+          binding(out),    // 8 MBuf - unused (maskless gate)
+          binding(g),      // 9 GBufF - unused when g is bf16
+          binding(out)};   // 10 Snap - unused (single pass)
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatedDeltaPrefillCoopmat16XeBF16,
+          bindings,
+          params,
+          static_cast<uint32_t>(Hv),
+          static_cast<uint32_t>(Dv / 16),
+          1u);
+      return;
+    }
+  }
 #endif
   const bool gdn_coopmat = fused_ready && T >= kGdnCoopmatMinTokens &&
       !has_mask && g.ndim() == 3 && !coopmat_gdn_disabled &&

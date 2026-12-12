@@ -2410,6 +2410,21 @@ inline bool gdn_prefill_coopmat16_nax_default_part(
   return device_name.find("G17C") != std::string::npos ||
          device_name.find("RADV GFX1201") != std::string::npos;
 }
+// Intel/ANV 8x16x16 bf16 DPAS chunked GDN prefill
+// (gated_delta_prefill_coopmat16_xe.comp, Dk=Dv=128): kept opt-in only.
+// On Arc Pro B60 the 8x16x16 port is bit-exact but ~3x slower than the
+// scalar GatedDeltaPrefillBF16 fallback (2.30 ms vs 0.79 ms per dispatch,
+// T=610 prefill): the NAX serial chunk-walk stays latency-bound under
+// ANV's DPAS lowering while the scalar kernel parallelizes across chunks
+// and row blocks. MLX_OMARCHY_GDN_PREFILL_XE_BF16=1 forces on for tests
+// and bisection. Pure.
+inline bool gdn_prefill_coopmat16_xe_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GDN_PREFILL_XE_BF16")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
 // Dense 16x16x16 float16 cooperative-matrix GEMM (matmul_coopmat16_nax_f16.comp):
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
 // MLX_OMARCHY_MATMUL_NAX_F16=1/0 overrides for tests and bisection. Pure.

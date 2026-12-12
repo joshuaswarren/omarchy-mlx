@@ -114,6 +114,12 @@ CoopmatShape matmul_xe16_bf16_shape();
 // matmul_xe16_bf16_shape; kept as a named route shape for gating.
 CoopmatShape qmm_prefill_coopmat16_xe_shape();
 
+// The same 8x16x16 subgroup shape the Intel/ANV GDN prefill variant
+// (shaders/gated_delta_prefill_coopmat16_xe.comp) emits: bf16 operands,
+// fp32 accumulator and result, non-saturating. Named separately so the
+// dispatch site names the kernel family it feeds.
+CoopmatShape gdn_prefill_coopmat16_xe_shape();
+
 // The 16x16x16 subgroup shape the RDNA/RADV qmm prefill variant
 // (shaders/qmm_coopmat16_bf16.comp) emits: bf16 A and B operands with an
 // fp32 accumulator and result, non-saturating. RADV advertises this
