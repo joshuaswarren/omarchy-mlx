@@ -7538,12 +7538,59 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         return false;
       };
+
+      // Content-identity for lhs index producers: walk the same
+      // elementwise-free view chain (Broadcast/Reshape/ExpandDims) on
+      // both sides and accept when the leaf producers are the same op
+      // with identical parameters (Arange state, Scalars, etc). The
+      // decode path builds gate/up lhs as two equal Arange objects
+      // whose array ids differ, so an id-equality check would reject
+      // a semantically identical pair.
+      auto lhs_same = [&](const array& a, const array& b) -> bool {
+        const array* ca = &a;
+        const array* cb = &b;
+        for (int hop = 0; hop < 8; ++hop) {
+          if (ca->id() == cb->id()) {
+            return true;
+          }
+          const array* ta = lookup(*ca);
+          const array* tb = lookup(*cb);
+          if (ta == nullptr || tb == nullptr) {
+            return false;
+          }
+          if (typeid(ta->primitive()) != typeid(tb->primitive())) {
+            return false;
+          }
+          if (ta->inputs().size() != tb->inputs().size()) {
+            return false;
+          }
+          if (is_op(ta, typeid(Broadcast)) || is_op(ta, typeid(Reshape)) ||
+              is_op(ta, typeid(ExpandDims))) {
+            if (ta->inputs().size() != 1) {
+              return false;
+            }
+            ca = &ta->inputs()[0];
+            cb = &tb->inputs()[0];
+            continue;
+          }
+          if (is_op(ta, typeid(Arange)) && ta->dtype() == uint32) {
+            const auto [sa, ea, da] =
+                static_cast<const Arange&>(ta->primitive()).state();
+            const auto [sb, eb, db] =
+                static_cast<const Arange&>(tb->primitive()).state();
+            return sa == sb && ea == eb && da == db;
+          }
+          return false;
+        }
+        return false;
+      };
       for (const auto& plan : swiglu_plans) {
         if (state->gemv_roles.find(plan.out.id()) != nullptr ||
             state->gather_swiglu_roles.find(plan.out.id()) != nullptr ||
-            plan.out.dtype() != bfloat16) {
+            (plan.out.dtype() != bfloat16 && plan.out.dtype() != float16)) {
           continue;
         }
+        const Dtype swiglu_dt = plan.out.dtype();
         auto lookup_id = [&](std::uintptr_t id) -> const array* {
           auto* it = nodes.find(id);
           return it == nullptr ? nullptr : *it;
@@ -7555,8 +7602,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         if (gate == nullptr || up == nullptr || sig == nullptr ||
             inner == nullptr || !is_op(gate, typeid(GatherQMM)) ||
             !is_op(up, typeid(GatherQMM)) || claimed.count(gate->id()) ||
-            claimed.count(up->id()) || gate->dtype() != bfloat16 ||
-            up->dtype() != bfloat16 || gate->inputs().size() != 6 ||
+            claimed.count(up->id()) || gate->dtype() != swiglu_dt ||
+            up->dtype() != swiglu_dt || gate->inputs().size() != 6 ||
             up->inputs().size() != 6) {
           continue;
         }
@@ -7576,7 +7623,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
         const array& x = gate->inputs()[0];
-        if (x.id() != up->inputs()[0].id() || x.dtype() != bfloat16 ||
+        if (x.id() != up->inputs()[0].id() || x.dtype() != swiglu_dt ||
             x.ndim() < 2 || x.shape(-2) != 1) {
           continue;
         }
@@ -7591,8 +7638,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array& lhs_u = up->inputs()[4];
         if (rhs.id() != up->inputs()[5].id() || rhs.dtype() != uint32 ||
             lhs_g.dtype() != uint32 || lhs_u.dtype() != uint32 ||
-            gate_s.dtype() != bfloat16 || gate_b.dtype() != bfloat16 ||
-            up_s.dtype() != bfloat16 || up_b.dtype() != bfloat16 ||
+            gate_s.dtype() != swiglu_dt || gate_b.dtype() != swiglu_dt ||
+            up_s.dtype() != swiglu_dt || up_b.dtype() != swiglu_dt ||
             gate->shape() != up->shape() || gate->shape() != plan.out.shape()) {
           continue;
         }
@@ -7601,7 +7648,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const bool const_zero_lhs =
             is_const_zero_lhs(lhs_g, arange_g) &&
             is_const_zero_lhs(lhs_u, arange_u);
-        if (!const_zero_lhs && lhs_g.id() != lhs_u.id()) {
+        // f16 folds only lhs pairs that are provably identical in
+        // content (const-zero decode lhs, or two equal Arange leaves):
+        // the eager f16 gather for a distinct index array picks a
+        // different kernel family whose reduction order does not match
+        // this kernel, so folding those would not be bit-exact. bf16
+        // keeps the existing identical-lhs form.
+        if (!const_zero_lhs &&
+            (swiglu_dt == float16 ? !lhs_same(lhs_g, lhs_u)
+                                  : lhs_g.id() != lhs_u.id())) {
           continue;
         }
         const int64_t k_dim = x.shape(-1);
@@ -13822,6 +13877,9 @@ bool dispatch_geglu_fold(
 }
 
 bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Stream& stream) {
+  if (fold.x.dtype() != bfloat16) {
+    return false;
+  }
   auto& encoder = get_command_encoder(stream);
   const auto& caps = encoder.device().hardware_capabilities();
   if (!qmm_coopmat_tile_family_capable(caps) || !caps.storage_buffer_16bit_access ||
@@ -14005,8 +14063,19 @@ bool dispatch_gather_qmm_swiglu_fold(
       binding(rhs),
       binding(node)};
   const uint32_t wgs = static_cast<uint32_t>(total_wgs);
+  // f16 twin keeps the same bindings/params layout (all u16 offsets are
+  // dtype-agnostic). Default-on for f16; MLX_OMARCHY_GATHER_SWIGLU_F16=0 is
+  // the kill switch (0-ULP vs unfused either way, so this only moves speed).
+  const bool swiglu_f16 = node.dtype() == float16;
+  if (swiglu_f16) {
+    const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_SWIGLU_F16");
+    if (env != nullptr && env[0] == 0x30 && env[1] == 0x00) {
+      return false;
+    }
+  }
   encoder.dispatch_compute(
-      ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16,
+      swiglu_f16 ? ComputeKernel::GatherQmmQ4W2R2S8SwigluF16
+                 : ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16,
       bindings,
       params,
       std::min(wgs, kMaxComputeGroupCountX),

@@ -2896,6 +2896,10 @@ enum class ComputeKernel : uint16_t {
   // 8 cols/WG; 0-ULP to QmmVecQ4WordSubgroupF16 (same per-lane FMA order).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4WordSubgroupF16R2S4W2,
+  // f16 twin of GatherQmmQ4W2R2S8SwigluBF16 (gather_qmm_q4_w2_swiglu.comp
+  // with -DUSE_FP16): fused GatherQMM(gate)+GatherQMM(up)+SwiGLU for f16
+  // affine-q4 MoE decode. Appended before Count so earlier ids stay stable.
+  GatherQmmQ4W2R2S8SwigluF16,
   Count,
 };
 
