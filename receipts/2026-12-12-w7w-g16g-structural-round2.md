@@ -74,3 +74,44 @@ are ~292ns p50 — the board emits dispatches at the rate the GPU drains
 them. The only >10%-class item left is new-kernel work (QKV
 output-scatter for V-direct windows; a wider vocab-head split), each
 with a measured ceiling under ~4% wall.
+
+## Round 2c — B=4 batched decode profile (Main's pivot, m4base14)
+
+`batch_generate` B=4 pf128: baseline **140.1 agg tok/s** vs ~92.8 B=1
+(~1.5x scaling on 4x batch). Diag profile `/root/prof/pb4.jsonl`
+(14,808 dispatches, gen32): GPU busy **61.05%** (vs 36.8% at B=1),
+416 dispatches per decode step in 2 submissions (413+3).
+
+### Cell census at B=4
+
+- `QmmPrefillCoopmatBF16Xbf16FullN` 145 dispatches, **39.6% GPU**
+  (mean 3.67ms vs B=1's M16 build at 204µs — ~4.5x worse per row).
+  Batched prefill does NOT route through the M16 pick, and
+  `MLX_OMARCHY_QMM_COOPMAT_ROWS={128,64,32}` does not move the wall
+  (identical 0.87s) — the batched path picks its kernel elsewhere.
+  Highest-value cell but needs the batched-prefill select path, not a
+  gate.
+- `QmmVecQ4Batch4W2InlineS8BF16` 6171 dispatches, 38.5% — the
+  specialized batched GEMV already handles decode matmuls correctly.
+- `CopyGeneralU128` 64 → **2547** (~17% of dispatches): 594 sit between
+  `GdnConvDecode`→`GatedDeltaDecodePfWide` (one per GDN layer per
+  step — the conv-state handoff copies instead of passing in place),
+  ~200 on the attention path, ~1700 bulk in prefill setup.
+- `FastAddRmsNormAppleBF16` 1584 (~49/step): the resnorm+residual
+  epilogue fold is B=1-only (flat-x contract); at B=4 it unfuses.
+- `SwigluBF16` 815 (~25/step): same fold-off as B=1.
+- `SliceUpdatePairU128` → **0**: the B>1 keys-only KV-direct path
+  works as designed — the B=1 residue was the fused-QKV case.
+- `dependency proxy`: only 17.3% of consecutive pairs disjoint at B=4
+  (vs 33.8% at B=1) — the batch tape is denser, fewer prunable
+  barriers.
+
+### Verdict
+
+B=4's >10% wall is real but it is **kernel selection + missing batched
+folds**, not an admission: (1) route batched prefill through the M16
+coopmat pick (worth ~35% of the prefill GPU time, ~14% of decode span),
+(2) GDN conv-state in-place handoff (~18 disp+barriers/step),
+(3) batched-x resnorm epilogue contract (~49/step). Each is real
+fused-chain work, ordered by measured weight. No bit-exact env lever
+moves B=4 on G16G today — falsified `COOPMAT_ROWS` ladder above.
