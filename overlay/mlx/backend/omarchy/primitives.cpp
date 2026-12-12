@@ -17511,6 +17511,20 @@ bool dispatch_quantized_gemv_group(
     }
     token_route = true;
     rows = static_cast<uint32_t>(x.shape(-2));
+  } else if (
+      !token_multi_disabled && dtype == bfloat16 && x.ndim() >= 3 &&
+      x.shape(-2) == 1 && x.flags().row_contiguous) {
+    // Batched decode x ([B,1,...,K]): the batch lives in the leading dims
+    // so shape(-2)==1 and the multi-row route above never sees it. Fold
+    // the broadcast batch into the token column — each batch element is
+    // one row against the shared weight, the same math the token kernel
+    // already computes (res_norm_token caps the resnorm fold at rows<=4).
+    const size_t outer =
+        x.size() / static_cast<size_t>(x.shape(-1));
+    if (outer >= 2u && outer <= 8u) {
+      token_route = true;
+      rows = static_cast<uint32_t>(outer);
+    }
   }
   bool subgroup_ready =
       (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
