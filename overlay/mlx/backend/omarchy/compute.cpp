@@ -518,6 +518,7 @@
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_f32.h"
 #include "qmm_vec_q4_word_subgroup_batch8_r2s8_w1_f32.h"
 #include "qmm_vec_q4_word_subgroup_f16.h"
+#include "qmm_vec_q4_word_subgroup_f16_r2s4w2.h"
 #include "qmm_vec_q4_word_subgroup_f32.h"
 #include "qmm_vec_q4_multi_bf16.h"
 #include "qmm_vec_q4_multi_f16.h"
@@ -1553,6 +1554,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
     case ComputeKernel::QmmVecQ4WordSubgroupF16:
+    case ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16G128:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S4W2:
@@ -3368,6 +3370,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_f16,
           qmm_vec_q4_word_subgroup_f16_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2:
+      return {
+          qmm_vec_q4_word_subgroup_f16_r2s4w2,
+          qmm_vec_q4_word_subgroup_f16_r2s4w2_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBF16G128:
       return {
           qmm_vec_q4_word_subgroup_bf16_g128,

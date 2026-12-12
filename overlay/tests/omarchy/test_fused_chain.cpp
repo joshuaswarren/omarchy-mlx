@@ -2893,6 +2893,53 @@ TEST_CASE("eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("eager q4 f16 decode gemv word r2s4w2 sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The f16 W2 single-weight sibling (uvec2 paired-word weight loads)
+  // keeps the plain F16 kernel's per-lane strided accumulation order, so
+  // the two picks must produce identical bits. The default-on arm is the
+  // kill-switch baseline: both resolve on any subgroup-32 part.
+  const int k = 1024;
+  auto w = make_linear(512, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] { return project(x, w, stream); };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  setenv("MLX_OMARCHY_WORD_F16_R2S4W2", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_WORD_F16_R2S4W2", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate});
+  sync_stream(stream);
+  uint64_t w2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(w2_dispatches, 1);
+  INFO("output 0");
+  expect_bit_exact(baseline, candidate, stream);
+  unsetenv("MLX_OMARCHY_WORD_F16_R2S4W2");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048") {
   if (!compute_available()) {
     return;

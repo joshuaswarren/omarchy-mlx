@@ -138,7 +138,14 @@
     "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
    ]
   },
-  "gemv-rope-epi-token4": {
+  "gemv-f16-word-r2s4w2": {
+  "binary": "omarchy_fused_chain_tests",
+  "case": "eager q4 f16 decode gemv word r2s4w2 sibling is bit-exact",
+  "kernels": [
+   "QmmVecQ4WordSubgroupF16R2S4W2"
+  ]
+ },
+ "gemv-rope-epi-token4": {
    "binary": "omarchy_fused_chain_tests",
    "case": "rope-epi token4 tail is bit-exact across rows and heads",
    "kernels": [

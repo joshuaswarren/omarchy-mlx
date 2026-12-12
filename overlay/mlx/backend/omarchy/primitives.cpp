@@ -15704,6 +15704,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         }
       }
     }
+    // f16 single-weight W2 twin of the bf16 R2S4W2 pick: uvec2 weight loads
+    // of the same words each lane already owns (per-lane FMA chain kept,
+    // 0-ULP). Default-on; MLX_OMARCHY_WORD_F16_R2S4W2=0 is the kill switch.
+    if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16 &&
+        decode_path_override("MLX_OMARCHY_WORD_F16_R2S4W2") != 0 &&
+        (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u) {
+      vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2;
+      qmm_groups = (params.matrix_n + 7u) / 8u;
+    }
     // Every vec build maps each workgroup to fixed columns. A head that no
     // admitted build covers within the X limit is refused, not truncated.
     if (qmm_groups > omarchy::kMaxComputeGroupCountX) {
