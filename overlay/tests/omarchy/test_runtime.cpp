@@ -883,6 +883,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 (G14G B0)") == 30000);  // row carries prefill_budget=30000 (receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 (G16G B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 (G16G B1)") == 40000);  // row carries moe_q4_decode_budget=40000 (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
@@ -968,9 +969,15 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
-  // activations) takes 40000: one command buffer per Qwen3-4B decode token.
-  // The receipt is receipts/2026-11-21-rtx-5060ti-batch-work.
-  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 40000);
+  // activations) takes 20000 for dense decode (mid-size submits pipeline host
+  // emit against GPU exec on the host-bound eGPU path, +39% Qwen3.8-2B
+  // decode), 10000 for prefill (+63% on ~1024-token prefill), 80000 for nvfp4
+  // MoE decode, and 20000 for affine-Q4 MoE decode.
+  // The receipt is receipts/2026-12-12-w7z-rtx-5060ti-batch-work-20000.md.
+  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
+  CHECK(omarchy::calibrated_prefill_batch_work("NVIDIA GeForce RTX 5060 Ti") == 10000);
+  CHECK(omarchy::calibrated_moe_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
 
   // The B60 row (Intel Arc Pro B60, xe, headless 24 GB compute card)
@@ -2234,6 +2241,21 @@ TEST_CASE("wave scheduling is on for every part") {
   CHECK(omarchy::wave_sched_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::wave_sched_default_part("Apple M6 (G18G B1)"));
   CHECK(omarchy::wave_sched_default_part("llvmpipe (LLVM 15.0.6, 256 bits)"));
+}
+
+// The Inkling-2 relative-bias prefill coopmat8 route defaults on for G16S
+// and G14C (env-forced +50% med, +42%..+64% per-pair pp2048 e2e on
+// M2 Max, bit-identical
+// greedy ids — receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md);
+// every other part keeps the composed f32 route, and the 16x16x16 gate
+// stays G17C-only.
+TEST_CASE("inkling rel-attention coopmat8 admits G16S and G14C") {
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M2 Max (G14C)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M1 Max (G13C)"));
+  CHECK(omarchy::inkling_rel_attention_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_default_part("Apple M2 Max (G14C)"));
 }
 
 // The fused f16 decode SDPA arm drops its cooperative-matrix clause on G16S at

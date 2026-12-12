@@ -908,6 +908,7 @@ inline int gdn_recur32_default_mode(
   }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
+       device_name.find("G14G") != std::string::npos ||
        device_name.find("G16G") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
        device_name.find("G13C") != std::string::npos ||
@@ -2422,14 +2423,22 @@ inline bool inkling_rel_attention_default_part(
 }
 // Inkling-2 relative-bias prefill attention on the 8x8x8 bf16 cooperative
 // matrix (inkling_rel_attention_prefill_coopmat8.comp, 16 KiB shmem, 8 query
-// rows x 32 keys). Default on for Apple G16S (M4 Pro); shares the
+// rows x 32 keys). Default on for Apple G16S (M4 Pro) and G14C (M2 Max):
+// env-forced 4-pair ABBA on Inkling-2-Mini-4bit pp2048 gives +50%
+// end-to-end tok/s median (+42%..+64% per-pair; +6.4% at pp512;
+// prefill-dominated wall; steady-state decode unchanged,
+// greedy toksha bit-identical on all 8 legs); the driver's coopmat shape
+// table routes the admission to the 8x8x8 kernel — coopmat16 is not
+// advertised on this Borealis build
+// (receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md). Shares the
 // MLX_OMARCHY_INKLING_REL_ATTN=1/0 override for tests and bisection. Pure.
 inline bool inkling_rel_attention_coopmat8_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_INKLING_REL_ATTN")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G16S") != std::string::npos;
+  return device_name.find("G16S") != std::string::npos ||
+      device_name.find("G14C") != std::string::npos;
 }
 // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
 // gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128): default on only on
@@ -3450,13 +3459,17 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // (env-forced interleaved ABBA, 3 cycles x 64 tok decode) it wins +14.7%
 // (74.91 -> 85.93 tok/s, bit-identical greedy ids);
 // receipts/2026-12-12-w7w-g13s-greedy-word.md.
+// G16G de-admitted: on wheel +f7c556d / Borealis 78d870ebcc the staged
+// path beats the word route — 4-pair interleaved ABBA, Qwen3.8-2B-4bit,
+// env-forced 0 vs default: +3.8% decode at pf512/gen64 (95.68 vs 92.25
+// tok/s med, 0/8 leg overlap) and +3.3% at pf256/gen128 (93.93 vs 90.95),
+// greedy ids_sha identical on every leg (receipts/2026-12-12-w95-g16g-rsi1/).
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13S") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
-      device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||

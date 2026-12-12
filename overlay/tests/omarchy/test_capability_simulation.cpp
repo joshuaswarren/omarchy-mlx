@@ -2970,6 +2970,30 @@ TEST_CASE("G16C takes the f32-A_log GDN coalesced admission") {
   CHECK(!gdn_decode_coalesced_default(g16c, 8, 8));
 }
 
+// G16G (Apple M4) greedy-word de-admission: on wheel +f7c556d /
+// Borealis 78d870ebcc the 8-stage staged path beats the word route —
+// env-forced 0 vs default 4-pair ABBA on Qwen3.8-2B-4bit: +3.8% decode
+// pf512/gen64 and +3.3% pf256/gen128, ids_sha identical on every leg.
+// receipts/2026-12-12-w95-g16g-rsi1/
+TEST_CASE("G16G stays off the greedy-word QMM route") {
+  using namespace omarchy;
+  const std::string g16g = "Apple M4 (G16G B0)";
+
+  CHECK(!greedy_word_over_staged_part(g16g));
+  CHECK(!greedy_word_preferred(g16g));
+  // Sibling M4-class parts keep their measured word-route defaults.
+  CHECK(greedy_word_over_staged_part("Apple M4 Pro (G16S B1)"));
+  CHECK(greedy_word_over_staged_part("Apple M5 Pro (G17S B1)"));
+  // The env lever still reaches the row in both directions.
+  {
+    EnvScope scope("MLX_OMARCHY_GREEDY_WORD");
+    setenv("MLX_OMARCHY_GREEDY_WORD", "1", 1);
+    CHECK(greedy_word_preferred(g16g));
+    setenv("MLX_OMARCHY_GREEDY_WORD", "0", 1);
+    CHECK(!greedy_word_preferred("Apple M4 Pro (G16S B1)"));
+  }
+}
+
 // G16G (Apple M4) admission: maskless GDN prefill takes recur32 mode 1
 // — Qwen3.8-2B-4bit pf512 +4.6% (8/8 interleaved legs, ids identical),
 // pf2048 +6.6% ids identical; masked stays 0 (unmeasured).
@@ -3006,6 +3030,24 @@ TEST_CASE("G13S takes recur32 mode 1 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode("Apple M1 Max (G13C C0)", false, false) == 1);
   CHECK(gdn_recur32_default_mode("Apple M1 (G13G B0)", false, false) == 1);
   CHECK(gdn_recur32_default_mode("Apple M1 Ultra (G13D B0)", false, false) == 0);
+}
+
+// G14G (Apple M2) admission: maskless GDN prefill takes recur32 mode 1
+// — Qwen3.8-2B-4bit pf512 +4.3% (8/8 interleaved legs, ids identical),
+// pf2048 +6.0% ids identical; masked stays 0 (unmeasured).
+// receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md
+TEST_CASE("G14G takes recur32 mode 1 on maskless GDN prefill") {
+  using namespace omarchy;
+  const std::string g14g = "Apple M2 (G14G B0)";
+
+  CHECK(gdn_recur32_default_mode(g14g, false, false) == 1);
+  CHECK(gdn_recur32_default_mode(g14g, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g14g, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g14g, true, true) == 0);
+  // Sibling parts keep their measured modes.
+  CHECK(gdn_recur32_default_mode("Apple M2 Max (G14C B1)", false, false) == 1);
+  CHECK(gdn_recur32_default_mode("Apple M3 Pro (G15S B1)", false, false) == 0);
+  CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 0);
 }
 
 // RADV NAVI33 (RX 7600 eGPU) admissions: equal-head GDN decode takes
