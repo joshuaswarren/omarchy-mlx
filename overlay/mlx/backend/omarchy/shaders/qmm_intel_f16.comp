@@ -19,8 +19,13 @@
 // parity on the bench corpus. Q4 group-64 transposed f16 only;
 // default-on through qmm_intel_default_part (MLX_OMARCHY_QMM_INTEL=0
 // switches off).
+// The 32-row variant holds two accumulators per column block in each
+// subgroup, so it reads each dequantized B tile once for both A blocks.
 
-const uint TILE_M = 16u;
+#ifndef QMM_INTEL_ROWS
+#define QMM_INTEL_ROWS 16
+#endif
+const uint TILE_M = QMM_INTEL_ROWS;
 const uint TILE_N = 32u;
 const uint STEP_K = 16u;
 const uint CHUNK_K = 64u;
@@ -29,6 +34,10 @@ const uint MAT_N = 16u;
 const uint MAT_K = 16u;
 const uint W_STRIDE = 32u;
 const uint NB = TILE_N / MAT_N; // 2 N-blocks per tile
+#if QMM_INTEL_ROWS == 32
+const uint SUBGROUPS = 2u;
+const uint ROW_BLOCKS = TILE_M / (MAT_M * SUBGROUPS);
+#endif
 
 layout(local_size_x = 64) in;
 
@@ -103,12 +112,23 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
   uint scale_row = scale_slice + column * g_groups_per_row;
   uint bias_row = bias_slice + column * g_groups_per_row;
 
+#if QMM_INTEL_ROWS == 32
+  coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>
+      acc[ROW_BLOCKS][NB];
+  for (uint r = 0u; r < ROW_BLOCKS; ++r) {
+    for (uint cb = 0u; cb < NB; ++cb) {
+      acc[r][cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
+          gl_MatrixUseAccumulator>(0.0);
+    }
+  }
+#else
   coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>
       acc[NB];
   for (uint cb = 0u; cb < NB; ++cb) {
     acc[cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
         gl_MatrixUseAccumulator>(0.0);
   }
+#endif
 
   for (uint chunk = 0u; chunk < g_k_chunks; ++chunk) {
     float scale = 0.0;
@@ -140,6 +160,7 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
           float16_t(scale * float(packed >> 28u) + bias);
       barrier();
 
+#if QMM_INTEL_ROWS == 16
       // One matmad step: A 8x16 f16 x B 16x16 f16 -> acc 8x16 f32.
       coopmat<float16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
           mat_a;
@@ -149,6 +170,7 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
           mat_a, input_x.values,
           x_slice + row * params.matrix_k + k_base,
           params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+#endif
       coopmat<float16_t, gl_ScopeSubgroup, MAT_K, MAT_N, gl_MatrixUseB>
           mat_b[NB];
       for (uint cb = 0u; cb < NB; ++cb) {
@@ -156,22 +178,43 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
             mat_b[cb], w_s, cb * MAT_N,
             W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       }
+#if QMM_INTEL_ROWS == 32
+      for (uint r = 0u; r < ROW_BLOCKS; ++r) {
+        coopmat<float16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
+            mat_a;
+        uint row = row_base + (g_sub_rb + r * SUBGROUPS) * MAT_M;
+        coopMatLoad(
+            mat_a, input_x.values,
+            x_slice + row * params.matrix_k + k_base,
+            params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint cb = 0u; cb < NB; ++cb) {
+          acc[r][cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[r][cb]);
+        }
+      }
+#else
       for (uint cb = 0u; cb < NB; ++cb) {
         acc[cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[cb]);
       }
+#endif
       barrier();
     }
   }
 
-  // Each subgroup stores the one 8-row block it owns (g_sub_rb == rb);
-  // lanes then scatter the f32 accumulator elements to the f16 out.
   for (uint rb = 0u; rb < TILE_M / MAT_M; ++rb) {
     for (uint cb = 0u; cb < NB; ++cb) {
+#if QMM_INTEL_ROWS == 32
+      if (g_sub_rb == rb % SUBGROUPS) {
+        coopMatStore(
+            acc[rb / SUBGROUPS][cb], drain_s, 0u, MAT_N,
+            gl_CooperativeMatrixLayoutRowMajor);
+      }
+#else
       if (g_sub_rb == rb) {
         coopMatStore(
             acc[cb], drain_s, 0u, MAT_N,
             gl_CooperativeMatrixLayoutRowMajor);
       }
+#endif
       barrier();
       for (uint idx = g_lid; idx < MAT_M * MAT_N; idx += 64u) {
         uint r = idx / MAT_N;
@@ -191,8 +234,6 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
 
 void main() {
   g_lid = gl_LocalInvocationID.x;
-  // 64 lanes = 2 subgroups at subgroup size 32; each owns one of the
-  // two 8-row blocks of the 16-row tile.
   g_sub_rb = gl_SubgroupID;
   g_wcol = g_lid % 32u;
   g_wpart = g_lid / 32u;

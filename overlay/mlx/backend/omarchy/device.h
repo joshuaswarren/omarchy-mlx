@@ -2149,6 +2149,14 @@ inline bool qmm_intel_default_part(const std::string& device_name) {
   return true;
 }
 
+inline uint32_t qmm_intel_f16_tile_rows(
+    const CapabilityReport& caps, uint32_t rows) {
+  const bool arc_pro_b60_anv = caps.vendor_id == 0x8086u &&
+      caps.device_id == 0xe211u &&
+      caps.driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+  return arc_pro_b60_anv && rows >= 64u && rows % 32u == 0u ? 32u : 16u;
+}
+
 // Streaming int8 GEMV (int8_matmul_gemv_i8.comp) rows==1 default rule.
 // BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe driver): kernel-marginal
 // ~224 GB/s vs the 16x16 coopmat tile's ~135 GB/s at matrix_m==1 (the

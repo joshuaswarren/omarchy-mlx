@@ -2904,6 +2904,7 @@ enum class ComputeKernel : uint16_t {
   // workgroup) with the same per-slot row-pair accumulation chain as
   // R2S4W2. Appended before Count so earlier ids stay stable.
   QmmVecQ4MultiSubgroupF16R2S8W2,
+  QmmPrefillIntelF16M32,
   Count,
 };
 
