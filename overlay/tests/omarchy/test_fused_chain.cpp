@@ -5876,13 +5876,19 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
     int64_t last_k = counters().last_dispatched_kernel.load();
     return std::make_tuple(gated, keys_out, launched, last_k);
   };
+  // The generic eager chain already folds the sigmoid+multiply
+  // pair in each baseline arm, so the outgate/online-rope routes
+  // marginal savings shrink by one dispatch under the default
+  // planner (MLX_OMARCHY_EAGER_CHAIN=0 restores the old deltas).
+  const char* ecs = getenv("MLX_OMARCHY_EAGER_CHAIN");
+  const int chain_delta = (ecs && ecs[0] == '0' && ecs[1] == '\0') ? 1 : 0;
   for (int pos : {0, 36, 319}) {
     // 1. Online HD=256 + Outgate only (deletes CopyGeneral + Sigmoid + Multiply).
     auto [g_base, k_base, n_base, lk_base] = run(pos, "32", "0", "0");
     auto [g_og, k_og, n_og, lk_og] = run(pos, "32", "0", "1");
     INFO("online+outgate pos=" << pos);
     if (online_ready) {
-      CHECK_EQ(n_og + 3, n_base);
+      CHECK_EQ(n_og + 2 + chain_delta, n_base);
       CHECK_EQ(
           lk_og,
           static_cast<int64_t>(
@@ -5896,7 +5902,7 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
     unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_SPLIT");
     INFO("online-rope+outgate pos=" << pos);
     if (online_ready) {
-      CHECK_EQ(n_or + 5, n_base);
+      CHECK_EQ(n_or + 4 + chain_delta, n_base);
       CHECK_EQ(
           lk_or,
           static_cast<int64_t>(
@@ -5910,7 +5916,7 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
         auto [g_sp, k_sp, n_sp, lk_sp] = run(pos, "32", "1", "1");
         unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_SPLIT");
         INFO("online-rope-split=" << sp << " pos=" << pos);
-        CHECK_EQ(n_sp + 5, n_base);
+        CHECK_EQ(n_sp + 4 + chain_delta, n_base);
         CHECK_EQ(
             lk_sp,
             static_cast<int64_t>(
@@ -8575,4 +8581,122 @@ TEST_CASE("eager expert output GEMM fold replays or declines off its contract") 
     }
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
+}
+
+// ---------------------------------------------------------------------
+// Eager elementwise-chain fusion: the planner folds same-shape,
+// sole-consumer elementwise runs into one FusedChain dispatch on the
+// eager path. The scope only opens when the tape carries an anchor op
+// (tanh, sum, ...), so each fused arm below ends in an anchor. The
+// unfused reference materializes every intermediate across eval
+// boundaries, where no tape can hold a fusable run.
+// ---------------------------------------------------------------------
+
+TEST_CASE("eager elementwise chain collapses to one dispatch and stays bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array u = random::normal(Shape{256}, float32);
+  u.eval();
+  sync_stream(stream);
+  array m_ref = multiply(u, array(2.0f), stream);
+  m_ref.eval();
+  array w_ref = add(m_ref, array(-1.0f), stream);
+  w_ref.eval();
+  array out_ref = tanh(w_ref, stream);
+  out_ref.eval();
+  sync_stream(stream);
+  // [Multiply -> Add -> Tanh] fills all three leaf slots AND
+  // materializes intermediates: leaf slot 2 doubles as the first
+  // intermediate writeback in fused_chain.comp, so this is the shape
+  // that clobbered leaf2 before the writeback was gated on a free slot.
+  array out = tanh(
+      add(multiply(u, array(2.0f), stream), array(-1.0f), stream), stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(n, 1);
+  expect_bit_exact(out_ref, out, stream);
+}
+
+TEST_CASE("eager elementwise chain reads tape-produced scalar leaves bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array u = random::normal(Shape{256}, float32);
+  array v1 = random::normal(Shape{256}, float32);
+  array v2 = random::normal(Shape{256}, float32);
+  eval({u, v1, v2});
+  sync_stream(stream);
+  array s1 = sum(v1, stream);
+  array s2 = sum(v2, stream);
+  eval({s1, s2});
+  array m_ref = multiply(u, s1, stream);
+  m_ref.eval();
+  array w_ref = add(m_ref, s2, stream);
+  w_ref.eval();
+  array out_ref = tanh(w_ref, stream);
+  out_ref.eval();
+  sync_stream(stream);
+  // Same shape, but the scalar leaves are produced inside the fused
+  // tape itself (the random::uniform range/lo pattern that exposed the
+  // leaf-slot writeback collision).
+  array s1b = sum(v1, stream);
+  array s2b = sum(v2, stream);
+  array out = tanh(add(multiply(u, s1b, stream), s2b, stream), stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(n, 3);  // two reduces + one chain dispatch (five unfused)
+  expect_bit_exact(out_ref, out, stream);
+}
+
+TEST_CASE("eager elementwise chain degrades cleanly past the leaf cap") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array u = random::normal(Shape{256}, float32);
+  u.eval();
+  sync_stream(stream);
+  array d0 = divide(u, array(2.0f), stream);
+  d0.eval();
+  array d1 = minimum(d0, array(3.0f), stream);
+  d1.eval();
+  array d2 = multiply(d1, array(4.0f), stream);
+  d2.eval();
+  array d3 = add(d2, array(5.0f), stream);
+  d3.eval();
+  array out_ref = tanh(d3, stream);
+  out_ref.eval();
+  sync_stream(stream);
+  // The planner accounts leaves as it extends, so the run splits at
+  // the 3-leaf cap into two complete chains - [Divide -> Minimum] and
+  // [Multiply -> Add -> Tanh] reading the materialized tail - rather
+  // than degrading mid-eval.
+  array out = tanh(
+      add(
+          multiply(
+              minimum(divide(u, array(2.0f), stream), array(3.0f), stream),
+              array(4.0f),
+              stream),
+          array(5.0f),
+          stream),
+      stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(n, 2);
+  expect_bit_exact(out_ref, out, stream);
 }
