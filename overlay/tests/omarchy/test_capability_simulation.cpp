@@ -2970,6 +2970,30 @@ TEST_CASE("G16C takes the f32-A_log GDN coalesced admission") {
   CHECK(!gdn_decode_coalesced_default(g16c, 8, 8));
 }
 
+// G16G (Apple M4) greedy-word de-admission: on wheel +f7c556d /
+// Borealis 78d870ebcc the 8-stage staged path beats the word route —
+// env-forced 0 vs default 4-pair ABBA on Qwen3.8-2B-4bit: +3.8% decode
+// pf512/gen64 and +3.3% pf256/gen128, ids_sha identical on every leg.
+// receipts/2026-12-12-w95-g16g-rsi1/
+TEST_CASE("G16G stays off the greedy-word QMM route") {
+  using namespace omarchy;
+  const std::string g16g = "Apple M4 (G16G B0)";
+
+  CHECK(!greedy_word_over_staged_part(g16g));
+  CHECK(!greedy_word_preferred(g16g));
+  // Sibling M4-class parts keep their measured word-route defaults.
+  CHECK(greedy_word_over_staged_part("Apple M4 Pro (G16S B1)"));
+  CHECK(greedy_word_over_staged_part("Apple M5 Pro (G17S B1)"));
+  // The env lever still reaches the row in both directions.
+  {
+    EnvScope scope("MLX_OMARCHY_GREEDY_WORD");
+    setenv("MLX_OMARCHY_GREEDY_WORD", "1", 1);
+    CHECK(greedy_word_preferred(g16g));
+    setenv("MLX_OMARCHY_GREEDY_WORD", "0", 1);
+    CHECK(!greedy_word_preferred("Apple M4 Pro (G16S B1)"));
+  }
+}
+
 // G16G (Apple M4) admission: maskless GDN prefill takes recur32 mode 1
 // — Qwen3.8-2B-4bit pf512 +4.6% (8/8 interleaved legs, ids identical),
 // pf2048 +6.6% ids identical; masked stays 0 (unmeasured).

@@ -3450,13 +3450,17 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // (env-forced interleaved ABBA, 3 cycles x 64 tok decode) it wins +14.7%
 // (74.91 -> 85.93 tok/s, bit-identical greedy ids);
 // receipts/2026-12-12-w7w-g13s-greedy-word.md.
+// G16G de-admitted: on wheel +f7c556d / Borealis 78d870ebcc the staged
+// path beats the word route — 4-pair interleaved ABBA, Qwen3.8-2B-4bit,
+// env-forced 0 vs default: +3.8% decode at pf512/gen64 (95.68 vs 92.25
+// tok/s med, 0/8 leg overlap) and +3.3% at pf256/gen128 (93.93 vs 90.95),
+// greedy ids_sha identical on every leg (receipts/2026-12-12-w95-g16g-rsi1/).
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13S") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
-      device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
