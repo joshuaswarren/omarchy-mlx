@@ -2423,8 +2423,9 @@ inline bool inkling_rel_attention_default_part(
 // Inkling-2 relative-bias prefill attention on the 8x8x8 bf16 cooperative
 // matrix (inkling_rel_attention_prefill_coopmat8.comp, 16 KiB shmem, 8 query
 // rows x 32 keys). Default on for Apple G16S (M4 Pro) and G14C (M2 Max):
-// env-forced 4-pair ABBA on Inkling-2-Mini-4bit pp2048 gives +36%..+58%
-// end-to-end tok/s (prefill-dominated wall; steady-state decode unchanged,
+// env-forced 4-pair ABBA on Inkling-2-Mini-4bit pp2048 gives +50%
+// end-to-end tok/s median (+42%..+64% per-pair; +6.4% at pp512;
+// prefill-dominated wall; steady-state decode unchanged,
 // greedy toksha bit-identical on all 8 legs); the driver's coopmat shape
 // table routes the admission to the 8x8x8 kernel — coopmat16 is not
 // advertised on this Borealis build

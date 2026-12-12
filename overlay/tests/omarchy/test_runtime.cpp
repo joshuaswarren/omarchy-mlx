@@ -2219,7 +2219,8 @@ TEST_CASE("wave scheduling is on for every part") {
 }
 
 // The Inkling-2 relative-bias prefill coopmat8 route defaults on for G16S
-// and G14C (env-forced +36%..+58% pp2048 e2e on M2 Max, bit-identical
+// and G14C (env-forced +50% med, +42%..+64% per-pair pp2048 e2e on
+// M2 Max, bit-identical
 // greedy ids — receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md);
 // every other part keeps the composed f32 route, and the 16x16x16 gate
 // stays G17C-only.

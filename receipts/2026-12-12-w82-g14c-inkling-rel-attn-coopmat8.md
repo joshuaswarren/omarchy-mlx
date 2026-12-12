@@ -1,4 +1,4 @@
-# Receipt: G14C admitted to inkling_rel_attention_coopmat8 — +36%..+58% Inkling-2-Mini e2e at pp2048
+# Receipt: G14C admitted to inkling_rel_attention_coopmat8 — +50% median (+42%..+64% per-pair) Inkling-2-Mini e2e at pp2048
 
 Date: 2026-12-12. Hardware: Apple M2 Max (`Apple M2 Max (G14C B1)`,
 96 GB unified memory), Linux `7.3.0-6-1-egpu-ARCH`, Borealis driver
