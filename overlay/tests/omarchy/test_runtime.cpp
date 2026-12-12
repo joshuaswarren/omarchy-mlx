@@ -1136,6 +1136,16 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, false) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, true) == 80000);
 
+  // G15S keeps dense/prefill/nvfp4-MoE at the 15000 row value (moe_decode
+  // unset falls back to budget) and widens only affine-Q4 GatherQmmQ4*
+  // batches to 30000 — including batches where a stray prefill-named
+  // kernel shares the submission
+  // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", false, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", true, false) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", false, true, true) == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", true, true, true) == 30000);
+
   // Prefill kernel classifier separates multi-token prefill/tiled-matrix
   // kernels from 1-token decode kernels.
   CHECK(omarchy::is_prefill_work_kernel_name("QmmPrefillCoopmatBF16X32FullN"));
