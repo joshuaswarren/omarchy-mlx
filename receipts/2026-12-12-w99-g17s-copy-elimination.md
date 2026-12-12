@@ -50,6 +50,22 @@ Workload: `SiddhJagani/Qwen3.8-2B-mlx-4Bit`, B=1, pf512/gen128,
 - Wall unchanged ~1.30s (decode tps is the meaningful metric; wall is
   dominated by fixed prefill).
 
+## Dispatch-count proof (diag arm wheel `+diag.ce7da58`)
+
+Same leg under `MLX_OMARCHY_GPU_PROFILE`:
+
+| | base `+diag.2041b25` | arm `+diag.ce7da58` |
+|---|---|---|
+| CopyGeneralU128 dispatches | 5190 | **1282 (−75%)** |
+| tagged ScaledDotProductAttention | 3467 | **0** |
+| tagged Reshape | 1567 | 850 |
+| tagged RMSNormScaled | 72 | 288 |
+| tagged GatedDeltaUpdate | 36 | 144 |
+
+SDPA-emitted copies are fully gone; the residual `Reshape`-tagged copies are
+the follow-up target (different primitive path). The arm's diag leg also
+reproduced sha `25db0fb3e2e040c0`.
+
 ## Why below the 5% bar
 
 The eliminated dispatches were ~8% of GPU kernel time but decode wall is
