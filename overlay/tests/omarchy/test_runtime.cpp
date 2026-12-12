@@ -2218,6 +2218,20 @@ TEST_CASE("wave scheduling is on for every part") {
   CHECK(omarchy::wave_sched_default_part("llvmpipe (LLVM 15.0.6, 256 bits)"));
 }
 
+// The Inkling-2 relative-bias prefill coopmat8 route defaults on for G16S
+// and G14C (env-forced +36%..+58% pp2048 e2e on M2 Max, bit-identical
+// greedy ids — receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md);
+// every other part keeps the composed f32 route, and the 16x16x16 gate
+// stays G17C-only.
+TEST_CASE("inkling rel-attention coopmat8 admits G16S and G14C") {
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M2 Max (G14C)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M1 Max (G13C)"));
+  CHECK(omarchy::inkling_rel_attention_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_default_part("Apple M2 Max (G14C)"));
+}
+
 // The fused f16 decode SDPA arm drops its cooperative-matrix clause on G16S at
 // every length and on G15S in the one-pass range; MLX_OMARCHY_SDPA_F16_NO_COOPMAT
 // overrides either way.
