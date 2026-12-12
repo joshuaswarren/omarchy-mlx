@@ -872,9 +872,12 @@ inline size_t resolve_gpu_cores(
 // arithmetic-prompt divergence of receipts/2026-12-11-g15g-m3air-audit.md did not reproduce on main
 // a439cf4f8 with those drills; the audit's own prompt text was not available to rerun
 // (receipts/2026-12-11-wFY-g15g-gdn-recur32.md).
-// G15S is not admitted: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
+// G15S mode 2 stays opt-in: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
 // ids identical at pf512 (8/8 interleaved legs) but the pp2048 32-token digest diverged, so it stays opt-in under
 // the same parity rule (receipts/2026-12-11-w80-g15s-m3pro-audit.md).
+// G15S maskless MODE 1 is admitted (below): pf480 +6.04% (4-pair), pf2048 +8.64% (3-pair), and a
+// pf512 single-leg check with the token-id digest identical to mode 0
+// (receipts/2026-12-12-wFW-g15s-gdn-recur32.md).
 // G16G joins the maskless mode-1 parts: Apple M4 (10-core) measured +4.6% pf512 (8/8 interleaved legs,
 // ids identical) and +6.6% pf2048 on Qwen3.8-2B-4bit, digests identical at both lengths
 // (receipts/2026-12-11-w80-g16g-gdn-recur32.md). Masked stays 0 (unmeasured).
