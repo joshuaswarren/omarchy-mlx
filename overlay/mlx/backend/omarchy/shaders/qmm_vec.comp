@@ -1,5 +1,16 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+// The last-arrival elections below hand-roll a release/acquire handoff: each
+// producer stores its slice, then bumps a ticket; the last finisher reads the
+// slices. A relaxed atomic creates no synchronizes-with edge, so the elected
+// workgroup was never guaranteed to observe the slices it consumes - the
+// comment at the epilogue election says as much ("an earlier elected
+// workgroup could read tiles that are still unwritten"). Explicit scopes and
+// semantics are what make the handoff correct.
+// Requested unconditionally rather than behind the feature guards: the ticket
+// elections live in the multi, resnorm and rope-epi columns, and guarding per
+// column is easy to get wrong when a new column reuses the same handoff.
+#extension GL_KHR_memory_scope_semantics : require
 
 // Fused matrix-vector path for QuantizedMatmul when x is a single row:
 // out[1, n] = x[1, k] @ dequant(w) with w packed uint32 words holding
@@ -2138,7 +2149,8 @@ void main() {
   barrier();
   memoryBarrierBuffer();
   if (lane == 0u) {
-    uint prev = atomicAdd(ticket.done, 1u);
+    uint prev = atomicAdd(ticket.done, 1u, gl_ScopeDevice,
+                          gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
     s_resnorm_is_last = (prev == gl_NumWorkGroups.x - 1u) ? 1u : 0u;
   }
   barrier();
@@ -2368,7 +2380,9 @@ void main() {
     const uint head = workgroup / wgs_per_head;
     const uint tix = (side == 0u) ? head : (q_heads + head);
     if (lane == 0u) {
-      uint prev = atomicAdd(ticket.values[tix], 1u);
+      uint prev = atomicAdd(ticket.values[tix], 1u, gl_ScopeDevice,
+                            gl_StorageSemanticsBuffer,
+                            gl_SemanticsAcquireRelease);
       s_rope_is_last = (prev == wgs_per_head - 1u) ? 1u : 0u;
     }
     barrier();
@@ -2891,7 +2905,8 @@ void main() {
   barrier();
   memoryBarrierBuffer();
   if (lane == 0u) {
-    uint prev = atomicAdd(ticket.done, 1u);
+    uint prev = atomicAdd(ticket.done, 1u, gl_ScopeDevice,
+                          gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
     s_resnorm_is_last = (prev == gl_NumWorkGroups.x - 1u) ? 1u : 0u;
   }
   barrier();
@@ -5185,7 +5200,9 @@ void main() {
     // workgroup could read tiles that are still unwritten. The same
     // last-arrival protocol the multi-token epilogue runs.
     if (lane == 0u) {
-      const uint prev = atomicAdd(ticket.values[tix], 1u);
+      const uint prev = atomicAdd(ticket.values[tix], 1u, gl_ScopeDevice,
+                                  gl_StorageSemanticsBuffer,
+                                  gl_SemanticsAcquireRelease);
       s_epi_is_last = (prev == wgs_per_head - 1u) ? 1u : 0u;
     }
     barrier();
