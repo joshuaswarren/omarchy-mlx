@@ -112,12 +112,25 @@ def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
     # G17S (M5 Pro) submits whole-2048 prefill evals with no fence event - the
     # G13G 4.5 ms/token + 583 ms model does not apply; the measured cap is the
     # ladder top (receipts/2026-12-12-w95-g17s-fence-cap.md).
-    assert ns_fence_cap_by_device(patched[1]) == (("G17S", 2048),)
+    assert ns_fence_cap_by_device(patched[1]) == (("G17S", 2048), ("G16G", 512))
     mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M5 Pro (G17S B1)"})
     step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
     assert step(None, 8192, 16 * GIB) == 2048
     headroom = 15843696 * 1024 // 2 - 5_060_000_000
     assert step(None, 8192, headroom) == 1024
+    assert step(None, 32768, headroom) == 256
+
+
+def test_g16g_lifts_the_cap_to_the_measured_knee(patched):
+    # G16G (M4, m4base14) peaks at 512: pf2048 718.4 -> 908.5 pp tps (+26.4%)
+    # while dose 2048 regresses to 867.6 -- the M4 submit-cost wall sits below
+    # the M5 Pro's, so the cap is the measured knee, not the ladder top
+    # (receipts/2026-12-12-w7w-g16g-fence-cap.md).
+    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M4 (G16G B0)"})
+    step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+    assert step(None, 8192, 16 * GIB) == 512
+    headroom = 15843696 * 1024 // 2 - 5_060_000_000
+    assert step(None, 8192, headroom) == 512
     assert step(None, 32768, headroom) == 256
 
 
