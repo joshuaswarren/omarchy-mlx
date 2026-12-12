@@ -2892,6 +2892,10 @@ enum class ComputeKernel : uint16_t {
   // 64 lanes = 2 subgroups, 16x32 tile). Appended before Count so
   // earlier ComputeKernel ids stay stable.
   QmmPrefillIntelF16,
+  // f16 single-weight Q4 word GEMV with paired-word (uvec2) weight loads,
+  // 8 cols/WG; 0-ULP to QmmVecQ4WordSubgroupF16 (same per-lane FMA order).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4WordSubgroupF16R2S4W2,
   Count,
 };
 
