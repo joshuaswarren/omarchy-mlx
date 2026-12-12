@@ -6736,7 +6736,7 @@ void dispatch_gather_qmm(
       return;
     }
     const bool fp4_w2_r4_part =
-        omarchy::gather_qmm_fp4_w2_default_part(fp_caps.device_name);
+        omarchy::gather_qmm_fp4_w2_default_part(fp_caps.device_name, index_count);
     const char* fp4_r2_str = omarchy::env_str("MLX_OMARCHY_GATHER_FP4_R2");
     const int fp4_r2_env = (fp4_r2_str == nullptr || fp4_r2_str[0] == '\0')
         ? -1
@@ -21248,7 +21248,7 @@ bool dispatch_gather_qmm_fp_swiglu(
       needs_shuffle = true;
     } else {
       const bool fp4_w2_r4_part =
-          gather_qmm_fp4_w2_default_part(fp_caps.device_name);
+          gather_qmm_fp4_w2_default_part(fp_caps.device_name, index_count);
       const char* fp4_r2_str = env_str("MLX_OMARCHY_GATHER_FP4_R2");
       const int fp4_r2_env = (fp4_r2_str == nullptr || fp4_r2_str[0] == '\0')
           ? -1

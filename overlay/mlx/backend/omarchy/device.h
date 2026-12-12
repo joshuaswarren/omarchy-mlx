@@ -2317,13 +2317,25 @@ inline bool gather_qmm_fp4word_rows2_part(const std::string& device_name) {
 // bit-exact to GatherQmmFpWordBF16. Measured +31%..+40% GB/s on Apple M5 Max
 // (G17C) and +7.1%..+48.1% across Inkling-2/Ergo NVFP4/MXFP4 decode & verify
 // on Apple M1 (G13G). Default on for Apple G13G and G17C.
-// MLX_OMARCHY_GATHER_QMM_FP4_W2=1/0 overrides for tests and bisection. Pure.
-inline bool gather_qmm_fp4_w2_default_part(const std::string& device_name) {
+// G16C (Apple M4 Max, Borealis sg32): admitted only at prefill-scale
+// gather fan-out (index_count >= 64). Measured on Inkling-2-Mini-4bit
+// (NVFP4 MoE, top_k=8): R4S8 vs R2S8 under a 4-pair warm interleaved
+// ABBA — prefill +3.56% (188.0 vs 181.5 pf tps, 4/4 pairs) but decode
+// -5.98% at index_count=8, greedy ids bit-exact on every leg
+// (receipts/2026-12-12-w85-g16c-fp4w2-prefill). Decode (index_count=8)
+// and draft-verify (<=32) stay on R2S8; index_count >= 64 (>=16-token
+// prefill chunks) takes R4S8, matching the gather_qmm_tile 64-row
+// convention. MLX_OMARCHY_GATHER_QMM_FP4_W2=1/0 overrides for tests
+// and bisection. Pure.
+inline bool gather_qmm_fp4_w2_default_part(
+    const std::string& device_name,
+    uint64_t index_count = 0u) {
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_W2")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
-      device_name.find("G13G") != std::string::npos;
+      device_name.find("G13G") != std::string::npos ||
+      (device_name.find("G16C") != std::string::npos && index_count >= 64u);
 }
 // Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
 // (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
