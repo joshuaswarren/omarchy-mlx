@@ -2942,6 +2942,22 @@ TEST_CASE("G17S takes recur32 mode 2 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode(g17s, true, true) == 0);
 }
 
+// G15S (Apple M3 Pro) admission: maskless GDN prefill takes recur32
+// mode 1 — Qwen3.8-2B-4bit pf480 1321.3 vs 1246.0 tok/s (+6.04%, 4-pair
+// interleaved ABBA, token-id digest identical on every leg), pf2048
+// 1072.6 vs 987.3 tok/s (+8.64%, 3/3 pairs, digest identical); decode
+// -0.03% (flat, same digests); masked prefill stays 0 (unmeasured).
+// receipts/2026-12-12-wFW-g15s-gdn-recur32.md
+TEST_CASE("G15S takes recur32 mode 1 on maskless GDN prefill") {
+  using namespace omarchy;
+  const std::string g15s = "Apple M3 Pro (G15S B1)";
+
+  CHECK(gdn_recur32_default_mode(g15s, false, false) == 1);
+  CHECK(gdn_recur32_default_mode(g15s, true, false) == 0);
+  CHECK(gdn_recur32_default_mode(g15s, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g15s, true, true) == 0);
+}
+
 // G17S (Apple M5 Pro) admission: the 3-dispatch QmmVecGreedyWordBF16
 // route measured +11.38% decode on Qwen3.8-2B-mlx-4Bit with identical
 // greedy ids on every leg (4-pair interleaved ABBA, min-B leg above

@@ -916,6 +916,16 @@ inline int gdn_recur32_default_mode(
   if (!has_mask && device_name.find("G17S") != std::string::npos) {
     return 2;
   }
+  // G15S (Apple M3 Pro): maskless prefill takes mode 1 —
+  // Qwen3.8-2B-4bit pf480 1321.3 vs 1246.0 tok/s (+6.04%, 4-pair
+  // interleaved ABBA, token-id digest identical on every leg),
+  // pf2048 1072.6 vs 987.3 tok/s (+8.64%, 3/3 pairs, digest
+  // identical); decode -0.03% (flat, same digests); masked prefill
+  // stays 0 (unmeasured).
+  // receipts/2026-12-12-wFW-g15s-gdn-recur32.md
+  if (!has_mask && device_name.find("G15S") != std::string::npos) {
+    return 1;
+  }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G14G") != std::string::npos ||
