@@ -193,14 +193,18 @@ struct BatchWorkCalibration {
   // a multi-token prefill / tiled-matrix kernel (is_prefill_work_kernel_name),
   // and used by dispatch_qmm_tile() for QMM prefill slicing. 0 reuses budget.
   uint64_t prefill_budget = 0;
-  // Optional wider work-group budget applied once a decode batch (no prefill /
-  // tiled-matrix kernel) records a 1-token MoE gather-QMM kernel
-  // (is_moe_gather_decode_kernel_name). MoE decode emits many small per-expert
-  // work-groups (~100 ns/WG on G16S vs ~390 ns/WG for dense GEMV), so a dense
-  // decode budget over-splits each token into short submissions with idle
-  // inter-submit bubbles. 0 reuses budget.
+  // Optional wider work-group budget applied once a batch records a
+  // 1-token MoE gather-QMM kernel (is_moe_gather_decode_kernel_name);
+  // the gather flag outranks a stray prefill-named kernel in the same
+  // batch because a 1-token gather is decode work by definition — MoE
+  // models dispatch QmmPrefillCoopmat* tiles inside decode
+  // (receipts/2026-12-11-w7x-g15s-batch-work-row.md). MoE decode emits
+  // many small per-expert work-groups (~100 ns/WG on G16S vs ~390 ns/WG
+  // for dense GEMV), so a dense decode budget over-splits each token
+  // into short submissions with idle inter-submit bubbles. 0 reuses
+  // budget.
   uint64_t moe_decode_budget = 0;
-  // Optional budget applied once a decode batch records an affine-4-bit
+  // Optional budget applied once a batch records an affine-4-bit
   // GatherQmmQ4* MoE gather kernel (is_moe_gather_q4_decode_kernel_name).
   // Q4 gather work-groups are far denser than the nvfp4 gathers
   // moe_decode_budget was calibrated on (Inkling-2-Mini), so one shared
@@ -216,7 +220,7 @@ inline constexpr BatchWorkCalibration kBatchWorkCalibration[] = {
     {"G14C", 200000, 50000},  // M2 Max: the 100000 row split every Qwen3.8-9B decode token mid-eval at ~181 of ~357 dispatches (1.969 submissions per token); 200000 keeps the whole step in one submit (0.984), greedy ids identical (receipts/2026-11-24-g14c-batch-work-200000). Earlier row: +0.5% (Qwen3-4B), +0.9% (Qwen3.8-2B), +1.4% (Qwen3.8-9B) decode against 40000, 0 frames over 33.3 ms beside decode (receipts/2026-11-13-g14c-batch-work). prefill_budget=50000 (env-proxied 3-round sweep, Qwen3.8-2B-4bit): prefill512 594.7 -> 663.0 tok/s median (+11.4%), prefill2048 1081 -> 1257 tok/s (+16.3%), ids_sha identical; 25000 was slower and 100000 fell to +9% — smaller submits pipeline host emit against GPU exec (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
     {"G14G", 8000},  // M2 (13-inch, 8 GB, 8 GPU cores), Borealis Mesa be147e3625: Qwen3-4B submission p50 3.64 ms, p99 37.9 ms, max 47.8 ms; 10000 raised the p99 to 48.3 ms (max 56.3); decode +2.7% 2B and +2.7% 4B against 5000, tokens identical (same receipt, /tail)
     {"G15G", 8000},  // M3 (13-inch Air, 16 GB, 10 GPU cores), Borealis Mesa a47a8a6766: release-build submission GPU time (DRM scheduler, patched unset=8000) Qwen3-4B-Instruct-2507-4bit decode p50 29.122 ms / p99 29.899 ms / max 29.987 ms, all submissions p99 34.922 ms / max 37.364 ms (base @8000: 36.200 / 37.066 ms; <= 40 ms; 10000 raised all p99 to 51.732 ms), decode +1.55% (8 -> 5 submits/tok); Llama-3.2-3B-Instruct-4bit decode +2.12% (16 -> 12 submits/tok, dec p50 9.062 ms, all p99 28.328 ms / max 28.565 ms; 10000 raised all p99 to 42.118 ms); Qwen2.5-3B-Instruct-4bit decode +3.31% (20 -> 14 submits/tok, all p99 27.039 ms / max 27.524 ms); greedy ids identical on all three models (receipts/2026-12-09-g15g-batch-work)
-    {"G15S", 15000},  // M3 Pro (14-inch, 18 GB, 14 GPU cores), Borealis Mesa a196911147: decode +6.6% (Qwen3.8-2B, 12 -> 4 submissions per token; score_bench +6.5%) and +5.3% (Qwen3-4B-2507, 20 -> 8 submissions per token; score_bench +6.2%) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B decode p50 3.98 ms / p99 4.31 ms / max 4.62 ms, all submissions p99 45.17 ms / max 45.52 ms (5000 floor: 44.80 / 44.89 ms), Qwen3.8-2B all p99 38.42 ms / max 38.51 ms (under 40 ms); 20000 raised 4B all-submissions p99 to 65.14 ms (2B to 43.85 ms) and 30000 reached 80.08 ms with 7.40 ms decode p50 (receipts/2026-11-22-m3-pro-g15s-batch-work)
+    {"G15S", 15000, 0, 0, 30000},  // M3 Pro (14-inch, 18 GB, 14 GPU cores), Borealis Mesa a196911147: decode +6.6% (Qwen3.8-2B, 12 -> 4 submissions per token; score_bench +6.5%) and +5.3% (Qwen3-4B-2507, 20 -> 8 submissions per token; score_bench +6.2%) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B decode p50 3.98 ms / p99 4.31 ms / max 4.62 ms, all submissions p99 45.17 ms / max 45.52 ms (5000 floor: 44.80 / 44.89 ms), Qwen3.8-2B all p99 38.42 ms / max 38.51 ms (under 40 ms); 20000 raised 4B all-submissions p99 to 65.14 ms (2B to 43.85 ms) and 30000 reached 80.08 ms with 7.40 ms decode p50 (receipts/2026-11-22-m3-pro-g15s-batch-work). 18-GPU-core bin (deviceID 0x6030, Borealis Mesa a47a8a6766): dense budget stays 15000 — the device-name row cannot split M3 Pro bins, the 14-core receipt measured 15000 > 5000 by +6.6%/+5.3%, and the 18-core box measured 5000 > 15000 by only +3.4% (dedicated 5-pair ABBA 87.9 vs 84.99 tok/s, ids identical) so 15000 is the min-regret shared value; prefill doses 8000/25000/40000/80000 all measured <= 15000 so the field inherits budget (receipts/2026-12-11-w7x-g15s-batch-work-row.md). moe_q4_decode_budget=30000: Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4* family) env-proxied dose sweep decode medians vs the 15000 baseline: 20000 +1.7%, 30000 +6.9% (peak), 40000 +4.7%, 60000 +3.2%, 80000 -2.4%, 5000 -6.7% (dense-dose inheritance would regress MoE decode — the split field exists for this), greedy ids_sha identical in every arm. The field only reaches this model after the flag-priority fix in batch_work_budget: its decode emits QmmPrefillCoopmat* kernels (shared-expert/router tiles), which set the prefill latch and pinned every decode batch to prefill_budget — gather flags now outrank that stray prefill flag (receipts/2026-12-11-w7x-g15s-batch-work-row.md). moe_decode_budget unmeasured: Inkling-2-Mini-4bit (19 GB) cannot load on this 18 GB part (VK_ERROR_OUT_OF_DEVICE_MEMORY at ~8.8 GB active), so nvfp4 gathers inherit budget.
     {"G16C", 5000, 0, 80000, 40000},  // M4 Max (MacBook Pro 16-inch, 32 GPU cores, G16C B1), Borealis Mesa a47a8a6766, build 7ca6e47: dense decode is fastest at the 5000 fallback (15000 -6.3%/-0.5% to -9.4%/-3.9% on Qwen3.8-2B/Qwen3-4B-2507 vs 2500 +2.3%, so the fallback already sits on the optimum) and no prefill_budget dose reached +3% (15000 gave +2.6% 2B, -0.2% 4B), so both dense fields stay at 5000. moe_decode_budget=80000: matched-wheel interleaved ABBA on Inkling-2-Mini-4bit (nvfp4 gather-MoE) gives decode +30.2% (65.20 vs 50.06 tok/s med, min-B > max-A, greedy ids_sha identical); env-proxy dose plateaus at 40000-80000 (+28.7%..+29.8%), 160000 +21.6% and 200000 +19.9% leave the plateau. moe_q4_decode_budget=40000: matched-wheel ABBA on Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4*) gives +9.2% (142.23 vs 130.30 tok/s med, ids identical); env-proxy dose 30000 +7.1%, 60000 +6.7%, 80000 +3.3%. Dense decode control on the same wheels: +0.06% (receipts/2026-12-11-w82-g16c-batch-work-row.md)
     {"G16G", 60000, 15000, 0, 40000},  // M4 (MacBook Pro 14-inch, Mac16,1), system Mesa, v0.7.49: decode +35.1% (Qwen3.5 2B text, 4-bit g64, 34 -> 4 submissions per token, 36.33 -> 49.07 tok/s median of 5) against 5000, greedy ids identical (digest 90280d19); time per token is linear in the submit count (19.52 ms + 0.238 ms per submit, 7 budgets 5000-1000000, residuals under 0.7%), so the row is set by the smooth band, not a knee: about 4.9 ms GPU per decode submission; release-build submission GPU time (DRM scheduler, all submissions incl. prefill) p50 6.14 ms / p99 11.86 ms / max 18.44 ms; 120000 leaves the band (about 9.8 ms) and 1000000 doubles prefill to 0.70 s (receipts/2026-11-24-m4-g16g-batch-work). prefill_budget=15000: matched-wheel interleaved ABBA (fresh process per leg) gives Qwen3.8-2B-4bit prefill ~1035tok +11.2% (671.4 vs 603.9 tok/s med) and Qwen3-4B-4bit +8.8% (288.6 vs 265.3), greedy ids_sha identical on every leg, submissions 328 -> 860 for the same eval (smaller, pipelined); env sweep dose 30000 +4.2/+4.4%, 15000 +10.0/+6.4%, 8000 +9.9% (plateau) (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md). moe_q4_decode_budget=40000: the G16C dose transfers — matched-wheel env-proxied 4-pair ABBA on Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4*) gives decode +2.7% (69.85 vs 68.01 tok/s med) against the inherited 60000, greedy ids_sha identical on all 8 legs; the G16C dense dose 5000 does NOT transfer (60000 stays +1.2% on Qwen3.8-2B, 8/8 ids identical); the nvfp4 moe_decode field is unmeasured — Inkling-2-Mini-4bit (17.3 GB weights) exceeds this board's 16 GB unified memory (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
     {"G16S", 15000, 0, 60000},  // M4 Pro, Borealis Mesa 05ddb00f5c, 2x4 decode Qmm geometry: decode +13.1% (Qwen3-4B), +7.7% (Qwen3-8B), +17.7% (granite-4.0-1b) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B p50 2.5 ms decode, p99 27.8 ms and max 28.5 ms over all submissions (5000: 27.2 / 28.0), Qwen3-8B max 54.7 ms (5000: 54.2); 30000 reached 94.6 ms (receipts/2026-11-15-m4-pro-g16s-batch-work). MoE decode (Qwen3.6-35B-A3B-4bit): 60000 cuts inter-submit bubbles (GPU busy 91.8% -> 96.6%, steady-state submit GPU p50 4.59 ms / p99 6.74 ms / max 6.74 ms) for +3.0%..+3.4% decode while leaving dense decode and prefill at 15000.
@@ -366,13 +370,13 @@ inline uint64_t batch_work_budget(
   thread_local uint64_t cached_moe_q4_decode_budget = 0;
   thread_local bool cached = false;
   if (cached && cached_name == device_name) {
-    if (has_prefill) {
-      return cached_prefill_budget;
-    }
     if (has_moe_gather_q4) {
       return cached_moe_q4_decode_budget;
     }
-    return has_moe_gather ? cached_moe_decode_budget : cached_budget;
+    if (has_moe_gather) {
+      return cached_moe_decode_budget;
+    }
+    return has_prefill ? cached_prefill_budget : cached_budget;
   }
   const uint64_t budget = calibrated_batch_work(device_name);
   const uint64_t prefill = calibrated_prefill_batch_work(device_name);
@@ -387,13 +391,13 @@ inline uint64_t batch_work_budget(
       moe_q4_decode > 0 ? moe_q4_decode : batch_work_fallback();
   cached_name.assign(device_name);
   cached = true;
-  if (has_prefill) {
-    return cached_prefill_budget;
-  }
   if (has_moe_gather_q4) {
     return cached_moe_q4_decode_budget;
   }
-  return has_moe_gather ? cached_moe_decode_budget : cached_budget;
+  if (has_moe_gather) {
+    return cached_moe_decode_budget;
+  }
+  return has_prefill ? cached_prefill_budget : cached_budget;
 }
 // The one flush predicate for the open batch, shared by the eager
 // evaluator (eval.cpp) and the compiled-tape recorder (compiled.cpp) so

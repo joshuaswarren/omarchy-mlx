@@ -1111,7 +1111,8 @@ void CommandEncoder::dispatch_compute_pipeline(
             omarchy::batch_work_budget(
                 device_.hardware_capabilities().device_name,
                 batch_has_prefill_,
-                batch_has_moe_gather_))) {
+                batch_has_moe_gather_,
+                batch_has_moe_gather_q4_))) {
       commit("batch_over_budget");
     }
   }
