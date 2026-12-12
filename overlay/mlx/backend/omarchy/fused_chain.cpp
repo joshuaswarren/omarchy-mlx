@@ -68,7 +68,44 @@ enum ChainOperation : uint32_t {
   ChainNegative = 10,
   ChainMinimum = 11,
   ChainTanh = 12,
+  // Unary leaf->register move: the cast-edge member of a chain. The input
+  // dtype rides the leaf's dtype code; the chain's storage dtype applies
+  // the destination rounding, so the member is only admitted when the
+  // source dtype decodes exactly under the leaf-load path and the
+  // destination rounding matches the standalone cast kernel's.
+  ChainCopy = 13,
 };
+
+// leaf_dtype codes (4 bits per slot-0/1 leaf in the leaf_dtype push word).
+constexpr uint32_t kLeafStorage = 0;
+constexpr uint32_t kLeafBool = 1;
+constexpr uint32_t kLeafF16 = 2;
+constexpr uint32_t kLeafBF16 = 3;
+constexpr uint32_t kLeafF32 = 4;
+constexpr uint32_t kLeafI32 = 5;
+constexpr uint32_t kLeafU32 = 6;
+
+std::optional<uint32_t> leaf_dtype_code_for(const Dtype dtype) {
+  if (dtype == bool_) {
+    return kLeafBool;
+  }
+  if (dtype == float16) {
+    return kLeafF16;
+  }
+  if (dtype == bfloat16) {
+    return kLeafBF16;
+  }
+  if (dtype == float32) {
+    return kLeafF32;
+  }
+  if (dtype == int32) {
+    return kLeafI32;
+  }
+  if (dtype == uint32) {
+    return kLeafU32;
+  }
+  return std::nullopt;
+}
 
 // Instruction packing: op[7:0] | a[15:8] | b[23:16] | dst[31:24].
 constexpr uint8_t kChainLeafBase = 0x10;
@@ -122,6 +159,9 @@ std::optional<uint32_t> chain_op_for(const Primitive& p) {
   }
   if (t == typeid(Tanh)) {
     return ChainTanh;
+  }
+  if (t == typeid(AsType)) {
+    return ChainCopy;
   }
   return std::nullopt;
 }
@@ -201,6 +241,10 @@ struct FusedChainImpl {
   std::vector<array> leaves;
   std::vector<uint32_t> leaf_offsets;
   std::vector<uint32_t> leaf_modes;
+  // Parallel to leaves: element dtype code for the uint-typed slot-0/1
+  // buffers. kLeafStorage (0) is the common case; a nonzero code rides an
+  // AsType member's source buffer.
+  std::vector<uint32_t> leaf_dtypes;
   uint32_t count = 0;
   uint32_t last_dim = 0;
   Shape eval_shape;
@@ -230,6 +274,7 @@ FusedChain::FusedChain(bool gate_enabled, bool materialize_intermediates)
   impl_->leaves.reserve(kMaxChainLeaves);
   impl_->leaf_offsets.reserve(kMaxChainLeaves);
   impl_->leaf_modes.reserve(kMaxChainLeaves);
+  impl_->leaf_dtypes.reserve(kMaxChainLeaves);
 }
 FusedChain::~FusedChain() = default;
 FusedChain::FusedChain(FusedChain&& other)
@@ -281,6 +326,7 @@ void FusedChain::reset_for_eval() {
   impl_->leaves.clear();
   impl_->leaf_offsets.clear();
   impl_->leaf_modes.clear();
+  impl_->leaf_dtypes.clear();
   impl_->count = 0;
   impl_->last_dim = 0;
   impl_->eval_shape.clear();
@@ -402,6 +448,36 @@ bool FusedChain::try_add(
     } else if (mode.value() != kLeafScalar && !in.flags().contiguous) {
       return std::nullopt;
     }
+    // A leaf whose dtype differs from the chain's is an AsType member's
+    // source buffer. The uint-typed slot-0/1 decode covers only source
+    // dtypes whose standalone cast kernel rounds exactly like
+    // ROUND_INTERMEDIATE: widenings to float32 (bool/f16/bf16/i32/u32
+    // all land in f32 exactly as the Cast* kernels produce), f32->bf16
+    // (same round-to-nearest-even word math), and bool->bf16/f16 (the
+    // 0/1 values are exact in every storage dtype). Everything else -
+    // any narrowing into float16, the f16/bf16 cross-conversions, and
+    // integer targets of a float chain - keeps its own dispatch.
+    // Slot 2's buffer doubles as the first-intermediate writeback, so
+    // only storage-typed leaves may sit there.
+    uint32_t leaf_dtype = kLeafStorage;
+    if (in.dtype() != node.dtype()) {
+      if (op != ChainCopy) {
+        // A promoted operand arrives through its own AsType member;
+        // any other dtype mismatch means the decode would apply a cast
+        // the node never asked for.
+        return std::nullopt;
+      }
+      const auto code = leaf_dtype_code_for(in.dtype());
+      const bool dtype_ok = code.has_value() &&
+          (node.dtype() == float32 ||
+           (node.dtype() == bfloat16 &&
+            (*code == kLeafBool || *code == kLeafF32)) ||
+           (node.dtype() == float16 && *code == kLeafBool));
+      if (!dtype_ok || impl_->leaves.size() >= 2) {
+        return std::nullopt;
+      }
+      leaf_dtype = *code;
+    }
     const size_t item_offset = in.offset() / in.itemsize();
     if (item_offset > std::numeric_limits<uint32_t>::max() / 2) {
       return std::nullopt;
@@ -409,7 +485,8 @@ bool FusedChain::try_add(
     for (size_t i = 0; i < impl_->leaves.size(); ++i) {
       if (impl_->leaves[i].id() == in.id() &&
           impl_->leaf_offsets[i] == item_offset &&
-          impl_->leaf_modes[i] == mode.value()) {
+          impl_->leaf_modes[i] == mode.value() &&
+          impl_->leaf_dtypes[i] == leaf_dtype) {
         return kChainLeafBase + static_cast<uint32_t>(i);
       }
     }
@@ -443,6 +520,7 @@ bool FusedChain::try_add(
     impl_->leaves.push_back(in);
     impl_->leaf_offsets.push_back(static_cast<uint32_t>(item_offset));
     impl_->leaf_modes.push_back(mode.value());
+    impl_->leaf_dtypes.push_back(leaf_dtype);
     return kChainLeafBase + static_cast<uint32_t>(impl_->leaves.size() - 1);
   };
 
@@ -499,6 +577,7 @@ bool FusedChain::try_add(
         impl_->leaves.end());
     impl_->leaf_offsets.resize(leaf_base);
     impl_->leaf_modes.resize(leaf_base);
+    impl_->leaf_dtypes.resize(leaf_base);
     return false;
   }
 
@@ -710,6 +789,10 @@ void dispatch_chain(
   const bool write_intermediates =
       materialize_intermediates && chain.leaves.size() < kMaxChainLeaves;
   params.aux_offset = write_intermediates ? 1u : 0u;
+  // Slot-0/1 leaf element dtype codes (4 bits each) for cast-edge
+  // members; slot 2 stays storage-typed.
+  params.matrix_m = (chain.leaf_dtypes.size() > 0 ? chain.leaf_dtypes[0] : 0u) |
+      ((chain.leaf_dtypes.size() > 1 ? chain.leaf_dtypes[1] : 0u) << 4u);
 
   std::array<ComputeBinding, kMaxChainLeaves + 3> bindings{
       binding(out),

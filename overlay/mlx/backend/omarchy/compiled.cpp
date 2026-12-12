@@ -405,6 +405,21 @@ void eval_compiled_tape(
           unresolved_tape_input(primitive);
         }
       }
+      // A refused member may still head a fresh chain: an AsType
+      // cast-edge member can never extend the open chain (its leaf
+      // dtype differs by definition), but it opens a chain that folds
+      // the cast into the following elementwise run's dispatch. Retry
+      // once on the closed chain; a tape output stays a tail.
+      if (chain->try_add(
+              node,
+              node_inputs,
+              must_materialize.find(node.id()) !=
+                  must_materialize.end())) {
+        if (chain->tail_is_tape_output()) {
+          close_chain();
+        }
+        continue;
+      }
     } else {
       // Gate off: the pre-chain resolution, byte for byte - no chain
       // objects, no chain scans, no chain structures.

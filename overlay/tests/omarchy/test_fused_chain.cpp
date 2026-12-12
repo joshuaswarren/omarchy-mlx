@@ -8758,3 +8758,99 @@ TEST_CASE("eager elementwise chain degrades cleanly past the leaf cap") {
   CHECK_EQ(n, 2);
   expect_bit_exact(out_ref, out, stream);
 }
+
+TEST_CASE("eager cast-edge head folds bool->f32 into the chain") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array x = random::normal(Shape{256}, float32);
+  array w = random::normal(Shape{256}, float32);
+  x.eval();
+  w.eval();
+  sync_stream(stream);
+  // Reference under the per-node path.
+  array mask_ref = astype(greater(x, array(0.0f), stream), float32, stream);
+  array out_ref = multiply(mask_ref, w, stream);
+  out_ref.eval();
+  sync_stream(stream);
+  // astype(bool->f32) heads the chain and multiply extends it: the cast
+  // dispatches zero kernels of its own, so the pair costs one chain
+  // dispatch plus the comparison.
+  array out = multiply(
+      astype(greater(x, array(0.0f), stream), float32, stream),
+      w,
+      stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(n, 2);  // Greater + one FusedChain (AsType + Multiply fused)
+  expect_bit_exact(out_ref, out, stream);
+}
+
+TEST_CASE("eager cast-edge head folds bf16->f32 into the chain") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array x = random::normal(Shape{8, 32}, bfloat16);
+  array w = random::normal(Shape{8, 32}, float32);
+  x.eval();
+  w.eval();
+  sync_stream(stream);
+  array cast_ref = astype(x, float32, stream);
+  array out_ref = minimum(multiply(cast_ref, w, stream), array(1.0f), stream);
+  out_ref.eval();
+  sync_stream(stream);
+  // Three chain members [AsType, Multiply, Minimum] share one dispatch;
+  // the f32 leaf decode of the bf16 source matches the CastBF16F32
+  // kernel's widening exactly.
+  array out = minimum(
+      multiply(astype(x, float32, stream), w, stream),
+      array(1.0f),
+      stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK_EQ(n, 1);
+  expect_bit_exact(out_ref, out, stream);
+}
+
+TEST_CASE("eager cast-edge f32->f16 narrowing keeps its own dispatch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  array x = random::normal(Shape{128}, float32);
+  array w = random::normal(Shape{128}, float16);
+  x.eval();
+  w.eval();
+  sync_stream(stream);
+  // float16_t rounding differs from the chain's integer RNE on M1, so
+  // the f32->f16 edge is deliberately refused and stays a CastF32F16
+  // dispatch; the result is still correct by the standalone kernel.
+  array out = add(
+      astype(x, float16, stream),
+      multiply(w, array(2.0f, float16), stream),
+      stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  out.eval();
+  sync_stream(stream);
+  uint64_t n = counters().vk_compute_dispatches.load() - before;
+  CHECK(n >= 2);  // cast + fused (or per-node) elementwise run
+  array ref = add(
+      astype(x, float16, stream),
+      multiply(w, array(2.0f, float16), stream),
+      stream);
+  ref.eval();
+  sync_stream(stream);
+  expect_bit_exact(ref, out, stream);
+}

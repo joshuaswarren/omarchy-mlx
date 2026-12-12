@@ -54,11 +54,15 @@ layout(local_size_x = LOCAL_SIZE_X) in;
 // executes the identical words.
 shared uint program_words[8];
 
+// Leaf slots 0-1 are uint-typed so a cast-edge leaf (an AsType chain head
+// whose operand keeps its source dtype) decodes through leaf_dtype; slot 2
+// stays STORAGE_TYPE so the intermediate writeback never races on packed
+// sub-word stores.
 layout(set = 0, binding = 0, std430) readonly buffer LeafA {
-  STORAGE_TYPE values[];
+  uint values[];
 } leaf_a;
 layout(set = 0, binding = 1, std430) readonly buffer LeafB {
-  STORAGE_TYPE values[];
+  uint values[];
 } leaf_b;
 layout(set = 0, binding = 2, std430) buffer LeafCOrFirstIntermediate {
   STORAGE_TYPE values[];
@@ -86,9 +90,61 @@ layout(push_constant) uniform Params {
   // 3 = scalar (index 0).
   uint leaf_mode[3];
   uint materialize_intermediates;
+  // Per slot-0/1 leaf element dtype, 4 bits each: 0 = STORAGE_TYPE,
+  // 1 = bool, 2 = float16, 3 = bfloat16, 4 = float32, 5 = int32, 6 = uint32.
+  // A nonzero code marks an AsType chain head whose leaf keeps the source
+  // dtype; the store still runs through ROUND_INTERMEDIATE, so the cast is
+  // applied at load time and the member costs no dispatch of its own.
+  // Slot 2 is always STORAGE_TYPE (see LeafCOrFirstIntermediate above).
+  uint leaf_dtype;
 } params;
 
-STORAGE_TYPE load_leaf(uint slot, uint index) {
+uint leaf_word(uint slot, uint byte_index) {
+  if (slot == 0u) {
+    return leaf_a.values[byte_index >> 2u];
+  }
+  return leaf_b.values[byte_index >> 2u];
+}
+
+uint leaf_subword(uint slot, uint byte_index, uint nbytes) {
+  uint word = leaf_word(slot, byte_index & ~3u);
+  return (word >> ((byte_index & 3u) * 8u)) & ((1u << (nbytes * 8u)) - 1u);
+}
+
+// Element-addressed load over the uint-typed slot-0/1 leaf buffers. The
+// code 0 path must produce exactly the bytes the STORAGE_TYPE-typed read
+// produced: float32 widens two u16 words, the 16-bit storages unpack one.
+float load_typed_leaf(uint slot, uint index) {
+  uint code = (params.leaf_dtype >> (slot * 4u)) & 0xfu;
+  uint base = params.leaf_offset[slot] + index;
+  if (code == 0u) {
+#ifdef USE_FP16
+    return float(unpackHalf2x16(leaf_subword(slot, base * 2u, 2u)).x);
+#elif defined(USE_BF16)
+    return uintBitsToFloat(leaf_subword(slot, base * 2u, 2u) << 16u);
+#else
+    return uintBitsToFloat(leaf_word(slot, base * 4u));
+#endif
+  }
+  if (code == 1u) {
+    return float((leaf_subword(slot, base, 1u) != 0u) ? 1u : 0u);
+  }
+  if (code == 2u) {
+    return float(unpackHalf2x16(leaf_subword(slot, base * 2u, 2u)).x);
+  }
+  if (code == 3u) {
+    return uintBitsToFloat(leaf_subword(slot, base * 2u, 2u) << 16u);
+  }
+  if (code == 5u) {
+    return float(int(leaf_word(slot, base * 4u)));
+  }
+  if (code == 6u) {
+    return float(leaf_word(slot, base * 4u));
+  }
+  return uintBitsToFloat(leaf_word(slot, base * 4u));
+}
+
+float load_leaf(uint slot, uint index) {
   uint offset = params.leaf_offset[slot];
   uint address;
   if (params.leaf_mode[slot] == 1u) {
@@ -100,20 +156,17 @@ STORAGE_TYPE load_leaf(uint slot, uint index) {
   } else {
     address = index;
   }
-  if (slot == 0u) {
-    return leaf_a.values[offset + address];
+  if (slot < 2u) {
+    return load_typed_leaf(slot, address);
   }
-  if (slot == 1u) {
-    return leaf_b.values[offset + address];
-  }
-  return leaf_c.values[offset + address];
+  return LOAD_VALUE(leaf_c.values[offset + address]);
 }
 
 float eval_operand(uint operand, uint index, float regs[8]) {
   if (operand <= 7u) {
     return regs[operand];
   }
-  return LOAD_VALUE(load_leaf(operand - 0x10u, index));
+  return load_leaf(operand - 0x10u, index);
 }
 
 void main() {
@@ -186,6 +239,10 @@ void main() {
           break;
         case 12u: // Tanh
           value = tanh(lhs);
+          break;
+        case 13u: // Cast: the leaf-load already applied the source
+          // dtype decode; rounding to the storage dtype is the cast.
+          value = lhs;
           break;
         default:
           return;
