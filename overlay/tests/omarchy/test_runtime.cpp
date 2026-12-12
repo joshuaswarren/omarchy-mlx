@@ -876,6 +876,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M1 (G13G)") == 35000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G B1)") == 20000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G)") == 20000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M1 (G13G B1)") == 60000);  // row carries moe_q4_decode_budget=60000, synthetic gather_qmm calibration (receipts/2026-12-12-w94-g13g-moe-q4-decode-budget.md)
   // Boards without a separate prefill cap reuse their decode budget.
   // receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md: the G13C prefill
   // knee sits at 15000 (Qwen3-4B-4bit prefill512 +3.7% / prefill2048 +1.9%
@@ -1141,6 +1142,8 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 35000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, false) == 35000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true) == 5000);
 
   // G16C widens nvfp4 MoE-gather decode batches to 80000 and affine-Q4
