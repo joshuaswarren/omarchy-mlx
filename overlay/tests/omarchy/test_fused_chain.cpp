@@ -841,14 +841,23 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   sync_stream(stream);
   CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
 
+  setenv("MLX_OMARCHY_FUSED_CHAIN_LANES", "128", 1);
+  array candidate128 = astype((a + b) / a, bfloat16, stream);
+  candidate128.eval();
+  sync_stream(stream);
+  unsetenv("MLX_OMARCHY_FUSED_CHAIN_LANES");
+
   array baseline32 = astype(baseline, float32, stream);
   array candidate32 = astype(candidate, float32, stream);
+  array candidate128_32 = astype(candidate128, float32, stream);
   baseline32.eval();
   candidate32.eval();
+  candidate128_32.eval();
   sync_stream(stream);
   for (size_t i = 0; i < baseline32.size(); ++i) {
     INFO("narrow-tail mismatch at ", i);
     CHECK_EQ(baseline32.data<float>()[i], candidate32.data<float>()[i]);
+    CHECK_EQ(baseline32.data<float>()[i], candidate128_32.data<float>()[i]);
   }
 }
 TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {

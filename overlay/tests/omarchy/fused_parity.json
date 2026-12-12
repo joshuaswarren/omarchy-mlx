@@ -15,6 +15,21 @@
     "FastTrioSwigluF16"
    ]
   },
+  "chain-narrow-tail": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact",
+   "kernels": [
+    "FusedChainF32ToBF16",
+    "FusedChainF32ToBF16L128"
+   ]
+  },
+  "chain-dead-widen-leaf": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "widening AsType leaf folds as dead cast (bit-exact)",
+   "kernels": [
+    "FusedChainF32"
+   ]
+  },
   "chain-special-values": {
    "binary": "omarchy_fused_chain_tests",
    "case": "special values carry through the chain bit-exactly",
