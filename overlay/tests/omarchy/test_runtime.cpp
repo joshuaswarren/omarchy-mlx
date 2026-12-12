@@ -882,6 +882,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 (G14G B0)") == 30000);  // row carries prefill_budget=30000 (receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 (G16G B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 (G16G B1)") == 40000);  // row carries moe_q4_decode_budget=40000 (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
