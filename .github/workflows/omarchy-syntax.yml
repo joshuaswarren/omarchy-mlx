@@ -154,7 +154,7 @@ jobs:
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
-            omarchy_sdpa_causal_ragged_tests
+            omarchy_sdpa_causal_ragged_tests \
             omarchy_conv_gemm_decomp_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
         # The static check validates G14C-only records. This step runs every
