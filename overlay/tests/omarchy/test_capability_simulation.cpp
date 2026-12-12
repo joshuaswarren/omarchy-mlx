@@ -3170,6 +3170,12 @@ TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
   CHECK(gdn_decode_coalesced_default(b60, 8, 4, true));
   CHECK(!gdn_decode_coalesced_default(b60, 8, 4, false));
   CHECK(!gdn_decode_coalesced_default(b60, 8, 8));
+
+  // The fused conv+delta+norm Sg32 route and its fast variant stack on
+  // the same f32-A_log admission (BMG rows in gdn_conv_coalesced_f32a_
+  // default and gdn_conv_sg32_fast_default; +6.7% measured ABBA).
+  CHECK(gdn_conv_coalesced_f32a_default(b60));
+  CHECK(gdn_conv_sg32_fast_default(b60));
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
