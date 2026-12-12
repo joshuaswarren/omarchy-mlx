@@ -100,18 +100,18 @@ TEST_CASE("tiled gdn decode covers every state row") {
   std::vector<float> st(kHv * kD * kD), out(kHv * kD);
   for (int h = 0; h < kHk; ++h) {
     for (int i = 0; i < kD; ++i) {
-      qh[h * kD + i] = q.item<float32>(0, 0, h, i);
-      kh[h * kD + i] = k.item<float32>(0, 0, h, i);
+      qh[h * kD + i] = q[0][0][h][i].item<float>();
+      kh[h * kD + i] = k[0][0][h][i].item<float>();
     }
   }
   for (int h = 0; h < kHv; ++h) {
-    gh[h] = gates.item<float32>(0, 0, h);
-    bh[h] = beta.item<float32>(0, 0, h);
+    gh[h] = gates[0][0][h].item<float>();
+    bh[h] = beta[0][0][h].item<float>();
     for (int i = 0; i < kD; ++i) {
-      vh[h * kD + i] = v.item<float32>(0, 0, h, i);
+      vh[h * kD + i] = v[0][0][h][i].item<float>();
       for (int r = 0; r < kD; ++r) {
         st[(static_cast<size_t>(h) * kD + i) * kD + r] =
-            state_in.item<float32>(0, h, i, r);
+            state_in[0][h][i][r].item<float>();
       }
     }
   }
@@ -121,7 +121,7 @@ TEST_CASE("tiled gdn decode covers every state row") {
   float max_dy = 0.0f;
   for (int h = 0; h < kHv; ++h) {
     for (int r = 0; r < kD; ++r) {
-      const float got = y_k.item<float32>(0, 0, h, r);
+      const float got = y_k[0][0][h][r].item<float>();
       const float want = out[h * kD + r];
       max_dy = std::max(max_dy, std::abs(got - want));
     }
@@ -135,7 +135,7 @@ TEST_CASE("tiled gdn decode covers every state row") {
   for (int h = 0; h < kHv; ++h) {
     for (int i = 0; i < kD; ++i) {
       for (int r = 0; r < kD; ++r) {
-        const float got = s_k.item<float32>(0, h, i, r);
+        const float got = s_k[0][h][i][r].item<float>();
         const float want = st[(static_cast<size_t>(h) * kD + i) * kD + r];
         const float diff = std::abs(got - want);
         if (r < kD / 2) {
