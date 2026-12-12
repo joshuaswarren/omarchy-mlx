@@ -361,6 +361,8 @@
 #include "scan_rows_f32.h"
 #include "scan_rows_i32.h"
 #include "scan_rows_u32.h"
+#include "scan_rows_i64.h"
+#include "scan_rows_u64.h"
 #include "scan_rows_bool_sum.h"
 #include "scan_rows_minmax_f32.h"
 #include "scan_rows_minmax_f16.h"
@@ -2491,6 +2493,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_rows_i32, scan_rows_i32_size};
     case ComputeKernel::ScanRowsU32:
       return {scan_rows_u32, scan_rows_u32_size};
+    case ComputeKernel::ScanRowsI64:
+      return {scan_rows_i64, scan_rows_i64_size};
+    case ComputeKernel::ScanRowsU64:
+      return {scan_rows_u64, scan_rows_u64_size};
     case ComputeKernel::ScanRowsBoolSum:
       return {scan_rows_bool_sum, scan_rows_bool_sum_size};
     case ComputeKernel::ScanRowsMinMaxF32:
