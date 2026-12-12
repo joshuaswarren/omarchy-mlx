@@ -899,6 +899,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // real board, so the smallest submissions stay (the G17C values do not
   // transfer — receipts/2026-12-11-w80-g17s-batch-work-5000.md).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Pro (G17S B1)") == 5000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Pro (G17S B1)") == 30000);  // row carries moe_q4_decode_budget=30000 (receipts/2026-12-12-w7x-g17s-moe-q4-decode-budget.md)
 
   // The M2 base row does not shadow the M2 Max row, nor the reverse.
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C B1)") == 200000);
