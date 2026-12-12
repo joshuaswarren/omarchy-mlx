@@ -769,15 +769,22 @@ void copy_gpu_inplace(
     const bool copy_vkcmd =
         !omarchy::env_set("MLX_OMARCHY_COPY_VKCMD") ||
         omarchy::env_flag("MLX_OMARCHY_COPY_VKCMD");
+    // vkCmdCopyBuffer needs srcOffset, dstOffset and size each a multiple
+    // of 4 (VUID-vkCmdCopyBuffer-*-01570..01572). An f16/bf16 slice at an
+    // odd element offset, or an odd element count, is unexpressible here.
+    const VkDeviceSize vkcmd_bytes =
+        static_cast<VkDeviceSize>(total) * in.itemsize();
     if (copy_vkcmd && in.dtype() == out.dtype() && rank == 1 &&
         collapsed_strides[0][0] == 1 && collapsed_strides[1][0] == 1 &&
-        total > 0 && buffer_handle(in) != buffer_handle(out)) {
+        total > 0 && buffer_handle(in) != buffer_handle(out) &&
+        vkcmd_bytes % 4 == 0 && byte_offset(in, i_offset) % 4 == 0 &&
+        byte_offset(out, o_offset) % 4 == 0) {
       encoder.add_temporary(in);
       encoder.add_temporary(out);
       encoder.copy_buffer(
           buffer_handle(in),
           buffer_handle(out),
-          static_cast<VkDeviceSize>(total) * in.itemsize(),
+          vkcmd_bytes,
           byte_offset(in, i_offset),
           byte_offset(out, o_offset));
       return;

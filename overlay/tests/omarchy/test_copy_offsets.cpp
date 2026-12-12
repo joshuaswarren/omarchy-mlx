@@ -1756,3 +1756,63 @@ TEST_CASE("replay output-offset patch honors the eager destination span") {
   // A negative re-derived offset stays refused with a zero span.
   CHECK_FALSE(replay_with(-1, 0, 0));
 }
+
+TEST_CASE(
+    "the vkCmdCopyBuffer route declines copies Vulkan cannot express") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  Stream s = gpu_stream();
+
+  // 2-byte elements, so an odd element offset or count is a byte offset or
+  // size of 2 mod 4, which vkCmdCopyBuffer's offsets and size may not be
+  // (VUID-vkCmdCopyBuffer-srcOffset-01570 / dstOffset-01571 / size-01572).
+  std::vector<uint16_t> bits{
+      0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800};
+  array raw(bits.begin(), Shape{8}, uint16);
+  array src = view(raw, float16, s);
+
+  auto copies = [] { return omarchy::trace::counters().vk_buffer_copies.load(); };
+
+  struct Case {
+    const char* name;
+    int64_t start;
+    int64_t stop;
+    uint64_t expect_copies;
+  };
+  // The first case is the aligned control: byte offset 4, size 8 bytes.
+  for (const Case& c : {
+           Case{"aligned offset and size", 2, 6, 1},
+           Case{"odd element offset", 1, 5, 0},
+           Case{"odd element count", 0, 3, 0}}) {
+    auto len = static_cast<size_t>(c.stop - c.start);
+    std::vector<uint16_t> dst_bits(len, 0x7c00u);
+    array dst_raw(dst_bits.begin(), Shape{static_cast<int>(len)}, uint16);
+    array dst = view(dst_raw, float16, s);
+    array v = slice(src, {c.start}, {c.stop}, {1}, s);
+
+    uint64_t before = copies();
+    copy_gpu_inplace(
+        v,
+        dst,
+        dst.shape(),
+        v.strides(),
+        dst.strides(),
+        /*i_offset=*/0,
+        /*o_offset=*/0,
+        CopyType::General,
+        s);
+    omarchy::get_command_encoder(s).synchronize();
+    uint64_t took_vkcmd = copies() - before;
+
+    INFO(c.name);
+    CHECK_EQ(took_vkcmd, c.expect_copies);
+    // Either route lands the same bits; the shader path is the correct one
+    // for the misaligned cases, not a silent no-op.
+    const auto* actual = dst_raw.data<uint16_t>();
+    for (size_t i = 0; i < len; ++i) {
+      CHECK_EQ(actual[i], bits[static_cast<size_t>(c.start) + i]);
+    }
+  }
+}
