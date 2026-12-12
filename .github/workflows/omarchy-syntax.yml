@@ -189,6 +189,8 @@ jobs:
         # Covers the coopmat PV out-layout contract (#2268): packed GQA
         # decode destinations and strided multi-chunk fallbacks vs the fp64
         # host composition, on lavapipe.
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
