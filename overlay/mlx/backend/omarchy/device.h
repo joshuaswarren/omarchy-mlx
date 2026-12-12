@@ -904,6 +904,10 @@ inline int gdn_recur32_default_mode(
   // different series and has not been re-run on this wheel; mode 1 keeps
   // its opt-in. Masked prefill stays 0 (unmeasured).
   // receipts/2026-12-11-wFY-g15g-gdn-recur32.md
+  // Same H392 model-dependent caveat as G13G/G17P: recur32 flipped
+  // Qwen3.5-9B tokens there; Qwen3.5 is untested on G15G, so the
+  // admission covers Qwen3.8-2B-4bit only until a second-model digest
+  // lands.
   if (!has_mask && device_name.find("G15G") != std::string::npos) {
     return 2;
   }

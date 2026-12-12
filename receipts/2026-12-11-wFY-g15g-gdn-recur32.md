@@ -188,3 +188,7 @@ Consequences, stated plainly:
   the main wheel (`4efca91c` -> `b466b749`) — different prompt series
   and different wheels; the records disagree with each other rather than
   with themselves, and both are kept as written.
+- Untested model: everything above is SiddhJagani/Qwen3.8-2B-mlx-4Bit.
+  Qwen3.5-9B (the H392 path) flipped tokens under recur32 on G13G and
+  G17P; it is untested on G15G, so the admission and the scoping above
+  cover Qwen3.8-2B-4bit only until a second-model digest lands.
