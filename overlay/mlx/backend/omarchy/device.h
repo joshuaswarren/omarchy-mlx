@@ -890,6 +890,16 @@ inline int gdn_recur32_default_mode(
   if (!has_mask && device_name.find("G16C") != std::string::npos) {
     return 2;
   }
+  // G15G (Apple M3, 10-core): maskless prefill takes mode 2 —
+  // Qwen3.8-2B-4bit pf512 257.0 vs 247.1 tok/s (+3.99%) and pf2048
+  // 268.9 vs 258.8 (+3.90%), 8/8 interleaved legs each, identical greedy
+  // ids at both lengths. Mode 1 is as fast but moves the pf512 digest
+  // (4efca91c -> b466b749), so it stays opt-in; masked prefill stays 0
+  // (unmeasured).
+  // receipts/2026-12-11-wFY-g15g-gdn-recur32.md
+  if (!has_mask && device_name.find("G15G") != std::string::npos) {
+    return 2;
+  }
   // RADV NAVI33 (RX 7600, eGPU on M6): maskless prefill takes mode 2 —
   // Qwen3.8-2B-4bit pf512 725.5 vs 680.5 tok/s (+6.6%, 4-pair
   // interleaved ABBA, identical greedy ids), pf2048 +8.4% ids
