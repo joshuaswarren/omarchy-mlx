@@ -222,6 +222,32 @@ same `gdn_recur32_default_mode` result the shipped admission widens — plus
 the route-specific perf and parity signature above. (w80's G17S admissions
 shipped on the same env-forces-the-path argument.)
 
+## Changed-wheel check (post-review, job j1212-153716-bad4)
+
+Release wheel built at this head on m1-pro
+(`0.32.4.dev202612120540+ffbc8fa33`, the admission compiled in, no env in
+the build), installed into the bench venv, Qwen3.8-2B-4bit pf512, 4-pair
+ABBA, A = `MLX_OMARCHY_GDN_RECUR32` unset (the shipped default), B = forced
+`MLX_OMARCHY_GDN_RECUR32=0`:
+
+| leg | arm | dec | pf512 |
+|---|---|---|---|
+| pair1-A-0 | default-unset | 74.8392 | 559.6406 |
+| pair1-B-1 | forced-off | 74.8672 | 547.4258 |
+| pair2-B-2 | forced-off | 74.6774 | 547.5138 |
+| pair2-A-3 | default-unset | 74.7413 | 559.8818 |
+| pair3-A-4 | default-unset | 74.6139 | 559.5902 |
+| pair3-B-5 | forced-off | 74.9871 | 548.1962 |
+| pair4-B-6 | forced-off | 74.8152 | 547.8540 |
+| pair4-A-7 | default-unset | 74.6776 | 562.1427 |
+
+Unset med 559.76 vs forced-off med 547.68 (+2.21%): the shipped default on
+the changed wheel takes the mode-1 route (the 559-class pf512 the forced-env
+arms measured pre-admission) and `=0` reverts to the mode-0 route
+(548-class). Every default leg above every forced-off leg; ids
+`05eeda285771596e` identical on all 8 legs; decode flat. This closes the
+"tested forced mode 1 on a pre-admission wheel only" gap.
+
 ## Disposition
 
 - Admit G13S to the maskless recur32 mode-1 clause (this change).
