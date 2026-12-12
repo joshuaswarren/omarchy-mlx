@@ -77,3 +77,35 @@ R2S8 are documented bit-identical, and measured identical here).
   verified on main before admission, as suspected.
 
 Author-Model: devin/swe-2
+
+## Round-2 screen — next walls, all falsified (same wheel/harness)
+
+Main follow-up (09:04Z): attack the next >10% structural wall —
+`ResNormVec4` (26.6%) or `MultiSubgroupUpfront` (21.5%). Every
+env-armable alternate screened, plus the GDN tail:
+
+| arm | mean dec Δ | verdict |
+|-----|-----------:|---------|
+| `RESNORM_R2S32=1` | −0.99% | regression |
+| `RESNORM_SPEC=1` | −2.26% | regression |
+| `RESNORM_VEC=1` | +0.06% | flat |
+| `MULTI_R2S32=1` | +1.03% | sub-threshold |
+| `MULTI_3W_R2S19=1` | +1.31% | sub-threshold |
+| `MULTI_4M_R2S15=1` | +0.44% | flat |
+| `MULTI_3M_R2S31=1` | −1.74% | regression |
+| `GDN_DVSPLIT=0` (2p screen) | +2.8/+3.3% | looked real → |
+| `GDN_DVSPLIT=0` (4p verify) | **+0.16%, 2/4** | falsified |
+| `SWIGLU_R1=0 + MULTI_R2S16=1` vs `SWIGLU_R1=0` alone | −1.3% | multi doesn't stack |
+
+All 80 legs ids-identical `c35664d232e2b68b`. Stack check
+(`SWIGLU_R1=0` + `DVSPLIT=0` vs clean base) re-confirmed the swiglu
+win inside the same session (+7.1%/+11.6% pairs, base legs depressed
+by ambient contention — consistent with +2.89% + load noise, not a
+second-order effect).
+
+**Conclusion:** G13G's remaining top-3 QMM variants are already the
+measured winners; every reachable alternate loses or is flat. The
+mis-admitted `swiglu_r1` row was the only >2% lever left, and this PR
+lands it. Next real structural work would be kernel-level (e.g.
+ResNormVec4's 2× dispatch rate vs the other triad members), not
+routing.
