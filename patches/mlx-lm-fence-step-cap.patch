@@ -18,7 +18,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -68,11 +68,41 @@
+@@ -68,11 +68,43 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
