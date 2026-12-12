@@ -40,3 +40,37 @@ fixes for the 204 missed windows), i.e. new shader work, not
 calibration.
 
 Author-Model: devin/swe-2
+
+## Round 2b — Main's two named cells, taken to mechanism level
+
+- **resnorm-in-GEMV epilogue widening**: nothing left to widen — the
+  dispatch census shows zero standalone ResNorm dispatches; every resnorm
+  already rides `QmmVecQ4ResNormVec4` (1584 dispatches, 98% barrier'd by
+  genuine layer RAW hazards, not prunable under wave sched).
+- **204 `SliceUpdatePairU128`**: root-caused — they are NOT contract
+  misses. The 2B has 6 `full_attention` + 18 `linear_attention` layers;
+  204 ≈ 6/token = one merged K+V slice-update per attention layer. At
+  B=1 with fused QKV, `plan_values_window` cannot bind: the V update is
+  a slice of the shared QKV GEMV output, not a dense-GEMV group member,
+  so `pair.direct` never sets. The B>1 keys-only fallback is gated on
+  `update->shape(0) > 1` and — even if widened — saves nothing at B=1,
+  because K and V share one dispatch; the V member still needs it.
+  Closing this cell needs QKV-GEMV output-scatter (write the V column
+  range into strided cache rows) — new kernel capability, not a gate.
+- **SwiGLU fold via balanced-QKV** (`MLX_OMARCHY_GEMV_BALANCED_QKV=1`,
+  4 pairs pf128/gen64): −1.0% AND divergent (`sha 1b71bcd9` vs
+  `bc2c3a84`) — the fold route is not bit-exact on this path; dead.
+- **Rope+norm pairing** (`MLX_OMARCHY_ROPE_NORM_PAIR=1`, 4 pairs):
+  −0.1% flat, sha identical — the 12→6 dispatch/token cut doesn't pay on
+  M4's fast submit path (the +1% RTX win rode Thunderbolt host-emit).
+  Matches the G14C NORM_PAIR128 neutral finding.
+
+## Verdict (updated)
+
+G16G on this model at B=1 has no remaining dispatch-reduction cell that
+is both bit-exact and positive. GPU busy 36.79% of profile span is
+dominated by prefill/generation boundaries; within-decode the GPU gaps
+are ~292ns p50 — the board emits dispatches at the rate the GPU drains
+them. The only >10%-class item left is new-kernel work (QKV
+output-scatter for V-direct windows; a wider vocab-head split), each
+with a measured ceiling under ~4% wall.
