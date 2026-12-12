@@ -839,24 +839,40 @@ TEST_CASE("f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact") {
   // unconditional scan: without it the eager fusion state never plans
   // and the fold cannot engage on any device.
   setenv("MLX_OMARCHY_NO_FUSION_GATE", "1", 1);
-  setenv("MLX_OMARCHY_CHAIN_TRACE", "1", 1);
+  // Engagement is asserted per admission class through
+  // last_dispatched_kernel (stored unconditionally at dispatch). Tail
+  // admitted: the tape's last dispatch is a FusedChainF32ToBF16 variant
+  // and the whole tape folds to one dispatch. Tail refused: the
+  // interior chain folds and the AsType evaluates as a standalone cast
+  // - two dispatches with a non-chain kernel last. Both classes are
+  // correct (member refusal closes the chain cleanly); a count that
+  // matches neither - e.g. 3, the fold never engaged - fails.
+  auto check_fold_class = [](uint64_t before) {
+    const uint64_t delta =
+        counters().vk_compute_dispatches.load() - before;
+    const int64_t last = counters().last_dispatched_kernel.load();
+    const bool tail_folded =
+        last == static_cast<int64_t>(
+                    omarchy::ComputeKernel::FusedChainF32ToBF16) ||
+        last == static_cast<int64_t>(
+                    omarchy::ComputeKernel::FusedChainF32ToBF16L128);
+    INFO("last_dispatched_kernel=", last, " delta=", delta);
+    CHECK_EQ(delta, static_cast<uint64_t>(tail_folded ? 1 : 2));
+  };
   uint64_t before = counters().vk_compute_dispatches.load();
   array candidate = astype((a + b) / a, bfloat16, stream);
   candidate.eval();
   sync_stream(stream);
-  // Full fold = one dispatch; a device that refuses the tail's
-  // admission degrades to the interior chain plus the standalone cast
-  // (two dispatches, still bit-exact - member refusal closes the chain
-  // cleanly by design).
-  CHECK(counters().vk_compute_dispatches.load() - before <= 2);
+  check_fold_class(before);
 
   setenv("MLX_OMARCHY_FUSED_CHAIN_LANES", "128", 1);
+  uint64_t before128 = counters().vk_compute_dispatches.load();
   array candidate128 = astype((a + b) / a, bfloat16, stream);
   candidate128.eval();
   sync_stream(stream);
+  check_fold_class(before128);
   unsetenv("MLX_OMARCHY_FUSED_CHAIN_LANES");
   unsetenv("MLX_OMARCHY_NO_FUSION_GATE");
-  unsetenv("MLX_OMARCHY_CHAIN_TRACE");
 
   // Forced mixed-chain dispatch: r0 = leaf0 + leaf1, r1 = r0 / leaf0,
   // out = copy(r1) -> bf16. The f32 leaves are decoded through the
@@ -941,9 +957,11 @@ TEST_CASE("widening AsType leaf folds as dead cast (bit-exact)") {
   Stream stream = gpu_stream();
   set_compile_mode(CompileMode::disabled);
   // The slot-0/1 uint-word leaf decode reads up to 3 bytes past the
-  // last bf16 element, so an exact-size w buffer refuses the fold on
-  // devices that report the true allocation size. Back w with a larger
-  // buffer so the padded read stays in bounds everywhere.
+  // last bf16 element; encode_leaf enforces this as read_end = byte_end
+  // + 3 against the VkBuffer's true size (robustBufferAccess is off),
+  // so an exact-size w buffer refuses the fold on devices that report
+  // real allocation sizes. Back w with a larger buffer so the padded
+  // read stays in bounds everywhere.
   array wbuf = astype(random::normal(Shape{2080}), bfloat16, stream);
   array a = random::normal(Shape{32, 64}, float32, std::nullopt, stream);
   wbuf.eval();
