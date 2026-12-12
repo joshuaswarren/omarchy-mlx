@@ -111,6 +111,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-conv-sdpa.patch
   mlx-lm-inkling2-global-relmask-norm.patch
   mlx-lm-deferred-yield-timing.patch
+  mlx-lm-q8-sdpa-decode.patch
 )
 series_already_applied() {
   local name="$1"
@@ -663,6 +664,15 @@ if [[ "$SERIES" == "patches" ]]; then
 else
   echo "deferred-yield-timing: 0.31.3 series only; skipped on $SERIES"
 fi
+# Generic quantized-cache decode attention: base.py's
+# scaled_dot_product_attention sent every QuantizedKVCache step through two
+# quantized_matmul calls plus a softmax; decode-shaped steps (L == 1,
+# batch 1, bits 8, group_size 64, head_dim 128, bf16) now go to the fused
+# mx.fast.quantized_sdpa_decode online-softmax kernel over the packed K/V.
+# Every gate the C++ routed path checks is mirrored in Python so refused
+# shapes keep the upstream quantized_matmul route. Opt out:
+# MLX_OMARCHY_Q8_SDPA=0.
+apply mlx-lm-q8-sdpa-decode.patch
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
