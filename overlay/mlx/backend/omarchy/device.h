@@ -2381,11 +2381,15 @@ inline bool inkling_rel_attention_coopmat8_default_part(
 }
 // Native-32 16x16x16 bf16 cooperative-matrix chunked GDN prefill (C=16,
 // gated_delta_prefill_coopmat16_nax.comp, Dk=Dv=128): default on only on
-// Apple G17C (M5 Max NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070,
+// Apple G17C (M5 Max NAX fGeMM16x16x16), RADV GFX1201 (RX 9070,
 // Mesa 26.3.1): Qwen3.8-9B-4bit pp~2400 4-pair ABBA +10.0% prefill
 // (1657.3 vs 1506.9 ppts), identical greedy ids in all 16 legs; the
 // 32-lane-subgroup WG runs under the requiredSubgroupSize=32 pin
-// (receipts/2026-12-11-w8y-radv-gdn-prefill-nax.md).
+// (receipts/2026-12-11-w8y-radv-gdn-prefill-nax.md), and RTX 5060 Ti
+// (NVIDIA driver 620.73.04, Blackwell native-32 + f16 16x16x16 coopmat):
+// Qwen3.8-9B-4bit pp=1024/1537 4-pair ABBA, combined NAX admission
+// +31.7%/+38% e2e prefill, identical greedy ids in all legs
+// (receipts/2026-12-11-rtx-5060ti-nax-prefill.md).
 // MLX_OMARCHY_GDN_PREFILL_NAX_BF16=1/0 overrides for tests and bisection. Pure.
 inline bool gdn_prefill_coopmat16_nax_default_part(
     const std::string& device_name) {
@@ -2393,7 +2397,8 @@ inline bool gdn_prefill_coopmat16_nax_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+         device_name.find("RADV GFX1201") != std::string::npos ||
+         device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 // Dense 16x16x16 float16 cooperative-matrix GEMM (matmul_coopmat16_nax_f16.comp):
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
@@ -2406,10 +2411,14 @@ inline bool matmul_f16_nax_default_part(const std::string& device_name) {
 }
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense affine prefill
 // (qmm_prefill_coopmat16_nax_bf16.comp): default on only on Apple G17C
-// (M5 Max, native-32 + fGeMM16x16x16) and RADV GFX1201 (RX 9070,
+// (M5 Max, native-32 + fGeMM16x16x16), RADV GFX1201 (RX 9070,
 // Mesa 26.3.1): Qwen3.8-9B-4bit pp~2400 4-pair ABBA +29.7% prefill
 // (1946.4 vs 1500.3 ppts vs the CMAT16 arm), identical greedy ids in all
-// 16 legs (receipts/2026-12-11-w8y-radv-qmm-prefill-nax.md).
+// 16 legs (receipts/2026-12-11-w8y-radv-qmm-prefill-nax.md), and
+// RTX 5060 Ti (NVIDIA driver 620.73.04, Blackwell native-32 + f16
+// 16x16x16 coopmat): Qwen3.8-9B-4bit pp=1024/1537 4-pair ABBA
+// +31.7%/+43% e2e prefill vs the CMAT16 arm, identical greedy ids in all
+// legs (receipts/2026-12-11-rtx-5060ti-nax-prefill.md).
 // MLX_OMARCHY_QMM_NAX_BF16=1/0 overrides for tests and A/B bisection. Pure.
 inline bool qmm_prefill_nax_bf16_default_part(
     const std::string& device_name) {
@@ -2417,7 +2426,8 @@ inline bool qmm_prefill_nax_bf16_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+         device_name.find("RADV GFX1201") != std::string::npos ||
+         device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 // 16x16x16 dense direct matmul (matmul_coopmat_direct.comp -DCMAT16) in
 // place of both fp32 8x8x8 routes (MatmulBF16Coopmat and the 8x8x8 direct
