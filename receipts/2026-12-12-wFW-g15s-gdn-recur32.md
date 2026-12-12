@@ -3,7 +3,7 @@
 2026-12-12, wFW (google-ai-ultra/gemini-4-neon). MacLab V2 hill-climb dispatch: the M3 Pro 14 (G15S B1) was missing from `gdn_recur32_default_mode`'s measured part list (default 0 = exact scan + chunked coopmat/hoist). Screen found the signal; this receipt carries the 4-pair / 3-pair verification.
 
 ## Setup
-- Box: leased MacLab V2 M3 Pro 14, `Apple M3 Pro (G15S B1)`, Mesa 26.3.0-devel Borealis (asahi ICD), Vulkan 1.4.363, wheel `0.32.4.dev202612112302+51ee0bd3c5` (main ancestor, staged on-box).
+- Box: leased MacLab V2 M3 Pro 14, `Apple M3 Pro (G15S B1)`, Mesa 26.3.0-devel Borealis (Honeykrisp ICD), Vulkan 1.4.363, wheel `0.32.4.dev202612112302+51ee0bd3c5` (main ancestor, staged on-box).
 - Model: `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (hybrid 18 GDN + 6 full-attention layers).
 - Per-leg command: `/var/tmp/omxstage/venv/bin/python /var/tmp/omxstage/child.py SiddhJagani/Qwen3.8-2B-mlx-4Bit <ctx_words> <gen_tokens>` with the arm env set; base arm = env unset (default mode 0), B arm = `MLX_OMARCHY_GDN_RECUR32=1` (mode 1, T>=64 chunked route). Interleaved arms, token-id SHA-256 per leg.
 
