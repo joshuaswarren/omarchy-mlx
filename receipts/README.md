@@ -4,10 +4,10 @@ One line per receipt directory. Generated; see docs for the repo's
 receipt standard.
 
 - [2026-09-22-release-v0.7.2](2026-09-22-release-v0.7.2/) — v0.7.2 release receipt — Qwen3.8-2B kernel release
-- [2026-09-23-vocab-prune](2026-09-23-vocab-prune/) — 2026-09-23-vocab-prune
+- [2026-09-23-vocab-prune](2026-09-23-vocab-prune/) — vocab-prune analysis scripts (analyze*.py)
 - [2026-09-27-assistant-ui-fixture](2026-09-27-assistant-ui-fixture/) — 2026-09-27 — AssistantUI browser fixture pass (component-level UI verification)
-- [2026-09-27-offline-assistant](2026-09-27-offline-assistant/) — 2026-09-27-offline-assistant
-- [2026-09-28-everyday-resume](2026-09-28-everyday-resume/) — 2026-09-28-everyday-resume
+- [2026-09-27-offline-assistant](2026-09-27-offline-assistant/) — offline-assistant receipt (receipt.json + setup screenshots)
+- [2026-09-28-everyday-resume](2026-09-28-everyday-resume/) — everyday-resume receipt.json
 - [2026-09-30-attn128](2026-09-30-attn128/) — Attn128 — head_dim 128 fused decode SDPA + small-k value Partition
 - [2026-09-30-card-promotion](2026-09-30-card-promotion/) — Card promotion receipt, 2026-09-30
 - [2026-09-30-chat-model-bench](2026-09-30-chat-model-bench/) — Chat-model benchmark for the default pairs — 2026-09-30
@@ -43,11 +43,11 @@ receipt standard.
 - [2026-10-03-mesa-pack64](2026-10-03-mesa-pack64/) — 2026-10-03 Mesa pack64 — Honeykrisp `pack_64_4x16` lowering fix (pipeline-create defect)
 - [2026-10-03-norm-apple](2026-10-03-norm-apple/) — NormApple3 landing — receipts
 - [2026-10-03-prefill-axes](2026-10-03-prefill-axes/) — Prefill axes on G13: rasterization order + issue-quality twins of the qmm coopmat prefill kernel
-- [2026-10-03-prefill-gap](2026-10-03-prefill-gap/) — Prefill gap on jwm1 (T8103/G13G): ledger reproduction, per-op profile, roofline, staged-A qmm lever
+- [2026-10-03-prefill-gap](2026-10-03-prefill-gap/) — Prefill gap on 13-inch M1 (G13G) (T8103/G13G): ledger reproduction, per-op profile, roofline, staged-A qmm lever
 - [2026-10-03-routing-on](2026-10-03-routing-on/) — Automatic routing ON by default, 2026-10-03 (ships in v0.7.23)
 - [2026-10-03-sdpa-vjp-fix](2026-10-03-sdpa-vjp-fix/) — SDPA backward SIGABRT root-cause and fix (SdpaVjpFix, 2026-10-03)
 - [2026-10-03-trig-contract](2026-10-03-trig-contract/) — Trig contract — one honest sin/cos contract on every path
-- [2026-10-04-gdu-bar-audit](2026-10-04-gdu-bar-audit/) — 2026-10-04 GduBar — owner 3-part numerics bar for v0.7.26 9B fused route on jw16 native tiled path
+- [2026-10-04-gdu-bar-audit](2026-10-04-gdu-bar-audit/) — 2026-10-04 GduBar — owner 3-part numerics bar for v0.7.26 9B fused route on 16-inch M1 Max (G13C) native tiled path
 - [2026-10-04-hwprobe-device-info](2026-10-04-hwprobe-device-info/) — HwProbe — oMLX / TensorFold device-info & memory probe (matrix lane #7, rows A15/A19/B9)
 - [2026-10-04-m2-lora-smoke](2026-10-04-m2-lora-smoke/) — LoRA fine-tune smoke on the T6021 host: published v0.7.26, blocker, fix
 - [2026-10-04-m2-perf-ledger](2026-10-04-m2-perf-ledger/) — M2 Max (T6021) performance ledger on the published v0.7.26 stack
@@ -84,7 +84,7 @@ receipt standard.
 - [2026-10-07-sdpa-vjp-fused-off](2026-10-07-sdpa-vjp-fused-off/) — Fused SDPA VJP rep=1 defect: sharpened isolation (2026-10-07)
 - [2026-10-08-audit-followups](2026-10-08-audit-followups/) — 2026-10-08 audit follow-ups: Scan guard, ArgReduce NaN, empty Sort, matrix row
 - [2026-10-08-bonsai-build](2026-10-08-bonsai-build/) — Bonsai build qualification (serve-qualification plan, 2026-09-20)
-- [2026-10-08-bool-masked-scatter](2026-10-08-bool-masked-scatter/) — Bool MaskedScatter on the Vulkan backend — upstream #4635 (jwm1 G13G verification)
+- [2026-10-08-bool-masked-scatter](2026-10-08-bool-masked-scatter/) — Bool MaskedScatter on the Vulkan backend — upstream #4635 (13-inch M1 (G13G) G13G verification)
 - [2026-10-08-causal-flash-prefill](2026-10-08-causal-flash-prefill/) — Causal cooperative-matrix flash prefill (bf16, head_dim 128), opt-in
 - [2026-10-08-direct-gemm-floors](2026-10-08-direct-gemm-floors/) — Direct GEMM route rows for the M2 Max and lower m floors on the M1
 - [2026-10-08-g13g-f32-matmul-row-removal](2026-10-08-g13g-f32-matmul-row-removal/) — Remove the M1 (G13G) f32 `a @ b` direct-kernel route row
@@ -184,7 +184,7 @@ receipt standard.
 - [2026-11-15-m4-pro-g16s-sdpa-flash-kvamort-heads2](2026-11-15-m4-pro-g16s-sdpa-flash-kvamort-heads2/) — M4 Pro (G16S): env-gated Q_CHUNK=8 heads-2 K/V amortization
 - [2026-11-15-m4-pro-g16s-sdpa-flash-qchunk8](2026-11-15-m4-pro-g16s-sdpa-flash-qchunk8/) — M4 Pro (G16S): default Q_CHUNK=8 causal coopmat flash SDPA prefill
 - [2026-11-15-m4-pro-wave-sched](2026-11-15-m4-pro-wave-sched/) — M4 Pro (G16S): wave scheduling on by default
-- [2026-11-15-qmm-small-rows](2026-11-15-qmm-small-rows/) — Small-row (2-4) word kernel measurement (jwm1, M1 G13G)
+- [2026-11-15-qmm-small-rows](2026-11-15-qmm-small-rows/) — Small-row (2-4) word kernel measurement (13-inch M1 (G13G), M1 G13G)
 - [2026-11-15-sdpa-split-rows](2026-11-15-sdpa-split-rows/) — Split-K verify rows (`MLX_OMARCHY_SDPA_SPLIT_ROWS`): raw rows
 - [2026-11-15-v0.7.45-release](2026-11-15-v0.7.45-release/) — omarchy-mlx v0.7.45 release receipt
 - [2026-11-15-v0.7.46-release](2026-11-15-v0.7.46-release/) — omarchy-mlx v0.7.46 release receipt
@@ -212,14 +212,14 @@ receipt standard.
 - [2026-11-22-vad-silero-mini50](2026-11-22-vad-silero-mini50/) — silero VAD stage for the voice loop (replaces the energy gate on request)
 - [2026-11-22-vulkan-feature-audit](2026-11-22-vulkan-feature-audit/) — VkDeviceCreateInfo feature-chain audit (PR-LILYVFT)
 - [2026-11-22-wake-false-wakes-per-hour](2026-11-22-wake-false-wakes-per-hour/) — Wake false wakes per hour — 0.5 vs 0.45
-- [2026-11-23-g412-small-m-jwm1](2026-11-23-g412-small-m-jwm1/) — G412 — small-M qmm prefill cross-arm identity + selector red/green (jwm1, G13G)
+- [2026-11-23-g412-small-m-jwm1](2026-11-23-g412-small-m-jwm1/) — G412 — small-M qmm prefill cross-arm identity + selector red/green (13-inch M1 (G13G), G13G)
 - [2026-11-23-ptp-pool-lowering](2026-11-23-ptp-pool-lowering/) — PT-P — maxpool2d/avgpool2d fwd+bwd lowering in mlx_vulkan
 - [2026-11-24-fuse3-rope-fold](2026-11-24-fuse3-rope-fold/) — FUSE-3 fold 1 (the Q side): the rope norm+rotation inside the split pass 1
 - [2026-11-24-g13g-qmm-prefill-64sg4-k32](2026-11-24-g13g-qmm-prefill-64sg4-k32/) — G13G 64-row SG4 + STEPK=32 coopmat prefill default (2026-11-24)
-- [2026-11-24-jw16-g13c-sdpa-split-abba](2026-11-24-jw16-g13c-sdpa-split-abba/) — G13C SDPA split-K decode ABBA screen and 5-pair confirms (jw16)
+- [2026-11-24-jw16-g13c-sdpa-split-abba](2026-11-24-jw16-g13c-sdpa-split-abba/) — G13C SDPA split-K decode ABBA screen and 5-pair confirms (16-inch M1 Max (G13C))
 - [2026-11-24-m4-g16g-batch-work](2026-11-24-m4-g16g-batch-work/) — G16G (M4) batch work budget: 60000
 - [2026-11-24-m6-diagnostics-submission-timestamps](2026-11-24-m6-diagnostics-submission-timestamps/) — M6 diagnostics: per-submission GPU timestamps the board refuses (issue #526)
-- [2026-11-25-jw16-g13c-greedy-word-head-abba](2026-11-25-jw16-g13c-greedy-word-head-abba/) — G13C fused greedy word head ABBA (jw16)
+- [2026-11-25-jw16-g13c-greedy-word-head-abba](2026-11-25-jw16-g13c-greedy-word-head-abba/) — G13C fused greedy word head ABBA (16-inch M1 Max (G13C))
 - [2026-11-26-g13c-sdpa-online-merged](2026-11-26-g13c-sdpa-online-merged/) — G13C one-dispatch online-softmax decode SDPA — merged perf fold (PR #997)
 - [2026-11-26-qwen35-4b-8192-16gb](2026-11-26-qwen35-4b-8192-16gb/) — Compact pair (`mlx-community/Qwen3.5-4B-MLX-4bit`) at 8192-token backend context on 16 GB M1 - 2026-11-26
 - [2026-11-27-rtx-5060ti-compile-tape-ab](2026-11-27-rtx-5060ti-compile-tape-ab/) — RTX 5060 Ti decode: compiled tape A/B is a null — batch-work 40000 already owns the gain
@@ -228,7 +228,7 @@ receipt standard.
 - [2026-11-28-m6-submission-attribution](2026-11-28-m6-submission-attribution/) — M6 (G18G) 2B decode submission-path attribution (DEC-22)
 - [2026-11-29-bey06-g13c-g14c-prefill](2026-11-29-bey06-g13c-g14c-prefill/) — BEY-06: G13C (M1 Max) & G14C (M2 Max) prefill beyond parity
 - [2026-11-29-g13c-g14c-sdpa-onedisp-abba](2026-11-29-g13c-g14c-sdpa-onedisp-abba/) — G13C/G14C one-dispatch subgroup decode SDPA (issue #985) — correctness and 5-pair ABBA
-- [2026-11-29-g13g-abba-post-cleanup](2026-11-29-g13g-abba-post-cleanup/) — 2026-11-29-g13g-abba-post-cleanup
+- [2026-11-29-g13g-abba-post-cleanup](2026-11-29-g13g-abba-post-cleanup/) — G13G ABBA post-cleanup 3-pair 2B ctx512 log
 - [2026-11-29-g13g-addnorm-fold-abba](2026-11-29-g13g-addnorm-fold-abba/) — R65 follow-up: the Add+RMSNorm fold ABBA on G13G — live on main, digest-matched on 4B, ids diverge on 2B
 - [2026-11-29-g13g-elementwise-chain](2026-11-29-g13g-elementwise-chain/) — R65: 13-inch (G13G, the 13-inch M1) elementwise chain audit — the chain table and the fusion candidates
 - [2026-11-29-g18g-fastdecode](2026-11-29-g18g-fastdecode/) — DEC-12: G18G (Apple M6) fast-decode gate audit and port
@@ -241,7 +241,7 @@ receipt standard.
 - [2026-12-01-inkling2-fast-mtp-m1max](2026-12-01-inkling2-fast-mtp-m1max/) — Inkling-2-Mini-4bit Fast DSpark MTP Verification Receipt (Apple M1 Max, G13C)
 - [2026-12-01-q19-pt-f-gap-table](2026-12-01-q19-pt-f-gap-table/) — Q-19: the PT-F target list vs the torch.compile FUNC_TABLE
 - [2026-12-01-sdpa-decode-online-mask-sinks](2026-12-01-sdpa-decode-online-mask-sinks/) — SdpaDecodeOnlineMaskSinks (`sdpa_decode_online.comp`): Apple M1 Max (G13C) Hardware Receipt
-- [2026-12-01-w7W-g13g-chain-census](2026-12-01-w7W-g13g-chain-census/) — R65 re-run: 13-inch (G13G, jwm1) elementwise chain audit at bf2035e — the updated chain table
+- [2026-12-01-w7W-g13g-chain-census](2026-12-01-w7W-g13g-chain-census/) — R65 re-run: 13-inch (G13G, 13-inch M1 (G13G)) elementwise chain audit at bf2035e — the updated chain table
 - [2026-12-02-g13d-g14d-hw256-sweep](2026-12-02-g13d-g14d-hw256-sweep/) — G13D/G14D head-width-256 SDPA sweep — runbook (issue #482)
 - [2026-12-02-gather-qmm-tile-fp-g13](2026-12-02-gather-qmm-tile-fp-g13/) — GatherQmmTileFp on G13 (16-inch M1 Max) — the lever does not fire; the rest of the patch regresses short prefill
 - [2026-12-02-gather-qmm-word2-nll-m5](2026-12-02-gather-qmm-word2-nll-m5/) — gather_qmm 2-bit word route: teacher-forced NLL A/B on the M5 Max (G17C)
@@ -261,7 +261,7 @@ receipt standard.
 - [2026-12-04-m5max-sme2-tbl-qmm](2026-12-04-m5max-sme2-tbl-qmm/) — M5 Max SME2 (no LUTv2) q4 quantized matmul — svtbl dequant + fused GEMV
 - [2026-12-04-m6-sme2-fp-qmm](2026-12-04-m6-sme2-fp-qmm/) — M6 SME2 fp-mode quantized matmul (mxfp4 / nvfp4 / mxfp8)
 - [2026-12-04-m6-sme2-qmm](2026-12-04-m6-sme2-qmm/) — M6 SME2 + LUTv2 q4 quantized matmul — standalone parity + timing
-- [2026-12-04-r97-jw16-concurrency](2026-12-04-r97-jw16-concurrency/) — R97 — batch decode concurrency on jw16 (N=8 concurrent streams)
+- [2026-12-04-r97-jw16-concurrency](2026-12-04-r97-jw16-concurrency/) — R97 — batch decode concurrency on 16-inch M1 Max (G13C) (N=8 concurrent streams)
 - [2026-12-05-conv-decomp-dilated-transposed](2026-12-05-conv-decomp-dilated-transposed/) — llvmpipe: conv1d k-tap GEMM decomposition — dilated + transposed route qualification
 - [2026-12-05-copy-general-slice-update-pair-u128](2026-12-05-copy-general-slice-update-pair-u128/) — CopyGeneralU128 and SliceUpdatePairU128: 16-byte vectorized strided copy & KV slice-update
 - [2026-12-05-g13c-moe-decode-budget-60000](2026-12-05-g13c-moe-decode-budget-60000/) — G13C moe_decode_budget = 60000 (Inkling-2-Mini decode +10.3%)
@@ -291,8 +291,8 @@ receipt standard.
 - [2026-12-06-g13c-rmsnorm-sg-f16](2026-12-06-g13c-rmsnorm-sg-f16/) — Apple M1 Max (G13C): FastRmsNormF16Sg — zero-barrier subgroup-32 f16 RMSNorm
 - [2026-12-06-g13c-softmax-sg](2026-12-06-g13c-softmax-sg/) — Apple M1 Max (G13C): FastSoftmax{F32,F16,BF16}Sg — zero-barrier subgroup-32 last-axis softmax
 - [2026-12-06-g13c-xbf16-ldspad](2026-12-06-g13c-xbf16-ldspad/) — Staged bf16-x coopmat QMM for 64/128-row LdsPad FullN tiles
-- [2026-12-06-jw16-thermal-baseline](2026-12-06-jw16-thermal-baseline/) — jw16 flat-on-shelf thermal baseline — 2026-12-06
-- [2026-12-06-jw16-thermal-stand-d4v3ig](2026-12-06-jw16-thermal-stand-d4v3ig/) — jw16 on-stand (D4V3IG) thermal capture — 2026-12-06
+- [2026-12-06-jw16-thermal-baseline](2026-12-06-jw16-thermal-baseline/) — 16-inch M1 Max (G13C) flat-on-shelf thermal baseline — 2026-12-06
+- [2026-12-06-jw16-thermal-stand-d4v3ig](2026-12-06-jw16-thermal-stand-d4v3ig/) — 16-inch M1 Max (G13C) on-stand (D4V3IG) thermal capture — 2026-12-06
 - [2026-12-06-m1-max-inkling-fold-plan-key](2026-12-06-m1-max-inkling-fold-plan-key/) — M1 Max (G13C): Inkling-2-Mini fold-plan cache key, and where decode time goes
 - [2026-12-06-w92-cmat16-tilen64-abba](2026-12-06-w92-cmat16-tilen64-abba/) — w92: CMAT16 TILE_N=64 vs 32 ABBA — RX 9070 (Navi 48), pp2048
 - [2026-12-07-depth-qmajor-ab](2026-12-07-depth-qmajor-ab/) — Q-major vec4 depth-attention grid: G13C A/B
