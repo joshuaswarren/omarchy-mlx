@@ -5080,6 +5080,46 @@ TEST_CASE("quantized_matmul flattens rank-5 GQA operands into the batch") {
   array out_ref2 = quantized_matmul(
       xf, w3m, s3m, b3m, true, group_size, bits, "affine", stream);
   check("materialized", w5m, s5m, b5m, readback_f32(stream, out_ref2));
+
+  // Negative pins: layouts the flatten must refuse rather than
+  // silently misinterpret.
+  auto check_fail = [&](const char* name,
+                       const array& x,
+                       const array& w5,
+                       const array& s5,
+                       const array& b5) {
+    INFO(name);
+    array out = quantized_matmul(
+        x, w5, s5, b5, true, group_size, bits, "affine", stream);
+    CHECK_FALSE(evaluation_error(out).empty());
+  };
+  // A non-C-order x (transposed leading axes) fails the C-order scan.
+  check_fail(
+      "non-c-order x",
+      transpose(x5, {0, 2, 1, 3, 4}, stream),
+      broadcast_to(
+          expand_dims(w4, 1, stream), Shape{B, R, H, T, words}, stream),
+      broadcast_to(
+          expand_dims(s4, 1, stream), Shape{B, R, H, T, groups}, stream),
+      broadcast_to(
+          expand_dims(b4, 1, stream), Shape{B, R, H, T, groups}, stream));
+  // A broadcast axis behind a shared batch axis would reorder memory;
+  // folds are only allowed in the inner contiguous run.
+  check_fail(
+      "broadcast outside inner run",
+      x5,
+      broadcast_to(
+          slice(w5m, {0, 0, 0, 0, 0}, {B, 1, R, T, words}, stream),
+          Shape{B, H, R, T, words},
+          stream),
+      broadcast_to(
+          slice(s5m, {0, 0, 0, 0, 0}, {B, 1, R, T, groups}, stream),
+          Shape{B, H, R, T, groups},
+          stream),
+      broadcast_to(
+          slice(b5m, {0, 0, 0, 0, 0}, {B, 1, R, T, groups}, stream),
+          Shape{B, H, R, T, groups},
+          stream));
 }
 
 TEST_CASE("batched quantized_matmul is bit-identical per batch row alone") {

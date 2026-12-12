@@ -14281,6 +14281,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
   auto& encoder = omarchy::get_command_encoder(stream());
   require_float_dtype(tag, x, out, encoder);
+  if (w.dtype() != uint32) {
+    omarchy::unsupported(tag + " weight layout", out);
+  }
+  if (scales.dtype() != out.dtype() || biases.dtype() != out.dtype()) {
+    // ops.cpp promotes x, scales, and biases to one affine dtype.
+    omarchy::unsupported(tag + " scales dtype", out);
+  }
   // Rank >3 batched operands arrive from the GQA-expanded quantized
   // SDPA: n_repeats rides as an extra leading axis on queries while the
   // quantized keys/values broadcast it (a size-1 or stride-0 axis).
@@ -14450,12 +14457,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         0);
     return;
   }
-  if (w.dtype() != uint32 || w.ndim() < 2 || w.ndim() > 3) {
+  if (w.ndim() < 2 || w.ndim() > 3) {
     omarchy::unsupported(tag + " weight layout", out);
-  }
-  if (scales.dtype() != out.dtype() || biases.dtype() != out.dtype()) {
-    // ops.cpp promotes x, scales, and biases to one affine dtype.
-    omarchy::unsupported(tag + " scales dtype", out);
   }
   // mx.quantize always packs along the dequantized last axis, so the
   // two layouts derive shapes differently: transposed w is
