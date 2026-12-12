@@ -84,3 +84,45 @@ partially host-bound; the measured leg gain is +2.2%. Remaining
 - Fallback preserved: any non-packed `out_c` (chunked prefill, strided
   parent `out`) takes the original `result_c` + copy path.
 - No gate/table/env changes; affects every chip that runs this path.
+
+## Correction — pinned-build re-measurement (wB4 review, 2026-12-12)
+
+wB4 flagged that the dispatch table above mixed builds and ranges. Re-run
+under strict pinning — same leg (SiddhJagani/Qwen3.8-2B-mlx-4Bit, pf512,
+gen64, `hist`), same range, diag wheels `+diag.74870f5` (base) vs
+`+diag.ce7da58` (arm) swapped into one venv:
+
+| profile | build | dispatches | all Copy* | SDPA-attributed copies |
+|---|---|---|---|---|
+| prof-base | diag.74870f5 | 14780 | 946 | 0 |
+| prof-arm | diag.ce7da58 | 14780 | 946 | 0 |
+| prof4b-base (Qwen3-4B) | diag.74870f5 | 27946 | 352 | 0 |
+| prof4b-arm (Qwen3-4B) | diag.ce7da58 | 27946 | 352 | 0 |
+
+What the original table conflated:
+
+- `prof-g17s-dec` (diag.2041b25, 58440 dispatches) captured a leg where
+  SDPA routed to the **composed path** — zero `SdpaDecodeSplitP*` kernels,
+  4629 copies tagged `ScaledDotProductAttention`. That is a non-default
+  route (variant-screen env), ~2.4× the arm capture's range.
+- On the **default route** (today's legs): decode uses
+  `SdpaDecodeSplitP1VR4BF16Hd256/P2` (and Hd128 for Qwen3-4B) — not the
+  chunked coopmat PV path at all; prefill fires ~40 `MatmulF32CoopmatPvBF16`
+  chunks, all strided → fallback retained. The dense-out fast path is
+  **dormant** on G17S default decode.
+
+Honest status of the claims:
+
+- The +2.2% ABBA result was measured as reported (16 interleaved legs,
+  sha-identical, strict separation) but its dispatch-count attribution does
+  not reproduce under pinning — the change is dispatch-neutral on this
+  workload, so the measured delta rests on host-side effects (skipped
+  allocation/barrier) or noise and should be treated as unconfirmed.
+- The code change is still contract-correct (numerical test below) and is
+  the path decode takes on parts where the split-P2 kernels are excluded —
+  e.g. the non-Apple capsim profiles (`nvidia-c16-coopmat`,
+  `radv-rdna-subgroup64-pin32`, `rdna4-radv-coopmat16`) and env-forced
+  composed routes, where the per-token copies are real.
+- New coverage: `tests/test_sdpa_coopmat_pv_out_layout.py` — packed GQA
+  decode destination and strided multi-chunk prefill fallback, each vs an
+  fp64 composed reference + bit-exact rerun. 2/2 pass on arm diag build.
