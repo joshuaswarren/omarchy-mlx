@@ -852,6 +852,9 @@ inline size_t resolve_gpu_cores(
 // ABBA pf482 on Qwen3.8-9B-4bit: med 345.0 vs 337.9 tok/s = +2.1%, every
 // recur32 leg above every default leg, identical 32-token decode digest;
 // Qwen3.5-9B digest-equal; receipts/2026-12-11-g13c-gdn-recur32/).
+// The 24-core 14-inch M1 Max (m1max14) keeps mode 1: mode 2 measured +0.4%
+// pf512 and +0.6% pf2048 against it on Qwen3.8-2B-4bit, ids identical in
+// modes 0, 1 and 2 (receipts/2026-12-12-wFY-g13c-24core-batch-work-recur32.md).
 // Maskless prefill takes mode 1 on G13S too (Apple M1 Pro 14-inch, MacLab
 // m1-pro, j314s, Borealis 78d870ebcc3, kernel 7.3.0-11: 4-pair ABBA on
 // Qwen3.8-2B-4bit pf512 med 559.4 vs 548.2 tok/s = +2.0%, every recur32 leg
