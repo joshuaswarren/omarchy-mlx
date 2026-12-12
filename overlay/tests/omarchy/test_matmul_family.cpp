@@ -12179,6 +12179,26 @@ TEST_CASE("intel QMM prefill: the part and env rules") {
   }
 }
 
+TEST_CASE("Intel FP16 QMM reuses weights for whole 32-row tiles on Arc Pro B60") {
+  omarchy::CapabilityReport caps;
+  caps.vendor_id = 0x8086u;
+  caps.device_id = 0xe211u;
+  caps.driver_id = VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 32) == 16);
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 48) == 16);
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 64) == 32);
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 80) == 16);
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 96) == 32);
+  caps.device_id = 0x56a0u;
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 64) == 16);
+  caps.device_id = 0xe211u;
+  caps.driver_id = VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 64) == 16);
+  caps.driver_id = VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+  caps.vendor_id = 0x1002u;
+  CHECK(omarchy::qmm_intel_f16_tile_rows(caps, 64) == 16);
+}
+
 // MLX_OMARCHY_QMM_BF16W=1 on a cooperative-matrix device: a bf16 4-bit
 // group-64 transposed product with enough rows is the affine Dequant kernel
 // to bf16 followed by the dense bf16 matmul, so it must equal that

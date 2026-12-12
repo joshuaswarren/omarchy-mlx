@@ -17199,13 +17199,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             params,
             [&](std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
+              const uint32_t tile_rows =
+                  omarchy::qmm_intel_f16_tile_rows(icaps, cp.matrix_m);
               encoder.dispatch_compute(
-                  omarchy::ComputeKernel::QmmPrefillIntelF16,
+                  tile_rows == 32u ? omarchy::ComputeKernel::QmmPrefillIntelF16M32
+                                   : omarchy::ComputeKernel::QmmPrefillIntelF16,
                   cb,
                   cp,
                   std::min((cp.matrix_n + 31u) / 32u,
                            omarchy::kMaxComputeGroupCountX),
-                  std::min((cp.matrix_m + 15u) / 16u,
+                  std::min(cp.matrix_m / tile_rows,
                            omarchy::kMaxComputeGroupCountX),
                   1u);
             });
