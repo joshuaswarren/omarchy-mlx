@@ -3374,6 +3374,16 @@ TEST_CASE("capsim rtx 5060 ti decode fast-path defaults") {
   }
 }
 
+// Paired rope+RMSNorm decode-row default: on only on the part where the
+// ABBA landed (RTX 5060 Ti, ~209.2 vs ~207.2 med decode_tps, bit-exact),
+// off on a non-verified NVIDIA sibling and on every Apple part.
+TEST_CASE("capsim rope-norm pair decode default") {
+  using namespace omarchy;
+  CHECK(rope_norm_pair_decode_default_part("NVIDIA GeForce RTX 5060 Ti"));
+  CHECK(!rope_norm_pair_decode_default_part("NVIDIA GeForce RTX 4090"));
+  CHECK(!rope_norm_pair_decode_default_part("Apple M1 Max (G13C B1)"));
+}
+
 // CMAT16 qmm prefill m floors (receipts/
 // 2026-12-11-rtx-5060ti-cmat16-min-m.md): RADV GFX120 keeps 64, the
 // RTX 5060 Ti's measured crossover is 80 (CMAT16 loses at m=64, wins
