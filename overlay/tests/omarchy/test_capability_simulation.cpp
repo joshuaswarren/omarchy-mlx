@@ -2563,7 +2563,7 @@ TEST_CASE("G17S declines the coopmat rows128/rows64/SG4 capability fallback") {
   using omarchy::qmm_coopmat_rows128_requested;
   using omarchy::qmm_coopmat_rows64_requested;
   using omarchy::qmm_coopmat_sg4_requested;
-  CapabilityReport caps{};
+  omarchy::CapabilityReport caps{};
   caps.device_name = "Apple M5 Pro (G17S B1)";
   caps.cooperative_matrix_f32_8 = true;
   caps.subgroup_size = 32u;
@@ -3309,6 +3309,7 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
 }
 
 TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
+  using namespace omarchy;
   const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
 
   // f32-A_log GQA (hk != hv) is the admitted route; bf16 A_log and
