@@ -30,11 +30,13 @@
 +# 64 keeps real margin. Applies only where the Honeykrisp heap applies (Vulkan);
 +# Metal keeps upstream behavior. Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 +# Parts measured faster than the G13G calibration lift the cap: G17S (M5 Pro)
-+# submits whole-2048 prefill evals without a fence event (measured 2026-12-12,
-+# matched ABBA legs, receipts/2026-12-12-w95-g17s-fence-cap.md), so its cap is
-+# the ladder top; every other part keeps 64 until it is measured.
++# and G14G (M2 Air) submit whole-2048 prefill evals without a fence event
++# (measured 2026-12-12, matched ABBA legs,
++# receipts/2026-12-12-w95-g17s-fence-cap.md and
++# receipts/2026-12-12-w95-g14g-fence-cap.md), so their cap is the ladder top;
++# every other part keeps 64 until it is measured.
 +_OMARCHY_FENCE_STEP_CAP = 64
-+_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048),)
++_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (("G17S", 2048), ("G14G", 2048))
  
  
  def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
