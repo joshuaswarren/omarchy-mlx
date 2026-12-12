@@ -2938,6 +2938,18 @@ TEST_CASE("G17S takes recur32 mode 2 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode(g17s, true, true) == 0);
 }
 
+// G17S (Apple M5 Pro) admission: the 3-dispatch QmmVecGreedyWordBF16
+// route measured +11.38% decode on Qwen3.8-2B-mlx-4Bit with identical
+// greedy ids on every leg (4-pair interleaved ABBA, min-B leg above
+// max-A leg, receipts/2026-12-12-w99-g17s-greedy-word.md).
+TEST_CASE("G17S takes the greedy-word QMM route") {
+  using namespace omarchy;
+  const std::string g17s = "Apple M5 Pro (G17S B1)";
+
+  CHECK(greedy_word_over_staged_part(g17s));
+  CHECK(greedy_word_preferred(g17s));
+}
+
 // G16C (Apple M4 Max) admission: the f32-A_log fused GDN conv+delta+norm
 // coalesced kernel measured +3.1% decode on
 // nvythong/Qwen3.8-9B-Distill-mlx-4Bit (native-GQA, 16 k-heads/32

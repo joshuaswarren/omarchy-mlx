@@ -3442,6 +3442,10 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // (4-pair interleaved ABBA, warm, decode ctx ~512+64) it wins +14.9%
 // (144.0 -> 165.6 tok/s, 4/4 wins, bit-identical decode digest);
 // receipts/2026-12-11-g16s-greedy-word.md.
+// On G17S (Apple M5 Pro, kernel 7.3.0-17, Borealis 78d870ebcc)
+// Qwen3.8-2B-4bit (4-pair interleaved ABBA, warm, decode ctx ~512+64)
+// it wins +11.38% (171.671 -> 191.205 tok/s, 4/4 wins, min-B > max-A,
+// bit-identical decode digest); receipts/2026-12-12-w99-g17s-greedy-word.md.
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
@@ -3449,6 +3453,7 @@ inline bool greedy_word_over_staged_part(const std::string& device_name) {
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
+      device_name.find("G17S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
 }
