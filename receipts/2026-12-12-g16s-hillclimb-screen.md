@@ -1,10 +1,10 @@
-# G16S (M4 Pro 14) hill-climb screen — 15 route arms falsified, defaults already optimal
+# G16S (M4 Pro 14) hill-climb screen — no improvement detected across 15 route arms
 
 2026-12-12, wFW (google-ai-ultra/gemini-4-neon). MacLab V2 multi-chip hill-climb dispatch (Joshua #11303/#11320/#11362): hypothesize -> build -> bit-exact parity -> warm interleaved ABBA on the M5 Pro 14 (G17S), the M4 Pro 14 (G16S), and/or the M3 Max (G18G), targeting Qwen3.8-2B-4bit et al.
 
 ## Outcomes per box
 - **G17S (M5 Pro 14)**: `MLX_OMARCHY_GREEDY_WORD=1` measured +11.38% decode / +0.27% prefill, digest-exact, 4/4 pairs on Qwen3.8-2B-mlx-4Bit by the staged G17P rig; admitted to the greedy-word default as joshuaswarren/omarchy-mlx#2208 (merged 2026-12-12 07:09Z). This lane verified the box state and released the lease.
-- **G16S (M4 Pro 14, `Apple M4 Pro (G16S B1)`, Mesa 26.3.0-devel Borealis git-78d870ebcc, Vulkan 1.4.363, wheel `0.32.4.dev202612120109+f7c556d0e` — a main ancestor)**: this lane's screen, below. **15 route arms falsified** — every arm within the noise band.
+- **G16S (M4 Pro 14, `Apple M4 Pro (G16S B1)`, Mesa 26.3.0-devel Borealis git-78d870ebcc, Vulkan 1.4.363, wheel `0.32.4.dev202612120109+f7c556d0e` — a main ancestor)**: this lane's screen, below. **no improvement detected in this screen** — all 15 route arms land inside the same-config repeat band.
 
 ## Exact run command
 Each leg is one child process, so the live-read env flags re-resolve per arm:
@@ -19,8 +19,8 @@ with the arm's env (`MLX_OMARCHY_...=1` comma list) set in the child environment
 ## Token-id digest (full, per leg, both screens)
 `3c7e9aae01295fcf7c2dd7d8b347253028e3fe06f891dd7943f33a6925b041a8` — identical for **all 34 legs** (12 arms x 2 pairs + base legs + 5 GDN-toggle arms x 2 pairs), i.e. bit-exact greedy token parity in every arm.
 
-## Noise threshold
-Run-to-run medians on this box varied by up to ±0.31% decode ms across identical-config legs (screen 2, `tile1` -0.31%). An arm is called **falsified** when its median delta stays inside that band; no arm exceeded +0.26% / -0.31%, so no signal clears even a 1% bar, let alone the 5% dispatch target.
+## Noise band (computed from repeated same-config legs, not treatment deltas)
+Same-config leg-pair deltas — base legs across pairs and each arm's own two legs — ranged 0.03% to 0.36% decode ms (largest: sw-16 5.833 -> 5.854, 0.36%; base screen1 5.869 -> 5.852, 0.29%; base screen2 5.838 -> 5.847, 0.15%). With only 2 legs per arm this repeat spread is the noise reference: an arm is classified **falsified (no improvement detected)** when its treatment delta stays at or below the largest same-config repeat spread (0.36%). The largest treatment delta observed was tile1 at -0.31% — inside the repeat spread, so the -0.31% itself must not be read as a noise-band definition. No arm approaches the 1% bar, let alone the 5% dispatch target.
 
 ## Screen 1 — 11 arms + base, per-leg raw timings (decode_med_ms / prefill_tokps)
 Arms: `MLX_OMARCHY_GREEDY_WORD=1` (gw), `GDN_COALESCED=1` (gdn-coal), `GDN_COALESCED=1,GDN_DVSPLIT=1` (gdn-coal-dv), `GDN_SG32_FAST=1` (gdn-sg32), `GDN_CONV_DELTA=1` (gdn-cd1), `GDN_RECUR32=1` (gdn-recur32), `MULTI_R2S16=1` (mult16), `MULTI_4M_R2S15=1` (mult4m), `MULTI_3M_R2S32=1` (mult3m-s32), `INKLING_SWIGLU_R2S16=1` (sw-16), `Q4_UPFRONT=1` (q4-upfront).
