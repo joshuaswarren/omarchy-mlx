@@ -2875,6 +2875,7 @@ TEST_CASE("eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact") {
       counters().vk_compute_dispatches.load() - before;
 
   setenv("MLX_OMARCHY_MULTI_F16_R2S4W2", "1", 1);
+  setenv("MLX_OMARCHY_MULTI_F16_R2S8W2", "0", 1);
   omarchy::env_note_eval();
   auto candidate = forward();
   before = counters().vk_compute_dispatches.load();
@@ -2890,6 +2891,62 @@ TEST_CASE("eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact") {
     expect_bit_exact(baseline[i], candidate[i], stream);
   }
   unsetenv("MLX_OMARCHY_MULTI_F16_R2S4W2");
+  unsetenv("MLX_OMARCHY_MULTI_F16_R2S8W2");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 f16 decode gemv group r2s8w2 sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The f16 R2S8W2 multi sibling doubles the slot count to 16 columns per
+  // 256-lane workgroup while keeping each column's lane-strided
+  // accumulation chain; the pick must produce bits identical to the
+  // R2S4W2 arm. The default-on arm is the kill-switch baseline: both
+  // resolve on any part that admits a 256-lane subgroup-32 pin.
+  const int k = 1024;
+  auto q = make_linear(512, k, float16, stream);
+  auto kk = make_linear(128, k, float16, stream);
+  auto v = make_linear(256, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_F16_R2S8W2", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  unsetenv("MLX_OMARCHY_MULTI_F16_R2S8W2");
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t w2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(w2_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
