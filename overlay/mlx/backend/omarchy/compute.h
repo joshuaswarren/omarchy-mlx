@@ -2905,6 +2905,12 @@ enum class ComputeKernel : uint16_t {
   // R2S4W2. Appended before Count so earlier ids stay stable.
   QmmVecQ4MultiSubgroupF16R2S8W2,
   QmmPrefillIntelF16M32,
+  // 2-D transposed convolution overlap-add gather
+  // (shaders/conv_transpose2d_ola.comp): follows a single
+  // [B * H_in * W_in, C_in] @ [C_in, C_out * Kh * Kw] float32 GEMM for
+  // f16 inputs, arbitrary batch, strides, and kernel dilations. Appended
+  // before Count so earlier ComputeKernel profile ids stay stable.
+  ConvTranspose2dOlaF16,
   Count,
 };
 
