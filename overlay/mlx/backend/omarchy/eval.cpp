@@ -357,16 +357,27 @@ void eval(array& arr) {
     if (encoder.nodes() >= budget) {
       g_first_state = 2;
     }
-    g_prefill_latch = g_prefill_latch || encoder.batch_has_prefill();
+    // The latch arms only on a pure-prefill batch (no 1-token gather
+    // decode kernels in it): MoE decode evals dispatch stray
+    // QmmPrefillCoopmat* tiles inside batches that also carry GatherQmm*
+    // gathers, so arming on any prefill-named kernel would pin the whole
+    // decode eval to prefill_budget and mask the MoE budgets
+    // (receipts/2026-12-11-w7x-g15s-batch-work-row.md). Real prefill
+    // evals still latch on their first tile batch (attention/router
+    // tiles precede the expert gathers), and while latched the gather
+    // flags are masked so the eval keeps one uniform prefill cadence.
+    g_prefill_latch = g_prefill_latch ||
+        (encoder.batch_has_prefill() && !encoder.batch_has_moe_gather() &&
+         !encoder.batch_has_moe_gather_q4());
     if (omarchy::batch_over_budget(
             encoder.nodes(),
             encoder.batch_work(),
             budget,
             omarchy::batch_work_budget(
                 encoder.device().hardware_capabilities().device_name,
-                g_prefill_latch,
-                encoder.batch_has_moe_gather(),
-                encoder.batch_has_moe_gather_q4())) ||
+                g_prefill_latch || encoder.batch_has_prefill(),
+                !g_prefill_latch && encoder.batch_has_moe_gather(),
+                !g_prefill_latch && encoder.batch_has_moe_gather_q4())) ||
         alloc.pending_quarantine_bytes() >=
             alloc.batch_limit() / omarchy::kBatchByteBudgetDivisor) {
       EvalPhaseTimer commit_timer(3, fold_timing);
