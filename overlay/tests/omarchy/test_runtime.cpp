@@ -852,6 +852,12 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // decode step in a single submission (the 100000 row split it mid-eval
   // into two; receipts/2026-11-24-g14c-batch-work-200000).
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C)") == 200000);
+  // ... and moe_decode_budget=80000 for nvfp4 gather-MoE decode batches
+  // (Inkling-2-Mini +4.2% med, ids identical); the unset q4 field
+  // inherits it, which measured flat on Qwen1.5-MoE
+  // (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md).
+  CHECK(omarchy::calibrated_moe_decode_batch_work("Apple M2 Max (G14C)") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M2 Max (G14C)") == 80000);
 
   // The G13C row (16-inch M1 Max) takes 80000
   // (receipts/2026-11-26-g13c-batch-work-80000.md): the 40000 row split every
@@ -1139,6 +1145,15 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true, false) == 80000);
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, false) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, true) == 80000);
+
+  // G14C keeps dense decode at 200000 and prefill at 50000 while MoE
+  // gather decode batches take moe_decode_budget=80000; the unset q4
+  // field inherits it (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md).
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, false) == 200000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, true, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", true, false) == 50000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", true, true) == 80000);
 
   // G15S keeps dense/prefill/nvfp4-MoE at the 15000 row value (moe_decode
   // unset falls back to budget) and widens only affine-Q4 GatherQmmQ4*
