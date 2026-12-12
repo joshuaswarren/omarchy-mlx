@@ -2996,6 +2996,30 @@ TEST_CASE("G16G stays off the greedy-word QMM route") {
   }
 }
 
+// NVIDIA GeForce RTX 5060 Ti greedy-word admission: the 3-dispatch word
+// route (GEMV + chunk partials + merge) beats the 8-stage bounds-prune
+// chain on the Thunderbolt-bound host-emit path — env-forced
+// MLX_OMARCHY_GREEDY_WORD 1 vs 0, 4-pair interleaved ABBA on
+// Qwen3.8-2B-4bit (pf19/gen64): ~226.9 vs ~209.2 tok/s med (+8.4%),
+// ids_sha256_16 a1650247475eb967 identical on every leg.
+TEST_CASE("RTX 5060 Ti takes the greedy-word QMM route") {
+  using namespace omarchy;
+  const std::string rtx = "NVIDIA GeForce RTX 5060 Ti";
+
+  CHECK(greedy_word_over_staged_part(rtx));
+  CHECK(greedy_word_preferred(rtx));
+  // Unmeasured NVIDIA siblings keep the staged default.
+  CHECK(!greedy_word_over_staged_part("NVIDIA GeForce RTX 4090"));
+  // The env lever still overrides in both directions.
+  {
+    EnvScope scope("MLX_OMARCHY_GREEDY_WORD");
+    setenv("MLX_OMARCHY_GREEDY_WORD", "0", 1);
+    CHECK(!greedy_word_preferred(rtx));
+    setenv("MLX_OMARCHY_GREEDY_WORD", "1", 1);
+    CHECK(greedy_word_preferred("NVIDIA GeForce RTX 4090"));
+  }
+}
+
 // G16G (Apple M4) admission: maskless GDN prefill takes recur32 mode 1
 // — Qwen3.8-2B-4bit pf512 +4.6% (8/8 interleaved legs, ids identical),
 // pf2048 +6.6% ids identical; masked stays 0 (unmeasured).
