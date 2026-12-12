@@ -855,6 +855,9 @@ inline size_t resolve_gpu_cores(
 // G13D is not admitted: unmeasured there.
 // G15G is not admitted: maskless mode 1 measured +5.2-6.7% prefill on Qwen3.8-2B (Apple M3, m3air), but the pp2048
 // arithmetic-prompt 64-token digest diverged from the default, so it stays opt-in (receipts/2026-12-11-g15g-m3air-audit.md).
+// G15S is not admitted: maskless mode 2 measured +4.2% pf512 and +4.1% pf2048 on Qwen3.8-2B (Apple M3 Pro, 18-core),
+// ids identical at pf512 (8/8 interleaved legs) but the pp2048 32-token digest diverged, so it stays opt-in under
+// the same parity rule (receipts/2026-12-11-w80-g15s-m3pro-audit.md).
 // Not bit-identical to the chunked scan (subgroup reduction trees). Pure.
 inline int gdn_recur32_default_mode(
     const std::string& device_name,
@@ -1039,16 +1042,20 @@ inline bool gdn_conv_coalesced_default(
 // models (Qwen3.5-9B, GatedDeltaDecodeConvNormBF16Sg32). Replaces 3 dispatches
 // (GdnConvDecode + GatedDeltaDecodeBF16Sg32 + RmsNormGated) with 1 dispatch
 // (-48 dispatches and -48 barriers/tok on 9B).
-// Default on G14C, G13G, G13C, G16G, G16S, and G17C;
+// Default on G14C, G13G, G13C, G16G, G16S, G17C, and BMG;
 // MLX_OMARCHY_GDN_COALESCED=0 disables. G17C (Apple M5 Max) is admitted
 // ahead of its ABBA for the w7C verification pass (G2 dispatch).
+// BMG (Arc Pro B60, ANV): measured with the Sg32Fast variant on
+// Qwen3.5-9B-MLX-4bit (4-pair interleaved ABBA, identical greedy ids sha
+// 394624c59cb39633 on all 8 legs): 44.97 -> 48.00 tok/s (+6.7%, 4/4 pairs).
 inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G16S") != std::string::npos ||
-      device_name.find("G17C") != std::string::npos;
+      device_name.find("G17C") != std::string::npos ||
+      device_name.find("BMG") != std::string::npos;
 }
 
 // Fast Sg32 coalesced GDN conv + delta + gated-RMSNorm variant
@@ -1067,6 +1074,9 @@ inline bool gdn_conv_coalesced_f32a_default(const std::string& device_name) {
 // shows Sg32Fast at 11.3 ms/96-tok gen vs Sg32 15.9 ms (-29%, 4/4 clean
 // reps, identical greedy digest) - stacks on the Sg32 admission above
 // (receipts/2026-12-10-radv-gfx1201-gdn-sg32.md).
+// BMG (Arc Pro B60, ANV): Sg32Fast runs 50.7 us/dispatch vs 74.3 us plain
+// Sg32 vs 103 us for the composed conv+delta+norm chain it replaces
+// (Qwen3.5-9B-4bit, n=1776; e2e +6.7% ABBA above).
 inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
@@ -1075,7 +1085,8 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G16C") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
-      device_name.find("RADV GFX1201") != std::string::npos;
+      device_name.find("RADV GFX1201") != std::string::npos ||
+      device_name.find("BMG") != std::string::npos;
 }
 
 // 4-way Dv-split GDN decode conv+delta+norm pair
@@ -1112,6 +1123,12 @@ inline bool gdn_conv_dvsplit_default(const std::string& device_name) {
 // native GQA decode (hk != hv); MLX_OMARCHY_GDN_DECODE_COALESCED=0
 // disables. G17C (Apple M5 Max) is admitted ahead of its ABBA for the
 // w7C verification pass (G2 dispatch).
+// BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe): Qwen3.5-9B-MLX-4bit ctx~110
+// decode, 5-pair interleaved ABBA with ambient-contention leg drop
+// (identical greedy token IDs on all 10 legs): +3.5% e2e (42.39 -> 43.87
+// tok/s); GPU-busy profile shows GatedDeltaDecodeBF16Sg32 at 53.6us vs
+// PfComposedGqa at ~72us plus the two q/k CopyGeneral dispatches skipped
+// per layer. BMG admission is f32-A_log only, matching G13G scoping.
 // RADV GFX1201 (RX 9070, Mesa 26.3.1): the coalesced Sg32 decode stacks
 // with word_r2s4 on the same run — +6.4% over word-only (42.38 -> 45.11
 // tok/s, 16-leg interleaved round-robin), identical greedy tokens
@@ -1124,6 +1141,7 @@ inline bool gdn_decode_coalesced_default(
           device_name.find("G16G") != std::string::npos ||
           device_name.find("G16S") != std::string::npos ||
           device_name.find("G17C") != std::string::npos ||
+          (a_log_f32 && device_name.find("BMG") != std::string::npos) ||
           device_name.find("RADV GFX1201") != std::string::npos) &&
       hk != hv;
 }
