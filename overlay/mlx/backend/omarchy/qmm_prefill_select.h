@@ -213,6 +213,11 @@ inline bool qmm_coopmat_rows128_requested(const CapabilityReport& caps) {
   }
   // Capability default for unlisted parts: the 128-row SG8 build needs a
   // 256-lane workgroup and its K=64 staged tile in shared memory.
+  // G17P (A18 Pro) reaches the 128-row pick through this ladder and it is
+  // the measured best on the part: rows64 +0.1%, rows32 -11.3%,
+  // rows64-sg4 -1.8%, staged-x -12%, N1 raster -7.6% pf2048, cheap-deq
+  // -7%, occupancy step-down +1.5%/-1.4% (all digest-identical;
+  // receipts/2026-12-12-g17p-prefill-profile.md).
   return qmm_coopmat_tile_family_capable(caps) &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
