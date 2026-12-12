@@ -2976,6 +2976,26 @@ TEST_CASE("G16G takes recur32 mode 1 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 0);
 }
 
+// G13S (Apple M1 Pro) admission: maskless GDN prefill takes recur32 mode 1
+// — Qwen3.8-2B-4bit pf512 +2.0% (8/8 interleaved legs, ids identical);
+// Qwen3-4B pf-neutral with identical ids; the H392-caveat model
+// Qwen3.5-9B +1.2% pf with identical ids (no flip). Masked G13 prefill
+// keeps its existing mode 2.
+// receipts/2026-12-11-w8a-g13s-part-pass.md
+TEST_CASE("G13S takes recur32 mode 1 on maskless GDN prefill") {
+  using namespace omarchy;
+  const std::string g13s = "Apple M1 Pro (G13S C0)";
+
+  CHECK(gdn_recur32_default_mode(g13s, false, false) == 1);
+  CHECK(gdn_recur32_default_mode(g13s, true, false) == 2);
+  CHECK(gdn_recur32_default_mode(g13s, false, true) == 0);
+  CHECK(gdn_recur32_default_mode(g13s, true, true) == 0);
+  // Sibling parts keep their measured modes.
+  CHECK(gdn_recur32_default_mode("Apple M1 Max (G13C C0)", false, false) == 1);
+  CHECK(gdn_recur32_default_mode("Apple M1 (G13G B0)", false, false) == 1);
+  CHECK(gdn_recur32_default_mode("Apple M1 Ultra (G13D B0)", false, false) == 0);
+}
+
 // RADV NAVI33 (RX 7600 eGPU) admissions: equal-head GDN decode takes
 // the coalesced conv+delta+norm kernel (+3.7% decode, identical greedy
 // ids, 4-pair ABBA) and maskless GDN prefill takes recur32 mode 2
