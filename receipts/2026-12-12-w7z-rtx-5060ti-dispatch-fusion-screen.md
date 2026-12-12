@@ -61,3 +61,49 @@ partial fusions that add GPU-side serialization lose.
 Bit-exactness held on every leg (greedy ids_sha256_16 identical arms vs arms).
 No code change survives the screen; this receipt records the evidence against
 re-screening the same knobs on this part.
+
+## Appendix — steady-state per-layer dispatch sequence (submit 926, +diag.ea2d663be)
+
+The 2B decode super-period repeats every ~23 dispatches: 3 GDN layers + 1
+gated-attention layer; 24 layers total = 18 GDN + 6 attention + lm_head chain.
+
+GDN layer (x18, 5 dispatches):
+
+    QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M   (qkv in-proj GEMV)
+    GatedDeltaDecodeStateBF16                      (bf16-state delta step —
+        it IS the main kernel: h0 bf16 swaps the variant in at
+        primitives.cpp:26330 switch, not a companion dispatch)
+    QmmVecQ4OutgateResNormBF16R2S8W2               (fused outgate+resnorm QMV)
+    QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1     (o_proj GEMV)
+    QmmVecQ4OutgateResNormBF16R2S8W2               (second fused QMV)
+
+Attention layer (x6, 6 dispatches):
+
+    SdpaDecodeOnlineRopeSg32BF16Hd256Fast          (fused online-rope SDPA)
+    FastRopeNormAppleBF16 n=2                      (k norm+rope)
+    FastRopeNormAppleBF16 n=8                      (q norm+rope)
+    SliceUpdatePairU128                            (KV cache write)
+    SdpaDecodeNativeBF16Hd256                      (native tail)
+    GatedDeltaDecodeConvBF16PfGqa                  (qk causal-conv for the
+        gated-attention path — NOT a GDN-state consumer)
+
+Correction to the "fuse conv+state" premise: on this model the Conv and State
+kernels live on DIFFERENT layer types — there is no per-layer conv+state pair
+to merge. The fusable same-layer surfaces that remain are:
+  (a) the two OutgateResNorm QMVs + WordSubgroup GEMV sandwich in the GDN
+      block (three separate n<=192 QMV dispatches on adjacent inputs),
+  (b) the FastRopeNorm n=2 + n=8 pair in the attention block (same kernel,
+      two sizes, sequential on the same stream),
+  (c) State+Multi inside one dispatch (different op classes — hard).
+
+## Additional geometry/route screens (same wheel, ids identical all arms)
+
+| screen | arm med vs base | verdict |
+|---|---|---|
+| MLX_OMARCHY_GDN_SG32_FAST=1 | ~206 vs ~206 | wash — BMG's 103->50.7us conv+norm kernel gated off by the 2B's non-pow2 GQA shape |
+| MLX_OMARCHY_GDN_DVSPLIT=1 | ~206 vs ~206 | wash |
+| MLX_OMARCHY_QMM_GEOM=2x16w2 | ~145 vs ~206 | **-30%** — halves QMV dispatch count (~-45/tok) yet LOSES: wider workgroups add GPU time while the GPU already idles 56%. Definitive evidence that on this host-bound part, per-dispatch GPU cost — not count — dominates the residual wall time |
+
+The 2x16w2 negative closes the loop: with the batch-work row landing, GPU-side
+efficiency — not dispatch count — is what limits further gains on Blackwell;
+fusions that buy dispatches at the price of GPU serialization lose.
