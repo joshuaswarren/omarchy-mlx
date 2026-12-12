@@ -223,6 +223,13 @@ FusedChain::FusedChain(bool gate_enabled, bool materialize_intermediates)
   // (eval_compiled_tape) and handed in, so the off path costs no env
   // lookups at all.
   impl_->gate_enabled = gate_enabled;
+  impl_->materialize_intermediates = materialize_intermediates;
+  impl_->node_ids.reserve(kMaxChainInstrs);
+  impl_->node_arrays.reserve(kMaxChainInstrs);
+  impl_->program.reserve(kMaxChainInstrs);
+  impl_->leaves.reserve(kMaxChainLeaves);
+  impl_->leaf_offsets.reserve(kMaxChainLeaves);
+  impl_->leaf_modes.reserve(kMaxChainLeaves);
 }
 FusedChain::~FusedChain() = default;
 FusedChain::FusedChain(FusedChain&& other)
@@ -258,6 +265,29 @@ size_t FusedChain::size() const {
 
 std::uintptr_t FusedChain::tail_id() const {
   return impl_->node_ids.back();
+}
+
+bool FusedChain::is_open() const {
+  return impl_->open;
+}
+
+void FusedChain::reset_for_eval() {
+  // Pooled slots keep their container capacity across evals; every
+  // array reference and plan scratch resets so a stale chain can
+  // never leak buffers or gate a new member.
+  impl_->node_ids.clear();
+  impl_->node_arrays.clear();
+  impl_->program.clear();
+  impl_->leaves.clear();
+  impl_->leaf_offsets.clear();
+  impl_->leaf_modes.clear();
+  impl_->count = 0;
+  impl_->last_dim = 0;
+  impl_->eval_shape.clear();
+  impl_->dtype = float32;
+  impl_->tail_array.reset();
+  impl_->open = false;
+  impl_->saw_tape_output = false;
 }
 
 bool FusedChain::carries(std::uintptr_t id) const {
@@ -475,7 +505,9 @@ bool FusedChain::try_add(
 
   impl_->program.push_back(pack_instruction(op, a.value(), b.value(), dst));
   impl_->node_ids.push_back(node.id());
-  impl_->node_arrays.push_back(node);
+  if (impl_->materialize_intermediates) {
+    impl_->node_arrays.push_back(node);
+  }
   impl_->dtype = node.dtype();
   impl_->tail_array = node;
   if (!impl_->open) {
@@ -670,7 +702,14 @@ void dispatch_chain(
   params.rhs_offset = chain.leaf_modes.size() > 0 ? chain.leaf_modes[0] : 0;
   params.output_offset = chain.leaf_modes.size() > 1 ? chain.leaf_modes[1] : 0;
   params.aux_size = chain.leaf_modes.size() > 2 ? chain.leaf_modes[2] : 0;
-  params.aux_offset = materialize_intermediates ? 1u : 0u;
+  // Leaf slot 2 doubles as the first intermediate writeback
+  // (fused_chain.comp's LeafCOrFirstIntermediate): with all three
+  // leaf slots occupied there is no free writeback slot, so the
+  // writeback flag and bindings drop out together or leaf2 is
+  // clobbered by instruction 0's result.
+  const bool write_intermediates =
+      materialize_intermediates && chain.leaves.size() < kMaxChainLeaves;
+  params.aux_offset = write_intermediates ? 1u : 0u;
 
   std::array<ComputeBinding, kMaxChainLeaves + 3> bindings{
       binding(out),
@@ -682,7 +721,7 @@ void dispatch_chain(
   for (size_t i = 0; i < chain.leaves.size(); ++i) {
     bindings[i] = binding(chain.leaves[i]);
   }
-  if (materialize_intermediates && !chain.node_arrays.empty()) {
+  if (write_intermediates && !chain.node_arrays.empty()) {
     bindings[2] = binding(chain.node_arrays[0]);
     if (chain.node_arrays.size() > 2) {
       bindings[5] = binding(chain.node_arrays[1]);
@@ -729,11 +768,23 @@ std::optional<array> FusedChain::evaluate(const Stream& stream) {
 }
 
 void FusedChain::evaluate_tail(const Stream& stream) {
+  impl_->open = false;
   if (impl_->node_ids.empty() || !impl_->tail_array) {
     return;
   }
+  if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
+    std::fprintf(
+        stderr,
+        "[elem-chain] eval_tail tail=%zu members=%zu\n",
+        impl_->tail_array->id(),
+        impl_->node_ids.size());
+  }
   dispatch_chain(
       *impl_, *impl_->tail_array, stream, impl_->materialize_intermediates);
+  // Slots are reused within an eval: drain so a member that arrives
+  // after this flush can re-head the chain cleanly instead of
+  // appending onto a dispatched program.
+  reset_for_eval();
 }
 
 namespace {
@@ -741,7 +792,23 @@ namespace {
 // fork: a sibling interior member that consumes no chain input (a second
 // branch head — e.g. the second sigmoid of mul(sigma(a), sigma(b))). It
 // joins the open chain without consuming the tail's register.
-enum class EagerStep : uint8_t { skip, sigmoid, gate_mul, output_mul, fork };
+enum class EagerStep : uint8_t {
+  skip,
+  sigmoid,
+  gate_mul,
+  output_mul,
+  fork,
+  // Generic eager elementwise-chain roles: group carries a slot index
+  // into EagerFusionState::elem_chains, not a tape id.
+  elem_head,
+  elem_mid,
+  elem_tail,
+};
+
+bool is_elem_chain_step(EagerStep step) {
+  return step == EagerStep::elem_head || step == EagerStep::elem_mid ||
+      step == EagerStep::elem_tail;
+}
 
 struct EagerRole {
   std::uintptr_t group;
@@ -1420,6 +1487,10 @@ class RoleMap : public std::unordered_map<std::uintptr_t, V> {
 struct EagerFusionState {
   RoleMap<EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
+  // Generic elementwise-chain plans index this directly (elem_* roles
+  // carry the slot), avoiding per-member map lookups and per-chain
+  // node allocation on the eval hot path.
+  std::vector<FusedChain> elem_chains;
   TapeIndex<size_t> gemv_roles;
   std::vector<GemvGroup> gemv_groups;
   TapeIndex<size_t> res_norm_skip_roles;
@@ -1649,6 +1720,9 @@ struct EagerFusionState {
   void reset() {
     roles.clear();
     chains.clear();
+    for (auto& chain : elem_chains) {
+      chain.reset_for_eval();
+    }
     gemv_groups.clear();
     dense_gemv_groups.clear();
     slice_update_pairs.clear();
@@ -3298,7 +3372,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     uint32_t group_ref = 0;
-    if (role.step == EagerStep::skip) {
+    if (role.step == EagerStep::skip || is_elem_chain_step(role.step)) {
       group_ref = static_cast<uint32_t>(role.group);
     } else {
       auto tail_idx = find_tape_pos(role.group, id_map);
@@ -4612,16 +4686,22 @@ bool instantiate_fold_plan(
     // A lazy-interior role skipped materializing this member because the
     // scan proved it tape-private. The plan key does not see descriptor
     // use counts, so a replayed tape may hold a member that has since
-    // gained an outside reference — recheck, else the outside reader
+    // gained an outside reference - recheck, else the outside reader
     // gets a buffer-less array. Interior members always have exactly
     // one tape consumer (the next chain step).
     if (rt.lazy_interior &&
         !rope_norm_fold_node_private(tape[rt.node_idx], 1)) {
       return false;
     }
-    const std::uintptr_t group_val = (rt.step == EagerStep::skip)
+    const std::uintptr_t group_val =
+        (rt.step == EagerStep::skip || is_elem_chain_step(rt.step))
         ? static_cast<std::uintptr_t>(rt.group_ref)
         : tape[rt.group_ref].id();
+    if (rt.step == EagerStep::elem_head) {
+      while (state.elem_chains.size() <= rt.group_ref) {
+        state.elem_chains.emplace_back(true, false);
+      }
+    }
     state.roles.emplace(
         tape[rt.node_idx].id(),
         EagerRole{group_val, rt.step, rt.lazy_interior});
@@ -12321,6 +12401,235 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         claimed.put_if_absent(tail.id(), 1);
       }
     }
+  // Generic elementwise chains - the LAST planning pass, after every
+  // dedicated fold has claimed its nodes. Chains reuse the SwiGLU
+  // trio's role contract exactly: sigmoid opens a FusedChain at the
+  // first member, gate_mul extends it, output_mul closes it and
+  // dispatches into the tail's array; the group key is the tail id.
+  // Interior members never materialize, so each must be tape-private:
+  // exactly one consumer edge and no outside desc references (any
+  // in-tape input an unclaimed member reads is materialized: a fold
+  // that meant to skip it would have failed its own use-count privacy
+  // check because this member's edge raises uses). A chain extends
+  // only along sole-consumer edges to a chainable node of the same
+  // shape, dtype and stream; try_add re-verifies every member at
+  // dispatch and closes the chain cleanly on refusal, so a plan that
+  // over-reaches degrades to shorter chains plus ordinary evals.
+  // MLX_OMARCHY_EAGER_CHAIN=0 restores per-node dispatch for these.
+  const char* elem_chain_env = omarchy::env_str("MLX_OMARCHY_EAGER_CHAIN");
+  const bool elem_chain_off = elem_chain_env != nullptr &&
+      elem_chain_env[0] == '0' && elem_chain_env[1] == '\0';
+  static const bool elem_chain_trace =
+      omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE") != nullptr;
+  if (!elem_chain_off &&
+      device().compute().binding_limit() >= kMaxChainLeaves + 3) {
+    auto chainable = [&](const array* n) -> bool {
+      return n != nullptr && !claimed.count(n->id()) &&
+          FusedChain::can_start(*n);
+    };
+    // Tape-private: desc refs are exactly the tape entry, the single
+    // consumer edge, and sibling aliases of the same desc.
+    auto chain_private = [](const array& n) -> bool {
+      return n.desc_use_count() ==
+          static_cast<long>(2 + n.siblings().size());
+    };
+    // The node's only tape consumer when it is a chainable node that
+    // reads it on the same stream and produces the same shape and
+    // dtype. uses==1 makes consumer_of that sole consumer.
+    auto sole_consumer = [&](const array& n) -> const array* {
+      const size_t* u = uses.find(n.id());
+      if (u == nullptr || *u != 1) {
+        return nullptr;
+      }
+      const array* const* c = consumer_of.find(n.id());
+      if (c == nullptr || !chainable(*c)) {
+        return nullptr;
+      }
+      const array& cons = **c;
+      if (cons.primitive().stream() != n.primitive().stream() ||
+          cons.dtype() != n.dtype() || cons.shape() != n.shape()) {
+        return nullptr;
+      }
+      for (const auto& in : cons.inputs()) {
+        if (in.id() == n.id()) {
+          return &cons;
+        }
+      }
+      return nullptr;
+    };
+    // Eval pops tape.back(), so reverse iteration is eval order:
+    // producers are visited before their consumers and a maximal run
+    // is claimed before any of its members can seed a shorter chain.
+    size_t n_chains = 0;
+    size_t n_chain_members = 0;
+    for (auto it = tape.rbegin(); it != tape.rend(); ++it) {
+      const array* cur = &*it;
+      if (!chainable(cur) || !chain_private(*cur)) {
+        continue;
+      }
+      const array* members[kMaxChainInstrs];
+      size_t n_members = 0;
+      // count/last_dim mirror try_add's eval_shape: same-shape chains
+      // resolve to the member shape.
+      uint32_t plan_count = 0;
+      uint32_t plan_last_dim = 0;
+      if (!cur->shape().empty()) {
+        int64_t nprod = 1;
+        for (auto d : cur->shape()) {
+          nprod *= d;
+        }
+        if (nprod <= static_cast<int64_t>(
+                         std::numeric_limits<uint32_t>::max())) {
+          plan_count = static_cast<uint32_t>(nprod);
+          plan_last_dim = static_cast<uint32_t>(cur->shape().back());
+        }
+      }
+      // Leaf accounting mirrors encode_leaf: a chain that would
+      // outgrow kMaxChainLeaves only degrades mid-eval, so stop the
+      // plan at the last member whose leaves still fit. The eval-time
+      // try_add stays the authority for cached replays.
+      std::uintptr_t leaf_ids[kMaxChainLeaves + 1];
+      size_t leaf_offs[kMaxChainLeaves + 1];
+      uint32_t leaf_modes[kMaxChainLeaves + 1];
+      size_t n_plan_leaves = 0;
+      auto leaf_fits = [&](const array& in) -> bool {
+        // An unmaterialized leaf reports data_size 0: its mode cannot
+        // be classified during planning, so account it as one slot by
+        // id and let the eval-time try_add verify it for real.
+        if (in.data_size() == 0) {
+          for (size_t i = 0; i < n_plan_leaves; ++i) {
+            if (leaf_ids[i] == in.id()) {
+              return true;
+            }
+          }
+          if (n_plan_leaves >= kMaxChainLeaves) {
+            return false;
+          }
+          leaf_ids[n_plan_leaves] = in.id();
+          leaf_offs[n_plan_leaves] = 0;
+          leaf_modes[n_plan_leaves] = kLeafScalar;
+          ++n_plan_leaves;
+          return true;
+        }
+        const auto mode = leaf_mode_for(in, plan_count, plan_last_dim);
+        if (!mode) {
+          return false;
+        }
+        if (mode.value() == kLeafDirect) {
+          if (!in.flags().row_contiguous) {
+            return false;
+          }
+        } else if (mode.value() != kLeafScalar && !in.flags().contiguous) {
+          return false;
+        }
+        const size_t item_offset = in.offset() / in.itemsize();
+        if (item_offset >
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max()) / 2) {
+          return false;
+        }
+        for (size_t i = 0; i < n_plan_leaves; ++i) {
+          if (leaf_ids[i] == in.id() && leaf_offs[i] == item_offset &&
+              leaf_modes[i] == mode.value()) {
+            return true;
+          }
+        }
+        if (n_plan_leaves >= kMaxChainLeaves) {
+          return false;
+        }
+        uint32_t span;
+        switch (mode.value()) {
+          case kLeafDirect:
+            span = plan_count;
+            break;
+          case kLeafModLast:
+            span = plan_last_dim;
+            break;
+          case kLeafDivLast:
+            span = plan_count / plan_last_dim;
+            break;
+          default:
+            span = 1;
+            break;
+        }
+        if (!compute_index_span_fits(item_offset, span)) {
+          return false;
+        }
+        // The buffer bound is verified at eval; leaf buffers may not
+        // be materialized during planning.
+        leaf_ids[n_plan_leaves] = in.id();
+        leaf_offs[n_plan_leaves] = item_offset;
+        leaf_modes[n_plan_leaves] = mode.value();
+        ++n_plan_leaves;
+        return true;
+      };
+      bool seed_ok = plan_count != 0;
+      for (const auto& in : cur->inputs()) {
+        if (!seed_ok || !leaf_fits(in)) {
+          seed_ok = false;
+          break;
+        }
+      }
+      if (seed_ok) {
+        members[n_members++] = cur;
+        while (n_members < kMaxChainInstrs) {
+          const array* next = sole_consumer(*cur);
+          if (next == nullptr || !chain_private(*cur)) {
+            break;
+          }
+          bool fits = true;
+          for (const auto& in : next->inputs()) {
+            if (in.id() != cur->id() && !leaf_fits(in)) {
+              fits = false;
+              break;
+            }
+          }
+          if (!fits) {
+            break;
+          }
+          cur = next;
+          members[n_members++] = cur;
+        }
+      }
+      if (n_members < 2) {
+        continue;
+      }
+      if (elem_chain_trace) {
+        std::fprintf(stderr, "[elem-chain] grp:");
+        for (size_t mi = 0; mi < n_members; ++mi) {
+          const array* mm = members[mi];
+          std::fprintf(
+              stderr, " %s#%zu(in:",
+              mm->has_primitive() ? mm->primitive().name() : "?",
+              mm->id());
+          for (const auto& in : mm->inputs()) {
+            std::fprintf(stderr, "%zu,", in.id());
+          }
+          std::fprintf(stderr, ")");
+        }
+        std::fprintf(stderr, "\n");
+      }
+      const std::uintptr_t group = state->elem_chains.size();
+      state->elem_chains.emplace_back(true, false);
+      for (size_t mi = 0; mi < n_members; ++mi) {
+        const EagerStep step = (mi == 0) ? EagerStep::elem_head
+            : (mi + 1 == n_members) ? EagerStep::elem_tail
+                                    : EagerStep::elem_mid;
+        state->roles.emplace(members[mi]->id(), EagerRole{group, step});
+        claimed.put_if_absent(members[mi]->id(), 1);
+      }
+      ++n_chains;
+      n_chain_members += n_members;
+    }
+    if (elem_chain_trace && n_chains > 0) {
+      std::fprintf(
+          stderr,
+          "[elem-chain] tape=%zu chains=%zu members=%zu\n",
+          tape.size(),
+          n_chains,
+          n_chain_members);
+
+    }
+  }
   }
   if (use_cache) {
     if (auto tmpl = extract_fold_plan_template(*state, tape, key_id_map)) {
@@ -12331,6 +12640,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     print_fold_timing(tape.size(), plan_t0, *state, cache_status);
   }
 }
+
 
 EagerFusionScope::~EagerFusionScope() {
   static const bool fold_timing =
@@ -15943,11 +16253,79 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     return true;
   }
 
+  if (role.step == EagerStep::elem_head) {
+    // The chain interpreter binds up to kMaxChainLeaves + 3 buffers.
+    if (device().compute().binding_limit() < kMaxChainLeaves + 3) {
+      return false;
+    }
+    if (role.group >= eager_state->elem_chains.size()) {
+      return false;
+    }
+    auto& chain = eager_state->elem_chains[role.group];
+    if (!chain.try_add(node, node.inputs(), false)) {
+      if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
+        std::fprintf(
+            stderr, "[elem-chain] head FAIL %s#%zu\n",
+            node.primitive().name(), node.id());
+      }
+      return false;
+    }
+    return true;
+  }
+  if (role.step == EagerStep::elem_mid ||
+      role.step == EagerStep::elem_tail) {
+    if (role.group >= eager_state->elem_chains.size()) {
+      return false;
+    }
+    auto& chain = eager_state->elem_chains[role.group];
+    if (!chain.is_open()) {
+      // The planned head (or an earlier member) failed to join, so the
+      // slot is closed. Let this member re-head it: the rest of the
+      // planned chain still fuses instead of every member falling
+      // back to per-node dispatch.
+      if (!chain.try_add(node, node.inputs(), false)) {
+        if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
+          std::fprintf(
+              stderr, "[elem-chain] orphan member %s#%zu\n",
+              node.primitive().name(), node.id());
+        }
+        return false;
+      }
+      if (role.step == EagerStep::elem_tail) {
+        chain.evaluate_tail(stream);
+      }
+      return true;
+    }
+    if (!chain.try_add(node, node.inputs(), false)) {
+      if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
+        std::fprintf(
+            stderr, "[elem-chain] try_add FAIL %s#%zu -> partial tail\n",
+            node.primitive().name(), node.id());
+      }
+        chain.evaluate_tail(stream);
+      return false;
+    }
+    if (role.step == EagerStep::elem_tail) {
+      chain.evaluate_tail(stream);
+    }
+    return true;
+  }
+
   auto chain_it = eager_state->chains.find(role.group);
   if (chain_it == eager_state->chains.end()) {
+    if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
+      std::fprintf(
+          stderr, "[elem-chain] orphan member %s#%zu\n",
+          node.primitive().name(), node.id());
+    }
     return false;
   }
   if (!chain_it->second.try_add(node, node.inputs(), false)) {
+    if (omarchy::env_str("MLX_OMARCHY_CHAIN_TRACE")) {
+      std::fprintf(
+          stderr, "[elem-chain] try_add FAIL %s#%zu -> partial tail\n",
+          node.primitive().name(), node.id());
+    }
     chain_it->second.evaluate_tail(stream);
     eager_state->chains.erase(chain_it);
     return false;
