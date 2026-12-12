@@ -126,3 +126,19 @@ Honest status of the claims:
 - New coverage: `tests/test_sdpa_coopmat_pv_out_layout.py` — packed GQA
   decode destination and strided multi-chunk prefill fallback, each vs an
   fp64 composed reference + bit-exact rerun. 2/2 pass on arm diag build.
+
+## Scope
+
+The per-chunk copy drop applies only when the PV destination view is
+packed row-major (the single-chunk decode regroup); strided
+destinations — chunked prefill row views — keep the `result_c` +
+`General` copy unchanged.
+
+On the operand side, the claim holds for dense, row-contiguous inputs.
+A strided operand never reaches a layout gate as a view: the backend's
+`materialize_batched_matrix` pass (`Convolution::eval_gpu` and the same
+pre-gate materialization used by other primitives) runs one
+`CopyGeneral` dispatch per strided operand first, so gates only ever
+see a dense temp. Strided inputs therefore still pay one
+materialization copy per strided operand — a cost the benchmark above
+never incurs because every leg feeds dense, row-contiguous inputs.
