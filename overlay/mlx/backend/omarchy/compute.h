@@ -1022,9 +1022,6 @@ enum class ComputeKernel : uint16_t {
   Exl3DecodeF32,
   Exl3DecodeF16,
   Exl3DecodeBF16,
-  // EXL3 fused multi-row GEMV (fast::Exl3GemvMr;
-  // shaders/exl3_gemv_mr.comp).
-  Exl3GemvMrF32,
   // Decode gather_qmm_sub reading the scales, biases and index arrays in
   // place (no per-call staging copy). Append-only profile id.
   GatherQmmSubDirectF16,
@@ -2924,6 +2921,10 @@ enum class ComputeKernel : uint16_t {
   // SUBGROUPS=32, group_size 64) with optional additive bf16 mask and/or
   // attention sinks (sdpa_decode_online_q4.comp). Appended before Count.
   SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128,
+  // EXL3 fused multi-row GEMV (fast::Exl3GemvMr;
+  // shaders/exl3_gemv_mr.comp). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  Exl3GemvMrF32,
   Count,
 };
 
