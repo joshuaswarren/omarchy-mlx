@@ -2345,8 +2345,13 @@ TEST_CASE("kvarn k4v2 decode sdpa admits workgroup variants per the device bound
     CHECK(gated);
   }
   if (profile_is(kWorkgroup256)) {
-    // 256-lane ceiling: only the Sg8 build fits.
-    CHECK_EQ(admits(8), 8u);
+    // 256-lane ceiling: Sg16 and Sg32 refuse on the workgroup bound
+    // alone. Sg8 fits it, so its admission follows the subgroup bound
+    // this profile leaves at hardware truth: native 32 lanes, or a
+    // pin32 admission covering 256 threads.
+    const bool sub8 = c.subgroup_size == 32u ||
+        c.subgroup_size_32_admitted_max_wg >= 256u;
+    CHECK_EQ(admits(8), sub8 ? 8u : 0u);
     CHECK_EQ(admits(16), 0u);
     CHECK_EQ(admits(32), 0u);
   }
