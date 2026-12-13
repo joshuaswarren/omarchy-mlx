@@ -78,3 +78,40 @@ Core x3 + 6 Coda, MoE 128e k8, NVFP4, 512K ctx).
    harness; arms greedy vs LoopSpec; exact ids required.
 7. AlphaQ: standalone HT-SR spectral bit-allocation pass over the 128 experts
    (offline tool; no decode-path change).
+
+## Status 2026-12-13 (end of first implementation pass)
+
+**VERIFIED, on the 16-inch M1 Max (jw16) Apple GPU, real weights
+(`mlx-community/Inkling-2-Mini-oQ4e-mtp` snapshot `3eea0427…`,
+venv `~/.venvs/w98-b60`):**
+
+- Tiny-model exactness soak: **20/20 configurations bit-identical**
+  (5 model seeds x 4 prompt/gen lengths) — `test_loopspec_exact.py`.
+- Real model, 256-token greedy decode: **token stream bit-identical to plain
+  greedy** (`exact=True`); coherent text ("the movement of the Earth's crust…").
+- LoopAhead (the serial prior art) is NOT exact on the real checkpoint under
+  the same harness — LoopSpec is the first exact pipelined looped decode on
+  this stack.
+
+**Speed: NOT yet a win — 20.0 vs 25.9 tok/s plain (0.77x).** The mechanism
+works (346 batched steps for 256 tokens = 2.2x fewer core weight streams than
+plain's 3-per-token), but per-visit Python/MLX graph-dispatch overhead and the
+1.35 steps-per-token stagger eat the saving. The paper's 3.4x comes from a
+CUDA-graph-compiled step. Named follow-ups:
+
+1. `mx.compile` the batched step (or a Metal/CUDA fused step kernel) — the
+   overhead is dispatch, not math.
+2. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4
+   KV residual) — attacks attention/KV, complementary.
+3. LoopCache cyclic KV — the long-context leg.
+4. AlphaQ — offline HT-SR expert bit allocation (no decode path change).
+
+## Files
+
+- `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
+- `layers-w98-split.py` — the generator-split `DecoderLayer` (`_iter_call` +
+  thin `__call__`) against the loopahead-era layers.py; the PR packages this
+  as a series patch.
+- `test_loopspec_exact.py` — tiny-model exactness test (run anywhere mlx
+  imports; 20/20 with the soak loop in the receipt).
+- `realbench.py` / `realbench2.py` — real-model exactness + perf harness.
