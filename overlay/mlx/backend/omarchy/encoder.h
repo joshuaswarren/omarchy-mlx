@@ -25,6 +25,7 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/stream.h"
 
 namespace mlx::core::omarchy {
@@ -493,7 +494,7 @@ MLX_API std::vector<uint32_t> wave_levels(std::span<const WaveNode> nodes);
 class MLX_API CommandEncoder
     : public std::enable_shared_from_this<CommandEncoder> {
  public:
-  explicit CommandEncoder(Device& device);
+  explicit CommandEncoder(Device& device, int stream_index = -1);
   ~CommandEncoder();
 
   CommandEncoder(const CommandEncoder&) = delete;
@@ -585,6 +586,20 @@ class MLX_API CommandEncoder
   // between the tape and eager paths. Recording is single-threaded per
   // encoder, so a plain bool is safe.
   bool in_tape_recording{false};
+
+  // Per-stream GPU load balancing (ml-explore/mlx#5133).
+  // Returns false if this stream must wait for its budget before the next op.
+  bool check_budget();
+  void wait_for_budget();
+  bool stream_budget_reached() const {
+    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    return budget_ops_ > 0 && budget_ops_ < StreamBudget::kNoLimit &&
+        node_count_ >= budget_ops_;
+  }
+  void set_suppress_budget(bool suppress) {
+    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    suppress_budget_ = suppress;
+  }
 
   // Nodes recorded in the open batch. The evaluator flushes the batch at
   // kBatchNodeBudget so a long graph cannot pin unbounded temporaries
@@ -1159,6 +1174,11 @@ class MLX_API CommandEncoder
   bool batch_has_moe_gather_{false};
   bool batch_has_moe_gather_q4_{false};
   uint64_t last_completion_{0};
+  std::shared_ptr<StreamBudget> budget_;
+  int budget_ops_{0};
+  bool suppress_budget_{false};
+  VkQueryPool timestamp_pool_{VK_NULL_HANDLE};
+  bool slot_timestamp_armed_{false};
   VkDescriptorPool desc_pool_{VK_NULL_HANDLE};
   uint32_t desc_pool_remaining_{0};
   // Serializes every mutation of encoder state: deferred signals let a

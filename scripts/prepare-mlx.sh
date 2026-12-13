@@ -466,6 +466,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # with per-channel sealed-block mean offsets and inline raw BF16 tail.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-sealkv-sdpa-decode.patch"
+# Per-stream GPU load balancing (upstream ml-explore/mlx#5133 APIs:
+# set_stream_budget, clear_stream_budget, reset_stream_budget,
+# get_stream_usage) backed natively by Omarchy Vulkan timestamp queries.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-stream-budget.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
