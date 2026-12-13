@@ -60,8 +60,15 @@ this head (#2299's default arm not yet merged); P2 toggles pipelining.
 toksha `e7aae93ef83f9356` identical on every leg (0-ULP confirmed).
 
 Per-kernel attribution (single-lever splits, same harness):
-- swiglu P2 alone (`RESNORM_D2560_P2=0`): 11.41 — **neutral** vs serial.
-- resnorm P2 alone (`SWIGLU_R2S19_P2=0`): 12.24 — **-7.5%**, the whole loss.
+- resnorm P2 alone (`SWIGLU_R2S19_P2=0`): 12.24 — **-7.5%**, the whole
+  combined loss; `R2S10W2VecFastP2` verified dispatching x3986.
+- swiglu P2 alone: 3-pair interleaved, `SWIGLU_R1=0` to reach the R2S19
+  tile on this head (R1 preempts pre-#2299), resnorm forced serial —
+  P2 10.99 vs serial 10.99 ms/tok median, **neutral**; `R2S19W2FastP2`
+  verified dispatching x1131, toksha identical.
+  (An earlier split attempted `SWIGLU_R2S19=1` but on this head the R1
+  arm preempts, so that leg ran serial R1S8 on both sides — corrected by
+  the R1=0 isolation above.)
 
 The 320-thread midSB resnorm tile cannot afford the doubled load buffers:
 register pressure/occupancy cost exceeds the latency hidden on AGX — the
