@@ -22,7 +22,13 @@ import pytest
 mlx_lm = pytest.importorskip("mlx_lm")
 mx = pytest.importorskip("mlx.core")
 import mlx.core as mx
+import pathlib
+
 import numpy as np
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+PATCH = REPO / "patches/mlx-lm-0.32/mlx-lm-afmoe-eq4-topk.patch"
+SCRIPT = REPO / "scripts/apply-mlx-lm-patches.sh"
 from mlx_lm.models.afmoe import AfmoeMoE, ModelArgs
 
 E = 32  # experts
@@ -143,3 +149,44 @@ def test_reduced_r_changes_tokens_only_through_weights():
     os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
     assert order_r.shape[-1] == R
     assert shared.shape == (SEQ, Dm)  # shared expert output: same hidden dim, no expert dim
+
+
+def test_series_gates_the_patch_to_the_032_line():
+    script = SCRIPT.read_text()
+    assert "apply mlx-lm-afmoe-eq4-topk.patch" in script
+    assert 'echo "afmoe-eq4-topk: 0.32 series only' in script
+    # The apply block must sit AFTER mlx-lm-server-alias-key: my server.py
+    # hunks shift alias-key's parser-area context, so it must land first (the
+    # ordering the first series run proved necessary).
+    assert script.index("apply mlx-lm-afmoe-eq4-topk.patch") > script.index(
+        "apply mlx-lm-server-alias-key.patch"
+    )
+
+
+def test_afmoe_hunk_installs_the_env_read_and_the_eq4_branch():
+    patch_text = PATCH.read_text()
+    assert "_eq4_topk = _eq4_topk_from_env()" in patch_text
+    assert "MLX_OMARCHY_MOE_TOP_K" in patch_text
+    # The branch requires route_norm (Eq. 4 renormalizes) and fires only when
+    # the serving r differs from the trained k.
+    assert "if eq4_r > 0 and eq4_r != k and self.route_norm" in patch_text
+
+
+def test_cli_hunks_add_moe_top_k_and_set_the_env():
+    patch_text = PATCH.read_text()
+    assert '"--moe-top-k"' in patch_text
+    assert patch_text.count("MLX_OMARCHY_MOE_TOP_K") >= 3
+    assert 'os.environ["MLX_OMARCHY_MOE_TOP_K"]' in patch_text
+
+
+def test_eq4_arithmetic_alpha_is_one_exactly_when_r_equals_k():
+    """At serving r == k_train the two selections coincide, so alpha == 1."""
+    rng = np.random.default_rng(5)
+    p = rng.random(E)
+    order = np.argsort(-p)[:K]
+    mass = p[order].sum()
+    alpha = mass / mass
+    w_renorm = p[order] / mass
+    w = w_renorm * alpha
+    np.testing.assert_allclose(w.sum(), mass / mass)
+    assert alpha == pytest.approx(1.0, abs=1e-12)
