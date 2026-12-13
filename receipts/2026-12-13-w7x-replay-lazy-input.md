@@ -151,12 +151,14 @@ lane's own branch — `decode_replay.h` is not on main yet.
 STEP_TIMELINE with kv_bits=8 (fused QuantizedSdpaDecode engaged,
 DECODE_REPLAY=0, token-exact `2af1e5ceb5` at every ctx):
 
-| ctx | decode t/s | desc_writes/step | tape nodes/step |
-|----:|-----------:|-----------------:|----------------:|
-|   8K | 43.7 | ~725 | ~1486 |
-|  20K | 36.5 | ~725 (15225 total) | ~1485 |
+| ctx | bf16 t/s | q8 t/s | bf16 desc/step | q8 desc/step |
+|----:|---------:|-------:|---------------:|-------------:|
+|   8K | ~50 | 43.7 | ~570 | ~725 |
+|  20K | 41.1 | 36.5 | ~540 | ~725 |
 
-bf16 reference: ~50 t/s @8K, ~570 dispatches/step. q8 emits ~155 extra
+All legs token-exact `2af1e5ceb5`. q8 emits ~155-185 extra
+dispatches/step — per-layer Quantize + unpacked SliceUpdate nodes —
+and the count is ctx-invariant, so the penalty never amortizes. q8 emits ~155 extra
 dispatches/step — per-layer Quantize + unpacked SliceUpdate nodes —
 and the count is ctx-invariant, so the penalty never amortizes. q8 is
 slower at every depth measured (8K: 43.7 vs ~50; 25K earlier: 32.5 vs
