@@ -3627,7 +3627,11 @@ void main() {
 #endif
 }
 #elif defined(QMM_VEC_SWIGLU)
-#define ROUND_STORAGE(f) LOAD_VALUE(STORE_VALUE(f))
+#ifdef USE_FP16
+#define ROUND_STORAGE(f) omarchy_round_f16(f)
+#else
+#define ROUND_STORAGE(f) LOAD_VALUE(bf16_store(f))
+#endif
 #define Q4_QUAD_SWIGLU(PG_EXPR, PU_EXPR, lo, hi) { \
   Q4_QUAD_LOAD(lo, hi) \
   for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
