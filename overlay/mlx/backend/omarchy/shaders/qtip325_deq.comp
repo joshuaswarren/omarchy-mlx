@@ -1,0 +1,133 @@
+#version 450
+
+// QTIP dual-quant decode prototype (the ALDRISE recipe). Serial arms
+// (modes 0-2): one invocation per weight row; vectorized arms (modes
+// 3-4): one invocation per weight — the trellis's 16-bit window means
+// weight i only needs codes i-5..i, so the walk has no sequential
+// dependency and maps embarrassingly parallel.
+//   mode 0/1 — serial decode arm at 3.25 bpw: KV = 3-bit codes LSB-first
+//     on a 16-bit bitshift-trellis window plus an fp16 scale per
+//     Hadamard-64 group. mode 0 emits by the QTIP "1mad" compute code;
+//     mode 1 reads a stored f16 tlut.
+//   mode 2 — serial prefill arm at 4.5 bpw: symmetric-affine 4-bit codes
+//     plus an fp16 scale per 32 weights.
+//   mode 3 — vectorized 3.25 bpw: state_i assembled directly from the
+//     18-bit code window [3i-15, 3i+2], 1mad emit.
+//   mode 4 — vectorized 4.5 bpw: per-weight affine q4.
+// The trellis walk is state <- (state >> kv) | (code << (L - kv)).
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Idx { uint data[]; } idx;
+layout(set = 0, binding = 1) readonly buffer Scales { uint data[]; } scales;
+layout(set = 0, binding = 2) writeonly buffer Out { float data[]; } outbuf;
+layout(set = 0, binding = 3) readonly buffer Tlut { uint data[]; } tlut;
+
+layout(push_constant) uniform Params {
+  uint n_rows;
+  uint n_weights;
+  uint mode;
+} p;
+
+const uint L = 16u;
+const uint VEC = 16u;
+// 64*VEC weights * 4b + 33b margin, in words — covers both arms' spans
+// (trellis: 1536+17b; q4: 2048b) plus the read-ahead word.
+
+
+float dec1mad(uint x) {
+  x = x * 34038481u + 76625530u;
+  uint y = (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + ((x >> 24u) & 255u);
+  return (float(y) - 510.0) / 147.800537109375;
+}
+
+float scale_at(uint r, uint i, uint group) {
+  uint g = i / group;
+  uint scale_words = ((p.n_weights + group - 1u) / group + 1u) / 2u;
+  uint spair = scales.data[r * scale_words + (g >> 1u)];
+  return unpackHalf2x16(spair)[g & 1u];
+}
+
+void main() {
+  uint kv = (p.mode == 2u || p.mode == 4u) ? 4u : 3u;
+  uint group = (p.mode == 2u || p.mode == 4u) ? 32u : 64u;
+  uint row_words = (p.n_weights * kv + 31u) / 32u + 1u;  // +1 pad: tail read-ahead
+
+  if (p.mode >= 3u) {
+    // vectorized arms: gl_GlobalInvocationID.x = weight chunk, .y = row.
+    // Each invocation emits VEC consecutive weights — the per-weight
+    // window loads overlap neighbors and stay L1-resident; measured
+    // faster than shared-memory staging on BMG (barrier + shared bank
+    // traffic cost more than the duplicated two-word loads).
+    uint r = gl_GlobalInvocationID.y;
+    if (r >= p.n_rows) return;
+    uint base = r * row_words;
+    uint i0 = gl_GlobalInvocationID.x * VEC;
+    if (i0 >= p.n_weights) return;
+    for (uint c = 0u; c < VEC; ++c) {
+    uint i = i0 + c;
+    if (i >= p.n_weights) return;
+    float w;
+    if (p.mode == 4u) {
+      uint pos = i * 4u;
+      uint w0 = idx.data[base + (pos >> 5u)];
+      uint sh = pos & 31u;
+      uint field = (w0 >> sh) |
+                   (sh == 0u ? 0u : (idx.data[base + (pos >> 5u) + 1u] << (32u - sh)));
+      w = float(int(field & 15u) - 8);
+    } else {
+      uint state;
+      if (i >= 5u) {
+        uint bb = i * 3u - 15u;
+        uint w0 = idx.data[base + (bb >> 5u)];
+        uint w1 = idx.data[base + (bb >> 5u) + 1u];
+        uint win = (w0 >> (bb & 31u)) |
+                   ((bb & 31u) == 0u ? 0u : (w1 << (32u - (bb & 31u))));
+        state = (((win >> 15u) & 7u) << 13u) | (((win >> 12u) & 7u) << 10u) |
+                (((win >> 9u) & 7u) << 7u) | (((win >> 6u) & 7u) << 4u) |
+                (((win >> 3u) & 7u) << 1u) | ((win & 7u) >> 2u);
+      } else {
+        // first five weights of the row: c_{i-k} << (13-3k), missing = 0
+        state = 0u;
+        uint w0 = idx.data[base];
+        for (uint k = 0u; k <= i; ++k) {
+          state |= ((w0 >> ((i - k) * 3u)) & 7u) << (13u - 3u * k);
+        }
+      }
+      w = dec1mad(state);
+    }
+    outbuf.data[r * p.n_weights + i] = w * scale_at(r, i, group);
+    }
+    return;
+  }
+
+  uint r = gl_GlobalInvocationID.x;
+  if (r >= p.n_rows) return;
+  uint base = r * row_words;
+  uint scale_words = ((p.n_weights + group - 1u) / group + 1u) / 2u;
+  uint sbase = r * scale_words;
+  uint state = 0u;
+  for (uint i = 0u; i < p.n_weights; ++i) {
+    uint pos = i * kv;
+    uint w0 = idx.data[base + (pos >> 5u)];
+    uint sh = pos & 31u;
+    uint field = (w0 >> sh) | (sh == 0u ? 0u : (idx.data[base + (pos >> 5u) + 1u] << (32u - sh)));
+    uint code = field & ((1u << kv) - 1u);
+    float w;
+    if (p.mode == 2u) {
+      w = float(int(code) - 8);  // symmetric affine q4
+    } else {
+      state = (state >> kv) | (code << (L - kv));
+      if (p.mode == 1u) {
+        uint pair = tlut.data[state >> 1u];
+        w = unpackHalf2x16(pair)[state & 1u];
+      } else {
+        w = dec1mad(state);
+      }
+    }
+    uint g = i / group;
+    uint spair = scales.data[sbase + (g >> 1u)];
+    float s = unpackHalf2x16(spair)[g & 1u];
+    outbuf.data[r * p.n_weights + i] = w * s;
+  }
+}
