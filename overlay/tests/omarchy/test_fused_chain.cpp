@@ -2572,7 +2572,7 @@ TEST_CASE("sdpa online rope default: G13G is off") {
   CHECK(omarchy::sdpa_online_rope_max_keys("Apple M2 Max (G14C B1)", 128, false) != 0u);
   CHECK(omarchy::sdpa_online_rope_max_keys("Apple M6 (G18G B1)", 128, false) != 0u);
   CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 128, false), 0u);
-  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 0u);
+  CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 767u);
   CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, true), 768u);
   CHECK_FALSE(omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 128));
 }
@@ -3435,7 +3435,7 @@ TEST_CASE("greedy word over staged default: the part rule and overrides") {
   const std::string g16s = "Apple M4 Pro (G16S B1)";
   CHECK(omarchy::greedy_word_preferred(g14c));
   CHECK(omarchy::greedy_word_preferred(g13c));
-  CHECK(omarchy::greedy_word_preferred(g16g));
+  CHECK_FALSE(omarchy::greedy_word_preferred(g16g));
   CHECK(omarchy::greedy_word_preferred(g17c));
   CHECK(omarchy::greedy_word_preferred(g16s));
 
@@ -5182,7 +5182,7 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(omarchy::sdpa_outgate_default("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::sdpa_outgate_default("Apple M6 (G18G B1)"));
   CHECK(omarchy::sdpa_outgate_default("Apple M4 (G16G B1)"));
-  CHECK(!omarchy::sdpa_outgate_default("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::sdpa_outgate_default("Apple M4 Pro (G16S B1)"));
   CHECK_EQ(omarchy::sdpa_online_rope_split_default("Apple M4 (G16G B1)", 8u, 512u), 2u);
   CHECK_EQ(omarchy::sdpa_online_rope_split_default("Apple M4 (G16G B1)", 8u, 127u), 1u);
   CHECK_EQ(omarchy::sdpa_online_rope_split_default("Apple M4 (G16G B1)", 16u, 512u), 1u);
