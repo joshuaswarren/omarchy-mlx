@@ -1,7 +1,6 @@
-# G14C (Apple M2 Max, Borealis): causal-flash tail twins at any k_len
+# G14C (Apple M2 Max, Borealis): causal-flash tail twins up to k_len 2048
 
-2026-12-13, lane w7W (H14), host m2-linux-lan (jwm2-linux, kernel
-7.3.0-6-1-egpu-ARCH, boot_id dc6658a5). Device: Apple M2 Max (G14C B1),
+2026-12-13, lane w7W (H14), host the 14-inch M2 Max lab machine (kernel 7.3.0-6-1-egpu-ARCH). Device: Apple M2 Max (G14C B1),
 driver "Borealis" Mesa 26.3.0-devel, sole MLX GPU. RX 9070 untouched.
 
 ## Finding
@@ -36,6 +35,7 @@ QK/Softmax/PV dispatches.
 
 ## Change
 
-`sdpa_causal_flash_tail_default`: G14C joins G13C/G13G/G16S at any
-k_len. G13D keeps the <=1024 bound pending its own re-measurement.
+`sdpa_causal_flash_tail_default`: G14C admitted up to
+k_len <= 2048 (the verified range; ctx4096 unmeasured). G13D keeps
+the <=1024 bound pending its own re-measurement.
 supersession note in test comment, matching the G13C precedent.

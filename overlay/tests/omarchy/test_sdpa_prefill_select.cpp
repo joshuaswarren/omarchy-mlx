@@ -42,16 +42,17 @@ int main() {
       sdpa_causal_flash_tail_default("0", "Apple M2 Max (G14C B1)", 511u)) {
     return 5;
   }
-  // Unset defaults the tail twins on for the measured parts: G13C, G13G,
-  // G14C and G16S at any k_len. The BEY-06 G14C k_len <= 1024 bound
-  // (+4.2% ctx 512, -2.8% at 2048 under Honeykrisp) is superseded by the
-  // 2026-12-13 Borealis re-measurement (Qwen3-4B-4bit ctx2048 ragged
-  // k_len 2047 interleaved ABBA: +21% whole-run tok/s, toksha identical;
-  // receipts/2026-12-13-g14c-sdpa-flash-tail-anylen). The BEY-06 -3.0%
-  // G13C ctx-2048 bound is superseded by the 2026-12-05 G13C
-  // re-measurement (Qwen3-4B-4bit interleaved ABBA: wash at k_len ~1039,
-  // +7.5% at ~1974, +15.5% at ~4040, digests identical). Every other
-  // part keeps the aligned-only gate.
+  // Unset defaults the tail twins on for the measured parts: G13C, G13G
+  // and G16S at any k_len; G14C up to k_len <= 2048 (the verified
+  // range). The BEY-06 G14C k_len <= 1024 bound (+4.2% ctx 512, -2.8%
+  // at 2048 under Honeykrisp) is superseded by the 2026-12-13 Borealis
+  // re-measurement (Qwen3-4B-4bit ctx2048 ragged k_len 2047 interleaved
+  // ABBA: +21% whole-run tok/s, toksha identical; receipts/
+  // 2026-12-13-g14c-sdpa-flash-tail-2048). The BEY-06 -3.0% G13C
+  // ctx-2048 bound is superseded by the 2026-12-05 G13C re-measurement
+  // (interleaved ABBA: wash at k_len ~1039, +7.5% at ~1974, +15.5% at
+  // ~4040, digests identical). Every other part keeps the aligned-only
+  // gate.
   if (!sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 1024u) ||
@@ -61,7 +62,9 @@ int main() {
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 4095u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
-      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2048u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2049u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
       sdpa_causal_flash_tail_default("0", "Apple M1 (G13G B1)", 511u) ||
       sdpa_causal_flash_tail_default(nullptr, nullptr, 511u) ||
       sdpa_causal_flash_tail_default(nullptr, "NVIDIA", 511u)) {
