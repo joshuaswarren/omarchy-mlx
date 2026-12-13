@@ -52,9 +52,11 @@ inline bool sdpa_bf16_fast_enabled(
 // every arm — so G13C takes the twins at any k_len like G16S. G14C
 // re-measured 2026-12-13 under Borealis: the BEY-06 -2.8% bound no
 // longer holds — Qwen3-4B-4bit ctx2048 (ragged k_len 2047)
-// interleaved ABBA +21% whole-run tok/s, toksha identical
-// (receipts/2026-12-13-g14c-sdpa-flash-tail-2048), so it takes the
-// twins up to the verified range, k_len <= 2048. G13D keeps the <=1024
+// interleaved ABBA +21% whole-run tok/s, toksha identical, and a matched
+// ctx4096 (ragged k_len 4095) pair measured +27% median composite with
+// identical toksha on every arm (receipts/
+// 2026-12-13-g14c-sdpa-flash-tail-2048), so it takes the
+// twins up to the verified range, k_len <= 4096. G13D keeps the <=1024
 // bound pending its own re-measurement.
 // Unset env applies that
 // default on the measured parts (G13C, G14C). On G16S (Apple M4 Pro) the
@@ -81,17 +83,18 @@ inline bool sdpa_causal_flash_tail_default(
   // G14C (Apple M2 Max, Borealis) re-measured 2026-12-13: the BEY-06
   // -2.8% ctx-2048 bound predates the Borealis driver. Interleaved ABBA
   // on Qwen3-4B-4bit ctx2048 (ragged k_len 2047): tail twins +21%
-  // whole-run tok/s, greedy toksha identical (receipts/
-  // 2026-12-13-g14c-sdpa-flash-tail-2048). Admission capped at the
-  // verified range, k_len <= 2048. G13D keeps the <=1024 bound pending
-  // its own re-measurement.
+  // whole-run tok/s, greedy toksha identical; ctx4096 (ragged k_len
+  // 4095) matched ABBA: +27% median composite tok/s, toksha identical
+  // every arm (receipts/2026-12-13-g14c-sdpa-flash-tail-2048).
+  // Admission capped at the verified range, k_len <= 4096. G13D keeps
+  // the <=1024 bound pending its own re-measurement.
   if (std::strstr(device_name, "G16S") != nullptr ||
       std::strstr(device_name, "G13C") != nullptr ||
       std::strstr(device_name, "G13G") != nullptr) {
     return true;
   }
   if (std::strstr(device_name, "G14C") != nullptr) {
-    return k_len <= 2048u;
+    return k_len <= 4096u;
   }
   return std::strstr(device_name, "G13D") != nullptr && k_len <= 1024u;
 }

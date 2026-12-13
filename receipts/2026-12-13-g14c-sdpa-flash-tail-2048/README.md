@@ -36,6 +36,20 @@ QK/Softmax/PV dispatches.
 ## Change
 
 `sdpa_causal_flash_tail_default`: G14C admitted up to
-k_len <= 2048 (the verified range; ctx4096 unmeasured). G13D keeps
+k_len <= 4096 (the verified range). G13D keeps
 the <=1024 bound pending its own re-measurement.
 supersession note in test comment, matching the G13C precedent.
+
+## ctx4096 follow-up (interleaved ABBA, warm, 14-inch M2 Max Borealis)
+
+Same harness, prompt-tokens 4096, 32 generated tokens, TAIL=0 (A =
+composed) vs TAIL=1 (B = tail twins), 3 arms each interleaved:
+
+| arm | runs (whole-run tok/s) | median |
+|-----|----------------------|--------|
+| A composed | 2.40, 3.33, 2.50 | 2.50 |
+| B tail twins | 2.66, 3.18, 3.69 | 3.18 |
+
++27% median composite tok/s. Greedy toksha f6cde5bace9b8f87 identical
+on all 6 arms - bit-exact at ragged k_len 4095. The bound moves to
+k_len <= 4096 (the verified range).
