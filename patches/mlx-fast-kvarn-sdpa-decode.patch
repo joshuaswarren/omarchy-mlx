@@ -151,7 +151,7 @@
 +    auto i = arange(n, int32, s);
 +    auto j = arange(n, int32, s);
 +    array m = bitwise_and(expand_dims(i, 1, s), expand_dims(j, 0, s), s);
-+    for (int sh : {64, 32, 16, 8, 4, 2, 1}) {
++    for (int sh : {16, 8, 4, 2, 1}) {
 +      m = bitwise_xor(m, right_shift(m, array(sh, int32), s), s);
 +    }
 +    auto par = astype(bitwise_and(m, array(1, int32), s), float32, s);
