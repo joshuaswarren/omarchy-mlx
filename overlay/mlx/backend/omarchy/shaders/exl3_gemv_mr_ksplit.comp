@@ -1,0 +1,331 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// EXL3 fused multi-row GEMV K-split partial (M = 1..4 rows): identical
+// math to exl3_gemv_mr.comp but the in_blocks loop range is partitioned
+// over grid.y (gl_WorkGroupID.y = split index, in_split = shape[2]).
+// Each workgroup writes its per-split column-dot partials to g_part so a
+// following reduce pass can sum them in split order and run the shared
+// post-Hadamard + svh epilogue. Grid-starvation fix for wide parts:
+// out_f/128 blocks alone only fill n_blocks workgroups (32 at 4096),
+// so in_split >= 2 lifts occupancy on 64+ CU devices.
+//   shape[0] = in_blocks, shape[1] = m_rows, shape[2] = in_split
+//   binding 4 = g_part (writeonly float): layout
+//     part[split][m][outF] at (split*m_rows + m)*outF + cb*128 + warp*16 + c
+//
+// Math (bit-exact decode to the exl3_decode.comp / expert_exl3.zig
+// convention): with W = diag(suh) . H . W_hat . H . diag(svh) the dense
+// weight the decode primitive materializes,
+//   y[m, c] = svh[c] * fwht128( p[m] )[c],
+//   p[m, j] = sum_k  t[m, k] * W_hat[k, j],
+//   t[m, k] = fwht128( x[m] * suh )[k]
+// per 128-output block. All arithmetic is f32; codeword decode yields
+// f16 bit patterns widened to f32 exactly as decodeMcg does.
+//
+// Workgroup: 256 invocations = 8 subgroups. One workgroup per 128-output
+// block (grid.x = out_features/128). Subgroup sub_n owns output tile
+// tn = sub_n (16 cols); its 32 lanes cover one 16x16 tile per loop step
+// (lane's 4 codeword pairs -> the same 8 positions tensorCorePerm gives
+// thread=lane). The lane's 8 weights sit at rows {r0, r0+1, r0+8, r0+9}
+// x cols {c0, c1}, so acc0/acc1 per lane are column partials; an
+// xor-shuffle over the row quad (lane & 3) completes the column dot.
+//
+// Push-constant transport (ComputeParams field reuse, decode precedent):
+//   count         = number of 128-output blocks (grid.x)
+//   matrix_m      = packed halfwords per tile (rate n = bits * 16)
+//   matrix_n      = codeword window mask ((1<<window)-1)
+//   matrix_k      = out_features / 16 (global out-tile stride)
+//   shape[0]      = in_blocks = in_features / 128
+//   shape[1]      = m_rows (1..4)
+//   lhs_offset    = trellis element offset (uint16; even, u32-worded)
+//   rhs_offset    = suh element offset (uint16, any parity)
+//   aux_offset    = svh element offset (uint16, any parity)
+//   aux_size      = x element offset (float elements)
+//   output_offset = out element offset (float elements)
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer X {
+  float g_x[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Trellis {
+  uint g_trellis[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer Suh {
+  uint g_suh[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer Svh {
+  uint g_svh[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer Part {
+  float g_part[];
+};
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const float HAD_SCALE = 0.08838834764831845;
+const uint MCG_MULT = 0xCBAC1FEDu;
+
+shared float s_t[4][128];
+shared float s_p[4][128];
+
+// f16 bit pattern -> f32, exact (same integer widen as exl3_decode.comp).
+float f16ToF32(uint h) {
+  uint sign = (h >> 15) & 1u;
+  uint exp = (h >> 10) & 0x1Fu;
+  uint man = h & 0x3FFu;
+  uint bits;
+  if (exp == 0u) {
+    if (man == 0u) {
+      bits = sign << 31;
+    } else {
+      uint m = man;
+      uint s = 0u;
+      while ((m & 0x200u) == 0u) {
+        m <<= 1;
+        s++;
+      }
+      bits = (sign << 31) | ((112u - s) << 23) | ((m & 0x1FFu) << 14);
+    }
+  } else if (exp == 0x1Fu) {
+    bits = (sign << 31) | (0xFFu << 23) | (man << 13);
+  } else {
+    bits = (sign << 31) | ((exp + 112u) << 23) | (man << 13);
+  }
+  return uintBitsToFloat(bits);
+}
+
+// f32 -> f16 bit pattern, round-to-nearest-even (matches exl3_decode.comp).
+uint f32ToF16(float v) {
+  uint b = floatBitsToUint(v);
+  uint sign = (b >> 16) & 0x8000u;
+  uint exp = (b >> 23) & 0xFFu;
+  uint man = b & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    return sign | 0x7C00u | (man != 0u ? 0x0200u : 0u);
+  }
+  int ne = int(exp) - 127 + 15;
+  if (ne >= 31)
+    return sign | 0x7C00u;
+  if (ne <= 0) {
+    if (ne < -10)
+      return sign;
+    uint m = man | 0x800000u;
+    uint shift = uint(14 - ne); // 14..23
+    uint rem = m & ((1u << shift) - 1u);
+    uint h16 = m >> shift;
+    uint halfUlp = 1u << (shift - 1u);
+    if (rem > halfUlp || (rem == halfUlp && (h16 & 1u) == 1u))
+      h16++;
+    return sign | h16;
+  }
+  uint h16 = (uint(ne) << 10) | (man >> 13);
+  uint rem = man & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && ((man >> 13) & 1u) == 1u))
+    h16++;
+  if (h16 >= 0x7C00u)
+    return sign | 0x7C00u;
+  return sign | h16;
+}
+
+// expert_exl3.zig decodeMcg: u32 mul + XOR, f32 add of the two f16
+// halves, rounded to f16 (integer RNE), widened back to f32.
+float decodeMcgF32(uint cw) {
+  uint mixed = cw * MCG_MULT;
+  uint pair = 0x3B603B60u ^ (mixed & 0x8FFF8FFFu);
+  float lo = f16ToF32(pair & 0xFFFFu);
+  float hi = f16ToF32(pair >> 16);
+  // f32ToF16 round-trip keeps the decode's f16 quantization.
+  return f16ToF32(f32ToF16(lo + hi));
+}
+
+// tensorCorePerm entry i (i in 0..255) — same map as exl3_decode.comp.
+uint permOf(uint i) {
+  uint thread = i >> 3;
+  uint j = i & 7u;
+  uint row0 = (thread & 3u) << 1;
+  uint col0 = thread >> 2;
+  uint col1 = col0 + 8u;
+  uint rows[4] = uint[4](row0, row0 + 1u, row0 + 8u, row0 + 9u);
+  uint col = (j < 4u) ? col0 : col1;
+  return rows[j & 3u] * 16u + col;
+}
+
+uint suhAt(uint base, uint index) {
+  uint i = base + index;
+  uint w = g_suh[i >> 1];
+  return (i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u);
+}
+
+uint svhAt(uint base, uint index) {
+  uint i = base + index;
+  uint w = g_svh[i >> 1];
+  return (i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u);
+}
+
+// Normalized FWHT over a 128-vector carried four elements per lane
+// (v0..v3 = elements lane*4 + 0..3), port of fwht_128_simd.
+void fwht128(inout float v0, inout float v1, inout float v2, inout float v3) {
+  float s0 = v0 + v1;
+  float d0 = v0 - v1;
+  float s1 = v2 + v3;
+  float d1 = v2 - v3;
+  float h0 = s0 + s1;
+  float h1 = d0 + d1;
+  float h2 = s0 - s1;
+  float h3 = d0 - d1;
+  uint lane = gl_SubgroupInvocationID;
+  for (uint stride = 1u; stride < 32u; stride <<= 1u) {
+    float p0 = subgroupShuffleXor(h0, stride);
+    float p1 = subgroupShuffleXor(h1, stride);
+    float p2 = subgroupShuffleXor(h2, stride);
+    float p3 = subgroupShuffleXor(h3, stride);
+    float sign = (lane & stride) != 0u ? -1.0f : 1.0f;
+    h0 = sign * h0 + p0;
+    h1 = sign * h1 + p1;
+    h2 = sign * h2 + p2;
+    h3 = sign * h3 + p3;
+  }
+  v0 = h0 * HAD_SCALE;
+  v1 = h1 * HAD_SCALE;
+  v2 = h2 * HAD_SCALE;
+  v3 = h3 * HAD_SCALE;
+}
+
+void main() {
+  uint cb = gl_WorkGroupID.x;
+  uint split = gl_WorkGroupID.y;
+  uint warp = gl_SubgroupID;                 // 0..7
+  uint lane = gl_SubgroupInvocationID;       // 0..31
+  uint m_rows = params.shape[1];
+  uint in_blocks = params.shape[0];
+  uint in_split = params.shape[2];
+  uint chunk = (in_blocks + in_split - 1u) / in_split;
+  uint rb_lo = split * chunk;
+  uint rb_hi = min(in_blocks, rb_lo + chunk);
+  uint n = params.matrix_m;                  // packed halfwords per tile
+  uint wc = n >> 1u;                         // u32 words per tile
+  uint total = n << 4u;                      // bits per tile
+  uint mask = params.matrix_n;
+  uint trellis0 = params.lhs_offset / 2u;    // u32 word base
+  uint xoff = params.aux_size;               // f32 elements
+  uint outF = params.matrix_k * 16u;
+  uint r0 = (lane & 3u) * 2u;
+  uint c0 = lane >> 2u;                      // 0..7
+  uint c1 = c0 + 8u;
+
+  float acc0[4];
+  float acc1[4];
+  for (uint m = 0u; m < 4u; ++m) {
+    acc0[m] = 0.0f;
+    acc1[m] = 0.0f;
+  }
+
+  for (uint rb = rb_lo; rb < rb_hi; ++rb) {
+    // t[m][k] = fwht128(x[m] * suh) over this input block; warp r owns
+    // row r (< m_rows). Divergence is fine: lanes of warps >= m_rows
+    // skip, the barrier keeps them with the group.
+    if (warp < m_rows) {
+      uint m = warp;
+      uint base = rb * 128u + lane * 4u;
+      float v0 = g_x[xoff + m * in_blocks * 128u + base + 0u] *
+          f16ToF32(suhAt(params.rhs_offset, base + 0u));
+      float v1 = g_x[xoff + m * in_blocks * 128u + base + 1u] *
+          f16ToF32(suhAt(params.rhs_offset, base + 1u));
+      float v2 = g_x[xoff + m * in_blocks * 128u + base + 2u] *
+          f16ToF32(suhAt(params.rhs_offset, base + 2u));
+      float v3 = g_x[xoff + m * in_blocks * 128u + base + 3u] *
+          f16ToF32(suhAt(params.rhs_offset, base + 3u));
+      fwht128(v0, v1, v2, v3);
+      s_t[warp][lane * 4u + 0u] = v0;
+      s_t[warp][lane * 4u + 1u] = v1;
+      s_t[warp][lane * 4u + 2u] = v2;
+      s_t[warp][lane * 4u + 3u] = v3;
+    }
+    barrier();
+    memoryBarrierShared();
+
+    // Each subgroup walks the 8 k-tiles of this 128x128 block, tn = warp.
+    for (uint tk = 0u; tk < 8u; ++tk) {
+      uint tileBase = ((rb * 8u + tk) * params.matrix_k + cb * 8u + warp) * wc;
+      // Lane's 4 codeword pairs: t = lane*4 + j, j = 0..3.
+      for (uint j = 0u; j < 4u; ++j) {
+        uint t = lane * 4u + j;
+        uint e0 = ((t * 2u + 1u) * n) >> 4u;
+        uint e1 = ((t * 2u + 2u) * n) >> 4u;
+        uint bit0 = e0 + total - 16u;
+        uint bit2 = e1 + total;
+        uint i0 = bit0 >> 5u;
+        uint i1 = (bit2 - 1u) >> 5u;
+        uint shift = (i1 + 1u) * 32u - bit2;
+        uint wa = g_trellis[trellis0 + tileBase + (i0 % wc)];
+        uint wb = g_trellis[trellis0 + tileBase + (i1 % wc)];
+        uint funnel = (shift == 0u) ? wb
+                    : (shift >= 32u) ? wa
+                    : ((wa << (32u - shift)) | (wb >> shift));
+        uint fresh = e1 - e0;
+        uint cwA = ((funnel >> fresh) & 0xFFFFu) & mask;
+        uint cwB = (funnel & 0xFFFFu) & mask;
+        uint pA = permOf(t * 2u);
+        uint pB = permOf(t * 2u + 1u);
+        float wA = decodeMcgF32(cwA);
+        float wB = decodeMcgF32(cwB);
+        uint rowA = pA >> 4u;    // 0..15 in-tile
+        uint rowB = pB >> 4u;
+        // pA/pB for j<2 land on col c0, j>=2 on col c1.
+        uint kbase = tk * 16u;
+        if (j < 2u) {
+          for (uint m = 0u; m < m_rows; ++m) {
+            acc0[m] += wA * s_t[m][kbase + rowA];
+            acc0[m] += wB * s_t[m][kbase + rowB];
+          }
+        } else {
+          for (uint m = 0u; m < m_rows; ++m) {
+            acc1[m] += wA * s_t[m][kbase + rowA];
+            acc1[m] += wB * s_t[m][kbase + rowB];
+          }
+        }
+      }
+    }
+    barrier();
+  }
+
+  // Row-quad reduce: lanes (lane&3) hold different row parts of the same
+  // two columns; xor-shuffle 1,2 completes the column dots.
+  for (uint m = 0u; m < m_rows; ++m) {
+    float a0 = acc0[m];
+    float a1 = acc1[m];
+    a0 += subgroupShuffleXor(a0, 1u);
+    a0 += subgroupShuffleXor(a0, 2u);
+    a1 += subgroupShuffleXor(a1, 1u);
+    a1 += subgroupShuffleXor(a1, 2u);
+    if ((lane & 3u) == 0u) {
+      uint pbase =
+          (split * m_rows + m) * outF + cb * 128u + warp * 16u;
+      g_part[pbase + c0] = a0;
+      g_part[pbase + c1] = a1;
+    }
+  }
+}

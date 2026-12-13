@@ -1,0 +1,144 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// EXL3 fused multi-row GEMV K-split reduce: sums the per-split column-dot
+// partials written by exl3_gemv_mr_ksplit.comp in split order (deterministic
+// two-pass reduction), then runs the same post-Hadamard + svh epilogue the
+// single-pass kernel runs in-place. One workgroup per 128-output block
+// (grid.x = out_features/128); warp m (< m_rows) owns row m.
+//   shape[0] = in_split, shape[1] = m_rows
+//   matrix_k = out_features / 16 (outF stride)
+//   lhs_offset  = partials element offset (float)
+//   aux_offset  = svh element offset (uint16)
+//   output_offset = out element offset (float)
+
+layout(local_size_x = 256) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Part {
+  float g_part[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer Svh {
+  uint g_svh[];
+};
+layout(std430, set = 0, binding = 2) writeonly buffer Out {
+  float g_out[];
+};
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const float HAD_SCALE = 0.08838834764831845;
+
+// f16 bit pattern -> f32, exact (same integer widen as exl3_decode.comp).
+float f16ToF32(uint h) {
+  uint sign = (h >> 15) & 1u;
+  uint exp = (h >> 10) & 0x1Fu;
+  uint man = h & 0x3FFu;
+  uint bits;
+  if (exp == 0u) {
+    if (man == 0u) {
+      bits = sign << 31;
+    } else {
+      uint m = man;
+      uint s = 0u;
+      while ((m & 0x200u) == 0u) {
+        m <<= 1;
+        s++;
+      }
+      bits = (sign << 31) | ((112u - s) << 23) | ((m & 0x1FFu) << 14);
+    }
+  } else if (exp == 0x1Fu) {
+    bits = (sign << 31) | (0xFFu << 23) | (man << 13);
+  } else {
+    bits = (sign << 31) | ((exp + 112u) << 23) | (man << 13);
+  }
+  return uintBitsToFloat(bits);
+}
+
+uint svhAt(uint base, uint index) {
+  uint i = base + index;
+  uint w = g_svh[i >> 1];
+  return (i & 1u) == 0u ? (w & 0xFFFFu) : (w >> 16u);
+}
+
+// Normalized FWHT over a 128-vector carried four elements per lane
+// (v0..v3 = elements lane*4 + 0..3), port of fwht_128_simd.
+void fwht128(inout float v0, inout float v1, inout float v2, inout float v3) {
+  float s0 = v0 + v1;
+  float d0 = v0 - v1;
+  float s1 = v2 + v3;
+  float d1 = v2 - v3;
+  float h0 = s0 + s1;
+  float h1 = d0 + d1;
+  float h2 = s0 - s1;
+  float h3 = d0 - d1;
+  uint lane = gl_SubgroupInvocationID;
+  for (uint stride = 1u; stride < 32u; stride <<= 1u) {
+    float p0 = subgroupShuffleXor(h0, stride);
+    float p1 = subgroupShuffleXor(h1, stride);
+    float p2 = subgroupShuffleXor(h2, stride);
+    float p3 = subgroupShuffleXor(h3, stride);
+    float sign = (lane & stride) != 0u ? -1.0f : 1.0f;
+    h0 = sign * h0 + p0;
+    h1 = sign * h1 + p1;
+    h2 = sign * h2 + p2;
+    h3 = sign * h3 + p3;
+  }
+  v0 = h0 * HAD_SCALE;
+  v1 = h1 * HAD_SCALE;
+  v2 = h2 * HAD_SCALE;
+  v3 = h3 * HAD_SCALE;
+}
+
+void main() {
+  uint cb = gl_WorkGroupID.x;
+  uint warp = gl_SubgroupID;                 // 0..7
+  uint lane = gl_SubgroupInvocationID;       // 0..31
+  uint m_rows = params.shape[1];
+  uint in_split = params.shape[0];
+  uint outF = params.matrix_k * 16u;
+  uint poff = params.lhs_offset;
+  if (warp < m_rows) {
+    uint m = warp;
+    uint col = cb * 128u + lane * 4u;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    for (uint s = 0u; s < in_split; ++s) {
+      uint pb = poff + (s * m_rows + m) * outF + col;
+      v0 += g_part[pb + 0u];
+      v1 += g_part[pb + 1u];
+      v2 += g_part[pb + 2u];
+      v3 += g_part[pb + 3u];
+    }
+    fwht128(v0, v1, v2, v3);
+    v0 *= f16ToF32(svhAt(params.aux_offset, col + 0u));
+    v1 *= f16ToF32(svhAt(params.aux_offset, col + 1u));
+    v2 *= f16ToF32(svhAt(params.aux_offset, col + 2u));
+    v3 *= f16ToF32(svhAt(params.aux_offset, col + 3u));
+    uint ob = params.output_offset + m * outF + col;
+    g_out[ob + 0u] = v0;
+    g_out[ob + 1u] = v1;
+    g_out[ob + 2u] = v2;
+    g_out[ob + 3u] = v3;
+  }
+}

@@ -2925,6 +2925,12 @@ enum class ComputeKernel : uint16_t {
   // shaders/exl3_gemv_mr.comp). Appended before Count so earlier
   // ComputeKernel ids stay stable.
   Exl3GemvMrF32,
+  // EXL3 multi-row GEMV K-split partial + reduce pair
+  // (shaders/exl3_gemv_mr_ksplit{,_reduce}.comp): the in_blocks loop is
+  // partitioned over grid.y so wide-CU devices get in_split x more
+  // workgroups. Appended before Count so earlier ids stay stable.
+  Exl3GemvMrKsplitF32,
+  Exl3GemvMrKsplitReduceF32,
   Count,
 };
 
