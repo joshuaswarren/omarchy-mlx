@@ -309,9 +309,11 @@ def _run_runtime(expected_rev: str | None, expect_device: str | None) -> int:
     ids = parse_compute_kernel_ids()
     want_id = ids["SealKvSealBlocksBF16"]
     trace_snippet = r"""
-import mlx.core as mx
+import sys, mlx.core as mx
 x = mx.ones((1, 8, 64, 128), dtype=mx.bfloat16)
 mx.eval(x)
+mx.synchronize()
+print("SEAL_TRACE_BEGIN", file=sys.stderr, flush=True)
 outs = mx.fast.sealkv_seal_blocks(x, group_size=64, bits=4, block_size=16)
 mx.eval(*outs)
 """
@@ -333,7 +335,8 @@ mx.eval(*outs)
         if tr.returncode != 0:
             sys.stderr.write(tr.stderr[-1000:])
             return tr.returncode
-        all_disps = [int(m) for m in re.findall(r"DISPATCH kernel=(\d+)", tr.stderr + tr.stdout)]
+        after = (tr.stderr + tr.stdout).split("SEAL_TRACE_BEGIN", 1)[-1]
+        all_disps = [int(m) for m in re.findall(r"DISPATCH kernel=(\d+)", after)]
         seen = set(all_disps)
         print(
             f"TRACE ({mode}): total_disps={len(all_disps)} seal_id_present={want_id in seen} (want={want_id})",
