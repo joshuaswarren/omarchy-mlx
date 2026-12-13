@@ -40,6 +40,15 @@
 namespace mlx::core::omarchy {
 
 bool fused_chain_enabled() {
+  if (omarchy::env_str("MLX_OMARCHY_FOLD") != nullptr &&
+      !env_flag("MLX_OMARCHY_FOLD")) {
+    // MLX_OMARCHY_FOLD=0 must suppress the whole EagerFusionScope plan,
+    // not just the try_eval_eager_fusion intercept: blocking only the
+    // intercept leaves fold claims live while no owner fold dispatches,
+    // so claimed producers stay lazy and consumers null-deref in
+    // binding() (Borealis SIGSEGV, w7X 2026-12-13).
+    return false;
+  }
   return omarchy::env_str("MLX_OMARCHY_FUSED_CHAIN") == nullptr ||
       env_flag("MLX_OMARCHY_FUSED_CHAIN");
 }
