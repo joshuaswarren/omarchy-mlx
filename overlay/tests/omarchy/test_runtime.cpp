@@ -4630,7 +4630,7 @@ TEST_CASE("replay refuses a stale recipe instead of dereferencing bad inputs") {
   constexpr uint32_t kDst = omarchy::CommandEncoder::kReplayDstSlot;
 
   array live = mlx::core::zeros({4}, int32);
-  mlx::core::eval(live);
+  live.eval();
   REQUIRE(live.data_shared_ptr() != nullptr);
   array lazy = mlx::core::ones({4}, int32) + mlx::core::ones({4}, int32);
   REQUIRE(lazy.data_shared_ptr() == nullptr);
