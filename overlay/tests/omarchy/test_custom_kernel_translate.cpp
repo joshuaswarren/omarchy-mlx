@@ -2354,3 +2354,70 @@ TEST_CASE("multi-dimensional threadgroup arrays hoist whole") {
   CHECK(glsl.find("threadgroup float") == std::string::npos);
   CHECK(glsl.find("threadgroup int") == std::string::npos);
 }
+
+TEST_CASE("if constexpr folds to the live branch and drops the dead one") {
+  // The gdn_normgate shape (mlx-serve v26.12.3): `if constexpr (TAB)` is a
+  // post-substitution literal at translate time. The fold must keep the
+  // live branch — including when the if-constexpr sits in an else-if chain,
+  // where a naive fold orphans the `else` onto the next statement or eats
+  // the statement after the chain — and must not match inside comments.
+  const char* source =
+      "[[kernel]] void k(\n"
+      "    device float* out [[buffer(0)]],\n"
+      "    uint t [[thread_position_in_grid]],\n"
+      "    uint cond [[thread_index_in_simdgroup]]) {\n"
+      "  if constexpr (1) { out[t] = 1.0f; } else { out[t] = 2.0f; }\n"
+      "  if constexpr (0) { out[t] = 3.0f; }\n"
+      "  if constexpr (4 > 3) { out[t] = 4.0f; }\n"
+      "  // if constexpr (0) { out[t] = 5.0f; }\n"
+      "  out[t] = 6.0f;\n"
+      "  if (cond) { out[t] = 7.0f; } else if constexpr (0) { out[t] = 8.0f; } out[t] = 9.0f;\n"
+      "  if constexpr (1) { out[t] = 10.0f; } else if constexpr (0) { out[t] = 11.0f; } else { out[t] = 12.0f; } out[t] = 13.0f;\n"
+      "  out[t] = 14.0f;\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("float(1.0f)") != std::string::npos);
+  CHECK(glsl.find("float(2.0f)") == std::string::npos);
+  CHECK(glsl.find("float(3.0f)") == std::string::npos);
+  CHECK(glsl.find("float(4.0f)") != std::string::npos);
+  CHECK(glsl.find("float(6.0f)") != std::string::npos);
+  // The else-if-constexpr chain folds away without rebinding `else` onto
+  // the following statement, and the statement after the chain survives.
+  CHECK(glsl.find("float(8.0f)") == std::string::npos);
+  CHECK(glsl.find("float(9.0f)") != std::string::npos);
+  CHECK(glsl.find("float(10.0f)") != std::string::npos);
+  CHECK(glsl.find("float(11.0f)") == std::string::npos);
+  CHECK(glsl.find("float(12.0f)") == std::string::npos);
+  CHECK(glsl.find("float(13.0f)") != std::string::npos);
+  CHECK(glsl.find("else") == std::string::npos);
+}
+
+TEST_CASE("literal ternary conditions fold; runtime conditions survive") {
+  // `SWISH ? a : b` post-substitution becomes `1 ? a : b` — invalid GLSL —
+  // and the dead arm need not compile. A literal that is merely the right
+  // operand of `!=`/`==` is NOT the condition and must be left alone, and a
+  // `?` inside a comment is not a ternary. Nested ternaries inside an arm
+  // stay part of the arm.
+  const char* source =
+      "[[kernel]] void k(\n"
+      "    device float* out [[buffer(0)]],\n"
+      "    const device int* inv [[buffer(1)]],\n"
+      "    uint t [[thread_position_in_grid]],\n"
+      "    uint cond [[thread_index_in_simdgroup]]) {\n"
+      "  float w = 1 ? 20.0f : 30.0f;\n"
+      "  float v = inv[t] != 0 ? 5.0f : 9.0f;\n"
+      "  // x ? y : z\n"
+      "  float n = 0 ? 1.0f : cond ? 8.0f : 4.0f;\n"
+      "  out[t] = w + v + n;\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("20.0f") != std::string::npos);
+  CHECK(glsl.find("30.0f") == std::string::npos);
+  // `!= 0` is the condition — the ternary is kept, both arms survive.
+  CHECK(glsl.find("5.0f") != std::string::npos);
+  CHECK(glsl.find("9.0f") != std::string::npos);
+  // The literal-0 arm drops, the nested ternary inside the live arm stays.
+  CHECK(glsl.find("? 1.0f") == std::string::npos);
+  CHECK(glsl.find("8.0f") != std::string::npos);
+  CHECK(glsl.find("4.0f") != std::string::npos);
+}
