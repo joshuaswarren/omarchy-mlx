@@ -272,37 +272,51 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
             flush=True,
         )
 
-    # Verify exact P1 + P2 kernel IDs via subprocess dispatch trace.
-    trace_code = """
-import os, mlx.core as mx
-mx.random.seed(7)
-q = mx.random.normal((1, 32, 1, 128), dtype=mx.bfloat16)
-k = mx.random.normal((1, 8, 1024, 128), dtype=mx.bfloat16)
-v = mx.random.normal((1, 8, 1024, 128), dtype=mx.bfloat16)
-qk = mx.quantize(k, group_size=64, bits=4)
-qv = mx.quantize(v, group_size=64, bits=4)
-mx.eval(q, *qk, *qv); mx.synchronize()
-os.environ["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
-y = mx.fast.quantized_sdpa_decode(q, *qk, *qv, scale=128**-0.5, group_size=64, bits=4)
-mx.eval(y); mx.synchronize()
-"""
-    env = dict(os.environ)
-    env.pop("MLX_OMARCHY_SDPA_SPLIT_Q4", None)
-    tr = subprocess.run(
-        [sys.executable, "-c", trace_code],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=True,
-    )
-    disps = [int(x) for x in re.findall(r"\[dispatch\] k=(\d+)", tr.stderr)]
+    # Verify exact P1 + P2 kernel IDs via subprocess dispatch trace for
+    # default unset L=1 S=1024, kill-switch =0 L=1 S=1024, and default unset L=4 S=1024.
     p1_r4 = ids["SdpaDecodeSplitQ4MsP1R4BF16Hd128"]
     p2_id = ids["SdpaDecodeSplitMsP2BF16Hd128"]
-    assert p1_r4 in disps and p2_id in disps, (
-        f"expected Split-K Q4 R4 P1={p1_r4} & P2={p2_id} in default S=1024 trace, got {disps}"
-    )
-    print(f"TRACE_PASS: default S=1024 dispatched P1={p1_r4}, P2={p2_id}", flush=True)
+    online_q4 = ids["SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128"]
+    for label, q_len, flag, expect_ids in (
+        ("default_L1_S1024", 1, None, (p1_r4, p2_id)),
+        ("kill_L1_S1024", 1, "0", (online_q4,)),
+        ("default_L4_S1024", 4, None, (p1_r4, p2_id)),
+    ):
+        trace_code = (
+            "import os, mlx.core as mx\n"
+            "mx.random.seed(7)\n"
+            f"q = mx.random.normal((1, 32, {q_len}, 128), dtype=mx.bfloat16)\n"
+            "k = mx.random.normal((1, 8, 1024, 128), dtype=mx.bfloat16)\n"
+            "v = mx.random.normal((1, 8, 1024, 128), dtype=mx.bfloat16)\n"
+            "qk = mx.quantize(k, group_size=64, bits=4)\n"
+            "qv = mx.quantize(v, group_size=64, bits=4)\n"
+            "mx.eval(q, *qk, *qv); mx.synchronize()\n"
+            "os.environ['MLX_OMARCHY_TRACE_DISPATCH'] = '1'\n"
+            "y = mx.fast.quantized_sdpa_decode(q, *qk, *qv, scale=128**-0.5, group_size=64, bits=4)\n"
+            "mx.eval(y); mx.synchronize()\n"
+        )
+        env = dict(os.environ)
+        env.pop("MLX_OMARCHY_TRACE_DISPATCH", None)
+        if flag is None:
+            env.pop("MLX_OMARCHY_SDPA_SPLIT_Q4", None)
+        else:
+            env["MLX_OMARCHY_SDPA_SPLIT_Q4"] = flag
+        tr = subprocess.run(
+            [sys.executable, "-c", trace_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        disps = [
+            int(x) for x in re.findall(r"\[rtmod\] DISPATCH kernel=(\d+)", tr.stderr)
+        ]
+        for eid in expect_ids:
+            assert eid in disps, (
+                f"{label}: expected kernel {eid} in trace {disps}"
+            )
+        print(f"TRACE_PASS {label}: disps={disps}", flush=True)
     return 0
 
 
