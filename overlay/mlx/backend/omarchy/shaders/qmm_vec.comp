@@ -1136,6 +1136,24 @@ shared vec2 s_fp4_lut[256];
 // dot as an fma chain: every product is exact (11-bit x times a 4-bit
 // nibble), so each fma rounds exactly the sum native qdot rounds, and
 // nibble i times x equals native's (x / 16^i) * (word & mask_i).
+#ifdef QMM_F16_NO_MIX
+// Materialize f32 x0..x3 with a 0-valued uniform bit-add (params.flags bit 31
+// is always 0) so RDNA4 ACO emits v_cvt_f32_f16 once per x + full-rate VOPD
+// v_dual_fmac_f32 instead of folding into 63 single-issue v_fma_mix_f32 ops.
+// Bit-for-bit identical (0 ULP) for all IEEE-754 floats incl. -0.0/NaN/Inf.
+#define Q4_F16_WIDEN(h0, h1, h2, h3) \
+  uint q4z_ = params.flags >> 31u; \
+  float x0 = uintBitsToFloat(floatBitsToUint(float(h0)) + q4z_); \
+  float x1 = uintBitsToFloat(floatBitsToUint(float(h1)) + q4z_); \
+  float x2 = uintBitsToFloat(floatBitsToUint(float(h2)) + q4z_); \
+  float x3 = uintBitsToFloat(floatBitsToUint(float(h3)) + q4z_);
+#else
+#define Q4_F16_WIDEN(h0, h1, h2, h3) \
+  float x0 = float(h0); \
+  float x1 = float(h1); \
+  float x2 = float(h2); \
+  float x3 = float(h3);
+#endif
 #ifdef USE_FP16
 // Native load_vector adds the four T=half values in half. unpackFloat2x16 is
 // an f16vec2 bitcast, not a widening conversion. Q4_WORD supplies one uvec4
@@ -1148,10 +1166,7 @@ shared vec2 s_fp4_lut[256];
   float16_t h2 = h23.x; \
   float16_t h3 = h23.y; \
   input_sum += float(((h0 + h1) + h2) + h3); \
-  float x0 = float(h0); \
-  float x1 = float(h1); \
-  float x2 = float(h2); \
-  float x3 = float(h3);
+  Q4_F16_WIDEN(h0, h1, h2, h3)
 #elif defined(USE_BF16)
 // Packed-x bf16 quad: two uint words of the uvec4 carry four bf16 halves
 // (low half first, as stored). bf16 -> f32 is an exact left shift by 16,

@@ -16119,8 +16119,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16 &&
         decode_path_override("MLX_OMARCHY_WORD_F16_R2S4W2") != 0 &&
         (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u) {
-      vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2;
-      qmm_groups = (params.matrix_n + 7u) / 8u;
+      const bool f16_fast_shape = batch == 1u && (params.matrix_k % 512u) == 0u &&
+          (params.matrix_n % 8u) == 0u;
+      const auto& f16_hw = encoder.device().hardware_capabilities();
+      const bool f16_sg32_1024 = f16_hw.subgroup_size == 32u ||
+          f16_hw.subgroup_size_32_admitted_max_wg >= 1024u;
+      if (f16_fast_shape && params.matrix_n >= 65536u &&
+          decode_path_override("MLX_OMARCHY_LM_F16_R2S32") != 0 &&
+          f16_sg32_1024 &&
+          omarchy::qmm_lm_wg_fits(
+              1024u, caps.max_compute_work_group_invocations,
+              caps.max_compute_work_group_size[0])) {
+        vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2FastB1;
+        qmm_groups = (params.matrix_n + 63u) / 64u;
+      } else if (f16_fast_shape &&
+          decode_path_override("MLX_OMARCHY_WORD_F16_FAST_B1") != 0) {
+        vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2FastB1;
+        qmm_groups = (params.matrix_n + 7u) / 8u;
+      } else {
+        vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2;
+        qmm_groups = (params.matrix_n + 7u) / 8u;
+      }
     }
     // Every vec build maps each workgroup to fixed columns. A head that no
     // admitted build covers within the X limit is refused, not truncated.
@@ -18514,6 +18533,29 @@ bool dispatch_quantized_gemv_group(
   const bool multi_f16_r2s8w2_active =
       multi_f16_r2s4w2_active &&
       !(f16s8_env != nullptr && f16s8_env[0] == '0' && f16s8_env[1] == '\0');
+  bool multi_f16_r2s16_trim3_active = false;
+  if (multi_f16_r2s8w2_active && members.size() <= 3u && (k % 512) == 0 &&
+      decode_path_override("MLX_OMARCHY_MULTI_F16_R2S16_3M") != 0) {
+    bool any_epi_or_view_f16 = false;
+    bool all_n8_f16 = true;
+    for (const auto& m : members) {
+      if (m.addend != nullptr || m.epilogue != nullptr || m.out_view) {
+        any_epi_or_view_f16 = true;
+      }
+      if ((m.node.inputs()[1].shape(0) % 8) != 0) {
+        all_n8_f16 = false;
+      }
+    }
+    const auto& m_caps = encoder.device().capabilities();
+    const auto& m_hw = encoder.device().hardware_capabilities();
+    const bool m_sg32_512 = m_hw.subgroup_size == 32u ||
+        m_hw.subgroup_size_32_admitted_max_wg >= 512u;
+    if (!any_epi_or_view_f16 && all_n8_f16 && m_sg32_512 &&
+        m_caps.max_compute_work_group_invocations >= 512u &&
+        m_caps.max_compute_work_group_size[0] >= 512u) {
+      multi_f16_r2s16_trim3_active = true;
+    }
+  }
   bool multi_r2s16_active = false;
   bool multi_r2s32_active = false;
   bool multi_r2s16_trim3_active = false;
@@ -18632,7 +18674,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == float16 &&
           multi_f16_r2s4w2_active)
-             ? (multi_f16_r2s8w2_active ? 16u : 8u)
+             ? (multi_f16_r2s16_trim3_active ? 32u : (multi_f16_r2s8w2_active ? 16u : 8u))
              : (!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
              ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s32_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
@@ -19534,7 +19576,7 @@ bool dispatch_quantized_gemv_group(
         1u);
     return true;
   }
-  if (multi_r2s16_trim3_active || multi_r2s8_trim3_active) {
+  if (multi_r2s16_trim3_active || multi_r2s8_trim3_active || multi_f16_r2s16_trim3_active) {
     std::array<ComputeBinding, 16> bindings3m{};
     bindings3m[0] = binding(x);
     const ComputeBinding filler3m = binding(members[0].node);
@@ -19556,7 +19598,9 @@ bool dispatch_quantized_gemv_group(
       }
     }
     encoder.dispatch_compute(
-        multi_r2s31_trim3_active
+        multi_f16_r2s16_trim3_active
+            ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M
+            : multi_r2s31_trim3_active
             ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M
             : (multi_r4s8_trim3_active
                    ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M

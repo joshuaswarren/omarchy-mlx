@@ -2998,6 +2998,11 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1R4F16Hd256,
   SdpaDecodeSplitP1R8F16Hd256,
   SdpaDecodeSplitP2F16Hd256,
+  // Float16 Q4 g64 decode GEMV fast-only + no-v_fma_mix builds (0-ULP twins
+  // of BF16 R2S4W2FastB1, R2S32W2FastB1 LM head, and Multi R2S16W2UpfrontFast3M).
+  QmmVecQ4WordSubgroupF16R2S4W2FastB1,
+  QmmVecQ4WordSubgroupF16R2S32W2FastB1,
+  QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M,
   Count,
 };
 

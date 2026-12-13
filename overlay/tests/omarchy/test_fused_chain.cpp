@@ -2022,7 +2022,141 @@ TEST_CASE("eager q4 decode gemv group: gate/up pair and residual fold") {
     INFO("output ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
   }
+  unsetenv("MLX_OMARCHY_MULTI_F16_R2S16_3M");
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 f16 decode gemv group r2s16w2 upfront fast3m is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 1024;
+  auto q = make_linear(512, k, float16, stream);
+  auto kk = make_linear(128, k, float16, stream);
+  auto v = make_linear(256, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_F16_R2S16_3M", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  unsetenv("MLX_OMARCHY_MULTI_F16_R2S16_3M");
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t cand_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  int64_t cand_kernel = counters().last_dispatched_kernel.load();
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(cand_dispatches, 1);
+  const auto& hw = omarchy::device(0).hardware_capabilities();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32_512 =
+      hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 512u;
+  if (sg32_512 && caps.max_compute_work_group_invocations >= 512u &&
+      caps.max_compute_work_group_size[0] >= 512u) {
+    CHECK_EQ(
+        cand_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M));
+  }
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 f16 decode gemv word fast_b1 and lm_r2s32 are bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 1024;
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+
+  // 1. Single-weight hidden R2S4W2FastB1 vs R2S4W2
+  {
+    auto w = make_linear(512, k, float16, stream);
+    setenv("MLX_OMARCHY_WORD_F16_FAST_B1", "0", 1);
+    omarchy::env_note_eval();
+    array base = project(x, w, stream);
+    base.eval();
+    sync_stream(stream);
+    int64_t k_base = counters().last_dispatched_kernel.load();
+
+    unsetenv("MLX_OMARCHY_WORD_F16_FAST_B1");
+    omarchy::env_note_eval();
+    array cand = project(x, w, stream);
+    cand.eval();
+    sync_stream(stream);
+    int64_t k_cand = counters().last_dispatched_kernel.load();
+
+    CHECK_EQ(
+        k_base,
+        static_cast<int64_t>(omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2));
+    CHECK_EQ(
+        k_cand,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2FastB1));
+    expect_bit_exact(base, cand, stream);
+  }
+
+  // 2. Large-vocab LM head (N=65536) R2S32W2FastB1 vs R2S4W2FastB1
+  {
+    auto lm = make_linear(65536, k, float16, stream);
+    setenv("MLX_OMARCHY_LM_F16_R2S32", "0", 1);
+    omarchy::env_note_eval();
+    array base = project(x, lm, stream);
+    base.eval();
+    sync_stream(stream);
+
+    unsetenv("MLX_OMARCHY_LM_F16_R2S32");
+    omarchy::env_note_eval();
+    array cand = project(x, lm, stream);
+    cand.eval();
+    sync_stream(stream);
+    int64_t k_cand = counters().last_dispatched_kernel.load();
+    const auto& hw = omarchy::device(0).hardware_capabilities();
+    const auto& caps = omarchy::device(0).capabilities();
+    const bool sg32_1024 =
+        hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 1024u;
+    if (sg32_1024 && caps.max_compute_work_group_invocations >= 1024u &&
+        caps.max_compute_work_group_size[0] >= 1024u) {
+      CHECK_EQ(
+          k_cand,
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2FastB1));
+    }
+    expect_bit_exact(base, cand, stream);
+  }
 }
 
 TEST_CASE("eager q4 decode gemv swiglu epilogue folds gate/up in every 16-bit dtype") {
@@ -3108,6 +3242,7 @@ TEST_CASE("eager q4 f16 decode gemv group r2s8w2 sibling is bit-exact") {
         project(x, v, stream)};
   };
   setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_MULTI_F16_R2S16_3M", "0", 1);
 
   setenv("MLX_OMARCHY_MULTI_F16_R2S8W2", "0", 1);
   omarchy::env_note_eval();

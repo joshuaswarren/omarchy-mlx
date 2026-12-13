@@ -282,6 +282,13 @@
     "QmmVecQ4SwigluBF16R2S19W2FastP2": "QmmVecQ4SwigluBF16R2S19W2Fast"
    },
    "kernels": []
+  },
+  "gemv-f16-multi-r2s16w2-up-fast-3m": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 f16 decode gemv group r2s16w2 upfront fast3m is bit-exact",
+   "kernels": [
+    "QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M"
+   ]
   }
  },
  "tolerances": {
