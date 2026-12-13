@@ -3188,7 +3188,12 @@ TEST_CASE("RADV NAVI33 takes eqhead coalesced and recur32 mode 2") {
   CHECK(gdn_recur32_default_mode(navi33, true, true) == 0);
   // Sibling discrete parts keep their measured rows.
   CHECK(gdn_conv_coalesced_default("AMD Radeon RX 9070 (RADV GFX1201)", 16, 32));
-  CHECK(gdn_recur32_default_mode("AMD Radeon RX 9070 (RADV GFX1201)", false, false) == 0);
+  CHECK(gdn_recur32_default_mode("AMD Radeon RX 9070 (RADV GFX1201)", false, false) == 1);
+  CHECK(gdn_recur32_default_mode("AMD Radeon RX 9070 (RADV GFX1201)", true, false) == 0);
+  CHECK(gdn_recur32_default_mode("AMD Radeon RX 9070 (RADV GFX1201)", false, true) == 0);
+  CHECK(gdn_recur32_default_mode("AMD Radeon RX 9070 (RADV GFX1201)", true, true) == 0);
+  // Unmeasured RADV siblings stay at mode 0.
+  CHECK(gdn_recur32_default_mode("AMD Radeon RX 7900 XTX (RADV NAVI31)", false, false) == 0);
 }
 
 // G18G (Apple M6, Honeykrisp sg32) admission: the 608-thread SwiGLU
