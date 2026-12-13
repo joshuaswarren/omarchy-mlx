@@ -5,7 +5,13 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ELEM float16_t
+#else
 #extension GL_EXT_bfloat16 : require
+#define ELEM bfloat16_t
+#endif
 
 // Causal flash prefill on the 16x16x16 cooperative matrix (bf16 operands, f32
 // accumulators), head_dim 128, for parts whose driver advertises only the
@@ -47,7 +53,10 @@
 // no atomics).
 
 const uint MAT = 16u;
-const uint HD = 128u;
+#ifndef HEAD_DIM
+#define HEAD_DIM 128u
+#endif
+const uint HD = uint(HEAD_DIM);
 const uint DT = HD / MAT;               // 8 column tiles of the output
 const uint KT = 32u;                    // keys per tile
 const uint KB = KT / MAT;               // 2 key blocks per tile
@@ -56,10 +65,10 @@ const float NEGINF = -3.4028234663852886e38;
 
 layout(local_size_x = 64) in;
 
-layout(set = 0, binding = 0, std430) readonly buffer Query { bfloat16_t q[]; };
-layout(set = 0, binding = 1, std430) readonly buffer Key { bfloat16_t k[]; };
-layout(set = 0, binding = 2, std430) readonly buffer Value { bfloat16_t v[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { bfloat16_t o[]; };
+layout(set = 0, binding = 0, std430) readonly buffer Query { ELEM q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Key { ELEM k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Value { ELEM v[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer OutBuf { ELEM o[]; };
 
 layout(push_constant) uniform Params {
   uint count;
@@ -98,17 +107,19 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float s_s[MAT * KT];
-shared bfloat16_t s_p[MAT * KT];
-shared bfloat16_t s_pl[MAT * KT];
+shared ELEM s_p[MAT * KT];
+shared ELEM s_pl[MAT * KT];
 shared float s_c[MAT * MAT];
 
 #define ACCT coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
+#ifndef USE_FP16
 // Round to bf16 (nearest even); returns the bits.
 uint bf16_bits(float value) {
   uint bits = floatBitsToUint(value);
   return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
 }
+#endif
 
 void sync_subgroup() {
   subgroupMemoryBarrierShared();
@@ -142,7 +153,7 @@ void main() {
   const uint vs = params.v_rowstride;
   const uint os = params.o_rowstride;
 
-  coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[DT];
+  coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[DT];
   for (uint s = 0u; s < DT; ++s) {
     coopMatLoad(qa[s], q, q_base + row0 * qs + s * MAT, qs, gl_CooperativeMatrixLayoutRowMajor);
   }
@@ -168,7 +179,7 @@ void main() {
     for (uint c = 0u; c < KB; ++c) {
       if (k0 + c * MAT <= last_key) {
         for (uint s = 0u; s < DT; ++s) {
-          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
+          coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
           coopMatLoad(kb, k, k_base + (k0 + c * MAT) * ks + s * MAT, ks, gl_CooperativeMatrixLayoutColumnMajor);
           sc[c] = coopMatMulAdd(qa[s], kb, sc[c]);
         }
@@ -196,12 +207,21 @@ void main() {
       float sum = 0.0;
       for (uint e = 0u; e < 8u; ++e) {
         const float pe = exp(s[e] - m_new);
+#ifdef USE_FP16
+        const float16_t p_hi_h = float16_t(pe);
+        const float p_hi = float(p_hi_h);
+        const float16_t p_lo_h = float16_t(pe - p_hi);
+        s_p[tile_base + e] = p_hi_h;
+        s_pl[tile_base + e] = p_lo_h;
+        sum += p_hi + float(p_lo_h);
+#else
         const uint hi = bf16_bits(pe);
         const float p_hi = uintBitsToFloat(hi << 16u);
         const uint lo = bf16_bits(pe - p_hi);
         s_p[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(hi));
         s_pl[tile_base + e] = uintBitsToBFloat16EXT(uint16_t(lo));
         sum += p_hi + uintBitsToFloat(lo << 16u);
+#endif
       }
       sum += subgroupShuffleXor(sum, 1u);
       sum += subgroupShuffleXor(sum, 2u);
@@ -224,12 +244,12 @@ void main() {
     }
     for (uint c = 0u; c < KB; ++c) {
       if (k0 + c * MAT <= last_key) {
-        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
-        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pb;
+        coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+        coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pb;
         coopMatLoad(pa, s_p, c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(pb, s_pl, c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
         for (uint d = 0u; d < DT; ++d) {
-          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+          coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
           coopMatLoad(vb, v, v_base + (k0 + c * MAT) * vs + d * MAT, vs, gl_CooperativeMatrixLayoutRowMajor);
           acc[d] = coopMatMulAdd(pa, vb, acc[d]);
           acc[d] = coopMatMulAdd(pb, vb, acc[d]);
@@ -253,8 +273,8 @@ void main() {
     coopMatLoad(cm, s_c, 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
     for (uint d = 0u; d < DT; ++d) {
       ACCT scaled = acc[d] * cm;
-      coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h =
-          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(scaled);
+      coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h =
+          coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(scaled);
       coopMatStore(h, o, o_base + row0 * os + d * MAT, os, gl_CooperativeMatrixLayoutRowMajor);
     }
   }

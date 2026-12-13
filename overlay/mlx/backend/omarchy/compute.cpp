@@ -1452,6 +1452,9 @@
 #include "matmul_direct_f16_c16_tt.h"
 #include "sdpa_prefill_flash_coopmat16_nax_f16_hd64.h"
 #include "sdpa_prefill_flash_coopmat16_nax_f16_hd128.h"
+#include "sdpa_prefill_flash_causal_coopmat16_f16_hd64.h"
+#include "sdpa_prefill_flash_causal_coopmat16_f16.h"
+#include "sdpa_prefill_flash_causal_coopmat16_f16_hd256.h"
 #include "matmul_coopmat16_nax_f16.h"
 #include "qmm_prefill_coopmat16_nax_f16.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2.h"
@@ -1525,6 +1528,7 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_mask_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
+#include "sdpa_prefill_flash_causal_coopmat16_bf16_hd256.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_hd256_bf16.h"
 #include "qmm_intel_bf16.h"
@@ -4347,6 +4351,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_coopmat16_nax_f16_hd128,
           sdpa_prefill_flash_coopmat16_nax_f16_hd128_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16F16Hd64:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_f16_hd64,
+          sdpa_prefill_flash_causal_coopmat16_f16_hd64_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16F16:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_f16,
+          sdpa_prefill_flash_causal_coopmat16_f16_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16F16Hd256:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_f16_hd256,
+          sdpa_prefill_flash_causal_coopmat16_f16_hd256_size};
     case ComputeKernel::QmmPrefillFpCoopmat16NaxF16:
       return {
           qmm_prefill_fp_coopmat16_nax_f16,
@@ -4464,6 +4480,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat16_bf16,
           sdpa_prefill_flash_causal_coopmat16_bf16_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_bf16_hd256,
+          sdpa_prefill_flash_causal_coopmat16_bf16_hd256_size};
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
       return {
           sdpa_prefill_flash_causal_coopmat16_nax_bf16,
@@ -4581,6 +4601,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
     case ComputeKernel::QmmPrefillCoopmatBF16x16:
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
+    case ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
@@ -6385,7 +6406,11 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // them native-32-only, and the pin fails closed at the exact
   // VUID-02757 bound if they are ever reached.
   if (kernel == ComputeKernel::QmmPrefillCoopmatBF16x16 ||
-      kernel == ComputeKernel::SdpaCausalFlashCoopmat16BF16) {
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16BF16 ||
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256 ||
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16F16Hd64 ||
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16F16 ||
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16F16Hd256) {
     // Same fail-closed rule as the 16-lane build, one wave up: the kernel
     // launches one 64-lane subgroup per workgroup. Pin 64 when the device
     // legally accepts it; unpinned is correct only when wave64 is both
