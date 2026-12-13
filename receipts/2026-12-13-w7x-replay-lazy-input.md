@@ -92,11 +92,25 @@ each of the first four SIGSEGVs or writes out of bounds.
 - q8+replay=1 digest equals q8+replay=0 — the guarded abort lands on
   the eager path and preserves exact greedy tokens.
 - **New finding, pre-existing**: bf16+replay=1 produces a *different*
-  token stream than eager (`346dc88666` vs `2af1e5ceb5`; also seen at
-  25K before this fix). Replay silently rebinds something wrong on the
-  bf16 long-ctx tape — wrong-result, worse than the crash this PR
-  removes. Flagged for the decode_replay lane; this PR does not touch
-  the matcher.
+  token stream than eager — and it is nondeterministically wrong at
+  every depth, not a long-ctx effect:
+
+| ctx | replay=0 digest (t/s) | replay=1 digests (t/s) |
+|----:|---------------------|------------------------|
+|   512 | d2a3838d94 (62.1) | e80e047f40, 3cd43cacdc (50.1-50.3) |
+|  4000 | 2af1e5ceb5 (53.8) | e60c837319 (41.3) |
+|  8000 | 2af1e5ceb5 (50.0) | 10ff56b2a4 (34.3) |
+| 16000 | 2af1e5ceb5 (44.5) | 7864b955db (12.1), 6dcba25c40 (26.2) |
+| 20000 | 2af1e5ceb5 (13.5) | 346dc88666 (23.6) |
+
+  Every replayed leg diverges from eager AND from every other replayed
+  leg — wrong-result that varies per run, plus a 10-70% slowdown at
+  all depths. Prior "replay engages cleanly, zero gain" measurements
+  on B60 were scoring corrupted output. Mechanism hypothesis for the
+  decode_replay lane: replayed submissions race (recorded rd/wr hazard
+  sets or patched offsets go stale when the replayed step position
+  differs from the capture). This PR does not touch the matcher; the
+  guards only make out-of-contract recipes abort.
 - Absolute rates are noisy across sessions (heap-pressure +
   DEVICE_LOST recovery in this sweep); use in-run comparisons only.
 
