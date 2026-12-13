@@ -23,8 +23,10 @@ B60 gather work, 96 steps, 27 076 dispatches, ~282 dispatches/token):
 Decode wall is ~17.5-18.3 ms/token (~55 t/s). QMM GEMV dominates the enqueue
 profile — consistent with a bandwidth-bound decode floor (2.2 GB weights ≈
 121 GB/s effective at 55 t/s vs ~456 GB/s spec). Every kernel-variant arm
-below lands in the same 54.3-55.4 t/s band, i.e. the bottleneck is invariant
-to per-kernel selection on this part.
+below lands inside the same noise band — observed single-pass range
+53.7-56.2 t/s across all arms, pass-to-pass spread on the baseline alone is
+53.8-55.5 t/s — i.e. no arm separates from baseline noise and the bottleneck
+is invariant to per-kernel selection on this part.
 
 ## Screen results (3 passes each, warm)
 
