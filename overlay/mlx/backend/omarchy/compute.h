@@ -3011,7 +3011,6 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitQ4MsP1R4BF16Hd128,
   SdpaDecodeSplitQ4MsP1R8BF16Hd128,
   Count,
-  Count,
 };
 
 struct ComputeBinding {
