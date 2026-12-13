@@ -2129,18 +2129,36 @@ TEST_CASE("eager q4 f16 decode gemv word fast_b1 and lm_r2s32 are bit-exact") {
     expect_bit_exact(base, cand, stream);
   }
 
-  // 2. Large-vocab LM head (N=65536) R2S32W2FastB1 vs R2S4W2FastB1
+  // 2. Large-vocab LM head (N=65536, K=512) R2S32W2FastB1 vs R2S4W2FastB1
+  // Build packed Q4 directly (~18 MB vs ~268 MB dense f32 quantize temp).
   {
-    auto lm = make_linear(65536, k, float16, stream);
+    const int lm_n = 65536;
+    const int lm_k = 512;
+    array lm_x = astype(
+        random::normal(Shape{1, 1, lm_k}, float32, std::nullopt, stream),
+        float16, stream);
+    array lm_w = astype(
+        random::randint(0, 0x7fffffff, Shape{lm_n, lm_k / 8}, int32, std::nullopt, stream),
+        uint32, stream);
+    array lm_s = astype(
+        random::uniform(0.01f, 0.05f, Shape{lm_n, lm_k / 64}, float32, std::nullopt, stream),
+        float16, stream);
+    array lm_b = astype(
+        random::uniform(-0.02f, 0.02f, Shape{lm_n, lm_k / 64}, float32, std::nullopt, stream),
+        float16, stream);
+    eval({lm_x, lm_w, lm_s, lm_b});
+    sync_stream(stream);
     setenv("MLX_OMARCHY_LM_F16_R2S32", "0", 1);
     omarchy::env_note_eval();
-    array base = project(x, lm, stream);
+    array base = quantized_matmul(
+        lm_x, lm_w, lm_s, lm_b, true, 64, 4, "affine", stream);
     base.eval();
     sync_stream(stream);
 
     unsetenv("MLX_OMARCHY_LM_F16_R2S32");
     omarchy::env_note_eval();
-    array cand = project(x, lm, stream);
+    array cand = quantized_matmul(
+        lm_x, lm_w, lm_s, lm_b, true, 64, 4, "affine", stream);
     cand.eval();
     sync_stream(stream);
     int64_t k_cand = counters().last_dispatched_kernel.load();
