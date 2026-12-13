@@ -33689,7 +33689,14 @@ void ScaledDotProductAttention::eval_gpu(
         q_len == 1 &&
         (split_group == 1u || split_group == 2u || split_group == 4u ||
          split_group == 8u);
-    if (split_wanted && split_device_ready &&
+    // On Apple Silicon, native F16 Hd128 already runs one coalesced WG per
+    // head and beats plain 2-byte-V Split-K for MHA (R=1, hd=128) at 4K-8K
+    // (-11%..-13% on G14C), whereas GQA (R>=2) and hd=256 win 1.11x-6.34x
+    // and RADV GFX1201 wins 2.93x-19.07x across all 11/11 shapes incl. R=1.
+    const bool split_f16_apple_r1_skip = split_f16 && split_env < 0 &&
+        head_dim == 128 && split_group == 1u &&
+        decode_caps.device_name.find("Apple") != std::string::npos;
+    if (split_wanted && !split_f16_apple_r1_skip && split_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
         (split_bf16 || split_f16) &&
         inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || (split_bf16 && split_rows_route)) &&
