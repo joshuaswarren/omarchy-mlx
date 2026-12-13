@@ -114,6 +114,7 @@ SERIES_PATCHES=(
   mlx-lm-q8-sdpa-decode.patch
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
+  mlx-lm-sealkv.patch
 )
 series_already_applied() {
   local name="$1"
@@ -692,6 +693,18 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
 else
   echo "kvarn-kv: 0.32 series only; skipped on $SERIES"
 fi
+# SealKV (arXiv:2612.02036) phase 1: SealedQuantizedKVCache seals KV into
+# 16-token blocks, stores a 4-bit-per-channel block-mean offset beside the
+# affine-quantized residual, and reconstructs dense K/V (residual + offset +
+# raw tail) so every attention path is unchanged. --seal-kv opt-in on
+# --kv-bits runs; --kv-vbits gives the value width for asymmetric caches
+# (K4V2 = --kv-bits 4 --kv-vbits 2). 0.32 series only.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-sealkv.patch
+else
+  echo "sealkv: 0.32 series only; skipped on $SERIES"
+fi
+
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

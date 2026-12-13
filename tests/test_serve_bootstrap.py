@@ -448,6 +448,7 @@ class PatchFetchTests(unittest.TestCase):
             only_032 = {
                 "mlx-lm-server-skip-logprob-read.patch",
                 "mlx-lm-kvarn-kv.patch",
+                "mlx-lm-sealkv.patch",
             }
             self.assertEqual(needed - fetched - only_032, set())
             # The 0.32 series directory ships beside the flat one (issue #217):
