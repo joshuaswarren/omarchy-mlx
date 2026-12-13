@@ -48,7 +48,7 @@ wheel — the exact code path this PR makes the default — vs unset:
 | A2 | default (decomposed) | 64.00 | `0410d66843ea` |
 
 **+114.4% e2e decode, token-identical.** Dispatch trace under
-`SPLIT=1`: `SdpaDecodeSplitP1R4F16Hd128` + `SdpaDecodeSplitP2F16Hd128`;
+`SPLIT=1`: `SdpaDecodeSplitP1R1F16Hd128` + `SdpaDecodeSplitP2F16Hd128`;
 default arm shows `MatmulF16`×2/layer + `SoftmaxF16`.
 
 (Both arms' e2e processes abort/segv at interpreter exit *after* the

@@ -33748,7 +33748,7 @@ void ScaledDotProductAttention::eval_gpu(
     // has no fused kernel to preserve, so Split-K is the floor, not a
     // trade-off. RTX 5060 Ti, Qwen1.5-MoE-A2.7B-Chat-4bit ctx4096 decode:
     // 64.18/64.00 -> 137.29/137.35 tok/s with the route forced
-    // (+114%, digest identical), SdpaDecodeSplitP1R4F16Hd128 verified in
+    // (+114%, digest identical), SdpaDecodeSplitP1R1F16Hd128 verified in
     // the dispatch trace (receipts/2026-12-13-rtx5060ti-sdpa-split-f16).
     const bool split_wanted = split_env > 0 ||
         (split_env < 0 && ((split_f16 && !decode_subgroup_ready) ||
