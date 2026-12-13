@@ -634,6 +634,16 @@
 #include "sdpa_decode_split_p1_hd256_g8.h"
 #include "sdpa_decode_split_p1v_hd256_g4.h"
 #include "sdpa_decode_split_p2_hd256.h"
+#include "sdpa_decode_split_p1_f16_g1.h"
+#include "sdpa_decode_split_p1_f16_g2.h"
+#include "sdpa_decode_split_p1_f16_g4.h"
+#include "sdpa_decode_split_p1_f16_g8.h"
+#include "sdpa_decode_split_p2_f16.h"
+#include "sdpa_decode_split_p1_f16_hd256_g1.h"
+#include "sdpa_decode_split_p1_f16_hd256_g2.h"
+#include "sdpa_decode_split_p1_f16_hd256_g4.h"
+#include "sdpa_decode_split_p1_f16_hd256_g8.h"
+#include "sdpa_decode_split_p2_f16_hd256.h"
 #include "sdpa_decode_split_p1kv_bk32_g4.h"
 #include "sdpa_decode_split_p1kv_bk64_g4.h"
 #include "sdpa_decode_split_p1kv_bk128_g4.h"
@@ -1689,6 +1699,16 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP2BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R1F16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R2F16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R4F16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R8F16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP2F16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1R1F16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R2F16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R4F16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R8F16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP2F16Hd256:
     case ComputeKernel::SdpaDecodeSplitP2Bk32BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP2Bk32BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd256:
@@ -4092,6 +4112,26 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_p1_hd256_g8, sdpa_decode_split_p1_hd256_g8_size};
     case ComputeKernel::SdpaDecodeSplitP2BF16Hd256:
       return {sdpa_decode_split_p2_hd256, sdpa_decode_split_p2_hd256_size};
+    case ComputeKernel::SdpaDecodeSplitP1R1F16Hd128:
+      return {sdpa_decode_split_p1_f16_g1, sdpa_decode_split_p1_f16_g1_size};
+    case ComputeKernel::SdpaDecodeSplitP1R2F16Hd128:
+      return {sdpa_decode_split_p1_f16_g2, sdpa_decode_split_p1_f16_g2_size};
+    case ComputeKernel::SdpaDecodeSplitP1R4F16Hd128:
+      return {sdpa_decode_split_p1_f16_g4, sdpa_decode_split_p1_f16_g4_size};
+    case ComputeKernel::SdpaDecodeSplitP1R8F16Hd128:
+      return {sdpa_decode_split_p1_f16_g8, sdpa_decode_split_p1_f16_g8_size};
+    case ComputeKernel::SdpaDecodeSplitP2F16Hd128:
+      return {sdpa_decode_split_p2_f16, sdpa_decode_split_p2_f16_size};
+    case ComputeKernel::SdpaDecodeSplitP1R1F16Hd256:
+      return {sdpa_decode_split_p1_f16_hd256_g1, sdpa_decode_split_p1_f16_hd256_g1_size};
+    case ComputeKernel::SdpaDecodeSplitP1R2F16Hd256:
+      return {sdpa_decode_split_p1_f16_hd256_g2, sdpa_decode_split_p1_f16_hd256_g2_size};
+    case ComputeKernel::SdpaDecodeSplitP1R4F16Hd256:
+      return {sdpa_decode_split_p1_f16_hd256_g4, sdpa_decode_split_p1_f16_hd256_g4_size};
+    case ComputeKernel::SdpaDecodeSplitP1R8F16Hd256:
+      return {sdpa_decode_split_p1_f16_hd256_g8, sdpa_decode_split_p1_f16_hd256_g8_size};
+    case ComputeKernel::SdpaDecodeSplitP2F16Hd256:
+      return {sdpa_decode_split_p2_f16_hd256, sdpa_decode_split_p2_f16_hd256_size};
     case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd256:
       return {sdpa_decode_split_p1v_hd256_g4, sdpa_decode_split_p1v_hd256_g4_size};
     case ComputeKernel::PartitionSmallKF32:
