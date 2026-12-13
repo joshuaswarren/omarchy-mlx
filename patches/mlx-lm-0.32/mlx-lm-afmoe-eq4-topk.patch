@@ -104,15 +104,7 @@
          adapter_path=args.adapter_path,
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -5,6 +5,7 @@
- import json
- import logging
- import pickle
-+import os
- import platform
- import socket
- import time
-@@ -1778,6 +1779,15 @@
+@@ -1944,6 +1944,15 @@
          help="The path to the MLX model weights, tokenizer, and config",
      )
      parser.add_argument(
@@ -128,8 +120,8 @@
          "--adapter-path",
          type=str,
          help="Optional path for the trained adapter weights and config.",
-@@ -1928,6 +1938,8 @@
-         help="Use pipelining instead of tensor parallelism",
+@@ -2108,6 +2117,8 @@
+         help="Require this bearer key on every route but /health",
      )
      args = parser.parse_args()
 +    if args.moe_top_k is not None:
