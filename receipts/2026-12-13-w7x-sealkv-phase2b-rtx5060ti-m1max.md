@@ -69,3 +69,17 @@ run. Stock guarded `hasattr(c, "to_quantized")` first. Reordered:
 capability check (`to_sealed`/`to_quantized`) → offset check → convert.
 Verified: dry-run + real apply to pristine mlx-lm 0.32, AST clean, e2e
 legs above produced with the fixed ordering.
+
+## E2E `Qwen3.8-9B-mlx-4Bit` on RTX 5060 Ti, ctx=8192 (added)
+
+Same harness, same digest `fbb9f471a202` (token-identical to dense
+BF16 on RTX and to every M1 Max arm):
+
+| Arm | Phase1 | Fused | Speedup | vs dense BF16 35.61 |
+|---|--:|--:|--:|--:|
+| Q4 | 29.38 | 67.87 | 2.31x | 1.91x |
+| Q8 | 28.39 | 65.70 | 2.31x | 1.85x |
+| K4V2 | 28.00 | 66.54 | 2.38x | 1.87x |
+
+Fused SealKV nearly 2x's dense BF16 e2e on RTX — third device, second
+vendor, identical token stream.
