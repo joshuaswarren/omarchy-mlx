@@ -145,3 +145,23 @@ replay aborts and the step runs eager — `decode_replay` is effectively
 off for quantized-KV decode. The recipe-matcher fix (re-key leaves on
 input identity/eval state, not position) belongs to the decode_replay
 lane's own branch — `decode_replay.h` is not on main yet.
+
+## Addendum: q8-KV eager decode is dispatch-bound, not bandwidth-bound
+
+STEP_TIMELINE with kv_bits=8 (fused QuantizedSdpaDecode engaged,
+DECODE_REPLAY=0, token-exact `2af1e5ceb5` at every ctx):
+
+| ctx | decode t/s | desc_writes/step | tape nodes/step |
+|----:|-----------:|-----------------:|----------------:|
+|   8K | 43.7 | ~725 | ~1486 |
+|  20K | 36.5 | ~725 (15225 total) | ~1485 |
+
+bf16 reference: ~50 t/s @8K, ~570 dispatches/step. q8 emits ~155 extra
+dispatches/step — per-layer Quantize + unpacked SliceUpdate nodes —
+and the count is ctx-invariant, so the penalty never amortizes. q8 is
+slower at every depth measured (8K: 43.7 vs ~50; 25K earlier: 32.5 vs
+37.3). On B60 decode is host-dispatch-bound: halving KV read bytes
+cannot win against +27% dispatches. The fused fix is a
+quantize+append kernel writing packed K/V (bf16 already merges K+V
+updates via SliceUpdatePairDispatch; q8 falls out on the
+f16/bf16-only dtype gate at `dispatch_slice_update_pair`).
