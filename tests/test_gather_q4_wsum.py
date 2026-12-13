@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 try:
@@ -43,6 +46,7 @@ class TestGatherQ4Wsum(unittest.TestCase):
         lhs_mode: str = "ident",
         keepdims: bool = False,
         expect_fused: bool = True,
+        dtype: str = "bfloat16",
     ) -> None:
         code = f"""
 import mlx.core as mx
@@ -51,19 +55,20 @@ import numpy as np
 mx.random.seed(1234)
 E, N, K = {num_experts}, {n_dim}, {k_dim}
 M, TK = {m_tokens}, {top_k}
-w_f = mx.random.normal((E, N, K)).astype(mx.bfloat16) * 0.25
+dt = getattr(mx, "{dtype}")
+w_f = mx.random.normal((E, N, K)).astype(dt) * 0.25
 w, s, b = mx.quantize(w_f, group_size=64, bits=4, mode="affine")
 
 if "{lhs_mode}" == "zero":
-    x = mx.random.normal((1, 1, 1, 1, K)).astype(mx.bfloat16)
+    x = mx.random.normal((1, 1, 1, 1, K)).astype(dt)
 else:
-    x = mx.random.normal((1, M, TK, 1, K)).astype(mx.bfloat16)
+    x = mx.random.normal((1, M, TK, 1, K)).astype(dt)
 
 rhs = mx.random.randint(0, E, (1, M, TK), dtype=mx.uint32)
 if "{form}" == "f32":
     scores = mx.softmax(mx.random.normal((1, M, TK)).astype(mx.float32), axis=-1)
 else:
-    scores = mx.softmax(mx.random.normal((1, M, TK)).astype(mx.float32), axis=-1).astype(mx.bfloat16)
+    scores = mx.softmax(mx.random.normal((1, M, TK)).astype(mx.float32), axis=-1).astype(dt)
 if "{lhs_mode}" == "perm":
     lhs_ext = mx.array(list(reversed(range(M * TK))), dtype=mx.uint32).reshape(1, M, TK)
 elif "{lhs_mode}" == "perm_noncontig":
@@ -89,7 +94,7 @@ def run_once():
                 transpose=True, group_size=64, bits=4, mode="affine",
             ).squeeze(-2)
             * scores[..., None]
-        ).sum(axis=-2, keepdims={keepdims}).astype(mx.bfloat16)
+        ).sum(axis=-2, keepdims={keepdims}).astype(dt)
     else:
         out = (
             mx.gather_qmm(
@@ -176,9 +181,9 @@ import mlx.core as mx
 import numpy as np
 
 mx.random.seed(99)
-w_f = mx.random.normal((8, 128, 128)).astype(mx.bfloat16) * 0.25
+w_f = mx.random.normal((8, 128, 128)).astype(dt) * 0.25
 w, s, b = mx.quantize(w_f, group_size=64, bits=4, mode="affine")
-x = mx.random.normal((1, 1, 4, 1, 128)).astype(mx.bfloat16)
+x = mx.random.normal((1, 1, 4, 1, 128)).astype(dt)
 rhs = mx.array([[[0, 2, 5, 7]]], dtype=mx.uint32)
 scores = mx.softmax(mx.random.normal((1, 1, 4)).astype(mx.float32), axis=-1)
 mx.eval(x, w, s, b, rhs, scores)
@@ -187,7 +192,7 @@ y = mx.gather_qmm(
     x, w, s, b, lhs_indices=lhs, rhs_indices=rhs,
     transpose=True, group_size=64, bits=4, mode="affine",
 ).squeeze(-2)
-out = (y * scores[..., None]).sum(axis=-2).astype(mx.bfloat16)
+out = (y * scores[..., None]).sum(axis=-2).astype(dt)
 aux = y.sum(axis=-1)
 mx.eval(out, aux)
 print("OUT", np.array(out.view(mx.uint16)).ravel().tobytes().hex())
@@ -198,6 +203,49 @@ print("AUX", np.array(aux.view(mx.uint16)).ravel().tobytes().hex())
         self.assertEqual(rc0, 0, msg=e0)
         self.assertEqual(rc1, 0, msg=e1)
         self.assertEqual(o0, o1)
+
+    def test_form_b_f16_qwen15_moe_decode(self) -> None:
+        self._assert_bit_exact_and_fewer_dispatches(
+            form="f16", m_tokens=1, top_k=4, n_dim=2048, k_dim=1408, lhs_mode="ident", dtype="float16"
+        )
+
+    def test_form_a_f32_to_f16_decode(self) -> None:
+        self._assert_bit_exact_and_fewer_dispatches(
+            form="f32", m_tokens=1, top_k=8, n_dim=1024, k_dim=512, lhs_mode="ident", dtype="float16"
+        )
+
+    def test_form_b_f16_odd_topk_keepdims(self) -> None:
+        self._assert_bit_exact_and_fewer_dispatches(
+            form="f16", m_tokens=2, top_k=3, n_dim=136, k_dim=128, lhs_mode="ident", keepdims=True, dtype="float16"
+        )
+
+
+class TestGatherQ4WsumShaderContract(unittest.TestCase):
+    def test_wsum_only_shaders_compile_bf16_and_f16(self) -> None:
+        glslc = shutil.which("glslc")
+        glslang = shutil.which("glslangValidator")
+        if not glslc and not glslang:
+            self.skipTest("glslc/glslangValidator not installed")
+        repo = pathlib.Path(__file__).resolve().parents[1]
+        shader = repo / "overlay/mlx/backend/omarchy/shaders/gather_qmm_q4_w2.comp"
+        with tempfile.TemporaryDirectory() as td:
+            for name, extra in (
+                ("wsum_bf16", ["-DROWS_PER_SG=2", "-DSUBGROUPS=8", "-DGATHER_Q4_WSUM_ONLY=1"]),
+                ("wsum_f16", ["-DROWS_PER_SG=2", "-DSUBGROUPS=8", "-DUSE_FP16=1", "-DGATHER_Q4_WSUM_ONLY=1"]),
+                ("r4s8_bf16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8"]),
+                ("r4s8_f16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DUSE_FP16=1"]),
+            ):
+                out = pathlib.Path(td) / f"{name}.spv"
+                if glslc:
+                    subprocess.run(
+                        [glslc, "--target-env=vulkan1.1", "-O", *extra, str(shader), "-o", str(out)],
+                        check=True, capture_output=True, text=True, timeout=60,
+                    )
+                if glslang:
+                    subprocess.run(
+                        [glslang, "-V", "--target-env", "vulkan1.1", *extra, str(shader), "-o", str(out)],
+                        check=True, capture_output=True, text=True, timeout=60,
+                    )
 
 
 if __name__ == "__main__":
