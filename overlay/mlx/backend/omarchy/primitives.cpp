@@ -33730,9 +33730,6 @@ void ScaledDotProductAttention::eval_gpu(
         omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS") != nullptr ||
         omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS") != nullptr;
     const bool split_pin32_len_ok = !split_pin32 || split_min_env_set || k_len >= 1024;
-    const bool split_wanted = split_env > 0 ||
-        (split_env < 0 && split_pin32_len_ok &&
-         omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim));
     const bool split_bf16 = q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16;
     const bool split_f16 = q.dtype() == float16 && k.dtype() == float16 &&
@@ -33741,6 +33738,24 @@ void ScaledDotProductAttention::eval_gpu(
         q_len == 1 &&
         (split_group == 1u || split_group == 2u || split_group == 4u ||
          split_group == 8u);
+    // f16 fallback default: when the native F16 decode arm is unreachable
+    // (decode_subgroup_ready false - the part lacks cooperative_matrix_f32_8
+    // and is not whitelisted by sdpa_decode_f16_without_coopmat_part, or the
+    // key count is outside that whitelist's one-pass range), the only
+    // alternative to Split-K is the composed scalar-gemv attention graph.
+    // sdpa_split_min_keys entries were measured on bf16 models where the
+    // fused arm exists; f16 on those same parts (e.g. NVIDIA RTX 5060 Ti)
+    // has no fused kernel to preserve, so Split-K is the floor, not a
+    // trade-off. RTX 5060 Ti, Qwen1.5-MoE-A2.7B-Chat-4bit ctx4096 decode:
+    // 64.18/64.00 -> 137.29/137.35 tok/s with the route forced
+    // (+114%, digest identical), SdpaDecodeSplitP1R1F16Hd128 verified in
+    // the dispatch trace (receipts/2026-12-13-rtx5060ti-sdpa-split-f16).
+    const bool split_wanted = split_env > 0 ||
+        (split_env < 0 && ((split_f16 && !decode_subgroup_ready &&
+            decode_caps.shader_int16 &&
+            decode_caps.storage_buffer_16bit_access) ||
+            (split_pin32_len_ok &&
+             omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim))));
     // On Apple Silicon, native F16 Hd128 already runs one coalesced WG per
     // head and beats plain 2-byte-V Split-K for MHA (R=1, hd=128) at 4K-8K
     // (-11%..-13% on G14C), whereas GQA (R>=2) and hd=256 win 1.11x-6.34x
