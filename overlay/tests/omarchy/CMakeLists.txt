@@ -42,28 +42,32 @@ set(QTIP325_SRC
 # configure of this directory): the build-time command below fails the same
 # way there as any other shader target.
 if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
-if(OMARCHY_GLSLC)
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
-    COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${QTIP325_SRC}"
-            -o "${QTIP325_SPV}"
-    COMMAND "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
-            -DNAME=qtip325_deq
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
-    RESULT_VARIABLE QTIP325_CFG_RESULT)
-else()
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
-    COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${QTIP325_SRC}"
-            -o "${QTIP325_SPV}"
-    COMMAND "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
-            -DNAME=qtip325_deq
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
-    RESULT_VARIABLE QTIP325_CFG_RESULT)
-endif()
-if(NOT QTIP325_CFG_RESULT EQUAL 0)
-  message(FATAL_ERROR "qtip325_deq test-local shader build failed")
-endif()
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}")
+  if(OMARCHY_GLSLC)
+    execute_process(
+      COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${QTIP325_SRC}"
+              -o "${QTIP325_SPV}"
+      RESULT_VARIABLE QTIP325_CFG_RESULT
+      ERROR_VARIABLE QTIP325_CFG_ERR)
+  else()
+    execute_process(
+      COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${QTIP325_SRC}"
+              -o "${QTIP325_SPV}"
+      RESULT_VARIABLE QTIP325_CFG_RESULT
+      ERROR_VARIABLE QTIP325_CFG_ERR)
+  endif()
+  if(QTIP325_CFG_RESULT EQUAL 0)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
+              -DNAME=qtip325_deq
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+      RESULT_VARIABLE QTIP325_CFG_RESULT
+      ERROR_VARIABLE QTIP325_CFG_ERR)
+  endif()
+  if(NOT QTIP325_CFG_RESULT EQUAL 0)
+    message(FATAL_ERROR "qtip325_deq test-local shader build failed: ${QTIP325_CFG_ERR}")
+  endif()
 endif()
 if(OMARCHY_GLSLC)
   add_custom_command(
