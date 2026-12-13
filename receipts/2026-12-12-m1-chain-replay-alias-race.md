@@ -125,24 +125,33 @@ controls (K=1 declines by design). The same head's pre-fix run at
 `517a0ffaf` DIVERGED c1/c2 at i=13; the fix makes both c legs bitwise
 identical to the eager verify ids.
 
-## Chain ABBA on the fixed build (13-inch M1, G13G)
+Per-leg raw timings from a second ABBA suite on the same fixed head
+`c336ba951` (wheel `0.32.4.dev202612130745+c336ba951`, guard-arbitrated
+single GPU session, 64 tokens per leg):
 
-`run-m1.sh chain` leg structure (a = step.mlxfn logits baseline,
-b = step_pick K=1 per-token control, c = step_pick K=8 call_chain),
-executed as six individual `step_cpp` invocations under
-`/tmp/m1-gpu.lock` on the fixed lib (worktree head including the
-bounce commit; box rebooted mid-suite so the last two legs ran in a
-second lock session - leg interleave and contents unchanged):
+| leg | path                    | tok/s | median wall_ms/tok |
+|-----|-------------------------|-------|--------------------|
+| a1  | logits step.mlxfn       |  36.8 |             24.396 |
+| b1  | step_pick K=1           |  37.7 |             23.220 |
+| c1  | step_pick K=8 call_chain|  37.6 |             22.259 |
+| c2  | step_pick K=8 call_chain|  34.5 |             23.318 |
+| b2  | step_pick K=1           |  34.9 |             24.345 |
+| a2  | logits step.mlxfn       |  36.7 |             24.232 |
 
-```
-a1: BITWISE-MATCH  (64 ids)   b1: BITWISE-MATCH  (64 ids)
-c1: BITWISE-MATCH  (64 ids)   c2: BITWISE-MATCH  (64 ids)
-b2: BITWISE-MATCH  (64 ids)   a2: BITWISE-MATCH  (64 ids)
-c1==c2: true | a1==a2: true | b1==b2: true  ->  CHAIN-ABBA: PASS
-```
+All six legs BITWISE-MATCH the eager verify ids (64/64). K=8 call_chain
+holds parity with the K=1 control and the logits baseline within run
+noise — the bounce copies cost no measurable tok/s.
 
-62/64 rows of each c leg carry `host_ms:0` - replayed copies (the two
-remainder are the recipe-priming eager calls); b legs are per-token
-controls (K=1 declines by design). The same head's pre-fix run at
-`517a0ffaf` DIVERGED c1/c2 at i=13; the fix makes both c legs bitwise
-identical to the eager verify ids.
+## Carried-input bounce coverage
+
+`tools/step-shootout/chain_smoke.cpp` gained a synthetic
+read/modify/write carried-state case: `bounce_state` shifts its carried
+state by one slot (`take` + `concat`), so the same node reads and writes
+the held state buffer — the dispatch-time R/W alias that triggers the
+bounce path. The case runs `call_chain` with K=8 under
+`MLX_OMARCHY_REPLAY_DEBUG=1` on captured stderr and asserts the
+`[chain_bounce]` probe fires (copy>=1, carried input re-bound to the
+bounce buffer), then compares all 8 tokens and the carried state against
+sequential eager `call()` replays. `chain_smoke` passes on G13G
+(asahi_icd, guard session 20261213T083027Z): bounce emitted, K=8
+tokens/state identical to eager.

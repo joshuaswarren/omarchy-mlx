@@ -17164,6 +17164,15 @@ std::vector<array> call_chain(
             CopyType::Vector,
             entry->stream);
         inputs_k[k][entry->bounce_idx[b]] = entry->bounce_inputs[b];
+        if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
+          std::fprintf(
+              stderr,
+              "[chain_bounce] call=%d copy=%d input=%d carried_out=%d\n",
+              _chain_call_ctr,
+              k,
+              entry->bounce_idx[b],
+              entry->bounce_src[b]);
+        }
       }
     }
     if (!encoder.replay(entry->cap, inputs_k[k])) {

@@ -8,6 +8,9 @@
 //        $MLX_LIB/libmlx.a $MLX_LIB/mlx/io/libgguflib.a -lvulkan -lopenblas -lpthread -ldl
 #include <mlx/mlx.h>
 #include <cstdio>
+#include <functional>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -49,6 +52,42 @@ static std::vector<mx::array> fused_state(const mx::Args& ins) {
 // h(tok, pos, st) -> {nt, st'} where st' transitions f32 -> i32: the
 // positional partner cannot carry input st, so call_chain must decline
 // (return {}) rather than replay every copy against the frozen input.
+// rb(tok, pos, st) -> {nt, st2} with st2 = take(st, perm): one gather
+// dispatch that reads the carried st leaf AND writes the held output
+// that leaf feeds back to. On copy k>=1 the leaf rebind would make the
+// node read rows its own workgroups overwrite — the cross-workgroup
+// alias (conv_state shift + split4 s_out) the carried-input bounce
+// exists to prevent.
+static std::vector<mx::array> bounce_state(const mx::Args& ins) {
+  mx::array nt = mx::astype(mx::add(ins[0], ins[1]), mx::int32);
+  int32_t perm_data[8] = {1, 2, 3, 4, 5, 6, 7, 0};
+  mx::array st2 = mx::take(ins[2], mx::array(perm_data, {8}, mx::int32), 0);
+  return {nt, st2};
+}
+
+// Runs fn with stderr redirected into a temp file and returns the
+// captured text — lets the bounce case assert the [chain_bounce]
+// probe fired inside call_chain.
+static std::string capture_stderr(const std::function<void()>& fn) {
+  std::fflush(stderr);
+  int save = dup(STDERR_FILENO);
+  FILE* tmp = std::tmpfile();
+  dup2(fileno(tmp), STDERR_FILENO);
+  fn();
+  std::fflush(stderr);
+  dup2(save, STDERR_FILENO);
+  close(save);
+  std::rewind(tmp);
+  std::string out;
+  char buf[4096];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof buf, tmp)) > 0) {
+    out.append(buf, n);
+  }
+  std::fclose(tmp);
+  return out;
+}
+
 static std::vector<mx::array> dtype_transition(const mx::Args& ins) {
   mx::array nt = mx::astype(mx::add(ins[0], ins[1]), mx::int32);
   mx::array st2 = mx::astype(mx::add(ins[2], mx::array(1.0f)), mx::int32);
@@ -219,6 +258,72 @@ int main() {
     CHECK(outs3.empty(),
           "dtype-transition call_chain must return {} (unresolvable "
           "state edge)");
+  }
+
+  // Carried-input bounce: the carried st leaf is read by the same
+  // dispatch that writes the held output it feeds back to. Without
+  // staging, copy k>=1 would read rows mid-overwrite. Assert the
+  // [chain_bounce] copy is emitted, then compare the chain against
+  // sequential eager calls bitwise.
+  {
+    mx::export_function(
+        "/tmp/chain_smoke_bounce.mlxfn", bounce_state,
+        {i32v(3), i32v(3), mx::zeros({8}, mx::float32)}, true);
+    auto fn4 = mx::import_function("/tmp/chain_smoke_bounce.mlxfn");
+    {
+      mx::array st = mx::zeros({8}, mx::float32);
+      for (int i = 0; i < 2; ++i) {
+        mx::eval(fn4({i32v(3), i32v(3), st}));
+      }
+    }
+    std::vector<int32_t> seq4_toks;
+    std::vector<float> seq4_state(8, 0.f);
+    {
+      mx::array cur_tok = i32v(t0);
+      mx::array st = mx::zeros({8}, mx::float32);
+      for (int k = 0; k < K; ++k) {
+        auto o = fn4({cur_tok, i32v(p0 + k), st});
+        mx::eval(o);
+        seq4_toks.push_back(o[0].item<int32_t>());
+        st = o[1];
+        cur_tok = o[0];
+      }
+      float* d = st.data<float>();
+      for (int j = 0; j < 8; ++j) seq4_state[j] = d[j];
+    }
+    std::vector<mx::array> outs4;
+    setenv("MLX_OMARCHY_REPLAY_DEBUG", "1", 1);
+    std::string trace = capture_stderr([&] {
+      outs4 = fn4.call_chain(
+          {i32v(t0), i32v(p0), mat(mx::zeros({8}, mx::float32))},
+          0, 1, 0, K);
+    });
+    unsetenv("MLX_OMARCHY_REPLAY_DEBUG");
+    CHECK(!outs4.empty(),
+          "bounce-graph call_chain should not decline");
+    CHECK(trace.find("[chain_bounce]") != std::string::npos,
+          "call_chain should stage the aliased carried input through a "
+          "bounce copy ([chain_bounce] probe missing)");
+    if (!outs4.empty()) {
+      mx::eval(outs4);
+      for (int k = 0; k < K; ++k) {
+        if (outs4[k].item<int32_t>() != seq4_toks[k]) {
+          std::fprintf(
+              stderr, "bounce tok[%d]: chain=%d seq=%d\n", k,
+              outs4[k].item<int32_t>(), seq4_toks[k]);
+          ++failures;
+        }
+      }
+      float* d = outs4[K + 1].data<float>();
+      for (int j = 0; j < 8; ++j) {
+        if (d[j] != seq4_state[j]) {
+          std::fprintf(
+              stderr, "bounce tail state[%d]: chain=%f seq=%f\n", j, d[j],
+              seq4_state[j]);
+          ++failures;
+        }
+      }
+    }
   }
 
   if (failures == 0) {
