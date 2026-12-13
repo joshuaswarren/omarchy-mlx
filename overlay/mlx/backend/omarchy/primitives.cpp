@@ -35464,7 +35464,8 @@ void ScaledDotProductAttention::eval_gpu(
         !output_logsumexp_ && k_len >= q_len &&
         k_len % 16 == 0 && q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 && v.dtype() == bfloat16 &&
-        out.dtype() == bfloat16 && head_dim == 128 && v_dim == 128 &&
+        out.dtype() == bfloat16 &&
+        (head_dim == 128 || head_dim == 256) && v_dim == head_dim &&
         qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 &&
         v.strides()[3] == 1 && out.strides()[3] == 1 &&
@@ -35477,7 +35478,9 @@ void ScaledDotProductAttention::eval_gpu(
         checked_item_offset(k, k.size(), tag, out) % 8 == 0 &&
         checked_item_offset(v, v.size(), tag, out) % 8 == 0 &&
         checked_item_offset(out, out.size(), tag, out) % 8 == 0 &&
-        static_cast<uint64_t>(batch) * heads * q_len * 128 < (1ull << 31) &&
+        static_cast<uint64_t>(batch) * heads * q_len *
+                static_cast<uint64_t>(head_dim) <
+            (1ull << 31) &&
         static_cast<uint64_t>(k.shape(0)) * k.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
@@ -35523,7 +35526,9 @@ void ScaledDotProductAttention::eval_gpu(
       std::array<omarchy::ComputeBinding, 4> cf16_bindings{
           binding(q), binding(k), binding(v), binding(out)};
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16,
+          head_dim == 256
+              ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256
+              : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16,
           cf16_bindings,
           params,
           (static_cast<uint32_t>(q_len) + kCausalFlash16WgRows - 1u) /
@@ -35570,7 +35575,7 @@ void ScaledDotProductAttention::eval_gpu(
           !output_logsumexp_ && k_len >= q_len &&
           q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
           v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-          head_dim == 128 && v_dim == 128 &&
+          (head_dim == 128 || head_dim == 256) && v_dim == head_dim &&
           q.strides()[3] == 1 && k.strides()[3] == 1 &&
           v.strides()[3] == 1 && out.strides()[3] == 1 &&
           out.strides()[2] == v_dim &&
@@ -35581,9 +35586,11 @@ void ScaledDotProductAttention::eval_gpu(
           v.strides()[0] > 0 && v.strides()[1] > 0 &&
           v.strides()[2] == head_dim &&
           out.strides()[0] > 0 && out.strides()[1] > 0 &&
-          static_cast<uint64_t>(batch) * heads * q_len_pad * 128u <
+          static_cast<uint64_t>(batch) * heads * q_len_pad *
+                  static_cast<uint64_t>(head_dim) <
               (1ull << 31) &&
-          static_cast<uint64_t>(batch) * kv_heads * k_stage_rows * 128u <
+          static_cast<uint64_t>(batch) * kv_heads * k_stage_rows *
+                  static_cast<uint64_t>(head_dim) <
               (1ull << 31)) {
         const auto& hw = encoder.device().hardware_capabilities();
         omarchy::capsim::require_backed(
@@ -35674,7 +35681,9 @@ void ScaledDotProductAttention::eval_gpu(
             binding(qp), binding(kp), binding(vp), binding(op)};
         constexpr uint32_t kCausalFlash16PadWgRows = 16u;
         encoder.dispatch_compute(
-            omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16,
+            head_dim == 256
+                ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256
+                : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16,
             cf16p_bindings,
             params,
             static_cast<uint32_t>(q_len_pad) / kCausalFlash16PadWgRows,
@@ -35700,6 +35709,270 @@ void ScaledDotProductAttention::eval_gpu(
     }
   }
 #endif
+  // Wave64 16x16x16 float16 causal flash prefill (RADV RDNA3/RDNA4; kernels
+  // SdpaCausalFlashCoopmat16F16{Hd64,,Hd256}, head_dim in {64, 128, 256}).
+  // Same aligned + ragged-padded contract and MLX_OMARCHY_SDPA_CAUSAL_FLASH=0
+  // kill switch as the bf16 wave64 route above; runs outside BF16_DIRECT so
+  // fp16-only WMMA drivers (e.g. RDNA3) and float16 models (Qwen1.5-MoE) use it.
+  {
+    const char* cf16_env = omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+    const auto& cf16_caps = encoder.device().capabilities();
+    const bool cf16_shape = omarchy::cooperative_matrix_advertises(
+        cf16_caps.cooperative_matrix_shapes,
+        omarchy::matmul_direct_coopmat_shape_c16(
+            omarchy::CoopmatType::Float16));
+    const bool cf16_f16_caps = cf16_caps.storage_buffer_16bit_access &&
+        cf16_caps.shader_float16 && cf16_caps.vulkan_memory_model;
+    const bool cf16_wave64 =
+        (cf16_caps.subgroup_size_64_admitted ||
+         (cf16_caps.subgroup_size == 64u &&
+          (cf16_caps.required_subgroup_size == 0u ||
+           cf16_caps.required_subgroup_size == 64u))) &&
+        cf16_caps.max_compute_work_group_invocations >= 64u &&
+        cf16_caps.max_compute_work_group_size[0] >= 64u;
+    const bool cf16_hd_ok =
+        (head_dim == 64 || head_dim == 128 || head_dim == 256) &&
+        v_dim == head_dim;
+    const omarchy::ComputeKernel cf16_f16_kernel = head_dim == 64
+        ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16F16Hd64
+        : (head_dim == 256
+               ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16F16Hd256
+               : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16F16);
+    const bool cf16_on = cf16_f16_caps &&
+        omarchy::sdpa_causal_flash_coopmat16_enabled(
+            cf16_env, cf16_shape, q_len, q_len % 16 == 0,
+            (cf16_caps.subgroup_operations &
+             VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u,
+            cf16_caps.vulkan_memory_model);
+    if (cf16_on && cf16_wave64 && cf16_hd_ok && q_len >= 16 &&
+        cf16_caps.max_compute_shared_memory_size >= 6144u &&
+        inputs.size() == 3 && do_causal_ && !has_sinks_ &&
+        !output_logsumexp_ && k_len >= q_len && k_len % 16 == 0 &&
+        q.dtype() == float16 && k.dtype() == float16 &&
+        v.dtype() == float16 && out.dtype() == float16 &&
+        qkv_nonneg_strides &&
+        q.strides()[3] == 1 && k.strides()[3] == 1 &&
+        v.strides()[3] == 1 && out.strides()[3] == 1 &&
+        out.strides()[2] == v_dim && q.strides()[0] % 8 == 0 &&
+        q.strides()[1] % 8 == 0 && q.strides()[2] % 8 == 0 &&
+        k.strides()[0] % 8 == 0 && k.strides()[1] % 8 == 0 &&
+        k.strides()[2] % 8 == 0 && v.strides()[0] % 8 == 0 &&
+        v.strides()[1] % 8 == 0 && v.strides()[2] % 8 == 0 &&
+        checked_item_offset(q, q.size(), tag, out) % 8 == 0 &&
+        checked_item_offset(k, k.size(), tag, out) % 8 == 0 &&
+        checked_item_offset(v, v.size(), tag, out) % 8 == 0 &&
+        checked_item_offset(out, out.size(), tag, out) % 8 == 0 &&
+        static_cast<uint64_t>(batch) * heads * q_len *
+                static_cast<uint64_t>(head_dim) <
+            (1ull << 31) &&
+        static_cast<uint64_t>(k.shape(0)) * k.strides()[0] < (1ull << 31) &&
+        static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
+        static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          cf16_caps,
+          true,
+          "SdpaCausalFlashCoopmat16F16",
+          "cooperative_matrix_f16_16x16x16_wave64",
+          hw.storage_buffer_16bit_access && hw.shader_float16 &&
+              hw.vulkan_memory_model &&
+              omarchy::cooperative_matrix_advertises(
+                  hw.cooperative_matrix_shapes,
+                  omarchy::matmul_direct_coopmat_shape_c16(
+                      omarchy::CoopmatType::Float16)) &&
+              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+              ((hw.subgroup_size_64_admitted ||
+                (hw.subgroup_size == 64u &&
+                 (hw.required_subgroup_size == 0u ||
+                  hw.required_subgroup_size == 64u))) &&
+               hw.max_compute_work_group_invocations >= 64u &&
+               hw.max_compute_work_group_size[0] >= 64u));
+      constexpr uint32_t kCausalFlash16WgRows = 16u;
+      out.set_data(allocate_omarchy(out.nbytes()));
+      omarchy::ComputeParams params;
+      params.matrix_m = checked_u32(q_len, tag, out);
+      params.matrix_n = checked_u32(k_len, tag, out);
+      params.alpha = scale_;
+      params.rhs_gap = checked_u32(repeats, tag, out);
+      params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+      params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
+      params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+      params.output_offset = checked_item_offset(out, out.size(), tag, out);
+      params.q_rowstride = checked_u32(q.strides()[2], tag, out);
+      params.k_rowstride = checked_u32(k.strides()[2], tag, out);
+      params.v_rowstride = checked_u32(v.strides()[2], tag, out);
+      params.o_rowstride = checked_u32(out.strides()[2], tag, out);
+      params.q_headstride = checked_u32(q.strides()[1], tag, out);
+      params.k_headstride = checked_u32(k.strides()[1], tag, out);
+      params.v_headstride = checked_u32(v.strides()[1], tag, out);
+      params.q_batchstride = checked_u32(q.strides()[0], tag, out);
+      params.k_batchstride = checked_u32(k.strides()[0], tag, out);
+      params.v_batchstride = checked_u32(v.strides()[0], tag, out);
+      std::array<omarchy::ComputeBinding, 4> cf16_bindings{
+          binding(q), binding(k), binding(v), binding(out)};
+      encoder.dispatch_compute(
+          cf16_f16_kernel,
+          cf16_bindings,
+          params,
+          (static_cast<uint32_t>(q_len) + kCausalFlash16WgRows - 1u) /
+              kCausalFlash16WgRows,
+          static_cast<uint32_t>(heads),
+          static_cast<uint32_t>(batch));
+      return;
+    }
+    {
+      const char* cf16p_env =
+          omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD");
+      const int q_len_pad = (q_len + 15) & ~15;
+      const int k_stage_rows =
+          omarchy::sdpa_causal_flash_pad_stage_rows(k_len, q_len);
+      const bool cf16_pad_on = cf16_f16_caps &&
+          omarchy::sdpa_causal_flash_coopmat16_enabled(
+              cf16_env, cf16_shape, q_len, true,
+              (cf16_caps.subgroup_operations &
+               VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u,
+              cf16_caps.vulkan_memory_model) &&
+          (cf16p_env == nullptr || cf16p_env[0] != '0');
+      if (cf16_pad_on && cf16_wave64 && cf16_hd_ok &&
+          (q_len % 16 != 0 || k_len % 16 != 0) && q_len >= 16 &&
+          cf16_caps.max_compute_shared_memory_size >= 6144u &&
+          inputs.size() == 3 && do_causal_ && !has_sinks_ &&
+          !output_logsumexp_ && k_len >= q_len &&
+          q.dtype() == float16 && k.dtype() == float16 &&
+          v.dtype() == float16 && out.dtype() == float16 &&
+          q.strides()[3] == 1 && k.strides()[3] == 1 &&
+          v.strides()[3] == 1 && out.strides()[3] == 1 &&
+          out.strides()[2] == v_dim &&
+          q.strides()[0] > 0 && q.strides()[1] > 0 &&
+          q.strides()[2] == head_dim &&
+          k.strides()[0] > 0 && k.strides()[1] > 0 &&
+          k.strides()[2] == head_dim &&
+          v.strides()[0] > 0 && v.strides()[1] > 0 &&
+          v.strides()[2] == head_dim &&
+          out.strides()[0] > 0 && out.strides()[1] > 0 &&
+          static_cast<uint64_t>(batch) * heads * q_len_pad *
+                  static_cast<uint64_t>(head_dim) <
+              (1ull << 31) &&
+          static_cast<uint64_t>(batch) * kv_heads * k_stage_rows *
+                  static_cast<uint64_t>(head_dim) <
+              (1ull << 31)) {
+        const auto& hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            cf16_caps,
+            true,
+            "SdpaCausalFlashCoopmat16F16(pad)",
+            "cooperative_matrix_f16_16x16x16_wave64",
+            hw.storage_buffer_16bit_access && hw.shader_float16 &&
+                hw.vulkan_memory_model &&
+                omarchy::cooperative_matrix_advertises(
+                    hw.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::Float16)) &&
+                (hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+                ((hw.subgroup_size_64_admitted ||
+                  (hw.subgroup_size == 64u &&
+                   (hw.required_subgroup_size == 0u ||
+                    hw.required_subgroup_size == 64u))) &&
+                 hw.max_compute_work_group_invocations >= 64u &&
+                 hw.max_compute_work_group_size[0] >= 64u));
+        const int64_t isz = q.itemsize();
+        auto stage_padded = [&](const array& src, int seq_heads,
+                                int seq_real, int seq_pad,
+                                int d) -> array {
+          array staged(
+              Shape{batch, seq_heads, seq_pad, d}, src.dtype(), nullptr, {});
+          array::Flags staged_flags;
+          staged_flags.contiguous = true;
+          staged_flags.row_contiguous = true;
+          staged_flags.col_contiguous = true;
+          staged.set_data(
+              allocate_omarchy(staged.nbytes()), staged.size(),
+              Strides{seq_heads * seq_pad * d, seq_pad * d, d, 1},
+              staged_flags, 0);
+          encoder.add_temporary(staged);
+          encoder.fill_buffer(
+              binding(staged).buffer, 0, staged.nbytes(), 0);
+          const auto plane_bytes = static_cast<VkDeviceSize>(seq_real) * d * isz;
+          for (int b = 0; b < batch; ++b) {
+            for (int h = 0; h < seq_heads; ++h) {
+              encoder.copy_buffer(
+                  binding(src).buffer,
+                  binding(staged).buffer,
+                  plane_bytes,
+                  src.offset() +
+                      (b * src.strides()[0] + h * src.strides()[1]) * isz,
+                  static_cast<VkDeviceSize>(b * seq_heads + h) * seq_pad * d *
+                      isz);
+            }
+          }
+          return staged;
+        };
+        array qp = stage_padded(q, heads, q_len, q_len_pad, head_dim);
+        array kp = stage_padded(k, kv_heads, k_len, k_stage_rows, head_dim);
+        array vp = stage_padded(v, kv_heads, k_len, k_stage_rows, v_dim);
+        array op(
+            Shape{batch, heads, q_len_pad, v_dim}, float16, nullptr, {});
+        array::Flags op_flags;
+        op_flags.contiguous = true;
+        op_flags.row_contiguous = true;
+        op_flags.col_contiguous = true;
+        op.set_data(
+            allocate_omarchy(op.nbytes()), op.size(),
+            Strides{heads * q_len_pad * v_dim, q_len_pad * v_dim, v_dim, 1},
+            op_flags, 0);
+        encoder.add_temporary(op);
+        omarchy::ComputeParams params;
+        params.matrix_m = checked_u32(q_len_pad, tag, out);
+        params.matrix_n = checked_u32(q_len_pad + k_len - q_len, tag, out);
+        params.alpha = scale_;
+        params.rhs_gap = checked_u32(repeats, tag, out);
+        params.q_rowstride = checked_u32(head_dim, tag, out);
+        params.k_rowstride = checked_u32(head_dim, tag, out);
+        params.v_rowstride = checked_u32(v_dim, tag, out);
+        params.o_rowstride = checked_u32(v_dim, tag, out);
+        params.q_headstride = checked_u32(q_len_pad * head_dim, tag, out);
+        params.k_headstride = checked_u32(k_stage_rows * head_dim, tag, out);
+        params.v_headstride = checked_u32(k_stage_rows * v_dim, tag, out);
+        params.q_batchstride = checked_u32(heads * q_len_pad * head_dim, tag, out);
+        params.k_batchstride =
+            checked_u32(kv_heads * k_stage_rows * head_dim, tag, out);
+        params.v_batchstride =
+            checked_u32(kv_heads * k_stage_rows * v_dim, tag, out);
+        params.lhs_offset = 0;
+        params.rhs_offset = 0;
+        params.aux_offset = 0;
+        params.output_offset = 0;
+        std::array<omarchy::ComputeBinding, 4> cf16p_bindings{
+            binding(qp), binding(kp), binding(vp), binding(op)};
+        constexpr uint32_t kCausalFlash16PadWgRows = 16u;
+        encoder.dispatch_compute(
+            cf16_f16_kernel,
+            cf16p_bindings,
+            params,
+            static_cast<uint32_t>(q_len_pad) / kCausalFlash16PadWgRows,
+            static_cast<uint32_t>(heads),
+            static_cast<uint32_t>(batch));
+        out.set_data(allocate_omarchy(out.nbytes()));
+        const auto out_plane_bytes =
+            static_cast<VkDeviceSize>(q_len) * v_dim * isz;
+        for (int b = 0; b < batch; ++b) {
+          for (int h = 0; h < heads; ++h) {
+            encoder.copy_buffer(
+                binding(op).buffer,
+                binding(out).buffer,
+                out_plane_bytes,
+                static_cast<VkDeviceSize>(b * heads + h) * q_len_pad * v_dim *
+                    isz,
+                out.offset() +
+                    (b * out.strides()[0] + h * out.strides()[1]) * isz);
+          }
+        }
+        return;
+      }
+    }
+  }
   // GQA regroup as pure stride views, so a non-contiguous cache
   // slice rides its own strides straight into the matmul;
   // reshape_in_eval would copy - it only views row-contiguous
