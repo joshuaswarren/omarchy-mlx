@@ -253,5 +253,33 @@ class FastTdtDecodeEqualityTest(unittest.TestCase):
         self.assertFalse(self.tdt.supports(NotTDT()))
 
 
+@unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
+class SparseTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
+    """sparse_tdt_decode(model, mel) must equal ParakeetTDT.decode(mel)[0].
+
+    Same fixtures and walk assertions as the fast-path suite; the sparse
+    variant has no window parameter — embed+RNN run once per emitted token
+    and every visited frame gets one stacked argmax read.
+    """
+
+    def _check_equal(self, model, mel, windows=(32,)):
+        reference = model.decode(mel)[0]
+        ref_walk = [t[0] for t in self._reference_tokens(model, mel)]
+        ref_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in reference.sentences
+            for t in s.tokens
+        ]
+        sparse = self.tdt.sparse_tdt_decode(model, mel)
+        sparse_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in sparse.sentences
+            for t in s.tokens
+        ]
+        self.assertEqual([t[0] for t in sparse_tokens], ref_walk)
+        self.assertEqual(sparse_tokens, ref_tokens)
+        self.assertEqual(sparse.text, reference.text)
+
+
 if __name__ == "__main__":
     unittest.main()
