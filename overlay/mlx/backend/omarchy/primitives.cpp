@@ -33663,7 +33663,9 @@ void ScaledDotProductAttention::eval_gpu(
     const uint32_t split_group = (kv_heads > 0 && heads % kv_heads == 0) ? static_cast<uint32_t>(heads / kv_heads) : 0u;
     constexpr VkSubgroupFeatureFlags kSplitSubgroupFeatures =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    const bool split_device_ready = decode_caps.subgroup_size == 32u &&
+    const bool split_device_ready =
+        (decode_caps.subgroup_size == 32u ||
+         decode_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
         decode_caps.max_compute_work_group_invocations >= 128u &&
         decode_caps.max_compute_work_group_size[0] >= 128u &&
         (decode_caps.subgroup_operations & kSplitSubgroupFeatures) == kSplitSubgroupFeatures;
