@@ -1,0 +1,266 @@
+diff -ruN a/mlx/fast.cpp b/mlx/fast.cpp
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -891,6 +891,129 @@
+        slots, scores})[0];
+ }
+ 
++// Fused multi-row EXL3 GEMV (M = 1..4): the Weschera/mlx-exl3
++// exl3_gemv_mr port. Decodes each packed trellis tile once and multiplies
++// every decoded weight by all M activation rows in one dispatch, instead
++// of materializing the dense weight with exl3_decode and running a
++// matvec. The CPU arm decodes with the same bit-exact reference and
++// multiplies in double.
++array exl3_gemv_mr(
++    const array& x,
++    const array& trellis,
++    const array& suh,
++    const array& svh,
++    int in_features,
++    int out_features,
++    int bits,
++    int window,
++    StreamOrDevice s_ /* = {} */) {
++  auto s = to_stream(s_);
++  if (in_features <= 0 || out_features <= 0 || in_features % 128 != 0 ||
++      out_features % 128 != 0) {
++    std::ostringstream msg;
++    msg << "[exl3_gemv_mr] in_features and out_features must be positive "
++           "multiples of 128 but got in_features = "
++        << in_features << ", out_features = " << out_features << ".";
++    throw std::invalid_argument(msg.str());
++  }
++  if (bits < 1 || bits > 8) {
++    std::ostringstream msg;
++    msg << "[exl3_gemv_mr] the packed rate n = bits * 16 must be in [16, "
++           "128] but got bits = "
++        << bits << ".";
++    throw std::invalid_argument(msg.str());
++  }
++  if (window < 8 || window > 16) {
++    std::ostringstream msg;
++    msg << "[exl3_gemv_mr] window must be in [8, 16] but got " << window
++        << ".";
++    throw std::invalid_argument(msg.str());
++  }
++  if (x.ndim() != 2 || x.shape(1) != in_features) {
++    std::ostringstream msg;
++    msg << "[exl3_gemv_mr] x must be [rows, " << in_features << "] but got "
++        << "shape " << x.shape() << ".";
++    throw std::invalid_argument(msg.str());
++  }
++  if (x.dtype() != float32) {
++    std::ostringstream msg;
++    msg << "[exl3_gemv_mr] x must be float32 but got " << x.dtype() << ".";
++    throw std::invalid_argument(msg.str());
++  }
++  const size_t want_trellis = static_cast<size_t>(in_features) / 16 *
++      (out_features / 16) * static_cast<size_t>(bits) * 16;
++  if (trellis.ndim() != 1 || static_cast<size_t>(trellis.size()) != want_trellis ||
++      trellis.dtype() != uint16) {
++    std::ostringstream msg;
++    msg << "[exl3_gemv_mr] trellis must be a flat uint16 of " << want_trellis
++        << " elements but got " << trellis.shape() << " " << trellis.dtype()
++        << ".";
++    throw std::invalid_argument(msg.str());
++  }
++  auto check_scale = [&](const array& v, int want, const char* name) {
++    if (v.ndim() != 1 || v.shape(0) != want ||
++        (v.dtype() != uint16 && v.dtype() != float16)) {
++      std::ostringstream msg;
++      msg << "[exl3_gemv_mr] " << name << " must be [" << want
++          << "] uint16 or float16 but got " << v.shape() << " " << v.dtype()
++          << ".";
++      throw std::invalid_argument(msg.str());
++    }
++  };
++  check_scale(suh, in_features, "suh");
++  check_scale(svh, out_features, "svh");
++
++  int rows = x.shape(0);
++  auto fallback = [in_features, out_features, bits, window, rows, s](
++                      std::vector<array> inputs) {
++    for (auto& a : inputs) {
++      a.eval();
++    }
++    std::vector<float> w(
++        static_cast<size_t>(in_features) * static_cast<size_t>(out_features));
++    exl3_reconstruct_impl(
++        inputs[1].data<uint16_t>(),
++        inputs[2].data<uint16_t>(),
++        inputs[3].data<uint16_t>(),
++        in_features,
++        out_features,
++        bits,
++        window,
++        w.data(),
++        nullptr,
++        nullptr);
++    array xf = astype(inputs[0], float32, s);
++    xf.eval();
++    const auto* xp = xf.data<float>();
++    std::vector<float> y(static_cast<size_t>(rows) * out_features);
++    for (int m = 0; m < rows; ++m) {
++      for (int j = 0; j < out_features; ++j) {
++        double acc = 0.0;
++        for (int k = 0; k < in_features; ++k) {
++          acc += static_cast<double>(
++                     xp[static_cast<size_t>(m) * in_features + k]) *
++              static_cast<double>(
++                  w[static_cast<size_t>(k) * out_features + j]);
++        }
++        y[static_cast<size_t>(m) * out_features + j] =
++            static_cast<float>(acc);
++      }
++    }
++    array out(y.data(), Shape{rows, out_features}, float32);
++    return std::vector<array>{out};
++  };
++
++  if (rows <= 4 && !Exl3GemvMr::use_fallback(s)) {
++    return array(
++        Shape{rows, out_features},
++        float32,
++        std::make_shared<Exl3GemvMr>(
++            s, fallback, in_features, out_features, bits, window),
++        {x, trellis, suh, svh});
++  }
++  return fallback({x, trellis, suh, svh})[0];
++}
++
+ std::vector<array> RMSNorm::vjp(
+     const std::vector<array>& primals,
+     const std::vector<array>& cotangents,
+@@ -968,6 +1091,13 @@
+   return in_features_ == a_other.in_features_ &&
+       out_features_ == a_other.out_features_ && bits_ == a_other.bits_ &&
+       window_ == a_other.window_;
++}
++
++bool Exl3GemvMr::is_equivalent(const Primitive& other) const {
++  const Exl3GemvMr& a_other = static_cast<const Exl3GemvMr&>(other);
++  return in_features_ == a_other.in_features_ &&
++      out_features_ == a_other.out_features_ && bits_ == a_other.bits_ &&
++      window_ == a_other.window_;
+ }
+ 
+ bool RMSNormVJP::is_equivalent(const Primitive& other) const {
+diff -ruN a/mlx/fast.h b/mlx/fast.h
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -101,6 +101,23 @@
+     Dtype out_dtype,
+     StreamOrDevice s = {});
+ 
++// Fused multi-row EXL3 GEMV (the Weschera/mlx-exl3 exl3_gemv_mr port):
++// y[m, j] = svh[j] * fwht( (fwht(x[m] * suh) . W_hat) )[j] for M = 1..4
++// rows, decoding each trellis tile once for all rows. |bits| is the
++// packed rate divided by 16 (as in exl3_decode); |window| the codeword
++// window in bits. M > 4 falls back to decode + matvec. Output is
++// float32 [rows, out_features].
++MLX_API array exl3_gemv_mr(
++    const array& x,
++    const array& trellis,
++    const array& suh,
++    const array& svh,
++    int in_features,
++    int out_features,
++    int bits,
++    int window,
++    StreamOrDevice s = {});
++
+ 
+ MLX_API array layer_norm(
+     const array& x,
+diff -ruN a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -177,6 +177,51 @@
+   int window_;
+ };
+ 
++// Fused multi-row EXL3 GEMV (shaders/exl3_gemv_mr.comp on the omarchy
++// backend). Scalar state is the reconstruction geometry, same contract
++// as Exl3Decode.
++class Exl3GemvMr : public Custom {
++ public:
++  Exl3GemvMr(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int in_features,
++      int out_features,
++      int bits,
++      int window)
++      : Custom(stream, std::move(fallback)),
++        in_features_(in_features),
++        out_features_(out_features),
++        bits_(bits),
++        window_(window) {}
++
++  static bool use_fallback(Stream stream);
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(Exl3GemvMr)
++  bool is_equivalent(const Primitive& other) const override;
++  DEFINE_INPUT_OUTPUT_SHAPE()
++
++  auto state() const {
++    return std::make_tuple(
++        nullptr,
++        std::make_tuple(in_features_, out_features_, bits_, window_));
++  }
++
++ private:
++  int in_features_;
++  int out_features_;
++  int bits_;
++  int window_;
++};
++
++
+ class RMSNormVJP : public Custom {
+  public:
+   RMSNormVJP(
+diff -ruN a/python/src/fast.cpp b/python/src/fast.cpp
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -296,6 +296,33 @@
+       )pbdoc");
+ 
+   m.def(
++      "exl3_gemv_mr",
++      &mx::fast::exl3_gemv_mr,
++      "x"_a,
++      "trellis"_a,
++      "suh"_a,
++      "svh"_a,
++      "in_features"_a,
++      "out_features"_a,
++      "bits"_a,
++      "window"_a = 15,
++      nb::kw_only(),
++      "stream"_a = nb::none(),
++      nb::sig(
++          "def exl3_gemv_mr(x: array, trellis: array, suh: array, svh: array, in_features: int, out_features: int, bits: int, window: int = 15, *, stream: StreamOrDevice = None) -> array"),
++      R"pbdoc(
++        Fused multi-row EXL3 GEMV.
++
++        Computes ``x @ W`` for ``x`` of ``[rows, in_features]`` (rows in
++        1..4 on the fused GPU path, which decodes each trellis tile once
++        and multiplies it by all rows) without materializing the dense
++        weight. Same trellis/scale contract as ``exl3_decode``.
++
++        Returns:
++            array: ``[rows, out_features]`` float32.
++      )pbdoc");
++
++  m.def(
+       "layer_norm",
+       &mx::fast::layer_norm,
+       "x"_a,

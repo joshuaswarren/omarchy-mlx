@@ -229,6 +229,7 @@
 #include "exl3_decode_bf16.h"
 #include "exl3_decode_f16.h"
 #include "exl3_decode_f32.h"
+#include "exl3_gemv_mr_f32.h"
 #include "exl3_slc_plan.h"
 #include "exl3_slc_cold2d_compact.h"
 #include "exl3_slc_gather_batch.h"
@@ -1557,6 +1558,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // int8_matmul_gemv_i8.comp: 256-lane workgroup, one lane per output
     // column.
     case ComputeKernel::Int8MatmulGemvI8Op:
+    // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
+    // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
+    case ComputeKernel::Exl3GemvMrF32:
       return 256u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).
@@ -2608,6 +2612,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {exl3_decode_f16, exl3_decode_f16_size};
     case ComputeKernel::Exl3DecodeBF16:
       return {exl3_decode_bf16, exl3_decode_bf16_size};
+    case ComputeKernel::Exl3GemvMrF32:
+      return {exl3_gemv_mr_f32, exl3_gemv_mr_f32_size};
     case ComputeKernel::Exl3SlcPlan:
       return {exl3_slc_plan, exl3_slc_plan_size};
     case ComputeKernel::Exl3SlcCold2dCompact:

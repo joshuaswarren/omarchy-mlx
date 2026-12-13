@@ -28450,6 +28450,122 @@ void Exl3Decode::eval_gpu(
       window_);
 }
 
+// Fused multi-row EXL3 GEMV, shaders/exl3_gemv_mr.comp: one workgroup per
+// 128-output block decodes every trellis tile once and multiplies all M
+// input rows by each weight. Replaces exl3_decode + matvec at M = 1..4.
+bool Exl3GemvMr::use_fallback(Stream s) {
+  return s.device == Device::cpu;
+}
+
+void Exl3GemvMr::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& x = inputs.at(0);
+  const array& trellis = inputs.at(1);
+  const array& suh = inputs.at(2);
+  const array& svh = inputs.at(3);
+  array& out = outputs.at(0);
+  if (x.dtype() != float32 || out.dtype() != float32) {
+    omarchy::unsupported(tag + " dtype (float32)", out);
+  }
+  if (trellis.dtype() != uint16 ||
+      !(suh.dtype() == uint16 || suh.dtype() == float16) ||
+      !(svh.dtype() == uint16 || svh.dtype() == float16)) {
+    omarchy::unsupported(
+        tag + " input dtype (float32 x, uint16 trellis, uint16/float16 suh/svh)",
+        out);
+  }
+  int rows = static_cast<int>(x.shape(0));
+  if (rows < 1 || rows > 4) {
+    omarchy::unsupported(tag + " rows (1..4)", out);
+  }
+  // The shader only covers whole 128-wide tiles: refuse tail geometry
+  // instead of floor-dividing and leaving tail columns unwritten.
+  if (in_features_ % 128 != 0 || out_features_ % 128 != 0) {
+    omarchy::unsupported(
+        tag + " feature dims (multiples of 128)", out);
+  }
+  uint32_t packed_n = checked_u32(
+      static_cast<size_t>(bits_) * 16, tag, out);
+  uint32_t mask = (1u << window_) - 1u;
+  uint32_t n_blocks = checked_u32(
+      static_cast<size_t>(out_features_) / 128, tag, out);
+  uint32_t in_blocks = checked_u32(
+      static_cast<size_t>(in_features_) / 128, tag, out);
+  if (n_blocks > omarchy::kMaxComputeGroupCountX) {
+    omarchy::unsupported(
+        tag + " with more than " +
+            std::to_string(omarchy::kMaxComputeGroupCountX) + " out blocks",
+        out);
+  }
+  std::optional<array> x_temp;
+  std::optional<array> t_temp;
+  std::optional<array> sh_temp;
+  std::optional<array> sv_temp;
+  const array& xd = ensure_dense(
+      x, x.flags().row_contiguous, x_temp, encoder, s);
+  const array& td = ensure_dense(
+      trellis, trellis.flags().row_contiguous, t_temp, encoder, s);
+  const array& shd = ensure_dense(
+      suh, suh.flags().row_contiguous, sh_temp, encoder, s);
+  const array& svd = ensure_dense(
+      svh, svh.flags().row_contiguous, sv_temp, encoder, s);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  for (const auto* a :
+       std::vector<const array*>{&xd, &td, &shd, &svd, &out}) {
+    encoder.add_temporary(*a);
+  }
+  omarchy::ComputeParams params;
+  params.count = n_blocks;
+  params.matrix_m = packed_n;
+  params.matrix_n = mask;
+  params.matrix_k = checked_u32(
+      static_cast<size_t>(out_features_) / 16, tag, out);
+  params.shape[0] = in_blocks;
+  params.shape[1] = checked_u32(rows, tag, out);
+  params.lhs_offset = checked_item_offset(td, td.size(), tag, out);
+  params.rhs_offset = checked_item_offset(shd, shd.size(), tag, out);
+  params.aux_offset = checked_item_offset(svd, svd.size(), tag, out);
+  params.aux_size = checked_item_offset(xd, xd.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  // The trellis is addressed as uint32 words in the shader: its byte
+  // offset must land on a word boundary (even uint16 element count).
+  if (td.offset() % 4 != 0) {
+    omarchy::unsupported(tag + " trellis byte offset", out);
+  }
+  // The shader runs an 8x32-lane workgroup: the row-quad xor-reduce and
+  // the s_p staging both assume subgroupSize == 32. Reach it on a
+  // native-32 device, or under the requiredSubgroupSize = 32 pin the
+  // kernel table applies when the device admits a 256-lane pinned
+  // workgroup; refuse otherwise rather than running at the wrong width.
+  const auto& rhw = encoder.device().hardware_capabilities();
+  const auto& rcaps = encoder.device().capabilities();
+  const bool sg32 = rcaps.subgroup_size == 32u ||
+      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      rcaps,
+      sg32,
+      "Exl3GemvMrF32",
+      "subgroup_size==32||pin32_wg>=256",
+      rhw.subgroup_size == 32u ||
+          rhw.subgroup_size_32_admitted_max_wg >= 256u);
+  if (!sg32) {
+    omarchy::unsupported(
+        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
+  }
+  std::array<omarchy::ComputeBinding, 5> bindings{
+      binding(xd), binding(td), binding(shd), binding(svd), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::Exl3GemvMrF32, bindings, params, n_blocks);
+}
+
 // Bonsai 1-bit affine dequantize, shaders/bonsai_dequant_q1.comp.
 // One workgroup per output row; row stride 32 k values per lane.
 bool BonsaiQ1Dequantize::use_fallback(Stream s) {

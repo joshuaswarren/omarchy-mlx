@@ -196,6 +196,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-exl3-decode.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-exl3-moe.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-exl3-gemv-mr.patch"
 
 # Backend-generic upstream fixes, applied in upstream first-parent order.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \

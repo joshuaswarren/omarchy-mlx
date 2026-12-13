@@ -3919,3 +3919,63 @@ TEST_CASE("BEY-05 G13C lm_head R2S32 default, midsb fallback") {
   setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "0", 1);
   CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
 }
+
+TEST_CASE("exl3 gemv mr follows the subgroup32 admission gate") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const int in_f = 256;
+  const int out_f = 128;
+  const int bits = 4;
+  const int window = 15;
+  const int rows = 2;
+  const size_t tlen =
+      static_cast<size_t>(in_f / 128) * (out_f / 128) * 64 * bits * 16;
+  std::vector<uint16_t> tv(tlen);
+  uint32_t s = 99;
+  for (auto& v : tv) {
+    s = s * 1664525u + 1013904223u;
+    v = static_cast<uint16_t>(s >> 16);
+  }
+  std::vector<uint16_t> scales(in_f > out_f ? in_f : out_f, 0x3C00u);
+  array trellis(tv.data(), Shape{static_cast<int>(tlen)}, uint16);
+  array suh(scales.data(), Shape{in_f}, uint16);
+  array svh(scales.data(), Shape{out_f}, uint16);
+  std::vector<float> xv(static_cast<size_t>(rows) * in_f, 0.25f);
+  array x(xv.data(), Shape{rows, in_f}, float32);
+
+  // The 8x32-lane workgroup needs native subgroupSize == 32 or an
+  // admitted pin32 for a 256-lane workgroup. Two refusal arms: the gate
+  // itself closed (simulated caps do not claim the axis), or the claim
+  // not backed by the runtime hardware (require_backed throws).
+  const auto& c = caps();
+  const auto& h = hw();
+  const bool claimed = c.subgroup_size == 32u ||
+      c.subgroup_size_32_admitted_max_wg >= 256u;
+  const bool backed = h.subgroup_size == 32u ||
+      h.subgroup_size_32_admitted_max_wg >= 256u;
+  if (!claimed || !backed) {
+    bool threw = false;
+    try {
+      array y = fast::exl3_gemv_mr(
+          x, trellis, suh, svh, in_f, out_f, bits, window, stream);
+      eval(y);
+    } catch (const std::exception& e) {
+      threw = true;
+      CHECK_MESSAGE(
+          strstr(e.what(), "subgroup") != nullptr,
+          "refusal names the axis: ",
+          e.what());
+    }
+    REQUIRE(threw);
+    return;
+  }
+
+  // Claimed and hardware-backed: the fused kernel dispatches.
+  array y = fast::exl3_gemv_mr(
+      x, trellis, suh, svh, in_f, out_f, bits, window, stream);
+  eval(y);
+  CHECK_EQ(y.shape(0), rows);
+  CHECK_EQ(y.shape(1), out_f);
+}
