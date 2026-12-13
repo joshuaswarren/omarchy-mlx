@@ -1114,3 +1114,18 @@ target_compile_options(omarchy_moe_shared_residual_tests
 target_link_options(omarchy_moe_shared_residual_tests
                      PRIVATE ${SANITIZER_LINK_FLAGS})
 doctest_discover_tests(omarchy_moe_shared_residual_tests)
+
+# Per-stream GPU load balancing (ml-explore/mlx#5133 Vulkan port): standalone
+# unit tests for StreamBudget math, tick unwrapping, pause/wakeup, and registry.
+add_executable(omarchy_stream_budget_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_stream_budget.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/stream_budget.cpp)
+target_include_directories(omarchy_stream_budget_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+target_link_libraries(omarchy_stream_budget_tests PRIVATE Threads::Threads)
+target_compile_options(omarchy_stream_budget_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_stream_budget_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_stream_budget_tests
+         COMMAND omarchy_stream_budget_tests)

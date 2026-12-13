@@ -6,6 +6,7 @@
 #include "mlx/backend/omarchy/cpu_pd_hold.h"
 #include "mlx/backend/omarchy/cpu_uclamp.h"
 #include "mlx/backend/omarchy/step_timeline.h"
+#include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/backend/omarchy/trace.h"
 
 #include "mlx/backend/omarchy/compute.h"
@@ -2044,6 +2045,13 @@ void Device::probe_float_power(CommandEncoder& encoder) {
     // any batch_open marker exists; its events must stay out of the
     // step-timeline view or the ordering contract reads a violation.
     timeline::SuppressTimeline probe_suppressed;
+    struct SuppressBudgetGuard {
+      CommandEncoder& enc;
+      explicit SuppressBudgetGuard(CommandEncoder& e) : enc(e) {
+        enc.set_suppress_budget(true);
+      }
+      ~SuppressBudgetGuard() { enc.set_suppress_budget(false); }
+    } budget_suppressed(encoder);
     constexpr std::array bases{4.0f, -2.0f, -0.0f, 0.0f};
     constexpr std::array exponents{0.5f, 3.0f, -3.0f, 0.0f};
     constexpr std::array expected{
@@ -2956,6 +2964,24 @@ void CompletionDispatcher::drain_through(uint64_t max_value) {
   // names a later generation, so the previous one is provably finished.
 }
 
+void CompletionDispatcher::poll_once() {
+  if (device_ == VK_NULL_HANDLE || semaphore_ == VK_NULL_HANDLE) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (pending_.empty()) {
+      return;
+    }
+  }
+  uint64_t current = 0;
+  if (vk::device_table().GetSemaphoreCounterValue(
+          device_, semaphore_, &current) == VK_SUCCESS &&
+      current > 0) {
+    drain_through(current);
+  }
+}
+
 uint64_t CompletionDispatcher::drained_value() {
   std::lock_guard<std::mutex> lk(mutex_);
   return drained_value_;
@@ -3027,7 +3053,10 @@ void CompletionDispatcher::run() {
     if (stop_) {
       return;
     }
-    cv_.wait_for(lk, std::chrono::nanoseconds(kCompletionPollNs), [this] {
+    const auto active_poll = any_stream_budget()
+        ? std::chrono::nanoseconds(1000000ull)
+        : std::chrono::nanoseconds(kCompletionPollNs);
+    cv_.wait_for(lk, active_poll, [this] {
       return stop_ || pending_.empty();
     });
   }

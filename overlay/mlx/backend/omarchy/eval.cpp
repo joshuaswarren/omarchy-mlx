@@ -27,6 +27,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/step_timeline.h"
+#include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/primitives.h"
 #include "mlx/device.h"
@@ -369,7 +370,9 @@ void eval(array& arr) {
     g_prefill_latch = g_prefill_latch ||
         (encoder.batch_has_prefill() && !encoder.batch_has_moe_gather() &&
          !encoder.batch_has_moe_gather_q4());
-    if (omarchy::batch_over_budget(
+    const bool stream_budget_hit = encoder.stream_budget_reached();
+    if (stream_budget_hit ||
+        omarchy::batch_over_budget(
             encoder.nodes(),
             encoder.batch_work(),
             budget,
@@ -381,7 +384,8 @@ void eval(array& arr) {
         alloc.pending_quarantine_bytes() >=
             alloc.batch_limit() / omarchy::kBatchByteBudgetDivisor) {
       EvalPhaseTimer commit_timer(3, fold_timing);
-      encoder.commit("batch_over_budget");
+      encoder.commit(
+          stream_budget_hit ? "stream_budget" : "batch_over_budget");
     }
   }
 }
@@ -427,6 +431,35 @@ void finalize(Stream s) {
 
 void synchronize(Stream s) {
   omarchy::get_command_encoder(s).synchronize();
+}
+
+void set_stream_budget(Stream s, double budget, double period) {
+  omarchy::get_stream_budget(s.index)->set(budget, period);
+}
+
+void clear_stream_budget(Stream s) {
+  omarchy::get_stream_budget(s.index)->clear();
+}
+
+void reset_stream_budget(Stream s) {
+  omarchy::get_stream_budget(s.index)->reset();
+}
+
+double get_stream_usage(Stream s) {
+  omarchy::device(s.device.index).completions().poll_once();
+  return omarchy::get_stream_budget(s.index)->usage();
+}
+
+bool check_budget(Stream s) {
+  // Fast path: one relaxed atomic load when no stream has a budget.
+  if (!omarchy::any_stream_budget()) {
+    return true;
+  }
+  return omarchy::get_command_encoder(s).check_budget();
+}
+
+void wait_for_budget(Stream s) {
+  omarchy::get_command_encoder(s).wait_for_budget();
 }
 
 extern "C" __attribute__((visibility("default"))) void

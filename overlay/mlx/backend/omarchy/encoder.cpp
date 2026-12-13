@@ -318,7 +318,10 @@ void CommandEncoder::note_widened_x_f32(
        std::move(widened)});
 }
 
-CommandEncoder::CommandEncoder(Device& device) : device_(device) {
+CommandEncoder::CommandEncoder(Device& device, int stream_index)
+    : device_(device),
+      budget_(stream_index >= 0 ? make_stream_budget(stream_index)
+                                : std::make_shared<StreamBudget>()) {
   static std::atomic<uint16_t> next_encoder_id{1};
   encoder_id_ = next_encoder_id.fetch_add(1, std::memory_order_relaxed);
   auto& dt = vk::device_table();
@@ -341,7 +344,39 @@ CommandEncoder::CommandEncoder(Device& device) : device_(device) {
     VKX_CHECK(dt.CreateEvent(
         device_.handle(), &event_info, nullptr, &slots_[i].started));
   }
+  const auto& caps = device_.capabilities();
+  if (caps.submission_timestamps && caps.queue_timestamp_valid_bits > 0u &&
+      caps.timestamp_period > 0.0f && dt.CreateQueryPool &&
+      dt.CmdResetQueryPool && dt.CmdWriteTimestamp &&
+      dt.GetQueryPoolResults) {
+    VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpi.queryCount = static_cast<uint32_t>(kInFlightCommandBuffers * 2);
+    if (dt.CreateQueryPool(
+            device_.handle(), &qpi, nullptr, &timestamp_pool_) !=
+        VK_SUCCESS) {
+      timestamp_pool_ = VK_NULL_HANDLE;
+    }
+  }
   prof::get().attach(this, device_);
+}
+
+bool CommandEncoder::check_budget() {
+  if (budget_ops_ == 0 ||
+      (budget_ops_ == StreamBudget::kNoLimit && budget_->is_limited())) {
+    device_.completions().poll_once();
+    budget_ops_ = budget_->max_ops();
+  }
+  return budget_ops_ > 0;
+}
+
+void CommandEncoder::wait_for_budget() {
+  if (needs_commit()) {
+    commit("stream_budget_wait");
+  }
+  flush_deferred_signal_encoders();
+  budget_ops_ = budget_->wait_for_ops(
+      [this]() { device_.completions().poll_once(); });
 }
 
 // Encoders that owe a deferred event signal, process-wide. get_command_
@@ -507,6 +542,15 @@ void CommandEncoder::ensure_recording() {
     VKX_CHECK(vk::device_table().BeginCommandBuffer(cmd_, &bi));
     vk::device_table().CmdSetEvent(
         cmd_, slots_[chosen].started, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    slot_timestamp_armed_ = false;
+    if (timestamp_pool_ != VK_NULL_HANDLE) {
+      auto& dt = vk::device_table();
+      const uint32_t qbase = static_cast<uint32_t>(chosen * 2);
+      dt.CmdResetQueryPool(cmd_, timestamp_pool_, qbase, 2u);
+      dt.CmdWriteTimestamp(
+          cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_pool_, qbase);
+      slot_timestamp_armed_ = true;
+    }
   }
   prof::get().on_begin(
       this, chosen, cmd_, begin_t0 != 0 ? prof::host_ns() - begin_t0 : 0);
@@ -2043,10 +2087,25 @@ void CommandEncoder::submit(const char* reason) {
       trace::counters().barriers_emitted++;
       prof::get().on_barrier(true);
     }
+    if (slot_timestamp_armed_ && timestamp_pool_ != VK_NULL_HANDLE) {
+      dt.CmdWriteTimestamp(
+          cmd_,
+          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+          timestamp_pool_,
+          static_cast<uint32_t>(current_slot_ * 2 + 1));
+    }
     prof::get().on_buffer_end(this, current_slot_, cmd_);
     VKX_CHECK(dt.EndCommandBuffer(cmd_));
     close_t = prof::get().profiling() ? prof::host_ns() : 0;
   }
+
+  const int budget_ops_submitted =
+      (!suppress_budget_ && was_recording) ? node_count_ : 0;
+  const bool has_external_waits = !wait_semaphores_.empty();
+  const int ts_slot = current_slot_;
+  const bool use_gpu_ts = was_recording && slot_timestamp_armed_ &&
+      timestamp_pool_ != VK_NULL_HANDLE;
+  const auto submit_wall = StreamBudget::Clock::now();
 
   auto& wait_sems = submit_wait_sems_;
   auto& wait_values = submit_wait_values_;
@@ -2305,6 +2364,8 @@ void CommandEncoder::submit(const char* reason) {
       pending_write_bufs_.clear();
       dep_records_.clear();
       recording_ = false;
+      slot_timestamp_armed_ = false;
+      budget_ops_ = 0;
       resnorm_ticket_slot_ = -1;
       split_ticket_slot_ = -1;
       node_count_ = 0;
@@ -2353,6 +2414,60 @@ void CommandEncoder::submit(const char* reason) {
         pending.on_submit(completion_value);
       }
     }
+    if (budget_ops_submitted > 0 && budget_) {
+      const double reserved = budget_->commit(budget_ops_submitted);
+      const auto& caps = device_.capabilities();
+      const uint32_t valid_bits = caps.queue_timestamp_valid_bits;
+      const double period_s =
+          static_cast<double>(caps.timestamp_period) * 1e-9;
+      completed_handlers_.push_back(
+          [budget = budget_,
+           device_handle = device_.handle(),
+           ts_pool = timestamp_pool_,
+           query_first = static_cast<uint32_t>(ts_slot * 2),
+           valid_bits,
+           period_s,
+           ops = budget_ops_submitted,
+           reserved,
+           use_gpu_ts,
+           has_external_waits,
+           submit_wall]() {
+            if (use_gpu_ts) {
+              double start_s = 0.0;
+              double end_s = 0.0;
+              bool measured = false;
+              if (runtime_alive() && ts_pool != VK_NULL_HANDLE) {
+                uint64_t ticks[2] = {0, 0};
+                VkResult qr = vk::device_table().GetQueryPoolResults(
+                    device_handle,
+                    ts_pool,
+                    query_first,
+                    2u,
+                    sizeof(ticks),
+                    ticks,
+                    sizeof(uint64_t),
+                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                if (qr == VK_SUCCESS) {
+                  auto [gs, ge] = budget->unwrap_gpu_ticks(
+                      ticks[0], ticks[1], valid_bits, period_s);
+                  start_s = gs;
+                  end_s = ge;
+                  measured = true;
+                }
+              }
+              budget->complete(reserved, ops, start_s, end_s, measured);
+              return;
+            }
+            auto done_wall = StreamBudget::Clock::now();
+            double start_s = StreamBudget::monotonic_seconds(submit_wall);
+            double end_s = StreamBudget::monotonic_seconds(done_wall);
+            if (end_s < start_s) {
+              end_s = start_s;
+            }
+            budget->complete(
+                reserved, ops, start_s, end_s, !has_external_waits);
+          });
+    }
     device_.completions().enqueue(
         completion_value,
         std::move(keepalive),
@@ -2397,6 +2512,8 @@ void CommandEncoder::submit(const char* reason) {
   }
 
   recording_ = false;
+  slot_timestamp_armed_ = false;
+  budget_ops_ = 0;
   node_count_ = 0;
   batch_work_ = 0;
   batch_has_prefill_ = false;
