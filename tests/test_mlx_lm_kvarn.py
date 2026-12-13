@@ -125,6 +125,17 @@ class KvarnPatchStaticTests(unittest.TestCase):
             txt.index('+        if os.environ.get("MLX_OMARCHY_KVARN"'),
         )
 
+    def test_make_mask_uses_cache_level_mask_helper(self):
+        # base.create_attention_mask(h, cache) calls cache.make_mask(N,
+        # window_size=..., return_array=...). make_mask must resolve the
+        # N/offset-style helper in cache.py (the same module-level
+        # function KVCache.make_mask uses), not the h-signature helper
+        # in base.py.
+        txt = PATCH.read_text(encoding="utf-8")
+        self.assertIn("+        from .cache import create_attention_mask", txt)
+        self.assertIn("offset=self.offset", txt)
+        self.assertNotIn("from .base import create_attention_mask", txt)
+
 
 @unittest.skipUnless(_has_mlx(), "mlx is not installed")
 class KvarnRuntimeTests(unittest.TestCase):

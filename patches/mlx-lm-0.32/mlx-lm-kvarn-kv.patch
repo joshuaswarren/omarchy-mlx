@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/mlx_lm/models/kvarn.py
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,564 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""KVarN-style calibration-free asymmetric KV-cache quantization (prototype).
@@ -367,11 +367,26 @@
 +            )
 +        pack = self._packed()
 +        if self.keys is None:
-+            k_res = mx.zeros((1, hkv, 0, D), mx.bfloat16)
-+            v_res = k_res
++            # Rebuilt only when (hkv, D) changes; the residual is empty at
++            # every packed-tile boundary, which is most decode steps.
++            shape = (1, hkv, 0, D)
++            if getattr(self, "_empty_res_shape", None) != shape:
++                self._empty_res = mx.zeros(shape, mx.bfloat16)
++                self._empty_res_shape = shape
++            k_res = v_res = self._empty_res
 +        else:
-+            k_res = self.keys.astype(mx.bfloat16)
-+            v_res = self.values.astype(mx.bfloat16)
++            # Skip no-op casts: the residual is already bf16 whenever the
++            # model runs bf16, and a redundant astype is still a dispatch.
++            k_res = (
++                self.keys
++                if self.keys.dtype == mx.bfloat16
++                else self.keys.astype(mx.bfloat16)
++            )
++            v_res = (
++                self.values
++                if self.values.dtype == mx.bfloat16
++                else self.values.astype(mx.bfloat16)
++            )
 +        return mx.fast.kvarn_sdpa_decode(
 +            queries,
 +            pack["k_q"],
