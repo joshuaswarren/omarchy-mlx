@@ -18352,12 +18352,29 @@ bool dispatch_quantized_gemv_group(
   const auto& geom = qmm_geometry();
   const std::string& qmm_dev_name =
       encoder.device().capabilities().device_name;
-  const bool dedicated_swiglu_active = swiglu_out && !token_route &&
+  const bool dedicated_swiglu_bf16 = swiglu_out && !token_route &&
       outgate == nullptr && dtype == bfloat16 && subgroup_ready &&
       geom.dedicated_swiglu && members.size() == 2;
-  ComputeKernel swiglu_kernel = geom.swiglu;
-  uint32_t swiglu_cols = geom.swiglu_columns;
-  if (dedicated_swiglu_active) {
+  const bool dedicated_swiglu_f16 = swiglu_out && !token_route &&
+      outgate == nullptr && dtype == float16 && subgroup_ready &&
+      members.size() == 2 && (k % 512 == 0) &&
+      (members[0].node.shape(-1) % 8 == 0) &&
+      !members[0].addend.has_value() && !members[1].addend.has_value() &&
+      !members[0].epilogue.has_value() && !members[1].epilogue.has_value() &&
+      !members[0].out_view.has_value() && !members[1].out_view.has_value() &&
+      decode_path_override("MLX_OMARCHY_SWIGLU_F16") != 0 &&
+      (encoder.device().hardware_capabilities().subgroup_size == 32u ||
+       encoder.device().hardware_capabilities()
+               .subgroup_size_32_admitted_max_wg >= 512u) &&
+      encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
+      encoder.device().capabilities().max_compute_work_group_size[0] >= 512u;
+  const bool dedicated_swiglu_active =
+      dedicated_swiglu_bf16 || dedicated_swiglu_f16;
+  ComputeKernel swiglu_kernel = dedicated_swiglu_f16
+      ? ComputeKernel::QmmVecQ4SwigluF16R2S16W2Fast
+      : geom.swiglu;
+  uint32_t swiglu_cols = dedicated_swiglu_f16 ? 32u : geom.swiglu_columns;
+  if (dedicated_swiglu_bf16) {
     const char* sw_r1_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R1");
     const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
         ? (std::strcmp(sw_r1_env, "0") != 0)

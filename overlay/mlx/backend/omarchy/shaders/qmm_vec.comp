@@ -163,7 +163,7 @@ uint16_t bf16_store(float value) {
 #error "QMM_VEC_RESNORM builds on bf16/f16 subgroup Q4 word 2-row >=8-slot single weight"
 #endif
 #if defined(QMM_VEC_SWIGLU) && \
-    (!defined(USE_BF16) || !defined(USE_SUBGROUP) || \
+    ((!defined(USE_BF16) && !defined(USE_FP16)) || !defined(USE_SUBGROUP) || \
      !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI) || \
      defined(QMM_VEC_RESNORM) || defined(QMM_VEC_OUTGATE) || \
      defined(QMM_VEC_BATCH) || defined(QMM_VEC_ROWS) || \
@@ -3627,7 +3627,7 @@ void main() {
 #endif
 }
 #elif defined(QMM_VEC_SWIGLU)
-#define ROUND_STORAGE(f) LOAD_VALUE(bf16_store(f))
+#define ROUND_STORAGE(f) LOAD_VALUE(STORE_VALUE(f))
 #define Q4_QUAD_SWIGLU(PG_EXPR, PU_EXPR, lo, hi) { \
   Q4_QUAD_LOAD(lo, hi) \
   for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
