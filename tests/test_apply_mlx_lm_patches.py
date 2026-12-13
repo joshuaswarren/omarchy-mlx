@@ -52,6 +52,12 @@ def make_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     patches.mkdir()
     for p in sorted((REPO / "patches").glob("*.patch")):
         shutil.copy(p, patches / p.name)
+    # The series ends with the vendored-model installer call; the fixture
+    # carries the real installer and (absent a vendor tree) it skips.
+    installer_dir = root / "scripts"
+    installer_dir.mkdir()
+    shutil.copy(REPO / "scripts" / "install-vendored-mlx-lm-models.sh",
+                installer_dir / "install-vendored-mlx-lm-models.sh")
     shutil.copy(REPO / "scripts" / "apply-mlx-lm-patches.sh", root / "apply.sh")
     return root / "venv", root / "apply.sh"
 
