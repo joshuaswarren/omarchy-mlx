@@ -276,7 +276,7 @@ class TestSdpaCausalFlashCoopmat16Ext(unittest.TestCase):
                     check=False, capture_output=True, text=True, timeout=60,
                 )
                 if proc.returncode != 0 and "GL_EXT_bfloat16" in (proc.stderr or ""):
-                    return
+                    self.skipTest("glslc lacks GL_EXT_bfloat16")
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 

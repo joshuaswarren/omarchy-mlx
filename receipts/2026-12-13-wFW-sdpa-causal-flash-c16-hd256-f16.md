@@ -1,7 +1,7 @@
 # Wave64 `16x16x16` Causal Flash Prefill SDPA: BF16 `hd=256` & FP16 `hd=64/128/256` — Verification Receipt
 
 - **Date:** 2026-12-13
-- **Measured exact-head wheel:** `mlx-omarchy 0.32.4.dev202612132130+2962d00` (`core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe`, `libmlx.so=sha256:b1fe244f5e826e4e`; final commit only adds this receipt — shader/C++/test payload byte-identical to `2962d00`).
+- **Measured exact-head wheel (pre-rebase):** `mlx-omarchy 0.32.4.dev202612132130+2962d00` (`core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe`, `libmlx.so=sha256:b1fe244f5e826e4e`). Rebased cleanly onto post-`#2339` `main` (appending the 4 `SdpaCausalFlashCoopmat16*` enums after `GatherQmmQ4W2R2S8Wsum{BF16,F16}`, shifting their IDs by +2: `1541..1544 -> 1543..1546`; shader and dispatch logic byte-identical to `2962d00`).
 - **Hardware / Driver:** AMD Radeon RX 9070 (`RADV GFX1201`), Mesa `26.3.1-arch1.3`, Vulkan `1.4.363`, `/usr/share/vulkan/icd.d/radeon_icd.json`.
 - **Change:** Parameterized `shaders/sdpa_prefill_flash_causal_coopmat16.comp` with `-DHEAD_DIM={64u,128u,256u}` and `-DUSE_FP16=1` (existing BF16 `hd=128` SPIR-V byte-identical; 5,120 B shared memory independent of `HEAD_DIM`; native two-part `float16_t` probability split under `USE_FP16`), registered `SdpaCausalFlashCoopmat16BF16Hd256` (under `BF16_DIRECT`) and `SdpaCausalFlashCoopmat16F16{Hd64,,Hd256}` (unconditional, supporting FP16-only WMMA drivers too), pinned all 4 to wave64 in `compute.cpp`, and wired aligned + ragged-padded dispatch in `primitives.cpp` (`MLX_OMARCHY_SDPA_CAUSAL_FLASH=0` kill switch, `MLX_OMARCHY_SDPA_CAUSAL_FLASH_PAD=0` for ragged pad). Zero `device.h` edits.
 
@@ -9,7 +9,7 @@
 
 - Command: `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json python tests/test_sdpa_causal_flash_coopmat16_ext.py --require-runtime --expected-rev 2962d00`
 - **10/10 float64 NumPy parity + run-to-run bit-determinism cases PASS:** BF16 `hd=256` aligned/KV-prefix/ragged (`73x137`), F16 `hd=128` aligned/GQA+prefix/ragged (`77x133`, `max_abs=7.27e-05`), F16 `hd=64` aligned/ragged, F16 `hd=256` aligned/ragged (`max_abs=1.10e-04`).
-- **8/8 exact kernel-ID traces PASS:** `bf16_hd256_aligned/ragged: [1541]`, `f16_hd128_aligned/ragged: [1543]`, `f16_hd64_aligned: [1542]`, `f16_hd256_aligned: [1544]`, `bf16_hd256_kill: [26, 1203, 26]`, `f16_hd128_kill: [419, 1202, 419]`.
+- **8/8 exact kernel-ID traces PASS (measured on `+2962d00`; post-`#2339` rebased `compute.h` IDs shift +2 to `1543/1544/1545/1546`):** `bf16_hd256_aligned/ragged: [1541]` (`1543` post-rebase), `f16_hd64_aligned: [1542]` (`1544`), `f16_hd128_aligned/ragged: [1543]` (`1545`), `f16_hd256_aligned: [1544]` (`1546`), `bf16_hd256_kill: [26, 1203, 26]`, `f16_hd128_kill: [419, 1202, 419]`.
 
 ## 2. Op-Level 12-Shape 4-Pair Interleaved ABBA (`MLX_OMARCHY_SDPA_CAUSAL_FLASH=0` vs Unset Default, RX 9070, `+2962d00`)
 
