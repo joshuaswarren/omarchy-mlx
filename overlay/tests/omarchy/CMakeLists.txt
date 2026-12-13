@@ -36,6 +36,30 @@ set(QTIP325_SPV ${QTIP325_SHADERS_DIR}/qtip325_deq.spv)
 set(QTIP325_HDR ${QTIP325_SHADERS_DIR}/qtip325_deq.h)
 set(QTIP325_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/qtip325_deq.comp)
+# Configure-time generation too: the syntax gate sweeps TUs without building
+# the test target, so the header must exist on disk right after configure.
+if(OMARCHY_GLSLC)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${QTIP325_SRC}"
+            -o "${QTIP325_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
+            -DNAME=qtip325_deq
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+    RESULT_VARIABLE QTIP325_CFG_RESULT)
+else()
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${QTIP325_SRC}"
+            -o "${QTIP325_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
+            -DNAME=qtip325_deq
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+    RESULT_VARIABLE QTIP325_CFG_RESULT)
+endif()
+if(NOT QTIP325_CFG_RESULT EQUAL 0)
+  message(FATAL_ERROR "qtip325_deq test-local shader build failed")
+endif()
 if(OMARCHY_GLSLC)
   add_custom_command(
     OUTPUT "${QTIP325_SPV}"
