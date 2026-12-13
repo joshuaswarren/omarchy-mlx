@@ -2119,12 +2119,24 @@ inline uint32_t sdpa_decode_f16_two_pass_blocks(uint32_t keys) {
 // is not 32 the pin is legal only while the workgroup fits the driver's
 // admitted bound (VUID-02757). Returns sg when the variant fits, 0
 // otherwise. Pure.
+//
+// llvmpipe is refused outright: it advertises subgroupSize 32 (under
+// LP_NATIVE_VECTOR_WIDTH=1024) but its subgroup reductions cover only
+// the aligned 16-lane half of each subgroup - subgroupAdd(float(lane))
+// reads 120/376 instead of 496 on Mesa 22.3.6 and 25.2.8 - so the
+// per-key dot reductions mix half-scores and the kernel returns
+// silently wrong results. The refusal keys on the runtime device's
+// own report: a simulated profile stands in for another device, so
+// its inherited llvmpipe name must not refuse.
 inline uint32_t kvarn_sdpa_sg_fit_part(
     const CapabilityReport& caps,
     uint32_t sg) {
   const uint32_t threads = sg * 32u;
-  const bool admitted = caps.subgroup_size == 32u ||
-      caps.subgroup_size_32_admitted_max_wg >= threads;
+  const bool admitted =
+      (caps.simulated ||
+       caps.device_name.find("llvmpipe") == std::string::npos) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= threads);
   return admitted && caps.max_compute_work_group_invocations >= threads &&
           caps.max_compute_work_group_size[0] >= threads &&
           caps.max_compute_shared_memory_size >= sg * 131u * 4u

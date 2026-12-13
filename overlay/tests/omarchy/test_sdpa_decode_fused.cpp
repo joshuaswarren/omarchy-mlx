@@ -29,6 +29,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
+#include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
 
@@ -1036,6 +1037,8 @@ TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgr
       {3, 0, 64, "packed only"},
       {0, 40, 64, "residual only"},
       {2, 8, 8, "tile=8 boundary"},
+      {0, 1, 64, "single residual"},
+      {1, 0, 8, "single packed tile"},
   };
 
   for (const Case& c : cases) {
@@ -1101,9 +1104,13 @@ TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgr
           Device::cpu);
     };
 
-    // The fused route must engage on this device; if it cannot, the
-    // composition is exercised identically and there is nothing to pin.
-    if (dispatches_for(call, stream) != 1) {
+    // The fused route must engage on this device; where the driver
+    // cannot run it (llvmpipe's 32-lane subgroup reductions cover only
+    // the aligned 16-lane half) the check skips on use_fallback before
+    // any GPU-stream eval, because the composed fallback itself is not
+    // safe to execute on the software rasterizer.
+    if (fast::KvarnSdpaDecode::use_fallback(stream) ||
+        dispatches_for(call, stream) != 1) {
       printf(
           "Skipping: fused kvarn sdpa route refused by this device\n");
       return;

@@ -137,6 +137,9 @@ class KvarnSdpaSgWiringTests(unittest.TestCase):
         self.assertIn("caps.subgroup_size_32_admitted_max_wg >= threads", fit)
         self.assertIn("caps.max_compute_work_group_invocations >= threads", fit)
         self.assertIn("caps.max_compute_shared_memory_size >= sg * 131u * 4u", fit)
+        # llvmpipe advertises subgroupSize 32 but reduces over the
+        # aligned 16-lane half only, so the kernel is refused there.
+        self.assertIn('caps.device_name.find("llvmpipe")', fit)
         # The picker delegates to the same predicate, so the env pick
         # and use_fallback can never disagree on admission.
         body = _fn_body(self.pc, "uint32_t kvarn_sdpa_sg(omarchy::Device& dev)")
@@ -157,8 +160,14 @@ class KvarnSdpaSgWiringTests(unittest.TestCase):
                 threads = sg * 32
                 shared = sg * 131 * 4
                 admitted = (
-                    caps["subgroup_size"] == 32
-                    or caps["subgroup_size_32_admitted_max_wg"] >= threads
+                    (
+                        caps.get("simulated", False)
+                        or "llvmpipe" not in caps["device_name"]
+                    )
+                    and (
+                        caps["subgroup_size"] == 32
+                        or caps["subgroup_size_32_admitted_max_wg"] >= threads
+                    )
                 )
                 return (
                     admitted
@@ -173,6 +182,7 @@ class KvarnSdpaSgWiringTests(unittest.TestCase):
             return 0
 
         apple = {
+            "device_name": "Apple M4 Pro (G16S B0)",
             "subgroup_size": 32,
             "subgroup_size_32_admitted_max_wg": 0,
             "max_wg_inv": 1024,
@@ -180,6 +190,13 @@ class KvarnSdpaSgWiringTests(unittest.TestCase):
             "max_shared": 32768,
         }
         self.assertEqual(pick(apple), 8)
+        # llvmpipe reports a 32-lane subgroup but reduces over 16-lane
+        # halves; no variant is admitted there.
+        lvp = dict(apple, device_name="llvmpipe (LLVM 15.0.6, 1024 bits)")
+        self.assertEqual(pick(lvp), 0)
+        # A simulated profile stands in for another device, so an
+        # inherited llvmpipe name does not refuse under simulation.
+        self.assertEqual(pick(dict(lvp, simulated=True)), 8)
         self.assertEqual(pick(apple, want=32), 32)
         # ANV wave16: no admitted 32 pin at all -> no variant -> fallback.
         anv = dict(apple, subgroup_size=16)

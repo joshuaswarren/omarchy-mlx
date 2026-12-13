@@ -2319,8 +2319,9 @@ TEST_CASE("kvarn k4v2 decode sdpa admits workgroup variants per the device bound
   // Admission is order-closed downward: every variant costs strictly
   // more lanes and shared bytes than the previous one, so no profile
   // may admit a larger variant while refusing a smaller one.
-  CHECK(admits(32) <= admits(16));
-  CHECK(admits(16) <= admits(8));
+  const bool closed_down = (admits(32) == 0u || admits(16) != 0u) &&
+      (admits(16) == 0u || admits(8) != 0u);
+  CHECK(closed_down);
   // Nothing admitted -> use_fallback must refuse, and a device with no
   // 16-bit storage can never route regardless of workgroup admission.
   if (admits(8) == 0) {

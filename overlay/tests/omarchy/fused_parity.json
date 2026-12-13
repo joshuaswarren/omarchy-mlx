@@ -254,6 +254,13 @@
   "kvarn-k4v2-decode-sg": {
    "binary": "omarchy_sdpa_decode_fused_tests",
    "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
+   "runner": "g14c-fp32-coopmat",
+   "receipt": "receipts/2026-12-13-g14c-kvarn-k4v2-sdpa-parity.json",
+   "sources": [
+    "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp",
+    "overlay/mlx/backend/omarchy/device.h",
+    "overlay/tests/omarchy/test_sdpa_decode_fused.cpp"
+   ],
    "kernels": [
     "SdpaDecodeKvarnK4V2Sg8BF16Hd128",
     "SdpaDecodeKvarnK4V2Sg16BF16Hd128",
@@ -269,17 +276,17 @@
   },
   "SdpaDecodeKvarnK4V2Sg8BF16Hd128": {
    "bound": "output within 0.02 max-abs of the composed fallback (unpack + dense SDPA in the Hadamard frame)",
-   "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on hardware the same comparison measured 3.1e-5, llvmpipe's <=16-lane subgroups fold differently again",
+   "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on conforming hardware all 512 outputs land within 0.02 (G14C receipt), and llvmpipe is refused at the variant-fit gate because its advertised 32-lane subgroups reduce over 16-lane halves only",
    "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
   },
   "SdpaDecodeKvarnK4V2Sg16BF16Hd128": {
    "bound": "output within 0.02 max-abs of the composed fallback (unpack + dense SDPA in the Hadamard frame)",
-   "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on hardware the same comparison measured 3.1e-5, llvmpipe's <=16-lane subgroups fold differently again",
+   "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on conforming hardware all 512 outputs land within 0.02 (G14C receipt), and llvmpipe is refused at the variant-fit gate because its advertised 32-lane subgroups reduce over 16-lane halves only",
    "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
   },
   "SdpaDecodeKvarnK4V2Sg32BF16Hd128": {
    "bound": "output within 0.02 max-abs of the composed fallback (unpack + dense SDPA in the Hadamard frame)",
-   "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on hardware the same comparison measured 3.1e-5, llvmpipe's <=16-lane subgroups fold differently again",
+   "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on conforming hardware all 512 outputs land within 0.02 (G14C receipt), and llvmpipe is refused at the variant-fit gate because its advertised 32-lane subgroups reduce over 16-lane halves only",
    "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
   }
  },
