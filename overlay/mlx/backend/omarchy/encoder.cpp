@@ -1678,13 +1678,27 @@ void CommandEncoder::emit_pending() {
       const uint32_t lv = levels[i];
       wave_order_[wave_offsets_[lv]++] = static_cast<uint32_t>(i);
     }
+    // Wave 0's leading edge applies the tape path's batch-head rule on
+    // the carried tracker: the submission's first emit batch is
+    // hazard-free (the tracker was cleared at the boundary and the
+    // in-order wait covers earlier work), but replay() emits one batch
+    // per chained copy inside a single command buffer, so a later
+    // batch's wave 0 must barrier on any overlap with ranges left
+    // unsynced since the previous batch's last barrier. Disjoint wave-0
+    // ranges skip on evidence, same as boundary_decision() there.
+    bool head_hazard = false;
+    for (uint32_t k = 0; k < wave_counts_[0] && !head_hazard; ++k) {
+      const PendingNode& n = pending_[wave_order_[k]];
+      head_hazard = tracker_.needs_barrier(
+          {n.rd.data(), n.nr}, {n.wr.data(), n.nw});
+    }
     std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
     std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
     size_t cursor = 0;
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
     const bool wave_pure_dispatch = (wave_has_transfer_[w] == 0);
-    bool barrier_owed = (w > 0);
+    bool barrier_owed = (w > 0) || (w == 0 && head_hazard);
     for (uint32_t k = 0; k < cnt; ++k) {
       const size_t i = wave_order_[cursor++];
       // One dependency barrier per wave, on the wave head; every later node
