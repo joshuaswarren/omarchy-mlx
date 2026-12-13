@@ -1008,15 +1008,18 @@ TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgr
   constexpr int kKKv = 2;
   constexpr int kKH = 4;
   const float kKScale = 0.088f;
-  // bf16 output granularity plus the online-softmax fold order under
-  // llvmpipe's <=16-lane subgroups.
+  // bf16 output granularity plus the online-softmax fold order against
+  // the fp32 composed fallback.
   const double kKTol = 0.02;
 
+  // Inputs are materialized on the CPU backend and uploaded, so a
+  // software Vulkan stack with broken cast kernels cannot poison the
+  // operand buffers the kernel under test reads.
   auto f16v = [&](std::vector<float>& vals, Shape s) {
-    return astype(array(vals.data(), s, float32), float16, stream);
+    return astype(array(vals.data(), s, float32), float16, Device::cpu);
   };
   auto bf16v = [&](std::vector<float>& vals, Shape s) {
-    return astype(array(vals.data(), s, float32), bfloat16, stream);
+    return astype(array(vals.data(), s, float32), bfloat16, Device::cpu);
   };
   auto u32v = [&](std::vector<uint32_t>& vals, Shape s) {
     return array(vals.data(), s, uint32);
@@ -1080,6 +1083,23 @@ TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgr
           c.tile,
           stream);
     };
+    auto call_cpu = [&] {
+      return fast::kvarn_sdpa_decode(
+          q,
+          k_q,
+          k_scol,
+          k_zp,
+          k_srow,
+          v_q,
+          v_srow,
+          v_zp,
+          v_scol,
+          k_res,
+          v_res,
+          kKScale,
+          c.tile,
+          Device::cpu);
+    };
 
     // The fused route must engage on this device; if it cannot, the
     // composition is exercised identically and there is nothing to pin.
@@ -1089,10 +1109,16 @@ TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgr
       return;
     }
 
-    // Composed-fallback reference with the same packed inputs.
-    setenv("MLX_OMARCHY_KVARN_SDPA", "0", 1);
-    const std::vector<float> ref = flat(call(), stream);
-    unsetenv("MLX_OMARCHY_KVARN_SDPA");
+    // Composed-fallback reference evaluated on the CPU backend: the
+    // composed ops are ground truth there, so a software Vulkan stack
+    // with broken shift or SDPA kernels cannot poison the reference.
+    auto flat_cpu = [&](const array& value) {
+      array f32 = astype(value, float32, Device::cpu);
+      f32.eval();
+      const float* data = f32.data<float>();
+      return std::vector<float>(data, data + f32.size());
+    };
+    const std::vector<float> ref = flat_cpu(call_cpu());
 
     for (const char* sg : {"8", "16", "32"}) {
       setenv("MLX_OMARCHY_KVARN_SDPA_SG", sg, 1);
@@ -1106,8 +1132,10 @@ TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgr
           " must stay one dispatch (got ",
           dispatches,
           ")");
+      // The kernel writes the bf16 output on this device; the cast back
+      // to f32 for comparison runs on CPU for the same reason as ref.
       require_close(
-          flat(call(), stream),
+          flat_cpu(call()),
           ref,
           kKTol,
           std::string("sg=") + sg + " " + c.name);

@@ -12,9 +12,12 @@ matches the composed fallback per workgroup variant" in
 Output within 0.02 max-abs of the composed fallback (unpack + dense
 SDPA in the Hadamard frame). The kernel folds online-softmax partials
 through subgroup reductions whose lane count differs from the composed
-path's dense softmax; under llvmpipe the effective subgroup width is
-<=16 lanes, so the fold order differs again. Not bitwise — hence the
-declared bound.
+path's dense softmax; not bitwise — hence the declared bound. On
+lavapipe the case evaluates the same composed fallback on the CPU
+backend and materializes operands there too, so a software Vulkan
+stack with broken shift or cast kernels (the Mesa <26.2.4 warning
+class) cannot poison the reference; the fused kernel itself still
+dispatches and writes on the device under test.
 
 ## Hardware evidence (Apple M4 Pro, G16S)
 
