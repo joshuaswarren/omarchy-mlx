@@ -39,10 +39,17 @@
 
 namespace mlx::core::omarchy {
 
-bool fused_chain_enabled() {
-  return omarchy::env_str("MLX_OMARCHY_FUSED_CHAIN") == nullptr ||
-      env_flag("MLX_OMARCHY_FUSED_CHAIN");
+bool eager_fold_enabled() {
+  const char* e = omarchy::env_str("MLX_OMARCHY_FOLD");
+  return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
 }
+
+bool fused_chain_enabled() {
+  return eager_fold_enabled() &&
+      (omarchy::env_str("MLX_OMARCHY_FUSED_CHAIN") == nullptr ||
+       env_flag("MLX_OMARCHY_FUSED_CHAIN"));
+}
+
 namespace {
 
 using omarchy::sg8_swiglu_enabled;

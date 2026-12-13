@@ -38,6 +38,16 @@ namespace mlx::core::omarchy {
 struct FusedChainImpl;
 bool fused_chain_enabled();
 
+// MLX_OMARCHY_FOLD=0 kill switch, shared by the tape-build planner gate
+// (fused_chain_enabled) and the eval-time dispatch gate. Both gates must
+// honor it: the planner claims nodes and leaves them hollow (status
+// evaluated, no data) expecting the fold dispatch to fill them, so a
+// switch that only stopped eval-time dispatch left those nodes to be
+// read by the unfused path, which crashed on their null buffers
+// (Borealis fold=0 SIGSEGV, the #2323 side finding). Only the exact
+// string "0" disables, matching the other omarchy toggles.
+bool eager_fold_enabled();
+
 class FusedChain {
  public:
   // gate_enabled carries the fused-chain decision, read once per tape
