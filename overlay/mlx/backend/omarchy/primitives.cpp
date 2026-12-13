@@ -40603,18 +40603,19 @@ void QuantizedSdpaDecode::eval_gpu(
   // {1,2,3,4,8}, 1 <= q_len <= 8). Replaces the single-WG-per-head serial loop
   // at long context (k_len >= 1024) and handles all multi-token verify passes
   // (q_len in [2, 8]) without dequantizing K/V to bf16.
-  // MLX_OMARCHY_SDPA_SPLIT_Q8=0 disables, =1 forces.
-  const int split_q8_env = decode_path_override("MLX_OMARCHY_SDPA_SPLIT_Q8");
+  // MLX_OMARCHY_SDPA_SPLIT_Q8=0/1 controls q8; MLX_OMARCHY_SDPA_SPLIT_Q4=0/1 controls q4.
+  const int split_q_env = decode_path_override(
+      bits_ == 4 ? "MLX_OMARCHY_SDPA_SPLIT_Q4" : "MLX_OMARCHY_SDPA_SPLIT_Q8");
   const uint32_t q8_group = (kv_heads > 0 && heads % kv_heads == 0)
       ? static_cast<uint32_t>(heads / kv_heads)
       : 0u;
   const bool q8_group_ok =
       (q8_group == 1u || q8_group == 2u || q8_group == 3u ||
        q8_group == 4u || q8_group == 8u);
-  const bool split_q8_wanted =
-      split_q8_env > 0 || (split_q8_env < 0 && k_len >= 1024) || q_len >= 2;
+  const bool split_q_wanted =
+      split_q_env > 0 || (split_q_env < 0 && (k_len >= 1024 || q_len >= 2));
   const auto& q8_caps = encoder.device().capabilities();
-  if (bits_ == 8 && split_q8_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
+  if ((bits_ == 8 || bits_ == 4) && split_q_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
       k_len > 0 && k_len < 1048577 &&
       out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
       kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
@@ -40640,12 +40641,17 @@ void QuantizedSdpaDecode::eval_gpu(
     p1.dims = (mask != nullptr && mask->shape(2) > 1)
         ? checked_u32(mask->strides()[2], tag, out)
         : 0u;
-    const omarchy::ComputeKernel p1_kernel =
-        q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128
-        : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128
-        : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128
-        : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128
-                         : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128;
+    const omarchy::ComputeKernel p1_kernel = bits_ == 4
+        ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128
+           : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128
+           : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R3BF16Hd128
+           : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd128
+                            : omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd128)
+        : (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128
+           : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128
+           : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128
+           : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128
+                            : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128);
     std::array<omarchy::ComputeBinding, 9> b1{
         binding(q),
         binding(kq),
@@ -40700,7 +40706,7 @@ void QuantizedSdpaDecode::eval_gpu(
   // call somehow misses the Split-K admission gate above.
   if (q_len != 1) {
     omarchy::unsupported(
-        tag + " multi-row requires Split-K q8 capabilities", out);
+        tag + " multi-row requires Split-K q4/q8 capabilities", out);
   }
 
   std::array<omarchy::ComputeBinding, 10> bindings{

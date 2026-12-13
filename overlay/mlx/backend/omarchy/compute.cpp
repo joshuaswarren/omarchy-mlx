@@ -1801,6 +1801,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R3BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd128:
@@ -5210,6 +5215,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_q8_ms_p1_r4_bf16_hd128, sdpa_decode_split_q8_ms_p1_r4_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128:
       return {sdpa_decode_split_q8_ms_p1_r8_bf16_hd128, sdpa_decode_split_q8_ms_p1_r8_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r1_bf16_hd128, sdpa_decode_split_q4_ms_p1_r1_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r2_bf16_hd128, sdpa_decode_split_q4_ms_p1_r2_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R3BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r3_bf16_hd128, sdpa_decode_split_q4_ms_p1_r3_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r4_bf16_hd128, sdpa_decode_split_q4_ms_p1_r4_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r8_bf16_hd128, sdpa_decode_split_q4_ms_p1_r8_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd128:
       return {sdpa_decode_sealkv_q4_p1_r1_bf16_hd128, sdpa_decode_sealkv_q4_p1_r1_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd128:

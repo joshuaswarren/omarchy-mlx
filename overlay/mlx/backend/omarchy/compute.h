@@ -3005,6 +3005,12 @@ enum class ComputeKernel : uint16_t {
   // Dedicated 8-binding float16 Q4 g64 SwiGLU/GeGLU decode GEMV (0-ULP
   // twin of QmmVecQ4SwigluBF16R2S16W2Fast). Appended before Count.
   QmmVecQ4SwigluF16R2S16W2Fast,
+  SdpaDecodeSplitQ4MsP1R1BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R2BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R3BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R4BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R8BF16Hd128,
+  Count,
   Count,
 };
 

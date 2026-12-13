@@ -4113,11 +4113,30 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
       CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
     }
     if (q4_ready && c.group_size == 64) {
-      // The q4 kernel is single-dispatch at every k_len: the Ms split arms
-      // are q8-only and multi-row q4 calls take the fallback upstream.
-      CHECK_EQ(fast_disp, 1u);
-      CHECK_EQ(fast_kid, static_cast<int64_t>(
-          omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+      const int g = c.heads / c.kv_heads;
+      const bool split_q4_group = (g == 1 || g == 2 || g == 3 || g == 4 || g == 8);
+      const bool expect_split_q4 = c.keys >= 1024 && split_q4_group &&
+          caps.max_compute_shared_memory_size >= 8192u &&
+          caps.max_compute_work_group_invocations >= 128u &&
+          caps.max_compute_work_group_size[0] >= 128u &&
+          split_binding_limit(stream) >= 9u;
+      if (expect_split_q4) {
+        CHECK_EQ(fast_disp, 2u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+        // MLX_OMARCHY_SDPA_SPLIT_Q4=0 restores the single-dispatch online q4 kernel.
+        setenv("MLX_OMARCHY_SDPA_SPLIT_Q4", "0", 1);
+        auto [online_out, online_disp, online_kid] = run_q4(nullptr);
+        unsetenv("MLX_OMARCHY_SDPA_SPLIT_Q4");
+        CHECK_EQ(online_disp, 1u);
+        CHECK_EQ(online_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+        (void)online_out;
+      } else {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+      }
       // Env kill switch takes the reference route.
       CHECK_NE(base_kid, static_cast<int64_t>(
           omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
