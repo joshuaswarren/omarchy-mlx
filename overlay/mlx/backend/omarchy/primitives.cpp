@@ -40449,6 +40449,33 @@ void QuantizedSdpaDecode::eval_gpu(
       p.matrix_m);
 }
 
+namespace {
+
+// Workgroup pick for the fused KVarN SDPA: SUBGROUPS=8 (a 256-thread
+// workgroup) is the default — smaller workgroups keep more per-head
+// workgroups resident on occupancy-limited devices (about 2x on Apple
+// GPUs) and cut shader shared memory from 16 KB to 4 KB. Both variants
+// compute identical output; MLX_OMARCHY_KVARN_SDPA_SG=32 is the escape
+// hatch. Returns 0 when no variant fits.
+uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
+  const auto& caps = dev.capabilities();
+  auto fits = [&caps](uint32_t sg) {
+    uint32_t threads = sg * 32u;
+    // s_max[sg] + s_sum[sg] + s_o[sg * 129] floats.
+    uint32_t shared = sg * 131u * 4u;
+    return caps.max_compute_work_group_invocations >= threads &&
+        caps.max_compute_work_group_size[0] >= threads &&
+        caps.max_compute_shared_memory_size >= shared;
+  };
+  const char* env = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
+  if (env != nullptr && std::strcmp(env, "32") == 0) {
+    return fits(32u) ? 32u : (fits(8u) ? 8u : 0u);
+  }
+  return fits(8u) ? 8u : (fits(32u) ? 32u : 0u);
+}
+
+} // namespace
+
 bool KvarnSdpaDecode::use_fallback(Stream s) {
   if (s.device == Device::cpu) {
     return true;
@@ -40459,9 +40486,6 @@ bool KvarnSdpaDecode::use_fallback(Stream s) {
   }
   auto& dev = omarchy::device(s.device.index);
   const auto& caps = dev.capabilities();
-  constexpr uint32_t kThreads = 1024u;
-  // Shader shared usage: s_max[32] + s_sum[32] + s_o[32 * 129] floats.
-  constexpr uint32_t kShared = 16768u;
   constexpr VkSubgroupFeatureFlags kFeatures =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -40469,10 +40493,8 @@ bool KvarnSdpaDecode::use_fallback(Stream s) {
       dev.compute().binding_limit() >= 12u &&
       caps.storage_buffer_16bit_access &&
       (caps.subgroup_size == 32u ||
-       caps.subgroup_size_32_admitted_max_wg >= kThreads) &&
-      caps.max_compute_work_group_invocations >= kThreads &&
-      caps.max_compute_work_group_size[0] >= kThreads &&
-      caps.max_compute_shared_memory_size >= kShared &&
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      kvarn_sdpa_sg(dev) != 0u &&
       (caps.subgroup_operations & kFeatures) == kFeatures;
   return !ready;
 }
@@ -40551,17 +40573,11 @@ void KvarnSdpaDecode::eval_gpu(
       binding(rk),
       binding(rv),
       binding(out)};
-  // SUBGROUPS=8 (256-thread workgroup) variant: fewer threads per
-  // workgroup lets more per-head workgroups stay resident on
-  // occupancy-limited devices. Opt in with MLX_OMARCHY_KVARN_SDPA_SG=8.
-  static const omarchy::ComputeKernel kvarn_sdpa_kernel = [] {
-    const char* e = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
-    if (e != nullptr && std::strcmp(e, "8") == 0) {
-      return omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128;
-    }
-    return omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128;
-  }();
-  encoder.dispatch_compute(kvarn_sdpa_kernel, bindings, p, p.matrix_m);
+  auto& dev = omarchy::device(s.device.index);
+  const auto kernel = kvarn_sdpa_sg(dev) == 32u
+      ? omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128
+      : omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128;
+  encoder.dispatch_compute(kernel, bindings, p, p.matrix_m);
 }
 
 namespace {
