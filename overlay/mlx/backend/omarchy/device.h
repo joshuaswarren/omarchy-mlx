@@ -3120,6 +3120,21 @@ inline uint32_t sdpa_online_max_keys(
   if (device_name.find("BMG") != std::string::npos) {
     return head_dim == 128 ? 3071u : 0u;
   }
+  // NVIDIA GeForce RTX 5060 Ti (proprietary driver 620.73.04, Blackwell):
+  // without an entry the dense-KV decode SDPA decomposes to scalar
+  // MatmulF32 gemv (~87 GB/s, ~40% of decode GPU time at ctx 8192 on
+  // Qwen3.8-9B-mlx-4Bit). Forcing the online route end-to-end via
+  // MLX_OMARCHY_SDPA_ONLINE=1 wins at every measured depth and grows
+  // with k_len: +45.3% at ctx 2048 (78.0 vs 53.7 tok/s), +108% at
+  // ctx 8192 (73.8 vs 35.5), ~3x at ctx 16384 (61.3 vs 20.1), all legs
+  // greedy token-identical (digests e45271c689f6 / fbb9f471a202 /
+  // 53b2749f7239, receipts/2026-12-13-w7x-sdpa-online-rtx5060ti). No
+  // crossover observed - cap at 17408 covers 16K context plus 1K
+  // generation headroom; extend after measuring longer. HD=256
+  // unmeasured on this part, stays 0.
+  if (device_name.find("RTX 5060 Ti") != std::string::npos) {
+    return head_dim == 128 ? 17408u : 0u;
+  }
   return 0u;
 }
 
