@@ -4,7 +4,7 @@
   "kernel": "7.3.0-6-1-egpu-ARCH",
   "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
   "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
-  "production_source_commit": "post-rebase onto origin/main 6cbffe275; built from this PR's working tree",
+  "production_source_commit": "262372dfb (rebased onto origin/main f398c44c4); kernel sources byte-identical to the run, digests refreshed",
   "test_binary": "omarchy_sdpa_decode_fused_tests",
   "test_binary_sha256": "c68640190fc98a20995dbc0a31025d89b3fddd94e82f7f39f384670f7dbc6603",
   "build_flags": "cmake Release -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON -DMLX_BUILD_TESTS=ON (aarch64)",
