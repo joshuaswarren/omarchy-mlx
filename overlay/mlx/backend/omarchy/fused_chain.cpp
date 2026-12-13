@@ -3367,6 +3367,7 @@ struct GatherQmmWsumTmpl {
   bool prod_round_bf16{false};
   bool lhs_ident{false};
   bool lhs_zero{false};
+  bool is_f16{false};
   std::vector<uint32_t> replay_indices;
 };
 struct GroupedRmsNormTmpl {
@@ -4536,6 +4537,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.prod_round_bf16,
         f.lhs_ident,
         f.lhs_zero,
+        f.is_f16,
         std::move(replay_indices)});
   }
   // 15. Eager GDN conv + delta + gated-RMSNorm decode folds.
@@ -5702,6 +5704,7 @@ bool instantiate_fold_plan(
         gt.prod_round_bf16,
         gt.lhs_ident,
         gt.lhs_zero,
+        gt.is_f16,
         std::move(replay),
         GatherQmmWsumFold::State::pending});
   }
