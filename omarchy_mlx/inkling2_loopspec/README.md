@@ -115,3 +115,23 @@ CUDA-graph-compiled step. Named follow-ups:
 - `test_loopspec_exact.py` — tiny-model exactness test (run anywhere mlx
   imports; 20/20 with the soak loop in the receipt).
 - `realbench.py` / `realbench2.py` — real-model exactness + perf harness.
+
+## AlphaQ allocator (2026-12-13, second pass)
+
+`alphaq_alloc.py`: calibration-free HT-SR expert bit allocation. Loads the
+stacked-NVFP4 oQ4e checkpoint, decodes each expert projection (mx.dequantize
+mode=nvfp4, group 16, E4M3 scales + global scale), random-projection sketch
+(192 cols, CPU SVD - the Vulkan backend has no SVD kernel), OLS log-log fit of
+the singular-value head, and snaps bits from {2,3,4,6,8} onto a budget.
+
+Demonstrated on the oQ4e checkpoint, 2 layers: 512 projections scored,
+allocation JSON written (`alphaq-allocation-sample.json`, achieved 3.03 bits
+against a 3.5 budget). Caveat found: the per-expert alpha spread on the
+DEQUANTIZED q4 weights is narrow (0.045..0.083) because quantization noise
+flattens the spectra - the paper's discrimination needs the bf16 base
+checkpoint (`thinkingmachines/Inkling-2-Mini-Base`), which is not cached on
+the host. Follow-ups: (a) run the sweep against the base checkpoint for real
+per-expert discrimination, (b) the requantization pass that consumes the
+allocation JSON, (c) the full-model sweep is compute-bound (~17 min per 2
+layers at sketch 192 on CPU; a batched GPU SVD arrives with the Vulkan SVD
+kernel).
