@@ -38,6 +38,10 @@ set(QTIP325_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/qtip325_deq.comp)
 # Configure-time generation too: the syntax gate sweeps TUs without building
 # the test target, so the header must exist on disk right after configure.
+# Skipped when no shader toolchain is on PATH (e.g. pytest's standalone
+# configure of this directory): the build-time command below fails the same
+# way there as any other shader target.
+if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
 if(OMARCHY_GLSLC)
   execute_process(
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
@@ -59,6 +63,7 @@ else()
 endif()
 if(NOT QTIP325_CFG_RESULT EQUAL 0)
   message(FATAL_ERROR "qtip325_deq test-local shader build failed")
+endif()
 endif()
 if(OMARCHY_GLSLC)
   add_custom_command(
