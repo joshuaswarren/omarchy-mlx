@@ -22,12 +22,18 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
+#if defined(USE_FP16) && defined(GATHER_Q4_WSUM_ONLY)
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_half.h"
+#endif
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define STORAGE_TYPE float16_t
 #define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) float16_t(f)
+#define ROUND_STORAGE(f) omarchy_round_f16(f)
+#define LOAD_ROUTER_16(u) unpackHalf2x16(uint(u)).x
 #define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
   vec2 _p0 = unpackHalf2x16(lo); \
   vec2 _p1 = unpackHalf2x16(hi); \
@@ -37,6 +43,8 @@
 #define STORAGE_TYPE uint16_t
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
 #define STORE_VALUE(f) bf16_store(f)
+#define ROUND_STORAGE(f) LOAD_VALUE(STORE_VALUE(f))
+#define LOAD_ROUTER_16(u) LOAD_VALUE(u)
 #define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
   float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
   float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
@@ -68,7 +76,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output { STORAGE_TYPE valu
 layout(set = 0, binding = 4, std430) readonly buffer Biases { STORAGE_TYPE values[]; } biases;
 layout(set = 0, binding = 5, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
 layout(set = 0, binding = 6, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
-#ifndef USE_FP16
+#if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
 layout(set = 0, binding = 7, std430) readonly buffer RouterWeights { uint16_t values[]; } router_weights;
 #endif
 
@@ -172,8 +180,10 @@ void main() {
   uint g0 = lane >> 2u;
   uint sb_delta = params.shape[3] - params.shape[2];
 
-#ifndef USE_FP16
+#if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
+#ifndef GATHER_Q4_WSUM_ONLY
   if ((params.flags & 1u) != 0u) {
+#endif
     // 2 columns per subgroup (2 * SUBGROUPS = 16 columns/WG) balances x reuse
     // with high grid occupancy (128 WGs at N=2048 vs 64 at 4 cols/sg) across
     // M1..M6 GPUs during the serial top_k reduction loop.
@@ -271,18 +281,18 @@ void main() {
           uint hi = uint(router_weights.values[wi + 1u]);
           we = uintBitsToFloat(lo | (hi << 16u));
         } else {
-          we = LOAD_VALUE(router_weights.values[params.aux_size + idx]);
+          we = LOAD_ROUTER_16(router_weights.values[params.aux_size + idx]);
         }
         if (0u < col_count) {
-          float ev = LOAD_VALUE(STORE_VALUE(t0));
-          float prod = ev * we;
-          if (prod_round_bf16) prod = LOAD_VALUE(STORE_VALUE(prod));
+          float ev = ROUND_STORAGE(t0);
+          precise float prod = ev * we;
+          if (prod_round_bf16) prod = ROUND_STORAGE(prod);
           out_acc[0] += prod;
         }
         if (1u < col_count) {
-          float ev = LOAD_VALUE(STORE_VALUE(t1));
-          float prod = ev * we;
-          if (prod_round_bf16) prod = LOAD_VALUE(STORE_VALUE(prod));
+          float ev = ROUND_STORAGE(t1);
+          precise float prod = ev * we;
+          if (prod_round_bf16) prod = ROUND_STORAGE(prod);
           out_acc[1] += prod;
         }
       }
@@ -299,9 +309,12 @@ void main() {
       }
     }
     return;
+#ifndef GATHER_Q4_WSUM_ONLY
   }
 #endif
+#endif
 
+#ifndef GATHER_Q4_WSUM_ONLY
   uint index_count = params.shape[0];
   uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
   uint total_wgs = index_count * wg_per_batch;
@@ -325,4 +338,5 @@ void main() {
       output_data.values[params.output_offset + batch * n + col0 + r] = STORE_VALUE(t);
     }
   }
+#endif
 }

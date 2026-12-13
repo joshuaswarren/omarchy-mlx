@@ -3010,6 +3010,8 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitQ4MsP1R3BF16Hd128,
   SdpaDecodeSplitQ4MsP1R4BF16Hd128,
   SdpaDecodeSplitQ4MsP1R8BF16Hd128,
+  GatherQmmQ4W2R2S8WsumBF16,
+  GatherQmmQ4W2R2S8WsumF16,
   Count,
 };
 

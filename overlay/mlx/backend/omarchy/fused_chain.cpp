@@ -1523,6 +1523,7 @@ struct GatherQmmWsumFold {
   bool prod_round_bf16{false};
   bool lhs_ident{false};
   bool lhs_zero{false};
+  bool is_f16{false};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
@@ -3366,6 +3367,7 @@ struct GatherQmmWsumTmpl {
   bool prod_round_bf16{false};
   bool lhs_ident{false};
   bool lhs_zero{false};
+  bool is_f16{false};
   std::vector<uint32_t> replay_indices;
 };
 struct GroupedRmsNormTmpl {
@@ -4535,6 +4537,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.prod_round_bf16,
         f.lhs_ident,
         f.lhs_zero,
+        f.is_f16,
         std::move(replay_indices)});
   }
   // 15. Eager GDN conv + delta + gated-RMSNorm decode folds.
@@ -5701,6 +5704,7 @@ bool instantiate_fold_plan(
         gt.prod_round_bf16,
         gt.lhs_ident,
         gt.lhs_zero,
+        gt.is_f16,
         std::move(replay),
         GatherQmmWsumFold::State::pending});
   }
@@ -10564,7 +10568,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       };
       for (const auto& red : tape) {
         if (!is_op(&red, typeid(Reduce)) ||
-            (red.dtype() != float32 && red.dtype() != bfloat16) ||
+            (red.dtype() != float32 && red.dtype() != bfloat16 &&
+             red.dtype() != float16) ||
             claimed.count(red.id()) || red.ndim() < 2 ||
             red.inputs().size() != 1) {
           continue;
@@ -10599,7 +10604,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           }
           if (c2 == nullptr || !is_op(c2, typeid(AsType)) ||
               claimed.count(c2->id()) || c2->primitive().stream() != st ||
-              c2->dtype() != bfloat16 || c2->size() != red.size()) {
+              (c2->dtype() != bfloat16 && c2->dtype() != float16) ||
+              c2->size() != red.size()) {
             continue;
           }
           out_node = c2;
@@ -10609,11 +10615,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             const array* c1 = (c1p != nullptr) ? *c1p : nullptr;
             if (c1 != nullptr && is_op(c1, typeid(Squeeze)) &&
                 !claimed.count(c1->id()) && c1->primitive().stream() == st &&
-                c1->dtype() == bfloat16 && c1->size() == red.size()) {
+                c1->dtype() == red.dtype() && c1->size() == red.size()) {
               out_node = c1;
             }
           }
         }
+        const Dtype out_dtype = out_node->dtype();
+        const bool is_f16 = (out_dtype == float16);
         const array* mul = lookup(red.inputs()[0]);
         if (mul == nullptr || !is_op(mul, typeid(Multiply)) || !is_priv(mul) ||
             mul->dtype() != red.dtype() || mul->ndim() != red.ndim() ||
@@ -10677,23 +10685,23 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           if (g_f32 == nullptr || !is_op(g_f32, typeid(AsType)) ||
               !is_priv(g_f32) || g_f32->dtype() != float32 ||
               g_f32->inputs().size() != 1 ||
-              g_f32->inputs()[0].dtype() != bfloat16) {
+              g_f32->inputs()[0].dtype() != out_dtype) {
             continue;
           }
           exp_bf16 = &g_f32->inputs()[0];
-        } else if (exp_bf16->dtype() != bfloat16) {
+        } else if (exp_bf16->dtype() != out_dtype) {
           continue;
         }
         const array* g_sq = nullptr;
         const array* g_cand = lookup(*exp_bf16);
         if (g_cand != nullptr && is_op(g_cand, typeid(Squeeze)) &&
-            is_priv(g_cand) && g_cand->dtype() == bfloat16 &&
+            is_priv(g_cand) && g_cand->dtype() == out_dtype &&
             g_cand->inputs().size() == 1 && g_cand->size() == mul->size()) {
           g_sq = g_cand;
           g_cand = lookup(g_sq->inputs()[0]);
         }
         if (g_cand == nullptr || !is_op(g_cand, typeid(GatherQMM)) ||
-            !is_priv(g_cand) || g_cand->dtype() != bfloat16 ||
+            !is_priv(g_cand) || g_cand->dtype() != out_dtype ||
             g_cand->inputs().size() != 6 || g_cand->ndim() < 2 ||
             g_cand->shape(-2) != 1 || g_cand->shape(-1) != d_dim ||
             static_cast<int64_t>(g_cand->size()) != index_count * d_dim) {
@@ -10712,8 +10720,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array& b = g_cand->inputs()[3];
         const array& lhs = g_cand->inputs()[4];
         const array& rhs = g_cand->inputs()[5];
-        if (x.dtype() != bfloat16 || x.ndim() < 2 || x.shape(-2) != 1 ||
-            s.dtype() != bfloat16 || b.dtype() != bfloat16 ||
+        if (x.dtype() != out_dtype || x.ndim() < 2 || x.shape(-2) != 1 ||
+            s.dtype() != out_dtype || b.dtype() != out_dtype ||
             lhs.dtype() != uint32 || rhs.dtype() != uint32 ||
             static_cast<int64_t>(lhs.size()) != index_count ||
             static_cast<int64_t>(rhs.size()) != index_count) {
@@ -10739,6 +10747,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         auto& mut_dev = device(st.device.index);
         const auto& caps = dev->capabilities();
         if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+            (is_f16 && !caps.shader_float16) ||
             (caps.subgroup_size != 32u &&
              caps.subgroup_size_32_admitted_max_wg < 256u) ||
             (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
@@ -10825,6 +10834,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             !is_f32_form,
             lhs_ident,
             lhs_zero,
+            is_f16,
             std::move(replay),
             GatherQmmWsumFold::State::pending});
       }
@@ -14801,6 +14811,7 @@ bool dispatch_gather_qmm_wsum_fold(
   auto& encoder = get_command_encoder(stream);
   const auto& caps = encoder.device().capabilities();
   if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (fold.is_f16 && !caps.shader_float16) ||
       (caps.subgroup_size != 32u &&
        caps.subgroup_size_32_admitted_max_wg < 256u) ||
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
@@ -14847,7 +14858,8 @@ bool dispatch_gather_qmm_wsum_fold(
       binding(scores)};
   const uint32_t wgs = static_cast<uint32_t>(total_wgs);
   encoder.dispatch_compute(
-      ComputeKernel::GatherQmmQ4W2R4S8BF16,
+      fold.is_f16 ? ComputeKernel::GatherQmmQ4W2R2S8WsumF16
+                  : ComputeKernel::GatherQmmQ4W2R2S8WsumBF16,
       bindings,
       params,
       std::min(wgs, kMaxComputeGroupCountX),
