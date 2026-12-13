@@ -33663,14 +33663,24 @@ void ScaledDotProductAttention::eval_gpu(
     const uint32_t split_group = (kv_heads > 0 && heads % kv_heads == 0) ? static_cast<uint32_t>(heads / kv_heads) : 0u;
     constexpr VkSubgroupFeatureFlags kSplitSubgroupFeatures =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const bool split_pin32 = decode_caps.subgroup_size != 32u &&
+        decode_caps.subgroup_size_32_admitted_max_wg >= 128u;
     const bool split_device_ready =
-        (decode_caps.subgroup_size == 32u ||
-         decode_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        (decode_caps.subgroup_size == 32u || split_pin32) &&
         decode_caps.max_compute_work_group_invocations >= 128u &&
         decode_caps.max_compute_work_group_size[0] >= 128u &&
         (decode_caps.subgroup_operations & kSplitSubgroupFeatures) == kSplitSubgroupFeatures;
+    // Wave64+pin32 devices (e.g. RADV GFX1201): non-split OnlineRopeSg32
+    // beats Split-K at ctx<=768 while Split-K crosses over cleanly at
+    // ctx>=1024 (+7.9% at 1K, +32.8% at 2K, +55.5% at 4K, 4.16x at 8K on
+    // Qwen3-4B; +49.4% at 8K on Qwen3.8-9B). Explicit env overrides bypass.
+    const bool split_min_env_set =
+        omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS") != nullptr ||
+        omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS") != nullptr;
+    const bool split_pin32_len_ok = !split_pin32 || split_min_env_set || k_len >= 1024;
     const bool split_wanted = split_env > 0 ||
-        (split_env < 0 && omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim));
+        (split_env < 0 && split_pin32_len_ok &&
+         omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim));
     if (split_wanted && split_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
