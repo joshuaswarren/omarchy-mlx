@@ -29,6 +29,7 @@
 #include "mlx/fast_primitives.h"
 #include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
@@ -7957,6 +7958,93 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             caps.max_compute_work_group_size[0] < 256u ||
             mut_dev.compute().binding_limit() < 10u) {
           continue;
+        }
+        // Yield sorted-expert prefill (right_sorted == true) to the tiled
+        // cooperative-matrix GatherQMM prefill routes (16x16x16 on G17C and
+        // RADV GFX1201; 8x8x8 bf16 on G16S) whenever those routes will admit
+        // the pair. Running the 1-row decode GEMV GatherQmmQ4W2R2S8Swiglu*
+        // over sorted prefill rows bypasses hardware matrix tiles and slows
+        // Qwen1.5-MoE pf2048 by ~1.68x on RX 9070.
+        // MLX_OMARCHY_GATHER_QMM_SWIGLU_PREFILL=1 forces the decode fold even
+        // during sorted prefill for A/B bisection.
+        const char* gsw_pf_env =
+            omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU_PREFILL");
+        const bool gsw_force_prefill =
+            gsw_pf_env != nullptr && gsw_pf_env[0] != '\0' &&
+            std::strcmp(gsw_pf_env, "0") != 0;
+        if (g_rs && u_rs && !gsw_force_prefill) {
+          size_t tile_experts = 1;
+          for (int axis = 0; axis + 2 < gate_w.ndim(); ++axis) {
+            tile_experts *= static_cast<size_t>(gate_w.shape(axis));
+          }
+          const char* direct_env =
+              omarchy::env_str("MLX_OMARCHY_GATHER_QMM_DIRECT");
+          const char* tile_env =
+              omarchy::env_str("MLX_OMARCHY_GATHER_QMM_TILE");
+          const char* cm16_env =
+              omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+          const bool direct_ok =
+              direct_env == nullptr || direct_env[0] != '0';
+          const bool tile_disabled =
+              tile_env != nullptr && tile_env[0] == '0';
+          const bool cm16_forced = cm16_env != nullptr &&
+              cm16_env[0] != '\0' && cm16_env[0] != '0';
+          const bool cm16_rows = cm16_forced
+              ? (index_count >= 16)
+              : (index_count >= 64 &&
+                 static_cast<size_t>(index_count) >= 8u * tile_experts);
+          constexpr uint32_t kTileCm16SharedBytes =
+              (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
+          bool cm16_dtype_ok = false;
+          if (swiglu_dt == float16) {
+            cm16_dtype_ok = caps.shader_float16 && caps.vulkan_memory_model &&
+                omarchy::cooperative_matrix_advertises(
+                    caps.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::Float16));
+          }
+#ifdef MLX_OMARCHY_BF16_DIRECT
+          else if (swiglu_dt == bfloat16) {
+            cm16_dtype_ok = (n_dim % 64) == 0 && caps.cooperative_matrix_bf16 &&
+                omarchy::cooperative_matrix_advertises(
+                    caps.cooperative_matrix_shapes,
+                    omarchy::qmm_prefill_coopmat16_bf16_shape());
+          }
+#endif
+          const bool cm16_will_run = direct_ok && cm16_rows &&
+              (cm16_forced || !tile_disabled) &&
+              omarchy::gather_qmm_tile_coopmat16_default_part(
+                  caps.device_name) &&
+              cm16_dtype_ok &&
+              (caps.subgroup_size == 32u ||
+               caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+              caps.max_compute_shared_memory_size >= kTileCm16SharedBytes;
+          bool cm8_will_run = false;
+#ifdef MLX_OMARCHY_BF16_DIRECT
+          if (!cm16_will_run && direct_ok && swiglu_dt == bfloat16 &&
+              (n_dim % 64) == 0) {
+            const char* cm8_env =
+                omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+            const bool cm8_forced = cm8_env != nullptr &&
+                cm8_env[0] != '\0' && cm8_env[0] != '0';
+            const bool cm8_rows = cm8_forced
+                ? (index_count >= 16)
+                : (index_count >= 64 &&
+                   static_cast<size_t>(index_count) >= 6u * tile_experts);
+            constexpr uint32_t kTileCm8SharedBytes =
+                (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
+            cm8_will_run = cm8_rows && (cm8_forced || !tile_disabled) &&
+                omarchy::gather_qmm_tile_coopmat8_default_part(
+                    caps.device_name) &&
+                caps.cooperative_matrix_bf16_8 &&
+                (caps.subgroup_size == 32u ||
+                 caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+                caps.max_compute_shared_memory_size >= kTileCm8SharedBytes;
+          }
+#endif
+          if (cm16_will_run || cm8_will_run) {
+            continue;
+          }
         }
         // Build replay steps in tape order (optional private const-zero lhs
         // chain first, then gate/up GatherQMM, Sigmoid, inner Multiply).
