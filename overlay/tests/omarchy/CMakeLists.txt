@@ -101,6 +101,82 @@ target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
 add_test(NAME omarchy_qtip325_deq_lavapipe_tests COMMAND omarchy_qtip325_deq_lavapipe_tests)
 set_tests_properties(omarchy_qtip325_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
 
+add_executable(omarchy_fitq_deq_lavapipe_tests test_fitq_deq_lavapipe.cpp)
+target_link_libraries(omarchy_fitq_deq_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_fitq_deq_lavapipe_tests PRIVATE Vulkan::Vulkan)
+endif()
+target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_BINARY_DIR}/mlx/backend/omarchy/shaders)
+# Same test-local shader build as qtip325_deq — dispatch-level prototype,
+# no ComputeKernel row (check_compute_kernel_wiring rule 3).
+set(FITQ_SHADERS_DIR ${CMAKE_CURRENT_BINARY_DIR}/fitq_shaders)
+set(FITQ_SPV ${FITQ_SHADERS_DIR}/fitq_deq.spv)
+set(FITQ_HDR ${FITQ_SHADERS_DIR}/fitq_deq.h)
+set(FITQ_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/fitq_deq.comp)
+if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQ_SHADERS_DIR}")
+  if(OMARCHY_GLSLC)
+    execute_process(
+      COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQ_SRC}"
+              -o "${FITQ_SPV}"
+      RESULT_VARIABLE FITQ_CFG_RESULT
+      ERROR_VARIABLE FITQ_CFG_ERR)
+  else()
+    execute_process(
+      COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${FITQ_SRC}"
+              -o "${FITQ_SPV}"
+      RESULT_VARIABLE FITQ_CFG_RESULT
+      ERROR_VARIABLE FITQ_CFG_ERR)
+  endif()
+  if(FITQ_CFG_RESULT EQUAL 0)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -DINPUT=${FITQ_SPV} -DOUTPUT=${FITQ_HDR}
+              -DNAME=fitq_deq
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+      RESULT_VARIABLE FITQ_CFG_RESULT
+      ERROR_VARIABLE FITQ_CFG_ERR)
+  endif()
+  if(NOT FITQ_CFG_RESULT EQUAL 0)
+    message(FATAL_ERROR "fitq_deq test-local shader build failed: ${FITQ_CFG_ERR}")
+  endif()
+endif()
+if(OMARCHY_GLSLC)
+  add_custom_command(
+    OUTPUT "${FITQ_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQ_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQ_SRC}"
+            -o "${FITQ_SPV}"
+    DEPENDS "${FITQ_SRC}"
+    VERBATIM)
+else()
+  add_custom_command(
+    OUTPUT "${FITQ_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQ_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${FITQ_SRC}"
+            -o "${FITQ_SPV}"
+    DEPENDS "${FITQ_SRC}"
+    VERBATIM)
+endif()
+add_custom_command(
+  OUTPUT "${FITQ_HDR}"
+  COMMAND
+    "${CMAKE_COMMAND}" -DINPUT=${FITQ_SPV} -DOUTPUT=${FITQ_HDR}
+    -DNAME=fitq_deq
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  DEPENDS "${FITQ_SPV}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  VERBATIM)
+target_sources(omarchy_fitq_deq_lavapipe_tests PRIVATE "${FITQ_HDR}")
+target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
+                           ${FITQ_SHADERS_DIR})
+add_test(NAME omarchy_fitq_deq_lavapipe_tests COMMAND omarchy_fitq_deq_lavapipe_tests)
+set_tests_properties(omarchy_fitq_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
+
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
