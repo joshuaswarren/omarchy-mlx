@@ -40468,10 +40468,16 @@ uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
         caps.max_compute_shared_memory_size >= shared;
   };
   const char* env = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
-  if (env != nullptr && std::strcmp(env, "32") == 0) {
-    return fits(32u) ? 32u : (fits(8u) ? 8u : 0u);
+  const uint32_t want =
+      env != nullptr && std::strcmp(env, "32") == 0
+          ? 32u
+          : (env != nullptr && std::strcmp(env, "16") == 0 ? 16u : 8u);
+  for (uint32_t sg : {want, 8u, 16u, 32u}) {
+    if (fits(sg)) {
+      return sg;
+    }
   }
-  return fits(8u) ? 8u : (fits(32u) ? 32u : 0u);
+  return 0u;
 }
 
 } // namespace
@@ -40574,9 +40580,12 @@ void KvarnSdpaDecode::eval_gpu(
       binding(rv),
       binding(out)};
   auto& dev = omarchy::device(s.device.index);
-  const auto kernel = kvarn_sdpa_sg(dev) == 32u
+  const uint32_t sg = kvarn_sdpa_sg(dev);
+  const auto kernel = sg == 32u
       ? omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128
-      : omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128;
+      : (sg == 16u
+             ? omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg16BF16Hd128
+             : omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128);
   encoder.dispatch_compute(kernel, bindings, p, p.matrix_m);
 }
 

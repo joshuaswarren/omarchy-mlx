@@ -2943,6 +2943,7 @@ enum class ComputeKernel : uint16_t {
   // SUBGROUPS=8 build of the same shader for occupancy-limited
   // devices; MLX_OMARCHY_KVARN_SDPA_SG picks the variant.
   SdpaDecodeKvarnK4V2Sg8BF16Hd128,
+  SdpaDecodeKvarnK4V2Sg16BF16Hd128,
   Count,
 };
 
