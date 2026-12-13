@@ -40774,6 +40774,8 @@ void QuantizedSdpaDecode::eval_gpu(
 
   const int heads = q_in.shape(1);
   const int q_len = q_in.shape(2);
+  const int head_dim = q_in.shape(3);
+  const bool hd256 = (head_dim == 256);
   const int kv_heads = kq_in.shape(1);
   const int k_len = kq_in.shape(2);
 
@@ -40882,17 +40884,20 @@ void QuantizedSdpaDecode::eval_gpu(
   const uint32_t q8_group = (kv_heads > 0 && heads % kv_heads == 0)
       ? static_cast<uint32_t>(heads / kv_heads)
       : 0u;
-  const bool q8_group_ok =
-      (q8_group == 1u || q8_group == 2u || q8_group == 3u ||
-       q8_group == 4u || q8_group == 8u);
-  const bool split_q_wanted =
-      split_q_env > 0 || (split_q_env < 0 && (k_len >= 1024 || q_len >= 2));
+  const bool q8_group_ok = hd256
+      ? (q8_group == 1u || q8_group == 2u || q8_group == 4u || q8_group == 8u)
+      : (q8_group == 1u || q8_group == 2u || q8_group == 3u ||
+         q8_group == 4u || q8_group == 8u);
+  const bool split_q_wanted = hd256
+      ? (split_q_env != 0)
+      : (split_q_env > 0 || (split_q_env < 0 && (k_len >= 1024 || q_len >= 2)));
   const auto& q8_caps = encoder.device().capabilities();
   if ((bits_ == 8 || bits_ == 4) && split_q_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
       k_len > 0 && k_len < 1048577 &&
       out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
       kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
       q8_caps.max_compute_shared_memory_size >= 8192u &&
+      (!hd256 || q8_caps.max_compute_shared_memory_size >= 12288u) &&
       q8_caps.max_compute_work_group_invocations >= 128u &&
       q8_caps.max_compute_work_group_size[0] >= 128u &&
       encoder.device().compute().binding_limit() >= 9) {
@@ -40900,7 +40905,7 @@ void QuantizedSdpaDecode::eval_gpu(
         static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
     array scratch(
         Shape{static_cast<int>(q_len), static_cast<int>(heads),
-              static_cast<int>(nblocks), 132},
+              static_cast<int>(nblocks), hd256 ? 260 : 132},
         float32,
         nullptr,
         {});
@@ -40914,17 +40919,27 @@ void QuantizedSdpaDecode::eval_gpu(
     p1.dims = (mask != nullptr && mask->shape(2) > 1)
         ? checked_u32(mask->strides()[2], tag, out)
         : 0u;
-    const omarchy::ComputeKernel p1_kernel = bits_ == 4
-        ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128
-           : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128
-           : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R3BF16Hd128
-           : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd128
-                            : omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd128)
-        : (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128
-           : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128
-           : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128
-           : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128
-                            : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128);
+    const omarchy::ComputeKernel p1_kernel = hd256
+        ? (bits_ == 4
+               ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd256
+                  : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd256
+                  : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd256
+                                   : omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd256)
+               : (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd256
+                  : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd256
+                  : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd256
+                                   : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256))
+        : (bits_ == 4
+               ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128
+                  : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128
+                  : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R3BF16Hd128
+                  : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd128
+                                   : omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd128)
+               : (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd128
+                  : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd128
+                  : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128
+                  : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128
+                                   : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128));
     std::array<omarchy::ComputeBinding, 9> b1{
         binding(q),
         binding(kq),
@@ -40965,7 +40980,8 @@ void QuantizedSdpaDecode::eval_gpu(
         sinks != nullptr ? binding(*sinks) : binding(out),
         binding(scratch)};
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+        hd256 ? omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256
+              : omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
         b2,
         p2,
         static_cast<uint32_t>(heads),
@@ -40974,12 +40990,12 @@ void QuantizedSdpaDecode::eval_gpu(
     return;
   }
 
-  // The single-dispatch online kernels strictly support q_len == 1; fail
-  // closed rather than leaving rows 1..q_len-1 uninitialized if a multi-row
-  // call somehow misses the Split-K admission gate above.
-  if (q_len != 1) {
+  // The single-dispatch online kernels strictly support q_len == 1 and hd == 128;
+  // fail closed rather than leaving rows/elements uninitialized if a multi-row
+  // or hd256 call misses the Split-K admission gate above.
+  if (q_len != 1 || hd256) {
     omarchy::unsupported(
-        tag + " multi-row requires Split-K q4/q8 capabilities", out);
+        tag + " multi-row/hd256 requires Split-K q4/q8 capabilities", out);
   }
 
   std::array<omarchy::ComputeBinding, 10> bindings{
