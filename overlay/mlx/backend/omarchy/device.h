@@ -2550,25 +2550,32 @@ inline bool gather_qmm_tile_coopmat8_default_part(
 }
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP quantized
 // prefill (qmm_prefill_fp_coopmat16_nax_bf16.comp): nvfp4, mxfp4, mxfp8.
-// Default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
+// Default on Apple G17C (M5 Max NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070,
+// Mesa 26.3.1, pin32 wave64 WMMA: 9/9 4-pair ABBA wins 1.32x-5.96x across
+// M=64..2048, float64 max_abs<=0.000580; receipts/2026-12-13-wFW-radv-
+// gfx1201-fp-nax-gathermm.md).
 // MLX_OMARCHY_QMM_FP_NAX_BF16=1/0 overrides for tests and bisection. Pure.
 inline bool qmm_prefill_fp_nax_bf16_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FP_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
-// Direct 16x16x16 bf16 cooperative-matrix sorted-expert dense GatherMM
-// (gather_mm_tile_coopmat16_bf16.comp): default on only on Apple G17C
-// (M5 Max NAX fGeMM16x16x16). MLX_OMARCHY_GATHER_MM_COOPMAT16=1/0 overrides
-// for tests and bisection. Pure.
+// Direct 16x16x16 cooperative-matrix sorted-expert dense GatherMM
+// (gather_mm_tile_coopmat16_{bf16,f16}.comp): default on Apple G17C (M5 Max
+// NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070, Mesa 26.3.1, pin32 wave64
+// WMMA: 4/4 4-pair ABBA wins 5.89x-17.09x across bf16/f16 R=512..2048,
+// float64 max_abs<=0.000487; receipts/2026-12-13-wFW-radv-gfx1201-fp-nax-
+// gathermm.md). MLX_OMARCHY_GATHER_MM_COOPMAT16=1/0 overrides. Pure.
 inline bool gather_mm_tile_coopmat16_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_MM_COOPMAT16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 // Native-32 16x16x16 bf16 cooperative-matrix causal flash attention prefill
 // (sdpa_prefill_flash_causal_coopmat16_nax.comp, head_dim=128): default on
@@ -2686,14 +2693,18 @@ inline bool sdpa_flash_coopmat16_nax_f16_default_part(
 }
 // Fused single-pass 16x16x16 float16 cooperative-matrix dense FP quantized
 // prefill (nvfp4/mxfp4/mxfp8, qmm_prefill_fp_coopmat16_nax_f16.comp): default
-// on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
+// on Apple G17C (M5 Max NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070, Mesa
+// 26.3.1, pin32 wave64 WMMA: 9/9 4-pair ABBA wins 1.44x-6.28x across
+// M=64..2048, float64 max_abs<=0.000119; receipts/2026-12-13-wFW-radv-
+// gfx1201-fp-nax-gathermm.md).
 // MLX_OMARCHY_QMM_FP_NAX_F16=1/0 overrides for tests and bisection. Pure.
 inline bool qmm_prefill_fp_nax_f16_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_FP_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 // Dense 16x16x16 bf16 cooperative-matrix GEMM (matmul_coopmat16_nax_bf16.comp):
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).

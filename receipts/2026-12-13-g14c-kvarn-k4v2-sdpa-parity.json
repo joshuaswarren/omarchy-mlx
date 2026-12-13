@@ -4,9 +4,9 @@
   "kernel": "7.3.0-6-1-egpu-ARCH",
   "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
   "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
-  "production_source_commit": "d23b975 + RADV GFX1201 coopmat16 MoE/FP16 device.h admission (re-run on Apple M2 Max G14C B1; kvarn shader/test sources byte-identical)",
+  "production_source_commit": "5d1eb18 + RADV GFX1201 FP QMM NAX & GatherMM coopmat16 device.h admission (re-run on Apple M2 Max G14C B1; kvarn shader/test sources byte-identical)",
   "test_binary": "omarchy_sdpa_decode_fused_tests",
-  "test_binary_sha256": "2ad9f9aebf037e4a6cea575cac0b9bf87bee155b1f4faf81cdb121a97945cfc1",
+  "test_binary_sha256": "e47598a9b77325e5870d69a8a489430fceb67ae8a4b862865af9e3f1a791e978",
   "build_flags": "cmake Release -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON -DMLX_BUILD_TESTS=ON (aarch64)",
   "env": "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
   "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
@@ -69,7 +69,7 @@
   "timeline_busy_events_dropped": 0,
   "source_sha256": {
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
-    "overlay/mlx/backend/omarchy/device.h": "a18b3ff0bab2f5aa4982fb5b936ce3f14a990035e9239d8dfe64669486b0c205",
+    "overlay/mlx/backend/omarchy/device.h": "c1cf169b7b8b24903b70e7349e47c8d6ab51be2a765a93e3a64b30444d99d446",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "ffa4e5bc16a6bfbe71f37689a130ca2a71b7a9b50555065eaa7dcd62f2ac0063"
   },
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists."
