@@ -133,7 +133,11 @@ float rope_round(float value) {
 #endif
 
 float bf16_load(uint16_t bits) {
+#ifdef USE_F16
+  return unpackHalf2x16(uint(bits)).x;
+#else
   return uintBitsToFloat(uint(bits) << 16u);
+#endif
 }
 
 void main() {
@@ -398,6 +402,20 @@ void main() {
     for (uint c = 0u; c < D / 8u; ++c) {
       uvec4 w = key_data.values[k_base + c];
       float kf[8];
+#ifdef USE_F16
+      vec2 k01 = unpackHalf2x16(w.x);
+      vec2 k23 = unpackHalf2x16(w.y);
+      vec2 k45 = unpackHalf2x16(w.z);
+      vec2 k67 = unpackHalf2x16(w.w);
+      kf[0] = k01.x;
+      kf[1] = k01.y;
+      kf[2] = k23.x;
+      kf[3] = k23.y;
+      kf[4] = k45.x;
+      kf[5] = k45.y;
+      kf[6] = k67.x;
+      kf[7] = k67.y;
+#else
       kf[0] = uintBitsToFloat(w.x << 16u);
       kf[1] = uintBitsToFloat(w.x & 0xffff0000u);
       kf[2] = uintBitsToFloat(w.y << 16u);
@@ -406,6 +424,7 @@ void main() {
       kf[5] = uintBitsToFloat(w.z & 0xffff0000u);
       kf[6] = uintBitsToFloat(w.w << 16u);
       kf[7] = uintBitsToFloat(w.w & 0xffff0000u);
+#endif
       for (uint r = 0u; r < SPLIT_R; ++r) {
         for (uint i = 0u; i < 8u; ++i) {
           score[r] += s_q[r * D + c * 8u + i] * kf[i];

@@ -2985,6 +2985,19 @@ enum class ComputeKernel : uint16_t {
   // SealKV Phase 3: fused GPU block-mean + 4-bit offset quant +
   // residual subtraction + affine Q2/Q4/Q8 quantization.
   SealKvSealBlocksBF16,
+  // Float16 twins of split-K single-query decode SDPA (same .comp shaders
+  // with -DUSE_F16=1, unpackHalf2x16 / packHalf2x16, float32 accumulation).
+  // Appended before Count.
+  SdpaDecodeSplitP1R1F16Hd128,
+  SdpaDecodeSplitP1R2F16Hd128,
+  SdpaDecodeSplitP1R4F16Hd128,
+  SdpaDecodeSplitP1R8F16Hd128,
+  SdpaDecodeSplitP2F16Hd128,
+  SdpaDecodeSplitP1R1F16Hd256,
+  SdpaDecodeSplitP1R2F16Hd256,
+  SdpaDecodeSplitP1R4F16Hd256,
+  SdpaDecodeSplitP1R8F16Hd256,
+  SdpaDecodeSplitP2F16Hd256,
   Count,
 };
 

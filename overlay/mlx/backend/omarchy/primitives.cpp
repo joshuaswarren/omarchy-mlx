@@ -33681,16 +33681,31 @@ void ScaledDotProductAttention::eval_gpu(
     const bool split_wanted = split_env > 0 ||
         (split_env < 0 && split_pin32_len_ok &&
          omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim));
-    if (split_wanted && split_device_ready &&
+    const bool split_bf16 = q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        v.dtype() == bfloat16 && out.dtype() == bfloat16;
+    const bool split_f16 = q.dtype() == float16 && k.dtype() == float16 &&
+        v.dtype() == float16 && out.dtype() == float16 &&
+        decode_caps.shader_int16 && decode_caps.storage_buffer_16bit_access &&
+        q_len == 1 &&
+        (split_group == 1u || split_group == 2u || split_group == 4u ||
+         split_group == 8u);
+    // On Apple Silicon, native F16 Hd128 already runs one coalesced WG per
+    // head and beats plain 2-byte-V Split-K for MHA (R=1, hd=128) at 4K-8K
+    // (-11%..-13% on G14C), whereas GQA (R>=2) and hd=256 win 1.11x-6.34x
+    // and RADV GFX1201 wins 2.93x-19.07x across all 11/11 shapes incl. R=1.
+    const bool split_f16_apple_r1_skip = split_f16 && split_env < 0 &&
+        head_dim == 128 && split_group == 1u &&
+        decode_caps.device_name.find("Apple") != std::string::npos;
+    if (split_wanted && !split_f16_apple_r1_skip && split_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
-        q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || split_rows_route) &&
+        (split_bf16 || split_f16) &&
+        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || (split_bf16 && split_rows_route)) &&
         (head_dim == 128 || head_dim == 256) && v_dim == head_dim && k_len > 0 && 1048577 > k_len &&
         split_group >= 1u && split_group <= 8u &&
         // Width 256 has pass-1 builds for groups {1,2,4,8} only; width 128
-        // covers every integer ratio up to 8.
-        (head_dim == 128 || split_group == 1u || split_group == 2u ||
-         split_group == 4u || split_group == 8u) &&
+        // covers every integer ratio up to 8 for bf16 and {1,2,4,8} for f16.
+        ((split_bf16 && head_dim == 128) || split_group == 1u ||
+         split_group == 2u || split_group == 4u || split_group == 8u) &&
         qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
         k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 && v.strides()[1] % 2 == 0 && v.strides()[2] % 2 == 0) {
@@ -33719,7 +33734,7 @@ void ScaledDotProductAttention::eval_gpu(
         const bool pv_aligned = split_params.aux_offset % 4u == 0u && v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0;
         // The value-phase pass 1 has builds for groups {1,2,4,8} only; a
         // forced select on another ratio still rides the plain pass 1.
-        const bool pv = !split_wide && pv_aligned &&
+        const bool pv = split_bf16 && !split_wide && pv_aligned &&
             (split_group == 1u || split_group == 2u || split_group == 4u || split_group == 8u) &&
             (pv_env > 0 || (pv_env < 0 && omarchy::sdpa_split_pv_default(decode_caps.device_name, static_cast<uint32_t>(k_len))));
         // 64-key blocks (twice the workgroups, half the K-load chain per thread; sdpa_decode_split_p1v_bk64.comp): MLX_OMARCHY_SDPA_SPLIT_BK64, any non-empty value other than "0" selects it,
@@ -33734,10 +33749,36 @@ void ScaledDotProductAttention::eval_gpu(
         uint32_t split_block_keys = bk64 ? 64u : 128u;
         // Width 256 (the Qwen3.5 and Qwen3.8 full-attention layers): the value-phase variant has its own rule, omarchy::sdpa_split_pv_wide
         // (unset follows the per-chip default, "0" keeps the old pass 1, any other value selects the variant).
-        const bool pv_wide = omarchy::sdpa_split_pv_wide(head_dim, split_group, static_cast<uint32_t>(kv_heads), pv_env, static_cast<uint32_t>(k_len),
+        const bool pv_wide = split_bf16 && omarchy::sdpa_split_pv_wide(head_dim, split_group, static_cast<uint32_t>(kv_heads), pv_env, static_cast<uint32_t>(k_len),
                                                          decode_caps.device_name, split_params.aux_offset, v.strides()[1], v.strides()[2]);
         omarchy::ComputeKernel split_p1 = pv ? omarchy::ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128;
-        if (split_wide) {
+        if (split_f16) {
+          const auto& hw = encoder.device().hardware_capabilities();
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              decode_caps,
+              true,
+              split_wide ? "SdpaDecodeSplitF16Hd256" : "SdpaDecodeSplitF16Hd128",
+              "shader_int16+storage_buffer_16bit_access+subgroup32||pin32_wg>=128",
+              hw.shader_int16 && hw.storage_buffer_16bit_access &&
+                  (hw.subgroup_size == 32u ||
+                   hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+                  hw.max_compute_work_group_invocations >= 128u &&
+                  hw.max_compute_work_group_size[0] >= 128u &&
+                  (hw.subgroup_operations & kSplitSubgroupFeatures) ==
+                      kSplitSubgroupFeatures);
+          if (split_wide) {
+            split_p1 = split_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R1F16Hd256
+                : split_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R2F16Hd256
+                : split_group == 8u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8F16Hd256
+                                    : omarchy::ComputeKernel::SdpaDecodeSplitP1R4F16Hd256;
+          } else {
+            split_p1 = split_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R1F16Hd128
+                : split_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R2F16Hd128
+                : split_group == 8u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8F16Hd128
+                                    : omarchy::ComputeKernel::SdpaDecodeSplitP1R4F16Hd128;
+          }
+        } else if (split_wide) {
           split_p1 = split_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256
               : split_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256
               : split_group == 8u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8BF16Hd256
@@ -33792,7 +33833,7 @@ void ScaledDotProductAttention::eval_gpu(
         // the unfused replay for a plan that was opted in.
         const bool qrope_vetoed =
             decode_path_override("MLX_OMARCHY_SDPA_SPLIT_QROPE") == 0;
-        if (!qrope_vetoed && (bk64 || !pv) && !split_wide &&
+        if (split_bf16 && !qrope_vetoed && (bk64 || !pv) && !split_wide &&
             split_rows == 1u && !split_merge &&
             encoder.device().compute().binding_limit() >= 6u) {
           const auto* rctx = omarchy::find_sdpa_split_qrope(out, s);
@@ -33822,8 +33863,12 @@ void ScaledDotProductAttention::eval_gpu(
           encoder.add_temporary(*split_qrope->q_weight);
           encoder.add_temporary(*split_qrope->offset);
         }
-        omarchy::ComputeKernel split_p2 = split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256
-            : bk64 ? omarchy::ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128;
+        omarchy::ComputeKernel split_p2 = split_f16
+            ? (split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd256
+                          : omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd128)
+            : (split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256
+                : bk64 ? omarchy::ComputeKernel::SdpaDecodeSplitP2Bk64BF16Hd128
+                       : omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128);
         // Coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128,
         // otherwise omarchy::sdpa_split_p1kv_default).
         const int p1kv_bk = [&]() -> int {
@@ -33843,7 +33888,7 @@ void ScaledDotProductAttention::eval_gpu(
             ((decode_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u);
         // A folded rope must keep its qrope pass-1 build: an opt-in p1kv
         // select with the fold riding would leave the query unroped.
-        if (split_qrope == nullptr &&
+        if (split_bf16 && split_qrope == nullptr &&
             (p1kv_bk == 32 || p1kv_bk == 64 || p1kv_bk == 128) &&
             split_group == 4u && p1kv_v_aligned && p1kv_shuffle_ok) {
           split_merge = false;
@@ -33874,7 +33919,7 @@ void ScaledDotProductAttention::eval_gpu(
         }
         std::optional<ResolvedSdpaOutgate> split_og;
         omarchy::ComputeKernel split_p2_og = split_p2;
-        if (split_rows == 1u && !split_merge) {
+        if (split_bf16 && split_rows == 1u && !split_merge) {
           bool has_og_kernel = true;
           if (split_p2 == omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256) {
             split_p2_og =

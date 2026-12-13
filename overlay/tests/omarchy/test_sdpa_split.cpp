@@ -4616,3 +4616,84 @@ TEST_CASE("two-segment decode SDPA: bit-equal to concat, three dispatches") {
   unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64");
   unsetenv("MLX_OMARCHY_SDPA_SPLIT_MERGE");
 }
+
+TEST_CASE("split-K f16 decode SDPA: parity against float64 across R={1,2,4,8} and hd={128,256}") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool f16_split_ready = split_device_ready() && caps.shader_int16 &&
+      caps.storage_buffer_16bit_access;
+
+  auto make_f16 = [&](const std::vector<float>& host, Shape shape) -> Stored {
+    array f(host.data(), shape, float32);
+    array h = astype(f, float16, stream);
+    h.eval();
+    array back = astype(h, float32, stream);
+    back.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const float* ptr = back.data<float>();
+    return {h, std::vector<float>(ptr, ptr + back.size())};
+  };
+
+  struct F16Case {
+    int heads;
+    int kv_heads;
+    int keys;
+    int width;
+  };
+  const F16Case cases[] = {
+      {16, 16, 300, 128},  // R=1 (Qwen1.5-MoE MHA)
+      {8, 4, 260, 128},    // R=2
+      {16, 4, 515, 128},   // R=4 (Llama-3 / Qwen3 GQA)
+      {16, 2, 200, 128},   // R=8
+      {4, 4, 200, 256},    // R=1 hd=256
+      {4, 2, 260, 256},    // R=2 hd=256
+      {8, 2, 300, 256},    // R=4 hd=256
+      {16, 2, 180, 256},   // R=8 hd=256
+  };
+  for (const auto& c : cases) {
+    const double scale = 1.0 / std::sqrt(static_cast<double>(c.width));
+    Stored q = make_f16(
+        pattern(static_cast<size_t>(c.heads) * c.width, 11u + c.heads, 0.5f),
+        Shape{1, c.heads, 1, c.width});
+    Stored k = make_f16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * c.width, 23u + c.keys, 0.5f),
+        Shape{1, c.kv_heads, c.keys, c.width});
+    Stored v = make_f16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * c.width, 37u + c.width, 0.5f),
+        Shape{1, c.kv_heads, c.keys, c.width});
+    std::vector<double> ref = reference(
+        q.values, k.values, v.values, c.heads, c.kv_heads, c.keys, c.keys, 0, c.width, scale);
+    auto run_traced = [&](const char* flag) {
+      setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", flag, 1);
+      uint64_t before = dispatches();
+      array r = fast::scaled_dot_product_attention(
+          q.x, k.x, v.x, static_cast<float>(scale), "", {}, std::nullopt, false, stream);
+      r.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      uint64_t launched = dispatches() - before;
+      int64_t kern = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(Run{flat(r, stream), launched}, kern);
+    };
+    auto [split, k_split] = run_traced("1");
+    auto [off, k_off] = run_traced("0");
+    Errors e_split = error_against(split.out, ref);
+    Errors e_off = error_against(off.out, ref);
+    const int64_t expect_p2 = static_cast<int64_t>(
+        c.width == 256 ? omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd256
+                       : omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd128);
+    INFO("f16 split heads=" << c.heads << " kv=" << c.kv_heads
+         << " keys=" << c.keys << " width=" << c.width
+         << " launched=" << split.launched << " max=" << e_split.max);
+    if (f16_split_ready) {
+      CHECK(split.launched == 2u);
+      CHECK(k_split == expect_p2);
+      CHECK(k_off != expect_p2);
+    }
+    CHECK(e_split.max <= 2e-3);
+    CHECK(e_split.max <= e_off.max + 1e-3);
+  }
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+}
