@@ -7,26 +7,41 @@ Device: RTX 5060 Ti (0001:09:00.0, nvidia 620.73.04), jw16mbp1-linux.
 ## What
 
 `MLX_OMARCHY_FOLD=0` disables eager fold fusion at the single call site in
-`eval.cpp` (`try_eval_eager_fusion`). Default unset/≠0 = unchanged behavior.
-Purpose: observability — lets an ABBA measure fold fusion's net e2e
-contribution, and gives a one-env rollback if a fold ever corrupts output.
+`eval.cpp` (`try_eval_eager_fusion`). Default unset/!=0 = unchanged behavior.
+Observability toggle — like `MLX_OMARCHY_REPLAY_AUDIT`: makes fold fusion's
+net e2e contribution directly measurable and gives a one-env rollback if a
+fold ever corrupts output.
 
-## Why
+## Device pinning note (important)
 
-`fusion_check` timing wraps the WHOLE `try_eval_eager_fusion` call — including
-`dispatch_*_fold` → `prim->eval_gpu` real dispatch work for ~177 member nodes
-(gemv=128, ropes, swiglu) on the Qwen3.8-9B decode tape. The pure role-probe
-fraction is ~0.15ms/step (~1%) since `role_prefilter` already exits
-non-members with one `TapeIndex::find`. The earlier "26% of host work"
-attribution conflated instrumentation + real fold work; a dense verdict table
-over `node.id()` would only recover the probe fraction — not worth a PR.
+Default Vulkan selection on jw16 is the packaged Borealis ICD (M1 Max).
+RTX runs REQUIRE `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json`
++ `MLX_OMARCHY_ALLOW_NON_APPLE=1`. First ABBA attempt silently ran on
+Borealis — caught via live `nvidia-smi` (0% util). Verified device inside
+the run: `NVIDIA GeForce RTX 5060 Ti 620.73.04`, 100% util / 10.1 GiB /
+143 W during decode.
 
-## Verification plan
+## ABBA — bf16 decode, Qwen3.8-9B-mlx-4Bit, ctx8192, greedy, RTX 5060 Ti
 
-- Parity: fold on vs off must be greedy token-identical (fusion is
-  semantics-preserving).
-- ABBA: `sealkv_e2e.py` bf16 arm, ctx8192, interleaved legs, RTX 5060 Ti.
+| leg | fold | t/s   | digest       |
+|-----|------|-------|--------------|
+| A1  | on   | 35.68 | fbb9f471a202 |
+| B1  | off  | 31.21 | fbb9f471a202 |
+| B2  | off  | 30.80 | fbb9f471a202 |
+| A2  | on   | 35.69 | fbb9f471a202 |
 
-## Results
+- **Fold fusion = +14.2% / +15.9% e2e** (~4.7 t/s) on RTX bf16 decode.
+- Parity: all 4 legs greedy token-identical — fusion semantics-preserving.
+- Conclusion: fusion earns its keep; the ~3.6ms/step `fusion_check` window
+  is dominated by REAL fold `eval_gpu` dispatch work (the fused ops
+  executing), not probe overhead (~0.15ms/step, `role_prefilter` already
+  exits non-members with one `TapeIndex::find`). A dense verdict table
+  would recover ~1% — dropped as not worth a PR.
 
-PENDING — wheel `+f03cd56ad` build in flight.
+## Side finding — fold=0 segfaults on Borealis
+
+`MLX_OMARCHY_FOLD=0` + same driver on the default Borealis device (M1 Max)
+SIGSEGVs during decode (EXIT=139, dumped core); fold=1 on Borealis is fine
+(50-53 t/s). The unfused fallback path crashes on that driver — worth
+investigation; means eager fusion is currently load-bearing on Borealis.
+Not reproduced on RTX (fold=0 ran clean both legs).
