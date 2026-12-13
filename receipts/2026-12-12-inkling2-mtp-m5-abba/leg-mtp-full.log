@@ -1,0 +1,13 @@
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+[transformers] You are using a model of type `inkling2_loop` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+mx.metal.device_info is deprecated and will be removed in a future version. Use mx.device_info instead.
+uclamp: uclamp_min=1024
+provenance: mlx-omarchy 0.32.4.dev202612031906+9a89fad90 mx=0.32.4.dev202612031906+9a89fad90 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:394de24066e5d6d7 libmlx.so=sha256:8b9cf42841721799
+decode 41.90 tok/s over 31 tokens (32 requested, EOS suppressed)
+defer_tokens 0
+prefill 0.364s (reported separately, excluded from decode)
+prompt_tokens 23
+decode mean per-token 23.9 ms
+mtp from_draft 12
+generated_ids sha256:44455b2920657385 n=32 first=200001,200008,371 last=20,220,39022
+{"decode_tps": 41.8982, "defer_tokens": "0", "device": "Apple M5 Max (G17C B1)", "engine": "bench_decode", "generated": 32, "ids_first": [200001, 200008, 371], "ids_last": [20, 220, 39022], "ids_sha256_16": "44455b2920657385", "mtp_from_draft": 12, "prefill_s": 0.364454, "prefill_tps": 63.1081, "prompt_tokens": 23}
