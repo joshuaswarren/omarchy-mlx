@@ -51,5 +51,8 @@ composed) vs TAIL=1 (B = tail twins), 3 arms each interleaved:
 | B tail twins | 2.66, 3.18, 3.69 | 3.18 |
 
 +27% median composite tok/s. Greedy toksha f6cde5bace9b8f87 identical
-on all 6 arms - bit-exact at ragged k_len 4095. The bound moves to
-k_len <= 4096 (the verified range).
+on all 6 arms - token-exact greedy IDs at ragged k_len 4095. The bound
+moves to k_len <= 4096 (the verified range).
+
+Legs ran interleaved in order A,B,A,B,A,B:
+2.40, 2.66, 3.33, 3.18, 2.50, 3.69 tok/s.
