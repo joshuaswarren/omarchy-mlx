@@ -18383,7 +18383,11 @@ bool dispatch_quantized_gemv_group(
                    .subgroup_size_32_admitted_max_wg >= 1024u) &&
           encoder.device().capabilities().max_compute_work_group_invocations >= 1024u &&
           encoder.device().capabilities().max_compute_work_group_size[0] >= 1024u) {
-        swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast;
+        swiglu_kernel =
+            omarchy::qmm_swiglu_p2_want(
+                encoder.device().capabilities().device_name)
+                ? ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2
+                : ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast;
         swiglu_cols = 64u;
       } else if ((sw_n % 8u) == 0u &&
           omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
@@ -19242,6 +19246,13 @@ bool dispatch_quantized_gemv_group(
           } else {
             resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2Fast;
           }
+        }
+        if (resnorm_kernel ==
+                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096 &&
+            omarchy::qmm_resnorm_d4096_p2_want(
+                encoder.device().capabilities().device_name)) {
+          resnorm_kernel =
+              ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
         }
         if (res_norm->dead_qmm_out) {
           params.flags |= 0x1000000u;
