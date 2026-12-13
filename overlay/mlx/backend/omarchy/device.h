@@ -2520,17 +2520,22 @@ inline bool gather_qmm_fp4_w2_default_part(
       device_name.find("G13G") != std::string::npos ||
       (device_name.find("G16C") != std::string::npos && index_count >= 64u);
 }
-// Direct 16x16x16 bf16 cooperative-matrix sorted-expert prefill routes
-// (gather_qmm_tile_fp_coopmat16_bf16.comp for nvfp4/mxfp4/mxfp8, default on only
-// on Apple G17C, M5 Max native-32 + fGeMM16x16x16; gather_qmm_tile_affine_coopmat16_bf16.comp
-// for affine 5-bit, which the caller also requires =1 for). MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0
-// overrides for tests and bisection. Pure.
+// Direct 16x16x16 cooperative-matrix sorted-expert MoE prefill routes
+// (bf16/f16 affine Q4/Q8 and FP nvfp4/mxfp4/mxfp8; affine 5-bit still requires
+// explicit =1). Default on Apple G17C (M5 Max native-32 + fGeMM16x16x16) and
+// RADV GFX1201 (RX 9070, Mesa 26.3.1, pin32 wave64 WMMA: 10/10 op-level
+// formats win 3.00x-134.36x with float64 max_abs<=0.000811; paired with
+// qmm_prefill_nax_f16_default_part wins +20.20% pf512 and +41.23% pf2048 on
+// Qwen1.5-MoE-A2.7B-Chat-4bit, 4/4 zero-overlap ABBA, 100% identical greedy
+// digests; receipts/2026-12-13-wFW-radv-gfx1201-coopmat16-moe-f16.md).
+// MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0 overrides for tests and bisection. Pure.
 inline bool gather_qmm_tile_coopmat16_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 // Direct 8x8x8 bf16 cooperative-matrix tiled sorted-expert affine prefill
 // (gather_qmm_tile_affine_coopmat8_bf16.comp): default on for Apple M4 Pro
@@ -2701,13 +2706,17 @@ inline bool matmul_bf16_nax_default_part(const std::string& device_name) {
 }
 // Fused single-pass 16x16x16 float16 cooperative-matrix dense affine QMM
 // prefill (qmm_prefill_coopmat16_nax_f16.comp, q4/q8 g32/64/128): default on
-// only on Apple G17C (M5 Max NAX fGeMM16x16x16).
+// Apple G17C (M5 Max NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070, Mesa
+// 26.3.1, pin32 wave64 WMMA: 12/12 op-level q4/q8 g32/64/128 cells win
+// 1.58x-8.61x with float64 max_abs<=0.000097; receipts/2026-12-13-wFW-radv-
+// gfx1201-coopmat16-moe-f16.md).
 // MLX_OMARCHY_QMM_NAX_F16=1/0 overrides for tests and bisection. Pure.
 inline bool qmm_prefill_nax_f16_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_QMM_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):

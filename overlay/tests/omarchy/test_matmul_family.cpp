@@ -10304,18 +10304,21 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
   }
 }
 
-TEST_CASE("gather_qmm_tile_coopmat16_default_part gates to G17C only") {
+TEST_CASE("gather_qmm_tile_coopmat16_default_part gates to G17C and RADV GFX1201") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M2 Max (G14C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 (G18G A0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
   CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "1", 1);
   CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "0", 1);
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
 }
 
@@ -14471,10 +14474,13 @@ TEST_CASE("MatmulF16Coopmat16Nax matches reference across NN NT TN TT and ragged
 TEST_CASE("QmmPrefillCoopmat16NaxF16 default gate and numerical parity") {
   unsetenv("MLX_OMARCHY_QMM_NAX_F16");
   CHECK(omarchy::qmm_prefill_nax_f16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
   CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("Apple M1 Max (G13C)"));
   CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("Apple M2 Max (G14C)"));
   setenv("MLX_OMARCHY_QMM_NAX_F16", "0", 1);
   CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_QMM_NAX_F16", "1", 1);
   CHECK(omarchy::qmm_prefill_nax_f16_default_part("Apple M1 Max (G13C)"));
   unsetenv("MLX_OMARCHY_QMM_NAX_F16");
@@ -15033,7 +15039,7 @@ TEST_CASE("GatherQmmTileFpCoopmat16F16 handles nvfp4 mxfp4 and mxfp8 sorted MoE 
     for (size_t i = 0; i < w_h.size(); ++i) {
       w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
     }
-    array x = astype(array(x_h.data(), Shape{rows, 1, 1, k}, float32), float16, stream);
+    array x = astype(array(x_h.data(), Shape{rows, 1, k}, float32), float16, stream);
     array w_f = astype(array(w_h.data(), Shape{experts, n, k}, float32), float16, stream);
     std::optional<array> gs_q = std::nullopt;
     std::optional<array> gs_gmm = std::nullopt;
@@ -15164,7 +15170,7 @@ TEST_CASE("GatherQmmTileAffineCoopmat16F16 handles sorted q4 and q8 affine MoE a
     for (size_t i = 0; i < w_h.size(); ++i) {
       w_h[i] = static_cast<float>((static_cast<int>((i * 37 + 13) % 23) - 11)) * 0.07f;
     }
-    array x = astype(array(x_h.data(), Shape{rows, 1, 1, k}, float32), float16, stream);
+    array x = astype(array(x_h.data(), Shape{rows, 1, k}, float32), float16, stream);
     array w_f = astype(array(w_h.data(), Shape{experts, n, k}, float32), float16, stream);
     auto parts = quantize(w_f, group_size, bits, "affine", std::nullopt, stream);
     array rhs(rhs_h.data(), Shape{rows}, uint32);
