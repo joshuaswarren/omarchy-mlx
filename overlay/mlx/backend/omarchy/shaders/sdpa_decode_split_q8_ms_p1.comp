@@ -30,6 +30,14 @@
 #define SPLIT_R 1
 #endif
 
+#ifndef SPLIT_BITS
+#define SPLIT_BITS 8
+#endif
+
+#if SPLIT_BITS != 8 && SPLIT_BITS != 4
+#error "sdpa_decode_split_q8_ms_p1.comp supports SPLIT_BITS=8 or SPLIT_BITS=4 only"
+#endif
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Query {
@@ -143,8 +151,14 @@ void main() {
     uint kq_step = params.shape[2];
     uint ks_step = params.in_strides[2];
     uint k_start = block_k0 + k_local_start;
+#if SPLIT_BITS == 4
+    bool odd_lane = (lane & 1u) != 0u;
+    uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
+        k_start * kq_step + (lane >> 1u);
+#else
     uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
         k_start * kq_step + lane;
+#endif
     uint ks_off = kv_head * params.in_strides[1] + k_start * ks_step + g;
     uint ks_idx = params.aux_offset + ks_off;
     uint kb_idx = params.out_strides[1] + ks_off;
@@ -170,11 +184,20 @@ void main() {
         uint kw = key_q.values[kq_idx];
         float ks = bf16_load(key_scales.values[ks_idx]);
         float kb = bf16_load(key_biases.values[kb_idx]);
+#if SPLIT_BITS == 4
+        uint kw_half = odd_lane ? (kw >> 16u) : kw;
+        vec4 kv = vec4(
+            fma(float(kw_half & 0xFu), ks, kb),
+            fma(float((kw_half >> 4u) & 0xFu), ks, kb),
+            fma(float((kw_half >> 8u) & 0xFu), ks, kb),
+            fma(float((kw_half >> 12u) & 0xFu), ks, kb));
+#else
         vec4 kv = vec4(
             fma(float(kw & 0xFFu), ks, kb),
             fma(float((kw >> 8u) & 0xFFu), ks, kb),
             fma(float((kw >> 16u) & 0xFFu), ks, kb),
             fma(float(kw >> 24u), ks, kb));
+#endif
 
         [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
           float m_bias = bcast_bias;
@@ -246,8 +269,14 @@ void main() {
     uint vq_step = params.out_strides[2];
     uint vs_step = params.reduce_size;
     uint k_start = block_k0 + k_local_start;
+#if SPLIT_BITS == 4
+    bool odd_lane = (lane & 1u) != 0u;
+    uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
+        k_start * vq_step + (lane >> 1u);
+#else
     uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
         k_start * vq_step + lane;
+#endif
     uint vs_off = kv_head * params.rhs_size + k_start * vs_step + g;
     uint vs_idx = params.output_size + vs_off;
     uint vb_idx = params.out_strides[3] + vs_off;
@@ -256,11 +285,20 @@ void main() {
       uint vw = val_q.values[vq_idx];
       float vs = bf16_load(val_scales.values[vs_idx]);
       float vb = bf16_load(val_biases.values[vb_idx]);
+#if SPLIT_BITS == 4
+      uint vw_half = odd_lane ? (vw >> 16u) : vw;
+      vec4 vv = vec4(
+          fma(float(vw_half & 0xFu), vs, vb),
+          fma(float((vw_half >> 4u) & 0xFu), vs, vb),
+          fma(float((vw_half >> 8u) & 0xFu), vs, vb),
+          fma(float((vw_half >> 12u) & 0xFu), vs, vb));
+#else
       vec4 vv = vec4(
           fma(float(vw & 0xFFu), vs, vb),
           fma(float((vw >> 8u) & 0xFFu), vs, vb),
           fma(float((vw >> 16u) & 0xFFu), vs, vb),
           fma(float(vw >> 24u), vs, vb));
+#endif
       [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
         o[r] = fma(vec4(s_p[r * BK + kk]), vv, o[r]);
       }
