@@ -704,6 +704,60 @@ TEST_CASE("gated-in fused chain collapses eager and compiled swiglu") {
   CHECK_EQ(eager, 1);
   CHECK_EQ(fused, 1);
 }
+TEST_CASE("MLX_OMARCHY_FOLD=0 keeps fold-claimed nodes materialized") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  // The crash shape from the Borealis fold=0 SIGSEGV: a 3-D bf16 swiglu
+  // segment whose multiply lhs is a non-trailing-strided view, so
+  // general_broadcast is true and the multiply reads a node the planner
+  // would claim. With the switch on, that node used to end up hollow
+  // (status evaluated, no data) and the unfused read crashed on its
+  // null buffer.
+  array gate = astype(
+      random::normal(Shape{1, 1, 4096}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  array up_col = astype(
+      random::normal(Shape{1, 4096, 1}, float32, std::nullopt, stream),
+      bfloat16,
+      stream);
+  gate.eval();
+  up_col.eval();
+  sync_stream(stream);
+
+  auto run = [&]() {
+    // transpose gives [1, 1, 4096] with stride[-1] != 1: shapes match,
+    // trailing-broadcast fails, the general_broadcast path runs.
+    array m = sigmoid(gate, stream) * transpose(up_col, {0, 2, 1}, stream);
+    auto out = astype(m, float32, stream);
+    out.eval();
+    sync_stream(stream);
+    return out;
+  };
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+  unsetenv("MLX_OMARCHY_FOLD");
+  array baseline = run();
+
+  setenv("MLX_OMARCHY_FUSED_CHAIN", "1", 1);
+  setenv("MLX_OMARCHY_FOLD", "0", 1);
+  array got = run();
+
+  unsetenv("MLX_OMARCHY_FOLD");
+  enable_fusion();
+
+  REQUIRE_EQ(baseline.shape(), got.shape());
+  baseline.eval();
+  got.eval();
+  sync_stream(stream);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("fold0 mismatch at ", i);
+    CHECK_EQ(baseline.data<float>()[i], got.data<float>()[i]);
+  }
+}
 TEST_CASE("eager bf16 swiglu is bit-exact and one dispatch") {
   if (!compute_available()) {
     return;

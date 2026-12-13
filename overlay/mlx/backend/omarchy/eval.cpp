@@ -216,18 +216,14 @@ void eval(array& arr) {
     if (arr.is_tracer()) {
       inputs = arr.inputs();
     }
-    static const bool fold_enabled = [] {
-      const char* e = std::getenv("MLX_OMARCHY_FOLD");
-      return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
-    }();
     bool fused;
     {
       omarchy::timeline::ScopedEvent tl_fuse(
           omarchy::timeline::Kind::Enqueue,
           omarchy::timeline::SubKind::FusionCheck,
           encoder.timeline_id());
-      fused =
-          fold_enabled && omarchy::try_eval_eager_fusion(arr, stream);
+      fused = omarchy::eager_fold_enabled() &&
+          omarchy::try_eval_eager_fusion(arr, stream);
     }
     if (!fused) {
       omarchy::timeline::ScopedEvent tl_eg(
