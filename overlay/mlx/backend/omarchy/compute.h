@@ -3016,6 +3016,14 @@ enum class ComputeKernel : uint16_t {
   SdpaCausalFlashCoopmat16F16Hd64,
   SdpaCausalFlashCoopmat16F16,
   SdpaCausalFlashCoopmat16F16Hd256,
+  SdpaDecodeSplitQ8MsP1R1BF16Hd256,
+  SdpaDecodeSplitQ8MsP1R2BF16Hd256,
+  SdpaDecodeSplitQ8MsP1R4BF16Hd256,
+  SdpaDecodeSplitQ8MsP1R8BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R1BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R2BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R4BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R8BF16Hd256,
   Count,
 };
 
