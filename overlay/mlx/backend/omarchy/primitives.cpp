@@ -32759,6 +32759,12 @@ void ScaledDotProductAttention::eval_gpu(
       return a.strides()[0] >= 0 && a.strides()[1] >= 0 &&
           a.strides()[2] >= 0 && a.strides()[3] == 1;
     };
+    const uint32_t pk_item_off =
+        seg_strides_ok(pk) ? checked_item_offset(pk, pk.size(), tag, out) : 0u;
+    const uint32_t pv_item_off =
+        seg_strides_ok(pv) ? checked_item_offset(pv, pv.size(), tag, out) : 0u;
+    const uint32_t k_item_off = checked_item_offset(k, k.size(), tag, out);
+    const uint32_t v_item_off = checked_item_offset(v, v.size(), tag, out);
     const bool seg_route =
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
         decode_path_override("MLX_OMARCHY_SDPA_DECODE_SPLIT") != 0 &&
@@ -32784,7 +32790,9 @@ void ScaledDotProductAttention::eval_gpu(
         p_len > 0 && k_len > 0 &&
         static_cast<uint64_t>(p_len) + k_len < 1048577 &&
         qkv_nonneg_strides && seg_strides_ok(pk) && seg_strides_ok(pv) &&
-        q.strides()[3] == 1 &&
+        q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
+        pk_item_off % 8u == 0u && pv_item_off % 2u == 0u &&
+        k_item_off % 8u == 0u && v_item_off % 2u == 0u &&
         pk.strides()[1] % 8 == 0 && pk.strides()[2] % 8 == 0 &&
         k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 &&
         pv.strides()[1] % 2 == 0 && pv.strides()[2] % 2 == 0 &&
@@ -32835,8 +32843,8 @@ void ScaledDotProductAttention::eval_gpu(
     // Prefix pass 1.
     seg_params.operation = 0u;
     seg_params.matrix_k = checked_u32(p_len, tag, out);
-    seg_params.rhs_offset = checked_item_offset(pk, pk.size(), tag, out);
-    seg_params.aux_offset = checked_item_offset(pv, pv.size(), tag, out);
+    seg_params.rhs_offset = pk_item_off;
+    seg_params.aux_offset = pv_item_off;
     seg_params.shape[1] = checked_u32(pk.strides()[1], tag, out);
     seg_params.shape[2] = checked_u32(pk.strides()[2], tag, out);
     seg_params.in_strides[0] = checked_u32(pk.strides()[3], tag, out);
@@ -32857,8 +32865,8 @@ void ScaledDotProductAttention::eval_gpu(
     seg_params.operation =
         static_cast<uint32_t>((p_len + kSegBlock - 1) / kSegBlock);
     seg_params.matrix_k = checked_u32(k_len, tag, out);
-    seg_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
-    seg_params.aux_offset = checked_item_offset(v, v.size(), tag, out);
+    seg_params.rhs_offset = k_item_off;
+    seg_params.aux_offset = v_item_off;
     seg_params.shape[1] = checked_u32(k.strides()[1], tag, out);
     seg_params.shape[2] = checked_u32(k.strides()[2], tag, out);
     seg_params.in_strides[0] = checked_u32(k.strides()[3], tag, out);

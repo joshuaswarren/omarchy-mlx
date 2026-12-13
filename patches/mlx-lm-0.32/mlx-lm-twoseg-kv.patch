@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/base.py
 +++ b/mlx_lm/models/base.py
-@@ -177,6 +177,19 @@
+@@ -182,6 +182,19 @@
              bits=cache.bits,
          )
      else:
@@ -22,19 +22,7 @@
              keys,
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -245,7 +245,10 @@
-     def nbytes(self):
-         if self.keys is None:
-             return 0
--        return self.keys.nbytes + self.values.nbytes
-+        n = self.keys.nbytes + self.values.nbytes
-+        if self.prefix_keys is not None:
-+            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
-+        return n
- 
- 
- class QuantizedKVCache(_BaseCache):
-@@ -344,9 +347,27 @@
+@@ -345,9 +345,27 @@
          self.keys = None
          self.values = None
          self.offset = 0
@@ -63,7 +51,7 @@
          if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
              B, n_kv_heads, _, k_head_dim = keys.shape
              v_head_dim = values.shape[3]
-@@ -365,11 +386,24 @@
+@@ -366,11 +384,24 @@
                  self.keys, self.values = new_k, new_v
  
          self.offset += keys.shape[2]
@@ -90,7 +78,7 @@
          if self.offset < self.keys.shape[2]:
              return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
          else:
-@@ -380,11 +414,20 @@
+@@ -381,11 +412,20 @@
  
      @property
      def state(self):
@@ -111,7 +99,7 @@
  
      def is_trimmable(self):
          return True
-@@ -392,6 +435,13 @@
+@@ -393,6 +433,13 @@
      def trim(self, n):
          n = min(self.offset, n)
          self.offset -= n
@@ -125,24 +113,24 @@
          return n
  
      def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
-@@ -416,10 +466,13 @@
+@@ -417,10 +464,12 @@
          quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
          quant_cache.offset = self.offset
          if self.keys is not None:
 -            quant_cache.keys = mx.quantize(self.keys, group_size=group_size, bits=bits)
 -            quant_cache.values = mx.quantize(
 -                self.values, group_size=group_size, bits=bits
-+            k, v = (
-+                self.keys_and_values()
-+                if self.prefix_keys is not None
-+                else (self.keys, self.values)
-             )
+-            )
++            if self.prefix_keys is not None:
++                k, v = self.keys_and_values()
++            else:
++                k, v = self.keys, self.values
 +            quant_cache.keys = mx.quantize(k, group_size=group_size, bits=bits)
 +            quant_cache.values = mx.quantize(v, group_size=group_size, bits=bits)
          return quant_cache
  
      def make_mask(self, *args, **kwargs):
-@@ -436,7 +489,10 @@
+@@ -437,7 +486,10 @@
      def nbytes(self):
          if self.keys is None:
              return 0
@@ -154,65 +142,6 @@
  
  
  class RotatingKVCache(_BaseCache):
-@@ -577,9 +633,7 @@
-         quant_cache._idx = self._idx
-         if self.keys is not None:
-             quant_cache.keys = mx.quantize(self.keys, group_size=group_size, bits=bits)
--            quant_cache.values = mx.quantize(
--                self.values, group_size=group_size, bits=bits
--            )
-+            quant_cache.values = mx.quantize(v, group_size=group_size, bits=bits)
-         return quant_cache
- 
-     def make_mask(
-@@ -619,7 +673,10 @@
-     def nbytes(self):
-         if self.keys is None:
-             return 0
--        return self.keys.nbytes + self.values.nbytes
-+        n = self.keys.nbytes + self.values.nbytes
-+        if self.prefix_keys is not None:
-+            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
-+        return n
- 
- 
- class ArraysCache(_BaseCache):
-@@ -826,7 +883,10 @@
-     def nbytes(self):
-         if self.keys is None:
-             return 0
--        return self.keys.nbytes + self.values.nbytes
-+        n = self.keys.nbytes + self.values.nbytes
-+        if self.prefix_keys is not None:
-+            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
-+        return n
- 
- 
- class CacheList(_BaseCache):
-@@ -1268,7 +1328,10 @@
-     def nbytes(self):
-         if self.keys is None:
-             return 0
--        return self.keys.nbytes + self.values.nbytes
-+        n = self.keys.nbytes + self.values.nbytes
-+        if self.prefix_keys is not None:
-+            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
-+        return n
- 
- 
- class BatchRotatingKVCache(_BaseCache):
-@@ -1629,7 +1692,10 @@
-     def nbytes(self):
-         if self.keys is None:
-             return 0
--        return self.keys.nbytes + self.values.nbytes
-+        n = self.keys.nbytes + self.values.nbytes
-+        if self.prefix_keys is not None:
-+            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
-+        return n
- 
- 
- class TokenBuffer:
 --- a/mlx_lm/models/plamo2.py
 +++ b/mlx_lm/models/plamo2.py
 @@ -9,6 +9,7 @@
@@ -223,16 +152,16 @@
  from .cache import ArraysCache, KVCache
  from .ssm import ssm_update
  
-@@ -277,10 +278,11 @@
-             q = self.rope(q)
-             k = self.rope(k)
- 
--        output = mx.fast.scaled_dot_product_attention(
-+        output = scaled_dot_product_attention(
-             q,
-             k,
-             v,
-+            cache=cache,
-             scale=self.scale,
-             mask=mask,
-         )
+@@ -282,10 +283,11 @@
+         if fused is not None:
+             output = fused(q, k, v, self.scale, mask, None)
+         if output is None:
+-            output = mx.fast.scaled_dot_product_attention(
++            output = scaled_dot_product_attention(
+                 q,
+                 k,
+                 v,
++                cache=cache,
+                 scale=self.scale,
+                 mask=mask,
+             )
