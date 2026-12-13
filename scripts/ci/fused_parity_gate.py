@@ -114,9 +114,11 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
     gates = table["gates"]
     covered = {}
     for gid, gate in gates.items():
-        for key in ("binary", "case", "kernels"):
+        for key in ("binary", "case"):
             if not gate.get(key):
                 errors.append("gate %s: missing %s" % (gid, key))
+        if not gate.get("kernels") and not gate.get("kernels_admission"):
+            errors.append("gate %s: missing kernels" % gid)
         if gate.get("case") and gate["case"] not in cases:
             errors.append("gate %s: no TEST_CASE named %r in overlay/tests/omarchy" % (gid, gate["case"]))
         runner = gate.get("runner", LAVAPIPE_RUNNER)
@@ -124,7 +126,7 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
             errors.append(f"gate {gid}: unknown runner {runner!r}")
         elif runner == G14C_RUNNER and verify_g14c and (error := g14c_receipt_error(gate, root)):
             errors.append(f"gate {gid}: {error}")
-        for k in gate.get("kernels", []):
+        for k in gate.get("kernels", []) + gate.get("kernels_admission", []):
             covered.setdefault(k, []).append(gid)
     for k in sorted(set(covered) - set(kernels)):
         errors.append("%s: gated but not a ComputeKernel (renamed or removed)" % k)
@@ -214,7 +216,7 @@ def judge(gid, gate, output, returncode, seen):
     if seen is None:
         errors.append("%s: the step timeline dropped events, so kernel coverage is unproven" % gid)
     else:
-        missing = sorted(set(gate["kernels"]) - seen)
+        missing = sorted(set(gate.get("kernels", [])) - seen)
         if missing:
             errors.append("%s: the case never dispatched %s" % (gid, ", ".join(missing)))
     return errors

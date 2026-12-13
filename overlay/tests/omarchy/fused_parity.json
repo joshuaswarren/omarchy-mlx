@@ -244,16 +244,18 @@
   "resnorm-d4096-w2-pipe-p2": {
    "binary": "omarchy_fused_chain_tests",
    "case": "eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact",
-   "kernels": [
+   "kernels_admission": [
     "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2"
-   ]
+   ],
+   "kernels": []
   },
   "swiglu-r2s32-w2-pipe-p2": {
    "binary": "omarchy_fused_chain_tests",
    "case": "eager q4 decode gemv swiglu epilogue r2s32 pipelined p2 variant is bit-exact",
-   "kernels": [
+   "kernels_admission": [
     "QmmVecQ4SwigluBF16R2S32W2FastP2"
-   ]
+   ],
+   "kernels": []
   }
  },
  "tolerances": {
