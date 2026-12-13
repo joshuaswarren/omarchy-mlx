@@ -694,6 +694,18 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
 else
   echo "kvarn-kv: 0.32 series only; skipped on $SERIES"
 fi
+# Two-segment shared-prefix + private-tail KV (ddalcu/mlx-serve#1692 port):
+# KVCache.split_prefix arms on state restore so the restored buffer stays
+# read-only and appends go to a private tail; base.py's shared sdpa helper
+# calls mx.fast.scaled_dot_product_attention_two_segment on the
+# mask/sinks-free path. 0.32 series only; 0.31.3 keeps upstream behavior.
+# Applies before sealkv: its KVCache hunks anchor on the pre-SealKV
+# QuantizedKVCache..KVCache boundary.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-twoseg-kv.patch
+else
+  echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
+fi
 # SealKV (arXiv:2612.02036) phase 1: SealedQuantizedKVCache seals KV into
 # 16-token blocks, stores a 4-bit-per-channel block-mean offset beside the
 # affine-quantized residual, and reconstructs dense K/V (residual + offset +
