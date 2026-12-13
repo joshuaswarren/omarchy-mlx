@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/mlx_lm/models/kvarn.py
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,569 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""KVarN-style calibration-free asymmetric KV-cache quantization (prototype).

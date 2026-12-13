@@ -17,12 +17,12 @@
 +        if prefix_keys is not None:
 +            keys = mx.concatenate([prefix_keys, keys], axis=2)
 +            values = mx.concatenate([cache.prefix_values, values], axis=2)
-         return mx.fast.scaled_dot_product_attention(
-             queries,
-             keys,
+         fused = getattr(cache, "sealkv_fused_sdpa", None)
+         if fused is not None:
+             out = fused(queries, keys, values, scale, mask, sinks)
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -589,9 +589,27 @@
+@@ -662,9 +662,27 @@
          self.keys = None
          self.values = None
          self.offset = 0
@@ -51,7 +51,7 @@
          if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
              B, n_kv_heads, _, k_head_dim = keys.shape
              v_head_dim = values.shape[3]
-@@ -610,11 +628,24 @@
+@@ -683,11 +701,24 @@
                  self.keys, self.values = new_k, new_v
  
          self.offset += keys.shape[2]
@@ -78,7 +78,7 @@
          if self.offset < self.keys.shape[2]:
              return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
          else:
-@@ -625,11 +656,20 @@
+@@ -698,11 +729,20 @@
  
      @property
      def state(self):
@@ -99,7 +99,7 @@
  
      def is_trimmable(self):
          return True
-@@ -637,6 +677,13 @@
+@@ -710,6 +750,13 @@
      def trim(self, n):
          n = min(self.offset, n)
          self.offset -= n
@@ -113,7 +113,7 @@
          return n
  
      def to_sealed(
-@@ -674,10 +721,12 @@
+@@ -747,10 +794,12 @@
          quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
          quant_cache.offset = self.offset
          if self.keys is not None:
@@ -130,7 +130,7 @@
          return quant_cache
  
      def make_mask(self, *args, **kwargs):
-@@ -694,7 +743,10 @@
+@@ -767,7 +816,10 @@
      def nbytes(self):
          if self.keys is None:
              return 0
