@@ -50,7 +50,8 @@ bool compute_available() {
 bool split_device_ready() {
   const auto& caps = omarchy::device(0).capabilities();
   constexpr VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-  return caps.subgroup_size == 32u && caps.max_compute_work_group_invocations >= 128u &&
+  return (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      caps.max_compute_work_group_invocations >= 128u &&
       caps.max_compute_work_group_size[0] >= 128u && (caps.subgroup_operations & need) == need;
 }
 
@@ -498,14 +499,17 @@ TEST_CASE("split-K decode SDPA: misaligned K views keep the fused route and the 
   // follows the part rule of this device at 300 keys and at 1000 keys (one
   // shape, 32 query heads and 8 key-value heads), with the bits and dispatch
   // count of the route it names.
-  const std::string part = omarchy::device(0).capabilities().device_name;
+  const auto& caps = omarchy::device(0).capabilities();
+  const std::string part = caps.device_name;
+  const bool pin32_non32_floor = caps.subgroup_size != 32u && caps.subgroup_size_32_admitted_max_wg >= 128u;
   setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
-  for (int n : {300, 1000}) {
+  for (int n : {300, 1000, 1024}) {
     Stored kn = make_bf16(pattern(static_cast<size_t>(kv_heads) * n * 128, 6, 1.0f), Shape{1, kv_heads, n, 128}, stream);
     Stored vn = make_bf16(pattern(static_cast<size_t>(kv_heads) * n * 128, 7, 1.0f), Shape{1, kv_heads, n, 128}, stream);
     Run fused = run_attention(q.x, kn.x, vn.x, scale, "0", stream);
     Run split = run_attention(q.x, kn.x, vn.x, scale, "1", stream);
-    const bool want_split = split_device_ready() && omarchy::sdpa_split_default(part, static_cast<uint32_t>(n));
+    const bool want_split = split_device_ready() && (!pin32_non32_floor || n >= 1024) &&
+        omarchy::sdpa_split_default(part, static_cast<uint32_t>(n));
     unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
     uint64_t before = dispatches();
     array r = fast::scaled_dot_product_attention(q.x, kn.x, vn.x, scale, "", {}, std::nullopt, false, stream);
