@@ -2112,6 +2112,38 @@ inline uint32_t sdpa_decode_f16_two_pass_blocks(uint32_t keys) {
   return keys > 1024u ? 128u : (keys == 1024u ? 64u : 0u);
 }
 
+// Fused KVarN K4V2 decode SDPA (sdpa_decode_kvarn_k4v2.comp) workgroup
+// admission for a SUBGROUPS=sg build: sg*32 lanes, sg*131*4 bytes of
+// shared memory (s_max + s_sum + s_o floats). The shader pins
+// requiredSubgroupSize = 32, so on a device whose native subgroup size
+// is not 32 the pin is legal only while the workgroup fits the driver's
+// admitted bound (VUID-02757). Returns sg when the variant fits, 0
+// otherwise. Pure.
+//
+// llvmpipe is refused outright: it advertises subgroupSize 32 (under
+// LP_NATIVE_VECTOR_WIDTH=1024) but its subgroup reductions cover only
+// the aligned 16-lane half of each subgroup - subgroupAdd(float(lane))
+// reads 120/376 instead of 496 on Mesa 22.3.6 and 25.2.8 - so the
+// per-key dot reductions mix half-scores and the kernel returns
+// silently wrong results. The refusal keys on the runtime device's
+// own report: a simulated profile stands in for another device, so
+// its inherited llvmpipe name must not refuse.
+inline uint32_t kvarn_sdpa_sg_fit_part(
+    const CapabilityReport& caps,
+    uint32_t sg) {
+  const uint32_t threads = sg * 32u;
+  const bool admitted =
+      (caps.simulated ||
+       caps.device_name.find("llvmpipe") == std::string::npos) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= threads);
+  return admitted && caps.max_compute_work_group_invocations >= threads &&
+          caps.max_compute_work_group_size[0] >= threads &&
+          caps.max_compute_shared_memory_size >= sg * 131u * 4u
+      ? sg
+      : 0u;
+}
+
 // The fused f16 decode SDPA kernel (sdpa_decode_native*.comp) uses no cooperative matrix, but its gate has always required one,
 // and the M1/M2 parts keep that gate until their own numbers exist. On G16S (Apple M4 Pro, Borealis, no cooperative matrix) the
 // gate is 32-wide subgroups with basic, arithmetic and shuffle operations, a 1024-lane workgroup and the shared stream; there the

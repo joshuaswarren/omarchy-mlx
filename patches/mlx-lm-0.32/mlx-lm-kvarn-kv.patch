@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/mlx_lm/models/kvarn.py
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,564 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""KVarN-style calibration-free asymmetric KV-cache quantization (prototype).
@@ -276,7 +276,137 @@
 +                    self.sinkhorn_iters,
 +                )
 +            )
++        if self._fused_env():
++            # The packed tiles go to mx.fast.kvarn_sdpa_decode instead of
++            # a per-fetch dequant; ``kvarn_fused_sdpa`` materializes on
++            # demand whenever a step cannot route.
++            return self.keys, self.values
 +        return self._materialize()
++
++    def _fused_env(self):
++        # tile % 8 != 0 cannot produce the kernel's uint32 tile view, so
++        # such a cache keeps the materialized update_and_fetch contract
++        # and never needs the kvarn_fused_sdpa consumer seam.
++        return (
++            os.environ.get("MLX_OMARCHY_KVARN_SDPA", "1") != "0"
++            and self.tile % 8 == 0
++            and hasattr(mx.fast, "kvarn_sdpa_decode")
++        )
++
++    def _packed(self):
++        """Kernel-layout tile buffers, rebuilt when a tile lands."""
++        if getattr(self, "_pack_t", -1) == len(self._k_tiles):
++            return self._pack
++        self._pack_t = len(self._k_tiles)
++        if self._k_tiles:
++            st = _stack_recs(self._k_tiles)
++            sv = _stack_recs(self._v_tiles)
++            t, b, h = st["q"].shape[:3]
++            d = st["s_col"].shape[-1]
++            g = st["s_row"].shape[-1]
++            self._pack = {
++                "k_q": st["q"].reshape(t * b * h, d, -1).view(mx.uint32),
++                "k_scol": st["s_col"].reshape(t * b * h, d),
++                "k_zp": st["zp"].reshape(t * b * h, d),
++                "k_srow": st["s_row"].reshape(t * b * h, g),
++                "v_q": sv["q"].reshape(t * b * h, g, -1).view(mx.uint32),
++                "v_srow": sv["s_row"].reshape(t * b * h, g),
++                "v_zp": sv["zp"].reshape(t * b * h, g),
++                "v_scol": sv["s_col"].reshape(t * b * h, d),
++            }
++        else:
++            d = 128 if self.keys is None else self.keys.shape[-1]
++            self._pack = {
++                "k_q": mx.zeros((0, d, self.tile // 8), mx.uint32),
++                "k_scol": mx.zeros((0, d), mx.float16),
++                "k_zp": mx.zeros((0, d), mx.float16),
++                "k_srow": mx.zeros((0, self.tile), mx.float16),
++                "v_q": mx.zeros(
++                    (0, self.tile, d // 16), mx.uint32
++                ),
++                "v_srow": mx.zeros((0, self.tile), mx.float16),
++                "v_zp": mx.zeros((0, self.tile), mx.float16),
++                "v_scol": mx.zeros((0, d), mx.float16),
++            }
++        return self._pack
++
++    def kvarn_fused_sdpa(self, queries, keys, values, scale, mask, sinks):
++        """Attention over the packed tiles via
++        ``mx.fast.kvarn_sdpa_decode``.
++
++        Returns None only when the route is disabled, in which case
++        ``update_and_fetch`` also materialized the full K/V and the
++        ordinary path sees them. Anything the kernel cannot take falls
++        back to the materialized dense path inside this method, so an
++        env-enabled call always answers."""
++        if not self._fused_env():
++            return None
++        B, H, L, D = queries.shape
++        res = 0 if self.keys is None else self.keys.shape[2]
++        klen = len(self._k_tiles) * self.tile + res
++        route = (
++            mask is None
++            and sinks is None
++            and self.tile % 8 == 0
++            and B == 1
++            and L == 1
++            and D == 128
++            and queries.dtype == mx.bfloat16
++            and klen > 0
++            and (
++                self.keys is not None
++                or self._k_tiles
++            )
++        )
++        if route:
++            hkv = (
++                self.keys.shape[1]
++                if self.keys is not None
++                else self._k_tiles[0]["s_col"].shape[1]
++            )
++            route = hkv > 0 and H % hkv == 0
++        if not route:
++            keys, values = self._materialize()
++            return mx.fast.scaled_dot_product_attention(
++                queries, keys, values, scale=scale, mask=mask, sinks=sinks
++            )
++        pack = self._packed()
++        if self.keys is None:
++            # Rebuilt only when (hkv, D) changes; the residual is empty at
++            # every packed-tile boundary, which is most decode steps.
++            shape = (1, hkv, 0, D)
++            if getattr(self, "_empty_res_shape", None) != shape:
++                self._empty_res = mx.zeros(shape, mx.bfloat16)
++                self._empty_res_shape = shape
++            k_res = v_res = self._empty_res
++        else:
++            # Skip no-op casts: the residual is already bf16 whenever the
++            # model runs bf16, and a redundant astype is still a dispatch.
++            k_res = (
++                self.keys
++                if self.keys.dtype == mx.bfloat16
++                else self.keys.astype(mx.bfloat16)
++            )
++            v_res = (
++                self.values
++                if self.values.dtype == mx.bfloat16
++                else self.values.astype(mx.bfloat16)
++            )
++        return mx.fast.kvarn_sdpa_decode(
++            queries,
++            pack["k_q"],
++            pack["k_scol"],
++            pack["k_zp"],
++            pack["k_srow"],
++            pack["v_q"],
++            pack["v_srow"],
++            pack["v_zp"],
++            pack["v_scol"],
++            k_res,
++            v_res,
++            scale=scale,
++            tile=self.tile,
++        )
 +
 +    def _materialize(self):
 +        k_parts, v_parts = [], []
@@ -327,6 +457,7 @@
 +        k_tiles, v_tiles, self.keys, self.values = v
 +        self._k_tiles = list(k_tiles)
 +        self._v_tiles = list(v_tiles)
++        self._pack_t = -1
 +        r = 0 if self.keys is None else self.keys.shape[2]
 +        self.offset = len(self._k_tiles) * self.tile + r
 +        if self.keys is not None:
@@ -395,6 +526,7 @@
 +            res += self.tile
 +            self._k_tiles.pop()
 +            self._v_tiles.pop()
++        self._pack_t = -1
 +        drop = min(n, res)
 +        if drop == res:
 +            self.keys = self.values = None
@@ -438,6 +570,20 @@
 +            if h is not None:
 +                total += h.nbytes
 +        return total
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -151,6 +151,11 @@
+     mask: Optional[mx.array],
+     sinks: Optional[mx.array] = None,
+ ) -> mx.array:
++    fused = getattr(cache, "kvarn_fused_sdpa", None)
++    if fused is not None:
++        out = fused(queries, keys, values, scale, mask, sinks)
++        if out is not None:
++            return out
+     if hasattr(cache, "bits"):
+         if sinks is not None:
+             raise ValueError("Quantized SDPA does not support attention sinks.")
 --- a/mlx_lm/models/cache.py	2026-12-12 20:45:17.601538491 -0600
 +++ b/mlx_lm/models/cache.py	2026-12-12 20:45:17.618538346 -0600
  
@@ -466,3 +612,31 @@
          quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
          quant_cache.offset = self.offset
          if self.keys is not None:
+--- a/mlx_lm/models/plamo2.py
++++ b/mlx_lm/models/plamo2.py
+@@ -277,13 +277,18 @@
+             q = self.rope(q)
+             k = self.rope(k)
+ 
+-        output = mx.fast.scaled_dot_product_attention(
+-            q,
+-            k,
+-            v,
+-            scale=self.scale,
+-            mask=mask,
+-        )
++        output = None
++        fused = getattr(cache, "kvarn_fused_sdpa", None)
++        if fused is not None:
++            output = fused(q, k, v, self.scale, mask, None)
++        if output is None:
++            output = mx.fast.scaled_dot_product_attention(
++                q,
++                k,
++                v,
++                scale=self.scale,
++                mask=mask,
++            )
+         output = output.transpose(0, 2, 1, 3).reshape(
+             B, T, self.q_num_heads * self.v_dim
+         )

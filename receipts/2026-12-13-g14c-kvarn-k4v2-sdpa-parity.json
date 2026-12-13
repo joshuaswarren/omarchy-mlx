@@ -1,0 +1,76 @@
+{
+  "date": "2026-12-13",
+  "device": "Apple M2 Max (G14C B1)",
+  "kernel": "7.3.0-6-1-egpu-ARCH",
+  "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+  "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
+  "production_source_commit": "262372dfb (rebased onto origin/main f398c44c4); kernel sources byte-identical to the run, digests refreshed",
+  "test_binary": "omarchy_sdpa_decode_fused_tests",
+  "test_binary_sha256": "c68640190fc98a20995dbc0a31025d89b3fddd94e82f7f39f384670f7dbc6603",
+  "build_flags": "cmake Release -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON -DMLX_BUILD_TESTS=ON (aarch64)",
+  "env": "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
+  "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
+  "shapes": [
+    {
+      "case": "mixed packed+residual",
+      "tiles": 3,
+      "residual": 24,
+      "tile": 64,
+      "heads": 4,
+      "hd": 128,
+      "kvh": 2
+    },
+    {
+      "case": "packed only",
+      "tiles": 3,
+      "residual": 0,
+      "tile": 64
+    },
+    {
+      "case": "residual only",
+      "tiles": 0,
+      "residual": 40,
+      "tile": 64
+    },
+    {
+      "case": "tile=8 boundary",
+      "tiles": 2,
+      "residual": 8,
+      "tile": 8
+    },
+    {
+      "case": "single residual",
+      "tiles": 0,
+      "residual": 1,
+      "tile": 64
+    },
+    {
+      "case": "single packed tile",
+      "tiles": 1,
+      "residual": 0,
+      "tile": 8
+    }
+  ],
+  "exit_status": 0,
+  "test_cases_passed": 1,
+  "assertions_passed": 9252,
+  "dispatched_kernels": [
+    "SdpaDecodeKvarnK4V2Sg8BF16Hd128",
+    "SdpaDecodeKvarnK4V2Sg16BF16Hd128",
+    "SdpaDecodeKvarnK4V2Sg32BF16Hd128"
+  ],
+  "dispatch_counts": {
+    "SdpaDecodeKvarnK4V2Sg8BF16Hd128": 30,
+    "SdpaDecodeKvarnK4V2Sg16BF16Hd128": 18,
+    "SdpaDecodeKvarnK4V2Sg32BF16Hd128": 18
+  },
+  "timeline_sha256": "15a56b1ce04235bcd03123a98c1eaa19befeeaefc051942c6bbda421ca3e0a81",
+  "timeline_events_dropped": 0,
+  "timeline_busy_events_dropped": 0,
+  "source_sha256": {
+    "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
+    "overlay/mlx/backend/omarchy/device.h": "7f77ae56e48cff56d43ebb964a676a332aa54b32886cf893f294ce5791849b59",
+    "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "ffa4e5bc16a6bfbe71f37689a130ca2a71b7a9b50555065eaa7dcd62f2ac0063"
+  },
+  "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists."
+}

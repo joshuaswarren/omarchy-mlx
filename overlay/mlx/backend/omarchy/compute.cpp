@@ -645,6 +645,9 @@
 #include "sdpa_decode_online_mask_sinks_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_q8_mask_sinks_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128.h"
+#include "sdpa_decode_kvarn_k4v2_sg32_bf16_hd128.h"
+#include "sdpa_decode_kvarn_k4v2_sg8_bf16_hd128.h"
+#include "sdpa_decode_kvarn_k4v2_sg16_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c.h"
 #include "sdpa_decode_online_rope_sg32_bf16_hd128_g13c_b4.h"
@@ -2174,6 +2177,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineOutgateSg16BF16Hd256:
     case ComputeKernel::InklingMessageGatePostNormSg32BF16:
     case ComputeKernel::QmmVecQ4Top1S16BF16:
+    // Fused KVarN SDPA 16-subgroup build (SUBGROUPS=16, 512 lanes).
+    case ComputeKernel::SdpaDecodeKvarnK4V2Sg16BF16Hd128:
       return 512u;
 
     // 1024-lane workgroups (SLOTS_PER_GROUP=32).
@@ -2198,6 +2203,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineQ8MaskSinksSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128:
+    case ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
@@ -2235,6 +2241,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::HcMixUpCombineBF16:
     case ComputeKernel::HcMixDownGateQ4BF16:
     case ComputeKernel::HcMixUpCombineQ4BF16:
+    // Fused KVarN SDPA 8-subgroup build (SUBGROUPS=8, 256 lanes).
+    case ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128:
       return 256u;
 
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
@@ -3149,6 +3157,15 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128:
       return {sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128,
               sdpa_decode_online_q4_mask_sinks_sg32_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128:
+      return {sdpa_decode_kvarn_k4v2_sg32_bf16_hd128,
+              sdpa_decode_kvarn_k4v2_sg32_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128:
+      return {sdpa_decode_kvarn_k4v2_sg8_bf16_hd128,
+              sdpa_decode_kvarn_k4v2_sg8_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeKvarnK4V2Sg16BF16Hd128:
+      return {sdpa_decode_kvarn_k4v2_sg16_bf16_hd128,
+              sdpa_decode_kvarn_k4v2_sg16_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
       return {sdpa_decode_online_rope_sg32_bf16_hd128,
               sdpa_decode_online_rope_sg32_bf16_hd128_size};

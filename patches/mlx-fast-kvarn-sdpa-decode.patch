@@ -1,0 +1,270 @@
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -237,6 +237,7 @@
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
++NO_GPU_MULTI(KvarnSdpaDecode)
+ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
+ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
+ NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -860,4 +860,25 @@
+     const std::optional<array>& key = std::nullopt,
+     StreamOrDevice s = {});
+
++// Single-dispatch KVarN K4V2 decode SDPA over packed dual-axis-normalized
++// tiles (arXiv:2606.03458): 4-bit keys in the per-channel [D, tile]
++// orientation, 2-bit values in the per-token [tile, D] orientation,
++// plus an unrotated bf16 residual tail. Decode only (batch 1, q_len 1,
++// head_dim 128, bf16); every other shape runs the composed fallback.
++MLX_API array kvarn_sdpa_decode(
++    const array& q,
++    const array& k_q,
++    const array& k_scol,
++    const array& k_zp,
++    const array& k_srow,
++    const array& v_q,
++    const array& v_srow,
++    const array& v_zp,
++    const array& v_scol,
++    const array& k_res,
++    const array& v_res,
++    float scale,
++    int tile,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2245,5 +2245,44 @@
+   DEFINE_NAME(CategoricalGumbelArgmax);
+   bool is_equivalent(const Primitive& other) const override;
+ };
+
++// Single-dispatch online-softmax decode SDPA over KVarN K4V2 packed
++// tiles. 1024-thread workgroup per query head; rotates q once and
++// un-rotates the P*V accumulator once per subgroup.
++class KvarnSdpaDecode : public Custom {
++ public:
++  explicit KvarnSdpaDecode(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float scale,
++      int tile,
++      int kv_heads)
++      : Custom(stream, std::move(fallback)),
++        scale_(scale),
++        tile_(tile),
++        kv_heads_(kv_heads) {}
++
++  static bool use_fallback(Stream s);
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++
++  DEFINE_NAME(KvarnSdpaDecode);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, scale_, tile_, kv_heads_);
++  }
++
++ private:
++  float scale_;
++  int tile_;
++  int kv_heads_;
++};
++
+ } // namespace mlx::core::fast
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1500,4 +1500,21 @@
+         nb::kw_only(),
+         "key"_a = nb::none(),
+         "stream"_a = nb::none());
++  m.def("kvarn_sdpa_decode",
++        &mlx::core::fast::kvarn_sdpa_decode,
++        "q"_a,
++        "k_q"_a,
++        "k_scol"_a,
++        "k_zp"_a,
++        "k_srow"_a,
++        "v_q"_a,
++        "v_srow"_a,
++        "v_zp"_a,
++        "v_scol"_a,
++        "k_res"_a,
++        "v_res"_a,
++        nb::kw_only(),
++        "scale"_a,
++        "tile"_a = 128,
++        "stream"_a = nb::none());
+ }
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -5032,3 +5032,158 @@
+ }
+
++bool KvarnSdpaDecode::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const KvarnSdpaDecode&>(other);
++  return p.scale_ == scale_ && p.tile_ == tile_ &&
++      p.kv_heads_ == kv_heads_;
++}
++
++array kvarn_sdpa_decode(
++    const array& q,
++    const array& k_q,
++    const array& k_scol,
++    const array& k_zp,
++    const array& k_srow,
++    const array& v_q,
++    const array& v_srow,
++    const array& v_zp,
++    const array& v_scol,
++    const array& k_res,
++    const array& v_res,
++    float scale,
++    int tile,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (q.ndim() != 4) {
++    throw std::invalid_argument("[kvarn_sdpa_decode] q must be 4D.");
++  }
++  const int batch = q.shape(0);
++  const int heads = q.shape(1);
++  const int q_len = q.shape(2);
++  const int head_dim = q.shape(3);
++  const int kv_heads = k_res.ndim() == 4 ? k_res.shape(1) : 0;
++  const int res_len = k_res.ndim() == 4 ? k_res.shape(2) : 0;
++  const int64_t tile_rows = kv_heads > 0 ? k_q.shape(0) / kv_heads : 0;
++
++  // Normalized Sylvester Hadamard (involutive) built from the index
++  // parity of i & j: h[i,j] = (1 - 2*parity(i&j)) / sqrt(n).
++  auto hadamard = [s](int n) {
++    auto i = arange(n, int32, s);
++    auto j = arange(n, int32, s);
++    array m = bitwise_and(expand_dims(i, 1, s), expand_dims(j, 0, s), s);
++    for (int sh : {16, 8, 4, 2, 1}) {
++      m = bitwise_xor(m, right_shift(m, array(sh, int32), s), s);
++    }
++    auto par = astype(bitwise_and(m, array(1, int32), s), float32, s);
++    auto h = subtract(array(1.0f), multiply(par, array(2.0f), s), s);
++    return multiply(
++        h, array(1.0f / std::sqrt(static_cast<float>(n))), s);
++  };
++
++  // Reference path: un-pack the tiles and fold the dual-axis scales in
++  // the rotated frame, rotate q and the unrotated residual once, run the
++  // dense SDPA in the rotated frame, and un-rotate the output once.
++  auto fallback = [scale, tile, hadamard, s](std::vector<array> in) {
++    const int64_t D = in[0].shape(3);
++    const int64_t G = tile;
++    const int64_t TH = in[1].shape(0);
++    const int64_t Hkv = in[9].shape(1);
++    const int64_t T = Hkv > 0 ? TH / Hkv : 0;
++    auto h = hadamard(static_cast<int>(D));
++    auto unpack = [s](const array& packed, int bits, int last) {
++      const int per = 32 / bits;
++      const int mask = (1 << bits) - 1;
++      std::vector<array> outs;
++      outs.reserve(per);
++      for (int j = 0; j < per; ++j) {
++        outs.push_back(bitwise_and(
++            right_shift(packed, array(j * bits, int32), s),
++            array(mask, int32),
++            s));
++      }
++      return reshape(
++          astype(stack(outs, -1, s), float32, s),
++          Shape{packed.shape(0), packed.shape(1), last},
++          s);
++    };
++    array k = astype(in[9], float32, s);
++    array v = astype(in[10], float32, s);
++    if (T > 0) {
++      // K record: code [TH, D, G], kt[d,t] = (code*s_col + zp) * s_row.
++      auto kc = unpack(in[1], 4, static_cast<int>(G));
++      auto krot = multiply(
++          swapaxes(
++              add(
++                  multiply(kc, expand_dims(astype(in[2], float32, s), -1, s), s),
++                  expand_dims(astype(in[3], float32, s), -1, s),
++                  s),
++              -1,
++              -2,
++              s),
++          expand_dims(astype(in[4], float32, s), -1, s),
++          s);
++      // V record: code [TH, G, D], vr[t,d] = (code*s_row + zp) * s_col.
++      auto vc = unpack(in[5], 2, static_cast<int>(D));
++      auto vrot = multiply(
++          add(
++              multiply(vc, expand_dims(astype(in[6], float32, s), -1, s), s),
++              expand_dims(astype(in[7], float32, s), -1, s),
++              s),
++          expand_dims(astype(in[8], float32, s), -2, s),
++          s);
++      auto flat = [T, Hkv, G, D, s](const array& x) {
++        return reshape(
++            transpose(
++                reshape(x, Shape{T, Hkv, G, D}, s), {1, 0, 2, 3}, s),
++            Shape{1, Hkv, T * G, D},
++            s);
++      };
++      k = concatenate({flat(krot), matmul(k, h, s)}, -2, s);
++      v = concatenate({flat(vrot), matmul(v, h, s)}, -2, s);
++    } else {
++      k = matmul(k, h, s);
++      v = matmul(v, h, s);
++    }
++    auto qr = matmul(astype(in[0], float32, s), h, s);
++    auto out = scaled_dot_product_attention(
++        qr, k, v, scale, "", std::nullopt, std::nullopt, false, s);
++    return std::vector<array>{astype(matmul(out, h, s), bfloat16, s)};
++  };
++
++  std::vector<array> inputs{
++      q, k_q, k_scol, k_zp, k_srow, v_q, v_srow, v_zp, v_scol, k_res, v_res};
++
++  const bool routed = batch == 1 && q_len == 1 && head_dim == 128 &&
++      q.dtype() == bfloat16 && heads > 0 && kv_heads > 0 &&
++      heads % kv_heads == 0 && tile > 0 && (tile % 8) == 0 &&
++      k_q.dtype() == uint32 && k_q.ndim() == 3 &&
++      k_q.shape(0) == tile_rows * kv_heads && k_q.shape(1) == head_dim &&
++      k_q.shape(2) == tile / 8 &&
++      k_scol.dtype() == float16 && k_scol.ndim() == 2 &&
++      k_scol.shape(0) == k_q.shape(0) && k_scol.shape(1) == head_dim &&
++      k_zp.dtype() == float16 && k_zp.shape() == k_scol.shape() &&
++      k_srow.dtype() == float16 && k_srow.ndim() == 2 &&
++      k_srow.shape(0) == k_q.shape(0) && k_srow.shape(1) == tile &&
++      v_q.dtype() == uint32 && v_q.ndim() == 3 &&
++      v_q.shape(0) == k_q.shape(0) && v_q.shape(1) == tile &&
++      v_q.shape(2) == head_dim / 16 &&
++      v_srow.dtype() == float16 && v_srow.shape() == k_srow.shape() &&
++      v_zp.dtype() == float16 && v_zp.shape() == k_srow.shape() &&
++      v_scol.dtype() == float16 && v_scol.shape() == k_scol.shape() &&
++      k_res.dtype() == bfloat16 && k_res.ndim() == 4 &&
++      k_res.shape(0) == 1 && k_res.shape(3) == head_dim &&
++      v_res.dtype() == bfloat16 && v_res.shape() == k_res.shape() &&
++      tile_rows * tile + res_len > 0 &&
++      !KvarnSdpaDecode::use_fallback(s);
++  if (!routed) {
++    return fallback(inputs)[0];
++  }
++  auto outputs = array::make_arrays(
++      {q.shape()},
++      {q.dtype()},
++      std::make_shared<KvarnSdpaDecode>(
++          s, fallback, scale, tile, kv_heads),
++      std::move(inputs));
++  return std::move(outputs[0]);
++}
++
+ } // namespace mlx::core::fast

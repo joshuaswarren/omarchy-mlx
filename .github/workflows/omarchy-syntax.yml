@@ -156,14 +156,14 @@ jobs:
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
             omarchy_sdpa_causal_ragged_tests \
             omarchy_conv_gemm_decomp_tests
-      - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
+      - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
         # The static check validates G14C-only records. This step runs every
         # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
-          python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 90
+          python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
       - name: Run the capability-simulation unit tests (software Vulkan, every simulated profile)
         # test_capability_simulation.cpp pins which part takes which device.h
         # route (greedy word, qmm_*, sdpa_*, gdn_*) and asserts the gate-chosen

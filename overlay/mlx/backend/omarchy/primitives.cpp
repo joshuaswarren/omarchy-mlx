@@ -40451,6 +40451,139 @@ void QuantizedSdpaDecode::eval_gpu(
 
 namespace {
 
+// Workgroup pick for the fused KVarN SDPA: SUBGROUPS=8 (a 256-thread
+// workgroup) is the default — smaller workgroups keep more per-head
+// workgroups resident on occupancy-limited devices (about 2x on Apple
+// GPUs) and cut shader shared memory from 16 KB to 4 KB. Both variants
+// compute identical output; MLX_OMARCHY_KVARN_SDPA_SG=32 is the escape
+// hatch. Returns 0 when no variant fits.
+uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
+  const auto& caps = dev.capabilities();
+  auto fits = [&caps](uint32_t sg) {
+    return omarchy::kvarn_sdpa_sg_fit_part(caps, sg) != 0u;
+  };
+  const char* env = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
+  const uint32_t want =
+      env != nullptr && std::strcmp(env, "32") == 0
+          ? 32u
+          : (env != nullptr && std::strcmp(env, "16") == 0 ? 16u : 8u);
+  for (uint32_t sg : {want, 8u, 16u, 32u}) {
+    if (fits(sg)) {
+      return sg;
+    }
+  }
+  return 0u;
+}
+
+} // namespace
+
+bool KvarnSdpaDecode::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_KVARN_SDPA");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  constexpr VkSubgroupFeatureFlags kFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool ready =
+      dev.compute().binding_limit() >= 12u &&
+      caps.storage_buffer_16bit_access &&
+      kvarn_sdpa_sg(dev) != 0u &&
+      (caps.subgroup_operations & kFeatures) == kFeatures;
+  return !ready;
+}
+
+void KvarnSdpaDecode::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& q_in = inputs.at(0);
+  const array& kq_in = inputs.at(1);
+  const array& ksc_in = inputs.at(2);
+  const array& kzp_in = inputs.at(3);
+  const array& ksr_in = inputs.at(4);
+  const array& vq_in = inputs.at(5);
+  const array& vsr_in = inputs.at(6);
+  const array& vzp_in = inputs.at(7);
+  const array& vsc_in = inputs.at(8);
+  const array& rk_in = inputs.at(9);
+  const array& rv_in = inputs.at(10);
+  array& out = outputs.at(0);
+
+  // The kernel addresses every operand as flat row-major; materialize
+  // dense only when a caller passes a strided view.
+  auto dense_ok = [](const array& a) {
+    return a.flags().row_contiguous && a.offset() >= 0;
+  };
+  std::optional<array> q_t, kq_t, ksc_t, kzp_t, ksr_t, vq_t, vsr_t, vzp_t,
+      vsc_t, rk_t, rv_t;
+  const array& q = ensure_dense(q_in, dense_ok(q_in), q_t, encoder, s);
+  const array& kq = ensure_dense(kq_in, dense_ok(kq_in), kq_t, encoder, s);
+  const array& ksc = ensure_dense(ksc_in, dense_ok(ksc_in), ksc_t, encoder, s);
+  const array& kzp = ensure_dense(kzp_in, dense_ok(kzp_in), kzp_t, encoder, s);
+  const array& ksr = ensure_dense(ksr_in, dense_ok(ksr_in), ksr_t, encoder, s);
+  const array& vq = ensure_dense(vq_in, dense_ok(vq_in), vq_t, encoder, s);
+  const array& vsr = ensure_dense(vsr_in, dense_ok(vsr_in), vsr_t, encoder, s);
+  const array& vzp = ensure_dense(vzp_in, dense_ok(vzp_in), vzp_t, encoder, s);
+  const array& vsc = ensure_dense(vsc_in, dense_ok(vsc_in), vsc_t, encoder, s);
+  const array& rk = ensure_dense(rk_in, dense_ok(rk_in), rk_t, encoder, s);
+  const array& rv = ensure_dense(rv_in, dense_ok(rv_in), rv_t, encoder, s);
+
+  out.set_data(allocate_omarchy(out.nbytes()));
+
+  omarchy::ComputeParams p;
+  p.count = checked_u32(tile_, tag, out);
+  p.operation = checked_u32(rk.shape(2), tag, out);
+  p.matrix_m = checked_u32(q.shape(1), tag, out);
+  p.matrix_n = checked_u32(kv_heads_, tag, out);
+  p.matrix_k = checked_u32(kq.shape(0) / std::max(1, kv_heads_), tag, out);
+  p.alpha = scale_;
+
+  p.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+  p.rhs_offset = checked_item_offset(kq, kq.size(), tag, out);
+  p.aux_offset = checked_item_offset(ksc, ksc.size(), tag, out);
+  p.aux_size = checked_item_offset(kzp, kzp.size(), tag, out);
+  p.shape[0] = checked_item_offset(ksr, ksr.size(), tag, out);
+  p.shape[1] = checked_item_offset(vq, vq.size(), tag, out);
+  p.shape[2] = checked_item_offset(vsr, vsr.size(), tag, out);
+  p.shape[3] = checked_item_offset(vzp, vzp.size(), tag, out);
+  p.in_strides[0] = checked_item_offset(vsc, vsc.size(), tag, out);
+  p.in_strides[1] = checked_item_offset(rk, rk.size(), tag, out);
+  p.in_strides[2] = checked_item_offset(rv, rv.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+
+  std::array<omarchy::ComputeBinding, 12> bindings{
+      binding(q),
+      binding(kq),
+      binding(ksc),
+      binding(kzp),
+      binding(ksr),
+      binding(vq),
+      binding(vsr),
+      binding(vzp),
+      binding(vsc),
+      binding(rk),
+      binding(rv),
+      binding(out)};
+  auto& dev = omarchy::device(s.device.index);
+  const uint32_t sg = kvarn_sdpa_sg(dev);
+  const auto kernel = sg == 32u
+      ? omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128
+      : (sg == 16u
+             ? omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg16BF16Hd128
+             : omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128);
+  encoder.dispatch_compute(kernel, bindings, p, p.matrix_m);
+}
+
+namespace {
+
 bool ergo_fusion_caps_ok(Stream s, uint32_t min_bindings) {
   if (s.device == Device::cpu) {
     return false;

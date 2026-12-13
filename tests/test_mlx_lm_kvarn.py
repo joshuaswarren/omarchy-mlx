@@ -106,6 +106,9 @@ class KvarnPatchStaticTests(unittest.TestCase):
             "MLX_OMARCHY_KVARN",
             "def _variance_normalize(",
             "def _hadamard(",
+            "+++ b/mlx_lm/models/base.py",
+            "kvarn_fused_sdpa",
+            'getattr(cache, "kvarn_fused_sdpa"',
         ):
             self.assertIn(token, txt)
 
@@ -118,8 +121,20 @@ class KvarnPatchStaticTests(unittest.TestCase):
         txt = PATCH.read_text(encoding="utf-8")
         self.assertIn("+        import os", txt)
         self.assertLess(
-            txt.index("+        import os"), txt.index("MLX_OMARCHY_KVARN")
+            txt.index("+        import os"),
+            txt.index('+        if os.environ.get("MLX_OMARCHY_KVARN"'),
         )
+
+    def test_make_mask_uses_cache_level_mask_helper(self):
+        # base.create_attention_mask(h, cache) calls cache.make_mask(N,
+        # window_size=..., return_array=...). make_mask must resolve the
+        # N/offset-style helper in cache.py (the same module-level
+        # function KVCache.make_mask uses), not the h-signature helper
+        # in base.py.
+        txt = PATCH.read_text(encoding="utf-8")
+        self.assertIn("+        from .cache import create_attention_mask", txt)
+        self.assertIn("offset=self.offset", txt)
+        self.assertNotIn("from .base import create_attention_mask", txt)
 
 
 @unittest.skipUnless(_has_mlx(), "mlx is not installed")
@@ -274,6 +289,123 @@ class KvarnRuntimeTests(unittest.TestCase):
             for a in r.values()
         ) + c.keys.nbytes + c.values.nbytes
         self.assertEqual(c.nbytes, tile_bytes + h_bytes)
+
+    def test_fused_pack_layout(self):
+        # The kernel consumes per-head tile buffers flattened
+        # tile-major/head-minor; _packed must hold the same bytes as the
+        # stacked tile records.
+        mx = self.mx
+        K, V = self._data(T=200, H=2)
+        c = self.kv.KVarNQuantizedKVCache(tile=64)
+        c.update_and_fetch(K, V)
+        p = c._packed()
+        self.assertEqual(len(c._k_tiles), 3)
+        st = self.kv._stack_recs(c._k_tiles)
+        sv = self.kv._stack_recs(c._v_tiles)
+        for name, rec in (
+            ("k_q", st["q"]),
+            ("v_q", sv["q"]),
+        ):
+            self.assertTrue(
+                mx.array_equal(
+                    p[name].view(mx.uint8).reshape(-1), rec.reshape(-1)
+                ),
+                name,
+            )
+        self.assertEqual(p["k_q"].shape, (6, 128, 8))
+        self.assertEqual(p["v_q"].shape, (6, 64, 8))
+        self.assertEqual(p["k_srow"].shape, (6, 64))
+        self.assertEqual(p["v_scol"].shape, (6, 128))
+
+    def test_fused_sdpa_route_and_fallback(self):
+        # With the env on and a kvarn_sdpa_decode binding present,
+        # update_and_fetch keeps the packed tiles (residual-only return)
+        # and kvarn_fused_sdpa dispatches the packed buffers. A step the
+        # kernel cannot take falls back to materialized dense attention;
+        # env off routes None and full materialization resumes.
+        import os
+
+        mx = self.mx
+        calls = []
+
+        def stub(q, k_q, k_scol, k_zp, k_srow, v_q, v_srow, v_zp, v_scol,
+                 rk, rv, scale, tile, s=None):
+            calls.append((k_q.shape, v_q.shape, rk.shape, tile))
+            return q
+
+        had = hasattr(mx.fast, "kvarn_sdpa_decode")
+        saved = getattr(mx.fast, "kvarn_sdpa_decode", None)
+        mx.fast.kvarn_sdpa_decode = stub
+        os.environ["MLX_OMARCHY_KVARN_SDPA"] = "1"
+        try:
+            K, V = self._data(T=200, H=2)
+            c = self.kv.KVarNQuantizedKVCache(tile=64)
+            kk, vv = c.update_and_fetch(K, V)
+            self.assertEqual(kk.shape[2], 200 % 64)
+            q = mx.random.normal((1, 4, 1, 128)).astype(mx.bfloat16)
+            out = c.kvarn_fused_sdpa(q, kk, vv, 0.088, None, None)
+            self.assertEqual(len(calls), 1)
+            k_q_shape, v_q_shape, rk_shape, tile = calls[0]
+            self.assertEqual(k_q_shape, (6, 128, 8))
+            self.assertEqual(v_q_shape, (6, 64, 8))
+            self.assertEqual(rk_shape, (1, 2, 200 % 64, 128))
+            self.assertEqual(tile, 64)
+            # A multi-token step cannot route -> dense materialize path.
+            q2 = mx.random.normal((1, 4, 3, 128)).astype(mx.bfloat16)
+            out2 = c.kvarn_fused_sdpa(q2, kk, vv, 0.088, None, None)
+            self.assertEqual(out2.shape, (1, 4, 3, 128))
+            self.assertEqual(len(calls), 1)
+            os.environ["MLX_OMARCHY_KVARN_SDPA"] = "0"
+            self.assertIsNone(
+                c.kvarn_fused_sdpa(q, kk, vv, 0.088, None, None)
+            )
+            kk2, _ = c.update_and_fetch(K[:, :, :1], V[:, :, :1])
+            self.assertEqual(kk2.shape[2], 201)
+        finally:
+            os.environ.pop("MLX_OMARCHY_KVARN_SDPA", None)
+            if had:
+                mx.fast.kvarn_sdpa_decode = saved
+            else:
+                del mx.fast.kvarn_sdpa_decode
+
+    def test_fused_sdpa_non8_tile_stays_dense(self):
+        # The constructor admits any tile that is a multiple of
+        # 8 // k_bits (e.g. 4 or 12 at k_bits=4), but _packed() needs
+        # tile % 8 == 0 for the uint32 view. A non-8 tile must keep the
+        # materialized update_and_fetch contract and route None so no
+        # consumer ever sees the packed buffers.
+        import os
+
+        mx = self.mx
+        calls = []
+
+        def stub(*args, **kwargs):
+            calls.append(args)
+            return args[0]
+
+        had = hasattr(mx.fast, "kvarn_sdpa_decode")
+        saved = getattr(mx.fast, "kvarn_sdpa_decode", None)
+        mx.fast.kvarn_sdpa_decode = stub
+        os.environ["MLX_OMARCHY_KVARN_SDPA"] = "1"
+        try:
+            K, V = self._data(T=40, H=2)
+            c = self.kv.KVarNQuantizedKVCache(tile=4)
+            kk, vv = c.update_and_fetch(K, V)
+            self.assertEqual(kk.shape, K.shape)
+            q = mx.random.normal((1, 4, 1, 128)).astype(mx.bfloat16)
+            self.assertIsNone(
+                c.kvarn_fused_sdpa(q, kk, vv, 0.088, None, None)
+            )
+            self.assertEqual(len(calls), 0)
+            # The seam fallback then sees a normal dense cache.
+            ref = mx.fast.scaled_dot_product_attention(q, K, V, scale=0.088)
+            self.assertEqual(ref.shape, (1, 4, 1, 128))
+        finally:
+            os.environ.pop("MLX_OMARCHY_KVARN_SDPA", None)
+            if had:
+                mx.fast.kvarn_sdpa_decode = saved
+            else:
+                del mx.fast.kvarn_sdpa_decode
 
 
 def _patched_cache_module():

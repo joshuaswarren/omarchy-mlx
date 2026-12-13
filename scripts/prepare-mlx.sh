@@ -454,6 +454,14 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-conv-sdpa.patch"
 
+# KVarN K4V2 decode SDPA (fast::KvarnSdpaDecode,
+# shaders/sdpa_decode_kvarn_k4v2.comp): online-softmax attention over
+# packed dual-axis-normalized tiles with in-kernel FWHT q-rotate and
+# output un-rotate. Last in the series: written against the fully
+# patched fast.h / fast.cpp / no_gpu primitives.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-kvarn-sdpa-decode.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
