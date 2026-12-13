@@ -147,15 +147,21 @@ def np_sdpa_q4_ref(
 def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
     try:
         import mlx.core as mx
-        from mlx_provenance import verify_loaded_mlx
+        import mlx_provenance
     except Exception as exc:
         if require_runtime:
             raise
         print(f"SKIP: runtime unavailable ({exc})", flush=True)
         return 0
 
-    prov = verify_loaded_mlx(expected_rev=expected_rev)
-    print(f"PROVENANCE: {prov}", flush=True)
+    prov = mlx_provenance.installed_provenance()
+    print(mlx_provenance.provenance_line(prov), flush=True)
+    if require_runtime and prov.get("verified") != "match":
+        raise RuntimeError(f"PROVENANCE_MISMATCH: {prov}")
+    if expected_rev and expected_rev not in str(getattr(mx, "__version__", "")):
+        raise RuntimeError(
+            f"EXPECTED_REV_MISMATCH: want {expected_rev!r} in mx.__version__={mx.__version__!r}"
+        )
     if not mx.metal.is_available() and str(mx.default_device()) == "Device(cpu, 0)":
         if require_runtime:
             raise RuntimeError("GPU device unavailable under --require-runtime")
