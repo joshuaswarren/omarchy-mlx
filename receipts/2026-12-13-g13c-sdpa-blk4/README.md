@@ -46,3 +46,13 @@ Medians 10.97 vs 10.89 = **+0.7%** for B4. toksha
 this round). `MLX_OMARCHY_SDPA_G13C_BLK=8` still forces B8.
 Test: `test_fused_chain.cpp` expects B4 on non-G13D parts and keeps
 the 2-ULP allowance only for G13D.
+
+## Exact-head env-unset verification (wheel +diag.8c82324)
+
+- Profiled run (`MLX_OMARCHY_GPU_PROFILE`):
+  `SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4` dispatched x792 by default;
+  zero B8 dispatches; wheel `0.32.4.dev202612130856+diag.8c823248c`.
+- Unprofiled 64-token runs on the exact-head wheel (hotter window,
+  both sides ~0.4 ms slower): default B4 11.31/11.31 vs forced
+  `BLK=8` 11.39/11.39 ms/tok — B4 wins both pairs, same +0.7%;
+  toksha `c1d13eaf6e49070c` identical.
