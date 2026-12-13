@@ -442,4 +442,17 @@ TEST_CASE("exl3 decode rejects malformed inputs") {
       trellis, suh, svh, 128, 128, 0, 15, float32, cs)); // rate < 16
   CHECK_THROWS(fast::exl3_decode(
       trellis, suh, svh, 128, 128, 2, 7, float32, cs)); // window < 8
+  if (!qualifying_gpu()) {
+    return;
+  }
+  Stream gs = new_stream(Device::gpu);
+  std::vector<float> xv100(100);
+  std::vector<float> xv128(128);
+  array x100(xv100.data(), Shape{1, 100}, float32);
+  array x128(xv128.data(), Shape{1, 128}, float32);
+  // Non-128 feature dims are refused by name rather than truncated.
+  CHECK_THROWS(fast::exl3_gemv_mr(
+      x100, trellis, suh, svh, 100, 128, 2, 15, gs)); // in % 128
+  CHECK_THROWS(fast::exl3_gemv_mr(
+      x128, trellis, suh, svh, 128, 100, 2, 15, gs)); // out % 128
 }

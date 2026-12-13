@@ -28482,6 +28482,12 @@ void Exl3GemvMr::eval_gpu(
   if (rows < 1 || rows > 4) {
     omarchy::unsupported(tag + " rows (1..4)", out);
   }
+  // The shader only covers whole 128-wide tiles: refuse tail geometry
+  // instead of floor-dividing and leaving tail columns unwritten.
+  if (in_features_ % 128 != 0 || out_features_ % 128 != 0) {
+    omarchy::unsupported(
+        tag + " feature dims (multiples of 128)", out);
+  }
   uint32_t packed_n = checked_u32(
       static_cast<size_t>(bits_) * 16, tag, out);
   uint32_t mask = (1u << window_) - 1u;
