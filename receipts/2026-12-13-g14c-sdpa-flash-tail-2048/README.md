@@ -56,3 +56,14 @@ moves to k_len <= 4096 (the verified range).
 
 Legs ran interleaved in order A,B,A,B,A,B:
 2.40, 2.66, 3.33, 3.18, 2.50, 3.69 tok/s.
+
+## Exact-head env-unset verification (wheel +diag.b4b1aaf29)
+
+Built wheel from this head, installed on the 14-inch M2 Max, ran
+prompt-tokens 4096 / tokens 32 with no SDPA env set:
+
+- Dispatch: SdpaCausalFlashCoopmatBF16Qchunk8Tail x70 +
+  SdpaCausalFlashCoopmatBF16Qchunk8 x70 (per-layer chunked flash pair);
+  zero composed MatmulF32CoopmatQk / Softmax / Pv dispatches.
+- Greedy toksha f6cde5bace9b8f87 - identical to all 6 ABBA arms
+  (token-exact greedy IDs).
