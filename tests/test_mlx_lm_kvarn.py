@@ -241,6 +241,28 @@ class KvarnRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.update_and_fetch(bad, bad)
 
+    def test_tile_must_be_positive_pack_aligned(self):
+        # tile=0 passed the old even check and looped forever in
+        # update_and_fetch; odd tiles fail nibble packing.
+        for bad in (0, -64, 3, 5):
+            with self.assertRaises(ValueError, msg=f"tile={bad}"):
+                self.kv.KVarNQuantizedKVCache(tile=bad)
+        for good in (2, 6, 64, 128):
+            self.kv.KVarNQuantizedKVCache(tile=good)
+
+    def test_nbytes_counts_hadamard_pair(self):
+        K, V = self._data(T=64)
+        c = self.kv.KVarNQuantizedKVCache(tile=64)
+        c.update_and_fetch(K, V)
+        h_bytes = c._H_k.nbytes + c._H_v.nbytes
+        self.assertGreater(h_bytes, 0)
+        tile_bytes = sum(
+            a.nbytes
+            for r in c._k_tiles + c._v_tiles
+            for a in r.values()
+        ) + c.keys.nbytes + c.values.nbytes
+        self.assertEqual(c.nbytes, tile_bytes + h_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

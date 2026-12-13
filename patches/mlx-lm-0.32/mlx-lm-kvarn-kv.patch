@@ -1,6 +1,6 @@
---- /dev/null	2026-12-07 07:23:36.544214330 -0600
-+++ b/mlx_lm/models/kvarn.py	2026-12-12 20:46:22.650985721 -0600
-@@ -0,0 +1,420 @@
+--- /dev/null
++++ b/mlx_lm/models/kvarn.py
+@@ -0,0 +1,437 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""KVarN-style calibration-free asymmetric KV-cache quantization (prototype).
@@ -42,19 +42,26 @@
 +_LOG_S_MAX = 10.0
 +
 +
++_H_CACHE = {}
++
++
 +def _hadamard(n):
-+    if n < 2 or (n & (n - 1)) != 0:
-+        raise ValueError(f"KVarN requires a power-of-two head dim, got {n}")
-+    h = mx.array([[1.0, 1.0], [1.0, -1.0]], dtype=mx.float32)
-+    while h.shape[0] < n:
-+        h = mx.concatenate(
-+            [
-+                mx.concatenate([h, h], axis=1),
-+                mx.concatenate([h, -h], axis=1),
-+            ],
-+            axis=0,
-+        )
-+    return h / math.sqrt(n)
++    if n not in _H_CACHE:
++        if n < 2 or (n & (n - 1)) != 0:
++            raise ValueError(
++                f"KVarN requires a power-of-two head dim, got {n}"
++            )
++        h = mx.array([[1.0, 1.0], [1.0, -1.0]], dtype=mx.float32)
++        while h.shape[0] < n:
++            h = mx.concatenate(
++                [
++                    mx.concatenate([h, h], axis=1),
++                    mx.concatenate([h, -h], axis=1),
++                ],
++                axis=0,
++            )
++        _H_CACHE[n] = h / math.sqrt(n)
++    return _H_CACHE[n]
 +
 +
 +def _imbalance(m):
@@ -216,8 +223,11 @@
 +    _dtype = None
 +
 +    def __init__(self, tile=128, k_bits=4, v_bits=2, sinkhorn_iters=16):
-+        if tile % 2 != 0:
-+            raise ValueError(f"KVarN tile must be even, got {tile}")
++        if tile < 1 or tile % (8 // k_bits) != 0:
++            raise ValueError(
++                f"KVarN tile must be a positive multiple of "
++                f"{8 // k_bits}, got {tile}"
++            )
 +        self.tile = tile
 +        self.k_bits = k_bits
 +        self.v_bits = v_bits
@@ -420,6 +430,13 @@
 +                    total += a.nbytes
 +        if self.keys is not None:
 +            total += self.keys.nbytes + self.values.nbytes
++        # The two resident fp32 Hadamard matrices are shared process-wide
++        # through _H_CACHE (131,072 B total at head_dim 128, not per layer);
++        # each holding instance still reports them so the bytes are never
++        # invisible.
++        for h in (self._H_k, self._H_v):
++            if h is not None:
++                total += h.nbytes
 +        return total
 --- a/mlx_lm/models/cache.py	2026-12-12 20:45:17.601538491 -0600
 +++ b/mlx_lm/models/cache.py	2026-12-12 20:45:17.618538346 -0600
