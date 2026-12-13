@@ -3372,6 +3372,19 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
       counters().vk_compute_dispatches.load() - before;
   const int64_t serial_kernel =
       omarchy::trace::counters().last_dispatched_kernel.load();
+  // Same probe the T512 branch uses at 992 lanes: a real sg32
+  // admission plus the 1024-lane workgroup ceiling.
+  const auto& d4096_caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  const auto& d4096_hw =
+      omarchy::get_command_encoder(stream)
+          .device()
+          .hardware_capabilities();
+  const bool wg1024_admitted =
+      (d4096_hw.subgroup_size == 32u ||
+       d4096_hw.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      d4096_caps.max_compute_work_group_invocations >= 1024u &&
+      d4096_caps.max_compute_work_group_size[0] >= 1024u;
 
   setenv("MLX_OMARCHY_RESNORM_D4096_P2", "1", 1);
   omarchy::env_note_eval();
@@ -3388,10 +3401,13 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
     INFO("output ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
   }
-  // When the serial arm resolved to the D4096 fast tile (1024-lane
-  // admitted, no midsb/T512 override), the P2 pick must dispatch the
-  // pipelined variant - the dispatch already proved bit-exactness above.
-  if (serial_kernel ==
+  // When the serial arm resolved to the D4096 fast tile (no midsb/
+  // T512 override) and the part admits 1024-lane workgroups, the P2
+  // pick must dispatch the pipelined variant - the dispatch already
+  // proved bit-exactness above. On parts without 1024-lane admission
+  // (CI lavapipe) the dispatch layer falls back and the identity check
+  // has nothing to pin.
+  if (wg1024_admitted && serial_kernel ==
       static_cast<int64_t>(
           omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096)) {
     CHECK_EQ(
@@ -3447,6 +3463,17 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue r2s32 pipelined p2 variant is bi
       counters().vk_compute_dispatches.load() - before;
   const int64_t serial_kernel =
       omarchy::trace::counters().last_dispatched_kernel.load();
+  const auto& sw_caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  const auto& sw_hw =
+      omarchy::get_command_encoder(stream)
+          .device()
+          .hardware_capabilities();
+  const bool sw_wg1024_admitted =
+      (sw_hw.subgroup_size == 32u ||
+       sw_hw.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      sw_caps.max_compute_work_group_invocations >= 1024u &&
+      sw_caps.max_compute_work_group_size[0] >= 1024u;
 
   setenv("MLX_OMARCHY_SWIGLU_P2", "1", 1);
   omarchy::env_note_eval();
@@ -3460,7 +3487,7 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue r2s32 pipelined p2 variant is bi
   CHECK_EQ(serial_dispatches, 1);
   CHECK_EQ(p2_dispatches, 1);
   expect_bit_exact(baseline[0], candidate[0], stream);
-  if (serial_kernel ==
+  if (sw_wg1024_admitted && serial_kernel ==
       static_cast<int64_t>(
           omarchy::ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast)) {
     CHECK_EQ(
