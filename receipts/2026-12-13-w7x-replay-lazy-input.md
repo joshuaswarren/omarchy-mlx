@@ -68,19 +68,30 @@ each of the first four SIGSEGVs or writes out of bounds.
 
 ## B60 verification
 
-- `+dcreplay52` wheel: `q8_repro.py` (kv_bits=8, DECODE_REPLAY=1) —
-  generation completes end-to-end; replay aborts the mismatched recipe
-  and runs eager (see "remaining gap" below).
-- Matched ABBA (B60, 2 reps interleaved, replay ON for both arms,
-  ~25K ctx): see table — Q8 KV and BF16 digests identical
-  (`c4f05023df`), decode 32.5 vs 37.3 t/s.
+- `+dcreplay52` wheel (built from the staging overlay with these
+  guards): the kv_bits=8 + `MLX_OMARCHY_DECODE_REPLAY=1` repro that
+  SIGSEGV'd in `replay()` now completes end-to-end.
+- Matched ABBA at 20K ctx (one fresh process per leg, ABBA order,
+  128 greedy tokens, Qwen3-4B-4bit, xe/ANV):
 
-| ctx | arm | decode t/s | digest |
-|----:|-----|-----------:|--------|
-| 24 991 | bf16 | 37.3 | c4f05023df |
-| 24 991 | q8   | 32.5 | c4f05023df |
-| 12 496 | bf16 | 39.6 | c4f05023df |
-| 12 496 | q8   | 27.0 | c4f05023df |
+| leg | replay | decode t/s | digest |
+|-----|--------|-----------:|--------|
+| bf16 | 0 | 13.5 | 2af1e5ceb5 |
+| q8   | 0 | 35.0 | 2af1e5ceb5 |
+| q8   | 1 | 34.0 / 34.2 | 2af1e5ceb5 |
+| bf16 | 1 | 23.6 | 346dc88666 (diverges) |
+| bf16 | 1 | — | leg lost to VK_ERROR_DEVICE_LOST |
+
+- q8+replay=1 digest equals q8+replay=0 — the guarded abort lands on
+  the eager path and preserves exact greedy tokens.
+- **New finding, pre-existing**: bf16+replay=1 produces a *different*
+  token stream than eager (`346dc88666` vs `2af1e5ceb5`; also seen at
+  25K before this fix). Replay silently rebinds something wrong on the
+  bf16 long-ctx tape — wrong-result, worse than the crash this PR
+  removes. Flagged for the decode_replay lane; this PR does not touch
+  the matcher.
+- Absolute rates are noisy across sessions (heap-pressure +
+  DEVICE_LOST recovery in this sweep); use in-run comparisons only.
 
 ## Remaining gap (handed back to the decode_replay lane)
 
