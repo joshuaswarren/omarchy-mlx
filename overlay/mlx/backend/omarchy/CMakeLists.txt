@@ -1939,6 +1939,7 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/slicing.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/fused_chain.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/stream_budget.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/ane/manifest.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/ane/bundle.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/ane/worker.cpp

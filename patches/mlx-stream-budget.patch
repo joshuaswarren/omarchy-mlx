@@ -1,0 +1,700 @@
+--- a/docs/src/python/devices_and_streams.rst
++++ b/docs/src/python/devices_and_streams.rst
+@@ -21,5 +21,9 @@
+    stream
+    synchronize
+    clear_streams
++   set_stream_budget
++   clear_stream_budget
++   reset_stream_budget
++   get_stream_usage
+    device_count
+    device_info
+--- a/mlx/backend/gpu/eval.h
++++ b/mlx/backend/gpu/eval.h
+@@ -18,4 +18,13 @@
+ void synchronize(Stream s);
+ void clear_streams();
+ 
++// GPU time budget of a stream. Times are in seconds.
++void set_stream_budget(Stream s, double budget, double period);
++void clear_stream_budget(Stream s);
++void reset_stream_budget(Stream s);
++double get_stream_usage(Stream s);
++// Return false if the stream must wait for its budget before the next op.
++bool check_budget(Stream s);
++void wait_for_budget(Stream s);
++
+ } // namespace mlx::core::gpu
+--- a/mlx/backend/no_gpu/eval.cpp
++++ b/mlx/backend/no_gpu/eval.cpp
+@@ -33,4 +33,33 @@
+ 
+ void clear_streams() {}
+ 
++void set_stream_budget(Stream, double, double) {
++  throw std::runtime_error(
++      "[gpu::set_stream_budget] GPU backend is not available");
++}
++
++void clear_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[gpu::clear_stream_budget] GPU backend is not available");
++}
++
++void reset_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[gpu::reset_stream_budget] GPU backend is not available");
++}
++
++double get_stream_usage(Stream) {
++  throw std::runtime_error(
++      "[gpu::get_stream_usage] GPU backend is not available");
++}
++
++bool check_budget(Stream) {
++  throw std::runtime_error("[gpu::check_budget] GPU backend is not available");
++}
++
++void wait_for_budget(Stream) {
++  throw std::runtime_error(
++      "[gpu::wait_for_budget] GPU backend is not available");
++}
++
+ } // namespace mlx::core::gpu
+--- a/mlx/backend/cuda/eval.cpp
++++ b/mlx/backend/cuda/eval.cpp
+@@ -95,4 +95,30 @@
+   }
+ }
+ 
++void set_stream_budget(Stream, double, double) {
++  throw std::runtime_error(
++      "[set_stream_budget] The stream budget is not supported on the CUDA backend.");
++}
++
++void clear_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[clear_stream_budget] The stream budget is not supported on the CUDA backend.");
++}
++
++void reset_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[reset_stream_budget] The stream budget is not supported on the CUDA backend.");
++}
++
++double get_stream_usage(Stream) {
++  throw std::runtime_error(
++      "[get_stream_usage] The stream usage is not supported on the CUDA backend.");
++}
++
++bool check_budget(Stream) {
++  return true;
++}
++
++void wait_for_budget(Stream) {}
++
+ } // namespace mlx::core::gpu
+--- a/mlx/backend/metal/eval.cpp
++++ b/mlx/backend/metal/eval.cpp
+@@ -87,4 +87,30 @@
+   }
+ }
+ 
++void set_stream_budget(Stream, double, double) {
++  throw std::runtime_error(
++      "[set_stream_budget] The stream budget is not supported on this Metal build.");
++}
++
++void clear_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[clear_stream_budget] The stream budget is not supported on this Metal build.");
++}
++
++void reset_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[reset_stream_budget] The stream budget is not supported on this Metal build.");
++}
++
++double get_stream_usage(Stream) {
++  throw std::runtime_error(
++      "[get_stream_usage] The stream usage is not supported on this Metal build.");
++}
++
++bool check_budget(Stream) {
++  return true;
++}
++
++void wait_for_budget(Stream) {}
++
+ } // namespace mlx::core::gpu
+--- a/mlx/stream.h
++++ b/mlx/stream.h
+@@ -63,4 +63,19 @@
+ /* Destroy all streams created in current thread. */
+ MLX_API void clear_streams();
+ 
++/**
++ * Limit the GPU time of a stream to budget_ms in each window of period_ms.
++ * A budget of 0 pauses the stream.
++ */
++MLX_API void set_stream_budget(Stream s, double budget_ms, double period_ms);
++
++/** Remove the GPU time limit of a stream. */
++MLX_API void clear_stream_budget(Stream s);
++
++/** Start a new budget window of a stream now. */
++MLX_API void reset_stream_budget(Stream s);
++
++/** Get the GPU time in milliseconds that a stream has used. */
++MLX_API double get_stream_usage(Stream s);
++
+ } // namespace mlx::core
+--- a/mlx/stream.cpp
++++ b/mlx/stream.cpp
+@@ -7,6 +7,7 @@
+ #include "mlx/backend/gpu/eval.h"
+ 
+ #include <array>
++#include <cmath>
+ #include <map>
+ #include <optional>
+ #include <shared_mutex>
+@@ -110,4 +111,44 @@
+   return it->second;
+ }
+ 
++void set_stream_budget(Stream s, double budget_ms, double period_ms) {
++  if (s.device != Device::gpu) {
++    throw std::invalid_argument("[set_stream_budget] Expected a GPU stream.");
++  }
++  if (!std::isfinite(budget_ms) || budget_ms < 0) {
++    throw std::invalid_argument(
++        "[set_stream_budget] The budget must be finite and at least 0.");
++  }
++  if (!std::isfinite(period_ms) || period_ms <= 0) {
++    throw std::invalid_argument(
++        "[set_stream_budget] The period must be finite and above 0.");
++  }
++  if (budget_ms > period_ms) {
++    throw std::invalid_argument(
++        "[set_stream_budget] The budget must not exceed the period.");
++  }
++  gpu::set_stream_budget(s, budget_ms * 1e-3, period_ms * 1e-3);
++}
++
++void clear_stream_budget(Stream s) {
++  if (s.device != Device::gpu) {
++    throw std::invalid_argument("[clear_stream_budget] Expected a GPU stream.");
++  }
++  gpu::clear_stream_budget(s);
++}
++
++void reset_stream_budget(Stream s) {
++  if (s.device != Device::gpu) {
++    throw std::invalid_argument("[reset_stream_budget] Expected a GPU stream.");
++  }
++  gpu::reset_stream_budget(s);
++}
++
++double get_stream_usage(Stream s) {
++  if (s.device != Device::gpu) {
++    throw std::invalid_argument("[get_stream_usage] Expected a GPU stream.");
++  }
++  return gpu::get_stream_usage(s) * 1e3;
++}
++
+ } // namespace mlx::core
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -289,6 +289,17 @@
+       auto stream = arr.primitive().stream();
+       open_streams.insert(stream);
+ 
++      if (stream.device == Device::gpu && !gpu::check_budget(stream)) {
++        // Committed work can wait on a signal in an open command buffer, so
++        // commit all open GPU buffers before the wait.
++        for (auto& s : open_streams) {
++          if (s.device == Device::gpu) {
++            gpu::finalize(s);
++          }
++        }
++        gpu::wait_for_budget(stream);
++      }
++
+       if (async) {
+         // Lookup corresponding event
+         auto e = events.find(stream.index);
+--- a/python/src/stream.cpp
++++ b/python/src/stream.cpp
+@@ -229,4 +229,82 @@
+            then the default stream of the default device is used.
+            Default: ``None``.
+       )pbdoc");
++  m.def(
++      "set_stream_budget",
++      &mx::set_stream_budget,
++      "stream"_a,
++      "budget_ms"_a,
++      "period_ms"_a,
++      R"pbdoc(
++      Limit the GPU time of a stream.
++
++      The stream can use ``budget_ms`` of GPU time in each window of
++      ``period_ms`` for load balancing between different streams. If the
++      stream exhausts budget, thread will sleep until budget refreshes.
++
++      While the thread sleeps, :func:`eval` and :func:`async_eval` do not
++      return, and work on other streams in the same thread also waits,
++      including streams that don't have a limit. To keep other work running,
++      use a separate thread for each stream that has a budget. A budget of 0
++      pauses the stream until a different thread changes or clears the budget.
++
++      .. note::
++
++        This is an experimental API and may change in future versions.
++
++      Args:
++        stream (Stream): The GPU stream to limit.
++        budget_ms (float): The GPU time in each window, in milliseconds. It
++          must not be more than ``period_ms``.
++        period_ms (float): The length of a window, in milliseconds.
++      )pbdoc");
++  m.def(
++      "clear_stream_budget",
++      &mx::clear_stream_budget,
++      "stream"_a,
++      R"pbdoc(
++      Remove the GPU time limit of a stream.
++
++      .. note::
++
++        This is an experimental API and may change in future versions.
++
++      Args:
++        stream (Stream): The GPU stream.
++      )pbdoc");
++  m.def(
++      "reset_stream_budget",
++      &mx::reset_stream_budget,
++      "stream"_a,
++      R"pbdoc(
++      Start a new budget window of a stream now.
++
++      .. note::
++
++        This is an experimental API and may change in future versions.
++
++      Args:
++        stream (Stream): The GPU stream.
++      )pbdoc");
++  m.def(
++      "get_stream_usage",
++      &mx::get_stream_usage,
++      "stream"_a,
++      R"pbdoc(
++      Get the GPU time that a stream has used, in milliseconds.
++
++      The usage is the total time since the stream was made, with or without a
++      budget. The usage is updated after the GPU finishes the work, so it can
++      be lower than the real value just after :func:`eval` returns.
++
++      .. note::
++
++        This is an experimental API and may change in future versions.
++
++      Args:
++        stream (Stream): The GPU stream.
++
++      Returns:
++        float: The GPU time in milliseconds.
++      )pbdoc");
+ }
+--- /dev/null
++++ b/python/tests/test_stream_budget.py
+@@ -0,0 +1,227 @@
++# Copyright © 2026 Apple Inc.
++# Ported for Omarchy Vulkan backend (ml-explore/mlx#5133).
++
++import os
++import queue
++import subprocess
++import sys
++import threading
++import time
++import unittest
++
++import mlx.core as mx
++import mlx_tests
++
++DEADLOCK_SCRIPT = """
++import mlx.core as mx
++
++a = mx.new_stream(mx.gpu)
++b = mx.new_stream(mx.gpu)
++mx.set_stream_budget(b, 2.0, 20.0)
++x = mx.ones((256, 256))
++mx.eval(x)
++y = mx.add(x, 1, stream=a)  # 1 op on A; its signal stays in A's open buffer
++z = y
++for _ in range(300):
++    z = mx.add(z, 1, stream=b)  # B commits buffers that wait for A's signal
++mx.eval(z)
++assert z[0, 0].item() == 302.0
++print("ok")
++"""
++
++FALLBACK_USAGE_SCRIPT = """
++import time
++import mlx.core as mx
++
++s = mx.new_stream(mx.gpu)
++assert mx.get_stream_usage(s) == 0.0, mx.get_stream_usage(s)
++x = mx.full((512, 512), 1.0)
++mx.eval(x)
++mx.eval(mx.matmul(x, x, stream=s))
++time.sleep(0.1)
++u = mx.get_stream_usage(s)
++assert u > 0.0, f"expected positive fallback usage, got {u}"
++print("ok")
++"""
++
++
++def _stream_budget_supported() -> bool:
++    if not mx.is_available(mx.gpu):
++        return False
++    try:
++        mx.get_stream_usage(mx.default_stream(mx.gpu))
++        return True
++    except RuntimeError:
++        return False
++
++
++class TestStreamBudget(mlx_tests.MLXTestCase):
++    @unittest.skipIf(
++        not _stream_budget_supported(),
++        "GPU stream budget is not available on this backend",
++    )
++    def test_arguments(self):
++        s_cpu = mx.new_stream(mx.cpu)
++        with self.assertRaises(ValueError):
++            mx.set_stream_budget(s_cpu, 1.0, 10.0)
++        with self.assertRaises(ValueError):
++            mx.clear_stream_budget(s_cpu)
++        with self.assertRaises(ValueError):
++            mx.reset_stream_budget(s_cpu)
++        with self.assertRaises(ValueError):
++            mx.get_stream_usage(s_cpu)
++
++        s = mx.new_stream(mx.gpu)
++        invalid = [
++            (-1.0, 10.0),
++            (float("inf"), 10.0),
++            (float("nan"), 10.0),
++            (1.0, 0.0),
++            (1.0, -1.0),
++            (1.0, float("inf")),
++            (1.0, float("nan")),
++            (20.0, 10.0),
++        ]
++        for budget_ms, period_ms in invalid:
++            with self.assertRaises(ValueError):
++                mx.set_stream_budget(s, budget_ms, period_ms)
++
++        mx.set_stream_budget(s, 0.0, 10.0)
++        mx.set_stream_budget(s, 10, 10)
++        mx.reset_stream_budget(s)
++        mx.clear_stream_budget(s)
++        mx.reset_stream_budget(s)
++        self.assertEqual(mx.get_stream_usage(s), 0.0)
++
++    @unittest.skipIf(
++        not _stream_budget_supported(),
++        "GPU stream budget is not available on this backend",
++    )
++    def test_usage(self):
++        s = mx.new_stream(mx.gpu)
++        self.assertEqual(mx.get_stream_usage(s), 0.0)
++        x = mx.full((512, 512), 1.0)
++        mx.eval(x)
++        mx.eval(mx.matmul(x, x, stream=s))
++        time.sleep(0.5)
++        self.assertGreater(mx.get_stream_usage(s), 0.0)
++
++    @unittest.skipIf(
++        not _stream_budget_supported(),
++        "GPU stream budget is not available on this backend",
++    )
++    def test_pause(self):
++        # A paused stream must not stop another stream on another thread.
++        q, go = queue.Queue(), threading.Event()
++        paused_done, other_done = threading.Event(), threading.Event()
++        results = []
++        x = mx.full((256, 256), 1.0)
++        mx.eval(x)
++
++        def paused_worker():
++            s = mx.new_stream(mx.gpu)
++            q.put(s)
++            go.wait()
++            mx.eval(mx.add(x, 1, stream=s))
++            paused_done.set()
++
++        def other_worker():
++            s = mx.new_stream(mx.gpu)
++            y = x
++            for _ in range(10):
++                y = mx.add(y, 1, stream=s)
++                mx.eval(y)
++            results.append(y[0, 0].item())
++            other_done.set()
++
++        paused = threading.Thread(target=paused_worker, daemon=True)
++        other = threading.Thread(target=other_worker, daemon=True)
++        paused.start()
++        s = q.get(timeout=10)
++        mx.set_stream_budget(s, 0.0, 10.0)
++        try:
++            go.set()
++            self.assertFalse(paused_done.wait(0.3))
++            other.start()
++            self.assertTrue(other_done.wait(30))
++            self.assertEqual(results, [11.0])
++            self.assertFalse(paused_done.is_set())
++        finally:
++            mx.clear_stream_budget(s)
++        self.assertTrue(paused_done.wait(30))
++        paused.join(timeout=10)
++        other.join(timeout=10)
++
++    @unittest.skipIf(
++        not _stream_budget_supported(),
++        "GPU stream budget is not available on this backend",
++    )
++    def test_results(self):
++        a = mx.new_stream(mx.gpu)
++        b = mx.new_stream(mx.gpu)
++        x = mx.random.uniform(shape=(512, 512)) / 1024
++        mx.eval(x)
++
++        def run(sa, sb):
++            # Each stream uses the outputs of the other stream.
++            ya, yb = x, x
++            for _ in range(20):
++                ya = mx.add(mx.matmul(ya, x, stream=sa), yb, stream=sa)
++                yb = mx.add(mx.matmul(yb, x, stream=sb), ya, stream=sb)
++            return ya, yb
++
++        expected = run(mx.gpu, mx.gpu)
++        mx.eval(expected)
++        mx.set_stream_budget(a, 0.1, 2.0)
++        mx.set_stream_budget(b, 0.1, 2.0)
++        out = run(a, b)
++        mx.eval(out)
++        for o, e in zip(out, expected):
++            self.assertTrue(mx.allclose(o, e))
++        out = run(a, b)
++        mx.async_eval(out)
++        for o, e in zip(out, expected):
++            self.assertTrue(mx.allclose(o, e))
++
++    @unittest.skipIf(
++        not _stream_budget_supported(),
++        "GPU stream budget is not available on this backend",
++    )
++    def test_no_deadlock(self):
++        configs = [
++            {"MLX_OMARCHY_DEFER_COMMIT": "0"},
++            {"MLX_OMARCHY_DEFER_COMMIT": "1"},
++            {"MLX_OMARCHY_SUBMIT_TIMESTAMPS": "0"},
++        ]
++        for extra_env in configs:
++            with self.subTest(env=extra_env):
++                result = subprocess.run(
++                    [sys.executable, "-c", DEADLOCK_SCRIPT],
++                    env={**os.environ, **extra_env},
++                    timeout=60,
++                    capture_output=True,
++                    text=True,
++                    check=False,
++                )
++                self.assertEqual(result.returncode, 0, result.stderr)
++                self.assertEqual(result.stdout.strip(), "ok")
++
++    @unittest.skipIf(
++        not _stream_budget_supported(),
++        "GPU stream budget is not available on this backend",
++    )
++    def test_monotonic_fallback_usage(self):
++        result = subprocess.run(
++            [sys.executable, "-c", FALLBACK_USAGE_SCRIPT],
++            env={**os.environ, "MLX_OMARCHY_SUBMIT_TIMESTAMPS": "0"},
++            timeout=60,
++            capture_output=True,
++            text=True,
++            check=False,
++        )
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "ok")
++
++
++if __name__ == "__main__":
++    mlx_tests.MLXTestRunner()
+--- /dev/null
++++ b/benchmarks/python/stream_budget_bench.py
+@@ -0,0 +1,155 @@
++# Copyright © 2026 Apple Inc.
++# Ported for Omarchy Vulkan backend (ml-explore/mlx#5133).
++
++import argparse
++import threading
++import time
++
++import mlx.core as mx
++import mlx.nn as nn
++import mlx.optimizers as optim
++
++
++def mlp(dim, layers):
++    blocks = []
++    for _ in range(layers):
++        blocks += [nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim)]
++    return nn.Sequential(*blocks)
++
++
++def make_serving(dim, layers):
++    # One token through a stack of MLPs, like a decode step.
++    model = mlp(dim, layers)
++    model.set_dtype(mx.float16)
++    mx.eval(model.parameters())
++    return model, mx.random.normal((1, dim)).astype(mx.float16)
++
++
++def make_training(dim, layers, tokens):
++    model = mlp(dim, layers)
++    opt = optim.SGD(learning_rate=1e-4)
++    x = mx.random.normal((tokens, dim))
++    y = mx.random.normal((tokens, dim))
++    mx.eval(model.parameters(), x, y)
++
++    def loss_fn(model, x, y):
++        return nn.losses.mse_loss(model(x), y)
++
++    loss_and_grad = nn.value_and_grad(model, loss_fn)
++
++    def step():
++        loss, grads = loss_and_grad(model, x, y)
++        opt.update(model, grads)
++        mx.eval(loss, model.parameters(), opt.state)
++
++    return step
++
++
++def train_worker(step, budget, ready, stop, times, streams):
++    s = mx.new_stream(mx.gpu)
++    streams.append(s)
++    if budget is not None:
++        mx.set_stream_budget(s, *budget)
++    with mx.stream(s):
++        # warm-up
++        for _ in range(3):
++            step()
++        ready.set()
++        while not stop.is_set():
++            step()
++            times.append(time.perf_counter())
++
++
++def serve(model, x, n_tokens):
++    s = mx.new_stream(mx.gpu)
++    with mx.stream(s):
++        # warm-up
++        for _ in range(20):
++            mx.eval(model(x))
++        latencies = []
++        for _ in range(n_tokens):
++            tic = time.perf_counter()
++            mx.eval(model(x))
++            latencies.append((time.perf_counter() - tic) * 1e3)
++    return latencies, s
++
++
++def run(mode, serving, train_step, budget, n_tokens):
++    times, streams, worker = [], [], None
++    usage0 = 0.0
++    stop = threading.Event()
++    if train_step is not None:
++        ready = threading.Event()
++        worker = threading.Thread(
++            target=train_worker,
++            args=(train_step, budget, ready, stop, times, streams),
++            daemon=True,
++        )
++        worker.start()
++        ready.wait()
++        usage0 = mx.get_stream_usage(streams[0])
++
++    tic = time.perf_counter()
++    latencies, serve_stream = serve(*serving, n_tokens)
++    toc = time.perf_counter()
++
++    # GPU time of each stream as a share of total time. The streams can
++    # overlap on the GPU, so the shares can sum up to more than 1.
++    total_ms = (toc - tic) * 1e3
++    serve_share = mx.get_stream_usage(serve_stream) / total_ms
++    steps_per_s = share = None
++    if worker is not None:
++        share = (mx.get_stream_usage(streams[0]) - usage0) / total_ms
++        stop.set()
++        if budget is not None:
++            mx.clear_stream_budget(streams[0])
++        worker.join()
++        n = sum(tic <= t <= toc for t in times)
++        steps_per_s = n / (toc - tic)
++
++    latencies.sort()
++    p50 = latencies[len(latencies) // 2]
++    p99 = latencies[int(len(latencies) * 0.99)]
++    train = "-" if steps_per_s is None else f"{steps_per_s:.2f}"
++    gpu = "-" if share is None else f"{share:.2f}"
++    print(
++        f"{mode:<32} {p50:>14.3f} {p99:>14.3f} {serve_share:>16.2f} "
++        f"{train:>14} {gpu:>16}",
++        flush=True,
++    )
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(
++        description="Serving latency next to training, with and without a "
++        "GPU time budget on the training stream."
++    )
++    parser.add_argument("--budget", type=float, default=300.0, help="ms per period")
++    parser.add_argument("--period", type=float, default=1000.0, help="ms")
++    parser.add_argument("--tokens", type=int, default=5000)
++    parser.add_argument("--serve-dim", type=int, default=2048)
++    parser.add_argument("--serve-layers", type=int, default=8)
++    parser.add_argument("--train-dim", type=int, default=2048)
++    parser.add_argument("--train-layers", type=int, default=4)
++    parser.add_argument("--train-tokens", type=int, default=1024)
++    args = parser.parse_args()
++
++    serving = make_serving(args.serve_dim, args.serve_layers)
++    train_step = make_training(args.train_dim, args.train_layers, args.train_tokens)
++    budget = (args.budget, args.period)
++
++    print(
++        f"{'mode':<32} {'serve p50 (ms)':>14} {'serve p99 (ms)':>14} "
++        f"{'serve GPU share':>16} {'train steps/s':>14} {'train GPU share':>16}",
++        flush=True,
++    )
++    print("-" * 111, flush=True)
++    run("serving alone", serving, None, None, args.tokens)
++    run("serving + training", serving, train_step, None, args.tokens)
++    run(
++        f"serving + training ({args.budget:g}/{args.period:g} ms)",
++        serving,
++        train_step,
++        budget,
++        args.tokens,
++    )
