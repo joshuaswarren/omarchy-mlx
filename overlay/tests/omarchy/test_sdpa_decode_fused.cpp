@@ -974,3 +974,144 @@ TEST_CASE("hd128 decode shapes without a compiled width keep the composition") {
       0.01,
       "head_dim 100 falls through to the composition");
 }
+
+namespace {
+
+// Deterministic uint32 words for the packed tile buffers: any bit
+// pattern is a legal nibble stream, so the packed buffers stay valid
+// while exercising the full code range.
+std::vector<uint32_t> pack_words(size_t count, uint32_t seed) {
+  std::vector<uint32_t> values(count);
+  uint32_t state = seed;
+  for (auto& value : values) {
+    state = state * 1664525u + 1013904223u;
+    value = state;
+  }
+  return values;
+}
+
+} // namespace
+
+// The fused KVarN K4V2 decode SDPA (SdpaDecodeKvarnK4V2Sg{8,16,32}BF16Hd128):
+// every admitted workgroup variant must agree with the composed fallback
+// (unpack + dense SDPA in the Hadamard frame) on packed-only,
+// residual-only and mixed inputs, including the tile=8 boundary. Each
+// variant is pinned with MLX_OMARCHY_KVARN_SDPA_SG and required to cost
+// one dispatch, so a silent fallback cannot pass as kernel coverage.
+TEST_CASE("fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  constexpr int kKd = 128;
+  constexpr int kKKv = 2;
+  constexpr int kKH = 4;
+  const float kKScale = 0.088f;
+  // bf16 output granularity plus the online-softmax fold order under
+  // llvmpipe's <=16-lane subgroups.
+  const double kKTol = 0.02;
+
+  auto f16v = [&](std::vector<float>& vals, Shape s) {
+    return astype(array(vals.data(), s, float32), float16, stream);
+  };
+  auto bf16v = [&](std::vector<float>& vals, Shape s) {
+    return astype(array(vals.data(), s, float32), bfloat16, stream);
+  };
+  auto u32v = [&](std::vector<uint32_t>& vals, Shape s) {
+    return array(vals.data(), s, uint32);
+  };
+
+  struct Case {
+    int tiles;
+    int res;
+    int tile;
+    const char* name;
+  };
+  const Case cases[] = {
+      {3, 24, 64, "mixed packed+residual"},
+      {3, 0, 64, "packed only"},
+      {0, 40, 64, "residual only"},
+      {2, 8, 8, "tile=8 boundary"},
+  };
+
+  for (const Case& c : cases) {
+    const int rows = c.tiles * kKKv;
+    auto q_v = pattern(kKH * kKd, 5);
+    auto kq_v = pack_words(
+        static_cast<size_t>(rows) * kKd * (c.tile / 8), 11);
+    auto ksc_v = pattern(static_cast<size_t>(rows) * kKd, 22);
+    auto kzp_v = pattern(static_cast<size_t>(rows) * kKd, 33);
+    auto ksr_v = pattern(static_cast<size_t>(rows) * c.tile, 44);
+    auto vq_v = pack_words(
+        static_cast<size_t>(rows) * c.tile * (kKd / 16), 55);
+    auto vsr_v = pattern(static_cast<size_t>(rows) * c.tile, 66);
+    auto vzp_v = pattern(static_cast<size_t>(rows) * c.tile, 77);
+    auto vsc_v = pattern(static_cast<size_t>(rows) * kKd, 88);
+    auto kr_v = pattern(static_cast<size_t>(kKKv) * c.res * kKd, 99);
+    auto vr_v = pattern(static_cast<size_t>(kKKv) * c.res * kKd, 111);
+
+    array q = bf16v(q_v, Shape{1, kKH, 1, kKd});
+    array k_q = u32v(kq_v, Shape{rows, kKd, c.tile / 8});
+    array k_scol = f16v(ksc_v, Shape{rows, kKd});
+    array k_zp = f16v(kzp_v, Shape{rows, kKd});
+    array k_srow = f16v(ksr_v, Shape{rows, c.tile});
+    array v_q = u32v(vq_v, Shape{rows, c.tile, kKd / 16});
+    array v_srow = f16v(vsr_v, Shape{rows, c.tile});
+    array v_zp = f16v(vzp_v, Shape{rows, c.tile});
+    array v_scol = f16v(vsc_v, Shape{rows, kKd});
+    array k_res = bf16v(kr_v, Shape{1, kKKv, c.res, kKd});
+    array v_res = bf16v(vr_v, Shape{1, kKKv, c.res, kKd});
+
+    auto call = [&] {
+      return fast::kvarn_sdpa_decode(
+          q,
+          k_q,
+          k_scol,
+          k_zp,
+          k_srow,
+          v_q,
+          v_srow,
+          v_zp,
+          v_scol,
+          k_res,
+          v_res,
+          kKScale,
+          c.tile,
+          stream);
+    };
+
+    // The fused route must engage on this device; if it cannot, the
+    // composition is exercised identically and there is nothing to pin.
+    if (dispatches_for(call, stream) != 1) {
+      printf(
+          "Skipping: fused kvarn sdpa route refused by this device\n");
+      return;
+    }
+
+    // Composed-fallback reference with the same packed inputs.
+    setenv("MLX_OMARCHY_KVARN_SDPA", "0", 1);
+    const std::vector<float> ref = flat(call(), stream);
+    unsetenv("MLX_OMARCHY_KVARN_SDPA");
+
+    for (const char* sg : {"8", "16", "32"}) {
+      setenv("MLX_OMARCHY_KVARN_SDPA_SG", sg, 1);
+      uint64_t dispatches = dispatches_for(call, stream);
+      CHECK_MESSAGE(
+          dispatches == 1,
+          "sg=",
+          sg,
+          " ",
+          c.name,
+          " must stay one dispatch (got ",
+          dispatches,
+          ")");
+      require_close(
+          flat(call(), stream),
+          ref,
+          kKTol,
+          std::string("sg=") + sg + " " + c.name);
+    }
+    unsetenv("MLX_OMARCHY_KVARN_SDPA_SG");
+  }
+}

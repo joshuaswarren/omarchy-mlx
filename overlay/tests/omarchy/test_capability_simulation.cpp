@@ -36,6 +36,7 @@
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/device.h"
 #include "mlx/fast.h"
+#include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
 #include "mlx/random.h"
 #include "mlx/stream.h"
@@ -2292,6 +2293,76 @@ TEST_CASE("apple norm width 4096 selection and fused-vs-composed bits") {
   setenv("MLX_OMARCHY_NORM_APPLE_4096", "0", 1);
   array off = fast::rms_norm(x, w, 1e-6f, stream);
   CHECK_EQ(dispatched(off), id(omarchy::ComputeKernel::FastRmsNormBF16));
+}
+
+// The fused KVarN K4V2 decode SDPA ships SUBGROUPS=8/16/32 builds
+// (256/512/1024 lanes) selected by kvarn_sdpa_sg: the same fit
+// predicate (kvarn_sdpa_sg_fit_part) backs the env pick and the
+// use_fallback gate. The shader pins requiredSubgroupSize = 32, so a
+// non-native-32 device admits a variant only inside the driver's
+// pin32 workgroup bound. This case pins the admitted set under each
+// profile so a variant the pipeline would refuse is never the pick.
+TEST_CASE("kvarn k4v2 decode sdpa admits workgroup variants per the device bounds") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& c = caps();
+  auto admits = [&](uint32_t sg) {
+    return omarchy::kvarn_sdpa_sg_fit_part(c, sg);
+  };
+  const bool gated = fast::KvarnSdpaDecode::use_fallback(stream);
+  std::cout << "[capsim kvarn-sdpa] profile=" << g_profile
+            << " sg8=" << admits(8) << " sg16=" << admits(16)
+            << " sg32=" << admits(32) << " use_fallback=" << gated
+            << "\n";
+  // Admission is order-closed downward: every variant costs strictly
+  // more lanes and shared bytes than the previous one, so no profile
+  // may admit a larger variant while refusing a smaller one.
+  CHECK(admits(32) <= admits(16));
+  CHECK(admits(16) <= admits(8));
+  // Nothing admitted -> use_fallback must refuse, and a device with no
+  // 16-bit storage can never route regardless of workgroup admission.
+  if (admits(8) == 0) {
+    CHECK(gated);
+  }
+  if (!c.storage_buffer_16bit_access) {
+    CHECK(gated);
+  }
+  if (profile_is(kRadvPin32)) {
+    // Native 64 with a 1024-lane pin32 bound: all three variants fit.
+    CHECK_EQ(admits(8), 8u);
+    CHECK_EQ(admits(16), 16u);
+    CHECK_EQ(admits(32), 32u);
+  }
+  if (profile_is(kSubgroup64)) {
+    // Native 64 without a pin32 bound: the pin is illegal, nothing
+    // is admitted and the primitive must fall back.
+    CHECK_EQ(admits(8), 0u);
+    CHECK_EQ(admits(16), 0u);
+    CHECK_EQ(admits(32), 0u);
+    CHECK(gated);
+  }
+  if (profile_is(kWorkgroup256)) {
+    // 256-lane ceiling: only the Sg8 build fits.
+    CHECK_EQ(admits(8), 8u);
+    CHECK_EQ(admits(16), 0u);
+    CHECK_EQ(admits(32), 0u);
+  }
+  if (profile_is(kWorkgroup128)) {
+    CHECK_EQ(admits(8), 0u);
+    CHECK(gated);
+  }
+  if (profile_is(kSmallSmem)) {
+    // 16384 shared bytes: Sg8 (4192) and Sg16 (8384) fit, Sg32
+    // (16768) does not.
+    CHECK_EQ(admits(8), 8u);
+    CHECK_EQ(admits(16), 16u);
+    CHECK_EQ(admits(32), 0u);
+  }
+  if (profile_is(kNo16Bit)) {
+    CHECK(gated);
+  }
 }
 
 int main(int argc, char** argv) {

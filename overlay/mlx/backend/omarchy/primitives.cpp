@@ -40459,19 +40459,8 @@ namespace {
 // hatch. Returns 0 when no variant fits.
 uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
   const auto& caps = dev.capabilities();
-  const bool native32 = caps.subgroup_size == 32u;
-  auto fits = [&caps, native32](uint32_t sg) {
-    uint32_t threads = sg * 32u;
-    // s_max[sg] + s_sum[sg] + s_o[sg * 129] floats.
-    uint32_t shared = sg * 131u * 4u;
-    // On a non-32-subgroup device the shader pins requiredSubgroupSize=32
-    // only when the workgroup fits the driver's admitted bound.
-    const bool admitted =
-        native32 || caps.subgroup_size_32_admitted_max_wg >= threads;
-    return admitted &&
-        caps.max_compute_work_group_invocations >= threads &&
-        caps.max_compute_work_group_size[0] >= threads &&
-        caps.max_compute_shared_memory_size >= shared;
+  auto fits = [&caps](uint32_t sg) {
+    return omarchy::kvarn_sdpa_sg_fit_part(caps, sg) != 0u;
   };
   const char* env = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
   const uint32_t want =
