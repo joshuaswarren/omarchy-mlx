@@ -90,8 +90,8 @@ int main() {
     }
   }
 
-  const int K = 4;
-  const int32_t t0 = 3, p0 = 1;
+  const int K = 8;
+  const int32_t t0 = 3, p0 = 0;
 
   // Baseline: K sequential call() replays, threading the state output.
   std::vector<int32_t> seq_toks;
