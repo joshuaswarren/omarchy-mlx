@@ -18454,6 +18454,10 @@ bool dispatch_quantized_gemv_group(
       omarchy::qmm_swiglu_r2s19_p2_want(qmm_dev_name)) {
     swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2;
   }
+  if (swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast &&
+      omarchy::env_flag("MLX_OMARCHY_SWIGLU_R2S32_P2")) {
+    swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2;
+  }
   ComputeKernel resnorm_kernel =
       dtype == float16 ? ComputeKernel::QmmVecQ4ResNormF16R2S8 : geom.resnorm;
   // The f16 resnorm column is R2S8 (16 columns/workgroup) regardless of the
@@ -19383,15 +19387,24 @@ bool dispatch_quantized_gemv_group(
               omarchy::qmm_g14c_fast_only_default_part(
                   encoder.device().capabilities().device_name)))) {
           const auto& rn_caps = encoder.device().capabilities();
+          const auto& rn_hw = encoder.device().hardware_capabilities();
           if (params.shape[0] == 2560u &&
-              encoder.device().hardware_capabilities().subgroup_size == 32u &&
+              (rn_hw.subgroup_size == 32u ||
+               rn_hw.subgroup_size_32_admitted_max_wg >= 1024u) &&
+              rn_caps.max_compute_work_group_invocations >= 1024u &&
+              rn_caps.max_compute_work_group_size[0] >= 1024u &&
+              omarchy::env_flag("MLX_OMARCHY_RESNORM_D2560_R2S32_P2")) {
+            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S32W2VecUpFastD2560P2;
+          } else if (params.shape[0] == 2560u &&
+              rn_hw.subgroup_size == 32u &&
               rn_caps.max_compute_work_group_invocations >= 608u &&
               rn_caps.max_compute_work_group_size[0] >= 608u &&
               omarchy::qmm_resnorm_d2560_r2s19_up_default_part(
                   rn_caps.device_name)) {
             rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast;
           } else if (params.shape[0] == 2560u &&
-              encoder.device().hardware_capabilities().subgroup_size == 32u &&
+              (rn_hw.subgroup_size == 32u ||
+               rn_hw.subgroup_size_32_admitted_max_wg >= 640u) &&
               rn_caps.max_compute_work_group_invocations >= 640u &&
               rn_caps.max_compute_work_group_size[0] >= 640u &&
               omarchy::qmm_resnorm_d2560_r2s20_up_default_part(
@@ -19433,7 +19446,9 @@ bool dispatch_quantized_gemv_group(
           rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S19W2Vec;
         }
         const uint32_t rn_groups =
-            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast)
+            (rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S32W2VecUpFastD2560P2)
+                ? (params.shape[0] / 64u)
+                : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2VecUpFast)
                 ? omarchy::qmm_resnorm_d2560_r2s19_groups(params.shape[0])
                 : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast)
                        ? (params.shape[0] / 40u)
@@ -19444,7 +19459,7 @@ bool dispatch_quantized_gemv_group(
                                       rn_k ==
                                           ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastP2)
                                      ? (params.shape[0] / 20u)
-                                     : total_groups)));
+                                     : total_groups))));
         encoder.dispatch_compute(
             rn_k,
             rn_bindings,
@@ -19526,7 +19541,9 @@ bool dispatch_quantized_gemv_group(
       bindings4m[base + 3] = binding(member.node);
     }
     encoder.dispatch_compute(
-        ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
+        omarchy::env_flag("MLX_OMARCHY_MULTI_4M_R2S15_P2")
+            ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4MP2
+            : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M,
         bindings4m,
         params,
         total_groups,
@@ -19561,7 +19578,9 @@ bool dispatch_quantized_gemv_group(
             : (multi_r4s8_trim3_active
                    ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M
                    : (multi_r2s32_trim3_active
-                          ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
+                          ? (omarchy::env_flag("MLX_OMARCHY_MULTI_3M_R2S32_P2")
+                                 ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3MP2
+                                 : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M)
                           : (multi_r2s16_trim3_active
                                  ? ComputeKernel::
                                        QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M

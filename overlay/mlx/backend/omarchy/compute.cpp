@@ -1195,6 +1195,10 @@
 #include "sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256.h"
 #include "sealkv_seal_blocks_bf16.h"
+#include "qmm_vec_q4_swiglu_bf16_r2s32w2_fast_p2.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m_p2.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m_p2.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s32w2_vec_up_fast_d2560_p2.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_extreme_bf16.h"
 #include "reduce_row_extreme_f16.h"
@@ -2302,6 +2306,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
       return 256u;
 
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4MP2:
       return 480u;
 
     case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
@@ -2309,6 +2314,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
       return 608u;
 
     case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast:
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3MP2:
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S32W2VecUpFastD2560P2:
       return 1024u;
 
     default:
@@ -5208,6 +5216,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256_size};
     case ComputeKernel::SealKvSealBlocksBF16:
       return {sealkv_seal_blocks_bf16, sealkv_seal_blocks_bf16_size};
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2:
+      return {qmm_vec_q4_swiglu_bf16_r2s32w2_fast_p2, qmm_vec_q4_swiglu_bf16_r2s32w2_fast_p2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3MP2:
+      return {qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m_p2, qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m_p2_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4MP2:
+      return {qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m_p2, qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m_p2_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S32W2VecUpFastD2560P2:
+      return {qmm_vec_q4_resnorm_bf16_r2s32w2_vec_up_fast_d2560_p2, qmm_vec_q4_resnorm_bf16_r2s32w2_vec_up_fast_d2560_p2_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
     case ComputeKernel::ReduceRowChunkF32:

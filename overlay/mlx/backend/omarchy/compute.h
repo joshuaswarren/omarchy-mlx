@@ -2985,6 +2985,11 @@ enum class ComputeKernel : uint16_t {
   // SealKV Phase 3: fused GPU block-mean + 4-bit offset quant +
   // residual subtraction + affine Q2/Q4/Q8 quantization.
   SealKvSealBlocksBF16,
+  // RADV GFX1201 QMM_W2_PIPE double-buffered hot-tile variants (0-ULP).
+  QmmVecQ4SwigluBF16R2S32W2FastP2,
+  QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3MP2,
+  QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4MP2,
+  QmmVecQ4ResNormBF16R2S32W2VecUpFastD2560P2,
   Count,
 };
 
