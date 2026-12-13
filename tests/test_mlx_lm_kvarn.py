@@ -121,7 +121,8 @@ class KvarnPatchStaticTests(unittest.TestCase):
         txt = PATCH.read_text(encoding="utf-8")
         self.assertIn("+        import os", txt)
         self.assertLess(
-            txt.index("+        import os"), txt.index("MLX_OMARCHY_KVARN")
+            txt.index("+        import os"),
+            txt.index('+        if os.environ.get("MLX_OMARCHY_KVARN"'),
         )
 
 
