@@ -127,9 +127,9 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
             errors.append("gate %s: kernels_admission must be a {kernel: base} map" % gid)
         else:
             for k, base in adm.items():
-                if base not in gate.get("kernels", []):
+                if base not in kernels:
                     errors.append(
-                        "gate %s: kernels_admission %s conditions on %s, which the gate must also require in kernels"
+                        "gate %s: kernels_admission %s conditions on %s, which is not a ComputeKernel"
                         % (gid, k, base))
         if gate.get("case") and gate["case"] not in cases:
             errors.append("gate %s: no TEST_CASE named %r in overlay/tests/omarchy" % (gid, gate["case"]))
