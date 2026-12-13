@@ -7,7 +7,7 @@
 - **Device**: `Apple M3 Pro (G15S B1)` (18 GPU cores, `timestamp_period_ns=1`)
 - **Driver**: `Mesa 27.0.0-devel (git-b55088aa4e), Borealis, derived from Honeykrisp`, Vulkan `1.4.370`
 - **Wheel provenance**: `provenance: mlx-omarchy 0.32.4.dev202612131028+97e80b0 mx=0.32.4.dev202612131028+97e80b0 verified=match harness=97e80b0 core.cpython-314-aarch64-linux-gnu.so=sha256:10616e85ae635ce0 libmlx.so=sha256:efc413e39a65d54b`
-  (The subsequent receipt/test-runner commit is byte-identical in C++/Vulkan backend code and upstream patch content to wheel `97e80b0`.)
+  (**Scope note**: all live hardware numbers and the 6/6 GPU runtime test pass below were measured on wheel `97e80b0`. After rebasing onto `origin/main` `ec33da56a45` (`#2293`/`#2304`), commit `5cb0f16d3` replaced the new `CompletionDispatcher::poll_once()` helper with the existing public `Device::join_completed_handlers()` (adding a `current <= completions_->drained_value()` short-circuit in `device.cpp` and updating the three call sites in `encoder.cpp`/`eval.cpp`) so `overlay/mlx/backend/omarchy/device.h` stays untouched for `fused_parity_gate.py`. That post-measurement C++ delta is verified semantically equivalent and re-checked by `g++`/`clang++` syntax checks, `test_fused_parity_gate.py` 21/21, and `tests/test_stream_budget_contract.py` 3/3; the wheel was not rebuilt after `5cb0f16d3`.)
 
 ## Live Unit Test Suite
 Command:
