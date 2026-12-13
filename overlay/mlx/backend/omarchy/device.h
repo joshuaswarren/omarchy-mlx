@@ -1486,6 +1486,31 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// Pipelined-load twins of the plain-W2 (non-upfront) G13C hot tiles —
+// QmmVecQ4SwigluBF16R2S19W2FastP2 and
+// QmmVecQ4ResNormBF16R2S10W2VecFastP2 (QMM_W2_PIPE on the low-register
+// serial fast-tile loop). Identical geometry and fma order (0-ULP by
+// construction); only load issue timing moves. Default ON for G13C
+// pending the matched disjoint jw16 ABBA; =0 restores the serial variant,
+// =1 opts other devices in.
+inline bool qmm_swiglu_r2s19_p2_want(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19_P2")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
+inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_P2")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  return device_name.find("G13C") != std::string::npos;
+}
+
 inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
   return (width + 61u) / 62u;
 }

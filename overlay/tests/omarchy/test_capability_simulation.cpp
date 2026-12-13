@@ -3997,6 +3997,42 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
 }
 
+// QMM_W2_PIPE twins of the plain-W2 G13C hot tiles (swiglu R2S19W2FastP2,
+// resnorm D2560 R2S10W2VecFastP2): same geometry and fma order as the
+// serial picks, double-buffered loads. Default on G13C; =0 vetoes back to
+// the serial kernel, =1 opts a non-listed part in.
+TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+
+  EnvScope sw_p2("MLX_OMARCHY_SWIGLU_R2S19_P2");
+  EnvScope rn_p2("MLX_OMARCHY_RESNORM_D2560_P2");
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S19_P2");
+  unsetenv("MLX_OMARCHY_RESNORM_D2560_P2");
+
+  // Unset: G13C takes the pipelined twins; G14C keeps the serial tiles.
+  CHECK(qmm_swiglu_r2s19_p2_want(g13c));
+  CHECK(qmm_resnorm_d2560_p2_want(g13c));
+  CHECK(!qmm_swiglu_r2s19_p2_want(g14c));
+  CHECK(!qmm_resnorm_d2560_p2_want(g14c));
+
+  // =0 restores the serial kernels on the default-on part.
+  setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "0", 1);
+  setenv("MLX_OMARCHY_RESNORM_D2560_P2", "0", 1);
+  CHECK(!qmm_swiglu_r2s19_p2_want(g13c));
+  CHECK(!qmm_resnorm_d2560_p2_want(g13c));
+
+  // =1 opts a non-listed part in; an empty value behaves as unset.
+  setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_D2560_P2", "1", 1);
+  CHECK(qmm_swiglu_r2s19_p2_want(g14c));
+  CHECK(qmm_resnorm_d2560_p2_want(g14c));
+  setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "", 1);
+  CHECK(qmm_swiglu_r2s19_p2_want(g13c));
+  CHECK(!qmm_swiglu_r2s19_p2_want(g14c));
+}
+
 // BEY-05 wire: the lm_head R2S32W2 arm won the matched jw16 ABBA against
 // R2S16W2FastMidsbB1 on G13C's measured greedy decode, so G13C is in the
 // shared R2S32 default list both lm_head sites consult, while the midsb

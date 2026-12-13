@@ -2957,6 +2957,11 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSealKvK4V2P1R2BF16Hd128,
   SdpaDecodeSealKvK4V2P1R4BF16Hd128,
   SdpaDecodeSealKvK4V2P1R8BF16Hd128,
+  // Appended to keep profile kernel ids stable: QMM_W2_PIPE twins of the
+  // plain-W2 (non-upfront) G13C hot tiles — swiglu R2S19 (608 threads) and
+  // resnorm-midSB R2S10 (320 threads). Same math, double-buffered loads.
+  QmmVecQ4SwigluBF16R2S19W2FastP2,
+  QmmVecQ4ResNormBF16R2S10W2VecFastP2,
   Count,
 };
 

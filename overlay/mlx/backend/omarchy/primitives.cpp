@@ -18447,6 +18447,13 @@ bool dispatch_quantized_gemv_group(
       }
     }
   }
+  // QMM_W2_PIPE twin of the plain-W2 R2S19 swiglu tile (same geometry and
+  // fma order, double-buffered loads): covers every arm that lands on the
+  // serial R2S19 pick. qmm_swiglu_r2s19_p2_want is the tri-state override.
+  if (swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast &&
+      omarchy::qmm_swiglu_r2s19_p2_want(qmm_dev_name)) {
+    swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2;
+  }
   ComputeKernel resnorm_kernel =
       dtype == float16 ? ComputeKernel::QmmVecQ4ResNormF16R2S8 : geom.resnorm;
   // The f16 resnorm column is R2S8 (16 columns/workgroup) regardless of the
@@ -19393,7 +19400,9 @@ bool dispatch_quantized_gemv_group(
           } else if (params.shape[0] == 2560u &&
               omarchy::qmm_resnorm_d2560_r2s10_default_part(
                   rn_caps.device_name)) {
-            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
+            rn_k = omarchy::qmm_resnorm_d2560_p2_want(rn_caps.device_name)
+                ? ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastP2
+                : ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
           } else {
             rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
           }
@@ -19431,7 +19440,9 @@ bool dispatch_quantized_gemv_group(
                        : ((rn_k == ComputeKernel::QmmVecQ4ResNormBF16R2S19W2Vec)
                               ? ((params.shape[0] + 37u) / 38u)
                               : ((rn_k ==
-                                  ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)
+                                          ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast ||
+                                      rn_k ==
+                                          ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastP2)
                                      ? (params.shape[0] / 20u)
                                      : total_groups)));
         encoder.dispatch_compute(
