@@ -209,12 +209,17 @@ def loopspec_generate_step(
 
 
 def _readouts(engine: _BatchedEngine, rows: list[_Row]) -> None:
-    """LoopAhead's drafting rule on the batched step: every row below the
-    final pass drafts from its early exit, oldest first; a deeper draft that
-    disagrees with the young rows below it rolls them back and respawns them
-    from the deeper guess (the gated second proposal's effect)."""
-    idx = 0
-    while idx < len(rows):
+    """One early-exit draft per step, from the deepest eligible row.
+
+    The deepest exit is the best draft and each draft costs a 6-layer coda
+    pass, so re-drafting every row every step (LoopAhead's rule) buys little
+    and costs a second coda stream: measured on the real checkpoint
+    (256 tokens, 16-inch M1 Max), one-exit is exact and ~11% faster than
+    two-exit (21.3 vs 19.2 tok/s vs 25.3 plain). The replacement rule is
+    LoopAhead's: when the draft disagrees with the young row below, that row
+    and everything under it are rolled back and respawned from the draft.
+    """
+    for idx in range(len(rows) - 1, -1, -1):
         row = rows[idx]
         if (
             row.stage >= engine.passes
@@ -222,20 +227,21 @@ def _readouts(engine: _BatchedEngine, rows: list[_Row]) -> None:
             or row.normed is None
             or not engine.can_draft(row)
         ):
-            idx += 1
             continue
         guess = engine.draft(row)
         if idx + 1 < len(rows):
             child = rows[idx + 1]
             if child.token == guess:
-                idx += 1
-                continue
+                return
             engine.stats["dropped"] += len(rows) - idx - 1
             if row.stage >= 2:
                 engine.stats["d2_redirects"] += 1
             engine.drop(rows[idx + 1 :])
             del rows[idx + 1 :]
+        else:
+            if guess == row.token:
+                return
         child = _Row(guess, row.pos + 1, False)
         engine.advance_serial_prelude(child)
         rows.insert(idx + 1, child)
-        idx += 2
+        return

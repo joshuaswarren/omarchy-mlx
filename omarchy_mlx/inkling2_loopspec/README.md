@@ -93,14 +93,16 @@ venv `~/.venvs/w98-b60`):**
   the same harness — LoopSpec is the first exact pipelined looped decode on
   this stack.
 
-**Speed: NOT yet a win — 20.0 vs 25.9 tok/s plain (0.77x).** The mechanism
+**Speed: 21.3 vs 25.3 tok/s plain (0.84x) after the one-exit readout tuning** (the first pass measured 20.0/25.9 = 0.77x with two exits per step; a single deepest-exit draft per step is exact and ~11% faster — each draft costs a 6-layer coda pass, and the second draft bought a lower hit rate than it cost). The mechanism
 works (346 batched steps for 256 tokens = 2.2x fewer core weight streams than
 plain's 3-per-token), but per-visit Python/MLX graph-dispatch overhead and the
 1.35 steps-per-token stagger eat the saving. The paper's 3.4x comes from a
 CUDA-graph-compiled step. Named follow-ups:
 
 1. `mx.compile` the batched step (or a Metal/CUDA fused step kernel) — the
-   overhead is dispatch, not math.
+   overhead is dispatch, not math. The measured wall-clock gap is now the
+   1.4 steps-per-token stagger plus per-visit dispatch; a compiled step with
+   explicit cache-state passing is the remaining lever.
 2. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4
    KV residual) — attacks attention/KV, complementary.
 3. LoopCache cyclic KV — the long-context leg.
