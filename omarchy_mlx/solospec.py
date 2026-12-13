@@ -123,15 +123,19 @@ class SoloSpecAdapter:
     def attach(self, model):
         if self.hooks:
             raise RuntimeError("adapter is already attached")
-        for stem, pair in self.pairs.items():
-            *parent_path, attr = stem.split(".")
-            parent = _resolve_parent(model, parent_path)
-            original = getattr(parent, attr)
-            if not isinstance(original, (nn.Linear, nn.QuantizedLinear)):
-                raise TypeError(f"{stem} is not a linear layer")
-            wrapper = ToggleLoRA(original, pair["a"], pair["b"], self.scale, self)
-            setattr(parent, attr, wrapper)
-            self.hooks.append((parent, attr, original))
+        try:
+            for stem, pair in self.pairs.items():
+                *parent_path, attr = stem.split(".")
+                parent = _resolve_parent(model, parent_path)
+                original = getattr(parent, attr)
+                if not isinstance(original, (nn.Linear, nn.QuantizedLinear)):
+                    raise TypeError(f"{stem} is not a linear layer")
+                wrapper = ToggleLoRA(original, pair["a"], pair["b"], self.scale, self)
+                setattr(parent, attr, wrapper)
+                self.hooks.append((parent, attr, original))
+        except Exception:
+            self.detach()
+            raise
         self.enabled = False
         return self
 
@@ -175,7 +179,12 @@ def _split(model):
 
 def _snapshot(cache):
     """Per-layer committed state. `state` covers both KV layers (keys/values + offset, whose
-    length is derived from the stored arrays) and recurrent layers' array lists."""
+    length is derived from the stored arrays) and recurrent layers' array lists.
+
+    Supported cache shapes: any layer cache exposing a list/tuple `.state` (KVCache,
+    QuantizedKVCache, ArraysCache), offset-only caches as a fallback, and None slots.
+    A cache kind outside those shapes snapshots as None and is left untouched on restore —
+    its speculative writes then persist, which is detectable only as a parity failure."""
     snap = []
     for c in cache:
         if c is None:
@@ -222,7 +231,7 @@ def decode(
     adapter: SoloSpecAdapter,
     width: int = 32,
     max_new_tokens: int = 128,
-    mask_token: str = "<|fim_pad|>",
+    mask_token: str = None,
     sampler=None,
     on_round=None,
 ):
@@ -240,6 +249,7 @@ def decode(
     """
     from mlx_lm.models.cache import make_prompt_cache
 
+    mask_token = mask_token or adapter.mask_token
     mask_id = tokenizer.convert_tokens_to_ids(mask_token)
     if tokenizer.convert_ids_to_tokens(mask_id) != mask_token:
         raise ValueError(f"the tokenizer has no {mask_token} token")
@@ -286,9 +296,11 @@ def decode(
             break
         snap = _snapshot(cache)
         adapter.enabled = True
-        with _all_visible(trunk):
-            draft = forward(embeddings=block(pending, verifier, count)[None])
-        adapter.enabled = False
+        try:
+            with _all_visible(trunk):
+                draft = forward(embeddings=block(pending, verifier, count)[None])
+        finally:
+            adapter.enabled = False
         _restore(cache, snap)
         draft = draft.astype(mx.float32)
         draft[:, mask_id] = -1e4
