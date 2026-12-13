@@ -1,0 +1,63 @@
+{
+  "model": "/Users/joshuawarren/models/Qwen3.8-27B-MLX-4bit",
+  "adapter": "adapter-qwen38",
+  "width": 32,
+  "temp": 0.0,
+  "runs": [
+    {
+      "prompt": "Write a Python function that computes the edit distance between ",
+      "order": [
+        "unsteered",
+        "solospec"
+      ],
+      "sha": {
+        "unsteered": "78444b302a71392b6490c42e2213e59692b4e574cba56013afd5a69b76a903fb",
+        "solospec": "78444b302a71392b6490c42e2213e59692b4e574cba56013afd5a69b76a903fb"
+      },
+      "arms": {
+        "unsteered": {
+          "terminal": null,
+          "wall_s": 8.117,
+          "n": 96
+        },
+        "solospec": {
+          "terminal": null,
+          "wall_s": 27.145,
+          "n": 96,
+          "rounds": 20,
+          "accepted_mean": 3.9,
+          "tokens_per_round": 4.8
+        }
+      },
+      "bit_exact": true
+    },
+    {
+      "prompt": "Explain why the sky is blue in three short paragraphs.",
+      "order": [
+        "solospec",
+        "unsteered"
+      ],
+      "sha": {
+        "solospec": "d5c55709ed11ab177c09a0ef581b6362e3cc821e411084e6bdfa69f698a39378",
+        "unsteered": "f54b225fe1e97e41654a978279360e054038451bcd7f4d519319c1f717b35131"
+      },
+      "arms": {
+        "solospec": {
+          "terminal": null,
+          "wall_s": 31.063,
+          "n": 96,
+          "rounds": 21,
+          "accepted_mean": 3.67,
+          "tokens_per_round": 4.57
+        },
+        "unsteered": {
+          "terminal": null,
+          "wall_s": 8.407,
+          "n": 96
+        }
+      },
+      "bit_exact": false
+    }
+  ],
+  "all_bit_exact": false
+}
