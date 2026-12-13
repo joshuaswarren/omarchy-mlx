@@ -2982,7 +2982,6 @@ enum class ComputeKernel : uint16_t {
   // shared prefix and a private tail each run one pass-1 dispatch into
   // one scratch without a concat. Appended before Count.
   SdpaDecodeSplitP1SegR4BF16Hd128,
->>>>>>> 289e5b55a (omarchy: two-segment shared-prefix KV decode SDPA (ddalcu/mlx-serve#1692 port))
   Count,
 };
 
