@@ -1470,19 +1470,6 @@ inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
   return device_name.find("G14C") != std::string::npos;
 }
 
-// Pipelined-load SwiGLU R2S32W2Fast variant
-// (QmmVecQ4SwigluBF16R2S32W2FastP2): identical geometry and fma order
-// (0-ULP by construction); next-iteration loads issue past the current fma
-// block. FALSIFIED on RADV GFX1201 (RX 9070): paired 16-round ABBA on
-// Qwen3.8-9B-4bit decode - identical digests but ~1% slower per call (avg
-// 12610 vs 12491 ticks); the gate+up double prefetch set costs more than
-// the latency-hiding gain at 1024 lanes. Env opt-in only:
-// MLX_OMARCHY_SWIGLU_P2=1.
-inline bool qmm_swiglu_p2_want(const std::string& device_name) {
-  const char* env = std::getenv("MLX_OMARCHY_SWIGLU_P2");
-  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-}
-
 // Pipelined-load ResNormVec4 R2S32W2FastD4096 variant
 // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2): identical geometry and fma
 // order (0-ULP by construction). RADV GFX1201 (RX 9070, Mesa 26.3.1)

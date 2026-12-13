@@ -24,8 +24,11 @@ New instantiations:
 - `QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2` — **default ON for
   RADV GFX1201** (env `MLX_OMARCHY_RESNORM_D4096_P2=0` veto, =1 opt-in
   elsewhere).
-- `QmmVecQ4SwigluBF16R2S32W2FastP2` — registered but **env opt-in
-  only** (`MLX_OMARCHY_SWIGLU_P2=1`); falsified for perf, see below.
+- `QmmVecQ4SwigluBF16R2S32W2FastP2` — **removed from this PR**:
+  falsified for perf AND the serial R2S32 tile is never admitted on
+  lavapipe, so no CI runner can enforce its dispatch (a `kernels=[]`
+  gate would be hollow). The arm stays in branch history / on
+  `w8y/qmm-swiglu-r2s32-p2`-style side branches, env-gated off.
 
 ## Numbers (RX 9070 RADV GFX1201, Mesa 26.3.1, aarch64)
 
@@ -52,8 +55,8 @@ dispatches and digests are identical, but per-call ticks go the wrong
 way (P2 12610 vs serial 12491, ~+1%). The gate+up double prefetch set
 (~24 regs/lane vs ~14 for ResNorm) likely costs register
 pressure/occupancy at 1024 lanes; latency-hiding doesn't pay for
-itself. Variant stays registered but env-gated off; the shader branch
-is compile-time only. Scope note: the serial swiglu build lacks
+itself. Variant was dropped from this PR after the falsification -
+a kernel no CI runner can enforce only adds unverifiable surface. Scope note: the serial swiglu build lacks
 `QMM_W2_UPFRONT`, so this variant pipelines the strided k-walk only -
 the row-level `Q4_ROWS` loads are not double-buffered.
 
@@ -72,7 +75,8 @@ the row-level `Q4_ROWS` loads are not double-buffered.
   doesn't preserve the G14C 0-ULP claim). Do not admit.
 - `Q4_TOP1_GEMV` (fused lm_head top-1): identical digests, neutral
   wall (4/8). Falsified for perf.
-- `SWIGLU_P2`: identical digests, ~+1% per-call. Falsified for perf.
+- `SWIGLU_P2`: identical digests, ~+1% per-call. Falsified for perf;
+  removed from this PR (not lavapipe-admissible, so unverifiable).
 - `LM_R2S32` (lm_head R2S32W2FastB1): +1.35%, 8/8, identical —
   measured win, NOT in this diff (separate arm; kernel routing change,
   not pipelining).
