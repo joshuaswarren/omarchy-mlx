@@ -318,6 +318,7 @@ def main() -> int:
     turn["load_s"] = time.monotonic() - t0
     turn["peak_mem_gb_after_load"] = mx.get_peak_memory() / 1e9
     turn["cache_mem_gb_after_load"] = mx.get_cache_memory() / 1e9
+    turn["active_mem_gb_after_load"] = mx.get_active_memory() / 1e9
     save()
     bench = Bench(model, tok)
 
