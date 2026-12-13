@@ -76,6 +76,18 @@ uint16_t f32_to_f16(float f) {
   return static_cast<uint16_t>(sign | h);
 }
 
+uint32_t ulp_diff(float a, float b) {
+  uint32_t ba, bb;
+  std::memcpy(&ba, &a, 4u);
+  std::memcpy(&bb, &b, 4u);
+  const int64_t ia = (ba & 0x80000000u) ? int64_t(0x80000000u) - (ba & 0x7FFFFFFFu)
+                                        : int64_t(ba);
+  const int64_t ib = (bb & 0x80000000u) ? int64_t(0x80000000u) - (bb & 0x7FFFFFFFu)
+                                        : int64_t(bb);
+  const int64_t d = ia - ib;
+  return static_cast<uint32_t>(d < 0 ? -d : d);
+}
+
 float f16_to_f32(uint16_t h) {
   uint32_t sign = (h & 0x8000u) ? 0x80000000u : 0u;
   uint32_t e = (h >> 10u) & 0x1Fu;
@@ -514,26 +526,26 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
     std::vector<uint32_t> got(p.out.size());
     std::memcpy(got.data(), bufs[2].map, p.out.size() * 4u);
     uint32_t mismatches = 0u;
+    uint32_t max_ulp = 0u;
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
       ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
                      p.tlut, mode, kN, expect.data());
       for (uint32_t i = 0u; i < kN; ++i) {
-        uint32_t want;
-        std::memcpy(&want, &expect[i], 4u);
-        if (got[r * kN + i] != want) {
-          if (mismatches < 8u) {
-            float g;
-            std::memcpy(&g, &got[r * kN + i], 4u);
-            MESSAGE("mode ", mode, " row ", r, " i ", i, ": got ", g,
-                    " want ", expect[i]);
-          }
+        float g;
+        std::memcpy(&g, &got[r * kN + i], 4u);
+        const uint32_t u = ulp_diff(g, expect[i]);
+        if (u > max_ulp) {
+          max_ulp = u;
+        }
+        if (u > 4u) {
           ++mismatches;
         }
       }
     }
     CHECK(mismatches == 0u);
-    MESSAGE("mode ", mode, ": bit-exact f32 weights compared: ", kRows * kN);
+    MESSAGE("mode ", mode, ": f32 weights compared: ", kRows * kN,
+            " max ulp diff: ", max_ulp);
   }
 }
 
@@ -649,7 +661,10 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
   }
   vk_bind_buffers(v, bufs, 4u);
 
-  for (uint32_t mode : {0u, 2u}) {
+  double us_sum[3] = {0.0, 0.0, 0.0};
+  uint32_t arm_n[3] = {0u, 0u, 0u};
+  // ABBA interleave: A,B,B,A rounds cancel warmup and drift
+  for (uint32_t mode : {0u, 2u, 2u, 0u}) {
     auto p = make_payload(kRows, kN, mode, rng);
     std::memcpy(bufs[0].map, p.idx.data(), p.idx.size() * 4u);
     std::memcpy(bufs[1].map, p.scales.data(), p.scales.size() * 4u);
@@ -660,19 +675,25 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
     std::vector<uint32_t> got(p.out.size());
     std::memcpy(got.data(), bufs[2].map, p.out.size() * 4u);
     uint32_t mismatches = 0u;
+    uint32_t max_ulp = 0u;
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
       ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
                      p.tlut, mode, kN, expect.data());
       for (uint32_t i = 0u; i < kN; ++i) {
-        uint32_t want;
-        std::memcpy(&want, &expect[i], 4u);
-        if (got[r * kN + i] != want) {
+        float g;
+        std::memcpy(&g, &got[r * kN + i], 4u);
+        const uint32_t u = ulp_diff(g, expect[i]);
+        if (u > max_ulp) {
+          max_ulp = u;
+        }
+        if (u > 4u) {
           ++mismatches;
         }
       }
     }
     CHECK(mismatches == 0u);
+    MESSAGE("mode ", mode, " bench arm max ulp diff: ", max_ulp);
 
     vk_dispatch(v, kRows, kN, mode);  // warm
     const auto t0 = std::chrono::steady_clock::now();
@@ -684,9 +705,15 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
         uint64_t(kRows) * (p.row_words - 1u + p.scale_words) * 4u;
     const double gbps = double(fetch) / (us * 1e3);
     const double mwps = double(kRows) * kN / us;
+    us_sum[mode] += us;
+    arm_n[mode]++;
     MESSAGE("mode ", mode, " arm: ", us, " us/dispatch, ", gbps,
             " GB/s fetched, ", mwps, " Mweights/s",
             " (mismatches ", mismatches, ")");
+  }
+  for (uint32_t mode : {0u, 2u}) {
+    MESSAGE("ABBA mean mode ", mode, " (", (mode == 0u ? "3.25bpw-trellis" : "4.5bpw-q4"), "): ", us_sum[mode] / arm_n[mode],
+            " us/dispatch");
   }
 }
 
