@@ -4,21 +4,28 @@
 per-layer reference at the same policy, slab allocator invariants, and the
 composable dense-view contract the fused SDPA kernels require."""
 
+from __future__ import annotations
+
 import hashlib
 import unittest
 
-import mlx.core as mx
+try:
+    import mlx.core as mx
 
-from omarchy_mlx.allotrope import (
-    AllotropeCache,
-    Format,
-    LayeredCaches,
-    Policy,
-    Precision,
-    Slab,
-    SlabFull,
-    TOKENS_PER_BLOCK,
-)
+    from omarchy_mlx.allotrope import (
+        AllotropeCache,
+        Format,
+        LayeredCaches,
+        Policy,
+        Precision,
+        Slab,
+        SlabFull,
+        TOKENS_PER_BLOCK,
+    )
+
+    _HAS_MLX = True
+except ImportError:
+    _HAS_MLX = False
 
 NLAYERS = 8
 B, H, D = 1, 4, 128
@@ -30,10 +37,11 @@ def _sha(a: mx.array) -> str:
     return hashlib.sha256(bytes(flat.tolist())).hexdigest()[:16]
 
 
-def _block(seed: int, t: int, dtype=mx.bfloat16) -> mx.array:
-    return mx.random.normal((B, H, t, D), dtype=dtype, key=mx.random.key(seed))
+def _block(seed: int, t: int, dtype=None) -> mx.array:
+    return mx.random.normal((B, H, t, D), dtype=dtype or mx.bfloat16, key=mx.random.key(seed))
 
 
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
 class TestSlab(unittest.TestCase):
     def test_alloc_free_coalesce(self):
         slab = Slab(1 << 20)
@@ -66,6 +74,7 @@ class TestSlab(unittest.TestCase):
             slab.alloc(1)
 
 
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
 class TestPolicy(unittest.TestCase):
     def test_anchor_and_mid(self):
         pol = Policy(anchor_layers=2, mid_bits=Precision.Q8, sink_blocks=1)
@@ -81,6 +90,7 @@ class TestPolicy(unittest.TestCase):
             Format(3)
 
 
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
 class TestCache(unittest.TestCase):
     def _fill(self, cache, seeds=(1, 2, 3), tails=(96, 64, 20)):
         for layer in range(NLAYERS):
