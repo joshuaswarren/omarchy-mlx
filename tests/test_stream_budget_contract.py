@@ -63,7 +63,7 @@ class StreamBudgetContractTests(unittest.TestCase):
 
         dev_cpp = (ROOT / "overlay/mlx/backend/omarchy/device.cpp").read_text()
         self.assertIn("set_suppress_budget(true)", dev_cpp)
-        self.assertIn("CompletionDispatcher::poll_once()", dev_cpp)
+        self.assertIn("Device::join_completed_handlers()", dev_cpp)
         self.assertIn("any_stream_budget()", dev_cpp)
 
         cmake = (ROOT / "overlay/mlx/backend/omarchy/CMakeLists.txt").read_text()

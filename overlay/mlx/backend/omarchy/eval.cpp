@@ -446,7 +446,7 @@ void reset_stream_budget(Stream s) {
 }
 
 double get_stream_usage(Stream s) {
-  omarchy::device(s.device.index).completions().poll_once();
+  omarchy::device(s.device.index).join_completed_handlers();
   return omarchy::get_stream_budget(s.index)->usage();
 }
 

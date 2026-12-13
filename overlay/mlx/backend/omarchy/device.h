@@ -455,11 +455,6 @@ class CompletionDispatcher {
       std::vector<std::function<void()>> handlers,
       VkEvent started = VK_NULL_HANDLE);
   void wait(uint64_t value);
-  // Non-blocking drain of submissions whose timeline semaphore has
-  // already advanced on the GPU. Used by stream-budget checks and usage
-  // queries so completion handlers run without waiting for the
-  // background poll interval.
-  void poll_once();
   uint64_t drained_value();
   void reset_progress_event(VkEvent event);
   bool has_active_submission(uint64_t through_value);

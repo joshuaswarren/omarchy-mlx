@@ -2394,7 +2394,7 @@ void Device::join_completed_handlers() {
   uint64_t current = 0;
   if (vk::device_table().GetSemaphoreCounterValue(
           device_, completions_->semaphore(), &current) != VK_SUCCESS ||
-      current == 0) {
+      current == 0 || current <= completions_->drained_value()) {
     return;
   }
   completions_->wait(current);
@@ -2962,24 +2962,6 @@ void CompletionDispatcher::drain_through(uint64_t max_value) {
   cv_.notify_all();
   // |release| frees when this function returns: by then drained_value_
   // names a later generation, so the previous one is provably finished.
-}
-
-void CompletionDispatcher::poll_once() {
-  if (device_ == VK_NULL_HANDLE || semaphore_ == VK_NULL_HANDLE) {
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> lk(mutex_);
-    if (pending_.empty()) {
-      return;
-    }
-  }
-  uint64_t current = 0;
-  if (vk::device_table().GetSemaphoreCounterValue(
-          device_, semaphore_, &current) == VK_SUCCESS &&
-      current > 0) {
-    drain_through(current);
-  }
 }
 
 uint64_t CompletionDispatcher::drained_value() {

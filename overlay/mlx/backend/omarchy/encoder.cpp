@@ -364,7 +364,7 @@ CommandEncoder::CommandEncoder(Device& device, int stream_index)
 bool CommandEncoder::check_budget() {
   if (budget_ops_ == 0 ||
       (budget_ops_ == StreamBudget::kNoLimit && budget_->is_limited())) {
-    device_.completions().poll_once();
+    device_.join_completed_handlers();
     budget_ops_ = budget_->max_ops();
   }
   return budget_ops_ > 0;
@@ -376,7 +376,7 @@ void CommandEncoder::wait_for_budget() {
   }
   flush_deferred_signal_encoders();
   budget_ops_ = budget_->wait_for_ops(
-      [this]() { device_.completions().poll_once(); });
+      [this]() { device_.join_completed_handlers(); });
 }
 
 // Encoders that owe a deferred event signal, process-wide. get_command_
