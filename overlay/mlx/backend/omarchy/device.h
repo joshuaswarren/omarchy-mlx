@@ -3443,6 +3443,22 @@ inline bool norm_apple_128_default_part(
       physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 
+// The *NormApple* subgroup-tree sites selected through
+// apple_norm_enabled (standalone FastRmsNormApple, FastAddRmsNormApple,
+// gated/scaled norms, non-128 fused rope+norm) with
+// MLX_OMARCHY_NORM_APPLE unset: parts where the apple row reduction
+// defaults off because the deployed kernels were measured faster:
+//   BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe): Qwen3.5-2B-MLX-4bit decode
+//     (4-pair interleaved ABBA, NORM_APPLE=1 vs rule default):
+//     +7.7% (72.0-72.9 -> 77.0-78.6 tok/s). The D=128 rope+norm site is
+//     NOT covered: FastRopeNormAppleBF16W128 beats the composed W128
+//     build on ANV (Qwen3-4B-4bit ABBA, +5-9%), so
+//     apple_norm_128_allowed keeps its own part rule.
+// Env contract: MLX_OMARCHY_NORM_APPLE=1 opts back in, =0 off. Pure.
+inline bool norm_apple_off_default_part(const std::string& device_name) {
+  return device_name.find("BMG") != std::string::npos;
+}
+
 inline bool gemv_balanced_qkv_widths_ok(const std::vector<int64_t>& widths) {
   if (widths.size() != 3) {
     return false;

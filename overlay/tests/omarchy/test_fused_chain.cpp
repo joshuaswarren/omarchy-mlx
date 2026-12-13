@@ -2564,6 +2564,14 @@ TEST_CASE("fused gemv default: the part rule") {
       "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
 }
 
+TEST_CASE("norm apple default: the part rule") {
+  CHECK(omarchy::norm_apple_off_default_part(
+      "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
+  CHECK_FALSE(omarchy::norm_apple_off_default_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::norm_apple_off_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::norm_apple_off_default_part(""));
+}
+
 TEST_CASE("sdpa online rope default: G13G is off") {
   unsetenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
   CHECK_EQ(omarchy::sdpa_online_rope_max_keys("Apple M1 (G13G B1)", 128, false), 0u);
