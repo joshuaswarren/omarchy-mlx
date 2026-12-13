@@ -449,10 +449,29 @@ bool apple_norm_subgroup_ready(const omarchy::Device& device) {
 // guard. MLX_OMARCHY_NORM_APPLE_128=1 forces the part rule on and =0
 // off on any chip; the 64-row bound and the subgroup probe sit at the
 // call site.
+// The part rule that defaults the *NormApple* family off
+// (omarchy::norm_apple_off_default_part): applies only when neither the
+// master knob nor the matching per-width knob is set, so every explicit
+// env setting keeps its meaning on an off-default part.
+bool norm_apple_default_off(
+    const omarchy::Device& device,
+    const char* width_env) {
+  if (omarchy::env_str("MLX_OMARCHY_NORM_APPLE") != nullptr ||
+      (width_env != nullptr && omarchy::env_str(width_env) != nullptr)) {
+    return false;
+  }
+  return omarchy::norm_apple_off_default_part(
+      device.capabilities().device_name);
+}
+
 bool apple_norm_128_allowed(const omarchy::Device& device) {
   if (omarchy::env_str("MLX_OMARCHY_NORM_APPLE_128") != nullptr) {
     return omarchy::env_flag("MLX_OMARCHY_NORM_APPLE_128");
   }
+  // The W128 rope+norm build is NOT covered by
+  // norm_apple_off_default_part: measured faster than the composed
+  // FastRopeNormBF16W128 on BMG G21 (ANV) — the off-default rule covers
+  // only the apple_norm_enabled sites (standalone/gated/scaled norms).
   return omarchy::norm_apple_128_default_part(
       device.capabilities().device_name, device.physical_type());
 }
@@ -465,6 +484,12 @@ bool apple_norm_enabled(
     return false;
   }
   if (row_length == 4096u && !apple_norm_4096_allowed(device)) {
+    return false;
+  }
+  const char* width_env = row_length == 2560u
+      ? "MLX_OMARCHY_NORM_APPLE_2560"
+      : row_length == 4096u ? "MLX_OMARCHY_NORM_APPLE_4096" : nullptr;
+  if (norm_apple_default_off(device, width_env)) {
     return false;
   }
   return apple_norm_subgroup_ready(device) &&
