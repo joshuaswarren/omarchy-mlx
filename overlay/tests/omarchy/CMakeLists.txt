@@ -28,9 +28,43 @@ target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
                            ${CMAKE_BINARY_DIR}/mlx/backend/omarchy/shaders)
-if(TARGET omarchy_shaders)
-  add_dependencies(omarchy_qtip325_deq_lavapipe_tests omarchy_shaders)
+# The qtip325 decode arm is a dispatch-level prototype with no ComputeKernel
+# row yet — the shader is built test-locally so the backend omarchy_shader()
+# table stays fully wired (check_compute_kernel_wiring rule 3).
+set(QTIP325_SHADERS_DIR ${CMAKE_CURRENT_BINARY_DIR}/qtip325_shaders)
+set(QTIP325_SPV ${QTIP325_SHADERS_DIR}/qtip325_deq.spv)
+set(QTIP325_HDR ${QTIP325_SHADERS_DIR}/qtip325_deq.h)
+set(QTIP325_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/qtip325_deq.comp)
+if(OMARCHY_GLSLC)
+  add_custom_command(
+    OUTPUT "${QTIP325_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${QTIP325_SRC}"
+            -o "${QTIP325_SPV}"
+    DEPENDS "${QTIP325_SRC}"
+    VERBATIM)
+else()
+  add_custom_command(
+    OUTPUT "${QTIP325_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${QTIP325_SRC}"
+            -o "${QTIP325_SPV}"
+    DEPENDS "${QTIP325_SRC}"
+    VERBATIM)
 endif()
+add_custom_command(
+  OUTPUT "${QTIP325_HDR}"
+  COMMAND
+    "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
+    -DNAME=qtip325_deq
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  DEPENDS "${QTIP325_SPV}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  VERBATIM)
+target_sources(omarchy_qtip325_deq_lavapipe_tests PRIVATE "${QTIP325_HDR}")
+target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
+                           ${QTIP325_SHADERS_DIR})
 add_test(NAME omarchy_qtip325_deq_lavapipe_tests COMMAND omarchy_qtip325_deq_lavapipe_tests)
 set_tests_properties(omarchy_qtip325_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
 

@@ -499,7 +499,8 @@ void vk_dispatch(const VkRig& v, uint32_t n_rows, uint32_t n_weights,
                      0u, sizeof(push), push);
   for (uint32_t i = 0u; i < repeats; ++i) {
     if (mode >= 3u) {
-      vkCmdDispatch(v.cmd, (n_weights + 63u * 16u) / (64u * 16u), n_rows, 1u);
+      vkCmdDispatch(v.cmd, (n_weights + 64u * 16u - 1u) / (64u * 16u), n_rows,
+                    1u);
     } else {
       vkCmdDispatch(v.cmd, (n_rows + 63u) / 64u, 1u, 1u);
     }
