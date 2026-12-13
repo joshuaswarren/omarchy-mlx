@@ -38,8 +38,15 @@ namespace {
 
 constexpr uint32_t kL = 16u;
 
-uint32_t arm_kv(uint32_t mode) { return mode == 2u ? 4u : 3u; }
-uint32_t arm_group(uint32_t mode) { return mode == 2u ? 32u : 64u; }
+uint32_t arm_kv(uint32_t mode) { return (mode == 2u || mode == 4u) ? 4u : 3u; }
+uint32_t arm_group(uint32_t mode) {
+  return (mode == 2u || mode == 4u) ? 32u : 64u;
+}
+// The vectorized arms (3/4) decode the same values as the serial arms
+// (0/2) — the trellis window makes the walk dependency-free.
+uint32_t arm_ref_mode(uint32_t mode) {
+  return mode == 3u ? 0u : mode == 4u ? 2u : mode;
+}
 uint32_t arm_row_words(uint32_t n, uint32_t mode) {
   return (n * arm_kv(mode) + 31u) / 32u + 1u;
 }
@@ -386,11 +393,13 @@ struct VkBuf {
   VkDeviceSize bytes = 0;
 };
 
-void vk_make_buffer(const VkRig& v, VkDeviceSize bytes, VkBuf& b) {
+void vk_make_buffer(const VkRig& v, VkDeviceSize bytes, VkBuf& b,
+                    bool device_local = false) {
   VkBufferCreateInfo bi{};
   bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   bi.size = bytes;
-  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   REQUIRE(vkCreateBuffer(v.device, &bi, nullptr, &b.buf) == VK_SUCCESS);
   VkMemoryRequirements mr{};
@@ -399,10 +408,12 @@ void vk_make_buffer(const VkRig& v, VkDeviceSize bytes, VkBuf& b) {
   vkGetPhysicalDeviceMemoryProperties(v.phy, &mp);
   uint32_t mi = mp.memoryTypeCount;
   for (uint32_t i = 0u; i < mp.memoryTypeCount; ++i) {
+    const VkMemoryPropertyFlags want =
+        device_local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                     : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if ((mr.memoryTypeBits & (1u << i)) &&
-        (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-        (mp.memoryTypes[i].propertyFlags &
-         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        (mp.memoryTypes[i].propertyFlags & want) == want) {
       mi = i;
       break;
     }
@@ -414,8 +425,47 @@ void vk_make_buffer(const VkRig& v, VkDeviceSize bytes, VkBuf& b) {
   ai.memoryTypeIndex = mi;
   REQUIRE(vkAllocateMemory(v.device, &ai, nullptr, &b.mem) == VK_SUCCESS);
   REQUIRE(vkBindBufferMemory(v.device, b.buf, b.mem, 0) == VK_SUCCESS);
-  REQUIRE(vkMapMemory(v.device, b.mem, 0, bytes, 0, &b.map) == VK_SUCCESS);
+  if (!device_local) {
+    REQUIRE(vkMapMemory(v.device, b.mem, 0, bytes, 0, &b.map) == VK_SUCCESS);
+  }
   b.bytes = bytes;
+}
+
+// One submit that copies one buffer into another.
+void vk_copy(const VkRig& v, const VkBuf& from, const VkBuf& to,
+             VkDeviceSize bytes) {
+  VkCommandBufferBeginInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  REQUIRE(vkBeginCommandBuffer(v.cmd, &bi) == VK_SUCCESS);
+  VkBufferCopy rc{0, 0, bytes};
+  vkCmdCopyBuffer(v.cmd, from.buf, to.buf, 1u, &rc);
+  REQUIRE(vkEndCommandBuffer(v.cmd) == VK_SUCCESS);
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1u;
+  si.pCommandBuffers = &v.cmd;
+  REQUIRE(vkQueueSubmit(v.queue, 1u, &si, nullptr) == VK_SUCCESS);
+  REQUIRE(vkQueueWaitIdle(v.queue) == VK_SUCCESS);
+}
+
+// One submit that copies every host buffer into its device-local twin.
+void vk_upload(const VkRig& v, const VkBuf* host, VkBuf* dev, uint32_t n) {
+  VkCommandBufferBeginInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  REQUIRE(vkBeginCommandBuffer(v.cmd, &bi) == VK_SUCCESS);
+  for (uint32_t i = 0u; i < n; ++i) {
+    VkBufferCopy rc{0, 0, host[i].bytes};
+    vkCmdCopyBuffer(v.cmd, host[i].buf, dev[i].buf, 1u, &rc);
+  }
+  REQUIRE(vkEndCommandBuffer(v.cmd) == VK_SUCCESS);
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1u;
+  si.pCommandBuffers = &v.cmd;
+  REQUIRE(vkQueueSubmit(v.queue, 1u, &si, nullptr) == VK_SUCCESS);
+  REQUIRE(vkQueueWaitIdle(v.queue) == VK_SUCCESS);
 }
 
 void vk_bind_buffers(const VkRig& v, const VkBuf* bufs, uint32_t n) {
@@ -448,7 +498,11 @@ void vk_dispatch(const VkRig& v, uint32_t n_rows, uint32_t n_weights,
   vkCmdPushConstants(v.cmd, v.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                      0u, sizeof(push), push);
   for (uint32_t i = 0u; i < repeats; ++i) {
-    vkCmdDispatch(v.cmd, (n_rows + 63u) / 64u, 1u, 1u);
+    if (mode >= 3u) {
+      vkCmdDispatch(v.cmd, (n_weights + 63u * 16u) / (64u * 16u), n_rows, 1u);
+    } else {
+      vkCmdDispatch(v.cmd, (n_rows + 63u) / 64u, 1u, 1u);
+    }
   }
   REQUIRE(vkEndCommandBuffer(v.cmd) == VK_SUCCESS);
   VkSubmitInfo si{};
@@ -514,7 +568,7 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
   }
   vk_bind_buffers(v, bufs, 4u);
 
-  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+  for (uint32_t mode = 0u; mode < 5u; ++mode) {
     auto p = make_payload(kRows, kN, mode, rng);
     std::memcpy(bufs[0].map, p.idx.data(), p.idx.size() * 4u);
     std::memcpy(bufs[1].map, p.scales.data(), p.scales.size() * 4u);
@@ -530,7 +584,7 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
       ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
-                     p.tlut, mode, kN, expect.data());
+                     p.tlut, arm_ref_mode(mode), kN, expect.data());
       for (uint32_t i = 0u; i < kN; ++i) {
         float g;
         std::memcpy(&g, &got[r * kN + i], 4u);
@@ -650,36 +704,42 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
   constexpr uint32_t kRows = 256u, kN = 4096u, kIters = 200u;
   std::mt19937 rng(0xBE17C0u);
 
-  VkBuf bufs[4];
+  VkBuf staging[4], bufs[4];
   for (uint32_t i = 0u; i < 4u; ++i) {
     const VkDeviceSize sz =
         (i == 0)   ? VkDeviceSize(kRows) * arm_row_words(kN, 2u) * 4u
         : (i == 1) ? VkDeviceSize(kRows) * arm_scale_words(kN, 2u) * 4u
-        : (i == 2) ? VkDeviceSize(kRows) * kN * 4u
+        : (i == 3) ? VkDeviceSize(kRows) * kN * 4u
                    : 32768u * 4u;
-    vk_make_buffer(v, sz, bufs[i]);
+    vk_make_buffer(v, sz, staging[i]);
+    vk_make_buffer(v, sz, bufs[i], true);
   }
-  vk_bind_buffers(v, bufs, 4u);
+  // binding order: idx, scales, out, tlut — out stays host-visible for
+  // the correctness readback; the fetched payload lives on-device.
+  VkBuf bound[4] = {bufs[0], bufs[1], bufs[3], bufs[2]};
+  vk_bind_buffers(v, bound, 4u);
 
-  double us_sum[3] = {0.0, 0.0, 0.0};
-  uint32_t arm_n[3] = {0u, 0u, 0u};
-  // ABBA interleave: A,B,B,A rounds cancel warmup and drift
-  for (uint32_t mode : {0u, 2u, 2u, 0u}) {
+  double us_sum[5] = {};
+  uint32_t arm_n[5] = {};
+  // ABBA interleave: serial vs vectorized, both bpw arms
+  for (uint32_t mode : {0u, 2u, 3u, 4u, 4u, 3u, 2u, 0u}) {
     auto p = make_payload(kRows, kN, mode, rng);
-    std::memcpy(bufs[0].map, p.idx.data(), p.idx.size() * 4u);
-    std::memcpy(bufs[1].map, p.scales.data(), p.scales.size() * 4u);
-    std::memcpy(bufs[3].map, p.tlut.data(), p.tlut.size() * 4u);
+    std::memcpy(staging[0].map, p.idx.data(), p.idx.size() * 4u);
+    std::memcpy(staging[1].map, p.scales.data(), p.scales.size() * 4u);
+    std::memcpy(staging[2].map, p.tlut.data(), p.tlut.size() * 4u);
+    vk_upload(v, staging, bufs, 3u);
 
     // bit-exactness on this device first — one dispatch, full compare
     vk_dispatch(v, kRows, kN, mode);
+    vk_copy(v, bufs[3], staging[3], VkDeviceSize(p.out.size()) * 4u);
     std::vector<uint32_t> got(p.out.size());
-    std::memcpy(got.data(), bufs[2].map, p.out.size() * 4u);
+    std::memcpy(got.data(), staging[3].map, p.out.size() * 4u);
     uint32_t mismatches = 0u;
     uint32_t max_ulp = 0u;
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
       ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
-                     p.tlut, mode, kN, expect.data());
+                     p.tlut, arm_ref_mode(mode), kN, expect.data());
       for (uint32_t i = 0u; i < kN; ++i) {
         float g;
         std::memcpy(&g, &got[r * kN + i], 4u);
@@ -711,9 +771,11 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
             " GB/s fetched, ", mwps, " Mweights/s",
             " (mismatches ", mismatches, ")");
   }
-  for (uint32_t mode : {0u, 2u}) {
-    MESSAGE("ABBA mean mode ", mode, " (", (mode == 0u ? "3.25bpw-trellis" : "4.5bpw-q4"), "): ", us_sum[mode] / arm_n[mode],
-            " us/dispatch");
+  const char* names[5] = {"serial-3.25bpw", "serial-tlut-3.25bpw",
+                          "serial-4.5bpw", "vec-3.25bpw", "vec-4.5bpw"};
+  for (uint32_t mode : {0u, 2u, 3u, 4u}) {
+    MESSAGE("ABBA mean mode ", mode, " (", names[mode],
+            "): ", us_sum[mode] / arm_n[mode], " us/dispatch");
   }
 }
 
