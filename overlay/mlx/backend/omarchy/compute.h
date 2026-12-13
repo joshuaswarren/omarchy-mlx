@@ -2962,6 +2962,20 @@ enum class ComputeKernel : uint16_t {
   // resnorm-midSB R2S10 (320 threads). Same math, double-buffered loads.
   QmmVecQ4SwigluBF16R2S19W2FastP2,
   QmmVecQ4ResNormBF16R2S10W2VecFastP2,
+  // SealKV Phase 2B: head_dim=256 Split-K P1 + P2 (Qwen3.5/Qwen4/Gemma-3).
+  SdpaDecodeSplitMsP2BF16Hd256,
+  SdpaDecodeSealKvQ4P1R1BF16Hd256,
+  SdpaDecodeSealKvQ4P1R2BF16Hd256,
+  SdpaDecodeSealKvQ4P1R4BF16Hd256,
+  SdpaDecodeSealKvQ4P1R8BF16Hd256,
+  SdpaDecodeSealKvQ8P1R1BF16Hd256,
+  SdpaDecodeSealKvQ8P1R2BF16Hd256,
+  SdpaDecodeSealKvQ8P1R4BF16Hd256,
+  SdpaDecodeSealKvQ8P1R8BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R1BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R2BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R4BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R8BF16Hd256,
   Count,
 };
 
