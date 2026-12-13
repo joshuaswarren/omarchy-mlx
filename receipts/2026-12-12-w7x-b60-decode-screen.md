@@ -1,11 +1,12 @@
 # B60 (Intel Arc Pro B60, BMG G21) decode hill-climb screen — all arms falsified
 
-Lane w7X, 2026-12-12. Host: jw16 (Apple M1 Max host CPU, xe driver, ANV Mesa).
+Lane w7X, 2026-12-12. Host: 16-inch M1 Max (Linux, xe driver, ANV Mesa).
 Device pinned via `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json`
 (device_name `Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)`).
 Wheel: `mlx-omarchy 0.32.4.dev202612121906+dcreplay51`.
 Model: `Qwen3-4B-4bit` (hidden 2560, 36 layers, tied q4 lm_head), greedy,
-max_tokens=48, 3 timed passes per arm after a warm-up pass.
+max_tokens=48, 2-3 timed passes per arm after a warm-up pass
+(the screen was cut at deadline; arms that show a third pass have it in the table).
 
 ## Profiler finding (decode)
 
