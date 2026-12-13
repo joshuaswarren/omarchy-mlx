@@ -135,3 +135,20 @@ per-expert discrimination, (b) the requantization pass that consumes the
 allocation JSON, (c) the full-model sweep is compute-bound (~17 min per 2
 layers at sketch 192 on CPU; a batched GPU SVD arrives with the Vulkan SVD
 kernel).
+
+## FlashLoop re-scope finding (2026-12-13, end of pass)
+
+Implementing the pass-3 token-sparse prefill on the mlx-lm side hit a hard
+structural requirement: each active token must attend the full prompt prefix
+under its OWN causal position while writing its own KV slot — per-row cache
+joins with left-padding and row masks. The oMLX engine already implements
+exactly that (`omlx/patches/inkling2/cache.py`: "ArraysCache of a sliding
+visit, joinable across rows" + `_join` + row-ends), and carries the fused
+kernels the sparse path needs. The mlx-lm patch series has no row-join cache.
+
+Decision: FlashLoop (pass-sparse prefill, loop-aware sparse attention, INT4
+KV-residual) belongs on the oMLX engine, where the machinery exists; the
+mlx-lm series keeps LoopSpec (which needs no joins — its rows run whole
+visits on their own caches). The pass-3 positional KV merge + conv-window
+carry-through design sketched here moves with it. LoopCache likewise
+(cyclic KV is cache-layer work).
