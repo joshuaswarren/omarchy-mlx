@@ -18539,7 +18539,7 @@ bool dispatch_quantized_gemv_group(
     bool any_epi_or_view_f16 = false;
     bool all_n8_f16 = true;
     for (const auto& m : members) {
-      if (m.addend != nullptr || m.epilogue != nullptr || m.out_view) {
+      if (m.addend.has_value() || m.epilogue.has_value() || m.out_view.has_value()) {
         any_epi_or_view_f16 = true;
       }
       if ((m.node.inputs()[1].shape(0) % 8) != 0) {
