@@ -74,12 +74,10 @@
  } // namespace mlx::core::fast
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -243,7 +243,8 @@
- NO_GPU_USE_FALLBACK(ErgoPostResNorm)
+@@ -244,6 +244,7 @@
  NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
  NO_GPU_USE_FALLBACK(QmmQ4Top1)
--NO_GPU_MULTI(SealKvSdpaDecode)
-+NO_GPU(SealKvSdpaDecode)
+ NO_GPU_MULTI(SealKvSdpaDecode)
 +NO_GPU_MULTI(SealKvSealBlocks)
  } // namespace fast
  
