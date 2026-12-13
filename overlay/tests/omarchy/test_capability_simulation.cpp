@@ -3979,3 +3979,94 @@ TEST_CASE("exl3 gemv mr follows the subgroup32 admission gate") {
   CHECK_EQ(y.shape(0), rows);
   CHECK_EQ(y.shape(1), out_f);
 }
+
+TEST_CASE("exl3 gemv mr ksplit names its kernels under the subgroup gate") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const int in_f = 256; // in_blocks = 2 -> KSPLIT=2 exercises both kernels
+  const int out_f = 128;
+  const int bits = 4;
+  const int window = 15;
+  const int rows = 2;
+  const size_t tlen =
+      static_cast<size_t>(in_f / 128) * (out_f / 128) * 64 * bits * 16;
+  std::vector<uint16_t> tv(tlen);
+  uint32_t s = 77;
+  for (auto& v : tv) {
+    s = s * 1664525u + 1013904223u;
+    v = static_cast<uint16_t>(s >> 16);
+  }
+  std::vector<uint16_t> scales(in_f > out_f ? in_f : out_f, 0x3C00u);
+  array trellis(tv.data(), Shape{static_cast<int>(tlen)}, uint16);
+  array suh(scales.data(), Shape{in_f}, uint16);
+  array svh(scales.data(), Shape{out_f}, uint16);
+  std::vector<float> xv(static_cast<size_t>(rows) * in_f, 0.25f);
+  array x(xv.data(), Shape{rows, in_f}, float32);
+
+  const auto& c = caps();
+  const auto& h = hw();
+  const bool claimed = c.subgroup_size == 32u ||
+      c.subgroup_size_32_admitted_max_wg >= 256u;
+  const bool backed = h.subgroup_size == 32u ||
+      h.subgroup_size_32_admitted_max_wg >= 256u;
+  auto last_kernel = [] {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  auto n_dispatches = [] {
+    return omarchy::trace::counters().vk_compute_dispatches.load();
+  };
+
+  REQUIRE(setenv("MLX_OMARCHY_EXL3_MR_KSPLIT", "2", 1) == 0);
+  const uint64_t before = n_dispatches();
+
+  if (!claimed || !backed) {
+    bool threw = false;
+    try {
+      array y = fast::exl3_gemv_mr(
+          x, trellis, suh, svh, in_f, out_f, bits, window, stream);
+      eval(y);
+    } catch (const std::exception& e) {
+      threw = true;
+      CHECK_MESSAGE(
+          strstr(e.what(), "subgroup") != nullptr,
+          "refusal names the axis: ",
+          e.what());
+      if (claimed) {
+        // Claimed-but-unbacked: require_backed names the split partial
+        // kernel, not the dormant single-pass one.
+        CHECK_MESSAGE(
+            strstr(e.what(), "Exl3GemvMrKsplitF32") != nullptr,
+            "refusal names the ksplit partial kernel: ",
+            e.what());
+      }
+    }
+    REQUIRE(threw);
+    REQUIRE(unsetenv("MLX_OMARCHY_EXL3_MR_KSPLIT") == 0);
+    return;
+  }
+
+  // Claimed and backed: the split dispatches partial then reduce. The
+  // dispatch-count pin requires the partial kernel to run and the
+  // last-kernel pin identifies the reduce.
+  array y = fast::exl3_gemv_mr(
+      x, trellis, suh, svh, in_f, out_f, bits, window, stream);
+  eval(y);
+  CHECK_EQ(y.shape(0), rows);
+  CHECK_EQ(y.shape(1), out_f);
+  CHECK_EQ(n_dispatches() - before, static_cast<uint64_t>(2));
+  CHECK_EQ(
+      last_kernel(),
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::Exl3GemvMrKsplitReduceF32));
+
+  // Default arm back on the single-pass kernel.
+  REQUIRE(unsetenv("MLX_OMARCHY_EXL3_MR_KSPLIT") == 0);
+  array y2 = fast::exl3_gemv_mr(
+      x, trellis, suh, svh, in_f, out_f, bits, window, stream);
+  eval(y2);
+  CHECK_EQ(
+      last_kernel(),
+      static_cast<int64_t>(omarchy::ComputeKernel::Exl3GemvMrF32));
+}

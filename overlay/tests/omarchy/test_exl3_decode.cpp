@@ -436,27 +436,36 @@ TEST_CASE("exl3 gemv mr ksplit vs host reference") {
   Stream gs = new_stream(Device::gpu);
   Stream cs = new_stream(Device::cpu);
   std::mt19937 rng(20261212);
-  const int in_f = 256; // in_blocks = 2 -> KSPLIT=2 exercises the split path
   const int out_f = 128;
   const int bits = 4;
   const int window = 15;
-  size_t tlen =
-      static_cast<size_t>(in_f / 128) * (out_f / 128) * 64 * bits * 16;
-  auto tv = gen_trellis(tlen, rng);
-  auto su = tame_scales(static_cast<size_t>(in_f), rng);
-  auto sv = tame_scales(static_cast<size_t>(out_f), rng);
-  array trellis(tv.data(), Shape{static_cast<int>(tlen)}, uint16);
-  array suh(su.data(), Shape{in_f}, uint16);
-  array svh(sv.data(), Shape{out_f}, uint16);
-
-  array r = fast::exl3_decode(
-      trellis, suh, svh, in_f, out_f, bits, window, float32, cs);
-  eval(r);
-  auto* rp = r.data<float>();
-
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
-  // Arms: default single-pass (env unset) and the two-pass K-split path.
-  for (const char* ksplit : {"", "2"}) {
+
+  // (in_f, ksplit) arms. in_blocks = in_f/128:
+  //   (256, "")  -> single-pass default arm
+  //   (256, 2)   -> even 2-way split
+  //   (384, 2)   -> uneven partition: chunk=2 gives splits [0,2) [2,3)
+  //   (640, 4)   -> chunk=2 gives [0,2) [2,4) [4,5) and an EMPTY final
+  //                 split (rb_lo=6 > rb_hi=5): must contribute zeros
+  const std::pair<int, const char*> arms[] = {
+      {256, ""}, {256, "2"}, {384, "2"}, {640, "4"}};
+  for (const auto& arm : arms) {
+    const int in_f = arm.first;
+    const char* ksplit = arm.second;
+    size_t tlen =
+        static_cast<size_t>(in_f / 128) * (out_f / 128) * 64 * bits * 16;
+    auto tv = gen_trellis(tlen, rng);
+    auto su = tame_scales(static_cast<size_t>(in_f), rng);
+    auto sv = tame_scales(static_cast<size_t>(out_f), rng);
+    array trellis(tv.data(), Shape{static_cast<int>(tlen)}, uint16);
+    array suh(su.data(), Shape{in_f}, uint16);
+    array svh(sv.data(), Shape{out_f}, uint16);
+
+    array r = fast::exl3_decode(
+        trellis, suh, svh, in_f, out_f, bits, window, float32, cs);
+    eval(r);
+    auto* rp = r.data<float>();
+
     if (ksplit[0] == '\0') {
       REQUIRE(unsetenv("MLX_OMARCHY_EXL3_MR_KSPLIT") == 0);
     } else {
@@ -494,8 +503,10 @@ TEST_CASE("exl3 gemv mr ksplit vs host reference") {
           }
         }
       }
-      std::cout << "gemv_mr ksplit=" << (ksplit[0] == '\0' ? "default" : ksplit)
-                << " rows=" << rows << " max_rel = " << max_rel << "\n";
+      std::cout << "gemv_mr ksplit="
+                << (ksplit[0] == '\0' ? "default" : ksplit)
+                << " in_f=" << in_f << " rows=" << rows
+                << " max_rel = " << max_rel << "\n";
       CHECK_LT(max_rel, 1e-5);
     }
   }

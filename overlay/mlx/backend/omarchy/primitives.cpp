@@ -28544,22 +28544,6 @@ void Exl3GemvMr::eval_gpu(
   // native-32 device, or under the requiredSubgroupSize = 32 pin the
   // kernel table applies when the device admits a 256-lane pinned
   // workgroup; refuse otherwise rather than running at the wrong width.
-  const auto& rhw = encoder.device().hardware_capabilities();
-  const auto& rcaps = encoder.device().capabilities();
-  const bool sg32 = rcaps.subgroup_size == 32u ||
-      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
-  omarchy::capsim::require_backed(
-      encoder.device(),
-      rcaps,
-      sg32,
-      "Exl3GemvMrF32",
-      "subgroup_size==32||pin32_wg>=256",
-      rhw.subgroup_size == 32u ||
-          rhw.subgroup_size_32_admitted_max_wg >= 256u);
-  if (!sg32) {
-    omarchy::unsupported(
-        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
-  }
   // MLX_OMARCHY_EXL3_MR_KSPLIT=<n> (default 1 = off): partition the
   // in_blocks loop across grid.y workgroups, each writing per-split f32
   // column-dot partials; a reduce dispatch then sums them in split order
@@ -28576,6 +28560,42 @@ void Exl3GemvMr::eval_gpu(
   }
   if (in_split > static_cast<int>(in_blocks)) {
     in_split = static_cast<int>(in_blocks);
+  }
+  const auto& rhw = encoder.device().hardware_capabilities();
+  const auto& rcaps = encoder.device().capabilities();
+  const bool sg32 = rcaps.subgroup_size == 32u ||
+      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
+  const bool sg32_backed = rhw.subgroup_size == 32u ||
+      rhw.subgroup_size_32_admitted_max_wg >= 256u;
+  if (in_split == 1) {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        rcaps,
+        sg32,
+        "Exl3GemvMrF32",
+        "subgroup_size==32||pin32_wg>=256",
+        sg32_backed);
+  } else {
+    // Name the kernels that will actually dispatch so a simulated
+    // refusal identifies the split pair, not the dormant single-pass.
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        rcaps,
+        sg32,
+        "Exl3GemvMrKsplitF32",
+        "subgroup_size==32||pin32_wg>=256",
+        sg32_backed);
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        rcaps,
+        sg32,
+        "Exl3GemvMrKsplitReduceF32",
+        "subgroup_size==32||pin32_wg>=256",
+        sg32_backed);
+  }
+  if (!sg32) {
+    omarchy::unsupported(
+        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
   }
   if (in_split == 1) {
     std::array<omarchy::ComputeBinding, 5> bindings{
