@@ -13,7 +13,7 @@ index) plus a small reduce pass that reassembles them in split order —
 the same ascending-k f32 accumulation order — then runs the same
 post-Hadamard + svh epilogue. Unset or 1 keeps the single-pass kernel.
 
-Measured on RX 9070 RADV (jw14m2, Mesa/radv, amdgpu bound): **~2.05x
+Measured on a 14-inch M2 Max + RX 9070 eGPU (Mesa/radv, amdgpu bound): **~2.05x
 faster than the already-fused kernel** at split=32, ~22.6-22.9x vs
 the decomposed path. Parity vs the double-precision host reference
 improves to max_rel ~3e-8 (vs ~6e-8 single-pass) — smaller partials
