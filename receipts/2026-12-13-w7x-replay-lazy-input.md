@@ -71,16 +71,23 @@ each of the first four SIGSEGVs or writes out of bounds.
 - `+dcreplay52` wheel (built from the staging overlay with these
   guards): the kv_bits=8 + `MLX_OMARCHY_DECODE_REPLAY=1` repro that
   SIGSEGV'd in `replay()` now completes end-to-end.
-- Matched ABBA at 20K ctx (one fresh process per leg, ABBA order,
-  128 greedy tokens, Qwen3-4B-4bit, xe/ANV):
+- ABBA legs at 20K ctx (one fresh process per leg, ABBA order
+  bf16/q8/q8/bf16, 128 greedy tokens, Qwen3-4B-4bit, xe/ANV), then a
+  replay=0 reference pass:
 
-| leg | replay | decode t/s | digest |
-|-----|--------|-----------:|--------|
-| bf16 | 0 | 13.5 | 2af1e5ceb5 |
-| q8   | 0 | 35.0 | 2af1e5ceb5 |
-| q8   | 1 | 34.0 / 34.2 | 2af1e5ceb5 |
-| bf16 | 1 | 23.6 | 346dc88666 (diverges) |
-| bf16 | 1 | — | leg lost to VK_ERROR_DEVICE_LOST |
+| order | leg | replay | decode t/s | digest |
+|------:|-----|--------|-----------:|--------|
+| 1 | bf16 | 1 | — | leg lost to VK_ERROR_DEVICE_LOST |
+| 2 | q8   | 1 | 34.0 | 2af1e5ceb5 |
+| 3 | q8   | 1 | 34.2 | 2af1e5ceb5 |
+| 4 | bf16 | 1 | 23.6 | 346dc88666 (diverges) |
+| ref | bf16 | 0 | 13.5 | 2af1e5ceb5 |
+| ref | q8   | 0 | 35.0 | 2af1e5ceb5 |
+
+  Leg 1 died before decoding (GPU recovery after an earlier
+  host-memory OOM), so the replay=1 comparison is one bf16 leg vs two
+  q8 legs, not a completed pair. The digest story stands on all six
+  legs.
 
 - q8+replay=1 digest equals q8+replay=0 — the guarded abort lands on
   the eager path and preserves exact greedy tokens.
