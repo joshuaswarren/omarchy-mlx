@@ -2934,6 +2934,12 @@ enum class ComputeKernel : uint16_t {
   // W2 pipelined-load variants (QMM_W2_PIPE): appended before Count so
   // earlier ComputeKernel ids stay stable.
   QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2,
+  // Single-dispatch online-softmax KVarN K4V2 decode SDPA (HD=128,
+  // SUBGROUPS=32): packed 4-bit per-channel K tiles, 2-bit per-token V
+  // tiles, dual-axis fp16 scales, rotated bf16 residual, in-kernel FWHT
+  // q-rotate and output un-rotate (sdpa_decode_kvarn_k4v2.comp).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  SdpaDecodeKvarnK4V2Sg32BF16Hd128,
   Count,
 };
 

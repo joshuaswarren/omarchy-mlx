@@ -1,0 +1,416 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch online-softmax decode SDPA over KVarN K4V2 packed tiles
+// (arXiv:2606.03458): 4-bit keys in the per-channel [D, G] orientation,
+// 2-bit values in the per-token [G, D] orientation, dual-axis fp16
+// scales, plus a rotated bf16 residual tail. Head width 128, tile G a
+// multiple of 8, no mask or sinks (decode q_len == 1 sees all keys).
+//
+// The query is rotated by the normalized Hadamard H once up front
+// (FWHT butterflies: strides 1/2 in-lane, 4..64 across subgroup lanes).
+// Per tile, s_col folds into the rotated query (qrw) and zp folds into
+// a per-tile constant Z, so each key costs four uint32 reads and one
+// subgroupAdd: score_t = s_row[t] * (sum_d qrw[d] * code[d,t] + Z).
+// Per token, P * V accumulates in the rotated frame as
+// acc[d] += (p * v_srow[t]) * code[t,d] and zpz += p * v_zp[t]; the
+// per-tile v_scol then folds in once at tile close. The residual tail
+// is stored unrotated: its scores take the saved original-frame query
+// and its P*V lands in a parallel original-frame accumulator, added
+// after the rotated accumulator's one un-rotate. Each subgroup's
+// output accumulator is un-rotated once (H is involutive) before the
+// usual cross-subgroup combine.
+//
+// Architecture mirrors sdpa_decode_online_q4.comp:
+// - Grid = (heads, 1, 1): one 1024-thread (32-subgroup) workgroup per
+//   query head, zero scratch buffer, zero atomics, one barrier.
+// - Lane l owns channels 4l..4l+3.
+// - fp32 arithmetic throughout, RNE bf16 output stores.
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#ifndef SUBGROUPS
+#define SUBGROUPS 32
+#endif
+
+#if SUBGROUPS != 32
+#error "sdpa_decode_kvarn_k4v2.comp supports SUBGROUPS=32 only"
+#endif
+
+layout(local_size_x = SUBGROUPS * 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query {
+  uint16_t values[];
+} query_data;
+layout(set = 0, binding = 1, std430) readonly buffer KeyQ {
+  uint values[];
+} key_q;
+layout(set = 0, binding = 2, std430) readonly buffer KeySCol {
+  uint16_t values[];
+} key_scol;
+layout(set = 0, binding = 3, std430) readonly buffer KeyZp {
+  uint16_t values[];
+} key_zp;
+layout(set = 0, binding = 4, std430) readonly buffer KeySRow {
+  uint16_t values[];
+} key_srow;
+layout(set = 0, binding = 5, std430) readonly buffer ValQ {
+  uint values[];
+} val_q;
+layout(set = 0, binding = 6, std430) readonly buffer ValSRow {
+  uint16_t values[];
+} val_srow;
+layout(set = 0, binding = 7, std430) readonly buffer ValZp {
+  uint16_t values[];
+} val_zp;
+layout(set = 0, binding = 8, std430) readonly buffer ValSCol {
+  uint16_t values[];
+} val_scol;
+layout(set = 0, binding = 9, std430) readonly buffer ResKey {
+  uint16_t values[];
+} res_key;
+layout(set = 0, binding = 10, std430) readonly buffer ResVal {
+  uint16_t values[];
+} res_val;
+layout(set = 0, binding = 11, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;          // tile size G
+  uint operation;      // residual length R
+  uint lhs_size;       // unused
+  uint rhs_size;       // unused
+  uint reduce_size;    // unused
+  uint output_size;    // unused
+  uint lhs_offset;     // q offset (uint16)
+  uint rhs_offset;     // kq offset (uint32 words)
+  uint output_offset;  // out offset (uint16)
+  uint aux_size;       // k_zp offset (uint16)
+  uint aux_offset;     // k_scol offset (uint16)
+  uint matrix_m;       // query heads
+  uint matrix_n;       // kv heads
+  uint matrix_k;       // tile count T
+  uint flags;          // unused
+  float alpha;         // softmax scale
+  float beta;          // unused
+  uint dims;           // unused
+  uint shape[4];       // [0]=k_srow off, [1]=vq off (u32), [2]=v_srow off, [3]=v_zp off
+  uint in_strides[4];  // [0]=v_scol off, [1]=rk off, [2]=rv off, [3]=unused
+  uint out_strides[4]; // unused
+} params;
+
+const uint D = 128u;
+const uint S_O_STRIDE = D + 1u;
+const uint D_PER_SG = D / uint(SUBGROUPS);
+const float LOG2E = 1.4426950408889634;
+
+shared float s_max[SUBGROUPS];
+shared float s_sum[SUBGROUPS];
+shared float s_o[SUBGROUPS * S_O_STRIDE];
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uint16_t((bits >> 16u) | 0x0040u);
+  }
+  uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uint16_t((bits + rounding_bias) >> 16u);
+}
+
+float f16_load(uint16_t raw) {
+  uint u = uint(raw);
+  uint e = (u >> 10u) & 0x1fu;
+  uint m = u & 0x3ffu;
+  float mag;
+  if (e == 0u) {
+    mag = ldexp(float(m), -24);
+  } else if (e == 31u) {
+    mag = m != 0u ? uintBitsToFloat(0x7fc00000u)
+                  : uintBitsToFloat(0x7f800000u);
+  } else {
+    mag = ldexp(float(m | 0x400u), int(e) - 25);
+  }
+  return (u & 0x8000u) != 0u ? -mag : mag;
+}
+
+// Normalized Hadamard (FWHT) over the lane's four channels; lane l owns
+// d in {4l..4l+3}. Sylvester H is symmetric and H*H/sqrt(D) is the
+// identity, so the same routine rotates q and un-rotates P*V.
+void fwht_lane(inout float a0, inout float a1, inout float a2,
+               inout float a3, uint lane) {
+  float t;
+  t = a0; a0 = t + a1; a1 = t - a1;
+  t = a2; a2 = t + a3; a3 = t - a3;
+  t = a0; a0 = t + a2; a2 = t - a2;
+  t = a1; a1 = t + a3; a3 = t - a3;
+  for (uint s = 4u; s <= 64u; s <<= 1u) {
+    uint m = s >> 2u;
+    float b0 = subgroupShuffleXor(a0, m);
+    float b1 = subgroupShuffleXor(a1, m);
+    float b2 = subgroupShuffleXor(a2, m);
+    float b3 = subgroupShuffleXor(a3, m);
+    bool hi = (lane & m) != 0u;
+    a0 = hi ? b0 - a0 : a0 + b0;
+    a1 = hi ? b1 - a1 : a1 + b1;
+    a2 = hi ? b2 - a2 : a2 + b2;
+    a3 = hi ? b3 - a3 : a3 + b3;
+  }
+  const float inv = 0.08838834764831845;  // 1/sqrt(128)
+  a0 *= inv;
+  a1 *= inv;
+  a2 *= inv;
+  a3 *= inv;
+}
+
+void main() {
+  uint head = gl_WorkGroupID.x;
+  uint heads = params.matrix_m;
+  uint kv_heads = params.matrix_n;
+  uint n_tiles = params.matrix_k;
+  uint G = params.count;
+  uint R = params.operation;
+  uint k_len = n_tiles * G + R;
+  if (head >= heads || k_len == 0u) {
+    return;
+  }
+
+  uint repeats = heads / kv_heads;
+  uint kv_head = head / repeats;
+
+  uint t = gl_LocalInvocationID.x;
+  uint sg = t >> 5u;
+  uint lane = t & 31u;
+  uint d0 = lane * 4u;
+
+  float s_scale = params.alpha * LOG2E;
+
+  // Load and rotate q once: qr = (q @ H) * scale*log2e.
+  uint q_base = params.lhs_offset + head * D + d0;
+  float q0 = bf16_load(query_data.values[q_base + 0u]);
+  float q1 = bf16_load(query_data.values[q_base + 1u]);
+  float q2 = bf16_load(query_data.values[q_base + 2u]);
+  float q3 = bf16_load(query_data.values[q_base + 3u]);
+  float qo0 = q0 * s_scale;
+  float qo1 = q1 * s_scale;
+  float qo2 = q2 * s_scale;
+  float qo3 = q3 * s_scale;
+  fwht_lane(q0, q1, q2, q3, lane);
+  q0 *= s_scale;
+  q1 *= s_scale;
+  q2 *= s_scale;
+  q3 *= s_scale;
+
+  float m_i = uintBitsToFloat(0xff800000u);
+  float l_i = 0.0;
+  float o0 = 0.0;
+  float o1 = 0.0;
+  float o2 = 0.0;
+  float o3 = 0.0;
+  // Original-frame P*V for the unrotated residual tail.
+  float ro0 = 0.0;
+  float ro1 = 0.0;
+  float ro2 = 0.0;
+  float ro3 = 0.0;
+
+  uint Wk = G >> 3u;   // uint32 words per K channel row
+  uint Wv = D >> 4u;   // uint32 words per V token row (D/4 bytes)
+  uint sb = (kv_head * D + d0);            // per-tile scale row base
+  uint kq_head = kv_head * D * Wk;
+  uint vq_head = kv_head * G * Wv;
+  uint sr_head = kv_head * G;
+  uint res_head = kv_head * R * D;
+
+  if (sg < k_len) {
+    for (uint j = 0u; j < n_tiles; ++j) {
+      uint tile = j * kv_heads;
+      // Fold this tile's K scales into the rotated query.
+      uint scol_idx = params.aux_offset + tile * D + sb;
+      uint zp_idx = params.aux_size + tile * D + sb;
+      float c0 = f16_load(key_scol.values[scol_idx + 0u]);
+      float c1 = f16_load(key_scol.values[scol_idx + 1u]);
+      float c2 = f16_load(key_scol.values[scol_idx + 2u]);
+      float c3 = f16_load(key_scol.values[scol_idx + 3u]);
+      float z0 = f16_load(key_zp.values[zp_idx + 0u]);
+      float z1 = f16_load(key_zp.values[zp_idx + 1u]);
+      float z2 = f16_load(key_zp.values[zp_idx + 2u]);
+      float z3 = f16_load(key_zp.values[zp_idx + 3u]);
+      float qrw0 = q0 * c0;
+      float qrw1 = q1 * c1;
+      float qrw2 = q2 * c2;
+      float qrw3 = q3 * c3;
+      float zdot =
+          subgroupAdd(fma(q0, z0, fma(q1, z1, fma(q2, z2, q3 * z3))));
+
+      uint kq_idx = params.rhs_offset + tile * D * Wk + kq_head +
+          lane * 4u * Wk + (sg >> 3u);
+      uint srow_idx = params.shape[0] + tile * G + sr_head;
+      uint vq_idx = params.shape[1] + tile * G * Wv + vq_head +
+          sg * Wv + (lane >> 2u);
+      uint vsrow_idx = params.shape[2] + tile * G + sr_head;
+      uint vzp_idx = params.shape[3] + tile * G + sr_head;
+      uint vscol_idx = params.in_strides[0] + tile * D + sb;
+
+      float acc0 = 0.0;
+      float acc1 = 0.0;
+      float acc2 = 0.0;
+      float acc3 = 0.0;
+      float zpz = 0.0;
+
+      uint kshift = (sg & 7u) << 2u;
+      uint vshift = (lane & 3u) << 3u;
+      for (uint key = sg; key < G; key += uint(SUBGROUPS)) {
+        uint kw0 = key_q.values[kq_idx];
+        uint kw1 = key_q.values[kq_idx + Wk];
+        uint kw2 = key_q.values[kq_idx + 2u * Wk];
+        uint kw3 = key_q.values[kq_idx + 3u * Wk];
+        float dot =
+            fma(qrw0, float((kw0 >> kshift) & 0xFu),
+                fma(qrw1, float((kw1 >> kshift) & 0xFu),
+                    fma(qrw2, float((kw2 >> kshift) & 0xFu),
+                        qrw3 * float((kw3 >> kshift) & 0xFu))));
+        float score = (subgroupAdd(dot) + zdot) *
+            f16_load(key_srow.values[srow_idx + key]);
+
+        uint vw = val_q.values[vq_idx];
+        uint vb = (vw >> vshift) & 0xFFu;
+        float vsr = f16_load(val_srow.values[vsrow_idx + key]);
+        float vzp = f16_load(val_zp.values[vzp_idx + key]);
+
+        if (l_i == 0.0) {
+          m_i = score;
+          l_i = 1.0;
+          float p2 = vsr;
+          acc0 = p2 * float(vb & 3u);
+          acc1 = p2 * float((vb >> 2u) & 3u);
+          acc2 = p2 * float((vb >> 4u) & 3u);
+          acc3 = p2 * float(vb >> 6u);
+          zpz = vzp;
+        } else {
+          float new_max = max(m_i, score);
+          float factor = exp2(m_i - new_max);
+          float p = exp2(score - new_max);
+          m_i = new_max;
+          l_i = fma(l_i, factor, p);
+          // Folded tile sums sit in o across tiles: rescale it with the
+          // same running-max factor as acc.
+          o0 *= factor;
+          o1 *= factor;
+          o2 *= factor;
+          o3 *= factor;
+          float p2 = p * vsr;
+          acc0 = fma(acc0, factor, p2 * float(vb & 3u));
+          acc1 = fma(acc1, factor, p2 * float((vb >> 2u) & 3u));
+          acc2 = fma(acc2, factor, p2 * float((vb >> 4u) & 3u));
+          acc3 = fma(acc3, factor, p2 * float(vb >> 6u));
+          zpz = fma(zpz, factor, p * vzp);
+        }
+        kq_idx += uint(SUBGROUPS) >> 3u;
+        vq_idx += uint(SUBGROUPS) * Wv;
+      }
+
+      // Tile close: fold in the per-channel V scale.
+      float vc0 = f16_load(val_scol.values[vscol_idx + 0u]);
+      float vc1 = f16_load(val_scol.values[vscol_idx + 1u]);
+      float vc2 = f16_load(val_scol.values[vscol_idx + 2u]);
+      float vc3 = f16_load(val_scol.values[vscol_idx + 3u]);
+      o0 = fma(vc0, acc0 + zpz, o0);
+      o1 = fma(vc1, acc1 + zpz, o1);
+      o2 = fma(vc2, acc2 + zpz, o2);
+      o3 = fma(vc3, acc3 + zpz, o3);
+    }
+
+    // Residual tail: unrotated bf16, no quantization scales. Scores use
+    // the saved original-frame query; P*V lands in the original-frame
+    // accumulator ro so the rotated accumulator's one un-rotate does not
+    // touch it.
+    uint rk_idx = params.in_strides[1] + res_head + sg * D + d0;
+    uint rv_idx = params.in_strides[2] + res_head + sg * D + d0;
+    for (uint key = sg; key < R; key += uint(SUBGROUPS)) {
+      float k0 = bf16_load(res_key.values[rk_idx + 0u]);
+      float k1 = bf16_load(res_key.values[rk_idx + 1u]);
+      float k2 = bf16_load(res_key.values[rk_idx + 2u]);
+      float k3 = bf16_load(res_key.values[rk_idx + 3u]);
+      float score = subgroupAdd(
+          fma(qo0, k0, fma(qo1, k1, fma(qo2, k2, qo3 * k3))));
+      float v0 = bf16_load(res_val.values[rv_idx + 0u]);
+      float v1 = bf16_load(res_val.values[rv_idx + 1u]);
+      float v2 = bf16_load(res_val.values[rv_idx + 2u]);
+      float v3 = bf16_load(res_val.values[rv_idx + 3u]);
+      if (l_i == 0.0) {
+        m_i = score;
+        l_i = 1.0;
+        ro0 = v0;
+        ro1 = v1;
+        ro2 = v2;
+        ro3 = v3;
+      } else {
+        float new_max = max(m_i, score);
+        float factor = exp2(m_i - new_max);
+        float p = exp2(score - new_max);
+        m_i = new_max;
+        l_i = fma(l_i, factor, p);
+        o0 *= factor;
+        o1 *= factor;
+        o2 *= factor;
+        o3 *= factor;
+        ro0 = fma(ro0, factor, p * v0);
+        ro1 = fma(ro1, factor, p * v1);
+        ro2 = fma(ro2, factor, p * v2);
+        ro3 = fma(ro3, factor, p * v3);
+      }
+      rk_idx += uint(SUBGROUPS) * D;
+      rv_idx += uint(SUBGROUPS) * D;
+    }
+
+    if (lane == 0u) {
+      s_max[sg] = m_i;
+      s_sum[sg] = l_i;
+    }
+    // Un-rotate this subgroup's P*V accumulator once (P*Vr) @ H, then
+    // merge the original-frame residual contribution.
+    fwht_lane(o0, o1, o2, o3, lane);
+    o0 += ro0;
+    o1 += ro1;
+    o2 += ro2;
+    o3 += ro3;
+    uint obase = sg * S_O_STRIDE + lane * 4u;
+    s_o[obase + 0u] = o0;
+    s_o[obase + 1u] = o1;
+    s_o[obase + 2u] = o2;
+    s_o[obase + 3u] = o3;
+  }
+
+  barrier();
+
+  {
+    uint active_sg = min(uint(SUBGROUPS), k_len);
+    bool lane_active = lane < active_sg;
+    float ls = lane_active ? s_sum[lane] : 0.0;
+    bool lane_valid = lane_active && (ls > 0.0);
+    float m = lane_valid ? s_max[lane] : uintBitsToFloat(0xff800000u);
+    float gmax = subgroupMax(m);
+    float w = lane_valid ? exp2(m - gmax) : 0.0;
+    float denom = subgroupAdd(ls * w);
+
+    uint d0r = sg * D_PER_SG;
+    uint rbase = (lane_valid ? lane : 0u) * S_O_STRIDE + d0r;
+    uint out_base = params.output_offset + head * D + d0r;
+    for (uint k = 0u; k < D_PER_SG; ++k) {
+      float acc = subgroupAdd(lane_valid ? (s_o[rbase + k] * w) : 0.0);
+      if (lane == 0u) {
+        output_data.values[out_base + k] = bf16_store(acc / denom);
+      }
+    }
+  }
+}
