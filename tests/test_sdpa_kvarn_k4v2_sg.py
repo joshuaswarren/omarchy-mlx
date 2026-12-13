@@ -24,6 +24,7 @@ REPO = Path(__file__).resolve().parents[1]
 SHADER_DIR = REPO / "overlay" / "mlx" / "backend" / "omarchy" / "shaders"
 CMAKE = REPO / "overlay" / "mlx" / "backend" / "omarchy" / "CMakeLists.txt"
 COMPUTE_H = REPO / "overlay" / "mlx" / "backend" / "omarchy" / "compute.h"
+DEVICE_H = REPO / "overlay" / "mlx" / "backend" / "omarchy" / "device.h"
 COMPUTE_CPP = REPO / "overlay" / "mlx" / "backend" / "omarchy" / "compute.cpp"
 PRIMITIVES_CPP = REPO / "overlay" / "mlx" / "backend" / "omarchy" / "primitives.cpp"
 PATCH = REPO / "patches" / "mlx-lm-0.32" / "mlx-lm-kvarn-kv.patch"
@@ -85,6 +86,7 @@ class KvarnSdpaSgWiringTests(unittest.TestCase):
         cls.ch = COMPUTE_H.read_text()
         cls.cc = COMPUTE_CPP.read_text()
         cls.pc = PRIMITIVES_CPP.read_text()
+        cls.dh = DEVICE_H.read_text()
         cls.patch = PATCH.read_text()
 
     def test_variants_wired(self):
@@ -119,17 +121,27 @@ class KvarnSdpaSgWiringTests(unittest.TestCase):
             )
 
     def test_picker_admits_native32_bound_per_variant(self):
+        # The admission predicate lives in device.h as a pure *_part
+        # function so capability simulation can call it; it must consult
+        # the driver's admitted bound whenever the native subgroup size
+        # is not 32, so an unadmitted variant is never picked (it would
+        # throw inside create_pipeline).
+        fit = _fn_body(
+            self.dh,
+            "inline uint32_t kvarn_sdpa_sg_fit_part(\n"
+            "    const CapabilityReport& caps,\n"
+            "    uint32_t sg)",
+        )
+        self.assertTrue(fit, "kvarn_sdpa_sg_fit_part not found in device.h")
+        self.assertIn("caps.subgroup_size == 32u", fit)
+        self.assertIn("caps.subgroup_size_32_admitted_max_wg >= threads", fit)
+        self.assertIn("caps.max_compute_work_group_invocations >= threads", fit)
+        self.assertIn("caps.max_compute_shared_memory_size >= sg * 131u * 4u", fit)
+        # The picker delegates to the same predicate, so the env pick
+        # and use_fallback can never disagree on admission.
         body = _fn_body(self.pc, "uint32_t kvarn_sdpa_sg(omarchy::Device& dev)")
         self.assertTrue(body, "kvarn_sdpa_sg not found")
-        # fits() must consult the driver's admitted bound whenever the
-        # native subgroup size is not 32, so an unadmitted variant is
-        # never picked (it would throw inside create_pipeline).
-        self.assertIn("caps.subgroup_size == 32u", body)
-        self.assertIn("caps.subgroup_size_32_admitted_max_wg >= threads", body)
-        self.assertIn("caps.max_compute_work_group_invocations >= threads", body)
-        self.assertIn("caps.max_compute_shared_memory_size >= shared", body)
-        # Shared usage is s_max + s_sum + s_o floats per subgroup.
-        self.assertIn("sg * 131u * 4u", body)
+        self.assertIn("omarchy::kvarn_sdpa_sg_fit_part(caps, sg)", body)
         # Order-stable env pick: explicit pin first, then 8, 16, 32.
         m = re.search(r"for \(uint32_t sg : \{([^}]+)\}\)", body)
         self.assertIsNotNone(m)
