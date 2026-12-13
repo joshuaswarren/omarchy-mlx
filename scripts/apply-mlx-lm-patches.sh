@@ -583,7 +583,20 @@ fi
 # /v1/models and --api-key gates every route but /health. Both series carry
 # the patch; it applies cleanly last on both pinned trees (verified 0.31.3
 # wheel and the 94cdcae fork tree).
+
 apply mlx-lm-server-alias-key.patch
+
+# Watch Your Norms (EMNLP 2026) Eq. 4 MoE top-r rescaling for afmoe (Qwen4-35B-A3B):
+# MLX_OMARCHY_MOE_TOP_K (or --moe-top-k on the patched generate/server CLI) serves
+# MoE layers at a reduced top-r with alpha = sum(top_r(p))/sum(top_k_train(p)) so
+# the renormalized routed weights keep the trained mass; shared experts untouched,
+# and r == k_train leaves the trained path bit-exact. afmoe.py does not exist on
+# the 0.31 line.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-afmoe-eq4-topk.patch
+else
+  echo "afmoe-eq4-topk: 0.32 series only (no afmoe model); skipped on $SERIES"
+fi
 # Vendored Inkling 2 Mini (mlx-lm PR 2086, upstream MIT): the inkling2
 # package plus the post-restructure support modules it imports
 # (mlx_lm/{kernels,layers}/), which neither pinned tree carries.
