@@ -990,6 +990,18 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work(
             "Intel(R) Arc(tm) B580 Graphics") == 0);
 
+  // AMD Radeon RX 9070 (RADV GFX1201): decode stays at 40000 while
+  // prefill_budget=10000 pipelines RADV command recording against GPU
+  // execution (+15.52% 4B pf512 4/4 zero-overlap, +2.78% 4B pf2048 4/4,
+  // +2.51% 9B pf512, -0.24% 9B pf2048 flat; bit-identical greedy ids;
+  // receipts/2026-12-13-wFW-radv-gfx1201-prefill-budget.md).
+  CHECK(omarchy::calibrated_batch_work(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 40000);
+  CHECK(omarchy::calibrated_prefill_batch_work(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 10000);
+  CHECK(omarchy::calibrated_batch_work(
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)") == 0);
+
   // Nothing calibrated matches an unknown device.
   CHECK(omarchy::calibrated_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
