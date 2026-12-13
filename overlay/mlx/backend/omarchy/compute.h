@@ -2944,6 +2944,19 @@ enum class ComputeKernel : uint16_t {
   // devices; MLX_OMARCHY_KVARN_SDPA_SG picks the variant.
   SdpaDecodeKvarnK4V2Sg8BF16Hd128,
   SdpaDecodeKvarnK4V2Sg16BF16Hd128,
+  // SealKV Phase 2 fused Split-K P1 decode SDPA (sdpa_decode_sealkv_p1.comp).
+  SdpaDecodeSealKvQ4P1R1BF16Hd128,
+  SdpaDecodeSealKvQ4P1R2BF16Hd128,
+  SdpaDecodeSealKvQ4P1R4BF16Hd128,
+  SdpaDecodeSealKvQ4P1R8BF16Hd128,
+  SdpaDecodeSealKvQ8P1R1BF16Hd128,
+  SdpaDecodeSealKvQ8P1R2BF16Hd128,
+  SdpaDecodeSealKvQ8P1R4BF16Hd128,
+  SdpaDecodeSealKvQ8P1R8BF16Hd128,
+  SdpaDecodeSealKvK4V2P1R1BF16Hd128,
+  SdpaDecodeSealKvK4V2P1R2BF16Hd128,
+  SdpaDecodeSealKvK4V2P1R4BF16Hd128,
+  SdpaDecodeSealKvK4V2P1R8BF16Hd128,
   Count,
 };
 
