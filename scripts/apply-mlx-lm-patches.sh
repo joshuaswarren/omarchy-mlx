@@ -739,6 +739,12 @@ fi
 # unadapted base). Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
+# Vendored model packages (Qwen4-35B "qwen4_moe" and its qwen4_exp trunk):
+# every mlx-lm line this script supports predates those modules, so
+# `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
+# (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
+# (install.sh --system / --patch-venv) can also call it directly.
+bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
