@@ -441,21 +441,15 @@
 --- a/mlx_lm/models/cache.py	2026-12-12 20:45:17.601538491 -0600
 +++ b/mlx_lm/models/cache.py	2026-12-12 20:45:17.618538346 -0600
  
-@@ -11,6 +13,7 @@
- from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
- 
- from .base import create_causal_mask
-+from .kvarn import KVarNQuantizedKVCache
- 
- 
- def make_prompt_cache(
-@@ -383,6 +385,22 @@
+@@ -383,6 +385,24 @@
          return n
  
      def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
 +        import os
 +
 +        if os.environ.get("MLX_OMARCHY_KVARN", "0") == "1":
++            from .kvarn import KVarNQuantizedKVCache
++
 +            # KVarN K4V2 prototype (arXiv:2606.03458): calibration-free
 +            # rotated dual-axis-normalized KV cache, 4-bit keys + 2-bit
 +            # values. MLX_OMARCHY_KVARN_TILE selects the token block

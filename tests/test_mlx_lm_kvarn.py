@@ -329,7 +329,7 @@ class KvarnIntegrationTests(unittest.TestCase):
         os.environ["MLX_OMARCHY_KVARN"] = "1"
         try:
             k = c.to_quantized()
-            self.assertIsInstance(k, mod.KVarNQuantizedKVCache)
+            self.assertEqual(type(k).__name__, "KVarNQuantizedKVCache")
         finally:
             os.environ.pop("MLX_OMARCHY_KVARN", None)
 
