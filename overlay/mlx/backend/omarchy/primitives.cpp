@@ -40477,6 +40477,273 @@ uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
 
 } // namespace
 
+
+bool SealKvSdpaDecode::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_SEALKV_FUSED");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return true;
+  }
+  const char* decode_env = omarchy::env_str("MLX_OMARCHY_SDPA_DECODE");
+  if (decode_env != nullptr && std::strcmp(decode_env, "0") == 0) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  constexpr uint32_t kSealThreads = 128u;
+  constexpr uint32_t kSealShared = 8192u;
+  constexpr VkSubgroupFeatureFlags kSealFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool ready =
+      dev.compute().binding_limit() >= 13u &&
+      caps.storage_buffer_16bit_access &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= kSealThreads) &&
+      caps.max_compute_work_group_invocations >= kSealThreads &&
+      caps.max_compute_work_group_size[0] >= kSealThreads &&
+      caps.max_compute_shared_memory_size >= kSealShared &&
+      (caps.subgroup_operations & kSealFeatures) == kSealFeatures;
+  return !ready;
+}
+
+void SealKvSdpaDecode::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+
+  const array& q_in = inputs.at(0);
+  const array& kq_in = inputs.at(1);
+  const array& ks_in = inputs.at(2);
+  const array& kb_in = inputs.at(3);
+  const array& km_in = inputs.at(4);
+  const array& vq_in = inputs.at(5);
+  const array& vs_in = inputs.at(6);
+  const array& vb_in = inputs.at(7);
+  const array& vm_in = inputs.at(8);
+  size_t idx = 9;
+  const array* kt_in = has_tail_ ? &inputs.at(idx++) : nullptr;
+  const array* vt_in = has_tail_ ? &inputs.at(idx++) : nullptr;
+  const array* mask_in = has_mask_ ? &inputs.at(idx++) : nullptr;
+  const array* sinks_in = has_sinks_ ? &inputs.at(idx++) : nullptr;
+  array& out = outputs.at(0);
+
+  const int heads = q_in.shape(1);
+  const int q_len = q_in.shape(2);
+  const int kv_heads = kq_in.shape(1);
+  const int sealed_len = kq_in.shape(2);
+  const int tail_len = kt_in != nullptr ? kt_in->shape(2) : 0;
+  const int total_k = sealed_len + tail_len;
+
+  std::optional<array> q_tmp, kq_tmp, ks_tmp, kb_tmp, km_tmp;
+  std::optional<array> vq_tmp, vs_tmp, vb_tmp, vm_tmp;
+  std::optional<array> kt_tmp, vt_tmp, mask_tmp, sinks_tmp;
+  auto inner_ok = [](const array& a) {
+    return a.ndim() == 4 && a.strides()[3] == 1 &&
+        a.strides()[1] >= 0 && a.strides()[2] >= 0 && a.offset() >= 0;
+  };
+  const array& q = ensure_dense(q_in, inner_ok(q_in), q_tmp, encoder, s);
+  const array& kq = ensure_dense(kq_in, inner_ok(kq_in), kq_tmp, encoder, s);
+  const bool k_sb_ok =
+      inner_ok(ks_in) && inner_ok(kb_in) &&
+      ks_in.strides()[1] == kb_in.strides()[1] &&
+      ks_in.strides()[2] == kb_in.strides()[2];
+  const array& ks = ensure_dense(ks_in, k_sb_ok, ks_tmp, encoder, s);
+  const array& kb = ensure_dense(kb_in, k_sb_ok, kb_tmp, encoder, s);
+  const array& vq = ensure_dense(vq_in, inner_ok(vq_in), vq_tmp, encoder, s);
+  const bool v_sb_ok =
+      inner_ok(vs_in) && inner_ok(vb_in) &&
+      vs_in.strides()[1] == vb_in.strides()[1] &&
+      vs_in.strides()[2] == vb_in.strides()[2];
+  const array& vs = ensure_dense(vs_in, v_sb_ok, vs_tmp, encoder, s);
+  const array& vb = ensure_dense(vb_in, v_sb_ok, vb_tmp, encoder, s);
+
+  const bool mean_ok =
+      km_in.offset() == 0 && vm_in.offset() == 0 &&
+      km_in.strides()[3] == 1 && vm_in.strides()[3] == 1 &&
+      km_in.strides()[2] == 128 && vm_in.strides()[2] == 128 &&
+      km_in.strides()[1] == vm_in.strides()[1] &&
+      km_in.strides()[1] >= 0 && (km_in.strides()[1] % 128) == 0 &&
+      (km_in.strides()[1] / 128) <= 65535;
+  const array& km = ensure_dense(km_in, mean_ok, km_tmp, encoder, s);
+  const array& vm = ensure_dense(vm_in, mean_ok, vm_tmp, encoder, s);
+
+  const array* kt = nullptr;
+  const array* vt = nullptr;
+  if (kt_in != nullptr && tail_len > 0) {
+    const bool kt_ok = kt_in->offset() == 0 && kt_in->flags().row_contiguous;
+    const bool vt_ok = vt_in->offset() == 0 && vt_in->flags().row_contiguous;
+    kt = &ensure_dense(*kt_in, kt_ok, kt_tmp, encoder, s);
+    vt = &ensure_dense(*vt_in, vt_ok, vt_tmp, encoder, s);
+  }
+
+  const array* mask = nullptr;
+  if (mask_in != nullptr) {
+    const bool m_ok = mask_in->ndim() == 4 && mask_in->offset() >= 0 &&
+        (mask_in->offset() % 2) == 0 &&
+        mask_in->strides()[1] >= 0 && mask_in->strides()[2] >= 0 &&
+        mask_in->strides()[3] >= 0;
+    mask = &ensure_dense(*mask_in, m_ok, mask_tmp, encoder, s);
+  }
+  const array* sinks = nullptr;
+  bool sinks_2d = false;
+  if (sinks_in != nullptr) {
+    sinks_2d = sinks_in->ndim() == 2;
+    const bool s_ok = sinks_in->offset() >= 0 &&
+        (sinks_in->offset() % 2) == 0 &&
+        ((!sinks_2d && sinks_in->ndim() == 1 && sinks_in->strides()[0] >= 0) ||
+         (sinks_2d && sinks_in->strides()[0] >= 0 &&
+          sinks_in->strides()[1] >= 0));
+    sinks = &ensure_dense(*sinks_in, s_ok, sinks_tmp, encoder, s);
+  }
+
+  out.set_data(allocate_omarchy(out.nbytes()));
+
+  uint32_t block_shift = 0u;
+  for (int bs = block_size_; bs > 1; bs >>= 1) {
+    ++block_shift;
+  }
+  const uint32_t km_head_blocks = checked_u32(km.strides()[1] / 128, tag, out);
+  const uint32_t nblocks =
+      static_cast<uint32_t>((static_cast<size_t>(total_k) + 127u) / 128u);
+
+  array scratch(
+      Shape{static_cast<int>(q_len), static_cast<int>(heads),
+            static_cast<int>(nblocks), 132},
+      float32,
+      nullptr,
+      {});
+  scratch.set_data(allocate_omarchy(scratch.nbytes()));
+  encoder.add_temporary(scratch);
+
+  omarchy::ComputeParams p1;
+  p1.count = (km_head_blocks << 16u) | static_cast<uint32_t>(tail_len);
+  p1.operation = static_cast<uint32_t>(group_size_);
+  p1.matrix_m = checked_u32(heads, tag, out);
+  p1.matrix_n = checked_u32(kv_heads, tag, out);
+  p1.matrix_k = checked_u32(sealed_len, tag, out);
+  p1.alpha = scale_;
+  p1.flags = (mask != nullptr ? 1u : 0u) | ((block_shift & 0xFu) << 8u);
+
+  p1.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+  p1.shape[0] = checked_u32(q.strides()[1], tag, out);
+  p1.aux_size = checked_u32(q.strides()[2], tag, out);
+
+  p1.rhs_offset = checked_item_offset(kq, kq.size(), tag, out);
+  p1.shape[1] = checked_u32(kq.strides()[1], tag, out);
+  p1.shape[2] = checked_u32(kq.strides()[2], tag, out);
+
+  p1.aux_offset = checked_item_offset(ks, ks.size(), tag, out);
+  p1.in_strides[1] = checked_u32(ks.strides()[1], tag, out);
+  p1.in_strides[2] = checked_u32(ks.strides()[2], tag, out);
+  p1.out_strides[1] = checked_item_offset(kb, kb.size(), tag, out);
+
+  p1.lhs_size = checked_item_offset(vq, vq.size(), tag, out);
+  p1.out_strides[0] = checked_u32(vq.strides()[1], tag, out);
+  p1.out_strides[2] = checked_u32(vq.strides()[2], tag, out);
+
+  p1.output_size = checked_item_offset(vs, vs.size(), tag, out);
+  p1.rhs_size = checked_u32(vs.strides()[1], tag, out);
+  p1.reduce_size = checked_u32(vs.strides()[2], tag, out);
+  p1.out_strides[3] = checked_item_offset(vb, vb.size(), tag, out);
+
+  p1.output_offset = 0u;
+  if (mask != nullptr) {
+    p1.shape[3] = checked_u32(mask->offset() / 2, tag, out);
+    p1.in_strides[0] = mask->shape(1) == 1
+        ? 0u
+        : checked_u32(mask->strides()[1], tag, out);
+    p1.in_strides[3] = checked_u32(mask->strides()[3], tag, out);
+    p1.dims = mask->shape(2) > 1
+        ? checked_u32(mask->strides()[2], tag, out)
+        : 0u;
+  } else {
+    p1.dims = 0u;
+  }
+
+  const uint32_t repeats = static_cast<uint32_t>(heads / kv_heads);
+  const bool grouped_r = (repeats == 2u || repeats == 4u || repeats == 8u);
+  const uint32_t grid_y =
+      grouped_r ? static_cast<uint32_t>(kv_heads) : static_cast<uint32_t>(heads);
+
+  omarchy::ComputeKernel p1_kernel;
+  if (k_bits_ == 4 && v_bits_ == 4) {
+    p1_kernel =
+        repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd128
+        : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd128
+        : repeats == 8u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R8BF16Hd128
+                        : omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd128;
+  } else if (k_bits_ == 8 && v_bits_ == 8) {
+    p1_kernel =
+        repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R2BF16Hd128
+        : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R4BF16Hd128
+        : repeats == 8u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R8BF16Hd128
+                        : omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R1BF16Hd128;
+  } else {
+    p1_kernel =
+        repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd128
+        : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd128
+        : repeats == 8u ? omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd128
+                        : omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R1BF16Hd128;
+  }
+
+  std::array<omarchy::ComputeBinding, 13> b1{
+      binding(q),
+      binding(kq),
+      binding(ks),
+      binding(kb),
+      binding(vq),
+      binding(vs),
+      binding(vb),
+      binding(scratch),
+      binding(km),
+      binding(vm),
+      kt != nullptr ? binding(*kt) : binding(q),
+      vt != nullptr ? binding(*vt) : binding(q),
+      mask != nullptr ? binding(*mask) : binding(q)};
+  encoder.dispatch_compute(
+      p1_kernel,
+      b1,
+      p1,
+      nblocks,
+      grid_y,
+      static_cast<uint32_t>(q_len));
+
+  omarchy::ComputeParams p2;
+  p2.count = checked_u32(out.size(), tag, out);
+  p2.matrix_m = p1.matrix_m;
+  p2.matrix_n = p1.matrix_n;
+  p2.matrix_k = checked_u32(total_k, tag, out);
+  p2.output_offset = checked_item_offset(out, out.size(), tag, out);
+  p2.flags = sinks != nullptr ? 2u : 0u;
+  if (sinks != nullptr) {
+    p2.aux_size = checked_u32(sinks->offset() / 2, tag, out);
+    p2.dims = sinks_2d
+        ? checked_u32(sinks->strides()[1], tag, out)
+        : checked_u32(sinks->strides()[0], tag, out);
+    p2.out_strides[1] = sinks_2d
+        ? checked_u32(sinks->strides()[0], tag, out)
+        : 0u;
+  }
+  p2.out_strides[0] = checked_u32(out.strides()[1], tag, out);
+  p2.out_strides[2] = checked_u32(out.strides()[2], tag, out);
+  std::array<omarchy::ComputeBinding, 4> b2{
+      binding(scratch),
+      binding(out),
+      sinks != nullptr ? binding(*sinks) : binding(out),
+      binding(scratch)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+      b2,
+      p2,
+      static_cast<uint32_t>(heads),
+      static_cast<uint32_t>(q_len),
+      1u);
+}
+
 bool KvarnSdpaDecode::use_fallback(Stream s) {
   if (s.device == Device::cpu) {
     return true;

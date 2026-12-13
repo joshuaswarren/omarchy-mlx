@@ -69,7 +69,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
 index e91620c..6984226 100644
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -336,6 +336,250 @@ class QuantizedKVCache(_BaseCache):
+@@ -336,6 +336,323 @@ class QuantizedKVCache(_BaseCache):
      def nbytes(self):
          return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
  
@@ -268,6 +268,79 @@ index e91620c..6984226 100644
 +    def empty(self):
 +        return self.offset == 0
 +
++    def _fused_env(self) -> bool:
++        import os
++
++        return os.environ.get("MLX_OMARCHY_SEALKV_FUSED", "1") != "0" and hasattr(
++            mx.fast, "sealkv_sdpa_decode"
++        )
++
++    def sealkv_fused_sdpa(self, queries, keys, values, scale, mask, sinks):
++        """Phase 2 fused Vulkan decode/verify SDPA over sealed KV + raw tail.
++
++        Reads the packed quantized residuals, per-block bf16 mean offsets,
++        and unsealed bf16 tail directly in one Split-K kernel without
++        materializing dense K/V. Returns None to fall back to the lazy dense
++        reconstruction whenever shape/dtype/env gates do not match.
++        """
++        if not self._fused_env():
++            return None
++        if (
++            self.sealed_len <= 0
++            or self.keys is None
++            or self.values is None
++            or self.k_mean is None
++            or self.v_mean is None
++        ):
++            return None
++        if self.group_size != 64 or self.block != 16:
++            return None
++        if (self.k_bits, self.v_bits) not in ((4, 4), (8, 8), (4, 2)):
++            return None
++        if queries.dtype != mx.bfloat16 or queries.ndim != 4:
++            return None
++        B, Hq, L, D = queries.shape
++        if B != 1 or L < 1 or L > 8 or D != 128:
++            return None
++        if isinstance(mask, str):
++            return None
++        n = self.sealed_len
++        nb = n // self.block
++        kq, ks, kb = (x[..., :n, :] for x in self.keys)
++        vq, vs, vb = (x[..., :n, :] for x in self.values)
++        km = self.k_mean[..., :nb, :]
++        vm = self.v_mean[..., :nb, :]
++        kt = (
++            self.k_tail
++            if (self.k_tail is not None and self.k_tail.shape[-2] > 0)
++            else None
++        )
++        vt = (
++            self.v_tail
++            if (self.v_tail is not None and self.v_tail.shape[-2] > 0)
++            else None
++        )
++        return mx.fast.sealkv_sdpa_decode(
++            queries,
++            kq,
++            ks,
++            kb,
++            km,
++            vq,
++            vs,
++            vb,
++            vm,
++            scale=scale,
++            group_size=self.group_size,
++            k_bits=self.k_bits,
++            v_bits=self.v_bits,
++            block_size=self.block,
++            k_tail=kt,
++            v_tail=vt,
++            mask=mask,
++            sinks=sinks,
++        )
++
 +    @property
 +    def nbytes(self):
 +        return sum(
@@ -320,7 +393,7 @@ index e91620c..6984226 100644
  
  class KVCache(_BaseCache):
      step = 256
-@@ -395,6 +639,19 @@ class KVCache(_BaseCache):
+@@ -395,6 +712,19 @@ class KVCache(_BaseCache):
          self.offset -= n
          return n
  
@@ -340,3 +413,17 @@ index e91620c..6984226 100644
      def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
          import os
  
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -129,6 +129,11 @@
+             bits=cache.bits,
+         )
+     else:
++        fused = getattr(cache, "sealkv_fused_sdpa", None)
++        if fused is not None:
++            out = fused(queries, keys, values, scale, mask, sinks)
++            if out is not None:
++                return out
+         return mx.fast.scaled_dot_product_attention(
+             queries,
+             keys,
