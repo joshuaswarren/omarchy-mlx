@@ -886,6 +886,7 @@ class MLX_API CommandEncoder
   // in wave_levels() order with one full dependency barrier between
   // waves. A hazard-free node therefore runs concurrently with its wave
   // instead of serializing behind a barrier its tape neighbors induced.
+ public:
   struct PendingNode {
     enum class Kind : uint8_t { Dispatch, Copy, Fill, Update };
     Kind kind{Kind::Dispatch};
@@ -919,6 +920,8 @@ class MLX_API CommandEncoder
     uint32_t nr{0};
     uint32_t nw{0};
   };
+
+ private:
   std::vector<PendingNode> pending_;
 
  public:
