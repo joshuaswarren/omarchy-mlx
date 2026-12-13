@@ -3010,6 +3010,10 @@ enum class ComputeKernel : uint16_t {
   // through a device-scope ticket spin, then run the exact R64Vec2Sg32 post
   // rows (0-ULP bit-identical to the two-kernel chain). Appended before Count.
   InklingMessageGateFusedSg32,
+  // Single-workgroup sibling of InklingMessageGateFusedSg32: one 256-thread
+  // workgroup runs the same pre+post math with barrier()-only ordering (no
+  // device-scope ticket), same 0-ULP contract. Appended before Count.
+  InklingMessageGateFusedGx1Sg32,
   Count,
 };
 

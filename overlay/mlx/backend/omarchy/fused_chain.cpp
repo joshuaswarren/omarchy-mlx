@@ -14085,16 +14085,25 @@ bool inkling_mg_batch_enabled(const CapabilityReport& caps) {
   return inkling_mg_predown_fast_part(caps.device_name);
 }
 
-bool inkling_mg_fused_enabled(const CapabilityReport& caps) {
+// 0 = off, 1 = the 32-workgroup device-scope-ticket kernel, 2 = the
+// single-workgroup barrier-only kernel.
+int inkling_mg_fused_variant(const CapabilityReport& caps) {
   const char* v = omarchy::env_str("MLX_OMARCHY_INKLING_MG_FUSED");
   if (v != nullptr && *v != '\0') {
-    return !(v[0] == '0' && v[1] == '\0');
+    if (v[0] == '0' && v[1] == '\0') {
+      return 0;
+    }
+    return (v[0] == 'g' || v[0] == '2') ? 2 : 1;
   }
-  // Off everywhere by default: the fused kernel relies on all 32 phase-A
-  // workgroups being co-resident for its device-scope ticket spin. That
-  // holds on measured parts, but the route stays env-gated until an
-  // ABBA on each part proves both parity and the residency assumption.
-  return false;
+  // Off everywhere by default: the 32-WG variant relies on co-residency for
+  // its device-scope ticket spin (measured -4.9% on B60), and the gx1
+  // variant is unproven. The route stays env-gated until an ABBA on each
+  // part proves both parity and speed.
+  return 0;
+}
+
+bool inkling_mg_fused_enabled(const CapabilityReport& caps) {
+  return inkling_mg_fused_variant(caps) != 0;
 }
 
 bool sdpa_transpose_enabled(const CapabilityReport& caps) {
@@ -15530,14 +15539,17 @@ bool dispatch_inkling_mg_fused(
   auto& encoder = get_command_encoder(stream);
   const auto& caps = encoder.device().capabilities();
   const auto& hw = encoder.device().hardware_capabilities();
-  if (!inkling_mg_fused_enabled(caps) ||
-      encoder.device().compute().binding_limit() < 10 ||
+  const int variant = inkling_mg_fused_variant(caps);
+  if (variant == 0 ||
+      encoder.device().compute().binding_limit() < (variant == 2 ? 9 : 10) ||
       (hw.subgroup_size != 32u &&
        hw.subgroup_size_32_admitted_max_wg < 256u) ||
       (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ==
           0u ||
       hw.max_compute_work_group_invocations < 256u ||
-      hw.max_compute_work_group_size[0] < 256u) {
+      hw.max_compute_work_group_size[0] < 256u ||
+      (variant == 2 &&
+       caps.max_compute_shared_memory_size < 24832u)) {
     return false;
   }
   if (node.data_shared_ptr() != nullptr ||
@@ -15601,24 +15613,45 @@ bool dispatch_inkling_mg_fused(
   params.shape[1] = *wf_off;
   params.shape[2] = *wm_off;
 
-  std::array<omarchy::ComputeBinding, 10> bindings{
-      binding(fold.plan.pre_in[0]),
-      binding(fold.plan.pre_in[1]),
-      binding(fold.plan.pre_in[2]),
-      binding(fold.plan.pre),
-      binding(fold.plan.post_in[1]),
-      binding(fold.plan.post_in[2]),
-      binding(fold.plan.post_in[3]),
-      binding(fold.plan.post_in[4]),
-      binding(fold.plan.post),
-      encoder.split_ticket_binding()};
-  encoder.dispatch_compute(
-      omarchy::ComputeKernel::InklingMessageGateFusedSg32,
-      bindings,
-      params,
-      32u,
-      1u,
-      1u);
+  if (variant == 2) {
+    // gx1: one workgroup, barrier-only ordering, no ticket binding.
+    std::array<omarchy::ComputeBinding, 9> bindings{
+        binding(fold.plan.pre_in[0]),
+        binding(fold.plan.pre_in[1]),
+        binding(fold.plan.pre_in[2]),
+        binding(fold.plan.pre),
+        binding(fold.plan.post_in[1]),
+        binding(fold.plan.post_in[2]),
+        binding(fold.plan.post_in[3]),
+        binding(fold.plan.post_in[4]),
+        binding(fold.plan.post)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGateFusedGx1Sg32,
+        bindings,
+        params,
+        1u,
+        1u,
+        1u);
+  } else {
+    std::array<omarchy::ComputeBinding, 10> bindings{
+        binding(fold.plan.pre_in[0]),
+        binding(fold.plan.pre_in[1]),
+        binding(fold.plan.pre_in[2]),
+        binding(fold.plan.pre),
+        binding(fold.plan.post_in[1]),
+        binding(fold.plan.post_in[2]),
+        binding(fold.plan.post_in[3]),
+        binding(fold.plan.post_in[4]),
+        binding(fold.plan.post),
+        encoder.split_ticket_binding()};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::InklingMessageGateFusedSg32,
+        bindings,
+        params,
+        32u,
+        1u,
+        1u);
+  }
   fold.state = InklingMgFusedFold::State::done;
   return true;
 }
