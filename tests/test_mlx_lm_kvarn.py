@@ -111,10 +111,15 @@ class KvarnPatchStaticTests(unittest.TestCase):
 
     def test_cache_hunk_imports_os(self):
         # to_quantized reads MLX_OMARCHY_KVARN via os.environ even when
-        # the env is unset, so the hunk must carry its own import.
+        # the env is unset, so the hunk must carry its own import. The
+        # import is function-local: the module top already gained
+        # "import os" from an earlier series patch, so a top-level hunk
+        # fails to re-apply.
         txt = PATCH.read_text(encoding="utf-8")
-        self.assertIn("+import os", txt)
-        self.assertLess(txt.index("+import os"), txt.index("MLX_OMARCHY_KVARN"))
+        self.assertIn("+        import os", txt)
+        self.assertLess(
+            txt.index("+        import os"), txt.index("MLX_OMARCHY_KVARN")
+        )
 
 
 @unittest.skipUnless(_has_mlx(), "mlx is not installed")
