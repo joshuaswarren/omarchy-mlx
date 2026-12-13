@@ -3280,8 +3280,11 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   // trim), and the trim selects R2S32W2UpfrontFast3M strictly at
   // total_n == 10240 (the measured Qwen3.8-9B QKV shape) -
   // R2S31/R4S8 stay opt-in (measured equal or slower). The vocab
-  // head stays on R2S4W2: R2S32W2 paired neutral under the pin.
-  CHECK(!qmm_lm_r2s32_default(rx9070));
+  // head moves to R2S32W2FastB1: paired same-process ABBA on
+  // Qwen3.8-9B-4bit decode +1.35% wall, positive in 7/8 then 8/8
+  // interleaved pairs, identical greedy digests - supersedes the
+  // earlier process-per-leg ABBA (neutral under clock banding).
+  CHECK(qmm_lm_r2s32_default(rx9070));
   CHECK(qmm_g14c_multi_r2s16_default_part(rx9070));
   CHECK(!qmm_g14c_multi_r2s16_default_part(rx9070_no_drv));
   CHECK(qmm_g13c_multi_3m_r2s32_default_part(rx9070, 10240u));
