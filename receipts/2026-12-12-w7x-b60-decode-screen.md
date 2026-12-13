@@ -74,3 +74,27 @@ Falsified screen. The B60 decode floor on Qwen3-4B-4bit sits at ~55 t/s and
 is invariant to every shipped kernel-variant flag — a bandwidth-floor
 signature, not a dispatch/kernel-choice problem. Next lever is a new
 BMG-shaped kernel (Xe flash prefill or a wider GEMV tile), not gate tuning.
+
+## Long-context KV-bandwidth sweep (bf16 KV, same session)
+
+`kv_bits` quantized-KV decode is **unimplemented on BMG** in this wheel —
+`kv_bits=4` and `kv_bits=8` both die on a rank-5 QuantizedMatmul layout
+(`[1,8,4,64,128]`, "No GPU kernel exists for it"). That is the hole
+PR #2293 (SdpaDecodeKvarnK4V2) targets. bf16-KV decode vs context:
+
+| ctx tokens | prefill t/s | decode t/s | ms/token |
+|-----------:|------------:|-----------:|---------:|
+| short (~50)| —           | ~55        | ~18.2    |
+| 4 996      | 216         | 40.6       | 24.6     |
+| 9 991      | 171         | 31.9       | 31.3     |
+| 19 996     | 196         | **5.4**    | 184.6    |
+
+The 10K->20K drop is not a smooth bandwidth slope — 31.9 -> 5.4 t/s is a
+cliff, i.e. the decode attention route likely falls off its fused path above
+a key-count threshold (BMG `sdpa_decode_split` admits from 512 keys; worth
+checking what runs at 20K keys). KVarN-style KV compression attacks both the
+slope and the cliff: 4x fewer KV bytes and the fused kernel's own grid.
+
+Headline: at >=10K ctx on B60 the KV term costs ~13 ms/token and dominates;
+quantized-KV decode is absent today, so >15% at long context is only a
+kernel away.
