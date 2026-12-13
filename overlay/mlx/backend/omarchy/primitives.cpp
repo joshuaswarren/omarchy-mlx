@@ -19268,6 +19268,13 @@ bool dispatch_quantized_gemv_group(
             resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2Fast;
           }
         }
+        if (resnorm_kernel ==
+                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096 &&
+            omarchy::qmm_resnorm_d4096_p2_want(
+                encoder.device().capabilities().device_name)) {
+          resnorm_kernel =
+              ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
+        }
         if (res_norm->dead_qmm_out) {
           params.flags |= 0x1000000u;
         }

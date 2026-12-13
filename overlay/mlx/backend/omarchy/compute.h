@@ -2931,6 +2931,9 @@ enum class ComputeKernel : uint16_t {
   // workgroups. Appended before Count so earlier ids stay stable.
   Exl3GemvMrKsplitF32,
   Exl3GemvMrKsplitReduceF32,
+  // W2 pipelined-load variants (QMM_W2_PIPE): appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2,
   Count,
 };
 

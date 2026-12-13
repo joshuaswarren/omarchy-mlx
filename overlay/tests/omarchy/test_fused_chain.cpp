@@ -3329,6 +3329,100 @@ TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exac
   omarchy::env_note_eval();
 }
 
+
+TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The QMM_W2_PIPE build of the 1024-lane D4096 fast tile
+  // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2) primes iteration 0's
+  // loads then issues iteration wi_+1's weight/scale/bias/x loads before
+  // wi_'s fma block - identical accumulation order, 0-ULP by
+  // construction. Env pins take the fold through the R2S32W2 vec4
+  // fast-tile route on any subgroup-32 part that admits 1024-lane
+  // workgroups; the veto (P2=0) selects the serial-load variant.
+  const int k = 4096;
+  const int n = 4096;
+  auto down = make_linear(n, k, bfloat16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-5f, stream)};
+  };
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
+  setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_RESNORM_D4096_P2", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t serial_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t serial_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  setenv("MLX_OMARCHY_RESNORM_D4096_P2", "1", 1);
+  omarchy::env_note_eval();
+  // Drop the serial arm's cached fold plan: a cache hit re-instantiates
+  // the prior arm's plan instead of planning this arm's own dispatch.
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t p2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p2_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  CHECK_EQ(serial_dispatches, 1);
+  CHECK_EQ(p2_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  // The baseline arm's own dispatch is the admission probe: when it
+  // dispatched the D4096 fast tile, this runner admits the geometry and
+  // the P2 pick must dispatch the pipelined variant. Where the baseline
+  // did not take the fast tile there is no identity to pin;
+  // bit-exactness above is unconditional either way.
+  if (serial_kernel ==
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096)) {
+    CHECK_EQ(
+        p2_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::
+                QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2));
+  }
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P2");
+  unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager f16 moe router neg-partition fold is bit-exact") {
   if (!compute_available()) {
     return;

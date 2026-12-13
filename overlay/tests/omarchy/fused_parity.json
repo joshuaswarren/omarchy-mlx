@@ -240,6 +240,16 @@
    "kernels": [
     "SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128"
    ]
+  },
+  "resnorm-d4096-w2-pipe-p2": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact",
+   "kernels_admission": {
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2": "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096"
+   },
+   "kernels": [
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096"
+   ]
   }
  },
  "tolerances": {
@@ -249,7 +259,7 @@
    "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
   }
  },
- "unverified_cap": 151,
+ "unverified_cap": 150,
  "unverified": [
   "ArgReduceCombine",
   "ErgoMoeCombineBF16",
@@ -344,7 +354,6 @@
   "QmmVecQ4ResNormVec4BF16R2S32W2",
   "QmmVecQ4ResNormVec4BF16R2S32W2Fast",
   "QmmVecQ4ResNormVec4BF16R2S32W2FastD2048",
-  "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096",
   "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb",
   "QmmVecQ4SwigluBF16R1S4W2",
   "QmmVecQ4SwigluBF16R1S4W2Fast",

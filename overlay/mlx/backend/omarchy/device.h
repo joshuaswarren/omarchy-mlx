@@ -1470,6 +1470,22 @@ inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
   return device_name.find("G14C") != std::string::npos;
 }
 
+// Pipelined-load ResNormVec4 R2S32W2FastD4096 variant
+// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2): identical geometry and fma
+// order (0-ULP by construction). RADV GFX1201 (RX 9070, Mesa 26.3.1)
+// default ON: paired 16-round same-process ABBA on Qwen3.8-9B-4bit decode
+// measured +2.45% wall, 8/8 interleaved pairs, identical greedy digests.
+// MLX_OMARCHY_RESNORM_D4096_P2=0 restores the serial-load variant, =1 opts
+// other devices in.
+inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_P2")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
   return (width + 61u) / 62u;
 }

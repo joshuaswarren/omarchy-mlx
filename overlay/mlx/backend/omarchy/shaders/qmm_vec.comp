@@ -1435,6 +1435,85 @@ shared vec2 s_fp4_lut[256];
 #endif
 #ifdef QMM_W2_UPFRONT
 #ifdef QMM_FAST_ONLY
+#ifdef QMM_W2_PIPE
+// Software-pipelined upfront uvec2 loop: primes iteration 0's loads, then
+// issues iteration wi_+1's weight/scale/bias/x loads BEFORE the wi_ fma
+// block so two iterations of DRAM requests stay in flight. The dot[]/acc[]
+// fma sequence and input_sum order are identical to the non-pipelined
+// fast-only loop (0-ULP by construction); only load issue timing moves.
+#define Q4_ROWS(W, S, B) { \
+  uint row_base[ROWS_PER_SLOT]; \
+  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+    row_base[r] = min(column + r, n - 1u); \
+  } \
+  uint pairs_per_row = words_per_row >> 1u; \
+  uint w_base_pair = w_base >> 1u; \
+  uint wp[ROWS_PER_SLOT]; \
+  uint sp[ROWS_PER_SLOT]; \
+  uint sb_delta = b_base - s_base; \
+  uint g0 = lane_in_slot >> 2u; \
+  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+    wp[r] = w_base_pair + row_base[r] * pairs_per_row + lane_in_slot; \
+    sp[r] = s_base + row_base[r] * groups_per_row + g0; \
+  } \
+  uint xp = (x_row >> 3u) + (lane_in_slot << 1u); \
+  uint iters = pairs_per_row >> 5u; \
+  uvec2 wv[ROWS_PER_SLOT]; \
+  float scale_r[ROWS_PER_SLOT]; \
+  float bias_r[ROWS_PER_SLOT]; \
+  uvec4 xa; \
+  uvec4 xb; \
+  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+    wv[r] = W.values[wp[r]]; \
+    wp[r] += 32u; \
+  } \
+  for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+    scale_r[r] = LOAD_VALUE(S.values[sp[r]]); \
+    bias_r[r] = LOAD_VALUE(B.values[sp[r] + sb_delta]); \
+    sp[r] += 8u; \
+  } \
+  xa = OUTGATE_XQUAD(xp); \
+  xb = OUTGATE_XQUAD(xp + 1u); \
+  xp += 64u; \
+  for (uint wi_ = 0u; wi_ < iters; ++wi_) { \
+    precise float dot[ROWS_PER_SLOT]; \
+    precise float input_sum = 0.0; \
+    uvec2 cwv[ROWS_PER_SLOT]; \
+    float cs[ROWS_PER_SLOT]; \
+    float cb[ROWS_PER_SLOT]; \
+    uvec4 cxa = xa; \
+    uvec4 cxb = xb; \
+    for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+      dot[r] = 0.0; \
+      cwv[r] = wv[r]; \
+      cs[r] = scale_r[r]; \
+      cb[r] = bias_r[r]; \
+    } \
+    if (wi_ + 1u < iters) { \
+      for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+        wv[r] = W.values[wp[r]]; \
+        wp[r] += 32u; \
+      } \
+      for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+        scale_r[r] = LOAD_VALUE(S.values[sp[r]]); \
+        bias_r[r] = LOAD_VALUE(B.values[sp[r] + sb_delta]); \
+        sp[r] += 8u; \
+      } \
+      xa = OUTGATE_XQUAD(xp); \
+      xb = OUTGATE_XQUAD(xp + 1u); \
+      xp += 64u; \
+    } \
+    Q4_QUAD_ROWS(cwv[r].x, cxa.x, cxa.y) \
+    Q4_QUAD_ROWS(cwv[r].x >> 16u, cxa.z, cxa.w) \
+    Q4_QUAD_ROWS(cwv[r].y, cxb.x, cxb.y) \
+    Q4_QUAD_ROWS(cwv[r].y >> 16u, cxb.z, cxb.w) \
+    for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
+      precise float bias_term = input_sum * cb[r]; \
+      acc[r] += fma(cs[r], dot[r], bias_term); \
+    } \
+  } \
+}
+#else
 // Fast-only upfront uvec2 loop for G14C: trims unreachable slow-path CFG and
 // replaces bp[] with uniform sb_delta while keeping all 8 loads in wave 1.
 // Bit-identical to Q4_ROWS.
@@ -1484,6 +1563,7 @@ shared vec2 s_fp4_lut[256];
     } \
   } \
 }
+#endif
 #else
 // Hoisted uvec2 fast-tile loop with all 8 loads issued upfront (wv, scale,
 // bias, xa, xb before Q4_QUAD_ROWS): preserves 1-wave load coalescing (2 waits)
