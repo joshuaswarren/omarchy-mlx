@@ -1725,13 +1725,20 @@ inline bool qmm_lm_wg_fits(uint32_t lanes, uint32_t max_invocations,
 // the matched disjoint jw16 ABBA on the greedy head, 4B@2048 +0.4% 4/5 pairs,
 // 4B@512 +0.5% 3/3, 9B@2048 +0.4% 3/3, every leg bit-exact; on the non-greedy
 // head it keeps Inkling-2-Mini's K=2304 vocabulary off R2S4W2).
+// RADV GFX1201 (RX 9070, Mesa 26.3.1): paired same-process ABBA,
+// 16 interleaved rounds toggling MLX_OMARCHY_LM_R2S32 on
+// Qwen3.8-9B-4bit decode: +1.35% wall, 8/8 interleaved pairs,
+// identical greedy digests - supersedes the earlier balanced
+// process-per-leg ABBA (-0.7%), which prior receipts mark untrustworthy
+// under clock banding.
 // MLX_OMARCHY_LM_R2S32=0 restores geometry.word. Pure.
 inline bool qmm_lm_r2s32_default(const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G16G") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos;
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // lm_head R2S32 preference, resolved before the midsb default so the midsb
