@@ -69,6 +69,26 @@ int main(int argc, char** argv) {
       args.insert(args.end(), state.begin(), state.end());
       auto a = clk::now();
       auto outs = step.call_chain(args, 0, 1, 0, K);
+      // Diagnostic: eval this invocation, then replay it on identical
+      // inputs — different tokens prove intra-process nondeterminism,
+      // identical ones prove a cross-process (layout/frozen) seed.
+      if (std::getenv("MLX_OMARCHY_DUP_CHAIN") && !outs.empty()) {
+        std::vector<mx::array> t1(outs.begin(), outs.begin() + K);
+        mx::eval(t1);
+        auto outs2 = step.call_chain(args, 0, 1, 0, K);
+        if (outs2.size() < static_cast<size_t>(K)) {
+          std::fprintf(stderr, "[dup] i=%d second call declined (%zu)\n",
+              i, outs2.size());
+        } else {
+          std::vector<mx::array> t2(outs2.begin(), outs2.begin() + K);
+          mx::eval(t2);
+          for (int k = 0; k < K; k++) {
+            int32_t t = t2[k].item<int32_t>();
+            std::fprintf(
+                stderr, "[dup] i=%d k=%d tok=%d\n", i, k, t);
+          }
+        }
+      }
       if (outs.empty()) {
         // No recipe yet (capture primes on the 2nd operator() call) or
         // preflight declined: run the pick step per-token instead.

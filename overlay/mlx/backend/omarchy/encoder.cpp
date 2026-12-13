@@ -761,8 +761,27 @@ void CommandEncoder::fill_buffer(
   trace::counters().vk_buffer_fills++;
 }
 
+CommandEncoder::Capture::RecipeBufs& CommandEncoder::capture_bufs() {
+  if (!capture_->recipe_bufs) {
+    capture_->recipe_bufs = std::make_shared<Capture::RecipeBufs>();
+  }
+  return *capture_->recipe_bufs;
+}
+
 ComputeBinding CommandEncoder::resnorm_ticket_binding() {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+
+  if (capture_) {
+    auto& rb = capture_bufs();
+    if (!rb.resnorm_ticket.ptr()) {
+      rb.resnorm_ticket =
+          omarchy::allocator().malloc(kResNormTicketStride);
+      auto* vb = static_cast<VulkanBuffer*>(rb.resnorm_ticket.ptr());
+      fill_buffer(vb->buffer, 0u, kResNormTicketStride, 0u);
+    }
+    auto* vb = static_cast<VulkanBuffer*>(rb.resnorm_ticket.ptr());
+    return ComputeBinding{vb->buffer, 0, kResNormTicketStride, vb};
+  }
 
   if (!resnorm_ticket_buf_.ptr()) {
     resnorm_ticket_buf_ = omarchy::allocator().malloc(
@@ -804,6 +823,18 @@ ComputeBinding CommandEncoder::resnorm_ticket_binding() {
 }
 
 ComputeBinding CommandEncoder::split_ticket_binding() {
+  if (capture_) {
+    auto& rb = capture_bufs();
+    if (!rb.split_ticket.ptr()) {
+      rb.split_ticket =
+          omarchy::allocator().malloc(kResNormTicketStride);
+      auto* vb = static_cast<VulkanBuffer*>(rb.split_ticket.ptr());
+      fill_buffer(vb->buffer, 0u, kResNormTicketStride, 0u);
+    }
+    auto* vb = static_cast<VulkanBuffer*>(rb.split_ticket.ptr());
+    return ComputeBinding{vb->buffer, 0, kResNormTicketStride, vb};
+  }
+
   if (!split_ticket_buf_.ptr()) {
     split_ticket_buf_ = omarchy::allocator().malloc(
         kInFlightCommandBuffers * kResNormTicketStride);
@@ -1571,6 +1602,16 @@ void CommandEncoder::emit_pending() {
   auto& compute = device_.compute();
   ensure_recording();
 
+  // A mid-submission flush (import replay emits once per chained copy)
+  // starts a fresh wave schedule whose wave-0 nodes record no barrier
+  // of their own. A nonzero tracked-access count proves earlier work
+  // was already emitted into this submission — the tracker resets only
+  // at submission boundaries — so this batch's head needs a real
+  // boundary or its wave-0 nodes can overlap that earlier work.
+  if (tracker_.tracked_accesses() != 0) {
+    record_dependency_barrier();
+  }
+
   wave_nodes_.clear();
   wave_nodes_.reserve(pending_.size());
   for (const auto& p : pending_) {
@@ -1922,6 +1963,32 @@ ComputeBinding CommandEncoder::sdpa_merge_counters(uint32_t heads) {
   // Two words per head: an arrival count and a publish count for the
   // single-dispatch split-K merge (sdpa_decode_split_p1m.comp).
   const uint32_t words = std::max<uint32_t>(2u * heads, 128u);
+  if (capture_) {
+    auto& rb = capture_bufs();
+    if (rb.sdpa_counter_words == 0) {
+      rb.sdpa_counter = omarchy::allocator().malloc(
+          static_cast<size_t>(words) * sizeof(uint32_t));
+      auto* vb = static_cast<VulkanBuffer*>(rb.sdpa_counter.ptr());
+      fill_buffer(
+          vb->buffer,
+          0u,
+          static_cast<VkDeviceSize>(words) * sizeof(uint32_t),
+          0u);
+      rb.sdpa_counter_words = words;
+    }
+    if (rb.sdpa_counter_words >= words) {
+      auto* vb = static_cast<VulkanBuffer*>(rb.sdpa_counter.ptr());
+      return ComputeBinding{
+          vb->buffer,
+          0u,
+          static_cast<VkDeviceSize>(rb.sdpa_counter_words) *
+              sizeof(uint32_t),
+          vb};
+    }
+    // A larger counter than the recipe's would leave captured handles
+    // dangling; decline this recipe and bind the live buffer.
+    capture_mark_dirty();
+  }
   if (sdpa_counter_words_ < words) {
     sdpa_counter_buf_ = omarchy::allocator().malloc(
         static_cast<size_t>(words) * sizeof(uint32_t));
@@ -2851,17 +2918,71 @@ bool CommandEncoder::replay(
         }
       }
     } else if (leaf.slot == kReplaySrcSlot) {
+      // Rebinding swaps the VkBuffer but the captured src_offset names a
+      // byte inside the caller's window: chained calls substitute a leaf
+      // whose tracked window starts at a different offset (arena layout
+      // is not signature-checked for the chain's substituted inputs), so
+      // shift the offset by the window delta. Without it a carried
+      // state copy reads the wrong bytes — and a rebound self-copy
+      // misses the identity drop below and records a Vulkan-illegal
+      // overlapping region.
+      const auto nr = binding_tracked_range(binding(inputs[leaf.input_idx]));
       node.src = nb;
+      node.src_offset =
+          nr.offset + (node.src_offset - leaf.old_range.offset);
+      const int64_t rd_shift = static_cast<int64_t>(nr.offset) -
+          static_cast<int64_t>(leaf.old_range.offset);
       for (auto& r : node.rd) {
         if (r.buffer == leaf.old_buffer) {
           r.buffer = nb;
+          if (r.offset == leaf.old_range.offset &&
+              r.end == leaf.old_range.end) {
+            r.offset = nr.offset;
+            r.end = nr.end;
+          } else {
+            r.offset = static_cast<VkDeviceSize>(
+                static_cast<int64_t>(r.offset) + rd_shift);
+            r.end = static_cast<VkDeviceSize>(
+                static_cast<int64_t>(r.end) + rd_shift);
+            if (replay_dbg) {
+              std::fprintf(stderr,
+                  "[replay] SUBRANGE-RD node=%u off=%llx-%llx shifted by %lld\n",
+                  leaf.node_idx,
+                  static_cast<unsigned long long>(r.offset),
+                  static_cast<unsigned long long>(r.end),
+                  static_cast<long long>(rd_shift));
+            }
+          }
         }
       }
     } else {
+      const auto nr = binding_tracked_range(binding(inputs[leaf.input_idx]));
       node.dst = nb;
+      node.dst_offset =
+          nr.offset + (node.dst_offset - leaf.old_range.offset);
+      const int64_t wr_shift = static_cast<int64_t>(nr.offset) -
+          static_cast<int64_t>(leaf.old_range.offset);
       for (auto& r : node.wr) {
         if (r.buffer == leaf.old_buffer) {
           r.buffer = nb;
+          if (r.offset == leaf.old_range.offset &&
+              r.end == leaf.old_range.end) {
+            r.offset = nr.offset;
+            r.end = nr.end;
+          } else {
+            r.offset = static_cast<VkDeviceSize>(
+                static_cast<int64_t>(r.offset) + wr_shift);
+            r.end = static_cast<VkDeviceSize>(
+                static_cast<int64_t>(r.end) + wr_shift);
+            if (replay_dbg) {
+              std::fprintf(stderr,
+                  "[replay] SUBRANGE-WR node=%u off=%llx-%llx shifted by %lld\n",
+                  leaf.node_idx,
+                  static_cast<unsigned long long>(r.offset),
+                  static_cast<unsigned long long>(r.end),
+                  static_cast<long long>(wr_shift));
+            }
+          }
         }
       }
     }
@@ -2907,11 +3028,140 @@ bool CommandEncoder::replay(
     if (replay_dbg) {
       std::fprintf(
           stderr,
-          "[replay] patch node=%u base=%llu items=%lld divisor=%u\n",
+          "[replay] patch node=%u base=%llu items=%lld divisor=%u idx_in=%d w0=%d\n",
           patch.node_idx,
           static_cast<unsigned long long>(patch.base_items),
           static_cast<long long>(items),
-          patch.divisor);
+          patch.divisor,
+          patch.dims.empty() ? -1 : patch.dims[0].input_idx,
+          patch.dims.empty() ? -1
+              : inputs[patch.dims[0].input_idx].data<int32_t>()[patch.dims[0].word_idx]);
+    }
+  }
+  if (replay_dbg) {
+    // Hazard-window audit: after leaf rebinding, no rd/wr entry should
+    // still name a captured leaf buffer — a residual entry means the
+    // dep tracker orders that access against the caller's stale buffer
+    // instead of the rebound one (a missing barrier edge).
+    std::unordered_set<VkBuffer> leaf_bufs;
+    for (const auto& leaf : cap.leaves) {
+      leaf_bufs.insert(leaf.old_buffer);
+    }
+    size_t stale = 0;
+    for (const auto& n : nodes) {
+      for (uint32_t r = 0; r < n.nr; ++r) {
+        if (leaf_bufs.count(n.rd[r].buffer)) {
+          ++stale;
+        }
+      }
+      for (uint32_t w = 0; w < n.nw; ++w) {
+        if (leaf_bufs.count(n.wr[w].buffer)) {
+          ++stale;
+        }
+      }
+    }
+    if (stale) {
+      std::fprintf(
+          stderr, "[replay] AUDIT stale leaf rd/wr entries=%zu\n", stale);
+    }
+    // External-state audit: buffers the recipe reads but never writes.
+    // Weights are fine (stable content); anything else carries whatever
+    // bytes the last writer left — replay-dependent state that breaks
+    // repeatability. Rebound leaf reads are expected and skipped.
+    std::unordered_set<VkBuffer> written, rebound;
+    for (const auto& leaf : cap.leaves) {
+      rebound.insert(leaf.old_buffer);
+      auto* vb = static_cast<const VulkanBuffer*>(
+          inputs[leaf.input_idx].buffer().ptr());
+      if (vb) {
+        rebound.insert(vb->buffer);
+      }
+    }
+    for (const auto& n : nodes) {
+      for (uint32_t w = 0; w < n.nw; ++w) {
+        written.insert(n.wr[w].buffer);
+      }
+    }
+    std::unordered_map<VkBuffer, uint32_t> ext_reads;
+    std::unordered_map<VkBuffer, size_t> ext_node;
+    std::unordered_map<VkBuffer, VkDeviceSize> ext_span;
+    // Temporal audit: a non-leaf buffer read before its first recipe
+    // write replays whatever bytes the buffer held at capture — frozen
+    // leftovers where a fresh eager eval sees evolving state.
+    std::unordered_map<VkBuffer, size_t> first_wr, first_rd;
+    for (size_t ni = 0; ni < nodes.size(); ++ni) {
+      const auto& n = nodes[ni];
+      for (uint32_t r = 0; r < n.nr; ++r) {
+        const VkBuffer b = n.rd[r].buffer;
+        if (!written.count(b) && !rebound.count(b)) {
+          ++ext_reads[b];
+          if (!ext_node.count(b)) {
+            ext_node[b] = ni;
+            ext_span[b] = n.rd[r].end - n.rd[r].offset;
+          }
+        }
+        if (!first_rd.count(b)) {
+          first_rd[b] = ni;
+        }
+      }
+      for (uint32_t w = 0; w < n.nw; ++w) {
+        if (!first_wr.count(n.wr[w].buffer)) {
+          first_wr[n.wr[w].buffer] = ni;
+        }
+      }
+    }
+    for (const auto& [b, ri] : first_rd) {
+      auto wi = first_wr.find(b);
+      if ((wi == first_wr.end() || ri < wi->second) &&
+          !rebound.count(b)) {
+        const char* tag = "?";
+        if (const VulkanBuffer* vb = allocator().lookup_buffer_handle(b)) {
+          tag = vb->inference_weight ? "weight" : "MUTABLE";
+        }
+        if (std::strcmp(tag, "MUTABLE") == 0) {
+          std::fprintf(
+              stderr,
+              "[replay] AUDIT stale-read buf=%p first_rd=%zu first_wr=%zu\n",
+              static_cast<void*>(b), ri,
+              wi == first_wr.end() ? SIZE_MAX : wi->second);
+        }
+      }
+    }
+    for (const auto& [b, cnt] : ext_reads) {
+      const char* tag = "?";
+      VkDeviceSize bsz = 0;
+      uint64_t h = 0;
+      if (const VulkanBuffer* vb = allocator().lookup_buffer_handle(b)) {
+        tag = vb->inference_weight ? "weight" : "MUTABLE";
+        bsz = vb->size;
+        // Diagnostic: hash the first read span so diverging runs can be
+        // compared buffer-for-buffer — a MUTABLE buffer whose frozen
+        // content differs between clean and diverging runs is the seed.
+        if (std::strcmp(tag, "MUTABLE") == 0 && vb->data != nullptr) {
+          h = 1469598103934665603ull;
+          const auto* bytes = static_cast<const uint8_t*>(vb->data);
+          const size_t ni2 = ext_node[b];
+          for (uint32_t r = 0; r < nodes[ni2].nr; ++r) {
+            const auto& rr = nodes[ni2].rd[r];
+            if (rr.buffer != b) {
+              continue;
+            }
+            for (VkDeviceSize p = rr.offset; p < rr.end && p < vb->size;
+                 ++p) {
+              h = (h ^ bytes[p]) * 1099511628211ull;
+            }
+          }
+        }
+      }
+      const size_t ni = ext_node[b];
+      std::fprintf(
+          stderr,
+          "[replay] AUDIT external-read buf=%p nodes=%u kind=%s node=%zu kern=%d span=%llu bufsize=%llu h=%016llx\n",
+          static_cast<void*>(b), cnt, tag, ni,
+          static_cast<int>(nodes[ni].profile_kernel),
+          static_cast<unsigned long long>(ext_span[b]),
+          static_cast<unsigned long long>(bsz),
+          static_cast<unsigned long long>(h));
     }
   }
   // A chained call can rebind a leaf onto the held output buffer its own
