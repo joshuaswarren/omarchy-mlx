@@ -2,7 +2,7 @@
 
 Date: 2026-12-13. Lane: w7X. Branch: w7x-fold-killswitch.
 Head: `f03cd56ad8af4673a5960044938f9b79ee680446`
-Device: RTX 5060 Ti (0001:09:00.0, nvidia 620.73.04), jw16mbp1-linux.
+Device: RTX 5060 Ti (0001:09:00.0, nvidia 620.73.04), 16-inch M1 Max host.
 
 ## What
 
@@ -14,7 +14,7 @@ fold ever corrupts output.
 
 ## Device pinning note (important)
 
-Default Vulkan selection on jw16 is the packaged Borealis ICD (M1 Max).
+Default Vulkan selection on the 16-inch M1 Max host is the packaged Borealis ICD (M1 Max).
 RTX runs REQUIRE `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json`
 + `MLX_OMARCHY_ALLOW_NON_APPLE=1`. First ABBA attempt silently ran on
 Borealis — caught via live `nvidia-smi` (0% util). Verified device inside
