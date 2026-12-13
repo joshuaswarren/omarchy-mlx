@@ -3487,20 +3487,22 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 vari
   const int64_t p2_kernel =
       omarchy::trace::counters().last_dispatched_kernel.load();
 
-  CHECK_EQ(serial_dispatches, 1);
-  CHECK_EQ(p2_dispatches, 1);
   for (size_t i = 0; i < baseline.size(); ++i) {
     INFO("output ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
   }
   // The baseline arm's own dispatch is the admission probe: when it
   // dispatched the D2560 R2S10 fast tile, this runner admits the
-  // geometry and the P2 pick must dispatch the pipelined variant.
-  // Where the baseline did not take the fast tile there is no identity
-  // to pin; bit-exactness above is unconditional either way.
+  // geometry and the P2 pick must dispatch the pipelined variant, each
+  // as the fold's single dispatch. Where the baseline did not take the
+  // fast tile (e.g. lavapipe, which does not admit the 320-lane tile and
+  // runs the matvec+add fold plus a standalone norm) there is no
+  // identity to pin; bit-exactness above is unconditional either way.
   if (serial_kernel ==
       static_cast<int64_t>(
           omarchy::ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast)) {
+    CHECK_EQ(serial_dispatches, 1);
+    CHECK_EQ(p2_dispatches, 1);
     CHECK_EQ(
         p2_kernel,
         static_cast<int64_t>(
