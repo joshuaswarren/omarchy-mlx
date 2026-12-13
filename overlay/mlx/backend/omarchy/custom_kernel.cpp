@@ -3147,6 +3147,527 @@ constexpr std::string_view bf16_glsl_helpers =
 #include "custom_kernel_bm32.h"
 #include "custom_kernel_ssm.h"
 
+size_t skip_ws(const std::string& s, size_t i) {
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
+    ++i;
+  }
+  return i;
+}
+
+bool word_at(const std::string& s, size_t i, const char* w) {
+  const size_t n = std::strlen(w);
+  if (s.compare(i, n, w) != 0) {
+    return false;
+  }
+  return i + n >= s.size() ||
+      !(std::isalnum(static_cast<unsigned char>(s[i + n])) ||
+        s[i + n] == '_');
+}
+
+// Recursive-descent evaluator for the constant expressions `if constexpr`
+// guards carry once template substitution has made them literal. `ok` goes
+// false on anything that is not a compile-time constant.
+struct ConstExprEval {
+  const std::string& s;
+  size_t i = 0;
+  bool ok = true;
+
+  explicit ConstExprEval(const std::string& text) : s(text) {}
+
+  void ws() {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
+      ++i;
+    }
+  }
+  bool peek(const char* op) {
+    ws();
+    return s.compare(i, std::strlen(op), op) == 0;
+  }
+  bool take(const char* op) {
+    if (!peek(op)) {
+      return false;
+    }
+    i += std::strlen(op);
+    return true;
+  }
+  bool word(const char* w) {
+    if (!word_at(s, skip_ws(s, i), w)) {
+      return false;
+    }
+    i = skip_ws(s, i) + std::strlen(w);
+    return true;
+  }
+
+  int64_t run() {
+    const int64_t v = expr_or();
+    ws();
+    ok = ok && i == s.size();
+    return v;
+  }
+  int64_t expr_or() {
+    int64_t v = expr_and();
+    while (take("||")) v = v || expr_and();
+    return v;
+  }
+  int64_t expr_and() {
+    int64_t v = expr_bitor();
+    while (take("&&")) v = v && expr_bitor();
+    return v;
+  }
+  int64_t expr_bitor() {
+    int64_t v = expr_bitxor();
+    while (peek("|") && !peek("||")) {
+      ++i;
+      v |= expr_bitxor();
+    }
+    return v;
+  }
+  int64_t expr_bitxor() {
+    int64_t v = expr_bitand();
+    while (take("^")) v ^= expr_bitand();
+    return v;
+  }
+  int64_t expr_bitand() {
+    int64_t v = expr_eq();
+    while (peek("&") && !peek("&&")) {
+      ++i;
+      v &= expr_eq();
+    }
+    return v;
+  }
+  int64_t expr_eq() {
+    int64_t v = expr_rel();
+    for (;;) {
+      if (take("==")) {
+        v = v == expr_rel();
+      } else if (take("!=")) {
+        v = v != expr_rel();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_rel() {
+    int64_t v = expr_shift();
+    for (;;) {
+      if (take("<=")) {
+        v = v <= expr_shift();
+      } else if (take(">=")) {
+        v = v >= expr_shift();
+      } else if (take("<")) {
+        v = v < expr_shift();
+      } else if (take(">")) {
+        v = v > expr_shift();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_shift() {
+    int64_t v = expr_add();
+    for (;;) {
+      if (take("<<")) {
+        v <<= expr_add();
+      } else if (take(">>")) {
+        v >>= expr_add();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_add() {
+    int64_t v = expr_mul();
+    for (;;) {
+      if (peek("+")) {
+        ++i;
+        v += expr_mul();
+      } else if (peek("-")) {
+        ++i;
+        v -= expr_mul();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_mul() {
+    int64_t v = expr_unary();
+    for (;;) {
+      if (take("*")) {
+        v *= expr_unary();
+      } else if (take("/")) {
+        const int64_t d = expr_unary();
+        if (d == 0) {
+          ok = false;
+          return v;
+        }
+        v /= d;
+      } else if (take("%")) {
+        const int64_t d = expr_unary();
+        if (d == 0) {
+          ok = false;
+          return v;
+        }
+        v %= d;
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_unary() {
+    if (take("!")) return !expr_unary();
+    if (take("~")) return ~expr_unary();
+    if (peek("+")) {
+      ++i;
+      return expr_unary();
+    }
+    if (peek("-")) {
+      ++i;
+      return -expr_unary();
+    }
+    return primary();
+  }
+  int64_t primary() {
+    ws();
+    if (i >= s.size()) {
+      ok = false;
+      return 0;
+    }
+    if (s[i] == '(') {
+      ++i;
+      const int64_t v = expr_or();
+      if (!take(")")) {
+        ok = false;
+      }
+      return v;
+    }
+    if (word("true")) return 1;
+    if (word("false")) return 0;
+    if (word("is_same_v") || word("metal::is_same_v")) {
+      ws();
+      while (i < s.size() && s[i] != '<') ++i;
+      if (i >= s.size()) {
+        ok = false;
+        return 0;
+      }
+      ++i;
+      int depth = 1;
+      size_t comma = std::string::npos;
+      const size_t start = i;
+      while (i < s.size() && depth > 0) {
+        if (s[i] == '<') {
+          ++depth;
+        } else if (s[i] == '>') {
+          if (--depth == 0) break;
+        } else if (s[i] == ',' && depth == 1) {
+          comma = i;
+        }
+        ++i;
+      }
+      if (depth != 0 || comma == std::string::npos) {
+        ok = false;
+        return 0;
+      }
+      return normalize_type(s.substr(start, comma - start)) ==
+              normalize_type(s.substr(comma + 1, i - comma - 1))
+          ? 1
+          : 0;
+    }
+    if (std::isdigit(static_cast<unsigned char>(s[i]))) {
+      char* end = nullptr;
+      const long long v = std::strtoll(s.c_str() + i, &end, 0);
+      i = static_cast<size_t>(end - s.c_str());
+      while (i < s.size() && std::strchr("uUlL", s[i])) {
+        ++i;
+      }
+      return v;
+    }
+    ok = false;
+    return 0;
+  }
+
+  static std::string normalize_type(std::string t) {
+    t.erase(
+        std::remove_if(
+            t.begin(),
+            t.end(),
+            [](unsigned char c) { return std::isspace(c); }),
+        t.end());
+    static const std::unordered_map<std::string, std::string> aliases = {
+        {"float16_t", "half"},
+        {"bfloat16", "bfloat16_t"},
+        {"int32_t", "int"},
+        {"uint32_t", "uint"},
+    };
+    const auto found = aliases.find(t);
+    return found == aliases.end() ? t : found->second;
+  }
+};
+
+// End offset of the statement starting at `pos`: a brace block, a full
+// if/else chain, or a plain `…;` statement (delimiters balanced inside).
+size_t constexpr_stmt_end(const std::string& body, size_t pos) {
+  pos = skip_ws(body, pos);
+  if (pos >= body.size()) {
+    return pos;
+  }
+  if (body[pos] == '{') {
+    return matching_delimiter(body, pos, '{', '}') + 1;
+  }
+  if (word_at(body, pos, "if")) {
+    const size_t p = skip_ws(body, pos + 2);
+    if (p < body.size() && body[p] == '(') {
+      const size_t close = matching_delimiter(body, p, '(', ')');
+      const size_t then_end = constexpr_stmt_end(body, close + 1);
+      const size_t q = skip_ws(body, then_end);
+      if (word_at(body, q, "else")) {
+        return constexpr_stmt_end(body, q + 4);
+      }
+      return then_end;
+    }
+  }
+  int par = 0, brk = 0, brc = 0;
+  for (size_t i = pos; i < body.size(); ++i) {
+    i = skip_msl_comment(body, i);
+    if (i >= body.size()) {
+      break;
+    }
+    switch (body[i]) {
+      case '(': ++par; break;
+      case ')': --par; break;
+      case '[': ++brk; break;
+      case ']': --brk; break;
+      case '{': ++brc; break;
+      case '}':
+        if (brc == 0) {
+          return i;
+        }
+        --brc;
+        break;
+      case ';':
+        if (par == 0 && brk == 0 && brc == 0) {
+          return i + 1;
+        }
+        break;
+    }
+  }
+  return body.size();
+}
+
+// MSL `if constexpr` discards the untaken branch — which may not compile at
+// all in GLSL (`sigtab[as_type<ushort>(z)]` indexes a buffer by a bf16).
+// Template substitution has already made the condition constant, so keep
+// only the live branch; a non-constant condition becomes a plain `if`,
+// which is identical when both branches compile.
+void translate_if_constexpr(std::string& body) {
+  size_t scan = 0;
+  for (;;) {
+    const size_t pos = body.find("if constexpr", scan);
+    if (pos == std::string::npos) {
+      return;
+    }
+    if (pos > 0 &&
+        (std::isalnum(static_cast<unsigned char>(body[pos - 1])) ||
+         body[pos - 1] == '_')) {
+      scan = pos + 12;
+      continue;
+    }
+    const size_t open = skip_ws(body, pos + 12);
+    if (open >= body.size() || body[open] != '(') {
+      scan = pos + 12;
+      continue;
+    }
+    const size_t close = matching_delimiter(body, open, '(', ')');
+    const std::string condition = body.substr(open + 1, close - open - 1);
+    const size_t then_start = skip_ws(body, close + 1);
+    const size_t then_end = constexpr_stmt_end(body, then_start);
+    const size_t else_pos = skip_ws(body, then_end);
+    size_t end = then_end;
+    std::string else_branch;
+    if (word_at(body, else_pos, "else")) {
+      const size_t else_start = skip_ws(body, else_pos + 4);
+      const size_t else_end = constexpr_stmt_end(body, else_start);
+      else_branch = body.substr(else_start, else_end - else_start);
+      end = else_end;
+    }
+    ConstExprEval eval(condition);
+    const int64_t value = eval.run();
+    if (eval.ok) {
+      const std::string taken =
+          value ? body.substr(then_start, then_end - then_start) : else_branch;
+      body.replace(pos, end - pos, taken);
+      scan = pos;
+    } else {
+      body.replace(pos, 12, "if");
+      scan = pos + 2;
+    }
+  }
+}
+
+// `N ? a : b` with N a substituted template literal has no GLSL form
+// (ternary conditions must be bool) and the dead arm need not compile.
+// Folds a literal — or parenthesized literal — immediately before `?` when
+// an expression-boundary char precedes it, keeping only the live arm.
+void fold_const_ternaries(std::string& body) {
+  size_t scan = 0;
+  for (;;) {
+    const size_t q = body.find('?', scan);
+    if (q == std::string::npos) {
+      return;
+    }
+    size_t lit_end = q;
+    while (lit_end > 0 &&
+           std::isspace(static_cast<unsigned char>(body[lit_end - 1]))) {
+      --lit_end;
+    }
+    size_t lit_start = lit_end;
+    size_t head = lit_end; // where the replacement begins
+    if (lit_end > 0 && body[lit_end - 1] == ')') {
+      // scan back over the balanced (...) group
+      int depth = 0;
+      size_t open = std::string::npos;
+      for (size_t i = lit_end - 1;; --i) {
+        if (body[i] == ')') {
+          ++depth;
+        } else if (body[i] == '(') {
+          if (--depth == 0) {
+            open = i;
+            break;
+          }
+        }
+        if (i == 0) {
+          break;
+        }
+      }
+      if (open != std::string::npos) {
+        lit_start = skip_ws(body, open + 1);
+        while (lit_start < lit_end - 1 &&
+               (std::isdigit(static_cast<unsigned char>(body[lit_start])) ||
+                std::strchr("uUlL", body[lit_start]))) {
+          ++lit_start;
+        }
+        if (skip_ws(body, lit_start) == lit_end - 1 &&
+            lit_end - 1 > open + 1 &&
+            std::isdigit(static_cast<unsigned char>(
+                body[skip_ws(body, open + 1)]))) {
+          head = open;
+          lit_start = open + 1;
+        } else {
+          scan = q + 1;
+          continue;
+        }
+      } else {
+        scan = q + 1;
+        continue;
+      }
+    } else {
+      while (lit_start > 0 &&
+             (std::isdigit(static_cast<unsigned char>(body[lit_start - 1])) ||
+              std::strchr("uUlL", body[lit_start - 1]))) {
+        --lit_start;
+      }
+      head = lit_start;
+      if (lit_start == lit_end ||
+          !std::isdigit(static_cast<unsigned char>(body[lit_start]))) {
+        scan = q + 1;
+        continue;
+      }
+    }
+    // the literal is the whole condition only after an expression boundary
+    size_t b = head;
+    while (b > 0 && std::isspace(static_cast<unsigned char>(body[b - 1]))) {
+      --b;
+    }
+    bool whole =
+        b == 0 || body[b - 1] == '(' || body[b - 1] == ',' ||
+        body[b - 1] == '=' || body[b - 1] == ';' || body[b - 1] == '{' ||
+        body[b - 1] == '?' || body[b - 1] == '}' ||
+        (body[b - 1] == ':' &&
+         (b < 2 || body[b - 2] != ':'));
+    if (!whole) {
+      scan = q + 1;
+      continue;
+    }
+    char* end = nullptr;
+    const int64_t value =
+        std::strtoll(body.c_str() + lit_start, &end, 0);
+    // locate our `:` — nested ternaries balance out
+    int tdepth = 0;
+    size_t colon = std::string::npos;
+    for (size_t i = q + 1; i < body.size(); ++i) {
+      i = skip_msl_comment(body, i);
+      if (i >= body.size()) {
+        break;
+      }
+      if (body[i] == '?') {
+        ++tdepth;
+      } else if (body[i] == ':' &&
+                 !(i + 1 < body.size() && body[i + 1] == ':') &&
+                 !(i > 0 && body[i - 1] == ':')) {
+        if (tdepth == 0) {
+          colon = i;
+          break;
+        }
+        --tdepth;
+      }
+    }
+    if (colon == std::string::npos) {
+      scan = q + 1;
+      continue;
+    }
+    // end of the false arm: first delimiter not enclosed by (), [] or {}
+    int par = 0, brk = 0, brc = 0;
+    size_t arm_end = std::string::npos;
+    for (size_t i = colon + 1; i < body.size(); ++i) {
+      i = skip_msl_comment(body, i);
+      if (i >= body.size()) {
+        break;
+      }
+      const char c = body[i];
+      if (c == '(') {
+        ++par;
+      } else if (c == ')') {
+        if (par == 0) {
+          arm_end = i;
+          break;
+        }
+        --par;
+      } else if (c == '[') {
+        ++brk;
+      } else if (c == ']') {
+        if (brk == 0) {
+          arm_end = i;
+          break;
+        }
+        --brk;
+      } else if (c == '{') {
+        ++brc;
+      } else if (c == '}') {
+        if (brc == 0) {
+          arm_end = i;
+          break;
+        }
+        --brc;
+      } else if (par == 0 && brk == 0 && brc == 0 &&
+                 (c == ',' || c == ';' || c == '?' ||
+                  (c == ':' && i > 0 && body[i - 1] != ':' &&
+                   i + 1 < body.size() && body[i + 1] != ':'))) {
+        arm_end = i;
+        break;
+      }
+    }
+    if (arm_end == std::string::npos) {
+      scan = q + 1;
+      continue;
+    }
+    const size_t arm_start = value ? q + 1 : colon + 1;
+    const size_t arm_stop = value ? colon : arm_end;
+    const std::string arm =
+        "( " + body.substr(arm_start, arm_stop - arm_start) + " )";
+    body.replace(head, arm_end - head, arm);
+    scan = head;
+  }
+}
+
 Translation translate_msl(
     const std::string& source,
     const std::tuple<int, int, int>& grid,
@@ -3284,6 +3805,8 @@ Translation translate_msl(
   replace_all(body, "simd_shuffle_up", "subgroupShuffleUp");
   replace_all(body, "simd_shuffle_xor", "subgroupShuffleXor");
   replace_all(body, "simd_shuffle", "subgroupShuffle");
+  translate_if_constexpr(body);
+  fold_const_ternaries(body);
   replace_word(body, "constexpr", "const");
   translate_types(body, parameters);
   translate_c_style_casts(body);
