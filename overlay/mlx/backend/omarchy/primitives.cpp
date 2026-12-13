@@ -28544,26 +28544,91 @@ void Exl3GemvMr::eval_gpu(
   // native-32 device, or under the requiredSubgroupSize = 32 pin the
   // kernel table applies when the device admits a 256-lane pinned
   // workgroup; refuse otherwise rather than running at the wrong width.
+  // MLX_OMARCHY_EXL3_MR_KSPLIT=<n> (default 1 = off): partition the
+  // in_blocks loop across grid.y workgroups, each writing per-split f32
+  // column-dot partials; a reduce dispatch then sums them in split order
+  // and runs the shared post-Hadamard + svh epilogue. The single-pass
+  // kernel only launches out_f/128 workgroups (32 at 4096), which starves
+  // 64+ CU devices; in_split lifts occupancy. Summation grouping differs
+  // from the single-pass accumulation chain, so this stays opt-in.
+  int in_split = 1;
+  if (const char* ks = omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT")) {
+    in_split = std::atoi(ks);
+  }
+  if (in_split < 1) {
+    in_split = 1;
+  }
+  if (in_split > static_cast<int>(in_blocks)) {
+    in_split = static_cast<int>(in_blocks);
+  }
   const auto& rhw = encoder.device().hardware_capabilities();
   const auto& rcaps = encoder.device().capabilities();
   const bool sg32 = rcaps.subgroup_size == 32u ||
       rcaps.subgroup_size_32_admitted_max_wg >= 256u;
-  omarchy::capsim::require_backed(
-      encoder.device(),
-      rcaps,
-      sg32,
-      "Exl3GemvMrF32",
-      "subgroup_size==32||pin32_wg>=256",
-      rhw.subgroup_size == 32u ||
-          rhw.subgroup_size_32_admitted_max_wg >= 256u);
+  const bool sg32_backed = rhw.subgroup_size == 32u ||
+      rhw.subgroup_size_32_admitted_max_wg >= 256u;
+  if (in_split == 1) {
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        rcaps,
+        sg32,
+        "Exl3GemvMrF32",
+        "subgroup_size==32||pin32_wg>=256",
+        sg32_backed);
+  } else {
+    // Name the kernels that will actually dispatch so a simulated
+    // refusal identifies the split pair, not the dormant single-pass.
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        rcaps,
+        sg32,
+        "Exl3GemvMrKsplitF32",
+        "subgroup_size==32||pin32_wg>=256",
+        sg32_backed);
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        rcaps,
+        sg32,
+        "Exl3GemvMrKsplitReduceF32",
+        "subgroup_size==32||pin32_wg>=256",
+        sg32_backed);
+  }
   if (!sg32) {
     omarchy::unsupported(
         tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
   }
-  std::array<omarchy::ComputeBinding, 5> bindings{
-      binding(xd), binding(td), binding(shd), binding(svd), binding(out)};
+  if (in_split == 1) {
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(xd), binding(td), binding(shd), binding(svd), binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Exl3GemvMrF32, bindings, params, n_blocks);
+    return;
+  }
+  array partials(
+      {in_split * rows * out_features_}, float32, nullptr, {});
+  partials.set_data(allocate_omarchy(partials.nbytes()));
+  encoder.add_temporary(partials);
+  params.shape[2] =
+      checked_u32(static_cast<size_t>(in_split), tag, out);
+  std::array<omarchy::ComputeBinding, 5> kbindings{
+      binding(xd), binding(td), binding(shd), binding(svd),
+      binding(partials)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::Exl3GemvMrF32, bindings, params, n_blocks);
+      omarchy::ComputeKernel::Exl3GemvMrKsplitF32,
+      kbindings, params, n_blocks, static_cast<uint32_t>(in_split));
+  omarchy::ComputeParams rparams{};
+  rparams.count = n_blocks;
+  rparams.matrix_k = params.matrix_k;
+  rparams.shape[0] = static_cast<uint32_t>(in_split);
+  rparams.shape[1] = params.shape[1];
+  rparams.lhs_offset = 0;
+  rparams.aux_offset = params.aux_offset;
+  rparams.output_offset = params.output_offset;
+  std::array<omarchy::ComputeBinding, 3> rbindings{
+      binding(partials), binding(svd), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::Exl3GemvMrKsplitReduceF32,
+      rbindings, rparams, n_blocks);
 }
 
 // Bonsai 1-bit affine dequantize, shaders/bonsai_dequant_q1.comp.
