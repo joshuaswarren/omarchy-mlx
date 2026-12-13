@@ -3284,6 +3284,61 @@ TEST_CASE("eager q4 f16 decode gemv group r2s8w2 sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("eager q4 f16 decode swiglu r2s16w2 fast is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 1024;
+  const int n = 512;
+  auto gate_w = make_linear(n, k, float16, stream);
+  auto up_w = make_linear(n, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array g = project(x, gate_w, stream);
+    array u = project(x, up_w, stream);
+    return multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  setenv("MLX_OMARCHY_SWIGLU_F16", "0", 1);
+  omarchy::env_note_eval();
+  array base = forward();
+  base.eval();
+  sync_stream(stream);
+
+  unsetenv("MLX_OMARCHY_SWIGLU_F16");
+  omarchy::env_note_eval();
+  array cand = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  cand.eval();
+  sync_stream(stream);
+  uint64_t cand_disps = counters().vk_compute_dispatches.load() - before;
+  int64_t cand_kernel = counters().last_dispatched_kernel.load();
+
+  const auto& hw = omarchy::device(0).hardware_capabilities();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32_512 =
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 512u) &&
+      caps.max_compute_work_group_invocations >= 512u &&
+      caps.max_compute_work_group_size[0] >= 512u;
+  CHECK_EQ(cand_disps, 1);
+  if (sg32_512) {
+    CHECK_EQ(
+        cand_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4SwigluF16R2S16W2Fast));
+  }
+  expect_bit_exact(base, cand, stream);
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("eager q4 f16 decode gemv word r2s4w2 sibling is bit-exact") {
   if (!compute_available()) {
     return;

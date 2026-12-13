@@ -3002,6 +3002,9 @@ enum class ComputeKernel : uint16_t {
   // Q4 g64 decode GEMV (same qmm_vec.comp, 0-ULP bit-exact). Appended before Count.
   QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast,
   QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M,
+  // Dedicated 8-binding float16 Q4 g64 SwiGLU/GeGLU decode GEMV (0-ULP
+  // twin of QmmVecQ4SwigluBF16R2S16W2Fast). Appended before Count.
+  QmmVecQ4SwigluF16R2S16W2Fast,
   Count,
 };
 
