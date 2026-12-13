@@ -60,8 +60,20 @@ The numbers above were measured on wheel
 afd660bba, pre-change) via `MLX_OMARCHY_SWIGLU_R1=0`, which reproduces
 the new default's kernel pick (R2S19W2Fast) without the patch — the
 measured route and the shipped route dispatch the same kernel on the
-same shape gate. The merged-head default path (env unset) is verified
-on the exact-head wheel per the verification block below.
+same shape gate.
+
+### Exact-head env-unset verification (wheel +diag.4259fb2)
+
+Wheel `mlx_omarchy-0.32.4.dev202612130841+diag.4259fb2cd2464fbdd77137e679096196009b7cfd`
+built on the G13C box at exact PR head 4259fb2cd, run with the swiglu
+env unset (the shipped default):
+
+- `QmmVecQ4SwigluBF16R2S19W2Fast` dispatched x2571 over 64 decode
+  tokens (zero `QmmVecQ4SwigluBF16R1S8W2*` dispatches).
+- Unprofiled run: `ms_tok_med` 10.97 — matches the env-emulated R2S19
+  arm (10.98 median).
+- Greedy toksha `c1d13eaf6e49070c` — identical to every measured arm
+  (token-exact greedy IDs).
 
 Adjacent probes (env, same box): SDPA BLK=6 is NOT token-exact
 (toksha a67535d0a78d10bb vs c1d13eaf6e49070c) - excluded;
