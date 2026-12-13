@@ -1194,6 +1194,7 @@
 #include "sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256.h"
+#include "sealkv_seal_blocks_bf16.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_extreme_bf16.h"
 #include "reduce_row_extreme_f16.h"
@@ -5205,6 +5206,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
       return {sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SealKvSealBlocksBF16:
+      return {sealkv_seal_blocks_bf16, sealkv_seal_blocks_bf16_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
     case ComputeKernel::ReduceRowChunkF32:

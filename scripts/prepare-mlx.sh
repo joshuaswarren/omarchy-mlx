@@ -478,6 +478,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # build, the two-segment eval dispatch and the tests live in overlay/.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-sdpa-twoseg.patch"
+# SealKV Phase 3 (arXiv:2612.02036): fused GPU block sealing (block mean +
+# 4-bit offset quant + residual sub + affine Q2/Q4/Q8 quantization).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-sealkv-seal-blocks.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

@@ -1,0 +1,235 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// SealKV Phase 3 (arXiv:2612.02036): Fused GPU block sealing for BF16 KV
+// tensors [B, H, N, D] (N % block_size == 0, block_size == 16,
+// D in {64, 128, 256}, group_size in {32, 64}, bits in {2, 4, 8}).
+//
+// Replaces the ~15-dispatch Python/MLX chain per tensor (reshape -> mean ->
+// abs -> max -> div -> maximum -> div -> round -> add -> clip -> sub -> mul ->
+// broadcast sub -> reshape -> affine quantize) plus its full-size BF16
+// intermediate residual allocation with a single workgroup-per-block pass:
+//   Phase 1: exact BF16 block mean + 4-bit offset quantization (s_mu[0..D-1]).
+//   Phase 2: exact BF16 residual subtraction + pinned MLX affine quantization
+//            (matching quantize.comp's zero-point endpoint rule & precise_div).
+//
+// Subgroup-width agnostic (uses gl_NumSubgroups / gl_SubgroupID /
+// gl_SubgroupInvocationID cleanly across wave16, wave32, and wave64 drivers).
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  uint16_t values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Packed {
+  uint values[];
+} packed_data;
+layout(set = 0, binding = 2, std430) writeonly buffer Scales {
+  uint16_t values[];
+} scales_data;
+layout(set = 0, binding = 3, std430) writeonly buffer Biases {
+  uint16_t values[];
+} biases_data;
+layout(set = 0, binding = 4, std430) writeonly buffer Mean {
+  uint16_t values[];
+} mean_data;
+
+layout(push_constant) uniform Params {
+  uint count;          // total_blocks = B * H * nb
+  uint operation;      // bits (2, 4, or 8)
+  uint lhs_size;       // unused
+  uint rhs_size;       // unused
+  uint reduce_size;    // group_size (32 or 64)
+  uint output_size;    // unused
+  uint lhs_offset;     // input bf16 element offset
+  uint rhs_offset;     // unused
+  uint output_offset;  // unused
+  uint aux_size;       // unused
+  uint aux_offset;     // unused
+  uint matrix_m;       // B
+  uint matrix_n;       // H
+  uint matrix_k;       // block_size (16)
+  uint flags;          // unused
+  float alpha;         // unused
+  float beta;          // unused
+  uint dims;           // head_dim D (64, 128, or 256)
+  uint shape[4];       // [0]=x_head_stride, [1]=nb (blocks/head), [2]=x_tok_stride, [3]=x_batch_stride
+  uint in_strides[4];  // unused
+  uint out_strides[4]; // unused
+} params;
+
+shared float s_mu[256u];
+shared float s_part[16u];
+shared float s_m_scale;
+
+float bf16_load(uint16_t raw) {
+  return uintBitsToFloat(uint(raw) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_round(float value) {
+  return bf16_load(bf16_store(value));
+}
+
+float round_away_from_zero(float value) {
+  return sign(value) * floor(abs(value) + 0.5);
+}
+
+// Dekker exact-residual refinement matching overlay/mlx/backend/omarchy/shaders/quantize.comp
+// so affine codes and 4-bit offset scales stay bit-exact across AGX, RADV, ANV, and NVIDIA.
+float precise_div(float a, float b) {
+  float q = a / b;
+  if (b == 0.0 || isnan(q) || isinf(q) || q == 0.0 ||
+      abs(b) < 1.1754944e-38 || abs(b) > 2.8e30 ||
+      abs(q) > 2.8e30) {
+    return q;
+  }
+  precise float p = q * b;
+  if (isnan(p) || isinf(p)) {
+    return q;
+  }
+  precise float bsplit = b * 8193.0;
+  precise float b_hi = bsplit - (bsplit - b);
+  precise float b_lo = b - b_hi;
+  precise float qsplit = q * 8193.0;
+  precise float q_hi = qsplit - (qsplit - q);
+  precise float q_lo = q - q_hi;
+  precise float err =
+      ((q_hi * b_hi - p) + q_hi * b_lo + q_lo * b_hi) + q_lo * b_lo;
+  precise float r = (a - p) - err;
+  precise float correction = r * (1.0 / b);
+  return q + correction;
+}
+
+void main() {
+  uint nb = params.shape[1];
+  uint H = params.matrix_n;
+  uint blk_in_h = gl_WorkGroupID.x;
+  uint bh = gl_WorkGroupID.y;
+  uint blk_global = bh * nb + blk_in_h;
+  if (blk_in_h >= nb || blk_global >= params.count) {
+    return;
+  }
+
+  uint t = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint D = params.dims;
+  uint block_size = params.matrix_k;
+
+  uint b = bh / H;
+  uint h = bh - b * H;
+
+  uint x_tok_stride = params.shape[2];
+  uint x_blk_base = params.lhs_offset + b * params.shape[3] +
+      h * params.shape[0] + (blk_in_h * block_size) * x_tok_stride;
+
+  // Phase 1: Per-channel block mean over block_size tokens + 4-bit offset quant.
+  float local_max = 0.0;
+  float inv_bs = 1.0 / float(block_size);
+  for (uint d = t; d < D; d += 128u) {
+    float acc = 0.0;
+    uint col_off = x_blk_base + d;
+    for (uint k = 0u; k < block_size; ++k) {
+      acc += bf16_load(input_data.values[col_off + k * x_tok_stride]);
+    }
+    float mu0 = bf16_round(acc * inv_bs);
+    s_mu[d] = mu0;
+    local_max = max(local_max, abs(mu0));
+  }
+
+  float sg_max = subgroupMax(local_max);
+  if (gl_SubgroupInvocationID == 0u) {
+    s_part[sg] = sg_max;
+  }
+  barrier();
+  if (t == 0u) {
+    float gmax = s_part[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      gmax = max(gmax, s_part[s]);
+    }
+    // _quant_offset: m = mx.abs(mu).max(axis=-1).astype(bf16) / 7
+    s_m_scale = bf16_round(precise_div(bf16_round(gmax), 7.0));
+  }
+  barrier();
+
+  float m = s_m_scale;
+  float denom = max(m, bf16_round(1e-30));
+  uint mean_base = blk_global * D;
+  for (uint d = t; d < D; d += 128u) {
+    float q_mu = bf16_round(precise_div(s_mu[d], denom));
+    float r_mu = roundEven(q_mu);
+    float u = clamp(bf16_round(r_mu + 8.0), 0.0, 15.0);
+    uint16_t mu_q_bits = bf16_store(m * (u - 8.0));
+    s_mu[d] = bf16_load(mu_q_bits);
+    mean_data.values[mean_base + d] = mu_q_bits;
+  }
+  barrier();
+
+  // Phase 2: Subtract quantized block mean + affine quantize every group in parallel.
+  uint bits = params.operation;
+  uint group_size = params.reduce_size;
+  uint groups_per_tok = D / group_size;
+  uint total_groups = block_size * groups_per_tok;
+  uint pack_factor = 32u / bits;
+  uint words_per_group = group_size / pack_factor;
+  float n_bins = float((1u << bits) - 1u);
+
+  for (uint g_local = t; g_local < total_groups; g_local += 128u) {
+    uint tok_in_blk = g_local / groups_per_tok;
+    uint g_in_tok = g_local - tok_in_blk * groups_per_tok;
+    uint col0 = g_in_tok * group_size;
+    uint x_row_base = x_blk_base + tok_in_blk * x_tok_stride + col0;
+
+    float w_min = uintBitsToFloat(0x7f800000u);
+    float w_max = 0.0;
+    for (uint lane = 0u; lane < group_size; ++lane) {
+      float val = bf16_round(
+          bf16_load(input_data.values[x_row_base + lane]) - s_mu[col0 + lane]);
+      w_min = min(w_min, val);
+      w_max = max(w_max, val);
+    }
+
+    bool min_dominant = abs(w_min) > abs(w_max);
+    float scale = max(precise_div(w_max - w_min, n_bins), 1e-7);
+    scale = min_dominant ? scale : -scale;
+    float edge = min_dominant ? w_min : w_max;
+    float q0 = round_away_from_zero(precise_div(edge, scale));
+    float bias = 0.0;
+    if (q0 != 0.0) {
+      scale = precise_div(edge, q0);
+      bias = edge;
+    }
+
+    uint global_group = blk_global * total_groups + g_local;
+    scales_data.values[global_group] = bf16_store(scale);
+    biases_data.values[global_group] = bf16_store(bias);
+
+    uint packed_base = global_group * words_per_group;
+    for (uint wi = 0u; wi < words_per_group; ++wi) {
+      uint packed = 0u;
+      for (uint lane = 0u; lane < pack_factor; ++lane) {
+        uint idx = wi * pack_factor + lane;
+        float val = bf16_round(
+            bf16_load(input_data.values[x_row_base + idx]) - s_mu[col0 + idx]);
+        float quantized = clamp(
+            round_away_from_zero(precise_div(val - bias, scale)), 0.0, n_bins);
+        packed |= uint(quantized) << (lane * bits);
+      }
+      packed_data.values[packed_base + wi] = packed;
+    }
+  }
+}
