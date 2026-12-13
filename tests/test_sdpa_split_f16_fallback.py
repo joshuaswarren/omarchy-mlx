@@ -24,6 +24,13 @@ class TestSdpaSplitF16Fallback(unittest.TestCase):
             "Split-K; the only alternative is the composed scalar-gemv "
             "graph (RTX 5060 Ti measured +114% on Qwen1.5-MoE decode)",
         )
+        self.assertIn("shader_int16", body)
+        self.assertIn(
+            "storage_buffer_16bit_access",
+            body,
+            "parts with subgroups but without 16-bit storage must not be "
+            "routed at the f16 split kernels (pipeline-creation failure)",
+        )
 
     def test_split_f16_declared_before_split_wanted(self):
         f16_pos = PRIMITIVES.find("const bool split_f16 =")

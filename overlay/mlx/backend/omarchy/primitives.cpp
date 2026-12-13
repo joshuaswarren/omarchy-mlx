@@ -33751,7 +33751,9 @@ void ScaledDotProductAttention::eval_gpu(
     // (+114%, digest identical), SdpaDecodeSplitP1R1F16Hd128 verified in
     // the dispatch trace (receipts/2026-12-13-rtx5060ti-sdpa-split-f16).
     const bool split_wanted = split_env > 0 ||
-        (split_env < 0 && ((split_f16 && !decode_subgroup_ready) ||
+        (split_env < 0 && ((split_f16 && !decode_subgroup_ready &&
+            decode_caps.shader_int16 &&
+            decode_caps.storage_buffer_16bit_access) ||
             (split_pin32_len_ok &&
              omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim))));
     // On Apple Silicon, native F16 Hd128 already runs one coalesced WG per
