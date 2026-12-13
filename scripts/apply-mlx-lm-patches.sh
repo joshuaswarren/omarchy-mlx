@@ -113,6 +113,7 @@ SERIES_PATCHES=(
   mlx-lm-deferred-yield-timing.patch
   mlx-lm-q8-sdpa-decode.patch
   mlx-lm-inkling2-q4kv-decode.patch
+  mlx-lm-kvarn-kv.patch
 )
 series_already_applied() {
   local name="$1"
@@ -679,6 +680,18 @@ apply mlx-lm-q8-sdpa-decode.patch
 # the bits==4 sibling this cycle (SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128),
 # and the multitoken block already passes bits through to the same entry.
 apply mlx-lm-inkling2-q4kv-decode.patch
+# KVarN K4V2 prototype (arXiv:2606.03458, Huawei CSL, Apache-2.0):
+# calibration-free asymmetric KV quantization - Hadamard rotation +
+# dual-axis log-domain variance normalization per 128-token tile, 4-bit
+# keys in the per-channel orientation + 2-bit values in the per-token
+# orientation, bit-packed with an fp residual tail. OFF by default; opt
+# in with MLX_OMARCHY_KVARN=1 (tile override MLX_OMARCHY_KVARN_TILE=64).
+# 0.32 series only; 0.31.3 keeps upstream behavior.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-kvarn-kv.patch
+else
+  echo "kvarn-kv: 0.32 series only; skipped on $SERIES"
+fi
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the

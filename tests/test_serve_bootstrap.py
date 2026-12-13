@@ -445,7 +445,10 @@ class PatchFetchTests(unittest.TestCase):
             fetched = {p.name for p in (prefix / "patches").iterdir()}
             # Patches that exist only in the 0.32 series (applied inside the 0.32 guard of the
             # apply script) live in patches/mlx-lm-0.32/ and not in the flat directory.
-            only_032 = {"mlx-lm-server-skip-logprob-read.patch"}
+            only_032 = {
+                "mlx-lm-server-skip-logprob-read.patch",
+                "mlx-lm-kvarn-kv.patch",
+            }
             self.assertEqual(needed - fetched - only_032, set())
             # The 0.32 series directory ships beside the flat one (issue #217):
             # a venv moved to mlx-lm 0.32 must be patchable from the prefix.
