@@ -22,13 +22,17 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
+#if defined(USE_FP16) && defined(GATHER_Q4_WSUM_ONLY)
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_half.h"
+#endif
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define STORAGE_TYPE float16_t
 #define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) float16_t(f)
-#define ROUND_STORAGE(f) unpackHalf2x16(packHalf2x16(vec2((f), 0.0))).x
+#define ROUND_STORAGE(f) omarchy_round_f16(f)
 #define LOAD_ROUTER_16(u) unpackHalf2x16(uint(u)).x
 #define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
   vec2 _p0 = unpackHalf2x16(lo); \
@@ -281,13 +285,13 @@ void main() {
         }
         if (0u < col_count) {
           float ev = ROUND_STORAGE(t0);
-          float prod = ev * we;
+          precise float prod = ev * we;
           if (prod_round_bf16) prod = ROUND_STORAGE(prod);
           out_acc[0] += prod;
         }
         if (1u < col_count) {
           float ev = ROUND_STORAGE(t1);
-          float prod = ev * we;
+          precise float prod = ev * we;
           if (prod_round_bf16) prod = ROUND_STORAGE(prod);
           out_acc[1] += prod;
         }

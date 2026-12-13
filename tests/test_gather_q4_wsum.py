@@ -181,9 +181,9 @@ import mlx.core as mx
 import numpy as np
 
 mx.random.seed(99)
-w_f = mx.random.normal((8, 128, 128)).astype(dt) * 0.25
+w_f = mx.random.normal((8, 128, 128)).astype(mx.bfloat16) * 0.25
 w, s, b = mx.quantize(w_f, group_size=64, bits=4, mode="affine")
-x = mx.random.normal((1, 1, 4, 1, 128)).astype(dt)
+x = mx.random.normal((1, 1, 4, 1, 128)).astype(mx.bfloat16)
 rhs = mx.array([[[0, 2, 5, 7]]], dtype=mx.uint32)
 scores = mx.softmax(mx.random.normal((1, 1, 4)).astype(mx.float32), axis=-1)
 mx.eval(x, w, s, b, rhs, scores)
@@ -192,7 +192,7 @@ y = mx.gather_qmm(
     x, w, s, b, lhs_indices=lhs, rhs_indices=rhs,
     transpose=True, group_size=64, bits=4, mode="affine",
 ).squeeze(-2)
-out = (y * scores[..., None]).sum(axis=-2).astype(dt)
+out = (y * scores[..., None]).sum(axis=-2).astype(mx.bfloat16)
 aux = y.sum(axis=-1)
 mx.eval(out, aux)
 print("OUT", np.array(out.view(mx.uint16)).ravel().tobytes().hex())
@@ -238,12 +238,12 @@ class TestGatherQ4WsumShaderContract(unittest.TestCase):
                 out = pathlib.Path(td) / f"{name}.spv"
                 if glslc:
                     subprocess.run(
-                        [glslc, "--target-env=vulkan1.1", "-O", *extra, str(shader), "-o", str(out)],
+                        [glslc, "--target-env=vulkan1.1", "-O", f"-I{shader.parent}", *extra, str(shader), "-o", str(out)],
                         check=True, capture_output=True, text=True, timeout=60,
                     )
                 if glslang:
                     subprocess.run(
-                        [glslang, "-V", "--target-env", "vulkan1.1", *extra, str(shader), "-o", str(out)],
+                        [glslang, "-V", "--target-env", "vulkan1.1", f"-I{shader.parent}", *extra, str(shader), "-o", str(out)],
                         check=True, capture_output=True, text=True, timeout=60,
                     )
 
