@@ -67,15 +67,35 @@ chain() {
     done
   "
   "$PY" - <<PYEOF
-import json, re
-def ids(p):
-    return [int(re.search(r'"id":\\s*(\\d+)', l).group(1))
-            for l in open(p) if '"id":' in l]
+import re, sys
+def rows(p):
+    out = []
+    for l in open(p):
+        mi = re.search(r'"id":\\s*(\\d+)', l)
+        if not mi:
+            continue
+        mc = re.search(r'"chained":\\s*(true|false)', l)
+        out.append((int(mi.group(1)), bool(mc and mc.group(1) == "true")))
+    return out
 ref = [int(x) for x in open("out/chain-verify-ids.txt").read().split()]
+bad = 0
+chained_rows = 0
 for leg in ("a1", "a2", "b1", "b2", "c1", "c2"):
-    got = ids(f"out/cpp-chain-{leg}.ndjson")
-    print(f"{leg} " + ("BITWISE-MATCH" if got == ref[:len(got)] else
-          f"DIVERGES at i={next((i for i,(x,y) in enumerate(zip(got,ref)) if x!=y), '?')}"))
+    rs = rows(f"out/cpp-chain-{leg}.ndjson")
+    got = [t for t, _ in rs]
+    match = got == ref[:len(got)] and len(got) == len(ref)
+    if leg.startswith("c"):
+        chained_rows += sum(1 for _, c in rs if c)
+    first = next((i for i,(x,y) in enumerate(zip(got,ref)) if x!=y), None)
+    if not match:
+        bad += 1
+    print(f"{leg} " + ("BITWISE-MATCH" if match else
+          f"DIVERGES at i={first if first is not None else len(got)}"
+          f" ({len(got)}/{len(ref)} ids)"))
+if chained_rows == 0:
+    print("FAIL: no chain leg exercised call_chain (all legs fell back)")
+    bad += 1
+sys.exit(1 if bad else 0)
 PYEOF
 }
 

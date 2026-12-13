@@ -34,6 +34,27 @@ static std::vector<mx::array> pick_like(const mx::Args& ins) {
   return {nt, st2};
 }
 
+// g(tok, pos, st) -> {nt, st'} with st' = st*2 + nt written by a fused
+// elementwise op — no "out = in" copy edge exists, so the in_state
+// detection misses it and call_chain must pair the state slot
+// positionally (held output i-1, same shape/dtype).
+static std::vector<mx::array> fused_state(const mx::Args& ins) {
+  mx::array nt = mx::astype(mx::add(ins[0], ins[1]), mx::int32);
+  mx::array st2 = mx::add(
+      mx::multiply(ins[2], mx::array(2.0f)),
+      mx::astype(nt, mx::float32));
+  return {nt, st2};
+}
+
+// h(tok, pos, st) -> {nt, st'} where st' transitions f32 -> i32: the
+// positional partner cannot carry input st, so call_chain must decline
+// (return {}) rather than replay every copy against the frozen input.
+static std::vector<mx::array> dtype_transition(const mx::Args& ins) {
+  mx::array nt = mx::astype(mx::add(ins[0], ins[1]), mx::int32);
+  mx::array st2 = mx::astype(mx::add(ins[2], mx::array(1.0f)), mx::int32);
+  return {nt, st2};
+}
+
 static mx::array i32v(int32_t v) {
   return mx::array(&v, {1}, mx::int32);
 }
@@ -126,6 +147,78 @@ int main() {
     std::fprintf(stderr, "st_ch buffer after chain:");
     for (int j = 0; j < 8; ++j) std::fprintf(stderr, " %.1f", d[j]);
     std::fprintf(stderr, "\n");
+  }
+
+  // Fused-op state carry: no copy edge, positional pairing must thread
+  // it — compare a K-step chain against K sequential call() replays.
+  {
+    mx::export_function(
+        "/tmp/chain_smoke_fused.mlxfn", fused_state,
+        {i32v(3), i32v(3), mx::zeros({8}, mx::float32)}, true);
+    auto fn2 = mx::import_function("/tmp/chain_smoke_fused.mlxfn");
+    {
+      mx::array st = mx::zeros({8}, mx::float32);
+      for (int i = 0; i < 2; ++i) {
+        mx::eval(fn2({i32v(3), i32v(3), st}));
+      }
+    }
+    std::vector<int32_t> seq2_toks;
+    std::vector<float> seq2_state(8, 0.f);
+    {
+      mx::array cur_tok = i32v(t0);
+      mx::array st = mx::zeros({8}, mx::float32);
+      for (int k = 0; k < K; ++k) {
+        auto o = fn2({cur_tok, i32v(p0 + k), st});
+        mx::eval(o);
+        seq2_toks.push_back(o[0].item<int32_t>());
+        st = o[1];
+        cur_tok = o[0];
+      }
+      float* d = st.data<float>();
+      for (int j = 0; j < 8; ++j) seq2_state[j] = d[j];
+    }
+    auto outs2 = fn2.call_chain(
+        {i32v(t0), i32v(p0), mat(mx::zeros({8}, mx::float32))}, 0, 1, 0, K);
+    CHECK(!outs2.empty(),
+          "fused-state call_chain should chain via positional pairing");
+    if (!outs2.empty()) {
+      mx::eval(outs2);
+      for (int k = 0; k < K; ++k) {
+        if (outs2[k].item<int32_t>() != seq2_toks[k]) {
+          std::fprintf(
+              stderr, "fused tok[%d]: chain=%d seq=%d\n", k,
+              outs2[k].item<int32_t>(), seq2_toks[k]);
+          ++failures;
+        }
+      }
+      float* d = outs2[K + 1].data<float>();
+      for (int j = 0; j < 8; ++j) {
+        if (d[j] != seq2_state[j]) {
+          std::fprintf(
+              stderr, "fused tail state[%d]: chain=%f seq=%f\n", j, d[j],
+              seq2_state[j]);
+          ++failures;
+        }
+      }
+    }
+  }
+
+  // Dtype transition: held output i32 cannot carry an f32 input —
+  // call_chain must decline rather than replay a frozen input.
+  {
+    mx::export_function(
+        "/tmp/chain_smoke_dtype.mlxfn", dtype_transition,
+        {i32v(3), i32v(3), mx::zeros({8}, mx::float32)}, true);
+    auto fn3 = mx::import_function("/tmp/chain_smoke_dtype.mlxfn");
+    mx::array st = mx::zeros({8}, mx::float32);
+    for (int i = 0; i < 2; ++i) {
+      mx::eval(fn3({i32v(3), i32v(3), st}));
+    }
+    auto outs3 = fn3.call_chain(
+        {i32v(t0), i32v(p0), mat(mx::zeros({8}, mx::float32))}, 0, 1, 0, K);
+    CHECK(outs3.empty(),
+          "dtype-transition call_chain must return {} (unresolvable "
+          "state edge)");
   }
 
   if (failures == 0) {

@@ -17019,23 +17019,40 @@ std::vector<array> call_chain(
   // A state output written into its held buffer by a fused op leaves no
   // leaf edge and would stay frozen at the caller's value for every
   // copy — a deterministic wrong-token map. The imported step contract
-  // is ins = (tok, pos, *state), outs = (tok, *state), so undetected
-  // state inputs pair positionally with held output i-1 when shape and
-  // dtype agree; mismatches keep the caller's input (chain stays wrong
-  // rather than silently mis-binding).
+  // is ins = (tok, pos, *state), outs = (tok, *state): every input that
+  // is not tok or pos is a state slot, paired positionally with held
+  // output i - (ins arity - outs arity). A state input whose edge cannot
+  // be resolved — no positional partner, a donated partner that is not
+  // its own buffer, or a shape/dtype transition — declines the chain:
+  // replaying it would feed every copy the caller's frozen input.
   std::vector<int> carry(entry->in_state.begin(), entry->in_state.end());
+  const int off =
+      static_cast<int>(inputs.size() - entry->out_src.size());
   for (size_t i = 0; i < carry.size(); ++i) {
     if (carry[i] != -1 || static_cast<int>(i) == tok_in ||
-        static_cast<int>(i) == pos_in || i < 1 ||
-        i - 1 >= entry->held_outputs.size() ||
-        entry->out_src[i - 1] >= 0) {
+        static_cast<int>(i) == pos_in) {
       continue;
     }
-    const array& held = entry->held_outputs[i - 1];
-    if (held.shape() == inputs[i].shape() &&
-        held.dtype() == inputs[i].dtype()) {
-      carry[i] = static_cast<int>(i - 1);
+    const int j = static_cast<int>(i) - off;
+    if (j < 0 || j >= static_cast<int>(entry->held_outputs.size()) ||
+        j == tok_out) {
+      return {};
     }
+    if (entry->out_src[j] >= 0) {
+      // A donated output is the input's own buffer: donation of input
+      // i itself carries state in place (or passes it through), and
+      // the caller's array already reproduces sequential semantics.
+      if (entry->out_src[j] != static_cast<int>(i)) {
+        return {};
+      }
+      continue;
+    }
+    const array& held = entry->held_outputs[j];
+    if (held.shape() != inputs[i].shape() ||
+        held.dtype() != inputs[i].dtype()) {
+      return {};
+    }
+    carry[i] = j;
   }
   std::vector<std::vector<array>> inputs_k(chain_len, inputs);
   for (int k = 1; k < chain_len; ++k) {

@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         host += ms(a, c);
         out << "{\"runner\":\"cpp\",\"i\":" << i << ",\"id\":" << t
             << ",\"wall_ms\":" << ms(a, c) << ",\"host_ms\":" << ms(a, c)
-            << "}\n";
+            << ",\"chained\":false}\n";
         i++;
         pos++;
         continue;
@@ -98,7 +98,8 @@ int main(int argc, char** argv) {
         int32_t t = toks[k].item<int32_t>();
         gen.push_back(t);
         out << "{\"runner\":\"cpp\",\"i\":" << (i + k) << ",\"id\":" << t
-            << ",\"wall_ms\":" << wall_chain / K << ",\"host_ms\":0}\n";
+            << ",\"wall_ms\":" << wall_chain / K << ",\"host_ms\":0"
+            << ",\"chained\":true}\n";
       }
       tok_arr = outs[K - 1];
       state.assign(outs.begin() + K + 1, outs.end());
