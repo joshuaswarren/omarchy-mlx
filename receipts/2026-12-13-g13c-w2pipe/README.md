@@ -10,7 +10,7 @@ loop that G13C's two hottest decode kernels run:
 
 ## Why these two
 
-On the jw16 G13C decode profile (Qwen3-4B-4bit ctx2048), after the
+On the 16-inch M1 Max G13C decode profile (Qwen3-4B-4bit ctx2048), after the
 swiglu R2S19 pick (#2299) the top Q4 GEMV tiles are the R2S19 swiglu and
 the D2560 R2S10 resnorm — both on the plain-W2 `#else` loop, which
 serializes load->wait->math per iteration with zero cross-iteration
@@ -27,14 +27,14 @@ wi_+1's loads issue BEFORE wi_'s fma block so two iterations of DRAM
 requests stay in flight. The `dot[]`/`acc[]` fma sequence, `input_sum`
 order, and per-iteration quad order are identical to the serial
 `Q4_ROWS_LOWREG_BODY` (both MIDSB and non-MIDSB variants share the same
-`sp[r]`/`sb_delta`/`xp` addressing the P2 body uses) — **0-ULP by
-construction**; only load issue timing moves. Same guard as the serial
+`sp[r]`/`sb_delta`/`xp` addressing the P2 body uses) — **identical accumulation
+order**; only load issue timing moves. Same guard as the serial
 fast tile: `matrix_k % 64 == 0 && n % 8 == 0 && (w_base & 1) == 0`, else
 `Q4_ROWS_W2_FALLBACK`.
 
 ## Wiring
 
-- **Env-opt-in only** (no device default) — the jw16 ABBA falsified the
+- **Env-opt-in only** (no device default) — the 16-inch M1 Max ABBA falsified the
   G13C default (see Measurement). `MLX_OMARCHY_SWIGLU_R2S19_P2` and
   `MLX_OMARCHY_RESNORM_D2560_P2` are tri-state (=1 opt-in, =0/unset serial).
   The swiglu override is a post-pick hook so it covers every arm that
@@ -44,7 +44,7 @@ fast tile: `matrix_k % 64 == 0 && n % 8 == 0 && (w_base & 1) == 0`, else
 
 ## Measurement — FALSIFIED on G13C
 
-Exact-head wheel `mlx_omarchy-0.32.4.dev202612130918+0dba39d` on jw16 G13C
+Exact-head wheel `mlx_omarchy-0.32.4.dev202612130918+0dba39d` on the 16-inch M1 Max G13C
 (Apple M1 Max, Borealis, asahi_icd.aarch64.json), Qwen3-4B-4bit,
 prompt 2048 / 48 greedy decode tokens, interleaved pairs. Both arms force
 `MLX_OMARCHY_SWIGLU_R2S19=1` so the swiglu pair reaches the R2S19 tile on
@@ -57,7 +57,7 @@ this head (#2299's default arm not yet merged); P2 toggles pipelining.
 | 3 | 12.24 | 11.42 | -6.7% |
 | 4 | 12.27 | 11.39 | -7.2% |
 
-toksha `e7aae93ef83f9356` identical on every leg (0-ULP confirmed).
+toksha `e7aae93ef83f9356` identical on every leg — token-exact greedy IDs; the fused-parity differential cases exercise the serial-vs-P2 kernels array-level.
 
 Per-kernel attribution (single-lever splits, same harness):
 - resnorm P2 alone (`SWIGLU_R2S19_P2=0`): 12.24 — **-7.5%**, the whole

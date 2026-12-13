@@ -266,6 +266,22 @@
     "SdpaDecodeKvarnK4V2Sg16BF16Hd128",
     "SdpaDecodeKvarnK4V2Sg32BF16Hd128"
    ]
+  },
+  "resnorm-d2560-w2pipe-p2": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 variant is bit-exact",
+   "kernels_admission": {
+    "QmmVecQ4ResNormBF16R2S10W2VecFastP2": "QmmVecQ4ResNormBF16R2S10W2VecFast"
+   },
+   "kernels": []
+  },
+  "swiglu-r2s19-w2pipe-p2": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact",
+   "kernels_admission": {
+    "QmmVecQ4SwigluBF16R2S19W2FastP2": "QmmVecQ4SwigluBF16R2S19W2Fast"
+   },
+   "kernels": []
   }
  },
  "tolerances": {
@@ -290,7 +306,7 @@
    "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
   }
  },
- "unverified_cap": 152,
+ "unverified_cap": 150,
  "unverified": [
   "ArgReduceCombine",
   "ErgoMoeCombineBF16",
@@ -371,7 +387,6 @@
   "QmmVecQ4OutgateResNormBF16R2S8W2",
   "QmmVecQ4ResNormBF16",
   "QmmVecQ4ResNormBF16R2S10W2VecFast",
-  "QmmVecQ4ResNormBF16R2S10W2VecFastP2",
   "QmmVecQ4ResNormBF16R2S19W2VecUpFast",
   "QmmVecQ4ResNormBF16R2S20W2VecUpFast",
   "QmmVecQ4ResNormBF16R2S8W2",
@@ -393,7 +408,6 @@
   "QmmVecQ4SwigluBF16R1S8W2Fast",
   "QmmVecQ4SwigluBF16R2S16W2Fast",
   "QmmVecQ4SwigluBF16R2S19W2Fast",
-  "QmmVecQ4SwigluBF16R2S19W2FastP2",
   "QmmVecQ4SwigluBF16R2S32W2Fast",
   "QmmVecQ4SwigluBF16R2S8W2",
   "QmmVecQ4SwigluBF16R2S8W2Fast",

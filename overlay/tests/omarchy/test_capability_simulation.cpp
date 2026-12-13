@@ -3998,7 +3998,7 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
 }
 
 // QMM_W2_PIPE twins of the plain-W2 G13C hot tiles (swiglu R2S19W2FastP2,
-// resnorm D2560 R2S10W2VecFastP2): env-opt-in only — the jw16 G13C ABBA
+// resnorm D2560 R2S10W2VecFastP2): env-opt-in only — the 16-inch M1 Max G13C ABBA
 // falsified the default (resnorm-P2 -7.5%, swiglu-P2 neutral), so no
 // device takes the pipelined tiles unless the env asks for them.
 TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
@@ -4030,7 +4030,7 @@ TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
   CHECK(!qmm_swiglu_r2s19_p2_want(g13c));
 }
 
-// BEY-05 wire: the lm_head R2S32W2 arm won the matched jw16 ABBA against
+// BEY-05 wire: the lm_head R2S32W2 arm won the matched 16-inch M1 Max ABBA against
 // R2S16W2FastMidsbB1 on G13C's measured greedy decode, so G13C is in the
 // shared R2S32 default list both lm_head sites consult, while the midsb
 // default stays armed on G13C/G13D as the fallback whenever R2S32's
