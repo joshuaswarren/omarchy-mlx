@@ -2726,6 +2726,9 @@ bool CommandEncoder::replay(
   };
   for (const auto& patch : cap.patches) {
     for (const auto& d : patch.dims) {
+      if (d.input_idx >= inputs.size()) {
+        return false;
+      }
       const auto& idx = inputs[d.input_idx];
       if (!idx_host_ready(idx) ||
           idx.size() <= static_cast<int64_t>(d.word_idx)) {
@@ -2744,9 +2747,28 @@ bool CommandEncoder::replay(
       // the recipe's writes never touch a live caller input.
       continue;
     }
+    // A recipe whose leaf or patch indexes past the live node/input
+    // lists is stale (capture-time layout no longer matches the call);
+    // abort so the caller runs eager instead of dereferencing OOB.
+    if (leaf.node_idx >= nodes.size() || leaf.input_idx >= inputs.size()) {
+      if (replay_dbg) {
+        std::fprintf(
+            stderr,
+            "[replay] aborted: leaf node=%u input=%u outside %zu nodes/%zu inputs\n",
+            leaf.node_idx,
+            leaf.input_idx,
+            nodes.size(),
+            inputs.size());
+      }
+      return false;
+    }
+    const auto& leaf_input = inputs[leaf.input_idx];
+    if (leaf_input.data_shared_ptr() == nullptr) {
+      // A lazy input has no buffer to rebind — run eager instead.
+      return false;
+    }
     auto& node = nodes[leaf.node_idx];
-    auto* vb = static_cast<const VulkanBuffer*>(
-        inputs[leaf.input_idx].buffer().ptr());
+    auto* vb = static_cast<const VulkanBuffer*>(leaf_input.buffer().ptr());
     if (vb == nullptr) {
       // A lazy input has no buffer to rebind — run eager instead.
       return false;
@@ -2765,6 +2787,11 @@ bool CommandEncoder::replay(
           static_cast<int>(node.profile_kernel));
     }
     if (node.kind == PendingNode::Kind::Dispatch) {
+      if (leaf.slot >= node.binding_count) {
+        // Sentinel slots (kReplaySrcSlot/kReplayDstSlot) belong to
+        // transfer nodes; one on a dispatch is a stale recipe — abort.
+        return false;
+      }
       auto& b = node.bindings[leaf.slot];
       // Re-derive the whole binding: fresh leaf arrays carry their own
       // storage offset and tracked view window.
@@ -2798,6 +2825,9 @@ bool CommandEncoder::replay(
     }
   }
   for (const auto& patch : cap.patches) {
+    if (patch.node_idx >= nodes.size()) {
+      return false;
+    }
     int64_t items = static_cast<int64_t>(patch.base_items);
     bool within_window = true;
     for (const auto& d : patch.dims) {

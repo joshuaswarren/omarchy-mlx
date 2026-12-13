@@ -4609,3 +4609,83 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
           BoundaryDecision::Skip);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Replay recipe robustness: a stale Capture whose leaf/patch indexes land
+// outside the live node/input lists — or whose leaf input is lazy — must
+// abort cleanly so the caller falls back to eager. Regression coverage for
+// the decode_replay segfault on quantized_sdpa_decode tapes (B60): a lazy
+// tape input reached inputs[leaf.input_idx].buffer() and dereferenced a
+// null Data pointer inside buffer() before the vb==nullptr check.
+TEST_CASE("replay refuses a stale recipe instead of dereferencing bad inputs") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  Stream s = new_stream(Device::gpu);
+  auto& enc = omarchy::get_command_encoder(s);
+  using Node = omarchy::CommandEncoder::PendingNode;
+  using Leaf = omarchy::CommandEncoder::ReplayLeaf;
+  using Patch = omarchy::CommandEncoder::ReplayPatch;
+  constexpr uint32_t kDst = omarchy::CommandEncoder::kReplayDstSlot;
+
+  array live = mlx::core::zeros({4}, int32);
+  eval(live);
+  REQUIRE(live.data_shared_ptr() != nullptr);
+  array lazy = mlx::core::ones({4}, int32) + mlx::core::ones({4}, int32);
+  REQUIRE(lazy.data_shared_ptr() == nullptr);
+
+  // Leaf input_idx past the live inputs: the recipe was built against
+  // more caller inputs than this call carries.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    cap.leaves.push_back(Leaf{0, kDst, 9, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // Leaf input lazy: no storage yet — buffer() would deref a null Data.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    cap.leaves.push_back(Leaf{0, kDst, 0, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {lazy}));
+    CHECK_FALSE(enc.replay(cap, {}));
+  }
+  // Leaf node_idx past the recipe's node list.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    cap.leaves.push_back(Leaf{7, kDst, 0, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // A transfer-sentinel slot on a dispatch node is out of contract.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    Node nd;
+    nd.kind = Node::Kind::Dispatch;
+    nd.binding_count = 1;
+    cap.nodes.push_back(nd);
+    cap.leaves.push_back(Leaf{0, 1, 0, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // Patch dim input_idx past the live inputs.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    Patch p;
+    p.node_idx = 0;
+    p.dims.push_back({9, 0, 1, 4, 1});
+    cap.patches.push_back(p);
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // Patch node_idx past the recipe's node list (dim itself valid).
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    Patch p;
+    p.node_idx = 9;
+    p.dims.push_back({0, 0, 1, 4, 1});
+    cap.patches.push_back(p);
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+}
