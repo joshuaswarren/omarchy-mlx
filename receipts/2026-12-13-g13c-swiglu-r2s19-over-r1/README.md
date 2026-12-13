@@ -28,10 +28,40 @@ A/B via MLX_OMARCHY_SWIGLU_R1 unset (A = R1S8W2) vs =0 (B = R2S19):
 +3.7% decode ms/tok, 3/3 pairs, greedy toksha c1d13eaf6e49070c
 identical on every arm (token-exact greedy IDs).
 
-Regression arms in the same session:
-- ctx512 4B: see legs below (same kernels, shorter k_len).
-- 9B ctx2048 (Qwen3.8-9B-4bit): swiglu N=12288 is not % 1216 so the
-  new gate does not fire; R1 arm unchanged (legs below).
+Regression arms in the same session (same box, same wheel, same
+env-emulated route):
+
+**4B ctx512** (Qwen3-4B-4bit, prompt-tokens 512, interleaved A/B):
+
+| arm | ms_tok_med runs | median | delta |
+|-----|-----------------|--------|-------|
+| A R1S8W2 (default) | 10.30, 10.31 | 10.31 | - |
+| B R2S19 (SWIGLU_R1=0) | 9.90, 9.92 | 9.91 | +3.9% |
+
+toksha 8eab7d492a57a0c1 identical on every leg (token-exact greedy
+IDs). ctx512 also improves, not "unchanged" — corrected vs the first
+PR-body wording.
+
+**9B ctx2048** (Qwen3.8-9B-4bit, prompt-tokens 2048, interleaved A/B):
+swiglu N=12288 is not % 1216 so the new gate does not fire; both arms
+run R1.
+
+| arm | ms_tok_med runs | median | delta |
+|-----|-----------------|--------|-------|
+| A default | 17.22, 17.27 | 17.25 | - |
+| B SWIGLU_R1=0 | 17.24, 17.25 | 17.25 | ~0.0% |
+
+toksha a00e6fc1527f45ee identical on every leg.
+
+## Provenance
+
+The numbers above were measured on wheel
+`mlx_omarchy-0.32.4.dev202612130819+diag.afd660bba` (Dec-12 main
+afd660bba, pre-change) via `MLX_OMARCHY_SWIGLU_R1=0`, which reproduces
+the new default's kernel pick (R2S19W2Fast) without the patch — the
+measured route and the shipped route dispatch the same kernel on the
+same shape gate. The merged-head default path (env unset) is verified
+on the exact-head wheel per the verification block below.
 
 Adjacent probes (env, same box): SDPA BLK=6 is NOT token-exact
 (toksha a67535d0a78d10bb vs c1d13eaf6e49070c) - excluded;
@@ -40,10 +70,14 @@ R2S32W2 already default (prior BEY-05 land).
 
 ## Change
 
-primitives.cpp dispatch_qmm_multi: add an R2S19 arm before the R1 arm,
-mirroring the existing R2S16-before-R1 gate (G13C/G13D only via
-qmm_swiglu_r2s19_default_part, plus sg32/WG>=608 caps). SWIGLU_R1=1
-still forces R1; SWIGLU_R2S19=0 still opts out.
+primitives.cpp dispatch_quantized_gemv_group: add an R2S19 arm before
+the R1 arm, mirroring the existing R2S16-before-R1 gate (G13C/G13D
+only via the part table, plus sg32/WG>=608 caps). The preference is
+resolved by the pure qmm_swiglu_r2s19_want (device.h): a forced
+MLX_OMARCHY_SWIGLU_R1 keeps R1, MLX_OMARCHY_SWIGLU_R2S19=0 still opts
+out. Route/env controls are pinned by the committed capsim case
+"capsim g13c swiglu r2s19 prefers over r1" in
+tests/omarchy/test_capability_simulation.cpp.
 
 ## Status vs target
 

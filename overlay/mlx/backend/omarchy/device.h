@@ -1614,6 +1614,27 @@ inline bool qmm_swiglu_r2s19_default_part(
           device_name.find("G18G") != std::string::npos) && (n % 1216u) == 0u;
 }
 
+// Dedicated-swiglu R2S19W2Fast-vs-R1 preference (BEY-05: R2S19 measured
+// +3.7% decode over R1S8W2 on 16-inch M1 Max at N=9728). Resolved before
+// the R1 arm like the R2S16 gate: an explicit MLX_OMARCHY_SWIGLU_R1
+// (anything but 0) forces R1 and suppresses R2S19, an explicit
+// MLX_OMARCHY_SWIGLU_R2S19 wins otherwise, else the
+// qmm_swiglu_r2s19_default_part table. The caller still checks
+// sw_wide_ok and the 608-lane workgroup admission. Pure.
+inline bool qmm_swiglu_r2s19_want(const std::string& device_name,
+                                  uint32_t n,
+                                  const char* swiglu_r1_env,
+                                  const char* swiglu_r2s19_env) {
+  if (swiglu_r1_env != nullptr && swiglu_r1_env[0] != '\0' &&
+      std::strcmp(swiglu_r1_env, "0") != 0) {
+    return false;
+  }
+  if (swiglu_r2s19_env != nullptr && swiglu_r2s19_env[0] != '\0') {
+    return std::strcmp(swiglu_r2s19_env, "0") != 0;
+  }
+  return qmm_swiglu_r2s19_default_part(device_name, n);
+}
+
 // G18G-opt-in 608-thread (38 cols/WG) sibling of the qkv 3-member multi
 // decode kernel (QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w): same UPFIFO +
 // MULTI_3W code path as the 256-thread R2S8W2Fast3w base, same in-slot

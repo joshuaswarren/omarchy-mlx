@@ -3140,6 +3140,57 @@ TEST_CASE("capsim g18g swiglu r2s19 default") {
   }
 }
 
+// BEY-05: on G13C the dedicated-swiglu dispatch now resolves R2S19W2Fast
+// before the R1 arm at N % 1216 == 0 (Qwen3-4B N=9728 measured +3.7%
+// decode, token-exact; receipts/2026-12-13-g13c-swiglu-r2s19-over-r1).
+// qmm_swiglu_r2s19_want is the resolver the dispatch consults: a forced
+// MLX_OMARCHY_SWIGLU_R1 keeps R1, an explicit MLX_OMARCHY_SWIGLU_R2S19
+// wins either way, and the part+N table covers G13C/G13D/G18G only.
+TEST_CASE("capsim g13c swiglu r2s19 prefers over r1") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g13d = "Apple M1 Max (G13D C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string g18g = "Apple M6 (G18G B1)";
+  const char* off = "0";
+  const char* on = "1";
+
+  EnvScope r1("MLX_OMARCHY_SWIGLU_R1");
+  EnvScope r19("MLX_OMARCHY_SWIGLU_R2S19");
+  unsetenv("MLX_OMARCHY_SWIGLU_R1");
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+
+  // Default route: R2S19 wins on G13C/G13D/G18G at N % 1216 == 0
+  // (4B N=9728), not on the non-matching N (9B 12288) or a
+  // non-listed part (G14C).
+  CHECK(qmm_swiglu_r2s19_want(g13c, 9728u, nullptr, nullptr));
+  CHECK(qmm_swiglu_r2s19_want(g13d, 9728u, nullptr, nullptr));
+  CHECK(qmm_swiglu_r2s19_want(g18g, 9728u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13c, 12288u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g14c, 9728u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13c, 1200u, nullptr, nullptr));
+
+  // SWIGLU_R1=1 forces R1 even at the winning shape and part.
+  CHECK(!qmm_swiglu_r2s19_want(g13c, 9728u, on, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13c, 9728u, on, on));
+
+  // SWIGLU_R2S19=0 opts out back to the R1 arm; =1 forces the pick on
+  // a non-listed part/N combination too (env override contract).
+  CHECK(!qmm_swiglu_r2s19_want(g13c, 9728u, nullptr, off));
+  CHECK(qmm_swiglu_r2s19_want(g14c, 12288u, nullptr, on));
+
+  // The real env reaches the default-part row the resolver falls to.
+  {
+    EnvScope live("MLX_OMARCHY_SWIGLU_R2S19");
+    setenv("MLX_OMARCHY_SWIGLU_R2S19", "0", 1);
+    CHECK(!qmm_swiglu_r2s19_want(g13c, 9728u, nullptr,
+                               omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19")));
+    setenv("MLX_OMARCHY_SWIGLU_R2S19", "1", 1);
+    CHECK(qmm_swiglu_r2s19_want(g13c, 12288u, nullptr,
+                                omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19")));
+  }
+}
+
 // G18G (Apple M6) non-upfront 608-thread S19 slot-scaled siblings: the
 // qkv 3-member multi (QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w) and the
 // resnorm mirror (QmmVecQ4ResNormBF16R2S19W2Vec) — same code paths as

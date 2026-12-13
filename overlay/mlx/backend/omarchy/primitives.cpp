@@ -18383,20 +18383,24 @@ bool dispatch_quantized_gemv_group(
         omarchy::qmm_swiglu_r2s16_default_part(qmm_dev_name, sw_n)) {
       swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast;
       swiglu_cols = 32u;
-    } else if (sw_wide_ok && !sw_r1_forced &&
+    } else if (sw_wide_ok &&
         (sw_n % 8u) == 0u &&
         (encoder.device().hardware_capabilities().subgroup_size == 32u ||
          encoder.device().hardware_capabilities()
                  .subgroup_size_32_admitted_max_wg >= 608u) &&
         encoder.device().capabilities().max_compute_work_group_invocations >= 608u &&
         encoder.device().capabilities().max_compute_work_group_size[0] >= 608u &&
-        omarchy::qmm_swiglu_r2s19_default_part(qmm_dev_name, sw_n)) {
+        omarchy::qmm_swiglu_r2s19_want(
+            qmm_dev_name,
+            sw_n,
+            sw_r1_env,
+            omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19"))) {
       // BEY-05: on G13C the 38-col R2S19W2Fast also beats R1S8W2 at
       // N % 1216 == 0 (N=9728: 256 WGs = 8.00 exact waves on 32 cores,
       // 2.375x fewer X L1 reads; Qwen3-4B ctx2048 decode 10.97 vs
       // 11.41 ms/tok, +3.7%, 3/3 interleaved A/B pairs, token-exact
       // greedy ids). Checked before the R1 arm like the R2S16 gate;
-      // SWIGLU_R1=1 still forces R1. G13C/G13D-only via the part gate.
+      // qmm_swiglu_r2s19_want keeps SWIGLU_R1=1 forcing R1.
       swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast;
       swiglu_cols = 38u;
     } else if (sw_r1_on) {
