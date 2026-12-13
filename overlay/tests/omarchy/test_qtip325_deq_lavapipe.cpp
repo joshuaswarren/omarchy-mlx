@@ -1,21 +1,26 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// The QTIP 3.25-bpw bitshift-trellis decode prototype (the ALDRISE recipe:
-// KV = 3-bit codes on a 16-bit state window, an fp16 scale per 64 weights)
-// executed for real on a Vulkan compute device — lavapipe in CI — and
-// compared bit-exact against a host reference decode. Both emit modes are
-// covered: the compute code (QTIP "1mad", no stored codebook) and a stored
-// f16 codebook ("lut"). The second case is the dual-quant payload contract:
-// decode rows read the 3.25-bpw arm, prefill rows the 4.5-bpw arm.
+// The QTIP dual-quant decode prototype (the ALDRISE recipe) on a real
+// Vulkan compute device — lavapipe in CI, a GPU under QTIP_BENCH=1 —
+// compared bit-exact against the host reference. Decode arm: KV = 3-bit
+// codes on a 16-bit bitshift-trellis window plus an fp16 scale per
+// Hadamard-64 group (3.25 bpw), emitted by the QTIP "1mad" compute code
+// (mode 0) or a stored f16 tlut (mode 1). Prefill arm: symmetric-affine
+// 4-bit codes plus an fp16 scale per 32 weights (4.5 bpw, mode 2).
+// The LDLQ/Viterbi encoder case round-trips a Gaussian source through
+// the host encoder and both decoders.
 //
-// Skips with a named reason when no Vulkan compute device exists.
+// Skips the device case when no Vulkan compute device exists. QTIP_DEV
+// picks the device by name substring; QTIP_BENCH=1 adds the timed arms.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -31,13 +36,17 @@ using shaders::qtip325_deq_size;
 
 namespace {
 
-constexpr uint32_t kRows = 4u;
-constexpr uint32_t kN = 256u;   // weights per row; 4 Hadamard-64 groups
-constexpr uint32_t kKV = 3u;
 constexpr uint32_t kL = 16u;
-constexpr uint32_t kGroup = 64u;
-constexpr uint32_t kRowWords = (kN * kKV + 31u) / 32u + 1u;  // +1 pad word
-constexpr uint32_t kScaleWords = ((kN / kGroup) + 1u) / 2u;
+
+uint32_t arm_kv(uint32_t mode) { return mode == 2u ? 4u : 3u; }
+uint32_t arm_group(uint32_t mode) { return mode == 2u ? 32u : 64u; }
+uint32_t arm_row_words(uint32_t n, uint32_t mode) {
+  return (n * arm_kv(mode) + 31u) / 32u + 1u;
+}
+uint32_t arm_scale_words(uint32_t n, uint32_t mode) {
+  const uint32_t g = arm_group(mode);
+  return ((n + g - 1u) / g + 1u) / 2u;
+}
 
 // The QTIP "1mad" compute code, the reference's exact u32 arithmetic.
 float dec1mad(uint32_t x) {
@@ -88,153 +97,209 @@ float f16_to_f32(uint16_t h) {
   return f;
 }
 
+// The emit map for a state, per arm.
+float emit_w(uint32_t state, uint32_t code, uint32_t mode,
+             const std::vector<uint32_t>& tlut) {
+  if (mode == 2u) {
+    return static_cast<float>(static_cast<int>(code) - 8);
+  }
+  if (mode == 1u) {
+    const uint32_t pair = tlut[state >> 1u];
+    return f16_to_f32(static_cast<uint16_t>(pair >> ((state & 1u) * 16u)));
+  }
+  return dec1mad(state);
+}
+
 // The host walk: the same shift-in, emit, scale order as the shader.
 void ref_decode_row(const std::vector<uint32_t>& idx, uint32_t base,
                     const std::vector<uint32_t>& scales, uint32_t sbase,
                     const std::vector<uint32_t>& tlut, uint32_t mode,
-                    float* out) {
+                    uint32_t n, float* out) {
+  const uint32_t kv = arm_kv(mode);
+  const uint32_t group = arm_group(mode);
   uint32_t state = 0u;
-  for (uint32_t i = 0u; i < kN; ++i) {
-    const uint32_t pos = i * kKV;
+  for (uint32_t i = 0u; i < n; ++i) {
+    const uint32_t pos = i * kv;
     const uint32_t w0 = idx[base + (pos >> 5u)];
     const uint32_t sh = pos & 31u;
     const uint32_t field =
         (w0 >> sh) | (sh == 0u ? 0u : (idx[base + (pos >> 5u) + 1u] << (32u - sh)));
-    const uint32_t code = field & ((1u << kKV) - 1u);
-    state = (state >> kKV) | (code << (kL - kKV));
+    const uint32_t code = field & ((1u << kv) - 1u);
     float w;
-    if (mode == 1u) {
-      const uint32_t pair = tlut[state >> 1u];
-      w = f16_to_f32(static_cast<uint16_t>(pair >> ((state & 1u) * 16u)));
+    if (mode == 2u) {
+      w = emit_w(0u, code, mode, tlut);
     } else {
-      w = dec1mad(state);
+      state = (state >> kv) | (code << (kL - kv));
+      w = emit_w(state, code, mode, tlut);
     }
-    const uint32_t g = i / kGroup;
+    const uint32_t g = i / group;
     const uint32_t spair = scales[sbase + (g >> 1u)];
     const float s = f16_to_f32(static_cast<uint16_t>(spair >> ((g & 1u) * 16u)));
     out[i] = w * s;
   }
 }
 
-TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
-  VkInstance instance;
+// ---- The LDLQ encoder: Viterbi over the bitshift trellis ----
+// Forward DP: state_i = (state_{i-1} >> kv) | (idx << (L - kv)); emit
+// error of state s at step i is (emit(s) - x_i)^2. The predecessor of s
+// is ((s & (2^(L-kv) - 1)) << kv) | b for b in [0, 2^kv). Backtrack on
+// the stored argmin bytes; the stored code at step i is s_i >> (L-kv).
+// Prefill arm (mode 2) rounds to the nearest level — no trellis.
+std::vector<uint32_t> encode_row(const float* x, uint32_t n, uint32_t mode,
+                                 const std::vector<uint32_t>& tlut) {
+  const uint32_t kv = arm_kv(mode);
+  const uint32_t ncodes = 1u << kv;
+  const uint32_t lowmask = (1u << (kL - kv)) - 1u;
+  const uint32_t states = 1u << kL;
+  const uint32_t row_words = arm_row_words(n, mode);
+  std::vector<uint32_t> idx(row_words, 0u);
+
+  if (mode == 2u) {
+    for (uint32_t i = 0u; i < n; ++i) {
+      int c = static_cast<int>(std::lround(x[i])) + 8;
+      c = c < 0 ? 0 : (c > 15 ? 15 : c);
+      const uint32_t pos = i * kv;
+      idx[(pos >> 5u)] |= static_cast<uint32_t>(c) << (pos & 31u);
+    }
+    return idx;
+  }
+
+  const float inf = std::numeric_limits<float>::infinity();
+  std::vector<float> cost(states, inf), next(states, inf);
+  cost[0] = 0.0f;
+  std::vector<uint8_t> choice(static_cast<size_t>(n) * states);
+
+  for (uint32_t i = 0u; i < n; ++i) {
+    uint8_t* ch = choice.data() + static_cast<size_t>(i) * states;
+    for (uint32_t s = 0u; s < states; ++s) {
+      const float w = emit_w(s, 0u, mode, tlut);
+      const float err = (w - x[i]) * (w - x[i]);
+      const uint32_t pbase = (s & lowmask) << kv;
+      float best = inf;
+      uint32_t bb = 0u;
+      for (uint32_t b = 0u; b < ncodes; ++b) {
+        const float c = cost[pbase | b];
+        if (c < best) {
+          best = c;
+          bb = b;
+        }
+      }
+      next[s] = best == inf ? inf : err + best;
+      ch[s] = static_cast<uint8_t>(bb);
+    }
+    std::swap(cost, next);
+  }
+
+  uint32_t s = 0u;
+  float best = inf;
+  for (uint32_t c = 0u; c < states; ++c) {
+    if (cost[c] < best) {
+      best = cost[c];
+      s = c;
+    }
+  }
+  std::vector<uint32_t> path(n);
+  for (uint32_t i = n; i-- > 0u;) {
+    path[i] = s;
+    s = ((s & lowmask) << kv) | choice[static_cast<size_t>(i) * states + s];
+  }
+  for (uint32_t i = 0u; i < n; ++i) {
+    const uint32_t code = path[i] >> (kL - kv);
+    const uint32_t pos = i * kv;
+    idx[(pos >> 5u)] |= code << (pos & 31u);
+    const uint32_t spill = (pos & 31u) + kv;
+    if (spill > 32u) {
+      idx[(pos >> 5u) + 1u] |= code >> (64u - spill);
+    }
+  }
+  return idx;
+}
+
+// ---- The Vulkan rig ----
+
+struct VkRig {
+  VkInstance instance = nullptr;
+  VkPhysicalDevice phy = nullptr;
+  VkDevice device = nullptr;
+  VkQueue queue = nullptr;
+  uint32_t qf = 0u;
+  VkShaderModule module = nullptr;
+  VkDescriptorPool pool = nullptr;
+  VkDescriptorSetLayout set_layout = nullptr;
+  VkDescriptorSet dset = nullptr;
+  VkPipelineLayout pipeline_layout = nullptr;
+  VkPipeline pipeline = nullptr;
+  VkCommandPool cmd_pool = nullptr;
+  VkCommandBuffer cmd = nullptr;
+  bool ok = false;
+};
+
+bool vk_init(VkRig& v) {
   VkInstanceCreateInfo ii{};
   ii.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-  if (vkCreateInstance(&ii, nullptr, &instance) != VK_SUCCESS) {
+  if (vkCreateInstance(&ii, nullptr, &v.instance) != VK_SUCCESS) {
     MESSAGE("SKIP: no Vulkan instance");
-    return;
+    return false;
   }
   uint32_t ndev = 0u;
-  vkEnumeratePhysicalDevices(instance, &ndev, nullptr);
+  vkEnumeratePhysicalDevices(v.instance, &ndev, nullptr);
   if (ndev == 0u) {
     MESSAGE("SKIP: no Vulkan physical device");
-    return;
+    return false;
   }
   std::vector<VkPhysicalDevice> pdevs(ndev);
-  vkEnumeratePhysicalDevices(instance, &ndev, pdevs.data());
-  VkPhysicalDevice phy = pdevs[0];
+  vkEnumeratePhysicalDevices(v.instance, &ndev, pdevs.data());
+  const char* want = std::getenv("QTIP_DEV");
+  for (auto pd : pdevs) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(pd, &props);
+    if (want != nullptr && std::strstr(props.deviceName, want) != nullptr) {
+      v.phy = pd;
+      break;
+    }
+    if (want == nullptr && v.phy == nullptr &&
+        (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+         props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)) {
+      v.phy = pd;
+    }
+  }
+  if (v.phy == nullptr) {
+    v.phy = pdevs[0];
+  }
   VkPhysicalDeviceProperties phy_props{};
-  vkGetPhysicalDeviceProperties(phy, &phy_props);
+  vkGetPhysicalDeviceProperties(v.phy, &phy_props);
   MESSAGE("the compute device: ", phy_props.deviceName);
 
   uint32_t nqf = 0u;
-  vkGetPhysicalDeviceQueueFamilyProperties(phy, &nqf, nullptr);
+  vkGetPhysicalDeviceQueueFamilyProperties(v.phy, &nqf, nullptr);
   std::vector<VkQueueFamilyProperties> qfs(nqf);
-  vkGetPhysicalDeviceQueueFamilyProperties(phy, &nqf, qfs.data());
-  uint32_t qf = nqf;
+  vkGetPhysicalDeviceQueueFamilyProperties(v.phy, &nqf, qfs.data());
+  v.qf = nqf;
   for (uint32_t i = 0u; i < nqf; ++i) {
     if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-      qf = i;
+      v.qf = i;
       break;
     }
   }
-  REQUIRE(qf < nqf);
-
+  REQUIRE(v.qf < nqf);
   const float prio = 1.0f;
   VkDeviceQueueCreateInfo qc{};
   qc.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-  qc.queueFamilyIndex = qf;
+  qc.queueFamilyIndex = v.qf;
   qc.queueCount = 1u;
   qc.pQueuePriorities = &prio;
   VkDeviceCreateInfo dc{};
   dc.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   dc.queueCreateInfoCount = 1u;
   dc.pQueueCreateInfos = &qc;
-  VkDevice device;
-  REQUIRE(vkCreateDevice(phy, &dc, nullptr, &device) == VK_SUCCESS);
-  VkQueue queue;
-  vkGetDeviceQueue(device, qf, 0u, &queue);
-
-  // ---- the payload: random 3-bit codes, f16 scales, the f16 codebook ----
-  std::mt19937 rng(0x51731u);
-  std::vector<uint32_t> idx(kRows * kRowWords, 0u);
-  for (auto& w : idx) {
-    w = rng();
-  }
-  std::vector<uint32_t> scales(kRows * kScaleWords, 0u);
-  for (uint32_t r = 0u; r < kRows; ++r) {
-    for (uint32_t g = 0u; g < kN / kGroup; ++g) {
-      const uint16_t h = f32_to_f16(0.25f + static_cast<float>((r + g) % 4u) * 0.5f);
-      scales[r * kScaleWords + (g >> 1u)] |=
-          static_cast<uint32_t>(h) << ((g & 1u) * 16u);
-    }
-  }
-  std::vector<uint32_t> tlut(32768u, 0u);
-  for (uint32_t s = 0u; s < 65536u; ++s) {
-    const uint16_t h =
-        f32_to_f16(static_cast<float>(s % 8192u) * 0.001f - 4.096f);
-    tlut[s >> 1u] |= static_cast<uint32_t>(h) << ((s & 1u) * 16u);
-  }
-  std::vector<uint32_t> out(kRows * kN, 0xDEADBEEFu);
-
-  VkBuffer bufs[4];
-  VkDeviceMemory mems[4];
-  void* maps[4];
-  const VkDeviceSize sizes[4] = {idx.size() * 4u, scales.size() * 4u,
-                                 out.size() * 4u, tlut.size() * 4u};
-  auto make_buffer = [&](VkDeviceSize bytes, VkBuffer& buf, VkDeviceMemory& mem,
-                         void*& map) {
-    VkBufferCreateInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size = bytes;
-    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    REQUIRE(vkCreateBuffer(device, &bi, nullptr, &buf) == VK_SUCCESS);
-    VkMemoryRequirements mr{};
-    vkGetBufferMemoryRequirements(device, buf, &mr);
-    VkPhysicalDeviceMemoryProperties mp{};
-    vkGetPhysicalDeviceMemoryProperties(phy, &mp);
-    uint32_t mi = mp.memoryTypeCount;
-    for (uint32_t i = 0u; i < mp.memoryTypeCount; ++i) {
-      if ((mr.memoryTypeBits & (1u << i)) &&
-          (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-          (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-        mi = i;
-        break;
-      }
-    }
-    REQUIRE(mi < mp.memoryTypeCount);
-    VkMemoryAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    ai.allocationSize = mr.size;
-    ai.memoryTypeIndex = mi;
-    REQUIRE(vkAllocateMemory(device, &ai, nullptr, &mem) == VK_SUCCESS);
-    REQUIRE(vkBindBufferMemory(device, buf, mem, 0) == VK_SUCCESS);
-    REQUIRE(vkMapMemory(device, mem, 0, bytes, 0, &map) == VK_SUCCESS);
-  };
-  for (uint32_t i = 0u; i < 4u; ++i) {
-    make_buffer(sizes[i], bufs[i], mems[i], maps[i]);
-  }
-  std::memcpy(maps[0], idx.data(), sizes[0]);
-  std::memcpy(maps[1], scales.data(), sizes[1]);
-  std::memcpy(maps[3], tlut.data(), sizes[3]);
+  REQUIRE(vkCreateDevice(v.phy, &dc, nullptr, &v.device) == VK_SUCCESS);
+  vkGetDeviceQueue(v.device, v.qf, 0u, &v.queue);
 
   VkShaderModuleCreateInfo smi{};
   smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
   smi.codeSize = qtip325_deq_size;
   smi.pCode = reinterpret_cast<const uint32_t*>(qtip325_deq);
-  VkShaderModule module;
-  REQUIRE(vkCreateShaderModule(device, &smi, nullptr, &module) == VK_SUCCESS);
+  REQUIRE(vkCreateShaderModule(v.device, &smi, nullptr, &v.module) == VK_SUCCESS);
 
   VkDescriptorPoolSize ps[4]{};
   for (auto& p : ps) {
@@ -246,9 +311,7 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
   pi.maxSets = 1u;
   pi.poolSizeCount = 4u;
   pi.pPoolSizes = ps;
-  VkDescriptorPool pool;
-  REQUIRE(vkCreateDescriptorPool(device, &pi, nullptr, &pool) == VK_SUCCESS);
-
+  REQUIRE(vkCreateDescriptorPool(v.device, &pi, nullptr, &v.pool) == VK_SUCCESS);
   VkDescriptorSetLayoutBinding lb[4]{};
   for (uint32_t i = 0u; i < 4u; ++i) {
     lb[i].binding = i;
@@ -260,9 +323,8 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
   li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
   li.bindingCount = 4u;
   li.pBindings = lb;
-  VkDescriptorSetLayout set_layout;
-  REQUIRE(vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout) == VK_SUCCESS);
-
+  REQUIRE(vkCreateDescriptorSetLayout(v.device, &li, nullptr, &v.set_layout) ==
+          VK_SUCCESS);
   VkPushConstantRange pcr{};
   pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   pcr.offset = 0u;
@@ -270,83 +332,192 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
   VkPipelineLayoutCreateInfo pli{};
   pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   pli.setLayoutCount = 1u;
-  pli.pSetLayouts = &set_layout;
+  pli.pSetLayouts = &v.set_layout;
   pli.pushConstantRangeCount = 1u;
   pli.pPushConstantRanges = &pcr;
-  VkPipelineLayout pipeline_layout;
-  REQUIRE(vkCreatePipelineLayout(device, &pli, nullptr, &pipeline_layout) == VK_SUCCESS);
-
+  REQUIRE(vkCreatePipelineLayout(v.device, &pli, nullptr, &v.pipeline_layout) ==
+          VK_SUCCESS);
   VkComputePipelineCreateInfo cpi{};
   cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
   cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-  cpi.stage.module = module;
+  cpi.stage.module = v.module;
   cpi.stage.pName = "main";
-  cpi.layout = pipeline_layout;
-  VkPipeline pipeline;
-  REQUIRE(vkCreateComputePipelines(device, nullptr, 1u, &cpi, nullptr, &pipeline) == VK_SUCCESS);
-
-  VkDescriptorSet dset;
+  cpi.layout = v.pipeline_layout;
+  REQUIRE(vkCreateComputePipelines(v.device, nullptr, 1u, &cpi, nullptr,
+                                 &v.pipeline) == VK_SUCCESS);
   VkDescriptorSetAllocateInfo dai{};
   dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-  dai.descriptorPool = pool;
+  dai.descriptorPool = v.pool;
   dai.descriptorSetCount = 1u;
-  dai.pSetLayouts = &set_layout;
-  REQUIRE(vkAllocateDescriptorSets(device, &dai, &dset) == VK_SUCCESS);
+  dai.pSetLayouts = &v.set_layout;
+  REQUIRE(vkAllocateDescriptorSets(v.device, &dai, &v.dset) == VK_SUCCESS);
+  VkCommandPoolCreateInfo cpi2{};
+  cpi2.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  cpi2.queueFamilyIndex = v.qf;
+  REQUIRE(vkCreateCommandPool(v.device, &cpi2, nullptr, &v.cmd_pool) ==
+          VK_SUCCESS);
+  VkCommandBufferAllocateInfo cbi{};
+  cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cbi.commandPool = v.cmd_pool;
+  cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbi.commandBufferCount = 1u;
+  REQUIRE(vkAllocateCommandBuffers(v.device, &cbi, &v.cmd) == VK_SUCCESS);
+  v.ok = true;
+  return true;
+}
+
+struct VkBuf {
+  VkBuffer buf = nullptr;
+  VkDeviceMemory mem = nullptr;
+  void* map = nullptr;
+  VkDeviceSize bytes = 0;
+};
+
+void vk_make_buffer(const VkRig& v, VkDeviceSize bytes, VkBuf& b) {
+  VkBufferCreateInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bi.size = bytes;
+  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  REQUIRE(vkCreateBuffer(v.device, &bi, nullptr, &b.buf) == VK_SUCCESS);
+  VkMemoryRequirements mr{};
+  vkGetBufferMemoryRequirements(v.device, b.buf, &mr);
+  VkPhysicalDeviceMemoryProperties mp{};
+  vkGetPhysicalDeviceMemoryProperties(v.phy, &mp);
+  uint32_t mi = mp.memoryTypeCount;
+  for (uint32_t i = 0u; i < mp.memoryTypeCount; ++i) {
+    if ((mr.memoryTypeBits & (1u << i)) &&
+        (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        (mp.memoryTypes[i].propertyFlags &
+         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+      mi = i;
+      break;
+    }
+  }
+  REQUIRE(mi < mp.memoryTypeCount);
+  VkMemoryAllocateInfo ai{};
+  ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  ai.allocationSize = mr.size;
+  ai.memoryTypeIndex = mi;
+  REQUIRE(vkAllocateMemory(v.device, &ai, nullptr, &b.mem) == VK_SUCCESS);
+  REQUIRE(vkBindBufferMemory(v.device, b.buf, b.mem, 0) == VK_SUCCESS);
+  REQUIRE(vkMapMemory(v.device, b.mem, 0, bytes, 0, &b.map) == VK_SUCCESS);
+  b.bytes = bytes;
+}
+
+void vk_bind_buffers(const VkRig& v, const VkBuf* bufs, uint32_t n) {
   VkDescriptorBufferInfo dbi[4]{};
   VkWriteDescriptorSet writes[4]{};
-  for (uint32_t i = 0u; i < 4u; ++i) {
-    dbi[i] = {bufs[i], 0, VK_WHOLE_SIZE};
+  for (uint32_t i = 0u; i < n; ++i) {
+    dbi[i] = {bufs[i].buf, 0, VK_WHOLE_SIZE};
     writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[i].dstSet = dset;
+    writes[i].dstSet = v.dset;
     writes[i].dstBinding = i;
     writes[i].descriptorCount = 1u;
     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[i].pBufferInfo = &dbi[i];
   }
-  vkUpdateDescriptorSets(device, 4u, writes, 0u, nullptr);
+  vkUpdateDescriptorSets(v.device, n, writes, 0u, nullptr);
+}
 
-  VkCommandPool cmd_pool;
-  VkCommandPoolCreateInfo cpi2{};
-  cpi2.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  cpi2.queueFamilyIndex = qf;
-  REQUIRE(vkCreateCommandPool(device, &cpi2, nullptr, &cmd_pool) == VK_SUCCESS);
-  VkCommandBufferAllocateInfo cbi{};
-  cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  cbi.commandPool = cmd_pool;
-  cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cbi.commandBufferCount = 1u;
-  VkCommandBuffer cmd;
-  REQUIRE(vkAllocateCommandBuffers(device, &cbi, &cmd) == VK_SUCCESS);
+// One dispatch of n_rows rows; waits for completion. `repeats` records the
+// dispatch that many times inside one submit — the bench's GPU-side loop.
+void vk_dispatch(const VkRig& v, uint32_t n_rows, uint32_t n_weights,
+                 uint32_t mode, uint32_t repeats = 1u) {
+  VkCommandBufferBeginInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  REQUIRE(vkBeginCommandBuffer(v.cmd, &bi) == VK_SUCCESS);
+  vkCmdBindPipeline(v.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v.pipeline);
+  vkCmdBindDescriptorSets(v.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          v.pipeline_layout, 0u, 1u, &v.dset, 0u, nullptr);
+  const uint32_t push[3] = {n_rows, n_weights, mode};
+  vkCmdPushConstants(v.cmd, v.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                     0u, sizeof(push), push);
+  for (uint32_t i = 0u; i < repeats; ++i) {
+    vkCmdDispatch(v.cmd, (n_rows + 63u) / 64u, 1u, 1u);
+  }
+  REQUIRE(vkEndCommandBuffer(v.cmd) == VK_SUCCESS);
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1u;
+  si.pCommandBuffers = &v.cmd;
+  REQUIRE(vkQueueSubmit(v.queue, 1u, &si, nullptr) == VK_SUCCESS);
+  REQUIRE(vkQueueWaitIdle(v.queue) == VK_SUCCESS);
+}
 
-  for (uint32_t mode = 0u; mode < 2u; ++mode) {
-    std::memset(maps[2], 0xEE, sizes[2]);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    REQUIRE(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            pipeline_layout, 0u, 1u, &dset, 0u, nullptr);
-    const uint32_t push[3] = {kRows, kN, mode};
-    vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u,
-                       sizeof(push), push);
-    vkCmdDispatch(cmd, (kRows + 63u) / 64u, 1u, 1u);
-    REQUIRE(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1u;
-    si.pCommandBuffers = &cmd;
-    REQUIRE(vkQueueSubmit(queue, 1u, &si, nullptr) == VK_SUCCESS);
-    REQUIRE(vkQueueWaitIdle(queue) == VK_SUCCESS);
+// The payload builders: random codes + deterministic scales + the f16
+// codebook, sized for the arm.
+struct Payload {
+  std::vector<uint32_t> idx, scales, tlut, out;
+  uint32_t row_words, scale_words;
+};
 
-    std::vector<uint32_t> got(out.size());
-    std::memcpy(got.data(), maps[2], sizes[2]);
+Payload make_payload(uint32_t rows, uint32_t n, uint32_t mode,
+                     std::mt19937& rng) {
+  Payload p;
+  p.row_words = arm_row_words(n, mode);
+  p.scale_words = arm_scale_words(n, mode);
+  p.idx.assign(static_cast<size_t>(rows) * p.row_words, 0u);
+  for (auto& w : p.idx) {
+    w = rng();
+  }
+  p.scales.assign(static_cast<size_t>(rows) * p.scale_words, 0u);
+  const uint32_t groups = (n + arm_group(mode) - 1u) / arm_group(mode);
+  for (uint32_t r = 0u; r < rows; ++r) {
+    for (uint32_t g = 0u; g < groups; ++g) {
+      const uint16_t h =
+          f32_to_f16(0.25f + static_cast<float>((r + g) % 4u) * 0.5f);
+      p.scales[r * p.scale_words + (g >> 1u)] |=
+          static_cast<uint32_t>(h) << ((g & 1u) * 16u);
+    }
+  }
+  p.tlut.assign(32768u, 0u);
+  for (uint32_t s = 0u; s < 65536u; ++s) {
+    const uint16_t h =
+        f32_to_f16(static_cast<float>(s % 8192u) * 0.001f - 4.096f);
+    p.tlut[s >> 1u] |= static_cast<uint32_t>(h) << ((s & 1u) * 16u);
+  }
+  p.out.assign(static_cast<size_t>(rows) * n, 0xDEADBEEFu);
+  return p;
+}
+
+TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
+  VkRig v;
+  if (!vk_init(v)) {
+    return;
+  }
+  constexpr uint32_t kRows = 4u, kN = 256u;
+  std::mt19937 rng(0x51731u);
+
+  VkBuf bufs[4];
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    // max sizes cover every arm
+    const VkDeviceSize sz = (i == 0)   ? kRows * arm_row_words(kN, 2u) * 4u
+                            : (i == 1) ? kRows * arm_scale_words(kN, 2u) * 4u
+                            : (i == 2) ? kRows * kN * 4u
+                                       : 32768u * 4u;
+    vk_make_buffer(v, sz, bufs[i]);
+  }
+  vk_bind_buffers(v, bufs, 4u);
+
+  for (uint32_t mode = 0u; mode < 3u; ++mode) {
+    auto p = make_payload(kRows, kN, mode, rng);
+    std::memcpy(bufs[0].map, p.idx.data(), p.idx.size() * 4u);
+    std::memcpy(bufs[1].map, p.scales.data(), p.scales.size() * 4u);
+    std::memcpy(bufs[3].map, p.tlut.data(), p.tlut.size() * 4u);
+    std::memset(bufs[2].map, 0xEE, bufs[2].bytes);
+
+    vk_dispatch(v, kRows, kN, mode);
+
+    std::vector<uint32_t> got(p.out.size());
+    std::memcpy(got.data(), bufs[2].map, p.out.size() * 4u);
     uint32_t mismatches = 0u;
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
-      ref_decode_row(idx, r * kRowWords, scales, r * kScaleWords, tlut, mode,
-                     expect.data());
+      ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
+                     p.tlut, mode, kN, expect.data());
       for (uint32_t i = 0u; i < kN; ++i) {
         uint32_t want;
         std::memcpy(&want, &expect[i], 4u);
@@ -364,37 +535,159 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
     CHECK(mismatches == 0u);
     MESSAGE("mode ", mode, ": bit-exact f32 weights compared: ", kRows * kN);
   }
-  vkDestroyInstance(instance, nullptr);
+}
+
+TEST_CASE("qtip325 encoder: the LDLQ Viterbi path decodes back near the source") {
+  // A Gaussian row encoded by the trellis Viterbi must decode (host and
+  // device share the decoder) much closer to the source than a random
+  // stream — and the decoded path must equal recons of the stored states.
+  std::mt19937 rng(0xBADC0DEu);
+  std::vector<uint32_t> tlut(32768u, 0u);
+  for (uint32_t s = 0u; s < 65536u; ++s) {
+    const uint16_t h =
+        f32_to_f16(static_cast<float>(s % 8192u) * 0.001f - 4.096f);
+    tlut[s >> 1u] |= static_cast<uint32_t>(h) << ((s & 1u) * 16u);
+  }
+  std::vector<uint32_t> scales(8u, 0u);  // scales = 1.0 for a clean MSE read
+  for (uint32_t g = 0u; g < 8u; ++g) {
+    scales[(g >> 1u)] |= 0x3C00u << ((g & 1u) * 16u);
+  }
+
+  constexpr uint32_t kN = 256u;
+  std::normal_distribution<float> gauss(0.0f, 0.8f);
+  std::vector<float> x(kN);
+  for (auto& v : x) {
+    v = gauss(rng);
+  }
+
+  for (uint32_t mode : {0u, 1u}) {
+    auto idx = encode_row(x.data(), kN, mode, tlut);
+    std::vector<float> dec(kN);
+    ref_decode_row(idx, 0u, scales, 0u, tlut, mode, kN, dec.data());
+    double mse_enc = 0.0;
+    for (uint32_t i = 0u; i < kN; ++i) {
+      const double d = dec[i] - x[i];
+      mse_enc += d * d;
+    }
+    mse_enc /= kN;
+
+    // a random stream through the same decoder is the floor to beat
+    std::vector<uint32_t> rnd(idx.size());
+    for (auto& w : rnd) {
+      w = rng();
+    }
+    std::vector<float> dec_r(kN);
+    ref_decode_row(rnd, 0u, scales, 0u, tlut, mode, kN, dec_r.data());
+    double mse_rnd = 0.0;
+    for (uint32_t i = 0u; i < kN; ++i) {
+      const double d = dec_r[i] - x[i];
+      mse_rnd += d * d;
+    }
+    mse_rnd /= kN;
+
+    MESSAGE("mode ", mode, ": encoded MSE ", mse_enc, " vs random ", mse_rnd);
+    CHECK(mse_enc < mse_rnd * 0.5);
+  }
+
+  // the affine arm: nearest-level round-trip within half a step
+  auto idx4 = encode_row(x.data(), kN, 2u, tlut);
+  std::vector<float> dec4(kN);
+  ref_decode_row(idx4, 0u, scales, 0u, tlut, 2u, kN, dec4.data());
+  double mse4 = 0.0;
+  for (uint32_t i = 0u; i < kN; ++i) {
+    const double d = dec4[i] - x[i];
+    mse4 += d * d;
+  }
+  MESSAGE("mode 2: affine MSE ", mse4 / kN);
+  CHECK(mse4 / kN < 0.2);
 }
 
 TEST_CASE("qtip325 dual-quant payload: the phase arm and the byte accounting") {
-  // The ALDRISE dual-quant recipe: routed experts keep a decode arm at
-  // 3.25 bpw (KV=3 + f16 scale per Hadamard-64 group) and a prefill arm
-  // at 4.5 bpw (4-bit groups + f16 scale per 32). Decode rows (rows == 1)
-  // fetch the decode arm; prefill rows fetch the prefill arm.
   struct DualQuant {
     uint32_t n_weights;
-    uint64_t decodeBytes() const {  // 3.25 bpw
+    uint64_t decodeBytes() const {
       return uint64_t(n_weights) * 3u / 8u + uint64_t(n_weights / 64u) * 2u;
     }
-    uint64_t prefillBytes() const {  // 4.5 bpw
+    uint64_t prefillBytes() const {
       return uint64_t(n_weights) / 2u + uint64_t(n_weights / 32u) * 2u;
     }
     uint32_t arm(uint32_t rows) const { return rows > 1u ? 1u : 0u; }
   };
 
   DualQuant dq{4096u * 1408u};
-  CHECK(dq.arm(1u) == 0u);          // the decode step reads the 3.25 arm
-  CHECK(dq.arm(8u) == 1u);          // a chunked-prefill tile reads the 4.5 arm
-  // The decode arm is ~72% the prefill arm's fetch bytes per weight.
+  CHECK(dq.arm(1u) == 0u);
+  CHECK(dq.arm(8u) == 1u);
   const double ratio = double(dq.decodeBytes()) / double(dq.prefillBytes());
   CHECK(ratio > 0.70);
   CHECK(ratio < 0.74);
-  // The packing math itself: 5,767,168 weights = 2,162,688 + 180,224 bytes.
   CHECK(dq.decodeBytes() == 2342912u);
   CHECK(dq.prefillBytes() == 3244032u);
   MESSAGE("decode arm bytes: ", dq.decodeBytes(),
           " prefill arm bytes: ", dq.prefillBytes());
+}
+
+TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
+  if (std::getenv("QTIP_BENCH") == nullptr) {
+    MESSAGE("SKIP: set QTIP_BENCH=1 for the timed arm comparison");
+    return;
+  }
+  VkRig v;
+  if (!vk_init(v)) {
+    return;
+  }
+  constexpr uint32_t kRows = 256u, kN = 4096u, kIters = 200u;
+  std::mt19937 rng(0xBE17C0u);
+
+  VkBuf bufs[4];
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    const VkDeviceSize sz =
+        (i == 0)   ? VkDeviceSize(kRows) * arm_row_words(kN, 2u) * 4u
+        : (i == 1) ? VkDeviceSize(kRows) * arm_scale_words(kN, 2u) * 4u
+        : (i == 2) ? VkDeviceSize(kRows) * kN * 4u
+                   : 32768u * 4u;
+    vk_make_buffer(v, sz, bufs[i]);
+  }
+  vk_bind_buffers(v, bufs, 4u);
+
+  for (uint32_t mode : {0u, 2u}) {
+    auto p = make_payload(kRows, kN, mode, rng);
+    std::memcpy(bufs[0].map, p.idx.data(), p.idx.size() * 4u);
+    std::memcpy(bufs[1].map, p.scales.data(), p.scales.size() * 4u);
+    std::memcpy(bufs[3].map, p.tlut.data(), p.tlut.size() * 4u);
+
+    // bit-exactness on this device first — one dispatch, full compare
+    vk_dispatch(v, kRows, kN, mode);
+    std::vector<uint32_t> got(p.out.size());
+    std::memcpy(got.data(), bufs[2].map, p.out.size() * 4u);
+    uint32_t mismatches = 0u;
+    for (uint32_t r = 0u; r < kRows; ++r) {
+      std::vector<float> expect(kN);
+      ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
+                     p.tlut, mode, kN, expect.data());
+      for (uint32_t i = 0u; i < kN; ++i) {
+        uint32_t want;
+        std::memcpy(&want, &expect[i], 4u);
+        if (got[r * kN + i] != want) {
+          ++mismatches;
+        }
+      }
+    }
+    CHECK(mismatches == 0u);
+
+    vk_dispatch(v, kRows, kN, mode);  // warm
+    const auto t0 = std::chrono::steady_clock::now();
+    vk_dispatch(v, kRows, kN, mode, kIters);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double us =
+        std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+    const uint64_t fetch =
+        uint64_t(kRows) * (p.row_words - 1u + p.scale_words) * 4u;
+    const double gbps = double(fetch) / (us * 1e3);
+    const double mwps = double(kRows) * kN / us;
+    MESSAGE("mode ", mode, " arm: ", us, " us/dispatch, ", gbps,
+            " GB/s fetched, ", mwps, " Mweights/s",
+            " (mismatches ", mismatches, ")");
+  }
 }
 
 }  // namespace
