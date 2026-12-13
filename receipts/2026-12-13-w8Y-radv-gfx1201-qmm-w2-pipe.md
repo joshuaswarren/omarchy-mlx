@@ -53,7 +53,9 @@ way (P2 12610 vs serial 12491, ~+1%). The gate+up double prefetch set
 (~24 regs/lane vs ~14 for ResNorm) likely costs register
 pressure/occupancy at 1024 lanes; latency-hiding doesn't pay for
 itself. Variant stays registered but env-gated off; the shader branch
-is compile-time only.
+is compile-time only. Scope note: the serial swiglu build lacks
+`QMM_W2_UPFRONT`, so this variant pipelines the strided k-walk only -
+the row-level `Q4_ROWS` loads are not double-buffered.
 
 ## Methodology notes
 

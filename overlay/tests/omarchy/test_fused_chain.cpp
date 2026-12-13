@@ -3375,6 +3375,9 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
 
   setenv("MLX_OMARCHY_RESNORM_D4096_P2", "1", 1);
   omarchy::env_note_eval();
+  // Drop the serial arm's cached fold plan: a cache hit re-instantiates
+  // the prior arm's plan instead of planning this arm's own dispatch.
+  omarchy::clear_fold_plan_cache();
   auto candidate = forward();
   before = counters().vk_compute_dispatches.load();
   eval({candidate[0], candidate[1]});
@@ -3390,17 +3393,14 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
     INFO("output ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
   }
-  // The dispatch layer's recorded selection is the admission probe:
-  // when the baseline arm dispatched the D4096 fast tile and the P2
-  // arm dispatched a resnorm-family kernel at all, it must be the
-  // pipelined variant. On parts where the P2 pick cannot run (CI
-  // lavapipe falls back to the unfused chain whose last dispatch is
-  // CastBF16F32) there is no identity to pin; bit-exactness above is
-  // unconditional either way.
+  // The baseline arm's own dispatch is the admission probe: when it
+  // dispatched the D4096 fast tile, this runner admits the geometry and
+  // the P2 pick must dispatch the pipelined variant. Where the baseline
+  // did not take the fast tile there is no identity to pin;
+  // bit-exactness above is unconditional either way.
   if (serial_kernel ==
-          static_cast<int64_t>(
-              omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096) &&
-      p2_kernel != static_cast<int64_t>(omarchy::ComputeKernel::CastBF16F32)) {
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096)) {
     CHECK_EQ(
         p2_kernel,
         static_cast<int64_t>(
@@ -3457,6 +3457,8 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue r2s32 pipelined p2 variant is bi
 
   setenv("MLX_OMARCHY_SWIGLU_P2", "1", 1);
   omarchy::env_note_eval();
+  // Same: the P2 arm must plan and dispatch its own pick.
+  omarchy::clear_fold_plan_cache();
   auto candidate = forward();
   before = counters().vk_compute_dispatches.load();
   eval({candidate[0]});
@@ -3469,12 +3471,12 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue r2s32 pipelined p2 variant is bi
   CHECK_EQ(serial_dispatches, 1);
   CHECK_EQ(p2_dispatches, 1);
   expect_bit_exact(baseline[0], candidate[0], stream);
-  // Same dispatch-layer probe as the resnorm sibling: pin identity
-  // only when the P2 arm actually dispatched a swiglu-family kernel.
+  // Same admission probe as the resnorm sibling: when the baseline
+  // dispatched the R2S32W2 fast tile the runner admits it and the P2
+  // pick must dispatch the pipelined variant.
   if (serial_kernel ==
-          static_cast<int64_t>(
-              omarchy::ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast) &&
-      p2_kernel != static_cast<int64_t>(omarchy::ComputeKernel::CastBF16F32)) {
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast)) {
     CHECK_EQ(
         p2_kernel,
         static_cast<int64_t>(

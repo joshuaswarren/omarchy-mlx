@@ -1470,12 +1470,6 @@ inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
   return device_name.find("G14C") != std::string::npos;
 }
 
-// w8y probe: pipelined-load ResNormVec4 D4096 variant
-// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2): identical 1024-lane/64-col
-// geometry and identical fma accumulation order (0-ULP by construction);
-// the K loop only moves next-iteration load issue earlier (double buffer)
-// to keep two iterations of DRAM requests in flight. Off by default;
-// MLX_OMARCHY_RESNORM_D4096_P2=1 opts in, =0 forces the plain build.
 // Pipelined-load SwiGLU R2S32W2Fast variant
 // (QmmVecQ4SwigluBF16R2S32W2FastP2): identical geometry and fma order
 // (0-ULP by construction); next-iteration loads issue past the current fma

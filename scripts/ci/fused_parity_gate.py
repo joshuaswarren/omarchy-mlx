@@ -19,7 +19,10 @@ section 8 has the rules.
          gl_NumSubgroups partials, not a fixed four. FP32 cooperative matrix
          cases run separately on physical G14C and require a pinned receipt.
          Every case must pass assertions without skipping, and its timeline
-         must show every kernel named by the gate.
+         must show every kernel named by the gate. A gate may also
+         name kernels_admission entries: {kernel: base} pairs where
+         kernel is required in the step timeline iff the run dispatched
+         base - i.e. the runner provably admitted that tile class.
 
 Usage:
   fused_parity_gate.py check
@@ -119,6 +122,15 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
                 errors.append("gate %s: missing %s" % (gid, key))
         if not gate.get("kernels") and not gate.get("kernels_admission"):
             errors.append("gate %s: missing kernels" % gid)
+        adm = gate.get("kernels_admission", {})
+        if not isinstance(adm, dict):
+            errors.append("gate %s: kernels_admission must be a {kernel: base} map" % gid)
+        else:
+            for k, base in adm.items():
+                if base not in gate.get("kernels", []):
+                    errors.append(
+                        "gate %s: kernels_admission %s conditions on %s, which the gate must also require in kernels"
+                        % (gid, k, base))
         if gate.get("case") and gate["case"] not in cases:
             errors.append("gate %s: no TEST_CASE named %r in overlay/tests/omarchy" % (gid, gate["case"]))
         runner = gate.get("runner", LAVAPIPE_RUNNER)
@@ -126,7 +138,7 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
             errors.append(f"gate {gid}: unknown runner {runner!r}")
         elif runner == G14C_RUNNER and verify_g14c and (error := g14c_receipt_error(gate, root)):
             errors.append(f"gate {gid}: {error}")
-        for k in gate.get("kernels", []) + gate.get("kernels_admission", []):
+        for k in gate.get("kernels", []) + list(gate.get("kernels_admission", {})):
             covered.setdefault(k, []).append(gid)
     for k in sorted(set(covered) - set(kernels)):
         errors.append("%s: gated but not a ComputeKernel (renamed or removed)" % k)
@@ -219,6 +231,13 @@ def judge(gid, gate, output, returncode, seen):
         missing = sorted(set(gate.get("kernels", [])) - seen)
         if missing:
             errors.append("%s: the case never dispatched %s" % (gid, ", ".join(missing)))
+        adm = gate.get("kernels_admission", {})
+        if isinstance(adm, dict):
+            for k, base in sorted(adm.items()):
+                if base in seen and k not in seen:
+                    errors.append(
+                        "%s: the case dispatched %s, so the runner admits the tile and %s was required but never dispatched"
+                        % (gid, base, k))
     return errors
 
 
@@ -289,7 +308,7 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
             print(output[-3000:], file=sys.stderr)
         elif runner == G14C_RUNNER:
             print(output, end="")
-            print(f"{gid}: dispatched {', '.join(sorted(seen & set(gate['kernels'])))}")
+            print(f"{gid}: dispatched {', '.join(sorted(seen & set(gate.get('kernels', []))))}")
         errors += found
     wall = time.monotonic() - start
     print(f"fused-parity: {len(gates)} {runner} cases, {wall:.1f} s wall")
@@ -317,7 +336,7 @@ def main(argv=None):
     for e in errors:
         print("fused-parity: " + e, file=sys.stderr)
     if args.cmd == "check" and not errors:
-        gated = {k for g in table["gates"].values() for k in g["kernels"]}
+        gated = {k for g in table["gates"].values() for k in g.get("kernels", [])}
         print("fused-parity: %d gated kernels, %d tolerances, %d unverified" % (
             len(gated), len(table["tolerances"]), len(table["unverified"])))
     return 1 if errors else 0
