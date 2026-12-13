@@ -3005,6 +3005,11 @@ enum class ComputeKernel : uint16_t {
   // Dedicated 8-binding float16 Q4 g64 SwiGLU/GeGLU decode GEMV (0-ULP
   // twin of QmmVecQ4SwigluBF16R2S16W2Fast). Appended before Count.
   QmmVecQ4SwigluF16R2S16W2Fast,
+  // Single-dispatch Inkling-2 MessageGate pre_down + post (N == 1, R == 64):
+  // the 32 workgroups run the exact R2Vec4Sg32 pre body, publish bf16 states
+  // through a device-scope ticket spin, then run the exact R64Vec2Sg32 post
+  // rows (0-ULP bit-identical to the two-kernel chain). Appended before Count.
+  InklingMessageGateFusedSg32,
   Count,
 };
 

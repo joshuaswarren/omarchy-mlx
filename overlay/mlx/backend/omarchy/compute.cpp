@@ -1308,6 +1308,7 @@
 #include "inkling_message_gate_post_batch4_r64_vec2_sg32_f32.h"
 #include "inkling_message_gate_post_norm_r64_vec2_sg32_bf16.h"
 #include "inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16.h"
+#include "inkling_message_gate_fused_sg32.h"
 #include "depth_attention_scores_sg32_f32.h"
 #include "depth_attention_mix_f32.h"
 #include "depth_attention_norm_mix_f32.h"
@@ -5556,6 +5557,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16,
           inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16_size};
+    case ComputeKernel::InklingMessageGateFusedSg32:
+      return {
+          inkling_message_gate_fused_sg32,
+          inkling_message_gate_fused_sg32_size};
     case ComputeKernel::DepthAttentionScoresSg32F32:
       return {depth_attention_scores_sg32_f32, depth_attention_scores_sg32_f32_size};
     case ComputeKernel::DepthAttentionMixF32:

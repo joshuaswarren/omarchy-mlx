@@ -552,9 +552,24 @@ struct InklingMgBatchPlan {
   std::array<std::shared_ptr<Primitive>, 3> post_prim;
   float eps{0.f};
 };
+// Single-pair MessageGate fold (N == 1, R == 64): one
+// InklingMessageGatePreDown -> InklingMessageGatePost pair collapses into
+// the single-dispatch InklingMessageGateFusedSg32 kernel fired at the pre
+// node's eval; the post node skips. Saves one dispatch plus the serial
+// wave boundary per gate, bit-identical to the two-kernel chain.
+struct InklingMgFusedPlan {
+  array pre;
+  array post;
+  std::vector<array> pre_in;
+  std::vector<array> post_in;
+  std::shared_ptr<Primitive> pre_prim;
+  std::shared_ptr<Primitive> post_prim;
+  float eps{0.f};
+};
 bool sdpa_outgate_enabled(const CapabilityReport& caps);
 bool sdpa_outgate_route_enabled(const CapabilityReport& caps, int head_dim);
 bool inkling_mg_batch_enabled(const CapabilityReport& caps);
+bool inkling_mg_fused_enabled(const CapabilityReport& caps);
 const SdpaOutgatePlan* find_sdpa_outgate(const array& out);
 void commit_sdpa_outgate(const array& out);
 bool sdpa_transpose_enabled(const CapabilityReport& caps);

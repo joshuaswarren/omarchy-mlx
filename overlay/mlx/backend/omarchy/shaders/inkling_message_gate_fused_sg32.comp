@@ -1,0 +1,366 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Single-dispatch Inkling-2 MessageGate pre_down + post for N == 1, R == 64:
+//   out[d] = (1 - tanh(states . wf[d])) * h[d] + tanh(states . wm[d]) * msg[d]
+//   states = bf16(down_w . concat(rms(h), rms(msg)))
+//
+// Collapses the two serially-dependent dispatches
+// (InklingMessageGatePreDownR2Vec4Sg32BF16 -> InklingMessageGatePostR64Vec2Sg32F32)
+// and their intervening pipeline barrier into one launch:
+//   - Phase A: the 32 workgroups each run the exact ROWS_PER_WG=2
+//     InklingMessageGatePreDown body (2 states rows per WG) and write the two
+//     bf16 states packed into one uint32 of the states buffer.
+//   - memoryBarrierBuffer() + one atomicAdd per WG publishes the slice; every
+//     workgroup then spins on the device-scope ticket until all 32 slices are
+//     visible (Acquire), so the post phase reads complete states with no
+//     pipeline barrier.
+//   - The spin is BOUNDED: if some workgroups are not co-resident (no
+//     cross-workgroup forward-progress guarantee exists in Vulkan), a timed-out
+//     workgroup recomputes all 64 states locally into shared memory with the
+//     identical per-row math instead of hanging. Phase B then reads the local
+//     copy. Either path yields the same bits.
+//   - Phase B: each workgroup runs the exact per-row R64Vec2Sg32 MessageGate
+//     post body on its slice of the D output rows (subgroup per row), writing
+//     f32. Per-row math is bit-identical to the standalone kernels.
+//   - After phase B, one atomicAdd per WG elects the last-finishing WG to
+//     reset both ticket words for the next dispatch on the same slot.
+//
+// Preconditions (enforced by host dispatch):
+//   N == 1, R == 64, 4 <= D <= 3072, D % 4 == 0,
+//   (lhs_offset | rhs_offset | aux_offset) % 4 == 0,
+//   (shape[0] | shape[1] | shape[2]) % 2 == 0,
+//   subgroup_size == 32 (or pinned 32 at wg >= 256) with
+//   VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, workgroup >= 256, smem >= 256 B,
+//   binding_limit >= 10.
+//
+// Grid = (R / 2, 1, 1) = (32, 1, 1), local_size_x = 256 (8 subgroups x 32 lanes).
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf {
+  vec4 values[];
+} h_data;
+
+layout(set = 0, binding = 1, std430) readonly buffer MsgBuf {
+  vec4 values[];
+} msg_data;
+
+layout(set = 0, binding = 2, std430) readonly buffer DownWBuf {
+  uvec2 values[];
+} w_data;
+
+layout(set = 0, binding = 3, std430) coherent buffer StatesBuf {
+  uint values[];
+} states_data;
+
+layout(set = 0, binding = 4, std430) readonly buffer WForgetBuf {
+  vec2 values[];
+} wf_data;
+
+layout(set = 0, binding = 5, std430) readonly buffer WMsgBuf {
+  vec2 values[];
+} wm_data;
+
+layout(set = 0, binding = 6, std430) readonly buffer HScalarBuf {
+  float values[];
+} h_scalar;
+
+layout(set = 0, binding = 7, std430) readonly buffer MsgScalarBuf {
+  float values[];
+} msg_scalar;
+
+layout(set = 0, binding = 8, std430) writeonly buffer OutBuf {
+  float values[];
+} out_data;
+
+layout(set = 0, binding = 9, std430) coherent buffer Ticket {
+  uint values[];
+} ticket;
+
+layout(push_constant) uniform Params {
+  uint count;        // N == 1
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;   // h element offset (divisible by 4)
+  uint rhs_offset;   // msg element offset (divisible by 4)
+  uint output_offset;// out f32 element offset
+  uint aux_size;
+  uint aux_offset;   // down_w element offset (divisible by 4)
+  uint matrix_m;     // D (divisible by 4)
+  uint matrix_n;     // R == 64
+  uint matrix_k;
+  uint flags;
+  float alpha;       // eps (1e-6)
+  float beta;
+  uint dims;
+  uint shape[4];     // [states elem offset, wf offset, wm offset, 0] (% 2 == 0)
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+vec4 unpack_bf16_vec4(uvec2 p) {
+  return vec4(
+      uintBitsToFloat((p.x & 0xffffu) << 16u),
+      uintBitsToFloat(p.x & 0xffff0000u),
+      uintBitsToFloat((p.y & 0xffffu) << 16u),
+      uintBitsToFloat(p.y & 0xffff0000u));
+}
+
+vec2 unpack_bf16_vec2(uint p) {
+  return vec2(
+      uintBitsToFloat((p & 0xffffu) << 16u),
+      uintBitsToFloat(p & 0xffff0000u));
+}
+
+float bf16_round_f32(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return uintBitsToFloat((bits & 0xffff0000u) | 0x00400000u);
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return uintBitsToFloat((bits + rb) & 0xffff0000u);
+}
+
+vec4 bf16_round_vec4(vec4 v) {
+  return vec4(
+      bf16_round_f32(v.x),
+      bf16_round_f32(v.y),
+      bf16_round_f32(v.z),
+      bf16_round_f32(v.w));
+}
+
+// Half-open bf16 encoding (low 16 bits of the packed uint32); identical to the
+// standalone kernels' bf16_store payload.
+uint bf16_bits(float v) {
+  uint bits = floatBitsToUint(v);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return (bits >> 16u) | 0x0040u;
+  }
+  uint rb = 0x00007fffu + ((bits >> 16u) & 1u);
+  return (bits + rb) >> 16u;
+}
+
+float sum8_row(float a0, float a1, float a2, float a3,
+               float a4, float a5, float a6, float a7) {
+  return ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+shared float s_red[2][8];
+shared float s_out[2][8];
+shared uint s_states_sh[32];
+shared uint s_arrived;
+
+// Exact InklingMessageGatePreDownR2Vec4Sg32BF16 (BATCH_MODE=0, N == 1) body for
+// the two states rows 2*pair and 2*pair+1. Writes the packed bf16x2 to the
+// global states slot when to_global, else to s_states_sh[pair].
+void phase_a_pair(uint pair, bool to_global) {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint R = params.matrix_n;
+  uint D = params.matrix_m;
+
+  uint r = pair * 2u;
+  uint D4 = D >> 2u;
+  uint wh4_base = (params.aux_offset >> 2u) + r * (2u * D4);
+  uint wm4_base = wh4_base + D4;
+  bool has_r1 = (r + 1u) < R;
+  uint wh4_base1 = wh4_base + 2u * D4;
+  uint wm4_base1 = wh4_base1 + D4;
+  float fD = float(D);
+
+  uint h4_base = params.lhs_offset >> 2u;
+  uint m4_base = params.rhs_offset >> 2u;
+
+  uint i0 = tid;
+  uint i1 = tid + 256u;
+  uint i2 = tid + 512u;
+  bool a0 = i0 < D4;
+  bool a1 = i1 < D4;
+  bool a2 = i2 < D4;
+
+  vec4 hv0 = a0 ? h_data.values[h4_base + i0] : vec4(0.0);
+  vec4 mv0 = a0 ? msg_data.values[m4_base + i0] : vec4(0.0);
+  vec4 hv1 = a1 ? h_data.values[h4_base + i1] : vec4(0.0);
+  vec4 mv1 = a1 ? msg_data.values[m4_base + i1] : vec4(0.0);
+  vec4 hv2 = a2 ? h_data.values[h4_base + i2] : vec4(0.0);
+  vec4 mv2 = a2 ? msg_data.values[m4_base + i2] : vec4(0.0);
+
+  float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
+  float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
+  float sg_h = subgroupAdd(sq_h);
+  float sg_m = subgroupAdd(sq_m);
+  if (lane == 0u) {
+    s_red[0][sg] = sg_h;
+    s_red[1][sg] = sg_m;
+  }
+  barrier();
+
+  float tot_h = sum8_row(
+      s_red[0][0], s_red[0][1], s_red[0][2], s_red[0][3],
+      s_red[0][4], s_red[0][5], s_red[0][6], s_red[0][7]);
+  float tot_m = sum8_row(
+      s_red[1][0], s_red[1][1], s_red[1][2], s_red[1][3],
+      s_red[1][4], s_red[1][5], s_red[1][6], s_red[1][7]);
+  float inv_h = inversesqrt(tot_h / fD + params.alpha);
+  float inv_m = inversesqrt(tot_m / fD + params.alpha);
+
+  float acc = 0.0;
+  float acc1_r = 0.0;
+  if (a0) {
+    vec4 rh = bf16_round_vec4(hv0 * inv_h);
+    vec4 rm = bf16_round_vec4(mv0 * inv_m);
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i0]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i0]);
+    acc += dot(rh, wh) + dot(rm, wm);
+    if (has_r1) {
+      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i0]);
+      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i0]);
+      acc1_r += dot(rh, wh1) + dot(rm, wm1);
+    }
+  }
+  if (a1) {
+    vec4 rh = bf16_round_vec4(hv1 * inv_h);
+    vec4 rm = bf16_round_vec4(mv1 * inv_m);
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i1]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i1]);
+    acc += dot(rh, wh) + dot(rm, wm);
+    if (has_r1) {
+      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i1]);
+      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i1]);
+      acc1_r += dot(rh, wh1) + dot(rm, wm1);
+    }
+  }
+  if (a2) {
+    vec4 rh = bf16_round_vec4(hv2 * inv_h);
+    vec4 rm = bf16_round_vec4(mv2 * inv_m);
+    vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i2]);
+    vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i2]);
+    acc += dot(rh, wh) + dot(rm, wm);
+    if (has_r1) {
+      vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i2]);
+      vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i2]);
+      acc1_r += dot(rh, wh1) + dot(rm, wm1);
+    }
+  }
+
+  float sg_a = subgroupAdd(acc);
+  float sg_a1 = subgroupAdd(acc1_r);
+  if (lane == 0u) {
+    s_out[0][sg] = sg_a;
+    if (has_r1) {
+      s_out[1][sg] = sg_a1;
+    }
+  }
+  barrier();
+
+  if (tid == 0u) {
+    float tot = sum8_row(
+        s_out[0][0], s_out[0][1], s_out[0][2], s_out[0][3],
+        s_out[0][4], s_out[0][5], s_out[0][6], s_out[0][7]);
+    float tot1 = has_r1
+        ? sum8_row(
+            s_out[1][0], s_out[1][1], s_out[1][2], s_out[1][3],
+            s_out[1][4], s_out[1][5], s_out[1][6], s_out[1][7])
+        : 0.0;
+    uint packed = bf16_bits(tot) | (bf16_bits(tot1) << 16u);
+    if (to_global) {
+      states_data.values[(params.shape[0] >> 1u) + pair] = packed;
+    } else {
+      s_states_sh[pair] = packed;
+    }
+  }
+  barrier();
+}
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint R = params.matrix_n;
+  uint D = params.matrix_m;
+  if (R != 64u || D == 0u || D > 3072u || params.count != 1u) {
+    return;
+  }
+  uint nw = R >> 1u;  // 32 phase-A workgroups, 2 states rows each
+
+  // ---- Phase A: exact InklingMessageGatePreDownR2Vec4Sg32BF16 (N == 1) ----
+  phase_a_pair(wg, true);
+
+  // Publish this workgroup's states slice, then wait for all 32.
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    atomicAdd(ticket.values[0], 1u, gl_ScopeDevice,
+              gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    uint spins = 0u;
+    while (atomicAdd(ticket.values[0], 0u, gl_ScopeDevice,
+                     gl_StorageSemanticsBuffer, gl_SemanticsAcquire) < nw &&
+           spins < 0x400000u) {
+      ++spins;
+    }
+    s_arrived =
+        (atomicAdd(ticket.values[0], 0u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquire) >= nw)
+        ? 1u
+        : 0u;
+  }
+  barrier();
+  const bool all_arrived = s_arrived == 1u;
+
+  // A workgroup that could not see all slices (co-residency miss)
+  // recomputes them with the identical math into shared memory.
+  if (!all_arrived) {
+    for (uint pair = 0u; pair < nw; ++pair) {
+      phase_a_pair(pair, false);
+    }
+  }
+
+  // ---- Phase B: exact per-row InklingMessageGatePostR64Vec2Sg32F32 ----
+  uint st2_base = (params.shape[0] >> 1u) + lane;
+  uint wf2_base = params.shape[1] >> 1u;
+  uint wm2_base = params.shape[2] >> 1u;
+  uint rows_per_wg = (D + nw - 1u) / nw;
+  uint d_base = wg * rows_per_wg;
+  uint row_iters = (rows_per_wg + 7u) >> 3u;
+  for (uint it = 0u; it < row_iters; ++it) {
+    uint d = d_base + sg + it * 8u;
+    if (d >= D) {
+      break;
+    }
+    vec2 wf_v = wf_data.values[wf2_base + d * 32u + lane];
+    vec2 wm_v = wm_data.values[wm2_base + d * 32u + lane];
+    vec2 sv = unpack_bf16_vec2(
+        all_arrived ? states_data.values[st2_base] : s_states_sh[lane]);
+    float df = subgroupAdd(fma(sv.x, wf_v.x, sv.y * wf_v.y));
+    float dm = subgroupAdd(fma(sv.x, wm_v.x, sv.y * wm_v.y));
+    if (lane == 0u) {
+      out_data.values[params.output_offset + d] =
+          (1.0 - tanh(df)) * h_scalar.values[params.lhs_offset + d] +
+          tanh(dm) * msg_scalar.values[params.rhs_offset + d];
+    }
+  }
+
+  // Last-finishing workgroup resets both ticket words for the next dispatch.
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u &&
+      atomicAdd(ticket.values[1], 1u, gl_ScopeDevice,
+                gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+          nw - 1u) {
+    ticket.values[0] = 0u;
+    ticket.values[1] = 0u;
+  }
+}
