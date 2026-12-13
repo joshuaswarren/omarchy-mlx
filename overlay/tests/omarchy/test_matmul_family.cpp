@@ -9381,23 +9381,29 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
       CHECK_LE(worst_w2, tolerance);
       // Default-resolution guard: with the env unset the site must pick
       // the measured part default — mxfp4 lanes-8 on G13G (R1) and G13C (R2),
-      // nvfp4 lanes-8 on G13G/G13C/G13D, W2 everywhere else. A revert of the
-      // default would fail this arm.
+      // nvfp4 lanes-8 on G13G/G13C/G13D, nvfp4 lanes-16 on G17C (measured
+      // A/B pin, receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16),
+      // W2 everywhere else. A revert of any default would fail this arm.
       const bool is_g13g =
           caps.device_name.find("G13G") != std::string::npos;
       const bool nv_default_lanes =
           is_g13g ||
           caps.device_name.find("G13C") != std::string::npos ||
           caps.device_name.find("G13D") != std::string::npos;
+      const bool nv_default_lanes16 =
+          caps.device_name.find("G17C") != std::string::npos;
       int64_t expected_default;
       if (layout.group == 32) {
         expected_default = ((is_g13g || is_g13c_r2) && has_lanes)
             ? static_cast<int64_t>(layout.l8_kernel)
             : static_cast<int64_t>(layout.w2_kernel);
       } else {
-        expected_default = (nv_default_lanes && has_lanes)
-            ? static_cast<int64_t>(layout.l8_kernel)
-            : static_cast<int64_t>(layout.w2_kernel);
+        expected_default =
+            (nv_default_lanes16 && has_lanes)
+                ? static_cast<int64_t>(layout.l16_kernel)
+            : (nv_default_lanes && has_lanes)
+                ? static_cast<int64_t>(layout.l8_kernel)
+                : static_cast<int64_t>(layout.w2_kernel);
       }
       const std::vector<float> deflt = run(nullptr, expected_default);
       REQUIRE_EQ(deflt.size(), reference.size());
