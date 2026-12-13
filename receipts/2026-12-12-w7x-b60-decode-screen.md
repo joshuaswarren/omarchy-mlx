@@ -22,12 +22,11 @@ B60 gather work, 96 steps, 27 076 dispatches, ~282 dispatches/token):
 | GreedyQuantizedArgmax      | ~1              | 9.8             | 2%    |
 
 Decode wall is ~17.5-18.3 ms/token (~55 t/s). QMM GEMV dominates the enqueue
-profile — consistent with a bandwidth-bound decode floor (2.2 GB weights ≈
-121 GB/s effective at 55 t/s vs ~456 GB/s spec). Every kernel-variant arm
-below lands inside the same noise band — observed single-pass range
-53.7-56.2 t/s across all arms, pass-to-pass spread on the baseline alone is
-53.8-55.5 t/s — i.e. no arm separates from baseline noise and the bottleneck
-is invariant to per-kernel selection on this part.
+profile (2.2 GB weights ≈ 121 GB/s effective at 55 t/s vs ~456 GB/s spec).
+Every kernel-variant arm below lands inside the same noise band — observed
+single-pass range 53.7-56.2 t/s across all arms, pass-to-pass spread on the
+baseline alone is 53.8-55.5 t/s — i.e. no arm separates from baseline noise
+and the bottleneck is invariant to per-kernel selection on this part.
 
 ## Screen results (3 passes each, warm)
 
@@ -71,10 +70,12 @@ ruling out host-bound encode overhead as the limiter.
 
 ## Verdict
 
-Falsified screen. The B60 decode floor on Qwen3-4B-4bit sits at ~55 t/s and
-is invariant to every shipped kernel-variant flag — a bandwidth-floor
-signature, not a dispatch/kernel-choice problem. Next lever is a new
-BMG-shaped kernel (Xe flash prefill or a wider GEMV tile), not gate tuning.
+Falsified screen. On Qwen3-4B-4bit, B60 decode sits at ~55 t/s invariant to
+all 14 shipped kernel-variant flags measured here. That falsifies these flag
+choices; it does not by itself establish a hardware bandwidth floor or rule
+out a new QMM shape, occupancy, or latency fix. Next hypothesis: a new
+BMG-shaped kernel (Xe flash prefill, a wider GEMV tile, or a revised QMM
+dispatch), not gate tuning.
 
 ## Long-context KV-bandwidth sweep (bf16 KV, same session)
 
