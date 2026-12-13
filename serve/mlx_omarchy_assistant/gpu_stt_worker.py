@@ -89,16 +89,24 @@ def voiced_seconds(xp, audio) -> float:
     return float((rms > threshold).sum()) * _FRAME / SAMPLE_RATE
 
 
-def _fast_tdt_enabled() -> bool:
-    """Opt-in switch for the batched TDT decoder (default off).
+def _fast_tdt_mode() -> str:
+    """Opt-in alternate TDT decoder select (default off -> reference loop).
 
-    The matched 350-clip FLEURS ABBA on a 14-inch M2 Max measured the batched
-    walk at -17 percent decode across all five blocks versus the reference
-    loop, with per-file transcript divergence at bf16 (52 of 350 files) and
-    unchanged corpus WER, so the fast path ships opt-in per deployment until
-    a variant without the tail recompute cost lands.
+    ``on`` picks the batched walk: the matched 350-clip FLEURS ABBA on a
+    14-inch M2 Max measured it at -17 percent decode across all five blocks
+    versus the reference loop (window=32; -9 percent at window=8, same boot),
+    with per-file transcript divergence at bf16 (52 of 350 files) and
+    unchanged corpus WER — the tail recompute cost does not pay back at any
+    tried window.
+
+    ``sparse`` picks the cached-state walk: per-frame joint kept, embed+RNN
+    skipped on non-emitting frames, pred/duration argmaxes stacked into one
+    host read. Exact-equivalent to the reference loop by construction; the
+    stage table names decoder at 38 percent of request_total, nearly all
+    sync-bound.
     """
-    return os.environ.get("MLX_OMARCHY_GPU_STT_FAST_TDT", "").strip().lower() == "on"
+    mode = os.environ.get("MLX_OMARCHY_GPU_STT_FAST_TDT", "").strip().lower()
+    return mode if mode in ("on", "sparse") else "off"
 
 
 def _stages_enabled() -> bool:
@@ -260,7 +268,7 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
 
     t0 = time.perf_counter()
     try:
-        if _fast_tdt_enabled() and gpu_stt_tdt.supports(model):
+        if _fast_tdt_mode() != "off" and gpu_stt_tdt.supports(model):
             try:
                 from mlx_audio.stt.models.parakeet.audio import log_mel_spectrogram
 
@@ -269,11 +277,16 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
                 _sync_eval(mel)
                 if stages is not None:
                     stages.mel_ms += (time.perf_counter() - t_mel) * 1000
-                window = int(os.environ.get(
-                    "MLX_OMARCHY_GPU_STT_FAST_TDT_WINDOW", "32") or 32)
                 t_dec = time.perf_counter()
-                text = str(
-                    gpu_stt_tdt.fast_tdt_decode(model, mel, window).text or "")
+                if _fast_tdt_mode() == "sparse":
+                    text = str(
+                        gpu_stt_tdt.sparse_tdt_decode(model, mel).text or "")
+                else:
+                    window = int(os.environ.get(
+                        "MLX_OMARCHY_GPU_STT_FAST_TDT_WINDOW", "32") or 32)
+                    text = str(
+                        gpu_stt_tdt.fast_tdt_decode(model, mel, window).text
+                        or "")
                 if stages is not None:
                     stages.decode_ms += (time.perf_counter() - t_dec) * 1000
                 return text

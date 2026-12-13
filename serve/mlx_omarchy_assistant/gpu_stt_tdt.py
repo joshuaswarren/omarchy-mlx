@@ -149,3 +149,107 @@ def fast_tdt_decode(model, mel, window: int = 32) -> object:
                     break
 
     return sentences_to_result(tokens_to_sentences(hypothesis))
+
+
+def sparse_tdt_decode(model, mel) -> object:
+    """Greedy TDT decode of one mel, exact-equivalent to ParakeetTDT.decode.
+
+    ``mel`` is ``[T, mel_dim]`` or ``[1, T, mel_dim]``; the result is the
+    single ``AlignedResult`` for batch entry 0. Where ``fast_tdt_decode``
+    cuts syncs by re-evaluating the joint over tail frames the duration
+    walk skips (a recompute tax that measured net-negative on G14C), this
+    variant keeps the reference's per-frame walk but stops paying the two
+    costs it needlessly repeats:
+
+    1. The embed + LSTM decoder step depends only on (last_token, state),
+       which change only on emission. For non-emitting frames the next
+       step's decoder output is identical to the cached one, so embed +
+       RNN run once per emitted token instead of once per visited frame.
+    2. pred/duration argmaxes are stacked into one array, so each frame
+       costs one ``mx.eval`` and one host read instead of one eval plus
+       two ``int()`` reads.
+
+    Visited positions, emitted tokens, the ``max_symbols`` cap and the
+    AlignedToken fields all match the reference bit for bit.
+    """
+    import mlx.core as mx
+
+    from mlx_audio.stt.models.nemo.alignment import (
+        AlignedToken,
+        sentences_to_result,
+        tokens_to_sentences,
+    )
+    from mlx_audio.stt.models.parakeet import tokenizer
+
+    if len(mel.shape) == 2:
+        mel = mx.expand_dims(mel, 0)
+
+    batch_features, lengths = model.encoder(mel)
+    mx.eval(batch_features, lengths)
+    features = batch_features[0:1]
+    max_length = int(lengths[0])
+
+    vocabulary = model.vocabulary
+    blank_id = model.blank_id
+    durations = model.durations
+    max_symbols = model.max_symbols
+    subsampling = model.encoder_config.subsampling_factor
+    sample_rate = model.preprocessor_config.sample_rate
+    hop_length = model.preprocessor_config.hop_length
+
+    def _joint_step(feature, decoder_output):
+        logits = model.joint(feature, decoder_output)
+        pred = mx.argmax(logits[0, 0, :, : blank_id + 1]).astype(mx.int32)
+        decision = mx.argmax(logits[0, 0, :, blank_id + 1 :]).astype(mx.int32)
+        return mx.stack([pred, decision])
+
+    joint_step = mx.compile(_joint_step)
+
+    hypothesis: list[AlignedToken] = []
+    last_token = blank_id
+    dec_state = model._make_initial_decoder_state(1, features.dtype)
+    decoder_output = None
+    pending_state = dec_state
+    time = 0
+    new_symbols = 0
+
+    while time < max_length:
+        if decoder_output is None:
+            current_token = mx.array([[last_token]], dtype=mx.int32)
+            embedded = model.decoder.prediction["embed"](current_token)
+            blank_mask = mx.expand_dims(current_token == blank_id, axis=-1)
+            embedded = mx.where(blank_mask, mx.zeros_like(embedded), embedded)
+            decoder_output, (hidden_out, cell_out) = model.decoder.prediction[
+                "dec_rnn"](embedded, dec_state)
+            decoder_output = decoder_output.astype(features.dtype)
+            hidden_out = hidden_out.astype(features.dtype)
+            cell_out = cell_out.astype(features.dtype)
+            mx.eval(decoder_output, hidden_out, cell_out)
+            pending_state = (hidden_out, cell_out)
+
+        both = joint_step(features[:, time : time + 1], decoder_output)
+        mx.eval(both)
+        pred_token_i, decision_i = np.asarray(both).tolist()
+        duration_i = durations[decision_i]
+
+        if pred_token_i != blank_id:
+            last_token = pred_token_i
+            dec_state = pending_state
+            decoder_output = None
+            if not tokenizer.is_special_token(last_token, vocabulary):
+                hypothesis.append(AlignedToken(
+                    last_token,
+                    start=time * subsampling / sample_rate * hop_length,
+                    duration=duration_i * subsampling / sample_rate
+                    * hop_length,
+                    text=tokenizer.decode([last_token], vocabulary),
+                ))
+        time += duration_i
+        new_symbols += 1
+        if duration_i != 0:
+            new_symbols = 0
+        elif max_symbols is not None and max_symbols <= new_symbols:
+            time += 1
+            new_symbols = 0
+
+    return sentences_to_result(tokens_to_sentences(hypothesis))
