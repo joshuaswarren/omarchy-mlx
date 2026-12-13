@@ -109,6 +109,13 @@ class KvarnPatchStaticTests(unittest.TestCase):
         ):
             self.assertIn(token, txt)
 
+    def test_cache_hunk_imports_os(self):
+        # to_quantized reads MLX_OMARCHY_KVARN via os.environ even when
+        # the env is unset, so the hunk must carry its own import.
+        txt = PATCH.read_text(encoding="utf-8")
+        self.assertIn("+import os", txt)
+        self.assertLess(txt.index("+import os"), txt.index("MLX_OMARCHY_KVARN"))
+
 
 @unittest.skipUnless(_has_mlx(), "mlx is not installed")
 class KvarnRuntimeTests(unittest.TestCase):
@@ -262,6 +269,64 @@ class KvarnRuntimeTests(unittest.TestCase):
             for a in r.values()
         ) + c.keys.nbytes + c.values.nbytes
         self.assertEqual(c.nbytes, tile_bytes + h_bytes)
+
+
+def _patched_cache_module():
+    """Apply the kvarn patch to a copy of the installed
+    ``mlx_lm.models`` package and return the patched cache module."""
+    # find_spec would import the mlx_lm package (and its transformers
+    # dependency); locate the directory by scanning sys.path instead.
+    src = None
+    for entry in sys.path:
+        cand = pathlib.Path(entry) / "mlx_lm" / "models" / "cache.py"
+        if cand.is_file():
+            src = cand.parent
+            break
+    if src is None:
+        return None
+    tmp = tempfile.mkdtemp(prefix="kvarn_it_")
+    dst = pathlib.Path(tmp) / "mlx_lm" / "models"
+    import shutil
+    import subprocess
+
+    shutil.copytree(src, dst)
+    subprocess.run(
+        ["patch", "-s", "-p1", "-d", tmp],
+        stdin=PATCH.open("rb"),
+        check=True,
+    )
+    import types
+
+    pkg = types.ModuleType("kvarn_it_models")
+    pkg.__path__ = [str(dst)]
+    sys.modules["kvarn_it_models"] = pkg
+    mod_spec = importlib.util.spec_from_file_location(
+        "kvarn_it_models.cache", dst / "cache.py"
+    )
+    mod = importlib.util.module_from_spec(mod_spec)
+    sys.modules["kvarn_it_models.cache"] = mod
+    mod_spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipUnless(_has_mlx(), "mlx is not installed")
+class KvarnIntegrationTests(unittest.TestCase):
+    def test_to_quantized_default_path_and_kvarn_route(self):
+        import os
+
+        mod = _patched_cache_module()
+        if mod is None:
+            self.skipTest("mlx_lm.models is not installed")
+        os.environ.pop("MLX_OMARCHY_KVARN", None)
+        c = mod.KVCache()
+        q = c.to_quantized(group_size=64, bits=8)
+        self.assertIsInstance(q, mod.QuantizedKVCache)
+        os.environ["MLX_OMARCHY_KVARN"] = "1"
+        try:
+            k = c.to_quantized()
+            self.assertIsInstance(k, mod.KVarNQuantizedKVCache)
+        finally:
+            os.environ.pop("MLX_OMARCHY_KVARN", None)
 
 
 if __name__ == "__main__":
