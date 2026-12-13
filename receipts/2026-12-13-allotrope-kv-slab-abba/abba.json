@@ -1,0 +1,92 @@
+{
+  "bench": "allotrope_kv_slab_abba",
+  "shape": {
+    "layers": 36,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "tokens": 16384,
+    "dtype": "bfloat16",
+    "block": 64
+  },
+  "order": [
+    "fp16",
+    "q8",
+    "q4",
+    "q4",
+    "q8",
+    "fp16"
+  ],
+  "arms": [
+    {
+      "arm": "fp16",
+      "kv_bytes": 2415919104,
+      "fill_s": 2.78,
+      "readout_s": 0.266,
+      "sdpa_s": 0.094,
+      "peak_mem_bytes": 6144262164,
+      "view_shas": {
+        "0": "f8891460457ac83614d4124af286ee160911fbe6c60c622f78c5d16a86059095/98bba6d08da0e966864b2fc87b34a7ab1450cf2c53f0391fb53a249cd0987cf2",
+        "1": "516c9f945cb216748ca100b4ebd54ce020f11c230fff1080b81dee82eb390759/a415170ad9a1ac0964736fc794588d5e3915da55df3619380ae0792f3435611a",
+        "2": "668a0206c6716dfca0fdc3c6e7b25ee41d8ec5c5bf4b87ad65be54fd535dfb6c/9b74dd972b3b809e77187fc452846eb04c0077611187bd07d54171ef97677ffd"
+      }
+    },
+    {
+      "arm": "q8",
+      "kv_bytes": 1413218304,
+      "fill_s": 2.256,
+      "readout_s": 0.362,
+      "sdpa_s": 0.017,
+      "peak_mem_bytes": 6144262164
+    },
+    {
+      "arm": "q4",
+      "kv_bytes": 878444544,
+      "fill_s": 1.896,
+      "readout_s": 0.369,
+      "sdpa_s": 0.016,
+      "peak_mem_bytes": 6144262164
+    },
+    {
+      "arm": "q4",
+      "kv_bytes": 878444544,
+      "fill_s": 1.665,
+      "readout_s": 0.358,
+      "sdpa_s": 0.019,
+      "peak_mem_bytes": 6144262164
+    },
+    {
+      "arm": "q8",
+      "kv_bytes": 1413218304,
+      "fill_s": 1.696,
+      "readout_s": 0.37,
+      "sdpa_s": 0.019,
+      "peak_mem_bytes": 6144262164
+    },
+    {
+      "arm": "fp16",
+      "kv_bytes": 2415919104,
+      "fill_s": 1.387,
+      "readout_s": 0.177,
+      "sdpa_s": 0.019,
+      "peak_mem_bytes": 6148456498,
+      "view_shas": {
+        "0": "f8891460457ac83614d4124af286ee160911fbe6c60c622f78c5d16a86059095/98bba6d08da0e966864b2fc87b34a7ab1450cf2c53f0391fb53a249cd0987cf2",
+        "1": "516c9f945cb216748ca100b4ebd54ce020f11c230fff1080b81dee82eb390759/a415170ad9a1ac0964736fc794588d5e3915da55df3619380ae0792f3435611a",
+        "2": "668a0206c6716dfca0fdc3c6e7b25ee41d8ec5c5bf4b87ad65be54fd535dfb6c/9b74dd972b3b809e77187fc452846eb04c0077611187bd07d54171ef97677ffd"
+      }
+    }
+  ],
+  "parity": {
+    "q8": {
+      "layers_checked": 36,
+      "mismatched": [],
+      "bit_exact": true
+    },
+    "q4": {
+      "layers_checked": 36,
+      "mismatched": [],
+      "bit_exact": true
+    }
+  },
+  "device": "Device(gpu, 0)"
+}
