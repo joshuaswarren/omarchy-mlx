@@ -24,7 +24,7 @@ index 9cc9ee4..111d3d7 100644
      parser.add_argument(
          "--quantized-kv-start",
          help="When --kv-bits is set, start quantizing the KV cache "
-@@ -426,11 +439,31 @@ class GenerationResponse:
+@@ -426,11 +439,34 @@ class GenerationResponse:
      finish_reason: Optional[str] = None
  
  
@@ -47,13 +47,16 @@ index 9cc9ee4..111d3d7 100644
          return
      for e, c in enumerate(prompt_cache):
 -        if hasattr(c, "to_quantized") and c.offset >= quantized_kv_start:
++        seal = _SEAL_KV and hasattr(c, "to_sealed")
++        if not seal and not hasattr(c, "to_quantized"):
++            continue
 +        if c.offset < quantized_kv_start:
 +            continue
-+        if _SEAL_KV and hasattr(c, "to_sealed"):
++        if seal:
 +            prompt_cache[e] = c.to_sealed(
 +                group_size=kv_group_size, bits=kv_bits, v_bits=_SEAL_KV_VBITS
 +            )
-+        elif hasattr(c, "to_quantized"):
++        else:
              prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
  
  
