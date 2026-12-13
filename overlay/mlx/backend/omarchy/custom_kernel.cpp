@@ -3403,6 +3403,26 @@ struct ConstExprEval {
   }
 };
 
+// `find` that does not match inside // or /* */ comments.
+size_t find_no_comment(
+    const std::string& s,
+    const char* needle,
+    size_t from) {
+  const size_t n = std::strlen(needle);
+  for (size_t i = from; i < s.size();) {
+    const size_t m = skip_msl_comment(s, i);
+    if (m != i) {
+      i = m;
+      continue;
+    }
+    if (s.compare(i, n, needle) == 0) {
+      return i;
+    }
+    ++i;
+  }
+  return std::string::npos;
+}
+
 // End offset of the statement starting at `pos`: a brace block, a full
 // if/else chain, or a plain `…;` statement (delimiters balanced inside).
 size_t constexpr_stmt_end(const std::string& body, size_t pos) {
@@ -3414,7 +3434,10 @@ size_t constexpr_stmt_end(const std::string& body, size_t pos) {
     return matching_delimiter(body, pos, '{', '}') + 1;
   }
   if (word_at(body, pos, "if")) {
-    const size_t p = skip_ws(body, pos + 2);
+    size_t p = skip_ws(body, pos + 2);
+    if (word_at(body, p, "constexpr")) {
+      p = skip_ws(body, p + 9);
+    }
     if (p < body.size() && body[p] == '(') {
       const size_t close = matching_delimiter(body, p, '(', ')');
       const size_t then_end = constexpr_stmt_end(body, close + 1);
@@ -3461,7 +3484,7 @@ size_t constexpr_stmt_end(const std::string& body, size_t pos) {
 void translate_if_constexpr(std::string& body) {
   size_t scan = 0;
   for (;;) {
-    const size_t pos = body.find("if constexpr", scan);
+    const size_t pos = find_no_comment(body, "if constexpr", scan);
     if (pos == std::string::npos) {
       return;
     }
@@ -3475,6 +3498,25 @@ void translate_if_constexpr(std::string& body) {
     if (open >= body.size() || body[open] != '(') {
       scan = pos + 12;
       continue;
+    }
+    // A preceding `else` binds this if into an outer else-if chain — the
+    // else is part of the folded construct, not left behind to rebind the
+    // next statement.
+    size_t else_head = pos;
+    bool has_outer_else = false;
+    {
+      size_t b = pos;
+      while (b > 0 &&
+             std::isspace(static_cast<unsigned char>(body[b - 1]))) {
+        --b;
+      }
+      if (b >= 4 && word_at(body, b - 4, "else") &&
+          (b < 5 ||
+           !(std::isalnum(static_cast<unsigned char>(body[b - 5])) ||
+             body[b - 5] == '_'))) {
+        else_head = b - 4;
+        has_outer_else = true;
+      }
     }
     const size_t close = matching_delimiter(body, open, '(', ')');
     const std::string condition = body.substr(open + 1, close - open - 1);
@@ -3492,10 +3534,20 @@ void translate_if_constexpr(std::string& body) {
     ConstExprEval eval(condition);
     const int64_t value = eval.run();
     if (eval.ok) {
-      const std::string taken =
-          value ? body.substr(then_start, then_end - then_start) : else_branch;
-      body.replace(pos, end - pos, taken);
-      scan = pos;
+      std::string taken;
+      if (value) {
+        taken = body.substr(then_start, then_end - then_start);
+      } else {
+        taken = else_branch;
+      }
+      if (has_outer_else) {
+        taken = taken.empty() ? "" : "else " + taken;
+        body.replace(else_head, end - else_head, taken);
+        scan = else_head;
+      } else {
+        body.replace(pos, end - pos, taken);
+        scan = pos;
+      }
     } else {
       body.replace(pos, 12, "if");
       scan = pos + 2;
@@ -3510,7 +3562,7 @@ void translate_if_constexpr(std::string& body) {
 void fold_const_ternaries(std::string& body) {
   size_t scan = 0;
   for (;;) {
-    const size_t q = body.find('?', scan);
+    const size_t q = find_no_comment(body, "?", scan);
     if (q == std::string::npos) {
       return;
     }
@@ -3577,9 +3629,15 @@ void fold_const_ternaries(std::string& body) {
     while (b > 0 && std::isspace(static_cast<unsigned char>(body[b - 1]))) {
       --b;
     }
+    // `=` is a boundary only when it is a plain assignment — in `!= 0 ?`,
+    // `== 0 ?` or `x += 0 ?` the literal is the right operand of a binary
+    // operator, not the whole condition.
     bool whole =
         b == 0 || body[b - 1] == '(' || body[b - 1] == ',' ||
-        body[b - 1] == '=' || body[b - 1] == ';' || body[b - 1] == '{' ||
+        (body[b - 1] == '=' &&
+         (b < 2 ||
+          std::strchr("=!<>+-*/%&|^", body[b - 2]) == nullptr)) ||
+        body[b - 1] == ';' || body[b - 1] == '{' ||
         body[b - 1] == '?' || body[b - 1] == '}' ||
         (body[b - 1] == ':' &&
          (b < 2 || body[b - 2] != ':'));
@@ -3647,10 +3705,19 @@ void fold_const_ternaries(std::string& body) {
           break;
         }
         --brc;
+      } else if (par == 0 && brk == 0 && brc == 0 && c == '?') {
+        ++tdepth;
+      } else if (par == 0 && brk == 0 && brc == 0 && c == ':' &&
+                 i > 0 && body[i - 1] != ':' && i + 1 < body.size() &&
+                 body[i + 1] != ':') {
+        if (tdepth > 0) {
+          --tdepth;
+        } else {
+          arm_end = i;
+          break;
+        }
       } else if (par == 0 && brk == 0 && brc == 0 &&
-                 (c == ',' || c == ';' || c == '?' ||
-                  (c == ':' && i > 0 && body[i - 1] != ':' &&
-                   i + 1 < body.size() && body[i + 1] != ':'))) {
+                 (c == ',' || c == ';')) {
         arm_end = i;
         break;
       }
