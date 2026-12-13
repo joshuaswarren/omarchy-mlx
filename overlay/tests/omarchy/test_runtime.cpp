@@ -4195,6 +4195,167 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   alloc.free(wr_dst);
 }
 
+TEST_CASE("dispatch barriers stay compute-scoped unless the hazard touches transfer work") {
+  // Pins the barrier-kind contract of record_dispatch_barrier: a copy,
+  // fill or inline update recorded since the last full barrier does not
+  // by itself promote a later dispatch boundary to the full
+  // ALL_COMMANDS barrier. The compute-scoped form is selected when the
+  // hazard that fired the boundary does not overlap the recorded
+  // transfer accesses (RAW/WAW on a transfer write, WAR on a transfer
+  // read); a hazard that does overlap keeps the full barrier. Counted
+  // through trace::counters().barriers_compute_scoped, gated to the
+  // parts where select_compute_barrier admits the narrow form (discrete
+  // GPUs + G18G, or MLX_OMARCHY_COMPUTE_BARRIER=1).
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  const bool gated = []() {
+    const char* v = std::getenv("MLX_OMARCHY_GATED_BARRIERS");
+    if (v == nullptr) {
+      return true;
+    }
+    std::string t = v;
+    return t == "1" || t == "on" || t == "true" || t == "yes";
+  }();
+  if (!gated) {
+    skip("compute-scoped barrier selection only exists on the gated path.");
+    return;
+  }
+  auto& dev = omarchy::device();
+  const int cb_env = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
+      ? -1
+      : (std::string(std::getenv("MLX_OMARCHY_COMPUTE_BARRIER")) == "1" ? 1
+                                                                       : 0);
+  const bool compute_on = omarchy::select_compute_barrier(
+      dev.capabilities().device_name, dev.physical_type(), cb_env);
+  if (!compute_on) {
+    skip("this part keeps the full barrier for every dispatch boundary.");
+    return;
+  }
+  // Wave scheduling batches same-level nodes behind one boundary, so the
+  // expected counts differ between the replay and direct paths.
+  const bool wave_on = []() {
+    const char* v = std::getenv("MLX_OMARCHY_WAVE_SCHED");
+    if (v != nullptr) {
+      std::string t = v;
+      return t == "1" || t == "on" || t == "true" || t == "yes";
+    }
+    return omarchy::wave_sched_default_part(
+        omarchy::device().capabilities().device_name);
+  }();
+  auto& alloc = omarchy::allocator();
+  auto& counters = omarchy::trace::counters();
+  Stream s = new_stream(Device::gpu);
+  auto& encoder = omarchy::get_command_encoder(s);
+  constexpr size_t kBytes = 1 << 16;
+  constexpr uint32_t kFloats = kBytes / sizeof(float);
+  auto handle = [](auto& buf) {
+    return static_cast<omarchy::VulkanBuffer*>(buf.ptr())->buffer;
+  };
+  auto all_floats = [&](auto& buf, float v) {
+    auto* p = reinterpret_cast<float*>(
+        static_cast<omarchy::VulkanBuffer*>(buf.ptr())->data);
+    for (size_t i = 0; i < kFloats; ++i) {
+      if (p[i] != v) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto fill_dispatch = [&](auto& buf, float value) {
+    omarchy::ComputeParams params;
+    params.count = kFloats;
+    params.output_size = kFloats;
+    params.alpha = value;
+    std::array<omarchy::ComputeBinding, 1> bindings{
+        omarchy::ComputeBinding{
+            handle(buf), 0, kBytes, buf.ptr()}};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FillF32,
+        bindings,
+        params,
+        omarchy::compute_dispatch_group_count(kFloats));
+  };
+
+  // Hazard excludes the recorded copy: dispatch WAW on an unrelated
+  // buffer after a copy takes the compute-scoped barrier.
+  auto act = alloc.malloc(kBytes);
+  auto tsrc = alloc.malloc(kBytes);
+  auto tdst = alloc.malloc(kBytes);
+  auto a0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  fill_dispatch(act, 1.5f);
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(act, 2.5f);
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(act, 2.5f));
+  // (+1 for submit()'s unconditional readback barrier at commit.)
+  CHECK(counters.barriers_emitted.load() - a0.first == 2);
+  CHECK(counters.barriers_compute_scoped.load() - a0.second == 1);
+
+  // Hazard touches the transfer write: a dispatch overwriting the copy's
+  // destination keeps the full barrier.
+  auto b0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(tdst, 4.5f);
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(tdst, 4.5f));
+  CHECK(counters.barriers_emitted.load() - b0.first == 2);
+  CHECK(counters.barriers_compute_scoped.load() - b0.second == 0);
+
+  // Hazard touches the transfer read: a dispatch overwriting the copy's
+  // source keeps the full barrier (WAR ordering preserved: the copy
+  // still lands the pre-fill bytes in tdst).
+  fill_dispatch(tsrc, 9.25f);
+  encoder.commit();
+  encoder.synchronize();
+  auto c0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(tsrc, 8.5f);
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(tdst, 9.25f));
+  CHECK(all_floats(tsrc, 8.5f));
+  CHECK(counters.barriers_emitted.load() - c0.first == 2);
+  CHECK(counters.barriers_compute_scoped.load() - c0.second == 0);
+
+  // A transfer access survives a compute-scoped barrier it did not
+  // hazard on: the next boundary that does hazard on it is still full.
+  auto act2 = alloc.malloc(kBytes);
+  auto d0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(act2, 1.0f);  // disjoint from the copy: skips
+  fill_dispatch(act2, 3.0f);  // WAW on act2 only
+  fill_dispatch(tdst, 6.5f);  // WAW on the copy's dst
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(tdst, 6.5f));
+  if (wave_on) {
+    // One boundary for the shared wave: the hazard touches transfer
+    // work, so it takes the full barrier.
+    CHECK(counters.barriers_emitted.load() - d0.first == 2);
+    CHECK(counters.barriers_compute_scoped.load() - d0.second == 0);
+  } else {
+    CHECK(counters.barriers_emitted.load() - d0.first == 3);
+    CHECK(counters.barriers_compute_scoped.load() - d0.second == 1);
+  }
+
+  alloc.free(act);
+  alloc.free(act2);
+  alloc.free(tsrc);
+  alloc.free(tdst);
+}
+
 TEST_CASE("CPU PD hold: default on for G13 parts other than G13C, env overrides") {
   using mlx::core::omarchy::cpu_pd_hold_enabled_for;
   // jwm1 / M1 (T8103): the measured part.

@@ -29,6 +29,7 @@ _FIELDS = (
     "commit_calls_noop",
     "barriers_emitted",
     "barriers_skipped",
+    "barriers_compute_scoped",
 )
 
 

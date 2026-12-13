@@ -215,7 +215,7 @@ void CommandEncoder::record_dependency_barrier() {
       nullptr);
   tracker_.clear();
   head_synced_ = true;
-  transfer_since_barrier_ = false;
+  transfer_accesses_.clear();
 }
 
 bool CommandEncoder::compute_barrier() {
@@ -236,8 +236,37 @@ bool CommandEncoder::compute_barrier() {
   return on;
 }
 
-void CommandEncoder::record_dispatch_barrier() {
-  if (!compute_barrier() || !head_synced_ || transfer_since_barrier_) {
+bool CommandEncoder::hazard_involves_transfer(
+    std::span<const TrackedRange> reads,
+    std::span<const TrackedRange> writes) const {
+  const auto overlap = [](const TrackedRange& a, const TrackedRange& b) {
+    return a.buffer == b.buffer && a.offset < b.end && b.offset < a.end;
+  };
+  for (const auto& t : transfer_accesses_) {
+    if (t.write) {
+      for (const auto& r : reads) {
+        if (overlap(r, t.range)) {
+          return true;
+        }
+      }
+      for (const auto& w : writes) {
+        if (overlap(w, t.range)) {
+          return true;
+        }
+      }
+    } else {
+      for (const auto& w : writes) {
+        if (overlap(w, t.range)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void CommandEncoder::record_dispatch_barrier(bool hazard_with_transfer) {
+  if (!compute_barrier() || !head_synced_ || hazard_with_transfer) {
     record_dependency_barrier();
     return;
   }
@@ -255,13 +284,26 @@ void CommandEncoder::record_dispatch_barrier() {
       nullptr,
       0,
       nullptr);
+  trace::counters().barriers_compute_scoped++;
+  // The compute barrier ordered earlier compute work only; keep the
+  // still-unordered transfer accesses tracked so a later boundary sees
+  // them (formerly the blanket transfer_since_barrier_ kept every
+  // post-transfer boundary on the full path instead).
   tracker_.clear();
+  for (const auto& t : transfer_accesses_) {
+    if (t.write) {
+      tracker_.add_write(t.range);
+    } else {
+      tracker_.add_read(t.range);
+    }
+  }
   head_synced_ = true;
 }
 
 void CommandEncoder::reset_dependency_tracking() {
   tracker_.clear();
   head_synced_ = false;
+  transfer_accesses_.clear();
   widen_cache_.clear();
 }
 
@@ -646,7 +688,7 @@ void CommandEncoder::upload_device_local_if_needed(
           tracker_.add_write(wr);
         }
         dt.CmdUpdateBuffer(cmd_, vb->buffer, 0, vb->size, vb->host_shadow);
-        transfer_since_barrier_ = true;
+        transfer_accesses_.push_back({{vb->buffer, 0, vb->size}, true});
         if (!gated_barriers()) {
           record_dependency_barrier();
         }
@@ -744,7 +786,10 @@ void CommandEncoder::copy_buffer(
   region.dstOffset = dst_offset;
   region.size = size;
   vk::device_table().CmdCopyBuffer(cmd_, src, dst, 1, &region);
-  transfer_since_barrier_ = true;
+  transfer_accesses_.push_back(
+      {{src, src_offset, tracked_range_end(src_offset, size)}, false});
+  transfer_accesses_.push_back(
+      {{dst, dst_offset, tracked_range_end(dst_offset, size)}, true});
   node_count_++;
   trace::counters().vk_buffer_copies++;
 }
@@ -800,7 +845,8 @@ void CommandEncoder::fill_buffer(
     tracker_.add_write(write);
   }
   vk::device_table().CmdFillBuffer(cmd_, dst, offset, size, value);
-  transfer_since_barrier_ = true;
+  transfer_accesses_.push_back(
+      {{dst, offset, tracked_range_end(offset, size)}, true});
   node_count_++;
   trace::counters().vk_buffer_fills++;
 }
@@ -1484,7 +1530,8 @@ void CommandEncoder::dispatch_compute_pipeline(
     if (boundary_decision(
             tracker_, {rd.data(), nr}, {wr.data(), nw}) ==
         BoundaryDecision::Barrier) {
-      record_dispatch_barrier();
+      record_dispatch_barrier(
+          hazard_involves_transfer({rd.data(), nr}, {wr.data(), nw}));
       trace::counters().barriers_emitted++;
       prof::get().on_barrier(true);
       barrier_recorded = true;
@@ -1792,7 +1839,18 @@ void CommandEncoder::emit_pending() {
       bool preceded_by_barrier = barrier_owed;
       if (barrier_owed) {
         if (wave_pure_dispatch) {
-          record_dispatch_barrier();
+          // The barrier orders the previous wave; it can stay
+          // compute-scoped only when no node of this wave hazards on
+          // the recorded transfer work (the wave's nodes are
+          // wave_order_[cursor - 1 - k, cursor - 1 - k + cnt)).
+          bool wave_transfer_hazard = false;
+          const size_t wave_base = cursor - 1 - k;
+          for (uint32_t j = k; j < cnt && !wave_transfer_hazard; ++j) {
+            const PendingNode& dep = pending_[wave_order_[wave_base + j]];
+            wave_transfer_hazard = hazard_involves_transfer(
+                {dep.rd.data(), dep.nr}, {dep.wr.data(), dep.nw});
+          }
+          record_dispatch_barrier(wave_transfer_hazard);
         } else {
           record_dependency_barrier();
         }
@@ -1923,11 +1981,9 @@ void CommandEncoder::emit_pending() {
         region.dstOffset = node.dst_offset;
         region.size = node.size;
         dt.CmdCopyBuffer(cmd_, node.src, node.dst, 1, &region);
-        transfer_since_barrier_ = true;
       } else if (node.kind == PendingNode::Kind::Fill) {
         dt.CmdFillBuffer(
             cmd_, node.dst, node.write_offset, node.size, node.value);
-        transfer_since_barrier_ = true;
       } else {
         dt.CmdUpdateBuffer(
             cmd_,
@@ -1935,13 +1991,20 @@ void CommandEncoder::emit_pending() {
             node.write_offset,
             node.update_data.size(),
             node.update_data.data());
-        transfer_since_barrier_ = true;
       }
       for (uint32_t r = 0; r < node.nr; ++r) {
         tracker_.add_read(node.rd[r]);
       }
       for (uint32_t r = 0; r < node.nw; ++r) {
         tracker_.add_write(node.wr[r]);
+      }
+      if (node.kind != PendingNode::Kind::Dispatch) {
+        for (uint32_t r = 0; r < node.nr; ++r) {
+          transfer_accesses_.push_back({node.rd[r], false});
+        }
+        for (uint32_t r = 0; r < node.nw; ++r) {
+          transfer_accesses_.push_back({node.wr[r], true});
+        }
       }
     }
     }
@@ -2540,7 +2603,6 @@ void CommandEncoder::submit(const char* reason) {
   // tracker epochs and pending nodes, so a survivor can only hit on a
   // recycled VkBuffer handle and return a stale f32 activation.
   reset_dependency_tracking();
-  transfer_since_barrier_ = false;
   prof::get().on_submit_boundary(submitted, close_t, queue_t0, queue_t1);
   prof::get().on_submit_end(
       this,

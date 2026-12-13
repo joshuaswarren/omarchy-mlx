@@ -35,6 +35,10 @@ struct Counters {
   // diagnostic barriers.
   std::atomic<uint64_t> barriers_emitted{0};
   std::atomic<uint64_t> barriers_skipped{0};
+  // Of the emitted barriers, how many took the compute-to-compute
+  // scoped form (a dispatch boundary whose hazard involved only
+  // earlier compute work); the rest took the full dependency barrier.
+  std::atomic<uint64_t> barriers_compute_scoped{0};
   // Number of gpu::finalize calls (throttle points and graph ends).
   std::atomic<uint64_t> omarchy_finalize_calls{0};
   // Commits that submitted a real batch (work, semaphores, or handlers).
@@ -157,6 +161,7 @@ struct MlxOmarchyTraceSnapshot {
   uint64_t commit_calls_noop;
   uint64_t barriers_emitted;
   uint64_t barriers_skipped;
+  uint64_t barriers_compute_scoped;
 };
 
 #ifdef MLX_OMARCHY_GPU_PROFILING

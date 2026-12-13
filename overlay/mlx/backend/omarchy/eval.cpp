@@ -477,6 +477,7 @@ mlx_omarchy_trace_snapshot(
   out->commit_calls_noop = c.commit_calls_noop.load();
   out->barriers_emitted = c.barriers_emitted.load();
   out->barriers_skipped = c.barriers_skipped.load();
+  out->barriers_compute_scoped = c.barriers_compute_scoped.load();
 }
 
 extern "C" __attribute__((visibility("default"))) std::uint64_t

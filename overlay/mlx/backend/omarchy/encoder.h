@@ -1128,9 +1128,17 @@ class MLX_API CommandEncoder
   uint32_t dep_have_prev_{0};
   uint64_t dep_seq_{0};
   void record_dependency_barrier();
-  // Compute-to-compute barrier for a dispatch when MLX_OMARCHY_COMPUTE_BARRIER
-  // is on and no transfer ran since the last full barrier; else the full one.
-  void record_dispatch_barrier();
+  // Compute-to-compute barrier for a dispatch boundary when
+  // MLX_OMARCHY_COMPUTE_BARRIER is on, the batch head is synced, and the
+  // hazard that fired it does not involve recorded transfer-stage work
+  // (a compute-stage barrier cannot order copies, fills or updates);
+  // else the full one.
+  void record_dispatch_barrier(bool hazard_with_transfer);
+  // RAW/WAW of |reads|/|writes| against the recorded transfer writes,
+  // plus WAR of |writes| against recorded transfer reads.
+  bool hazard_involves_transfer(
+      std::span<const TrackedRange> reads,
+      std::span<const TrackedRange> writes) const;
   static bool compute_barrier();
   void reset_dependency_tracking();
   DependencyTracker tracker_;
@@ -1147,8 +1155,18 @@ class MLX_API CommandEncoder
     array widened;
   };
   std::vector<WidenEntry> widen_cache_;
-  // A copy, fill or inline update was recorded since the last full barrier.
-  bool transfer_since_barrier_{false};
+  // Byte ranges touched by transfer-stage commands (copy/fill/update)
+  // since the last full dependency barrier. A dispatch boundary takes the
+  // compute-scoped barrier only when the hazard that fired it does not
+  // involve this work; the entries stay tracked across compute barriers
+  // (which cannot order transfer commands) until a full barrier clears
+  // them. Replaces the transfer_since_barrier_ flag, which promoted every
+  // post-transfer boundary to the full barrier regardless of the hazard.
+  struct TransferAccess {
+    TrackedRange range;
+    bool write;
+  };
+  std::vector<TransferAccess> transfer_accesses_;
 
   Device& device_;
   uint16_t encoder_id_{0};
