@@ -174,6 +174,8 @@ def perf_phase(bench: Bench, args) -> dict:
         "decode_after_512_tok_s": stats(d512), "decode_after_2048_tok_s": stats(d2048),
         "decode_tokens": args.n_decode,
         "peak_mem_gb_mx": mx.get_peak_memory() / 1e9,
+        "cache_mem_gb_mx": mx.get_cache_memory() / 1e9,
+        "active_mem_gb_mx": mx.get_active_memory() / 1e9,
         "rss_mib_after_perf": rss_mib(),
     }
 
@@ -315,6 +317,7 @@ def main() -> int:
         return 3
     turn["load_s"] = time.monotonic() - t0
     turn["peak_mem_gb_after_load"] = mx.get_peak_memory() / 1e9
+    turn["cache_mem_gb_after_load"] = mx.get_cache_memory() / 1e9
     save()
     bench = Bench(model, tok)
 
@@ -360,6 +363,8 @@ def main() -> int:
                                         "truncated": reply["truncated"], "text": reply["text"]}
             save()
     turn["peak_mem_gb_turn"] = mx.get_peak_memory() / 1e9
+    turn["cache_mem_gb_turn"] = mx.get_cache_memory() / 1e9
+    turn["active_mem_gb_turn"] = mx.get_active_memory() / 1e9
     turn["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     save()
     print("DONE", args.model_label, flush=True)
