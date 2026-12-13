@@ -3180,15 +3180,21 @@ TEST_CASE("capsim g13c swiglu r2s19 prefers over r1") {
   CHECK(qmm_swiglu_r2s19_want(g14c, 12288u, nullptr, on));
 
   // The real env reaches the default-part row the resolver falls to.
+  // Env reads are cached per eval boundary (device.h
+  // env_str/env_note_eval): cross the boundary after each setenv, and
+  // once more after the scope restores, so the override cannot leak.
   {
     EnvScope live("MLX_OMARCHY_SWIGLU_R2S19");
     setenv("MLX_OMARCHY_SWIGLU_R2S19", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_swiglu_r2s19_want(g13c, 9728u, nullptr,
                                omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19")));
     setenv("MLX_OMARCHY_SWIGLU_R2S19", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_swiglu_r2s19_want(g13c, 12288u, nullptr,
                                 omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19")));
   }
+  omarchy::env_note_eval();
 }
 
 // G18G (Apple M6) non-upfront 608-thread S19 slot-scaled siblings: the
