@@ -16901,6 +16901,23 @@ std::vector<array> call(
   // before this call's copies run.
   std::lock_guard<std::mutex> replay_lk(entry->replay_mu);
   auto& encoder = get_command_encoder(entry->stream);
+  // BMG (Intel Arc Pro B60, ANV/xe): recipe replay is proven unsafe on
+  // this driver — the sibling decode_replay path emits
+  // nondeterministically wrong tokens at every depth (audit: captured
+  // tracked windows go stale vs the live step's bindings, +256B
+  // tracked_end drift on the K/V write leaves) and runs slower than
+  // eager. Refuse replays on BMG until replay is proven correct there;
+  // MLX_OMARCHY_IMPORT_REPLAY=2 force-opts in for debugging.
+  // receipts/2026-12-13-w7x-bmg-replay-gate.md
+  static const bool bmg_force = [] {
+    const char* v = std::getenv("MLX_OMARCHY_IMPORT_REPLAY");
+    return v != nullptr && std::strcmp(v, "2") == 0;
+  }();
+  if (!bmg_force &&
+      encoder.device().capabilities().device_name.find("BMG") !=
+          std::string::npos) {
+    return {};
+  }
   // An index input whose host words are not readable now aborts the
   // replay — nothing was emitted, so the caller falls back to eager.
   if (!encoder.replay(entry->cap, inputs)) {
