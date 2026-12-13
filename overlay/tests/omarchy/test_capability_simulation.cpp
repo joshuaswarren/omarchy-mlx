@@ -3945,9 +3945,17 @@ TEST_CASE("exl3 gemv mr follows the subgroup32 admission gate") {
   std::vector<float> xv(static_cast<size_t>(rows) * in_f, 0.25f);
   array x(xv.data(), Shape{rows, in_f}, float32);
 
-  if (profile_is(kSubgroup64)) {
-    // 64-lane subgroup, no pin32 admission: the 8x32-lane workgroup
-    // cannot run and the dispatch refuses, naming the axis.
+  // The 8x32-lane workgroup needs native subgroupSize == 32 or an
+  // admitted pin32 for a 256-lane workgroup. Two refusal arms: the gate
+  // itself closed (simulated caps do not claim the axis), or the claim
+  // not backed by the runtime hardware (require_backed throws).
+  const auto& c = caps();
+  const auto& h = hw();
+  const bool claimed = c.subgroup_size == 32u ||
+      c.subgroup_size_32_admitted_max_wg >= 256u;
+  const bool backed = h.subgroup_size == 32u ||
+      h.subgroup_size_32_admitted_max_wg >= 256u;
+  if (!claimed || !backed) {
     bool threw = false;
     try {
       array y = fast::exl3_gemv_mr(
@@ -3964,7 +3972,7 @@ TEST_CASE("exl3 gemv mr follows the subgroup32 admission gate") {
     return;
   }
 
-  // Native-32 and pin32-admitted profiles dispatch the fused kernel.
+  // Claimed and hardware-backed: the fused kernel dispatches.
   array y = fast::exl3_gemv_mr(
       x, trellis, suh, svh, in_f, out_f, bits, window, stream);
   eval(y);
