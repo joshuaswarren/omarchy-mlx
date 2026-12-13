@@ -34,17 +34,37 @@ fast tile: `matrix_k % 64 == 0 && n % 8 == 0 && (w_base & 1) == 0`, else
 
 ## Wiring
 
-- Default ON for G13C pending measurement; `MLX_OMARCHY_SWIGLU_R2S19_P2`
-  and `MLX_OMARCHY_RESNORM_D2560_P2` are tri-state (=0 serial, =1 opt-in
-  elsewhere). The swiglu override is a post-pick hook so it covers every
-  arm that lands on `R2S19W2Fast` (including #2299's R2S19-over-R1 arm).
+- **Env-opt-in only** (no device default) — the jw16 ABBA falsified the
+  G13C default (see Measurement). `MLX_OMARCHY_SWIGLU_R2S19_P2` and
+  `MLX_OMARCHY_RESNORM_D2560_P2` are tri-state (=1 opt-in, =0/unset serial).
+  The swiglu override is a post-pick hook so it covers every arm that
+  lands on `R2S19W2Fast` (including #2299's R2S19-over-R1 arm).
 - capsim case `BEY-05 G13C w2 pipelined tile picks`; both kernels added
   to the fused_parity unverified list (cap 150->152).
 
-## Measurement
+## Measurement — FALSIFIED on G13C
 
-PENDING: jw16 G13C (Apple M1 Max, Borealis, asahi_icd.aarch64.json)
-matched disjoint ABBA, Qwen3-4B-4bit ctx2048 greedy decode — env-unset
-(P2 default) vs `MLX_OMARCHY_SWIGLU_R2S19_P2=0 MLX_OMARCHY_RESNORM_D2560_P2=0`
-(serial). Exact-head wheel + toksha to be appended; if either twin loses
-or moves tokens its default flips off and only the winner stays.
+Exact-head wheel `mlx_omarchy-0.32.4.dev202612130918+0dba39d` on jw16 G13C
+(Apple M1 Max, Borealis, asahi_icd.aarch64.json), Qwen3-4B-4bit,
+prompt 2048 / 48 greedy decode tokens, interleaved pairs. Both arms force
+`MLX_OMARCHY_SWIGLU_R2S19=1` so the swiglu pair reaches the R2S19 tile on
+this head (#2299's default arm not yet merged); P2 toggles pipelining.
+
+| pair | P2 ms/tok | serial ms/tok | delta |
+|------|-----------|---------------|-------|
+| 1 | 12.27 | 11.38 | -7.3% |
+| 2 | 12.27 | 11.37 | -7.3% |
+| 3 | 12.24 | 11.42 | -6.7% |
+| 4 | 12.27 | 11.39 | -7.2% |
+
+toksha `e7aae93ef83f9356` identical on every leg (0-ULP confirmed).
+
+Per-kernel attribution (single-lever splits, same harness):
+- swiglu P2 alone (`RESNORM_D2560_P2=0`): 11.41 — **neutral** vs serial.
+- resnorm P2 alone (`SWIGLU_R2S19_P2=0`): 12.24 — **-7.5%**, the whole loss.
+
+The 320-thread midSB resnorm tile cannot afford the doubled load buffers:
+register pressure/occupancy cost exceeds the latency hidden on AGX — the
+same reason w8Y dropped his swiglu P2 from #2291 on RADV. The pipelined
+arm lands env-opt-in only (no device default) so other parts keep the
+lever; the G13C serial tiles stay the shipped route.
