@@ -1,0 +1,80 @@
+# Inkling2 LoopSpec + FlashLoop prototype (WIP — design of record)
+
+Status 2026-12-13, lane wG1 (Joshua #12074 via Main): LoopSpec / LoopCache /
+FlashLoop / AlphaQ for `inkling2_loop` (Inkling-2-Mini: 6 Prelude + 12 Looped
+Core x3 + 6 Coda, MoE 128e k8, NVFP4, 512K ctx).
+
+## What already exists (do not rebuild)
+
+- `mlx_lm/models/inkling2/` (patch series `patches/mlx-lm-inkling2-loop.patch`):
+  the full looped model — visits = prelude(6) + core(12)xR + coda(6); the
+  cross-loop message bank re-enters each pass from the prelude output
+  (`TextModel._run_loop`).
+- `patches/mlx-lm-inkling2-loopahead.patch`: training-free pipelined decode
+  (early-exit drafts via coda+head on pass-1/2 states, per-visit rollback,
+  greedy-exact). **Runs rows serially today — no speedup yet.** LoopSpec's
+  batched traversal is the missing piece and this prototype's core.
+- `omlx/omlx/patches/inkling2/`: the oMLX engine variant (custom fused kernels,
+  DSpark trained MTP drafter, LoopCD, verification harnesses). omlx
+  `cache.py::_join` = the proven left-padded per-row cache join (reference for
+  any cache-level batching).
+- ABBA pattern: `scripts/inkling2_mtp_abba.py` (alternating A/B legs,
+  `ids_sha256_16` divergence check, per-arm medians). Prior verified runs on
+  the 16-inch M1 Max ("G13C") = **jw16** with
+  `mlx-community/Inkling-2-Mini-4bit` (snapshot `9c0e2960…`, in jw16's HF
+  cache) inside lane venvs (`~/.venvs/<lane>/…`, python 3.14).
+
+## Upstream checks (2026-12-13, live gh API)
+
+- `search/code q=inkling repo:ml-explore/mlx-lm` → 0
+- `search/code q=FlashLoop repo:ml-explore/mlx` → 0; `q=loopspec
+  repo:ml-explore/mlx-lm` → 0; `org:ml-explore` LoopSpec/FlashLoop issues → 0
+- `q=loopspec|flashloop repo:ashhart/TensorFold` → 0/0
+- `q=self speculative looped repo:jundot/omlx` → 5, all the local files above
+  (dspark trained MTP — not LoopSpec)
+- Reference repos are the papers' own PyTorch trees (FlashLoop pushed
+  2026-09-28, LoopSpec 2026-09-24).
+
+## The exactness architecture (why the batch is bit-safe)
+
+- Rows never interact inside a core traversal: pass p>=1 re-enters from the
+  row's own prelude output + its own message bank. Stacking rows on the batch
+  axis is pure weight-streaming amortization.
+- `SparseMoeBlock` (128e k8 — the bandwidth cost) is per-row independent:
+  routing, dispatch, combine all take [B, n, H]. A [M,1,H] MoE call returns
+  exactly what M separate [1,1,H] calls return.
+- **Constraint discovered**: the fused single-dispatch quantized QKV decode
+  path guards `hidden_states.shape[0] == 1` (layers.py). Stacking rows would
+  drop the fused path and entangle per-row visit caches → attention stays
+  per-row; only the MoE pass is deferred and batched. This is the
+  measured-bottleneck trade LoopSpec's own SGLang build makes.
+- Greedy losslessness: yielded tokens always come from the oldest row's
+  full-depth head; drafts only decide which speculative rows exist. Gated d2
+  (pass-2 early exit) re-reads the draft and redirects the young row for one
+  pass of work instead of a full stall.
+
+## Remaining work (in order)
+
+1. `DecoderLayer` deferred-MoE mode: run the existing per-row
+   attention/conv/norm code unchanged, defer the `self.mlp` call into one
+   stacked call per core layer per step. The layer's mid-section
+   (post-attn conv, block-boundary concat, norms) runs per row; only the MoE
+   call is hoisted. ~120 careful lines inside the existing fused paths.
+2. `_BatchedEngine.advance_batch` (drafted in `loopspec.py` here): per-row
+   prelude serially, then the batched core traversal, then readouts
+   (d1 draft, gated d2), then the oldest row's head/accept/rollback — the
+   LoopAhead step loop with batching.
+3. Tests: tiny synthetic looped model (2 prelude + 2 core x3 + 1 coda, random
+   weights, CPU): batched == serial token-for-token; cascade unit math;
+   identity-config parity for FlashLoop.
+4. FlashLoop: pass-3 token-sparse prefill (top-k by normalized delta +
+   forced last token), loop-aware sparse attention on L11/L17 (top columns +
+   cached global mass), INT4 cross-loop KV-residual codec (group 64, K
+   per-channel, V per-token, 64-token BF16 tail) — quality-measured bucket,
+   NOT bit-exact; verify with identity-config parity + PPL deltas.
+5. LoopCache: cyclic prefix-KV for the global core visits (approximate
+   bucket, long-context mode).
+6. ABBA on jw16: `scripts/inkling2_loopspec_abba.py` mirroring the MTP
+   harness; arms greedy vs LoopSpec; exact ids required.
+7. AlphaQ: standalone HT-SR spectral bit-allocation pass over the 128 experts
+   (offline tool; no decode-path change).
