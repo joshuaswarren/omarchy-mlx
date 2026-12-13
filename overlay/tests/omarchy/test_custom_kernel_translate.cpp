@@ -2376,19 +2376,19 @@ TEST_CASE("if constexpr folds to the live branch and drops the dead one") {
       "  out[t] = 14.0f;\n"
       "}\n";
   auto glsl = translate(source, 1);
-  CHECK(glsl.find("= 1.0f") != std::string::npos);
-  CHECK(glsl.find("= 2.0f") == std::string::npos);
-  CHECK(glsl.find("= 3.0f") == std::string::npos);
-  CHECK(glsl.find("= 4.0f") != std::string::npos);
-  CHECK(glsl.find("= 6.0f") != std::string::npos);
+  CHECK(glsl.find("float(1.0f)") != std::string::npos);
+  CHECK(glsl.find("float(2.0f)") == std::string::npos);
+  CHECK(glsl.find("float(3.0f)") == std::string::npos);
+  CHECK(glsl.find("float(4.0f)") != std::string::npos);
+  CHECK(glsl.find("float(6.0f)") != std::string::npos);
   // The else-if-constexpr chain folds away without rebinding `else` onto
   // the following statement, and the statement after the chain survives.
-  CHECK(glsl.find("= 8.0f") == std::string::npos);
-  CHECK(glsl.find("= 9.0f") != std::string::npos);
-  CHECK(glsl.find("= 10.0f") != std::string::npos);
-  CHECK(glsl.find("= 11.0f") == std::string::npos);
-  CHECK(glsl.find("= 12.0f") == std::string::npos);
-  CHECK(glsl.find("= 13.0f") != std::string::npos);
+  CHECK(glsl.find("float(8.0f)") == std::string::npos);
+  CHECK(glsl.find("float(9.0f)") != std::string::npos);
+  CHECK(glsl.find("float(10.0f)") != std::string::npos);
+  CHECK(glsl.find("float(11.0f)") == std::string::npos);
+  CHECK(glsl.find("float(12.0f)") == std::string::npos);
+  CHECK(glsl.find("float(13.0f)") != std::string::npos);
   CHECK(glsl.find("else") == std::string::npos);
 }
 
