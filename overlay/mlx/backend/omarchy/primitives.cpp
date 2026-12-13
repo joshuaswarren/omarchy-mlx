@@ -32562,16 +32562,18 @@ void ScaledDotProductAttention::eval_gpu(
                              default:
                                break;
                            }
-                           // BEY-05: BLK=8 halves the online-softmax rescales
-                           // per token vs BLK=4 at long ctx; measured +0.5%
-                           // decode on jw16 (M1 Max). G13C only — G14C/G18G
-                           // keep their measured BLK=4 route.
+                           // BEY-05: at k_len>=1024 the default is BLK=4 on
+                           // every sdpa_g13c part except G13D. The earlier
+                           // G13C BLK=8 carve-out (+0.5% on Honeykrisp) is
+                           // superseded by the 2026-12-13 Borealis
+                           // re-measurement on the same box: interleaved ABBA
+                           // on Qwen3-4B-4bit ctx2048 decode, BLK=4 10.89 vs
+                           // BLK=8 10.97 ms/tok median (+0.7%, 2/3 pairs +
+                           // one tie), toksha identical; BLK=4 is also the
+                           // 1-bf16-ULP-exact tile vs baseline where BLK=8
+                           // drifts to 2 ULP. G13D keeps BLK=8 unmeasured.
                            if (rp.matrix_k >= 1024u) {
                              return encoder.device()
-                                            .capabilities()
-                                            .device_name.find("G13C") !=
-                                        std::string::npos ||
-                                    encoder.device()
                                             .capabilities()
                                             .device_name.find("G13D") !=
                                         std::string::npos

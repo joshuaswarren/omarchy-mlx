@@ -7148,8 +7148,7 @@ TEST_CASE(
       caps.max_compute_work_group_size[0] >= 1024u &&
       caps.max_compute_shared_memory_size >= 16896u &&
       (caps.subgroup_operations & kFeatures) == kFeatures;
-  const bool is_g13c =
-      caps.device_name.find("G13C") != std::string::npos ||
+  const bool is_g13d =
       caps.device_name.find("G13D") != std::string::npos;
   Stream stream = gpu_stream();
   enable_fusion();
@@ -7287,7 +7286,7 @@ TEST_CASE(
           static_cast<int64_t>(
               omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128));
       const auto expect_kernel = (k_len >= 1024)
-          ? (is_g13c
+          ? (is_g13d
                  ? omarchy::ComputeKernel::
                        SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
                  : omarchy::ComputeKernel::
@@ -7321,11 +7320,12 @@ TEST_CASE(
         max_bf16_ulp = diff;
       }
     }
-    // BEY-05: the G13C default at k_len>=1024 is BLK=8, whose rescale
+    // BEY-05: the G13D default at k_len>=1024 is BLK=8, whose rescale
     // grouping differs from the baseline kernel's — accumulation order
-    // moves up to 2 bf16-ULP (observed 2 at k_len=1123); <1024 keeps the
-    // long-standing BLK=2 route and the tighter bound.
-    CHECK_LE(max_bf16_ulp, (k_len >= 1024 && is_g13c) ? 2u : 1u);
+    // moves up to 2 bf16-ULP (observed 2 at k_len=1123); G13C joined
+    // the 1-ULP-exact BLK=4 route (2026-12-13 Borealis re-measurement),
+    // <1024 keeps the long-standing BLK=2 route and the tighter bound.
+    CHECK_LE(max_bf16_ulp, (k_len >= 1024 && is_g13d) ? 2u : 1u);
   }
 
   // BEY-05: forced-BLK env override. k_len 2049 hits every tail class
@@ -7385,7 +7385,7 @@ TEST_CASE(
       CHECK_EQ(
           lk_ovr,
           static_cast<int64_t>(
-              is_g13c
+              is_g13d
                   ? omarchy::ComputeKernel::
                         SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
                   : omarchy::ComputeKernel::
