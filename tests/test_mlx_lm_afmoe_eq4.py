@@ -56,44 +56,6 @@ def _args():
     )
 
 
-def _moe(env_r: int | None):
-    old = os.environ.get("MLX_OMARCHY_MOE_TOP_K")
-    if env_r is None:
-        os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
-    else:
-        os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(env_r)
-    try:
-        m = AfmoeMoE(_args())
-        for name, w in m.parameters().items():
-            if "router" in name or "expert_bias" in name:
-                continue  # weights keep their random init; router bias stays 0
-    finally:
-        if old is None:
-            os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
-        else:
-            os.environ["MLX_OMARCHY_MOE_TOP_K"] = old
-    return m
-
-
-def _run(m, x, key):
-    # Deterministic re-instantiation would change weights; instead run twice
-    # with the same weights via a fixed seed on the module parameters.
-    return m(x)
-
-
-def _eq4_reference(gates, shared_out, expert_fn, route_scale):
-    """Eq. 4 computed independently: numpy-free mx reference."""
-    p = mx.sigmoid(gates.astype(mx.float32))
-    order = mx.argpartition(-p, kth=K - 1, axis=-1)[..., :K]
-    pk = mx.take_along_axis(p, order, axis=-1)
-    train_mass = pk.sum(axis=-1, keepdims=True)
-    order_r = mx.argpartition(-p, kth=R - 1, axis=-1)[..., :R]
-    pr = mx.take_along_axis(p, order_r, axis=-1)
-    w = pr / pr.sum(axis=-1, keepdims=True)
-    w = w * (pr.sum(axis=-1, keepdims=True) / train_mass) * route_scale
-    return (expert_fn(order_r) * w[..., None]).sum(axis=-2).astype(expert_fn.dtype) + shared_out
-
-
 def test_r_equals_k_is_bit_identical_to_knob_off():
     os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
     mx.random.seed(7)
@@ -101,20 +63,24 @@ def test_r_equals_k_is_bit_identical_to_knob_off():
     x = mx.random.normal((SEQ, Dm), key=mx.random.key(1))
     y_off = m_off(x)
     os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(K)  # r == k_train
-    m_same = AfmoeMoE(_args())
-    m_same.update(m_off.parameters())
-    y_same = m_same(x)
-    assert mx.array_equal(y_off, y_same)
-    os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
+    try:
+        m_same = AfmoeMoE(_args())
+        m_same.update(m_off.parameters())
+        y_same = m_same(x)
+        assert mx.array_equal(y_off, y_same)
+    finally:
+        os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
 
 
 def test_reduced_r_rescales_by_alpha_and_leaves_shared_untouched():
     os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(R)
-    mx.random.seed(9)
-    m = AfmoeMoE(_args())
-    x = mx.random.normal((SEQ, Dm), key=mx.random.key(1))
-    y = m(x)
-    os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
+    try:
+        mx.random.seed(9)
+        m = AfmoeMoE(_args())
+        x = mx.random.normal((SEQ, Dm), key=mx.random.key(1))
+        y = m(x)
+    finally:
+        os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
 
     # Independent Eq. 4 reference from the same router scores.
     gates = m.router(x)
@@ -139,14 +105,16 @@ def test_reduced_r_changes_tokens_only_through_weights():
     """The selected experts differ from the trained top-k, and the shared
     expert term is exactly the knob-off shared term."""
     os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(R)
-    mx.random.seed(11)
-    m = AfmoeMoE(_args())
-    x = mx.random.normal((SEQ, Dm), key=mx.random.key(1))
-    gates = m.router(x)
-    p = mx.sigmoid(gates.astype(mx.float32))
-    order_r = mx.argpartition(-p, kth=R - 1, axis=-1)[..., :R]
-    shared = m.shared_experts(x)
-    os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
+    try:
+        mx.random.seed(11)
+        m = AfmoeMoE(_args())
+        x = mx.random.normal((SEQ, Dm), key=mx.random.key(1))
+        gates = m.router(x)
+        p = mx.sigmoid(gates.astype(mx.float32))
+        order_r = mx.argpartition(-p, kth=R - 1, axis=-1)[..., :R]
+        shared = m.shared_experts(x)
+    finally:
+        os.environ.pop("MLX_OMARCHY_MOE_TOP_K", None)
     assert order_r.shape[-1] == R
     assert shared.shape == (SEQ, Dm)  # shared expert output: same hidden dim, no expert dim
 
@@ -154,7 +122,7 @@ def test_reduced_r_changes_tokens_only_through_weights():
 def test_series_gates_the_patch_to_the_032_line():
     script = SCRIPT.read_text()
     assert "apply mlx-lm-afmoe-eq4-topk.patch" in script
-    assert 'echo "afmoe-eq4-topk: 0.32 series only' in script
+    assert 'echo "afmoe-eq4-topk: skipped on $SERIES (no mlx_lm/models/afmoe.py in this tree)"' in script
     # The apply block must sit AFTER mlx-lm-server-alias-key: my server.py
     # hunks shift alias-key's parser-area context, so it must land first (the
     # ordering the first series run proved necessary).
@@ -165,7 +133,7 @@ def test_series_gates_the_patch_to_the_032_line():
 
 def test_afmoe_hunk_installs_the_env_read_and_the_eq4_branch():
     patch_text = PATCH.read_text()
-    assert "_eq4_topk = _eq4_topk_from_env()" in patch_text
+    assert "_eq4_topk = min(_eq4_topk_from_env(), args.num_experts)" in patch_text
     assert "MLX_OMARCHY_MOE_TOP_K" in patch_text
     # The branch requires route_norm (Eq. 4 renormalizes) and fires only when
     # the serving r differs from the trained k.
