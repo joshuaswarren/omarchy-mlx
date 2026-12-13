@@ -91,5 +91,38 @@ def test_elu_family():
     print("PT-AL-a elu family parity: PASS")
 
 
+def test_elu_family_bf16():
+    """bf16 leg: the specs run at bfloat16 end to end (out dtype stays bf16)
+    and match the torch bf16 reference at the half-precision tolerance."""
+    import mlx.core as mx
+
+    rng = np.random.RandomState(12)
+    for key, ref_fn in (("elu", F.elu), ("selu", F.selu), ("celu", F.celu)):
+        xb = torch.from_numpy(rng.randn(4, 7)).bfloat16()
+        low = mlx_vulkan._FUNC_SPECS[key](mlx_vulkan._mx(xb))
+        assert low.dtype == mx.bfloat16, (key, low.dtype)
+        want = ref_fn(xb).float().numpy()
+        got = np.array(low.astype(mx.float32))
+        assert np.allclose(got, want, rtol=8e-3, atol=2e-2), (key, got, want)
+    # Custom params in bf16 against the aten formulas written in torch ops.
+    xe = torch.from_numpy(rng.randn(3, 5)).bfloat16()
+    got_e = mlx_vulkan._FUNC_SPECS["elu"](mlx_vulkan._mx(xe),
+                                          alpha=1.5, scale=2.0)
+    assert got_e.dtype == mx.bfloat16
+    want_e = 2.0 * (torch.clamp(xe, min=0) +
+                    torch.clamp(1.5 * (torch.exp(xe) - 1), max=0))
+    assert np.allclose(np.array(got_e.astype(mx.float32)),
+                       want_e.float().numpy(), rtol=8e-3, atol=2e-2), "elu bf16"
+    xc = torch.from_numpy(rng.randn(3, 5)).bfloat16()
+    got_c = mlx_vulkan._FUNC_SPECS["celu"](mlx_vulkan._mx(xc), alpha=2.0)
+    assert got_c.dtype == mx.bfloat16
+    want_c = torch.clamp(xc, min=0) + torch.clamp(
+        2.0 * (torch.exp(xc / 2.0) - 1), max=0)
+    assert np.allclose(np.array(got_c.astype(mx.float32)),
+                       want_c.float().numpy(), rtol=8e-3, atol=2e-2), "celu bf16"
+    print("PT-AL-a elu family bf16 parity: PASS")
+
+
 if __name__ == "__main__":
     test_elu_family()
+    test_elu_family_bf16()
