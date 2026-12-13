@@ -1,0 +1,454 @@
+--- /dev/null	2026-12-07 07:23:36.544214330 -0600
++++ b/mlx_lm/models/kvarn.py	2026-12-12 20:46:22.650985721 -0600
+@@ -0,0 +1,420 @@
++# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
++# SPDX-License-Identifier: MIT
++"""KVarN-style calibration-free asymmetric KV-cache quantization (prototype).
++
++Implements the K4V2 store format from Huawei CSL's KVarN
++(arXiv:2606.03458, Apache-2.0, github.com/huawei-csl/KVarN) in pure MLX
++ops:
++
++- Walsh-Hadamard rotation along head_dim on K and V (normalized Hadamard
++  is its own inverse, so the fetch path un-rotates into the original
++  frame),
++- log-domain dual-axis variance normalization per tile of ``tile``
++  tokens (alternating channel- and token-std scaling, best-so-far
++  selection),
++- asymmetric per-row round-to-nearest quantization: 4-bit keys in the
++  per-channel ``[D, tile]`` orientation and 2-bit values in the
++  per-token ``[tile, D]`` orientation, with the RTN scale/zero absorbed
++  into the two normalization axes,
++- bit-packed uint8 storage (nibble pairs for K, four values per byte
++  for V) with a full-precision residual holding the tail tokens that
++  have not yet filled a tile.
++
++``update_and_fetch`` returns dequantized K/V in the original frame, so
++the prototype is a drop-in cache and attention runs the ordinary dense
++path. A fused SDPA-decode kernel that scores queries directly against
++the packed rotated K/V (queries rotated once per step, V product
++un-rotated once per block) is follow-up work on top of the
++``mx.fast.quantized_sdpa_decode`` family.
++"""
++
++import math
++import os
++
++import mlx.core as mx
++
++_CLIP_STD_MIN = 1e-3
++_CLIP_STD_MAX = 1e3
++_LOG_S_MIN = -0.3
++_LOG_S_MAX = 10.0
++
++
++def _hadamard(n):
++    if n < 2 or (n & (n - 1)) != 0:
++        raise ValueError(f"KVarN requires a power-of-two head dim, got {n}")
++    h = mx.array([[1.0, 1.0], [1.0, -1.0]], dtype=mx.float32)
++    while h.shape[0] < n:
++        h = mx.concatenate(
++            [
++                mx.concatenate([h, h], axis=1),
++                mx.concatenate([h, -h], axis=1),
++            ],
++            axis=0,
++        )
++    return h / math.sqrt(n)
++
++
++def _imbalance(m):
++    sc = m.std(axis=-2)
++    sr = m.std(axis=-1)
++    return sc.max(axis=-1) / mx.maximum(sc.min(axis=-1), 1e-8) + sr.max(
++        axis=-1
++    ) / mx.maximum(sr.min(axis=-1), 1e-8)
++
++
++def _variance_normalize(tile, iterations):
++    """Log-domain dual-axis (Sinkhorn) variance normalization.
++
++    ``tile`` is ``[..., R, C]``; returns ``(balanced, s_col, s_row)``
++    with ``balanced = tile / s_col / s_row``, ``s_col`` ``[..., 1, C]``
++    and ``s_row`` ``[..., R, 1]``, both best-so-far across iterations.
++    """
++    m = tile.astype(mx.float32)
++    lead = m.shape[:-2]
++    R, C = m.shape[-2], m.shape[-1]
++    log_s_col = mx.zeros((*lead, 1, C), mx.float32)
++    log_s_row = mx.zeros((*lead, R, 1), mx.float32)
++    cur = m / log_s_col.exp() / log_s_row.exp()
++    imb_best = _imbalance(cur)
++    sc_best = log_s_col.exp()
++    sr_best = log_s_row.exp()
++    for _ in range(iterations):
++        col_std = mx.clip(
++            cur.std(axis=-2, keepdims=True), _CLIP_STD_MIN, _CLIP_STD_MAX
++        )
++        log_s_col = mx.clip(
++            log_s_col + col_std.log(), _LOG_S_MIN, _LOG_S_MAX
++        )
++        cur = m / log_s_col.exp() / log_s_row.exp()
++        row_std = mx.clip(
++            cur.std(axis=-1, keepdims=True), _CLIP_STD_MIN, _CLIP_STD_MAX
++        )
++        log_s_row = mx.clip(
++            log_s_row + row_std.log(), _LOG_S_MIN, _LOG_S_MAX
++        )
++        cur = m / log_s_col.exp() / log_s_row.exp()
++        imb = _imbalance(cur)
++        better = imb <= imb_best
++        mask = better[..., None, None].astype(mx.float32)
++        sc_best = mask * log_s_col.exp() + (1.0 - mask) * sc_best
++        sr_best = mask * log_s_row.exp() + (1.0 - mask) * sr_best
++        imb_best = mx.where(better, imb, imb_best)
++    return m / sc_best / sr_best, sc_best, sr_best
++
++
++def _asym_rtn(t, bits):
++    """Per-row asymmetric RTN over the last axis."""
++    qmax = (1 << bits) - 1
++    lo = t.min(axis=-1, keepdims=True)
++    hi = t.max(axis=-1, keepdims=True)
++    scale = mx.maximum((hi - lo) / qmax, 1e-10)
++    q = mx.clip(mx.round((t - lo) / scale), 0, qmax).astype(mx.int32)
++    return q, scale, lo
++
++
++def _pack_lowbit(q, bits):
++    """Pack ``bits``-bit ints along the last axis into uint8,
++    ``8 // bits`` values per byte, little-endian bit order."""
++    pack = 8 // bits
++    C = q.shape[-1]
++    q = (q.astype(mx.uint8)) & ((1 << bits) - 1)
++    q = q.reshape(*q.shape[:-1], C // pack, pack)
++    out = q[..., 0]
++    for j in range(1, pack):
++        out = out | mx.left_shift(q[..., j], j * bits)
++    return out
++
++
++def _unpack_lowbit(packed, bits, orig_last):
++    pack = 8 // bits
++    mask = (1 << bits) - 1
++    outs = [
++        mx.right_shift(packed, j * bits) & mask for j in range(pack)
++    ]
++    return mx.concatenate([o[..., None] for o in outs], axis=-1).reshape(
++        *packed.shape[:-1], orig_last
++    )
++
++
++def _store_k_tile(k_tile, h, bits, iterations):
++    """Quantize one K tile ``[B, H, G, D]`` (original frame) to a
++    packed record in the rotated per-channel ``[B, H, D, G]`` frame."""
++    kr = k_tile.astype(mx.float32) @ h
++    kt = kr.swapaxes(-1, -2)
++    bal, s_tok, s_chan = _variance_normalize(kt, iterations)
++    q, sc, zp = _asym_rtn(bal, bits)
++    return {
++        "q": _pack_lowbit(q, bits),
++        "s_col": (s_chan * sc)[..., 0].astype(mx.float16),
++        "zp": (s_chan * zp)[..., 0].astype(mx.float16),
++        "s_row": s_tok[..., 0, :].astype(mx.float16),
++    }
++
++
++def _store_v_tile(v_tile, h, bits, iterations):
++    """Quantize one V tile ``[B, H, G, D]`` to a packed record in the
++    rotated per-token ``[B, H, G, D]`` frame."""
++    vr = v_tile.astype(mx.float32) @ h
++    bal, s_chan, s_tok = _variance_normalize(vr, iterations)
++    q, sc, zp = _asym_rtn(bal, bits)
++    return {
++        "q": _pack_lowbit(q, bits),
++        "s_row": (s_tok * sc)[..., 0].astype(mx.float16),
++        "zp": (s_tok * zp)[..., 0].astype(mx.float16),
++        "s_col": s_chan[..., 0, :].astype(mx.float16),
++    }
++
++
++def _dequant_k_tile(rec, h, bits, group):
++    """Inverse of ``_store_k_tile``; returns ``[..., G, D]`` in the
++    original frame. ``rec`` fields may carry extra leading tile axes."""
++    q = _unpack_lowbit(rec["q"], bits, group).astype(mx.float32)
++    kt = (
++        q * rec["s_col"][..., None].astype(mx.float32)
++        + rec["zp"][..., None].astype(mx.float32)
++    ) * rec["s_row"][..., None, :].astype(mx.float32)
++    return kt.swapaxes(-1, -2) @ h
++
++
++def _dequant_v_tile(rec, h, bits, head_dim):
++    """Inverse of ``_store_v_tile``; returns ``[..., G, D]`` in the
++    original frame."""
++    q = _unpack_lowbit(rec["q"], bits, head_dim).astype(mx.float32)
++    vr = (
++        q * rec["s_row"][..., None].astype(mx.float32)
++        + rec["zp"][..., None].astype(mx.float32)
++    ) * rec["s_col"][..., None, :].astype(mx.float32)
++    return vr @ h
++
++
++def _stack_recs(recs):
++    return {k: mx.stack([r[k] for r in recs]) for k in recs[0]}
++
++
++class KVarNQuantizedKVCache:
++    """Calibration-free K4V2 KV cache (KVarN prototype).
++
++    Quantizes keys to 4 bits and values to 2 bits per ``tile``-token
++    block after Hadamard rotation and dual-axis variance normalization.
++    Tokens in the not-yet-full tail tile stay full precision.
++    """
++
++    tile = 128
++    k_bits = 4
++    v_bits = 2
++    sinkhorn_iters = 16
++    offset = 0
++    keys = None
++    values = None
++    _k_tiles = None
++    _v_tiles = None
++    _H_k = None
++    _H_v = None
++    _dtype = None
++
++    def __init__(self, tile=128, k_bits=4, v_bits=2, sinkhorn_iters=16):
++        if tile % 2 != 0:
++            raise ValueError(f"KVarN tile must be even, got {tile}")
++        self.tile = tile
++        self.k_bits = k_bits
++        self.v_bits = v_bits
++        self.sinkhorn_iters = sinkhorn_iters
++        self.offset = 0
++        self.keys = None  # full-precision residual [B, H, R, D]
++        self.values = None
++        self._k_tiles = []
++        self._v_tiles = []
++        self._H_k = None
++        self._H_v = None
++        self._dtype = None
++
++    def _rotate(self, x, which):
++        d = x.shape[-1]
++        h = getattr(self, which, None)
++        if h is None or h.shape[0] != d:
++            h = _hadamard(d)
++            setattr(self, which, h)
++        return h
++
++    def update_and_fetch(self, keys, values):
++        if self._dtype is None:
++            self._dtype = keys.dtype
++        if self.keys is None:
++            self.keys = keys
++            self.values = values
++        else:
++            self.keys = mx.concatenate([self.keys, keys], axis=-2)
++            self.values = mx.concatenate([self.values, values], axis=-2)
++        self.offset += keys.shape[2]
++        while self.keys.shape[2] >= self.tile:
++            kt = self.keys[:, :, : self.tile, :]
++            vt = self.values[:, :, : self.tile, :]
++            self.keys = self.keys[:, :, self.tile :, :]
++            self.values = self.values[:, :, self.tile :, :]
++            self._k_tiles.append(
++                _store_k_tile(
++                    kt, self._rotate(kt, "_H_k"), self.k_bits,
++                    self.sinkhorn_iters,
++                )
++            )
++            self._v_tiles.append(
++                _store_v_tile(
++                    vt, self._rotate(vt, "_H_v"), self.v_bits,
++                    self.sinkhorn_iters,
++                )
++            )
++        return self._materialize()
++
++    def _materialize(self):
++        k_parts, v_parts = [], []
++        if self._k_tiles:
++            if getattr(self, "_H_k", None) is None:
++                self._H_k = _hadamard(self._k_tiles[0]["s_col"].shape[-1])
++                self._H_v = _hadamard(self._v_tiles[0]["s_col"].shape[-1])
++            kd = _dequant_k_tile(
++                _stack_recs(self._k_tiles), self._H_k, self.k_bits,
++                self.tile,
++            )
++            vd = _dequant_v_tile(
++                _stack_recs(self._v_tiles), self._H_v, self.v_bits,
++                self._H_v.shape[0],
++            )
++            t = kd.shape[0]
++            k_parts.append(
++                kd.transpose(1, 2, 0, 3, 4).reshape(
++                    *kd.shape[1:3], t * self.tile, kd.shape[-1]
++                )
++            )
++            v_parts.append(
++                vd.transpose(1, 2, 0, 3, 4).reshape(
++                    *vd.shape[1:3], t * self.tile, vd.shape[-1]
++                )
++            )
++        if self.keys is not None and self.keys.shape[2] > 0:
++            k_parts.append(self.keys)
++            v_parts.append(self.values)
++        if not k_parts:
++            return self.keys, self.values
++        return (
++            mx.concatenate(k_parts, axis=-2).astype(self._dtype),
++            mx.concatenate(v_parts, axis=-2).astype(self._dtype),
++        )
++
++    @property
++    def state(self):
++        return (
++            self._k_tiles,
++            self._v_tiles,
++            self.keys,
++            self.values,
++        )
++
++    @state.setter
++    def state(self, v):
++        k_tiles, v_tiles, self.keys, self.values = v
++        self._k_tiles = list(k_tiles)
++        self._v_tiles = list(v_tiles)
++        r = 0 if self.keys is None else self.keys.shape[2]
++        self.offset = len(self._k_tiles) * self.tile + r
++        if self.keys is not None:
++            self._dtype = self.keys.dtype
++            self._H_k = _hadamard(self.keys.shape[-1])
++            self._H_v = _hadamard(self.values.shape[-1])
++
++    @property
++    def meta_state(self):
++        return tuple(
++            map(
++                str,
++                (
++                    self.offset,
++                    self.tile,
++                    self.k_bits,
++                    self.v_bits,
++                    self.sinkhorn_iters,
++                ),
++            )
++        )
++
++    @meta_state.setter
++    def meta_state(self, v):
++        (
++            self.offset,
++            self.tile,
++            self.k_bits,
++            self.v_bits,
++            self.sinkhorn_iters,
++        ) = map(int, v)
++
++    def size(self):
++        return self.offset
++
++    def is_trimmable(self):
++        return True
++
++    def trim(self, n):
++        n = min(self.offset, n)
++        res = 0 if self.keys is None else self.keys.shape[2]
++        while n > res and self._k_tiles:
++            if getattr(self, "_H_k", None) is None:
++                self._H_k = _hadamard(self._k_tiles[-1]["s_col"].shape[-1])
++                self._H_v = _hadamard(self._v_tiles[-1]["s_col"].shape[-1])
++            kr = _dequant_k_tile(
++                self._k_tiles[-1], self._H_k, self.k_bits, self.tile
++            )
++            vr = _dequant_v_tile(
++                self._v_tiles[-1],
++                self._H_v,
++                self.v_bits,
++                self._H_v.shape[0],
++            )
++            if self._dtype is not None:
++                kr = kr.astype(self._dtype)
++                vr = vr.astype(self._dtype)
++            self.keys = (
++                kr if self.keys is None or res == 0
++                else mx.concatenate([kr, self.keys], axis=-2)
++            )
++            self.values = (
++                vr if self.values is None or res == 0
++                else mx.concatenate([vr, self.values], axis=-2)
++            )
++            res += self.tile
++            self._k_tiles.pop()
++            self._v_tiles.pop()
++        drop = min(n, res)
++        if drop == res:
++            self.keys = self.values = None
++        else:
++            self.keys = self.keys[:, :, : res - drop, :]
++            self.values = self.values[:, :, : res - drop, :]
++        self.offset -= n
++        return n
++
++    @classmethod
++    def from_state(cls, state, meta_state):
++        obj = cls.__new__(cls)
++        obj.state = state
++        obj.meta_state = meta_state
++        return obj
++
++    def make_mask(self, *args, **kwargs):
++        from .cache import create_attention_mask
++
++        return create_attention_mask(
++            *args, offset=self.offset, **kwargs
++        )
++
++    def empty(self):
++        return self.keys is None and not self._k_tiles
++
++    @property
++    def nbytes(self):
++        total = 0
++        for recs in (self._k_tiles, self._v_tiles):
++            for r in recs:
++                for a in r.values():
++                    total += a.nbytes
++        if self.keys is not None:
++            total += self.keys.nbytes + self.values.nbytes
++        return total
+--- a/mlx_lm/models/cache.py	2026-12-12 20:45:17.601538491 -0600
++++ b/mlx_lm/models/cache.py	2026-12-12 20:45:17.618538346 -0600
+@@ -11,6 +11,7 @@
+ from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
+ 
+ from .base import create_causal_mask
++from .kvarn import KVarNQuantizedKVCache
+ 
+ 
+ def make_prompt_cache(
+@@ -383,6 +384,20 @@
+         return n
+ 
+     def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
++        if os.environ.get("MLX_OMARCHY_KVARN", "0") == "1":
++            # KVarN K4V2 prototype (arXiv:2606.03458): calibration-free
++            # rotated dual-axis-normalized KV cache, 4-bit keys + 2-bit
++            # values. MLX_OMARCHY_KVARN_TILE selects the token block
++            # (64 or 128; default 128).
++            kvarn = KVarNQuantizedKVCache(
++                tile=int(os.environ.get("MLX_OMARCHY_KVARN_TILE", "128"))
++            )
++            if self.keys is not None and self.offset > 0:
++                kvarn.update_and_fetch(
++                    self.keys[..., : self.offset, :],
++                    self.values[..., : self.offset, :],
++                )
++            return kvarn
+         quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
+         quant_cache.offset = self.offset
+         if self.keys is not None:
