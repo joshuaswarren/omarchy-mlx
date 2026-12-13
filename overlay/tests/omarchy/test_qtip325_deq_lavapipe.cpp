@@ -38,15 +38,21 @@ namespace {
 
 constexpr uint32_t kL = 16u;
 
-uint32_t arm_kv(uint32_t mode) { return (mode == 2u || mode == 4u) ? 4u : 3u; }
+uint32_t arm_kv(uint32_t mode) {
+  return (mode == 2u || mode == 4u || mode == 6u) ? 4u : 3u;
+}
 uint32_t arm_group(uint32_t mode) {
-  return (mode == 2u || mode == 4u) ? 32u : 64u;
+  return (mode == 2u || mode == 4u || mode == 6u) ? 32u : 64u;
 }
-// The vectorized arms (3/4) decode the same values as the serial arms
-// (0/2) — the trellis window makes the walk dependency-free.
+// The vectorized arms (3/4) and the fused GEMV arms (5/6) decode the
+// same values as the serial arms (0/2) — the trellis window makes the
+// walk dependency-free.
 uint32_t arm_ref_mode(uint32_t mode) {
-  return mode == 3u ? 0u : mode == 4u ? 2u : mode;
+  return (mode == 3u || mode == 5u) ? 0u
+       : (mode == 4u || mode == 6u) ? 2u : mode;
 }
+bool arm_fused(uint32_t mode) { return mode == 5u || mode == 6u; }
+uint32_t arm_nchunks(uint32_t n) { return (n + 15u) / 16u; }
 uint32_t arm_row_words(uint32_t n, uint32_t mode) {
   return (n * arm_kv(mode) + 31u) / 32u + 1u;
 }
@@ -320,7 +326,7 @@ bool vk_init(VkRig& v) {
   smi.pCode = reinterpret_cast<const uint32_t*>(qtip325_deq);
   REQUIRE(vkCreateShaderModule(v.device, &smi, nullptr, &v.module) == VK_SUCCESS);
 
-  VkDescriptorPoolSize ps[4]{};
+  VkDescriptorPoolSize ps[5]{};
   for (auto& p : ps) {
     p.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     p.descriptorCount = 1u;
@@ -328,11 +334,11 @@ bool vk_init(VkRig& v) {
   VkDescriptorPoolCreateInfo pi{};
   pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   pi.maxSets = 1u;
-  pi.poolSizeCount = 4u;
+  pi.poolSizeCount = 5u;
   pi.pPoolSizes = ps;
   REQUIRE(vkCreateDescriptorPool(v.device, &pi, nullptr, &v.pool) == VK_SUCCESS);
-  VkDescriptorSetLayoutBinding lb[4]{};
-  for (uint32_t i = 0u; i < 4u; ++i) {
+  VkDescriptorSetLayoutBinding lb[5]{};
+  for (uint32_t i = 0u; i < 5u; ++i) {
     lb[i].binding = i;
     lb[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     lb[i].descriptorCount = 1u;
@@ -340,7 +346,7 @@ bool vk_init(VkRig& v) {
   }
   VkDescriptorSetLayoutCreateInfo li{};
   li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  li.bindingCount = 4u;
+  li.bindingCount = 5u;
   li.pBindings = lb;
   REQUIRE(vkCreateDescriptorSetLayout(v.device, &li, nullptr, &v.set_layout) ==
           VK_SUCCESS);
@@ -469,8 +475,8 @@ void vk_upload(const VkRig& v, const VkBuf* host, VkBuf* dev, uint32_t n) {
 }
 
 void vk_bind_buffers(const VkRig& v, const VkBuf* bufs, uint32_t n) {
-  VkDescriptorBufferInfo dbi[4]{};
-  VkWriteDescriptorSet writes[4]{};
+  VkDescriptorBufferInfo dbi[5]{};
+  VkWriteDescriptorSet writes[5]{};
   for (uint32_t i = 0u; i < n; ++i) {
     dbi[i] = {bufs[i].buf, 0, VK_WHOLE_SIZE};
     writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -518,6 +524,7 @@ void vk_dispatch(const VkRig& v, uint32_t n_rows, uint32_t n_weights,
 // codebook, sized for the arm.
 struct Payload {
   std::vector<uint32_t> idx, scales, tlut, out;
+  std::vector<float> x;
   uint32_t row_words, scale_words;
 };
 
@@ -546,7 +553,13 @@ Payload make_payload(uint32_t rows, uint32_t n, uint32_t mode,
         f32_to_f16(static_cast<float>(s % 8192u) * 0.001f - 4.096f);
     p.tlut[s >> 1u] |= static_cast<uint32_t>(h) << ((s & 1u) * 16u);
   }
-  p.out.assign(static_cast<size_t>(rows) * n, 0xDEADBEEFu);
+  p.out.assign(static_cast<size_t>(rows) *
+                   (arm_fused(mode) ? arm_nchunks(n) : n),
+               0xDEADBEEFu);
+  p.x.assign(n, 0.0f);
+  for (uint32_t i = 0u; i < n; ++i) {
+    p.x[i] = static_cast<float>(static_cast<int>(i % 17u) - 8) * 0.125f;
+  }
   return p;
 }
 
@@ -558,22 +571,24 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
   constexpr uint32_t kRows = 4u, kN = 256u;
   std::mt19937 rng(0x51731u);
 
-  VkBuf bufs[4];
-  for (uint32_t i = 0u; i < 4u; ++i) {
+  VkBuf bufs[5];
+  for (uint32_t i = 0u; i < 5u; ++i) {
     // max sizes cover every arm
     const VkDeviceSize sz = (i == 0)   ? kRows * arm_row_words(kN, 2u) * 4u
                             : (i == 1) ? kRows * arm_scale_words(kN, 2u) * 4u
                             : (i == 2) ? kRows * kN * 4u
-                                       : 32768u * 4u;
+                            : (i == 3) ? 32768u * 4u
+                                       : kN * 4u;
     vk_make_buffer(v, sz, bufs[i]);
   }
-  vk_bind_buffers(v, bufs, 4u);
+  vk_bind_buffers(v, bufs, 5u);
 
-  for (uint32_t mode = 0u; mode < 5u; ++mode) {
+  for (uint32_t mode = 0u; mode < 7u; ++mode) {
     auto p = make_payload(kRows, kN, mode, rng);
     std::memcpy(bufs[0].map, p.idx.data(), p.idx.size() * 4u);
     std::memcpy(bufs[1].map, p.scales.data(), p.scales.size() * 4u);
     std::memcpy(bufs[3].map, p.tlut.data(), p.tlut.size() * 4u);
+    std::memcpy(bufs[4].map, p.x.data(), p.x.size() * 4u);
     std::memset(bufs[2].map, 0xEE, bufs[2].bytes);
 
     vk_dispatch(v, kRows, kN, mode);
@@ -582,24 +597,47 @@ TEST_CASE("qtip325_deq: the Vulkan decode is bit-exact vs the host reference") {
     std::memcpy(got.data(), bufs[2].map, p.out.size() * 4u);
     uint32_t mismatches = 0u;
     uint32_t max_ulp = 0u;
+    const uint32_t ncols = arm_fused(mode) ? arm_nchunks(kN) : kN;
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
       ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
                      p.tlut, arm_ref_mode(mode), kN, expect.data());
-      for (uint32_t i = 0u; i < kN; ++i) {
+      for (uint32_t c = 0u; c < ncols; ++c) {
+        float ref;
+        float sabs = 0.0f;
+        if (arm_fused(mode)) {
+          float acc = 0.0f;
+          const uint32_t i0 = c * 16u;
+          for (uint32_t i = i0; i < i0 + 16u && i < kN; ++i) {
+            const float t = p.x[i] * expect[i];
+            acc += t;
+            sabs += std::fabs(t);
+          }
+          ref = acc;
+        } else {
+          ref = expect[c];
+        }
         float g;
-        std::memcpy(&g, &got[r * kN + i], 4u);
-        const uint32_t u = ulp_diff(g, expect[i]);
+        std::memcpy(&g, &got[r * ncols + c], 4u);
+        const uint32_t u = ulp_diff(g, ref);
         if (u > max_ulp) {
           max_ulp = u;
         }
-        if (u > 4u) {
+        if (arm_fused(mode)) {
+          // Fused partials accumulate 16 terms; the driver may contract
+          // the multiply-add to FMA, and cancellation makes the ulp gap
+          // unbounded. Gate on absolute error vs the term magnitudes —
+          // an indexing or decode bug lands O(sabs) away, far over this.
+          if (std::fabs(g - ref) > 1e-5f * (sabs + 1e-30f)) {
+            ++mismatches;
+          }
+        } else if (u > 4u) {
           ++mismatches;
         }
       }
     }
     CHECK(mismatches == 0u);
-    MESSAGE("mode ", mode, ": f32 weights compared: ", kRows * kN,
+    MESSAGE("mode ", mode, ": f32 values compared: ", kRows * ncols,
             " max ulp diff: ", max_ulp);
   }
 }
@@ -705,30 +743,33 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
   constexpr uint32_t kRows = 256u, kN = 4096u, kIters = 200u;
   std::mt19937 rng(0xBE17C0u);
 
-  VkBuf staging[4], bufs[4];
-  for (uint32_t i = 0u; i < 4u; ++i) {
+  VkBuf staging[5], bufs[5];
+  for (uint32_t i = 0u; i < 5u; ++i) {
     const VkDeviceSize sz =
         (i == 0)   ? VkDeviceSize(kRows) * arm_row_words(kN, 2u) * 4u
         : (i == 1) ? VkDeviceSize(kRows) * arm_scale_words(kN, 2u) * 4u
         : (i == 3) ? VkDeviceSize(kRows) * kN * 4u
+        : (i == 4) ? VkDeviceSize(kN) * 4u
                    : 32768u * 4u;
     vk_make_buffer(v, sz, staging[i]);
     vk_make_buffer(v, sz, bufs[i], true);
   }
-  // binding order: idx, scales, out, tlut — out stays host-visible for
+  // binding order: idx, scales, out, tlut, x — out stays host-visible for
   // the correctness readback; the fetched payload lives on-device.
-  VkBuf bound[4] = {bufs[0], bufs[1], bufs[3], bufs[2]};
-  vk_bind_buffers(v, bound, 4u);
+  VkBuf bound[5] = {bufs[0], bufs[1], bufs[3], bufs[2], bufs[4]};
+  vk_bind_buffers(v, bound, 5u);
 
-  double us_sum[5] = {};
-  uint32_t arm_n[5] = {};
-  // ABBA interleave: serial vs vectorized, both bpw arms
-  for (uint32_t mode : {0u, 2u, 3u, 4u, 4u, 3u, 2u, 0u}) {
+  double us_sum[7] = {};
+  uint32_t arm_n[7] = {};
+  // ABBA interleave: serial vs vectorized vs fused-GEMV, both bpw arms
+  for (uint32_t mode : {0u, 2u, 3u, 4u, 5u, 6u, 6u, 5u, 4u, 3u, 2u, 0u}) {
     auto p = make_payload(kRows, kN, mode, rng);
     std::memcpy(staging[0].map, p.idx.data(), p.idx.size() * 4u);
     std::memcpy(staging[1].map, p.scales.data(), p.scales.size() * 4u);
     std::memcpy(staging[2].map, p.tlut.data(), p.tlut.size() * 4u);
     vk_upload(v, staging, bufs, 3u);
+    std::memcpy(staging[4].map, p.x.data(), p.x.size() * 4u);
+    vk_copy(v, staging[4], bufs[4], VkDeviceSize(kN) * 4u);
 
     // bit-exactness on this device first — one dispatch, full compare
     vk_dispatch(v, kRows, kN, mode);
@@ -737,24 +778,54 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
     std::memcpy(got.data(), staging[3].map, p.out.size() * 4u);
     uint32_t mismatches = 0u;
     uint32_t max_ulp = 0u;
+    float max_rel = 0.0f;
+    const uint32_t ncols = arm_fused(mode) ? arm_nchunks(kN) : kN;
     for (uint32_t r = 0u; r < kRows; ++r) {
       std::vector<float> expect(kN);
       ref_decode_row(p.idx, r * p.row_words, p.scales, r * p.scale_words,
                      p.tlut, arm_ref_mode(mode), kN, expect.data());
-      for (uint32_t i = 0u; i < kN; ++i) {
+      for (uint32_t c = 0u; c < ncols; ++c) {
+        float ref;
+        float sabs = 0.0f;
+        if (arm_fused(mode)) {
+          float acc = 0.0f;
+          const uint32_t i0 = c * 16u;
+          for (uint32_t i = i0; i < i0 + 16u && i < kN; ++i) {
+            const float t = p.x[i] * expect[i];
+            acc += t;
+            sabs += std::fabs(t);
+          }
+          ref = acc;
+        } else {
+          ref = expect[c];
+        }
         float g;
-        std::memcpy(&g, &got[r * kN + i], 4u);
-        const uint32_t u = ulp_diff(g, expect[i]);
+        std::memcpy(&g, &got[r * ncols + c], 4u);
+        const uint32_t u = ulp_diff(g, ref);
         if (u > max_ulp) {
           max_ulp = u;
         }
-        if (u > 4u) {
+        if (arm_fused(mode)) {
+          // Fused partials accumulate 16 terms; the driver may contract
+          // the multiply-add to FMA, and cancellation makes the ulp gap
+          // unbounded. Gate on absolute error vs the term magnitudes —
+          // an indexing or decode bug lands O(sabs) away, far over this.
+          const float rel = std::fabs(g - ref) / (sabs + 1e-30f);
+          if (rel > max_rel) {
+            max_rel = rel;
+          }
+          if (rel > 1e-5f) {
+            ++mismatches;
+          }
+        } else if (u > 4u) {
           ++mismatches;
         }
       }
     }
     CHECK(mismatches == 0u);
-    MESSAGE("mode ", mode, " bench arm max ulp diff: ", max_ulp);
+    MESSAGE("mode ", mode, " bench arm ",
+            (arm_fused(mode) ? "max scaled err: " : "max ulp diff: "),
+            (arm_fused(mode) ? max_rel : float(max_ulp)));
 
     vk_dispatch(v, kRows, kN, mode);  // warm
     const auto t0 = std::chrono::steady_clock::now();
@@ -763,18 +834,21 @@ TEST_CASE("qtip325 bench: the decode arm's fetch rate vs the prefill arm's") {
     const double us =
         std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
     const uint64_t fetch =
-        uint64_t(kRows) * (p.row_words - 1u + p.scale_words) * 4u;
+        uint64_t(kRows) * (p.row_words - 1u + p.scale_words) * 4u +
+        (arm_fused(mode) ? uint64_t(kN) * 4u : 0u);
     const double gbps = double(fetch) / (us * 1e3);
     const double mwps = double(kRows) * kN / us;
     us_sum[mode] += us;
     arm_n[mode]++;
     MESSAGE("mode ", mode, " arm: ", us, " us/dispatch, ", gbps,
-            " GB/s fetched, ", mwps, " Mweights/s",
-            " (mismatches ", mismatches, ")");
+            " GB/s fetched, ", mwps, " Mweights/s, out ",
+            p.out.size() * 4u, " B (mismatches ", mismatches, ")");
   }
-  const char* names[5] = {"serial-3.25bpw", "serial-tlut-3.25bpw",
-                          "serial-4.5bpw", "vec-3.25bpw", "vec-4.5bpw"};
-  for (uint32_t mode : {0u, 2u, 3u, 4u}) {
+  const char* names[7] = {"serial-3.25bpw", "serial-tlut-3.25bpw",
+                          "serial-4.5bpw",  "vec-3.25bpw",
+                          "vec-4.5bpw",     "fused-3.25bpw",
+                          "fused-4.5bpw"};
+  for (uint32_t mode : {0u, 2u, 3u, 4u, 5u, 6u}) {
     MESSAGE("ABBA mean mode ", mode, " (", names[mode],
             "): ", us_sum[mode] / arm_n[mode], " us/dispatch");
   }

@@ -14,6 +14,9 @@
 //   mode 3 — vectorized 3.25 bpw: state_i assembled directly from the
 //     18-bit code window [3i-15, 3i+2], 1mad emit.
 //   mode 4 — vectorized 4.5 bpw: per-weight affine q4.
+//   mode 5 — fused 3.25 bpw GEMV: acc = sum x[i] * W[r,i] over the VEC
+//     chunk, written as a per-chunk partial (no atomics, deterministic).
+//   mode 6 — fused 4.5 bpw GEMV: same shape on the affine arm.
 // The trellis walk is state <- (state >> kv) | (code << (L - kv)).
 
 layout(local_size_x = 64, local_size_y = 1) in;
@@ -22,6 +25,7 @@ layout(set = 0, binding = 0) readonly buffer Idx { uint data[]; } idx;
 layout(set = 0, binding = 1) readonly buffer Scales { uint data[]; } scales;
 layout(set = 0, binding = 2) writeonly buffer Out { float data[]; } outbuf;
 layout(set = 0, binding = 3) readonly buffer Tlut { uint data[]; } tlut;
+layout(set = 0, binding = 4) readonly buffer Act { float data[]; } xbuf;
 
 layout(push_constant) uniform Params {
   uint n_rows;
@@ -49,8 +53,10 @@ float scale_at(uint r, uint i, uint group) {
 }
 
 void main() {
-  uint kv = (p.mode == 2u || p.mode == 4u) ? 4u : 3u;
-  uint group = (p.mode == 2u || p.mode == 4u) ? 32u : 64u;
+  bool q4 = (p.mode == 2u || p.mode == 4u || p.mode == 6u);
+  bool fused = (p.mode == 5u || p.mode == 6u);
+  uint kv = q4 ? 4u : 3u;
+  uint group = q4 ? 32u : 64u;
   uint row_words = (p.n_weights * kv + 31u) / 32u + 1u;  // +1 pad: tail read-ahead
 
   if (p.mode >= 3u) {
@@ -64,11 +70,12 @@ void main() {
     uint base = r * row_words;
     uint i0 = gl_GlobalInvocationID.x * VEC;
     if (i0 >= p.n_weights) return;
+    float acc = 0.0;
     for (uint c = 0u; c < VEC; ++c) {
     uint i = i0 + c;
-    if (i >= p.n_weights) return;
+    if (i >= p.n_weights) break;
     float w;
-    if (p.mode == 4u) {
+    if (q4) {
       uint pos = i * 4u;
       uint w0 = idx.data[base + (pos >> 5u)];
       uint sh = pos & 31u;
@@ -96,7 +103,15 @@ void main() {
       }
       w = dec1mad(state);
     }
-    outbuf.data[r * p.n_weights + i] = w * scale_at(r, i, group);
+    if (fused) {
+      acc += xbuf.data[i] * (w * scale_at(r, i, group));
+    } else {
+      outbuf.data[r * p.n_weights + i] = w * scale_at(r, i, group);
+    }
+    }
+    if (fused) {
+      uint nchunks = (p.n_weights + VEC - 1u) / VEC;
+      outbuf.data[r * nchunks + (i0 / VEC)] = acc;
     }
     return;
   }
