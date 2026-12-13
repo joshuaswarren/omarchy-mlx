@@ -168,27 +168,28 @@ uw = mx.random.normal((E, N, K), dtype=mx.float16) * 0.25
 gwq, gws, gwb = mx.quantize(gw, group_size=64, bits=4)
 uwq, uws, uwb = mx.quantize(uw, group_size=64, bits=4)
 
+def swiglu_pair(x, rhs, sorted_indices=False):
+    g = mx.gather_qmm(x, gwq, gws, gwb, rhs_indices=rhs, transpose=True, group_size=64, bits=4, sorted_indices=sorted_indices)
+    u = mx.gather_qmm(x, uwq, uws, uwb, rhs_indices=rhs, transpose=True, group_size=64, bits=4, sorted_indices=sorted_indices)
+    return nn.silu(g) * u
+
 # 1. Decode shape (M=1, unsorted, 4 rows < 8*E): must keep GatherQmmQ4W2R2S8SwigluF16.
-xd = mx.random.normal((1, 1, 1, K), dtype=mx.float16) * 0.25
-rh_d = mx.array([[0, 2, 5, 7]], dtype=mx.uint32)
+xd = mx.random.normal((1, 1, 1, 1, K), dtype=mx.float16) * 0.25
+rh_d = mx.array([[[0, 2, 5, 7]]], dtype=mx.uint32)
 mx.eval(xd, gwq, gws, gwb, uwq, uws, uwb, rh_d); mx.synchronize()
 os.environ["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
-gd = mx.gather_qmm(xd, gwq, gws, gwb, rhs_indices=rh_d, transpose=True, group_size=64, bits=4)
-ud = mx.gather_qmm(xd, uwq, uws, uwb, rhs_indices=rh_d, transpose=True, group_size=64, bits=4)
-yd = gd * mx.sigmoid(gd) * ud
+yd = swiglu_pair(xd, rh_d, sorted_indices=False)
 mx.eval(yd); mx.synchronize()
 os.environ.pop("MLX_OMARCHY_TRACE_DISPATCH", None)
 print("DECODE_END", flush=True)
 
 # 2. Sorted prefill shape (M=64, 256 rows >= 8*E=64, sorted_indices=True):
 #    must yield to GatherQmmTileAffineCoopmat16F16 when coopmat16 is active.
-xp = mx.random.normal((64 * TK, 1, 1, K), dtype=mx.float16) * 0.25
+xp = mx.random.normal((64 * TK, 1, K), dtype=mx.float16) * 0.25
 rh_p = mx.sort(mx.random.randint(0, E, (64 * TK,), dtype=mx.uint32))
 mx.eval(xp, rh_p); mx.synchronize()
 os.environ["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
-gp = mx.gather_qmm(xp, gwq, gws, gwb, rhs_indices=rh_p, transpose=True, group_size=64, bits=4, sorted_indices=True)
-up = mx.gather_qmm(xp, uwq, uws, uwb, rhs_indices=rh_p, transpose=True, group_size=64, bits=4, sorted_indices=True)
-yp = gp * mx.sigmoid(gp) * up
+yp = swiglu_pair(xp, rh_p, sorted_indices=True)
 mx.eval(yp); mx.synchronize()
 os.environ.pop("MLX_OMARCHY_TRACE_DISPATCH", None)
 arr = np.array(yp.astype(mx.float32))
