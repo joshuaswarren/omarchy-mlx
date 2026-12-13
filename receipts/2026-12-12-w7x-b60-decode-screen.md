@@ -91,12 +91,20 @@ PR #2293 (SdpaDecodeKvarnK4V2) targets. bf16-KV decode vs context:
 | 9 991      | 171         | 31.9       | 31.3     |
 | 19 996     | 196         | **5.4**    | 184.6    |
 
-The 10K->20K drop is not a smooth bandwidth slope — 31.9 -> 5.4 t/s is a
-cliff, i.e. the decode attention route likely falls off its fused path above
-a key-count threshold (BMG `sdpa_decode_split` admits from 512 keys; worth
-checking what runs at 20K keys). KVarN-style KV compression attacks both the
-slope and the cliff: 4x fewer KV bytes and the fused kernel's own grid.
+The 10K->20K drop in that sweep is a cliff, not a smooth bandwidth slope.
+Follow-up in clean processes (same model, ~25K ctx) shows it does not
+reproduce with replay off — `DECODE_REPLAY=0` gives 37.3 t/s vs
+`DECODE_REPLAY=1` at 20.9 t/s, and the replay arm emits a different token
+stream. The 5.4 t/s figure was measured in a sequential sweep process under
+default env and is best explained by replay overhead compounding with heap
+pressure across the 5K/10K/20K sequence — not a fused-route fallout.
+KVarN-style KV compression still attacks the slope; the cliff is a replay
+pathology to fix, not a missing-KV-quant symptom.
 
-Headline: at >=10K ctx on B60 the KV term costs ~13 ms/token and dominates;
-quantized-KV decode is absent today, so >15% at long context is only a
-kernel away.
+Headline: at >=10K ctx on B60 the KV term costs ~13 ms/token and dominates.
+Follow-up: fused q8-KV decode (`mx.fast.quantized_sdpa_decode`) does run on
+BMG once mlx-lm's q8-SDPA-decode patch is applied and `DECODE_REPLAY=0` —
+token-exact vs bf16 at 12.5K and 25K ctx — but is ~13% slower (32.5 vs 37.3
+t/s at 25K), so it is not a speedup at these depths. Replay currently
+segfaults on quantized-KV step graphs (leaf patching over packed uint32
+buffers), so the two paths are mutually exclusive today.
