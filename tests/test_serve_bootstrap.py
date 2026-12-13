@@ -449,6 +449,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-server-skip-logprob-read.patch",
                 "mlx-lm-kvarn-kv.patch",
                 "mlx-lm-afmoe-eq4-topk.patch",
+                "mlx-lm-twoseg-kv.patch",
                 "mlx-lm-sealkv.patch",
             }
             self.assertEqual(needed - fetched - only_032, set())

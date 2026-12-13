@@ -242,7 +242,7 @@
 +
 +  const bool routed = bits_ok && (group_size == 64 || group_size == 32) &&
 +      block_pow2 && sealed_len > 0 && (sealed_len % block_size) == 0 &&
-+      batch == 1 && q_len >= 1 && q_len <= 8 && head_dim == 128 &&
++      batch == 1 && q_len >= 1 && q_len <= 8 && (head_dim == 128 || head_dim == 256) &&
 +      q.dtype() == bfloat16 && heads > 0 && kv_heads > 0 &&
 +      (heads % kv_heads) == 0 && heads <= 65535 && kv_heads <= 65535 &&
 +      total_k > 0 && total_k < 1048577 &&

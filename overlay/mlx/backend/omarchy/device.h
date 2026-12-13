@@ -1486,6 +1486,27 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// Pipelined-load twins of the plain-W2 (non-upfront) G13C hot tiles —
+// QmmVecQ4SwigluBF16R2S19W2FastP2 and
+// QmmVecQ4ResNormBF16R2S10W2VecFastP2 (QMM_W2_PIPE on the low-register
+// serial fast-tile loop). Identical geometry and accumulation order;
+// the fused-parity differential cases compare them array-level. Env-opt-
+// in only: the 16-inch M1 Max
+// G13C ABBA measured resnorm-P2 -7.5% and swiglu-P2 neutral (double-
+// buffered loads cost more than the latency they hide on the low-register
+// tiles), so no device takes these by default. =1 opts in, =0 vetoes.
+inline bool qmm_swiglu_r2s19_p2_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19_P2");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_P2");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
   return (width + 61u) / 62u;
 }
@@ -1759,7 +1780,7 @@ inline bool qmm_lm_wg_fits(uint32_t lanes, uint32_t max_invocations,
 // 15520 (R2S8W2) to 3880 for 4x better x L1 reuse and lower workgroup dispatch
 // overhead. Default on G14C, G13G, G16G (+0.56% on 4B ctx512 and stacks to
 // +8.19%/+8.23% 5/5 ABBA on 2B), G17C, and G13C (BEY-05: plain R2S32W2 won
-// the matched disjoint jw16 ABBA on the greedy head, 4B@2048 +0.4% 4/5 pairs,
+// the matched disjoint 16-inch M1 Max ABBA on the greedy head, 4B@2048 +0.4% 4/5 pairs,
 // 4B@512 +0.5% 3/3, 9B@2048 +0.4% 3/3, every leg bit-exact; on the non-greedy
 // head it keeps Inkling-2-Mini's K=2304 vocabulary off R2S4W2).
 // RADV GFX1201 (RX 9070, Mesa 26.3.1): paired same-process ABBA,
@@ -2258,7 +2279,7 @@ inline bool qmm_bf16w_batch_part(const std::string& device_name) {
 // that exact shape can dispatch the kernel at all, so a wider
 // default cannot reroute anything that lacks it.
 //   BMG G21 (Intel Arc Pro B60 eGPU, ANV/xe driver), Qwen3-4B-4bit
-//   prefill on jw16: kernel time 1649.6 -> ~770 ms (2.10x); quiet-host
+//   prefill on the 16-inch M1 Max: kernel time 1649.6 -> ~770 ms (2.10x); quiet-host
 //   5-pair ABBA wall +54% pp512, +94% pp2048, 5/5, PRED_SHA identical
 //   (PAR-28, PR #836).
 //   The same switch also admits QmmPrefillIntelF16, the f16-operand

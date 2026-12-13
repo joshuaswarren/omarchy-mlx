@@ -2957,6 +2957,31 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSealKvK4V2P1R2BF16Hd128,
   SdpaDecodeSealKvK4V2P1R4BF16Hd128,
   SdpaDecodeSealKvK4V2P1R8BF16Hd128,
+  // Appended to keep profile kernel ids stable: QMM_W2_PIPE twins of the
+  // plain-W2 (non-upfront) G13C hot tiles — swiglu R2S19 (608 threads) and
+  // resnorm-midSB R2S10 (320 threads). Same math, double-buffered loads.
+  QmmVecQ4SwigluBF16R2S19W2FastP2,
+  QmmVecQ4ResNormBF16R2S10W2VecFastP2,
+  // SealKV Phase 2B: head_dim=256 Split-K P1 + P2 (Qwen3.5/Qwen4/Gemma-3).
+  SdpaDecodeSplitMsP2BF16Hd256,
+  SdpaDecodeSealKvQ4P1R1BF16Hd256,
+  SdpaDecodeSealKvQ4P1R2BF16Hd256,
+  SdpaDecodeSealKvQ4P1R4BF16Hd256,
+  SdpaDecodeSealKvQ4P1R8BF16Hd256,
+  SdpaDecodeSealKvQ8P1R1BF16Hd256,
+  SdpaDecodeSealKvQ8P1R2BF16Hd256,
+  SdpaDecodeSealKvQ8P1R4BF16Hd256,
+  SdpaDecodeSealKvQ8P1R8BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R1BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R2BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R4BF16Hd256,
+  SdpaDecodeSealKvK4V2P1R8BF16Hd256,
+  // Two-segment build of the R4 split-K decode pass 1 (same .comp,
+  // -DSDPA_SEG=1): the dispatch's block index is offset by a segment base
+  // and the scratch per-head stride is the merged block count, so a
+  // shared prefix and a private tail each run one pass-1 dispatch into
+  // one scratch without a concat. Appended before Count.
+  SdpaDecodeSplitP1SegR4BF16Hd128,
   Count,
 };
 

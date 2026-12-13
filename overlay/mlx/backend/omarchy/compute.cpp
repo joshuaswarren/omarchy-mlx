@@ -561,6 +561,7 @@
 #include "qmm_vec_q4_resnorm_bf16_r2s19w2_vec.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s8w2_vec_fast.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast.h"
+#include "qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_p2.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast.h"
 #include "qmm_vec_q4_resnorm_bf16_r2s19w2_vec_up_fast.h"
 #include "qmm_vec_q4_outgate_resnorm_bf16.h"
@@ -606,6 +607,7 @@
 #include "sdpa_decode_split_p1_g2.h"
 #include "sdpa_decode_split_p1_g4.h"
 #include "sdpa_decode_split_p1_g8.h"
+#include "sdpa_decode_split_p1_seg_g4.h"
 #include "sdpa_decode_split_p1_g1_qrope.h"
 #include "sdpa_decode_split_p1_g2_qrope.h"
 #include "sdpa_decode_split_p1_g4_qrope.h"
@@ -1179,6 +1181,19 @@
 #include "sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd128.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd128.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd128.h"
+#include "sdpa_decode_split_ms_p2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r1_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r4_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r8_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r1_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r4_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r8_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_extreme_bf16.h"
 #include "reduce_row_extreme_f16.h"
@@ -1439,6 +1454,7 @@
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast.h"
+#include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast_p2.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s32w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s16w2_fast_d2048.h"
@@ -1655,6 +1671,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitP1SegR4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256:
@@ -1772,6 +1789,19 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
     case ComputeKernel::GatherQmmExpertGroup4:
     // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
     case ComputeKernel::Qwen4RouterScoresF32:
@@ -2165,6 +2195,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     // 320-lane workgroups (SLOTS_PER_GROUP=10).
     case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast:
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastP2:
       return 320u;
 
     // 608/640-lane workgroups (SLOTS_PER_GROUP=19/20).
@@ -2273,6 +2304,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
       return 480u;
 
     case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2:
       return 608u;
 
     case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast:
@@ -4036,6 +4068,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_p2_bk64, sdpa_decode_split_p2_bk64_size};
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
       return {sdpa_decode_split_p1m_g4, sdpa_decode_split_p1m_g4_size};
+    case ComputeKernel::SdpaDecodeSplitP1SegR4BF16Hd128:
+      return {
+          sdpa_decode_split_p1_seg_g4, sdpa_decode_split_p1_seg_g4_size};
     case ComputeKernel::SdpaDecodeOnedispBF16Hd128:
       return {sdpa_decode_onedisp_bf16_hd128, sdpa_decode_onedisp_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:
@@ -5144,6 +5179,32 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd128, sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd128:
       return {sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd128, sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256:
+      return {sdpa_decode_split_ms_p2_bf16_hd256, sdpa_decode_split_ms_p2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r1_bf16_hd256, sdpa_decode_sealkv_q4_p1_r1_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r2_bf16_hd256, sdpa_decode_sealkv_q4_p1_r2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r4_bf16_hd256, sdpa_decode_sealkv_q4_p1_r4_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R8BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r8_bf16_hd256, sdpa_decode_sealkv_q4_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R1BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r1_bf16_hd256, sdpa_decode_sealkv_q8_p1_r1_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R2BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r2_bf16_hd256, sdpa_decode_sealkv_q8_p1_r2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R4BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r4_bf16_hd256, sdpa_decode_sealkv_q8_p1_r4_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R8BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r8_bf16_hd256, sdpa_decode_sealkv_q8_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R1BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
     case ComputeKernel::ReduceRowChunkF32:
@@ -5686,6 +5747,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast,
           qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_size};
+    case ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastP2:
+      return {
+          qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_p2,
+          qmm_vec_q4_resnorm_bf16_r2s10w2_vec_fast_p2_size};
     case ComputeKernel::QmmVecQ4ResNormBF16R2S20W2VecUpFast:
       return {
           qmm_vec_q4_resnorm_bf16_r2s20w2_vec_up_fast,
@@ -5927,6 +5992,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_swiglu_bf16_r2s19w2_fast,
           qmm_vec_q4_swiglu_bf16_r2s19w2_fast_size};
+    case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2:
+      return {
+          qmm_vec_q4_swiglu_bf16_r2s19w2_fast_p2,
+          qmm_vec_q4_swiglu_bf16_r2s19w2_fast_p2_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast:
       return {
           qmm_vec_q4_swiglu_bf16_r2s32w2_fast,

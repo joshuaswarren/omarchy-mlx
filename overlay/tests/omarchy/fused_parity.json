@@ -266,6 +266,22 @@
     "SdpaDecodeKvarnK4V2Sg16BF16Hd128",
     "SdpaDecodeKvarnK4V2Sg32BF16Hd128"
    ]
+  },
+  "resnorm-d2560-w2pipe-p2": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 variant is bit-exact",
+   "kernels_admission": {
+    "QmmVecQ4ResNormBF16R2S10W2VecFastP2": "QmmVecQ4ResNormBF16R2S10W2VecFast"
+   },
+   "kernels": []
+  },
+  "swiglu-r2s19-w2pipe-p2": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact",
+   "kernels_admission": {
+    "QmmVecQ4SwigluBF16R2S19W2FastP2": "QmmVecQ4SwigluBF16R2S19W2Fast"
+   },
+   "kernels": []
   }
  },
  "tolerances": {

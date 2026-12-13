@@ -37,6 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SHADER = ROOT / "overlay/mlx/backend/omarchy/shaders/sdpa_decode_sealkv_p1.comp"
+SHADER_P2 = ROOT / "overlay/mlx/backend/omarchy/shaders/sdpa_decode_split_ms_p2.comp"
 COMPUTE_H = ROOT / "overlay/mlx/backend/omarchy/compute.h"
 
 VARIANTS = [
@@ -83,11 +84,12 @@ class SealKvContractTests(unittest.TestCase):
         self.assertIn("MLX_OMARCHY_SEALKV_FUSED", sealkv_lm)
 
         ids = parse_compute_kernel_ids()
-        for _, tag, _, _ in VARIANTS:
-            for r in REPS:
-                kname = f"SdpaDecodeSealKv{tag}P1R{r}BF16Hd128"
-                self.assertIn(kname, ids, f"missing enum {kname}")
-        self.assertIn("SdpaDecodeSplitMsP2BF16Hd128", ids)
+        for hd in (128, 256):
+            for _, tag, _, _ in VARIANTS:
+                for r in REPS:
+                    kname = f"SdpaDecodeSealKv{tag}P1R{r}BF16Hd{hd}"
+                    self.assertIn(kname, ids, f"missing enum {kname}")
+            self.assertIn(f"SdpaDecodeSplitMsP2BF16Hd{hd}", ids)
 
     def test_all_12_variants_compile_with_glslc_and_glslang(self) -> None:
         glslc = shutil.which("glslc")
@@ -97,38 +99,50 @@ class SealKvContractTests(unittest.TestCase):
             self.skipTest("glslc/glslangValidator not installed")
 
         with tempfile.TemporaryDirectory(prefix="sealkv-spv-") as td:
-            for tag, _, kb, vb in VARIANTS:
-                for r in REPS:
-                    defines = [f"-DK_BITS={kb}", f"-DV_BITS={vb}", f"-DSPLIT_R={r}"]
-                    if glslc:
-                        out = os.path.join(td, f"{tag}_r{r}.spv")
-                        res = subprocess.run(
-                            [glslc, "--target-env=vulkan1.3", "-O", *defines, str(SHADER), "-o", out],
-                            capture_output=True,
-                            text=True,
-                            timeout=60,
-                            check=False,
+            for hd in (128, 256):
+                if glslc:
+                    out2 = os.path.join(td, f"p2_hd{hd}.spv")
+                    r2 = subprocess.run(
+                        [glslc, "--target-env=vulkan1.3", "-O", f"-DHD={hd}", str(SHADER_P2), "-o", out2],
+                        capture_output=True, text=True, timeout=60, check=False,
+                    )
+                    self.assertEqual(r2.returncode, 0, f"glslc p2 hd={hd}: {r2.stderr}")
+                    if spirv_val:
+                        v2 = subprocess.run(
+                            [spirv_val, "--target-env", "vulkan1.3", out2],
+                            capture_output=True, text=True, timeout=60, check=False,
                         )
-                        self.assertEqual(res.returncode, 0, f"glslc failed ({tag} r={r}): {res.stderr}")
-                        if spirv_val:
-                            vr = subprocess.run(
-                                [spirv_val, "--target-env", "vulkan1.3", out],
-                                capture_output=True,
-                                text=True,
-                                timeout=60,
-                                check=False,
+                        self.assertEqual(v2.returncode, 0, f"spirv-val p2 hd={hd}: {v2.stderr}")
+                if glslang:
+                    out2g = os.path.join(td, f"p2_hd{hd}_g.spv")
+                    r2g = subprocess.run(
+                        [glslang, "-V", "--target-env", "vulkan1.3", f"-DHD={hd}", str(SHADER_P2), "-o", out2g],
+                        capture_output=True, text=True, timeout=60, check=False,
+                    )
+                    self.assertEqual(r2g.returncode, 0, f"glslang p2 hd={hd}: {r2g.stderr}")
+                for tag, _, kb, vb in VARIANTS:
+                    for r in REPS:
+                        defines = [f"-DK_BITS={kb}", f"-DV_BITS={vb}", f"-DSPLIT_R={r}", f"-DHD={hd}"]
+                        if glslc:
+                            out = os.path.join(td, f"hd{hd}_{tag}_r{r}.spv")
+                            res = subprocess.run(
+                                [glslc, "--target-env=vulkan1.3", "-O", *defines, str(SHADER), "-o", out],
+                                capture_output=True, text=True, timeout=60, check=False,
                             )
-                            self.assertEqual(vr.returncode, 0, f"spirv-val failed ({tag} r={r}): {vr.stderr}")
-                    if glslang:
-                        out = os.path.join(td, f"{tag}_r{r}_g.spv")
-                        res = subprocess.run(
-                            [glslang, "-V", "--target-env", "vulkan1.3", *defines, str(SHADER), "-o", out],
-                            capture_output=True,
-                            text=True,
-                            timeout=60,
-                            check=False,
-                        )
-                        self.assertEqual(res.returncode, 0, f"glslang failed ({tag} r={r}): {res.stderr}")
+                            self.assertEqual(res.returncode, 0, f"glslc failed (hd={hd} {tag} r={r}): {res.stderr}")
+                            if spirv_val:
+                                vr = subprocess.run(
+                                    [spirv_val, "--target-env", "vulkan1.3", out],
+                                    capture_output=True, text=True, timeout=60, check=False,
+                                )
+                                self.assertEqual(vr.returncode, 0, f"spirv-val failed (hd={hd} {tag} r={r}): {vr.stderr}")
+                        if glslang:
+                            out = os.path.join(td, f"hd{hd}_{tag}_r{r}_g.spv")
+                            res = subprocess.run(
+                                [glslang, "-V", "--target-env", "vulkan1.3", *defines, str(SHADER), "-o", out],
+                                capture_output=True, text=True, timeout=60, check=False,
+                            )
+                            self.assertEqual(res.returncode, 0, f"glslang failed (hd={hd} {tag} r={r}): {res.stderr}")
 
 
 RUNTIME_PARITY_CHILD = r"""
@@ -215,28 +229,39 @@ def dense_ref(q, k_pack, v_pack, k_tail, v_tail, scale, group_size, k_bits, v_bi
 
 
 CASES = [
-    # name, Hq, Hkv, q_len, sealed_len, tail_len, k_bits, v_bits, use_mask, use_sinks
-    ("q4_r4_s256_t0",    32, 8, 1,  256,  0, 4, 4, False, False),
-    ("q4_r4_s256_t7",    32, 8, 1,  256,  7, 4, 4, False, False),
-    ("q4_r4_s2048_t15",  32, 8, 1, 2048, 15, 4, 4, False, False),
-    ("q8_r4_s256_t5",    32, 8, 1,  256,  5, 8, 8, False, False),
-    ("q8_r4_s2048_t11",  32, 8, 1, 2048, 11, 8, 8, False, False),
-    ("k4v2_r4_s256_t9",  32, 8, 1,  256,  9, 4, 2, False, False),
-    ("k4v2_r4_s2048_t3", 32, 8, 1, 2048,  3, 4, 2, False, False),
-    ("q4_r1_mha_s128_t1", 8, 8, 1,  128,  1, 4, 4, False, False),
-    ("q4_r2_s128_t13",   16, 8, 1,  128, 13, 4, 4, False, False),
-    ("q4_r3_odd_s128_t4",12, 4, 1,  128,  4, 4, 4, False, False),
-    ("q4_r8_s128_t6",    16, 2, 1,  128,  6, 4, 4, False, False),
-    ("q4_r4_q4_mask_snk",32, 8, 4,  128,  7, 4, 4, True,  True),
-    ("q8_r4_s16_t0",     32, 8, 1,   16,  0, 8, 8, False, False),
+    # name, Hq, Hkv, q_len, D, sealed_len, tail_len, k_bits, v_bits, use_mask, use_sinks
+    ("q4_r4_s256_t0",        32, 8, 1, 128,  256,  0, 4, 4, False, False),
+    ("q4_r4_s256_t7",        32, 8, 1, 128,  256,  7, 4, 4, False, False),
+    ("q4_r4_s2048_t15",      32, 8, 1, 128, 2048, 15, 4, 4, False, False),
+    ("q8_r4_s256_t5",        32, 8, 1, 128,  256,  5, 8, 8, False, False),
+    ("q8_r4_s2048_t11",      32, 8, 1, 128, 2048, 11, 8, 8, False, False),
+    ("k4v2_r4_s256_t9",      32, 8, 1, 128,  256,  9, 4, 2, False, False),
+    ("k4v2_r4_s2048_t3",     32, 8, 1, 128, 2048,  3, 4, 2, False, False),
+    ("q4_r1_mha_s128_t1",     8, 8, 1, 128,  128,  1, 4, 4, False, False),
+    ("q4_r2_s128_t13",       16, 8, 1, 128,  128, 13, 4, 4, False, False),
+    ("q4_r3_odd_s128_t4",    12, 4, 1, 128,  128,  4, 4, 4, False, False),
+    ("q4_r8_s128_t6",        16, 2, 1, 128,  128,  6, 4, 4, False, False),
+    ("q4_r4_q4_mask_snk",    32, 8, 4, 128,  128,  7, 4, 4, True,  True),
+    ("q8_r4_s16_t0",         32, 8, 1, 128,   16,  0, 8, 8, False, False),
+    # head_dim=256 (Qwen3.5/Qwen3.8 R=4, Qwen4-35B-A3B R=8, Gemma-3 R=2, odd R=3, mask+sinks)
+    ("hd256_q4_r4_s256_t7",  16, 4, 1, 256,  256,  7, 4, 4, False, False),
+    ("hd256_q4_r8_s2048_t15",16, 2, 1, 256, 2048, 15, 4, 4, False, False),
+    ("hd256_q8_r4_s256_t5",  16, 4, 1, 256,  256,  5, 8, 8, False, False),
+    ("hd256_q8_r8_s2048_t11",16, 2, 1, 256, 2048, 11, 8, 8, False, False),
+    ("hd256_k4v2_r4_s256_t9",16, 4, 1, 256,  256,  9, 4, 2, False, False),
+    ("hd256_k4v2_r8_s2048_t3",16,2, 1, 256, 2048,  3, 4, 2, False, False),
+    ("hd256_q4_r1_s128_t1",   8, 8, 1, 256,  128,  1, 4, 4, False, False),
+    ("hd256_q4_r2_s128_t13",  8, 4, 1, 256,  128, 13, 4, 4, False, False),
+    ("hd256_q4_r3_s128_t4",  12, 4, 1, 256,  128,  4, 4, 4, False, False),
+    ("hd256_q4_r4_q4_ms",    16, 4, 4, 256,  128,  7, 4, 4, True,  True),
 ]
 
-scale = 1.0 / math.sqrt(128.0)
 results = []
-for idx, (name, Hq, Hkv, q_len, slen, tlen, kb, vb, use_mask, use_sinks) in enumerate(CASES):
+for idx, (name, Hq, Hkv, q_len, D, slen, tlen, kb, vb, use_mask, use_sinks) in enumerate(CASES):
+    scale = 1.0 / math.sqrt(float(D))
     rng = np.random.default_rng(1000 + idx)
-    q = mx.array(rng.normal(0.0, 0.5, (1, Hq, q_len, 128)).astype(np.float32)).astype(mx.bfloat16)
-    k_pack, v_pack, kt, vt = make_sealed(1, Hkv, slen, tlen, 128, kb, vb, seed=2000 + idx)
+    q = mx.array(rng.normal(0.0, 0.5, (1, Hq, q_len, D)).astype(np.float32)).astype(mx.bfloat16)
+    k_pack, v_pack, kt, vt = make_sealed(1, Hkv, slen, tlen, D, kb, vb, seed=2000 + idx)
     mask = None
     if use_mask:
         total = slen + tlen
@@ -311,22 +336,22 @@ def quant_offset(mu):
     return (m * (u - 8)).astype(mu.dtype)
 
 
-def make_case(Hq, Hkv, slen, tlen, kb, vb, nlayers=4):
+def make_case(Hq, Hkv, D, slen, tlen, kb, vb, nlayers=4):
     rng = np.random.default_rng(42)
-    ramp = np.linspace(-3.0, 3.0, 128, dtype=np.float32)
+    ramp = np.linspace(-3.0, 3.0, D, dtype=np.float32)
     layers = []
     for _ in range(nlayers):
-        q = mx.array(rng.normal(0.0, 0.5, (1, Hq, 1, 128)).astype(np.float32)).astype(mx.bfloat16)
+        q = mx.array(rng.normal(0.0, 0.5, (1, Hq, 1, D)).astype(np.float32)).astype(mx.bfloat16)
         tot = slen + tlen
-        k_raw = mx.array((rng.normal(0.0, 0.5, (1, Hkv, tot, 128)) + ramp).astype(np.float32)).astype(mx.bfloat16)
-        v_raw = mx.array((rng.normal(0.0, 0.4, (1, Hkv, tot, 128)) - 0.5 * ramp).astype(np.float32)).astype(mx.bfloat16)
+        k_raw = mx.array((rng.normal(0.0, 0.5, (1, Hkv, tot, D)) + ramp).astype(np.float32)).astype(mx.bfloat16)
+        v_raw = mx.array((rng.normal(0.0, 0.4, (1, Hkv, tot, D)) - 0.5 * ramp).astype(np.float32)).astype(mx.bfloat16)
         nb = slen // 16
-        kf = k_raw[:, :, :slen, :].reshape(1, Hkv, nb, 16, 128)
-        vf = v_raw[:, :, :slen, :].reshape(1, Hkv, nb, 16, 128)
+        kf = k_raw[:, :, :slen, :].reshape(1, Hkv, nb, 16, D)
+        vf = v_raw[:, :, :slen, :].reshape(1, Hkv, nb, 16, D)
         k_mu = quant_offset(kf.mean(axis=-2))
         v_mu = quant_offset(vf.mean(axis=-2))
-        kq, ks, kb_a = mx.quantize((kf - k_mu[:, :, :, None, :]).reshape(1, Hkv, slen, 128), group_size=64, bits=kb)
-        vq, vs, vb_a = mx.quantize((vf - v_mu[:, :, :, None, :]).reshape(1, Hkv, slen, 128), group_size=64, bits=vb)
+        kq, ks, kb_a = mx.quantize((kf - k_mu[:, :, :, None, :]).reshape(1, Hkv, slen, D), group_size=64, bits=kb)
+        vq, vs, vb_a = mx.quantize((vf - v_mu[:, :, :, None, :]).reshape(1, Hkv, slen, D), group_size=64, bits=vb)
         kt = k_raw[:, :, slen:, :]
         vt = v_raw[:, :, slen:, :]
         mx.eval(q, kq, ks, kb_a, k_mu, vq, vs, vb_a, v_mu, kt, vt)
@@ -334,23 +359,27 @@ def make_case(Hq, Hkv, slen, tlen, kb, vb, nlayers=4):
     return layers
 
 
-scale = 1.0 / math.sqrt(128.0)
 BENCH_SHAPES = [
-    # Qwen3-4B / Qwen3-8B / Llama-3-8B GQA geometry: Hq=32, Hkv=8 (R=4), D=128
-    ("q4_ctx512",   32, 8,  512, 7, 4, 4),
-    ("q4_ctx2048",  32, 8, 2048, 7, 4, 4),
-    ("q4_ctx8192",  32, 8, 8192, 7, 4, 4),
-    ("q8_ctx2048",  32, 8, 2048, 7, 8, 8),
-    ("q8_ctx8192",  32, 8, 8192, 7, 8, 8),
-    ("k4v2_ctx2048",32, 8, 2048, 7, 4, 2),
-    ("k4v2_ctx8192",32, 8, 8192, 7, 4, 2),
+    # Qwen3.8-9B (Hq=16, Hkv=4, R=4, D=256)
+    ("hd256r4_q4_ctx512",   16, 4, 256,  512, 7, 4, 4),
+    ("hd256r4_q4_ctx2048",  16, 4, 256, 2048, 7, 4, 4),
+    ("hd256r4_q4_ctx8192",  16, 4, 256, 8192, 7, 4, 4),
+    ("hd256r4_q8_ctx8192",  16, 4, 256, 8192, 7, 8, 8),
+    ("hd256r4_k4v2_ctx8192",16, 4, 256, 8192, 7, 4, 2),
+    # Qwen4-35B-A3B (Hq=16, Hkv=2, R=8, D=256)
+    ("hd256r8_q4_ctx512",   16, 2, 256,  512, 7, 4, 4),
+    ("hd256r8_q4_ctx2048",  16, 2, 256, 2048, 7, 4, 4),
+    ("hd256r8_q4_ctx8192",  16, 2, 256, 8192, 7, 4, 4),
+    ("hd256r8_q8_ctx8192",  16, 2, 256, 8192, 7, 8, 8),
+    ("hd256r8_k4v2_ctx8192",16, 2, 256, 8192, 7, 4, 2),
 ]
 
 out_us = {}
 out_dig = {}
-for name, Hq, Hkv, slen, tlen, kb, vb in BENCH_SHAPES:
+for name, Hq, Hkv, D, slen, tlen, kb, vb in BENCH_SHAPES:
+    scale = 1.0 / math.sqrt(float(D))
     nl = 4 if slen <= 2048 else 2
-    layers = make_case(Hq, Hkv, slen, tlen, kb, vb, nlayers=nl)
+    layers = make_case(Hq, Hkv, D, slen, tlen, kb, vb, nlayers=nl)
 
     def run_once():
         outs = []
@@ -403,28 +432,39 @@ def _run_runtime(expected_rev: str | None, expect_device: str | None) -> int:
     # 2. Trace dispatch check: verify exact SealKV P1 + SplitMsP2 kernel IDs fire
     #    when ON, and do NOT fire when MLX_OMARCHY_SEALKV_FUSED=0.
     ids = parse_compute_kernel_ids()
-    want_q4 = ids["SdpaDecodeSealKvQ4P1R4BF16Hd128"]
-    want_q8 = ids["SdpaDecodeSealKvQ8P1R4BF16Hd128"]
-    want_k4v2 = ids["SdpaDecodeSealKvK4V2P1R4BF16Hd128"]
-    want_p2 = ids["SdpaDecodeSplitMsP2BF16Hd128"]
+    want_all = {
+        ids["SdpaDecodeSealKvQ4P1R4BF16Hd128"],
+        ids["SdpaDecodeSealKvQ8P1R4BF16Hd128"],
+        ids["SdpaDecodeSealKvK4V2P1R4BF16Hd128"],
+        ids["SdpaDecodeSplitMsP2BF16Hd128"],
+        ids["SdpaDecodeSealKvQ4P1R8BF16Hd256"],
+        ids["SdpaDecodeSealKvQ8P1R8BF16Hd256"],
+        ids["SdpaDecodeSealKvK4V2P1R8BF16Hd256"],
+        ids["SdpaDecodeSplitMsP2BF16Hd256"],
+    }
+    want_p1_only = want_all - {
+        ids["SdpaDecodeSplitMsP2BF16Hd128"],
+        ids["SdpaDecodeSplitMsP2BF16Hd256"],
+    }
 
     trace_snippet = r"""
 import math, mlx.core as mx
-for kb, vb in ((4, 4), (8, 8), (4, 2)):
-    q = mx.ones((1, 32, 1, 128), dtype=mx.bfloat16)
-    k = mx.ones((1, 8, 128, 128), dtype=mx.bfloat16)
-    v = mx.ones((1, 8, 128, 128), dtype=mx.bfloat16)
-    kq, ks, kb_a = mx.quantize(k, group_size=64, bits=kb)
-    vq, vs, vb_a = mx.quantize(v, group_size=64, bits=vb)
-    km = mx.zeros((1, 8, 8, 128), dtype=mx.bfloat16)
-    vm = mx.zeros((1, 8, 8, 128), dtype=mx.bfloat16)
-    kt = mx.ones((1, 8, 5, 128), dtype=mx.bfloat16)
-    vt = mx.ones((1, 8, 5, 128), dtype=mx.bfloat16)
-    mx.eval(q, kq, ks, kb_a, vq, vs, vb_a, km, vm, kt, vt)
-    y = mx.fast.sealkv_sdpa_decode(q, kq, ks, kb_a, km, vq, vs, vb_a, vm,
-        scale=1.0/math.sqrt(128.0), group_size=64, k_bits=kb, v_bits=vb,
-        block_size=16, k_tail=kt, v_tail=vt)
-    mx.eval(y)
+for D, Hq, Hkv in ((128, 32, 8), (256, 16, 2)):
+    for kb, vb in ((4, 4), (8, 8), (4, 2)):
+        q = mx.ones((1, Hq, 1, D), dtype=mx.bfloat16)
+        k = mx.ones((1, Hkv, 128, D), dtype=mx.bfloat16)
+        v = mx.ones((1, Hkv, 128, D), dtype=mx.bfloat16)
+        kq, ks, kb_a = mx.quantize(k, group_size=64, bits=kb)
+        vq, vs, vb_a = mx.quantize(v, group_size=64, bits=vb)
+        km = mx.zeros((1, Hkv, 8, D), dtype=mx.bfloat16)
+        vm = mx.zeros((1, Hkv, 8, D), dtype=mx.bfloat16)
+        kt = mx.ones((1, Hkv, 5, D), dtype=mx.bfloat16)
+        vt = mx.ones((1, Hkv, 5, D), dtype=mx.bfloat16)
+        mx.eval(q, kq, ks, kb_a, vq, vs, vb_a, km, vm, kt, vt)
+        y = mx.fast.sealkv_sdpa_decode(q, kq, ks, kb_a, km, vq, vs, vb_a, vm,
+            scale=1.0/math.sqrt(float(D)), group_size=64, k_bits=kb, v_bits=vb,
+            block_size=16, k_tail=kt, v_tail=vt)
+        mx.eval(y)
 """
     for mode, env_val in (("fused", None), ("killswitch", "0")):
         env = dict(os.environ)
@@ -445,12 +485,12 @@ for kb, vb in ((4, 4), (8, 8), (4, 2)):
             sys.stderr.write(tr.stderr[-1000:])
             return tr.returncode
         seen = {int(m) for m in re.findall(r"DISPATCH kernel=(\d+)", tr.stderr + tr.stdout)}
-        print(f"TRACE ({mode}): seen_sealkv={sorted(seen & {want_q4, want_q8, want_k4v2, want_p2})}", flush=True)
+        print(f"TRACE ({mode}): seen_sealkv={sorted(seen & want_all)}", flush=True)
         if mode == "fused":
-            missing = {want_q4, want_q8, want_k4v2, want_p2} - seen
+            missing = want_all - seen
             assert not missing, f"missing expected SealKV kernel IDs {missing} (saw {sorted(seen)})"
         else:
-            leaked = {want_q4, want_q8, want_k4v2} & seen
+            leaked = want_p1_only & seen
             assert not leaked, f"kill switch leaked SealKV kernel IDs {leaked}"
     print("TRACE_VERIFY_OK", flush=True)
     return 0

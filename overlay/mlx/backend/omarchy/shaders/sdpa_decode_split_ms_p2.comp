@@ -54,10 +54,13 @@ layout(push_constant) uniform Params {
   uint out_strides[4]; // [0] = out head stride
 } params;
 
-const uint D = 128u;
+#ifndef HD
+#define HD 128u
+#endif
+const uint D = uint(HD);
 const uint BK = 128u;
 const uint STRIDE = D + 4u;
-const uint LANES = D / 4u;         // 32 lanes covering 128 dims
+const uint LANES = D / 4u;         // 32 (hd128) or 64 (hd256) lanes
 const uint BLOCK_LANES = 128u / LANES; // 4 lane groups
 
 shared float s_part[16u];
