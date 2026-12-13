@@ -1558,6 +1558,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // int8_matmul_gemv_i8.comp: 256-lane workgroup, one lane per output
     // column.
     case ComputeKernel::Int8MatmulGemvI8Op:
+    // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
+    // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
+    case ComputeKernel::Exl3GemvMrF32:
       return 256u;
 
     // 128-lane workgroups (SLOTS_PER_GROUP=4 or ROPE_NORM_THREADS=128).

@@ -28533,6 +28533,27 @@ void Exl3GemvMr::eval_gpu(
   if (td.offset() % 4 != 0) {
     omarchy::unsupported(tag + " trellis byte offset", out);
   }
+  // The shader runs an 8x32-lane workgroup: the row-quad xor-reduce and
+  // the s_p staging both assume subgroupSize == 32. Reach it on a
+  // native-32 device, or under the requiredSubgroupSize = 32 pin the
+  // kernel table applies when the device admits a 256-lane pinned
+  // workgroup; refuse otherwise rather than running at the wrong width.
+  const auto& rhw = encoder.device().hardware_capabilities();
+  const auto& rcaps = encoder.device().capabilities();
+  const bool sg32 = rcaps.subgroup_size == 32u ||
+      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      rcaps,
+      sg32,
+      "Exl3GemvMrF32",
+      "subgroup_size==32||pin32_wg>=256",
+      rhw.subgroup_size == 32u ||
+          rhw.subgroup_size_32_admitted_max_wg >= 256u);
+  if (!sg32) {
+    omarchy::unsupported(
+        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
+  }
   std::array<omarchy::ComputeBinding, 5> bindings{
       binding(xd), binding(td), binding(shd), binding(svd), binding(out)};
   encoder.dispatch_compute(
