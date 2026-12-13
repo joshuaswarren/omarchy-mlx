@@ -39,8 +39,8 @@
 #define SUBGROUPS 32
 #endif
 
-#if SUBGROUPS != 32
-#error "sdpa_decode_kvarn_k4v2.comp supports SUBGROUPS=32 only"
+#if SUBGROUPS != 8 && SUBGROUPS != 16 && SUBGROUPS != 32
+#error "sdpa_decode_kvarn_k4v2.comp supports SUBGROUPS 8, 16 or 32 only"
 #endif
 
 layout(local_size_x = SUBGROUPS * 32, local_size_y = 1, local_size_z = 1) in;

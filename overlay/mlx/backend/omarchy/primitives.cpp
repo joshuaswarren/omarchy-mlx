@@ -40551,11 +40551,17 @@ void KvarnSdpaDecode::eval_gpu(
       binding(rk),
       binding(rv),
       binding(out)};
-  encoder.dispatch_compute(
-      omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128,
-      bindings,
-      p,
-      p.matrix_m);
+  // SUBGROUPS=8 (256-thread workgroup) variant: fewer threads per
+  // workgroup lets more per-head workgroups stay resident on
+  // occupancy-limited devices. Opt in with MLX_OMARCHY_KVARN_SDPA_SG=8.
+  static const omarchy::ComputeKernel kvarn_sdpa_kernel = [] {
+    const char* e = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
+    if (e != nullptr && std::strcmp(e, "8") == 0) {
+      return omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg8BF16Hd128;
+    }
+    return omarchy::ComputeKernel::SdpaDecodeKvarnK4V2Sg32BF16Hd128;
+  }();
+  encoder.dispatch_compute(kvarn_sdpa_kernel, bindings, p, p.matrix_m);
 }
 
 namespace {

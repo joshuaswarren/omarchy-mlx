@@ -2940,6 +2940,9 @@ enum class ComputeKernel : uint16_t {
   // q-rotate and output un-rotate (sdpa_decode_kvarn_k4v2.comp).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   SdpaDecodeKvarnK4V2Sg32BF16Hd128,
+  // SUBGROUPS=8 build of the same shader for occupancy-limited
+  // devices; MLX_OMARCHY_KVARN_SDPA_SG picks the variant.
+  SdpaDecodeKvarnK4V2Sg8BF16Hd128,
   Count,
 };
 
