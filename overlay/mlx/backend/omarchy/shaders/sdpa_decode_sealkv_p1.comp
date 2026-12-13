@@ -38,6 +38,9 @@
 #ifndef V_BITS
 #define V_BITS 4
 #endif
+#ifndef HD
+#define HD 128
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -105,7 +108,7 @@ layout(push_constant) uniform Params {
   uint out_strides[4]; // [0]=vq_head_stride, [1]=kb_offset, [2]=vq_key_stride, [3]=vb_offset
 } params;
 
-const uint D = 128u;
+const uint D = uint(HD);
 const uint BK = 128u;
 const uint SUBGROUPS = 4u;
 
@@ -174,6 +177,9 @@ void main() {
   uint lane = t & 31u;
   uint group_shift = (params.operation == 64u) ? 4u : 3u;
   uint g = lane >> group_shift;
+#if HD == 256
+  uint g_hi_delta = (params.operation == 64u) ? 2u : 4u;
+#endif
 
   const float NEGINF = uintBitsToFloat(0xff800000u);
   uint block_k0 = block * BK;
@@ -184,6 +190,9 @@ void main() {
   // Phase 1: Score phase (only Q[SPLIT_R] + cached 16-token block mean km live).
   {
     vec4 q[SPLIT_R];
+#if HD == 256
+    vec4 q1[SPLIT_R];
+#endif
     float scale = params.alpha;
     [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
       uint q_base = params.lhs_offset + (head0 + r) * params.shape[0] +
@@ -193,6 +202,13 @@ void main() {
           bf16_load(query_data.values[q_base + 1u]),
           bf16_load(query_data.values[q_base + 2u]),
           bf16_load(query_data.values[q_base + 3u])) * scale;
+#if HD == 256
+      q1[r] = vec4(
+          bf16_load(query_data.values[q_base + 128u + 0u]),
+          bf16_load(query_data.values[q_base + 128u + 1u]),
+          bf16_load(query_data.values[q_base + 128u + 2u]),
+          bf16_load(query_data.values[q_base + 128u + 3u])) * scale;
+#endif
     }
 
     bool has_mask = (params.flags & 1u) != 0u;
@@ -217,6 +233,9 @@ void main() {
 
     uint cached_blk = 0xFFFFFFFFu;
     vec4 km = vec4(0.0);
+#if HD == 256
+    vec4 km1 = vec4(0.0);
+#endif
 
     for (uint kk = k_local_start; kk < k_local_end; ++kk) {
       uint key = block_k0 + kk;
@@ -237,6 +256,9 @@ void main() {
         }
       } else {
         vec4 kv;
+#if HD == 256
+        vec4 kv1;
+#endif
         if (key < sealed_len) {
           uint blk = key >> block_shift;
           if (blk != cached_blk) {
@@ -246,6 +268,13 @@ void main() {
                 bf16_load(key_mean.values[mb + 1u]),
                 bf16_load(key_mean.values[mb + 2u]),
                 bf16_load(key_mean.values[mb + 3u]));
+#if HD == 256
+            km1 = vec4(
+                bf16_load(key_mean.values[mb + 128u + 0u]),
+                bf16_load(key_mean.values[mb + 128u + 1u]),
+                bf16_load(key_mean.values[mb + 128u + 2u]),
+                bf16_load(key_mean.values[mb + 128u + 3u]));
+#endif
             cached_blk = blk;
           }
           uint kw = key_q.values[kq_idx];
@@ -256,6 +285,20 @@ void main() {
 #else
           kv = unpack_k8(kw, ks, kb) + km;
 #endif
+#if HD == 256
+#if K_BITS == 4
+          uint kw1 = key_q.values[kq_idx + 16u];
+#else
+          uint kw1 = key_q.values[kq_idx + 32u];
+#endif
+          float ks1 = bf16_load(key_scales.values[ks_idx + g_hi_delta]);
+          float kb1 = bf16_load(key_biases.values[kb_idx + g_hi_delta]);
+#if K_BITS == 4
+          kv1 = unpack_k4(kw1, lane, ks1, kb1) + km1;
+#else
+          kv1 = unpack_k8(kw1, ks1, kb1) + km1;
+#endif
+#endif
         } else {
           uint tb = (kv_head * tail_len + (key - sealed_len)) * D + lane * 4u;
           kv = vec4(
@@ -263,6 +306,13 @@ void main() {
               bf16_load(key_tail.values[tb + 1u]),
               bf16_load(key_tail.values[tb + 2u]),
               bf16_load(key_tail.values[tb + 3u]));
+#if HD == 256
+          kv1 = vec4(
+              bf16_load(key_tail.values[tb + 128u + 0u]),
+              bf16_load(key_tail.values[tb + 128u + 1u]),
+              bf16_load(key_tail.values[tb + 128u + 2u]),
+              bf16_load(key_tail.values[tb + 128u + 3u]));
+#endif
         }
 
         [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
@@ -280,6 +330,11 @@ void main() {
             float dot = fma(
                 q[r].x, kv.x,
                 fma(q[r].y, kv.y, fma(q[r].z, kv.z, q[r].w * kv.w)));
+#if HD == 256
+            dot = fma(
+                q1[r].x, kv1.x,
+                fma(q1[r].y, kv1.y, fma(q1[r].z, kv1.z, fma(q1[r].w, kv1.w, dot))));
+#endif
             sc_val = subgroupAdd(dot) + (has_mask ? m_bias : 0.0);
             if (!(sc_val > NEGINF)) {
               sc_val = NEGINF;
@@ -328,8 +383,14 @@ void main() {
 
   // Phase 3: Value phase (Q is dead; cached 16-token block mean vm in registers).
   vec4 o[SPLIT_R];
+#if HD == 256
+  vec4 o1[SPLIT_R];
+#endif
   [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
     o[r] = vec4(0.0);
+#if HD == 256
+    o1[r] = vec4(0.0);
+#endif
   }
   if (k_local_start < k_local_end) {
     uint vq_step = params.out_strides[2];
@@ -350,10 +411,16 @@ void main() {
 
     uint cached_blk = 0xFFFFFFFFu;
     vec4 vm = vec4(0.0);
+#if HD == 256
+    vec4 vm1 = vec4(0.0);
+#endif
 
     for (uint kk = k_local_start; kk < k_local_end; ++kk) {
       uint key = block_k0 + kk;
       vec4 vv;
+#if HD == 256
+      vec4 vv1;
+#endif
       if (key < sealed_len) {
         uint blk = key >> block_shift;
         if (blk != cached_blk) {
@@ -363,6 +430,13 @@ void main() {
               bf16_load(val_mean.values[mb + 1u]),
               bf16_load(val_mean.values[mb + 2u]),
               bf16_load(val_mean.values[mb + 3u]));
+#if HD == 256
+          vm1 = vec4(
+              bf16_load(val_mean.values[mb + 128u + 0u]),
+              bf16_load(val_mean.values[mb + 128u + 1u]),
+              bf16_load(val_mean.values[mb + 128u + 2u]),
+              bf16_load(val_mean.values[mb + 128u + 3u]));
+#endif
           cached_blk = blk;
         }
         uint vw = val_q.values[vq_idx];
@@ -375,6 +449,24 @@ void main() {
 #else
         vv = unpack_k8(vw, vs, vb) + vm;
 #endif
+#if HD == 256
+#if V_BITS == 2
+        uint vw1 = val_q.values[vq_idx + 8u];
+#elif V_BITS == 4
+        uint vw1 = val_q.values[vq_idx + 16u];
+#else
+        uint vw1 = val_q.values[vq_idx + 32u];
+#endif
+        float vs1 = bf16_load(val_scales.values[vs_idx + g_hi_delta]);
+        float vb1 = bf16_load(val_biases.values[vb_idx + g_hi_delta]);
+#if V_BITS == 2
+        vv1 = unpack_v2(vw1, lane, vs1, vb1) + vm1;
+#elif V_BITS == 4
+        vv1 = unpack_k4(vw1, lane, vs1, vb1) + vm1;
+#else
+        vv1 = unpack_k8(vw1, vs1, vb1) + vm1;
+#endif
+#endif
       } else {
         uint tb = (kv_head * tail_len + (key - sealed_len)) * D + lane * 4u;
         vv = vec4(
@@ -382,9 +474,20 @@ void main() {
             bf16_load(val_tail.values[tb + 1u]),
             bf16_load(val_tail.values[tb + 2u]),
             bf16_load(val_tail.values[tb + 3u]));
+#if HD == 256
+        vv1 = vec4(
+            bf16_load(val_tail.values[tb + 128u + 0u]),
+            bf16_load(val_tail.values[tb + 128u + 1u]),
+            bf16_load(val_tail.values[tb + 128u + 2u]),
+            bf16_load(val_tail.values[tb + 128u + 3u]));
+#endif
       }
       [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-        o[r] = fma(vec4(s_p[r * BK + kk]), vv, o[r]);
+        float p_val = s_p[r * BK + kk];
+        o[r] = fma(vec4(p_val), vv, o[r]);
+#if HD == 256
+        o1[r] = fma(vec4(p_val), vv1, o1[r]);
+#endif
       }
       vq_idx += vq_step;
       vs_idx += vs_step;
@@ -399,6 +502,12 @@ void main() {
     s_o[dst + 1u] = o[r].y;
     s_o[dst + 2u] = o[r].z;
     s_o[dst + 3u] = o[r].w;
+#if HD == 256
+    s_o[dst + 128u + 0u] = o1[r].x;
+    s_o[dst + 128u + 1u] = o1[r].y;
+    s_o[dst + 128u + 2u] = o1[r].z;
+    s_o[dst + 128u + 3u] = o1[r].w;
+#endif
     barrier();
 
     uint head = head0 + r;
@@ -406,6 +515,11 @@ void main() {
     scratch_data.values[base + t] =
         s_o[0u * D + t] + s_o[1u * D + t] +
         s_o[2u * D + t] + s_o[3u * D + t];
+#if HD == 256
+    scratch_data.values[base + 128u + t] =
+        s_o[0u * D + 128u + t] + s_o[1u * D + 128u + t] +
+        s_o[2u * D + 128u + t] + s_o[3u * D + 128u + t];
+#endif
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
       scratch_data.values[base + D + 1u] =

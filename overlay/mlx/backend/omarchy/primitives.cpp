@@ -40504,7 +40504,7 @@ bool SealKvSdpaDecode::use_fallback(Stream s) {
   auto& dev = omarchy::device(s.device.index);
   const auto& caps = dev.capabilities();
   constexpr uint32_t kSealThreads = 128u;
-  constexpr uint32_t kSealShared = 8192u;
+  constexpr uint32_t kSealShared = 9216u;
   constexpr VkSubgroupFeatureFlags kSealFeatures =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
   const bool ready =
@@ -40544,6 +40544,8 @@ void SealKvSdpaDecode::eval_gpu(
 
   const int heads = q_in.shape(1);
   const int q_len = q_in.shape(2);
+  const int head_dim = q_in.shape(3);
+  const bool hd256 = (head_dim == 256);
   const int kv_heads = kq_in.shape(1);
   const int sealed_len = kq_in.shape(2);
   const int tail_len = kt_in != nullptr ? kt_in->shape(2) : 0;
@@ -40575,10 +40577,10 @@ void SealKvSdpaDecode::eval_gpu(
   const bool mean_ok =
       km_in.offset() == 0 && vm_in.offset() == 0 &&
       km_in.strides()[3] == 1 && vm_in.strides()[3] == 1 &&
-      km_in.strides()[2] == 128 && vm_in.strides()[2] == 128 &&
+      km_in.strides()[2] == head_dim && vm_in.strides()[2] == head_dim &&
       km_in.strides()[1] == vm_in.strides()[1] &&
-      km_in.strides()[1] >= 0 && (km_in.strides()[1] % 128) == 0 &&
-      (km_in.strides()[1] / 128) <= 65535;
+      km_in.strides()[1] >= 0 && (km_in.strides()[1] % head_dim) == 0 &&
+      (km_in.strides()[1] / head_dim) <= 65535;
   const array& km = ensure_dense(km_in, mean_ok, km_tmp, encoder, s);
   const array& vm = ensure_dense(vm_in, mean_ok, vm_tmp, encoder, s);
 
@@ -40617,13 +40619,13 @@ void SealKvSdpaDecode::eval_gpu(
   for (int bs = block_size_; bs > 1; bs >>= 1) {
     ++block_shift;
   }
-  const uint32_t km_head_blocks = checked_u32(km.strides()[1] / 128, tag, out);
+  const uint32_t km_head_blocks = checked_u32(km.strides()[1] / head_dim, tag, out);
   const uint32_t nblocks =
       static_cast<uint32_t>((static_cast<size_t>(total_k) + 127u) / 128u);
 
   array scratch(
       Shape{static_cast<int>(q_len), static_cast<int>(heads),
-            static_cast<int>(nblocks), 132},
+            static_cast<int>(nblocks), head_dim + 4},
       float32,
       nullptr,
       {});
@@ -40681,7 +40683,27 @@ void SealKvSdpaDecode::eval_gpu(
       grouped_r ? static_cast<uint32_t>(kv_heads) : static_cast<uint32_t>(heads);
 
   omarchy::ComputeKernel p1_kernel;
-  if (k_bits_ == 4 && v_bits_ == 4) {
+  if (hd256) {
+    if (k_bits_ == 4 && v_bits_ == 4) {
+      p1_kernel =
+          repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd256
+          : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd256
+          : repeats == 8u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R8BF16Hd256
+                          : omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd256;
+    } else if (k_bits_ == 8 && v_bits_ == 8) {
+      p1_kernel =
+          repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R2BF16Hd256
+          : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R4BF16Hd256
+          : repeats == 8u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R8BF16Hd256
+                          : omarchy::ComputeKernel::SdpaDecodeSealKvQ8P1R1BF16Hd256;
+    } else {
+      p1_kernel =
+          repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd256
+          : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256
+          : repeats == 8u ? omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256
+                          : omarchy::ComputeKernel::SdpaDecodeSealKvK4V2P1R1BF16Hd256;
+    }
+  } else if (k_bits_ == 4 && v_bits_ == 4) {
     p1_kernel =
         repeats == 2u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd128
         : repeats == 4u ? omarchy::ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd128
@@ -40747,7 +40769,8 @@ void SealKvSdpaDecode::eval_gpu(
       sinks != nullptr ? binding(*sinks) : binding(out),
       binding(scratch)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+      hd256 ? omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256
+            : omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
       b2,
       p2,
       static_cast<uint32_t>(heads),

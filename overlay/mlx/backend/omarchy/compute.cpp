@@ -1180,6 +1180,19 @@
 #include "sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd128.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd128.h"
 #include "sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd128.h"
+#include "sdpa_decode_split_ms_p2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r1_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r4_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q4_p1_r8_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r1_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r4_bf16_hd256.h"
+#include "sdpa_decode_sealkv_q8_p1_r8_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256.h"
+#include "sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256.h"
 #include "inkling_moe_router_topk_f32.h"
 #include "reduce_row_extreme_bf16.h"
 #include "reduce_row_extreme_f16.h"
@@ -1774,6 +1787,19 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R1BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
     case ComputeKernel::GatherQmmExpertGroup4:
     // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
     case ComputeKernel::Qwen4RouterScoresF32:
@@ -5148,6 +5174,32 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd128, sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd128:
       return {sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd128, sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256:
+      return {sdpa_decode_split_ms_p2_bf16_hd256, sdpa_decode_split_ms_p2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r1_bf16_hd256, sdpa_decode_sealkv_q4_p1_r1_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r2_bf16_hd256, sdpa_decode_sealkv_q4_p1_r2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r4_bf16_hd256, sdpa_decode_sealkv_q4_p1_r4_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ4P1R8BF16Hd256:
+      return {sdpa_decode_sealkv_q4_p1_r8_bf16_hd256, sdpa_decode_sealkv_q4_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R1BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r1_bf16_hd256, sdpa_decode_sealkv_q8_p1_r1_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R2BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r2_bf16_hd256, sdpa_decode_sealkv_q8_p1_r2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R4BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r4_bf16_hd256, sdpa_decode_sealkv_q8_p1_r4_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvQ8P1R8BF16Hd256:
+      return {sdpa_decode_sealkv_q8_p1_r8_bf16_hd256, sdpa_decode_sealkv_q8_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R1BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R2BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
+      return {sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256, sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256_size};
     case ComputeKernel::InklingMoeRouterTopKF32:
       return {inkling_moe_router_topk_f32, inkling_moe_router_topk_f32_size};
     case ComputeKernel::ReduceRowChunkF32:

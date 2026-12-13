@@ -300,7 +300,7 @@ index e91620c..6984226 100644
 +        if queries.dtype != mx.bfloat16 or queries.ndim != 4:
 +            return None
 +        B, Hq, L, D = queries.shape
-+        if B != 1 or L < 1 or L > 8 or D != 128:
++        if B != 1 or L < 1 or L > 8 or D not in (128, 256):
 +            return None
 +        if isinstance(mask, str):
 +            return None
