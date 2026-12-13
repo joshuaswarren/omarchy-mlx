@@ -368,6 +368,45 @@ class KvarnRuntimeTests(unittest.TestCase):
             else:
                 del mx.fast.kvarn_sdpa_decode
 
+    def test_fused_sdpa_non8_tile_stays_dense(self):
+        # The constructor admits any tile that is a multiple of
+        # 8 // k_bits (e.g. 4 or 12 at k_bits=4), but _packed() needs
+        # tile % 8 == 0 for the uint32 view. A non-8 tile must keep the
+        # materialized update_and_fetch contract and route None so no
+        # consumer ever sees the packed buffers.
+        import os
+
+        mx = self.mx
+        calls = []
+
+        def stub(*args, **kwargs):
+            calls.append(args)
+            return args[0]
+
+        had = hasattr(mx.fast, "kvarn_sdpa_decode")
+        saved = getattr(mx.fast, "kvarn_sdpa_decode", None)
+        mx.fast.kvarn_sdpa_decode = stub
+        os.environ["MLX_OMARCHY_KVARN_SDPA"] = "1"
+        try:
+            K, V = self._data(T=40, H=2)
+            c = self.kv.KVarNQuantizedKVCache(tile=4)
+            kk, vv = c.update_and_fetch(K, V)
+            self.assertEqual(kk.shape, K.shape)
+            q = mx.random.normal((1, 4, 1, 128)).astype(mx.bfloat16)
+            self.assertIsNone(
+                c.kvarn_fused_sdpa(q, kk, vv, 0.088, None, None)
+            )
+            self.assertEqual(len(calls), 0)
+            # The seam fallback then sees a normal dense cache.
+            ref = mx.fast.scaled_dot_product_attention(q, K, V, scale=0.088)
+            self.assertEqual(ref.shape, (1, 4, 1, 128))
+        finally:
+            os.environ.pop("MLX_OMARCHY_KVARN_SDPA", None)
+            if had:
+                mx.fast.kvarn_sdpa_decode = saved
+            else:
+                del mx.fast.kvarn_sdpa_decode
+
 
 def _patched_cache_module():
     """Apply the kvarn patch to a copy of the installed
