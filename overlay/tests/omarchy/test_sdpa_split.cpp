@@ -4666,10 +4666,19 @@ TEST_CASE("split-K f16 decode SDPA: parity against float64 across R={1,2,4,8} an
         Shape{1, c.kv_heads, c.keys, c.width});
     std::vector<double> ref = reference(
         q.values, k.values, v.values, c.heads, c.kv_heads, c.keys, c.keys, 0, c.width, scale);
-    Run split = run_attention(q.x, k.x, v.x, static_cast<float>(scale), "1", stream);
-    const int64_t k_split = omarchy::trace::counters().last_dispatched_kernel.load();
-    Run off = run_attention(q.x, k.x, v.x, static_cast<float>(scale), "0", stream);
-    const int64_t k_off = omarchy::trace::counters().last_dispatched_kernel.load();
+    auto run_traced = [&](const char* flag) {
+      setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", flag, 1);
+      uint64_t before = dispatches();
+      array r = fast::scaled_dot_product_attention(
+          q.x, k.x, v.x, static_cast<float>(scale), "", {}, std::nullopt, false, stream);
+      r.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      uint64_t launched = dispatches() - before;
+      int64_t kern = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(Run{flat(r, stream), launched}, kern);
+    };
+    auto [split, k_split] = run_traced("1");
+    auto [off, k_off] = run_traced("0");
     Errors e_split = error_against(split.out, ref);
     Errors e_off = error_against(off.out, ref);
     const int64_t expect_p2 = static_cast<int64_t>(
