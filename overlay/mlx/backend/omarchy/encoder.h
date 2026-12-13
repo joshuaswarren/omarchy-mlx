@@ -941,6 +941,12 @@ class MLX_API CommandEncoder
     uint32_t input_idx;
     VkBuffer old_buffer;
     TrackedRange old_range;
+    // True when the binding keeps its captured buffer at replay instead
+    // of rebinding the caller's input — the sink contract for write
+    // leaves on inputs the graph does not return (Capture::
+    // plan_write_sinks). The captured input's data stays pinned in
+    // Capture::held, so the dead store lands on private scratch.
+    bool sink{false};
   };
   static constexpr uint32_t kReplaySrcSlot = UINT32_MAX - 1;
   static constexpr uint32_t kReplayDstSlot = UINT32_MAX - 2;
@@ -986,6 +992,18 @@ class MLX_API CommandEncoder
     std::vector<ReplayPatch> patches;
     std::vector<std::shared_ptr<array::Data>> held;
     bool dirty{false};
+    // Restricts leaf rebinds to read bindings: marks |sink| on every
+    // leaf that writes a caller input's window — and on every leaf-read
+    // of that window after the first write — when the graph does not
+    // return that input as an output (no |out_src| entry names it).
+    // Inputs the graph returns rebind normally (the in-place donation
+    // contract). Returns false when a single binding is read and
+    // written by its own node — a read-modify-write leaf cannot split
+    // and the recipe must stay eager. The caller pins each surviving
+    // input's data in |held| so sunk writes land on a live buffer.
+    bool plan_write_sinks(
+        const std::vector<int>& out_src,
+        std::unordered_set<uint32_t>& pin_inputs);
   };
   bool capturing() const {
     return capture_ != nullptr;
