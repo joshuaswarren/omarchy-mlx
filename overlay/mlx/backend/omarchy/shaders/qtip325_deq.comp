@@ -1,0 +1,62 @@
+#version 450
+
+// QTIP 3.25-bpw bitshift-trellis decode prototype (the ALDRISE recipe):
+// KV = 3 bits per weight on a 16-bit state window, one fp16 scale per 64
+// decoded weights (the Hadamard-64 group) -> 3 + 16/64 = 3.25 bits/weight.
+// Per row the packed stream holds KV-bit codes LSB-first; the decode walks
+//   state <- (state >> KV) | (code << (L - KV))
+// and each state emits one weight, either by the compute code (mode 0,
+// QTIP's "1mad": a multiply plus a byte sum, no stored codebook) or a
+// stored f16 codebook (mode 1, "lut"). One invocation per row.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Idx { uint data[]; } idx;
+layout(set = 0, binding = 1) readonly buffer Scales { uint data[]; } scales;
+layout(set = 0, binding = 2) writeonly buffer Out { float data[]; } outbuf;
+layout(set = 0, binding = 3) readonly buffer Tlut { uint data[]; } tlut;
+
+layout(push_constant) uniform Params {
+  uint n_rows;
+  uint n_weights;
+  uint mode;
+} p;
+
+const uint KV = 3u;
+const uint L = 16u;
+const uint GROUP = 64u;
+
+float dec1mad(uint x) {
+  x = x * 34038481u + 76625530u;
+  uint y = (x & 255u) + ((x >> 8u) & 255u) + ((x >> 16u) & 255u) + ((x >> 24u) & 255u);
+  return (float(y) - 510.0) / 147.800537109375;
+}
+
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  if (r >= p.n_rows) return;
+  uint row_words = (p.n_weights * KV + 31u) / 32u + 1u;  // +1 pad: the tail extract reads ahead
+  uint base = r * row_words;
+  uint scale_words = ((p.n_weights / GROUP) + 1u) / 2u;
+  uint sbase = r * scale_words;
+  uint state = 0u;
+  for (uint i = 0u; i < p.n_weights; ++i) {
+    uint pos = i * KV;
+    uint w0 = idx.data[base + (pos >> 5u)];
+    uint sh = pos & 31u;
+    uint field = (w0 >> sh) | (sh == 0u ? 0u : (idx.data[base + (pos >> 5u) + 1u] << (32u - sh)));
+    uint code = field & ((1u << KV) - 1u);
+    state = (state >> KV) | (code << (L - KV));
+    float w;
+    if (p.mode == 1u) {
+      uint pair = tlut.data[state >> 1u];
+      w = unpackHalf2x16(pair)[state & 1u];
+    } else {
+      w = dec1mad(state);
+    }
+    uint g = i / GROUP;
+    uint spair = scales.data[sbase + (g >> 1u)];
+    float s = unpackHalf2x16(spair)[g & 1u];
+    outbuf.data[r * p.n_weights + i] = w * s;
+  }
+}
