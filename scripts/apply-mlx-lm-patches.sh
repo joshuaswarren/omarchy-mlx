@@ -590,10 +590,9 @@ apply mlx-lm-server-alias-key.patch
 # MLX_OMARCHY_MOE_TOP_K (or --moe-top-k on the patched generate/server CLI) serves
 # MoE layers at a reduced top-r with alpha = sum(top_r(p))/sum(top_k_train(p)) so
 # the renormalized routed weights keep the trained mass; shared experts untouched,
-# and r == k_train leaves the trained path bit-exact. afmoe.py exists only from
-# the 94cdcae fork line on (the 0.31.3 line and the 0.32.0 PyPI wheel predate the
-# model), so the apply is gated on the file's presence and the gate keeps the
-# series log honest about what shipped.
+# and r == k_train leaves the trained path bit-exact. afmoe.py is absent on
+# the 0.31 line, so the apply is gated on the file's presence and the gate
+# keeps the series log honest about what shipped.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$SITE/mlx_lm/models/afmoe.py" ]]; then
   apply mlx-lm-afmoe-eq4-topk.patch
 else
