@@ -18514,6 +18514,37 @@ bool dispatch_quantized_gemv_group(
   const bool multi_f16_r2s8w2_active =
       multi_f16_r2s4w2_active &&
       !(f16s8_env != nullptr && f16s8_env[0] == '0' && f16s8_env[1] == '\0');
+  // f16 multi R2S16W2UpfrontFast / UpfrontFast3M: 16-slot (32 cols / 512-lane
+  // WG) upfront uvec2 fast-only twins of the BF16 R2S16W2UpfrontFast kernels
+  // (0-ULP bit-exact, cuts RADV GFX1201 code size 4.2x and speeds up QKV/GateUp
+  // +19%..+31%). Kill switch: MLX_OMARCHY_MULTI_F16_R2S16=0.
+  bool multi_f16_r2s16_active = false;
+  bool multi_f16_r2s16_trim3_active = false;
+  if (multi_f16_r2s8w2_active && !swiglu_out && (k % 512) == 0 &&
+      decode_path_override("MLX_OMARCHY_MULTI_F16_R2S16") != 0) {
+    bool any_epi_or_view_f16 = false;
+    bool all_n8_f16 = true;
+    for (const auto& m : members) {
+      if (m.addend.has_value() || m.epilogue.has_value() ||
+          m.out_view.has_value()) {
+        any_epi_or_view_f16 = true;
+      }
+      if ((m.node.inputs()[1].shape(0) % 8) != 0) {
+        all_n8_f16 = false;
+      }
+    }
+    const auto& m_caps = encoder.device().capabilities();
+    const auto& m_hw = encoder.device().hardware_capabilities();
+    const bool m_sg32_512 = m_hw.subgroup_size == 32u ||
+        m_hw.subgroup_size_32_admitted_max_wg >= 512u;
+    if (all_n8_f16 && m_sg32_512 &&
+        m_caps.max_compute_work_group_invocations >= 512u &&
+        m_caps.max_compute_work_group_size[0] >= 512u) {
+      multi_f16_r2s16_active = true;
+      multi_f16_r2s16_trim3_active =
+          members.size() <= 3u && !any_epi_or_view_f16;
+    }
+  }
   bool multi_r2s16_active = false;
   bool multi_r2s32_active = false;
   bool multi_r2s16_trim3_active = false;
@@ -18632,7 +18663,7 @@ bool dispatch_quantized_gemv_group(
       ? swiglu_cols
       : ((!token_route && outgate == nullptr && dtype == float16 &&
           multi_f16_r2s4w2_active)
-             ? (multi_f16_r2s8w2_active ? 16u : 8u)
+             ? (multi_f16_r2s16_active ? 32u : (multi_f16_r2s8w2_active ? 16u : 8u))
              : (!token_route && outgate == nullptr && dtype == bfloat16 &&
           subgroup_ready)
              ? (multi_r2s31_trim3_active ? 62u : multi_r4s8_trim3_active ? 32u : multi_r2s32_trim3_active ? 64u : multi_r2s32_active ? 64u : multi_r2s15_trim4_active ? 30u : multi_r2s16_active ? 32u : (geom.multi_columns != 0u ? geom.multi_columns : geom.columns))
@@ -19534,7 +19565,7 @@ bool dispatch_quantized_gemv_group(
         1u);
     return true;
   }
-  if (multi_r2s16_trim3_active || multi_r2s8_trim3_active) {
+  if (multi_r2s16_trim3_active || multi_r2s8_trim3_active || multi_f16_r2s16_trim3_active) {
     std::array<ComputeBinding, 16> bindings3m{};
     bindings3m[0] = binding(x);
     const ComputeBinding filler3m = binding(members[0].node);
@@ -19556,7 +19587,9 @@ bool dispatch_quantized_gemv_group(
       }
     }
     encoder.dispatch_compute(
-        multi_r2s31_trim3_active
+        multi_f16_r2s16_trim3_active
+            ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M
+            : multi_r2s31_trim3_active
             ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M
             : (multi_r4s8_trim3_active
                    ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R4S8W2UpfrontFast3M
@@ -19630,11 +19663,13 @@ bool dispatch_quantized_gemv_group(
       ? select_float_kernel(
             dtype,
             ComputeKernel::QmmVecQ4MultiSubgroupF32,
-            multi_f16_r2s8w2_active
-                ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S8W2
-                : (multi_f16_r2s4w2_active
-                       ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S4W2
-                       : ComputeKernel::QmmVecQ4MultiSubgroupF16),
+            multi_f16_r2s16_active
+                ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast
+                : (multi_f16_r2s8w2_active
+                       ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S8W2
+                       : (multi_f16_r2s4w2_active
+                              ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S4W2
+                              : ComputeKernel::QmmVecQ4MultiSubgroupF16)),
             [&]() {
               // R2S16W2UpfrontFast is controlled directly by MLX_OMARCHY_MULTI_R2S16
               // (independently of MLX_OMARCHY_Q4_UPFRONT for R2S8W2). The

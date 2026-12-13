@@ -2076,6 +2076,99 @@ TEST_CASE("eager q4 decode gemv group: gate/up pair and residual fold") {
     INFO("output ", i);
     expect_bit_exact(baseline[i], candidate[i], stream);
   }
+  unsetenv("MLX_OMARCHY_MULTI_F16_R2S16");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 f16 decode gemv group r2s16w2 upfront fast is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 1024;
+  auto q = make_linear(512, k, float16, stream);
+  auto kk = make_linear(128, k, float16, stream);
+  auto v = make_linear(256, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  array bq = astype(
+      random::normal(Shape{1, 1, 512}, float32, std::nullopt, stream),
+      float16, stream);
+  eval({x, bq});
+  sync_stream(stream);
+  const auto& hw = omarchy::device(0).hardware_capabilities();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32_512 =
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 512u) &&
+      caps.max_compute_work_group_invocations >= 512u &&
+      caps.max_compute_work_group_size[0] >= 512u;
+
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  // 1. Plain <=3 members -> QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M
+  {
+    auto forward_plain = [&] {
+      return std::vector<array>{
+          project(x, q, stream), project(x, kk, stream), project(x, v, stream)};
+    };
+    setenv("MLX_OMARCHY_MULTI_F16_R2S16", "0", 1);
+    omarchy::env_note_eval();
+    auto base = forward_plain();
+    eval({base[0], base[1], base[2]});
+    sync_stream(stream);
+
+    unsetenv("MLX_OMARCHY_MULTI_F16_R2S16");
+    omarchy::env_note_eval();
+    auto cand = forward_plain();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({cand[0], cand[1], cand[2]});
+    sync_stream(stream);
+    CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+    if (sg32_512) {
+      CHECK_EQ(
+          counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M));
+    }
+    for (size_t i = 0; i < base.size(); ++i) {
+      expect_bit_exact(base[i], cand[i], stream);
+    }
+  }
+
+  // 2. With addend (bias/residual) -> QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast
+  {
+    auto forward_bias = [&] {
+      return std::vector<array>{
+          add(project(x, q, stream), bq, stream),
+          project(x, kk, stream),
+          project(x, v, stream)};
+    };
+    setenv("MLX_OMARCHY_MULTI_F16_R2S16", "0", 1);
+    omarchy::env_note_eval();
+    auto base = forward_bias();
+    eval({base[0], base[1], base[2]});
+    sync_stream(stream);
+
+    unsetenv("MLX_OMARCHY_MULTI_F16_R2S16");
+    omarchy::env_note_eval();
+    auto cand = forward_bias();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({cand[0], cand[1], cand[2]});
+    sync_stream(stream);
+    CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+    if (sg32_512) {
+      CHECK_EQ(
+          counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast));
+    }
+    for (size_t i = 0; i < base.size(); ++i) {
+      expect_bit_exact(base[i], cand[i], stream);
+    }
+  }
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
@@ -3162,6 +3255,7 @@ TEST_CASE("eager q4 f16 decode gemv group r2s8w2 sibling is bit-exact") {
         project(x, v, stream)};
   };
   setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_MULTI_F16_R2S16", "0", 1);
 
   setenv("MLX_OMARCHY_MULTI_F16_R2S8W2", "0", 1);
   omarchy::env_note_eval();
