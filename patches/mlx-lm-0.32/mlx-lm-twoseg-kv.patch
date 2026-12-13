@@ -22,7 +22,7 @@
              keys,
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -345,9 +345,27 @@
+@@ -589,9 +589,27 @@
          self.keys = None
          self.values = None
          self.offset = 0
@@ -51,7 +51,7 @@
          if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
              B, n_kv_heads, _, k_head_dim = keys.shape
              v_head_dim = values.shape[3]
-@@ -366,11 +384,24 @@
+@@ -610,11 +628,24 @@
                  self.keys, self.values = new_k, new_v
  
          self.offset += keys.shape[2]
@@ -78,7 +78,7 @@
          if self.offset < self.keys.shape[2]:
              return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
          else:
-@@ -381,11 +412,20 @@
+@@ -625,11 +656,20 @@
  
      @property
      def state(self):
@@ -99,7 +99,7 @@
  
      def is_trimmable(self):
          return True
-@@ -393,6 +433,13 @@
+@@ -637,6 +677,13 @@
      def trim(self, n):
          n = min(self.offset, n)
          self.offset -= n
@@ -112,8 +112,8 @@
 +                self.prefix_values = None
          return n
  
-     def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
-@@ -417,10 +464,12 @@
+     def to_sealed(
+@@ -674,10 +721,12 @@
          quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
          quant_cache.offset = self.offset
          if self.keys is not None:
@@ -130,7 +130,7 @@
          return quant_cache
  
      def make_mask(self, *args, **kwargs):
-@@ -437,7 +486,10 @@
+@@ -694,7 +743,10 @@
      def nbytes(self):
          if self.keys is None:
              return 0
