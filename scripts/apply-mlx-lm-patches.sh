@@ -114,6 +114,7 @@ SERIES_PATCHES=(
   mlx-lm-q8-sdpa-decode.patch
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
+  mlx-lm-twoseg-kv.patch
   mlx-lm-sealkv.patch
 )
 series_already_applied() {

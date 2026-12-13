@@ -1,0 +1,238 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -177,6 +177,19 @@
+             bits=cache.bits,
+         )
+     else:
++        prefix_keys = getattr(cache, "prefix_keys", None)
++        if prefix_keys is not None and sinks is None and mask is None:
++            return mx.fast.scaled_dot_product_attention_two_segment(
++                queries,
++                prefix_keys,
++                cache.prefix_values,
++                keys,
++                values,
++                scale=scale,
++            )
++        if prefix_keys is not None:
++            keys = mx.concatenate([prefix_keys, keys], axis=2)
++            values = mx.concatenate([cache.prefix_values, values], axis=2)
+         return mx.fast.scaled_dot_product_attention(
+             queries,
+             keys,
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -245,7 +245,10 @@
+     def nbytes(self):
+         if self.keys is None:
+             return 0
+-        return self.keys.nbytes + self.values.nbytes
++        n = self.keys.nbytes + self.values.nbytes
++        if self.prefix_keys is not None:
++            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
++        return n
+ 
+ 
+ class QuantizedKVCache(_BaseCache):
+@@ -344,9 +347,27 @@
+         self.keys = None
+         self.values = None
+         self.offset = 0
++        self.prefix_keys = None
++        self.prefix_values = None
++        self.prefix_offset = 0
++
++    def split_prefix(self):
++        # Freeze the current KV buffers as a read-only prefix segment and
++        # start appends into a private tail segment, so a shared restored
++        # buffer is never written or copy-on-write duplicated.
++        if self.prefix_keys is not None or self.keys is None:
++            return
++        self.prefix_keys = self.keys[..., : self.offset, :]
++        self.prefix_values = self.values[..., : self.offset, :]
++        self.prefix_offset = self.offset
++        B, H, _, D = self.keys.shape
++        self.keys = mx.zeros((B, H, self.step, D), self.keys.dtype)
++        self.values = mx.zeros(
++            (B, H, self.step, self.values.shape[-1]), self.values.dtype
++        )
+ 
+     def update_and_fetch(self, keys, values):
+-        prev = self.offset
++        prev = self.offset - self.prefix_offset
+         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
+             B, n_kv_heads, _, k_head_dim = keys.shape
+             v_head_dim = values.shape[3]
+@@ -365,11 +386,24 @@
+                 self.keys, self.values = new_k, new_v
+ 
+         self.offset += keys.shape[2]
+-        self.keys[..., prev : self.offset, :] = keys
+-        self.values[..., prev : self.offset, :] = values
++        tail = self.offset - self.prefix_offset
++        self.keys[..., prev:tail, :] = keys
++        self.values[..., prev:tail, :] = values
++        if self.prefix_keys is not None:
++            return self.keys[..., :tail, :], self.values[..., :tail, :]
+         return self.keys_and_values()
+ 
+     def keys_and_values(self):
++        if self.prefix_keys is not None:
++            tail = self.offset - self.prefix_offset
++            return (
++                mx.concatenate(
++                    [self.prefix_keys, self.keys[..., :tail, :]], axis=2
++                ),
++                mx.concatenate(
++                    [self.prefix_values, self.values[..., :tail, :]], axis=2
++                ),
++            )
+         if self.offset < self.keys.shape[2]:
+             return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
+         else:
+@@ -380,11 +414,20 @@
+ 
+     @property
+     def state(self):
++        if self.prefix_keys is not None:
++            k, v = self.keys_and_values()
++            return k, v, self.offset
+         return self.keys, self.values, self.offset
+ 
+     @state.setter
+     def state(self, v):
++        self.prefix_keys = None
++        self.prefix_values = None
++        self.prefix_offset = 0
+         self.keys, self.values, self.offset = v
++        # A restored buffer may be shared with a snapshot; keep it read-only
++        # so follow-up turns never copy-on-write the prefix.
++        self.split_prefix()
+ 
+     def is_trimmable(self):
+         return True
+@@ -392,6 +435,13 @@
+     def trim(self, n):
+         n = min(self.offset, n)
+         self.offset -= n
++        if self.prefix_keys is not None and self.prefix_offset > self.offset:
++            self.prefix_offset = self.offset
++            self.prefix_keys = self.prefix_keys[..., : self.offset, :]
++            self.prefix_values = self.prefix_values[..., : self.offset, :]
++            if self.offset == 0:
++                self.prefix_keys = None
++                self.prefix_values = None
+         return n
+ 
+     def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
+@@ -416,10 +466,13 @@
+         quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
+         quant_cache.offset = self.offset
+         if self.keys is not None:
+-            quant_cache.keys = mx.quantize(self.keys, group_size=group_size, bits=bits)
+-            quant_cache.values = mx.quantize(
+-                self.values, group_size=group_size, bits=bits
++            k, v = (
++                self.keys_and_values()
++                if self.prefix_keys is not None
++                else (self.keys, self.values)
+             )
++            quant_cache.keys = mx.quantize(k, group_size=group_size, bits=bits)
++            quant_cache.values = mx.quantize(v, group_size=group_size, bits=bits)
+         return quant_cache
+ 
+     def make_mask(self, *args, **kwargs):
+@@ -436,7 +489,10 @@
+     def nbytes(self):
+         if self.keys is None:
+             return 0
+-        return self.keys.nbytes + self.values.nbytes
++        n = self.keys.nbytes + self.values.nbytes
++        if self.prefix_keys is not None:
++            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
++        return n
+ 
+ 
+ class RotatingKVCache(_BaseCache):
+@@ -577,9 +633,7 @@
+         quant_cache._idx = self._idx
+         if self.keys is not None:
+             quant_cache.keys = mx.quantize(self.keys, group_size=group_size, bits=bits)
+-            quant_cache.values = mx.quantize(
+-                self.values, group_size=group_size, bits=bits
+-            )
++            quant_cache.values = mx.quantize(v, group_size=group_size, bits=bits)
+         return quant_cache
+ 
+     def make_mask(
+@@ -619,7 +673,10 @@
+     def nbytes(self):
+         if self.keys is None:
+             return 0
+-        return self.keys.nbytes + self.values.nbytes
++        n = self.keys.nbytes + self.values.nbytes
++        if self.prefix_keys is not None:
++            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
++        return n
+ 
+ 
+ class ArraysCache(_BaseCache):
+@@ -826,7 +883,10 @@
+     def nbytes(self):
+         if self.keys is None:
+             return 0
+-        return self.keys.nbytes + self.values.nbytes
++        n = self.keys.nbytes + self.values.nbytes
++        if self.prefix_keys is not None:
++            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
++        return n
+ 
+ 
+ class CacheList(_BaseCache):
+@@ -1268,7 +1328,10 @@
+     def nbytes(self):
+         if self.keys is None:
+             return 0
+-        return self.keys.nbytes + self.values.nbytes
++        n = self.keys.nbytes + self.values.nbytes
++        if self.prefix_keys is not None:
++            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
++        return n
+ 
+ 
+ class BatchRotatingKVCache(_BaseCache):
+@@ -1629,7 +1692,10 @@
+     def nbytes(self):
+         if self.keys is None:
+             return 0
+-        return self.keys.nbytes + self.values.nbytes
++        n = self.keys.nbytes + self.values.nbytes
++        if self.prefix_keys is not None:
++            n += self.prefix_keys.nbytes + self.prefix_values.nbytes
++        return n
+ 
+ 
+ class TokenBuffer:
+--- a/mlx_lm/models/plamo2.py
++++ b/mlx_lm/models/plamo2.py
+@@ -9,6 +9,7 @@
+ from mlx_lm.models.base import BaseModelArgs, create_attention_mask, create_ssm_mask
+ 
+ from .activations import swiglu
++from .base import scaled_dot_product_attention
+ from .cache import ArraysCache, KVCache
+ from .ssm import ssm_update
+ 
+@@ -277,10 +278,11 @@
+             q = self.rope(q)
+             k = self.rope(k)
+ 
+-        output = mx.fast.scaled_dot_product_attention(
++        output = scaled_dot_product_attention(
+             q,
+             k,
+             v,
++            cache=cache,
+             scale=self.scale,
+             mask=mask,
+         )

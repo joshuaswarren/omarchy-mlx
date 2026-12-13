@@ -472,6 +472,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-stream-budget.patch"
 
+# Two-segment decode SDPA (mx.fast.scaled_dot_product_attention_two_segment):
+# shared-prefix + private-tail KV where each segment runs its own split-K
+# pass-1 into one scratch and never materializes the concat. The SEG pass-1
+# build, the two-segment eval dispatch and the tests live in overlay/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-sdpa-twoseg.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
