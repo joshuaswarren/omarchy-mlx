@@ -989,11 +989,35 @@ class MLX_API CommandEncoder
     std::vector<ReplayPatchDim> dims;
   };
   struct Capture {
+    // Recipe-owned scratch for encoder-internal counter buffers bound
+    // under capture (resnorm/split tickets, sdpa merge counters). A
+    // captured node bakes one fixed offset, so sharing the encoder's
+    // rotating in-flight pool lets a replay collide with live work
+    // holding the same slot — and the captured zero-fill would clobber
+    // slots live submissions still owe a completion to. These buffers
+    // belong to the recipe entry and are freed when it dies.
+    struct RecipeBufs {
+      ~RecipeBufs() {
+        if (!runtime_alive()) {
+          return;
+        }
+        for (auto* b : {&resnorm_ticket, &split_ticket, &sdpa_counter}) {
+          if (b->ptr()) {
+            allocator().free(*b);
+          }
+        }
+      }
+      mlx::core::allocator::Buffer resnorm_ticket{nullptr};
+      mlx::core::allocator::Buffer split_ticket{nullptr};
+      mlx::core::allocator::Buffer sdpa_counter{nullptr};
+      uint32_t sdpa_counter_words{0};
+    };
     std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map;
     std::vector<PendingNode> nodes;
     std::vector<ReplayLeaf> leaves;
     std::vector<ReplayPatch> patches;
     std::vector<std::shared_ptr<array::Data>> held;
+    std::shared_ptr<RecipeBufs> recipe_bufs;
     bool dirty{false};
     // Restricts leaf rebinds to read bindings: marks |sink| on every
     // leaf that writes a caller input's window — and on every leaf-read
@@ -1036,6 +1060,8 @@ class MLX_API CommandEncoder
   // Pin one array's buffer for the cache's lifetime; called from
   // add_temporary and the eval loop while capturing.
   void capture_hold(const array& arr);
+  // The in-flight capture's recipe-owned scratch, created on first use.
+  Capture::RecipeBufs& capture_bufs();
   // True while capturing when |a|'s tracked byte window equals a caller
   // input's — host-read bytes from it must not be baked into a recipe.
   bool capture_leaf_matches(const array& a) const;
@@ -1048,6 +1074,16 @@ class MLX_API CommandEncoder
   // now (same readiness gate as DynamicSliceUpdate::eval_gpu's host
   // read); nothing is emitted on failure, so the caller runs eager.
   bool replay(const Capture& cap, const std::vector<array>& inputs);
+  // The exact gate set replay() applies before emitting anything:
+  // every patch-referenced index input must pass the host-words
+  // readiness check and every leaf input must carry a real VkBuffer.
+  // import_replay::call_chain runs it once per chained copy up front —
+  // replay() emits straight into the open command buffer, so a failure
+  // discovered mid-chain could not be rolled back; with all copies
+  // pre-flighted the loop below cannot fail.
+  bool replay_preflight(
+      const Capture& cap,
+      const std::vector<array>& inputs);
   void capture_note(const PendingNode& node);
   // Emit any buffered PendingNodes into the current command buffer now
   // (replay() uses it to order output copies after the replayed list).

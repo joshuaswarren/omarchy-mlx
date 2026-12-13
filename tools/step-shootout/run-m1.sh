@@ -41,6 +41,64 @@ print("SMOKE-OK: cpp == python token ids")
 PYEOF
 }
 
+chain() {
+  # Chained replay: pick-graph export + interleaved K=1/K legs, GPU-locked.
+  # A = step.mlxfn logits path (production baseline), B = step_pick K=1
+  # (per-token replay on the same graph the chain drives), C = K-step
+  # call_chain. STEP_CAP pins fixed-capacity KV so signatures hold.
+  local model_snap k n
+  model_snap=$(ls -d "$MODEL"/*/ | head -1)
+  k=${CHAIN_K:-8}
+  n=${CHAIN_N:-64}
+  flock -w 2400 "$LOCK" bash -c "
+    set -e
+    $PY ../../scripts/mlx_provenance.py 2>/dev/null || true
+    if [ ! -f out/step_pick.mlxfn ]; then
+      STEP_CAP=\${STEP_CAP:-512} $PY python_step.py export-pick '$model_snap' out/prefill-cap.mlxfn out/step_pick.mlxfn out/prompt_ids.txt
+      STEP_CAP=\${STEP_CAP:-512} $PY python_step.py export '$model_snap' out/prefill-cap.mlxfn out/step-cap.mlxfn
+    fi
+    $PY python_step.py verify out/prefill-cap.mlxfn out/step-cap.mlxfn out/prompt_ids.txt $n > out/chain-verify-ids.txt
+    for leg in a1 b1 c1 c2 b2 a2; do
+      case \$leg in
+        a*) LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill-cap.mlxfn out/step-cap.mlxfn out/prompt_ids.txt $n out/cpp-chain-\$leg.ndjson ;;
+        b*) LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill-cap.mlxfn out/step_pick.mlxfn out/prompt_ids.txt $n out/cpp-chain-\$leg.ndjson 1 ;;
+        c*) LD_LIBRARY_PATH=$MLX_LIB out/step_cpp out/prefill-cap.mlxfn out/step_pick.mlxfn out/prompt_ids.txt $n out/cpp-chain-\$leg.ndjson $k ;;
+      esac
+    done
+  "
+  "$PY" - <<PYEOF
+import re, sys
+def rows(p):
+    out = []
+    for l in open(p):
+        mi = re.search(r'"id":\\s*(\\d+)', l)
+        if not mi:
+            continue
+        mc = re.search(r'"chained":\\s*(true|false)', l)
+        out.append((int(mi.group(1)), bool(mc and mc.group(1) == "true")))
+    return out
+ref = [int(x) for x in open("out/chain-verify-ids.txt").read().split()]
+bad = 0
+chained_rows = 0
+for leg in ("a1", "a2", "b1", "b2", "c1", "c2"):
+    rs = rows(f"out/cpp-chain-{leg}.ndjson")
+    got = [t for t, _ in rs]
+    match = got == ref[:len(got)] and len(got) == len(ref)
+    if leg.startswith("c"):
+        chained_rows += sum(1 for _, c in rs if c)
+    first = next((i for i,(x,y) in enumerate(zip(got,ref)) if x!=y), None)
+    if not match:
+        bad += 1
+    print(f"{leg} " + ("BITWISE-MATCH" if match else
+          f"DIVERGES at i={first if first is not None else len(got)}"
+          f" ({len(got)}/{len(ref)} ids)"))
+if chained_rows == 0:
+    print("FAIL: no chain leg exercised call_chain (all legs fell back)")
+    bad += 1
+sys.exit(1 if bad else 0)
+PYEOF
+}
+
 ab() {
   # M2/M3: real-model export + 4-leg comparison, all under the GPU lock.
   local model_snap
@@ -75,5 +133,6 @@ PYEOF
 case "${1:-smoke}" in
   build) build ;;
   smoke) build; smoke ;;
+  chain) build; chain ;;
   ab) build; ab ;;
 esac

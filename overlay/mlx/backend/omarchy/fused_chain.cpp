@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -16795,6 +16796,13 @@ struct Entry {
   // nodes refresh it in place.
   std::vector<int> out_src;
   std::vector<array> held_outputs;
+  // in_state[i] >= 0: input i's state is carried forward by held output
+  // in_state[i] — a captured copy node read input i's leaf buffer and
+  // wrote that output's buffer, so chained copies must read the held
+  // buffer the prior copy left, not the caller's input again. -2 marks
+  // an ambiguous edge (one input copied into two held outputs) where
+  // sequential semantics cannot be reproduced and chaining must decline.
+  std::vector<int> in_state;
   // Binds the entry to the graph that owns |fun|: a live table keeps
   // its Function* address unique, and a released table leaves an
   // expired weak ref whose stale entry is evicted on next lookup — so
@@ -16805,6 +16813,13 @@ struct Entry {
   // entry write the same held buffers, so a copy recorded after another
   // call's replay would read that call's values back.
   std::mutex replay_mu;
+  // Per-input bounce arrays for carried inputs that would rebind onto a
+  // buffer their consuming node also writes (populated once; the
+  // detection comment lives at the use site).
+  std::vector<int> bounce_idx;
+  std::vector<int> bounce_src;
+  std::vector<array> bounce_inputs;
+  bool bounce_done = false;
 };
 
 std::mutex g_mu;
@@ -16954,6 +16969,393 @@ std::vector<array> call(
       outs[j].attach_event(done);
       outs[j].set_status(array::Status::evaluated);
     }
+  }
+  return outs;
+}
+
+static int _chain_call_ctr = 0;
+static const bool _cdbg_nodes =
+    std::getenv("MLX_OMARCHY_CHAIN_DEBUG_NODES") != nullptr;
+static const char* _cdbg_dump = std::getenv("MLX_OMARCHY_CHAIN_DUMP");
+
+static std::map<VkBuffer, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>>
+chain_wr_cov(const CommandEncoder::Capture& cap) {
+  std::map<VkBuffer, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>> cov;
+  for (const auto& cn : cap.nodes) {
+    for (uint32_t i = 0; i < cn.nw; ++i) {
+      cov[cn.wr[i].buffer].emplace_back(cn.wr[i].offset, cn.wr[i].end);
+    }
+  }
+  return cov;
+}
+
+std::vector<array> call_chain(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs,
+    int tok_in,
+    int pos_in,
+    int tok_out,
+    int chain_len) {
+  if (!enabled() || chain_len < 2 || tok_in < 0 ||
+      tok_in >= static_cast<int>(inputs.size()) ||
+      pos_in >= static_cast<int>(inputs.size())) {
+    return {};
+  }
+  ++_chain_call_ctr;
+  const uint64_t key = signature(fun, inputs);
+  Entry* entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_entries.find(key);
+    if (it != g_entries.end()) {
+      if (it->second.owner.expired()) {
+        g_entries.erase(it);
+      } else {
+        entry = &it->second;
+      }
+    }
+  }
+  if (entry == nullptr || tok_out < 0 ||
+      tok_out >= static_cast<int>(entry->out_src.size()) ||
+      entry->out_src[tok_out] >= 0) {
+    // No recipe, or the token slot is a donated input — a chained graph
+    // must produce the sampled token as a captured writer's output.
+    return {};
+  }
+  for (const auto& a : inputs) {
+    if (!materialized(a)) {
+      return {};
+    }
+  }
+  const array& held_tok = entry->held_outputs[tok_out];
+  // Copy k's position input is the caller's pos + k. pos is host-known,
+  // so K materialized scalar arrays are prepared once; leaf rebinds
+  // swap whole VkBuffers, so each copy needs its own.
+  std::vector<array> pos_bufs;
+  if (pos_in >= 0) {
+    // Caller pos is host-known; the DSU index readiness gate wants
+    // contiguous 1-D int32, so each copy gets its own [1] int32 leaf —
+    // a scalar pos leaf fails preflight and the chain stays eager.
+    pos_bufs.reserve(chain_len);
+    const int32_t pos0 = inputs[pos_in].item<int32_t>();
+    for (int k = 1; k < chain_len; ++k) {
+      const int32_t v = pos0 + k;
+      pos_bufs.push_back(array(&v, {1}, int32));
+    }
+    for (const auto& p : pos_bufs) {
+      if (!materialized(p)) {
+        return {};
+      }
+    }
+  }
+  for (const int edge : entry->in_state) {
+    if (edge == -2) {
+      // One input copied into two held outputs — no single leaf buffer
+      // reproduces sequential semantics, so the chain must stay eager.
+      return {};
+    }
+  }
+  // Copy-node detection only finds state outputs produced by an "out =
+  // in" init copy (the non-donated slice_update pattern, e.g. KV pairs).
+  // A state output written into its held buffer by a fused op leaves no
+  // leaf edge and would stay frozen at the caller's value for every
+  // copy — a deterministic wrong-token map. The imported step contract
+  // is ins = (tok, pos, *state), outs = (tok, *state): every input that
+  // is not tok or pos is a state slot, paired positionally with held
+  // output i - (ins arity - outs arity). A state input whose edge cannot
+  // be resolved — no positional partner, a donated partner that is not
+  // its own buffer, or a shape/dtype transition — declines the chain:
+  // replaying it would feed every copy the caller's frozen input.
+  std::vector<int> carry(entry->in_state.begin(), entry->in_state.end());
+  const int off =
+      static_cast<int>(inputs.size() - entry->out_src.size());
+  for (size_t i = 0; i < carry.size(); ++i) {
+    if (carry[i] != -1 || static_cast<int>(i) == tok_in ||
+        static_cast<int>(i) == pos_in) {
+      continue;
+    }
+    const int j = static_cast<int>(i) - off;
+    if (j < 0 || j >= static_cast<int>(entry->held_outputs.size()) ||
+        j == tok_out) {
+      return {};
+    }
+    if (entry->out_src[j] >= 0) {
+      // A donated output is the input's own buffer: donation of input
+      // i itself carries state in place (or passes it through), and
+      // the caller's array already reproduces sequential semantics.
+      if (entry->out_src[j] != static_cast<int>(i)) {
+        return {};
+      }
+      continue;
+    }
+    const array& held = entry->held_outputs[j];
+    if (held.shape() != inputs[i].shape() ||
+        held.dtype() != inputs[i].dtype()) {
+      return {};
+    }
+    carry[i] = j;
+  }
+  std::vector<std::vector<array>> inputs_k(chain_len, inputs);
+  for (int k = 1; k < chain_len; ++k) {
+    // Every copy writes the same captured output buffers, so a state
+    // input reads the prior copies' accumulated writes from the held
+    // buffer rather than the caller's input — sequential semantics.
+    for (size_t i = 0; i < carry.size(); ++i) {
+      if (carry[i] >= 0) {
+        inputs_k[k][i] = entry->held_outputs[carry[i]];
+      }
+    }
+    inputs_k[k][tok_in] = held_tok;
+    if (pos_in >= 0) {
+      inputs_k[k][pos_in] = pos_bufs[k - 1];
+    }
+  }
+  std::lock_guard<std::mutex> replay_lk(entry->replay_mu);
+  // A carried input that rebinds onto a buffer its consuming node also
+  // writes turns the state update in-place through two descriptor
+  // bindings. The captured kernels were authored for the eager layout
+  // where in and out are distinct arrays; under aliasing, workgroups of
+  // one dispatch can read rows a sibling workgroup is overwriting
+  // (conv_state shift + split4 s_out), a cross-workgroup race no
+  // in-dispatch ordering can fix. Detect such inputs once and give each
+  // a private bounce array refreshed per copy, restoring the captured
+  // in != out invariant.
+  if (!entry->bounce_done) {
+    for (size_t i = 0; i < carry.size(); ++i) {
+      if (carry[i] < 0) {
+        continue;
+      }
+      const VkBuffer hb = binding(entry->held_outputs[carry[i]]).buffer;
+      bool aliases = false;
+      for (const auto& lf : entry->cap.leaves) {
+        if (lf.input_idx != i) {
+          continue;
+        }
+        const auto& cn = entry->cap.nodes[lf.node_idx];
+        // PendingNode::Kind::Dispatch == 0 (the enum is a private nested
+        // type, so compare its value rather than naming it).
+        if (static_cast<int>(cn.kind) != 0) {
+          continue;
+        }
+        for (uint32_t w = 0; w < cn.nw; ++w) {
+          if (cn.wr[w].buffer == hb) {
+            aliases = true;
+            break;
+          }
+        }
+        if (aliases) {
+          break;
+        }
+      }
+      if (aliases) {
+        const array& held = entry->held_outputs[carry[i]];
+        entry->bounce_idx.push_back(static_cast<int>(i));
+        entry->bounce_src.push_back(carry[i]);
+        entry->bounce_inputs.emplace_back(
+            allocator().malloc(held.nbytes()), held.shape(), held.dtype());
+      }
+    }
+    entry->bounce_done = true;
+  }
+  auto& encoder = get_command_encoder(entry->stream);
+  // Preflight every copy before any nodes hit the command buffer:
+  // replay() emits into the open buffer as it goes, so a mid-chain
+  // abort could not roll back. A patch that host-reads the tok leaf
+  // fails preflight for k>0 (the held buffer is device-pending) and
+  // the whole chain stays eager — graphs whose token feeds a DSU
+  // index path need a different patch treatment.
+  for (const auto& in_k : inputs_k) {
+    if (!encoder.replay_preflight(entry->cap, in_k)) {
+      return {};
+    }
+  }
+  std::vector<array> toks;
+  toks.reserve(chain_len);
+  for (int k = 0; k < chain_len; ++k) {
+    if (k > 0) {
+      for (size_t b = 0; b < entry->bounce_idx.size(); ++b) {
+        copy_gpu(
+            entry->held_outputs[entry->bounce_src[b]],
+            entry->bounce_inputs[b],
+            CopyType::Vector,
+            entry->stream);
+        inputs_k[k][entry->bounce_idx[b]] = entry->bounce_inputs[b];
+        if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
+          std::fprintf(
+              stderr,
+              "[chain_bounce] call=%d copy=%d input=%d carried_out=%d\n",
+              _chain_call_ctr,
+              k,
+              entry->bounce_idx[b],
+              entry->bounce_src[b]);
+        }
+      }
+    }
+    if (!encoder.replay(entry->cap, inputs_k[k])) {
+      return {};
+    }
+    // The held buffer is the single captured write target: snapshot
+    // this copy's draw inside the same batch before the next copy's
+    // argmax overwrites it.
+    array t(
+        allocator().malloc(held_tok.nbytes()),
+        held_tok.shape(),
+        held_tok.dtype());
+    copy_gpu(held_tok, t, CopyType::Vector, entry->stream);
+    toks.push_back(std::move(t));
+    if (_cdbg_nodes || _cdbg_dump) {
+      encoder.synchronize("chain_node");
+      const auto& cap = entry->cap;
+      auto cov = chain_wr_cov(cap);
+      for (size_t ni = 0; ni < cap.nodes.size(); ++ni) {
+        const auto& cn = cap.nodes[ni];
+        if (_cdbg_nodes) {
+          std::fprintf(
+              stderr, "[chain_span] call=%d copy=%d node=%zu", _chain_call_ctr,
+              k, ni);
+          for (uint32_t i = 0; i < cn.nr; ++i) {
+            const VulkanBuffer* vb =
+                allocator().lookup_buffer_handle(cn.rd[i].buffer);
+            uint64_t sh = 1469598103934665603ull;
+            bool skip = !vb || vb->inference_weight || vb->data == nullptr;
+            auto it = cov.find(cn.rd[i].buffer);
+            if (!skip && it != cov.end()) {
+              const auto* bytes = static_cast<const uint8_t*>(vb->data);
+              for (const auto& [lo, hi] : it->second) {
+                VkDeviceSize q0 = std::max(cn.rd[i].offset, lo);
+                VkDeviceSize q1 = std::min(cn.rd[i].end, hi);
+                for (; q0 < q1 && q0 < vb->size; ++q0) {
+                  sh = (sh ^ bytes[q0]) * 1099511628211ull;
+                }
+              }
+            }
+            std::fprintf(
+                stderr, " r%llx-%llx#%zx@%p=%016llx%s",
+                static_cast<unsigned long long>(cn.rd[i].offset),
+                static_cast<unsigned long long>(cn.rd[i].end),
+                vb ? static_cast<size_t>(vb->size) : 0,
+                (void*)cn.rd[i].buffer,
+                static_cast<unsigned long long>(sh),
+                skip ? "S" : "");
+          }
+          for (uint32_t i = 0; i < cn.nw; ++i) {
+            const VulkanBuffer* vb =
+                allocator().lookup_buffer_handle(cn.wr[i].buffer);
+            std::fprintf(
+                stderr, " w%llx-%llx#%zx@%p",
+                static_cast<unsigned long long>(cn.wr[i].offset),
+                static_cast<unsigned long long>(cn.wr[i].end),
+                vb ? static_cast<size_t>(vb->size) : 0,
+                (void*)cn.wr[i].buffer);
+          }
+          std::fprintf(stderr, "\n");
+        }
+        if (_cdbg_dump) {
+          for (uint32_t i = 0; i < cn.nr; ++i) {
+            const VulkanBuffer* vb =
+                allocator().lookup_buffer_handle(cn.rd[i].buffer);
+            if (!vb || vb->inference_weight || !vb->data ||
+                cn.rd[i].offset != 0 || cn.rd[i].end != vb->size) {
+              continue;
+            }
+            const bool small = vb->size <= 0x4000;
+            const bool keep =
+                small || (ni <= 99 && (vb->size == 0x100000 ||
+                                       vb->size == 0x80000 ||
+                                       vb->size == 0x79400 ||
+                                       vb->size == 0x3000));
+            if (!keep) {
+              continue;
+            }
+            char path[192];
+            std::snprintf(
+                path, sizeof(path),
+                "%s/chain-dump-c%d-k%d-n%zu-r%u.bin",
+                _cdbg_dump, _chain_call_ctr, k, ni, i);
+            if (FILE* f = std::fopen(path, "wb")) {
+              std::fwrite(vb->data, 1, vb->size, f);
+              std::fclose(f);
+            }
+          }
+        }
+      }
+      if (_cdbg_nodes) {
+        for (const auto& lf : cap.leaves) {
+          const auto& in = inputs_k[k][lf.input_idx];
+          const auto bnd = binding(in);
+          const VulkanBuffer* vb =
+              allocator().lookup_buffer_handle(bnd.buffer);
+          const VkDeviceSize lo =
+              bnd.tracked_end != 0 ? bnd.tracked_offset : bnd.offset;
+          const VkDeviceSize hi = bnd.tracked_end != 0
+              ? bnd.tracked_end
+              : bnd.offset + bnd.range;
+          uint64_t sh = 1469598103934665603ull;
+          uint64_t fh = 1469598103934665603ull;
+          if (vb != nullptr && vb->data != nullptr) {
+            const auto* bytes = static_cast<const uint8_t*>(vb->data);
+            for (VkDeviceSize q = 0; q < vb->size; ++q) {
+              fh = (fh ^ bytes[q]) * 1099511628211ull;
+            }
+            for (VkDeviceSize q = lo; q < hi && q < vb->size; ++q) {
+              sh = (sh ^ bytes[q]) * 1099511628211ull;
+            }
+          }
+          std::fprintf(
+              stderr,
+              "[chain_leaf] call=%d copy=%d node=%u slot=%u input=%u "
+              "%llx-%llx@%p=%016llx f=%016llx\n",
+              _chain_call_ctr,
+              k,
+              lf.node_idx,
+              lf.slot,
+              lf.input_idx,
+              static_cast<unsigned long long>(lo),
+              static_cast<unsigned long long>(hi),
+              (void*)bnd.buffer,
+              static_cast<unsigned long long>(sh),
+              static_cast<unsigned long long>(fh));
+        }
+      }
+    }
+  }
+  // Output tail under call()'s convention, emitted inside the same
+  // batch: donated state returns the caller inputs, other outputs are
+  // fresh copies of the pinned buffers (last copy's values).
+  std::vector<array> tail;
+  tail.reserve(entry->out_src.size());
+  for (size_t j = 0; j < entry->out_src.size(); ++j) {
+    if (entry->out_src[j] >= 0) {
+      tail.push_back(inputs[entry->out_src[j]]);
+    } else if (static_cast<int>(j) == tok_out) {
+      tail.push_back(toks.back());
+    } else {
+      const array& src = entry->held_outputs[j];
+      array fresh(
+          allocator().malloc(src.nbytes()), src.shape(), src.dtype());
+      copy_gpu(src, fresh, CopyType::Vector, entry->stream);
+      tail.push_back(std::move(fresh));
+    }
+  }
+  encoder.emit_pending();
+  Event done(entry->stream);
+  done.set_value(1);
+  done.signal(entry->stream);
+  encoder.commit("import_replay_chain");
+  std::vector<array> outs;
+  outs.reserve(toks.size() + tail.size());
+  for (auto& t : toks) {
+    t.attach_event(done);
+    t.set_status(array::Status::evaluated);
+    outs.push_back(t);
+  }
+  for (size_t j = 0; j < tail.size(); ++j) {
+    if (entry->out_src[j] < 0 && static_cast<int>(j) != tok_out) {
+      tail[j].attach_event(done);
+      tail[j].set_status(array::Status::evaluated);
+    }
+    outs.push_back(std::move(tail[j]));
   }
   return outs;
 }
@@ -17154,6 +17556,40 @@ void maybe_capture(
         cap->held.push_back(std::move(data));
       }
     }
+    // State-carry edges for call_chain: a captured Copy node whose src
+    // is a leaf input and whose dst is a held output's buffer carries
+    // that input forward (the non-donated slice-update "out = in" init
+    // copy — a tape leaf always has refcount >= 2, so slice_update can
+    // never donate for imported graphs and every state output lands in
+    // a fresh captured buffer). Chained copies must read the held
+    // buffer the prior copy wrote, not the caller's input again.
+    entry.in_state.assign(inputs.size(), -1);
+    for (const auto& leaf : cap->leaves) {
+      // A kReplaySrcSlot leaf exists only for Copy nodes (capture_note).
+      if (leaf.slot != CommandEncoder::kReplaySrcSlot) {
+        continue;
+      }
+      const VkBuffer wbuf = cap->nodes[leaf.node_idx].dst;
+      for (size_t j = 0; j < outs.size(); ++j) {
+        if (entry.out_src[j] >= 0) {
+          continue;
+        }
+        auto data = entry.held_outputs[j].data_shared_ptr();
+        auto* jvb = data
+            ? static_cast<const VulkanBuffer*>(data->buffer.ptr())
+            : nullptr;
+        if (jvb == nullptr || jvb->buffer != wbuf) {
+          continue;
+        }
+        int& edge = entry.in_state[leaf.input_idx];
+        if (edge == -1) {
+          edge = static_cast<int>(j);
+        } else if (edge != static_cast<int>(j)) {
+          edge = -2;
+        }
+        break;
+      }
+    }
   }
   if (reject) {
     if (replay_dbg) {
@@ -17199,6 +17635,7 @@ void maybe_capture(
     it->second.stream = entry.stream;
     it->second.out_src = std::move(entry.out_src);
     it->second.held_outputs = std::move(entry.held_outputs);
+    it->second.in_state = std::move(entry.in_state);
     it->second.owner = owner;
   }
 }

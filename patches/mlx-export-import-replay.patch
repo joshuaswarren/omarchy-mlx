@@ -10,7 +10,7 @@
  #include "mlx/utils.h"
  #include "mlx/version.h"
  
-@@ -1075,8 +1085,22 @@
+@@ -1075,10 +1085,41 @@
    for (auto& [_, v] : sorted_kwargs) {
      inputs.push_back(v);
    }
@@ -32,4 +32,46 @@
 +#endif
  }
  
++#ifdef MLX_OMARCHY_BACKEND
++std::vector<array> ImportedFunction::call_chain(
++    const Args& args,
++    int tok_in,
++    int pos_in,
++    int tok_out,
++    int chain_len) const {
++  auto sorted_kwargs = std::map<std::string, array>{};
++  auto* fun = ftable->find(args, sorted_kwargs);
++  if (fun == nullptr) {
++    return {};
++  }
++  return omarchy::import_replay::call_chain(
++      fun, ftable, args, tok_in, pos_in, tok_out, chain_len);
++}
++#endif
++
  ImportedFunction import_function(const std::string& file) {
+   return ImportedFunction{file};
+ }
+--- a/mlx/export_impl.h
++++ b/mlx/export_impl.h
+@@ -93,6 +93,19 @@
+   std::vector<array> operator()(const Args& args) const;
+   std::vector<array> operator()(const Kwargs& kwargs) const;
+   std::vector<array> operator()(const Args& args, const Kwargs& kwargs) const;
++
++  // omarchy: K-step chained dispatch replay — K recipe copies in one
++  // submission with the sampled token fed back on-device. Returns
++  // {tok_0..tok_{K-1}} then the outputs under operator()'s convention.
++  // Empty on miss/abort — the caller runs the per-token path instead.
++  // Needs a captured recipe (two calls first) and a graph that
++  // produces its next token itself.
++  std::vector<array> call_chain(
++      const Args& args,
++      int tok_in,
++      int pos_in,
++      int tok_out,
++      int chain_len) const;
+ 
+   // The metadata saved with the function when it was exported.
+   const std::string& metadata() const {
+
