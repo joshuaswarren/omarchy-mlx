@@ -40,10 +40,11 @@ k_len <= 4096 (the verified range). G13D keeps
 the <=1024 bound pending its own re-measurement.
 supersession note in test comment, matching the G13C precedent.
 
-## ctx4096 follow-up (interleaved ABBA, warm, 14-inch M2 Max Borealis)
+## ctx4096 follow-up (interleaved A/B, warm, 14-inch M2 Max Borealis)
 
 Same harness, prompt-tokens 4096, 32 generated tokens, TAIL=0 (A =
-composed) vs TAIL=1 (B = tail twins), 3 arms each interleaved:
+composed) vs TAIL=1 (B = tail twins), legs interleaved in order
+A,B,A,B,A/B (2/3 adjacent pairs positive):
 
 | arm | runs (whole-run tok/s) | median |
 |-----|----------------------|--------|
@@ -54,8 +55,8 @@ composed) vs TAIL=1 (B = tail twins), 3 arms each interleaved:
 on all 6 arms - token-exact greedy IDs at ragged k_len 4095. The bound
 moves to k_len <= 4096 (the verified range).
 
-Legs ran interleaved in order A,B,A,B,A,B:
-2.40, 2.66, 3.33, 3.18, 2.50, 3.69 tok/s.
+Legs ran in order A,B,A,B,A,B:
+2.40, 2.66, 3.33, 3.18, 2.50, 3.69 tok/s (2/3 adjacent pairs positive).
 
 ## Exact-head env-unset verification (wheel +diag.b4b1aaf29)
 
