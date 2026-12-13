@@ -136,6 +136,24 @@ class TestCache(unittest.TestCase):
             self.assertTrue(bool(mx.all(ak == rk).item()))
             self.assertTrue(bool(mx.all(av == rv).item()))
 
+    def test_decode_steps_mint_no_pages(self):
+        """One-token updates (the decode contract): a sub-block tail buffers
+        dense until a full block lands — no page per token, no O(tokens) concat."""
+        pol = Policy(anchor_layers=1, mid_bits=Precision.Q8, sink_blocks=0)
+        a = AllotropeCache(NLAYERS, 1 << 25, pol)
+        r = LayeredCaches(NLAYERS, pol)
+        for layer in range(NLAYERS):
+            for t in range(130):
+                a.update(layer, _block(layer * 1000 + t, 1), _block(layer * 1000 + t + 500, 1))
+                r.update(layer, _block(layer * 1000 + t, 1), _block(layer * 1000 + t + 500, 1))
+            self.assertEqual(a.n_tokens(layer), 130)
+            self.assertEqual(len(a.vpt.pages(layer, "k")), 2)  # 128 paged, 2 pending
+            ak, av = a.dense_view(layer)
+            rk, rv = r.dense_view(layer)
+            mx.eval(ak, av, rk, rv)
+            self.assertTrue(bool(mx.all(ak == rk).item()), f"K layer {layer}")
+            self.assertTrue(bool(mx.all(av == rv).item()), f"V layer {layer}")
+
     def test_evict_layer_reclaims(self):
         cap = AllotropeCache(NLAYERS, 1 << 24, Policy(mid_bits=Precision.Q8))
         for layer in range(3):

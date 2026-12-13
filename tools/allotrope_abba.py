@@ -52,6 +52,8 @@ def _fill(cache, n_layers: int, n_tokens: int, h: int, d: int):
 
 
 def _run_arm(name: str, cache, n_layers: int, n_tokens: int, h: int, d: int, shas: bool):
+    if hasattr(mx, "reset_peak_memory"):
+        mx.reset_peak_memory()
     t0 = time.perf_counter()
     _fill(cache, n_layers, n_tokens, h, d)
     mx.eval(*(cache.slab.chunks if hasattr(cache, "slab") else [mx.array(0)]))

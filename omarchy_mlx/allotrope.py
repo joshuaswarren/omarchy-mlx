@@ -18,8 +18,11 @@ uint8 arena with neighbour coalescing on free — savings are real bytes, since 
 Q4 block occupies roughly a quarter of its dense span.
 
 `AllotropeCache` mirrors the per-model KV contract (`update`, `dense_view`,
-`n_tokens`) that serve adapters can drop in behind a policy. `LayeredCaches` is
-the naive per-layer reference used by the parity gate.
+`n_tokens`) that serve adapters can drop in behind a policy — including the
+one-token decode step: a sub-block tail buffers dense outside the slab until a
+full `tokens_per_block` block lands, so decode mints no pages and `dense_view`
+never concatenates O(tokens) parts. `LayeredCaches` is the naive per-layer
+reference used by the parity gate.
 """
 
 from __future__ import annotations
@@ -209,9 +212,14 @@ class AllotropeCache:
         self.tokens_per_block = tokens_per_block
         self.slab = Slab(capacity_bytes)
         self.vpt = VirtualPageTable()
+        # Dense sub-block tails, (layer, kv) -> [B, H, <block] rows, staged
+        # outside the slab so a stored page is always a full block.
+        self._pending: dict[tuple[int, str], mx.array] = {}
 
     def n_tokens(self, layer: int) -> int:
-        return sum(p.n_tokens for p in self.vpt.pages(layer, "k"))
+        n = sum(p.n_tokens for p in self.vpt.pages(layer, "k"))
+        pend = self._pending.get((layer, "k"))
+        return n + (0 if pend is None else int(pend.shape[2]))
 
     def _store_block(self, layer: int, which: str, block_idx: int, x: mx.array) -> None:
         fmt = self.policy.format_for(layer, self.n_layers, block_idx)
@@ -226,11 +234,18 @@ class AllotropeCache:
 
     def update(self, layer: int, keys: mx.array, values: mx.array) -> None:
         assert keys.shape == values.shape, "K and V blocks must share a shape"
-        base = len(self.vpt.pages(layer, "k"))  # a partial tail block is still one page
-        for i in range(0, keys.shape[2], self.tokens_per_block):
-            j = min(i + self.tokens_per_block, keys.shape[2])
-            self._store_block(layer, "k", base + i // self.tokens_per_block, keys[:, :, i:j, :])
-            self._store_block(layer, "v", base + i // self.tokens_per_block, values[:, :, i:j, :])
+        for which, x in (("k", keys), ("v", values)):
+            pend = self._pending.get((layer, which))
+            buf = x if pend is None else mx.concatenate([pend, x], axis=2)
+            n_full = (buf.shape[2] // self.tokens_per_block) * self.tokens_per_block
+            base = len(self.vpt.pages(layer, which))
+            for i in range(0, n_full, self.tokens_per_block):
+                j = i + self.tokens_per_block
+                self._store_block(layer, which, base + i // self.tokens_per_block, buf[:, :, i:j, :])
+            if n_full < buf.shape[2]:
+                self._pending[(layer, which)] = buf[:, :, n_full:, :]
+            else:
+                self._pending.pop((layer, which), None)
 
     def _read_block(self, page: Page) -> mx.array:
         raw = self.slab.read(page.span)
@@ -248,14 +263,19 @@ class AllotropeCache:
         dense tensor — the input contract fused SDPA kernels already have."""
         out = []
         for which in ("k", "v"):
-            pages = self.vpt.pages(layer, which)
-            if not pages:
+            parts = [self._read_block(p) for p in self.vpt.pages(layer, which)]
+            pend = self._pending.get((layer, which))
+            if pend is not None:
+                parts.append(pend)
+            if not parts:
                 raise KeyError(f"layer {layer} has no {which} pages")
-            out.append(mx.concatenate([self._read_block(p) for p in pages], axis=2))
+            out.append(mx.concatenate(parts, axis=2))
         return out[0], out[1]
 
     def evict_layer(self, layer: int) -> int:
         freed = 0
+        self._pending.pop((layer, "k"), None)
+        self._pending.pop((layer, "v"), None)
         for page in self.vpt.clear_layer(layer):
             freed += page.span.nbytes
             self.slab.free(page.span)
@@ -273,10 +293,13 @@ class LayeredCaches:
         self.policy = policy or Policy()
         self.tokens_per_block = tokens_per_block
         self._store: dict[tuple[int, str], list] = {}
+        self._pending: dict[tuple[int, str], mx.array] = {}
         self._bytes = 0
 
     def n_tokens(self, layer: int) -> int:
-        return sum(t for _, t, _ in self._store.get((layer, "k"), []))
+        n = sum(t for _, t, _ in self._store.get((layer, "k"), []))
+        pend = self._pending.get((layer, "k"))
+        return n + (0 if pend is None else int(pend.shape[2]))
 
     @property
     def used_bytes(self) -> int:
@@ -295,11 +318,18 @@ class LayeredCaches:
         self._store.setdefault((layer, which), []).append(entry)
 
     def update(self, layer: int, keys: mx.array, values: mx.array) -> None:
-        base = len(self._store.get((layer, "k"), []))
-        for i in range(0, keys.shape[2], self.tokens_per_block):
-            j = min(i + self.tokens_per_block, keys.shape[2])
-            self._store_block(layer, "k", base + i // self.tokens_per_block, keys[:, :, i:j, :])
-            self._store_block(layer, "v", base + i // self.tokens_per_block, values[:, :, i:j, :])
+        for which, x in (("k", keys), ("v", values)):
+            pend = self._pending.get((layer, which))
+            buf = x if pend is None else mx.concatenate([pend, x], axis=2)
+            n_full = (buf.shape[2] // self.tokens_per_block) * self.tokens_per_block
+            base = len(self._store.get((layer, which), []))
+            for i in range(0, n_full, self.tokens_per_block):
+                j = i + self.tokens_per_block
+                self._store_block(layer, which, base + i // self.tokens_per_block, buf[:, :, i:j, :])
+            if n_full < buf.shape[2]:
+                self._pending[(layer, which)] = buf[:, :, n_full:, :]
+            else:
+                self._pending.pop((layer, which), None)
 
     def dense_view(self, layer: int) -> tuple[mx.array, mx.array]:
         out = []
@@ -311,6 +341,9 @@ class LayeredCaches:
                     blocks.append(mx.dequantize(q, sc, bi, group_size=fmt.group_size, bits=fmt.bits))
                 else:
                     blocks.append(payload)
+            pend = self._pending.get((layer, which))
+            if pend is not None:
+                blocks.append(pend)
             if not blocks:
                 raise KeyError(f"layer {layer} has no {which} blocks")
             out.append(mx.concatenate(blocks, axis=2))

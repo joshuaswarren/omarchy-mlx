@@ -1,4 +1,4 @@
-# Allotrope KV slab — matched ABBA + parity (2026-12-13, macstudio M-series, mlx 0.29.3 GPU)
+# Allotrope KV slab — matched ABBA + parity (2026-12-13, M-series Mac Studio lab machine, mlx 0.29.3 GPU)
 
 Port of arXiv:2612.14202's unified mixed-precision KV storage layer:
 `omarchy_mlx/allotrope.py`. One chunked byte arena (MLX caps arrays at
@@ -16,11 +16,14 @@ Q4 affine group-64 — the production `mx.quantize` triple layout.
 
 ## Results (deterministic across both ABBA repeats)
 
-| arm  | slab KV bytes | vs fp16 | fill s  | readout s | sdpa s |
-|------|---------------|---------|---------|-----------|--------|
-| fp16 | 2,415,919,104 |    —    | 2.78/1.39 | 0.266/0.177 | 0.094/0.019 |
-| q8   | 1,413,218,304 | -41.5%  | 2.26/1.70 | 0.362/0.370 | 0.017/0.019 |
-| q4   |   878,444,544 | -63.6%  | 1.90/1.67 | 0.369/0.358 | 0.016/0.019 |
+| arm  | slab KV bytes | vs fp16 | fill s  | readout s | sdpa s | peak mem |
+|------|---------------|---------|---------|-----------|--------|----------|
+| fp16 | 2,415,919,104 |    —    | 2.14/1.43 | 0.170/0.174 | 0.020/0.019 | 6.53/6.55 GB |
+| q8   | 1,413,218,304 | -41.5%  | 2.02/1.84 | 0.476/0.362 | 0.019/0.019 | 5.44/5.44 GB |
+| q4   |   878,444,544 | -63.6%  | 3.39/1.82 | 0.359/0.362 | 0.016/0.017 | 5.44/5.44 GB |
+
+(`peak_mem_bytes` is `mx.reset_peak_memory()` + `mx.get_peak_memory()` per
+arm — process peak including fill/readout transients, not just slab pages.)
 
 ## Parity
 
@@ -32,4 +35,4 @@ the dequantize staging the composable backend pays once per layer;
 SDPA over the staged views is identical (0.016-0.019 s every arm).
 
 Raw per-arm data: `abba.json`. Tests: `python3 -m unittest discover -s
-tests -p test_allotrope.py` — 11/11 pass on GPU.
+tests -p test_allotrope.py` — 12/12 pass on GPU.
