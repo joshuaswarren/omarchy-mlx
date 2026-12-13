@@ -5,7 +5,7 @@ Device pinned via `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json`
 (device_name `Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)`).
 Wheel: `mlx-omarchy 0.32.4.dev202612121906+dcreplay51`.
 Model: `Qwen3-4B-4bit` (hidden 2560, 36 layers, tied q4 lm_head), greedy,
-max_tokens=48, 2-3 timed passes per arm after a warm-up pass
+max_tokens=48, 1-3 timed passes per arm after a warm-up pass
 (the screen was cut at deadline; arms that show a third pass have it in the table).
 
 ## Profiler finding (decode)
