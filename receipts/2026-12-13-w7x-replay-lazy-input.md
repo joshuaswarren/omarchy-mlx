@@ -106,13 +106,36 @@ each of the first four SIGSEGVs or writes out of bounds.
   Every replayed leg diverges from eager AND from every other replayed
   leg — wrong-result that varies per run, plus a 10-70% slowdown at
   all depths. Prior "replay engages cleanly, zero gain" measurements
-  on B60 were scoring corrupted output. Mechanism hypothesis for the
-  decode_replay lane: replayed submissions race (recorded rd/wr hazard
-  sets or patched offsets go stale when the replayed step position
-  differs from the capture). This PR does not touch the matcher; the
-  guards only make out-of-contract recipes abort.
+  on B60 were scoring corrupted output.
+- **Root cause (REPLAY_AUDIT, AUDIT_STEP=0 live-vs-recipe diff)**:
+  every mismatch is `leaf-wf=3` — the `tracked_end` field of a churned
+  write binding — off by exactly +256B (`live=8824320 exp=8824064`),
+  on nodes 10,27,44,… (17-node stride = one per layer), bindings 1-2.
+  The recipe's captured K/V write windows are fixed at capture length;
+  the live step's windows end 256B later (one token's append). Replay
+  rebinds the buffer but keeps the captured span, so replayed
+  attention reads a stale/truncated KV window → systematically wrong
+  logits; divergence varies per leg with replay timing.
+- **BMG safety gate (staging `decode_replay.h`, +dcreplay53 wheel)**:
+  `on_plan_hit` refuses on `device_name` containing "BMG" unless
+  `MLX_OMARCHY_DECODE_REPLAY=2` force-opts in. Verified on B60:
+  `=0`/`=1` both run eager (56.0/56.6 t/s, digest `2af1e5ceb5`);
+  `=2` still engages replay for the decode lane (40.9 t/s, divergent
+  digest as before). `decode_replay.h` is staging-only — not on main —
+  so this gate lives in the w7z lane tree, not this PR.
 - Absolute rates are noisy across sessions (heap-pressure +
   DEVICE_LOST recovery in this sweep); use in-run comparisons only.
+
+## Eager decode profile (8K ctx, bf16, 51.5 t/s, STEP_TIMELINE)
+
+Per-token wall ~19.4ms. Host-side event kinds per step: wait 21.5ms
+(event_wait 10.8ms GPU drain + timeline_wait 10.6ms), overlapping host
+work: wave_emit 5.6ms + desc_write 5.3ms + tape_iter 1.9ms + eval_node
+1.5ms. ~570 dispatches/step. Levers ranked by host cost: descriptor
+write reuse, dispatch-count reduction, then a *correct* replay.
+GPU-side timestamps are refused on BMG (#526: timestamp submits cause
+VK_ERROR_DEVICE_LOST) so kernel-level GPU attribution is unavailable
+on this board.
 
 ## Remaining gap (handed back to the decode_replay lane)
 
