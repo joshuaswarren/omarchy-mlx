@@ -141,7 +141,18 @@ void main() {
   uint kv_head = gl_WorkGroupID.x;
   uint block = gl_WorkGroupID.y;
   uint k_len = params.matrix_k;
+#ifdef SDPA_SEG
+  // Two-segment KV: this dispatch covers one segment of the logical key
+  // row. params.operation is the segment's first block index in the
+  // merged scratch, params.dims the total block count (the per-head
+  // scratch stride). Key addressing keeps the local block so reads stay
+  // inside this segment's buffers.
+  uint nblocks = params.dims;
+  uint sblock = block + params.operation;
+#else
   uint nblocks = (k_len + BK - 1u) / BK;
+  uint sblock = block;
+#endif
   uint sg = gl_SubgroupID;
 
 #ifdef SDPA_QROPE
@@ -487,7 +498,7 @@ void main() {
 
   for (uint r = 0u; r < SPLIT_R; ++r) {
     uint head = kv_head * SPLIT_R + r;
-    uint base = (head * nblocks + block) * (D + 4u);
+    uint base = (head * nblocks + sblock) * (D + 4u);
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
       scratch_data.values[base + D + 1u] = s_sum[r * SUBGROUPS] + s_sum[r * SUBGROUPS + 1u] +

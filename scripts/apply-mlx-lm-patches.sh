@@ -115,6 +115,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
+  mlx-lm-twoseg-kv.patch
 )
 series_already_applied() {
   local name="$1"
@@ -703,6 +704,18 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv.patch
 else
   echo "sealkv: 0.32 series only; skipped on $SERIES"
+fi
+# Two-segment shared-prefix + private-tail KV (ddalcu/mlx-serve#1692 port):
+# KVCache.split_prefix arms on state restore so the restored buffer stays
+# read-only and appends go to a private tail; base.py's shared sdpa helper
+# calls mx.fast.scaled_dot_product_attention_two_segment on the
+# mask/sinks-free path. 0.32 series only; 0.31.3 keeps upstream behavior.
+# Applies after sealkv: its KVCache hunks anchor on the post-SealKV
+# class layout (SealedQuantizedKVCache sits before KVCache).
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-twoseg-kv.patch
+else
+  echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base

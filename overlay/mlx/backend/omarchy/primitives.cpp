@@ -32741,6 +32741,160 @@ void ScaledDotProductAttention::eval_gpu(
   // composition below, not native's two-pass partial format.
   const char* decode_env = omarchy::env_str("MLX_OMARCHY_SDPA_DECODE_NATIVE");
   const auto& decode_caps = encoder.device().capabilities();
+  // Two-segment KV (mx.fast.scaled_dot_product_attention_two_segment):
+  // inputs are {q, tail_k, tail_v, prefix_k, prefix_v}. The shared prefix
+  // and the private tail each run one pass-1 dispatch of the SEG build
+  // into disjoint block ranges of one scratch, then the ordinary pass 2
+  // merges — no concat materializes the prefix. Ports the
+  // shared-prefix/private-tail cache read of ddalcu/mlx-serve#1692.
+  if (two_segment_kv_ && inputs.size() == 5) {
+    const array& pk = inputs.at(3);
+    const array& pv = inputs.at(4);
+    const int p_len = pk.shape(2);
+    constexpr uint32_t kSegBlock = 128u;
+    const uint32_t seg_blocks =
+        static_cast<uint32_t>((p_len + kSegBlock - 1) / kSegBlock) +
+        static_cast<uint32_t>((k_len + kSegBlock - 1) / kSegBlock);
+    auto seg_strides_ok = [](const array& a) {
+      return a.strides()[0] >= 0 && a.strides()[1] >= 0 &&
+          a.strides()[2] >= 0 && a.strides()[3] == 1;
+    };
+    const uint32_t pk_item_off =
+        seg_strides_ok(pk) ? checked_item_offset(pk, pk.size(), tag, out) : 0u;
+    const uint32_t pv_item_off =
+        seg_strides_ok(pv) ? checked_item_offset(pv, pv.size(), tag, out) : 0u;
+    const uint32_t k_item_off = checked_item_offset(k, k.size(), tag, out);
+    const uint32_t v_item_off = checked_item_offset(v, v.size(), tag, out);
+    const bool seg_route =
+        (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
+        decode_path_override("MLX_OMARCHY_SDPA_DECODE_SPLIT") != 0 &&
+        decode_caps.subgroup_size == 32u &&
+        decode_caps.max_compute_work_group_invocations >= 128u &&
+        decode_caps.max_compute_work_group_size[0] >= 128u &&
+        (decode_caps.subgroup_operations &
+         (VK_SUBGROUP_FEATURE_BASIC_BIT |
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) ==
+            (VK_SUBGROUP_FEATURE_BASIC_BIT |
+             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+        pk.ndim() == 4 && pv.ndim() == 4 &&
+        pk.shape(0) == batch && pv.shape(0) == batch &&
+        pk.shape(1) == kv_heads && pv.shape(1) == kv_heads &&
+        pv.shape(2) == p_len && pk.shape(3) == head_dim &&
+        pv.shape(3) == v_dim &&
+        pk.dtype() == bfloat16 && pv.dtype() == bfloat16 &&
+        q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
+        inputs.size() == 5 && !has_sinks_ && !do_causal_ &&
+        !output_logsumexp_ && batch == 1 && q_len == 1 &&
+        head_dim == 128 && v_dim == 128 && heads == 4 * kv_heads &&
+        p_len > 0 && k_len > 0 &&
+        static_cast<uint64_t>(p_len) + k_len < 1048577 &&
+        qkv_nonneg_strides && seg_strides_ok(pk) && seg_strides_ok(pv) &&
+        q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
+        pk_item_off % 8u == 0u && pv_item_off % 2u == 0u &&
+        k_item_off % 8u == 0u && v_item_off % 2u == 0u &&
+        pk.strides()[1] % 8 == 0 && pk.strides()[2] % 8 == 0 &&
+        k.strides()[1] % 8 == 0 && k.strides()[2] % 8 == 0 &&
+        pv.strides()[1] % 2 == 0 && pv.strides()[2] % 2 == 0 &&
+        v.strides()[1] % 2 == 0 && v.strides()[2] % 2 == 0 &&
+        omarchy::find_sdpa_split_qrope(out, s) == nullptr;
+    if (!seg_route) {
+      // Missed gate: compose the two segments into flat buffers and take
+      // the ordinary single-segment routes. Same math, the copy this path
+      // exists to skip.
+      array kcat(
+          Shape{batch, kv_heads, p_len + k_len, head_dim},
+          k.dtype(),
+          nullptr,
+          {});
+      array vcat(
+          Shape{batch, kv_heads, p_len + k_len, v_dim},
+          v.dtype(),
+          nullptr,
+          {});
+      kcat.set_data(allocate_omarchy(kcat.nbytes()));
+      vcat.set_data(allocate_omarchy(vcat.nbytes()));
+      encoder.add_temporary(kcat);
+      encoder.add_temporary(vcat);
+      concatenate_gpu({pk, k}, kcat, 2, s);
+      concatenate_gpu({pv, v}, vcat, 2, s);
+      std::vector<array> flat{q, kcat, vcat};
+      eval_gpu(flat, outputs);
+      return;
+    }
+    omarchy::ComputeParams seg_params;
+    seg_params.count = checked_u32(out.size(), tag, out);
+    seg_params.matrix_m = checked_u32(heads, tag, out);
+    seg_params.matrix_n = checked_u32(kv_heads, tag, out);
+    seg_params.alpha = scale_;
+    seg_params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
+    seg_params.shape[0] = checked_u32(q.strides()[1], tag, out);
+    seg_params.shape[3] = checked_u32(q.strides()[3], tag, out);
+    out.set_data(allocate_omarchy(out.nbytes()));
+    seg_params.output_offset =
+        checked_item_offset(out, out.size(), tag, out);
+    const uint64_t scratch_floats =
+        static_cast<uint64_t>(heads) * seg_blocks * (head_dim + 4);
+    array scratch(
+        Shape{static_cast<int>(scratch_floats)}, float32, nullptr, {});
+    scratch.set_data(allocate_omarchy(scratch.nbytes()));
+    encoder.add_temporary(scratch);
+    seg_params.dims = seg_blocks;
+    // Prefix pass 1.
+    seg_params.operation = 0u;
+    seg_params.matrix_k = checked_u32(p_len, tag, out);
+    seg_params.rhs_offset = pk_item_off;
+    seg_params.aux_offset = pv_item_off;
+    seg_params.shape[1] = checked_u32(pk.strides()[1], tag, out);
+    seg_params.shape[2] = checked_u32(pk.strides()[2], tag, out);
+    seg_params.in_strides[0] = checked_u32(pk.strides()[3], tag, out);
+    seg_params.in_strides[1] = checked_u32(pv.strides()[1], tag, out);
+    seg_params.in_strides[2] = checked_u32(pv.strides()[2], tag, out);
+    seg_params.in_strides[3] = checked_u32(pv.strides()[3], tag, out);
+    {
+      std::array<omarchy::ComputeBinding, 4> seg_bindings{
+          binding(q), binding(pk), binding(pv), binding(scratch)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::SdpaDecodeSplitP1SegR4BF16Hd128,
+          seg_bindings,
+          seg_params,
+          seg_params.matrix_n,
+          (p_len + kSegBlock - 1) / kSegBlock);
+    }
+    // Tail pass 1 into the scratch blocks after the prefix's.
+    seg_params.operation =
+        static_cast<uint32_t>((p_len + kSegBlock - 1) / kSegBlock);
+    seg_params.matrix_k = checked_u32(k_len, tag, out);
+    seg_params.rhs_offset = k_item_off;
+    seg_params.aux_offset = v_item_off;
+    seg_params.shape[1] = checked_u32(k.strides()[1], tag, out);
+    seg_params.shape[2] = checked_u32(k.strides()[2], tag, out);
+    seg_params.in_strides[0] = checked_u32(k.strides()[3], tag, out);
+    seg_params.in_strides[1] = checked_u32(v.strides()[1], tag, out);
+    seg_params.in_strides[2] = checked_u32(v.strides()[2], tag, out);
+    seg_params.in_strides[3] = checked_u32(v.strides()[3], tag, out);
+    {
+      std::array<omarchy::ComputeBinding, 4> seg_bindings{
+          binding(q), binding(k), binding(v), binding(scratch)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::SdpaDecodeSplitP1SegR4BF16Hd128,
+          seg_bindings,
+          seg_params,
+          seg_params.matrix_n,
+          (k_len + kSegBlock - 1) / kSegBlock);
+    }
+    // The merge reads nblocks from matrix_k; feed it the merged block
+    // count in 128-key units.
+    seg_params.matrix_k = seg_blocks * kSegBlock;
+    std::array<omarchy::ComputeBinding, 2> merge_bindings{
+        binding(scratch), binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128,
+        merge_bindings,
+        seg_params,
+        seg_params.matrix_m);
+    return;
+  }
   constexpr VkSubgroupFeatureFlags kDecodeSubgroupFeatures =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
       VK_SUBGROUP_FEATURE_SHUFFLE_BIT;

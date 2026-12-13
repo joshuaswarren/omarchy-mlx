@@ -823,6 +823,7 @@ omarchy_shader(sdpa_decode_native_p2_f16_hd128 shaders/sdpa_decode_native_p2.com
 omarchy_shader(sdpa_decode_split_p1_g1 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=1)
 omarchy_shader(sdpa_decode_split_p1_g2 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=2)
 omarchy_shader(sdpa_decode_split_p1_g4 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=4)
+omarchy_shader(sdpa_decode_split_p1_seg_g4 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=4 -DSDPA_SEG=1)
 omarchy_shader(sdpa_decode_split_p1_g8 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=8)
 omarchy_shader(sdpa_decode_split_p1_g1_qrope shaders/sdpa_decode_split_p1.comp -DSPLIT_R=1 -DSDPA_QROPE=1)
 omarchy_shader(sdpa_decode_split_p1_g2_qrope shaders/sdpa_decode_split_p1.comp -DSPLIT_R=2 -DSDPA_QROPE=1)

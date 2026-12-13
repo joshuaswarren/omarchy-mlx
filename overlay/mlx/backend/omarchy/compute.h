@@ -2976,6 +2976,12 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSealKvK4V2P1R2BF16Hd256,
   SdpaDecodeSealKvK4V2P1R4BF16Hd256,
   SdpaDecodeSealKvK4V2P1R8BF16Hd256,
+  // Two-segment build of the R4 split-K decode pass 1 (same .comp,
+  // -DSDPA_SEG=1): the dispatch's block index is offset by a segment base
+  // and the scratch per-head stride is the merged block count, so a
+  // shared prefix and a private tail each run one pass-1 dispatch into
+  // one scratch without a concat. Appended before Count.
+  SdpaDecodeSplitP1SegR4BF16Hd128,
   Count,
 };
 

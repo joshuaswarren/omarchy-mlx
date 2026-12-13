@@ -4475,3 +4475,140 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
     }
   }
 }
+
+// Two-segment K/V (mx.fast.scaled_dot_product_attention_two_segment): a
+// read-only shared prefix plus a private tail, each running its own
+// pass-1 into disjoint scratch blocks, then one pass-2 merge
+// (ddalcu/mlx-serve#1692 port). The pin below forces the plain R4 pass 1
+// on the single-segment arm so the SEG build's identical per-block math
+// meets it bit for bit; three dispatches (p1 x2 + p2) prove the prefix
+// concat never materializes.
+TEST_CASE("two-segment decode SDPA: bit-equal to concat, three dispatches") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const bool seg_ready = split_device_ready();
+  setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "1", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_P1KV", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_PV", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_BK64", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_MERGE", "0", 1);
+  constexpr int heads = 32, kv_heads = 8, width = 128;
+  const double scale = 1.0 / std::sqrt(128.0);
+  for (int p_len : {1, 127, 128, 300, 2048}) {
+    for (int t_len : {1, 17, 129, 500}) {
+      auto qv = make_bf16(
+          pattern(static_cast<size_t>(heads) * width, 7u, 1.0f),
+          Shape{1, heads, 1, width}, stream);
+      auto pkv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * p_len * width, 11u, 1.0f),
+          Shape{1, kv_heads, p_len, width}, stream);
+      auto pvv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * p_len * width, 13u, 1.0f),
+          Shape{1, kv_heads, p_len, width}, stream);
+      auto tkv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * t_len * width, 17u, 1.0f),
+          Shape{1, kv_heads, t_len, width}, stream);
+      auto tvv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * t_len * width, 19u, 1.0f),
+          Shape{1, kv_heads, t_len, width}, stream);
+      const uint64_t d0 = dispatches();
+      auto seg = fast::scaled_dot_product_attention_two_segment(
+          qv.x, pkv.x, pvv.x, tkv.x, tvv.x, static_cast<float>(scale), stream);
+      eval(seg);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc_seg = dispatches() - d0;
+      auto flat_k = concatenate({pkv.x, tkv.x}, 2, stream);
+      auto flat_v = concatenate({pvv.x, tvv.x}, 2, stream);
+      auto one = fast::scaled_dot_product_attention(
+          qv.x, flat_k, flat_v, static_cast<float>(scale), "", std::nullopt,
+          std::nullopt, false, stream);
+      eval(one);
+      omarchy::get_command_encoder(stream).synchronize();
+      INFO("p_len=" << p_len << " t_len=" << t_len);
+      // The SEG scratch partition is [ceil(p/128) prefix blocks ; ceil(t/128)
+      // tail blocks]. It coincides with the flat 128-row partition exactly
+      // when p_len is a multiple of 128 — those legs must be bit-equal to
+      // the concat path. On unaligned legs the block boundaries differ, so
+      // per-block max groupings differ and the merge can drift by a last-ulp
+      // bf16 rounding; those legs take the suite's float64 gate instead.
+      if (p_len % 128 == 0) {
+        CHECK(array_equal(seg, one, stream).item<bool>());
+      } else {
+        std::vector<float> kflat(pkv.values.size() + tkv.values.size());
+        std::copy(pkv.values.begin(), pkv.values.end(), kflat.begin());
+        std::vector<float> vflat(pvv.values.size() + tvv.values.size());
+        for (size_t kvh = 0; kvh < kv_heads; ++kvh) {
+          std::copy(
+              tkv.values.begin() + kvh * t_len * width,
+              tkv.values.begin() + (kvh + 1) * t_len * width,
+              kflat.begin() + kvh * (p_len + t_len) * width + p_len * width);
+          std::copy(
+              tvv.values.begin() + kvh * t_len * width,
+              tvv.values.begin() + (kvh + 1) * t_len * width,
+              vflat.begin() + kvh * (p_len + t_len) * width + p_len * width);
+          std::copy(
+              pkv.values.begin() + kvh * p_len * width,
+              pkv.values.begin() + (kvh + 1) * p_len * width,
+              kflat.begin() + kvh * (p_len + t_len) * width);
+          std::copy(
+              pvv.values.begin() + kvh * p_len * width,
+              pvv.values.begin() + (kvh + 1) * p_len * width,
+              vflat.begin() + kvh * (p_len + t_len) * width);
+        }
+        std::vector<double> ref = reference(
+            qv.values, kflat, vflat, heads, kv_heads, p_len + t_len,
+            p_len + t_len, 0, width, scale);
+        Errors e_seg = error_against(flat(seg, stream), ref);
+        Errors e_one = error_against(flat(one, stream), ref);
+        double rounding = 0.0;
+        for (double r : ref) {
+          rounding = std::max(rounding, std::fabs(r) * std::ldexp(1.0, -8));
+        }
+        CHECK(e_seg.max <= e_one.max + 2.0 * rounding + 1e-6);
+        CHECK(e_seg.max <= 3.0 * rounding + 1e-5);
+        CHECK(e_seg.mean <= e_one.mean + 0.25 * rounding + 1e-7);
+      }
+      // Without 32-lane subgroups the SEG route declines to the concat
+      // fallback inside eval_gpu — the count assertion is the split-route
+      // proof, so it only runs where the route can.
+      if (seg_ready) {
+        CHECK(dc_seg == 3u);
+      }
+    }
+  }
+  // A missed gate (group != 4 here) must still answer correctly through
+  // the concat fallback, not refuse.
+  {
+    auto qv = make_bf16(
+        pattern(static_cast<size_t>(16) * width, 23u, 1.0f),
+        Shape{1, 16, 1, width}, stream);
+    auto pkv = make_bf16(
+        pattern(static_cast<size_t>(8) * 200 * width, 29u, 1.0f),
+        Shape{1, 8, 200, width}, stream);
+    auto pvv = make_bf16(
+        pattern(static_cast<size_t>(8) * 200 * width, 31u, 1.0f),
+        Shape{1, 8, 200, width}, stream);
+    auto tkv = make_bf16(
+        pattern(static_cast<size_t>(8) * 40 * width, 37u, 1.0f),
+        Shape{1, 8, 40, width}, stream);
+    auto tvv = make_bf16(
+        pattern(static_cast<size_t>(8) * 40 * width, 41u, 1.0f),
+        Shape{1, 8, 40, width}, stream);
+    auto seg = fast::scaled_dot_product_attention_two_segment(
+        qv.x, pkv.x, pvv.x, tkv.x, tvv.x, static_cast<float>(scale), stream);
+    auto one = fast::scaled_dot_product_attention(
+        qv.x, concatenate({pkv.x, tkv.x}, 2, stream),
+        concatenate({pvv.x, tvv.x}, 2, stream), static_cast<float>(scale),
+        "", std::nullopt, std::nullopt, false, stream);
+    eval({seg, one});
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK(array_equal(seg, one, stream).item<bool>());
+  }
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_P1KV");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_PV");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_MERGE");
+}
