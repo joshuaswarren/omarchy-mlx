@@ -50,8 +50,12 @@ inline bool sdpa_bf16_fast_enabled(
 // tok/s) and the twin's lead grows with K — +7.5% at ~1974 (685.5 vs
 // 637.4) and +15.5% at ~4040 (598.4 vs 518.1), digests identical in
 // every arm — so G13C takes the twins at any k_len like G16S. G14C
-// keeps the measured k_len <= 1024 bound until it is re-measured there,
-// and G13D shares that bound pending its own re-measurement.
+// re-measured 2026-12-13 under Borealis: the BEY-06 -2.8% bound no
+// longer holds — Qwen3-4B-4bit ctx2048 (ragged k_len 2047)
+// interleaved ABBA +21% whole-run tok/s, toksha identical
+// (receipts/2026-12-13-g14c-sdpa-flash-tail-2048), so it takes the
+// twins up to the verified range, k_len <= 2048. G13D keeps the <=1024
+// bound pending its own re-measurement.
 // Unset env applies that
 // default on the measured parts (G13C, G14C). On G16S (Apple M4 Pro) the
 // twins win at every measured length, so unset turns them on there at
@@ -74,14 +78,22 @@ inline bool sdpa_causal_flash_tail_default(
   if (device_name == nullptr) {
     return false;
   }
+  // G14C (Apple M2 Max, Borealis) re-measured 2026-12-13: the BEY-06
+  // -2.8% ctx-2048 bound predates the Borealis driver. Interleaved ABBA
+  // on Qwen3-4B-4bit ctx2048 (ragged k_len 2047): tail twins +21%
+  // whole-run tok/s, greedy toksha identical (receipts/
+  // 2026-12-13-g14c-sdpa-flash-tail-2048). Admission capped at the
+  // verified range, k_len <= 2048. G13D keeps the <=1024 bound pending
+  // its own re-measurement.
   if (std::strstr(device_name, "G16S") != nullptr ||
       std::strstr(device_name, "G13C") != nullptr ||
       std::strstr(device_name, "G13G") != nullptr) {
     return true;
   }
-  return (std::strstr(device_name, "G13D") != nullptr ||
-          std::strstr(device_name, "G14C") != nullptr) &&
-      k_len <= 1024u;
+  if (std::strstr(device_name, "G14C") != nullptr) {
+    return k_len <= 2048u;
+  }
+  return std::strstr(device_name, "G13D") != nullptr && k_len <= 1024u;
 }
 
 // Dispatch decision for the KV_HEADS=2 K/V amortization of the same
