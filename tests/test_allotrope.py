@@ -1,0 +1,166 @@
+# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+# SPDX-License-Identifier: MIT
+"""Allotrope unified mixed-precision KV slab: bit-exact parity vs the naive
+per-layer reference at the same policy, slab allocator invariants, and the
+composable dense-view contract the fused SDPA kernels require."""
+
+import hashlib
+import unittest
+
+import mlx.core as mx
+
+from omarchy_mlx.allotrope import (
+    AllotropeCache,
+    Format,
+    LayeredCaches,
+    Policy,
+    Precision,
+    Slab,
+    SlabFull,
+    TOKENS_PER_BLOCK,
+)
+
+NLAYERS = 8
+B, H, D = 1, 4, 128
+
+
+def _sha(a: mx.array) -> str:
+    mx.eval(a)
+    flat = mx.reshape(mx.view(mx.contiguous(a), mx.uint8), (-1,))
+    return hashlib.sha256(bytes(flat.tolist())).hexdigest()[:16]
+
+
+def _block(seed: int, t: int, dtype=mx.bfloat16) -> mx.array:
+    return mx.random.normal((B, H, t, D), dtype=dtype, key=mx.random.key(seed))
+
+
+class TestSlab(unittest.TestCase):
+    def test_alloc_free_coalesce(self):
+        slab = Slab(1 << 20)
+        a = slab.alloc(1000)
+        b = slab.alloc(2000)
+        c = slab.alloc(100)
+        self.assertEqual((a.offset, b.offset), (0, 1000))
+        slab.free(b)
+        slab.free(a)
+        # two freed neighbours coalesce back with nothing lost
+        self.assertEqual(slab.free_spans, 2)
+        d = slab.alloc(2900)  # fits only in the coalesced 3000-byte run
+        self.assertEqual(d.offset, 0)
+        slab.free(d)
+        slab.free(c)
+        self.assertEqual(slab.used_bytes, 0)
+        self.assertEqual(slab.free_spans, 1)
+
+    def test_no_overlap(self):
+        slab = Slab(1 << 16)
+        spans = [slab.alloc(1024) for _ in range(40)]
+        live = sorted(spans, key=lambda s: s.offset)
+        for prev, cur in zip(live, live[1:]):
+            self.assertLessEqual(prev.offset + prev.nbytes, cur.offset)
+
+    def test_full_raises(self):
+        slab = Slab(2048)
+        slab.alloc(2048)
+        with self.assertRaises(SlabFull):
+            slab.alloc(1)
+
+
+class TestPolicy(unittest.TestCase):
+    def test_anchor_and_mid(self):
+        pol = Policy(anchor_layers=2, mid_bits=Precision.Q8, sink_blocks=1)
+        self.assertEqual(pol.format_for(0, NLAYERS, 5).bits, 16)
+        self.assertEqual(pol.format_for(NLAYERS - 1, NLAYERS, 5).bits, 16)
+        self.assertEqual(pol.format_for(3, NLAYERS, 0).bits, 16)   # sink block
+        self.assertEqual(pol.format_for(3, NLAYERS, 3).bits, 8)   # middle
+        pol4 = Policy(anchor_layers=1, mid_bits=Precision.Q4, sink_blocks=0)
+        self.assertEqual(pol4.format_for(3, NLAYERS, 0).bits, 4)
+
+    def test_format_refuses_bad_bits(self):
+        with self.assertRaises(ValueError):
+            Format(3)
+
+
+class TestCache(unittest.TestCase):
+    def _fill(self, cache, seeds=(1, 2, 3), tails=(96, 64, 20)):
+        for layer in range(NLAYERS):
+            for s, t in zip(seeds, tails):
+                cache.update(layer, _block(layer * 100 + s, t), _block(layer * 100 + s + 50, t))
+
+    def test_fp16_page_roundtrip_exact(self):
+        cap = AllotropeCache(NLAYERS, 1 << 24, Policy(mid_bits=Precision.FP16, sink_blocks=0))
+        x = _block(7, 40)
+        cap.update(3, x, x)
+        k, _ = cap.dense_view(3)
+        mx.eval(k)
+        self.assertTrue(bool(mx.all(k == x).item()))
+
+    def test_bit_exact_parity_vs_reference(self):
+        for mid in (Precision.Q8, Precision.Q4):
+            pol = Policy(anchor_layers=2, mid_bits=mid, sink_blocks=1)
+            a = AllotropeCache(NLAYERS, 1 << 25, pol)
+            r = LayeredCaches(NLAYERS, pol)
+            self._fill(a)
+            self._fill(r)
+            for layer in range(NLAYERS):
+                ak, av = a.dense_view(layer)
+                rk, rv = r.dense_view(layer)
+                mx.eval(ak, av, rk, rv)
+                self.assertEqual(ak.shape, rk.shape)
+                self.assertTrue(bool(mx.all(ak == rk).item()), f"K layer {layer} mid={mid}")
+                self.assertTrue(bool(mx.all(av == rv).item()), f"V layer {layer} mid={mid}")
+
+    def test_parity_across_updates_and_partial_tails(self):
+        pol = Policy(anchor_layers=1, mid_bits=Precision.Q4, sink_blocks=1)
+        a = AllotropeCache(NLAYERS, 1 << 25, pol)
+        r = LayeredCaches(NLAYERS, pol)
+        for layer in range(NLAYERS):
+            for s, t in ((1, 130), (2, 30), (3, 64)):  # 224 tokens, ragged tails
+                a.update(layer, _block(layer + s, t), _block(layer + s + 9, t))
+                r.update(layer, _block(layer + s, t), _block(layer + s + 9, t))
+        for layer in range(NLAYERS):
+            self.assertEqual(a.n_tokens(layer), 224)
+            ak, av = a.dense_view(layer)
+            rk, rv = r.dense_view(layer)
+            mx.eval(ak, av, rk, rv)
+            self.assertTrue(bool(mx.all(ak == rk).item()))
+            self.assertTrue(bool(mx.all(av == rv).item()))
+
+    def test_evict_layer_reclaims(self):
+        cap = AllotropeCache(NLAYERS, 1 << 24, Policy(mid_bits=Precision.Q8))
+        for layer in range(3):
+            cap.update(layer, _block(layer, 128), _block(layer + 9, 128))
+        used = cap.slab.used_bytes
+        self.assertGreater(used, 0)
+        freed = cap.evict_layer(1)
+        self.assertGreater(freed, 0)
+        self.assertEqual(cap.slab.used_bytes, used - freed)
+        with self.assertRaises(KeyError):
+            cap.dense_view(1)
+
+    def test_mixed_precision_saves_bytes(self):
+        dense = AllotropeCache(NLAYERS, 1 << 25, Policy(mid_bits=Precision.FP16, sink_blocks=0))
+        mixed = AllotropeCache(NLAYERS, 1 << 25, Policy(anchor_layers=2, mid_bits=Precision.Q4))
+        for layer in range(NLAYERS):
+            for cache in (dense, mixed):
+                cache.update(layer, _block(layer, 256), _block(layer + 9, 256))
+        self.assertLess(mixed.slab.used_bytes, dense.slab.used_bytes)
+
+    def test_dense_view_feeds_sdpa(self):
+        pol = Policy(anchor_layers=1, mid_bits=Precision.Q8, sink_blocks=1)
+        a = AllotropeCache(NLAYERS, 1 << 25, pol)
+        r = LayeredCaches(NLAYERS, pol)
+        self._fill(a, seeds=(4, 5), tails=(128, 64))
+        self._fill(r, seeds=(4, 5), tails=(128, 64))
+        for layer in (0, 3, NLAYERS - 1):
+            ak, av = a.dense_view(layer)
+            rk, rv = r.dense_view(layer)
+            q = mx.random.normal((B, H, 1, D), dtype=mx.bfloat16)
+            ao = mx.fast.scaled_dot_product_attention(q, ak, av, scale=1.0)
+            ro = mx.fast.scaled_dot_product_attention(q, rk, rv, scale=1.0)
+            mx.eval(ao, ro)
+            self.assertTrue(bool(mx.all(ao == ro).item()), f"SDPA layer {layer}")
+
+
+if __name__ == "__main__":
+    unittest.main()
