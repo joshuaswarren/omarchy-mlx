@@ -929,6 +929,16 @@ inline int gdn_recur32_default_mode(
   if (!has_mask && device_name.find("G15S") != std::string::npos) {
     return 1;
   }
+  // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1): maskless prefill takes
+  // mode 1 — Qwen3.8-9B-mlx-4Bit pf2048 2095.84 vs 1932.28 tok/s median
+  // (+8.46%, 4/4 interleaved ABBA pairs, min-B 2064.10 > max-A 1965.14),
+  // pf512 1100.76 vs 1049.19 tok/s (+4.91%, 3/4 pairs), pf4096 2249.87 vs
+  // 1990.42 (+13.03%), greedy SHA256 token digests identical across 3 prompts
+  // x {pf512, pf2048} and pf4096; masked prefill stays 0 (unmeasured).
+  // receipts/2026-12-13-wFW-radv-gfx1201-gdn-recur32.md
+  if (!has_mask && device_name.find("RADV GFX1201") != std::string::npos) {
+    return 1;
+  }
   if (!has_mask &&
       (device_name.find("G14C") != std::string::npos ||
        device_name.find("G14G") != std::string::npos ||

@@ -1,12 +1,12 @@
 {
   "date": "2026-12-13",
   "device": "Apple M2 Max (G14C B1)",
-  "kernel": "7.3.0-6-1-egpu-ARCH",
-  "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
-  "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
-  "production_source_commit": "eae055551 (rebased onto origin/main 0493cec29); re-run on G14C — device.h carries the unrelated P2 twins diff, kvarn shader/test sources byte-identical to the original run",
+  "kernel": "7.3.0-14-1-ARCH",
+  "driver": "Mesa 27.0.0-devel (git-b55088aa4e), Borealis, derived from Honeykrisp",
+  "driver_sha256": "f852ff9afb0886ebcfb844c72442ea3af751482147b9cd4072ed5c039590c2ea",
+  "production_source_commit": "e16a1744a7c (re-run on Apple M2 Max G14C B1 \u2014 device.h carries RADV GFX1201 maskless gdn_recur32 mode 1 admission; kvarn shader/test sources byte-identical)",
   "test_binary": "omarchy_sdpa_decode_fused_tests",
-  "test_binary_sha256": "305f0b63fc7455b1584b3e49810cab9aa4aa883512b18ae5464f29caedef64c9",
+  "test_binary_sha256": "f65fdf77d322c581feacabf776d9bad68ab4aa4b9ae90824e9cdd7cd66e360e7",
   "build_flags": "cmake Release -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON -DMLX_BUILD_TESTS=ON (aarch64)",
   "env": "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
   "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
@@ -69,7 +69,7 @@
   "timeline_busy_events_dropped": 0,
   "source_sha256": {
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
-    "overlay/mlx/backend/omarchy/device.h": "bbc46b6ae21c03515e2f260567bbc90acfafaf2071071b918657029e8a408b84",
+    "overlay/mlx/backend/omarchy/device.h": "f1c8a4043bc7b12faccd6f0ce54e2e7cf8946bef42282b83e1a6bc959b1e60c6",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "ffa4e5bc16a6bfbe71f37689a130ca2a71b7a9b50555065eaa7dcd62f2ac0063"
   },
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists."
