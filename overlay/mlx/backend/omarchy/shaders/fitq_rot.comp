@@ -1,0 +1,64 @@
+#version 450
+
+// FITQ rotation (Morrowmake/fitq FORMAT.md §7.1): the per-input-group
+// Hadamard-and-signs transform the packed matrices' rotated basis is
+// defined through. W x = R_out^-1( W~ R_in(x) ) with R(x) =
+// had_b(sigma . x) and R^-1(y) = sigma . had_b(y); had_b applies the
+// Sylvester H_b[i,j] = (-1)^popcount(i&j) / sqrt(b) to each consecutive
+// block of b elements. One workgroup transforms one block; the grid is
+// n / block workgroups.
+//   inverse == 0: y = had_b(sigma . x)   (input side, R_in)
+//   inverse == 1: y = sigma . had_b(x)   (output side, R_out^-1)
+// Block sizes up to 4096 (the spec's MUST-support rot_in ceiling) fit
+// the 16 KiB shared array.
+
+layout(local_size_x = 128, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer In { float data[]; } xin;
+layout(set = 0, binding = 1) readonly buffer Signs { uint data[]; } signs;
+layout(set = 0, binding = 2) writeonly buffer Out { float data[]; } yout;
+
+layout(push_constant) uniform Params {
+  uint n;        // vector length; n / block workgroups are dispatched
+  uint block;    // Hadamard block size, a power of two dividing n
+  uint inverse;  // 0 = R, 1 = R^-1
+  uint pad;
+} p;
+
+shared float sh[4096];
+
+float sign_at(uint i) {
+  return ((signs.data[i >> 5u] >> (i & 31u)) & 1u) == 1u ? -1.0 : 1.0;
+}
+
+void main() {
+  const uint base = gl_WorkGroupID.x * p.block;
+  const uint lid = gl_LocalInvocationID.x;
+  const float isq = inversesqrt(float(p.block));
+
+  for (uint i = lid; i < p.block; i += 128u) {
+    sh[i] = (p.inverse == 0u) ? xin.data[base + i] * sign_at(base + i)
+                              : xin.data[base + i];
+  }
+  barrier();
+
+  // Sylvester butterflies: stage s pairs (i, i|s) for every i with
+  // bit log2(s) clear. Pair index k maps to i = (k&~(s-1))<<1 | k&(s-1),
+  // so each lane writes a disjoint (i, j) pair per stage.
+  for (uint s = 1u; s < p.block; s <<= 1u) {
+    for (uint k = lid; k < (p.block >> 1u); k += 128u) {
+      const uint i = ((k & ~(s - 1u)) << 1u) | (k & (s - 1u));
+      const uint j = i | s;
+      const float a = sh[i], c = sh[j];
+      sh[i] = a + c;
+      sh[j] = a - c;
+    }
+    barrier();
+  }
+
+  for (uint i = lid; i < p.block; i += 128u) {
+    float v = sh[i] * isq;
+    if (p.inverse == 1u) v *= sign_at(base + i);
+    yout.data[base + i] = v;
+  }
+}

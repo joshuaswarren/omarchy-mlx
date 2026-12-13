@@ -177,6 +177,89 @@ target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
 add_test(NAME omarchy_fitq_deq_lavapipe_tests COMMAND omarchy_fitq_deq_lavapipe_tests)
 set_tests_properties(omarchy_fitq_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
 
+# FITQ container end-to-end: reads the pinned .fitq conformance
+# fixtures, verifies the reader contract, then runs decode + rotate +
+# fused GEMV on Vulkan (dispatch-level prototype, no ComputeKernel
+# row). Two test-local shaders, same guarded pattern as fitq_deq.
+add_executable(omarchy_fitq_container_lavapipe_tests
+               test_fitq_container_lavapipe.cpp)
+target_link_libraries(omarchy_fitq_container_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_fitq_container_lavapipe_tests PRIVATE
+                        Vulkan::Vulkan)
+endif()
+target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy
+                           ${json_SOURCE_DIR}/single_include/nlohmann)
+target_compile_definitions(omarchy_fitq_container_lavapipe_tests PRIVATE
+                           FITQ_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fitq")
+set(FITQC_SHADERS_DIR ${CMAKE_CURRENT_BINARY_DIR}/fitqc_shaders)
+foreach(FITQC_NAME IN ITEMS fitq_deq fitq_rot)
+  set(FITQC_SPV ${FITQC_SHADERS_DIR}/${FITQC_NAME}.spv)
+  set(FITQC_HDR ${FITQC_SHADERS_DIR}/${FITQC_NAME}.h)
+  set(FITQC_SRC
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/${FITQC_NAME}.comp)
+  if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQC_SHADERS_DIR}")
+    if(OMARCHY_GLSLC)
+      execute_process(
+        COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQC_SRC}"
+                -o "${FITQC_SPV}"
+        RESULT_VARIABLE FITQC_CFG_RESULT
+        ERROR_VARIABLE FITQC_CFG_ERR)
+    else()
+      execute_process(
+        COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3
+                "${FITQC_SRC}" -o "${FITQC_SPV}"
+        RESULT_VARIABLE FITQC_CFG_RESULT
+        ERROR_VARIABLE FITQC_CFG_ERR)
+    endif()
+    if(FITQC_CFG_RESULT EQUAL 0)
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -DINPUT=${FITQC_SPV} -DOUTPUT=${FITQC_HDR}
+                -DNAME=${FITQC_NAME}
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+        RESULT_VARIABLE FITQC_CFG_RESULT
+        ERROR_VARIABLE FITQC_CFG_ERR)
+    endif()
+    if(NOT FITQC_CFG_RESULT EQUAL 0)
+      message(FATAL_ERROR "${FITQC_NAME} test-local shader build failed: ${FITQC_CFG_ERR}")
+    endif()
+  endif()
+  if(OMARCHY_GLSLC)
+    add_custom_command(
+      OUTPUT "${FITQC_SPV}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQC_SHADERS_DIR}"
+      COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQC_SRC}"
+              -o "${FITQC_SPV}"
+      DEPENDS "${FITQC_SRC}"
+      VERBATIM)
+  else()
+    add_custom_command(
+      OUTPUT "${FITQC_SPV}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQC_SHADERS_DIR}"
+      COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3
+              "${FITQC_SRC}" -o "${FITQC_SPV}"
+      DEPENDS "${FITQC_SRC}"
+      VERBATIM)
+  endif()
+  add_custom_command(
+    OUTPUT "${FITQC_HDR}"
+    COMMAND
+      "${CMAKE_COMMAND}" -DINPUT=${FITQC_SPV} -DOUTPUT=${FITQC_HDR}
+      -DNAME=${FITQC_NAME}
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+    DEPENDS "${FITQC_SPV}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+    VERBATIM)
+  target_sources(omarchy_fitq_container_lavapipe_tests PRIVATE "${FITQC_HDR}")
+endforeach()
+target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
+                           ${FITQC_SHADERS_DIR})
+add_test(NAME omarchy_fitq_container_lavapipe_tests COMMAND omarchy_fitq_container_lavapipe_tests)
+set_tests_properties(omarchy_fitq_container_lavapipe_tests PROPERTIES TIMEOUT 300)
+
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
