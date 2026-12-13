@@ -40932,6 +40932,91 @@ void SealKvSdpaDecode::eval_gpu(
       1u);
 }
 
+
+bool SealKvSealBlocks::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_SEALKV_SEAL_FUSED");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  constexpr uint32_t kThreads = 128u;
+  constexpr uint32_t kShared = 2048u;
+  constexpr VkSubgroupFeatureFlags kFeatures =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  const bool ready =
+      dev.compute().binding_limit() >= 5u &&
+      caps.storage_buffer_16bit_access &&
+      caps.max_compute_work_group_invocations >= kThreads &&
+      caps.max_compute_work_group_size[0] >= kThreads &&
+      caps.max_compute_shared_memory_size >= kShared &&
+      (caps.subgroup_operations & kFeatures) == kFeatures;
+  return !ready;
+}
+
+void SealKvSealBlocks::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+
+  const array& x_in = inputs.at(0);
+  array& q_out = outputs.at(0);
+  array& s_out = outputs.at(1);
+  array& b_out = outputs.at(2);
+  array& m_out = outputs.at(3);
+
+  std::optional<array> x_tmp;
+  const bool inner_ok = x_in.ndim() == 4 && x_in.strides()[3] == 1 &&
+      x_in.strides()[0] >= 0 && x_in.strides()[1] >= 0 &&
+      x_in.strides()[2] >= 0 && x_in.offset() >= 0;
+  const array& x = ensure_dense(x_in, inner_ok, x_tmp, encoder, s);
+
+  q_out.set_data(allocate_omarchy(q_out.nbytes()));
+  s_out.set_data(allocate_omarchy(s_out.nbytes()));
+  b_out.set_data(allocate_omarchy(b_out.nbytes()));
+  m_out.set_data(allocate_omarchy(m_out.nbytes()));
+
+  const uint32_t B = checked_u32(x.shape(0), tag, q_out);
+  const uint32_t H = checked_u32(x.shape(1), tag, q_out);
+  const uint32_t N = checked_u32(x.shape(2), tag, q_out);
+  const uint32_t D = checked_u32(x.shape(3), tag, q_out);
+  const uint32_t nb = N / static_cast<uint32_t>(block_size_);
+  const uint32_t total_blocks = B * H * nb;
+
+  omarchy::ComputeParams p;
+  p.count = total_blocks;
+  p.operation = static_cast<uint32_t>(bits_);
+  p.reduce_size = static_cast<uint32_t>(group_size_);
+  p.lhs_offset = checked_item_offset(x, x.size(), tag, q_out);
+  p.matrix_m = B;
+  p.matrix_n = H;
+  p.matrix_k = static_cast<uint32_t>(block_size_);
+  p.dims = D;
+  p.shape[0] = checked_u32(x.strides()[1], tag, q_out);
+  p.shape[1] = nb;
+  p.shape[2] = checked_u32(x.strides()[2], tag, q_out);
+  p.shape[3] = checked_u32(x.strides()[0], tag, q_out);
+
+  std::array<omarchy::ComputeBinding, 5> bindings{
+      binding(x),
+      binding(q_out),
+      binding(s_out),
+      binding(b_out),
+      binding(m_out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SealKvSealBlocksBF16,
+      bindings,
+      p,
+      nb,
+      B * H,
+      1u);
+}
+
 bool KvarnSdpaDecode::use_fallback(Stream s) {
   if (s.device == Device::cpu) {
     return true;

@@ -2982,6 +2982,9 @@ enum class ComputeKernel : uint16_t {
   // shared prefix and a private tail each run one pass-1 dispatch into
   // one scratch without a concat. Appended before Count.
   SdpaDecodeSplitP1SegR4BF16Hd128,
+  // SealKV Phase 3: fused GPU block-mean + 4-bit offset quant +
+  // residual subtraction + affine Q2/Q4/Q8 quantization.
+  SealKvSealBlocksBF16,
   Count,
 };
 

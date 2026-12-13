@@ -69,7 +69,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
 index e91620c..6984226 100644
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -336,6 +336,323 @@ class QuantizedKVCache(_BaseCache):
+@@ -336,6 +336,338 @@ class QuantizedKVCache(_BaseCache):
      def nbytes(self):
          return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
  
@@ -116,14 +116,29 @@ index e91620c..6984226 100644
 +        B, H = self.k_tail.shape[:2]
 +        nb = n_full // self.block
 +        blocks, tails = [], []
++        import os
++
++        use_fused_seal = (
++            os.environ.get("MLX_OMARCHY_SEALKV_SEAL_FUSED", "1") != "0"
++            and hasattr(mx.fast, "sealkv_seal_blocks")
++        )
 +        for x, bits in ((self.k_tail, self.k_bits), (self.v_tail, self.v_bits)):
 +            full, tail = x[..., :n_full, :], x[..., n_full:, :]
-+            fb = full.reshape(B, H, nb, self.block, -1)
-+            mu = self._quant_offset(fb.mean(axis=-2))
-+            res = (fb - mu[..., None, :]).reshape(full.shape)
-+            blocks.append(
-+                (mx.quantize(res, group_size=self.group_size, bits=bits), mu)
-+            )
++            if use_fused_seal and full.dtype == mx.bfloat16:
++                q, sc, bi, mu = mx.fast.sealkv_seal_blocks(
++                    full,
++                    group_size=self.group_size,
++                    bits=bits,
++                    block_size=self.block,
++                )
++                blocks.append(((q, sc, bi), mu))
++            else:
++                fb = full.reshape(B, H, nb, self.block, -1)
++                mu = self._quant_offset(fb.mean(axis=-2))
++                res = (fb - mu[..., None, :]).reshape(full.shape)
++                blocks.append(
++                    (mx.quantize(res, group_size=self.group_size, bits=bits), mu)
++                )
 +            tails.append(tail)
 +        (kq, k_mu), (vq, v_mu) = blocks
 +        self.k_tail, self.v_tail = tails
@@ -393,7 +408,7 @@ index e91620c..6984226 100644
  
  class KVCache(_BaseCache):
      step = 256
-@@ -395,6 +712,19 @@ class KVCache(_BaseCache):
+@@ -395,6 +727,19 @@ class KVCache(_BaseCache):
          self.offset -= n
          return n
  

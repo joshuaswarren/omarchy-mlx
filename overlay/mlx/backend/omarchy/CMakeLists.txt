@@ -1646,6 +1646,7 @@ omarchy_shader(sdpa_decode_sealkv_k4v2_p1_r1_bf16_hd256 shaders/sdpa_decode_seal
 omarchy_shader(sdpa_decode_sealkv_k4v2_p1_r2_bf16_hd256 shaders/sdpa_decode_sealkv_p1.comp -DK_BITS=4 -DV_BITS=2 -DSPLIT_R=2 -DHD=256)
 omarchy_shader(sdpa_decode_sealkv_k4v2_p1_r4_bf16_hd256 shaders/sdpa_decode_sealkv_p1.comp -DK_BITS=4 -DV_BITS=2 -DSPLIT_R=4 -DHD=256)
 omarchy_shader(sdpa_decode_sealkv_k4v2_p1_r8_bf16_hd256 shaders/sdpa_decode_sealkv_p1.comp -DK_BITS=4 -DV_BITS=2 -DSPLIT_R=8 -DHD=256)
+omarchy_shader(sealkv_seal_blocks_bf16 shaders/sealkv_seal_blocks_bf16.comp)
 omarchy_shader(inkling_moe_router_topk_f32 shaders/inkling_moe_router_topk.comp)
 omarchy_shader(reduce_row_extreme_f32 shaders/reduce_row_extreme.comp)
 omarchy_shader(reduce_row_extreme_f16 shaders/reduce_row_extreme.comp -DUSE_FP16=1)
