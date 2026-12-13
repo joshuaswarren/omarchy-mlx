@@ -110,8 +110,8 @@ def _run_live_runtime(expected_rev: str | None) -> int:
         **os.environ,
         "PYTHONPATH": f"{test_file.parent}:{os.environ.get('PYTHONPATH', '')}",
     }
-    cmd = [sys.executable, "-m", "unittest", "-v", str(test_file)]
-    proc = subprocess.run(cmd, env=env, timeout=180, check=False)
+    cmd = [sys.executable, str(test_file), "-v"]
+    proc = subprocess.run(cmd, cwd=str(test_file.parent), env=env, timeout=180, check=False)
     return proc.returncode
 
 
