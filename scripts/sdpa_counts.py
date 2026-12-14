@@ -30,6 +30,7 @@ MAX_JSON_DEPTH = 32
 _READ_CHUNK = 1 << 20
 _JSON_SCAN_RE = re.compile(r'[\\"{}\[\]]')
 _ENUM_ENTRY_RE = re.compile(r"^\s*([A-Za-z0-9_]+),?\s*$")
+_ENUM_BLOCK_RE = re.compile(r"/\*.*?\*/")
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOCTTY = getattr(os, "O_NOCTTY", 0)
@@ -272,7 +273,7 @@ def kernel_names(header_path, max_bytes=MAX_HEADER_BYTES):
                 inside = True
                 continue
             if inside:
-                line = line.split("//", 1)[0]
+                line = _ENUM_BLOCK_RE.sub("", line).split("//", 1)[0]
                 if "}" in line:
                     break
                 m = _ENUM_ENTRY_RE.match(line)

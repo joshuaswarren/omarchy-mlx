@@ -52,10 +52,13 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
+
+_ENUM_BLOCK_RE = re.compile(r"/\*.*?\*/")
 
 OFF = 41
 
@@ -166,7 +169,7 @@ def kernel_names(compute_h):
                 in_enum = True
                 continue
             if in_enum:
-                line = line.split("//", 1)[0]
+                line = _ENUM_BLOCK_RE.sub("", line).split("//", 1)[0]
                 if "}" in line:
                     break
                 name = line.strip().rstrip(",")
