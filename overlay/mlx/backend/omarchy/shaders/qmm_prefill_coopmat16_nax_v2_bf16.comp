@@ -19,7 +19,19 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ELEM float16_t
+#define ELEM_VEC4 f16vec4
+#define OUT_TYPE float16_t
+#define OUT_STORE(v) float16_t(v)
+#else
 #extension GL_EXT_bfloat16 : require
+#define ELEM bfloat16_t
+#define ELEM_VEC4 bf16vec4
+#define OUT_TYPE uint16_t
+#define OUT_STORE(v) bf16_store(v)
+#endif
 #extension GL_EXT_control_flow_attributes : require
 
 #ifndef QMM_BITS
@@ -43,7 +55,7 @@ const uint SG_M_ROWS = TM / 2u;
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
-  bf16vec4 values[];
+  ELEM_VEC4 values[];
 } input_x;
 #if TILE_K == 64 && QMM_BITS == 4
 layout(set = 0, binding = 1, std430) readonly buffer InputW {
@@ -59,13 +71,13 @@ layout(set = 0, binding = 1, std430) readonly buffer InputW {
 } input_w;
 #endif
 layout(set = 0, binding = 2, std430) readonly buffer Scales {
-  bfloat16_t values[];
+  ELEM values[];
 } scales;
 layout(set = 0, binding = 3, std430) readonly buffer Biases {
-  bfloat16_t values[];
+  ELEM values[];
 } biases;
 layout(set = 0, binding = 4, std430) writeonly buffer Output {
-  uint16_t values[];
+  OUT_TYPE values[];
 } output_data;
 
 layout(push_constant) uniform Params {
@@ -92,6 +104,7 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#ifndef USE_FP16
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if (isnan(value)) {
@@ -99,46 +112,47 @@ uint16_t bf16_store(float value) {
   }
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
+#endif
 
-shared bfloat16_t sX[TM * SX_STRIDE];
-shared bfloat16_t sW[TN * SW_STRIDE];
+shared ELEM sX[TM * SX_STRIDE];
+shared ELEM sW[TN * SW_STRIDE];
 shared float sDrain[4u * MAT * MAT];
 
 #define ACC_T coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define A_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define B_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define A_T   coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_T   coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 
 void store_q4_word(uint wb, uint word, float sc, float bi) {
 #if QMM_BITS == 4
-  sW[wb + 0u] = bfloat16_t(fma(float((word >>  0u) & 0xFu), sc, bi));
-  sW[wb + 1u] = bfloat16_t(fma(float((word >>  4u) & 0xFu), sc, bi));
-  sW[wb + 2u] = bfloat16_t(fma(float((word >>  8u) & 0xFu), sc, bi));
-  sW[wb + 3u] = bfloat16_t(fma(float((word >> 12u) & 0xFu), sc, bi));
-  sW[wb + 4u] = bfloat16_t(fma(float((word >> 16u) & 0xFu), sc, bi));
-  sW[wb + 5u] = bfloat16_t(fma(float((word >> 20u) & 0xFu), sc, bi));
-  sW[wb + 6u] = bfloat16_t(fma(float((word >> 24u) & 0xFu), sc, bi));
-  sW[wb + 7u] = bfloat16_t(fma(float((word >> 28u) & 0xFu), sc, bi));
+  sW[wb + 0u] = ELEM(fma(float((word >>  0u) & 0xFu), sc, bi));
+  sW[wb + 1u] = ELEM(fma(float((word >>  4u) & 0xFu), sc, bi));
+  sW[wb + 2u] = ELEM(fma(float((word >>  8u) & 0xFu), sc, bi));
+  sW[wb + 3u] = ELEM(fma(float((word >> 12u) & 0xFu), sc, bi));
+  sW[wb + 4u] = ELEM(fma(float((word >> 16u) & 0xFu), sc, bi));
+  sW[wb + 5u] = ELEM(fma(float((word >> 20u) & 0xFu), sc, bi));
+  sW[wb + 6u] = ELEM(fma(float((word >> 24u) & 0xFu), sc, bi));
+  sW[wb + 7u] = ELEM(fma(float((word >> 28u) & 0xFu), sc, bi));
 #endif
 }
 
 void store_q8_uvec4(uint wb, uvec4 w, float sc, float bi) {
 #if QMM_BITS == 8
-  sW[wb +  0u] = bfloat16_t(fma(float((w.x >>  0u) & 0xFFu), sc, bi));
-  sW[wb +  1u] = bfloat16_t(fma(float((w.x >>  8u) & 0xFFu), sc, bi));
-  sW[wb +  2u] = bfloat16_t(fma(float((w.x >> 16u) & 0xFFu), sc, bi));
-  sW[wb +  3u] = bfloat16_t(fma(float((w.x >> 24u) & 0xFFu), sc, bi));
-  sW[wb +  4u] = bfloat16_t(fma(float((w.y >>  0u) & 0xFFu), sc, bi));
-  sW[wb +  5u] = bfloat16_t(fma(float((w.y >>  8u) & 0xFFu), sc, bi));
-  sW[wb +  6u] = bfloat16_t(fma(float((w.y >> 16u) & 0xFFu), sc, bi));
-  sW[wb +  7u] = bfloat16_t(fma(float((w.y >> 24u) & 0xFFu), sc, bi));
-  sW[wb +  8u] = bfloat16_t(fma(float((w.z >>  0u) & 0xFFu), sc, bi));
-  sW[wb +  9u] = bfloat16_t(fma(float((w.z >>  8u) & 0xFFu), sc, bi));
-  sW[wb + 10u] = bfloat16_t(fma(float((w.z >> 16u) & 0xFFu), sc, bi));
-  sW[wb + 11u] = bfloat16_t(fma(float((w.z >> 24u) & 0xFFu), sc, bi));
-  sW[wb + 12u] = bfloat16_t(fma(float((w.w >>  0u) & 0xFFu), sc, bi));
-  sW[wb + 13u] = bfloat16_t(fma(float((w.w >>  8u) & 0xFFu), sc, bi));
-  sW[wb + 14u] = bfloat16_t(fma(float((w.w >> 16u) & 0xFFu), sc, bi));
-  sW[wb + 15u] = bfloat16_t(fma(float((w.w >> 24u) & 0xFFu), sc, bi));
+  sW[wb +  0u] = ELEM(fma(float((w.x >>  0u) & 0xFFu), sc, bi));
+  sW[wb +  1u] = ELEM(fma(float((w.x >>  8u) & 0xFFu), sc, bi));
+  sW[wb +  2u] = ELEM(fma(float((w.x >> 16u) & 0xFFu), sc, bi));
+  sW[wb +  3u] = ELEM(fma(float((w.x >> 24u) & 0xFFu), sc, bi));
+  sW[wb +  4u] = ELEM(fma(float((w.y >>  0u) & 0xFFu), sc, bi));
+  sW[wb +  5u] = ELEM(fma(float((w.y >>  8u) & 0xFFu), sc, bi));
+  sW[wb +  6u] = ELEM(fma(float((w.y >> 16u) & 0xFFu), sc, bi));
+  sW[wb +  7u] = ELEM(fma(float((w.y >> 24u) & 0xFFu), sc, bi));
+  sW[wb +  8u] = ELEM(fma(float((w.z >>  0u) & 0xFFu), sc, bi));
+  sW[wb +  9u] = ELEM(fma(float((w.z >>  8u) & 0xFFu), sc, bi));
+  sW[wb + 10u] = ELEM(fma(float((w.z >> 16u) & 0xFFu), sc, bi));
+  sW[wb + 11u] = ELEM(fma(float((w.z >> 24u) & 0xFFu), sc, bi));
+  sW[wb + 12u] = ELEM(fma(float((w.w >>  0u) & 0xFFu), sc, bi));
+  sW[wb + 13u] = ELEM(fma(float((w.w >>  8u) & 0xFFu), sc, bi));
+  sW[wb + 14u] = ELEM(fma(float((w.w >> 16u) & 0xFFu), sc, bi));
+  sW[wb + 15u] = ELEM(fma(float((w.w >> 24u) & 0xFFu), sc, bi));
 #endif
 }
 
@@ -162,7 +176,7 @@ void drain_one(
     if (r < tile_rows && (out_col_base + c) < N) {
       float v = sDrain[drain_base + idx];
       output_data.values[out_batch_base + (m0 + r) * N + out_col_base + c] =
-          bf16_store(v);
+          OUT_STORE(v);
     }
   }
   subgroupMemoryBarrierShared();
@@ -262,7 +276,7 @@ void main() {
           if (x_valid) {
             uint x_idx = x_row_v4 + (k0 >> 2u);
             [[unroll]] for (uint i = 0u; i < X_V4_PER_T; ++i) {
-              bf16vec4 v = input_x.values[x_idx + i];
+              ELEM_VEC4 v = input_x.values[x_idx + i];
               uint sb = sx_write_base + i * 4u;
               sX[sb + 0u] = v.x;
               sX[sb + 1u] = v.y;
@@ -271,7 +285,7 @@ void main() {
             }
           } else {
             [[unroll]] for (uint i = 0u; i < X_V4_PER_T * 4u; ++i) {
-              sX[sx_write_base + i] = bfloat16_t(0.0);
+              sX[sx_write_base + i] = ELEM(0.0);
             }
           }
 
@@ -307,7 +321,7 @@ void main() {
 #endif
           } else {
             [[unroll]] for (uint i = 0u; i < (TK >> 1u); ++i) {
-              sW[sw_write_base + i] = bfloat16_t(0.0);
+              sW[sw_write_base + i] = ELEM(0.0);
             }
           }
           barrier();

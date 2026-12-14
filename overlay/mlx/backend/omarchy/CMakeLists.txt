@@ -1231,6 +1231,8 @@ omarchy_shader(sdpa_prefill_flash_causal_coopmat16_f16 shaders/sdpa_prefill_flas
 omarchy_shader(sdpa_prefill_flash_causal_coopmat16_f16_hd256 shaders/sdpa_prefill_flash_causal_coopmat16.comp -DUSE_FP16=1 -DHEAD_DIM=256u)
 omarchy_shader(matmul_coopmat16_nax_f16 shaders/matmul_coopmat16_nax_f16.comp)
 omarchy_shader(qmm_prefill_coopmat16_nax_f16 shaders/qmm_prefill_coopmat16_nax_f16.comp)
+omarchy_shader(qmm_prefill_q4_coopmat16_nax_v2_m128k32_f16 shaders/qmm_prefill_coopmat16_nax_v2_bf16.comp -DUSE_FP16=1 -DQMM_BITS=4 -DTILE_M=128 -DTILE_K=32)
+omarchy_shader(qmm_prefill_q8_coopmat16_nax_v2_m128k32_f16 shaders/qmm_prefill_coopmat16_nax_v2_bf16.comp -DUSE_FP16=1 -DQMM_BITS=8 -DTILE_M=128 -DTILE_K=32)
 if(OMARCHY_BF16_DIRECT)
   omarchy_shader(matmul_direct_bf16_nn shaders/matmul_coopmat_direct.comp -DUSE_BF16=1)
   omarchy_shader(matmul_direct_bf16_nt shaders/matmul_coopmat_direct.comp -DUSE_BF16=1 -DB_T=1)

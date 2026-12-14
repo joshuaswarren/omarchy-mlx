@@ -16668,6 +16668,49 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 nax_hw.max_compute_work_group_invocations >= 128u &&
                 nax_hw.max_compute_work_group_size[0] >= 128u &&
                 nax_hw.max_compute_shared_memory_size >= kQmmNaxF16SharedBytes);
+        const char* nax_v2_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
+        const bool nax_v2_enabled =
+            (nax_v2_env == nullptr || std::strcmp(nax_v2_env, "0") != 0);
+        constexpr uint32_t kQmmV2F16SharedBytes = 26624u;
+        const bool v2_wg256_ok =
+            (coopmat_caps.subgroup_size == 32u ||
+             coopmat_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+            coopmat_caps.max_compute_work_group_invocations >= 256u &&
+            coopmat_caps.max_compute_work_group_size[0] >= 256u &&
+            coopmat_caps.max_compute_shared_memory_size >= kQmmV2F16SharedBytes;
+        const bool v2_align_ok = (params.lhs_offset & 3u) == 0u &&
+            (bits_ == 8
+                 ? ((params.rhs_offset & 3u) == 0u &&
+                    (params.shape[0] <= 1u || (params.shape[1] & 3u) == 0u))
+                 : ((params.rhs_offset & 1u) == 0u &&
+                    (params.shape[0] <= 1u || (params.shape[1] & 1u) == 0u)));
+        const bool use_qmm_v2_f16 =
+            nax_v2_enabled && v2_wg256_ok && (k % 32 == 0) && v2_align_ok;
+        if (use_qmm_v2_f16) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              coopmat_caps,
+              true,
+              "QmmPrefillCoopmat16NaxV2F16",
+              "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+              nax_hw.storage_buffer_16bit_access && nax_hw.shader_float16 &&
+                  nax_hw.vulkan_memory_model &&
+                  omarchy::cooperative_matrix_advertises(
+                      nax_hw.cooperative_matrix_shapes,
+                      omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+                  (nax_hw.subgroup_size == 32u ||
+                   nax_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                  nax_hw.max_compute_work_group_invocations >= 256u &&
+                  nax_hw.max_compute_work_group_size[0] >= 256u &&
+                  nax_hw.max_compute_shared_memory_size >= kQmmV2F16SharedBytes);
+        }
+        const omarchy::ComputeKernel qmm_nax_f16_kernel = !use_qmm_v2_f16
+            ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxF16
+            : (bits_ == 4
+                   ? omarchy::ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32F16
+                   : omarchy::ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16);
+        const uint32_t qmm_tile_n = use_qmm_v2_f16 ? 128u : 64u;
+        const uint32_t qmm_tile_m = use_qmm_v2_f16 ? 128u : 64u;
         dispatch_qmm_out_rows(
             encoder,
             out,
@@ -16676,12 +16719,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             [&](std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
               encoder.dispatch_compute(
-                  omarchy::ComputeKernel::QmmPrefillCoopmat16NaxF16,
+                  qmm_nax_f16_kernel,
                   cb,
                   cp,
-                  std::min((cp.matrix_n + 63u) / 64u,
+                  std::min((cp.matrix_n + qmm_tile_n - 1u) / qmm_tile_n,
                            omarchy::kMaxComputeGroupCountX),
-                  std::min((cp.matrix_m + 63u) / 64u,
+                  std::min((cp.matrix_m + qmm_tile_m - 1u) / qmm_tile_m,
                            omarchy::kMaxComputeGroupCountX),
                   std::min(cp.shape[0], omarchy::kMaxComputeGroupCountX));
             });
