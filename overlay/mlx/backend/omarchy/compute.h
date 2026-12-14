@@ -3077,6 +3077,7 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G128Batch6F16,
   QmmVecQ8G128Batch7F16,
   QmmVecQ8G128Batch8F16,
+  Int8MatmulS8Coop16V2Op,
   Count,
 };
 

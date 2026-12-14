@@ -28389,6 +28389,46 @@ void Int8Matmul::eval_gpu(
       params.reduce_size >= 64u && params.reduce_size <= 131072u &&
       params.matrix_m >= 16u && params.matrix_n >= 32u;
   if (coop_s8_16) {
+    const char* s8_v2_env = omarchy::env_str("MLX_OMARCHY_INT8_NAX_V2");
+    const bool s8_v2_part_ok = s8_v2_env != nullptr
+        ? (s8_v2_env[0] != '\0' && std::strcmp(s8_v2_env, "0") != 0)
+        : (caps.device_name.find("RADV GFX1201") != std::string::npos);
+    constexpr uint32_t kInt8S8Coop16V2SharedBytes = 28672u;
+    const bool s8_v2_ready = s8_v2_part_ok &&
+        (params.lhs_offset & 15u) == 0u && (params.rhs_offset & 15u) == 0u &&
+        (caps.subgroup_size == 32u ||
+         caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        caps.max_compute_work_group_invocations >= 256u &&
+        caps.max_compute_work_group_size[0] >= 256u &&
+        caps.max_compute_shared_memory_size >= kInt8S8Coop16V2SharedBytes;
+    if (s8_v2_ready) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "Int8MatmulS8Coop16V2Op",
+          "cooperative_matrix_s8_16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+          hw.cooperative_matrix_s8_16 &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              hw.max_compute_work_group_invocations >= 256u &&
+              hw.max_compute_work_group_size[0] >= 256u &&
+              hw.max_compute_shared_memory_size >= kInt8S8Coop16V2SharedBytes);
+      const uint64_t n_tiles = (static_cast<uint64_t>(params.matrix_n) + 127u) / 128u;
+      const uint64_t m_tiles = (static_cast<uint64_t>(params.matrix_m) + 127u) / 128u;
+      const uint64_t total_tiles = m_tiles * n_tiles;
+      const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
+          total_tiles, omarchy::kMaxComputeGroupCountX));
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::Int8MatmulS8Coop16V2Op,
+          bindings,
+          params,
+          gx,
+          1u,
+          1u);
+      return;
+    }
     const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
     const uint32_t m_tiles = (params.matrix_m + 63u) / 64u;
     encoder.dispatch_compute(

@@ -1369,6 +1369,7 @@ omarchy_shader(int8_matmul_f32coop_direct shaders/int8_matmul_f32coop_direct.com
 omarchy_shader(gather_int8_matmul_f32coop shaders/gather_int8_matmul_f32coop.comp)
 omarchy_shader(gather_int8_matmul_tile shaders/gather_int8_matmul_tile.comp)
 omarchy_shader(int8_matmul_s8coop16 shaders/int8_matmul_s8coop16.comp)
+omarchy_shader(int8_matmul_s8coop16_v2 shaders/int8_matmul_s8coop16_v2.comp)
 omarchy_shader(gather_int8_matmul_s8coop16 shaders/gather_int8_matmul_s8coop16.comp)
 omarchy_shader(qmm_fp_f32 shaders/qmm.comp -DFP_MODE=1)
 omarchy_shader(qmm_fp_f16 shaders/qmm.comp -DFP_MODE=1 -DUSE_FP16=1)

@@ -915,6 +915,7 @@
 #include "gather_int8_matmul_f32coop.h"
 #include "gather_int8_matmul_tile.h"
 #include "int8_matmul_s8coop16.h"
+#include "int8_matmul_s8coop16_v2.h"
 #include "gather_int8_matmul_s8coop16.h"
 #include "matmul_f32_coopmat_bf16.h"
 #include "qmm_tile_f32.h"
@@ -2336,6 +2337,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::Int8MatmulS8Coop16V2Op:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillNvfp4Coopmat16NaxV2M128K32BF16:
@@ -5920,6 +5922,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_int8_matmul_tile, gather_int8_matmul_tile_size};
     case ComputeKernel::Int8MatmulS8Coop16Op:
       return {int8_matmul_s8coop16, int8_matmul_s8coop16_size};
+    case ComputeKernel::Int8MatmulS8Coop16V2Op:
+      return {int8_matmul_s8coop16_v2, int8_matmul_s8coop16_v2_size};
     case ComputeKernel::GatherInt8MatmulS8Coop16Op:
       return {gather_int8_matmul_s8coop16, gather_int8_matmul_s8coop16_size};
     case ComputeKernel::QmmVec6C4R1F16:
