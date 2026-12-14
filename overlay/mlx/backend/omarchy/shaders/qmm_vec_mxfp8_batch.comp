@@ -21,7 +21,15 @@
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define OUT_TYPE float16_t
+#define STORE_OUT(v) float16_t(v)
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define OUT_TYPE uint16_t
+#define STORE_OUT(v) bf16_store(v)
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -44,7 +52,7 @@ layout(set = 0, binding = 2, std430) readonly buffer Scales {
   uint values[];
 } scales;
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
-  uint16_t values[];
+  OUT_TYPE values[];
 } output_data;
 
 layout(push_constant) uniform Params {
@@ -88,6 +96,7 @@ float e8m0_load(uint byte_index) {
   return uintBitsToFloat(b == 0u ? 0x400000u : (b << 23u));
 }
 
+#ifndef USE_FP16
 uint16_t bf16_store(float v) {
   uint bits = floatBitsToUint(v);
   if (isnan(v)) {
@@ -96,6 +105,7 @@ uint16_t bf16_store(float v) {
   uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
   return uint16_t((bits + rounding_bias) >> 16u);
 }
+#endif
 
 vec4 fp8_unpack4(uint word) {
   return vec4(
@@ -105,16 +115,31 @@ vec4 fp8_unpack4(uint word) {
       s_fp8[(word >> 24u) & 0xFFu]);
 }
 
+#ifdef USE_FP16
+#define MXFP8_UNPACK_X8(xv) \
+  vec2 _h0 = unpackHalf2x16((xv).x); \
+  vec2 _h1 = unpackHalf2x16((xv).y); \
+  vec2 _h2 = unpackHalf2x16((xv).z); \
+  vec2 _h3 = unpackHalf2x16((xv).w); \
+  float x0 = _h0.x; float x1 = _h0.y; \
+  float x2 = _h1.x; float x3 = _h1.y; \
+  float x4 = _h2.x; float x5 = _h2.y; \
+  float x6 = _h3.x; float x7 = _h3.y;
+#else
+#define MXFP8_UNPACK_X8(xv) \
+  float x0 = uintBitsToFloat(((xv).x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((xv).x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((xv).y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((xv).y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat(((xv).z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat((xv).z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat(((xv).w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat((xv).w & 0xFFFF0000u);
+#endif
+
 #define MXFP8_HALF_ROW(B_IDX, X_OFF, ACC0, ACC1) { \
   uvec4 xv = input_x.values[xb0 + (B_IDX) * row_stride_v4 + (X_OFF)]; \
-  float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
-  float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
-  float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
-  float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
-  float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
-  float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
-  float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
-  float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+  MXFP8_UNPACK_X8(xv) \
   ACC0 = fma(x7, w0_hi.w, fma(x6, w0_hi.z, fma(x5, w0_hi.y, fma(x4, w0_hi.x, \
       fma(x3, w0_lo.w, fma(x2, w0_lo.z, fma(x1, w0_lo.y, fma(x0, w0_lo.x, ACC0)))))))); \
   ACC1 = fma(x7, w1_hi.w, fma(x6, w1_hi.z, fma(x5, w1_hi.y, fma(x4, w1_hi.x, \
@@ -127,10 +152,10 @@ vec4 fp8_unpack4(uint word) {
   if (lane == 0u) { \
     uint out_row = params.output_offset + (B_IDX) * n + col; \
     if (col < n) { \
-      output_data.values[out_row] = bf16_store(t0); \
+      output_data.values[out_row] = STORE_OUT(t0); \
     } \
     if (col + 1u < n) { \
-      output_data.values[out_row + 1u] = bf16_store(t1); \
+      output_data.values[out_row + 1u] = STORE_OUT(t1); \
     } \
   } \
 }
