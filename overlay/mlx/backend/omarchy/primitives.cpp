@@ -24442,7 +24442,10 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   bool suffix_float_sum = reduce_type == Scan::Sum && scan_float &&
       input.flags().row_contiguous && axis == input.ndim() - 1 &&
-      (!reverse || input.shape(-1) >= 1024);
+      (!reverse ||
+       (input.shape(-1) >= 1024 &&
+        input.size() / static_cast<size_t>(input.shape(-1)) <=
+            omarchy::kMaxComputeGroupCountX));
   if (suffix_float_sum) {
     size_t row_length = input.shape(-1);
     size_t rows = row_length == 0 ? 0 : input.size() / row_length;
@@ -24457,9 +24460,6 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
       return;
     }
     uint32_t output_size = checked_u32(rows, "Scan", out);
-    if (output_size > omarchy::kMaxComputeGroupCountX) {
-      omarchy::unsupported("Scan row count", out);
-    }
     omarchy::ComputeParams params;
     params.count = checked_u32(out.size(), "Scan", out);
     params.operation = inclusive ? 0u : 1u;
@@ -24488,6 +24488,7 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     // multi-dispatch overhead on many-row medium-width tensors (e.g.
     // 64x65536 on high-core-count GPUs).
     if (scan_chunked_enabled && row_length >= 8192 &&
+        output_size <= omarchy::kMaxComputeGroupCountX &&
         (rows <= 8 || row_length >= 262144)) {
       uint32_t num_blocks = static_cast<uint32_t>(std::min<uint64_t>(
           kScanChunkMaxBlocks,
@@ -24583,18 +24584,25 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
     // builds suffix sums and each lane walks its tile high to low. Short
     // reverse rows keep the general stride-walking path, since the serial
     // suffix kernel has no reverse mode.
-    auto kernel = row_length >= 1024
-        ? select_float_kernel(
-              out.dtype(),
-              omarchy::ComputeKernel::ScanRowsF32,
-              omarchy::ComputeKernel::ScanRowsF16,
-              omarchy::ComputeKernel::ScanRowsBF16)
-        : select_float_kernel(
-              out.dtype(),
-              omarchy::ComputeKernel::ScanF32,
-              omarchy::ComputeKernel::ScanF16,
-              omarchy::ComputeKernel::ScanBF16);
-    encoder.dispatch_compute(kernel, bindings, params, output_size);
+    if (row_length >= 1024 && output_size <= omarchy::kMaxComputeGroupCountX) {
+      auto kernel = select_float_kernel(
+          out.dtype(),
+          omarchy::ComputeKernel::ScanRowsF32,
+          omarchy::ComputeKernel::ScanRowsF16,
+          omarchy::ComputeKernel::ScanRowsBF16);
+      encoder.dispatch_compute(kernel, bindings, params, output_size);
+      return;
+    }
+    auto kernel = select_float_kernel(
+        out.dtype(),
+        omarchy::ComputeKernel::ScanF32,
+        omarchy::ComputeKernel::ScanF16,
+        omarchy::ComputeKernel::ScanBF16);
+    encoder.dispatch_compute(
+        kernel,
+        bindings,
+        params,
+        omarchy::compute_dispatch_group_count(output_size));
     return;
   }
 
@@ -24631,9 +24639,6 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
   size_t axis_length = input.shape(axis);
   size_t lines = out.size() / axis_length;
   uint32_t output_size = checked_u32(lines, "Scan", out);
-  if (output_size > omarchy::kMaxComputeGroupCountX) {
-    omarchy::unsupported("Scan row count", out);
-  }
 
   // Long-axis workgroup-per-row fast path (axis_length >= 1024):
   // - float Min/Max (exact earlier-NaN-wins ordering) and LogAddExp (monotone
@@ -24655,7 +24660,7 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
   std::optional<Dtype> rows_wide_dtype;
   uint32_t rows_op = operation_selector;
   uint32_t rows_width_flag = 0u;
-  if (axis_length >= 1024) {
+  if (axis_length >= 1024 && output_size <= omarchy::kMaxComputeGroupCountX) {
     const auto& scan_caps = encoder.device().capabilities();
     const uint64_t wide_range_limit =
         static_cast<uint64_t>(scan_caps.max_storage_buffer_range);
@@ -24905,7 +24910,11 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
       kernel = omarchy::ComputeKernel::ScanGeneralF32;
       break;
   }
-  encoder.dispatch_compute(kernel, bindings, params, output_size);
+  encoder.dispatch_compute(
+      kernel,
+      bindings,
+      params,
+      omarchy::compute_dispatch_group_count(output_size));
 }
 // The word-transport kernel family (raw None phases, keys, integer
 // Sum/Prod) tracks the index-array count so each array gets its own
