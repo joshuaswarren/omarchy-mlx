@@ -5978,6 +5978,90 @@ void dispatch_gather_qmm(
       return;
     }
   }
+  // Coalesced uvec4 8-bit affine gathered matvec (shaders/gather_qmm_q8_w4.comp):
+  // decode shape m == 1, transposed affine Q8 g32/64/128, bf16/f16, arbitrary
+  // N > 0, K % 32 == 0, rhs_offset % 4 == 0, lhs_offset % 8 == 0. Replaces the
+  // scalar GatherQmm{BF16,F16} fallback (16 WGs, ~6-12 GB/s) on 8-bit MoE
+  // decode. Default ON; MLX_OMARCHY_GATHER_QMM_Q8_W4=0 disables.
+  {
+    const char* q8_w4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q8_W4");
+    const bool q8_w4_enabled =
+        (q8_w4_env == nullptr || std::strcmp(q8_w4_env, "0") != 0);
+    const auto& q8_caps = encoder.device().capabilities();
+    const bool q8_dtype_ok =
+        (out.dtype() == bfloat16 || out.dtype() == float16) &&
+        x_d.dtype() == out.dtype() && scales_d.dtype() == out.dtype() &&
+        biases_d != nullptr && biases_d->dtype() == out.dtype();
+    const bool q8_type_cap_ok = out.dtype() == float16
+        ? q8_caps.shader_float16
+        : q8_caps.shader_int16;
+    const bool use_q8_w4 = q8_w4_enabled && !fp_mode && transpose &&
+        bits == 8 && (group_size == 32 || group_size == 64 || group_size == 128) &&
+        !no_bias && m == 1 && !use_tile && !use_tile_coopmat16 &&
+        !use_tile_coopmat8 && q8_dtype_ok && q8_type_cap_ok &&
+        (direct_env == nullptr || direct_env[0] != '0') &&
+        k > 0 && (k % 32) == 0 && (k % group_size) == 0 && n > 0 &&
+        (params.lhs_offset & 7u) == 0u && (params.rhs_offset & 3u) == 0u &&
+        (scales_d.offset() % 2u) == 0u && (biases_d->offset() % 2u) == 0u &&
+        (lhs_d.offset() % 4u) == 0u && (rhs_d.offset() % 4u) == 0u &&
+        omarchy::compute_index_span_fits(
+            scales_d.offset() / 2, scales_d.size()) &&
+        omarchy::compute_index_span_fits(
+            biases_d->offset() / 2, biases_d->size()) &&
+        q8_caps.storage_buffer_16bit_access &&
+        (q8_caps.subgroup_size == 32u ||
+         q8_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (q8_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+        q8_caps.max_compute_work_group_invocations >= 256u &&
+        q8_caps.max_compute_work_group_size[0] >= 256u &&
+        encoder.device().compute().binding_limit() >= 7u;
+    if (use_q8_w4) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      const bool hw_type_ok = out.dtype() == float16
+          ? hw.shader_float16
+          : hw.shader_int16;
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          q8_caps,
+          true,
+          out.dtype() == float16 ? "GatherQmmQ8W4R4S8F16" : "GatherQmmQ8W4R4S8BF16",
+          out.dtype() == float16
+              ? "storage_buffer_16bit+shader_float16+subgroup_size==32||pin32_wg>=256+ARITHMETIC+max_wg>=256"
+              : "storage_buffer_16bit+shader_int16+subgroup_size==32||pin32_wg>=256+ARITHMETIC+max_wg>=256",
+          hw.storage_buffer_16bit_access && hw_type_ok &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+              hw.max_compute_work_group_invocations >= 256u &&
+              hw.max_compute_work_group_size[0] >= 256u);
+      params.shape[2] = checked_u32(scales_d.offset() / 2, tag, out);
+      params.shape[3] = checked_u32(biases_d->offset() / 2, tag, out);
+      params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+      params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+      std::array<omarchy::ComputeBinding, 7> q8_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(*biases_d),
+          binding(lhs_d),
+          binding(rhs_d)};
+      const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+      const uint32_t total_wgs = checked_u32(
+          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+      encoder.dispatch_compute(
+          out.dtype() == float16
+              ? omarchy::ComputeKernel::GatherQmmQ8W4R4S8F16
+              : omarchy::ComputeKernel::GatherQmmQ8W4R4S8BF16,
+          q8_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
+      return;
+    }
+  }
   if ((use_sub || use_sub_q3 || word_stream) && !use_tile && !use_tile_coopmat16 &&
       !use_tile_coopmat8 && !no_bias &&
       (direct_env == nullptr || direct_env[0] != '0') &&

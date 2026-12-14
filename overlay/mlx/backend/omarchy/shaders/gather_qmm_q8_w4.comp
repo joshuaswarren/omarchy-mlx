@@ -1,0 +1,211 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Coalesced uvec4 8-bit affine gathered matvec (decode shape m == 1,
+// transposed weights, group_size in {32, 64, 128}, K % 32 == 0,
+// K % group_size == 0, N > 0, rhs_offset % 4 == 0, lhs_offset % 8 == 0).
+//
+// Zero shared memory, zero workgroup barriers.
+// 8 subgroups x 4 rows/subgroup = 32 output columns per workgroup.
+// Each lane loads 16 8-bit weights as a coalesced 128-bit uvec4 and 16
+// f16/bf16 activations as two 128-bit uvec4s (all 16 elements lie in one
+// group since group_size >= 32), hiding scale/bias loads between the two
+// activation halves.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  vec2 _p0 = unpackHalf2x16(lo); \
+  vec2 _p1 = unpackHalf2x16(hi); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y;
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#endif
+
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 4u
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8u
+#endif
+const uint COLS_PER_WG = uint(SUBGROUPS) * uint(ROWS_PER_SG);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales { STORAGE_TYPE values[]; } scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW { uvec4 values[]; } input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { STORAGE_TYPE values[]; } output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Biases { STORAGE_TYPE values[]; } biases;
+layout(set = 0, binding = 5, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;      // bits (8)
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group_size (32, 64, or 128)
+  uint output_size;
+  uint lhs_offset;     // input_x element offset (multiple of 8)
+  uint rhs_offset;     // input_w uint32 word offset (multiple of 4)
+  uint output_offset;  // output_data element offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;       // N > 0
+  uint matrix_k;       // K (multiple of 32 and group_size)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=index_count, [2]=scales elem offset, [3]=biases elem offset
+  uint in_strides[4];  // [0]=lhs_index word offset
+  uint out_strides[4]; // [0]=rhs_index word offset
+} params;
+
+#define Q8_WORD_ACC(w, x0, x1, x2, x3, dst) { \
+  uint _wv = (w); \
+  dst += fma((x3), float((_wv >> 24u) & 0xFFu), \
+      fma((x2), float((_wv >> 16u) & 0xFFu), \
+          fma((x1), float((_wv >>  8u) & 0xFFu), \
+              (x0) * float(_wv & 0xFFu)))); \
+}
+
+void main() {
+  uint sg_in_wg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint index_count = params.shape[0];
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint total_wgs = index_count * wg_per_batch;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+
+  uint idx = wg_idx / wg_per_batch;
+  uint col0 = (wg_idx - idx * wg_per_batch) * COLS_PER_WG + sg_in_wg * ROWS_PER_SG;
+  if (col0 >= n) {
+    return;
+  }
+
+  uint lhs = lhs_index.values[params.in_strides[0] + idx];
+  uint rhs = rhs_index.values[params.out_strides[0] + idx];
+
+  uint chunks_per_row = k >> 4u;  // 16 Q8 weights (uvec4) per chunk
+  uint group_shift = (params.reduce_size == 32u) ? 1u : ((params.reduce_size == 64u) ? 2u : 3u);
+  uint groups_per_row = chunks_per_row >> group_shift;
+  uint g_step = 32u >> group_shift;  // 16 (g32), 8 (g64), or 4 (g128)
+  uint g0 = lane >> group_shift;
+  uint w_base_chunk = params.rhs_offset >> 2u;
+  uint s_base = params.shape[2];
+  uint b_base = params.shape[3];
+
+  uint wp[ROWS_PER_SG];
+  uint sp[ROWS_PER_SG];
+  precise float acc[ROWS_PER_SG];
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+    uint c = min(col0 + r, n - 1u);
+    uint row = rhs * n + c;
+    wp[r] = w_base_chunk + row * chunks_per_row + lane;
+    sp[r] = row * groups_per_row + g0;
+    acc[r] = 0.0;
+  }
+
+  uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
+  for (uint p = lane; p < chunks_per_row; p += 32u) {
+    uvec4 wv[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      wv[r] = input_w.values[wp[r]];
+      wp[r] += 32u;
+    }
+    uvec4 xa = input_x.values[xp];
+    uvec4 xb = input_x.values[xp + 1u];
+    xp += 64u;
+
+    precise float input_sum = 0.0;
+    precise float dot[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      dot[r] = 0.0;
+    }
+
+    {
+      UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q8_WORD_ACC(wv[r].x, x0, x1, x2, x3, dot[r])
+      }
+    }
+    {
+      UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q8_WORD_ACC(wv[r].y, x0, x1, x2, x3, dot[r])
+      }
+    }
+
+    float sc[ROWS_PER_SG];
+    float bi[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      uint spr = sp[r];
+      sp[r] = spr + g_step;
+      sc[r] = LOAD_VALUE(scales.values[s_base + spr]);
+      bi[r] = LOAD_VALUE(biases.values[b_base + spr]);
+    }
+
+    {
+      UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q8_WORD_ACC(wv[r].z, x0, x1, x2, x3, dot[r])
+      }
+    }
+    {
+      UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3)
+      input_sum += ((x0 + x1) + x2) + x3;
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+        Q8_WORD_ACC(wv[r].w, x0, x1, x2, x3, dot[r])
+      }
+    }
+
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+      precise float bt = input_sum * bi[r];
+      acc[r] += fma(sc[r], dot[r], bt);
+    }
+  }
+
+  uint out_base = params.output_offset + idx * n + col0;
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+    float s = subgroupAdd(acc[r]);
+    if (lane == 0u && (col0 + r) < n) {
+      output_data.values[out_base + r] = STORE_VALUE(s);
+    }
+  }
+}
