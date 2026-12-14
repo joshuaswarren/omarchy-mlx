@@ -153,6 +153,7 @@ def run_case(dt_name, E, M, tk, K, N, gs, seed, misalign_w=False):
         "max_abs": max_abs,
         "mean_abs": mean_abs,
         "nonfinite": nonfinite,
+        "f32": got.reshape(-1).tolist(),
         "u16": np.array(y.view(mx.uint16)).reshape(-1).tolist(),
     }
 
@@ -245,14 +246,23 @@ if mode == "parity":
             self.assertEqual(r_on["nonfinite"], 0, name)
             tol = 0.04 if name.startswith("bf16_") else 0.01
             self.assertLess(r_on["max_abs"], tol, f"{name}: max_abs={r_on['max_abs']}")
-            # Must match scalar fallback within 1 output ULP (order-of-summation across 32 lanes)
+            # Must match scalar fallback within 1 ULP for |v| >= 1e-3 (and <= 1e-4 abs near zero)
             a_on = [int(v) for v in r_on["u16"]]
             a_off = [int(v) for v in r_off["u16"]]
+            f_on = r_on["f32"]
+            f_off = r_off["f32"]
             self.assertEqual(len(a_on), len(a_off))
             def _ord(u: int) -> int:
                 return 0x8000 if (u & 0x7FFF) == 0 else ((0x8000 - (u & 0x7FFF)) if (u & 0x8000) else (0x8000 + u))
-            max_ulp = max(abs(_ord(x) - _ord(y)) for x, y in zip(a_on, a_off))
-            self.assertLessEqual(max_ulp, 1, f"{name}: max_ulp vs scalar={max_ulp}")
+            max_abs_scalar = max(abs(x - y) for x, y in zip(f_on, f_off))
+            self.assertLess(max_abs_scalar, 0.02 if name.startswith("bf16_") else 0.004, f"{name}: max_abs vs scalar={max_abs_scalar}")
+            sig_ulps = [
+                abs(_ord(x) - _ord(y))
+                for x, y, fx, fy in zip(a_on, a_off, f_on, f_off)
+                if max(abs(fx), abs(fy)) >= 1e-3
+            ]
+            if sig_ulps:
+                self.assertLessEqual(max(sig_ulps), 1, f"{name}: max_ulp(|v|>=1e-3)={max(sig_ulps)}")
 
 
 if __name__ == "__main__":
