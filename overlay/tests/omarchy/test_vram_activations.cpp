@@ -541,6 +541,33 @@ int main() {
           VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, b60, 0xF) == UINT32_MAX,
       "opted-out B60 route selects nothing");
 
+  // Reuse-cache release floor (the RTX flush-storm fix): when resident
+  // weights keep the working set above the ceiling, a malloc may not
+  // drain the cache below the floor, so temporaries keep reusing cached
+  // blocks instead of round-tripping the driver per decode.
+  fails += check(
+      cache_release_target(1ull << 30, 1ull << 30, 512ull << 20) ==
+          (512ull << 20),
+      "pressure release stops at the floor");
+  fails += check(
+      cache_release_target(100, 1ull << 30, 512ull << 20) == 100,
+      "release below the floor amount is the pressure, capped");
+  fails += check(
+      cache_release_target(1ull << 30, 400ull << 20, 512ull << 20) == 0,
+      "cache below the floor releases nothing");
+  fails += check(
+      cache_release_target(1ull << 30, 512ull << 20, 512ull << 20) == 0,
+      "cache exactly at the floor releases nothing");
+  fails += check(
+      cache_release_target(0, 1ull << 30, 512ull << 20) == 0,
+      "no pressure releases nothing");
+  fails += check(
+      cache_release_target(1ull << 30, 1ull << 30, 0) == (1ull << 30),
+      "floor 0 keeps the pre-fix unbounded release");
+  fails += check(
+      cache_release_target(3ull << 30, 1ull << 30, 0) == (1ull << 30),
+      "floor 0 with pressure above the cache still releases all of it");
+
   if (fails != 0) {
     return 1;
   }
