@@ -72,16 +72,20 @@ layout(push_constant) uniform Params {
 } params;
 
 void main() {
-  // output_size is the column count, reduce_size the row count.
-  uint column = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
-  if (column >= params.output_size) {
-    return;
+  // output_size is the column count, reduce_size the row count. Grid-stride
+  // over columns so widths beyond kMaxComputeGroupCountX * 256 (16,776,960)
+  // never drop trailing gradients.
+  uint col_stride = gl_NumWorkGroups.x * 256u;
+  for (uint column = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+       column < params.output_size;
+       column += col_stride) {
+    float accumulator = 0.0;
+    for (uint row = 0u; row < params.reduce_size; ++row) {
+      accumulator +=
+          partial_data.values[params.lhs_offset + row * params.output_size +
+                              column];
+    }
+    output_data.values[params.output_offset + column] =
+        STORE_VALUE(accumulator);
   }
-  float accumulator = 0.0;
-  for (uint row = 0u; row < params.reduce_size; ++row) {
-    accumulator +=
-        partial_data.values[params.lhs_offset + row * params.output_size +
-                            column];
-  }
-  output_data.values[params.output_offset + column] = STORE_VALUE(accumulator);
 }

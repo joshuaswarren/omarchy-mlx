@@ -87,7 +87,7 @@ uint16_t bf16_store(float value) {
 #define COMPLEX 1
 #endif
 
-layout(local_size_x = 1) in;
+layout(local_size_x = 256) in;
 layout(set = 0, binding = 0, std430) readonly buffer Input {
 #ifdef BYTE
   uint values[];
@@ -400,43 +400,43 @@ void store_item(uint item, ACC_TYPE value) {
 }
 
 void main() {
-  uint line = gl_GlobalInvocationID.x;
-  if (line >= params.output_size) {
-    return;
-  }
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
   uint axis = params.matrix_m;
-  uint rem = line;
-  // Relative base: load_item and store_item add the absolute buffer
-  // offsets themselves.
-  uint in_off = 0u;
-  uint out_off = 0u;
-  for (int d = int(params.dims) - 1; d >= 0; --d) {
-    if (d == int(axis)) {
-      // The scan-axis coordinate stays zero in the base offset; the walk
-      // below adds it in per element.
-      continue;
-    }
-    uint coord = rem % params.shape[d];
-    rem /= params.shape[d];
-    in_off += coord * params.in_strides[d];
-    out_off += coord * params.out_strides[d];
-  }
   uint length = params.shape[axis];
   uint in_step = params.in_strides[axis];
   uint out_step = params.out_strides[axis];
   bool reverse = (params.flags & 1u) != 0u;
-  ACC_TYPE value = init_value(params.reduce_size);
-  for (uint t = 0u; t < length; ++t) {
-    uint j = reverse ? length - 1u - t : t;
-    ACC_TYPE next = load_item(in_off + j * in_step);
-    if (params.operation == 0u) {
-      // Inclusive: the running value covers the current element.
-      value = combine(value, next, params.reduce_size);
-      store_item(out_off + j * out_step, value);
-    } else {
-      // Exclusive: the running value covers only earlier elements.
-      store_item(out_off + j * out_step, value);
-      value = combine(value, next, params.reduce_size);
+  for (uint line = gl_GlobalInvocationID.x; line < params.output_size;
+       line += stride) {
+    uint rem = line;
+    // Relative base: load_item and store_item add the absolute buffer
+    // offsets themselves.
+    uint in_off = 0u;
+    uint out_off = 0u;
+    for (int d = int(params.dims) - 1; d >= 0; --d) {
+      if (d == int(axis)) {
+        // The scan-axis coordinate stays zero in the base offset; the walk
+        // below adds it in per element.
+        continue;
+      }
+      uint coord = rem % params.shape[d];
+      rem /= params.shape[d];
+      in_off += coord * params.in_strides[d];
+      out_off += coord * params.out_strides[d];
+    }
+    ACC_TYPE value = init_value(params.reduce_size);
+    for (uint t = 0u; t < length; ++t) {
+      uint j = reverse ? length - 1u - t : t;
+      ACC_TYPE next = load_item(in_off + j * in_step);
+      if (params.operation == 0u) {
+        // Inclusive: the running value covers the current element.
+        value = combine(value, next, params.reduce_size);
+        store_item(out_off + j * out_step, value);
+      } else {
+        // Exclusive: the running value covers only earlier elements.
+        store_item(out_off + j * out_step, value);
+        value = combine(value, next, params.reduce_size);
+      }
     }
   }
 }

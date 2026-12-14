@@ -364,6 +364,12 @@
 #include "scan_rows_bf16.h"
 #include "scan_rows_f16.h"
 #include "scan_rows_f32.h"
+#include "scan_rows_block_sum_f32.h"
+#include "scan_rows_block_sum_f16.h"
+#include "scan_rows_block_sum_bf16.h"
+#include "scan_rows_block_emit_f32.h"
+#include "scan_rows_block_emit_f16.h"
+#include "scan_rows_block_emit_bf16.h"
 #include "scan_rows_i32.h"
 #include "scan_rows_u32.h"
 #include "scan_rows_i64.h"
@@ -448,6 +454,13 @@
 #include "qmm_vec_q8_g64_batch6_f16.h"
 #include "qmm_vec_q8_g64_batch7_f16.h"
 #include "qmm_vec_q8_g64_batch8_f16.h"
+#include "qmm_vec_q8_g128_batch2_f16.h"
+#include "qmm_vec_q8_g128_batch3_f16.h"
+#include "qmm_vec_q8_g128_batch4_f16.h"
+#include "qmm_vec_q8_g128_batch5_f16.h"
+#include "qmm_vec_q8_g128_batch6_f16.h"
+#include "qmm_vec_q8_g128_batch7_f16.h"
+#include "qmm_vec_q8_g128_batch8_f16.h"
 #include "qmm_vec_q4_g32_batch2_bf16.h"
 #include "qmm_vec_q4_g32_batch3_bf16.h"
 #include "qmm_vec_q4_g32_batch4_bf16.h"
@@ -895,6 +908,14 @@
 #include "int8_matmul_coop_i8.h"
 #include "int8_matmul_coop_i8_v2.h"
 #include "int8_matmul_gemv_i8.h"
+#include "int8_matmul_gemv_batch1.h"
+#include "int8_matmul_gemv_batch2.h"
+#include "int8_matmul_gemv_batch3.h"
+#include "int8_matmul_gemv_batch4.h"
+#include "int8_matmul_gemv_batch5.h"
+#include "int8_matmul_gemv_batch6.h"
+#include "int8_matmul_gemv_batch7.h"
+#include "int8_matmul_gemv_batch8.h"
 #include "int8_matmul_f32fma.h"
 #include "int8_matmul_f32coop.h"
 #include "int8_swiglu_epilogue.h"
@@ -908,7 +929,11 @@
 #include "gather_int8_matmul_f32coop.h"
 #include "gather_int8_matmul_tile.h"
 #include "int8_matmul_s8coop16.h"
+#include "int8_matmul_s8coop16_v2.h"
+#include "int8_matmul_s8coop16_v2_raw_f32.h"
 #include "gather_int8_matmul_s8coop16.h"
+#include "gather_int8_matmul_s8coop16_v2.h"
+#include "gather_int8_matmul_gemv.h"
 #include "matmul_f32_coopmat_bf16.h"
 #include "qmm_tile_f32.h"
 #include "dequant_f32.h"
@@ -1111,6 +1136,7 @@
 #include "qmm_vec_word_subgroup_bf16_q8g64.h"
 #include "qmm_vec_word_subgroup_f16_q8g32.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32.h"
+#include "qmm_vec_word_subgroup_f16_q8g128.h"
 #include "qmm_vec_word_subgroup_bf16_q8g128.h"
 #include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
@@ -1670,6 +1696,15 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // int8_matmul_gemv_i8.comp: 256-lane workgroup, one lane per output
     // column.
     case ComputeKernel::Int8MatmulGemvI8Op:
+    case ComputeKernel::Int8MatmulGemvBatch1Op:
+    case ComputeKernel::Int8MatmulGemvBatch2Op:
+    case ComputeKernel::Int8MatmulGemvBatch3Op:
+    case ComputeKernel::Int8MatmulGemvBatch4Op:
+    case ComputeKernel::Int8MatmulGemvBatch5Op:
+    case ComputeKernel::Int8MatmulGemvBatch6Op:
+    case ComputeKernel::Int8MatmulGemvBatch7Op:
+    case ComputeKernel::Int8MatmulGemvBatch8Op:
+    case ComputeKernel::GatherInt8MatmulGemvOp:
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
@@ -1997,6 +2032,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
+    case ComputeKernel::QmmVecWordSubgroupF16Q8G128:
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
     case ComputeKernel::QmmVecQ8G64Batch2BF16:
     case ComputeKernel::QmmVecQ8G64Batch3BF16:
@@ -2033,6 +2069,13 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ8G64Batch6F16:
     case ComputeKernel::QmmVecQ8G64Batch7F16:
     case ComputeKernel::QmmVecQ8G64Batch8F16:
+    case ComputeKernel::QmmVecQ8G128Batch2F16:
+    case ComputeKernel::QmmVecQ8G128Batch3F16:
+    case ComputeKernel::QmmVecQ8G128Batch4F16:
+    case ComputeKernel::QmmVecQ8G128Batch5F16:
+    case ComputeKernel::QmmVecQ8G128Batch6F16:
+    case ComputeKernel::QmmVecQ8G128Batch7F16:
+    case ComputeKernel::QmmVecQ8G128Batch8F16:
     case ComputeKernel::QmmVecQ4G32Batch2BF16:
     case ComputeKernel::QmmVecQ4G32Batch3BF16:
     case ComputeKernel::QmmVecQ4G32Batch4BF16:
@@ -2320,6 +2363,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::Int8MatmulS8Coop16V2Op:
+    case ComputeKernel::GatherInt8MatmulS8Coop16V2Op:
+    case ComputeKernel::Int8MatmulS8Coop16V2RawF32Op:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillNvfp4Coopmat16NaxV2M128K32BF16:
@@ -2730,6 +2776,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_rows_f16, scan_rows_f16_size};
     case ComputeKernel::ScanRowsBF16:
       return {scan_rows_bf16, scan_rows_bf16_size};
+    case ComputeKernel::ScanRowsBlockSumF32:
+      return {scan_rows_block_sum_f32, scan_rows_block_sum_f32_size};
+    case ComputeKernel::ScanRowsBlockSumF16:
+      return {scan_rows_block_sum_f16, scan_rows_block_sum_f16_size};
+    case ComputeKernel::ScanRowsBlockSumBF16:
+      return {scan_rows_block_sum_bf16, scan_rows_block_sum_bf16_size};
+    case ComputeKernel::ScanRowsBlockEmitF32:
+      return {scan_rows_block_emit_f32, scan_rows_block_emit_f32_size};
+    case ComputeKernel::ScanRowsBlockEmitF16:
+      return {scan_rows_block_emit_f16, scan_rows_block_emit_f16_size};
+    case ComputeKernel::ScanRowsBlockEmitBF16:
+      return {scan_rows_block_emit_bf16, scan_rows_block_emit_bf16_size};
     case ComputeKernel::ScanRowsI32:
       return {scan_rows_i32, scan_rows_i32_size};
     case ComputeKernel::ScanRowsU32:
@@ -4039,6 +4097,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {int8_matmul_coop_i8_v2, int8_matmul_coop_i8_v2_size};
     case ComputeKernel::Int8MatmulGemvI8Op:
       return {int8_matmul_gemv_i8, int8_matmul_gemv_i8_size};
+    case ComputeKernel::Int8MatmulGemvBatch1Op:
+      return {int8_matmul_gemv_batch1, int8_matmul_gemv_batch1_size};
+    case ComputeKernel::Int8MatmulGemvBatch2Op:
+      return {int8_matmul_gemv_batch2, int8_matmul_gemv_batch2_size};
+    case ComputeKernel::Int8MatmulGemvBatch3Op:
+      return {int8_matmul_gemv_batch3, int8_matmul_gemv_batch3_size};
+    case ComputeKernel::Int8MatmulGemvBatch4Op:
+      return {int8_matmul_gemv_batch4, int8_matmul_gemv_batch4_size};
+    case ComputeKernel::Int8MatmulGemvBatch5Op:
+      return {int8_matmul_gemv_batch5, int8_matmul_gemv_batch5_size};
+    case ComputeKernel::Int8MatmulGemvBatch6Op:
+      return {int8_matmul_gemv_batch6, int8_matmul_gemv_batch6_size};
+    case ComputeKernel::Int8MatmulGemvBatch7Op:
+      return {int8_matmul_gemv_batch7, int8_matmul_gemv_batch7_size};
+    case ComputeKernel::Int8MatmulGemvBatch8Op:
+      return {int8_matmul_gemv_batch8, int8_matmul_gemv_batch8_size};
     case ComputeKernel::Int8MatmulF32FmaOp:
       return {int8_matmul_f32fma, int8_matmul_f32fma_size};
     case ComputeKernel::Int8MatmulF32CoopOp:
@@ -4960,6 +5034,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_q8_g64_batch7_f16, qmm_vec_q8_g64_batch7_f16_size};
     case ComputeKernel::QmmVecQ8G64Batch8F16:
       return {qmm_vec_q8_g64_batch8_f16, qmm_vec_q8_g64_batch8_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch2F16:
+      return {qmm_vec_q8_g128_batch2_f16, qmm_vec_q8_g128_batch2_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch3F16:
+      return {qmm_vec_q8_g128_batch3_f16, qmm_vec_q8_g128_batch3_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch4F16:
+      return {qmm_vec_q8_g128_batch4_f16, qmm_vec_q8_g128_batch4_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch5F16:
+      return {qmm_vec_q8_g128_batch5_f16, qmm_vec_q8_g128_batch5_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch6F16:
+      return {qmm_vec_q8_g128_batch6_f16, qmm_vec_q8_g128_batch6_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch7F16:
+      return {qmm_vec_q8_g128_batch7_f16, qmm_vec_q8_g128_batch7_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch8F16:
+      return {qmm_vec_q8_g128_batch8_f16, qmm_vec_q8_g128_batch8_f16_size};
     case ComputeKernel::QmmVecQ4G32Batch2BF16:
       return {qmm_vec_q4_g32_batch2_bf16, qmm_vec_q4_g32_batch2_bf16_size};
     case ComputeKernel::QmmVecQ4G32Batch3BF16:
@@ -5250,6 +5338,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_word_subgroup_f16_q8g32, qmm_vec_word_subgroup_f16_q8g32_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G32:
       return {qmm_vec_word_subgroup_bf16_q8g32, qmm_vec_word_subgroup_bf16_q8g32_size};
+    case ComputeKernel::QmmVecWordSubgroupF16Q8G128:
+      return {qmm_vec_word_subgroup_f16_q8g128, qmm_vec_word_subgroup_f16_q8g128_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
       return {qmm_vec_word_subgroup_bf16_q8g128, qmm_vec_word_subgroup_bf16_q8g128_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2:
@@ -5888,8 +5978,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_int8_matmul_tile, gather_int8_matmul_tile_size};
     case ComputeKernel::Int8MatmulS8Coop16Op:
       return {int8_matmul_s8coop16, int8_matmul_s8coop16_size};
+    case ComputeKernel::Int8MatmulS8Coop16V2Op:
+      return {int8_matmul_s8coop16_v2, int8_matmul_s8coop16_v2_size};
+    case ComputeKernel::Int8MatmulS8Coop16V2RawF32Op:
+      return {
+          int8_matmul_s8coop16_v2_raw_f32,
+          int8_matmul_s8coop16_v2_raw_f32_size};
     case ComputeKernel::GatherInt8MatmulS8Coop16Op:
       return {gather_int8_matmul_s8coop16, gather_int8_matmul_s8coop16_size};
+    case ComputeKernel::GatherInt8MatmulS8Coop16V2Op:
+      return {
+          gather_int8_matmul_s8coop16_v2,
+          gather_int8_matmul_s8coop16_v2_size};
+    case ComputeKernel::GatherInt8MatmulGemvOp:
+      return {gather_int8_matmul_gemv, gather_int8_matmul_gemv_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:

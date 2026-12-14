@@ -1253,6 +1253,50 @@ TEST_CASE("CrossEntropyVJP matches host math on a >128-lane shape") {
       "cross entropy vjp >128-lane host math");
 }
 
+TEST_CASE("CrossEntropy and CrossEntropyVJP preserve shift invariance and NaN propagation") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Forming lse = row_max + log(sum) before subtracting score loses log(sum)
+  // at |shift| >= 2^24 in float32, yielding 0 loss and wrong [0, 1] gradient.
+  const float shifts[] = {0.0f, 16777216.0f, -16777216.0f};
+  const double expected_loss = std::log(2.0);
+  array targets = array({0}, Shape{1}, int32);
+  array cot = array({1.0f}, Shape{1}, float32);
+  auto fun = [&](const std::vector<array>& inputs) {
+    return std::vector<array>{fast::cross_entropy(inputs[0], targets, stream)};
+  };
+  for (float shift : shifts) {
+    for (Dtype dt : {float32, bfloat16}) {
+      array logits = astype(
+          array({shift, shift}, Shape{1, 2}, float32), dt, stream);
+      eval(logits);
+      auto [outputs, grads] = vjp(fun, std::vector<array>{logits}, {cot});
+      require_close(
+          flat(outputs[0], stream),
+          {expected_loss},
+          1e-6,
+          "shifted cross entropy loss");
+      require_close(
+          flat(grads[0], stream),
+          {-0.5, 0.5},
+          1e-6,
+          "shifted cross entropy grad");
+    }
+  }
+  // NaN in a non-zero lane must propagate to both loss and gradient.
+  std::vector<float> nan_row(256, 0.0f);
+  nan_row[129] = std::numeric_limits<float>::quiet_NaN();
+  array nan_logits = array(nan_row.begin(), Shape{1, 256}, float32);
+  auto [nan_out, nan_grads] = vjp(fun, std::vector<array>{nan_logits}, {cot});
+  auto nan_loss = flat(nan_out[0], stream);
+  auto nan_grad = flat(nan_grads[0], stream);
+  CHECK(std::isnan(nan_loss[0]));
+  CHECK(std::isnan(nan_grad[0]));
+  CHECK(std::isnan(nan_grad[129]));
+}
+
 TEST_CASE("native-order decode SDPA handles the strided Qwen KV cache") {
   if (!compute_available()) {
     return;
@@ -4177,6 +4221,126 @@ TEST_CASE("sdpa vjp fd parity across degenerate rep=1 shapes (dq dk dv)") {
   sdpa_vjp_fd_case(1, 2, 2, 64, false);
 }
 
+TEST_CASE("sdpa vjp causal multi-head and multi-batch parity (f32 f16 bf16)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto run_case = [&](int B, int H, int qL, int kL, int D, Dtype dt,
+                      double tol) {
+    const float scale = 1.0f / std::sqrt(float(D));
+    auto qd = pattern((size_t)B * H * qL * D, 0x610 + B * 13 + H * 7 + qL);
+    auto kd = pattern((size_t)B * H * kL * D, 0x620 + B * 11 + H * 5 + kL);
+    auto vd = pattern((size_t)B * H * kL * D, 0x630 + B * 17 + H * 3 + D);
+    auto cotd = pattern((size_t)B * H * qL * D, 0x640 + B * 19 + H * 9 + qL);
+
+    array q = astype(array(qd.begin(), Shape{B, H, qL, D}, float32), dt, stream);
+    array k = astype(array(kd.begin(), Shape{B, H, kL, D}, float32), dt, stream);
+    array v = astype(array(vd.begin(), Shape{B, H, kL, D}, float32), dt, stream);
+    array cot =
+        astype(array(cotd.begin(), Shape{B, H, qL, D}, float32), dt, stream);
+
+    auto fun = [&](const std::vector<array>& in) {
+      array out = fast::scaled_dot_product_attention(
+          in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+          stream);
+      return sum(multiply(astype(out, float32, stream),
+                          astype(cot, float32, stream), stream),
+                 stream);
+    };
+    auto grads = value_and_grad(fun, {0, 1, 2})({q, k, v}).second;
+    auto gq = flat(astype(grads[0], float32, stream), stream);
+    auto gk = flat(astype(grads[1], float32, stream), stream);
+    auto gv = flat(astype(grads[2], float32, stream), stream);
+
+    // Exact double-precision causal SDPA backward over the quantized inputs.
+    auto qf = flat(astype(q, float32, stream), stream);
+    auto kf = flat(astype(k, float32, stream), stream);
+    auto vf = flat(astype(v, float32, stream), stream);
+    auto cf = flat(astype(cot, float32, stream), stream);
+
+    std::vector<double> ref_dq((size_t)B * H * qL * D, 0.0);
+    std::vector<double> ref_dk((size_t)B * H * kL * D, 0.0);
+    std::vector<double> ref_dv((size_t)B * H * kL * D, 0.0);
+    const int diag_off = kL - qL;
+    for (int bh = 0; bh < B * H; ++bh) {
+      std::vector<double> probs((size_t)qL * kL, 0.0);
+      std::vector<double> dS((size_t)qL * kL, 0.0);
+      for (int i = 0; i < qL; ++i) {
+        int lim = std::min(i + diag_off, kL - 1);
+        double peak = -std::numeric_limits<double>::infinity();
+        std::vector<double> row_s(kL, -std::numeric_limits<double>::infinity());
+        for (int j = 0; j <= lim; ++j) {
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dot += double(qf[((bh * qL) + i) * D + d]) *
+                double(kf[((bh * kL) + j) * D + d]);
+          }
+          row_s[j] = dot * double(scale);
+          peak = std::max(peak, row_s[j]);
+        }
+        double denom = 0.0;
+        for (int j = 0; j <= lim; ++j) {
+          probs[(size_t)i * kL + j] = std::exp(row_s[j] - peak);
+          denom += probs[(size_t)i * kL + j];
+        }
+        for (int j = 0; j <= lim; ++j) {
+          probs[(size_t)i * kL + j] /= denom;
+        }
+        std::vector<double> o_row(D, 0.0);
+        for (int j = 0; j <= lim; ++j) {
+          double p = probs[(size_t)i * kL + j];
+          for (int d = 0; d < D; ++d) {
+            o_row[d] += p * double(vf[((bh * kL) + j) * D + d]);
+          }
+        }
+        double delta = 0.0;
+        for (int d = 0; d < D; ++d) {
+          delta += o_row[d] * double(cf[((bh * qL) + i) * D + d]);
+        }
+        for (int j = 0; j <= lim; ++j) {
+          double dp = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dp += double(cf[((bh * qL) + i) * D + d]) *
+                double(vf[((bh * kL) + j) * D + d]);
+          }
+          dS[(size_t)i * kL + j] =
+              probs[(size_t)i * kL + j] * (dp - delta) * double(scale);
+        }
+      }
+      for (int i = 0; i < qL; ++i) {
+        for (int j = 0; j < kL; ++j) {
+          double ds = dS[(size_t)i * kL + j];
+          double p = probs[(size_t)i * kL + j];
+          for (int d = 0; d < D; ++d) {
+            ref_dq[((bh * qL) + i) * D + d] +=
+                ds * double(kf[((bh * kL) + j) * D + d]);
+            ref_dk[((bh * kL) + j) * D + d] +=
+                ds * double(qf[((bh * qL) + i) * D + d]);
+            ref_dv[((bh * kL) + j) * D + d] +=
+                p * double(cf[((bh * qL) + i) * D + d]);
+          }
+        }
+      }
+    }
+
+    std::string label = "sdpa vjp causal " + std::to_string(B) + "x" +
+        std::to_string(H) + "x" + std::to_string(qL) + "x" +
+        std::to_string(kL) + "x" + std::to_string(D);
+    require_close(gq, ref_dq, tol, label + " dq");
+    require_close(gk, ref_dk, tol, label + " dk");
+    require_close(gv, ref_dv, tol, label + " dv");
+  };
+
+  // Exact minimal multi-head reproducer (previously read past S and corrupted
+  // head 1) plus multi-batch / asymmetric kL > qL across all float dtypes.
+  run_case(1, 2, 2, 2, 32, float32, 1e-4);
+  run_case(2, 3, 4, 4, 16, float32, 1e-4);
+  run_case(2, 2, 3, 5, 32, float32, 1e-4);
+  run_case(1, 4, 4, 6, 32, float16, 2e-2);
+  run_case(2, 2, 4, 4, 32, bfloat16, 5e-2);
+}
+
 // Known-failing value defects the new coverage surfaced (2026-10-03;
 // llvmpipe and, for the qL=1 zeros, 16-inch M1 Max hardware; both build
 // types; separate signatures):
@@ -5193,7 +5357,94 @@ TEST_CASE("Coalesced column reduction handles float sum min max single and multi
           CHECK(std::abs(gf.data<float>()[i] - cf.data<float>()[i]) <= tol);
         }
       }
+
+      // Bounded values near +/-1.0 so long column products stay finite.
+      std::vector<float> prod_host(total);
+      for (size_t i = 0; i < total; ++i) {
+        float sign = ((i * 7u + 3u) % 5u == 0u) ? -1.0f : 1.0f;
+        float delta =
+            std::sin(static_cast<float>((i * 17u + 11u) % 251u) * 0.03f) *
+            0.002f;
+        prod_host[i] = sign * (1.0f + delta);
+      }
+      array xp = astype(array(prod_host.data(), tc.shape, float32), dt, Device::cpu);
+      eval(xp);
+      array gp = prod(xp, tc.axes, false, stream);
+      array cp = prod(xp, tc.axes, false, Device::cpu);
+      array gpf = astype(gp, float32, Device::cpu);
+      array cpf = astype(cp, float32, Device::cpu);
+      eval({gpf, cpf});
+      REQUIRE(gpf.shape() == cpf.shape());
+      float ptol = dt == float32 ? 2e-3f : (dt == float16 ? 1e-1f : 3e-1f);
+      for (size_t i = 0; i < gpf.size(); ++i) {
+        CHECK(std::abs(gpf.data<float>()[i] - cpf.data<float>()[i]) <= ptol);
+      }
     }
+  }
+
+  // Prod edge cases: sliced non-zero lhs_offset, signed zero, 0 * inf = NaN,
+  // and NaN propagation across chunk boundaries.
+  {
+    const int prows = 1040;
+    const int pcols = 35;
+    std::vector<float> pedge(static_cast<size_t>(prows) * pcols, 1.0f);
+    for (int c = 0; c < pcols; ++c) {
+      if (c % 5 == 0) {
+        pedge[static_cast<size_t>(700) * pcols + c] =
+            std::numeric_limits<float>::quiet_NaN();
+      } else if (c % 5 == 1) {
+        pedge[static_cast<size_t>(10) * pcols + c] = 0.0f;
+        pedge[static_cast<size_t>(800) * pcols + c] =
+            std::numeric_limits<float>::infinity();
+      } else if (c % 5 == 2) {
+        pedge[static_cast<size_t>(100) * pcols + c] = -1.0f;
+        pedge[static_cast<size_t>(900) * pcols + c] = 0.0f;
+      } else if (c % 5 == 3) {
+        pedge[static_cast<size_t>(100) * pcols + c] = -1.0f;
+        pedge[static_cast<size_t>(900) * pcols + c] = -0.0f;
+      }
+    }
+    array pfull(pedge.data(), {prows, pcols}, float32);
+    array psliced = slice(pfull, {3, 0}, {prows, pcols}, stream);
+    array gprod = prod(psliced, std::vector<int>{0}, false, stream);
+    array cprod = prod(psliced, std::vector<int>{0}, false, Device::cpu);
+    eval({gprod, cprod});
+    for (int c = 0; c < pcols; ++c) {
+      float gv = gprod.data<float>()[c];
+      float cv = cprod.data<float>()[c];
+      if (c % 5 == 0 || c % 5 == 1) {
+        CHECK(std::isnan(gv));
+        CHECK(std::isnan(cv));
+      } else if (c % 5 == 2) {
+        CHECK(gv == 0.0f);
+        CHECK(std::signbit(gv));
+      } else if (c % 5 == 3) {
+        CHECK(gv == 0.0f);
+        CHECK(!std::signbit(gv));
+      } else {
+        CHECK(gv == cv);
+      }
+    }
+
+    // Alternating large/small powers of two (2^80, 2^-80) must stay finite
+    // (1.0) rather than overflowing/underflowing strided accumulators to NaN.
+    std::vector<float> alt(64 * 2);
+    const float big = std::ldexp(1.0f, 80);
+    const float small = std::ldexp(1.0f, -80);
+    for (int r = 0; r < 64; ++r) {
+      float v = (r % 2 == 0) ? big : small;
+      alt[static_cast<size_t>(r) * 2 + 0] = v;
+      alt[static_cast<size_t>(r) * 2 + 1] = v;
+    }
+    array alt_arr(alt.data(), {64, 2}, float32);
+    auto alt_tiled = flat(prod(alt_arr, std::vector<int>{0}, false, stream), stream);
+    CHECK_EQ(alt_tiled[0], 1.0f);
+    CHECK_EQ(alt_tiled[1], 1.0f);
+    setenv("MLX_OMARCHY_COL_REDUCE", "0", 1);
+    auto alt_fallback = flat(prod(alt_arr, std::vector<int>{0}, false, stream), stream);
+    unsetenv("MLX_OMARCHY_COL_REDUCE");
+    CHECK_EQ(alt_fallback[0], 1.0f);
+    CHECK_EQ(alt_fallback[1], 1.0f);
   }
 
   // Sliced non-zero lhs_offset + signed-zero tie-order & NaN propagation.
@@ -5361,6 +5612,81 @@ TEST_CASE("Parallel suffix reduction handles bool, int32, uint32, and float any/
     for (int r = 0; r < 4; ++r) {
       CHECK(g_any.data<bool>()[r] == c_any.data<bool>()[r]);
       CHECK(g_all.data<bool>()[r] == c_all.data<bool>()[r]);
+    }
+  }
+}
+
+TEST_CASE("RMSNormVJP and LayerNormVJP tiled dw/db reduction matches host math across chunks and dtypes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float eps = 1e-5f;
+
+  // Covers single-chunk (R=64), multi-chunk (R=1025), 3-D shapes, odd widths,
+  // C=1, and float32/float16/bfloat16 across both RMSNormVJP and LayerNormVJP.
+  const std::vector<Shape> shapes = {
+      {64, 1},
+      {64, 37},
+      {1025, 65},
+      {16, 40, 257},
+  };
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    for (const Shape& shape : shapes) {
+      size_t total = 1;
+      for (int d : shape) {
+        total *= static_cast<size_t>(d);
+      }
+      size_t cols = static_cast<size_t>(shape.back());
+      size_t rows = total / cols;
+      auto x_src = pattern(total, 101);
+      auto w_src = pattern(cols, 103);
+      auto b_src = pattern(cols, 107);
+      auto c_src = pattern(total, 109);
+
+      array x = astype(array(x_src.begin(), shape, float32), dt, stream);
+      array w = astype(
+          array(w_src.begin(), Shape{static_cast<int>(cols)}, float32),
+          dt,
+          stream);
+      array b = astype(
+          array(b_src.begin(), Shape{static_cast<int>(cols)}, float32),
+          dt,
+          stream);
+      array cot = astype(array(c_src.begin(), shape, float32), dt, stream);
+      eval({x, w, b, cot});
+
+      // Use rounded inputs in f64 host math so f16/bf16 rounding doesn't skew
+      // the reference.
+      auto x_host = widen(flat(x, stream));
+      auto c_host = widen(flat(cot, stream));
+      double tol = dt == float32 ? 2e-2 : (dt == float16 ? 5e-1 : 3.0);
+
+      auto rms_fun = [&](const std::vector<array>& inputs) {
+        return std::vector<array>{
+            fast::rms_norm(inputs[0], inputs[1], eps, stream)};
+      };
+      auto [rms_out, rms_grads] = vjp(rms_fun, std::vector<array>{x, w}, {cot});
+      auto got_rms_dw = flat(rms_grads[1], stream);
+      auto want_rms_dw = host_norm_vjp_dw(x_host, c_host, rows, cols, eps, false);
+      require_close(got_rms_dw, want_rms_dw, tol, "tiled rms vjp dw");
+
+      auto ln_fun = [&](const std::vector<array>& inputs) {
+        return std::vector<array>{
+            fast::layer_norm(inputs[0], inputs[1], inputs[2], eps, stream)};
+      };
+      auto [ln_out, ln_grads] = vjp(ln_fun, std::vector<array>{x, w, b}, {cot});
+      auto got_ln_dw = flat(ln_grads[1], stream);
+      auto got_ln_db = flat(ln_grads[2], stream);
+      auto want_ln_dw = host_norm_vjp_dw(x_host, c_host, rows, cols, eps, true);
+      std::vector<double> want_ln_db(cols, 0.0);
+      for (size_t r = 0; r < rows; ++r) {
+        for (size_t c = 0; c < cols; ++c) {
+          want_ln_db[c] += c_host[r * cols + c];
+        }
+      }
+      require_close(got_ln_dw, want_ln_dw, tol, "tiled layer vjp dw");
+      require_close(got_ln_db, want_ln_db, tol, "tiled layer vjp db");
     }
   }
 }

@@ -1,0 +1,283 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Subgroup-cooperative zero-shmem streaming MoE int8/HINT8 decode & small-batch
+// GEMV (fast::GatherInt8Matmul for small row counts where 32x64 / 128x128
+// cooperative-matrix tiles serialize distinct experts across 1-2 M-tiles with
+// 95%+ padded rows).
+//
+// Zero-barrier subgroup-shuffle multi-group reduction (LPR = group / 16 lanes
+// per block, coalesced 16B uvec4 weight/activation streaming) adapted from
+// David Tai's TurboNAX (https://github.com/davidtai/turbonax, Apache-2.0:
+// src/w8a8/hint8_gemv.metal).
+//
+// Grid: gl_WorkGroupID.y parallelizes across sorted expert-token rows (m),
+// gl_WorkGroupID.x parallelizes across output columns (8 x 32-lane subgroups =
+// 256 threads, 2 output columns/subgroup = 16 cols/WG). Every active expert
+// row runs concurrently across all CUs/cores with zero shared memory and zero
+// workgroup barriers, folding exact int32 per-group sums in strictly ascending
+// group order with fma() matching GatherInt8MatmulTileOp /
+// GatherInt8MatmulS8Coop16Op / GatherInt8MatmulF32CoopOp.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uvec4 vecs[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uvec4 vecs[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer RhsIdx {
+  uint values[];
+} rhs_idx;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;       // num_experts
+  uint reduce_size;    // group size (>= 64, multiple of 64, <= 131072)
+  uint output_size;
+  uint lhs_offset;     // in_x byte offset (multiple of 16)
+  uint rhs_offset;     // in_w byte offset (multiple of 16)
+  uint output_offset;  // out_bf16 element offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;       // rows
+  uint matrix_n;       // N
+  uint matrix_k;       // K (multiple of 64)
+  uint flags;          // bit0: per-group wscale WS [E, N, K/group]
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=xs_off, [1]=ws_off, [2]=idx_off, [3]=expert_w_words (u32)
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+int dot4_s8(uint a, uint b) {
+  int ia = int(a);
+  int ib = int(b);
+  return bitfieldExtract(ia,  0, 8) * bitfieldExtract(ib,  0, 8) +
+         bitfieldExtract(ia,  8, 8) * bitfieldExtract(ib,  8, 8) +
+         bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8) +
+         bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
+}
+
+int dot16_s8(uvec4 a, uvec4 b) {
+  return dot4_s8(a.x, b.x) + dot4_s8(a.y, b.y) +
+         dot4_s8(a.z, b.z) + dot4_s8(a.w, b.w);
+}
+
+void main() {
+  const uint rows = params.matrix_m;
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint k16 = k_total >> 4u;        // uvec4s (16 B) per row
+  const uint group = params.reduce_size;
+  const uint groups = k_total / group;
+  const bool ws_group = (params.flags & 1u) != 0u;
+  const uint ws_expert_stride = ws_group ? (n * groups) : n;
+
+  const uint sg = gl_SubgroupID;             // 0..7
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+
+  const uint x_vec0 = params.lhs_offset >> 4u;
+  const uint w_vec0 = params.rhs_offset >> 4u;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint idx_base = params.shape[2];
+  const uint expert_w_vecs = params.shape[3] >> 2u;
+
+  const uint total_sgs = (n + 1u) >> 1u;
+  const uint grid_sgs = gl_NumWorkGroups.x * 8u;
+
+  for (uint m = gl_WorkGroupID.y; m < rows; m += gl_NumWorkGroups.y) {
+    const uint expert = rhs_idx.values[idx_base + m];
+    const uint exp_w_base = w_vec0 + expert * expert_w_vecs;
+    const uint exp_ws_base = ws_base + expert * ws_expert_stride;
+    const uint xm_base = x_vec0 + m * k16;
+    const uint xsm_base = xs_base + m * groups;
+    const uint out_m_base = params.output_offset + m * n;
+
+    for (uint sg_global = gl_WorkGroupID.x * 8u + sg; sg_global < total_sgs;
+         sg_global += grid_sgs) {
+      const uint c0 = sg_global * 2u;
+      const uint c1 = c0 + 1u;
+      const bool has1 = c1 < n;
+      const uint w0_base = exp_w_base + c0 * k16;
+      const uint w1_base = has1 ? (exp_w_base + c1 * k16) : w0_base;
+
+      if (groups == 1u) {
+        int acc0 = 0;
+        int acc1 = 0;
+        for (uint v = lane; v < k16; v += 32u) {
+          const uvec4 xv = in_x.vecs[xm_base + v];
+          const uvec4 wv0 = in_w.vecs[w0_base + v];
+          acc0 += dot16_s8(wv0, xv);
+          if (has1) {
+            const uvec4 wv1 = in_w.vecs[w1_base + v];
+            acc1 += dot16_s8(wv1, xv);
+          }
+        }
+        const int s0 = subgroupAdd(acc0);
+        const int s1 = has1 ? subgroupAdd(acc1) : 0;
+        if (lane == 0u) {
+          const float xs = in_xs.values[xsm_base];
+          const float ws0 = in_ws.values[exp_ws_base + c0];
+          float y0;
+          if (ws_group) {
+            precise float sp0 = xs * ws0;
+            y0 = sp0 * float(s0);
+          } else {
+            precise float t0 = float(s0) * xs;
+            y0 = t0 * ws0;
+          }
+          out_bf16.values[out_m_base + c0] = bf16_store(y0);
+          if (has1) {
+            const float ws1 = in_ws.values[exp_ws_base + c1];
+            float y1;
+            if (ws_group) {
+              precise float sp1 = xs * ws1;
+              y1 = sp1 * float(s1);
+            } else {
+              precise float t1 = float(s1) * xs;
+              y1 = t1 * ws1;
+            }
+            out_bf16.values[out_m_base + c1] = bf16_store(y1);
+          }
+        }
+      } else if (group == 64u || group == 128u || group == 256u) {
+        const uint lpg = group >> 4u;      // 4, 8, or 16 lanes per group
+        const uint g_per_step = 32u / lpg; // 8, 4, or 2 groups per 512 B burst
+        const uint lane_grp = lane / lpg;
+
+        float tot0 = 0.0f;
+        float tot1 = 0.0f;
+        for (uint g0 = 0u; g0 < groups; g0 += g_per_step) {
+          const uint g_lane = g0 + lane_grp;
+          const uint v = (g0 * lpg) + lane;
+          const bool v_ok = v < k16;
+          const uvec4 xv = v_ok ? in_x.vecs[xm_base + v] : uvec4(0u);
+          const uvec4 wv0 = v_ok ? in_w.vecs[w0_base + v] : uvec4(0u);
+          const uvec4 wv1 = (v_ok && has1) ? in_w.vecs[w1_base + v] : uvec4(0u);
+          int d0 = v_ok ? dot16_s8(wv0, xv) : 0;
+          int d1 = (v_ok && has1) ? dot16_s8(wv1, xv) : 0;
+          d0 += subgroupShuffleXor(d0, 1u);
+          d0 += subgroupShuffleXor(d0, 2u);
+          if (lpg >= 8u)  d0 += subgroupShuffleXor(d0, 4u);
+          if (lpg >= 16u) d0 += subgroupShuffleXor(d0, 8u);
+          if (has1) {
+            d1 += subgroupShuffleXor(d1, 1u);
+            d1 += subgroupShuffleXor(d1, 2u);
+            if (lpg >= 8u)  d1 += subgroupShuffleXor(d1, 4u);
+            if (lpg >= 16u) d1 += subgroupShuffleXor(d1, 8u);
+          }
+          const float xs = (g_lane < groups)
+              ? in_xs.values[xsm_base + g_lane]
+              : 0.0f;
+          const float wsg0 = (ws_group && g_lane < groups)
+              ? in_ws.values[exp_ws_base + c0 * groups + g_lane]
+              : 0.0f;
+          const float wsg1 = (ws_group && has1 && g_lane < groups)
+              ? in_ws.values[exp_ws_base + c1 * groups + g_lane]
+              : 0.0f;
+          const float sc0 = ws_group ? (xs * wsg0) : xs;
+          const float sc1 = ws_group ? (xs * wsg1) : xs;
+
+          for (uint q = 0u; q < g_per_step; ++q) {
+            const uint src_lane = q * lpg;
+            const int d0_q = subgroupShuffle(d0, src_lane);
+            const float sc0_q = subgroupShuffle(sc0, src_lane);
+            const int d1_q = has1 ? subgroupShuffle(d1, src_lane) : 0;
+            const float sc1_q = (has1 && ws_group) ? subgroupShuffle(sc1, src_lane) : sc0_q;
+            if (lane == 0u && (g0 + q) < groups) {
+              if (ws_group) {
+                tot0 = fma(sc0_q, float(d0_q), tot0);
+                if (has1) tot1 = fma(sc1_q, float(d1_q), tot1);
+              } else {
+                tot0 = fma(float(d0_q), sc0_q, tot0);
+                if (has1) tot1 = fma(float(d1_q), sc0_q, tot1);
+              }
+            }
+          }
+        }
+        if (lane == 0u) {
+          const float y0 = ws_group ? tot0 : (tot0 * in_ws.values[exp_ws_base + c0]);
+          out_bf16.values[out_m_base + c0] = bf16_store(y0);
+          if (has1) {
+            const float y1 = ws_group ? tot1 : (tot1 * in_ws.values[exp_ws_base + c1]);
+            out_bf16.values[out_m_base + c1] = bf16_store(y1);
+          }
+        }
+      } else {
+        const uint g16 = group >> 4u;
+        float tot0 = 0.0f;
+        float tot1 = 0.0f;
+        for (uint g = 0u; g < groups; ++g) {
+          int acc0 = 0;
+          int acc1 = 0;
+          const uint v_start = g * g16;
+          const uint v_end = v_start + g16;
+          for (uint v = v_start + lane; v < v_end; v += 32u) {
+            const uvec4 xv = in_x.vecs[xm_base + v];
+            const uvec4 wv0 = in_w.vecs[w0_base + v];
+            acc0 += dot16_s8(wv0, xv);
+            if (has1) {
+              const uvec4 wv1 = in_w.vecs[w1_base + v];
+              acc1 += dot16_s8(wv1, xv);
+            }
+          }
+          const int s0 = subgroupAdd(acc0);
+          const int s1 = has1 ? subgroupAdd(acc1) : 0;
+          if (lane == 0u) {
+            const float xs = in_xs.values[xsm_base + g];
+            if (ws_group) {
+              const float wsg0 = in_ws.values[exp_ws_base + c0 * groups + g];
+              tot0 = fma(xs * wsg0, float(s0), tot0);
+              if (has1) {
+                const float wsg1 = in_ws.values[exp_ws_base + c1 * groups + g];
+                tot1 = fma(xs * wsg1, float(s1), tot1);
+              }
+            } else {
+              tot0 = fma(float(s0), xs, tot0);
+              if (has1) tot1 = fma(float(s1), xs, tot1);
+            }
+          }
+        }
+        if (lane == 0u) {
+          const float y0 = ws_group ? tot0 : (tot0 * in_ws.values[exp_ws_base + c0]);
+          out_bf16.values[out_m_base + c0] = bf16_store(y0);
+          if (has1) {
+            const float y1 = ws_group ? tot1 : (tot1 * in_ws.values[exp_ws_base + c1]);
+            out_bf16.values[out_m_base + c1] = bf16_store(y1);
+          }
+        }
+      }
+    }
+  }
+}

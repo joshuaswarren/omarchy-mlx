@@ -5,10 +5,10 @@
 // math in mlx/fast.cpp: gx = g * (softmax(logits) - onehot(targets)) with the
 // gradient cast back to the logits dtype.
 //
-// The row logsumexp is recomputed from the logits with the same stable
-// max-shifted two-pass form the CrossEntropy forward uses (loss = lse -
-// score), so p = exp(x - lse) is the exact softmax probability and the loss
-// array is not needed as an input. Targets are only compared against column
+// The softmax probabilities are recomputed directly from the max-shifted
+// logits as exp(x - row_max) / sum(exp(x - row_max)), preserving full shift
+// invariance for large logits and avoiding log() rounding error without
+// needing the loss array as an input. Targets are only compared against column
 // indices, never used as load addresses, so the kernel has no gather path.
 //
 // Bindings: 0 = logits (storage dtype), 1 = int32 targets, 2 = float32
@@ -106,8 +106,10 @@ void main() {
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
       if (thread < stride) {
+        float a = block_values[thread];
+        float b = block_values[thread + stride];
         block_values[thread] =
-            max(block_values[thread], block_values[thread + stride]);
+            (isnan(a) || isnan(b)) ? (isnan(a) ? a : b) : max(a, b);
       }
       barrier();
     }
@@ -127,7 +129,7 @@ void main() {
       }
       barrier();
     }
-    float lse = row_max + log(block_values[0]);
+    float row_sum = block_values[0];
     if (thread == 0u) {
       scale_bcast = cotangent_data.values[params.aux_offset + row];
       target_bcast = target_data.values[params.rhs_offset + row];
@@ -138,7 +140,8 @@ void main() {
 
     for (uint index = thread; index < row_length; index += threads) {
       float probability =
-          exp(LOAD_VALUE(logits_data.values[start + index]) - lse);
+          exp(LOAD_VALUE(logits_data.values[start + index]) - row_max) /
+          row_sum;
       float onehot = (int(index) == target) ? 1.0 : 0.0;
       float result = scale * (probability - onehot);
       output_data.values[params.output_offset + row * row_length + index] =

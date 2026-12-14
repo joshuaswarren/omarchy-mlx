@@ -132,7 +132,9 @@ void main() {
     } else if (input_half) {
       uint mirror = source <= half_n ? source : n - source;
       value = fft_in_complex.values[in_base + mirror * stride];
-      if (source > half_n) {
+      if (source == 0u || ((n & 1u) == 0u && source == half_n)) {
+        value.y = 0.0;
+      } else if (source > half_n) {
         value = vec2(value.x, -value.y);
       }
     } else {

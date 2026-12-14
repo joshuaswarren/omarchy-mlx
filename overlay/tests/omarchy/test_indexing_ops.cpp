@@ -2061,6 +2061,9 @@ TEST_CASE("argpartition wide rows partition exactly") {
 namespace {
 
 uint32_t host_key(uint32_t bits) {
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return 0xfffffffeu;
+  }
   return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
 }
 uint32_t host_unkey(uint32_t key) {
@@ -2350,11 +2353,97 @@ TEST_CASE("wide-row small-k partition places NaNs and zero signs by the key map"
   for (int i = 0; i < n; ++i) {
     widened[i] = float_bits(row[i]);
   }
-  // NaN keys rank above +inf, the two zeros separate (-0.0 below +0.0);
-  // the tail stores the selected values' exact bits.
+  // NaN keys of either sign rank above +inf, the two zeros separate
+  // (-0.0 below +0.0); the whole row is a bit-preserving permutation.
+  array out = contiguous(partition(a, kth, -1, stream));
+  out.eval();
+  sync_gpu(stream);
   require_tail_bits(
-      partition(a, kth, -1, stream), kth, host_tail_bits(widened, k), stream,
-      "NaN tail");
+      out, kth, host_tail_bits(widened, k), stream, "NaN tail");
+  std::vector<uint32_t> got_sorted(
+      out.data<uint32_t>(), out.data<uint32_t>() + n);
+  std::vector<uint32_t> want_sorted = widened;
+  std::sort(got_sorted.begin(), got_sorted.end());
+  std::sort(want_sorted.begin(), want_sorted.end());
+  CHECK_EQ(got_sorted, want_sorted);
+
+  // Negative-sign NaNs (e.g. 0xffc00001) and max-payload positive NaNs
+  // (0x7fffffff) must also rank above +inf (not below -inf) in both
+  // partition and argpartition, with exact bit preservation.
+  {
+    std::vector<uint32_t> nan_bits(n, 0u);
+    nan_bits[17] = 0xffc00001u;
+    nan_bits[33] = 0x7fffffffu;
+    nan_bits[99] = 0x7f800000u;  // +inf
+    nan_bits[123] = 0xff800000u; // -inf
+    nan_bits[200] = 0x80000000u; // -0.0
+    std::vector<float> nan_row(n);
+    for (int i = 0; i < n; ++i) {
+      nan_row[i] = bits_float(nan_bits[i]);
+    }
+    array na = array(nan_row.begin(), Shape{1, n}, float32);
+    const int nk = 3;
+    const int nkth = n - nk;
+    CHECK_EQ(
+        smallk_dispatches(
+            [&] { return partition(na, nkth, -1, stream); }, stream),
+        1u);
+    array np_out = contiguous(partition(na, nkth, -1, stream));
+    np_out.eval();
+    sync_gpu(stream);
+    require_tail_bits(
+        np_out, nkth, host_tail_bits(nan_bits, nk), stream, "neg-NaN tail");
+    std::vector<uint32_t> np_sorted(
+        np_out.data<uint32_t>(), np_out.data<uint32_t>() + n);
+    std::vector<uint32_t> nan_want = nan_bits;
+    std::sort(np_sorted.begin(), np_sorted.end());
+    std::sort(nan_want.begin(), nan_want.end());
+    CHECK_EQ(np_sorted, nan_want);
+
+    CHECK_EQ(
+        smallk_dispatches(
+            [&] { return argpartition(na, nkth, -1, stream); }, stream),
+        1u);
+    array nap = contiguous(argpartition(na, nkth, -1, stream));
+    nap.eval();
+    sync_gpu(stream);
+    const uint32_t* nidx = nap.data<uint32_t>();
+    CHECK_EQ(nidx[n - 3], 99u);  // +inf
+    CHECK_EQ(nidx[n - 2], 17u);  // negative NaN (row order preserved)
+    CHECK_EQ(nidx[n - 1], 33u);  // positive max-payload NaN
+  }
+
+  // Float32 / float16 / bfloat16 small-k partition must return a true
+  // permutation of the input (not overwrite [0, kth) with the threshold).
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    std::vector<float> seq(n);
+    for (int i = 0; i < n; ++i) {
+      seq[i] = static_cast<float>((i * 73) % n) - 500.0f;
+    }
+    array in = astype(array(seq.begin(), Shape{1, n}, float32), dt, stream);
+    in.eval();
+    sync_gpu(stream);
+    array part = contiguous(partition(in, n - 2, -1, stream));
+    array part_sorted = contiguous(sort(part, -1, stream));
+    array ref_sorted = contiguous(sort(in, -1, stream));
+    part.eval();
+    part_sorted.eval();
+    ref_sorted.eval();
+    sync_gpu(stream);
+    if (dt == float32) {
+      const uint32_t* p = part_sorted.data<uint32_t>();
+      const uint32_t* r = ref_sorted.data<uint32_t>();
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(p[i], r[i]);
+      }
+    } else {
+      const uint16_t* p = part_sorted.data<uint16_t>();
+      const uint16_t* r = ref_sorted.data<uint16_t>();
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(p[i], r[i]);
+      }
+    }
+  }
 }
 
 TEST_CASE("wide-row shapes outside the small-k selection keep the full sort") {

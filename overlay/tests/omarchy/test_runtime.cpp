@@ -1506,6 +1506,9 @@ TEST_CASE("malloc releases cache before reaching the working-set ceiling") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache
+  // accounting that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
 
   // Bring the working-set ceiling down to a known value so the gate
   // fires on a predictable size. Save and restore the prior value.
@@ -1540,6 +1543,42 @@ TEST_CASE("malloc releases cache before reaching the working-set ceiling") {
   alloc.clear_cache();
   alloc.set_cache_limit(saved_cache);
   alloc.set_gc_limit(saved_gc);
+  alloc.set_memory_limit(saved_memory);
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
+  CHECK(alloc.get_active_memory() == before);
+}
+
+TEST_CASE("wide reuse serves a request from any larger cached block") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
+
+  const size_t saved_memory = alloc.get_memory_limit();
+  alloc.clear_cache();
+  const size_t before = alloc.get_active_memory();
+
+  // Cache one 8 MiB block, then request 1 MiB. The upstream window
+  // (min(2x, size + 2 pages)) rejects the 8 MiB block, so this alloc
+  // would reach the driver; wide reuse takes it, and the same
+  // VulkanBuffer handle comes back.
+  auto* blk = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(8u << 20).ptr());
+  REQUIRE(blk != nullptr);
+  alloc.free(allocator::Buffer{blk});
+  REQUIRE(alloc.get_cache_memory() == (8u << 20));
+
+  auto* fresh = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(1u << 20).ptr());
+  REQUIRE(fresh != nullptr);
+  CHECK(fresh == blk);
+  CHECK(fresh->size == (8u << 20));
+  CHECK(alloc.get_cache_memory() == 0);
+  alloc.free(allocator::Buffer{fresh});
+
+  alloc.clear_cache();
   alloc.set_memory_limit(saved_memory);
   CHECK(alloc.get_active_memory() == before);
 }
@@ -1627,6 +1666,9 @@ TEST_CASE(
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache
+  // accounting that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   alloc.clear_cache();
   alloc.set_admission_ceiling(0);
   alloc.free(alloc.malloc(4u << 20));
@@ -1670,6 +1712,7 @@ TEST_CASE(
   alloc.free(admitted);
   alloc.set_admission_ceiling(0);
   alloc.clear_cache();
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("inference weights count toward the working-set ceiling") {
@@ -1909,8 +1952,17 @@ TEST_CASE("the working-set ceiling counts quarantined buffers") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache
+  // accounting that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   Stream s = new_stream(Device::gpu);
   auto& encoder = omarchy::get_command_encoder(s);
+  // Leftover quarantined buffers from other tests drain into the cache
+  // mid-check and break the exact accounting below; wait for them first.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
   const size_t saved_gc = alloc.get_gc_limit();
   alloc.clear_cache();
 
@@ -1959,6 +2011,7 @@ TEST_CASE("the working-set ceiling counts quarantined buffers") {
   alloc.free(fresh);
   alloc.free(dst);
   alloc.clear_cache();
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("re-recorded buffers stay quarantined until completion") {
@@ -2119,8 +2172,17 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache and
+  // quarantine accounting that a wider-than-requested block disturbs.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   Stream s = new_stream(Device::gpu);
   auto& encoder = omarchy::get_command_encoder(s);
+  // Leftover quarantined buffers from other tests drain on their own
+  // schedule and would fail the empty-quarantine checks below.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
 
   constexpr size_t kBytes = 1 << 16;
   auto victim = alloc.malloc(kBytes);
@@ -2165,6 +2227,7 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
   CHECK(!alloc.has_quarantined());
   alloc.free(retry);
   alloc.free(scratch);
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("the OOM retry settles on progress, not global idleness") {
@@ -2173,8 +2236,17 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache and
+  // quarantine accounting that a wider-than-requested block disturbs.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   Stream s = new_stream(Device::gpu);
   auto& encoder = omarchy::get_command_encoder(s);
+  // Leftover quarantined buffers from other tests drain on their own
+  // schedule and would fail the empty-quarantine checks below.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
 
   constexpr size_t kBytes = 1 << 16;
   auto victim = alloc.malloc(kBytes);
@@ -2240,6 +2312,7 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
   CHECK(elapsed < std::chrono::milliseconds(2000));
   alloc.free(retry);
   alloc.free(scratch);
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 // Wave scheduling defaults on for every part (no-gating default); the
@@ -3982,6 +4055,9 @@ TEST_CASE("one graph evaluation flushes when freed intermediates reach the byte 
     skip("no qualifying Vulkan device.");
     return;
   }
+  // Pin strict-size reuse: the byte-budget checks below assert exact
+  // quarantine bytes that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   auto s = default_stream(default_device());
   array w = ones({1}, float32, s);
   array y = zeros({128, 128}, float32, s);
@@ -3989,6 +4065,13 @@ TEST_CASE("one graph evaluation flushes when freed intermediates reach the byte 
   synchronize(s);
   auto& counters = omarchy::trace::counters();
   auto& alloc = omarchy::allocator();
+  // The 1 MiB byte budget counts every quarantined byte process-wide:
+  // buffers other tests left parked against an open batch would trip the
+  // flush early and skew the submission count. Drain them first.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
   size_t limit0 = alloc.set_memory_limit(16u << 20);
   uint64_t subs0 = counters.vk_submissions.load();
 
@@ -4009,6 +4092,7 @@ TEST_CASE("one graph evaluation flushes when freed intermediates reach the byte 
   for (int i = 0; i < 128 * 128; ++i) {
     CHECK_EQ(data[i], static_cast<float>(kAdds));
   }
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("dependency-gated barriers keep hazard chains correct") {

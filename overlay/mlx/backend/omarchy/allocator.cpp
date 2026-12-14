@@ -76,6 +76,47 @@ void poison_freed_buffer(void* data, size_t size) {
   }
 }
 
+// MLX_OMARCHY_NO_CACHE_WIDE (diagnostic): kill the second-chance reuse
+// that accepts any cached block covering the request, restoring the
+// upstream 2x/2-page window. The narrow window misses on tensors that
+// grow a row per decode token and every miss is a driver round-trip.
+// Read per call so tests can scope it with setenv.
+bool cache_wide_disabled() {
+  return env_flag("MLX_OMARCHY_NO_CACHE_WIDE");
+}
+
+// MLX_OMARCHY_ALLOC_STATS (diagnostic): count reuse hits, misses and
+// releases per process; the summary prints to stderr at exit. This is
+// the attribution receipt for the wide-reuse work — it shows whether
+// misses are a drained pool or a size-window miss.
+struct AllocStats {
+  bool enabled{false};
+  uint64_t strict_hits{0}, wide_hits{0}, misses{0}, driver_allocs{0};
+  uint64_t releases{0}, released_bytes{0};
+  uint64_t pool_bytes_at_miss{0};
+  ~AllocStats() {
+    if (enabled) {
+      std::fprintf(
+          stderr,
+          "[omarchy alloc] strict=%llu wide=%llu miss=%llu "
+          "driver=%llu releases=%llu released_mb=%.1f "
+          "avg_pool_at_miss_mb=%.1f\n",
+          (unsigned long long)strict_hits,
+          (unsigned long long)wide_hits,
+          (unsigned long long)misses,
+          (unsigned long long)driver_allocs,
+          (unsigned long long)releases,
+          released_bytes / 1048576.0,
+          misses ? pool_bytes_at_miss / (1048576.0 * misses) : 0.0);
+    }
+  }
+};
+
+AllocStats& alloc_stats() {
+  static AllocStats stats{env_flag("MLX_OMARCHY_ALLOC_STATS")};
+  return stats;
+}
+
 // Retries after the quarantine drain and cache clear when vkAllocateMemory
 // reports OOM: spaced attempts give a driver that uncharges closed GEM
 // objects asynchronously time to catch up (#435).
@@ -728,7 +769,13 @@ Buffer VulkanAllocator::malloc(size_t size) {
   // wide - it also covers frees and re-hands outside the tape window,
   // which TAPE_NO_REUSE deliberately does not.
   if (!tape_no_reuse() && !buffer_cache_disabled()) {
-    if (void* cached = cache.reuse_from_cache(size)) {
+    void* cached = cache.reuse_from_cache(size);
+    bool wide_hit = false;
+    if (cached == nullptr && !cache_wide_disabled()) {
+      cached = cache.reuse_from_cache_large(size);
+      wide_hit = cached != nullptr;
+    }
+    if (cached != nullptr) {
       auto* buf = static_cast<VulkanBuffer*>(cached);
       buf->recycled = true;
       buf->sync_state.on_recycle();
@@ -738,8 +785,15 @@ Buffer VulkanAllocator::malloc(size_t size) {
         device_local_active_memory_ += buf->size;
       }
       peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
+      if (alloc_stats().enabled) {
+        (wide_hit ? alloc_stats().wide_hits : alloc_stats().strict_hits)++;
+      }
       lk.unlock();
       return Buffer{buf};
+    }
+    if (alloc_stats().enabled) {
+      alloc_stats().misses++;
+      alloc_stats().pool_bytes_at_miss += cache.cache_size();
     }
   }
   // Honor caller-set limits the way the Metal allocator does: an
@@ -779,6 +833,10 @@ Buffer VulkanAllocator::malloc(size_t size) {
             held - ceiling, cache.cache_size(), cache_floor_bytes());
         release > 0) {
       cache.release_cached_buffers(release);
+      if (alloc_stats().enabled) {
+        alloc_stats().releases++;
+        alloc_stats().released_bytes += release;
+      }
     }
   }
   // Fail-fast on a discrete card before the driver silently migrates the
@@ -967,6 +1025,9 @@ Buffer VulkanAllocator::malloc(size_t size) {
     device_local_active_memory_ += buf->size;
   }
   peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
+  if (alloc_stats().enabled) {
+    alloc_stats().driver_allocs++;
+  }
   // The driver admitted this much, so a learned ceiling below it was a
   // transient refusal or the cap moved: follow the driver up. Without
   // this one early refusal would trim the cache on every later malloc.

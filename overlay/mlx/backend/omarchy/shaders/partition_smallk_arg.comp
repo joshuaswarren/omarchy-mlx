@@ -105,35 +105,31 @@ uint load_key(uint index) {
   return source_data.values[index];
 }
 #else
-#ifdef BF16_IO
-float load_value(uint index) {
-  uint bits = uint(source_data.values[index]) << 16u;
-  return uintBitsToFloat(bits);
-}
-#elif defined(F16_IO)
-float load_value(uint index) {
-  return float(source_data.values[index]);
-}
-#else
-float load_value(uint index) {
-  return source_data.values[index];
-}
-#endif
-
-uint key_of(float value) {
-  uint bits = floatBitsToUint(value);
+uint key_of_bits(uint bits) {
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return 0xfffffffeu;
+  }
   return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
 }
+#ifdef BF16_IO
 uint load_key(uint index) {
-  return key_of(load_value(index));
+  return key_of_bits(uint(source_data.values[index]) << 16u);
 }
+#elif defined(F16_IO)
+uint load_key(uint index) {
+  return key_of_bits(floatBitsToUint(float(source_data.values[index])));
+}
+#else
+uint load_key(uint index) {
+  return key_of_bits(floatBitsToUint(source_data.values[index]));
+}
+#endif
 #endif
 
 shared uint s_hist[NSG * 256u];
 shared uint s_hist_row[256u];
 shared uint s_prefix;
 shared uint s_rank;
-shared uint s_threshold;
 shared uint s_count;
 shared uint s_tbelow[WG];
 shared uint s_teq[WG];
@@ -195,7 +191,7 @@ void main() {
     prefix = s_prefix;
     rank = s_rank;
   }
-  s_threshold = prefix;
+  uint threshold = prefix;
 
   // Gather: keys above the threshold are tail candidates (with their row
   // indices); the rest of the window pads with the threshold key so the
@@ -206,7 +202,7 @@ void main() {
   barrier();
   for (uint i = tid; i < n; i += WG) {
     uint key = load_key(base + i);
-    if (key > s_threshold) {
+    if (key > threshold) {
       uint slot = atomicAdd(s_count, 1u);
       if (slot < k) {
         s_cand_key[slot] = key;
@@ -216,7 +212,7 @@ void main() {
   }
   barrier();
   for (uint i = s_count + tid; i < k; i += WG) {
-    s_cand_key[i] = s_threshold;
+    s_cand_key[i] = threshold;
     s_cand_idx[i] = 0u;
   }
   uint kpad = 1u;
@@ -266,9 +262,9 @@ void main() {
   uint my_eq = 0u;
   for (uint i = i0; i < i1; ++i) {
     uint key = load_key(base + i);
-    if (key < s_threshold) {
+    if (key < threshold) {
       my_below++;
-    } else if (key == s_threshold) {
+    } else if (key == threshold) {
       my_eq++;
     }
   }
@@ -294,10 +290,10 @@ void main() {
   uint eqrank = s_teq[tid];
   for (uint i = i0; i < i1; ++i) {
     uint key = load_key(base + i);
-    if (key < s_threshold) {
+    if (key < threshold) {
       output_data.indices[out_base + lead] = i;
       lead++;
-    } else if (key == s_threshold) {
+    } else if (key == threshold) {
       if (eqrank < backfill) {
         // The kth position must hold the k-th largest value, which is the
         // threshold when ties reach the tail: the eq backfill lands first

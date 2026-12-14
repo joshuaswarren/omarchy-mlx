@@ -11,9 +11,9 @@
 //                          all three source modes (real promoted, half
 //                          spectrum synthesized, plain complex).
 //   2 Bluestein b-build    b[k] = conj-direction chirp for k in [0,n), folded
-//                          to L-k, one at k = 0, zero between.
-//   3 pointwise multiply   c = a * b, with c aliasing b (per-element
-//                          read-then-write, safe).
+//                          to L-k, one at k = 0, zero between (single L-row).
+//   3 pointwise multiply   c[p] = c[p] * b[p % L], broadcasting the single
+//                          chirp spectrum across every transform row in place.
 //   4 Bluestein epilogue   y[j] = conv[j]*w[j], scaled by L/n on the inverse
 //                          direction (the inner passes already contributed
 //                          the 1/L factor or its absence), packed or strided
@@ -137,10 +137,15 @@ void process(uint p) {
       vec2 x;
       if ((params.operation & 4u) != 0u) {
         // Half-spectrum source: synthesize the full Hermitian input.
+        // DC (j == 0) and even-length Nyquist (j == n / 2) are purely real
+        // in irfft; ignore their imaginary components (including NaN/Inf).
         uint half_bins = n / 2u + 1u;
         if (j <= n / 2u) {
           x = fft_in_complex.values[params.lhs_offset +
                                     dense_address(t, j, half_bins, stride)];
+          if (j == 0u || ((n & 1u) == 0u && j == n / 2u)) {
+            x.y = 0.0;
+          }
         } else {
           x = fft_in_complex.values[params.lhs_offset +
                                     dense_address(t, n - j, half_bins, stride)];
@@ -158,19 +163,22 @@ void process(uint p) {
     }
     fft_out_complex.values[params.output_offset + p] = value;
   } else if (mode == 2u) {
-    // Bluestein b-build: p enumerates the packed convolution buffer.
+    // Bluestein b-build: p enumerates the single-row convolution buffer.
     uint conv_len = params.output_size;
     uint k = p % conv_len;
-    vec2 value = vec2(1.0, 0.0);
-    if (k > 0u && k < n) {
+    vec2 value = vec2(0.0, 0.0);
+    if (k == 0u) {
+      value = vec2(1.0, 0.0);
+    } else if (k < n) {
       value = chirp(!inverse, k, n);
     } else if (k > conv_len - n) {
       value = chirp(!inverse, conv_len - k, n);
     }
     fft_out_complex.values[params.output_offset + p] = value;
   } else if (mode == 3u) {
-    vec2 a = fft_in_complex.values[params.lhs_offset + p];
-    vec2 b = fft_out_complex.values[params.output_offset + p];
+    uint conv_len = params.output_size;
+    vec2 a = fft_out_complex.values[params.output_offset + p];
+    vec2 b = fft_in_complex.values[params.lhs_offset + (p % conv_len)];
     fft_out_complex.values[params.output_offset + p] = cmul(a, b);
   } else if (mode == 4u) {
     // Bluestein epilogue: p enumerates t*n + j over the n-point results.
@@ -221,7 +229,9 @@ void process(uint p) {
       uint bin = j <= n / 2u ? j : n - j;
       vec2 value = fft_in_complex.values[params.lhs_offset +
                                          dense_address(t, bin, half_bins, stride)];
-      if (j > n / 2u) {
+      if (j == 0u || ((n & 1u) == 0u && j == n / 2u)) {
+        value.y = 0.0;
+      } else if (j > n / 2u) {
         value.y = -value.y;
       }
       fft_out_complex.values[params.output_offset +

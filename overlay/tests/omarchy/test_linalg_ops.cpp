@@ -933,6 +933,110 @@ TEST_CASE("qr batched stays gated") {
       error);
 }
 
+TEST_CASE("qr handles extreme uniform and mixed column scales") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  std::mt19937 gen(901);
+  std::uniform_real_distribution<double> dist(-1.5, 1.5);
+
+  for (double sc : {1e-30, 1e-20, 1e20, 1e30}) {
+    for (auto dims : std::vector<std::pair<int, int>>{{4, 4}, {6, 4}, {4, 6}}) {
+      int m = dims.first;
+      int n = dims.second;
+      int k = std::min(m, n);
+      HostMatrix base(m * n);
+      HostMatrix a(m * n);
+      double max_a = 0.0;
+      for (int i = 0; i < m * n; ++i) {
+        base[i] = dist(gen);
+        a[i] = base[i] * sc;
+        max_a = std::max(max_a, std::abs(a[i]));
+      }
+      array device = device_matrix(stream, a, Shape{m, n});
+      auto [q, r] = linalg::qr(device, stream);
+      auto q_flat = readback_f32(stream, q);
+      auto r_flat = readback_f32(stream, r);
+      for (float v : q_flat) {
+        REQUIRE(std::isfinite(v));
+      }
+      for (float v : r_flat) {
+        REQUIRE(std::isfinite(v));
+      }
+      HostMatrix qt = host_transpose(
+          HostMatrix(q_flat.begin(), q_flat.end()), m, k);
+      HostMatrix qtq = host_matmul(
+          qt, HostMatrix(q_flat.begin(), q_flat.end()), k, m, k);
+      expect_close(to_float(qtq), host_identity(k), 1e-4, "scaled qr Q^T Q");
+      for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < std::min(i, n); ++j) {
+          CHECK(std::abs(r_flat[i * n + j]) == 0.0f);
+        }
+      }
+      HostMatrix product = host_matmul(
+          HostMatrix(q_flat.begin(), q_flat.end()),
+          HostMatrix(r_flat.begin(), r_flat.end()),
+          m,
+          k,
+          n);
+      double max_err = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        max_err = std::max(max_err, std::abs(product[i] - a[i]));
+      }
+      CHECK_MESSAGE(
+          max_err / max_a <= 1e-5,
+          "qr scaled reconstruction sc=",
+          sc,
+          " rel_err=",
+          max_err / max_a);
+    }
+  }
+
+  // Mixed-scale columns in a single matrix: per-column prescaling keeps both
+  // 1e20 and 1e-20 reflectors accurate without overflow or underflow.
+  {
+    const int m = 4;
+    const int n = 4;
+    const double col_scales[4] = {1e20, 1e-20, 1.0, 1e-18};
+    HostMatrix a(m * n);
+    for (int i = 0; i < m; ++i) {
+      for (int j = 0; j < n; ++j) {
+        a[i * n + j] = dist(gen) * col_scales[j];
+      }
+    }
+    array device = device_matrix(stream, a, Shape{m, n});
+    auto [q, r] = linalg::qr(device, stream);
+    auto q_flat = readback_f32(stream, q);
+    auto r_flat = readback_f32(stream, r);
+    HostMatrix qt = host_transpose(
+        HostMatrix(q_flat.begin(), q_flat.end()), m, m);
+    HostMatrix qtq = host_matmul(
+        qt, HostMatrix(q_flat.begin(), q_flat.end()), m, m, m);
+    expect_close(to_float(qtq), host_identity(m), 1e-4, "mixed qr Q^T Q");
+    HostMatrix product = host_matmul(
+        HostMatrix(q_flat.begin(), q_flat.end()),
+        HostMatrix(r_flat.begin(), r_flat.end()),
+        m,
+        m,
+        n);
+    for (int j = 0; j < n; ++j) {
+      double col_max = 0.0;
+      double col_err = 0.0;
+      for (int i = 0; i < m; ++i) {
+        col_max = std::max(col_max, std::abs(a[i * n + j]));
+        col_err = std::max(col_err, std::abs(product[i * n + j] - a[i * n + j]));
+      }
+      CHECK_MESSAGE(
+          col_err / col_max <= 1e-4,
+          "mixed qr col ",
+          j,
+          " rel_err=",
+          col_err / col_max);
+    }
+  }
+}
+
 TEST_CASE("eigh known spectrum and reconstruction") {
   if (!compute_available()) {
     return;
@@ -1302,6 +1406,156 @@ TEST_CASE("svd full factors reconstruct the matrix") {
   expect_close(to_float(vvt), to_float(host_identity(2)), 1e-4, "Vt^T Vt = I");
 }
 
+TEST_CASE("svd scale invariance across extreme float32 magnitudes") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // [[1, 2, 3], [4, 5, 6], [7, 8, 10]]: non-symmetric full-rank 3x3.
+  // Regression: sqrt(n2i * n2j) overflowed at ~1e10 (giving defect=0 and
+  // skipping all Jacobi rotations) and underflowed at ~1e-10 (stalling past
+  // the 60-sweep cap); raw x*x overflowed/underflowed at 1e+-20.
+  const HostMatrix base = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0};
+  const HostMatrix at = host_transpose(base, 3, 3);
+  const HostMatrix ata = host_matmul(at, base, 3, 3, 3);
+  const HostMatrix eig = host_sym_eigvals(ata, 3);
+  HostMatrix ref_s(3);
+  for (int i = 0; i < 3; ++i) {
+    ref_s[i] = std::sqrt(eig[2 - i]);
+  }
+  const double scales[] = {1e-30, 1e-12, 1e-10, 1e10, 1e20, 1e30};
+  for (double sc : scales) {
+    HostMatrix a(9);
+    for (size_t i = 0; i < 9; ++i) {
+      a[i] = base[i] * sc;
+    }
+    array device = device_matrix(stream, a, Shape{3, 3});
+    auto outs = linalg::svd(device, /*compute_uv=*/true, stream);
+    auto u_flat = readback_f32(stream, outs[0]);
+    auto s_flat = readback_f32(stream, outs[1]);
+    auto vt_flat = readback_f32(stream, outs[2]);
+    auto s_only =
+        readback_f32(stream, linalg::svd(device, /*compute_uv=*/false, stream).at(0));
+    REQUIRE_EQ(s_flat.size(), static_cast<size_t>(3));
+    REQUIRE_EQ(s_only.size(), static_cast<size_t>(3));
+    for (int i = 0; i < 3; ++i) {
+      const double want = ref_s[i] * sc;
+      const double tol = 1e-4 * ref_s[0] * sc;
+      CHECK_MESSAGE(
+          std::abs(static_cast<double>(s_flat[i]) - want) <= tol,
+          "svd full scale=", sc, " s[", i, "]=", s_flat[i], " want=", want);
+      CHECK_MESSAGE(
+          std::abs(static_cast<double>(s_only[i]) - want) <= tol,
+          "svd values-only scale=", sc, " s[", i, "]=", s_only[i], " want=", want);
+    }
+    HostMatrix u = reshape(u_flat, 0, 3, 3);
+    HostMatrix vt = reshape(vt_flat, 0, 3, 3);
+    HostMatrix utu = host_matmul(host_transpose(u, 3, 3), u, 3, 3, 3);
+    HostMatrix vvt = host_matmul(vt, host_transpose(vt, 3, 3), 3, 3, 3);
+    expect_close(to_float(utu), to_float(host_identity(3)), 1e-4, "scaled U^T U = I");
+    expect_close(to_float(vvt), to_float(host_identity(3)), 1e-4, "scaled Vt Vt^T = I");
+    HostMatrix sm(9, 0.0);
+    for (int i = 0; i < 3; ++i) {
+      sm[i * 3 + i] = static_cast<double>(s_flat[i]);
+    }
+    HostMatrix rec = host_matmul(host_matmul(u, sm, 3, 3, 3), vt, 3, 3, 3);
+    for (size_t i = 0; i < 9; ++i) {
+      CHECK_MESSAGE(
+          std::abs(rec[i] - a[i]) <= 1e-4 * ref_s[0] * sc,
+          "svd scaled reconstruction scale=", sc, " idx=", i);
+    }
+  }
+
+  // pinv on [[3, 2], [2, 3]] * 1e10 = [[0.6, -0.4], [-0.4, 0.6]] * 1e-10.
+  HostMatrix sym_hi = {3e10, 2e10, 2e10, 3e10};
+  auto p_flat = readback_f32(
+      stream, linalg::pinv(device_matrix(stream, sym_hi, Shape{2, 2}), stream));
+  REQUIRE_EQ(p_flat.size(), static_cast<size_t>(4));
+  const HostMatrix p_ref = {6e-11, -4e-11, -4e-11, 6e-11};
+  for (int i = 0; i < 4; ++i) {
+    CHECK_MESSAGE(
+        std::abs(static_cast<double>(p_flat[i]) - p_ref[i]) <= 1e-14,
+        "pinv 1e10 idx=", i, " got=", p_flat[i], " want=", p_ref[i]);
+  }
+}
+
+TEST_CASE("svd rank-deficient and zero matrices stay orthonormal") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // Regression:
+  // 1) signs[jj] was left uninitialized for zero singular values, leaking
+  //    shared-memory garbage into Vt (tall/square) and U (wide).
+  // 2) Gram-Schmidt completion initialized column col from e_col, which
+  //    collapsed to zero whenever e_col lay in the span of earlier columns
+  //    (e.g. [[0, 0], [0, 1]], where u[:, 0] == e_1).
+  struct Case {
+    const char* label;
+    int m;
+    int n;
+    HostMatrix a;
+  };
+  std::vector<Case> cases = {
+      {"rank1_2x2_e1", 2, 2, {0.0, 0.0, 0.0, 1.0}},
+      {"zero_2x2", 2, 2, {0.0, 0.0, 0.0, 0.0}},
+      {"rank1_tall_3x2", 3, 2, {0.0, 0.0, 0.0, 0.0, 0.0, 1.0}},
+      {"rank1_wide_2x3", 2, 3, {0.0, 0.0, 0.0, 0.0, 0.0, 1.0}},
+  };
+  // Also cover r > 256 in the parallel basis-vector selection reduction.
+  HostMatrix tall300(300 * 4, 0.0);
+  tall300[299 * 4 + 3] = 5.0;
+  tall300[260 * 4 + 1] = 3.0;
+  cases.push_back({"rank2_tall_300x4", 300, 4, std::move(tall300)});
+
+  for (const auto& tc : cases) {
+    const int m = tc.m;
+    const int n = tc.n;
+    const int k = std::min(m, n);
+    array device = device_matrix(stream, tc.a, Shape{m, n});
+    auto outs = linalg::svd(device, /*compute_uv=*/true, stream);
+    auto u_flat = readback_f32(stream, outs[0]);
+    auto s_flat = readback_f32(stream, outs[1]);
+    auto vt_flat = readback_f32(stream, outs[2]);
+    REQUIRE_EQ(u_flat.size(), static_cast<size_t>(m * m));
+    REQUIRE_EQ(s_flat.size(), static_cast<size_t>(k));
+    REQUIRE_EQ(vt_flat.size(), static_cast<size_t>(n * n));
+    for (float v : u_flat) {
+      CHECK(std::isfinite(v));
+    }
+    for (float v : vt_flat) {
+      CHECK(std::isfinite(v));
+    }
+    HostMatrix u(u_flat.begin(), u_flat.end());
+    HostMatrix vt(vt_flat.begin(), vt_flat.end());
+    HostMatrix utu = host_matmul(host_transpose(u, m, m), u, m, m, m);
+    HostMatrix vvt = host_matmul(vt, host_transpose(vt, n, n), n, n, n);
+    expect_close(
+        to_float(utu),
+        to_float(host_identity(m)),
+        1e-4,
+        std::string(tc.label) + " U^T U = I");
+    expect_close(
+        to_float(vvt),
+        to_float(host_identity(n)),
+        1e-4,
+        std::string(tc.label) + " Vt Vt^T = I");
+    HostMatrix us(m * k, 0.0);
+    for (int i = 0; i < m; ++i) {
+      for (int j = 0; j < k; ++j) {
+        us[i * k + j] = u[i * m + j] * static_cast<double>(s_flat[j]);
+      }
+    }
+    HostMatrix vt_top(vt.begin(), vt.begin() + k * n);
+    HostMatrix rec = host_matmul(us, vt_top, m, k, n);
+    expect_close(
+        to_float(rec),
+        to_float(tc.a),
+        1e-4,
+        std::string(tc.label) + " reconstruction");
+  }
+}
+
 TEST_CASE("cholesky_inv matches the analytic inverse") {
   if (!compute_available()) {
     return;
@@ -1379,6 +1633,266 @@ TEST_CASE("batched linalg writes every matrix past the one-dispatch clamp") {
             " want ",
             ref);
       }
+    }
+  }
+}
+
+TEST_CASE("eigh and eigvalsh handle zero-diagonal and rank-deficient symmetric matrices") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+
+  // 2x2 hollow symmetric [[0, 1], [1, 0]] has eigenvalues {-1, 1}. Put
+  // distinct garbage (99.0) in the ignored triangle to verify uplo mirroring.
+  {
+    HostMatrix sym = {0.0, 1.0, 1.0, 0.0};
+    for (const char* uplo : {"L", "U"}) {
+      HostMatrix a = (std::string(uplo) == "L")
+          ? HostMatrix{0.0, 99.0, 1.0, 0.0}
+          : HostMatrix{0.0, 1.0, 99.0, 0.0};
+      array device = device_matrix(stream, a, Shape{2, 2});
+      auto vals = readback_f32(stream, linalg::eigvalsh(device, uplo, stream));
+      expect_close(vals, HostMatrix{-1.0, 1.0}, 1e-5, std::string("eigvalsh hollow ") + uplo);
+
+      auto [w, v] = linalg::eigh(device, uplo, stream);
+      auto w_flat = readback_f32(stream, w);
+      auto v_flat = readback_f32(stream, v);
+      expect_close(w_flat, HostMatrix{-1.0, 1.0}, 1e-5, std::string("eigh hollow w ") + uplo);
+      HostMatrix vm = reshape(v_flat, 0, 2, 2);
+      HostMatrix av = host_matmul(sym, vm, 2, 2, 2);
+      HostMatrix vd = host_matmul(vm, HostMatrix{w_flat[0], 0.0, 0.0, w_flat[1]}, 2, 2, 2);
+      expect_close(to_float(av), vd, 1e-5, std::string("eigh hollow AV=VD ") + uplo);
+      HostMatrix vtv = host_matmul(host_transpose(vm, 2, 2), vm, 2, 2, 2);
+      expect_close(to_float(vtv), host_identity(2), 1e-5, std::string("eigh hollow VtV=I ") + uplo);
+    }
+  }
+
+  // Scaled hollow 2x2 across extreme magnitudes (normalized so 0.0 cannot
+  // slip under an absolute tolerance), plus large nonzero diagonals whose
+  // naive sum |app| + |aqq| = 4e38 would overflow float32.
+  for (double s : {1e-10, 1e37}) {
+    HostMatrix a = {0.0, s, s, 0.0};
+    array device = device_matrix(stream, a, Shape{2, 2});
+    auto vals = readback_f32(stream, linalg::eigvalsh(device, "L", stream));
+    std::vector<float> norm_vals = {
+        static_cast<float>(static_cast<double>(vals[0]) / s),
+        static_cast<float>(static_cast<double>(vals[1]) / s)};
+    expect_close(norm_vals, HostMatrix{-1.0, 1.0}, 1e-5, "eigvalsh scaled hollow");
+  }
+  {
+    const double s = 1e38;
+    HostMatrix a = {2.0 * s, s, s, 2.0 * s};
+    array device = device_matrix(stream, a, Shape{2, 2});
+    auto vals = readback_f32(stream, linalg::eigvalsh(device, "L", stream));
+    std::vector<float> norm_vals = {
+        static_cast<float>(static_cast<double>(vals[0]) / s),
+        static_cast<float>(static_cast<double>(vals[1]) / s)};
+    expect_close(norm_vals, HostMatrix{1.0, 3.0}, 1e-4, "eigvalsh large-diag overflow guard");
+
+    HostMatrix opp = {2.0 * s, s, s, -2.0 * s};
+    array dev_opp = device_matrix(stream, opp, Shape{2, 2});
+    auto vals_opp = readback_f32(stream, linalg::eigvalsh(dev_opp, "L", stream));
+    std::vector<float> norm_opp = {
+        static_cast<float>(static_cast<double>(vals_opp[0]) / s),
+        static_cast<float>(static_cast<double>(vals_opp[1]) / s)};
+    const double rt5 = std::sqrt(5.0);
+    expect_close(norm_opp, HostMatrix{-rt5, rt5}, 1e-4, "eigvalsh opposite-sign large-diag");
+  }
+
+  // 4x4 hollow symmetric matrix with zero diagonal.
+  {
+    const int n = 4;
+    HostMatrix a = {
+        0.0, 1.0, 2.0, 3.0,
+        1.0, 0.0, 4.0, 5.0,
+        2.0, 4.0, 0.0, 6.0,
+        3.0, 5.0, 6.0, 0.0};
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto [w, v] = linalg::eigh(device, "L", stream);
+    auto w_flat = readback_f32(stream, w);
+    auto v_flat = readback_f32(stream, v);
+    expect_close(w_flat, host_sym_eigvals(a, n), 1e-4, "eigh 4x4 hollow spectrum");
+    HostMatrix vm = reshape(v_flat, 0, n, n);
+    HostMatrix av = host_matmul(a, vm, n, n, n);
+    HostMatrix vd(n * n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        vd[i * n + j] = vm[i * n + j] * w_flat[j];
+      }
+    }
+    expect_close(to_float(av), to_float(vd), 1e-4, "eigh 4x4 hollow AV=VD");
+    HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
+    expect_close(to_float(vtv), host_identity(n), 1e-4, "eigh 4x4 hollow VtV=I");
+  }
+
+  // 4x4 rank-1 symmetric matrix v v^T (repeated zero eigenvalues: {0, 0, 0, 30}).
+  {
+    const int n = 4;
+    const double vec[4] = {1.0, 2.0, 3.0, 4.0};
+    HostMatrix a(n * n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        a[i * n + j] = vec[i] * vec[j];
+      }
+    }
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto [w, v] = linalg::eigh(device, "L", stream);
+    auto w_flat = readback_f32(stream, w);
+    auto v_flat = readback_f32(stream, v);
+    expect_close(w_flat, HostMatrix{0.0, 0.0, 0.0, 30.0}, 1e-4, "eigh 4x4 rank-1 spectrum");
+    HostMatrix vm = reshape(v_flat, 0, n, n);
+    HostMatrix av = host_matmul(a, vm, n, n, n);
+    HostMatrix vd(n * n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        vd[i * n + j] = vm[i * n + j] * w_flat[j];
+      }
+    }
+    expect_close(to_float(av), to_float(vd), 1e-4, "eigh 4x4 rank-1 AV=VD");
+    HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
+    expect_close(to_float(vtv), host_identity(n), 1e-4, "eigh 4x4 rank-1 VtV=I");
+  }
+}
+
+TEST_CASE("inverse pivot search holds past one workgroup stride") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+
+  // 257x257 identity: before the -1.0 pivot sentinel fix, tid=0 overwrote
+  // row 0's pivot (1.0) with row 256's entry (0.0) and reported singular.
+  {
+    const int n = 257;
+    HostMatrix eye = host_identity(n);
+    array device = device_matrix(stream, eye, Shape{n, n});
+    auto flat = readback_f32(stream, linalg::inv(device, stream));
+    REQUIRE_EQ(flat.size(), static_cast<size_t>(n * n));
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        float want = (i == j) ? 1.0f : 0.0f;
+        CHECK_LE(std::abs(flat[static_cast<size_t>(i) * n + j] - want), 1e-5f);
+      }
+    }
+  }
+
+  // 257x257 row-permuted identity swapping rows 0 and 256: column 0's only
+  // nonzero pivot sits at row 256 (later stride for both WG=128 and WG=256),
+  // requiring the later-stride candidate to win the reduction.
+  {
+    const int n = 257;
+    HostMatrix perm = host_identity(n);
+    for (int j = 0; j < n; ++j) {
+      std::swap(perm[0 * n + j], perm[256 * n + j]);
+    }
+    array device = device_matrix(stream, perm, Shape{n, n});
+    auto flat = readback_f32(stream, linalg::inv(device, stream));
+    REQUIRE_EQ(flat.size(), static_cast<size_t>(n * n));
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        float want = static_cast<float>(perm[static_cast<size_t>(i) * n + j]);
+        CHECK_LE(std::abs(flat[static_cast<size_t>(i) * n + j] - want), 1e-5f);
+      }
+    }
+  }
+
+  // 300x300 diagonally dominant general inverse past LINALG_WG (128 / 256).
+  {
+    const int n = 300;
+    std::mt19937 gen(43);
+    HostMatrix a = host_diag_dominant(gen, n);
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto flat = readback_f32(stream, linalg::inv(device, stream));
+    HostMatrix product =
+        host_matmul(a, HostMatrix(flat.begin(), flat.end()), n, n, n);
+    expect_close(to_float(product), host_identity(n), 2e-2, "inverse 300");
+  }
+}
+
+TEST_CASE("batched inverse and tri_inv past the one-dispatch clamp") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  const int batch = 66000;
+  const int n = 2;
+  const std::vector<int> sampled = {0, 1, 65534, 65535, 65536, batch - 1};
+
+  // Distinct invertible 2x2 matrices: [[a, b], [0, d]] (upper) and transpose (lower).
+  std::vector<double> upper_flat(static_cast<size_t>(batch) * n * n);
+  std::vector<double> lower_flat(static_cast<size_t>(batch) * n * n);
+  for (int b = 0; b < batch; ++b) {
+    double a = 1.0 + double((b % 13) + 1) * 0.25;
+    double c = double((b % 7) - 3) * 0.2;
+    double d = 1.5 + double((b % 11) + 1) * 0.25;
+    size_t off = static_cast<size_t>(b) * 4u;
+    upper_flat[off + 0] = a;
+    upper_flat[off + 1] = c;
+    upper_flat[off + 2] = 0.0;
+    upper_flat[off + 3] = d;
+    lower_flat[off + 0] = a;
+    lower_flat[off + 1] = 0.0;
+    lower_flat[off + 2] = c;
+    lower_flat[off + 3] = d;
+  }
+
+  array dev_upper = device_matrix(stream, upper_flat, Shape{batch, n, n});
+  array dev_lower = device_matrix(stream, lower_flat, Shape{batch, n, n});
+
+  // 1. General inverse across chunk boundary (head 0 and tail 65535+).
+  {
+    auto got = readback_f32(stream, linalg::inv(dev_upper, stream));
+    for (int b : sampled) {
+      HostMatrix mat(
+          upper_flat.begin() + static_cast<size_t>(b) * 4u,
+          upper_flat.begin() + static_cast<size_t>(b + 1) * 4u);
+      HostMatrix prod = host_matmul(mat, reshape(got, static_cast<size_t>(b) * 4u, n, n), n, n, n);
+      expect_close(to_float(prod), host_identity(n), 1e-4, "inv batch " + std::to_string(b));
+    }
+  }
+
+  // 2. Triangular inverse (upper and lower) across chunk boundary.
+  for (bool upper : {true, false}) {
+    const auto& src_flat = upper ? upper_flat : lower_flat;
+    const array& dev = upper ? dev_upper : dev_lower;
+    auto got = readback_f32(stream, linalg::tri_inv(dev, upper, stream));
+    for (int b : sampled) {
+      HostMatrix mat(
+          src_flat.begin() + static_cast<size_t>(b) * 4u,
+          src_flat.begin() + static_cast<size_t>(b + 1) * 4u);
+      HostMatrix prod = host_matmul(mat, reshape(got, static_cast<size_t>(b) * 4u, n, n), n, n, n);
+      expect_close(
+          to_float(prod),
+          host_identity(n),
+          1e-4,
+          std::string(upper ? "tri_inv upper batch " : "tri_inv lower batch ") +
+              std::to_string(b));
+    }
+  }
+
+  // 3. Singular matrix in the second dispatch chunk (index 65537) must report
+  //    to status[65537] and raise the named error for both general and tri_inv.
+  {
+    std::vector<double> sing_flat(static_cast<size_t>(batch) * n * n, 0.0);
+    for (int b = 0; b < batch; ++b) {
+      if (b != 65537) {
+        sing_flat[static_cast<size_t>(b) * 4u + 0] = 1.0;
+        sing_flat[static_cast<size_t>(b) * 4u + 3] = 1.0;
+      }
+    }
+    array dev_sing = device_matrix(stream, sing_flat, Shape{batch, n, n});
+    auto err_inv = evaluation_error(linalg::inv(dev_sing, stream));
+    CHECK_MESSAGE(
+        contains_all(err_inv, {"Inverse", "singular"}),
+        "unexpected inv error: ",
+        err_inv);
+    for (bool upper : {false, true}) {
+      auto err_tri = evaluation_error(linalg::tri_inv(dev_sing, upper, stream));
+      CHECK_MESSAGE(
+          contains_all(err_tri, {"Inverse", "nonzero diagonal"}),
+          "unexpected tri_inv error: ",
+          err_tri);
     }
   }
 }
