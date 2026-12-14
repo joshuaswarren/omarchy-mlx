@@ -3044,6 +3044,13 @@ enum class ComputeKernel : uint16_t {
   QmmVecNvfp4Batch6F16,
   QmmVecNvfp4Batch7F16,
   QmmVecNvfp4Batch8F16,
+  QmmVecMxfp4Batch2F16,
+  QmmVecMxfp4Batch3F16,
+  QmmVecMxfp4Batch4F16,
+  QmmVecMxfp4Batch5F16,
+  QmmVecMxfp4Batch6F16,
+  QmmVecMxfp4Batch7F16,
+  QmmVecMxfp4Batch8F16,
   Count,
 };
 
