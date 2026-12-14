@@ -42,6 +42,10 @@ class TestG14cResnorm4m(unittest.TestCase):
         cml = CMAKE.read_text()
         self.assertIn("QMM_MULTI_4M_RESNORM", cml + SHADER.read_text(),
                       msg="4M+resnorm shader variant not declared")
+        compute_h = (ROOT / "overlay/mlx/backend/omarchy/compute.h").read_text()
+        compute_cpp = (ROOT / "overlay/mlx/backend/omarchy/compute.cpp").read_text()
+        self.assertIn("QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M",
+                      compute_h + compute_cpp)
 
 
 if __name__ == "__main__":
