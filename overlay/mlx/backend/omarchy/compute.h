@@ -3098,6 +3098,18 @@ enum class ComputeKernel : uint16_t {
   Int8MatmulGemvBatch7Op,
   Int8MatmulGemvBatch8Op,
   GatherInt8MatmulGemvOp,
+  QmmPrefillCoopmatF16Q2,
+  QmmPrefillCoopmatBF16X32Q2,
+  QmmPrefillCoopmatF16Q3,
+  QmmPrefillCoopmatBF16X32Q3,
+  QmmPrefillCoopmatF16Q6,
+  QmmPrefillCoopmatBF16X32Q6,
+  QmmPrefillQ2Coopmat16NaxV2M128K32F16,
+  QmmPrefillQ3Coopmat16NaxV2M128K32F16,
+  QmmPrefillQ6Coopmat16NaxV2M128K32F16,
+  QmmPrefillQ2Coopmat16NaxV2M128K32BF16,
+  QmmPrefillQ3Coopmat16NaxV2M128K32BF16,
+  QmmPrefillQ6Coopmat16NaxV2M128K32BF16,
   Count,
 };
 

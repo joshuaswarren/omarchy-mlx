@@ -1519,6 +1519,15 @@
 #include "qmm_prefill_coopmat16_nax_f16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_f16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_f16.h"
+#include "qmm_coopmat_f16_q2.h"
+#include "qmm_coopmat_x32_q2.h"
+#include "qmm_prefill_q2_coopmat16_nax_v2_m128k32_f16.h"
+#include "qmm_coopmat_f16_q3.h"
+#include "qmm_coopmat_x32_q3.h"
+#include "qmm_prefill_q3_coopmat16_nax_v2_m128k32_f16.h"
+#include "qmm_coopmat_f16_q6.h"
+#include "qmm_coopmat_x32_q6.h"
+#include "qmm_prefill_q6_coopmat16_nax_v2_m128k32_f16.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2.h"
@@ -1630,6 +1639,9 @@
 #include "qmm_prefill_coopmat16_nax_m16_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16.h"
+#include "qmm_prefill_q2_coopmat16_nax_v2_m128k32_bf16.h"
+#include "qmm_prefill_q3_coopmat16_nax_v2_m128k32_bf16.h"
+#include "qmm_prefill_q6_coopmat16_nax_v2_m128k32_bf16.h"
 #include "inkling_rel_attention_prefill_coopmat16_bf16.h"
 #include "inkling_rel_attention_prefill_coopmat8_bf16.h"
 #include "sdpa_prefill_flash_coopmat16_nax_bf16_hd64.h"
@@ -2363,11 +2375,17 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::Int8MatmulS8Coop16V2Op:
     case ComputeKernel::GatherInt8MatmulS8Coop16V2Op:
     case ComputeKernel::Int8MatmulS8Coop16V2RawF32Op:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16:
+    case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32F16:
+    case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32F16:
+    case ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillNvfp4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillMxfp4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillMxfp8Coopmat16NaxV2M128K32BF16:
@@ -4657,6 +4675,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_f16,
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_f16_size};
+    case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32F16:
+      return {
+          qmm_prefill_q2_coopmat16_nax_v2_m128k32_f16,
+          qmm_prefill_q2_coopmat16_nax_v2_m128k32_f16_size};
+    case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32F16:
+      return {
+          qmm_prefill_q3_coopmat16_nax_v2_m128k32_f16,
+          qmm_prefill_q3_coopmat16_nax_v2_m128k32_f16_size};
+    case ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32F16:
+      return {
+          qmm_prefill_q6_coopmat16_nax_v2_m128k32_f16,
+          qmm_prefill_q6_coopmat16_nax_v2_m128k32_f16_size};
 #ifdef MLX_OMARCHY_BF16_DIRECT
     case ComputeKernel::MatmulDirectBF16Nn:
       return {matmul_direct_bf16_nn, matmul_direct_bf16_nn_size};
@@ -4850,6 +4880,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16,
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16_size};
+    case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
+      return {
+          qmm_prefill_q2_coopmat16_nax_v2_m128k32_bf16,
+          qmm_prefill_q2_coopmat16_nax_v2_m128k32_bf16_size};
+    case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
+      return {
+          qmm_prefill_q3_coopmat16_nax_v2_m128k32_bf16,
+          qmm_prefill_q3_coopmat16_nax_v2_m128k32_bf16_size};
+    case ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32BF16:
+      return {
+          qmm_prefill_q6_coopmat16_nax_v2_m128k32_bf16,
+          qmm_prefill_q6_coopmat16_nax_v2_m128k32_bf16_size};
     case ComputeKernel::InklingRelAttentionPrefillCoopmat16BF16:
       return {
           inkling_rel_attention_prefill_coopmat16_bf16,
@@ -4924,6 +4966,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmat16NaxM16BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
+    case ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillNvfp4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillMxfp4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillMxfp8Coopmat16NaxV2M128K32BF16:
@@ -5272,6 +5317,18 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_x32_fn_g4_pad_q4g32, qmm_coopmat_x32_fn_g4_pad_q4g32_size};
     case ComputeKernel::QmmPrefillCoopmatF16Q8G64:
       return {qmm_coopmat_f16_q8g64, qmm_coopmat_f16_q8g64_size};
+    case ComputeKernel::QmmPrefillCoopmatF16Q2:
+      return {qmm_coopmat_f16_q2, qmm_coopmat_f16_q2_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32Q2:
+      return {qmm_coopmat_x32_q2, qmm_coopmat_x32_q2_size};
+    case ComputeKernel::QmmPrefillCoopmatF16Q3:
+      return {qmm_coopmat_f16_q3, qmm_coopmat_f16_q3_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32Q3:
+      return {qmm_coopmat_x32_q3, qmm_coopmat_x32_q3_size};
+    case ComputeKernel::QmmPrefillCoopmatF16Q6:
+      return {qmm_coopmat_f16_q6, qmm_coopmat_f16_q6_size};
+    case ComputeKernel::QmmPrefillCoopmatBF16X32Q6:
+      return {qmm_coopmat_x32_q6, qmm_coopmat_x32_q6_size};
     case ComputeKernel::QmmPrefillCoopmatM16F16Q8G64:
       return {qmm_coopmat_m16_f16_q8g64, qmm_coopmat_m16_f16_q8g64_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32Q8G64:

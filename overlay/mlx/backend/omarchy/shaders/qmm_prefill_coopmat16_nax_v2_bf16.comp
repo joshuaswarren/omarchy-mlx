@@ -65,6 +65,10 @@ layout(set = 0, binding = 1, std430) readonly buffer InputW {
 layout(set = 0, binding = 1, std430) readonly buffer InputW {
   uvec2 values[];
 } input_w;
+#elif QMM_BITS == 2 || QMM_BITS == 3 || QMM_BITS == 6
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uint values[];
+} input_w;
 #else
 layout(set = 0, binding = 1, std430) readonly buffer InputW {
   uvec4 values[];
@@ -156,6 +160,26 @@ void store_q8_uvec4(uint wb, uvec4 w, float sc, float bi) {
 #endif
 }
 
+#if QMM_BITS == 2
+void store_q2_word(uint wb, uint word, float sc, float bi) {
+  [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+    sW[wb + i] = ELEM(fma(float((word >> (2u * i)) & 0x3u), sc, bi));
+  }
+}
+#elif QMM_BITS == 3
+void store_q3_pack8(uint wb, uint p24, float sc, float bi) {
+  [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+    sW[wb + i] = ELEM(fma(float((p24 >> (3u * i)) & 0x7u), sc, bi));
+  }
+}
+#elif QMM_BITS == 6
+void store_q6_pack4(uint wb, uint p24, float sc, float bi) {
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    sW[wb + i] = ELEM(fma(float((p24 >> (6u * i)) & 0x3Fu), sc, bi));
+  }
+}
+#endif
+
 void drain_one(
     ACC_T acc,
     uint drain_base,
@@ -234,6 +258,9 @@ void main() {
 #elif TILE_K == 32 && QMM_BITS == 4
   uint w_vec_per_row = K >> 4u;
   uint w_vec_stride_shift = 1u;
+#elif QMM_BITS == 2 || QMM_BITS == 3 || QMM_BITS == 6
+  uint w_vec_per_row = (K * uint(QMM_BITS)) >> 5u;
+  uint w_vec_stride_shift = 0u;
 #else
   uint w_vec_per_row = K >> 4u;
   uint w_vec_stride_shift = 2u;
@@ -309,6 +336,31 @@ void main() {
             store_q4_word(sw_write_base + 16u, w4.z, sc, bi);
             store_q4_word(sw_write_base + 24u, w4.w, sc, bi);
   #endif
+#elif QMM_BITS == 2
+            uint w0 = input_w.values[w_row_base + (k0 >> 4u) + kh];
+            store_q2_word(sw_write_base, w0, sc, bi);
+#elif QMM_BITS == 3
+            uint wb3 = w_row_base + (k0 >> 5u) * 3u;
+            if (kh == 0u) {
+              uint w0 = input_w.values[wb3 + 0u];
+              uint w1 = input_w.values[wb3 + 1u];
+              store_q3_pack8(sw_write_base + 0u, w0 & 0xFFFFFFu, sc, bi);
+              store_q3_pack8(sw_write_base + 8u, (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u), sc, bi);
+            } else {
+              uint w1 = input_w.values[wb3 + 1u];
+              uint w2 = input_w.values[wb3 + 2u];
+              store_q3_pack8(sw_write_base + 0u, (w1 >> 16u) | ((w2 & 0xFFu) << 16u), sc, bi);
+              store_q3_pack8(sw_write_base + 8u, w2 >> 8u, sc, bi);
+            }
+#elif QMM_BITS == 6
+            uint wb6 = w_row_base + (k0 >> 5u) * 6u + kh * 3u;
+            uint w0 = input_w.values[wb6 + 0u];
+            uint w1 = input_w.values[wb6 + 1u];
+            uint w2 = input_w.values[wb6 + 2u];
+            store_q6_pack4(sw_write_base +  0u, w0 & 0xFFFFFFu, sc, bi);
+            store_q6_pack4(sw_write_base +  4u, (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u), sc, bi);
+            store_q6_pack4(sw_write_base +  8u, (w1 >> 16u) | ((w2 & 0xFFu) << 16u), sc, bi);
+            store_q6_pack4(sw_write_base + 12u, w2 >> 8u, sc, bi);
 #else
   #if TILE_K == 32
             uvec4 w4 = input_w.values[w_row_base + (k0 >> 4u) + kh];
