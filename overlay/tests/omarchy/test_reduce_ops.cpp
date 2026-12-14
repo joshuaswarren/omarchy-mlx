@@ -2862,7 +2862,231 @@ TEST_CASE("long-axis int64/uint64, narrow-int, and bool scans match CPU bit-iden
       }
     }
   }
+}
 
+TEST_CASE("coalesced 2-D tiled batched middle-axis and strided float column reductions") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+
+  auto expected_kernel = [](Dtype dt, bool multi_chunk) {
+    if (multi_chunk) {
+      return dt == float32 ? omarchy::ComputeKernel::ReduceColCombineF32
+          : dt == float16  ? omarchy::ComputeKernel::ReduceColCombineF16
+                           : omarchy::ComputeKernel::ReduceColCombineBF16;
+    }
+    return dt == float32 ? omarchy::ComputeKernel::ReduceColChunkF32
+        : dt == float16  ? omarchy::ComputeKernel::ReduceColChunkF16
+                         : omarchy::ComputeKernel::ReduceColChunkBF16;
+  };
+
+  // Host double-precision [B, R, C] reference over the exact quantized input
+  // values (avoids Device::cpu so the test runs in MLX_BUILD_CPU=OFF builds).
+  auto check_case = [&](const array& inp, const std::vector<int>& axes, int B,
+                        int R, int C, bool multi_chunk, double rel_tol) {
+    array inp_f32 = contiguous(astype(inp, float32, stream), false, stream);
+    eval(inp_f32);
+    const float* hp = inp_f32.data<float>();
+    const auto expect_k = expected_kernel(inp.dtype(), multi_chunk);
+
+    for (int op = 0; op < 4; ++op) {
+      array g = op == 0 ? sum(inp, axes, false, stream)
+          : op == 1     ? prod(inp, axes, false, stream)
+          : op == 2     ? min(inp, axes, false, stream)
+                        : max(inp, axes, false, stream);
+      eval(g);
+      encoder.synchronize();
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(expect_k));
+
+      array gf = astype(g, float32, stream);
+      eval(gf);
+      const float* gp = gf.data<float>();
+      for (int b = 0; b < B; ++b) {
+        for (int c = 0; c < C; ++c) {
+          double ref = op == 0 ? 0.0 : (op == 1 ? 1.0 : 0.0);
+          for (int r = 0; r < R; ++r) {
+            double v = double(hp[(static_cast<size_t>(b) * R + r) * C + c]);
+            if (op == 0) {
+              ref += v;
+            } else if (op == 1) {
+              ref *= v;
+            } else if (op == 2) {
+              ref = r == 0 ? v : std::min(ref, v);
+            } else {
+              ref = r == 0 ? v : std::max(ref, v);
+            }
+          }
+          double got = double(gp[static_cast<size_t>(b) * C + c]);
+          double scale = std::max(1.0, std::abs(ref));
+          CHECK_LE(std::abs(got - ref), rel_tol * scale);
+        }
+      }
+    }
+  };
+
+  auto make_vals = [](size_t n, float lo, float hi, uint32_t seed) {
+    std::vector<float> vals(n);
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+      s = s * 1664525u + 1013904223u;
+      float u = float(s >> 8) * (1.0f / float(1u << 24));
+      vals[i] = lo + (hi - lo) * u;
+    }
+    return vals;
+  };
+
+  std::vector<Dtype> float_dtypes = {float32};
+  if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+    float_dtypes.push_back(float16);
+  }
+  if (caps.storage_buffer_16bit_access && caps.shader_int16) {
+    float_dtypes.push_back(bfloat16);
+  }
+
+  for (Dtype dt : float_dtypes) {
+    double tol = dt == float32 ? 1e-4 : (dt == float16 ? 2e-2 : 5e-2);
+    // Single-pass batched [B, R, C] = (5, 64, 37)
+    {
+      auto v = make_vals(5u * 64u * 37u, 0.96f, 1.04f, 0x101u);
+      array a = astype(array(v.data(), {5, 64, 37}, float32), dt, stream);
+      eval(a);
+      check_case(a, {1}, 5, 64, 37, false, tol);
+    }
+    // Multi-chunk batched [B, R, C] = (4, 1024, 35)
+    {
+      auto v = make_vals(4u * 1024u * 35u, 0.998f, 1.002f, 0x202u);
+      array a = astype(array(v.data(), {4, 1024, 35}, float32), dt, stream);
+      eval(a);
+      check_case(a, {1}, 4, 1024, 35, true, tol);
+    }
+    // 4-D NHWC spatial pooling (3, 16, 16, 36) over axes={1, 2}
+    {
+      auto v = make_vals(3u * 16u * 16u * 36u, 0.99f, 1.01f, 0x303u);
+      array a = astype(array(v.data(), {3, 16, 16, 36}, float32), dt, stream);
+      eval(a);
+      check_case(a, {1, 2}, 3, 256, 36, false, tol);
+    }
+  }
+
+  // 2. Strided views (x[:, ::2, :] and non-zero offset slice) + broadcast
+  //    stride-0 along reduced axis AND along batch axis.
+  {
+    auto v = make_vals(6u * 1200u * 40u, 0.998f, 1.002f, 0x404u);
+    array base(v.data(), {6, 1200, 40}, float32);
+    eval(base);
+    array stride2 = slice(base, {0, 0, 0}, {6, 1200, 40}, {1, 2, 1}, stream);
+    array off_stride3 =
+        slice(base, {1, 5, 0}, {6, 1200, 40}, {1, 3, 1}, stream);
+    array bcast_r_src = slice(base, {0, 0, 0}, {6, 1, 40}, stream);
+    array bcast_r = broadcast_to(bcast_r_src, {6, 600, 40}, stream);
+    array bcast_b_src = slice(base, {0, 0, 0}, {1, 600, 40}, stream);
+    array bcast_b = broadcast_to(bcast_b_src, {5, 600, 40}, stream);
+    check_case(stride2, {1}, 6, 600, 40, true, 1e-4);
+    check_case(off_stride3, {1}, 5, 399, 40, false, 1e-4);
+    check_case(bcast_r, {1}, 6, 600, 40, true, 1e-4);
+    check_case(bcast_b, {1}, 5, 600, 40, true, 1e-4);
+  }
+
+  // 3. Batch grid-stride past 65535 workgroups along Z in BOTH single-pass
+  //    (R=32) and multi-chunk combine (R=520 via broadcast): (65540, R, 2).
+  {
+    constexpr int B = 65540;
+    constexpr int C = 2;
+    std::vector<float> vals(static_cast<size_t>(B) * 32u * C);
+    std::vector<float> row0(static_cast<size_t>(B) * C);
+    for (int b = 0; b < B; ++b) {
+      float bv = float(b % 17) - 8.0f;
+      row0[static_cast<size_t>(b) * C + 0] = bv;
+      row0[static_cast<size_t>(b) * C + 1] = -bv + 0.5f;
+      for (int r = 0; r < 32; ++r) {
+        vals[(static_cast<size_t>(b) * 32u + r) * C + 0] = bv + float(r);
+        vals[(static_cast<size_t>(b) * 32u + r) * C + 1] =
+            -bv + float(r) * 0.5f;
+      }
+    }
+    array big(vals.data(), {B, 32, C}, float32);
+    eval(big);
+    array g_sum = sum(big, {1}, false, stream);
+    eval(g_sum);
+    encoder.synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ReduceColChunkF32));
+    array g_max = max(big, {1}, false, stream);
+    eval(g_max);
+    const float* gs = g_sum.data<float>();
+    const float* gm = g_max.data<float>();
+    for (int b : {0, 1, 65534, 65535, 65539}) {
+      float bv = float(b % 17) - 8.0f;
+      CHECK_EQ(gs[b * C + 0], 32.0f * bv + 496.0f);
+      CHECK_EQ(gs[b * C + 1], -32.0f * bv + 248.0f);
+      CHECK_EQ(gm[b * C + 0], bv + 31.0f);
+      CHECK_EQ(gm[b * C + 1], -bv + 15.5f);
+    }
+
+    // Multi-chunk Z-grid-stride (R=520 > 512 -> chunks=2 -> ReduceColCombineF32)
+    array bcast_base(row0.data(), {B, 1, C}, float32);
+    array big_mc = broadcast_to(bcast_base, {B, 520, C}, stream);
+    array g_mc = sum(big_mc, {1}, false, stream);
+    eval(g_mc);
+    encoder.synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ReduceColCombineF32));
+    const float* gmc = g_mc.data<float>();
+    for (int b : {0, 1, 65534, 65535, 65539}) {
+      float bv = float(b % 17) - 8.0f;
+      CHECK_EQ(gmc[b * C + 0], 520.0f * bv);
+      CHECK_EQ(gmc[b * C + 1], 520.0f * (-bv + 0.5f));
+    }
+  }
+
+  // 4. Alternating 2^80 / 2^-80 batched Prod stays exact 1.0 (no inf * 0 = NaN),
+  //    plus Min/Max NaN propagation and last -0.0 tie-breaking.
+  {
+    std::vector<float> alt(4u * 1024u * 36u);
+    for (int b = 0; b < 4; ++b) {
+      for (int r = 0; r < 1024; ++r) {
+        float val = (r % 2 == 0) ? std::ldexp(1.0f, 80) : std::ldexp(1.0f, -80);
+        for (int c = 0; c < 36; ++c) {
+          alt[(static_cast<size_t>(b) * 1024u + r) * 36u + c] = val;
+        }
+      }
+    }
+    array alt_arr(alt.data(), {4, 1024, 36}, float32);
+    array g_alt = prod(alt_arr, {1}, false, stream);
+    eval(g_alt);
+    encoder.synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ReduceColCombineF32));
+    const float* ap = g_alt.data<float>();
+    for (size_t i = 0; i < g_alt.size(); ++i) {
+      CHECK_EQ(ap[i], 1.0f);
+    }
+
+    std::vector<float> edge(3u * 600u * 36u, 0.0f);
+    edge[(0u * 600u + 599u) * 36u + 0u] = -0.0f;
+    edge[(1u * 600u + 100u) * 36u + 5u] = std::numeric_limits<float>::quiet_NaN();
+    edge[(2u * 600u + 550u) * 36u + 33u] = std::numeric_limits<float>::quiet_NaN();
+    array edge_arr(edge.data(), {3, 600, 36}, float32);
+    array g_min = min(edge_arr, {1}, false, stream);
+    array g_max = max(edge_arr, {1}, false, stream);
+    eval({g_min, g_max});
+    const float* minp = g_min.data<float>();
+    const float* maxp = g_max.data<float>();
+    CHECK(std::signbit(minp[0]));
+    CHECK(std::signbit(maxp[0]));
+    CHECK(std::isnan(minp[1u * 36u + 5u]));
+    CHECK(std::isnan(minp[2u * 36u + 33u]));
+    CHECK(std::isnan(maxp[1u * 36u + 5u]));
+    CHECK(std::isnan(maxp[2u * 36u + 33u]));
+  }
 }
 
 TEST_CASE("two-level chunked float cumsum matches CPU and single-workgroup ScanRows") {
