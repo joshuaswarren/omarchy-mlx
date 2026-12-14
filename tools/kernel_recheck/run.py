@@ -65,6 +65,11 @@ ATOMIC_REL_L2_BAR = 1e-5
 
 def check(name, spec, inputs, refs, outs_np):
     """Compare kernel outputs against references; returns (ok, maxdiff, detail)."""
+    # zip would truncate at the shortest list and score a short kernel "pass"
+    # with some references never compared
+    if not (len(refs) == len(outs_np) == len(spec["tol"])):
+        return False, float("nan"), (f"output count refs={len(refs)} "
+                                     f"outs={len(outs_np)} tol={len(spec['tol'])}")
     worst = 0.0
     infos = []
     for i, (ref, out, tol) in enumerate(zip(refs, outs_np, spec["tol"])):
