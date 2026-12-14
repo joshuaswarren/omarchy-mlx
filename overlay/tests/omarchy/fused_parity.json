@@ -255,7 +255,7 @@
    "binary": "omarchy_sdpa_decode_fused_tests",
    "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
    "runner": "g14c-fp32-coopmat",
-   "receipt": "receipts/2026-12-13-g14c-kvarn-k4v2-sdpa-parity.json",
+   "receipt": "receipts/2026-12-14-g14c-kvarn-k4v2-sdpa-parity.json",
    "sources": [
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp",
     "overlay/mlx/backend/omarchy/device.h",
@@ -272,6 +272,14 @@
    "case": "eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 variant is bit-exact",
    "kernels_admission": {
     "QmmVecQ4ResNormBF16R2S10W2VecFastP2": "QmmVecQ4ResNormBF16R2S10W2VecFast"
+   },
+   "kernels": []
+  },
+  "resnorm-r2s8-w2pipe-p2": {
+   "binary": "omarchy_fused_chain_tests",
+   "case": "eager q4 decode gemv residual+norm fold r2s8 pipelined p2 variant is bit-exact",
+   "kernels_admission": {
+    "QmmVecQ4ResNormBF16R2S8W2VecFastP2": "QmmVecQ4ResNormBF16R2S8W2VecFast"
    },
    "kernels": []
   },
