@@ -1261,11 +1261,15 @@ def _searchsorted(sorted_seq, values, out_int32=False, right=False,
     seq = _mx(sorted_seq)
     v = values if isinstance(values, mx.array) else mx.array(values)
     sr = _mx(sorter) if sorter is not None else None
-    # the omarchy backend has no kernel for inputs wider than 32 bits
-    # (int64 seq, values or sorter, float64): the whole op body — sorter
-    # take included — runs on an explicit CPU stream, the same call
-    # _mode and _kthvalue make.
-    wide = (seq.dtype.size > 4 or v.dtype.size > 4 or
+    # the omarchy SearchSorted kernel ships f32/f16/bf16/i32/u32 (i64
+    # additionally wants shader_int64, which e.g. lavapipe lacks); any
+    # other input dtype — small ints included — refuses at eval with no
+    # torch fallback, so the whole op body — sorter take included —
+    # runs on an explicit CPU stream, the same call _mode and _kthvalue
+    # make. The sorter only ever feeds an int32 take, so it needs the
+    # CPU stream only when its own cast input is >32-bit.
+    shipped = (mx.float32, mx.float16, mx.bfloat16, mx.int32, mx.uint32)
+    wide = (seq.dtype not in shipped or v.dtype not in shipped or
             (sr is not None and sr.dtype.size > 4))
 
     def _rows():

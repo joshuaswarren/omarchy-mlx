@@ -942,6 +942,14 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = torch.from_numpy(np.array(
             ss(mx.array(bseq.numpy()), mx.array(bvals.numpy()), right=True)))
         self.assertTrue(torch.equal(got, ref), (got, ref))
+        # dtypes outside the backend's shipped set (int8 here) run the
+        # CPU stream rather than refusing at eval.
+        seq = torch.tensor([1, 3, 5, 7], dtype=torch.int8)
+        vals = torch.tensor([0, 3, 8], dtype=torch.int8)
+        ref = torch.searchsorted(seq, vals)
+        got = torch.from_numpy(np.array(
+            ss(mx.array(seq.numpy()), mx.array(vals.numpy()))))
+        self.assertTrue(torch.equal(got, ref), (got, ref))
 
     def test_bincount_parity(self):
         """PT-IDX-b: the wheel backend lowers aten.bincount — int64 counts,
