@@ -29162,10 +29162,8 @@ void QuantizeInt8Act::eval_gpu(
       binding(xd), binding(out_q), binding(out_scale)};
   const auto& qcaps = encoder.device().capabilities();
   const char* qsg_env = omarchy::env_str("MLX_OMARCHY_QUANT_INT8_SG");
-  const bool qsg_part_ok = qsg_env != nullptr
-      ? (qsg_env[0] != '\0' && std::strcmp(qsg_env, "0") != 0)
-      : (qcaps.device_name.find("RADV GFX1201") != std::string::npos ||
-         qcaps.device_name.find("G14C") != std::string::npos);
+  const bool qsg_part_ok = qsg_env == nullptr || qsg_env[0] == '\0' ||
+      std::strcmp(qsg_env, "0") != 0;
   constexpr uint32_t kQuantInt8SgOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT |
       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |

@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-14
 - **Attribution:** Adapted from David Tai's **TurboNAX** (`https://github.com/davidtai/turbonax`, Apache-2.0, `src/w8a8/hint8_gemv.metal`: register-only subgroup Walsh-Hadamard transform + single-pass int8 activation quantization).
-- **Measured wheel provenance:** `mlx-omarchy 0.32.4.dev202612141204+0ddc0e1` (`verified=match`, `core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe`, `libmlx.so=sha256:6131e93b2fbdc1f4`). Production code and tests at PR head are **byte-identical** to `+0ddc0e1` (final commit adds only this receipt).
+- **Measured wheel provenance:** `mlx-omarchy 0.32.4.dev202612141204+0ddc0e1` (`verified=match`, `core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe`, `libmlx.so=sha256:6131e93b2fbdc1f4`). Shader `quantize_int8_act_sg.comp` at PR head is **byte-identical** to `+0ddc0e1`; post-wheel commit widens the host gate in `primitives.cpp` from `RADV GFX1201 || G14C` to default-ON across all subgroup32-capable GPUs (`MLX_OMARCHY_QUANT_INT8_SG=0` kill switch).
 - **Hardware tested:**
   1. **AMD Radeon RX 9070 (RADV GFX1201)**, Linux aarch64, Mesa 26.3.1 RADV
   2. **Apple M2 Max (G14C B1)**, Linux aarch64, Mesa 26.3.0-devel Borealis (Honeykrisp)
@@ -13,7 +13,7 @@
 - **Fix:** `overlay/mlx/backend/omarchy/shaders/quantize_int8_act_sg.comp` (`QuantizeInt8ActSg{F32,F16,BF16}Op`), 256 threads = 8 × 32-lane subgroups pinned via `kernel_subgroup32_workgroup`, **zero shared memory (`0 B`)**, **zero workgroup barriers (`0`)**:
   - Each 32-lane subgroup owns one block `B in {64, 128, 256}` (2, 4, or 8 elements/lane), running local butterflies + 5 `subgroupShuffleXor` stages with the exact operand order of `quantize_int8_act_rht.comp`, reducing absmax via `subgroupMax` / `subgroupShuffleXor`, and packing directly to coalesced `uint32` `out_q.words`.
   - Plain `hadamard_block == 0` (`group in {64, 128, 256}`) reuses the exact same 3 kernels (`flags & 4 == 0`, skipping WHT) for single-pass register-only quantization.
-  - Default ON on measured parts (`RADV GFX1201` and Apple M2 Max `G14C`); `MLX_OMARCHY_QUANT_INT8_SG=0` kill switch, `=1` opt-in on any subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C, Intel Arc Pro B60).
+  - Default ON on all subgroup32-capable GPUs (guarded by Vulkan subgroup32 + arithmetic/shuffle + dtype capabilities and `B in {64, 128, 256}`), with `MLX_OMARCHY_QUANT_INT8_SG=0` as opt-out kill switch.
 
 ## Live Unit Tests (Wheel `+0ddc0e1`)
 
