@@ -3147,6 +3147,9 @@ enum class ComputeKernel : uint16_t {
   // per-element bits as the fixed-block builds. Appended before Count.
   GatherQmmTileAffineCoopmat8ExpBF16,
   GatherQmmTileAffineCoopmat8ExpF16,
+  // 8x16x16 bf16 Q8 prefill (shaders/qmm_intel_q236_bf16.comp -DQBITS=8).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillIntelQ8BF16,
   Count,
 };
 
