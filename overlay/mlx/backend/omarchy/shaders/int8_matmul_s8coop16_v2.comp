@@ -44,9 +44,15 @@ layout(set = 0, binding = 3, std430) readonly buffer InWS {
 layout(set = 0, binding = 4, std430) readonly buffer InB {
   float values[];
 } in_b;
+#ifdef OUT_F32_RAW
+layout(set = 0, binding = 5, std430) writeonly buffer OutF32 {
+  float values[];
+} out_f32;
+#else
 layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
   uint16_t values[];
 } out_bf16;
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -139,6 +145,17 @@ void drain_rf(
       uint e = lane + (s << 5u);
       uint gm = gr0 + (s << 1u) + lane_r0;
       if (gm < rows) {
+#ifdef OUT_F32_RAW
+        float raw;
+        if (ws_group) {
+          precise float sp = in_xs.values[xs_base + gm] * ws;
+          raw = sp * float(Drain[dbase + e]);
+        } else {
+          precise float t = float(Drain[dbase + e]) * in_xs.values[xs_base + gm];
+          raw = t;
+        }
+        out_f32.values[params.output_offset + gm * n + gn] = raw;
+#else
         float y;
         if (ws_group) {
           precise float sp = in_xs.values[xs_base + gm] * ws;
@@ -148,6 +165,7 @@ void drain_rf(
           y = t * ws + bv;
         }
         out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+#endif
       }
     }
   }
@@ -444,9 +462,13 @@ void main() {
           [[unroll]] for (uint s = 0u; s < 8u; ++s) {
             uint gm = gr0 + (s << 1u) + lane_r0;
             if (gm < rows) {
+#ifdef OUT_F32_RAW
+              out_f32.values[params.output_offset + gm * n + gn] = tot[i][j][s];
+#else
               float y = ws_group ? bv + tot[i][j][s]
                                  : tot[i][j][s] * ws + bv;
               out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+#endif
             }
           }
         }
