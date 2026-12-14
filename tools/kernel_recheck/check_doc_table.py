@@ -58,6 +58,9 @@ def main() -> int:
             failures.append(f"counts line {claimed} != row tallies {actual}")
         if sum(claimed) != EXPECTED:
             failures.append(f"counts line sums to {sum(claimed)}, expected {EXPECTED}")
+        total = int(match.group(5))  # the "= N" tail was captured but never checked
+        if total != EXPECTED:
+            failures.append(f"counts line reads = {total}, expected = {EXPECTED}")
 
     for failure in failures:
         print(f"FAIL: {failure}")
