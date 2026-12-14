@@ -1,21 +1,21 @@
 """The NVFP4 gather's lanes default per part.
 
-The M5 Max (G17C) takes lanes-16 at the direct gather-QMM site: the
-2026-12-11 G17C same-wheel ABBA (Inkling-2-Mini-4bit decode, index_count=8
-gather-QMMs, ids bit-exact) measured lanes-16 over W2R4S8 at medians
-86.66 vs 84.45 tok/s (+2.6% on medians, +2.5% on means; one kernel sweep
-plus two AB-ordered pairs; lanes-8 flat, W2R2 flat-to-negative). That supersedes the 2026-12-08 sweep, which
-predated the moe_decode_budget=60000 calibration and used different
-shapes. The M1 Max (G13C) and G13D keep lanes-8. The G17C Group4 site
-(index_count>=16 gather shapes: prefill and MTP draft-verify batches)
-defaults to lanes-16 too: the 2026-12-11 same-wheel MTP decode A/B
-(8 interleaved legs) measured Group4L16 at 71.58 vs W2Group4's 70.97
-tok/s mean (+0.9%, within run spread), MTP ids bit-exact. The fused-SwiGLU and combine gather sites keep G17C on the
-W2 path: those sites were not re-measured on the part.
+The M5 Max (G17C) takes the W2 family: the lanes gather kernels are not
+row-count bit-exact - gather_qmm_nvfp4_group4_lanes emits two bit
+families per launch (grouped cells vs singleton cells), so a row's
+result depends on expert sharing, which compounds in conv state across
+verify rounds and breaks MTP greedy-exactness on nvfp4 (oQ4e diverged
+at index 41). W2 also measured faster on the 2026-12-15 oQ4e decode A/B
+(69.56 vs 68.51 tok/s), superseding the 2026-12-11 lanes-16 pin taken on
+the 4bit quant. The M1 Max (G13C) and G13D keep lanes-8. The G17C Group4
+site (index_count>=16 gather shapes: prefill and MTP draft-verify
+batches) follows the direct-site mode for the same reason; G13G keeps
+its Group4 lanes-8 exception. The fused-SwiGLU and combine gather sites
+keep G17C on the W2 path: those sites were not re-measured on the part.
 
-This pins that at every NVFP4 dispatch site: the direct site must name
-G17C for lanes-16, the other sites must not name G17C, every site must
-keep G13C, and the environment must still override on any part. The
+This pins that at every NVFP4 dispatch site: no site names G17C, the
+direct decision keeps G13C/G13D on lanes-8, every site keeps the env
+override, and the Group4 site can still be steered independently. The
 direct site's decision lives in nvfp4_direct_lanes_mode, which the
 expert output GEMM conv-res fold shares.
 """
@@ -48,8 +48,12 @@ def test_nvfp4_lanes_default_sites():
     direct, swiglu, combine = (m.group(1) for m in matches)
     assert "nvfp4_direct_lanes_mode(" in direct, direct
     direct = _direct_decision(text)
-    assert '"G17C"' in direct, direct
+    # No G17C pin: the part resolves to the W2 (32) default because the
+    # lanes kernels are not row-count bit-exact (oQ4e MTP verify).
+    assert '"G17C"' not in direct, direct
     assert '"G13C"' in direct, direct
+    assert '"G13D"' in direct, direct
+    assert re.search(r"\?\s*8\s*:\s*32", direct), direct
     assert "MLX_OMARCHY_GATHER_NVFP4_LANES" in direct, direct
     for block in (swiglu, combine):
         assert '"G17C"' not in block, block
@@ -68,11 +72,14 @@ def test_g17c_group4_pin_yields_to_env():
     m = re.search(r"int fp4_g4_lanes_mode =(.*?);", text, re.DOTALL)
     assert m, "fp4_g4_lanes_mode site not found"
     block = m.group(1)
-    assert '"G17C"' in block, block
-    # The G17C pin resolves to lanes-16 when the env is unset.
-    assert re.search(r'"G17C".*?\?\s*16\s*:', block, re.DOTALL), block
-    # The G17C Group4 pin applies only when
-    # MLX_OMARCHY_GATHER_NVFP4_LANES is unset: the block must test
-    # fp4_lanes_str so an env-forced lanes mode still reaches the
-    # index_count>=16 site for A/B runs.
-    assert "fp4_lanes_str" in block, block
+    # No G17C pin: the Group4 site follows the direct-site mode (W2
+    # default) because the lanes Group4 kernel is not row-count
+    # bit-exact with the direct lanes kernels. G13G keeps lanes-8.
+    assert '"G17C"' not in block, block
+    assert re.search(
+        r'"G13G".*?\?\s*8\s*:\s*fp4_lanes_mode', block, re.DOTALL
+    ), block
+    # MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES still steers the
+    # index_count>=16 site independently for A/B runs.
+    after = text[m.end() : m.end() + 600]
+    assert "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES" in after, after
