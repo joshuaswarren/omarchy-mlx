@@ -41,9 +41,11 @@ Floor set to 24: the first measured point that wins on both shapes.
 ## Op-level 4-pair interleaved ABBA (default vs `COOPMAT8=0`, same wheel)
 
 Each leg is a fresh process: 2 warm-ups, median of 9 timed calls. Order old,new / new,old
-alternates per pair. Kernel from `MLX_OMARCHY_TRACE_DISPATCH` taken after timing. `err` is
-float64 max_abs against `dequantize(w) @ x` per expert run. Output sha was identical across
-all 4 legs of each arm.
+alternates per pair. Kernel from `MLX_OMARCHY_TRACE_DISPATCH` taken after timing. Output sha
+was identical across all 4 legs of each arm. The `max_abs` column was measured against
+`dequantize(w) @ x` with the weights dequantized in bf16. That reference rounds the weights the
+same way the tile does, so it favors the tile. Do not read it as an accuracy ranking; the
+Numerics section below uses an unrounded reference.
 
 | case | old kernel, median | new kernel, median | speedup | paired wins | max_abs old / new |
 |---|---|---|---|---|---|
@@ -65,11 +67,29 @@ all 4 legs of each arm.
 Admitted shapes: 44/44 paired wins, 1.17x-3.66x. Shapes below the floor keep the old
 kernel and the same output bytes (old sha == new sha by construction, same kernel).
 
-Numerics: this is not a 0-ULP change. The tile sums K in 8x8x8 coopmat steps with bf16
-dequantized weights instead of the per-row kernel's fp32 chain, so output bytes differ. The
-float64 max_abs against the dequantized reference is lower on every admitted shape (for
-example 0.04608 -> 0.03125 on Qwen4-35B rpe64). This is the same contract the route already
-ships under on G16S and the coopmat16 routes ship under on G17C and RADV GFX1201.
+## Numerics (corrected)
+
+This is not a 0-ULP change, and the tile is less accurate than the per-row route. The per-row
+kernel dequantizes `scale * q + bias` in fp32 and feeds that value straight into an fp32 dot
+product. The tile rounds each dequantized weight to bf16 before the 8x8x8 coopmat multiply,
+which is the same choice the G16S build of this route already makes.
+
+Measured against a float64 reference built from the stored scale, bias and codes (weights
+dequantized in float32, so no 16-bit rounding), with the "floor" being the exact answer
+rounded once to bf16:
+
+| case | per-row max_abs / rms | tile max_abs / rms | floor max_abs / rms |
+|---|---|---|---|
+| Qwen4-35B gate/up rpe64 | 0.031249 / 0.004685 | 0.04415 / 0.006141 | 0.031249 / 0.004685 |
+| Qwen4-35B down rpe64 | 0.015625 / 0.002343 | 0.024236 / 0.00307 | 0.015625 / 0.002343 |
+| Qwen1.5-MoE gate/up rpe34 | 0.031248 / 0.004686 | 0.042253 / 0.006142 | 0.031248 / 0.004686 |
+| Mixtral Q4 g64 rpe128 | 0.062452 / 0.006647 | 0.071171 / 0.0087 | 0.062452 / 0.006647 |
+| Mixtral Q8 g64 rpe128 | 0.062443 / 0.006642 | 0.068712 / 0.009176 | 0.062443 / 0.006642 |
+
+The per-row route sits on the rounding floor. The tile's rms error is 1.31x-1.38x the floor,
+and its max error is under one extra bf16 ulp. The end-to-end greedy digests below match on
+every leg. This is the tolerance contract the G16S build of this tile already ships under;
+reviewers decide whether it is acceptable for G14C.
 
 ## End-to-end: Qwen1.5-MoE-A2.7B-Chat-4bit, bf16 (`model.set_dtype(bfloat16)`)
 
