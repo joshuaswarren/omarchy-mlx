@@ -43,7 +43,8 @@ def fwht256_in_place(buf: list[float]) -> None:
 
 
 def rotate_hint8_block_forward(src: list[float], col_base: int, seed: int) -> list[float]:
-    dst = [f32(src[col_base + c] * hint8_hadamard_sign(c, seed)) for c in range(256)]
+    # Absolute column (quant.zig:418), matching the act-side rotation.
+    dst = [f32(src[col_base + c] * hint8_hadamard_sign(col_base + c, seed)) for c in range(256)]
     fwht256_in_place(dst)
     return dst
 

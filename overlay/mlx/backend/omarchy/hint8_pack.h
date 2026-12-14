@@ -45,10 +45,13 @@ inline void fwht256_in_place(float *buf) {
 }
 
 // quant.zig:416-422 rotateHint8BlockForward: sign-hash multiply, then FWHT.
+// quant.zig:418 hashes the ABSOLUTE column (@intCast(col_base + j)), matching
+// int8_kernels.zig:196 and the act-side rademacher_bit(col_base + i) rotation;
+// a block-local index breaks the rotation pairing in every block >= 1.
 inline void rotate_hint8_block_forward(const float *src, float *dst,
                                        uint32_t col_base, uint32_t seed) {
   for (uint32_t c = 0; c < 256; c++) {
-    dst[c] = src[col_base + c] * hint8_hadamard_sign(c, seed);
+    dst[c] = src[col_base + c] * hint8_hadamard_sign(col_base + c, seed);
   }
   fwht256_in_place(dst);
 }
