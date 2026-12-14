@@ -908,6 +908,14 @@
 #include "int8_matmul_coop_i8.h"
 #include "int8_matmul_coop_i8_v2.h"
 #include "int8_matmul_gemv_i8.h"
+#include "int8_matmul_gemv_batch1.h"
+#include "int8_matmul_gemv_batch2.h"
+#include "int8_matmul_gemv_batch3.h"
+#include "int8_matmul_gemv_batch4.h"
+#include "int8_matmul_gemv_batch5.h"
+#include "int8_matmul_gemv_batch6.h"
+#include "int8_matmul_gemv_batch7.h"
+#include "int8_matmul_gemv_batch8.h"
 #include "int8_matmul_f32fma.h"
 #include "int8_matmul_f32coop.h"
 #include "int8_swiglu_epilogue.h"
@@ -1687,6 +1695,14 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // int8_matmul_gemv_i8.comp: 256-lane workgroup, one lane per output
     // column.
     case ComputeKernel::Int8MatmulGemvI8Op:
+    case ComputeKernel::Int8MatmulGemvBatch1Op:
+    case ComputeKernel::Int8MatmulGemvBatch2Op:
+    case ComputeKernel::Int8MatmulGemvBatch3Op:
+    case ComputeKernel::Int8MatmulGemvBatch4Op:
+    case ComputeKernel::Int8MatmulGemvBatch5Op:
+    case ComputeKernel::Int8MatmulGemvBatch6Op:
+    case ComputeKernel::Int8MatmulGemvBatch7Op:
+    case ComputeKernel::Int8MatmulGemvBatch8Op:
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
@@ -4079,6 +4095,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {int8_matmul_coop_i8_v2, int8_matmul_coop_i8_v2_size};
     case ComputeKernel::Int8MatmulGemvI8Op:
       return {int8_matmul_gemv_i8, int8_matmul_gemv_i8_size};
+    case ComputeKernel::Int8MatmulGemvBatch1Op:
+      return {int8_matmul_gemv_batch1, int8_matmul_gemv_batch1_size};
+    case ComputeKernel::Int8MatmulGemvBatch2Op:
+      return {int8_matmul_gemv_batch2, int8_matmul_gemv_batch2_size};
+    case ComputeKernel::Int8MatmulGemvBatch3Op:
+      return {int8_matmul_gemv_batch3, int8_matmul_gemv_batch3_size};
+    case ComputeKernel::Int8MatmulGemvBatch4Op:
+      return {int8_matmul_gemv_batch4, int8_matmul_gemv_batch4_size};
+    case ComputeKernel::Int8MatmulGemvBatch5Op:
+      return {int8_matmul_gemv_batch5, int8_matmul_gemv_batch5_size};
+    case ComputeKernel::Int8MatmulGemvBatch6Op:
+      return {int8_matmul_gemv_batch6, int8_matmul_gemv_batch6_size};
+    case ComputeKernel::Int8MatmulGemvBatch7Op:
+      return {int8_matmul_gemv_batch7, int8_matmul_gemv_batch7_size};
+    case ComputeKernel::Int8MatmulGemvBatch8Op:
+      return {int8_matmul_gemv_batch8, int8_matmul_gemv_batch8_size};
     case ComputeKernel::Int8MatmulF32FmaOp:
       return {int8_matmul_f32fma, int8_matmul_f32fma_size};
     case ComputeKernel::Int8MatmulF32CoopOp:

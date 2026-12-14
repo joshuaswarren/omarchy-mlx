@@ -28418,6 +28418,87 @@ void Int8Matmul::eval_gpu(
         1u);
     return;
   }
+  // Subgroup-cooperative zero-shmem streaming int8/HINT8 GEMV for decode
+  // and small-batch verify (1 <= M <= 8, plain and fused swiglu=True,
+  // per-token RF and block-scaled group >= 64, per-channel and per-group ws;
+  // adapted from davidtai/turbonax hint8_gemv.metal).
+  // Default ON on measured parts (RADV GFX1201, Apple M2 Max G14C);
+  // MLX_OMARCHY_INT8_GEMV_BATCH=0 restores fallback, =1 opts in on any
+  // subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C, B60).
+  const char* gemv_batch_env = omarchy::env_str("MLX_OMARCHY_INT8_GEMV_BATCH");
+  const bool gemv_batch_part_ok = gemv_batch_env != nullptr
+      ? (gemv_batch_env[0] != '\0' && std::strcmp(gemv_batch_env, "0") != 0)
+      : (caps.device_name.find("RADV GFX1201") != std::string::npos ||
+         caps.device_name.find("G14C") != std::string::npos);
+  constexpr uint32_t kInt8GemvBatchSubgroupOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const uint64_t gemv_batch_w_rows = fused
+      ? (2ull * static_cast<uint64_t>(params.matrix_n))
+      : static_cast<uint64_t>(params.matrix_n);
+  const uint64_t gemv_batch_k16 = static_cast<uint64_t>(params.matrix_k) >> 4u;
+  const uint64_t gemv_batch_max_w_vec =
+      (static_cast<uint64_t>(params.rhs_offset) >> 4u) +
+      gemv_batch_w_rows * gemv_batch_k16;
+  const uint64_t gemv_batch_max_x_vec =
+      (static_cast<uint64_t>(params.lhs_offset) >> 4u) +
+      static_cast<uint64_t>(params.matrix_m) * gemv_batch_k16;
+  const bool gemv_batch_ready = gemv_batch_part_ok &&
+      int8_coop_i8_env == 0u && !int8_imad_forced() && !int8_f32fma_forced() &&
+      params.matrix_m >= 1u && params.matrix_m <= 8u &&
+      params.matrix_n >= 1u &&
+      (params.matrix_k % 64u) == 0u &&
+      params.reduce_size >= 64u && (params.reduce_size % 64u) == 0u &&
+      params.reduce_size <= 131072u &&
+      (params.lhs_offset & 15u) == 0u && (params.rhs_offset & 15u) == 0u &&
+      gemv_batch_max_w_vec <= 0xffffffffull &&
+      gemv_batch_max_x_vec <= 0xffffffffull &&
+      caps.storage_buffer_16bit_access && caps.shader_int16 &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & kInt8GemvBatchSubgroupOps) ==
+          kInt8GemvBatchSubgroupOps &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u;
+  if (gemv_batch_ready) {
+    static constexpr std::array<omarchy::ComputeKernel, 8> kGemvBatchKernels = {
+        omarchy::ComputeKernel::Int8MatmulGemvBatch1Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch2Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch3Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch4Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch5Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch6Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch7Op,
+        omarchy::ComputeKernel::Int8MatmulGemvBatch8Op};
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        "Int8MatmulGemvBatchOp",
+        "subgroup32||pin32_wg>=256+subgroup_basic_arith_shuffle+16bit_storage+int16",
+        hw.storage_buffer_16bit_access && hw.shader_int16 &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & kInt8GemvBatchSubgroupOps) ==
+                kInt8GemvBatchSubgroupOps &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
+    const uint64_t total_sgs = fused
+        ? static_cast<uint64_t>(params.matrix_n)
+        : ((static_cast<uint64_t>(params.matrix_n) + 1ull) >> 1u);
+    const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
+        (total_sgs + 7ull) >> 3u, omarchy::kMaxComputeGroupCountX));
+    encoder.dispatch_compute(
+        kGemvBatchKernels[params.matrix_m - 1u],
+        bindings,
+        params,
+        gx,
+        1u,
+        1u);
+    return;
+  }
   const bool coop_i8_ready = int8_coop_i8_env != 0u && int8_coop_i8_env <= 2u &&
       !fused &&
       wsd.ndim() == 1 &&
