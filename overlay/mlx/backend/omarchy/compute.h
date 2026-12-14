@@ -3089,6 +3089,14 @@ enum class ComputeKernel : uint16_t {
   ScanRowsBlockEmitF16,
   ScanRowsBlockEmitBF16,
   Int8MatmulS8Coop16V2RawF32Op,
+  Int8MatmulGemvBatch1Op,
+  Int8MatmulGemvBatch2Op,
+  Int8MatmulGemvBatch3Op,
+  Int8MatmulGemvBatch4Op,
+  Int8MatmulGemvBatch5Op,
+  Int8MatmulGemvBatch6Op,
+  Int8MatmulGemvBatch7Op,
+  Int8MatmulGemvBatch8Op,
   Count,
 };
 
