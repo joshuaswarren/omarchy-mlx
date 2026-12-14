@@ -199,6 +199,11 @@ def test_series_markers_per_line(venv):
     base = (models / "base.py").read_text()
     assert "_q8_sdpa_decode_ok" in base
     assert "MLX_OMARCHY_Q8_SDPA" in base
+    # The q4 sibling route applies on both lines too (#2278 kernel +
+    # this routing patch): gs64 affine-q4 QuantizedKVCache decode steps
+    # reach mx.fast.quantized_sdpa_decode.
+    assert "_q4_sdpa_decode_ok" in base
+    assert "MLX_OMARCHY_Q4_SDPA_DECODE" in base
 
 
 def test_batched_decode_mask_behavior(venv, tmp_path):
