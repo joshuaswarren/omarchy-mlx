@@ -7,13 +7,13 @@ grouped into the families lanes pick pieces from.
 Run from this directory (or set PYTHONPATH to it); needs torch + mlx.
 """
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import torch
 import mlx_vulkan
+from coverage_census_core import census_families
 
 # Non-aten aliases in _FUNC_SPECS that should not count toward coverage.
 _ALIAS = {"concat", "truediv", "true_divide", "getitem", "einsum_fn",
@@ -28,16 +28,6 @@ _ALIAS = {"concat", "truediv", "true_divide", "getitem", "einsum_fn",
           "ones_like", "full", "full_like", "eye", "linspace", "arange",
           "tril", "pad", "tile", "repeat", "movedim", "moveaxis",
           "swapaxes", "permute", "t", "transpose", "matmul", "bincount"}
-
-# Internal/back-end/structural aten names that are out of lowering scope
-# (autograd plumbing, backend-specific paths, sparse/nested/quantized,
-# sym-* introspection, fused/foreach kernels, RNN cells, weight packing).
-_OUT_OF_SCOPE = re.compile(
-    r"(^_|cudnn|miopen|mkldnn|quantiz|sparse|nested|jagged|sym_|philox"
-    r"|foreach|fused|thnn|weight_int|_pack|_dyn|resize|storage"
-    r"|is_pinned|pin_memory|is_coalesced|is_contiguous|is_same_size"
-    r"|is_strides|sparse_dim|dense_dim|is_complex|to_mkldnn|lift$|^dim$"
-    r"|^name$|^stride$|^item$|^zero$|^fill$|^copy$|^set_$|_backward$)")
 
 # Families as lane pieces: (label, aten base names). Order is the working
 # queue order — claimed families carry their open-PR number in the doc.
@@ -190,17 +180,12 @@ FAMILIES = [
 def main():
     lowered = set(mlx_vulkan._FUNC_SPECS.keys())
     aten = {n for n in dir(torch.ops.aten) if not n.startswith("__")}
-    missing = sorted(aten - lowered - _ALIAS)
-    in_scope = [m for m in missing if not _OUT_OF_SCOPE.search(m)]
-    claimed = set()
+    missing, in_scope, grouped, rest = census_families(
+        lowered, aten, FAMILIES, _ALIAS)
     print(f"lowered keys: {len(lowered)}; aten base names missing: "
           f"{len(missing)}; in-scope after noise filter: {len(in_scope)}")
-    for label, ops in FAMILIES:
-        have = [o for o in ops if o in in_scope]
-        claimed.update(have)
-        if have:
-            print(f"{label}: {' '.join(have)}")
-    rest = [m for m in in_scope if m not in claimed]
+    for label, have in grouped:
+        print(f"{label}: {' '.join(have)}")
     if rest:
         print("ungrouped leftovers:")
         print("  " + " ".join(rest))
