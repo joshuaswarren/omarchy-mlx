@@ -18,11 +18,18 @@ class TestSdpaSplitF16Fallback(unittest.TestCase):
         self.assertIsNotNone(m, "split_wanted not found")
         body = m.group(1)
         self.assertIn(
-            "split_f16_caps && !decode_subgroup_ready",
+            "split_f16 && !decode_subgroup_ready",
             body,
             "f16 calls with an unreachable native F16 arm must default to "
             "Split-K; the only alternative is the composed scalar-gemv "
             "graph (RTX 5060 Ti measured +114% on Qwen1.5-MoE decode)",
+        )
+        self.assertIn("shader_int16", body)
+        self.assertIn(
+            "storage_buffer_16bit_access",
+            body,
+            "parts with subgroups but without 16-bit storage must not be "
+            "routed at the f16 split kernels (pipeline-creation failure)",
         )
 
     def test_split_f16_caps_carries_16bit_guards(self):
@@ -61,6 +68,12 @@ class TestSdpaSplitF16Fallback(unittest.TestCase):
         self.assertIsNotNone(m, "split_f16_rows not found")
         body = m.group(1)
         self.assertIn("split_f16_caps", body)
+        self.assertIn(
+            "split_env > 0",
+            body,
+            "f16 verify rows are opt-in: measured a loss at every real "
+            "verify shape on RTX 5060 Ti, so the default stays composed",
+        )
         self.assertIn(
             "!decode_subgroup_ready",
             body,

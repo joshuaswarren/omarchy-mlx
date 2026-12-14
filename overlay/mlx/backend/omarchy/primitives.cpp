@@ -33900,7 +33900,9 @@ void ScaledDotProductAttention::eval_gpu(
     // (+114%, digest identical), SdpaDecodeSplitP1R1F16Hd128 verified in
     // the dispatch trace (receipts/2026-12-13-rtx5060ti-sdpa-split-f16).
     const bool split_wanted = split_env > 0 ||
-        (split_env < 0 && ((split_f16_caps && !decode_subgroup_ready) ||
+        (split_env < 0 && ((split_f16 && !decode_subgroup_ready &&
+            decode_caps.shader_int16 &&
+            decode_caps.storage_buffer_16bit_access) ||
             (split_pin32_len_ok &&
              omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim))));
     // On Apple Silicon, native F16 Hd128 already runs one coalesced WG per
@@ -33910,12 +33912,14 @@ void ScaledDotProductAttention::eval_gpu(
     const bool split_f16_apple_r1_skip = split_f16 && split_env < 0 &&
         head_dim == 128 && split_group == 1u &&
         decode_caps.device_name.find("Apple") != std::string::npos;
-    // f16 verify rows ride the same no-coopmat fallback domain as decode:
-    // where the native F16 arm is unreachable the composed graph is the
-    // only alternative, so Split-K per-row is the floor there too. Parts
-    // with a reachable F16 arm keep today's composed f16 rows.
-    const bool split_f16_rows = split_f16_caps && !decode_subgroup_ready &&
-        split_rows_route;
+    // f16 verify rows: opt-in only. Measured on RTX 5060 Ti the per-row
+    // serial P1+P2 dispatch loses to the composed path (which batches all
+    // rows into one M=4..16 matmul) at every real verify shape
+    // (-25% at q_len 8, -50% at q_len 16, 8192 keys), so the default stays
+    // composed. MLX_OMARCHY_SDPA_DECODE_SPLIT=1 enables the route for
+    // spec-decode experiments on no-coopmat parts.
+    const bool split_f16_rows = split_env > 0 && split_f16_caps &&
+        !decode_subgroup_ready && split_rows_route;
     if (split_wanted && !split_f16_apple_r1_skip && split_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
         (split_bf16 || split_f16 || split_f16_rows) &&
