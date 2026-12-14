@@ -3069,6 +3069,14 @@ enum class ComputeKernel : uint16_t {
   GatherQmmTileNvfp4Coopmat16V2M128K32F16,
   GatherQmmTileMxfp4Coopmat16V2M128K32F16,
   GatherQmmTileMxfp8Coopmat16V2M128K32F16,
+  QmmVecWordSubgroupF16Q8G128,
+  QmmVecQ8G128Batch2F16,
+  QmmVecQ8G128Batch3F16,
+  QmmVecQ8G128Batch4F16,
+  QmmVecQ8G128Batch5F16,
+  QmmVecQ8G128Batch6F16,
+  QmmVecQ8G128Batch7F16,
+  QmmVecQ8G128Batch8F16,
   Count,
 };
 

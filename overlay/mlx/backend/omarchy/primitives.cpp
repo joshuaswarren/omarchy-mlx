@@ -8232,6 +8232,24 @@ static bool q8_batch_device_ready(
 static omarchy::ComputeKernel select_qmv_q8_f16_batch_kernel(
     int group_size,
     uint32_t rows) {
+  if (group_size == 128) {
+    switch (rows) {
+      case 2u:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch2F16;
+      case 3u:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch3F16;
+      case 4u:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch4F16;
+      case 5u:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch5F16;
+      case 6u:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch6F16;
+      case 7u:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch7F16;
+      default:
+        return omarchy::ComputeKernel::QmmVecQ8G128Batch8F16;
+    }
+  }
   if (group_size == 32) {
     switch (rows) {
       case 2u:
@@ -15301,7 +15319,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // batch-shared GEMV (0-ULP bit-identical per row to M=1
   // QmmVecWordSubgroupF16Q8G{32,64}). MLX_OMARCHY_QMV_Q8_F16_BATCH=0 disables.
   const bool q8_f16_small_t_candidate = use_word_format && bits_ == 8 &&
-      (group_size_ == 32 || group_size_ == 64) && transpose_ &&
+      (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) && transpose_ &&
       out.dtype() == float16 && small_t_rows >= 2 && small_t_rows <= 8 &&
       x.size() == static_cast<size_t>(small_t_rows) * x.shape(-1) &&
       w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
@@ -15546,7 +15564,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Strided-x bypass for Q8 group-32/64 FP16 small-batch GEMV (2..8):
   // qmm_vec_q8_batch.comp (-DUSE_FP16=1) reads each row via params.in_strides[0].
   if (x_b8_row_stride == 0u && !x_dense && use_word_format && bits_ == 8 &&
-      (group_size_ == 32 || group_size_ == 64) && transpose_ &&
+      (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) && transpose_ &&
       out.dtype() == float16 &&
       (q8_strided_rows ||
        (q8_strided_batch &&
@@ -16202,6 +16220,56 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             1u);
         return;
       }
+    }
+    // 8-bit group-128 FP16 decode GEMV (M == 1): 256-thread (8 subgroups,
+    // 16 cols/WG) uvec2 word kernel replacing the slow generic bit-shift
+    // QmmVecSubgroupF16 path (and Apple [B, 1, K] batch-shared Q8G128BatchF16).
+    if (use_word_format && subgroup_ready && transpose_ && bits_ == 8 &&
+        group_size_ == 128 && out.dtype() == float16 &&
+        params.matrix_k % 128u == 0u &&
+        (params.lhs_offset & 7u) == 0u &&
+        (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
+        q8_f16_batch_device_ready(caps, params.matrix_n)) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      const uint32_t q8_g128_groups = (params.matrix_n + 15u) / 16u;
+      const bool apple_b1k_batch = batch >= 2u && batch <= 8u &&
+          w.ndim() == 2 && scales.ndim() == 2 && biases.ndim() == 2 &&
+          omarchy::is_apple_driver_id(caps.driver_id) &&
+          decode_path_override("MLX_OMARCHY_QMV_Q8_BATCH") != 0 &&
+          decode_path_override("MLX_OMARCHY_QMV_Q8_F16_BATCH") != 0;
+      if (apple_b1k_batch) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            caps,
+            true,
+            "QmmVecQ8G128Batch{2..8}F16",
+            "apple_driver+storage_buffer_16bit_access+shader_float16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+            omarchy::is_apple_driver_id(hw.driver_id) &&
+                q8_f16_batch_device_ready(hw, params.matrix_n));
+        encoder.dispatch_compute(
+            select_qmv_q8_f16_batch_kernel(128, static_cast<uint32_t>(batch)),
+            bindings,
+            params,
+            q8_g128_groups,
+            1u,
+            1u);
+        return;
+      }
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          caps,
+          true,
+          "QmmVecWordSubgroupF16Q8G128",
+          "storage_buffer_16bit_access+shader_float16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
+          q8_f16_batch_device_ready(hw, params.matrix_n));
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::QmmVecWordSubgroupF16Q8G128,
+          bindings,
+          params,
+          q8_g128_groups,
+          1u,
+          1u);
+      return;
     }
     // Transposed 2/3-bit decode GEMV: word-decode columns read a weight
     // word pair (q2) or triple (q3) once per 32-element lane step in
@@ -17034,7 +17102,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           caps,
           true,
           group_size_ == 32 ? "QmmVecQ8G32Batch{2..8}F16"
-                            : "QmmVecQ8G64Batch{2..8}F16",
+                            : (group_size_ == 128 ? "QmmVecQ8G128Batch{2..8}F16"
+                                                  : "QmmVecQ8G64Batch{2..8}F16"),
           "storage_buffer_16bit_access+shader_float16+subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
           q8_f16_batch_device_ready(hw, params.matrix_n));
       omarchy::ComputeParams block = params;

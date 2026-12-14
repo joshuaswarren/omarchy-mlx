@@ -561,6 +561,13 @@ omarchy_shader(qmm_vec_q8_g64_batch5_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP1
 omarchy_shader(qmm_vec_q8_g64_batch6_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=64 -DBATCH_ROWS=6)
 omarchy_shader(qmm_vec_q8_g64_batch7_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=64 -DBATCH_ROWS=7)
 omarchy_shader(qmm_vec_q8_g64_batch8_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=64 -DBATCH_ROWS=8)
+omarchy_shader(qmm_vec_q8_g128_batch2_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=2)
+omarchy_shader(qmm_vec_q8_g128_batch3_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=3)
+omarchy_shader(qmm_vec_q8_g128_batch4_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=4)
+omarchy_shader(qmm_vec_q8_g128_batch5_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=5)
+omarchy_shader(qmm_vec_q8_g128_batch6_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=6)
+omarchy_shader(qmm_vec_q8_g128_batch7_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=7)
+omarchy_shader(qmm_vec_q8_g128_batch8_f16 shaders/qmm_vec_q8_batch.comp -DUSE_FP16=1 -DQGROUP=128 -DBATCH_ROWS=8)
 # Exact-row pre-unpacked affine Q4 group-32 and group-128 bf16 batch-2..8 GEMV
 # (0-ULP bit-identical per row to M=1 QmmVecWordSubgroupBF16Q4G32 / QmmVecQ4WordSubgroupBF16G128).
 omarchy_shader(qmm_vec_q4_g32_batch2_bf16 shaders/qmm_vec_q4_group_batch.comp -DQGROUP=32 -DBATCH_ROWS=2)
@@ -638,6 +645,7 @@ omarchy_shader(qmm_vec_word_subgroup_f16_q8g64 shaders/qmm_vec.comp -DUSE_FP16=1
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g64 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQBITS=8)
 omarchy_shader(qmm_vec_word_subgroup_f16_q8g32 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQBITS=8 -DQGROUP=32)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4 -DQBITS=8 -DQGROUP=32)
+omarchy_shader(qmm_vec_word_subgroup_f16_q8g128 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQBITS=8 -DQGROUP=128 -DQMM_W2=1)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g128 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQBITS=8 -DQGROUP=128 -DQMM_W2=1)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g64_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQBITS=8 -DQGROUP=64 -DQMM_W2=1)
 omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQBITS=8 -DQGROUP=32 -DQMM_W2=1)
