@@ -11340,7 +11340,7 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1
   struct Dims {
     int k, n, group;
   };
-  for (int bits : {3, 5}) {
+  for (int bits : {3, 5, 6}) {
     for (Dtype dtype : {bfloat16, float16}) {
       if (dtype == float16 && !float16_available()) {
         continue;
@@ -11352,8 +11352,11 @@ TEST_CASE("gather_qmm 3- and 5-bit word-stream decode is default-on and within 1
                                      : omarchy::ComputeKernel::GatherQmmWordQ3FastBF16)
                  : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
                                      : omarchy::ComputeKernel::GatherQmmWordQ3BF16))
-          : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
-                              : omarchy::ComputeKernel::GatherQmmWordQ5BF16);
+          : bits == 5
+          ? (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
+                              : omarchy::ComputeKernel::GatherQmmWordQ5BF16)
+          : (dtype == float16 ? omarchy::ComputeKernel::GatherQmmWordQ6F16
+                              : omarchy::ComputeKernel::GatherQmmWordQ6BF16);
       for (Dims shape : {Dims{1024, 16, 64}, Dims{1024, 21, 32}, Dims{2048, 12, 128}, Dims{96, 8, 32}}) {
         // One extra leading expert is sliced off below, so the weight, scale and
         // bias views the kernel sees start at a nonzero offset.
