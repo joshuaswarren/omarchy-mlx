@@ -1880,12 +1880,51 @@ TEST_CASE("w8a8 int8 routes follow the shared-memory gate") {
           static_cast<int64_t>(omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op));
   }
 
+  // B=512 exercises the shared-memory RHT route (17,408 B s_buf + s_max).
+  std::vector<float> act512(2 * 512, 0.5f);
+  auto rht512 = fast::quantize_int8_act(
+      array(act512.data(), {2, 512}, float32), 64, 512, true, stream);
+  const std::string rht512_error = evaluation_error(rht512[0]);
+  std::cout << " rht512_error=" << !rht512_error.empty();
+  CHECK_EQ(rht512_error.empty(), smem >= 17408u);
+
+  // B=64 routes to zero-shmem QuantizeInt8ActSgF32Op whenever the profile
+  // claims subgroup32/pin32>=256 + basic/arith/shuffle + wg>=256, refusing
+  // via capsim::require_backed when physical hardware cannot back it; profiles
+  // without subgroup32 fall back to the 17,408 B shared-memory RHT route.
+  const auto& c = caps();
+  const auto& hw = omarchy::device().hardware_capabilities();
+  constexpr uint32_t kQsgOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool qsg_claim =
+      (c.subgroup_size == 32u || c.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (c.subgroup_operations & kQsgOps) == kQsgOps &&
+      c.max_compute_work_group_invocations >= 256u &&
+      c.max_compute_work_group_size[0] >= 256u;
+  const bool qsg_backed =
+      (hw.subgroup_size == 32u ||
+       hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (hw.subgroup_operations & kQsgOps) == kQsgOps &&
+      hw.max_compute_work_group_invocations >= 256u &&
+      hw.max_compute_work_group_size[0] >= 256u;
   std::vector<float> act(2 * 256, 0.5f);
   auto rht = fast::quantize_int8_act(
       array(act.data(), {2, 256}, float32), 64, 64, true, stream);
   const std::string rht_error = evaluation_error(rht[0]);
-  std::cout << " rht_error=" << !rht_error.empty() << "\n";
-  CHECK_EQ(rht_error.empty(), smem >= 17408u);
+  std::cout << " rht64_qsg=" << qsg_claim << " backed=" << qsg_backed
+            << " rht64_error=" << !rht_error.empty() << "\n";
+  if (qsg_claim) {
+    if (qsg_backed) {
+      CHECK(rht_error.empty());
+      CHECK_EQ(last_kernel(),
+               static_cast<int64_t>(omarchy::ComputeKernel::QuantizeInt8ActSgF32Op));
+    } else {
+      CHECK(!rht_error.empty());
+      CHECK(rht_error.find("QuantizeInt8ActSgOp") != std::string::npos);
+    }
+  } else {
+    CHECK_EQ(rht_error.empty(), smem >= 17408u);
+  }
 }
 
 // NormApple: the Apple row-reduction kernels may be selected only under
