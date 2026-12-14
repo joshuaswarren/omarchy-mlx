@@ -1253,14 +1253,49 @@ def _shift_bits(dt):
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
-    # torch's right/side select the insertion edge; sorter and out have no
-    # mx equivalent -> raise so the node falls back to torch CPU.
-    if sorter is not None or out is not None:
-        _raise("searchsorted sorter/out")
+    # torch's right/side select the insertion edge; `out` has no mx
+    # equivalent -> raise so the node falls back to torch CPU.
+    if out is not None:
+        _raise("searchsorted out")
     s = "right" if right else (side if side in ("left", "right") else "left")
+    seq = _mx(sorted_seq)
+    if sorter is not None:
+        seq = mx.take(seq, _mx(sorter).astype(mx.int32), axis=-1)
     v = values if isinstance(values, mx.array) else mx.array(values)
-    r = mx.searchsorted(_mx(sorted_seq), v, side=s)
+    n = seq.shape[-1] if seq.ndim else 0
+
+    def _rows():
+        # mx.searchsorted is 1-D only, so a batched sequence ranks per
+        # leading row; aten requires values scalar or same-rank with
+        # matching leading dims there.
+        if seq.ndim == 1:
+            return mx.searchsorted(seq, v, side=s)
+        if v.ndim > 0 and (v.ndim != seq.ndim or v.shape[:-1] != seq.shape[:-1]):
+            return _raise("searchsorted input shape")
+        rows = seq.reshape(-1, n)
+        if v.ndim == 0:
+            return mx.stack(
+                [mx.searchsorted(rows[i], v, side=s)
+                 for i in range(rows.shape[0])]).reshape(seq.shape[:-1])
+        vrows = v.reshape(-1, v.shape[-1])
+        return mx.stack(
+            [mx.searchsorted(rows[i], vrows[i], side=s)
+             for i in range(rows.shape[0])]).reshape(v.shape)
+
+    # the omarchy backend has no kernel for inputs wider than 32 bits
+    # (int64 seq or values, float64): integral sorts run on an explicit
+    # CPU stream, the same call _mode and _kthvalue make.
+    if seq.dtype.size > 4 or v.dtype.size > 4:
+        with mx.stream(mx.cpu):
+            r = _rows()
+    else:
+        r = _rows()
     return r.astype(mx.int32 if out_int32 else mx.int64)
+
+def _bucketize(input, boundaries, out_int32=False, right=False, **k):
+    # aten.bucketize(v, boundaries): searchsorted against a 1-D boundary
+    # tensor — the same lowering with boundaries as the sequence.
+    return _searchsorted(boundaries, input, out_int32=out_int32, right=right)
 
 def _bincount(input, weights=None, minlength=0, **k):
     # aten.bincount: 1-D non-negative ints -> counts of length
@@ -7678,8 +7713,7 @@ _FUNC_SPECS = {
     # into a zeros(minlength..max+1) buffer via array.at[].add.
     "bincount": _bincount,
     "searchsorted": _searchsorted,
-    "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
-        b, a, out_int32=out_int32, right=right),
+    "bucketize": _bucketize,
     "cumsum": lambda a, dim, dtype=None: _maybe_cast(mx.cumsum(a, axis=dim), "cumsum dtype", dtype),
     # scans and order statistics (PT-AL-m); torch.median takes the lower
     # middle element, torch.cummax reports the later tie index, and

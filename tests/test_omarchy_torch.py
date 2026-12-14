@@ -921,6 +921,27 @@ class TestOmarchyTorchBackend(unittest.TestCase):
             got32 = torch.from_numpy(np.array(ss(mseq, mvals, out_int32=True)))
             self.assertEqual(got32.dtype, torch.int32)
             self.assertTrue(torch.equal(got32, ref32), (seq, vals, got32, ref32))
+        # NaN ranks to len(seq) on both sides; a sorter reorders the
+        # sequence first, and a batched (N-D) sequence ranks per row.
+        seq = torch.tensor([1.0, 3.0, 5.0])
+        vals = torch.tensor([float("nan"), 4.0])
+        ref = torch.searchsorted(seq, vals)
+        got = torch.from_numpy(np.array(
+            ss(mx.array(seq.numpy()), mx.array(vals.numpy()))))
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+        uns = torch.tensor([5.0, 1.0, 3.0])
+        sorter = torch.argsort(uns)
+        ref = torch.searchsorted(uns, vals, sorter=sorter)
+        got = torch.from_numpy(np.array(
+            ss(mx.array(uns.numpy()), mx.array(vals.numpy()),
+               sorter=mx.array(sorter.numpy()))))
+        self.assertTrue(torch.equal(got, ref), (got, ref))
+        bseq = torch.tensor([[1.0, 4.0, 9.0], [2.0, 5.0, 8.0]])
+        bvals = torch.tensor([[0.0, 4.5, 10.0], [1.0, 5.0, 9.0]])
+        ref = torch.searchsorted(bseq, bvals, right=True)
+        got = torch.from_numpy(np.array(
+            ss(mx.array(bseq.numpy()), mx.array(bvals.numpy()), right=True)))
+        self.assertTrue(torch.equal(got, ref), (got, ref))
 
     def test_bincount_parity(self):
         """PT-IDX-b: the wheel backend lowers aten.bincount — int64 counts,
