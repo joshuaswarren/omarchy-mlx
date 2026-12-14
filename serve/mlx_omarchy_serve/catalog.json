@@ -69,7 +69,16 @@
         "variant": "4bit",
         "model_architecture": "Qwen3_5ForConditionalGeneration",
         "cache_behavior": "Serve screen 2026-09-20 (SPA, the T6021 qualification host): the multimodal checkpoint's ArraysCache is non-trimmable \u2014 prefix-trim replication is unbuildable on this checkpoint; long-context KV management cannot rely on cache trimming for this entry.",
-        "http_scope": "NARROW FUNCTIONAL SCOPE ONLY (SPA screen-2 receipts c0228a44/2a661e3f + scoped raw receipt c900a96d, the T6021 qualification host, wheel 0.32.3.dev202609201440+5b18306, mlx_lm.server 0.31.3): direct-launch HTTP qualified FUNCTIONALLY \u2014 of 7 requests, the functional subset returned HTTP 200 with completion id + usage (60 prompt / 128 completion tokens) + finish=length, zero errors; rates 2.12-2.69 tok/s and TTFT 1.110-1.127 s recorded as data, NOT perf claims. Provenance fatal-checked: wheel sha16 fe51534b, libmlx c28a485f, all 3 model shards sha256-verified vs the proven a second T6021 host snapshot (corrupt shard-2 blob caught and refetched). EXPLICIT NON-CLAIMS: cross-path (HTTP vs direct) numeric equivalence FAILED/OPEN \u2014 output divergence observed and preserved, no causal attribution; generated-ID equality over HTTP unprovable without server changes (text equality recorded); NOT a qualification of the managed omarchy mlx serve CLI (pending route-fix smoke); no ANE/vision/multimodal; no perf winner. Generation qualification (text CLI) is a separate, previously valid scope. Raw JSON: ~/servebench-qa-evidence/out13 on the T6021 qualification host."
+        "http_scope": "NARROW FUNCTIONAL SCOPE ONLY (SPA screen-2 receipts c0228a44/2a661e3f + scoped raw receipt c900a96d, the T6021 qualification host, wheel 0.32.3.dev202609201440+5b18306, mlx_lm.server 0.31.3): direct-launch HTTP qualified FUNCTIONALLY \u2014 of 7 requests, the functional subset returned HTTP 200 with completion id + usage (60 prompt / 128 completion tokens) + finish=length, zero errors; rates 2.12-2.69 tok/s and TTFT 1.110-1.127 s recorded as data, NOT perf claims. Provenance fatal-checked: wheel sha16 fe51534b, libmlx c28a485f, all 3 model shards sha256-verified vs the proven a second T6021 host snapshot (corrupt shard-2 blob caught and refetched). EXPLICIT NON-CLAIMS: cross-path (HTTP vs direct) numeric equivalence FAILED/OPEN \u2014 output divergence observed and preserved, no causal attribution; generated-ID equality over HTTP unprovable without server changes (text equality recorded); NOT a qualification of the managed omarchy mlx serve CLI (pending route-fix smoke); no ANE/vision/multimodal; no perf winner. Generation qualification (text CLI) is a separate, previously valid scope. Raw JSON: ~/servebench-qa-evidence/out13 on the T6021 qualification host.",
+        "backend_context_qualified_tokens": 32768,
+        "backend_context_peak_bytes": 28636790784,
+        "backend_context_receipt": "receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/README.md",
+        "backend_context_peak_bytes_by_tokens": {
+          "32768": 28636790784
+        },
+        "backend_context_receipts_by_tokens": {
+          "32768": "receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/receipt-32768.json"
+        }
       },
       "serve": {
         "backend": "mlx-lm",

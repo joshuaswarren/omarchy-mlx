@@ -1,0 +1,67 @@
+{
+  "pair": "quality",
+  "tokens": 32768,
+  "steps": {
+    "omp_shaped": {
+      "http": 200,
+      "seconds": 61.17,
+      "prompt_tokens": 9863,
+      "reply": "ok\n\n"
+    },
+    "needle_near_cap": {
+      "http": 200,
+      "seconds": 217.18,
+      "prompt_tokens": 31134,
+      "found": true,
+      "reply": "7316"
+    },
+    "over_cap": {
+      "http": 404,
+      "seconds": 0.03,
+      "body": "request rejected: prompt (40472 tokens) + max_tokens (30) exceeds the admitted context budget of 32768; lower the prompt or max_tokens"
+    },
+    "alive_after_refusal": {
+      "http": 200
+    }
+  },
+  "mem_available_kb_baseline": 97497504,
+  "context_before": 4096,
+  "mem_available_kb_at_4096": 95271120,
+  "ensure_context": {
+    "ok": true,
+    "changed": true,
+    "context_tokens": 32768,
+    "chat_prompt_cache_size": 1,
+    "limits": {
+      "model": 262144,
+      "backend": null,
+      "memory": 987645,
+      "latency": null
+    },
+    "requested": 32768
+  },
+  "context_after": 32768,
+  "prefill_step_size": 255,
+  "mem_available_kb_idle_at_cap": 94551296,
+  "worker_idle_kb": {
+    "RssAnon": 367888,
+    "RssFile": 139152,
+    "RssShmem": 126944
+  },
+  "tokens_per_sentence": 25.0,
+  "worker_peak_rss_kb": 27965616,
+  "mem_available_kb_after": 73036000,
+  "pair_peak_footprint_kb": 29562144,
+  "worker_peak_kb": {
+    "VmHWM": 27965616,
+    "RssAnon": 662032,
+    "RssFile": 152320,
+    "RssShmem": 26875200
+  },
+  "estimate_bytes": {
+    "no_prefill": 22215660334,
+    "with_step": 24723965998,
+    "step": 255
+  },
+  "pass": true
+}
