@@ -8716,7 +8716,7 @@ static bool dispatch_softmax_chunked(
           omarchy::ComputeKernel::SoftmaxNormalizeBF16),
       norm_bindings,
       norm_params,
-      std::min(norm_params.count, omarchy::kMaxComputeGroupCountX));
+      omarchy::compute_dispatch_group_count(norm_params.count));
   encoder.add_temporary(partials);
   encoder.add_temporary(ms);
   return true;
