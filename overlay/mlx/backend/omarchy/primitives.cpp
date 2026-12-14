@@ -28836,6 +28836,52 @@ void GatherInt8Matmul::eval_gpu(
       (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
       grp >= 32u && grp <= 131072u &&
       encoder.device().capabilities().max_compute_shared_memory_size >= 31360u;
+  if (use_nax_s8) {
+    const auto& gcaps = encoder.device().capabilities();
+    const char* gv2_env = omarchy::env_str("MLX_OMARCHY_GATHER_INT8_NAX_V2");
+    const bool gv2_part_ok = gv2_env != nullptr
+        ? (gv2_env[0] != '\0' && std::strcmp(gv2_env, "0") != 0)
+        : (gcaps.device_name.find("RADV GFX1201") != std::string::npos);
+    constexpr uint32_t kGatherInt8S8Coop16V2SharedBytes = 29184u;
+    const bool gv2_ready = gv2_part_ok &&
+        (params.lhs_offset & 15u) == 0u &&
+        (params.rhs_offset & 15u) == 0u &&
+        (params.shape[3] & 3u) == 0u &&
+        (gcaps.subgroup_size == 32u ||
+         gcaps.subgroup_size_32_admitted_max_wg >= 256u) &&
+        gcaps.max_compute_work_group_invocations >= 256u &&
+        gcaps.max_compute_work_group_size[0] >= 256u &&
+        gcaps.max_compute_shared_memory_size >= kGatherInt8S8Coop16V2SharedBytes;
+    if (gv2_ready) {
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          gcaps,
+          true,
+          "GatherInt8MatmulS8Coop16V2Op",
+          "cooperative_matrix_s8_16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+          hw.cooperative_matrix_s8_16 &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+              hw.max_compute_work_group_invocations >= 256u &&
+              hw.max_compute_work_group_size[0] >= 256u &&
+              hw.max_compute_shared_memory_size >=
+                  kGatherInt8S8Coop16V2SharedBytes);
+      const uint64_t v2_n_tiles = (static_cast<uint64_t>(n) + 127u) / 128u;
+      const uint64_t v2_m_tiles = (static_cast<uint64_t>(rows) + 127u) / 128u;
+      const uint64_t total_tiles = v2_m_tiles * v2_n_tiles;
+      const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
+          total_tiles, omarchy::kMaxComputeGroupCountX));
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherInt8MatmulS8Coop16V2Op,
+          bindings,
+          params,
+          gx,
+          1u,
+          1u);
+      return;
+    }
+  }
   const auto g_kernel = use_nax_s8
       ? omarchy::ComputeKernel::GatherInt8MatmulS8Coop16Op
       : (use_coop ? omarchy::ComputeKernel::GatherInt8MatmulF32CoopOp
