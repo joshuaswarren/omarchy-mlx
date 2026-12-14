@@ -10,8 +10,10 @@
 // Weight unpack matches qmm_coopmat_q236.comp (Q8 matches the byte-low
 // word pair of qmm_coopmat.comp's 8-bit lane). Group size is
 // params.reduce_size in {32, 64, 128}. MLX_OMARCHY_QMM_INTEL_Q236=1
-// (Q2/Q3/Q6) or MLX_OMARCHY_QMM_INTEL_Q8=1 (Q8) opts in. Unset stays
-// on the tile path: the bf16 product is not 0-ULP against that path.
+// (Q2/Q3/Q6) opts in; Q8 is default-on per the 2026-12-02 standing rule
+// and MLX_OMARCHY_NO_QMM_INTEL_Q8=1 restores the tile path: the bf16
+// product is not 0-ULP against that path, the measured contract is
+// generated-id parity.
 
 #ifndef QBITS
 #define QBITS 6

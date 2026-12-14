@@ -17736,14 +17736,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     // Q8 prefill on BMG's 8x16x16 bf16 shape. Same tile, byte-pair unpack
     // (qmm_coopmat.comp 8-bit lane), and store rounding as the Q2/Q3/Q6
-    // route above. Opt-in for the same non-0-ULP reason: the bf16 product
-    // rounds the dequantized weight.
-    {
-      const char* q8_env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL_Q8");
-      const bool q8_on =
-          q8_env != nullptr && q8_env[0] != '\0' &&
-          std::strcmp(q8_env, "0") != 0;
-      if (q8_on && rb_enabled && !coopmat_disabled && bits_ == 8 &&
+    // route above. Default-on per the 2026-12-02 standing rule (matching
+    // the QmmPrefillCoopmat16Xe route): the bf16 product is not 0-ULP vs
+    // the tile path - the contract, as for the sibling routes, is
+    // generated-id parity, measured. MLX_OMARCHY_NO_QMM_INTEL_Q8=1
+    // restores the tile path for A/B.
+    static const bool qmm_intel_q8_disabled =
+        omarchy::env_flag("MLX_OMARCHY_NO_QMM_INTEL_Q8");
+    if (!qmm_intel_q8_disabled && rb_enabled && !coopmat_disabled && bits_ == 8 &&
           (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
           transpose_ && out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
           scales_d.dtype() == bfloat16 && biases_d.dtype() == bfloat16 &&
@@ -17788,7 +17788,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               });
           return;
         }
-      }
     }
     // The kernel's global A-tile loads read whole 16-row blocks, so the
     // route only takes calls whose matrix_m is a multiple of the tile
