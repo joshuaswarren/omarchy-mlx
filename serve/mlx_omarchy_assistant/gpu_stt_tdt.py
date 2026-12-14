@@ -151,7 +151,7 @@ def fast_tdt_decode(model, mel, window: int = 32) -> object:
     return sentences_to_result(tokens_to_sentences(hypothesis))
 
 
-def sparse_tdt_decode(model, mel) -> object:
+def sparse_tdt_decode(model, mel, window: int = 0) -> object:
     """Greedy TDT decode of one mel, exact-equivalent to ParakeetTDT.decode.
 
     ``mel`` is ``[T, mel_dim]`` or ``[1, T, mel_dim]``; the result is the
@@ -171,6 +171,21 @@ def sparse_tdt_decode(model, mel) -> object:
 
     Visited positions, emitted tokens, the ``max_symbols`` cap and the
     AlignedToken fields all match the reference bit for bit.
+
+    ``window > 0`` batches the joint itself: one joint call covers the
+    next ``window`` visited-frame candidates against the cached decoder
+    output, argmaxed once, so a stretch of non-emitting frames costs one
+    sync per window instead of one per frame. The walk consumes entries
+    only for frames the reference would consult; at the first emission
+    the rest of the window is stale (its logits used the old decoder
+    output) and is recomputed from the new time, which is what keeps the
+    visited positions exact. The waste is at most ``window`` extra joint
+    calls per emitted token - small matmuls against the per-frame device
+    round-trip they save. In exact arithmetic the consumed entries are
+    the reference's own logits; bf16 batched matmuls may reduce in a
+    different order than single-frame calls, so near-tie argmaxes can
+    flip as they already can in ``fast_tdt_decode`` (same disclosure as
+    the ``on`` mode). ``window`` defaults to 0: the exact per-frame walk.
     """
     import mlx.core as mx
 
@@ -213,6 +228,23 @@ def sparse_tdt_decode(model, mel) -> object:
     time = 0
     new_symbols = 0
 
+    window = max(int(window or 0), 0)
+
+    def _emit(pred_token_i, time_i, duration_i):
+        """Emission bookkeeping shared by both walks (caller advances time)."""
+        nonlocal last_token, dec_state, decoder_output
+        last_token = pred_token_i
+        dec_state = pending_state
+        decoder_output = None
+        if not tokenizer.is_special_token(last_token, vocabulary):
+            hypothesis.append(AlignedToken(
+                last_token,
+                start=time_i * subsampling / sample_rate * hop_length,
+                duration=duration_i * subsampling / sample_rate
+                * hop_length,
+                text=tokenizer.decode([last_token], vocabulary),
+            ))
+
     while time < max_length:
         if decoder_output is None:
             current_token = mx.array([[last_token]], dtype=mx.int32)
@@ -227,23 +259,50 @@ def sparse_tdt_decode(model, mel) -> object:
             mx.eval(decoder_output, hidden_out, cell_out)
             pending_state = (hidden_out, cell_out)
 
+        if window:
+            win_start = time
+            win_end = min(win_start + window, max_length)
+            logits = model.joint(features[:, win_start:win_end, :], decoder_output)
+            pred_ids = mx.argmax(logits[0, :, 0, : blank_id + 1], axis=-1)
+            decisions = mx.argmax(logits[0, :, 0, blank_id + 1 :], axis=-1)
+            both = mx.stack([pred_ids, decisions], axis=-1)
+            mx.eval(both)
+            walk = np.asarray(both).tolist()
+            # Absolute-frame indexing: a blank with duration 0 leaves time
+            # unchanged, and the reference re-consults the same frame's joint
+            # slice until the max_symbols cap advances it. Indexing by offset
+            # would read the next frame's entry after a stall, so index by
+            # `time - win_start` like fast_tdt_decode does - exact by
+            # construction.
+            while time < win_end:
+                pred_token_i, decision_i = walk[time - win_start]
+                duration_i = durations[decision_i]
+                if pred_token_i != blank_id:
+                    _emit(pred_token_i, time, duration_i)
+                    time += duration_i
+                    new_symbols += 1
+                    if duration_i != 0:
+                        new_symbols = 0
+                    elif max_symbols is not None and max_symbols <= new_symbols:
+                        time += 1
+                        new_symbols = 0
+                    break  # later entries used the stale decoder output
+                time += duration_i
+                new_symbols += 1
+                if duration_i != 0:
+                    new_symbols = 0
+                elif max_symbols is not None and max_symbols <= new_symbols:
+                    time += 1
+                    new_symbols = 0
+            continue
+
         both = joint_step(features[:, time : time + 1], decoder_output)
         mx.eval(both)
         pred_token_i, decision_i = np.asarray(both).tolist()
         duration_i = durations[decision_i]
 
         if pred_token_i != blank_id:
-            last_token = pred_token_i
-            dec_state = pending_state
-            decoder_output = None
-            if not tokenizer.is_special_token(last_token, vocabulary):
-                hypothesis.append(AlignedToken(
-                    last_token,
-                    start=time * subsampling / sample_rate * hop_length,
-                    duration=duration_i * subsampling / sample_rate
-                    * hop_length,
-                    text=tokenizer.decode([last_token], vocabulary),
-                ))
+            _emit(pred_token_i, time, duration_i)
         time += duration_i
         new_symbols += 1
         if duration_i != 0:

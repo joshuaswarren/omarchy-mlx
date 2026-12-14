@@ -103,7 +103,10 @@ def _fast_tdt_mode() -> str:
     skipped on non-emitting frames, pred/duration argmaxes stacked into one
     host read. Exact-equivalent to the reference loop by construction; the
     stage table names decoder at 38 percent of request_total, nearly all
-    sync-bound.
+    sync-bound. With ``MLX_OMARCHY_GPU_STT_SPARSE_WINDOW`` set to a frame
+    count, the sparse walk additionally batches the joint itself over that
+    many candidate frames per sync (see ``gpu_stt_tdt.sparse_tdt_decode``;
+    default 0 keeps the exact per-frame walk).
     """
     mode = os.environ.get("MLX_OMARCHY_GPU_STT_FAST_TDT", "").strip().lower()
     return mode if mode in ("on", "sparse") else "off"
@@ -279,8 +282,10 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
                     stages.mel_ms += (time.perf_counter() - t_mel) * 1000
                 t_dec = time.perf_counter()
                 if _fast_tdt_mode() == "sparse":
-                    text = str(
-                        gpu_stt_tdt.sparse_tdt_decode(model, mel).text or "")
+                    sparse_window = int(os.environ.get(
+                        "MLX_OMARCHY_GPU_STT_SPARSE_WINDOW", "0") or 0)
+                    text = str(gpu_stt_tdt.sparse_tdt_decode(
+                        model, mel, sparse_window).text or "")
                 else:
                     window = int(os.environ.get(
                         "MLX_OMARCHY_GPU_STT_FAST_TDT_WINDOW", "32") or 32)
