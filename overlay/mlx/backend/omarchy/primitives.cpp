@@ -5916,6 +5916,58 @@ void dispatch_gather_qmm(
           binding(*biases_d),
           binding(lhs_d),
           binding(rhs_d)};
+      const char* nax_v2_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
+      const bool nax_v2_enabled =
+          (nax_v2_env == nullptr || std::strcmp(nax_v2_env, "0") != 0);
+      const char* tm_env = omarchy::env_str("MLX_OMARCHY_GATHER_AFFINE_V2_TM");
+      const bool want_m128 = tm_env != nullptr
+          ? (std::strcmp(tm_env, "128") == 0)
+          : (tile_experts > 0 && index_count >= 96u * tile_experts);
+      const uint32_t v2_shared_bytes = want_m128 ? 26624u : 20480u;
+      const bool v2_wg256_ok =
+          (tile_aff_caps.subgroup_size == 32u ||
+           tile_aff_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          tile_aff_caps.max_compute_work_group_invocations >= 256u &&
+          tile_aff_caps.max_compute_work_group_size[0] >= 256u &&
+          tile_aff_caps.max_compute_shared_memory_size >= v2_shared_bytes;
+      const bool v2_align_ok = (params.lhs_offset & 3u) == 0u &&
+          (bits == 8 ? ((params.rhs_offset & 3u) == 0u)
+                     : ((params.rhs_offset & 1u) == 0u));
+      if (nax_v2_enabled && v2_wg256_ok && v2_align_ok) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            tile_aff_caps,
+            true,
+            "GatherQmmTileAffineCoopmat16V2F16",
+            "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+            coop_hw.storage_buffer_16bit_access && coop_hw.shader_float16 &&
+                coop_hw.vulkan_memory_model &&
+                omarchy::cooperative_matrix_advertises(
+                    coop_hw.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::Float16)) &&
+                (coop_hw.subgroup_size == 32u ||
+                 coop_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                coop_hw.max_compute_work_group_invocations >= 256u &&
+                coop_hw.max_compute_work_group_size[0] >= 256u &&
+                coop_hw.max_compute_shared_memory_size >= v2_shared_bytes);
+        const omarchy::ComputeKernel v2_k = want_m128
+            ? (bits == 4
+                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32F16
+                   : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32F16)
+            : (bits == 4
+                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32F16
+                   : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M64K32F16);
+        const uint32_t v2_tm = want_m128 ? 128u : 64u;
+        encoder.dispatch_compute(
+            v2_k,
+            affine_tile_bindings,
+            params,
+            checked_u32((n + 127u) / 128u, tag, out),
+            static_cast<uint32_t>((index_count + v2_tm - 1u) / v2_tm),
+            1u);
+        return;
+      }
       encoder.dispatch_compute(
           omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16F16,
           affine_tile_bindings,
@@ -6133,6 +6185,59 @@ void dispatch_gather_qmm(
           binding(*biases_d),
           binding(lhs_d),
           binding(rhs_d)};
+      const char* nax_v2_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
+      const bool nax_v2_enabled =
+          (nax_v2_env == nullptr || std::strcmp(nax_v2_env, "0") != 0);
+      const char* tm_env = omarchy::env_str("MLX_OMARCHY_GATHER_AFFINE_V2_TM");
+      const bool want_m128 = tm_env != nullptr
+          ? (std::strcmp(tm_env, "128") == 0)
+          : (tile_experts > 0 && index_count >= 96u * tile_experts);
+      const uint32_t v2_shared_bytes = want_m128 ? 26624u : 20480u;
+      const bool v2_wg256_ok =
+          (tile_caps.subgroup_size == 32u ||
+           tile_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          tile_caps.max_compute_work_group_invocations >= 256u &&
+          tile_caps.max_compute_work_group_size[0] >= 256u &&
+          tile_caps.max_compute_shared_memory_size >= v2_shared_bytes;
+      const bool v2_align_ok = (params.lhs_offset & 3u) == 0u &&
+          (bits == 8 ? ((params.rhs_offset & 3u) == 0u)
+                     : ((params.rhs_offset & 1u) == 0u));
+      if (nax_v2_enabled && v2_wg256_ok && (k % 32 == 0) &&
+          (bits == 4 || bits == 8) &&
+          (group_size == 32 || group_size == 64 || group_size == 128) &&
+          v2_align_ok) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            tile_caps,
+            true,
+            "GatherQmmTileAffineCoopmat16V2BF16",
+            "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+            coop_hw.cooperative_matrix_bf16 &&
+                omarchy::cooperative_matrix_advertises(
+                    coop_hw.cooperative_matrix_shapes,
+                    omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+                (coop_hw.subgroup_size == 32u ||
+                 coop_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                coop_hw.max_compute_work_group_invocations >= 256u &&
+                coop_hw.max_compute_work_group_size[0] >= 256u &&
+                coop_hw.max_compute_shared_memory_size >= v2_shared_bytes);
+        const omarchy::ComputeKernel v2_k = want_m128
+            ? (bits == 4
+                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32BF16
+                   : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16)
+            : (bits == 4
+                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32BF16
+                   : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M64K32BF16);
+        const uint32_t v2_tm = want_m128 ? 128u : 64u;
+        encoder.dispatch_compute(
+            v2_k,
+            affine_tile_bindings,
+            params,
+            checked_u32((n + 127u) / 128u, tag, out),
+            static_cast<uint32_t>((index_count + v2_tm - 1u) / v2_tm),
+            1u);
+        return;
+      }
       encoder.dispatch_compute(
           omarchy::ComputeKernel::GatherQmmTileAffineCoopmat16BF16,
           affine_tile_bindings,
