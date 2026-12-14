@@ -20,7 +20,7 @@
  "exit_status": 0,
  "kernel": "7.3.0-6-1-egpu-ARCH",
  "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists.",
- "production_source_commit": "9510b6f (G14C coopmat8 f16 gather head: device.h adds gather_qmm_tile_coopmat8_f16_default_part; kvarn shader and test sources byte-identical to the prior run). Re-run on the same M2 Max, driver and kernel; same 66 kvarn dispatches.",
+ "production_source_commit": "5eb8740 (G14C rows Q4 gather head: device.h adds gather_qmm_q4_rows_enabled; kvarn shader and test sources byte-identical to the prior run). Re-run on the same M2 Max, driver and kernel; same 66 kvarn dispatches.",
  "shapes": [
   {
    "case": "mixed packed+residual",
@@ -63,14 +63,14 @@
   }
  ],
  "source_sha256": {
-  "overlay/mlx/backend/omarchy/device.h": "8b8d0d672528befbfd24ac45c775d4ddbc3eecdb5741af4888e5b7aed1089064",
+  "overlay/mlx/backend/omarchy/device.h": "ff13440c143fd045947090c254fd84e572f30972ad833fa31fb8392a24360b6a",
   "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
   "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "ffa4e5bc16a6bfbe71f37689a130ca2a71b7a9b50555065eaa7dcd62f2ac0063"
  },
  "test_binary": "omarchy_sdpa_decode_fused_tests",
- "test_binary_sha256": "2ac8bbe64a26f5b44604f5bdc1e8faaa2ee6fe6261a842cf19e0459ddf9047ba",
+ "test_binary_sha256": "c2ba3402e5bf90aced9b35f2219bb11e1cbea1db00a7c2e39dd238527c2977b3",
  "test_cases_passed": 1,
  "timeline_busy_events_dropped": 0,
  "timeline_events_dropped": 0,
- "timeline_sha256": "ba58c67b5bfcfcd07ef89c5e09c9efe6f8596763a20734e7b16c6a4927f4cdfd"
+ "timeline_sha256": "e83504f41d96371f286058e8579ab7b178b54824a8a803bc1eca77d4781bc5dd"
 }

@@ -1390,6 +1390,8 @@
 #include "gather_qmm_word_bf16.h"
 #include "gather_qmm_word_f16.h"
 #include "gather_qmm_q4_w2_r4s8_bf16.h"
+#include "gather_qmm_q4_w2_rows_t3c4_bf16.h"
+#include "gather_qmm_q4_w2_rows_t3c4_f16.h"
 #include "gather_qmm_q4_w2_r4s8_f16.h"
 #include "gather_qmm_q8_w4_r4s8_bf16.h"
 #include "gather_qmm_q8_w4_r4s8_f16.h"
@@ -2334,6 +2336,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::MatmulSplitKF32:
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
+    case ComputeKernel::GatherQmmQ4W2RowsT3C4BF16:
+    case ComputeKernel::GatherQmmQ4W2RowsT3C4F16:
     case ComputeKernel::GatherQmmQ8W4R4S8BF16:
     case ComputeKernel::GatherQmmQ8W4R4S8F16:
     case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
@@ -6127,6 +6131,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_f16, gather_qmm_word_f16_size};
     case ComputeKernel::GatherQmmQ4W2R4S8BF16:
       return {gather_qmm_q4_w2_r4s8_bf16, gather_qmm_q4_w2_r4s8_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2RowsT3C4BF16:
+      return {gather_qmm_q4_w2_rows_t3c4_bf16, gather_qmm_q4_w2_rows_t3c4_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2RowsT3C4F16:
+      return {gather_qmm_q4_w2_rows_t3c4_f16, gather_qmm_q4_w2_rows_t3c4_f16_size};
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
       return {gather_qmm_q4_w2_r4s8_f16, gather_qmm_q4_w2_r4s8_f16_size};
     case ComputeKernel::GatherQmmQ8W4R4S8BF16:
