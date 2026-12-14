@@ -1259,33 +1259,37 @@ def _searchsorted(sorted_seq, values, out_int32=False, right=False,
         _raise("searchsorted out")
     s = "right" if right else (side if side in ("left", "right") else "left")
     seq = _mx(sorted_seq)
-    if sorter is not None:
-        seq = mx.take(seq, _mx(sorter).astype(mx.int32), axis=-1)
     v = values if isinstance(values, mx.array) else mx.array(values)
-    n = seq.shape[-1] if seq.ndim else 0
+    sr = _mx(sorter) if sorter is not None else None
+    # the omarchy backend has no kernel for inputs wider than 32 bits
+    # (int64 seq, values or sorter, float64): the whole op body — sorter
+    # take included — runs on an explicit CPU stream, the same call
+    # _mode and _kthvalue make.
+    wide = (seq.dtype.size > 4 or v.dtype.size > 4 or
+            (sr is not None and sr.dtype.size > 4))
 
     def _rows():
+        s_ = seq if sr is None else mx.take(
+            seq, sr.astype(mx.int32), axis=-1)
+        n = s_.shape[-1] if s_.ndim else 0
         # mx.searchsorted is 1-D only, so a batched sequence ranks per
         # leading row; aten requires values scalar or same-rank with
         # matching leading dims there.
-        if seq.ndim == 1:
-            return mx.searchsorted(seq, v, side=s)
-        if v.ndim > 0 and (v.ndim != seq.ndim or v.shape[:-1] != seq.shape[:-1]):
+        if s_.ndim == 1:
+            return mx.searchsorted(s_, v, side=s)
+        if v.ndim > 0 and (v.ndim != s_.ndim or v.shape[:-1] != s_.shape[:-1]):
             return _raise("searchsorted input shape")
-        rows = seq.reshape(-1, n)
+        rows = s_.reshape(-1, n)
         if v.ndim == 0:
             return mx.stack(
                 [mx.searchsorted(rows[i], v, side=s)
-                 for i in range(rows.shape[0])]).reshape(seq.shape[:-1])
+                 for i in range(rows.shape[0])]).reshape(s_.shape[:-1])
         vrows = v.reshape(-1, v.shape[-1])
         return mx.stack(
             [mx.searchsorted(rows[i], vrows[i], side=s)
              for i in range(rows.shape[0])]).reshape(v.shape)
 
-    # the omarchy backend has no kernel for inputs wider than 32 bits
-    # (int64 seq or values, float64): integral sorts run on an explicit
-    # CPU stream, the same call _mode and _kthvalue make.
-    if seq.dtype.size > 4 or v.dtype.size > 4:
+    if wide:
         with mx.stream(mx.cpu):
             r = _rows()
     else:
