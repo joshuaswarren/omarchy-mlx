@@ -3122,6 +3122,10 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmWordQ6BF16,
   GatherQmmWordQ6F16,
+  // Vectorized vec4-state + uvec2-Q/K native-GQA recur32 GDN prefill/verify
+  // (shaders/gated_delta_prefill_recur32.comp -DVEC4_GQA=1).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaPrefillRecur32Vec4BF16,
   Count,
 };
 

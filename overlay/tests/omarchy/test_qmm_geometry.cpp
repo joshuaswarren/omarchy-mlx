@@ -974,7 +974,7 @@ int main(int argc, char** argv) {
       const std::string m1u = "Apple M1 Ultra (G13D C0)";
       const std::string m4p = "Apple M4 Pro (G16S B1)";
       const std::string a18p = "Apple A18 Pro (G17P B1)";
-      if (gdn_recur32_default_mode(m2, false, false) != 1 ||
+      if (gdn_recur32_default_mode(m2, false, false) != 2 ||
           gdn_recur32_default_mode(m2, true, false) != 0 ||
           gdn_recur32_default_mode(m2, false, true) != 0 ||
           gdn_recur32_default_mode(m4p, false, false) != 2 ||

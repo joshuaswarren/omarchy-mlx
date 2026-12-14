@@ -999,6 +999,7 @@ omarchy_shader(gated_delta_prefill_coopmat_hoist_bf16 shaders/gated_delta_prefil
 # benched; MLX_OMARCHY_GDN_RECUR32=1 selects it.
 omarchy_shader(gated_delta_prefill_recur32_bf16 shaders/gated_delta_prefill_recur32.comp)
 omarchy_shader(gated_delta_prefill_recur32_masked_bf16 shaders/gated_delta_prefill_recur32.comp -DMASKED=1)
+omarchy_shader(gated_delta_prefill_recur32_vec4_bf16 shaders/gated_delta_prefill_recur32.comp -DVEC4_GQA=1)
 # 8-lane specialization of the recur32 route (llama.cpp#33645 lanes_8):
 # four rows per subgroup, 16 f32 state elements per lane, 3-step XOR
 # reductions. Default ON inside the recur32 route for maskless T >= 128;
