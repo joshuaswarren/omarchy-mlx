@@ -5767,7 +5767,10 @@ void dispatch_gather_qmm(
       coopmat8_env[0] != '\0' && coopmat8_env[0] != '0';
   const bool coopmat8_rows_ok = coopmat8_forced
       ? (index_count >= 16)
-      : (index_count >= 64 && index_count >= 6 * tile_experts);
+      : (index_count >= 64 &&
+         index_count >= omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert(
+                            tile_caps.device_name) *
+                 tile_experts);
   const bool use_tile_coopmat8 = !use_tile_coopmat16 && right_sorted &&
       m == 1 && transpose &&
       (affine48_layout_ok || (affine5_layout_ok && coopmat8_forced)) &&

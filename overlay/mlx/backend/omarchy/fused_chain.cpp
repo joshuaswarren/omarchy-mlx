@@ -8030,7 +8030,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             const bool cm8_rows = cm8_forced
                 ? (index_count >= 16)
                 : (index_count >= 64 &&
-                   static_cast<size_t>(index_count) >= 6u * tile_experts);
+                   static_cast<size_t>(index_count) >=
+                       omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert(
+                           caps.device_name) *
+                           tile_experts);
             constexpr uint32_t kTileCm8SharedBytes =
                 (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
             cm8_will_run = cm8_rows && (cm8_forced || !tile_disabled) &&
