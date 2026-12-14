@@ -947,6 +947,13 @@
 #include "qmm_vec_mxfp4_batch6_bf16.h"
 #include "qmm_vec_mxfp4_batch7_bf16.h"
 #include "qmm_vec_mxfp4_batch8_bf16.h"
+#include "qmm_vec_mxfp4_batch2_f16.h"
+#include "qmm_vec_mxfp4_batch3_f16.h"
+#include "qmm_vec_mxfp4_batch4_f16.h"
+#include "qmm_vec_mxfp4_batch5_f16.h"
+#include "qmm_vec_mxfp4_batch6_f16.h"
+#include "qmm_vec_mxfp4_batch7_f16.h"
+#include "qmm_vec_mxfp4_batch8_f16.h"
 #include "qmm_vec_mxfp8_batch1_bf16.h"
 #include "qmm_vec_mxfp8_batch2_bf16.h"
 #include "qmm_vec_mxfp8_batch3_bf16.h"
@@ -1920,6 +1927,13 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecMxfp4Batch6BF16:
     case ComputeKernel::QmmVecMxfp4Batch7BF16:
     case ComputeKernel::QmmVecMxfp4Batch8BF16:
+    case ComputeKernel::QmmVecMxfp4Batch2F16:
+    case ComputeKernel::QmmVecMxfp4Batch3F16:
+    case ComputeKernel::QmmVecMxfp4Batch4F16:
+    case ComputeKernel::QmmVecMxfp4Batch5F16:
+    case ComputeKernel::QmmVecMxfp4Batch6F16:
+    case ComputeKernel::QmmVecMxfp4Batch7F16:
+    case ComputeKernel::QmmVecMxfp4Batch8F16:
     case ComputeKernel::QmmVecMxfp8Batch1BF16:
     case ComputeKernel::QmmVecMxfp8Batch2BF16:
     case ComputeKernel::QmmVecMxfp8Batch3BF16:
@@ -4313,6 +4327,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_mxfp4_batch7_bf16, qmm_vec_mxfp4_batch7_bf16_size};
     case ComputeKernel::QmmVecMxfp4Batch8BF16:
       return {qmm_vec_mxfp4_batch8_bf16, qmm_vec_mxfp4_batch8_bf16_size};
+    case ComputeKernel::QmmVecMxfp4Batch2F16:
+      return {qmm_vec_mxfp4_batch2_f16, qmm_vec_mxfp4_batch2_f16_size};
+    case ComputeKernel::QmmVecMxfp4Batch3F16:
+      return {qmm_vec_mxfp4_batch3_f16, qmm_vec_mxfp4_batch3_f16_size};
+    case ComputeKernel::QmmVecMxfp4Batch4F16:
+      return {qmm_vec_mxfp4_batch4_f16, qmm_vec_mxfp4_batch4_f16_size};
+    case ComputeKernel::QmmVecMxfp4Batch5F16:
+      return {qmm_vec_mxfp4_batch5_f16, qmm_vec_mxfp4_batch5_f16_size};
+    case ComputeKernel::QmmVecMxfp4Batch6F16:
+      return {qmm_vec_mxfp4_batch6_f16, qmm_vec_mxfp4_batch6_f16_size};
+    case ComputeKernel::QmmVecMxfp4Batch7F16:
+      return {qmm_vec_mxfp4_batch7_f16, qmm_vec_mxfp4_batch7_f16_size};
+    case ComputeKernel::QmmVecMxfp4Batch8F16:
+      return {qmm_vec_mxfp4_batch8_f16, qmm_vec_mxfp4_batch8_f16_size};
     case ComputeKernel::QmmVecMxfp8Batch1BF16:
       return {qmm_vec_mxfp8_batch1_bf16, qmm_vec_mxfp8_batch1_bf16_size};
     case ComputeKernel::QmmVecMxfp8Batch2BF16:
