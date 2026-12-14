@@ -179,8 +179,10 @@ const SimulationProfile kProfiles[] = {
         "m6-g18g",
         "honeykrisp_fork",
         "Apple M6 (G18G) device name over the runtime capability set: "
-        "the GDN fused routes compose on the part "
-        "(gdn_g18g_composed_default); no capability axis changes",
+        "the GDN forward/prefill fused routes compose on the part "
+        "(gdn_g18g_composed_default) while raw-gates decode follows the "
+        "driver whitelist (gdn_g18g_decode_fused_default_part); no "
+        "capability axis changes",
         -1,
         0,
         kAllSubgroupOps,

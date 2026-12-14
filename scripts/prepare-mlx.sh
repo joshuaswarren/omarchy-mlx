@@ -398,6 +398,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # Qwen3.5 batch8 prefill held ~8 GiB per layer and failed GEM_CREATE).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gated-delta-fallback-order.patch"
+# GatedDeltaUpdate::use_fallback gains a raw_gates trailing arg so the
+# raw-gates decode call site can be admitted on chips (G18G) whose fused
+# forward family still composes. Other backends take the unused param.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gated-delta-raw-fallback.patch"
 
 # Fused shared-expert gated residual (fast::moe_shared_residual). Same
 # last-in-series position: written against the hc_inject additions above;
