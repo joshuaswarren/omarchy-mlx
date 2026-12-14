@@ -11,6 +11,7 @@ HEADER = (
     "enum class ComputeKernel : uint16_t {\n"
     "  Alpha,\n"
     "  Retired, // retired: no shader; the id stays\n"
+    "  Blocky, /* a block comment; the id stays */\n"
     "  // a comment line with a brace }\n"
     "  Gamma,\n"
     "  Count,\n"
@@ -32,7 +33,7 @@ class KernelEnumParserTests(unittest.TestCase):
             header = Path(td) / "compute.h"
             header.write_text(HEADER, encoding="utf-8")
             names = getattr(load(script), function)(str(header))
-        self.assertEqual(names, ["Alpha", "Retired", "Gamma"])
+        self.assertEqual(names, ["Alpha", "Retired", "Blocky", "Gamma"])
 
     def test_chain_census(self):
         self.check("chain_census.py", "kernel_names")
