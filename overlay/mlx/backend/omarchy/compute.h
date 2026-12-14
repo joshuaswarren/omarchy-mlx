@@ -3097,6 +3097,7 @@ enum class ComputeKernel : uint16_t {
   Int8MatmulGemvBatch6Op,
   Int8MatmulGemvBatch7Op,
   Int8MatmulGemvBatch8Op,
+  GatherInt8MatmulGemvOp,
   Count,
 };
 
