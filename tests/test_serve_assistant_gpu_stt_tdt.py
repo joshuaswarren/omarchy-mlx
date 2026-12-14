@@ -258,8 +258,8 @@ class SparseTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
     """sparse_tdt_decode(model, mel) must equal ParakeetTDT.decode(mel)[0].
 
     Same fixtures and walk assertions as the fast-path suite; the sparse
-    variant has no window parameter — embed+RNN run once per emitted token
-    and every visited frame gets one stacked argmax read.
+    variant runs embed+RNN once per emitted token and every visited frame
+    gets one stacked argmax read.
     """
 
     def _check_equal(self, model, mel, windows=(32,)):
@@ -279,6 +279,35 @@ class SparseTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
         self.assertEqual([t[0] for t in sparse_tokens], ref_walk)
         self.assertEqual(sparse_tokens, ref_tokens)
         self.assertEqual(sparse.text, reference.text)
+
+
+class WindowedSparseTdtDecodeEqualityTest(SparseTdtDecodeEqualityTest):
+    """sparse_tdt_decode(model, mel, window=W) must equal the reference too.
+
+    Same fixtures and assertions as the sparse suite; the windowed walk
+    batches the joint over W candidate frames against the cached decoder
+    output and recomputes from the first emission, so visited frames,
+    tokens and timestamps still match the reference exactly.
+    """
+
+    def _check_equal(self, model, mel, windows=(4, 32)):
+        reference = model.decode(mel)[0]
+        ref_walk = [t[0] for t in self._reference_tokens(model, mel)]
+        ref_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in reference.sentences
+            for t in s.tokens
+        ]
+        for w in windows:
+            got = self.tdt.sparse_tdt_decode(model, mel, w)
+            got_tokens = [
+                (t.id, round(t.start, 6), round(t.duration, 6))
+                for s in got.sentences
+                for t in s.tokens
+            ]
+            self.assertEqual([t[0] for t in got_tokens], ref_walk)
+            self.assertEqual(got_tokens, ref_tokens)
+            self.assertEqual(got.text, reference.text)
 
 
 if __name__ == "__main__":
