@@ -139,6 +139,7 @@ class TestQuantizeInt8ActSg(unittest.TestCase):
         import mlx.core as mx  # type: ignore
 
         dev_name = str(mx.device_info().get("device_name", ""))
+        default_vendor = ("Apple " in dev_name) or ("RADV" in dev_name)
         ids = _kernel_ids()
 
         probe = """
@@ -213,6 +214,8 @@ else:
         old_hash = next(l for l in p_old.stdout.splitlines() if l.startswith("DIGEST:"))
 
         env_new = env_base.copy()
+        if not default_vendor:
+            env_new["MLX_OMARCHY_QUANT_INT8_SG"] = "1"
         p_new = subprocess.run(
             ["python3", "-c", probe, "hash"],
             env=env_new,

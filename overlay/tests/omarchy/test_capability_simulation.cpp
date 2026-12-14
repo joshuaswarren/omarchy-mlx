@@ -1897,6 +1897,10 @@ TEST_CASE("w8a8 int8 routes follow the shared-memory gate") {
   constexpr uint32_t kQsgOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
   const bool qsg_claim =
+      (omarchy::is_apple_driver_id(c.driver_id) ||
+       c.vendor_id == omarchy::kAppleVendorId ||
+       c.device_name.find("Apple ") != std::string::npos ||
+       c.device_name.find("RADV") != std::string::npos) &&
       (c.subgroup_size == 32u || c.subgroup_size_32_admitted_max_wg >= 256u) &&
       (c.subgroup_operations & kQsgOps) == kQsgOps &&
       c.max_compute_work_group_invocations >= 256u &&
