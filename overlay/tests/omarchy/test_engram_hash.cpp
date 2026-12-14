@@ -4,7 +4,7 @@
 // EngramHashSpec row-hash + PLE row dequant parity (D5): the C++ twin must
 // reproduce the Python reference (engram_hash_ref.py) bit-exact on the
 // fixtures embedded below. Fixtures were generated once by the reference:
-//   init(vocab_size=101, ngram_size=4, ngram_heads=8, heads_per_ngram=2,
+//   init(vocab_size=101, ngram_size=4, ngram_heads=6, heads_per_ngram=2,
 //        ple_seed=0x1234, layer_index=1, ngram_vocab_size_base=0)
 //   hash_step(prev=[7,13,29], cur=41, eos=0)
 //   dequant w[i]=(i*37+11)%255 (u8, refract @floatFromInt(Vec8U8)),
@@ -14,6 +14,7 @@
 #include "doctest/doctest.h"
 
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include "engram_hash.h"
@@ -26,8 +27,8 @@ constexpr uint64_t kExpectedMults[4] = {
     0xaa6117424c641fULL, 0xc651df82364a9dULL,
     0x108686c64242a0bULL, 0x135e352e7039615ULL,
 };
-constexpr size_t kExpectedHvoc[8] = {23, 29, 31, 37, 41, 43, 47, 53};
-constexpr size_t kExpectedRows[8] = {17, 16, 27, 1, 20, 5, 0, 0};
+constexpr size_t kExpectedHvoc[6] = {17, 19, 23, 29, 31, 37};
+constexpr size_t kExpectedRows[6] = {15, 0, 0, 20, 12, 22};
 
 constexpr uint32_t kExpectedOutBits[128] = {
     0x3cc6e000, 0x3dca5800, 0x3e317c00, 0x3e7dcc00, 0x3ea50e00, 0x3ecb3600,
@@ -62,22 +63,30 @@ uint32_t bits_of(float x) {
 
 TEST_CASE("engram hash: init reproduces the reference multiplier set and head vocab sizes") {
   EngramHashSpec spec;
-  spec.init(101, 4, 8, 2, 0x1234ULL, 1, 0);
+  spec.init(101, 4, 6, 2, 0x1234ULL, 1, 0);
   CHECK(spec.multipliers.size() == 4);
   for (size_t i = 0; i < 4; ++i) CHECK(spec.multipliers[i] == kExpectedMults[i]);
-  CHECK(spec.head_vocab_sizes.size() == 8);
-  for (size_t i = 0; i < 8; ++i) {
+  CHECK(spec.head_vocab_sizes.size() == 6);
+  for (size_t i = 0; i < 6; ++i) {
     CHECK(spec.head_vocab_sizes[i] == kExpectedHvoc[i]);
   }
 }
 
+TEST_CASE("engram hash: init rejects ngram_size<2 and head-count drift") {
+  EngramHashSpec spec;
+  CHECK_THROWS_AS(spec.init(101, 1, 0, 4, 0x1234ULL, 1, 0),
+                  std::invalid_argument);
+  CHECK_THROWS_AS(spec.init(101, 4, 8, 2, 0x1234ULL, 1, 0),
+                  std::invalid_argument);
+}
+
 TEST_CASE("engram hash: hash_step reproduces the reference row hashes") {
   EngramHashSpec spec;
-  spec.init(101, 4, 8, 2, 0x1234ULL, 1, 0);
+  spec.init(101, 4, 6, 2, 0x1234ULL, 1, 0);
   const std::vector<uint32_t> prev = {7, 13, 29};
-  std::vector<uint64_t> rows(8, 0);
+  std::vector<uint64_t> rows(6, 0);
   spec.hash_step(prev, 41, 0, rows);
-  for (size_t i = 0; i < 8; ++i) CHECK(rows[i] == kExpectedRows[i]);
+  for (size_t i = 0; i < 6; ++i) CHECK(rows[i] == kExpectedRows[i]);
 }
 
 TEST_CASE("engram hash: dequant_ple_row reproduces the reference output bits bit-exact") {

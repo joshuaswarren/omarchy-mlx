@@ -3,9 +3,11 @@
 // nthPrimeAfter/init/hashStep) and rfrt_io.zig (row dequant, host_mmap zone).
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 #include "mlx/dtype.h"
 
@@ -43,9 +45,17 @@ struct EngramHashSpec {
   std::vector<uint64_t> multipliers;
   std::vector<uint64_t> head_vocab_sizes;
 
+  // Upstream contract (refract qwen4_config.zig): n_heads = (ngram_size-1) *
+  // heads_per_ngram; NgramHash rejects ngram_size < 2.
   void init(size_t vocab_size, size_t ngram_size_, size_t ngram_heads_,
             size_t heads_per_ngram_, uint64_t ple_seed, size_t layer_index,
             size_t ngram_vocab_size_base) {
+    if (ngram_size_ < 2 ||
+        ngram_heads_ != (ngram_size_ - 1) * heads_per_ngram_) {
+      throw std::invalid_argument(
+          "EngramHashSpec: need ngram_size >= 2 and ngram_heads == "
+          "(ngram_size-1)*heads_per_ngram");
+    }
     const uint64_t k_ple_layer_prime = 10007ULL;
     ngram_size = ngram_size_;
     ngram_heads = ngram_heads_;
@@ -69,7 +79,8 @@ struct EngramHashSpec {
     }
   }
 
-  // prev: running ngram_size-1 token ids; cur: current token; out_rows: ngram_heads rows.
+  // prev: running ngram_size-1 token ids; cur: current token;
+  // out_rows: (ngram_size-1)*heads_per_ngram rows.
   void hash_step(const std::vector<uint32_t>& prev, uint32_t cur, uint32_t eos,
                  std::vector<uint64_t>& out_rows) const {
     std::vector<uint32_t> shifted(ngram_size, 0);
