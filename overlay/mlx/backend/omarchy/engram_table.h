@@ -4,7 +4,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -96,6 +99,10 @@ class EngramTable {
     }
 
     const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0) {
+      ::close(fd);
+      throw std::runtime_error("[omarchy] engram mmap: sysconf(_SC_PAGESIZE) failed: " + path);
+    }
     const uint64_t base = min_off & ~(uint64_t(page) - 1);
     const size_t len = size_t(max_end - base);
     void* raw = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, off_t(base));
@@ -104,7 +111,10 @@ class EngramTable {
       throw std::runtime_error("[omarchy] engram mmap failed: " + path);
     }
     // Random row access: keep the kernel from faulting neighbor pages.
-    ::madvise(raw, len, MADV_RANDOM);
+    if (::madvise(raw, len, MADV_RANDOM) != 0 && std::getenv("MLX_OMARCHY_DEBUG")) {
+      std::fprintf(stderr, "[omarchy] engram madvise(MADV_RANDOM) failed on %s: %s\n",
+                   path.c_str(), std::strerror(errno));
+    }
 
     EngramTable t;
     t.map_ = static_cast<const uint8_t*>(raw);

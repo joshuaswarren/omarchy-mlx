@@ -80,6 +80,13 @@ TEST_CASE("engram hash: init rejects ngram_size<2 and head-count drift") {
                   std::invalid_argument);
 }
 
+TEST_CASE("engram hash: hash_step rejects an undersized out_rows buffer") {
+  EngramHashSpec spec;
+  spec.init(101, 4, 6, 2, 0x1234ULL, 1, 0);
+  std::vector<uint64_t> rows(5, 0);
+  CHECK_THROWS_AS(spec.hash_step({7, 13, 29}, 41, 0, rows), std::invalid_argument);
+}
+
 TEST_CASE("engram hash: hash_step reproduces the reference row hashes") {
   EngramHashSpec spec;
   spec.init(101, 4, 6, 2, 0x1234ULL, 1, 0);

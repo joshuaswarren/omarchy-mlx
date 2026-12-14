@@ -30,7 +30,7 @@ inline float hint8_hadamard_sign(uint32_t col, uint32_t seed) {
   return (h & 1u) ? -1.0f : 1.0f;
 }
 
-// quant.zig:398-414 fwht256InPlace: radix-2 butterfly then *= 256^-1.
+// quant.zig:398-414 fwht256InPlace: radix-2 butterfly then *= 1/sqrt(256) = 0.0625.
 inline void fwht256_in_place(float *buf) {
   for (uint32_t half = 1; half < 256; half <<= 1) {
     for (uint32_t base = 0; base < 256; base += half << 1) {

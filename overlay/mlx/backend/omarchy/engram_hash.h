@@ -83,6 +83,9 @@ struct EngramHashSpec {
   // out_rows: (ngram_size-1)*heads_per_ngram rows.
   void hash_step(const std::vector<uint32_t>& prev, uint32_t cur, uint32_t eos,
                  std::vector<uint64_t>& out_rows) const {
+    if (out_rows.size() < ngram_heads) {
+      throw std::invalid_argument("EngramHashSpec::hash_step: out_rows smaller than ngram_heads");
+    }
     std::vector<uint32_t> shifted(ngram_size, 0);
     shifted[0] = cur;
     shifted[1] = prev[ngram_size - 2];
