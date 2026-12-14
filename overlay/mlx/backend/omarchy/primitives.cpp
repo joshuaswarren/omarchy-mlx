@@ -5304,22 +5304,26 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
 // and the 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
 // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
 // slower" sweep predates the Group4 split and used different shapes).
-// Apple G17C (M5 Max) default on lanes-16 at the direct site: the
-// 2026-12-11 G17C same-wheel A/B (Inkling-2-Mini-4bit decode,
-// index_count=8 gather-QMMs, ids bit-exact; one kernel sweep plus two
-// AB-ordered pairs) measured lanes-16 over W2R4S8 at medians 86.66 vs
-// 84.45 tok/s (+2.6% on medians, +2.5% on means; lanes-8 flat, W2R2
-// flat-to-negative) — supersedes the 2026-12-08 sweep, which predated the
-// moe_decode_budget=60000 calibration and used different shapes. The G17C
-// Group4 site in dispatch_gather_qmm defaults to lanes-16 (separate pin):
-// its index_count 16-128 draft-verify shapes measured +0.9% MTP decode, ids
-// bit-exact. MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel,
+// Apple G17C (M5 Max) keeps the W2 kernels: the nvfp4 lanes kernels are
+// not row-count bit-exact — gather_qmm_nvfp4_group4_lanes.comp emits
+// different bf16 bits for the same (row, expert) cell depending on
+// whether the cell lands in a cnt>=2 expert group or a singleton (the
+// singleton/direct-site lanes accumulate in one order, the grouped path
+// in the W2 order), so multi-row MTP verify rounds diverge from 1-row
+// greedy decode on nvfp4 (oQ4e) models (w7W INK-MTP probe: down_proj
+// 1-ULP cell diffs, verify ids diverged at token 41; LANES=32 is bitwise
+// row-invariant and ids-exact end-to-end). W2 also measured faster on
+// the 2026-12-15 oQ4e decode A/B (69.56 vs 68.51 tok/s), superseding the
+// 2026-12-11 lanes-16 pin taken on the 4bit quant. G13C/G13D keep
+// lanes-8 (a measured win) but carry the same latent verify hazard on
+// nvfp4 — force MLX_OMARCHY_GATHER_NVFP4_LANES=32 there for MTP verify.
+// MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel,
 // =0/32 keeps the W2 kernels, on any part.
 int nvfp4_direct_lanes_mode(const omarchy::CapabilityReport& caps) {
   int mode = (caps.device_name.find("G13C") != std::string::npos ||
               caps.device_name.find("G13D") != std::string::npos)
       ? 8
-      : (caps.device_name.find("G17C") != std::string::npos ? 16 : 32);
+      : 32;
   if (const char* s = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
       s != nullptr && s[0] != '\0') {
     if (std::strcmp(s, "0") == 0 || std::strcmp(s, "32") == 0) {
@@ -6538,8 +6542,6 @@ void dispatch_gather_qmm(
     const bool is_nvfp4_direct = (group_size == 16);
     const bool aligned_fp4_scales =
         is_nvfp4_direct ? ((k % 64) == 0) : ((k % 128) == 0);
-    const char* fp4_lanes_str =
-        omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
     const int fp4_lanes_mode = nvfp4_direct_lanes_mode(fp_caps);
     const bool fp4_shuffle_ok =
         (fp_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
@@ -6551,20 +6553,16 @@ void dispatch_gather_qmm(
     // I64/K2048/N768; lanes-16 is 3987us and loses badly), while the nvfp4
     // direct lanes site loses on G13G. Default Group4 lanes-8 on G13G
     // regardless of what the direct site resolved. Apple G17C (M5 Max)
-    // defaults to lanes-16 at the Group4 site too: the 2026-12-11
-    // same-wheel MTP decode A/B measured Group4L16 at 71.58 vs
-    // W2Group4's 70.97 tok/s mean (+0.9%) over 8 interleaved legs on the
-    // index_count 16-128 draft-verify shapes, ids bit-exact
-    // (receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16).
-    // The pin applies only when MLX_OMARCHY_GATHER_NVFP4_LANES is unset,
-    // so an env-forced lanes mode still reaches the Group4 site for A/B.
+    // follows the direct-site mode (W2 default): the lanes Group4 kernel
+    // is not row-count bit-exact with the direct lanes kernels — see
+    // nvfp4_direct_lanes_mode — which breaks MTP greedy-exactness on
+    // nvfp4 (oQ4e); the +0.9% Group4L16 pin from
+    // receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16 is superseded.
+    // An env-forced lanes mode still reaches the Group4 site for A/B.
     int fp4_g4_lanes_mode =
         (fp_caps.device_name.find("G13G") != std::string::npos)
-        ? 8
-        : (fp_caps.device_name.find("G17C") != std::string::npos &&
-                   !(fp4_lanes_str != nullptr && fp4_lanes_str[0] != '\0')
-               ? 16
-               : fp4_lanes_mode);
+            ? 8
+            : fp4_lanes_mode;
     const char* fp4_g4_lanes_str =
         omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES");
     if (fp4_g4_lanes_str != nullptr && fp4_g4_lanes_str[0] != '\0') {
