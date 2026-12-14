@@ -21,10 +21,29 @@ namespace mlx::core::omarchy {
 // stalls behind the next token's queued compute work on a shared VkQueue.
 inline constexpr size_t kMinDeviceLocalActivationBytes = 16;
 
+// Headroom the residency gate leaves for the activation working set
+// itself: weights that land within a gigabyte of the device-local heap
+// still thrash once decode buffers and KV land on top (Inkling-2-Mini-
+// 4bit's ~17 GB weights sit under the 16 GiB heap on paper, yet the
+// device-local route decodes at 0.77 tok/s vs 1.29 host-routed).
+inline constexpr size_t kDeviceLocalActivationReserveBytes = 1ull << 30;
+
 inline bool should_use_device_local_activation(
     bool opt_in_enabled,
-    size_t requested_size) {
-  return opt_in_enabled && requested_size > kMinDeviceLocalActivationBytes;
+    size_t requested_size,
+    size_t weight_bytes = 0,
+    size_t device_local_heap_bytes = SIZE_MAX) {
+  // Residency gate: when resident inference weights already crowd the
+  // card's device-local heap, every VRAM byte an activation claims is a
+  // weight byte that must stream over the bus each token. Inkling-2-Mini-
+  // 4bit (17 GB weights on a 16 GB RTX 5060 Ti) decodes at 1.29 tok/s with
+  // activations host-routed vs 0.77 tok/s device-local (w7X, 2026-12-14).
+  // The caller passes weight_bytes only on the default route - an explicit
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on - so a working set
+  // that fits VRAM keeps device-local activations byte-for-byte.
+  return opt_in_enabled && requested_size > kMinDeviceLocalActivationBytes &&
+      weight_bytes + kDeviceLocalActivationReserveBytes <=
+          device_local_heap_bytes;
 }
 
 // Whether the device-local activation route applies for a device type and

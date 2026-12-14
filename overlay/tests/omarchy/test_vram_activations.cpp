@@ -80,6 +80,29 @@ int main() {
                  "80-byte activation uses DEVICE_LOCAL VRAM");
   fails += check(!should_use_device_local_activation(false, 4096),
                  "disabled opt-in never uses DEVICE_LOCAL VRAM");
+  // Residency gate (w7X, 2026-12-14, RTX 5060 Ti): weights that crowd the
+  // device-local heap turn activation VRAM into streamed weights -
+  // Inkling-2-Mini-4bit (17 GB on 16 GB) 1.29 vs 0.77 tok/s. The gate
+  // keeps kDeviceLocalActivationReserveBytes (1 GiB) of headroom: weights
+  // *under* the heap on paper still thrash once decode buffers land.
+  constexpr size_t k16GiB = 16ull << 30;
+  fails += check(!should_use_device_local_activation(
+                     true, 80, (17ull << 30), k16GiB),
+                 "17 GB weights on a 16 GiB heap route activations to host");
+  fails += check(should_use_device_local_activation(
+                     true, 80, (8ull << 30), k16GiB),
+                 "weights under the heap keep device-local activations");
+  fails += check(!should_use_device_local_activation(
+                     true, 80, k16GiB, k16GiB),
+                 "weights equal to the heap leave no activation headroom");
+  fails += check(!should_use_device_local_activation(
+                     true, 80, k16GiB - (512ull << 20), k16GiB),
+                 "weights half a GiB under the heap still crowd out activations");
+  fails += check(should_use_device_local_activation(
+                     true, 80, k16GiB - (1536ull << 20), k16GiB),
+                 "weights a GiB-plus under the heap keep device-local");
+  fails += check(should_use_device_local_activation(true, 80),
+                 "no residency signal defaults to the prior behavior");
   fails += check(!can_inline_update_device_local(0), "0 bytes cannot inline update");
   fails += check(can_inline_update_device_local(4), "4-byte scalar can inline update");
   fails += check(can_inline_update_device_local(256), "256-byte buffer can inline update");
