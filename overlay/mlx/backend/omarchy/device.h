@@ -2596,6 +2596,18 @@ inline bool gather_qmm_q4_rows_enabled(const std::string& device_name) {
   }
   return device_name.find("G14C") != std::string::npos;
 }
+// Expert-aligned blocks for the coopmat8 affine tile (bf16 and f16 builds,
+// -DEXPERT_ALIGNED=1): default on where measured, Apple M2 Max (G14C).
+// MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT=0 keeps the fixed 32-row blocks;
+// any other value forces expert-aligned blocks wherever the tile runs. Pure.
+inline bool gather_qmm_tile_coopmat8_expert_part(
+    const std::string& device_name) {
+  if (const char* env =
+          std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
+}
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP quantized
 // prefill (qmm_prefill_fp_coopmat16_nax_bf16.comp): nvfp4, mxfp4, mxfp8.
 // Default on Apple G17C (M5 Max NAX fGeMM16x16x16) and RADV GFX1201 (RX 9070,

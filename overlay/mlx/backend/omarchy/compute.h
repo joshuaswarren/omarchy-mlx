@@ -3141,6 +3141,12 @@ enum class ComputeKernel : uint16_t {
   // GatherQmmQ4W2R4S8{BF16,F16}. Appended before Count.
   GatherQmmQ4W2RowsT3C4BF16,
   GatherQmmQ4W2RowsT3C4F16,
+  // Expert-aligned builds of the coopmat8 affine tile (-DEXPERT_ALIGNED=1):
+  // workgroup j runs the per-expert 32-row chunks that start in rows
+  // [32j, 32j + 32), so a chunk never straddles two experts. Same
+  // per-element bits as the fixed-block builds. Appended before Count.
+  GatherQmmTileAffineCoopmat8ExpBF16,
+  GatherQmmTileAffineCoopmat8ExpF16,
   Count,
 };
 

@@ -190,14 +190,23 @@ shared uint sRhs[TM];             // 32 expert indices (128 B)
     }                                                                                     \
   } while (false)
 
+#ifdef EXPERT_ALIGNED
+// One block of up to TM sorted rows of a single expert starting at r0.
+void tile_rows(uint r0, uint nrows) {
+#else
+// Fixed 32-row blocks: runs of equal expert ids inside a block each reload
+// and dequantize the weight slab.
 void main() {
+#endif
   uint t = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
   uint lane = gl_SubgroupInvocationID;
   uint n0 = gl_WorkGroupID.x * TN;
+#ifndef EXPERT_ALIGNED
   uint r0 = gl_WorkGroupID.y * TM;
   uint rows_total = params.shape[0];
   uint nrows = min(TM, rows_total - r0);
+#endif
   uint K = params.matrix_k;
   uint N = params.matrix_n;
   uint k_vecs = K >> 3u;
@@ -383,3 +392,45 @@ void main() {
     run_begin = run_end;
   }
 }
+
+#ifdef EXPERT_ALIGNED
+// First sorted row in [lo, hi) whose expert id is >= e (rhs_index ascending).
+uint expert_lower_bound(uint e, uint base, uint lo, uint hi) {
+  while (lo < hi) {
+    uint mid = (lo + hi) >> 1u;
+    if (rhs_index.values[base + mid] < e) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+// Expert-aligned chunks: each expert's sorted rows split into 32-row chunks
+// starting at the expert's first row. Workgroup j owns every chunk whose start
+// falls in the window [32j, 32j + 32), so each chunk runs exactly once, a hot
+// expert's chunks spread one per window, and a chunk never straddles two
+// experts (each weight slab is dequantized once per <= 32 rows of one
+// expert). An expert contributes at most one chunk start per window, so a
+// window never processes more runs than the fixed block over the same rows.
+// Per output element the K order and MMA sequence match the fixed-block
+// build, so the bits do too.
+void main() {
+  uint rows_total = params.shape[0];
+  uint base = params.out_strides[0];
+  uint w0 = gl_WorkGroupID.y * TM;
+  uint w1 = min(w0 + TM, rows_total);
+  uint p = w0;
+  while (p < w1) {
+    uint e = rhs_index.values[base + p];
+    uint rb = expert_lower_bound(e, base, 0u, p);
+    uint re = expert_lower_bound(e + 1u, base, p + 1u, rows_total);
+    uint s = rb + ((p - rb + TM - 1u) / TM) * TM;  // first chunk start >= p
+    if (s < w1 && s < re) {
+      tile_rows(s, min(TM, re - s));
+    }
+    p = re;
+  }
+}
+#endif
