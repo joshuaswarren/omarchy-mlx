@@ -1,0 +1,315 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-shmem, zero-barrier register-only subgroup Walsh-Hadamard + single-pass
+// symmetric-int8 activation quantization (fast::QuantizeInt8Act for block/group
+// sizes B in {64, 128, 256}, both with hadamard_block == B and plain hb == 0).
+//
+// In-register butterfly + subgroupShuffleXor Walsh-Hadamard + subgroupMax
+// design adapted from David Tai's TurboNAX
+// (https://github.com/davidtai/turbonax, Apache-2.0: src/w8a8/hint8_gemv.metal).
+//
+// Workgroup: 256 threads = 8 x 32-lane subgroups (pinned via
+// kernel_subgroup32_workgroup). Each 32-lane subgroup owns one entire block B
+// (2, 4, or 8 elements/lane), eliminating quantize_int8_act_rht.comp's 17 KiB
+// shared-memory buffer, 14-18 barriers/block, and 87.5% thread underutilization
+// at B=64, while also eliminating quantize_int8_act.comp's second global read
+// and 8 barriers/group for plain group in {64, 128, 256}.
+//
+// Exact bit-for-bit butterfly operand order and quantization formula match
+// quantize_int8_act_rht.comp and quantize_int8_act.comp (0-ULP bit-identical
+// for both packed int8 x_q and float32 x_scale).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#if defined(USE_FP16) || defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+#if defined(USE_FP16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define IN_TYPE float16_t
+#define LOAD_IN(v) float(v)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define IN_TYPE uint16_t
+#define LOAD_IN(v) uintBitsToFloat(uint(v) << 16u)
+#else
+#define IN_TYPE float
+#define LOAD_IN(v) (v)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  IN_TYPE values[];
+} in_x;
+layout(set = 0, binding = 1, std430) writeonly buffer OutQ {
+  uint words[];
+} out_q;
+layout(set = 0, binding = 2, std430) writeonly buffer OutScale {
+  float values[];
+} out_scale;
+layout(set = 0, binding = 3, std430) readonly buffer SignsIn {
+  float values[];
+} signs_in;
+
+layout(push_constant) uniform Params {
+  uint count;          // total_blocks = rows * (K / B)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group size (divides B, multiple of 4, >= B/32)
+  uint output_size;
+  uint lhs_offset;     // in_x element offset
+  uint rhs_offset;     // signs_in element offset (when explicit signs used)
+  uint output_offset;  // out_q byte offset (multiple of 4)
+  uint aux_size;       // block size B in {64, 128, 256} (== group when plain)
+  uint aux_offset;     // out_scale element offset
+  uint matrix_m;       // rows
+  uint matrix_n;       // blocks_per_row = K / B
+  uint matrix_k;       // K
+  uint flags;          // bit0: built-in Rademacher signs; bit1: explicit signs; bit2: run WHT
+  float alpha;         // 1.0 / sqrt(float(B))
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint rademacher_bit(uint k) {
+  uint h = k * 0x9E3779B1u;
+  h ^= h >> 16u;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13u;
+  return h & 1u;
+}
+
+void bfly(inout float a, inout float b) {
+  float s = a + b;
+  float d = a - b;
+  a = s;
+  b = d;
+}
+
+float sg_bfly(float v, uint lane, uint lane_xor, bool last_stage, float inv_sqrt_b) {
+  float other = subgroupShuffleXor(v, lane_xor);
+  bool is_upper = (lane & lane_xor) != 0u;
+  float res = is_upper ? (other - v) : (v + other);
+  return last_stage ? (res * inv_sqrt_b) : res;
+}
+
+float load_signed(uint elem_idx, uint col_idx, bool use_rht, bool use_signs, bool use_explicit) {
+  float v = LOAD_IN(in_x.values[elem_idx]);
+  if (use_rht) {
+    if (use_explicit) {
+      if (signs_in.values[params.rhs_offset + col_idx] < 0.0f) {
+        v = -v;
+      }
+    } else if (use_signs && rademacher_bit(col_idx) != 0u) {
+      v = -v;
+    }
+  }
+  return v;
+}
+
+float group_max_reduce(float local_max, uint lanes_per_grp) {
+  if (lanes_per_grp == 32u) {
+    return subgroupMax(local_max);
+  }
+  float m = local_max;
+  if (lanes_per_grp >= 2u)  m = max(m, subgroupShuffleXor(m, 1u));
+  if (lanes_per_grp >= 4u)  m = max(m, subgroupShuffleXor(m, 2u));
+  if (lanes_per_grp >= 8u)  m = max(m, subgroupShuffleXor(m, 4u));
+  if (lanes_per_grp >= 16u) m = max(m, subgroupShuffleXor(m, 8u));
+  return m;
+}
+
+uint quant_byte(float v, float inv_scale) {
+  int q = int(clamp(roundEven(v * inv_scale), -127.0f, 127.0f));
+  return uint(q) & 0xffu;
+}
+
+uint pack4_bytes(float v0, float v1, float v2, float v3, float inv_scale) {
+  return quant_byte(v0, inv_scale) |
+         (quant_byte(v1, inv_scale) << 8u) |
+         (quant_byte(v2, inv_scale) << 16u) |
+         (quant_byte(v3, inv_scale) << 24u);
+}
+
+void main() {
+  const uint sg = gl_SubgroupID;             // 0..7
+  const uint lane = gl_SubgroupInvocationID; // 0..31
+  const uint B = params.aux_size;
+  const uint group = params.reduce_size;
+  const uint sub_groups = B / group;
+  const uint block_words = B >> 2u;
+  const uint blocks_per_row = params.matrix_n;
+  const uint total_blocks = params.count;
+  const uint q_word_base = params.output_offset >> 2u;
+  const bool use_signs = (params.flags & 1u) != 0u;
+  const bool use_explicit = (params.flags & 2u) != 0u;
+  const bool use_rht = (params.flags & 4u) != 0u;
+  const float inv_sqrt_b = params.alpha;
+
+  const uint grid_sgs = gl_NumWorkGroups.x * 8u;
+
+  for (uint bid = gl_WorkGroupID.x * 8u + sg; bid < total_blocks; bid += grid_sgs) {
+    const uint blk = bid % blocks_per_row;
+    const uint col_base = blk * B;
+    const uint elem_base = params.lhs_offset + bid * B;
+    const uint base_gid = bid * sub_groups;
+    const uint base_word = q_word_base + bid * block_words;
+
+    if (B == 64u) {
+      const uint i0 = lane * 2u;
+      float v0 = load_signed(elem_base + i0 + 0u, col_base + i0 + 0u, use_rht, use_signs, use_explicit);
+      float v1 = load_signed(elem_base + i0 + 1u, col_base + i0 + 1u, use_rht, use_signs, use_explicit);
+
+      if (use_rht) {
+        bfly(v0, v1);
+        v0 = sg_bfly(v0, lane, 1u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 1u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 2u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 2u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 4u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 4u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 8u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 8u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 16u, true, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 16u, true, inv_sqrt_b);
+      }
+
+      const uint lanes_per_grp = group >> 1u; // group / 2 in {2, 4, 8, 16, 32}
+      const float m = group_max_reduce(max(abs(v0), abs(v1)), lanes_per_grp);
+      const float amax = max(m, 1e-12f);
+      const float scale = amax / 127.0f;
+      const float inv_scale = 127.0f / amax;
+      if ((lane & (lanes_per_grp - 1u)) == 0u) {
+        out_scale.values[params.aux_offset + base_gid + (lane / lanes_per_grp)] = scale;
+      }
+
+      const uint lo2 = quant_byte(v0, inv_scale) | (quant_byte(v1, inv_scale) << 8u);
+      const uint hi2 = subgroupShuffleXor(lo2, 1u);
+      if ((lane & 1u) == 0u) {
+        out_q.words[base_word + (lane >> 1u)] = lo2 | (hi2 << 16u);
+      }
+    } else if (B == 128u) {
+      const uint i0 = lane * 4u;
+      float v0 = load_signed(elem_base + i0 + 0u, col_base + i0 + 0u, use_rht, use_signs, use_explicit);
+      float v1 = load_signed(elem_base + i0 + 1u, col_base + i0 + 1u, use_rht, use_signs, use_explicit);
+      float v2 = load_signed(elem_base + i0 + 2u, col_base + i0 + 2u, use_rht, use_signs, use_explicit);
+      float v3 = load_signed(elem_base + i0 + 3u, col_base + i0 + 3u, use_rht, use_signs, use_explicit);
+
+      if (use_rht) {
+        bfly(v0, v1); bfly(v2, v3);
+        bfly(v0, v2); bfly(v1, v3);
+        v0 = sg_bfly(v0, lane, 1u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 1u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 1u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 1u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 2u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 2u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 2u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 2u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 4u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 4u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 4u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 4u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 8u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 8u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 8u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 8u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 16u, true, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 16u, true, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 16u, true, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 16u, true, inv_sqrt_b);
+      }
+
+      const uint lanes_per_grp = group >> 2u; // group / 4 in {1, 2, 4, 8, 16, 32}
+      const float lm = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+      const float m = group_max_reduce(lm, lanes_per_grp);
+      const float amax = max(m, 1e-12f);
+      const float scale = amax / 127.0f;
+      const float inv_scale = 127.0f / amax;
+      if ((lane & (lanes_per_grp - 1u)) == 0u) {
+        out_scale.values[params.aux_offset + base_gid + (lane / lanes_per_grp)] = scale;
+      }
+
+      out_q.words[base_word + lane] = pack4_bytes(v0, v1, v2, v3, inv_scale);
+    } else {
+      // B == 256u (8 elements/lane)
+      const uint i0 = lane * 8u;
+      float v0 = load_signed(elem_base + i0 + 0u, col_base + i0 + 0u, use_rht, use_signs, use_explicit);
+      float v1 = load_signed(elem_base + i0 + 1u, col_base + i0 + 1u, use_rht, use_signs, use_explicit);
+      float v2 = load_signed(elem_base + i0 + 2u, col_base + i0 + 2u, use_rht, use_signs, use_explicit);
+      float v3 = load_signed(elem_base + i0 + 3u, col_base + i0 + 3u, use_rht, use_signs, use_explicit);
+      float v4 = load_signed(elem_base + i0 + 4u, col_base + i0 + 4u, use_rht, use_signs, use_explicit);
+      float v5 = load_signed(elem_base + i0 + 5u, col_base + i0 + 5u, use_rht, use_signs, use_explicit);
+      float v6 = load_signed(elem_base + i0 + 6u, col_base + i0 + 6u, use_rht, use_signs, use_explicit);
+      float v7 = load_signed(elem_base + i0 + 7u, col_base + i0 + 7u, use_rht, use_signs, use_explicit);
+
+      if (use_rht) {
+        bfly(v0, v1); bfly(v2, v3); bfly(v4, v5); bfly(v6, v7);
+        bfly(v0, v2); bfly(v1, v3); bfly(v4, v6); bfly(v5, v7);
+        bfly(v0, v4); bfly(v1, v5); bfly(v2, v6); bfly(v3, v7);
+        v0 = sg_bfly(v0, lane, 1u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 1u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 1u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 1u, false, inv_sqrt_b);
+        v4 = sg_bfly(v4, lane, 1u, false, inv_sqrt_b);
+        v5 = sg_bfly(v5, lane, 1u, false, inv_sqrt_b);
+        v6 = sg_bfly(v6, lane, 1u, false, inv_sqrt_b);
+        v7 = sg_bfly(v7, lane, 1u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 2u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 2u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 2u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 2u, false, inv_sqrt_b);
+        v4 = sg_bfly(v4, lane, 2u, false, inv_sqrt_b);
+        v5 = sg_bfly(v5, lane, 2u, false, inv_sqrt_b);
+        v6 = sg_bfly(v6, lane, 2u, false, inv_sqrt_b);
+        v7 = sg_bfly(v7, lane, 2u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 4u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 4u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 4u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 4u, false, inv_sqrt_b);
+        v4 = sg_bfly(v4, lane, 4u, false, inv_sqrt_b);
+        v5 = sg_bfly(v5, lane, 4u, false, inv_sqrt_b);
+        v6 = sg_bfly(v6, lane, 4u, false, inv_sqrt_b);
+        v7 = sg_bfly(v7, lane, 4u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 8u, false, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 8u, false, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 8u, false, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 8u, false, inv_sqrt_b);
+        v4 = sg_bfly(v4, lane, 8u, false, inv_sqrt_b);
+        v5 = sg_bfly(v5, lane, 8u, false, inv_sqrt_b);
+        v6 = sg_bfly(v6, lane, 8u, false, inv_sqrt_b);
+        v7 = sg_bfly(v7, lane, 8u, false, inv_sqrt_b);
+        v0 = sg_bfly(v0, lane, 16u, true, inv_sqrt_b);
+        v1 = sg_bfly(v1, lane, 16u, true, inv_sqrt_b);
+        v2 = sg_bfly(v2, lane, 16u, true, inv_sqrt_b);
+        v3 = sg_bfly(v3, lane, 16u, true, inv_sqrt_b);
+        v4 = sg_bfly(v4, lane, 16u, true, inv_sqrt_b);
+        v5 = sg_bfly(v5, lane, 16u, true, inv_sqrt_b);
+        v6 = sg_bfly(v6, lane, 16u, true, inv_sqrt_b);
+        v7 = sg_bfly(v7, lane, 16u, true, inv_sqrt_b);
+      }
+
+      const uint lanes_per_grp = group >> 3u; // group / 8 in {1, 2, 4, 8, 16, 32}
+      const float lm0 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+      const float lm1 = max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7)));
+      const float m = group_max_reduce(max(lm0, lm1), lanes_per_grp);
+      const float amax = max(m, 1e-12f);
+      const float scale = amax / 127.0f;
+      const float inv_scale = 127.0f / amax;
+      if ((lane & (lanes_per_grp - 1u)) == 0u) {
+        out_scale.values[params.aux_offset + base_gid + (lane / lanes_per_grp)] = scale;
+      }
+
+      out_q.words[base_word + lane * 2u + 0u] = pack4_bytes(v0, v1, v2, v3, inv_scale);
+      out_q.words[base_word + lane * 2u + 1u] = pack4_bytes(v4, v5, v6, v7, inv_scale);
+    }
+  }
+}

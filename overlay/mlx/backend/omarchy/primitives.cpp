@@ -29160,11 +29160,69 @@ void QuantizeInt8Act::eval_gpu(
   }
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(xd), binding(out_q), binding(out_scale)};
+  const auto& qcaps = encoder.device().capabilities();
+  const char* qsg_env = omarchy::env_str("MLX_OMARCHY_QUANT_INT8_SG");
+  const bool qsg_part_ok = qsg_env != nullptr
+      ? (qsg_env[0] != '\0' && std::strcmp(qsg_env, "0") != 0)
+      : (qcaps.device_name.find("RADV GFX1201") != std::string::npos ||
+         qcaps.device_name.find("G14C") != std::string::npos);
+  constexpr uint32_t kQuantInt8SgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool qsg_dtype_ok =
+      xd.dtype() == float32 ||
+      (xd.dtype() == float16 && qcaps.storage_buffer_16bit_access &&
+       qcaps.shader_float16) ||
+      (xd.dtype() == bfloat16 && qcaps.storage_buffer_16bit_access &&
+       qcaps.shader_int16);
+  const bool qsg_device_ok = qsg_part_ok && qsg_dtype_ok &&
+      (qcaps.subgroup_size == 32u ||
+       qcaps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (qcaps.subgroup_operations & kQuantInt8SgOps) == kQuantInt8SgOps &&
+      qcaps.max_compute_work_group_invocations >= 256u &&
+      qcaps.max_compute_work_group_size[0] >= 256u;
+  auto select_qsg_kernel = [&]() {
+    if (xd.dtype() == float16) {
+      return omarchy::ComputeKernel::QuantizeInt8ActSgF16Op;
+    }
+    if (xd.dtype() == bfloat16) {
+      return omarchy::ComputeKernel::QuantizeInt8ActSgBF16Op;
+    }
+    return omarchy::ComputeKernel::QuantizeInt8ActSgF32Op;
+  };
+  auto check_qsg_backed = [&]() {
+    const auto& hw = encoder.device().hardware_capabilities();
+    const bool hw_dtype_ok =
+        xd.dtype() == float32 ||
+        (xd.dtype() == float16 && hw.storage_buffer_16bit_access &&
+         hw.shader_float16) ||
+        (xd.dtype() == bfloat16 && hw.storage_buffer_16bit_access &&
+         hw.shader_int16);
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        qcaps,
+        true,
+        "QuantizeInt8ActSgOp",
+        "subgroup32||pin32_wg>=256+subgroup_basic_arith_shuffle+dtype_caps",
+        hw_dtype_ok &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & kQuantInt8SgOps) == kQuantInt8SgOps &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
+  };
   const int hblk = hadamard_block();
   if (hblk > 0) {
     const uint32_t blk = checked_u32(static_cast<uint64_t>(hblk), tag, out_q);
-    // s_buf[4096] + s_max[256] floats; no other route computes the RHT.
-    if (encoder.device().capabilities().max_compute_shared_memory_size < 17408u) {
+    // s_buf[4096] + s_max[256] floats for the shared-memory fallback;
+    // the subgroup route (B in {64, 128, 256}) uses zero shared memory.
+    const bool rht_sg_shape_ok = qsg_device_ok &&
+        (blk == 64u || blk == 128u || blk == 256u) &&
+        grp >= 4u && grp >= (blk >> 5u) &&
+        (grp & (grp - 1u)) == 0u && (blk % grp) == 0u;
+    if (!rht_sg_shape_ok &&
+        encoder.device().capabilities().max_compute_shared_memory_size < 17408u) {
       omarchy::unsupported(tag + " fused Hadamard shared memory", out_q);
     }
     const uint32_t blocks_per_row = k_dim / blk;
@@ -29216,6 +29274,26 @@ void QuantizeInt8Act::eval_gpu(
         binding(out_q),
         binding(out_scale),
         signs_ptr ? binding(*signs_ptr) : binding(*placeholder)};
+    const bool rht_sg_ready = qsg_device_ok &&
+        (blk == 64u || blk == 128u || blk == 256u) &&
+        grp >= 4u && grp >= (blk >> 5u) &&
+        (grp & (grp - 1u)) == 0u && (blk % grp) == 0u &&
+        (static_cast<uint64_t>(params.lhs_offset) +
+             static_cast<uint64_t>(xd.size())) <= 0xffffffffull &&
+        ((static_cast<uint64_t>(params.output_offset) >> 2u) +
+             (static_cast<uint64_t>(out_q.size()) >> 2u)) <= 0xffffffffull &&
+        (static_cast<uint64_t>(params.aux_offset) +
+             static_cast<uint64_t>(out_scale.size())) <= 0xffffffffull;
+    if (rht_sg_ready) {
+      check_qsg_backed();
+      params.flags |= 4u; // run register-only subgroup WHT
+      const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
+          (static_cast<uint64_t>(total_blocks) + 7ull) >> 3u,
+          omarchy::kMaxComputeGroupCountX));
+      encoder.dispatch_compute(
+          select_qsg_kernel(), rht_bindings, params, gx, 1u, 1u);
+      return;
+    }
     encoder.dispatch_compute(
         kernel,
         rht_bindings,
@@ -29237,6 +29315,27 @@ void QuantizeInt8Act::eval_gpu(
   params.matrix_m = rows;
   params.matrix_n = groups_per_row;
   params.matrix_k = k_dim;
+  const bool plain_sg_ready = qsg_device_ok &&
+      (grp == 64u || grp == 128u || grp == 256u) &&
+      (static_cast<uint64_t>(params.lhs_offset) +
+           static_cast<uint64_t>(xd.size())) <= 0xffffffffull &&
+      ((static_cast<uint64_t>(params.output_offset) >> 2u) +
+           (static_cast<uint64_t>(out_q.size()) >> 2u)) <= 0xffffffffull &&
+      (static_cast<uint64_t>(params.aux_offset) +
+           static_cast<uint64_t>(out_scale.size())) <= 0xffffffffull;
+  if (plain_sg_ready) {
+    check_qsg_backed();
+    params.aux_size = grp;
+    params.flags = 0u; // plain single-pass subgroup quantize (no WHT)
+    std::array<omarchy::ComputeBinding, 4> sg_bindings{
+        binding(xd), binding(out_q), binding(out_scale), binding(xd)};
+    const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
+        (static_cast<uint64_t>(total_groups) + 7ull) >> 3u,
+        omarchy::kMaxComputeGroupCountX));
+    encoder.dispatch_compute(
+        select_qsg_kernel(), sg_bindings, params, gx, 1u, 1u);
+    return;
+  }
   omarchy::ComputeKernel kernel = omarchy::ComputeKernel::QuantizeInt8ActF32Op;
   if (xd.dtype() == float16) {
     kernel = omarchy::ComputeKernel::QuantizeInt8ActF16Op;
