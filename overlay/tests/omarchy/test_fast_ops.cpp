@@ -5364,3 +5364,78 @@ TEST_CASE("Parallel suffix reduction handles bool, int32, uint32, and float any/
     }
   }
 }
+
+TEST_CASE("RMSNormVJP and LayerNormVJP tiled dw/db reduction matches host math across chunks and dtypes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float eps = 1e-5f;
+
+  // Covers single-chunk (R=64), multi-chunk (R=1025), 3-D shapes, odd widths,
+  // C=1, and float32/float16/bfloat16 across both RMSNormVJP and LayerNormVJP.
+  const std::vector<Shape> shapes = {
+      {64, 1},
+      {64, 37},
+      {1025, 65},
+      {16, 40, 257},
+  };
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    for (const Shape& shape : shapes) {
+      size_t total = 1;
+      for (int d : shape) {
+        total *= static_cast<size_t>(d);
+      }
+      size_t cols = static_cast<size_t>(shape.back());
+      size_t rows = total / cols;
+      auto x_src = pattern(total, 101);
+      auto w_src = pattern(cols, 103);
+      auto b_src = pattern(cols, 107);
+      auto c_src = pattern(total, 109);
+
+      array x = astype(array(x_src.begin(), shape, float32), dt, stream);
+      array w = astype(
+          array(w_src.begin(), Shape{static_cast<int>(cols)}, float32),
+          dt,
+          stream);
+      array b = astype(
+          array(b_src.begin(), Shape{static_cast<int>(cols)}, float32),
+          dt,
+          stream);
+      array cot = astype(array(c_src.begin(), shape, float32), dt, stream);
+      eval({x, w, b, cot});
+
+      // Use rounded inputs in f64 host math so f16/bf16 rounding doesn't skew
+      // the reference.
+      auto x_host = widen(flat(x, stream));
+      auto c_host = widen(flat(cot, stream));
+      double tol = dt == float32 ? 2e-2 : (dt == float16 ? 5e-1 : 3.0);
+
+      auto rms_fun = [&](const std::vector<array>& inputs) {
+        return std::vector<array>{
+            fast::rms_norm(inputs[0], inputs[1], eps, stream)};
+      };
+      auto [rms_out, rms_grads] = vjp(rms_fun, std::vector<array>{x, w}, {cot});
+      auto got_rms_dw = flat(rms_grads[1], stream);
+      auto want_rms_dw = host_norm_vjp_dw(x_host, c_host, rows, cols, eps, false);
+      require_close(got_rms_dw, want_rms_dw, tol, "tiled rms vjp dw");
+
+      auto ln_fun = [&](const std::vector<array>& inputs) {
+        return std::vector<array>{
+            fast::layer_norm(inputs[0], inputs[1], inputs[2], eps, stream)};
+      };
+      auto [ln_out, ln_grads] = vjp(ln_fun, std::vector<array>{x, w, b}, {cot});
+      auto got_ln_dw = flat(ln_grads[1], stream);
+      auto got_ln_db = flat(ln_grads[2], stream);
+      auto want_ln_dw = host_norm_vjp_dw(x_host, c_host, rows, cols, eps, true);
+      std::vector<double> want_ln_db(cols, 0.0);
+      for (size_t r = 0; r < rows; ++r) {
+        for (size_t c = 0; c < cols; ++c) {
+          want_ln_db[c] += c_host[r * cols + c];
+        }
+      }
+      require_close(got_ln_dw, want_ln_dw, tol, "tiled layer vjp dw");
+      require_close(got_ln_db, want_ln_db, tol, "tiled layer vjp db");
+    }
+  }
+}
