@@ -6353,6 +6353,32 @@ void dispatch_gather_qmm(
                 (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
                 hw.max_compute_work_group_invocations >= 256u &&
                 hw.max_compute_work_group_size[0] >= 256u);
+        // Row-blocked twin (shaders/gather_qmm_q4_w2_rows.comp) for sorted
+        // prefill: each subgroup takes 3 sorted rows x 4 columns and decodes
+        // each weight quad once for the block, bit-identical per row to
+        // GatherQmmQ4W2R4S8. Same 32 columns per workgroup as the per-row
+        // kernel. Below 4 rows per expert most 3-row blocks straddle experts
+        // and take the in-kernel per-row fallback (0.93x at 1.9 rows/expert
+        // on G14C), so those shapes keep the per-row kernel.
+        // MLX_OMARCHY_GATHER_Q4_ROWS=0 keeps the per-row kernel, =1 forces the
+        // rows kernel on any part.
+        if (right_sorted && index_count >= 64 && index_count >= 4 * tile_experts &&
+            omarchy::gather_qmm_q4_rows_enabled(word_caps.device_name)) {
+          const uint64_t rows_wg_per_block = (static_cast<uint64_t>(n) + 31u) / 32u;
+          const uint64_t rows_blocks = (static_cast<uint64_t>(index_count) + 2u) / 3u;
+          const uint32_t rows_wgs =
+              checked_u32(rows_blocks * rows_wg_per_block, tag, out);
+          encoder.dispatch_compute(
+              out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2RowsT3C4F16
+                                     : omarchy::ComputeKernel::GatherQmmQ4W2RowsT3C4BF16,
+              direct_bindings,
+              params,
+              std::min(rows_wgs, omarchy::kMaxComputeGroupCountX),
+              1u,
+              (rows_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                  omarchy::kMaxComputeGroupCountX);
+          return;
+        }
         const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
         const uint32_t total_wgs = checked_u32(
             static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);

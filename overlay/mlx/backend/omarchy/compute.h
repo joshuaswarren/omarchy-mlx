@@ -3135,6 +3135,12 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_FP16=1), for devices
   // advertising {F16, F16, F32} 8x8x8 coopmat. Appended before Count.
   GatherQmmTileAffineCoopmat8F16,
+  // Row-blocked sorted-expert affine Q4 gather prefill
+  // (shaders/gather_qmm_q4_w2_rows.comp): 3 sorted rows x 4 columns per
+  // subgroup, each weight quad decoded once per block. Bit-identical to
+  // GatherQmmQ4W2R4S8{BF16,F16}. Appended before Count.
+  GatherQmmQ4W2RowsT3C4BF16,
+  GatherQmmQ4W2RowsT3C4F16,
   Count,
 };
 
