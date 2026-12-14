@@ -3875,6 +3875,75 @@ class MacosInterruptCellsDecode(unittest.TestCase):
                          probe_payload["interrupt_controllers"])
 
 
+class MacosInterruptControllersList(unittest.TestCase):
+    """IOInterruptControllers names one controller per specifier. The t8132
+    (J715) ane node has two specifiers, so ioreg hands back a two-item list,
+    which _text() stringified into a Python list repr. The payload schema
+    types the field as a single string."""
+
+    AIC = "IOInterruptController0000009F"
+
+    def _helpers(self):
+        import collect_macos as cm
+        ns = {}
+        exec(cm.ANE_PROBE_HELPERS, ns)
+        return ns
+
+    def test_controllers_text_joins_distinct_names(self):
+        fn = self._helpers()["_controllers_text"]
+        self.assertEqual(fn([self.AIC, self.AIC]), self.AIC)
+        self.assertEqual(fn([self.AIC]), self.AIC)
+        self.assertEqual(fn(self.AIC), self.AIC)
+        self.assertEqual(fn(["aic-a", "aic-b", "aic-a"]), "aic-a,aic-b")
+        self.assertEqual(fn([b"aic\x00", None, ""]), "aic")
+        self.assertIsNone(fn([]))
+        self.assertIsNone(fn([None]))
+        self.assertIsNone(fn(None))
+
+    def test_ane_probe_code_flattens_multi_interrupt_nodes(self):
+        import collect_macos as cm
+        import plistlib
+        import subprocess
+
+        ioservice = [
+            {  # t8132 ane: two specifiers on the same AIC
+                "name": b"ane\x00",
+                "compatible": b"ane,t8020\x00",
+                "AAPL,phandle": (326).to_bytes(4, "little"),
+                "IOInterruptControllers": [self.AIC, self.AIC],
+                "IOInterruptSpecifiers": [bytes.fromhex("75020000"),
+                                          bytes.fromhex("82020000")],
+                "IOClass": "AppleARMIODevice",
+            },
+            {  # synthetic: specifiers on two different controllers
+                "name": b"ane-mailbox\x00",
+                "IOInterruptControllers": ["aic-a", "aic-b"],
+                "IOInterruptSpecifiers": [bytes.fromhex("01000000"),
+                                          bytes.fromhex("02000000")],
+            },
+        ]
+        ioservice_plist = plistlib.dumps(ioservice)
+
+        def fake_run(argv, capture_output=True, timeout=30):
+            if argv[:4] == ["ioreg", "-a", "-p", "IOService"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=ioservice_plist, stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        buf = io.StringIO()
+        with patch("subprocess.run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            exec(cm.ANE_PROBE_CODE, {})
+        data = json.loads(buf.getvalue())
+        (ane,) = data["ane_nodes"]
+        self.assertEqual(ane["IOInterruptControllers"], self.AIC)
+        self.assertEqual(ane["IOInterruptSpecifiers"],
+                         ["0x75020000", "0x82020000"])
+        self.assertEqual(ane["IOClass"], "AppleARMIODevice")
+        (mailbox,) = data["mailbox_nodes"]
+        self.assertEqual(mailbox["IOInterruptControllers"], "aic-a,aic-b")
+
+
 class MacosAneDumpProbe(unittest.TestCase):
     """ANE_MACOS_DUMP_PROBE must strip identity keys from raw_nodes too,
     capture arm-io's own cells under /?/device-tree/arm-io, include pmgr
