@@ -448,6 +448,13 @@
 #include "qmm_vec_q8_g64_batch6_f16.h"
 #include "qmm_vec_q8_g64_batch7_f16.h"
 #include "qmm_vec_q8_g64_batch8_f16.h"
+#include "qmm_vec_q8_g128_batch2_f16.h"
+#include "qmm_vec_q8_g128_batch3_f16.h"
+#include "qmm_vec_q8_g128_batch4_f16.h"
+#include "qmm_vec_q8_g128_batch5_f16.h"
+#include "qmm_vec_q8_g128_batch6_f16.h"
+#include "qmm_vec_q8_g128_batch7_f16.h"
+#include "qmm_vec_q8_g128_batch8_f16.h"
 #include "qmm_vec_q4_g32_batch2_bf16.h"
 #include "qmm_vec_q4_g32_batch3_bf16.h"
 #include "qmm_vec_q4_g32_batch4_bf16.h"
@@ -1111,6 +1118,7 @@
 #include "qmm_vec_word_subgroup_bf16_q8g64.h"
 #include "qmm_vec_word_subgroup_f16_q8g32.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32.h"
+#include "qmm_vec_word_subgroup_f16_q8g128.h"
 #include "qmm_vec_word_subgroup_bf16_q8g128.h"
 #include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
@@ -1997,6 +2005,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R1S8W2FastB1:
+    case ComputeKernel::QmmVecWordSubgroupF16Q8G128:
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
     case ComputeKernel::QmmVecQ8G64Batch2BF16:
     case ComputeKernel::QmmVecQ8G64Batch3BF16:
@@ -2033,6 +2042,13 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ8G64Batch6F16:
     case ComputeKernel::QmmVecQ8G64Batch7F16:
     case ComputeKernel::QmmVecQ8G64Batch8F16:
+    case ComputeKernel::QmmVecQ8G128Batch2F16:
+    case ComputeKernel::QmmVecQ8G128Batch3F16:
+    case ComputeKernel::QmmVecQ8G128Batch4F16:
+    case ComputeKernel::QmmVecQ8G128Batch5F16:
+    case ComputeKernel::QmmVecQ8G128Batch6F16:
+    case ComputeKernel::QmmVecQ8G128Batch7F16:
+    case ComputeKernel::QmmVecQ8G128Batch8F16:
     case ComputeKernel::QmmVecQ4G32Batch2BF16:
     case ComputeKernel::QmmVecQ4G32Batch3BF16:
     case ComputeKernel::QmmVecQ4G32Batch4BF16:
@@ -4960,6 +4976,20 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_q8_g64_batch7_f16, qmm_vec_q8_g64_batch7_f16_size};
     case ComputeKernel::QmmVecQ8G64Batch8F16:
       return {qmm_vec_q8_g64_batch8_f16, qmm_vec_q8_g64_batch8_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch2F16:
+      return {qmm_vec_q8_g128_batch2_f16, qmm_vec_q8_g128_batch2_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch3F16:
+      return {qmm_vec_q8_g128_batch3_f16, qmm_vec_q8_g128_batch3_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch4F16:
+      return {qmm_vec_q8_g128_batch4_f16, qmm_vec_q8_g128_batch4_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch5F16:
+      return {qmm_vec_q8_g128_batch5_f16, qmm_vec_q8_g128_batch5_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch6F16:
+      return {qmm_vec_q8_g128_batch6_f16, qmm_vec_q8_g128_batch6_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch7F16:
+      return {qmm_vec_q8_g128_batch7_f16, qmm_vec_q8_g128_batch7_f16_size};
+    case ComputeKernel::QmmVecQ8G128Batch8F16:
+      return {qmm_vec_q8_g128_batch8_f16, qmm_vec_q8_g128_batch8_f16_size};
     case ComputeKernel::QmmVecQ4G32Batch2BF16:
       return {qmm_vec_q4_g32_batch2_bf16, qmm_vec_q4_g32_batch2_bf16_size};
     case ComputeKernel::QmmVecQ4G32Batch3BF16:
@@ -5250,6 +5280,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_vec_word_subgroup_f16_q8g32, qmm_vec_word_subgroup_f16_q8g32_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G32:
       return {qmm_vec_word_subgroup_bf16_q8g32, qmm_vec_word_subgroup_bf16_q8g32_size};
+    case ComputeKernel::QmmVecWordSubgroupF16Q8G128:
+      return {qmm_vec_word_subgroup_f16_q8g128, qmm_vec_word_subgroup_f16_q8g128_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G128:
       return {qmm_vec_word_subgroup_bf16_q8g128, qmm_vec_word_subgroup_bf16_q8g128_size};
     case ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2:
