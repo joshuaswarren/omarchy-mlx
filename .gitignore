@@ -30,3 +30,7 @@ overlay/tools/mlx-omarchy-parakeet/share/mlx-omarchy/parakeet-1/bundles/parakeet
 
 # omlx-linux compat layer
 packaging/omlx-linux/__pycache__/
+.venv/
+squeal-parts/
+squeal-results-*.json.gz
+squeal-run.json
