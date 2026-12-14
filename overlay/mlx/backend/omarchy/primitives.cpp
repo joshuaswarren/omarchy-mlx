@@ -31496,6 +31496,249 @@ void LayerNorm::eval_gpu(
       dispatch_groups);
 }
 
+namespace {
+
+void dispatch_norm_vjp_dw_reduce(
+    omarchy::CommandEncoder& encoder,
+    const std::string& tag,
+    const array& dw_partial,
+    const omarchy::ComputeParams& dw_params,
+    size_t row_length,
+    array& dw) {
+  const uint32_t rows = dw_params.output_size;
+  const uint32_t output_size = checked_u32(row_length, tag, dw);
+  const uint32_t output_offset = checked_item_offset(dw, dw.size(), tag, dw);
+  const uint64_t total_elems =
+      static_cast<uint64_t>(rows) * static_cast<uint64_t>(row_length);
+
+  // Coalesced 2-D tiled multi-chunk column sum (ReduceColChunkF32 +
+  // ReduceColCombine) replaces the 1-D serial column loop for tall batches
+  // (e.g. (4096, 1024) previously launched only 4 workgroups walking 4096 rows
+  // serially). MLX_OMARCHY_COL_REDUCE=0 restores the serial fallback.
+  if (omarchy_col_reduce_enabled() && rows >= 32u && row_length > 0 &&
+      row_length <=
+          static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 32u) &&
+      total_elems <=
+          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u)) {
+    uint32_t col_groups = static_cast<uint32_t>(std::min<uint64_t>(
+        (static_cast<uint64_t>(output_size) + 31u) / 32u,
+        omarchy::kMaxComputeGroupCountX));
+    constexpr uint64_t kColReduceChunkTarget = 512u;
+    constexpr uint64_t kColReduceMaxChunks = 1024u;
+    constexpr uint64_t kColReduceMaxScratchElems = 1ULL << 25;
+    const uint64_t rows_u64 = static_cast<uint64_t>(rows);
+    uint64_t chunks_u64 = std::min<uint64_t>(
+        kColReduceMaxChunks,
+        (rows_u64 + kColReduceChunkTarget - 1u) / kColReduceChunkTarget);
+    uint64_t max_chunks_by_scratch = kColReduceMaxScratchElems / output_size;
+    if (max_chunks_by_scratch < 2u) {
+      chunks_u64 = 1u;
+    } else if (chunks_u64 > max_chunks_by_scratch) {
+      chunks_u64 = max_chunks_by_scratch;
+    }
+    if (chunks_u64 == 0u) {
+      chunks_u64 = 1u;
+    }
+    uint64_t chunk_rows_u64 = (rows_u64 + chunks_u64 - 1u) / chunks_u64;
+    chunks_u64 = (rows_u64 + chunk_rows_u64 - 1u) / chunk_rows_u64;
+    uint32_t chunks = static_cast<uint32_t>(chunks_u64);
+    uint32_t chunk_rows = static_cast<uint32_t>(chunk_rows_u64);
+
+    auto combine_kernel = select_float_kernel(
+        dw.dtype(),
+        omarchy::ComputeKernel::ReduceColCombineF32,
+        omarchy::ComputeKernel::ReduceColCombineF16,
+        omarchy::ComputeKernel::ReduceColCombineBF16);
+
+    if (chunks == 1u) {
+      // dw_partial is already contiguous float32 [rows, C] at offset 0;
+      // ReduceColCombine sums directly into dw (f32/f16/bf16) with (32, 8)
+      // coalesced workgroups and zero scratch allocation.
+      omarchy::ComputeParams combine_params;
+      combine_params.count = output_size;
+      combine_params.operation = ReduceSumOperation;
+      combine_params.reduce_size = rows;
+      combine_params.output_size = output_size;
+      combine_params.lhs_offset = 0u;
+      combine_params.output_offset = output_offset;
+      std::array<omarchy::ComputeBinding, 2> combine_bindings{
+          binding(dw_partial), binding(dw)};
+      encoder.dispatch_compute(
+          combine_kernel, combine_bindings, combine_params, col_groups, 1u, 1u);
+      return;
+    }
+
+    uint64_t total_partials =
+        static_cast<uint64_t>(chunks) * static_cast<uint64_t>(output_size);
+    array scratch(
+        Shape{static_cast<int>(total_partials)}, float32, nullptr, {});
+    scratch.set_data(allocate_omarchy(scratch.nbytes()));
+    encoder.add_temporary(scratch);
+
+    omarchy::ComputeParams chunk_params;
+    chunk_params.count = output_size;
+    chunk_params.operation = ReduceSumOperation;
+    chunk_params.reduce_size = rows;
+    chunk_params.output_size = output_size;
+    chunk_params.lhs_offset = 0u;
+    chunk_params.output_offset = 0u;
+    chunk_params.matrix_m = chunk_rows;
+    chunk_params.matrix_n = chunks;
+    chunk_params.flags = 0u;
+    std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+        binding(dw_partial), binding(scratch), binding(scratch)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::ReduceColChunkF32,
+        chunk_bindings,
+        chunk_params,
+        col_groups,
+        chunks,
+        1u);
+
+    omarchy::ComputeParams combine_params;
+    combine_params.count = output_size;
+    combine_params.operation = ReduceSumOperation;
+    combine_params.reduce_size = chunks;
+    combine_params.output_size = output_size;
+    combine_params.lhs_offset = 0u;
+    combine_params.output_offset = output_offset;
+    std::array<omarchy::ComputeBinding, 2> combine_bindings{
+        binding(scratch), binding(dw)};
+    encoder.dispatch_compute(
+        combine_kernel, combine_bindings, combine_params, col_groups, 1u, 1u);
+    return;
+  }
+
+  omarchy::ComputeParams reduce_params = dw_params;
+  reduce_params.lhs_offset = 0;
+  reduce_params.reduce_size = rows;
+  reduce_params.output_size = output_size;
+  reduce_params.output_offset = output_offset;
+  std::array<omarchy::ComputeBinding, 2> reduce_bindings{
+      binding(dw_partial), binding(dw)};
+  auto reduce_kernel = select_float_kernel(
+      dw.dtype(),
+      omarchy::ComputeKernel::FastRmsNormVjpDwReduceF32,
+      omarchy::ComputeKernel::FastRmsNormVjpDwReduceF16,
+      omarchy::ComputeKernel::FastRmsNormVjpDwReduceBF16);
+  encoder.dispatch_compute(
+      reduce_kernel,
+      reduce_bindings,
+      reduce_params,
+      std::min(
+          (reduce_params.output_size + 255u) / 256u,
+          omarchy::kMaxComputeGroupCountX));
+}
+
+bool try_dispatch_norm_vjp_db_col_sum(
+    omarchy::CommandEncoder& encoder,
+    const std::string& tag,
+    const array& g,
+    size_t row_length,
+    array& db) {
+  if (!omarchy_col_reduce_enabled() || g.ndim() < 2 ||
+      db.dtype() != g.dtype() || !g.flags().row_contiguous ||
+      g.data_size() != g.size() || row_length == 0) {
+    return false;
+  }
+  const size_t rows = g.size() / row_length;
+  if (rows < 32 ||
+      rows > static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 8u) ||
+      row_length >
+          static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 32u)) {
+    return false;
+  }
+  const uint32_t output_size = checked_u32(row_length, tag, db);
+  const uint32_t lhs_offset = checked_item_offset(g, g.size(), tag, db);
+  const uint64_t max_index =
+      static_cast<uint64_t>(lhs_offset) + static_cast<uint64_t>(g.size());
+  if (max_index >
+      static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u)) {
+    return false;
+  }
+  const uint32_t output_offset = checked_item_offset(db, db.size(), tag, db);
+  const uint32_t col_groups = static_cast<uint32_t>(std::min<uint64_t>(
+      (static_cast<uint64_t>(output_size) + 31u) / 32u,
+      omarchy::kMaxComputeGroupCountX));
+  constexpr uint64_t kColReduceChunkTarget = 512u;
+  constexpr uint64_t kColReduceMaxChunks = 1024u;
+  constexpr uint64_t kColReduceMaxScratchElems = 1ULL << 25;
+  const uint64_t rows_u64 = static_cast<uint64_t>(rows);
+  uint64_t chunks_u64 = std::min<uint64_t>(
+      kColReduceMaxChunks,
+      (rows_u64 + kColReduceChunkTarget - 1u) / kColReduceChunkTarget);
+  uint64_t max_chunks_by_scratch = kColReduceMaxScratchElems / output_size;
+  if (max_chunks_by_scratch < 2u) {
+    chunks_u64 = 1u;
+  } else if (chunks_u64 > max_chunks_by_scratch) {
+    chunks_u64 = max_chunks_by_scratch;
+  }
+  if (chunks_u64 == 0u) {
+    chunks_u64 = 1u;
+  }
+  uint64_t chunk_rows_u64 = (rows_u64 + chunks_u64 - 1u) / chunks_u64;
+  chunks_u64 = (rows_u64 + chunk_rows_u64 - 1u) / chunk_rows_u64;
+  uint32_t chunks = static_cast<uint32_t>(chunks_u64);
+  uint32_t chunk_rows = static_cast<uint32_t>(chunk_rows_u64);
+
+  auto chunk_kernel = select_float_kernel(
+      db.dtype(),
+      omarchy::ComputeKernel::ReduceColChunkF32,
+      omarchy::ComputeKernel::ReduceColChunkF16,
+      omarchy::ComputeKernel::ReduceColChunkBF16);
+
+  omarchy::ComputeParams chunk_params;
+  chunk_params.count = output_size;
+  chunk_params.operation = ReduceSumOperation;
+  chunk_params.reduce_size = static_cast<uint32_t>(rows);
+  chunk_params.output_size = output_size;
+  chunk_params.lhs_offset = lhs_offset;
+  chunk_params.output_offset = output_offset;
+  chunk_params.matrix_m = chunk_rows;
+  chunk_params.matrix_n = chunks;
+  chunk_params.flags = chunks == 1u ? 1u : 0u;
+
+  if (chunks == 1u) {
+    std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+        binding(g), binding(db), binding(db)};
+    encoder.dispatch_compute(
+        chunk_kernel, chunk_bindings, chunk_params, col_groups, 1u, 1u);
+    return true;
+  }
+
+  uint64_t total_partials =
+      static_cast<uint64_t>(chunks) * static_cast<uint64_t>(output_size);
+  array scratch(
+      Shape{static_cast<int>(total_partials)}, float32, nullptr, {});
+  scratch.set_data(allocate_omarchy(scratch.nbytes()));
+  encoder.add_temporary(scratch);
+
+  std::array<omarchy::ComputeBinding, 3> chunk_bindings{
+      binding(g), binding(scratch), binding(db)};
+  encoder.dispatch_compute(
+      chunk_kernel, chunk_bindings, chunk_params, col_groups, chunks, 1u);
+
+  omarchy::ComputeParams combine_params;
+  combine_params.count = output_size;
+  combine_params.operation = ReduceSumOperation;
+  combine_params.reduce_size = chunks;
+  combine_params.output_size = output_size;
+  combine_params.lhs_offset = 0u;
+  combine_params.output_offset = output_offset;
+  auto combine_kernel = select_float_kernel(
+      db.dtype(),
+      omarchy::ComputeKernel::ReduceColCombineF32,
+      omarchy::ComputeKernel::ReduceColCombineF16,
+      omarchy::ComputeKernel::ReduceColCombineBF16);
+  std::array<omarchy::ComputeBinding, 2> combine_bindings{
+      binding(scratch), binding(db)};
+  encoder.dispatch_compute(
+      combine_kernel, combine_bindings, combine_params, col_groups, 1u, 1u);
+  return true;
+}
+
+} // namespace
+
 void RMSNormVJP::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -31554,7 +31797,7 @@ void RMSNormVJP::eval_gpu(
   // stage 2 sums the rows. A single workgroup used to loop all rows with
   // a barrier per tile, and llvmpipe stops honoring those barriers past
   // roughly a thousand row iterations (NaN dw at 8x100x1024 and up).
-  array dw_partial(Shape{static_cast<int>(x.size())}, float32, nullptr, {});
+  array dw_partial(x.shape(), float32, nullptr, {});
   dw_partial.set_data(allocate_omarchy(dw_partial.nbytes()));
   encoder.add_temporary(dw_partial);
   auto dw_params = norm_params(x, row_length, eps_, tag, dw_partial);
@@ -31572,25 +31815,7 @@ void RMSNormVJP::eval_gpu(
       dw_bindings,
       dw_params,
       std::min(dw_params.output_size, omarchy::kMaxComputeGroupCountX));
-  omarchy::ComputeParams reduce_params = dw_params;
-  reduce_params.lhs_offset = 0;
-  reduce_params.reduce_size = dw_params.output_size;
-  reduce_params.output_size = checked_u32(row_length, tag, dw);
-  reduce_params.output_offset = checked_item_offset(dw, dw.size(), tag, dw);
-  std::array<omarchy::ComputeBinding, 2> reduce_bindings{
-      binding(dw_partial), binding(dw)};
-  auto reduce_kernel = select_float_kernel(
-      dw.dtype(),
-      omarchy::ComputeKernel::FastRmsNormVjpDwReduceF32,
-      omarchy::ComputeKernel::FastRmsNormVjpDwReduceF16,
-      omarchy::ComputeKernel::FastRmsNormVjpDwReduceBF16);
-  encoder.dispatch_compute(
-      reduce_kernel,
-      reduce_bindings,
-      reduce_params,
-      std::min(
-          (reduce_params.output_size + 255u) / 256u,
-          omarchy::kMaxComputeGroupCountX));
+  dispatch_norm_vjp_dw_reduce(encoder, tag, dw_partial, dw_params, row_length, dw);
 }
 
 void LayerNormVJP::eval_gpu(
@@ -31655,7 +31880,7 @@ void LayerNormVJP::eval_gpu(
     // stage 2 sums the rows. A single workgroup used to loop all rows with
     // a barrier per tile, and llvmpipe stops honoring those barriers past
     // roughly a thousand row iterations (NaN dw at 8x100x1024 and up).
-    array dw_partial(Shape{static_cast<int>(x.size())}, float32, nullptr, {});
+    array dw_partial(x.shape(), float32, nullptr, {});
     dw_partial.set_data(allocate_omarchy(dw_partial.nbytes()));
     encoder.add_temporary(dw_partial);
     auto dw_params = norm_params(x, row_length, eps_, tag, dw_partial);
@@ -31673,40 +31898,25 @@ void LayerNormVJP::eval_gpu(
         dw_bindings,
         dw_params,
         std::min(dw_params.output_size, omarchy::kMaxComputeGroupCountX));
-    omarchy::ComputeParams reduce_params = dw_params;
-    reduce_params.lhs_offset = 0;
-    reduce_params.reduce_size = dw_params.output_size;
-    reduce_params.output_size = checked_u32(row_length, tag, dw);
-    reduce_params.output_offset = checked_item_offset(dw, dw.size(), tag, dw);
-    std::array<omarchy::ComputeBinding, 2> reduce_bindings{
-        binding(dw_partial), binding(dw)};
-    auto reduce_kernel = select_float_kernel(
-        dw.dtype(),
-        omarchy::ComputeKernel::FastRmsNormVjpDwReduceF32,
-        omarchy::ComputeKernel::FastRmsNormVjpDwReduceF16,
-        omarchy::ComputeKernel::FastRmsNormVjpDwReduceBF16);
-    encoder.dispatch_compute(
-        reduce_kernel,
-        reduce_bindings,
-        reduce_params,
-        std::min(
-            (reduce_params.output_size + 255u) / 256u,
-            omarchy::kMaxComputeGroupCountX));
+    dispatch_norm_vjp_dw_reduce(
+        encoder, tag, dw_partial, dw_params, row_length, dw);
   } else {
     zero_fill(dw);
   }
   if (b.ndim() != 0) {
     db.set_data(allocate_omarchy(db.nbytes()));
-    std::vector<int> axes(g.ndim() - 1);
-    std::iota(axes.begin(), axes.end(), 0);
-    dispatch_reduce_general(
-        tag,
-        ReduceSumOperation,
-        g,
-        db,
-        axes,
-        encoder,
-        select_reduce_general_kernel(g.dtype()));
+    if (!try_dispatch_norm_vjp_db_col_sum(encoder, tag, g, row_length, db)) {
+      std::vector<int> axes(g.ndim() - 1);
+      std::iota(axes.begin(), axes.end(), 0);
+      dispatch_reduce_general(
+          tag,
+          ReduceSumOperation,
+          g,
+          db,
+          axes,
+          encoder,
+          select_reduce_general_kernel(g.dtype()));
+    }
   } else {
     zero_fill(db);
   }
