@@ -1585,6 +1585,7 @@
 #include "gather_qmm_tile_mxfp4_coopmat16_v2_m128k32_f16.h"
 #include "gather_qmm_tile_mxfp8_coopmat16_v2_m128k32_f16.h"
 #include "gather_qmm_tile_affine_coopmat16_f16.h"
+#include "gather_qmm_tile_affine_coopmat8_f16.h"
 #include "gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_f16.h"
 #include "gather_qmm_tile_affine_q8_coopmat16_v2_m64k32_f16.h"
 #include "gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_f16.h"
