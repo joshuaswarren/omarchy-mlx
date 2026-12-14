@@ -10,8 +10,8 @@ except ImportError:
     mx = None
 
 
-def _ref_gather_qmm_fp64(x, wq, sc, bi, rhs_np, bits, gs):
-    w_deq = mx.dequantize(wq, sc, bi, group_size=gs, bits=bits, dtype=mx.bfloat16)
+def _ref_gather_qmm_fp64(x, wq, sc, bi, rhs_np, bits, gs, dtype=None):
+    w_deq = mx.dequantize(wq, sc, bi, group_size=gs, bits=bits, dtype=dtype or mx.bfloat16)
     mx.eval(w_deq)
     x_np = np.array(x.astype(mx.float32)).astype(np.float64)
     w_np = np.array(w_deq.astype(mx.float32)).astype(np.float64)
@@ -29,11 +29,12 @@ class TestGatherQmmCoopmat8(unittest.TestCase):
         if mx is None or np is None:
             self.skipTest("mlx unavailable")
 
-    def _check_case(self, E, B, K, N, bits, gs, seed=42, broadcast_x=False):
+    def _check_case(self, E, B, K, N, bits, gs, seed=42, broadcast_x=False, dtype=None):
+        dtype = dtype or mx.bfloat16
         mx.random.seed(seed)
         x_rows = 1 if broadcast_x else B
-        x = (mx.random.normal((x_rows, 1, K)) * 0.5).astype(mx.bfloat16)
-        w_f = (mx.random.normal((E, N, K)) * 0.25).astype(mx.bfloat16)
+        x = (mx.random.normal((x_rows, 1, K)) * 0.5).astype(dtype)
+        w_f = (mx.random.normal((E, N, K)) * 0.25).astype(dtype)
         wq, sc, bi = mx.quantize(w_f, group_size=gs, bits=bits)
         rng = np.random.default_rng(seed + B + bits)
         # Include singletons, partial tails (1..7), and full/multi-tile runs (8..40)
@@ -52,7 +53,8 @@ class TestGatherQmmCoopmat8(unittest.TestCase):
         )
         mx.eval(out)
         out_np = np.array(out.astype(mx.float32)).astype(np.float64)
-        ref_np = _ref_gather_qmm_fp64(x, wq, sc, bi, rhs_np, bits, gs)
+        self.assertEqual(out.dtype, dtype)
+        ref_np = _ref_gather_qmm_fp64(x, wq, sc, bi, rhs_np, bits, gs, dtype)
         self.assertFalse(np.isnan(out_np).any(), f"NaN in output for b={bits} g={gs}")
         rms_err = float(np.sqrt(np.mean((out_np - ref_np) ** 2)))
         rms_ref = float(np.sqrt(np.mean(ref_np ** 2)))
@@ -76,6 +78,17 @@ class TestGatherQmmCoopmat8(unittest.TestCase):
             self.skipTest("5-bit coopmat8 requires MLX_OMARCHY_GATHER_QMM_COOPMAT8=1")
         for gs in [32, 64, 128]:
             self._check_case(E=8, B=73, K=128, N=128, bits=5, gs=gs, seed=300 + gs)
+
+    def test_f16_q4_q8_group_sizes_and_ragged_runs(self):
+        # f16 build of the tile (GatherQmmTileAffineCoopmat8F16): ragged runs
+        # below the row floor, plus a 32 rows/expert case the G14C default admits.
+        for bits, gs, K in [(4, 32, 128), (4, 64, 128), (4, 128, 256), (8, 64, 128)]:
+            self._check_case(E=8, B=97, K=K, N=128, bits=bits, gs=gs,
+                             seed=500 + gs + bits, dtype=mx.float16)
+        self._check_case(E=32, B=1024, K=512, N=256, bits=4, gs=64, seed=511,
+                         dtype=mx.float16)
+        self._check_case(E=8, B=75, K=128, N=128, bits=4, gs=64, seed=512,
+                         broadcast_x=True, dtype=mx.float16)
 
     def test_broadcast_x_and_large_moe_shapes(self):
         self._check_case(E=8, B=75, K=128, N=128, bits=4, gs=64, seed=401, broadcast_x=True)

@@ -2551,8 +2551,8 @@ inline bool gather_qmm_tile_coopmat16_default_part(
   return device_name.find("G17C") != std::string::npos ||
          device_name.find("RADV GFX1201") != std::string::npos;
 }
-// Direct 8x8x8 bf16 cooperative-matrix tiled sorted-expert affine prefill
-// (gather_qmm_tile_affine_coopmat8_bf16.comp): default on for Apple M4 Pro
+// Direct 8x8x8 cooperative-matrix tiled sorted-expert affine prefill
+// (gather_qmm_tile_affine_coopmat8.comp, bf16 build): default on for Apple M4 Pro
 // (G16S, 8x8x8 bf16 coopmat) and Apple M2 Max (G14C). On G14C the default
 // per-row GatherQmmQ4W2R4S8BF16 route wins below ~16 rows per expert and the
 // tile wins from 24 (1.10x-1.24x) up to 2.37x-3.61x at 128 rows/expert; see
@@ -2573,6 +2573,16 @@ inline bool gather_qmm_tile_coopmat8_default_part(
 inline size_t gather_qmm_tile_coopmat8_min_rows_per_expert(
     const std::string& device_name) {
   return device_name.find("G14C") != std::string::npos ? 24u : 6u;
+}
+// f16 build of the same tile (-DUSE_FP16, {F16, F16, F32} 8x8x8 coopmat):
+// default on only where measured, Apple M2 Max (G14C), with the same row
+// floor. MLX_OMARCHY_GATHER_QMM_COOPMAT8=1/0 overrides both builds. Pure.
+inline bool gather_qmm_tile_coopmat8_f16_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G14C") != std::string::npos;
 }
 // Fused single-pass 16x16x16 bf16 cooperative-matrix dense FP quantized
 // prefill (qmm_prefill_fp_coopmat16_nax_bf16.comp): nvfp4, mxfp4, mxfp8.
