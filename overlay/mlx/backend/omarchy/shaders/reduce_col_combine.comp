@@ -5,9 +5,10 @@
 // float32 partials laid out as [chunks, C] (C = params.output_size) produced by
 // reduce_col_chunk.comp and writes the rounded output to Output in STORAGE_TYPE.
 //
-// Covers Sum (operation == 0), Min (operation == 2), and Max (operation == 3)
-// with the same contiguous-slice ascending merge so Min/Max preserve exact
-// last-index +0/-0 tie resolution and earliest-NaN poisoning.
+// Covers Sum (operation == 0), Prod (operation == 1), Min (operation == 2),
+// and Max (operation == 3) with the same contiguous-slice ascending merge so
+// Min/Max preserve exact last-index +0/-0 tie resolution and earliest-NaN
+// poisoning.
 //
 // Variants: float32 (default), -DUSE_FP16, -DUSE_BF16.
 #version 460
@@ -118,6 +119,32 @@ void main() {
                        (sh_val[2][lid_x] + sh_val[3][lid_x])) +
                       ((sh_val[4][lid_x] + sh_val[5][lid_x]) +
                        (sh_val[6][lid_x] + sh_val[7][lid_x]));
+        output_data.values[params.output_offset + col] = STORE_OUTPUT(total);
+      }
+      barrier();
+    } else if (op == 1u) {
+      float p = 1.0;
+      if (in_bounds && sub_start < sub_end) {
+        uint r = sub_start;
+        for (; r + 3u < sub_end; r += 4u) {
+          uint addr = r * C + col;
+          float v0 = scratch_data.values[addr];
+          float v1 = scratch_data.values[addr + C];
+          float v2 = scratch_data.values[addr + 2u * C];
+          float v3 = scratch_data.values[addr + 3u * C];
+          p = (((p * v0) * v1) * v2) * v3;
+        }
+        for (; r < sub_end; ++r) {
+          p *= scratch_data.values[r * C + col];
+        }
+      }
+      sh_val[lid_y][lid_x] = p;
+      barrier();
+      if (lid_y == 0u && in_bounds) {
+        float total = sh_val[0][lid_x];
+        for (uint y = 1u; y < 8u; ++y) {
+          total *= sh_val[y][lid_x];
+        }
         output_data.values[params.output_offset + col] = STORE_OUTPUT(total);
       }
       barrier();

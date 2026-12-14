@@ -3,8 +3,8 @@
 //
 // Coalesced 2-D tiled column reduction over leading axes of a row-contiguous
 // float tensor reshaped logically as [R, C] (R = params.reduce_size,
-// C = params.output_size). Covers Sum (operation == 0), Min (operation == 2),
-// and Max (operation == 3).
+// C = params.output_size). Covers Sum (operation == 0), Prod (operation == 1),
+// Min (operation == 2), and Max (operation == 3).
 //
 // Workgroup layout: (32, 8, 1) = 256 threads = 8 32-lane SIMDgroups.
 //   - gl_LocalInvocationID.x indexes 32 contiguous columns for coalesced loads.
@@ -140,6 +140,39 @@ void main() {
                        (sh_val[2][lid_x] + sh_val[3][lid_x])) +
                       ((sh_val[4][lid_x] + sh_val[5][lid_x]) +
                        (sh_val[6][lid_x] + sh_val[7][lid_x]));
+        if (single_pass) {
+          output_data.values[params.output_offset + col] = STORE_OUTPUT(total);
+        } else {
+          scratch_data.values[chunk * C + col] = total;
+        }
+      }
+      barrier();
+    } else if (op == 1u) {
+      // Multiply sequentially in row order within each contiguous sub-slice so
+      // alternating large/small magnitudes (e.g. 2^80, 2^-80) stay finite
+      // instead of overflowing/underflowing separate strided accumulators.
+      float p = 1.0;
+      if (in_bounds && sub_start < sub_end) {
+        uint r = sub_start;
+        for (; r + 3u < sub_end; r += 4u) {
+          uint addr = base + r * C + col;
+          float v0 = LOAD_VALUE(input_data.values[addr]);
+          float v1 = LOAD_VALUE(input_data.values[addr + C]);
+          float v2 = LOAD_VALUE(input_data.values[addr + 2u * C]);
+          float v3 = LOAD_VALUE(input_data.values[addr + 3u * C]);
+          p = (((p * v0) * v1) * v2) * v3;
+        }
+        for (; r < sub_end; ++r) {
+          p *= LOAD_VALUE(input_data.values[base + r * C + col]);
+        }
+      }
+      sh_val[lid_y][lid_x] = p;
+      barrier();
+      if (lid_y == 0u && in_bounds) {
+        float total = sh_val[0][lid_x];
+        for (uint y = 1u; y < 8u; ++y) {
+          total *= sh_val[y][lid_x];
+        }
         if (single_pass) {
           output_data.values[params.output_offset + col] = STORE_OUTPUT(total);
         } else {
