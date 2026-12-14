@@ -112,6 +112,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-global-relmask-norm.patch
   mlx-lm-deferred-yield-timing.patch
   mlx-lm-q8-sdpa-decode.patch
+  mlx-lm-q4-sdpa-decode.patch
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
@@ -691,6 +692,13 @@ fi
 # shapes keep the upstream quantized_matmul route. Opt out:
 # MLX_OMARCHY_Q8_SDPA=0.
 apply mlx-lm-q8-sdpa-decode.patch
+# Same fused route for affine-q4 QuantizedKVCache (bits == 4): the C++
+# kernel family gained the bits==4 sibling in #2278 (gs64 only - gs32
+# stays on the reference path by design), and base.py kept sending q4
+# decode steps through two quantized_matmul calls plus a softmax. Same
+# mirrored-gate contract as the q8 patch. Opt out:
+# MLX_OMARCHY_Q4_SDPA_DECODE=0.
+apply mlx-lm-q4-sdpa-decode.patch
 # Admit affine-q4 KV caches (bits == 4) into the fused
 # mx.fast.quantized_sdpa_decode decode block: the C++ kernel family gained
 # the bits==4 sibling this cycle (SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128),
