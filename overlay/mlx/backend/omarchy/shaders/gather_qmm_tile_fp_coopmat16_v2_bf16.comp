@@ -28,7 +28,19 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define ELEM float16_t
+#define ELEM_VEC4 f16vec4
+#define OUT_TYPE float16_t
+#define OUT_STORE(v) float16_t(v)
+#else
 #extension GL_EXT_bfloat16 : require
+#define ELEM bfloat16_t
+#define ELEM_VEC4 bf16vec4
+#define OUT_TYPE uint16_t
+#define OUT_STORE(v) bf16_store(v)
+#endif
 #extension GL_EXT_control_flow_attributes : require
 
 #ifndef FP_VARIANT
@@ -39,6 +51,11 @@
 #endif
 #ifndef TILE_K
 #define TILE_K 32u
+#endif
+#if defined(USE_FP16) && (FP_VARIANT != 0)
+#define DEFERRED_E8M0_SCALE 1
+#else
+#define DEFERRED_E8M0_SCALE 0
 #endif
 
 const uint TM = TILE_M;
@@ -53,7 +70,7 @@ const uint M_BLKS = SG_M_ROWS / MAT; // 2 or 4
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
-  bf16vec4 values[];
+  ELEM_VEC4 values[];
 } input_x;
 layout(set = 0, binding = 1, std430) readonly buffer Scales {
   uint values[];
@@ -72,7 +89,7 @@ layout(set = 0, binding = 2, std430) readonly buffer InputW {
 } input_w;
 #endif
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
-  uint16_t values[];
+  OUT_TYPE values[];
 } output_data;
 layout(set = 0, binding = 4, std430) readonly buffer LhsIndex {
   uint values[];
@@ -108,6 +125,7 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#ifndef USE_FP16
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if (isnan(value)) {
@@ -115,6 +133,7 @@ uint16_t bf16_store(float value) {
   }
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
+#endif
 
 #if FP_VARIANT == 0
 float fp8_decode_scaled(uint bits) {
@@ -146,14 +165,18 @@ vec2 fp8_pair(uint w16) {
 }
 #endif
 
-shared bfloat16_t sX[TM * SX_STRIDE];
-shared bfloat16_t sW[TN * SW_STRIDE];
+shared ELEM sX[TM * SX_STRIDE];
+shared ELEM sW[TN * SW_STRIDE];
+#if DEFERRED_E8M0_SCALE
+shared float sDrain[8u * MAT * MAT];
+#else
 shared float sDrain[4u * MAT * MAT];
+#endif
 shared uint sLhs[TM];
 
 #define ACC_T coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define A_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define B_T   coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define A_T   coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_T   coopmat<ELEM, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 
 void store_fp4_word(uint wb, uint word, float sc) {
 #if FP_VARIANT != 2
@@ -161,14 +184,14 @@ void store_fp4_word(uint wb, uint word, float sc) {
   vec2 p1 = fp4_pair(word >> 8u) * sc;
   vec2 p2 = fp4_pair(word >> 16u) * sc;
   vec2 p3 = fp4_pair(word >> 24u) * sc;
-  sW[wb + 0u] = bfloat16_t(p0.x);
-  sW[wb + 1u] = bfloat16_t(p0.y);
-  sW[wb + 2u] = bfloat16_t(p1.x);
-  sW[wb + 3u] = bfloat16_t(p1.y);
-  sW[wb + 4u] = bfloat16_t(p2.x);
-  sW[wb + 5u] = bfloat16_t(p2.y);
-  sW[wb + 6u] = bfloat16_t(p3.x);
-  sW[wb + 7u] = bfloat16_t(p3.y);
+  sW[wb + 0u] = ELEM(p0.x);
+  sW[wb + 1u] = ELEM(p0.y);
+  sW[wb + 2u] = ELEM(p1.x);
+  sW[wb + 3u] = ELEM(p1.y);
+  sW[wb + 4u] = ELEM(p2.x);
+  sW[wb + 5u] = ELEM(p2.y);
+  sW[wb + 6u] = ELEM(p3.x);
+  sW[wb + 7u] = ELEM(p3.y);
 #endif
 }
 
@@ -182,22 +205,22 @@ void store_fp8_uvec4(uint wb, uvec4 w, float sc) {
   vec2 p5 = fp8_pair(w.z >> 16u) * sc;
   vec2 p6 = fp8_pair(w.w) * sc;
   vec2 p7 = fp8_pair(w.w >> 16u) * sc;
-  sW[wb + 0u] = bfloat16_t(p0.x);
-  sW[wb + 1u] = bfloat16_t(p0.y);
-  sW[wb + 2u] = bfloat16_t(p1.x);
-  sW[wb + 3u] = bfloat16_t(p1.y);
-  sW[wb + 4u] = bfloat16_t(p2.x);
-  sW[wb + 5u] = bfloat16_t(p2.y);
-  sW[wb + 6u] = bfloat16_t(p3.x);
-  sW[wb + 7u] = bfloat16_t(p3.y);
-  sW[wb + 8u] = bfloat16_t(p4.x);
-  sW[wb + 9u] = bfloat16_t(p4.y);
-  sW[wb + 10u] = bfloat16_t(p5.x);
-  sW[wb + 11u] = bfloat16_t(p5.y);
-  sW[wb + 12u] = bfloat16_t(p6.x);
-  sW[wb + 13u] = bfloat16_t(p6.y);
-  sW[wb + 14u] = bfloat16_t(p7.x);
-  sW[wb + 15u] = bfloat16_t(p7.y);
+  sW[wb + 0u] = ELEM(p0.x);
+  sW[wb + 1u] = ELEM(p0.y);
+  sW[wb + 2u] = ELEM(p1.x);
+  sW[wb + 3u] = ELEM(p1.y);
+  sW[wb + 4u] = ELEM(p2.x);
+  sW[wb + 5u] = ELEM(p2.y);
+  sW[wb + 6u] = ELEM(p3.x);
+  sW[wb + 7u] = ELEM(p3.y);
+  sW[wb + 8u] = ELEM(p4.x);
+  sW[wb + 9u] = ELEM(p4.y);
+  sW[wb + 10u] = ELEM(p5.x);
+  sW[wb + 11u] = ELEM(p5.y);
+  sW[wb + 12u] = ELEM(p6.x);
+  sW[wb + 13u] = ELEM(p6.y);
+  sW[wb + 14u] = ELEM(p7.x);
+  sW[wb + 15u] = ELEM(p7.y);
 #endif
 }
 
@@ -226,7 +249,7 @@ void drain_one(
         v *= gs_factor;
       }
       output_data.values[params.output_offset + (r0 + run_begin + r) * N + out_col_base + c] =
-          bf16_store(v);
+          OUT_STORE(v);
     }
   }
   subgroupMemoryBarrierShared();
@@ -283,7 +306,11 @@ void main() {
   bool col_ok = gn < N;
   uint sw_write_base = w_col * SW_STRIDE + kh * (TK >> 1u);
 
+#if DEFERRED_E8M0_SCALE
+  uint drain_base = sg * (MAT * MAT);
+#else
   uint drain_base = sg_n * (MAT * MAT);
+#endif
   uint sg_row_base = sg_m * SG_M_ROWS;
   uint sg_col_local = sg_n * 32u;
   uint out_col_base0 = n0 + sg_col_local;
@@ -342,7 +369,7 @@ void main() {
       if (x_valid) {
         uint x_idx = x_row_v4 + (k0 >> 2u);
         [[unroll]] for (uint i = 0u; i < X_V4_PER_T; ++i) {
-          bf16vec4 v = input_x.values[x_idx + i];
+          ELEM_VEC4 v = input_x.values[x_idx + i];
           uint sb = sx_write_base + i * 4u;
           sX[sb + 0u] = v.x;
           sX[sb + 1u] = v.y;
@@ -351,7 +378,7 @@ void main() {
         }
       } else {
         [[unroll]] for (uint i = 0u; i < X_V4_PER_T * 4u; ++i) {
-          sX[sx_write_base + i] = bfloat16_t(0.0);
+          sX[sx_write_base + i] = ELEM(0.0);
         }
       }
 
@@ -380,10 +407,14 @@ void main() {
   #endif
 #elif FP_VARIANT == 1
   #if TILE_K == 32
+    #if DEFERRED_E8M0_SCALE
+        float sc = 16384.0;
+    #else
         uint g = k0 >> 5u;
         uint byte_off = s_row_byte + g;
         uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
         float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 16384.0;
+    #endif
         uvec2 w2 = input_w.values[w_row_base + (k0 >> 4u) + kh];
         store_fp4_word(sw_write_base + 0u, w2.x, sc);
         store_fp4_word(sw_write_base + 8u, w2.y, sc);
@@ -400,10 +431,14 @@ void main() {
   #endif
 #else
   #if TILE_K == 32
+    #if DEFERRED_E8M0_SCALE
+        float sc = 256.0;
+    #else
         uint g = k0 >> 5u;
         uint byte_off = s_row_byte + g;
         uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
         float sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu) * 256.0;
+    #endif
         uvec4 w4 = input_w.values[w_row_base + (k0 >> 4u) + kh];
         store_fp8_uvec4(sw_write_base, w4, sc);
   #else
@@ -418,13 +453,129 @@ void main() {
 #endif
       } else {
         [[unroll]] for (uint i = 0u; i < (TK >> 1u); ++i) {
-          sW[sw_write_base + i] = bfloat16_t(0.0);
+          sW[sw_write_base + i] = ELEM(0.0);
         }
       }
       barrier();
 
-      // 3. NAX 16x16x16 BF16 coopMatMulAdd over TK (column-major sW, row-major sX).
+      // 3. NAX 16x16x16 coopMatMulAdd over TK (column-major sW, row-major sX).
       if (sg_row_base < run_len) {
+#if DEFERRED_E8M0_SCALE
+        uint g_sc = k0 >> 5u;
+        uint sc_col = lane & 15u;
+        uint r_start = (lane >> 4u) * 8u;
+        uint expert_row_base = expert * N;
+
+        // Strip 0: columns [out_col_base0, out_col_base0 + 16)
+        {
+          uint sc_gn = out_col_base0 + sc_col;
+          float col_sc = 0.0;
+          if (sc_gn < N) {
+            uint byte_off = (expert_row_base + sc_gn) * groups_per_row + g_sc;
+            uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+            col_sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu);
+          }
+          [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            sDrain[drain_base + (r_start + r) * MAT + sc_col] = col_sc;
+          }
+          subgroupMemoryBarrierShared();
+          subgroupBarrier();
+          ACC_T sc_mat;
+          coopMatLoad(sc_mat, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+
+          ACC_T p0 = ACC_T(0.0);
+          ACC_T p1 = ACC_T(0.0);
+#if TILE_M == 128
+          ACC_T p2 = ACC_T(0.0);
+          ACC_T p3 = ACC_T(0.0);
+#endif
+          [[unroll]] for (uint ks = 0u; ks < TK; ks += MAT) {
+            B_T b0;
+            coopMatLoad(b0, sW, sg_col_local * SW_STRIDE + ks, SW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            A_T a0;
+            coopMatLoad(a0, sX, sg_row_base * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            p0 = coopMatMulAdd(a0, b0, p0);
+            if ((sg_row_base + 16u) < run_len) {
+              A_T a1;
+              coopMatLoad(a1, sX, (sg_row_base + 16u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              p1 = coopMatMulAdd(a1, b0, p1);
+            }
+#if TILE_M == 128
+            if ((sg_row_base + 32u) < run_len) {
+              A_T a2;
+              coopMatLoad(a2, sX, (sg_row_base + 32u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              p2 = coopMatMulAdd(a2, b0, p2);
+            }
+            if ((sg_row_base + 48u) < run_len) {
+              A_T a3;
+              coopMatLoad(a3, sX, (sg_row_base + 48u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              p3 = coopMatMulAdd(a3, b0, p3);
+            }
+#endif
+          }
+          acc00 = acc00 + p0 * sc_mat;
+          if ((sg_row_base + 16u) < run_len) acc10 = acc10 + p1 * sc_mat;
+#if TILE_M == 128
+          if ((sg_row_base + 32u) < run_len) acc20 = acc20 + p2 * sc_mat;
+          if ((sg_row_base + 48u) < run_len) acc30 = acc30 + p3 * sc_mat;
+#endif
+        }
+
+        // Strip 1: columns [out_col_base1, out_col_base1 + 16)
+        {
+          uint sc_gn = out_col_base1 + sc_col;
+          float col_sc = 0.0;
+          if (sc_gn < N) {
+            uint byte_off = (expert_row_base + sc_gn) * groups_per_row + g_sc;
+            uint sw = scales.values[s_word_offset + (byte_off >> 2u)];
+            col_sc = e8m0_decode((sw >> ((byte_off & 3u) * 8u)) & 0xFFu);
+          }
+          [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            sDrain[drain_base + (r_start + r) * MAT + sc_col] = col_sc;
+          }
+          subgroupMemoryBarrierShared();
+          subgroupBarrier();
+          ACC_T sc_mat;
+          coopMatLoad(sc_mat, sDrain, drain_base, MAT, gl_CooperativeMatrixLayoutRowMajor);
+
+          ACC_T p0 = ACC_T(0.0);
+          ACC_T p1 = ACC_T(0.0);
+#if TILE_M == 128
+          ACC_T p2 = ACC_T(0.0);
+          ACC_T p3 = ACC_T(0.0);
+#endif
+          [[unroll]] for (uint ks = 0u; ks < TK; ks += MAT) {
+            B_T b1;
+            coopMatLoad(b1, sW, (sg_col_local + 16u) * SW_STRIDE + ks, SW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            A_T a0;
+            coopMatLoad(a0, sX, sg_row_base * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            p0 = coopMatMulAdd(a0, b1, p0);
+            if ((sg_row_base + 16u) < run_len) {
+              A_T a1;
+              coopMatLoad(a1, sX, (sg_row_base + 16u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              p1 = coopMatMulAdd(a1, b1, p1);
+            }
+#if TILE_M == 128
+            if ((sg_row_base + 32u) < run_len) {
+              A_T a2;
+              coopMatLoad(a2, sX, (sg_row_base + 32u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              p2 = coopMatMulAdd(a2, b1, p2);
+            }
+            if ((sg_row_base + 48u) < run_len) {
+              A_T a3;
+              coopMatLoad(a3, sX, (sg_row_base + 48u) * SX_STRIDE + ks, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+              p3 = coopMatMulAdd(a3, b1, p3);
+            }
+#endif
+          }
+          acc01 = acc01 + p0 * sc_mat;
+          if ((sg_row_base + 16u) < run_len) acc11 = acc11 + p1 * sc_mat;
+#if TILE_M == 128
+          if ((sg_row_base + 32u) < run_len) acc21 = acc21 + p2 * sc_mat;
+          if ((sg_row_base + 48u) < run_len) acc31 = acc31 + p3 * sc_mat;
+#endif
+        }
+#else
         [[unroll]] for (uint ks = 0u; ks < TK; ks += MAT) {
           B_T b0, b1;
           coopMatLoad(b0, sW, sg_col_local * SW_STRIDE + ks, SW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
@@ -456,6 +607,7 @@ void main() {
           }
 #endif
         }
+#endif
       }
       barrier();
     }
@@ -466,6 +618,27 @@ void main() {
       gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
     }
 
+#if DEFERRED_E8M0_SCALE
+    if (sg_row_base < run_len) {
+      drain_one(acc00, drain_base, lane, sg_row_base + 0u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+      drain_one(acc01, drain_base, lane, sg_row_base + 0u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+      if ((sg_row_base + 16u) < run_len) {
+        drain_one(acc10, drain_base, lane, sg_row_base + 16u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+        drain_one(acc11, drain_base, lane, sg_row_base + 16u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+      }
+#if TILE_M == 128
+      if ((sg_row_base + 32u) < run_len) {
+        drain_one(acc20, drain_base, lane, sg_row_base + 32u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+        drain_one(acc21, drain_base, lane, sg_row_base + 32u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+      }
+      if ((sg_row_base + 48u) < run_len) {
+        drain_one(acc30, drain_base, lane, sg_row_base + 48u, run_len, r0, run_begin, N, out_col_base0, has_gs, gs_factor);
+        drain_one(acc31, drain_base, lane, sg_row_base + 48u, run_len, r0, run_begin, N, out_col_base1, has_gs, gs_factor);
+      }
+#endif
+    }
+    barrier();
+#else
     // Two-phase drain reusing 4 KiB sDrain across sg_m = 0 and sg_m = 1.
     for (uint phase = 0u; phase < 2u; ++phase) {
       if (sg_m == phase && sg_row_base < run_len) {
@@ -488,6 +661,7 @@ void main() {
       }
       barrier();
     }
+#endif
     run_begin = run_end;
   }
 }

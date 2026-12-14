@@ -6710,6 +6710,69 @@ void dispatch_gather_qmm(
           binding(lhs_d),
           binding(rhs_d),
           gs_d ? binding(*gs_d) : binding(rhs_d)};
+      const char* nax_v2_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
+      const bool nax_v2_part_ok = nax_v2_env != nullptr
+          ? (nax_v2_env[0] != '\0' && std::strcmp(nax_v2_env, "0") != 0)
+          : (tile_f16_caps.device_name.find("RADV GFX1201") !=
+             std::string::npos);
+      const bool v2_is_nvfp4 = (bits == 4 && group_size == 16);
+      const bool v2_is_mxfp4 = (bits == 4 && group_size == 32);
+      const bool v2_is_mxfp8 = (bits == 8 && group_size == 32);
+      const bool v2_fmt_ok = v2_is_nvfp4 || v2_is_mxfp4 || v2_is_mxfp8;
+      const uint32_t kGatherQmmFpV2F16SharedBytes =
+          v2_is_nvfp4 ? 25088u : 29184u;
+      const bool v2_wg256_ok =
+          (tile_f16_caps.subgroup_size == 32u ||
+           tile_f16_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+          tile_f16_caps.max_compute_work_group_invocations >= 256u &&
+          tile_f16_caps.max_compute_work_group_size[0] >= 256u &&
+          tile_f16_caps.max_compute_shared_memory_size >=
+              kGatherQmmFpV2F16SharedBytes &&
+          (params.lhs_offset & 3u) == 0u;
+      const bool v2_w_align_ok = v2_is_mxfp8
+          ? ((params.rhs_offset & 3u) == 0u)
+          : ((params.rhs_offset & 1u) == 0u);
+      const uint32_t v2_row_groups =
+          static_cast<uint32_t>((index_count + 127u) / 128u);
+      const uint32_t v2_n_groups = static_cast<uint32_t>((n + 127) / 128);
+      if (nax_v2_part_ok && v2_wg256_ok && v2_fmt_ok && (k % 32 == 0) &&
+          v2_w_align_ok &&
+          v2_n_groups <= omarchy::kMaxComputeGroupCountX &&
+          v2_row_groups <= omarchy::kMaxComputeGroupCountX) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            tile_f16_caps,
+            true,
+            "GatherQmmTileFpCoopmat16V2F16",
+            "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+            coop_hw.storage_buffer_16bit_access && coop_hw.shader_float16 &&
+                coop_hw.vulkan_memory_model &&
+                omarchy::cooperative_matrix_advertises(
+                    coop_hw.cooperative_matrix_shapes,
+                    omarchy::matmul_direct_coopmat_shape_c16(
+                        omarchy::CoopmatType::Float16)) &&
+                (coop_hw.subgroup_size == 32u ||
+                 coop_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                coop_hw.max_compute_work_group_invocations >= 256u &&
+                coop_hw.max_compute_work_group_size[0] >= 256u &&
+                coop_hw.max_compute_shared_memory_size >=
+                    kGatherQmmFpV2F16SharedBytes);
+        const omarchy::ComputeKernel v2_kernel = v2_is_nvfp4
+            ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32F16
+            : (v2_is_mxfp4
+                   ? omarchy::ComputeKernel::
+                         GatherQmmTileMxfp4Coopmat16V2M128K32F16
+                   : omarchy::ComputeKernel::
+                         GatherQmmTileMxfp8Coopmat16V2M128K32F16);
+        encoder.dispatch_compute(
+            v2_kernel,
+            fp_tile_bindings,
+            params,
+            v2_n_groups,
+            v2_row_groups,
+            1u);
+        return;
+      }
       encoder.dispatch_compute(
           omarchy::ComputeKernel::GatherQmmTileFpCoopmat16F16,
           fp_tile_bindings,
