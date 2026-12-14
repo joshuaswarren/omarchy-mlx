@@ -925,6 +925,9 @@
 #include "quantize_int8_act_rht_f32.h"
 #include "quantize_int8_act_rht_f16.h"
 #include "quantize_int8_act_rht_bf16.h"
+#include "quantize_int8_act_sg_f32.h"
+#include "quantize_int8_act_sg_f16.h"
+#include "quantize_int8_act_sg_bf16.h"
 #include "int8_matmul_f32coop_direct.h"
 #include "gather_int8_matmul_f32coop.h"
 #include "gather_int8_matmul_tile.h"
@@ -1717,6 +1720,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::Int8MatmulGemvBatch7Op:
     case ComputeKernel::Int8MatmulGemvBatch8Op:
     case ComputeKernel::GatherInt8MatmulGemvOp:
+    case ComputeKernel::QuantizeInt8ActSgF32Op:
+    case ComputeKernel::QuantizeInt8ActSgF16Op:
+    case ComputeKernel::QuantizeInt8ActSgBF16Op:
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
@@ -6027,6 +6033,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {quantize_int8_act_rht_f16, quantize_int8_act_rht_f16_size};
     case ComputeKernel::QuantizeInt8ActRhtBF16Op:
       return {quantize_int8_act_rht_bf16, quantize_int8_act_rht_bf16_size};
+    case ComputeKernel::QuantizeInt8ActSgF32Op:
+      return {quantize_int8_act_sg_f32, quantize_int8_act_sg_f32_size};
+    case ComputeKernel::QuantizeInt8ActSgF16Op:
+      return {quantize_int8_act_sg_f16, quantize_int8_act_sg_f16_size};
+    case ComputeKernel::QuantizeInt8ActSgBF16Op:
+      return {quantize_int8_act_sg_bf16, quantize_int8_act_sg_bf16_size};
     case ComputeKernel::Int8MatmulF32CoopDirectOp:
       return {int8_matmul_f32coop_direct, int8_matmul_f32coop_direct_size};
     case ComputeKernel::GatherInt8MatmulF32CoopOp:

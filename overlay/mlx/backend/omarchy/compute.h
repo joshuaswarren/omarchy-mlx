@@ -3110,6 +3110,9 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillQ2Coopmat16NaxV2M128K32BF16,
   QmmPrefillQ3Coopmat16NaxV2M128K32BF16,
   QmmPrefillQ6Coopmat16NaxV2M128K32BF16,
+  QuantizeInt8ActSgF32Op,
+  QuantizeInt8ActSgF16Op,
+  QuantizeInt8ActSgBF16Op,
   Count,
 };
 
