@@ -669,3 +669,159 @@ TEST_CASE("accuracy sweep measures the observed max relative error") {
       worst <= 5e-5,
       "accuracy bound violated: worst " << worst << " at n=" << worst_n);
 }
+
+TEST_CASE("batched Bluestein FFT/IFFT/RFFT/IRFFT share chirp across rows") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 gen(0xB10E57);
+
+  // Single-stage conv (n=251 -> m=512) and multi-stage conv (n=1031 -> m=4096,
+  // n=2053 -> m=8192) across multiple batch rows and non-trailing axis.
+  for (int n : {251, 1031, 2053}) {
+    const int batch = 8;
+    auto x = random_complex(size_t(batch) * size_t(n), gen);
+    auto fwd = fftn(
+        complex_array(x, Shape{batch, n}),
+        {1},
+        FFTNorm::Backward,
+        stream);
+    auto fwd_got = read_complex(fwd, stream);
+    auto inv_got = read_complex(
+        ifftn(fwd, {1}, FFTNorm::Backward, stream), stream);
+    double rt_diff = max_abs_diff(inv_got, x);
+    REQUIRE_MESSAGE(
+        rt_diff <= 2e-4,
+        "batched Bluestein round-trip n=" << n << " diff=" << rt_diff);
+    // Spot-check two distinct batch rows against naive_dft to verify chirp
+    // broadcast indexing (p % m) hits every row identically.
+    for (int row : {0, batch - 1}) {
+      std::vector<cdouble> row_in(x.begin() + row * n, x.begin() + (row + 1) * n);
+      std::vector<cdouble> row_got(
+          fwd_got.begin() + row * n, fwd_got.begin() + (row + 1) * n);
+      auto ref = naive_dft(row_in, false);
+      double rel = max_abs_diff(row_got, ref) / std::max(inf_norm(ref), 1.0);
+      REQUIRE_MESSAGE(
+          rel <= 5e-5,
+          "batched Bluestein DFT n=" << n << " row=" << row << " rel=" << rel);
+    }
+  }
+
+  // Non-trailing axis Bluestein (stride > 1) and batched rfft/irfft round-trip.
+  {
+    const int n = 251;
+    auto x = random_complex(4 * n * 3, gen);
+    auto fwd = fftn(
+        complex_array(x, Shape{4, n, 3}), {1}, FFTNorm::Backward, stream);
+    auto back = read_complex(
+        ifftn(fwd, {1}, FFTNorm::Backward, stream), stream);
+    REQUIRE_MESSAGE(
+        max_abs_diff(back, x) <= 2e-4, "strided batched Bluestein round-trip");
+
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> rx(16 * n);
+    for (float& v : rx) {
+      v = dist(gen);
+    }
+    auto rspec = rfftn(
+        array(rx.begin(), Shape{16, n}, float32),
+        {1},
+        FFTNorm::Backward,
+        stream);
+    auto rback = read_real(
+        irfftn(rspec, Shape{n}, {1}, FFTNorm::Backward, stream), stream);
+    double worst = 0.0;
+    for (size_t i = 0; i < rx.size(); ++i) {
+      worst = std::max(worst, std::abs(double(rx[i]) - rback[i]));
+    }
+    REQUIRE_MESSAGE(
+        worst <= 2e-4, "batched Bluestein rfft/irfft round-trip: " << worst);
+  }
+}
+
+TEST_CASE("irfft ignores DC and even-Nyquist imaginary components") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float nan_f = std::numeric_limits<float>::quiet_NaN();
+
+  // Covers direct radix-2 (2, 4, 8), Bluestein (3, 5, 251), and composite
+  // decomposed (6, 10, 252) half-spectrum synthesis paths.
+  for (int n : {2, 3, 4, 5, 6, 8, 10, 251, 252}) {
+    int half = n / 2 + 1;
+    std::vector<complex64_t> clean(half);
+    for (int k = 0; k < half; ++k) {
+      float re = float(k + 1) * 0.25f;
+      float im = (k == 0 || ((n & 1) == 0 && k == n / 2))
+          ? 0.0f
+          : float((k % 3) - 1) * 0.5f;
+      clean[k] = complex64_t(re, im);
+    }
+    auto expected = read_real(
+        irfftn(
+            array(clean.begin(), Shape{half}, complex64),
+            Shape{n},
+            {0},
+            FFTNorm::Backward,
+            stream),
+        stream);
+
+    for (float poison : {nan_f, 1e10f}) {
+      auto dirty = clean;
+      dirty[0] = complex64_t(clean[0].real(), poison);
+      if ((n & 1) == 0) {
+        dirty[half - 1] = complex64_t(clean[half - 1].real(), poison);
+      }
+      auto got = read_real(
+          irfftn(
+              array(dirty.begin(), Shape{half}, complex64),
+              Shape{n},
+              {0},
+              FFTNorm::Backward,
+              stream),
+          stream);
+      double worst = 0.0;
+      for (int i = 0; i < n; ++i) {
+        REQUIRE_MESSAGE(
+            std::isfinite(got[i]),
+            "irfft non-finite output at n=" << n << " idx=" << i);
+        worst = std::max(worst, std::abs(got[i] - expected[i]));
+      }
+      REQUIRE_MESSAGE(
+          worst <= 1e-5,
+          "irfft DC/Nyquist imag leak at n=" << n << " diff=" << worst);
+    }
+  }
+
+  // Odd-length last bin ((n-1)/2) is NOT Nyquist; its imaginary component
+  // must be preserved and match the CPU reference.
+  {
+    std::vector<complex64_t> odd_spec = {
+        complex64_t(1.0f, nan_f),
+        complex64_t(0.5f, 2.0f),
+    };
+    auto gpu_out = read_real(
+        irfftn(
+            array(odd_spec.begin(), Shape{2}, complex64),
+            Shape{3},
+            {0},
+            FFTNorm::Backward,
+            stream),
+        stream);
+    auto cpu_arr = irfftn(
+        array(odd_spec.begin(), Shape{2}, complex64),
+        Shape{3},
+        {0},
+        FFTNorm::Backward,
+        Device::cpu);
+    cpu_arr.eval();
+    const float* cpu_ptr = cpu_arr.data<float>();
+    for (int i = 0; i < 3; ++i) {
+      REQUIRE_MESSAGE(
+          std::abs(gpu_out[i] - double(cpu_ptr[i])) <= 1e-5,
+          "odd irfft n=3 mismatch at " << i);
+    }
+  }
+}
