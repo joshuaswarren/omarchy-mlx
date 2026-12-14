@@ -23,8 +23,19 @@ inline constexpr size_t kMinDeviceLocalActivationBytes = 16;
 
 inline bool should_use_device_local_activation(
     bool opt_in_enabled,
-    size_t requested_size) {
-  return opt_in_enabled && requested_size > kMinDeviceLocalActivationBytes;
+    size_t requested_size,
+    size_t weight_bytes = 0,
+    size_t device_local_heap_bytes = SIZE_MAX) {
+  // Residency gate: when resident inference weights already exceed the
+  // card's device-local heap, every VRAM byte an activation claims is a
+  // weight byte that must stream over the bus each token. Inkling-2-Mini-
+  // 4bit (17 GB weights on a 16 GB RTX 5060 Ti) decodes at 1.29 tok/s with
+  // activations host-routed vs 0.77 tok/s device-local (w7X, 2026-12-14).
+  // The caller passes weight_bytes only on the default route - an explicit
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on - so a working set
+  // that fits VRAM keeps device-local activations byte-for-byte.
+  return opt_in_enabled && requested_size > kMinDeviceLocalActivationBytes &&
+      weight_bytes < device_local_heap_bytes;
 }
 
 // Whether the device-local activation route applies for a device type and

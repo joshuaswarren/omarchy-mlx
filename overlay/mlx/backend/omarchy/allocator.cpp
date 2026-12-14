@@ -683,10 +683,18 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   const size_t requested_size = size;
   size = round_size(size);
-  const bool want_device_local = should_use_device_local_activation(
-      device_local_activations_enabled(), requested_size);
+  const bool acts_enabled = device_local_activations_enabled();
+  // The residency gate applies only on the default route: an explicit
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on.
+  const bool residency_gated =
+      acts_enabled && !omarchy::env_set("MLX_OMARCHY_VRAM_ACTIVATIONS");
 
   std::unique_lock lk(mutex_);
+  const bool want_device_local = should_use_device_local_activation(
+      acts_enabled,
+      requested_size,
+      residency_gated ? weight_memory_ : 0,
+      dev.device_local_heap_bytes());
   auto& cache = want_device_local ? device_local_cache_ : buffer_cache_;
   const size_t effective_gc_limit =
       want_device_local ? device_local_gc_limit_ : gc_limit_;
