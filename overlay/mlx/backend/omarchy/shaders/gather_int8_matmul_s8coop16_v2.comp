@@ -1,0 +1,502 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// High-utilization 16x16x16 SINT8xSINT8->SINT32 cooperative-matrix expert-grouped
+// MoE matmul (V2 128x128x64, 256 lanes) targeting AMD RADV GFX1201 WMMA and
+// Apple M5 G17C NAX AGX3_MN_iGeMM16x16x16.
+//
+// Tile geometry, +16B LDS stride padding, coalesced 16B uvec4 global loads with
+// register prefetch overlap, and compact NO_DEAD_TG row-band L2 tile swizzling
+// adapted from David Tai's TurboNAX (https://github.com/davidtai/turbonax,
+// Apache-2.0: src/kernels/gemm.metal and src/w8a8/w8a8_fold.metal).
+//
+// Replaces V1's 32x64 byte-unpacked int8_t smem + 8 KiB shared Total array with
+// a 128x128x64 uint32-staged tile, compact per-run row packing (skipping idle
+// subgroups/blocks on short expert runs), register-resident cross-group totals,
+// and private per-subgroup Drain[8*256] (zero workgroup barriers in drain).
+// Shared memory: As_u[128*20] (10,240 B) + Bs_u[128*20] (10,240 B) +
+// Drain[8*256] (8,192 B) + TileRhs[128] (512 B) = 29,184 B (< 32 KiB).
+// Exact int32 accumulation and exact V1 float32 scale ordering -> 0-ULP
+// bit-identical to GatherInt8MatmulS8Coop16Op and GatherInt8MatmulTileOp.
+
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InX {
+  uvec4 values[];
+} in_x;
+layout(set = 0, binding = 1, std430) readonly buffer InXS {
+  float values[];
+} in_xs;
+layout(set = 0, binding = 2, std430) readonly buffer InW {
+  uvec4 values[];
+} in_w;
+layout(set = 0, binding = 3, std430) readonly buffer InWS {
+  float values[];
+} in_ws;
+layout(set = 0, binding = 4, std430) readonly buffer RhsIdx {
+  uint values[];
+} rhs_idx;
+layout(set = 0, binding = 5, std430) writeonly buffer OutBF16 {
+  uint16_t values[];
+} out_bf16;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;       // num_experts E
+  uint reduce_size;    // group size (>= 64, multiple of 64, <= 131072)
+  uint output_size;
+  uint lhs_offset;     // in_x byte offset (multiple of 16)
+  uint rhs_offset;     // in_w byte offset (multiple of 16)
+  uint output_offset;  // out_bf16 element offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;       // B (total routed rows)
+  uint matrix_n;       // N
+  uint matrix_k;       // K (multiple of 64)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=xs_offset, [1]=ws_offset, [2]=rhs_idx_offset, [3]=expert_w_words
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint TM = 128u;
+const uint TN = 128u;
+const uint TK = 64u;
+const uint TK4 = 16u;
+const uint STRIDE4 = 20u;    // TK4 + 4 uint32 (+16 B padding -> zero LDS bank conflicts)
+const uint MAT = 16u;
+
+shared uint As_u[TM * STRIDE4];      // 10,240 B
+shared uint Bs_u[TN * STRIDE4];      // 10,240 B
+shared int32_t Drain[8u * 256u];     // 8,192 B (private 16x16 slot per subgroup)
+shared uint TileRhs[TM];             // 512 B (total 29,184 B < 32 KiB)
+
+#define ACC_T coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define A_T   coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B_T   coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void store_uvec4_pair(uint base, uvec4 v0, uvec4 v1, bool is_a) {
+  if (is_a) {
+    As_u[base + 0u] = v0.x;
+    As_u[base + 1u] = v0.y;
+    As_u[base + 2u] = v0.z;
+    As_u[base + 3u] = v0.w;
+    As_u[base + 4u] = v1.x;
+    As_u[base + 5u] = v1.y;
+    As_u[base + 6u] = v1.z;
+    As_u[base + 7u] = v1.w;
+  } else {
+    Bs_u[base + 0u] = v0.x;
+    Bs_u[base + 1u] = v0.y;
+    Bs_u[base + 2u] = v0.z;
+    Bs_u[base + 3u] = v0.w;
+    Bs_u[base + 4u] = v1.x;
+    Bs_u[base + 5u] = v1.y;
+    Bs_u[base + 6u] = v1.z;
+    Bs_u[base + 7u] = v1.w;
+  }
+}
+
+void drain_rf(
+    ACC_T cur,
+    uint dbase,
+    uint lane,
+    uint lane_r0,
+    uint lr_base,
+    uint run_len,
+    uint wg_run_row,
+    uint n,
+    uint gn,
+    bool col_ok,
+    bool ws_group,
+    uint xs_base,
+    float ws) {
+  coopMatStore(cur, Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+  if (col_ok) {
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+      uint e = lane + (s << 5u);
+      uint lr = lr_base + (s << 1u) + lane_r0;
+      if (lr < run_len) {
+        uint gm = wg_run_row + lr;
+        float y;
+        if (ws_group) {
+          precise float sp = in_xs.values[xs_base + gm] * ws;
+          y = sp * float(Drain[dbase + e]);
+        } else {
+          precise float t = float(Drain[dbase + e]) * in_xs.values[xs_base + gm];
+          y = t * ws;
+        }
+        out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+      }
+    }
+  }
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+void fold_block(
+    ACC_T cur,
+    uint dbase,
+    uint lane,
+    float xs_row[8],
+    bool ws_group,
+    float wsg,
+    inout float tot_slot[8]) {
+  coopMatStore(cur, Drain, dbase, MAT, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+  [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+    uint e = lane + (s << 5u);
+    if (ws_group) {
+      precise float sp = xs_row[s] * wsg;
+      tot_slot[s] += sp * float(Drain[dbase + e]);
+    } else {
+      tot_slot[s] += float(Drain[dbase + e]) * xs_row[s];
+    }
+  }
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+void main() {
+  const uint rows = params.matrix_m;
+  const uint n = params.matrix_n;
+  const uint k_total = params.matrix_k;
+  const uint k16_total = k_total >> 4u;
+  const uint group = params.reduce_size;
+  const uint groups = k_total / group;
+  const bool ws_group = (params.flags & 1u) != 0u;
+  const uint ws_expert_stride = ws_group ? n * groups : n;
+
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg = gl_SubgroupID;              // 0..7
+  const uint lane = gl_SubgroupInvocationID;  // 0..31
+  const uint sr = sg >> 2u;                   // 0..1 (64 rows each)
+  const uint sc = sg & 3u;                    // 0..3 (32 cols each)
+  const uint dbase = sg * 256u;
+  const uint lane_col = lane & 15u;
+  const uint lane_r0 = lane >> 4u;            // 0 or 1
+
+  const uint x_v4_base = params.lhs_offset >> 4u;
+  const uint w_v4_base = params.rhs_offset >> 4u;
+  const uint xs_base = params.shape[0];
+  const uint ws_base = params.shape[1];
+  const uint idx_base = params.shape[2];
+  const uint expert_w_v4 = params.shape[3] >> 2u;
+
+  const uint n_tiles = (n + TN - 1u) / TN;
+  const uint m_tiles = (rows + TM - 1u) / TM;
+  const uint total_tiles = m_tiles * n_tiles;
+
+  const uint load_row = tid >> 1u;
+  const uint load_half = tid & 1u;
+  const uint load_v4_off = load_half * 2u;
+  const uint smem_write_base = load_row * STRIDE4 + load_half * 8u;
+
+  const uint r_base = sr * 64u;
+  const uint c_base = sc * 32u;
+
+  // Compact NO_DEAD_TG row-band L2 tile swizzle.
+  const uint grp = min(8u, m_tiles);
+  const uint full_m_tiles = (m_tiles / grp) * grp * n_tiles;
+
+  for (uint linear = gl_WorkGroupID.x; linear < total_tiles; linear += gl_NumWorkGroups.x) {
+    uint ty, tx;
+    if (linear < full_m_tiles) {
+      uint band = linear / (grp * n_tiles);
+      uint t_band = linear - band * (grp * n_tiles);
+      ty = band * grp + (t_band % grp);
+      tx = t_band / grp;
+    } else {
+      uint tm_base = (m_tiles / grp) * grp;
+      uint band_h = m_tiles - tm_base;
+      uint t_band = linear - full_m_tiles;
+      ty = tm_base + (t_band % band_h);
+      tx = t_band / band_h;
+    }
+
+    const uint wg_row = ty * TM;
+    const uint wg_col = tx * TN;
+    const uint tile_rows = min(TM, rows - wg_row);
+    if (tid < tile_rows) {
+      TileRhs[tid] = rhs_idx.values[idx_base + wg_row + tid];
+    }
+    barrier();
+
+    const uint gn_load = wg_col + load_row;
+    const bool w_ok = gn_load < n;
+    const uint gn0 = wg_col + c_base + lane_col;
+    const uint gn1 = gn0 + MAT;
+    const bool col_ok0 = gn0 < n;
+    const bool col_ok1 = gn1 < n;
+
+    uint run_start = 0u;
+    while (run_start < tile_rows) {
+      const uint expert = TileRhs[run_start];
+      uint run_end = run_start + 1u;
+      while (run_end < tile_rows && TileRhs[run_end] == expert) {
+        ++run_end;
+      }
+      const uint run_len = run_end - run_start;
+      const uint wg_run_row = wg_row + run_start;
+      const bool x_ok = load_row < run_len;
+      const uint x_row_v4 = x_ok
+          ? (x_v4_base + (wg_run_row + load_row) * k16_total + load_v4_off)
+          : 0u;
+      const uint exp_w_v4 = w_v4_base + expert * expert_w_v4;
+      const uint w_row_v4 = w_ok
+          ? (exp_w_v4 + gn_load * k16_total + load_v4_off)
+          : 0u;
+      const uint exp_ws_base = ws_base + expert * ws_expert_stride;
+
+      if (groups == 1u) {
+        ACC_T acc00 = ACC_T(0);
+        ACC_T acc01 = ACC_T(0);
+        ACC_T acc10 = ACC_T(0);
+        ACC_T acc11 = ACC_T(0);
+        ACC_T acc20 = ACC_T(0);
+        ACC_T acc21 = ACC_T(0);
+        ACC_T acc30 = ACC_T(0);
+        ACC_T acc31 = ACC_T(0);
+
+        const uint k_steps = k_total >> 6u;
+        uvec4 x0 = x_ok ? in_x.values[x_row_v4] : uvec4(0u);
+        uvec4 x1 = x_ok ? in_x.values[x_row_v4 + 1u] : uvec4(0u);
+        uvec4 w0 = w_ok ? in_w.values[w_row_v4] : uvec4(0u);
+        uvec4 w1 = w_ok ? in_w.values[w_row_v4 + 1u] : uvec4(0u);
+
+        for (uint ks = 0u; ks < k_steps; ++ks) {
+          store_uvec4_pair(smem_write_base, x0, x1, true);
+          store_uvec4_pair(smem_write_base, w0, w1, false);
+          barrier();
+
+          if (ks + 1u < k_steps) {
+            uint next_v4 = (ks + 1u) << 2u;
+            x0 = x_ok ? in_x.values[x_row_v4 + next_v4] : uvec4(0u);
+            x1 = x_ok ? in_x.values[x_row_v4 + next_v4 + 1u] : uvec4(0u);
+            w0 = w_ok ? in_w.values[w_row_v4 + next_v4] : uvec4(0u);
+            w1 = w_ok ? in_w.values[w_row_v4 + next_v4 + 1u] : uvec4(0u);
+          }
+
+          if (r_base < run_len) {
+            [[unroll]] for (uint kk4 = 0u; kk4 < TK4; kk4 += 4u) {
+              B_T b0, b1;
+              coopMatLoad(b0, Bs_u, c_base * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+              coopMatLoad(b1, Bs_u, (c_base + 16u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+
+              A_T a0;
+              coopMatLoad(a0, As_u, r_base * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+              acc00 = coopMatMulAdd(a0, b0, acc00);
+              acc01 = coopMatMulAdd(a0, b1, acc01);
+
+              if ((r_base + 16u) < run_len) {
+                A_T a1;
+                coopMatLoad(a1, As_u, (r_base + 16u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                acc10 = coopMatMulAdd(a1, b0, acc10);
+                acc11 = coopMatMulAdd(a1, b1, acc11);
+              }
+              if ((r_base + 32u) < run_len) {
+                A_T a2;
+                coopMatLoad(a2, As_u, (r_base + 32u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                acc20 = coopMatMulAdd(a2, b0, acc20);
+                acc21 = coopMatMulAdd(a2, b1, acc21);
+              }
+              if ((r_base + 48u) < run_len) {
+                A_T a3;
+                coopMatLoad(a3, As_u, (r_base + 48u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                acc30 = coopMatMulAdd(a3, b0, acc30);
+                acc31 = coopMatMulAdd(a3, b1, acc31);
+              }
+            }
+          }
+          barrier();
+        }
+
+        if (r_base < run_len) {
+          const float ws0 = col_ok0 ? in_ws.values[exp_ws_base + gn0] : 0.0f;
+          const float ws1 = col_ok1 ? in_ws.values[exp_ws_base + gn1] : 0.0f;
+          drain_rf(acc00, dbase, lane, lane_r0, r_base +  0u, run_len, wg_run_row, n, gn0, col_ok0, ws_group, xs_base, ws0);
+          drain_rf(acc01, dbase, lane, lane_r0, r_base +  0u, run_len, wg_run_row, n, gn1, col_ok1, ws_group, xs_base, ws1);
+          if ((r_base + 16u) < run_len) {
+            drain_rf(acc10, dbase, lane, lane_r0, r_base + 16u, run_len, wg_run_row, n, gn0, col_ok0, ws_group, xs_base, ws0);
+            drain_rf(acc11, dbase, lane, lane_r0, r_base + 16u, run_len, wg_run_row, n, gn1, col_ok1, ws_group, xs_base, ws1);
+          }
+          if ((r_base + 32u) < run_len) {
+            drain_rf(acc20, dbase, lane, lane_r0, r_base + 32u, run_len, wg_run_row, n, gn0, col_ok0, ws_group, xs_base, ws0);
+            drain_rf(acc21, dbase, lane, lane_r0, r_base + 32u, run_len, wg_run_row, n, gn1, col_ok1, ws_group, xs_base, ws1);
+          }
+          if ((r_base + 48u) < run_len) {
+            drain_rf(acc30, dbase, lane, lane_r0, r_base + 48u, run_len, wg_run_row, n, gn0, col_ok0, ws_group, xs_base, ws0);
+            drain_rf(acc31, dbase, lane, lane_r0, r_base + 48u, run_len, wg_run_row, n, gn1, col_ok1, ws_group, xs_base, ws1);
+          }
+        }
+      } else {
+        float tot[4][2][8];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+          [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+              tot[i][j][s] = 0.0f;
+            }
+          }
+        }
+
+        const uint group_steps = group >> 6u;
+        for (uint g = 0u; g < groups; ++g) {
+          ACC_T acc00 = ACC_T(0);
+          ACC_T acc01 = ACC_T(0);
+          ACC_T acc10 = ACC_T(0);
+          ACC_T acc11 = ACC_T(0);
+          ACC_T acc20 = ACC_T(0);
+          ACC_T acc21 = ACC_T(0);
+          ACC_T acc30 = ACC_T(0);
+          ACC_T acc31 = ACC_T(0);
+
+          const uint g_v4_base = (g * group) >> 4u;
+          uvec4 x0 = x_ok ? in_x.values[x_row_v4 + g_v4_base] : uvec4(0u);
+          uvec4 x1 = x_ok ? in_x.values[x_row_v4 + g_v4_base + 1u] : uvec4(0u);
+          uvec4 w0 = w_ok ? in_w.values[w_row_v4 + g_v4_base] : uvec4(0u);
+          uvec4 w1 = w_ok ? in_w.values[w_row_v4 + g_v4_base + 1u] : uvec4(0u);
+
+          for (uint ks = 0u; ks < group_steps; ++ks) {
+            store_uvec4_pair(smem_write_base, x0, x1, true);
+            store_uvec4_pair(smem_write_base, w0, w1, false);
+            barrier();
+
+            if (ks + 1u < group_steps) {
+              uint next_v4 = g_v4_base + ((ks + 1u) << 2u);
+              x0 = x_ok ? in_x.values[x_row_v4 + next_v4] : uvec4(0u);
+              x1 = x_ok ? in_x.values[x_row_v4 + next_v4 + 1u] : uvec4(0u);
+              w0 = w_ok ? in_w.values[w_row_v4 + next_v4] : uvec4(0u);
+              w1 = w_ok ? in_w.values[w_row_v4 + next_v4 + 1u] : uvec4(0u);
+            }
+
+            if (r_base < run_len) {
+              [[unroll]] for (uint kk4 = 0u; kk4 < TK4; kk4 += 4u) {
+                B_T b0, b1;
+                coopMatLoad(b0, Bs_u, c_base * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, Bs_u, (c_base + 16u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutColumnMajor);
+
+                A_T a0;
+                coopMatLoad(a0, As_u, r_base * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                acc00 = coopMatMulAdd(a0, b0, acc00);
+                acc01 = coopMatMulAdd(a0, b1, acc01);
+
+                if ((r_base + 16u) < run_len) {
+                  A_T a1;
+                  coopMatLoad(a1, As_u, (r_base + 16u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                  acc10 = coopMatMulAdd(a1, b0, acc10);
+                  acc11 = coopMatMulAdd(a1, b1, acc11);
+                }
+                if ((r_base + 32u) < run_len) {
+                  A_T a2;
+                  coopMatLoad(a2, As_u, (r_base + 32u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                  acc20 = coopMatMulAdd(a2, b0, acc20);
+                  acc21 = coopMatMulAdd(a2, b1, acc21);
+                }
+                if ((r_base + 48u) < run_len) {
+                  A_T a3;
+                  coopMatLoad(a3, As_u, (r_base + 48u) * STRIDE4 + kk4, STRIDE4, gl_CooperativeMatrixLayoutRowMajor);
+                  acc30 = coopMatMulAdd(a3, b0, acc30);
+                  acc31 = coopMatMulAdd(a3, b1, acc31);
+                }
+              }
+            }
+            barrier();
+          }
+
+          if (r_base < run_len) {
+            float wsg0 = 0.0f;
+            float wsg1 = 0.0f;
+            if (ws_group) {
+              wsg0 = col_ok0 ? in_ws.values[exp_ws_base + gn0 * groups + g] : 0.0f;
+              wsg1 = col_ok1 ? in_ws.values[exp_ws_base + gn1 * groups + g] : 0.0f;
+            }
+            float xs_row[8];
+            [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+              uint lr = r_base + 0u + (s << 1u) + lane_r0;
+              xs_row[s] = (lr < run_len) ? in_xs.values[xs_base + (wg_run_row + lr) * groups + g] : 0.0f;
+            }
+            fold_block(acc00, dbase, lane, xs_row, ws_group, wsg0, tot[0][0]);
+            fold_block(acc01, dbase, lane, xs_row, ws_group, wsg1, tot[0][1]);
+            if ((r_base + 16u) < run_len) {
+              [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                uint lr = r_base + 16u + (s << 1u) + lane_r0;
+                xs_row[s] = (lr < run_len) ? in_xs.values[xs_base + (wg_run_row + lr) * groups + g] : 0.0f;
+              }
+              fold_block(acc10, dbase, lane, xs_row, ws_group, wsg0, tot[1][0]);
+              fold_block(acc11, dbase, lane, xs_row, ws_group, wsg1, tot[1][1]);
+            }
+            if ((r_base + 32u) < run_len) {
+              [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                uint lr = r_base + 32u + (s << 1u) + lane_r0;
+                xs_row[s] = (lr < run_len) ? in_xs.values[xs_base + (wg_run_row + lr) * groups + g] : 0.0f;
+              }
+              fold_block(acc20, dbase, lane, xs_row, ws_group, wsg0, tot[2][0]);
+              fold_block(acc21, dbase, lane, xs_row, ws_group, wsg1, tot[2][1]);
+            }
+            if ((r_base + 48u) < run_len) {
+              [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                uint lr = r_base + 48u + (s << 1u) + lane_r0;
+                xs_row[s] = (lr < run_len) ? in_xs.values[xs_base + (wg_run_row + lr) * groups + g] : 0.0f;
+              }
+              fold_block(acc30, dbase, lane, xs_row, ws_group, wsg0, tot[3][0]);
+              fold_block(acc31, dbase, lane, xs_row, ws_group, wsg1, tot[3][1]);
+            }
+          }
+        }
+
+        if (r_base < run_len) {
+          for (uint j = 0u; j < 2u; ++j) {
+            const uint gn = (j == 0u) ? gn0 : gn1;
+            if (gn >= n) {
+              continue;
+            }
+            const float ws = ws_group ? 1.0f : in_ws.values[exp_ws_base + gn];
+            for (uint i = 0u; i < 4u; ++i) {
+              const uint lr0 = r_base + i * MAT;
+              if (lr0 >= run_len) {
+                break;
+              }
+              [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+                uint lr = lr0 + (s << 1u) + lane_r0;
+                if (lr < run_len) {
+                  uint gm = wg_run_row + lr;
+                  float y = ws_group ? tot[i][j][s] : tot[i][j][s] * ws;
+                  out_bf16.values[params.output_offset + gm * n + gn] = bf16_store(y);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      run_start = run_end;
+    }
+    barrier();
+  }
+}
