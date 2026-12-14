@@ -1093,8 +1093,8 @@ inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
 // (receipts/2026-12-12-w80-radv-navi33-gdn-coalesced.md).
 inline bool gdn_conv_coalesced_default(
     const std::string& device_name, int hk, int hv) {
-  return (device_name.find("G14C") != std::string::npos ||
-          device_name.find("G13G") != std::string::npos ||
+  return device_name.find("G14C") != std::string::npos ||
+         (device_name.find("G13G") != std::string::npos ||
           (device_name.find("G13C") != std::string::npos ||
            device_name.find("G13D") != std::string::npos) ||
           device_name.find("G16G") != std::string::npos ||
@@ -3605,6 +3605,29 @@ inline bool norm_apple_128_default_part(
 //     build on ANV (Qwen3-4B-4bit ABBA, +5-9%), so
 //     apple_norm_128_allowed keeps its own part rule.
 // Env contract: MLX_OMARCHY_NORM_APPLE=1 opts back in, =0 off. Pure.
+// Zero-barrier 4-rows/WG subgroup-32 bf16 RMSNormGated / RMSNormScaled
+// (shaders/fast_norm_gated_sg128.comp, row_length == 128, 0-ULP bit-identical
+// to FastNormGatedOnlyBF16 / FastNormGatedBF16).
+// - G16S: all row counts (prior default).
+// - G14C (Apple M2 Max): rows >= 2048 (4-pair ABBA wins; rows <= 1024 stay
+//   on 1-row/WG to avoid under-filling 38 cores).
+// - RADV GFX1201 (AMD RX 9070): rows >= 4096 (4-pair ABBA wins; rows <= 2048
+//   stay on 1-row/WG to avoid under-filling 56 CUs).
+// MLX_OMARCHY_NORM_GATED_SG128=0/1 overrides on any part/row count. Pure.
+inline bool norm_gated_sg128_default(
+    const std::string& device_name, size_t rows) {
+  if (device_name.find("G16S") != std::string::npos) {
+    return true;
+  }
+  if (device_name.find("G14C") != std::string::npos) {
+    return rows >= 2048u;
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return rows >= 4096u;
+  }
+  return false;
+}
+
 inline bool norm_apple_off_default_part(const std::string& device_name) {
   return device_name.find("BMG") != std::string::npos;
 }

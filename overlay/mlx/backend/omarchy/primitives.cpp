@@ -31490,7 +31490,8 @@ void RMSNormGated::eval_gpu(
   const char* ng_sg128_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_SG128");
   const bool ng_sg128_req = ng_sg128_env != nullptr
       ? omarchy::env_flag("MLX_OMARCHY_NORM_GATED_SG128")
-      : (ng_caps.device_name.find("G16S") != std::string::npos);
+      : omarchy::norm_gated_sg128_default(
+            ng_caps.device_name, out.size() / row_length);
   const bool ng_sg128 = !apple_norm && row_length == 128 && ng_sg128_req &&
       ng_caps.storage_buffer_16bit_access &&
       (ng_caps.subgroup_size == 32u ||
@@ -31578,7 +31579,8 @@ void RMSNormScaled::eval_gpu(
   const char* ns_sg128_env = omarchy::env_str("MLX_OMARCHY_NORM_GATED_SG128");
   const bool ns_sg128_req = ns_sg128_env != nullptr
       ? omarchy::env_flag("MLX_OMARCHY_NORM_GATED_SG128")
-      : (ns_caps.device_name.find("G16S") != std::string::npos);
+      : omarchy::norm_gated_sg128_default(
+            ns_caps.device_name, out.size() / row_length);
   const bool ns_sg128 = !apple_norm && row_length == 128 && ns_sg128_req &&
       ns_caps.storage_buffer_16bit_access &&
       (ns_caps.subgroup_size == 32u ||

@@ -4288,3 +4288,24 @@ TEST_CASE("exl3 gemv mr ksplit names its kernels under the subgroup gate") {
       last_kernel(),
       static_cast<int64_t>(omarchy::ComputeKernel::Exl3GemvMrF32));
 }
+
+TEST_CASE("G14C GQA GDN coalesced and G14C/RADV norm_gated_sg128 row thresholds") {
+  using namespace omarchy;
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string g16s = "Apple M4 Pro (G16S B1)";
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string navi31 = "AMD Radeon RX 7900 XTX (RADV NAVI31)";
+
+  CHECK(gdn_conv_coalesced_default(g14c, 16, 16));
+  CHECK(gdn_conv_coalesced_default(g14c, 16, 32));
+  CHECK(!gdn_conv_coalesced_default(g13c, 16, 32));
+
+  CHECK(norm_gated_sg128_default(g16s, 32u));
+  CHECK(!norm_gated_sg128_default(g14c, 1024u));
+  CHECK(norm_gated_sg128_default(g14c, 2048u));
+  CHECK(!norm_gated_sg128_default(radv, 2048u));
+  CHECK(norm_gated_sg128_default(radv, 4096u));
+  CHECK(!norm_gated_sg128_default(g13c, 65536u));
+  CHECK(!norm_gated_sg128_default(navi31, 65536u));
+}
