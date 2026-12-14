@@ -11607,30 +11607,46 @@ void run_fft_bluestein(
     omarchy::unsupported(name + " Bluestein batch", out);
   }
   Shape conv_shape{static_cast<int>(conv_elements)};
+  Shape chirp_shape{static_cast<int>(m)};
   std::vector<FftStage> conv_plan;
   plan_fft_stages(m, 1, conv_plan, name, out);
 
+  // The conjugate chirp b depends only on (n, m, direction), not on the
+  // batch row: build and transform a single m-element row and broadcast it
+  // across all transforms in the pointwise multiply. Reuse `chirped` as
+  // the inverse convolution destination and share one ping scratch across
+  // the forward and inverse pipelines.
   array chirped = make_fft_temp(conv_shape, complex64, s);
-  array chirp_kernel = make_fft_temp(conv_shape, complex64, s);
   array spectrum = make_fft_temp(conv_shape, complex64, s);
-  array conv = make_fft_temp(conv_shape, complex64, s);
+  array chirp_kernel = make_fft_temp(chirp_shape, complex64, s);
+  array chirp_spectrum = make_fft_temp(chirp_shape, complex64, s);
+  std::optional<array> conv_ping;
+  std::optional<array> chirp_ping;
 
   // One full m-point pipeline (pass/twiddle stages on a packed buffer,
-  // axis stride 1) from `from` into `to` under `flags`.
-  auto run_conv_pipeline = [&](const array& from, array& to, uint32_t flags) {
+  // axis stride 1) from `from` into `to` under `flags`. Multi-stage plans
+  // alternate between `ping` and `from` after stage 0 so no dispatch
+  // aliases its read and write bindings.
+  auto run_conv_pipeline = [&](array& from,
+                               array& to,
+                               uint64_t elements,
+                               const Shape& ping_shape,
+                               std::optional<array>& ping,
+                               uint32_t flags) {
     const array* cur = &from;
-    std::optional<array> ping;
     for (size_t i = 0; i < conv_plan.size(); ++i) {
       const FftStage& stage = conv_plan[i];
       bool last = i + 1 == conv_plan.size();
       array* target;
       if (last) {
         target = &to;
-      } else {
+      } else if ((i & 1u) == 0u) {
         if (!ping) {
-          ping = make_fft_temp(conv_shape, complex64, s);
+          ping = make_fft_temp(ping_shape, complex64, s);
         }
         target = &*ping;
+      } else {
+        target = &from;
       }
       if (stage.kind == FftStage::Kind::Pass) {
         dispatch_fft_pass(
@@ -11638,7 +11654,7 @@ void run_fft_bluestein(
             *target,
             stage.length,
             stage.stride_mul,
-            checked_u32(conv_elements / stage.length, name, out),
+            checked_u32(elements / stage.length, name, out),
             flags,
             name,
             out,
@@ -11647,7 +11663,7 @@ void run_fft_bluestein(
         dispatch_fft_stage(
             *cur,
             *target,
-            conv_elements,
+            elements,
             kFftStageTwiddle,
             flags,
             stage.length,
@@ -11660,7 +11676,7 @@ void run_fft_bluestein(
         dispatch_fft_stage(
             *cur,
             *target,
-            conv_elements,
+            elements,
             kFftStagePermute,
             flags,
             stage.length,
@@ -11689,7 +11705,7 @@ void run_fft_bluestein(
   dispatch_fft_stage(
       chirped,
       chirp_kernel,
-      conv_elements,
+      m,
       kFftStageBluesteinB,
       base_flags,
       n,
@@ -11698,13 +11714,15 @@ void run_fft_bluestein(
       name,
       out,
       s);
-  run_conv_pipeline(chirped, spectrum, base_flags);
-  run_conv_pipeline(chirp_kernel, chirped, base_flags);
-  // Multiply the spectra in place (per-element read-then-write): the
-  // product lands in `chirped`.
+  run_conv_pipeline(
+      chirped, spectrum, conv_elements, conv_shape, conv_ping, base_flags);
+  run_conv_pipeline(
+      chirp_kernel, chirp_spectrum, m, chirp_shape, chirp_ping, base_flags);
+  // Multiply each row's spectrum in place by the single-row chirp spectrum
+  // (per-element read-then-write on `spectrum`, broadcast via p % m).
   dispatch_fft_stage(
+      chirp_spectrum,
       spectrum,
-      chirped,
       conv_elements,
       kFftStageMultiply,
       base_flags,
@@ -11717,10 +11735,16 @@ void run_fft_bluestein(
   // Inverse of the transform direction: flip the direction/scale bit.
   // Forward pipelines need the scaled inverse pass (total 1/m); inverse
   // pipelines need the unscaled forward pass, with the m/n folding left
-  // for the epilogue.
-  run_conv_pipeline(chirped, conv, base_flags ^ kFftFlagInverse);
+  // for the epilogue. Reuse `chirped` as the inverse output buffer.
+  run_conv_pipeline(
+      spectrum,
+      chirped,
+      conv_elements,
+      conv_shape,
+      conv_ping,
+      base_flags ^ kFftFlagInverse);
   dispatch_fft_stage(
-      conv,
+      chirped,
       dst,
       transforms * n,
       kFftStageBluesteinY,
