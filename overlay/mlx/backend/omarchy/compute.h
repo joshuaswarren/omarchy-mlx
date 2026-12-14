@@ -2247,7 +2247,7 @@ enum class ComputeKernel : uint16_t {
   // bf16 P*V. Appended before Count.
   SdpaCausalFlashCoopmatBF16SteelHd256,
   // Direct-bound 8x8x8 BF16 cooperative-matrix tiled sorted-expert affine
-  // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8_bf16.comp):
+  // prefill kernel (shaders/gather_qmm_tile_affine_coopmat8.comp):
   // 32x64x32 tile with N-major uvec4 weight dequant and 128-bit uvec4 X
   // staging, for devices advertising {BF16, BF16, F32} 8x8x8 coopmat.
   // Appended before Count.
@@ -3131,6 +3131,10 @@ enum class ComputeKernel : uint16_t {
   // wi_+1's weight/scale/bias/x loads before wi_'s fma block.
   // 0-ULP by construction. Appended before Count.
   QmmVecQ4ResNormBF16R2S8W2VecFastP2,
+  // f16 build of the 8x8x8 coopmat sorted-expert affine prefill tile
+  // (shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_FP16=1), for devices
+  // advertising {F16, F16, F32} 8x8x8 coopmat. Appended before Count.
+  GatherQmmTileAffineCoopmat8F16,
   Count,
 };
 

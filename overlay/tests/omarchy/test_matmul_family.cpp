@@ -10339,11 +10339,17 @@ TEST_CASE("gather_qmm_tile_coopmat8_default_part gates to G16S and G14C with per
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   CHECK(omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert("Apple M2 Max (G14C B1)") == 24u);
   CHECK(omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert("Apple M4 Pro (G16S B0)") == 6u);
+  // The f16 build is default only where measured.
+  CHECK(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M2 Max (G14C B1)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M4 Pro (G16S B0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "0", 1);
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M4 Pro (G16S B0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M2 Max (G14C B1)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
   CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M4 Pro (G16S B0)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
 }
 

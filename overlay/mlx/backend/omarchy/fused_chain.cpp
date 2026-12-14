@@ -8020,8 +8020,17 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                caps.subgroup_size_32_admitted_max_wg >= 128u) &&
               caps.max_compute_shared_memory_size >= kTileCm16SharedBytes;
           bool cm8_will_run = false;
+          bool cm8_dtype_ok = false;
+          if (swiglu_dt == float16) {
+            cm8_dtype_ok =
+                caps.shader_float16 && caps.cooperative_matrix_f16_8;
+          }
 #ifdef MLX_OMARCHY_BF16_DIRECT
-          if (!cm16_will_run && direct_ok && swiglu_dt == bfloat16 &&
+          else if (swiglu_dt == bfloat16) {
+            cm8_dtype_ok = caps.cooperative_matrix_bf16_8;
+          }
+#endif
+          if (!cm16_will_run && direct_ok && cm8_dtype_ok &&
               (n_dim % 64) == 0) {
             const char* cm8_env =
                 omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
@@ -8037,14 +8046,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             constexpr uint32_t kTileCm8SharedBytes =
                 (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
             cm8_will_run = cm8_rows && (cm8_forced || !tile_disabled) &&
-                omarchy::gather_qmm_tile_coopmat8_default_part(
-                    caps.device_name) &&
-                caps.cooperative_matrix_bf16_8 &&
+                (swiglu_dt == float16
+                     ? omarchy::gather_qmm_tile_coopmat8_f16_default_part(
+                           caps.device_name)
+                     : omarchy::gather_qmm_tile_coopmat8_default_part(
+                           caps.device_name)) &&
                 (caps.subgroup_size == 32u ||
                  caps.subgroup_size_32_admitted_max_wg >= 128u) &&
                 caps.max_compute_shared_memory_size >= kTileCm8SharedBytes;
           }
-#endif
           if (cm16_will_run || cm8_will_run) {
             continue;
           }

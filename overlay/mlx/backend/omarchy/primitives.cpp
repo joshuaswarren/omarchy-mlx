@@ -5995,6 +5995,86 @@ void dispatch_gather_qmm(
       return;
     }
   }
+  // f16 build of the 8x8x8 coopmat sorted-expert affine prefill tile
+  // (shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_FP16=1): the same
+  // row floors and MLX_OMARCHY_GATHER_QMM_COOPMAT8 switch as the bf16
+  // route, for f16 activations/scales/biases/output (Qwen1.5-MoE and other
+  // fp16-scale checkpoints). Needs {F16, F16, F32} 8x8x8 coopmat; default
+  // parts in gather_qmm_tile_coopmat8_f16_default_part.
+  {
+    const auto& cm8_caps = encoder.device().capabilities();
+    constexpr uint32_t kCm8SharedBytes =
+        (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
+    const char* cm8_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+    const bool cm8_forced =
+        cm8_env != nullptr && cm8_env[0] != '\0' && cm8_env[0] != '0';
+    const bool cm8_tile_disabled = tile_env != nullptr && tile_env[0] == '0';
+    const bool cm8_rows_ok = cm8_forced
+        ? (index_count >= 16)
+        : (index_count >= 64 &&
+           index_count >= omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert(
+                              cm8_caps.device_name) *
+                   tile_experts);
+    const bool use_tile_coopmat8_f16 = right_sorted && !fp_mode && !no_bias &&
+        biases_d != nullptr && m == 1 && transpose &&
+        (bits == 4 || bits == 8) &&
+        (group_size == 32 || group_size == 64 || group_size == 128) &&
+        cm8_rows_ok && (cm8_forced || (!cm8_tile_disabled && !use_tile)) &&
+        omarchy::gather_qmm_tile_coopmat8_f16_default_part(
+            cm8_caps.device_name) &&
+        (direct_env == nullptr || direct_env[0] != '0') &&
+        k % 32 == 0 && n % 64 == 0 && out.dtype() == float16 &&
+        x_d.dtype() == float16 && scales_d.dtype() == float16 &&
+        biases_d->dtype() == float16 &&
+        (scales_d.offset() % 2u) == 0u && (biases_d->offset() % 2u) == 0u &&
+        (lhs_d.offset() % 4u) == 0u && (rhs_d.offset() % 4u) == 0u &&
+        (params.lhs_offset % 8u) == 0u && (params.output_offset % 8u) == 0u &&
+        omarchy::compute_index_span_fits(
+            scales_d.offset() / 2, scales_d.size()) &&
+        omarchy::compute_index_span_fits(
+            biases_d->offset() / 2, biases_d->size()) &&
+        cm8_caps.storage_buffer_16bit_access && cm8_caps.shader_float16 &&
+        cm8_caps.cooperative_matrix_f16_8 &&
+        (cm8_caps.subgroup_size == 32u ||
+         cm8_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        kCm8SharedBytes <= cm8_caps.max_compute_shared_memory_size &&
+        tile_row_groups <= omarchy::kMaxComputeGroupCountX &&
+        encoder.device().compute().binding_limit() >= 7;
+    if (use_tile_coopmat8_f16) {
+      const auto& coop_hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          cm8_caps,
+          true,
+          "GatherQmmTileAffineCoopmat8F16",
+          "cooperative_matrix_f16_8x8x8+subgroup_size==32||pin32_wg>=128",
+          coop_hw.storage_buffer_16bit_access && coop_hw.shader_float16 &&
+              coop_hw.cooperative_matrix_f16_8 &&
+              (coop_hw.subgroup_size == 32u ||
+               coop_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              kCm8SharedBytes <= coop_hw.max_compute_shared_memory_size);
+      params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+      params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+      params.shape[2] = checked_u32(scales_d.offset() / 2, tag, out);
+      params.shape[3] = checked_u32(biases_d->offset() / 2, tag, out);
+      std::array<omarchy::ComputeBinding, 7> cm8_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(*biases_d),
+          binding(lhs_d),
+          binding(rhs_d)};
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8F16,
+          cm8_bindings,
+          params,
+          checked_u32((n + 127) / 128, tag, out),
+          tile_row_groups,
+          1u);
+      return;
+    }
+  }
   // Coalesced uvec4 8-bit affine gathered matvec (shaders/gather_qmm_q8_w4.comp):
   // decode shape m == 1, transposed affine Q8 g32/64/128, bf16/f16, arbitrary
   // N > 0, K % 32 == 0, rhs_offset % 4 == 0, lhs_offset % 8 == 0. Replaces the
