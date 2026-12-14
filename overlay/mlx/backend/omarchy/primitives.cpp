@@ -38337,7 +38337,90 @@ void ScaledDotProductAttention::eval_gpu(
 
   Shape score_shape = qs.shape();
   score_shape.back() = k_len;
-  refuse_unbindable_scores(flash_score_elements * sizeof(float));
+  // The composed route binds its whole score matrix as one storage buffer.
+  // Past the device's binding range (qwen4, head_dim 256, 16 heads: a 16K
+  // prompt builds ~16 GiB of scores) the dispatch can never run, and the
+  // flash route that avoids materializing scores requires head_dim 128, so
+  // these shapes have no route. Rows are independent, so tile the query
+  // axis: each tile's score matrix fits the binding range and the tiles
+  // write their rows straight into the output. Tile rows are multiples of
+  // 64 so the causal tile boundaries match the unchunked pass.
+  VkDeviceSize score_range_limit =
+      encoder.device().capabilities().max_storage_buffer_range;
+  // MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES lowers the cap so a small shape takes
+  // the tiled route (the regression test compares it byte-for-byte).
+  if (const char* cap_env = omarchy::env_str("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES");
+      cap_env != nullptr && cap_env[0] != '\0') {
+    char* endp = nullptr;
+    unsigned long long parsed = std::strtoull(cap_env, &endp, 10);
+    if (endp != cap_env && parsed > 0 && parsed < score_range_limit) {
+      score_range_limit = static_cast<VkDeviceSize>(parsed);
+    }
+  }
+  const uint64_t score_bytes = flash_score_elements * sizeof(float);
+  const bool tile_queries = score_range_limit > 0 &&
+      score_bytes > score_range_limit && outputs.size() == 1 &&
+      (!do_causal_ || causal_fast) && !has_sinks_ &&
+      inputs.size() == 3 && q_len > 1;
+  if (tile_queries) {
+    const uint64_t tile_denom =
+        static_cast<uint64_t>(batch) * heads * k_len * sizeof(float);
+    uint32_t tile_rows = 64u;
+    while (tile_rows * 2u <= static_cast<uint32_t>(q_len) &&
+           tile_denom * (tile_rows * 2ull) <= score_range_limit) {
+      tile_rows *= 2u;
+    }
+    if (tile_denom * tile_rows > score_range_limit) {
+      refuse_unbindable_scores(tile_denom * 64u);
+    }
+    auto row_tile_view = [&](const array& base, uint32_t row0, uint32_t rows) {
+      const int row_axis = base.ndim() - 2;
+      Shape shape = base.shape();
+      shape[row_axis] = rows;
+      Strides strides = base.strides();
+      array view(std::move(shape), base.dtype(), nullptr, {});
+      view.copy_shared_buffer(
+          base, strides, {false, false, false}, view.size(),
+          static_cast<int64_t>(row0) * strides[row_axis]);
+      encoder.add_temporary(view);
+      return view;
+    };
+    array keys_t_tiled = swapaxes_in_eval(k32, -1, -2);
+    encoder.add_temporary(keys_t_tiled);
+    out.set_data(allocate_omarchy(out.nbytes()));
+    for (uint32_t row0 = 0; row0 < static_cast<uint32_t>(q_len);
+         row0 += tile_rows) {
+      const uint32_t rows =
+          std::min(tile_rows, static_cast<uint32_t>(q_len) - row0);
+      array qs_t = row_tile_view(qs, row0, rows);
+      Shape tile_score_shape = qs_t.shape();
+      tile_score_shape.back() = k_len;
+      const uint32_t tile_causal_offset =
+          causal_fast ? causal_offset + row0 : 0u;
+      array scores_t(tile_score_shape, float32, nullptr, {});
+      dispatch_matmul(
+          tag, {qs_t, keys_t_tiled}, scores_t, 1.0f, 0.0f, false, s,
+          {tile_causal_offset,
+           causal_fast ? CausalSkip::Columns : CausalSkip::None},
+          omarchy::ComputeKernel::Count);
+      encoder.add_temporary(scores_t);
+      array probs_t(scores_t.shape(), float32, nullptr, {});
+      dispatch_softmax(
+          tag, scores_t, probs_t, s, nullptr, rows, causal_fast,
+          static_cast<int>(tile_causal_offset));
+      encoder.add_temporary(probs_t);
+      array out_t = row_tile_view(out, row0, rows);
+      array result_t(out_t.shape(), float32, nullptr, {});
+      dispatch_matmul(
+          tag, {probs_t, v32}, result_t, 1.0f, 0.0f, false, s,
+          {tile_causal_offset, causal_fast ? CausalSkip::K : CausalSkip::None},
+          omarchy::ComputeKernel::Count);
+      encoder.add_temporary(result_t);
+      copy_gpu_inplace(result_t, out_t, CopyType::General, s);
+    }
+    return;
+  }
+  refuse_unbindable_scores(score_bytes);
   array scores(score_shape, float32, nullptr, {});
   array keys_t = swapaxes_in_eval(k32, -1, -2);
   encoder.add_temporary(keys_t);

@@ -5690,3 +5690,32 @@ TEST_CASE("RMSNormVJP and LayerNormVJP tiled dw/db reduction matches host math a
     }
   }
 }
+
+TEST_CASE("scaled_dot_product_attention tiles queries past the score binding range") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // 16 heads, 256-dim is the qwen4 shape whose full score matrix
+  // (B*H*qL*kL*4) passes a device's storage-buffer binding range near
+  // 16K tokens and used to throw. Forcing the chunk cap to 64 KiB makes
+  // the same tiling engage at a small shape, so the test checks the
+  // tiled route against the host reference without a 16K allocation.
+  setenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES", "65536", 1);
+  const int B = 1, H = 4, KV = 2, qL = 192, kL = 192, D = 32;
+  const float scale = 1.0f / std::sqrt(float(D));
+  auto q_data = pattern(B * H * qL * D, 307);
+  auto k_data = pattern(B * KV * kL * D, 311);
+  auto v_data = pattern(B * KV * kL * D, 313);
+  array q(q_data.begin(), Shape{B, H, qL, D}, float32);
+  array k(k_data.begin(), Shape{B, KV, kL, D}, float32);
+  array v(v_data.begin(), Shape{B, KV, kL, D}, float32);
+  auto out = fast::scaled_dot_product_attention(
+      q, k, v, scale, "causal", std::nullopt, std::nullopt, stream);
+  require_close(
+      flat(out, stream),
+      host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
+      1e-4,
+      "sdpa query tiling past the score binding range");
+  unsetenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES");
+}
