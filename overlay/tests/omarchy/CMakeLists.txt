@@ -1287,3 +1287,33 @@ target_link_options(omarchy_stream_budget_tests
                     PRIVATE ${SANITIZER_LINK_FLAGS})
 add_test(NAME omarchy_stream_budget_tests
          COMMAND omarchy_stream_budget_tests)
+
+# wG5: HINT8-PC W8A8 pack + Engram hash/dequant CPU-side twins.
+add_executable(omarchy_hint8_pack_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_hint8_pack.cpp)
+target_link_libraries(omarchy_hint8_pack_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_hint8_pack_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_hint8_pack_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_hint8_pack_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_hint8_pack_tests COMMAND omarchy_hint8_pack_tests)
+set_tests_properties(omarchy_hint8_pack_tests PROPERTIES TIMEOUT 300)
+
+add_executable(omarchy_engram_hash_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_engram_hash.cpp)
+target_link_libraries(omarchy_engram_hash_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_engram_hash_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_engram_hash_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_engram_hash_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_engram_hash_tests COMMAND omarchy_engram_hash_tests)
+set_tests_properties(omarchy_engram_hash_tests PROPERTIES TIMEOUT 300)
+
+# wG5 HINT8-PC: zero-VRAM Engram mmap table path (decode parity, zero GPU
+# bytes, page-fault bound). Spec/hash parity is omarchy_engram_hash_tests.
+add_executable(omarchy_engram_mmap_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_engram_mmap.cpp)
+target_link_libraries(omarchy_engram_mmap_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_engram_mmap_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_engram_mmap_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_engram_mmap_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_engram_mmap_tests COMMAND omarchy_engram_mmap_tests)
+set_tests_properties(omarchy_engram_mmap_tests PROPERTIES TIMEOUT 300)
