@@ -78,7 +78,11 @@ def _template_value(value):
         return ("int", str(value), str(value))
     if isinstance(value, str) and value in DTYPE_STR:
         return ("typename", DTYPE_STR[value], DTYPE_STR[value])
-    return ("typename", "float", "float")
+    # upstream TemplateArg is variant<int, bool, Dtype> — the wheel rejects
+    # anything else, so guessing "float" would sign a kernel it can never build
+    raise ValueError(
+        f"template value {value!r} is not a bool, int, or known dtype name; "
+        "the wheel would reject it, so no MSL can be replicated")
 
 
 def _make_template_hash(template_def):
