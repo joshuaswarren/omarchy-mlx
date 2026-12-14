@@ -3113,6 +3113,11 @@ enum class ComputeKernel : uint16_t {
   QuantizeInt8ActSgF32Op,
   QuantizeInt8ActSgF16Op,
   QuantizeInt8ActSgBF16Op,
+  // 8x16x16 bf16 Q2/Q3/Q6 prefill (shaders/qmm_intel_q236_bf16.comp).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillIntelQ2BF16,
+  QmmPrefillIntelQ3BF16,
+  QmmPrefillIntelQ6BF16,
   Count,
 };
 
