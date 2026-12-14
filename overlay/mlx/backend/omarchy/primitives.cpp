@@ -28485,19 +28485,26 @@ void Int8Matmul::eval_gpu(
   // G17C NAX AGX3_MN_iGeMM16x16x16). Fires automatically when the device
   // advertises the exact 16x16x16 s8s8->s32 subgroup shape; falls through to
   // Int8MatmulF32CoopDirectOp / Int8MatmulF32FmaOp / Int8MatmulOp otherwise.
-  const bool coop_s8_16 = !fused && !int8_imad_forced() &&
+  const bool coop_s8_16_base = !int8_imad_forced() &&
       !int8_f32fma_forced() && !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
       (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
       params.reduce_size >= 64u && params.reduce_size <= 131072u &&
       params.matrix_m >= 16u && params.matrix_n >= 32u;
-  if (coop_s8_16) {
+  if (coop_s8_16_base) {
     const char* s8_v2_env = omarchy::env_str("MLX_OMARCHY_INT8_NAX_V2");
     const bool s8_v2_part_ok = s8_v2_env != nullptr
         ? (s8_v2_env[0] != '\0' && std::strcmp(s8_v2_env, "0") != 0)
         : (caps.device_name.find("RADV GFX1201") != std::string::npos);
     constexpr uint32_t kInt8S8Coop16V2SharedBytes = 28672u;
-    const bool s8_v2_ready = s8_v2_part_ok &&
+    const uint64_t swiglu_val_rhs = static_cast<uint64_t>(params.rhs_offset) +
+        static_cast<uint64_t>(n) * params.matrix_k;
+    const uint64_t swiglu_val_ws = static_cast<uint64_t>(params.shape[1]) +
+        static_cast<uint64_t>(n) * (params.matrix_k / params.reduce_size);
+    const bool swiglu_offsets_ok = !fused ||
+        (swiglu_val_rhs <= 0xffffffffu && (swiglu_val_rhs & 15u) == 0u &&
+         (!ws_group || swiglu_val_ws <= 0xffffffffu));
+    const bool s8_v2_ready = s8_v2_part_ok && swiglu_offsets_ok &&
         (params.lhs_offset & 15u) == 0u && (params.rhs_offset & 15u) == 0u &&
         (caps.subgroup_size == 32u ||
          caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -28510,7 +28517,7 @@ void Int8Matmul::eval_gpu(
           encoder.device(),
           caps,
           true,
-          "Int8MatmulS8Coop16V2Op",
+          fused ? "Int8MatmulS8Coop16V2RawF32Op" : "Int8MatmulS8Coop16V2Op",
           "cooperative_matrix_s8_16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
           hw.cooperative_matrix_s8_16 &&
               (hw.subgroup_size == 32u ||
@@ -28518,30 +28525,101 @@ void Int8Matmul::eval_gpu(
               hw.max_compute_work_group_invocations >= 256u &&
               hw.max_compute_work_group_size[0] >= 256u &&
               hw.max_compute_shared_memory_size >= kInt8S8Coop16V2SharedBytes);
-      const uint64_t n_tiles = (static_cast<uint64_t>(params.matrix_n) + 127u) / 128u;
-      const uint64_t m_tiles = (static_cast<uint64_t>(params.matrix_m) + 127u) / 128u;
+      const uint64_t n_tiles =
+          (static_cast<uint64_t>(params.matrix_n) + 127u) / 128u;
+      const uint64_t m_tiles =
+          (static_cast<uint64_t>(params.matrix_m) + 127u) / 128u;
       const uint64_t total_tiles = m_tiles * n_tiles;
       const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
           total_tiles, omarchy::kMaxComputeGroupCountX));
+      if (!fused) {
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::Int8MatmulS8Coop16V2Op,
+            bindings,
+            params,
+            gx,
+            1u,
+            1u);
+        return;
+      }
+      // Fused SwiGLU two-pass raw f32 totals + Int8SwigluEpilogueOp:
+      // reads int8 X/W directly (zero 4x float32 staging), single bf16 round,
+      // 0-ULP bit-identical to scalar Int8MatmulSwigluOp and Int8MatmulNaiveOp.
+      array gt_temp(
+          Shape({static_cast<int>(rows), static_cast<int>(n)}),
+          float32,
+          nullptr,
+          {});
+      gt_temp.set_data(allocate_omarchy(gt_temp.nbytes()));
+      encoder.add_temporary(gt_temp);
+      array vt_temp(
+          Shape({static_cast<int>(rows), static_cast<int>(n)}),
+          float32,
+          nullptr,
+          {});
+      vt_temp.set_data(allocate_omarchy(vt_temp.nbytes()));
+      encoder.add_temporary(vt_temp);
+
+      for (uint32_t half = 0u; half < 2u; ++half) {
+        omarchy::ComputeParams hp = params;
+        hp.output_offset = 0u;
+        hp.flags = ws_group ? 4u : 0u;
+        if (half == 1u) {
+          hp.rhs_offset = static_cast<uint32_t>(swiglu_val_rhs);
+          if (ws_group) {
+            hp.shape[1] = static_cast<uint32_t>(swiglu_val_ws);
+          }
+        }
+        std::array<omarchy::ComputeBinding, 6> hbind{
+            binding(xd),
+            binding(xsd),
+            binding(wd),
+            binding(wsd),
+            binding(bd),
+            binding(half == 0u ? gt_temp : vt_temp)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::Int8MatmulS8Coop16V2RawF32Op,
+            hbind,
+            hp,
+            gx,
+            1u,
+            1u);
+      }
+      omarchy::ComputeParams epi_params;
+      epi_params.count =
+          checked_u32(static_cast<uint64_t>(rows) * n, tag, out);
+      epi_params.matrix_n = params.matrix_n;
+      epi_params.output_offset = params.output_offset;
+      epi_params.shape[1] = params.shape[1];
+      epi_params.shape[2] = params.shape[2];
+      epi_params.flags = ws_group ? 1u : 0u;
+      std::array<omarchy::ComputeBinding, 5> epi_bindings{
+          binding(gt_temp),
+          binding(vt_temp),
+          binding(wsd),
+          binding(bd),
+          binding(out)};
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::Int8MatmulS8Coop16V2Op,
-          bindings,
-          params,
-          gx,
+          omarchy::ComputeKernel::Int8SwigluEpilogueOp,
+          epi_bindings,
+          epi_params,
+          omarchy::compute_dispatch_group_count(epi_params.count),
           1u,
           1u);
       return;
     }
-    const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
-    const uint32_t m_tiles = (params.matrix_m + 63u) / 64u;
-    encoder.dispatch_compute(
-        omarchy::ComputeKernel::Int8MatmulS8Coop16Op,
-        bindings,
-        params,
-        std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
-        std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
-        1u);
-    return;
+    if (!fused) {
+      const uint32_t n_tiles = (params.matrix_n + 63u) / 64u;
+      const uint32_t m_tiles = (params.matrix_m + 63u) / 64u;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::Int8MatmulS8Coop16Op,
+          bindings,
+          params,
+          std::min(n_tiles, omarchy::kMaxComputeGroupCountX),
+          std::min(m_tiles, omarchy::kMaxComputeGroupCountX),
+          1u);
+      return;
+    }
   }
   // Zero-staging direct-int8 f32 cooperative-matrix route
   // (shaders/int8_matmul_f32coop_direct.comp): unpacks packed int8 tiles
