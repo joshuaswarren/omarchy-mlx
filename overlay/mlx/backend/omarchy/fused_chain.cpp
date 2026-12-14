@@ -8591,13 +8591,41 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     if (!res_norms_by_in.empty()) {
       for (size_t gi = 0; gi < state->gemv_groups.size(); ++gi) {
         auto& group = state->gemv_groups[gi];
-        if (group.members.size() != 1 || group.swiglu_out ||
+        if (group.swiglu_out || group.members.empty() ||
             !group.members[0].epilogue || !group.members[0].addend ||
             group.members[0].sum_window) {
           continue;
         }
         const array& qmm = group.members[0].node;
         const array& add = *group.members[0].epilogue;
+        // W9C-RESNORM-4M: a 4-member group (qkv+z+a+b on one normed row)
+        // folds its member-0 residual+norm into the multi dispatch when
+        // the G14C gate admits it and members 1..3 stay plain. The
+        // dispatch re-verifies the full contract and falls back eager.
+        const Device* dev0 = stream_device(qmm);
+        const bool resnorm_multi =
+            group.members.size() == 4 && dev0 != nullptr &&
+            omarchy::qmm_g14c_resnorm_4m_default_part(
+                dev0->hardware_capabilities().device_name) &&
+            qmm.dtype() == bfloat16 && qmm.inputs()[0].ndim() >= 2 &&
+            qmm.inputs()[0].shape(-2) == 1 &&
+            qmm.inputs()[1].shape(0) % 256 == 0;
+        if (group.members.size() != 1 && !resnorm_multi) {
+          continue;
+        }
+        if (resnorm_multi) {
+          bool all_plain = true;
+          for (size_t mi = 1; mi < group.members.size(); ++mi) {
+            const auto& mm = group.members[mi];
+            if (mm.epilogue || mm.addend || mm.sum_window || mm.out_view) {
+              all_plain = false;
+              break;
+            }
+          }
+          if (!all_plain) {
+            continue;
+          }
+        }
         // Rows 1 folds on the single-row resnorm kernel; rows 2..4 on
         // the token4+resnorm variant (dispatch re-verifies the full
         // contract and falls back eager when it cannot run).
