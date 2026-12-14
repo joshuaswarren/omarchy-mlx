@@ -933,6 +933,110 @@ TEST_CASE("qr batched stays gated") {
       error);
 }
 
+TEST_CASE("qr handles extreme uniform and mixed column scales") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  std::mt19937 gen(901);
+  std::uniform_real_distribution<double> dist(-1.5, 1.5);
+
+  for (double sc : {1e-30, 1e-20, 1e20, 1e30}) {
+    for (auto dims : std::vector<std::pair<int, int>>{{4, 4}, {6, 4}, {4, 6}}) {
+      int m = dims.first;
+      int n = dims.second;
+      int k = std::min(m, n);
+      HostMatrix base(m * n);
+      HostMatrix a(m * n);
+      double max_a = 0.0;
+      for (int i = 0; i < m * n; ++i) {
+        base[i] = dist(gen);
+        a[i] = base[i] * sc;
+        max_a = std::max(max_a, std::abs(a[i]));
+      }
+      array device = device_matrix(stream, a, Shape{m, n});
+      auto [q, r] = linalg::qr(device, stream);
+      auto q_flat = readback_f32(stream, q);
+      auto r_flat = readback_f32(stream, r);
+      for (float v : q_flat) {
+        REQUIRE(std::isfinite(v));
+      }
+      for (float v : r_flat) {
+        REQUIRE(std::isfinite(v));
+      }
+      HostMatrix qt = host_transpose(
+          HostMatrix(q_flat.begin(), q_flat.end()), m, k);
+      HostMatrix qtq = host_matmul(
+          qt, HostMatrix(q_flat.begin(), q_flat.end()), k, m, k);
+      expect_close(to_float(qtq), host_identity(k), 1e-4, "scaled qr Q^T Q");
+      for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < std::min(i, n); ++j) {
+          CHECK(std::abs(r_flat[i * n + j]) == 0.0f);
+        }
+      }
+      HostMatrix product = host_matmul(
+          HostMatrix(q_flat.begin(), q_flat.end()),
+          HostMatrix(r_flat.begin(), r_flat.end()),
+          m,
+          k,
+          n);
+      double max_err = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        max_err = std::max(max_err, std::abs(product[i] - a[i]));
+      }
+      CHECK_MESSAGE(
+          max_err / max_a <= 1e-5,
+          "qr scaled reconstruction sc=",
+          sc,
+          " rel_err=",
+          max_err / max_a);
+    }
+  }
+
+  // Mixed-scale columns in a single matrix: per-column prescaling keeps both
+  // 1e20 and 1e-20 reflectors accurate without overflow or underflow.
+  {
+    const int m = 4;
+    const int n = 4;
+    const double col_scales[4] = {1e20, 1e-20, 1.0, 1e-18};
+    HostMatrix a(m * n);
+    for (int i = 0; i < m; ++i) {
+      for (int j = 0; j < n; ++j) {
+        a[i * n + j] = dist(gen) * col_scales[j];
+      }
+    }
+    array device = device_matrix(stream, a, Shape{m, n});
+    auto [q, r] = linalg::qr(device, stream);
+    auto q_flat = readback_f32(stream, q);
+    auto r_flat = readback_f32(stream, r);
+    HostMatrix qt = host_transpose(
+        HostMatrix(q_flat.begin(), q_flat.end()), m, m);
+    HostMatrix qtq = host_matmul(
+        qt, HostMatrix(q_flat.begin(), q_flat.end()), m, m, m);
+    expect_close(to_float(qtq), host_identity(m), 1e-4, "mixed qr Q^T Q");
+    HostMatrix product = host_matmul(
+        HostMatrix(q_flat.begin(), q_flat.end()),
+        HostMatrix(r_flat.begin(), r_flat.end()),
+        m,
+        m,
+        n);
+    for (int j = 0; j < n; ++j) {
+      double col_max = 0.0;
+      double col_err = 0.0;
+      for (int i = 0; i < m; ++i) {
+        col_max = std::max(col_max, std::abs(a[i * n + j]));
+        col_err = std::max(col_err, std::abs(product[i * n + j] - a[i * n + j]));
+      }
+      CHECK_MESSAGE(
+          col_err / col_max <= 1e-4,
+          "mixed qr col ",
+          j,
+          " rel_err=",
+          col_err / col_max);
+    }
+  }
+}
+
 TEST_CASE("eigh known spectrum and reconstruction") {
   if (!compute_available()) {
     return;
