@@ -1247,6 +1247,9 @@ enum class ComputeKernel : uint16_t {
   // f32 8x8x8 route (shaders/qmm_intel_bf16.comp). Appended to keep
   // profile kernel ids stable.
   QmmPrefillIntelBF16,
+  QmmPrefillIntelQ2BF16,
+  QmmPrefillIntelQ3BF16,
+  QmmPrefillIntelQ6BF16,
   // 16-lane subgroup build of the fused multi-weight kcont column
   // (shaders/qmm_vec.comp, QMM_LANES=16; requiredSubgroupSize 16).
   // Appended to keep profile kernel ids stable.

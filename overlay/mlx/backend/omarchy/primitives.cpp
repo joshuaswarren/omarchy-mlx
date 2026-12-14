@@ -17547,6 +17547,70 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           });
       return;
     }
+    // Q2/Q3/Q6 prefill on BMG's 8x16x16 bf16 shape. Same tile and
+    // store rounding as QmmPrefillIntelBF16. Opt-in: BMG ABBA was
+    // 3.2x-5.3x, but max abs diff vs the f32 tile path was 1-2,
+    // so this is not 0-ULP and must not default on.
+    {
+      const char* q236_env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL_Q236");
+      const bool q236_on =
+          q236_env != nullptr && q236_env[0] != '\0' &&
+          std::strcmp(q236_env, "0") != 0;
+      const bool q236_bits = bits_ == 2 || bits_ == 3 || bits_ == 6;
+      const bool q236_group =
+          group_size_ == 32 || group_size_ == 64 || group_size_ == 128;
+      if (q236_on && rb_enabled &&
+          !coopmat_disabled && q236_bits && q236_group && transpose_ &&
+          out.dtype() == bfloat16 && x_d.dtype() == bfloat16 &&
+          scales_d.dtype() == bfloat16 && biases_d.dtype() == bfloat16 &&
+          x.ndim() >= 2 && m > 1 && n > 0 && (k % 64) == 0 &&
+          (k % group_size_) == 0) {
+        omarchy::CoopmatShape intel_shape;
+        intel_shape.m = 8u;
+        intel_shape.n = 16u;
+        intel_shape.k = 16u;
+        intel_shape.a = omarchy::CoopmatType::BFloat16;
+        intel_shape.b = omarchy::CoopmatType::BFloat16;
+        intel_shape.c = omarchy::CoopmatType::Float32;
+        intel_shape.result = omarchy::CoopmatType::Float32;
+        intel_shape.scope = omarchy::CoopmatScope::Subgroup;
+        intel_shape.saturating = false;
+        const auto& icaps = encoder.device().capabilities();
+        const bool q236_reachable =
+            icaps.cooperative_matrix_bf16 && icaps.subgroup_size == 32u &&
+            omarchy::cooperative_matrix_advertises(
+                icaps.cooperative_matrix_shapes, intel_shape) &&
+            (16u * 32u * 2u + 8u * 16u * 4u + 16u * 16u * 2u) <=
+                icaps.max_compute_shared_memory_size &&
+            (params.lhs_offset & 7u) == 0u &&
+            (params.output_offset & 1u) == 0u;
+        if (q236_reachable) {
+          const omarchy::ComputeKernel qk = bits_ == 2
+              ? omarchy::ComputeKernel::QmmPrefillIntelQ2BF16
+              : bits_ == 3
+              ? omarchy::ComputeKernel::QmmPrefillIntelQ3BF16
+              : omarchy::ComputeKernel::QmmPrefillIntelQ6BF16;
+          dispatch_qmm_out_rows(
+              encoder,
+              out,
+              bindings,
+              params,
+              [&](std::span<const omarchy::ComputeBinding> cb,
+                  const omarchy::ComputeParams& cp) {
+                encoder.dispatch_compute(
+                    qk,
+                    cb,
+                    cp,
+                    std::min((cp.matrix_n + 31u) / 32u,
+                             omarchy::kMaxComputeGroupCountX),
+                    std::min((cp.matrix_m + 15u) / 16u,
+                             omarchy::kMaxComputeGroupCountX),
+                    1u);
+              });
+          return;
+        }
+      }
+    }
     // The kernel's global A-tile loads read whole 16-row blocks, so the
     // route only takes calls whose matrix_m is a multiple of the tile
     // height; other rows keep the FMA path below. !coopmat_disabled
