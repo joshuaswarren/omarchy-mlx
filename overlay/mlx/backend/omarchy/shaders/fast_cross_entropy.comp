@@ -79,8 +79,10 @@ void main() {
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
       if (thread < stride) {
+        float a = block_values[thread];
+        float b = block_values[thread + stride];
         block_values[thread] =
-            max(block_values[thread], block_values[thread + stride]);
+            (isnan(a) || isnan(b)) ? (isnan(a) ? a : b) : max(a, b);
       }
       barrier();
     }
@@ -101,11 +103,14 @@ void main() {
       barrier();
     }
     if (thread == 0u) {
-      float lse = row_max + log(block_values[0]);
       int target = target_data.values[params.rhs_offset + row];
       float score = LOAD_VALUE(
           logits_data.values[start + uint(target)]);
-      output_data.values[params.output_offset + row] = lse - score;
+      // Keep the subtraction centered at row_max before adding log(sum) so
+      // large shifted logits preserve shift invariance without losing log(sum)
+      // to float32 rounding.
+      output_data.values[params.output_offset + row] =
+          (row_max - score) + log(block_values[0]);
     }
     barrier();
   }

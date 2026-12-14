@@ -1253,6 +1253,50 @@ TEST_CASE("CrossEntropyVJP matches host math on a >128-lane shape") {
       "cross entropy vjp >128-lane host math");
 }
 
+TEST_CASE("CrossEntropy and CrossEntropyVJP preserve shift invariance and NaN propagation") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Forming lse = row_max + log(sum) before subtracting score loses log(sum)
+  // at |shift| >= 2^24 in float32, yielding 0 loss and wrong [0, 1] gradient.
+  const float shifts[] = {0.0f, 16777216.0f, -16777216.0f};
+  const double expected_loss = std::log(2.0);
+  array targets = array({0}, Shape{1}, int32);
+  array cot = array({1.0f}, Shape{1}, float32);
+  auto fun = [&](const std::vector<array>& inputs) {
+    return std::vector<array>{fast::cross_entropy(inputs[0], targets, stream)};
+  };
+  for (float shift : shifts) {
+    for (Dtype dt : {float32, bfloat16}) {
+      array logits = astype(
+          array({shift, shift}, Shape{1, 2}, float32), dt, stream);
+      eval(logits);
+      auto [outputs, grads] = vjp(fun, std::vector<array>{logits}, {cot});
+      require_close(
+          flat(outputs[0], stream),
+          {expected_loss},
+          1e-6,
+          "shifted cross entropy loss");
+      require_close(
+          flat(grads[0], stream),
+          {-0.5, 0.5},
+          1e-6,
+          "shifted cross entropy grad");
+    }
+  }
+  // NaN in a non-zero lane must propagate to both loss and gradient.
+  std::vector<float> nan_row(256, 0.0f);
+  nan_row[129] = std::numeric_limits<float>::quiet_NaN();
+  array nan_logits = array(nan_row.begin(), Shape{1, 256}, float32);
+  auto [nan_out, nan_grads] = vjp(fun, std::vector<array>{nan_logits}, {cot});
+  auto nan_loss = flat(nan_out[0], stream);
+  auto nan_grad = flat(nan_grads[0], stream);
+  CHECK(std::isnan(nan_loss[0]));
+  CHECK(std::isnan(nan_grad[0]));
+  CHECK(std::isnan(nan_grad[129]));
+}
+
 TEST_CASE("native-order decode SDPA handles the strided Qwen KV cache") {
   if (!compute_available()) {
     return;
