@@ -4221,6 +4221,126 @@ TEST_CASE("sdpa vjp fd parity across degenerate rep=1 shapes (dq dk dv)") {
   sdpa_vjp_fd_case(1, 2, 2, 64, false);
 }
 
+TEST_CASE("sdpa vjp causal multi-head and multi-batch parity (f32 f16 bf16)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto run_case = [&](int B, int H, int qL, int kL, int D, Dtype dt,
+                      double tol) {
+    const float scale = 1.0f / std::sqrt(float(D));
+    auto qd = pattern((size_t)B * H * qL * D, 0x610 + B * 13 + H * 7 + qL);
+    auto kd = pattern((size_t)B * H * kL * D, 0x620 + B * 11 + H * 5 + kL);
+    auto vd = pattern((size_t)B * H * kL * D, 0x630 + B * 17 + H * 3 + D);
+    auto cotd = pattern((size_t)B * H * qL * D, 0x640 + B * 19 + H * 9 + qL);
+
+    array q = astype(array(qd.begin(), Shape{B, H, qL, D}, float32), dt, stream);
+    array k = astype(array(kd.begin(), Shape{B, H, kL, D}, float32), dt, stream);
+    array v = astype(array(vd.begin(), Shape{B, H, kL, D}, float32), dt, stream);
+    array cot =
+        astype(array(cotd.begin(), Shape{B, H, qL, D}, float32), dt, stream);
+
+    auto fun = [&](const std::vector<array>& in) {
+      array out = fast::scaled_dot_product_attention(
+          in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+          stream);
+      return sum(multiply(astype(out, float32, stream),
+                          astype(cot, float32, stream), stream),
+                 stream);
+    };
+    auto grads = value_and_grad(fun, {0, 1, 2})({q, k, v}).second;
+    auto gq = flat(astype(grads[0], float32, stream), stream);
+    auto gk = flat(astype(grads[1], float32, stream), stream);
+    auto gv = flat(astype(grads[2], float32, stream), stream);
+
+    // Exact double-precision causal SDPA backward over the quantized inputs.
+    auto qf = flat(astype(q, float32, stream), stream);
+    auto kf = flat(astype(k, float32, stream), stream);
+    auto vf = flat(astype(v, float32, stream), stream);
+    auto cf = flat(astype(cot, float32, stream), stream);
+
+    std::vector<double> ref_dq((size_t)B * H * qL * D, 0.0);
+    std::vector<double> ref_dk((size_t)B * H * kL * D, 0.0);
+    std::vector<double> ref_dv((size_t)B * H * kL * D, 0.0);
+    const int diag_off = kL - qL;
+    for (int bh = 0; bh < B * H; ++bh) {
+      std::vector<double> probs((size_t)qL * kL, 0.0);
+      std::vector<double> dS((size_t)qL * kL, 0.0);
+      for (int i = 0; i < qL; ++i) {
+        int lim = std::min(i + diag_off, kL - 1);
+        double peak = -std::numeric_limits<double>::infinity();
+        std::vector<double> row_s(kL, -std::numeric_limits<double>::infinity());
+        for (int j = 0; j <= lim; ++j) {
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dot += double(qf[((bh * qL) + i) * D + d]) *
+                double(kf[((bh * kL) + j) * D + d]);
+          }
+          row_s[j] = dot * double(scale);
+          peak = std::max(peak, row_s[j]);
+        }
+        double denom = 0.0;
+        for (int j = 0; j <= lim; ++j) {
+          probs[(size_t)i * kL + j] = std::exp(row_s[j] - peak);
+          denom += probs[(size_t)i * kL + j];
+        }
+        for (int j = 0; j <= lim; ++j) {
+          probs[(size_t)i * kL + j] /= denom;
+        }
+        std::vector<double> o_row(D, 0.0);
+        for (int j = 0; j <= lim; ++j) {
+          double p = probs[(size_t)i * kL + j];
+          for (int d = 0; d < D; ++d) {
+            o_row[d] += p * double(vf[((bh * kL) + j) * D + d]);
+          }
+        }
+        double delta = 0.0;
+        for (int d = 0; d < D; ++d) {
+          delta += o_row[d] * double(cf[((bh * qL) + i) * D + d]);
+        }
+        for (int j = 0; j <= lim; ++j) {
+          double dp = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dp += double(cf[((bh * qL) + i) * D + d]) *
+                double(vf[((bh * kL) + j) * D + d]);
+          }
+          dS[(size_t)i * kL + j] =
+              probs[(size_t)i * kL + j] * (dp - delta) * double(scale);
+        }
+      }
+      for (int i = 0; i < qL; ++i) {
+        for (int j = 0; j < kL; ++j) {
+          double ds = dS[(size_t)i * kL + j];
+          double p = probs[(size_t)i * kL + j];
+          for (int d = 0; d < D; ++d) {
+            ref_dq[((bh * qL) + i) * D + d] +=
+                ds * double(kf[((bh * kL) + j) * D + d]);
+            ref_dk[((bh * kL) + j) * D + d] +=
+                ds * double(qf[((bh * qL) + i) * D + d]);
+            ref_dv[((bh * kL) + j) * D + d] +=
+                p * double(cf[((bh * qL) + i) * D + d]);
+          }
+        }
+      }
+    }
+
+    std::string label = "sdpa vjp causal " + std::to_string(B) + "x" +
+        std::to_string(H) + "x" + std::to_string(qL) + "x" +
+        std::to_string(kL) + "x" + std::to_string(D);
+    require_close(gq, ref_dq, tol, label + " dq");
+    require_close(gk, ref_dk, tol, label + " dk");
+    require_close(gv, ref_dv, tol, label + " dv");
+  };
+
+  // Exact minimal multi-head reproducer (previously read past S and corrupted
+  // head 1) plus multi-batch / asymmetric kL > qL across all float dtypes.
+  run_case(1, 2, 2, 2, 32, float32, 1e-4);
+  run_case(2, 3, 4, 4, 16, float32, 1e-4);
+  run_case(2, 2, 3, 5, 32, float32, 1e-4);
+  run_case(1, 4, 4, 6, 32, float16, 2e-2);
+  run_case(2, 2, 4, 4, 32, bfloat16, 5e-2);
+}
+
 // Known-failing value defects the new coverage surfaced (2026-10-03;
 // llvmpipe and, for the qL=1 zeros, 16-inch M1 Max hardware; both build
 // types; separate signatures):
