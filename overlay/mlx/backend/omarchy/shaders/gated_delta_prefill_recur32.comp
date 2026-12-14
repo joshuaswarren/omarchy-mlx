@@ -50,14 +50,27 @@
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef VEC4_GQA
+layout(set = 0, binding = 0, std430) readonly buffer QBufV { uvec2    v[]; } q_vec;
+layout(set = 0, binding = 1, std430) readonly buffer KBufV { uvec2    v[]; } k_vec;
+#else
 layout(set = 0, binding = 0, std430) readonly buffer QBuf  { uint16_t v[]; } q_buf;
 layout(set = 0, binding = 1, std430) readonly buffer KBuf  { uint16_t v[]; } k_buf;
+#endif
 layout(set = 0, binding = 2, std430) readonly buffer VBuf  { uint16_t v[]; } v_buf;
 layout(set = 0, binding = 3, std430) readonly buffer GBuf  { uint16_t v[]; } g_buf;
 layout(set = 0, binding = 4, std430) readonly buffer BBuf  { uint16_t v[]; } b_buf;
+#ifdef VEC4_GQA
+layout(set = 0, binding = 5, std430) readonly buffer SInV  { vec4     v[]; } s_in_v;
+#else
 layout(set = 0, binding = 5, std430) readonly buffer SIn    { float    v[]; } s_in;
+#endif
 layout(set = 0, binding = 6, std430) writeonly buffer YBuf { uint16_t v[]; } y_buf;
+#ifdef VEC4_GQA
+layout(set = 0, binding = 7, std430) buffer         SOutV { vec4     v[]; } s_out_v;
+#else
 layout(set = 0, binding = 7, std430) buffer         SOut { float    v[]; } s_out;
+#endif
 layout(set = 0, binding = 8, std430) readonly buffer MBuf  { uint8_t  v[]; } m_buf;
 layout(set = 0, binding = 9, std430) readonly buffer GBufF { float     v[]; } g_buf_f;
 layout(set = 0, binding = 10, std430) buffer         Snap   { float    v[]; } snap;
@@ -113,9 +126,19 @@ void main() {
   // row (head, dv) in the f32 [B, Hv, Dv, Dk] row-contiguous state.
   uint state_base = head * Dv * DK + dv * DK + lane * SLICE;
   float st[SLICE];
+#ifdef VEC4_GQA
+  uint hk = (params.in_strides[3] != 0u) ? params.in_strides[3] : hv;
+  uint khead = (hk == hv) ? head : (head / (hv / hk));
+  vec4 st_init = s_in_v.v[(params.shape[1] + state_base) >> 2u];
+  st[0] = st_init.x;
+  st[1] = st_init.y;
+  st[2] = st_init.z;
+  st[3] = st_init.w;
+#else
   for (uint i = 0u; i < SLICE; ++i) {
     st[i] = s_in.v[params.shape[1] + state_base + i];
   }
+#endif
 
   uint kd = lane * SLICE;
   for (uint t = 0u; t < T; ++t) {
@@ -140,10 +163,24 @@ void main() {
     float v_row = bf16_load(v_buf.v[params.aux_size + act * Dv + dv]);
     float kp[SLICE];
     float qp[SLICE];
+#ifdef VEC4_GQA
+    uint act_k = t * hk + khead;
+    uvec2 kv_raw = k_vec.v[(params.rhs_offset + act_k * DK + kd) >> 2u];
+    uvec2 qv_raw = q_vec.v[(params.lhs_offset + act_k * DK + kd) >> 2u];
+    kp[0] = uintBitsToFloat(kv_raw.x << 16u);
+    kp[1] = uintBitsToFloat(kv_raw.x & 0xffff0000u);
+    kp[2] = uintBitsToFloat(kv_raw.y << 16u);
+    kp[3] = uintBitsToFloat(kv_raw.y & 0xffff0000u);
+    qp[0] = uintBitsToFloat(qv_raw.x << 16u);
+    qp[1] = uintBitsToFloat(qv_raw.x & 0xffff0000u);
+    qp[2] = uintBitsToFloat(qv_raw.y << 16u);
+    qp[3] = uintBitsToFloat(qv_raw.y & 0xffff0000u);
+#else
     for (uint i = 0u; i < SLICE; ++i) {
       kp[i] = bf16_load(k_buf.v[params.rhs_offset + act * DK + kd + i]);
       qp[i] = bf16_load(q_buf.v[params.lhs_offset + act * DK + kd + i]);
     }
+#endif
 
     for (uint i = 0u; i < SLICE; ++i) {
       st[i] *= g;
@@ -169,7 +206,11 @@ void main() {
   }
 
   // Terminal state is hf (same layout the scan and decode kernels use).
+#ifdef VEC4_GQA
+  s_out_v.v[(params.shape[2] + state_base) >> 2u] = vec4(st[0], st[1], st[2], st[3]);
+#else
   for (uint i = 0u; i < SLICE; ++i) {
     s_out.v[params.shape[2] + state_base + i] = st[i];
   }
+#endif
 }

@@ -310,9 +310,13 @@ TEST_CASE("a maskless prefill takes the recur32 kernel only when asked") {
   if (caps.subgroup_size != 32 || !env_free) return;
   const int64_t recur32 =
       static_cast<int64_t>(omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16);
+  const int64_t recur32_vec4 =
+      static_cast<int64_t>(omarchy::ComputeKernel::GatedDeltaPrefillRecur32Vec4BF16);
   const int64_t recur8 =
       static_cast<int64_t>(omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16);
-  auto is_recur = [&](int64_t k) { return k == recur32 || k == recur8; };
+  auto is_recur = [&](int64_t k) {
+    return k == recur32 || k == recur32_vec4 || k == recur8;
+  };
   auto last_kernel = [&]() {
     dispatches(one, s);
     return counters().last_dispatched_kernel.load();

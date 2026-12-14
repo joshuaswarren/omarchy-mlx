@@ -27827,8 +27827,59 @@ void GatedDeltaUpdate::eval_gpu(
           kGdnCoalSgFeatures &&
       gdn_coal_caps.max_compute_work_group_invocations >= 128u &&
       gdn_coal_caps.max_compute_work_group_size[0] >= 128u;
+  // Vectorized vec4-state + uvec2-Q/K native-GQA recur32 GDN prefill/verify
+  // (GatedDeltaPrefillRecur32Vec4BF16): decided before q/k head expansion so
+  // GQA models (Hk != Hv, e.g. Qwen3.8-9B / Qwen4-35B-A3B) skip both
+  // CopyGeneralU128 expansion dispatches and barriers at T >= 2 (up to T=127,
+  // or all T >= 2 when MLX_OMARCHY_GDN_RECUR8=0). Bit-identical (0-ULP) to
+  // GatedDeltaPrefillRecur32BF16; MLX_OMARCHY_GDN_RECUR32_VEC4=0 disables.
+  const char* recur32_pre_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR32");
+  const int pre_recur32_default = omarchy::gdn_recur32_default_mode(
+      gdn_coal_caps.device_name,
+      has_mask,
+      omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT_GDN"));
+  const int pre_recur32_mode = recur32_pre_env == nullptr
+      ? pre_recur32_default
+      : ((recur32_pre_env[0] == '2' && recur32_pre_env[1] == '\0')
+             ? 2
+             : (omarchy::env_flag("MLX_OMARCHY_GDN_RECUR32") ? 1 : 0));
+  const uint32_t pre_recur32_min_t = pre_recur32_mode == 2 ? 2u : 64u;
+  const char* recur32_vec4_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR32_VEC4");
+  const bool recur32_vec4_set =
+      recur32_vec4_env != nullptr && recur32_vec4_env[0] != '\0';
+  const bool vec4_radv =
+      gdn_coal_caps.device_name.find("RADV GFX1201") != std::string::npos;
+  const bool vec4_g14c =
+      gdn_coal_caps.device_name.find("G14C") != std::string::npos;
+  const bool recur32_vec4_default =
+      Hk != Hv && (vec4_radv || (vec4_g14c && T <= 16));
+  const bool recur32_vec4_want = recur32_vec4_set
+      ? (recur32_vec4_env[0] != '0')
+      : recur32_vec4_default;
+  const bool pre_will_recur32 = fused_ready && !decode_shape && prefill_shape &&
+      !has_mask && g.ndim() == 3 && B == 1 && Dk == 128 && Dv == 128 &&
+      h0.dtype() == float32 && hf.dtype() == float32 &&
+      pre_recur32_mode != 0 && static_cast<uint32_t>(T) >= pre_recur32_min_t &&
+      (gdn_coal_caps.subgroup_size == 32u ||
+       gdn_coal_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0u &&
+      gdn_coal_caps.storage_buffer_16bit_access;
+  const bool pre_will_recur8 = pre_will_recur32 &&
+      (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
+       omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+      static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
+      (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
+          0u &&
+      (checked_item_offset(h0, h0.size(), tag, out) % 4u) == 0u;
+  const bool use_recur32_vec4 = recur32_vec4_want && pre_will_recur32 &&
+      !pre_will_recur8 &&
+      (checked_item_offset(q, q.size(), tag, out) % 4u) == 0u &&
+      (checked_item_offset(k, k.size(), tag, out) % 4u) == 0u &&
+      (checked_item_offset(h0, h0.size(), tag, out) % 4u) == 0u &&
+      (checked_item_offset(hf, hf.size(), tag, out) % 4u) == 0u;
   if (fused_ready && Hk != Hv && !gqa_native && !gqa_bf16a && !pf_gqa &&
-      !use_gdn_dec_coal) {
+      !use_gdn_dec_coal && !use_recur32_vec4) {
     const int rep = Hv / Hk;
     auto expand = [&](const array& x) {
       array wide(Shape{B, T, Hv, Dk}, x.dtype(), nullptr, {});
@@ -28169,6 +28220,24 @@ void GatedDeltaUpdate::eval_gpu(
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
     // sixteen rows (recur8: 128 threads x 1 row/group; recur8_r2: 64 threads
     // x 2 rows/group): grid (Hv, Dv/4) or (Hv, Dv/16).
+    const bool dispatch_recur32_vec4 =
+        use_recur32_vec4 && !has_mask && !gdn_recur8 &&
+        (params.shape[2] % 4u) == 0u;
+    if (dispatch_recur32_vec4) {
+      params.in_strides[3] = (Hk != Hv) ? checked_u32(Hk, tag, out) : 0u;
+      const auto& hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          gdn_caps,
+          true,
+          "GatedDeltaPrefillRecur32Vec4BF16",
+          "storage_buffer_16bit_access+subgroup32+ARITHMETIC",
+          hw.storage_buffer_16bit_access &&
+              (hw.subgroup_size == 32u ||
+               hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+                  0u);
+    }
     encoder.dispatch_compute(
         has_mask ? omarchy::ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16
                  : (gdn_recur8_r2
@@ -28177,7 +28246,9 @@ void GatedDeltaUpdate::eval_gpu(
                                ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8StagedBF16
                                : (gdn_recur8
                                       ? omarchy::ComputeKernel::GatedDeltaPrefillRecur8BF16
-                                      : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16))),
+                                      : (dispatch_recur32_vec4
+                                             ? omarchy::ComputeKernel::GatedDeltaPrefillRecur32Vec4BF16
+                                             : omarchy::ComputeKernel::GatedDeltaPrefillRecur32BF16)))),
         bindings,
         params,
         static_cast<uint32_t>(Hv),

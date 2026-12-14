@@ -936,12 +936,13 @@ inline int gdn_recur32_default_mode(
   // 1990.42 (+13.03%), greedy SHA256 token digests identical across 3 prompts
   // x {pf512, pf2048} and pf4096; masked prefill stays 0 (unmeasured).
   // receipts/2026-12-13-wFW-radv-gfx1201-gdn-recur32.md
-  if (!has_mask && device_name.find("RADV GFX1201") != std::string::npos) {
-    return 1;
+  if (!has_mask &&
+      (device_name.find("RADV GFX1201") != std::string::npos ||
+       device_name.find("G14C") != std::string::npos)) {
+    return 2;
   }
   if (!has_mask &&
-      (device_name.find("G14C") != std::string::npos ||
-       device_name.find("G14G") != std::string::npos ||
+      (device_name.find("G14G") != std::string::npos ||
        device_name.find("G16G") != std::string::npos ||
        device_name.find("G13G") != std::string::npos ||
        device_name.find("G13C") != std::string::npos ||

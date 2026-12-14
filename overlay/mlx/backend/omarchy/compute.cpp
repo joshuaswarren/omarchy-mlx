@@ -768,6 +768,7 @@
 #include "gated_delta_prefill_coopmat_hoist_bf16.h"
 #include "gated_delta_prefill_recur32_bf16.h"
 #include "gated_delta_prefill_recur32_masked_bf16.h"
+#include "gated_delta_prefill_recur32_vec4_bf16.h"
 #include "gated_delta_prefill_recur8_bf16.h"
 #include "gated_delta_prefill_recur8_r2_bf16.h"
 #include "gated_delta_prefill_recur8_staged_bf16.h"
@@ -1879,6 +1880,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // four (hv, dv) rows.
     case ComputeKernel::GatedDeltaPrefillRecur32BF16:
     case ComputeKernel::GatedDeltaPrefillRecur32MaskedBF16:
+    case ComputeKernel::GatedDeltaPrefillRecur32Vec4BF16:
     // 8-lane specialization (gated_delta_prefill_recur8.comp): same
     // 128-thread workgroup, sixteen rows (four per 32-lane subgroup).
     case ComputeKernel::GatedDeltaPrefillRecur8BF16:
@@ -5315,6 +5317,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_recur32_masked_bf16,
           gated_delta_prefill_recur32_masked_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillRecur32Vec4BF16:
+      return {
+          gated_delta_prefill_recur32_vec4_bf16,
+          gated_delta_prefill_recur32_vec4_bf16_size};
     case ComputeKernel::GatherQmmTileF16:
       return {gather_qmm_tile_f16, gather_qmm_tile_f16_size};
     case ComputeKernel::GatherQmmTileBF16:
