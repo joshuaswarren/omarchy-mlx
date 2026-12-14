@@ -781,3 +781,111 @@ TEST_CASE("eig zero matrix converges with zero values") {
   }
   expect_eigenpairs(a, n, values, vectors, 1e-5, "zero eig");
 }
+
+TEST_CASE("eig handles extreme scales without overflow or underflow") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // Block diagonal with a complex conjugate pair (-1 +- 2i) and real pair
+  // (3, 5), rotated into a dense nonsymmetric matrix via an invertible P.
+  const int n = 4;
+  HostMatrix block = {
+      -1.0, -2.0, 0.0, 0.0,
+       2.0, -1.0, 0.0, 0.0,
+       0.0,  0.0, 3.0, 1.0,
+       0.0,  0.0, 0.0, 5.0,
+  };
+  HostMatrix p = {
+      1.0,  0.3, -0.2,  0.1,
+     -0.2,  1.0,  0.4, -0.3,
+      0.1, -0.2,  1.0,  0.2,
+      0.3,  0.1, -0.1,  1.0,
+  };
+  HostMatrix base =
+      host_matmul(p, host_matmul(block, host_inverse(p, n), n, n, n), n, n, n);
+  std::vector<cdouble> base_eigs = {
+      {-1.0, 2.0}, {-1.0, -2.0}, {3.0, 0.0}, {5.0, 0.0}};
+
+  for (double sc : {1e-35, 1e-20, 1e20, 1e35}) {
+    HostMatrix a(n * n);
+    for (int i = 0; i < n * n; ++i) {
+      a[i] = base[i] * sc;
+    }
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto [w, v] = linalg::eig(device, stream);
+    auto values = read_complex(w, stream);
+    auto vectors = read_complex(v, stream);
+    REQUIRE_EQ(values.size(), static_cast<size_t>(n));
+    for (const auto& ev : values) {
+      REQUIRE(std::isfinite(ev.real()));
+      REQUIRE(std::isfinite(ev.imag()));
+    }
+    // Check eigenvalues match scaled reference (up to Schur ordering).
+    std::vector<bool> matched(n, false);
+    for (const auto& exp_base : base_eigs) {
+      cdouble exp = exp_base * sc;
+      double best = std::numeric_limits<double>::infinity();
+      int best_i = -1;
+      for (int i = 0; i < n; ++i) {
+        if (!matched[i]) {
+          double d = std::abs(values[i] - exp) / std::abs(exp);
+          if (d < best) {
+            best = d;
+            best_i = i;
+          }
+        }
+      }
+      REQUIRE(best_i >= 0);
+      matched[best_i] = true;
+      CHECK_MESSAGE(
+          best <= 1e-4, "scaled eig sc=", sc, " rel_err=", best);
+    }
+    // Check (A/sc) v = (lambda/sc) v and unit eigenvector norms.
+    std::vector<cdouble> unscaled_values(n);
+    for (int i = 0; i < n; ++i) {
+      unscaled_values[i] = values[i] / sc;
+    }
+    expect_eigenpairs(base, n, unscaled_values, vectors, 1e-4, "scaled eig");
+  }
+}
+
+TEST_CASE("eig batched 32x32 nonsymmetric stress converges cleanly") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  std::mt19937 gen(4242);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  const int batch = 8;
+  const int n = 32;
+  HostMatrix flat(batch * n * n);
+  for (double& x : flat) {
+    x = dist(gen);
+  }
+  array device = device_matrix(stream, flat, Shape{batch, n, n});
+  auto [w, v] = linalg::eig(device, stream);
+  auto values = read_complex(w, stream);
+  auto vectors = read_complex(v, stream);
+  REQUIRE_EQ(values.size(), static_cast<size_t>(batch * n));
+  REQUIRE_EQ(vectors.size(), static_cast<size_t>(batch * n * n));
+  for (int b = 0; b < batch; ++b) {
+    HostMatrix a(flat.begin() + b * n * n, flat.begin() + (b + 1) * n * n);
+    std::vector<cdouble> vals(
+        values.begin() + b * n, values.begin() + (b + 1) * n);
+    std::vector<cdouble> vecs(
+        vectors.begin() + b * n * n, vectors.begin() + (b + 1) * n * n);
+    double frob = 0.0;
+    for (double x : a) {
+      frob += x * x;
+    }
+    frob = std::sqrt(frob);
+    for (double& x : a) {
+      x /= frob;
+    }
+    for (cdouble& ev : vals) {
+      ev /= frob;
+    }
+    expect_eigenpairs(a, n, vals, vecs, 1e-3, "batch 32x32 eig");
+  }
+}

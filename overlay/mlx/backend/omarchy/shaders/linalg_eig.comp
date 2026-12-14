@@ -91,6 +91,8 @@ shared float sh_h;
 shared float sh_ortm;
 shared float sh_hm1;
 shared uint sh_skip;
+shared int sh_scale_exp;
+shared uint sh_nonfinite;
 shared float ort[1024];
 shared float d_arr[1024];
 shared float e_arr[1024];
@@ -165,7 +167,58 @@ void main() {
     }
     memoryBarrierBuffer();
   }
+  if (tid == 0u) {
+    sh_nonfinite = 0u;
+  }
   barrier();
+
+  // Exact power-of-two prescaling keeps Francis double-shift products
+  // (w, p*p, r*s) and back-substitution denominators inside normal float32
+  // range across [1e-37, 1e+37] without mantissa rounding. Clamping the
+  // exponent to [-120, 120] keeps 2^(+-exp) normal under FTZ hardware;
+  // typical magnitudes stay unscaled (scale_exp == 0).
+  float local_max = 0.0;
+  bool local_nf = false;
+  for (uint idx = tid; idx < uint(nn) * uint(nn); idx += uint(LINALG_WG)) {
+    float v = work.values[g_base + idx];
+    if (isnan(v) || isinf(v)) {
+      local_nf = true;
+    } else {
+      local_max = max(local_max, abs(v));
+    }
+  }
+  if (local_nf) {
+    atomicOr(sh_nonfinite, 1u);
+  }
+  red[tid] = local_max;
+  barrier();
+  for (uint stride = uint(LINALG_WG / 2); stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      red[tid] = max(red[tid], red[tid + stride]);
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    int se = 0;
+    if (sh_nonfinite == 0u && red[0] > 0.0) {
+      frexp(red[0], se);
+      if (se >= -12 && se <= 12) {
+        se = 0;
+      } else {
+        se = clamp(se, -120, 120);
+      }
+    }
+    sh_scale_exp = se;
+  }
+  barrier();
+  int scale_exp = sh_scale_exp;
+  if (scale_exp != 0) {
+    for (uint idx = tid; idx < uint(nn) * uint(nn); idx += uint(LINALG_WG)) {
+      work.values[g_base + idx] = ldexp(work.values[g_base + idx], -scale_exp);
+    }
+    memoryBarrierBuffer();
+    barrier();
+  }
 
   // ---- Hessenberg reduction (JAMA orthes, EISPACK orthes/ortran) ----
   float orthes_scale = 0.0;
@@ -323,6 +376,9 @@ void main() {
       }
       l--;
     }
+    // Wait for every lane to finish reading H in the deflation scan before
+    // any branch mutates H on tid == 0.
+    barrier();
 
     if (l == en) {
       // One root found.
@@ -340,6 +396,7 @@ void main() {
       p = (h_at(en - 1, en - 1) - h_at(en, en)) / 2.0;
       q = p * p + w;
       z = sqrt(abs(q));
+      barrier();
       if (tid == 0u) {
         h_set(en, en, h_at(en, en) + exshift);
         h_set(en - 1, en - 1, h_at(en - 1, en - 1) + exshift);
@@ -417,6 +474,9 @@ void main() {
         y = h_at(en - 1, en - 1);
         w = h_at(en, en - 1) * h_at(en - 1, en);
       }
+      // Wait for all lanes to finish reading x, y, w before ad hoc shift
+      // iterations mutate H's diagonal on tid == 0.
+      barrier();
       // Wilkinson's original ad hoc shift.
       if (iter == 10) {
         exshift += x;
@@ -514,6 +574,9 @@ void main() {
           s = -s;
         }
         if (s != 0.0) {
+          // Wait for all lanes to finish reading h_at(k, k - 1) before
+          // tid == 0 overwrites it.
+          barrier();
           if (tid == 0u) {
             if (k != m) {
               h_set(k, k - 1, -s * x);
@@ -521,6 +584,8 @@ void main() {
               h_set(k, k - 1, -h_at(k, k - 1));
             }
           }
+          memoryBarrierBuffer();
+          barrier();
           p = p + s;
           x = p / s;
           y = q / s;
@@ -764,8 +829,9 @@ void main() {
   barrier();
   for (int i = int(tid); i < nn; i += LINALG_WG) {
     uint oi = (matrix * uint(nn) + uint(i)) * 2u;
-    values.values[oi] = d_arr[i];
-    values.values[oi + 1u] = e_arr[i];
+    values.values[oi] = (scale_exp != 0) ? ldexp(d_arr[i], scale_exp) : d_arr[i];
+    values.values[oi + 1u] =
+        (scale_exp != 0) ? ldexp(e_arr[i], scale_exp) : e_arr[i];
   }
 
   if (!compute_ev) {
@@ -775,28 +841,34 @@ void main() {
   // Eigenvectors: normalize to Euclidean norm 1, rotate the largest
   // component to be real and positive (LAPACK dgeev normalization), and
   // interleave the pair columns into complex64 output. Column j of the
-  // output is eigenvector j (v[:, i] convention).
+  // output is eigenvector j (v[:, i] convention). Components are scaled
+  // by their column max before squaring so large or tiny back-substitution
+  // columns cannot overflow or flush norm accumulation.
   for (int j = int(tid); j < nn; j += LINALG_WG) {
     float ej = e_arr[j];
     if (ej == 0.0) {
-      float nrm = 0.0;
-      float amax = -1.0;
+      float amax = 0.0;
       int rmax = 0;
       for (int r = 0; r < nn; r++) {
-        float val = v_at(r, j);
-        nrm += val * val;
-        float aval = abs(val);
+        float aval = abs(v_at(r, j));
         if (aval > amax) {
           amax = aval;
           rmax = r;
         }
       }
-      nrm = sqrt(nrm);
+      float nrm = 0.0;
+      if (amax > 0.0) {
+        for (int r = 0; r < nn; r++) {
+          float s = v_at(r, j) / amax;
+          nrm += s * s;
+        }
+        nrm = sqrt(nrm);
+      }
       float sgn = (v_at(rmax, j) >= 0.0) ? 1.0 : -1.0;
       for (int r = 0; r < nn; r++) {
         float outv = v_at(r, j);
-        if (nrm > 0.0) {
-          outv = sgn * outv / nrm;
+        if (amax > 0.0 && nrm > 0.0) {
+          outv = sgn * (outv / amax) / nrm;
         }
         uint oi = (matrix * uint(nn) * uint(nn) + uint(r) * uint(nn) + uint(j)) *
             2u;
@@ -807,26 +879,32 @@ void main() {
       // Pair start: vectors column j holds the real part, column j+1 the
       // imaginary part. Eigenvector j is col_j + i * col_{j+1}; its
       // conjugate is eigenvector j+1.
+      float cmax = 0.0;
+      for (int r = 0; r < nn; r++) {
+        cmax = max(cmax, max(abs(v_at(r, j)), abs(v_at(r, j + 1))));
+      }
       float nrm = 0.0;
       float amax = -1.0;
       int rmax = 0;
-      for (int r = 0; r < nn; r++) {
-        float ar = v_at(r, j);
-        float ai = v_at(r, j + 1);
-        nrm += ar * ar + ai * ai;
-        float aval = ar * ar + ai * ai;
-        if (aval > amax) {
-          amax = aval;
-          rmax = r;
+      if (cmax > 0.0) {
+        for (int r = 0; r < nn; r++) {
+          float sr = v_at(r, j) / cmax;
+          float si = v_at(r, j + 1) / cmax;
+          float aval = sr * sr + si * si;
+          nrm += aval;
+          if (aval > amax) {
+            amax = aval;
+            rmax = r;
+          }
         }
+        nrm = sqrt(nrm);
       }
-      nrm = sqrt(nrm);
-      float pr = v_at(rmax, j);
-      float pi = v_at(rmax, j + 1);
+      float pr = (cmax > 0.0) ? (v_at(rmax, j) / cmax) : 0.0;
+      float pi = (cmax > 0.0) ? (v_at(rmax, j + 1) / cmax) : 0.0;
       float pd = sqrt(pr * pr + pi * pi);
       for (int r = 0; r < nn; r++) {
-        float ar = v_at(r, j);
-        float ai = v_at(r, j + 1);
+        float ar = (cmax > 0.0) ? (v_at(r, j) / cmax) : v_at(r, j);
+        float ai = (cmax > 0.0) ? (v_at(r, j + 1) / cmax) : v_at(r, j + 1);
         float wr = ar;
         float wi = ai;
         if (pd > 0.0) {
