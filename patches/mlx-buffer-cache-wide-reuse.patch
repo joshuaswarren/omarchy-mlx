@@ -1,0 +1,26 @@
+--- a/mlx/backend/common/buffer_cache.h
++++ b/mlx/backend/common/buffer_cache.h
+@@ -45,6 +45,23 @@
+     return buf;
+   }
+ 
++  // Omarchy second-chance reuse: take the smallest cached block that
++  // covers the request, ignoring the 2x/2-page window above. The narrow
++  // window misses on grown tensors (a KV row per decode token) and every
++  // miss is a vkAllocateMemory/vkFreeMemory round-trip; letting any
++  // covering block serve keeps the pool working under pressure.
++  T* reuse_from_cache_large(size_t size) {
++    auto it = buffer_pool_.lower_bound(size);
++    if (it == buffer_pool_.end()) {
++      return nullptr;
++    }
++    T* buf = it->second->buf;
++    pool_size_ -= it->first;
++    remove_from_list(it->second);
++    buffer_pool_.erase(it);
++    return buf;
++  }
++
+   void recycle_to_cache(T* buf) {
+     assert(buf);
+     // Add to cache.

@@ -482,6 +482,14 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # 4-bit offset quant + residual sub + affine Q2/Q4/Q8 quantization).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-sealkv-seal-blocks.patch"
+# Wide second-chance reuse for the omarchy allocator: the strict
+# 2x/2-page reuse window misses on tensors that grow a row per decode
+# token, turning every miss into a vkAllocateMemory/vkFreeMemory ioctl
+# pair (~25K ioctls/token measured on RTX 5060 Ti). Any covering block
+# may serve instead. Method added to backend/common/buffer_cache.h, used
+# only by the omarchy allocator.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-buffer-cache-wide-reuse.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
