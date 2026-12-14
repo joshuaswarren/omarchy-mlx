@@ -4,10 +4,10 @@
   "kernel": "7.3.0-6-1-egpu-ARCH",
   "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
   "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
-  "production_source_commit": "1cb63df18 (#2334: RTX 5060 Ti HD128 SdpaDecodeOnline device.h admission; re-run on Apple M2 Max G14C B1; kvarn shader/test sources byte-identical)",
+  "production_source_commit": "ef72d3f + RADV GFX1201 InklingRelAttentionPrefillCoopmat16BF16 device.h admission (re-run on Apple M2 Max G14C B1; kvarn shader/test sources byte-identical)",
   "test_binary": "omarchy_sdpa_decode_fused_tests",
-  "test_binary_sha256": "f9a504fd90711506a676bb95e349c153d2db855dac8d3ef5eb3aedd5cdd7c020",
-  "build_flags": "cmake Release -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON -DMLX_BUILD_METAL=ON -DMLX_BUILD_TESTS=ON (aarch64)",
+  "test_binary_sha256": "44ee5efebfabba7fc9c70a06ab050294968399b3c5b6f6a7484331cffb2ea468",
+  "build_flags": "cmake Release -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON -DMLX_BUILD_TESTS=ON -DMLX_BUILD_PYTHON_BINDINGS=OFF (aarch64)",
   "env": "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json",
   "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
   "shapes": [
@@ -64,12 +64,12 @@
     "SdpaDecodeKvarnK4V2Sg16BF16Hd128": 18,
     "SdpaDecodeKvarnK4V2Sg32BF16Hd128": 18
   },
-  "timeline_sha256": "d3987f00e8207a42f15b4a8ee056bc31c4385adde2040c073569237c8cce5e56",
+  "timeline_sha256": "f06fa1d3e0c3e6cf34d81d1e0d586cbb00008c3762ff57dd71647f0c6b984ada",
   "timeline_events_dropped": 0,
   "timeline_busy_events_dropped": 0,
   "source_sha256": {
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
-    "overlay/mlx/backend/omarchy/device.h": "0d7564c0d8d063ae0bd7b209506a1d00b4f923257167a069c10c8cfd3cae4667",
+    "overlay/mlx/backend/omarchy/device.h": "7fbbd570d92926f0bf76a1772c96624ec380c00a047c367e0997f3c0a5bd3002",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "ffa4e5bc16a6bfbe71f37689a130ca2a71b7a9b50555065eaa7dcd62f2ac0063"
   },
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists."
