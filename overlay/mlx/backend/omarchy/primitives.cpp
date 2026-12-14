@@ -23966,57 +23966,144 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
       }
     }
   }
-  // Coalesced 2-D tiled leading-axis (column) route (reduce_col_chunk.comp +
-  // reduce_col_combine.comp): float Sum/Prod/Min/Max over a contiguous prefix of
-  // axes (e.g. axis=0 on [R, C] or axis=(0, 1) on [B, T, C]) of a
-  // row-contiguous tensor. Replaces reduce_general.comp's per-element ND
-  // division loop with 32-column-coalesced (32, 8) workgroups and multi-chunk
-  // parallelism along R. Default on; MLX_OMARCHY_COL_REDUCE=0 restores the
-  // general kernel.
+  // Coalesced 2-D tiled leading-axis ([R, C]) and batched middle-axis ([B, R, C])
+  // column reduction (reduce_col_chunk.comp + reduce_col_combine.comp): float
+  // Sum/Prod/Min/Max over a collapsed [R, C] or [B, R, C] layout with unit
+  // trailing stride and non-negative row/batch strides (covers contiguous
+  // leading-axis, batched middle-axis like [B, T, D] over axis=1 or [B, H, W, C]
+  // over axes=(1, 2), and strided views like x[:, ::2, :]). Replaces
+  // reduce_general.comp's per-element ND division loop with 32-column-coalesced
+  // (32, 8) workgroups and multi-chunk parallelism along R. Default on;
+  // MLX_OMARCHY_COL_REDUCE=0 restores the general kernel.
   if (omarchy_col_reduce_enabled() && float_dtype &&
-      out.dtype() == input.dtype() && input.flags().row_contiguous &&
-      input.data_size() == input.size() &&
+      out.dtype() == input.dtype() && input.size() > 0 && out.size() > 1 &&
+      (input.offset() % input.itemsize()) == 0 &&
       (reduce_type == Reduce::Sum || reduce_type == Reduce::Prod ||
        reduce_type == Reduce::Min || reduce_type == Reduce::Max) &&
       axes.size() < static_cast<size_t>(input.ndim())) {
-    bool col_prefix = true;
-    size_t col_reduce_size = 1;
-    for (size_t index = 0; index < axes.size(); ++index) {
-      if (axes[index] != static_cast<int>(index)) {
-        col_prefix = false;
+    std::vector<bool> red_mask(input.ndim(), false);
+    bool axes_ok = true;
+    for (int axis : axes) {
+      if (axis < 0 || axis >= input.ndim()) {
+        axes_ok = false;
         break;
       }
-      col_reduce_size *= input.shape(axes[index]);
+      red_mask[axis] = true;
     }
-    if (col_prefix && col_reduce_size >= 32 &&
-        col_reduce_size <=
-            static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 8u) &&
-        out.size() > 1 && input.size() > 0 &&
-        out.size() <=
-            static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 32u)) {
-      require_float_input(operation_name, input, out, encoder);
-      uint32_t output_size = checked_u32(out.size(), operation_name, out);
-      uint32_t lhs_offset =
-          checked_item_offset(input, input.size(), operation_name, out);
-      uint64_t max_index =
-          static_cast<uint64_t>(lhs_offset) + static_cast<uint64_t>(input.size());
-      if (max_index <=
-          static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u)) {
+    std::vector<ReductionAxis> collapsed;
+    if (axes_ok) {
+      collapsed.reserve(input.ndim());
+      for (int axis = 0; axis < input.ndim(); ++axis) {
+        int extent = input.shape(axis);
+        if (extent == 1) {
+          continue;
+        }
+        if (extent <= 0) {
+          axes_ok = false;
+          break;
+        }
+        int64_t raw_stride = input.strides()[axis];
+        if (raw_stride < 0 ||
+            static_cast<uint64_t>(raw_stride) >
+                std::numeric_limits<uint32_t>::max()) {
+          axes_ok = false;
+          break;
+        }
+        uint32_t axis_extent = static_cast<uint32_t>(extent);
+        uint32_t axis_stride = static_cast<uint32_t>(raw_stride);
+        bool is_red = red_mask[axis];
+        bool merge = !collapsed.empty() && collapsed.back().reduced == is_red &&
+            ((collapsed.back().stride == 0u && axis_stride == 0u) ||
+             static_cast<uint64_t>(axis_stride) * axis_extent ==
+                 collapsed.back().stride);
+        if (!merge) {
+          collapsed.push_back({axis_extent, axis_stride, is_red});
+          continue;
+        }
+        uint64_t merged_extent =
+            static_cast<uint64_t>(collapsed.back().extent) * axis_extent;
+        if (merged_extent > std::numeric_limits<uint32_t>::max()) {
+          axes_ok = false;
+          break;
+        }
+        collapsed.back().extent = static_cast<uint32_t>(merged_extent);
+        collapsed.back().stride = axis_stride;
+      }
+    }
+
+    uint32_t col_B = 0u;
+    uint32_t col_R = 0u;
+    uint32_t col_C = 0u;
+    uint32_t col_batch_stride = 0u;
+    uint32_t col_row_stride = 0u;
+    bool col_layout_ok = false;
+    if (axes_ok) {
+      if (collapsed.size() == 2 && collapsed[0].reduced &&
+          !collapsed[1].reduced && collapsed[1].stride == 1u) {
+        col_B = 1u;
+        col_batch_stride = 0u;
+        col_R = collapsed[0].extent;
+        col_row_stride = collapsed[0].stride;
+        col_C = collapsed[1].extent;
+        col_layout_ok = true;
+      } else if (
+          collapsed.size() == 3 && !collapsed[0].reduced &&
+          collapsed[1].reduced && !collapsed[2].reduced &&
+          collapsed[2].stride == 1u) {
+        col_B = collapsed[0].extent;
+        col_batch_stride = collapsed[0].stride;
+        col_R = collapsed[1].extent;
+        col_row_stride = collapsed[1].stride;
+        col_C = collapsed[2].extent;
+        col_layout_ok = true;
+      }
+    }
+
+    const uint64_t total_out = static_cast<uint64_t>(col_B) * col_C;
+    if (col_layout_ok && total_out == out.size() && col_R >= 32u &&
+        col_R <= std::numeric_limits<uint32_t>::max() - 8u && col_C > 1u &&
+        col_C <= std::numeric_limits<uint32_t>::max() - 32u &&
+        total_out <=
+            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 32u) &&
+        static_cast<uint64_t>(col_row_stride) * 3u <=
+            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+      const uint64_t lhs_offset_u64 = input.offset() / input.itemsize();
+      const uint64_t max_in_span =
+          static_cast<uint64_t>(col_B - 1u) * col_batch_stride +
+          static_cast<uint64_t>(col_R - 1u) * col_row_stride +
+          static_cast<uint64_t>(col_C - 1u);
+      const uint64_t max_in_index = lhs_offset_u64 + max_in_span + 1u;
+      const uint64_t in_bytes = max_in_index * input.itemsize();
+      const auto& caps = encoder.device().capabilities();
+      if (omarchy::compute_index_span_fits(lhs_offset_u64, max_in_span + 1u) &&
+          max_in_index <=
+              static_cast<uint64_t>(std::numeric_limits<uint32_t>::max() - 8u) &&
+          in_bytes <= binding(input).range) {
+        require_float_input(operation_name, input, out, encoder);
+        const uint32_t lhs_offset = static_cast<uint32_t>(lhs_offset_u64);
         out.set_data(allocate_omarchy(out.nbytes()));
-        uint32_t output_offset =
+        const uint32_t output_offset =
             checked_item_offset(out, out.size(), operation_name, out);
-        uint32_t col_groups = static_cast<uint32_t>(std::min<uint64_t>(
-            (static_cast<uint64_t>(output_size) + 31u) / 32u,
+        const uint32_t col_groups = static_cast<uint32_t>(std::min<uint64_t>(
+            (static_cast<uint64_t>(col_C) + 31u) / 32u,
             omarchy::kMaxComputeGroupCountX));
+        const uint32_t batch_groups = static_cast<uint32_t>(
+            std::min<uint64_t>(col_B, omarchy::kMaxComputeGroupCountZ));
         constexpr uint32_t kColReduceChunkTarget = 512u;
         constexpr uint32_t kColReduceMaxChunks = 1024u;
         constexpr uint64_t kColReduceMaxScratchElems = 1ULL << 25;
-        uint32_t chunks = std::min<uint32_t>(
+        const uint64_t scratch_elem_cap = std::min<uint64_t>(
+            {kColReduceMaxScratchElems,
+             static_cast<uint64_t>(std::numeric_limits<int>::max()),
+             caps.max_storage_buffer_range > 0
+                 ? static_cast<uint64_t>(caps.max_storage_buffer_range) /
+                     sizeof(float)
+                 : kColReduceMaxScratchElems});
+        uint32_t chunks = static_cast<uint32_t>(std::min<uint64_t>(
             kColReduceMaxChunks,
-            static_cast<uint32_t>(
-                (col_reduce_size + kColReduceChunkTarget - 1) /
+            (static_cast<uint64_t>(col_R) + kColReduceChunkTarget - 1u) /
                 kColReduceChunkTarget));
-        uint64_t max_chunks_by_scratch = kColReduceMaxScratchElems / output_size;
+        uint64_t max_chunks_by_scratch = scratch_elem_cap / total_out;
         if (max_chunks_by_scratch < 2) {
           chunks = 1u;
         } else if (chunks > max_chunks_by_scratch) {
@@ -24026,9 +24113,9 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
           chunks = 1u;
         }
         uint32_t chunk_rows = static_cast<uint32_t>(
-            (col_reduce_size + chunks - 1) / chunks);
+            (static_cast<uint64_t>(col_R) + chunks - 1u) / chunks);
         chunks = static_cast<uint32_t>(
-            (col_reduce_size + chunk_rows - 1) / chunk_rows);
+            (static_cast<uint64_t>(col_R) + chunk_rows - 1u) / chunk_rows);
 
         uint32_t op_code = reduce_type == Reduce::Sum ? ReduceSumOperation
             : reduce_type == Reduce::Prod             ? ReduceProdOperation
@@ -24040,27 +24127,37 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
             omarchy::ComputeKernel::ReduceColChunkF16,
             omarchy::ComputeKernel::ReduceColChunkBF16);
 
+        const uint32_t base_flags =
+            (col_B > 1u || col_row_stride != col_C) ? 2u : 0u;
         omarchy::ComputeParams chunk_params;
-        chunk_params.count = output_size;
+        chunk_params.count = static_cast<uint32_t>(total_out);
         chunk_params.operation = op_code;
-        chunk_params.reduce_size = static_cast<uint32_t>(col_reduce_size);
-        chunk_params.output_size = output_size;
+        chunk_params.reduce_size = col_R;
+        chunk_params.output_size = col_C;
         chunk_params.lhs_offset = lhs_offset;
         chunk_params.output_offset = output_offset;
+        chunk_params.aux_size = col_row_stride;
+        chunk_params.aux_offset = col_batch_stride;
         chunk_params.matrix_m = chunk_rows;
         chunk_params.matrix_n = chunks;
-        chunk_params.flags = chunks == 1u ? 1u : 0u;
+        chunk_params.matrix_k = col_B;
+        chunk_params.flags = base_flags | (chunks == 1u ? 1u : 0u);
 
         if (chunks == 1u) {
           std::array<omarchy::ComputeBinding, 3> chunk_bindings{
               binding(input), binding(out), binding(out)};
           encoder.dispatch_compute(
-              chunk_kernel, chunk_bindings, chunk_params, col_groups, 1u, 1u);
+              chunk_kernel,
+              chunk_bindings,
+              chunk_params,
+              col_groups,
+              1u,
+              batch_groups);
           return;
         }
 
         uint64_t total_partials =
-            static_cast<uint64_t>(chunks) * static_cast<uint64_t>(output_size);
+            static_cast<uint64_t>(chunks) * total_out;
         array scratch(
             Shape{static_cast<int>(total_partials)}, float32, nullptr, {});
         scratch.set_data(allocate_omarchy(scratch.nbytes()));
@@ -24069,15 +24166,22 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
         std::array<omarchy::ComputeBinding, 3> chunk_bindings{
             binding(input), binding(scratch), binding(out)};
         encoder.dispatch_compute(
-            chunk_kernel, chunk_bindings, chunk_params, col_groups, chunks, 1u);
+            chunk_kernel,
+            chunk_bindings,
+            chunk_params,
+            col_groups,
+            chunks,
+            batch_groups);
 
         omarchy::ComputeParams combine_params;
-        combine_params.count = output_size;
+        combine_params.count = static_cast<uint32_t>(total_out);
         combine_params.operation = op_code;
         combine_params.reduce_size = chunks;
-        combine_params.output_size = output_size;
+        combine_params.output_size = col_C;
         combine_params.lhs_offset = 0u;
         combine_params.output_offset = output_offset;
+        combine_params.matrix_k = col_B;
+        combine_params.flags = base_flags;
         auto combine_kernel = select_float_kernel(
             out.dtype(),
             omarchy::ComputeKernel::ReduceColCombineF32,
@@ -24086,7 +24190,12 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
         std::array<omarchy::ComputeBinding, 2> combine_bindings{
             binding(scratch), binding(out)};
         encoder.dispatch_compute(
-            combine_kernel, combine_bindings, combine_params, col_groups, 1u, 1u);
+            combine_kernel,
+            combine_bindings,
+            combine_params,
+            col_groups,
+            1u,
+            batch_groups);
         return;
       }
     }
