@@ -20312,7 +20312,11 @@ bool dispatch_quantized_gemv_group(
                 ? ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFastP2
                 : ComputeKernel::QmmVecQ4ResNormBF16R2S10W2VecFast;
           } else {
-            rn_k = ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
+            rn_k =
+                omarchy::qmm_resnorm_r2s8_p2_default_part(
+                    rn_caps.device_name)
+                    ? ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFastP2
+                    : ComputeKernel::QmmVecQ4ResNormBF16R2S8W2VecFast;
           }
           if (res_norm->dead_qmm_out) {
             params.flags |= 0x1000000u;

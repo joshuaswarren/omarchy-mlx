@@ -3126,6 +3126,11 @@ enum class ComputeKernel : uint16_t {
   // (shaders/gated_delta_prefill_recur32.comp -DVEC4_GQA=1).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatedDeltaPrefillRecur32Vec4BF16,
+  // QMM_W2_PIPE twin of the 256-lane serial fast tile (same defines
+  // plus -DQMM_W2_PIPE): primes iteration 0's loads, then issues
+  // wi_+1's weight/scale/bias/x loads before wi_'s fma block.
+  // 0-ULP by construction. Appended before Count.
+  QmmVecQ4ResNormBF16R2S8W2VecFastP2,
   Count,
 };
 

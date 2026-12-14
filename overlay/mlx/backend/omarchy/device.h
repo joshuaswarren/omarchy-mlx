@@ -1518,6 +1518,19 @@ inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
+// QMM_W2_PIPE twin of the 256-lane serial fast tile
+// (QmmVecQ4ResNormBF16R2S8W2VecFastP2): identical geometry and fma order;
+// only load issue timing moves. Default ON for RADV GFX1201;
+// MLX_OMARCHY_RESNORM_R2S8_P2=0 restores the serial-load variant, =1
+// opts in elsewhere. Pure.
+inline bool qmm_resnorm_r2s8_p2_default_part(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_R2S8_P2")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
   return (width + 61u) / 62u;
 }
