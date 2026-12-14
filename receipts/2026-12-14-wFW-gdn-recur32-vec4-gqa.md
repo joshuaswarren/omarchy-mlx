@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-14
 - **Author-Model:** `google-ai-ultra/gemini-4-neon`
-- **Measured Wheel:** `mlx_omarchy-0.32.4.dev202612141511+547bf5c-cp314-cp314-linux_aarch64.whl` (production C++/GLSL/CMake/test files byte-identical to PR head; final commit adds this receipt only).
+- **Measured Wheel:** `mlx_omarchy-0.32.4.dev202612141511+547bf5c-cp314-cp314-linux_aarch64.whl`. Post-measurement review tightening narrows default `GatedDeltaPrefillRecur32Vec4BF16` admission strictly to the measured-winning `(device, T)` domains (`RADV GFX1201`: `Hk != Hv, T = 2..127`; `G14C`: `Hk != Hv, T <= 16`; other parts opt-in via `MLX_OMARCHY_GDN_RECUR32_VEC4=1`) and adds the matching `hf` `% 4 == 0` guard in `use_recur32_vec4`; shader binary and arithmetic are byte-identical to `+547bf5c`.
 - **Devices Tested:**
   - AMD Radeon RX 9070 (RADV GFX1201)
   - Apple M2 Max (G14C B1, Honeykrisp)

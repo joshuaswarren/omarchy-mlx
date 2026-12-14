@@ -72,6 +72,8 @@ class TestGdnRecur32Vec4Gqa(unittest.TestCase):
             "ComputeKernel::GatedDeltaPrefillRecur32Vec4BF16",
             "!use_recur32_vec4",
             '"GatedDeltaPrefillRecur32Vec4BF16"',
+            "(checked_item_offset(hf, hf.size(), tag, out) % 4u) == 0u",
+            "vec4_radv || (vec4_g14c && T <= 16)",
         ):
             self.assertIn(sym, prim)
 
@@ -205,13 +207,19 @@ print("DIGESTS:" + json.dumps(digests))
         # Verify EXACT single-dispatch GatedDeltaPrefillRecur32Vec4BF16 on every case (zero CopyGeneral expansion!)
         vec4_id = ids["GatedDeltaPrefillRecur32Vec4BF16"]
         scalar_id = ids["GatedDeltaPrefillRecur32BF16"]
+        is_radv = "RADV GFX1201" in dev_name
+        is_g14c = "G14C" in dev_name
         for m in re.finditer(r"CASE_BEGIN:([^\n]+)\n(.*?)CASE_END:\1", p_on.stderr, re.DOTALL):
             cname = m.group(1)
             parts = cname.split("_")
-            hk_c, hv_c = int(parts[1]), int(parts[2])
+            t_c, hk_c, hv_c = int(parts[0]), int(parts[1]), int(parts[2])
             ks = [int(x) for x in re.findall(r"DISPATCH kernel=(\d+)", m.group(2))]
-            expected = vec4_id if hk_c != hv_c else scalar_id
-            self.assertEqual(ks, [expected], msg=f"case {cname} expected single dispatch [{expected}], got {ks}")
+            want_vec4 = (hk_c != hv_c) and (is_radv or (is_g14c and t_c <= 16))
+            if want_vec4:
+                self.assertEqual(ks, [vec4_id], msg=f"case {cname} expected single dispatch [{vec4_id}], got {ks}")
+            else:
+                self.assertIn(scalar_id, ks, msg=f"case {cname} expected scalar recur32 {scalar_id} in {ks}")
+                self.assertNotIn(vec4_id, ks, msg=f"case {cname} should not dispatch vec4 {vec4_id}")
 
         # Run 2: kill-switch MLX_OMARCHY_GDN_RECUR32_VEC4=0 (expects scalar Recur32 + 2 expansion copies on Hk!=Hv)
         env_off = os.environ.copy()

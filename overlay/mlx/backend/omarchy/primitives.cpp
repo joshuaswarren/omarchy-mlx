@@ -27847,9 +27847,15 @@ void GatedDeltaUpdate::eval_gpu(
   const char* recur32_vec4_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR32_VEC4");
   const bool recur32_vec4_set =
       recur32_vec4_env != nullptr && recur32_vec4_env[0] != '\0';
+  const bool vec4_radv =
+      gdn_coal_caps.device_name.find("RADV GFX1201") != std::string::npos;
+  const bool vec4_g14c =
+      gdn_coal_caps.device_name.find("G14C") != std::string::npos;
+  const bool recur32_vec4_default =
+      Hk != Hv && (vec4_radv || (vec4_g14c && T <= 16));
   const bool recur32_vec4_want = recur32_vec4_set
       ? (recur32_vec4_env[0] != '0')
-      : (Hk != Hv);
+      : recur32_vec4_default;
   const bool pre_will_recur32 = fused_ready && !decode_shape && prefill_shape &&
       !has_mask && g.ndim() == 3 && B == 1 && Dk == 128 && Dv == 128 &&
       h0.dtype() == float32 && hf.dtype() == float32 &&
@@ -27870,7 +27876,8 @@ void GatedDeltaUpdate::eval_gpu(
       !pre_will_recur8 &&
       (checked_item_offset(q, q.size(), tag, out) % 4u) == 0u &&
       (checked_item_offset(k, k.size(), tag, out) % 4u) == 0u &&
-      (checked_item_offset(h0, h0.size(), tag, out) % 4u) == 0u;
+      (checked_item_offset(h0, h0.size(), tag, out) % 4u) == 0u &&
+      (checked_item_offset(hf, hf.size(), tag, out) % 4u) == 0u;
   if (fused_ready && Hk != Hv && !gqa_native && !gqa_bf16a && !pf_gqa &&
       !use_gdn_dec_coal && !use_recur32_vec4) {
     const int rep = Hv / Hk;
