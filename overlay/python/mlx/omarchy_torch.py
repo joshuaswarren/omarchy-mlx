@@ -1253,14 +1253,57 @@ def _shift_bits(dt):
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
-    # torch's right/side select the insertion edge; sorter and out have no
-    # mx equivalent -> raise so the node falls back to torch CPU.
-    if sorter is not None or out is not None:
-        _raise("searchsorted sorter/out")
+    # torch's right/side select the insertion edge; `out` has no mx
+    # equivalent -> raise so the node falls back to torch CPU.
+    if out is not None:
+        _raise("searchsorted out")
     s = "right" if right else (side if side in ("left", "right") else "left")
+    seq = _mx(sorted_seq)
     v = values if isinstance(values, mx.array) else mx.array(values)
-    r = mx.searchsorted(_mx(sorted_seq), v, side=s)
+    sr = _mx(sorter) if sorter is not None else None
+    # the omarchy SearchSorted kernel ships f32/f16/bf16/i32/u32 (i64
+    # additionally wants shader_int64, which e.g. lavapipe lacks); any
+    # other input dtype — small ints included — refuses at eval with no
+    # torch fallback, so the whole op body — sorter take included —
+    # runs on an explicit CPU stream, the same call _mode and _kthvalue
+    # make. The sorter only ever feeds an int32 take, so it needs the
+    # CPU stream only when its own cast input is >32-bit.
+    shipped = (mx.float32, mx.float16, mx.bfloat16, mx.int32, mx.uint32)
+    wide = (seq.dtype not in shipped or v.dtype not in shipped or
+            (sr is not None and sr.dtype.size > 4))
+
+    def _rows():
+        s_ = seq if sr is None else mx.take(
+            seq, sr.astype(mx.int32), axis=-1)
+        n = s_.shape[-1] if s_.ndim else 0
+        # mx.searchsorted is 1-D only, so a batched sequence ranks per
+        # leading row; aten requires values scalar or same-rank with
+        # matching leading dims there.
+        if s_.ndim == 1:
+            return mx.searchsorted(s_, v, side=s)
+        if v.ndim > 0 and (v.ndim != s_.ndim or v.shape[:-1] != s_.shape[:-1]):
+            return _raise("searchsorted input shape")
+        rows = s_.reshape(-1, n)
+        if v.ndim == 0:
+            return mx.stack(
+                [mx.searchsorted(rows[i], v, side=s)
+                 for i in range(rows.shape[0])]).reshape(s_.shape[:-1])
+        vrows = v.reshape(-1, v.shape[-1])
+        return mx.stack(
+            [mx.searchsorted(rows[i], vrows[i], side=s)
+             for i in range(rows.shape[0])]).reshape(v.shape)
+
+    if wide:
+        with mx.stream(mx.cpu):
+            r = _rows()
+    else:
+        r = _rows()
     return r.astype(mx.int32 if out_int32 else mx.int64)
+
+def _bucketize(input, boundaries, out_int32=False, right=False, **k):
+    # aten.bucketize(v, boundaries): searchsorted against a 1-D boundary
+    # tensor — the same lowering with boundaries as the sequence.
+    return _searchsorted(boundaries, input, out_int32=out_int32, right=right)
 
 def _bincount(input, weights=None, minlength=0, **k):
     # aten.bincount: 1-D non-negative ints -> counts of length
@@ -7678,8 +7721,7 @@ _FUNC_SPECS = {
     # into a zeros(minlength..max+1) buffer via array.at[].add.
     "bincount": _bincount,
     "searchsorted": _searchsorted,
-    "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
-        b, a, out_int32=out_int32, right=right),
+    "bucketize": _bucketize,
     "cumsum": lambda a, dim, dtype=None: _maybe_cast(mx.cumsum(a, axis=dim), "cumsum dtype", dtype),
     # scans and order statistics (PT-AL-m); torch.median takes the lower
     # middle element, torch.cummax reports the later tie index, and
