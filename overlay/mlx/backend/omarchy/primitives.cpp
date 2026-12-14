@@ -33180,6 +33180,7 @@ void ScaledDotProductAttention::eval_gpu(
           decode_bf16_shared_required &&
       omarchy::sdpa_decode_bf16_fused_part(decode_caps.device_name);
   const bool decode_bf16_probe = q.dtype() == bfloat16;
+  const bool decode_f16_probe = q.dtype() == float16;
   const bool decode_route_ready =
       decode_bf16_probe ? decode_bf16_ready : decode_subgroup_ready;
   // Width-keyed engagement window lookup; only meaningful for the bf16
@@ -33223,7 +33224,7 @@ void ScaledDotProductAttention::eval_gpu(
   // prefix, so each row is bit-equal to the same token decoded alone on the split route. Default on wherever the split route itself engages
   // (MLX_OMARCHY_SDPA_DECODE_SPLIT and the per-chip key threshold): past kDecodeBf16StreamKeys the alternative is the composed route, which
   // costs about 10x the split pair per row at 8K keys and grows with the cache. MLX_OMARCHY_SDPA_SPLIT_ROWS=0 keeps the composed route.
-  const bool split_rows_route = decode_bf16_probe && do_causal_ && batch == 1 && q_len >= 2 && q_len <= 16 &&
+  const bool split_rows_route = (decode_bf16_probe || decode_f16_probe) && do_causal_ && batch == 1 && q_len >= 2 && q_len <= 16 &&
       k_len >= q_len &&
       static_cast<uint32_t>(q_len) <=
           omarchy::sdpa_split_rows_max_q(decode_caps.device_name) &&
@@ -33880,12 +33881,12 @@ void ScaledDotProductAttention::eval_gpu(
     const bool split_pin32_len_ok = !split_pin32 || split_min_env_set || k_len >= 1024;
     const bool split_bf16 = q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16;
-    const bool split_f16 = q.dtype() == float16 && k.dtype() == float16 &&
+    const bool split_f16_caps = q.dtype() == float16 && k.dtype() == float16 &&
         v.dtype() == float16 && out.dtype() == float16 &&
         decode_caps.shader_int16 && decode_caps.storage_buffer_16bit_access &&
-        q_len == 1 &&
         (split_group == 1u || split_group == 2u || split_group == 4u ||
          split_group == 8u);
+    const bool split_f16 = split_f16_caps && q_len == 1;
     // f16 fallback default: when the native F16 decode arm is unreachable
     // (decode_subgroup_ready false - the part lacks cooperative_matrix_f32_8
     // and is not whitelisted by sdpa_decode_f16_without_coopmat_part, or the
@@ -33899,9 +33900,7 @@ void ScaledDotProductAttention::eval_gpu(
     // (+114%, digest identical), SdpaDecodeSplitP1R1F16Hd128 verified in
     // the dispatch trace (receipts/2026-12-13-rtx5060ti-sdpa-split-f16).
     const bool split_wanted = split_env > 0 ||
-        (split_env < 0 && ((split_f16 && !decode_subgroup_ready &&
-            decode_caps.shader_int16 &&
-            decode_caps.storage_buffer_16bit_access) ||
+        (split_env < 0 && ((split_f16_caps && !decode_subgroup_ready) ||
             (split_pin32_len_ok &&
              omarchy::sdpa_split_default(decode_caps.device_name, static_cast<uint32_t>(k_len), head_dim))));
     // On Apple Silicon, native F16 Hd128 already runs one coalesced WG per
@@ -33911,10 +33910,16 @@ void ScaledDotProductAttention::eval_gpu(
     const bool split_f16_apple_r1_skip = split_f16 && split_env < 0 &&
         head_dim == 128 && split_group == 1u &&
         decode_caps.device_name.find("Apple") != std::string::npos;
+    // f16 verify rows ride the same no-coopmat fallback domain as decode:
+    // where the native F16 arm is unreachable the composed graph is the
+    // only alternative, so Split-K per-row is the floor there too. Parts
+    // with a reachable F16 arm keep today's composed f16 rows.
+    const bool split_f16_rows = split_f16_caps && !decode_subgroup_ready &&
+        split_rows_route;
     if (split_wanted && !split_f16_apple_r1_skip && split_device_ready &&
         (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
-        (split_bf16 || split_f16) &&
-        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || (split_bf16 && split_rows_route)) &&
+        (split_bf16 || split_f16 || split_f16_rows) &&
+        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && (q_len == 1 || (split_bf16 && split_rows_route) || split_f16_rows) &&
         (head_dim == 128 || head_dim == 256) && v_dim == head_dim && k_len > 0 && 1048577 > k_len &&
         split_group >= 1u && split_group <= 8u &&
         // Width 256 has pass-1 builds for groups {1,2,4,8} only; width 128
@@ -33967,7 +33972,7 @@ void ScaledDotProductAttention::eval_gpu(
         const bool pv_wide = split_bf16 && omarchy::sdpa_split_pv_wide(head_dim, split_group, static_cast<uint32_t>(kv_heads), pv_env, static_cast<uint32_t>(k_len),
                                                          decode_caps.device_name, split_params.aux_offset, v.strides()[1], v.strides()[2]);
         omarchy::ComputeKernel split_p1 = pv ? omarchy::ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd128 : omarchy::ComputeKernel::SdpaDecodeSplitP1R4BF16Hd128;
-        if (split_f16) {
+        if (split_f16_caps) {
           const auto& hw = encoder.device().hardware_capabilities();
           omarchy::capsim::require_backed(
               encoder.device(),
@@ -34078,7 +34083,7 @@ void ScaledDotProductAttention::eval_gpu(
           encoder.add_temporary(*split_qrope->q_weight);
           encoder.add_temporary(*split_qrope->offset);
         }
-        omarchy::ComputeKernel split_p2 = split_f16
+        omarchy::ComputeKernel split_p2 = split_f16_caps
             ? (split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd256
                           : omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd128)
             : (split_wide ? omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd256
