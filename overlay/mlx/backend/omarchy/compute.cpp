@@ -933,6 +933,7 @@
 #include "int8_matmul_s8coop16_v2_raw_f32.h"
 #include "gather_int8_matmul_s8coop16.h"
 #include "gather_int8_matmul_s8coop16_v2.h"
+#include "gather_int8_matmul_gemv.h"
 #include "matmul_f32_coopmat_bf16.h"
 #include "qmm_tile_f32.h"
 #include "dequant_f32.h"
@@ -1703,6 +1704,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::Int8MatmulGemvBatch6Op:
     case ComputeKernel::Int8MatmulGemvBatch7Op:
     case ComputeKernel::Int8MatmulGemvBatch8Op:
+    case ComputeKernel::GatherInt8MatmulGemvOp:
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
@@ -5988,6 +5990,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_int8_matmul_s8coop16_v2,
           gather_int8_matmul_s8coop16_v2_size};
+    case ComputeKernel::GatherInt8MatmulGemvOp:
+      return {gather_int8_matmul_gemv, gather_int8_matmul_gemv_size};
     case ComputeKernel::QmmVec6C4R1F16:
       return {qmm_vec6_c4r1_f16, qmm_vec6_c4r1_f16_size};
     case ComputeKernel::QmmVec6C1R8F16:

@@ -29220,6 +29220,83 @@ void GatherInt8Matmul::eval_gpu(
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(xd), binding(xsd), binding(wd), binding(wsd), binding(idxd),
       binding(out)};
+  // Subgroup-cooperative zero-shmem streaming MoE int8/HINT8 decode &
+  // small-batch GEMV (shaders/gather_int8_matmul_gemv.comp, adapted from
+  // davidtai/turbonax hint8_gemv.metal). Parallelizes across both rows (gy)
+  // and output columns (gx, 16 cols/WG = 8x32 subgroups) so small-batch MoE
+  // decode does not serialize distinct experts inside 1-2 padded coop tiles.
+  // Default ON on measured parts (RADV GFX1201, Apple M2 Max G14C);
+  // MLX_OMARCHY_GATHER_INT8_GEMV=0 restores coop/tile fallback, =1 opts in
+  // on any subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C, B60).
+  const auto& gcaps0 = encoder.device().capabilities();
+  const char* ggemv_env = omarchy::env_str("MLX_OMARCHY_GATHER_INT8_GEMV");
+  const bool ggemv_part_ok = ggemv_env != nullptr
+      ? (ggemv_env[0] != '\0' && std::strcmp(ggemv_env, "0") != 0)
+      : (gcaps0.device_name.find("RADV GFX1201") != std::string::npos ||
+         gcaps0.device_name.find("G14C") != std::string::npos);
+  constexpr uint32_t kGatherInt8GemvSubgroupOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const uint64_t ggemv_k16 = static_cast<uint64_t>(k_dim) >> 4u;
+  const uint64_t ggemv_exp_vecs = static_cast<uint64_t>(expert_w_words) >> 2u;
+  const uint64_t ggemv_max_w_vec =
+      (static_cast<uint64_t>(params.rhs_offset) >> 4u) +
+      static_cast<uint64_t>(num_experts) * ggemv_exp_vecs;
+  const uint64_t ggemv_max_x_vec =
+      (static_cast<uint64_t>(params.lhs_offset) >> 4u) +
+      static_cast<uint64_t>(rows) * ggemv_k16;
+  const uint64_t ggemv_ws_exp_stride = (params.flags & 1u) != 0u
+      ? (static_cast<uint64_t>(n) * static_cast<uint64_t>(k_dim / grp))
+      : static_cast<uint64_t>(n);
+  const uint64_t ggemv_max_ws =
+      static_cast<uint64_t>(params.shape[1]) +
+      static_cast<uint64_t>(num_experts) * ggemv_ws_exp_stride;
+  const bool ggemv_ready = ggemv_part_ok &&
+      rows >= 1u && rows <= 64u && n >= 1u &&
+      (k_dim % 64u) == 0u && grp >= 64u && (grp % 64u) == 0u &&
+      grp <= 131072u &&
+      (params.lhs_offset & 15u) == 0u &&
+      (params.rhs_offset & 15u) == 0u &&
+      (params.shape[3] & 3u) == 0u &&
+      ggemv_max_w_vec <= 0xffffffffull &&
+      ggemv_max_x_vec <= 0xffffffffull &&
+      ggemv_max_ws <= 0xffffffffull &&
+      gcaps0.storage_buffer_16bit_access && gcaps0.shader_int16 &&
+      (gcaps0.subgroup_size == 32u ||
+       gcaps0.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (gcaps0.subgroup_operations & kGatherInt8GemvSubgroupOps) ==
+          kGatherInt8GemvSubgroupOps &&
+      gcaps0.max_compute_work_group_invocations >= 256u &&
+      gcaps0.max_compute_work_group_size[0] >= 256u;
+  if (ggemv_ready) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        gcaps0,
+        true,
+        "GatherInt8MatmulGemvOp",
+        "subgroup32||pin32_wg>=256+subgroup_basic_arith_shuffle+16bit_storage+int16",
+        hw.storage_buffer_16bit_access && hw.shader_int16 &&
+            (hw.subgroup_size == 32u ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & kGatherInt8GemvSubgroupOps) ==
+                kGatherInt8GemvSubgroupOps &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u);
+    const uint64_t total_sgs = (static_cast<uint64_t>(n) + 1ull) >> 1u;
+    const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(
+        (total_sgs + 7ull) >> 3u, omarchy::kMaxComputeGroupCountX));
+    const uint32_t gy = std::min(rows, omarchy::kMaxComputeGroupCountX);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::GatherInt8MatmulGemvOp,
+        bindings,
+        params,
+        gx,
+        gy,
+        1u);
+    return;
+  }
 
   const uint32_t n_tiles = (n + 63u) / 64u;
   const uint32_t m_tiles = (rows + 31u) / 32u;
