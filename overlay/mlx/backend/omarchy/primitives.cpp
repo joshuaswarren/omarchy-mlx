@@ -28584,9 +28584,11 @@ void Int8Matmul::eval_gpu(
   // and small-batch verify (1 <= M <= 8, plain and fused swiglu=True,
   // per-token RF and block-scaled group >= 64, per-channel and per-group ws;
   // adapted from davidtai/turbonax hint8_gemv.metal).
-  // Default ON on measured parts (RADV GFX1201, Apple M2 Max G14C);
+  // Default ON on measured parts (RADV GFX1201, Apple M2 Max G14C,
+  // Intel Arc Pro B60 / BMG G21). B60 matched ABBA, 2026-12-14: M=1
+  // 2.89x-4.50x, M=4 2.33x, M=8 1.37x, all 0-ULP vs the fallback.
   // MLX_OMARCHY_INT8_GEMV_BATCH=0 restores fallback, =1 opts in on any
-  // subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C, B60).
+  // subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C).
   const char* gemv_batch_env = omarchy::env_str("MLX_OMARCHY_INT8_GEMV_BATCH");
   const bool gemv_batch_g14c_default =
       gemv_batch_env == nullptr &&
@@ -28594,7 +28596,8 @@ void Int8Matmul::eval_gpu(
   const bool gemv_batch_part_ok = gemv_batch_env != nullptr
       ? (gemv_batch_env[0] != '\0' && std::strcmp(gemv_batch_env, "0") != 0)
       : (caps.device_name.find("RADV GFX1201") != std::string::npos ||
-         gemv_batch_g14c_default);
+         gemv_batch_g14c_default ||
+         caps.device_name.find("BMG") != std::string::npos);
   constexpr uint32_t kInt8GemvBatchSubgroupOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT |
       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
@@ -29258,15 +29261,18 @@ void GatherInt8Matmul::eval_gpu(
   // davidtai/turbonax hint8_gemv.metal). Parallelizes across both rows (gy)
   // and output columns (gx, 16 cols/WG = 8x32 subgroups) so small-batch MoE
   // decode does not serialize distinct experts inside 1-2 padded coop tiles.
-  // Default ON on measured parts (RADV GFX1201, Apple M2 Max G14C);
+  // Default ON on measured parts (RADV GFX1201, Apple M2 Max G14C,
+  // Intel Arc Pro B60 / BMG G21). B60 matched ABBA, 2026-12-14:
+  // rows=1 1.92x-1.95x, rows=8 5.31x-5.94x, rows=64 3.48x, all 0-ULP.
   // MLX_OMARCHY_GATHER_INT8_GEMV=0 restores coop/tile fallback, =1 opts in
-  // on any subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C, B60).
+  // on any subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C).
   const auto& gcaps0 = encoder.device().capabilities();
   const char* ggemv_env = omarchy::env_str("MLX_OMARCHY_GATHER_INT8_GEMV");
   const bool ggemv_part_ok = ggemv_env != nullptr
       ? (ggemv_env[0] != '\0' && std::strcmp(ggemv_env, "0") != 0)
       : (gcaps0.device_name.find("RADV GFX1201") != std::string::npos ||
-         gcaps0.device_name.find("G14C") != std::string::npos);
+         gcaps0.device_name.find("G14C") != std::string::npos ||
+         gcaps0.device_name.find("BMG") != std::string::npos);
   constexpr uint32_t kGatherInt8GemvSubgroupOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT |
       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
