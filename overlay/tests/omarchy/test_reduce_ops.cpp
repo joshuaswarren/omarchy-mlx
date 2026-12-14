@@ -2591,6 +2591,124 @@ TEST_CASE("workgroup-parallel and chunked float Prod and int64/uint64 row reduct
   }
 }
 
+TEST_CASE("single-pass reduce skips scratch budget and row prod cancels adjacent pairs") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+
+  // 1. Alternating large/small adjacent pairs in row Prod (single-pass and
+  //    two-phase chunked) must cancel within each vector load instead of
+  //    overflowing strided SIMD lanes into inf * 0 = NaN.
+  {
+    auto check_alt_prod = [&](Dtype dt, int n, float hi, float lo,
+                              omarchy::ComputeKernel expect_k) {
+      std::vector<float> vals(static_cast<size_t>(2) * n);
+      for (int row = 0; row < 2; ++row) {
+        for (int i = 0; i < n; ++i) {
+          vals[static_cast<size_t>(row) * n + i] = ((i + row) % 2 == 0) ? hi : lo;
+        }
+      }
+      array a = astype(array(vals.data(), {2, n}, float32), dt, stream);
+      eval(a);
+      array g = prod(a, {1}, false, stream);
+      eval(g);
+      encoder.synchronize();
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(expect_k));
+      array gf = astype(g, float32, stream);
+      eval(gf);
+      const float* gp = gf.data<float>();
+      CHECK_EQ(gp[0], 1.0f);
+      CHECK_EQ(gp[1], 1.0f);
+    };
+
+    const float hi80 = std::ldexp(1.0f, 80);
+    const float lo80 = std::ldexp(1.0f, -80);
+    // Single-pass (N = 2048, 4096) and chunked two-phase (N = 131072).
+    check_alt_prod(
+        float32, 2048, hi80, lo80, omarchy::ComputeKernel::ReduceRowProdSingleF32);
+    check_alt_prod(
+        float32, 131072, hi80, lo80, omarchy::ComputeKernel::ReduceRowProdMergeF32);
+    if (caps.storage_buffer_16bit_access && caps.shader_int16) {
+      check_alt_prod(
+          bfloat16, 4096, hi80, lo80, omarchy::ComputeKernel::ReduceRowProdSingleBF16);
+      check_alt_prod(
+          bfloat16, 131072, hi80, lo80, omarchy::ComputeKernel::ReduceRowProdMergeBF16);
+    }
+    if (caps.storage_buffer_16bit_access && caps.shader_float16) {
+      const float hi14 = std::ldexp(1.0f, 14);
+      const float lo14 = std::ldexp(1.0f, -14);
+      check_alt_prod(
+          float16, 16384, hi14, lo14, omarchy::ComputeKernel::ReduceRowProdSingleF16);
+      check_alt_prod(
+          float16, 131072, hi14, lo14, omarchy::ComputeKernel::ReduceRowProdMergeF16);
+    }
+    // Unaligned slices (offset = 1, 2, 3) must also cancel head/tail pairs.
+    {
+      constexpr int n = 2048;
+      std::vector<float> vals(n + 4);
+      for (int i = 0; i < n + 4; ++i) {
+        vals[i] = (i % 2 == 0) ? hi80 : lo80;
+      }
+      array base(vals.data(), {n + 4}, float32);
+      eval(base);
+      for (int off : {1, 2, 3}) {
+        array view = reshape(slice(base, {off}, {off + n}, stream), {1, n}, stream);
+        array g = prod(view, {1}, false, stream);
+        eval(g);
+        CHECK_EQ(g.data<float>()[0], 1.0f);
+      }
+    }
+  }
+
+  // 2. Single-pass reduce_general with output_size > 2^25 (33,554,433 > 33,554,432)
+  //    previously threw "reduction split exceeds scratch budget" and allocated
+  //    an unused >128 MiB scratch buffer despite chunks == 1 writing straight to out.
+  {
+    constexpr int rows = (1 << 25) + 1;
+    // Broadcast a tiny [1, 2] bool buffer so memory stays ~32 MiB (output only).
+    bool seed[2] = {false, true};
+    array base(seed, {1, 2}, bool_);
+    array big = broadcast_to(base, {rows, 2}, stream);
+    array g_any = any(big, {1}, false, stream);
+    eval(g_any);
+    const bool* ap = g_any.data<bool>();
+    for (int idx : {0, 1, (1 << 25) - 1, 1 << 25}) {
+      CHECK(ap[idx]);
+    }
+  }
+
+  // 3. Single-pass reduce_suffix with nonzero values produces exact results
+  //    without allocating output-sized scratch.
+  {
+    constexpr int rows = 16384;
+    std::vector<float> vals(static_cast<size_t>(rows) * 4u);
+    for (int r = 0; r < rows; ++r) {
+      float base = float((r % 31) - 15);
+      vals[static_cast<size_t>(r) * 4u + 0] = base;
+      vals[static_cast<size_t>(r) * 4u + 1] = 1.0f;
+      vals[static_cast<size_t>(r) * 4u + 2] = 2.0f;
+      vals[static_cast<size_t>(r) * 4u + 3] = 3.0f;
+    }
+    array a(vals.data(), {rows, 4}, float32);
+    eval(a);
+    array g = sum(a, {1}, false, stream);
+    eval(g);
+    encoder.synchronize();
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ReduceF32));
+    const float* gp = g.data<float>();
+    for (int r : {0, 1, 1234, rows - 1}) {
+      CHECK_EQ(gp[r], float((r % 31) - 15) + 6.0f);
+    }
+  }
+}
+
 TEST_CASE("coalesced tiled int32 uint32 bool column reduction matches cpu and kill switch") {
   if (!compute_available()) {
     return;

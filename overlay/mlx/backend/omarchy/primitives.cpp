@@ -4542,8 +4542,10 @@ void dispatch_reduce_general(
   constexpr uint32_t kReduceGeneralChunkTrips = 4096;
   uint32_t chunks = reduce_size_u32 == 0
       ? 1u
-      : (reduce_size_u32 + kReduceGeneralChunkTrips - 1u) /
-          kReduceGeneralChunkTrips;
+      : static_cast<uint32_t>(
+            (static_cast<uint64_t>(reduce_size_u32) +
+             kReduceGeneralChunkTrips - 1u) /
+            kReduceGeneralChunkTrips);
   if (chunks == 0) {
     chunks = 1;
   }
@@ -4581,12 +4583,17 @@ void dispatch_reduce_general(
   if (bool_out) {
     scratch_dtype = uint32;
   }
-  uint64_t scratch_elems =
-      static_cast<uint64_t>(output_size) * chunks * words_per_partial;
   uint64_t partial_pairs = static_cast<uint64_t>(output_size) * chunks;
-  if (partial_pairs > (1ull << 25)) {
-    omarchy::unsupported(
-        operation_name + " reduction split exceeds scratch budget", out);
+  // Single-pass dispatches (chunks == 1, flags bit 1 set) write straight to
+  // `out` and never touch binding 1, so only allocate/budget the full scratch
+  // buffer when two-phase chunking is actually needed.
+  uint64_t scratch_elems = words_per_partial;
+  if (chunks > 1) {
+    if (partial_pairs > (1ull << 25)) {
+      omarchy::unsupported(
+          operation_name + " reduction split exceeds scratch budget", out);
+    }
+    scratch_elems = partial_pairs * words_per_partial;
   }
   array scratch(
       Shape{static_cast<int>(scratch_elems)}, scratch_dtype, nullptr, {});
@@ -24110,14 +24117,27 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
     constexpr uint32_t kReduceSuffixChunkTrips = 4096;
     uint32_t chunks = reduce_size_u32 == 0
         ? 1u
-        : (reduce_size_u32 + kReduceSuffixChunkTrips - 1u) /
-            kReduceSuffixChunkTrips;
+        : static_cast<uint32_t>(
+              (static_cast<uint64_t>(reduce_size_u32) +
+               kReduceSuffixChunkTrips - 1u) /
+              kReduceSuffixChunkTrips);
     if (chunks == 0) {
       chunks = 1;
     }
     Dtype scratch_dtype = float32;
+    // Single-pass dispatches (chunks == 1, flags bit 1 set) write directly to
+    // `out` and never touch binding 1.
+    uint64_t scratch_elems = 1;
+    if (chunks > 1) {
+      uint64_t partial_pairs = static_cast<uint64_t>(output_size) * chunks;
+      if (partial_pairs > (1ull << 25)) {
+        omarchy::unsupported(
+            operation_name + " reduction split exceeds scratch budget", out);
+      }
+      scratch_elems = partial_pairs;
+    }
     array scratch(
-        Shape{static_cast<int>(static_cast<uint64_t>(output_size) * chunks)},
+        Shape{static_cast<int>(scratch_elems)},
         scratch_dtype,
         nullptr,
         {});

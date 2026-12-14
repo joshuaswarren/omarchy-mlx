@@ -537,7 +537,8 @@ void main() {
   // exactly the original layout. Otherwise the invocation owns one
   // (output element, chunk) pair and stores a 0/1 partial.
   if ((params.flags & 2u) != 0u) {
-    uint word_count = (params.output_size + 3u) >> 2u;
+    uint word_count =
+        (params.output_size >> 2u) + (((params.output_size & 3u) != 0u) ? 1u : 0u);
     uint word_index = gl_GlobalInvocationID.x;
     while (word_index < word_count) {
       uint word = 0u;
@@ -568,9 +569,13 @@ void main() {
   while (id < pairs) {
     uint output_index = id / params.matrix_n;
     uint chunk = id - output_index * params.matrix_n;
-    uint trips = (params.reduce_size + params.matrix_n - 1u) / params.matrix_n;
+    uint trips = params.reduce_size == 0u
+        ? 0u
+        : ((params.reduce_size - 1u) / params.matrix_n) + 1u;
     uint lo = chunk * trips;
-    uint hi = min(lo + trips, params.reduce_size);
+    uint hi = (lo < params.reduce_size)
+        ? (lo + min(trips, params.reduce_size - lo))
+        : params.reduce_size;
     uint in_off = decode_kept_offset(output_index);
     bool value = params.operation == 4u ? false : true;
     for (uint j = lo; j < hi; ++j) {
@@ -613,9 +618,13 @@ void main() {
   while (id < params.output_size * params.matrix_n) {
     uint output_index = id / params.matrix_n;
     uint chunk = id - output_index * params.matrix_n;
-    uint trips = (params.reduce_size + params.matrix_n - 1u) / params.matrix_n;
+    uint trips = params.reduce_size == 0u
+        ? 0u
+        : ((params.reduce_size - 1u) / params.matrix_n) + 1u;
     uint lo = chunk * trips;
-    uint hi = min(lo + trips, params.reduce_size);
+    uint hi = (lo < params.reduce_size)
+        ? (lo + min(trips, params.reduce_size - lo))
+        : params.reduce_size;
     uint in_off = decode_kept_offset(output_index);
     ACC_TYPE value = init_value(params.operation);
     for (uint j = lo; j < hi; ++j) {
