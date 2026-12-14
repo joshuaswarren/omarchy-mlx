@@ -3079,6 +3079,15 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ8G128Batch8F16,
   Int8MatmulS8Coop16V2Op,
   GatherInt8MatmulS8Coop16V2Op,
+  // Two-level multi-workgroup parallel long-row float sum scan
+  // (shaders/scan_suffix_rows_chunk.comp). Appended before Count so earlier
+  // ComputeKernel profile ids stay stable.
+  ScanRowsBlockSumF32,
+  ScanRowsBlockSumF16,
+  ScanRowsBlockSumBF16,
+  ScanRowsBlockEmitF32,
+  ScanRowsBlockEmitF16,
+  ScanRowsBlockEmitBF16,
   Count,
 };
 
