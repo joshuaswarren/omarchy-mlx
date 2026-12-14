@@ -5193,7 +5193,94 @@ TEST_CASE("Coalesced column reduction handles float sum min max single and multi
           CHECK(std::abs(gf.data<float>()[i] - cf.data<float>()[i]) <= tol);
         }
       }
+
+      // Bounded values near +/-1.0 so long column products stay finite.
+      std::vector<float> prod_host(total);
+      for (size_t i = 0; i < total; ++i) {
+        float sign = ((i * 7u + 3u) % 5u == 0u) ? -1.0f : 1.0f;
+        float delta =
+            std::sin(static_cast<float>((i * 17u + 11u) % 251u) * 0.03f) *
+            0.002f;
+        prod_host[i] = sign * (1.0f + delta);
+      }
+      array xp = astype(array(prod_host.data(), tc.shape, float32), dt, Device::cpu);
+      eval(xp);
+      array gp = prod(xp, tc.axes, false, stream);
+      array cp = prod(xp, tc.axes, false, Device::cpu);
+      array gpf = astype(gp, float32, Device::cpu);
+      array cpf = astype(cp, float32, Device::cpu);
+      eval({gpf, cpf});
+      REQUIRE(gpf.shape() == cpf.shape());
+      float ptol = dt == float32 ? 2e-3f : (dt == float16 ? 1e-1f : 3e-1f);
+      for (size_t i = 0; i < gpf.size(); ++i) {
+        CHECK(std::abs(gpf.data<float>()[i] - cpf.data<float>()[i]) <= ptol);
+      }
     }
+  }
+
+  // Prod edge cases: sliced non-zero lhs_offset, signed zero, 0 * inf = NaN,
+  // and NaN propagation across chunk boundaries.
+  {
+    const int prows = 1040;
+    const int pcols = 35;
+    std::vector<float> pedge(static_cast<size_t>(prows) * pcols, 1.0f);
+    for (int c = 0; c < pcols; ++c) {
+      if (c % 5 == 0) {
+        pedge[static_cast<size_t>(700) * pcols + c] =
+            std::numeric_limits<float>::quiet_NaN();
+      } else if (c % 5 == 1) {
+        pedge[static_cast<size_t>(10) * pcols + c] = 0.0f;
+        pedge[static_cast<size_t>(800) * pcols + c] =
+            std::numeric_limits<float>::infinity();
+      } else if (c % 5 == 2) {
+        pedge[static_cast<size_t>(100) * pcols + c] = -1.0f;
+        pedge[static_cast<size_t>(900) * pcols + c] = 0.0f;
+      } else if (c % 5 == 3) {
+        pedge[static_cast<size_t>(100) * pcols + c] = -1.0f;
+        pedge[static_cast<size_t>(900) * pcols + c] = -0.0f;
+      }
+    }
+    array pfull(pedge.data(), {prows, pcols}, float32);
+    array psliced = slice(pfull, {3, 0}, {prows, pcols}, stream);
+    array gprod = prod(psliced, std::vector<int>{0}, false, stream);
+    array cprod = prod(psliced, std::vector<int>{0}, false, Device::cpu);
+    eval({gprod, cprod});
+    for (int c = 0; c < pcols; ++c) {
+      float gv = gprod.data<float>()[c];
+      float cv = cprod.data<float>()[c];
+      if (c % 5 == 0 || c % 5 == 1) {
+        CHECK(std::isnan(gv));
+        CHECK(std::isnan(cv));
+      } else if (c % 5 == 2) {
+        CHECK(gv == 0.0f);
+        CHECK(std::signbit(gv));
+      } else if (c % 5 == 3) {
+        CHECK(gv == 0.0f);
+        CHECK(!std::signbit(gv));
+      } else {
+        CHECK(gv == cv);
+      }
+    }
+
+    // Alternating large/small powers of two (2^80, 2^-80) must stay finite
+    // (1.0) rather than overflowing/underflowing strided accumulators to NaN.
+    std::vector<float> alt(64 * 2);
+    const float big = std::ldexp(1.0f, 80);
+    const float small = std::ldexp(1.0f, -80);
+    for (int r = 0; r < 64; ++r) {
+      float v = (r % 2 == 0) ? big : small;
+      alt[static_cast<size_t>(r) * 2 + 0] = v;
+      alt[static_cast<size_t>(r) * 2 + 1] = v;
+    }
+    array alt_arr(alt.data(), {64, 2}, float32);
+    auto alt_tiled = flat(prod(alt_arr, std::vector<int>{0}, false, stream), stream);
+    CHECK_EQ(alt_tiled[0], 1.0f);
+    CHECK_EQ(alt_tiled[1], 1.0f);
+    setenv("MLX_OMARCHY_COL_REDUCE", "0", 1);
+    auto alt_fallback = flat(prod(alt_arr, std::vector<int>{0}, false, stream), stream);
+    unsetenv("MLX_OMARCHY_COL_REDUCE");
+    CHECK_EQ(alt_fallback[0], 1.0f);
+    CHECK_EQ(alt_fallback[1], 1.0f);
   }
 
   // Sliced non-zero lhs_offset + signed-zero tie-order & NaN propagation.

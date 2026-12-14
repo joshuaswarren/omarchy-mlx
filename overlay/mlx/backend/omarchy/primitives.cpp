@@ -23967,7 +23967,7 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
   // Coalesced 2-D tiled leading-axis (column) route (reduce_col_chunk.comp +
-  // reduce_col_combine.comp): float Sum/Min/Max over a contiguous prefix of
+  // reduce_col_combine.comp): float Sum/Prod/Min/Max over a contiguous prefix of
   // axes (e.g. axis=0 on [R, C] or axis=(0, 1) on [B, T, C]) of a
   // row-contiguous tensor. Replaces reduce_general.comp's per-element ND
   // division loop with 32-column-coalesced (32, 8) workgroups and multi-chunk
@@ -23976,8 +23976,8 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (omarchy_col_reduce_enabled() && float_dtype &&
       out.dtype() == input.dtype() && input.flags().row_contiguous &&
       input.data_size() == input.size() &&
-      (reduce_type == Reduce::Sum || reduce_type == Reduce::Min ||
-       reduce_type == Reduce::Max) &&
+      (reduce_type == Reduce::Sum || reduce_type == Reduce::Prod ||
+       reduce_type == Reduce::Min || reduce_type == Reduce::Max) &&
       axes.size() < static_cast<size_t>(input.ndim())) {
     bool col_prefix = true;
     size_t col_reduce_size = 1;
@@ -24031,6 +24031,7 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
             (col_reduce_size + chunk_rows - 1) / chunk_rows);
 
         uint32_t op_code = reduce_type == Reduce::Sum ? ReduceSumOperation
+            : reduce_type == Reduce::Prod             ? ReduceProdOperation
             : reduce_type == Reduce::Min              ? ReduceMinOperation
                                                       : ReduceMaxOperation;
         auto chunk_kernel = select_float_kernel(
