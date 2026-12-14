@@ -4,7 +4,7 @@
 - **Measured exact-head wheel:** `mlx-omarchy 0.32.4.dev202612140057+2a4ee61` (`core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe`, `libmlx.so=sha256:56b442e151683f2e`, `verified=match`)
 - **Origin/main comparison wheel:** `mlx-omarchy 0.32.4.dev202612132354+12e845d` (merged `#2345`, pre-`GatherQmmTileAffineV2`)
 - **Hardware / Driver:** AMD Radeon RX 9070 (RADV GFX1201), Mesa `26.3.1-arch1.3`
-- **Commit delta after measured wheel `2a4ee61`:** Test-only + receipt commit (zero shader/C++ delta vs measured wheel `+2a4ee61`).
+- **Commit delta after measured wheel `2a4ee61`:** Receipt clarifications + BF16-only unfused `precise float wv = sc * float(q) + bi;` fix in `dequant_affine_bf16` to match V1 (`gather_qmm_tile_affine_coopmat16_bf16.comp:220`) bit-for-bit across all BF16 rounding boundaries (all 4 FP16 SPIR-V binaries verified byte-identical via `cmp` vs `+2a4ee61`; all 4 BF16 SPIR-V binaries verified `NoContraction` unfused `FMul`+`FAdd` with `spirv-val` rc=0).
 
 ## 1. Root Cause
 
@@ -13,7 +13,7 @@
 ## 2. Shader
 
 New `overlay/mlx/backend/omarchy/shaders/gather_qmm_tile_affine_coopmat16_v2.comp` compiles cleanly under all 8 specializations (`-DUSE_FP16=1|∅ × -DQMM_BITS=4|8 × -DTILE_M=64|128`, `TILE_K=32`) via `glslc -V --target-env vulkan1.3` + `spirv-val` (`rc=0`). Key properties:
-- **`DEQUANT_ELEM`** uses direct `float16_t(v)` (F16) and **RNE `bfloat16_t(uintBitsToFloat(uint(bf16_store(v)) << 16u))`** (BF16) so `w` staging is bit-identical to V1's `bfloat16_t(uintBitsToFloat(uint(bf16_store(wv)) << 16u))` — absolute **0-ULP BF16 and F16 parity** with V1 (verified live below).
+- **`DEQUANT_AFFINE`** uses `float16_t(fma(float(q), sc, bi))` (F16, matching F16 V1) and unfused `precise float wv = sc * float(q) + bi;` + RNE `bf16_store(wv)` (BF16, matching BF16 V1 `gather_qmm_tile_affine_coopmat16_bf16.comp:220`) — absolute **0-ULP BF16 and F16 parity** with V1 (verified live below).
 - Padded `sX[TILE_M][40]` / column-major `sW[128][40]` staging: zero shared-memory transpose, zero bank conflicts.
 - Hoisted `sLhs` and per-thread `x_row_v4` activation pointer (zero `sLhs` reads inside the K-loop); shift-based group index (`group_size in {32, 64, 128}`) with `g = k0 >> group_shift` (no per-K division); 1 scale/bias load per 16 weights (each `TILE_K=32` step never crosses a group boundary because `group_size >= TK`).
 - Vectorized `uvec2` (Q4) / `uvec4` (Q8) `input_w` loads and `ELEM_VEC4` `input_x` loads.

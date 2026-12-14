@@ -78,6 +78,8 @@ class TestGatherQmmTileAffineV2(unittest.TestCase):
                     self.assertIn(f'#include "{stem}.h"', cc)
         self.assertIn("GatherQmmTileAffineCoopmat16V2F16", pr)
         self.assertIn("GatherQmmTileAffineCoopmat16V2BF16", pr)
+        sh_src = SHADER.read_text(encoding="utf-8")
+        self.assertIn("precise float wv = sc * float(q) + bi;", sh_src)
 
     def test_shader_compiles_all_variants(self) -> None:
         glslc = shutil.which("glslc")
