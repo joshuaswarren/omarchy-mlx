@@ -2589,15 +2589,21 @@ inline bool sdpa_causal_flash_coopmat16_nax_default_part(
   return device_name.find("G17C") != std::string::npos;
 }
 // Inkling-2 relative-bias prefill attention on the 16x16x16 bf16 cooperative
-// matrix (inkling_rel_attention_prefill_coopmat16.comp). Default on only on
-// Apple G17C (M5 Max); every other part keeps the composed float32 route.
+// matrix (inkling_rel_attention_prefill_coopmat16.comp). Default on Apple
+// G17C (M5 Max) and RADV GFX1201 (RX 9070, Mesa 26.3.1, pin32 wave64 WMMA:
+// 7/7 Inkling-2-Mini prefill shapes win 3.34x-9.64x across L=256..2048,
+// sliding-window, and chunked prefill in 4-pair ABBA with max_abs<=3.91e-3,
+// 5/5 test_inkling_rel_attn_coopmat8 PASS;
+// receipts/2026-12-13-wFW-radv-gfx1201-inkling-rel-attn.md).
+// Every other part keeps the composed float32 route (or coopmat8 on G16S/G14C).
 // MLX_OMARCHY_INKLING_REL_ATTN=1/0 overrides for tests and bisection. Pure.
 inline bool inkling_rel_attention_default_part(
     const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_INKLING_REL_ATTN")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos;
+  return device_name.find("G17C") != std::string::npos ||
+         device_name.find("RADV GFX1201") != std::string::npos;
 }
 // Inkling-2 relative-bias prefill attention on the 8x8x8 bf16 cooperative
 // matrix (inkling_rel_attention_prefill_coopmat8.comp, 16 KiB shmem, 8 query

@@ -2260,15 +2260,17 @@ TEST_CASE("wave scheduling is on for every part") {
 // and G14C (env-forced +50% med, +42%..+64% per-pair pp2048 e2e on
 // M2 Max, bit-identical
 // greedy ids — receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md);
-// every other part keeps the composed f32 route, and the 16x16x16 gate
-// stays G17C-only.
+// every other part keeps the composed f32 route; the 16x16x16 gate admits
+// Apple G17C and RADV GFX1201.
 TEST_CASE("inkling rel-attention coopmat8 admits G16S and G14C") {
   CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 Pro (G16S B1)"));
   CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M2 Max (G14C)"));
   CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 (G16G B1)"));
   CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M1 Max (G13C)"));
   CHECK(omarchy::inkling_rel_attention_default_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::inkling_rel_attention_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   CHECK_FALSE(omarchy::inkling_rel_attention_default_part("Apple M2 Max (G14C)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_default_part("AMD Radeon RX 7900 XTX (RADV NAVI31)"));
 }
 
 // The fused f16 decode SDPA arm drops its cooperative-matrix clause on G16S at
