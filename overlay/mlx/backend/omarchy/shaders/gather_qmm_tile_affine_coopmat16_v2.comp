@@ -33,12 +33,14 @@
 #define ELEM_VEC4 f16vec4
 #define OUT_TYPE float16_t
 #define OUT_STORE(v) float16_t(v)
+#define DEQUANT_ELEM(v) float16_t(v)
 #else
 #extension GL_EXT_bfloat16 : require
 #define ELEM bfloat16_t
 #define ELEM_VEC4 bf16vec4
 #define OUT_TYPE uint16_t
 #define OUT_STORE(v) bf16_store(v)
+#define DEQUANT_ELEM(v) bfloat16_t(uintBitsToFloat(uint(bf16_store(v)) << 16u))
 #endif
 #extension GL_EXT_control_flow_attributes : require
 
@@ -135,33 +137,33 @@ shared uint sLhs[TM];
 
 #if QMM_BITS == 4
 void store_q4_word(uint wb, uint word, float sc, float bi) {
-  sW[wb + 0u] = ELEM(fma(float((word >>  0u) & 0xFu), sc, bi));
-  sW[wb + 1u] = ELEM(fma(float((word >>  4u) & 0xFu), sc, bi));
-  sW[wb + 2u] = ELEM(fma(float((word >>  8u) & 0xFu), sc, bi));
-  sW[wb + 3u] = ELEM(fma(float((word >> 12u) & 0xFu), sc, bi));
-  sW[wb + 4u] = ELEM(fma(float((word >> 16u) & 0xFu), sc, bi));
-  sW[wb + 5u] = ELEM(fma(float((word >> 20u) & 0xFu), sc, bi));
-  sW[wb + 6u] = ELEM(fma(float((word >> 24u) & 0xFu), sc, bi));
-  sW[wb + 7u] = ELEM(fma(float((word >> 28u) & 0xFu), sc, bi));
+  sW[wb + 0u] = DEQUANT_ELEM(fma(float((word >>  0u) & 0xFu), sc, bi));
+  sW[wb + 1u] = DEQUANT_ELEM(fma(float((word >>  4u) & 0xFu), sc, bi));
+  sW[wb + 2u] = DEQUANT_ELEM(fma(float((word >>  8u) & 0xFu), sc, bi));
+  sW[wb + 3u] = DEQUANT_ELEM(fma(float((word >> 12u) & 0xFu), sc, bi));
+  sW[wb + 4u] = DEQUANT_ELEM(fma(float((word >> 16u) & 0xFu), sc, bi));
+  sW[wb + 5u] = DEQUANT_ELEM(fma(float((word >> 20u) & 0xFu), sc, bi));
+  sW[wb + 6u] = DEQUANT_ELEM(fma(float((word >> 24u) & 0xFu), sc, bi));
+  sW[wb + 7u] = DEQUANT_ELEM(fma(float((word >> 28u) & 0xFu), sc, bi));
 }
 #else
 void store_q8_uvec4(uint wb, uvec4 w, float sc, float bi) {
-  sW[wb +  0u] = ELEM(fma(float((w.x >>  0u) & 0xFFu), sc, bi));
-  sW[wb +  1u] = ELEM(fma(float((w.x >>  8u) & 0xFFu), sc, bi));
-  sW[wb +  2u] = ELEM(fma(float((w.x >> 16u) & 0xFFu), sc, bi));
-  sW[wb +  3u] = ELEM(fma(float((w.x >> 24u) & 0xFFu), sc, bi));
-  sW[wb +  4u] = ELEM(fma(float((w.y >>  0u) & 0xFFu), sc, bi));
-  sW[wb +  5u] = ELEM(fma(float((w.y >>  8u) & 0xFFu), sc, bi));
-  sW[wb +  6u] = ELEM(fma(float((w.y >> 16u) & 0xFFu), sc, bi));
-  sW[wb +  7u] = ELEM(fma(float((w.y >> 24u) & 0xFFu), sc, bi));
-  sW[wb +  8u] = ELEM(fma(float((w.z >>  0u) & 0xFFu), sc, bi));
-  sW[wb +  9u] = ELEM(fma(float((w.z >>  8u) & 0xFFu), sc, bi));
-  sW[wb + 10u] = ELEM(fma(float((w.z >> 16u) & 0xFFu), sc, bi));
-  sW[wb + 11u] = ELEM(fma(float((w.z >> 24u) & 0xFFu), sc, bi));
-  sW[wb + 12u] = ELEM(fma(float((w.w >>  0u) & 0xFFu), sc, bi));
-  sW[wb + 13u] = ELEM(fma(float((w.w >>  8u) & 0xFFu), sc, bi));
-  sW[wb + 14u] = ELEM(fma(float((w.w >> 16u) & 0xFFu), sc, bi));
-  sW[wb + 15u] = ELEM(fma(float((w.w >> 24u) & 0xFFu), sc, bi));
+  sW[wb +  0u] = DEQUANT_ELEM(fma(float((w.x >>  0u) & 0xFFu), sc, bi));
+  sW[wb +  1u] = DEQUANT_ELEM(fma(float((w.x >>  8u) & 0xFFu), sc, bi));
+  sW[wb +  2u] = DEQUANT_ELEM(fma(float((w.x >> 16u) & 0xFFu), sc, bi));
+  sW[wb +  3u] = DEQUANT_ELEM(fma(float((w.x >> 24u) & 0xFFu), sc, bi));
+  sW[wb +  4u] = DEQUANT_ELEM(fma(float((w.y >>  0u) & 0xFFu), sc, bi));
+  sW[wb +  5u] = DEQUANT_ELEM(fma(float((w.y >>  8u) & 0xFFu), sc, bi));
+  sW[wb +  6u] = DEQUANT_ELEM(fma(float((w.y >> 16u) & 0xFFu), sc, bi));
+  sW[wb +  7u] = DEQUANT_ELEM(fma(float((w.y >> 24u) & 0xFFu), sc, bi));
+  sW[wb +  8u] = DEQUANT_ELEM(fma(float((w.z >>  0u) & 0xFFu), sc, bi));
+  sW[wb +  9u] = DEQUANT_ELEM(fma(float((w.z >>  8u) & 0xFFu), sc, bi));
+  sW[wb + 10u] = DEQUANT_ELEM(fma(float((w.z >> 16u) & 0xFFu), sc, bi));
+  sW[wb + 11u] = DEQUANT_ELEM(fma(float((w.z >> 24u) & 0xFFu), sc, bi));
+  sW[wb + 12u] = DEQUANT_ELEM(fma(float((w.w >>  0u) & 0xFFu), sc, bi));
+  sW[wb + 13u] = DEQUANT_ELEM(fma(float((w.w >>  8u) & 0xFFu), sc, bi));
+  sW[wb + 14u] = DEQUANT_ELEM(fma(float((w.w >> 16u) & 0xFFu), sc, bi));
+  sW[wb + 15u] = DEQUANT_ELEM(fma(float((w.w >> 24u) & 0xFFu), sc, bi));
 }
 #endif
 

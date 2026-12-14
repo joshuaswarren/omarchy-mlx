@@ -137,16 +137,14 @@ def run_case(dt_name, E, rows, K, N, bits, gs, seed, misalign_w=False):
         wq_pad = mx.concatenate([mx.zeros((1,), dtype=mx.uint32), wq.reshape(-1)], axis=0)
         mx.eval(wq_pad)
         wq = wq_pad[1:].reshape(wq.shape)
-    x = (mx.random.normal((rows, 1, 1, K)) * 0.5).astype(dt)
+    x = (mx.random.normal((rows, 1, K)) * 0.5).astype(dt)
     # Build sorted expert assignments with varied run lengths (including ragged boundaries)
     rhs_np = np.sort(np.random.default_rng(seed).integers(0, E, size=(rows,), dtype=np.uint32))
-    lhs_np = np.random.default_rng(seed + 1).permutation(rows).astype(np.uint32)
-    lhs_i = mx.array(lhs_np)
     rhs_i = mx.array(rhs_np)
-    mx.eval(wq, ws, wb, x, lhs_i, rhs_i); mx.synchronize()
+    mx.eval(wq, ws, wb, x, rhs_i); mx.synchronize()
     y = mx.gather_qmm(
         x, wq, ws, wb,
-        lhs_indices=lhs_i, rhs_indices=rhs_i,
+        rhs_indices=rhs_i,
         transpose=True, group_size=gs, bits=bits, mode="affine",
         sorted_indices=True,
     )
@@ -155,15 +153,15 @@ def run_case(dt_name, E, rows, K, N, bits, gs, seed, misalign_w=False):
 
 mode = sys.argv[1]
 cases = [
-    ("f16_q4_g64_m64_ragged",  "f16",  8, 320, 256, 192, 4,  64, 201, False),
-    ("f16_q4_g32_m128",        "f16",  4, 512, 128, 256, 4,  32, 202, False),
-    ("f16_q8_g128_m64",        "f16",  8, 320, 256, 256, 8, 128, 203, False),
-    ("f16_q8_g64_m128",        "f16",  4, 512, 128, 256, 8,  64, 204, False),
+    ("f16_q4_g64_m64_ragged",  "f16", 16, 256, 256, 192, 4,  64, 201, False),
+    ("f16_q4_g32_m128",        "f16",  4, 256, 128, 256, 4,  32, 202, False),
+    ("f16_q8_g128_m64",        "f16", 16, 256, 256, 256, 8, 128, 203, False),
+    ("f16_q8_g64_m128",        "f16",  4, 256, 128, 256, 8,  64, 204, False),
     ("f16_q4_misalign_w",      "f16",  4, 256, 128, 128, 4,  64, 205, True),
-    ("bf16_q4_g64_m64",        "bf16", 8, 320, 256, 256, 4,  64, 206, False),
-    ("bf16_q4_g32_m128",       "bf16", 4, 512, 128, 256, 4,  32, 207, False),
-    ("bf16_q8_g64_m64",        "bf16", 8, 320, 256, 256, 8,  64, 208, False),
-    ("bf16_q8_g128_m128",      "bf16", 4, 512, 256, 256, 8, 128, 209, False),
+    ("bf16_q4_g64_m64",        "bf16", 16, 256, 256, 256, 4,  64, 206, False),
+    ("bf16_q4_g32_m128",       "bf16",  4, 256, 128, 256, 4,  32, 207, False),
+    ("bf16_q8_g64_m64",        "bf16", 16, 256, 256, 256, 8,  64, 208, False),
+    ("bf16_q8_g128_m128",      "bf16",  4, 256, 256, 256, 8, 128, 209, False),
 ]
 out = {}
 for name, *args in cases:

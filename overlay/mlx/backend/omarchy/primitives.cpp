@@ -5922,7 +5922,7 @@ void dispatch_gather_qmm(
       const char* tm_env = omarchy::env_str("MLX_OMARCHY_GATHER_AFFINE_V2_TM");
       const bool want_m128 = tm_env != nullptr
           ? (std::strcmp(tm_env, "128") == 0)
-          : (tile_experts > 0 && index_count >= 96u * tile_experts);
+          : (tile_experts > 0 && index_count >= 32u * tile_experts);
       const uint32_t v2_shared_bytes = want_m128 ? 26624u : 20480u;
       const bool v2_wg256_ok =
           (tile_aff_caps.subgroup_size == 32u ||
@@ -6191,7 +6191,7 @@ void dispatch_gather_qmm(
       const char* tm_env = omarchy::env_str("MLX_OMARCHY_GATHER_AFFINE_V2_TM");
       const bool want_m128 = tm_env != nullptr
           ? (std::strcmp(tm_env, "128") == 0)
-          : (tile_experts > 0 && index_count >= 96u * tile_experts);
+          : (tile_experts > 0 && index_count >= 32u * tile_experts);
       const uint32_t v2_shared_bytes = want_m128 ? 26624u : 20480u;
       const bool v2_wg256_ok =
           (tile_caps.subgroup_size == 32u ||
