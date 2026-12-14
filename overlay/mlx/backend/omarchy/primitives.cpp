@@ -5560,7 +5560,7 @@ void dispatch_gather_qmm(
         ((bits == 4u && group_size == 64u) ||
          // 2-bit codes never straddle a word, so the generic decode of the subgroup
          // kernels applies unchanged (group 64 and 128; shipped with a device check).
-         (bits == 2u && (group_size == 64u || group_size == 128u))) &&
+         (bits == 2u && (group_size == 32u || group_size == 64u || group_size == 128u))) &&
         (out.dtype() == bfloat16 || (out.dtype() == float16 && !no_bias)) &&
         (sub_caps.subgroup_size == 32u ||
          sub_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -6202,13 +6202,19 @@ void dispatch_gather_qmm(
     const char* word2_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD2");
     const bool word4 = bits == 4 && group_size == 64 &&
         (word_env == nullptr || word_env[0] != '0');
-    const bool word2 = bits == 2 && (group_size == 64 || group_size == 128) &&
+    const bool word2 = bits == 2 &&
+        (group_size == 32 || group_size == 64 || group_size == 128) &&
         (word2_env == nullptr || word2_env[0] != '0');
     const bool word4_f16 = word4 && out.dtype() == float16 &&
         x.dtype() == float16 && scales_d.dtype() == float16 &&
         biases_d->dtype() == float16;
+    const bool word2_f16 = word2 && out.dtype() == float16 &&
+        x.dtype() == float16 && scales_d.dtype() == float16 &&
+        biases_d->dtype() == float16 &&
+        encoder.device().capabilities().shader_float16;
     if (word_stream ||
-        (!use_sub_q3 && (((word4 || word2) && out.dtype() == bfloat16) || word4_f16) &&
+        (!use_sub_q3 &&
+         (((word4 || word2) && out.dtype() == bfloat16) || word4_f16 || word2_f16) &&
          params.lhs_offset % 8 == 0)) {
       const auto& word_caps = encoder.device().capabilities();
       omarchy::capsim::require_backed(
@@ -6217,13 +6223,17 @@ void dispatch_gather_qmm(
           (word_caps.subgroup_size == 32u ||
            word_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
               (word_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u,
-          "GatherQmmWord*",
-          "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
-          ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
-            encoder.device().hardware_capabilities()
-                    .subgroup_size_32_admitted_max_wg >= 128u) &&
-           (encoder.device().hardware_capabilities().subgroup_operations &
-            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
+          word2_f16 ? "GatherQmmWord2F16" : "GatherQmmWord*",
+          word2_f16
+              ? "shader_float16+subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]"
+              : "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
+          (!word2_f16 ||
+           encoder.device().hardware_capabilities().shader_float16) &&
+              ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
+                encoder.device().hardware_capabilities()
+                        .subgroup_size_32_admitted_max_wg >= 128u) &&
+               (encoder.device().hardware_capabilities().subgroup_operations &
+                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0));
       params.shape[2] = static_cast<uint32_t>(scales_d.offset() / 2);
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
       // Fast-only 256-thread R4S8 coalesced uvec2 4-bit group-64 route
@@ -6297,6 +6307,7 @@ void dispatch_gather_qmm(
                                                      : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
                            : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
                                                      : omarchy::ComputeKernel::GatherQmmWordQ5BF16))
+          : word2_f16 ? omarchy::ComputeKernel::GatherQmmWord2F16
           : word2     ? omarchy::ComputeKernel::GatherQmmWord2BF16
           : word4_f16 ? omarchy::ComputeKernel::GatherQmmWordF16
                       : omarchy::ComputeKernel::GatherQmmWordBF16,

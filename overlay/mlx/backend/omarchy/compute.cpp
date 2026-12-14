@@ -1367,6 +1367,7 @@
 #include "gather_qmm_q4_w2_r2s8_wsum_bf16.h"
 #include "gather_qmm_q4_w2_r2s8_wsum_f16.h"
 #include "gather_qmm_word2_bf16.h"
+#include "gather_qmm_word2_f16.h"
 #include "gather_qmm_word_q3_bf16.h"
 #include "gather_qmm_word_q3_f16.h"
 #include "gather_qmm_word_q3_fast_bf16.h"
@@ -1784,6 +1785,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmWordBF16:
     case ComputeKernel::GatherQmmWordF16:
     case ComputeKernel::GatherQmmWord2BF16:
+    case ComputeKernel::GatherQmmWord2F16:
     case ComputeKernel::GatherQmmWordQ3BF16:
     case ComputeKernel::GatherQmmWordQ3F16:
     case ComputeKernel::GatherQmmWordQ3FastBF16:
@@ -5966,6 +5968,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {logsumexp_combine_bf16, logsumexp_combine_bf16_size};
     case ComputeKernel::GatherQmmWord2BF16:
       return {gather_qmm_word2_bf16, gather_qmm_word2_bf16_size};
+    case ComputeKernel::GatherQmmWord2F16:
+      return {gather_qmm_word2_f16, gather_qmm_word2_f16_size};
     case ComputeKernel::GatherQmmWordQ3BF16:
       return {gather_qmm_word_q3_bf16, gather_qmm_word_q3_bf16_size};
     case ComputeKernel::GatherQmmWordQ3F16:
