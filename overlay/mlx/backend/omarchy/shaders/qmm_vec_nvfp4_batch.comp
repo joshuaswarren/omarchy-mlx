@@ -21,7 +21,15 @@
 
 #version 460
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define OUT_TYPE float16_t
+#define STORE_OUT(v) float16_t(v)
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define OUT_TYPE uint16_t
+#define STORE_OUT(v) bf16_store(v)
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
@@ -41,7 +49,7 @@ layout(set = 0, binding = 2, std430) readonly buffer Scales {
   uint values[];
 } scales;
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
-  uint16_t values[];
+  OUT_TYPE values[];
 } output_data;
 
 layout(push_constant) uniform Params {
@@ -90,6 +98,7 @@ float fp4_decode(uint code) {
   return ((code & 8u) != 0u) ? -magnitude : magnitude;
 }
 
+#ifndef USE_FP16
 uint16_t bf16_store(float v) {
   uint bits = floatBitsToUint(v);
   if (isnan(v)) {
@@ -98,17 +107,33 @@ uint16_t bf16_store(float v) {
   uint rounding_bias = 0x00007fffu + ((bits >> 16u) & 1u);
   return uint16_t((bits + rounding_bias) >> 16u);
 }
+#endif
+
+#ifdef USE_FP16
+#define NVFP4_UNPACK_X8(xv) \
+  vec2 _h0 = unpackHalf2x16((xv).x); \
+  vec2 _h1 = unpackHalf2x16((xv).y); \
+  vec2 _h2 = unpackHalf2x16((xv).z); \
+  vec2 _h3 = unpackHalf2x16((xv).w); \
+  float x0 = _h0.x; float x1 = _h0.y; \
+  float x2 = _h1.x; float x3 = _h1.y; \
+  float x4 = _h2.x; float x5 = _h2.y; \
+  float x6 = _h3.x; float x7 = _h3.y;
+#else
+#define NVFP4_UNPACK_X8(xv) \
+  float x0 = uintBitsToFloat(((xv).x & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((xv).x & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((xv).y & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((xv).y & 0xFFFF0000u); \
+  float x4 = uintBitsToFloat(((xv).z & 0xFFFFu) << 16u); \
+  float x5 = uintBitsToFloat((xv).z & 0xFFFF0000u); \
+  float x6 = uintBitsToFloat(((xv).w & 0xFFFFu) << 16u); \
+  float x7 = uintBitsToFloat((xv).w & 0xFFFF0000u);
+#endif
 
 #define NVFP4_HALF_ROW(BT, XOFF, A0, A1) { \
   uvec4 xv = input_x.values[x_vec_base + (BT) * x_row_vecs + (XOFF)]; \
-  float x0 = uintBitsToFloat((xv.x & 0xFFFFu) << 16u); \
-  float x1 = uintBitsToFloat(xv.x & 0xFFFF0000u); \
-  float x2 = uintBitsToFloat((xv.y & 0xFFFFu) << 16u); \
-  float x3 = uintBitsToFloat(xv.y & 0xFFFF0000u); \
-  float x4 = uintBitsToFloat((xv.z & 0xFFFFu) << 16u); \
-  float x5 = uintBitsToFloat(xv.z & 0xFFFF0000u); \
-  float x6 = uintBitsToFloat((xv.w & 0xFFFFu) << 16u); \
-  float x7 = uintBitsToFloat(xv.w & 0xFFFF0000u); \
+  NVFP4_UNPACK_X8(xv) \
   precise float d0 = fma(x7, p3.y, fma(x6, p3.x, fma(x5, p2.y, \
       fma(x4, p2.x, fma(x3, p1.y, fma(x2, p1.x, \
       fma(x1, p0.y, x0 * p0.x))))))); \
@@ -123,10 +148,10 @@ uint16_t bf16_store(float v) {
   float t0_ = subgroupAdd(A0); \
   float t1_ = subgroupAdd(A1); \
   if (lane_in_slot == 0u && column < N) { \
-    output_data.values[params.output_offset + (BT) * N + column] = bf16_store(t0_); \
+    output_data.values[params.output_offset + (BT) * N + column] = STORE_OUT(t0_); \
   } \
   if (lane_in_slot == 0u && column + 1u < N) { \
-    output_data.values[params.output_offset + (BT) * N + column + 1u] = bf16_store(t1_); \
+    output_data.values[params.output_offset + (BT) * N + column + 1u] = STORE_OUT(t1_); \
   } \
 }
 
