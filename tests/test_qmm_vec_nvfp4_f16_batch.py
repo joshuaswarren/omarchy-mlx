@@ -136,6 +136,8 @@ def run_all(mode):
         print("CASE strided_m4", file=sys.stderr, flush=True)
     ys = mx.quantized_matmul(xs, wq, ws, transpose=True, group_size=16, bits=4, mode="nvfp4")
     mx.eval(ys); mx.synchronize()
+    if mode == "trace":
+        print("CASE _prep", file=sys.stderr, flush=True)
     # Reference using materialized dense copy
     xc = mx.array(np.array(xs))
     mx.eval(xc); mx.synchronize()
