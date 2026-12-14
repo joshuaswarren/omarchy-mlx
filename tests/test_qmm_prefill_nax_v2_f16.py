@@ -129,16 +129,16 @@ import json, os, sys
 import numpy as np
 import mlx.core as mx
 
-def run_case(B, M, K, N, bits, gs, seed, misalign_x=False):
+def run_case(B, M, K, N, bits, gs, seed, misalign_w=False):
     mx.random.seed(seed)
     w_f = (mx.random.normal((N, K)) * 0.05).astype(mx.float16)
     wq, ws, wb = mx.quantize(w_f, group_size=gs, bits=bits, mode="affine")
+    if misalign_w:
+        wq_pad = mx.concatenate([mx.zeros((1,), dtype=mx.uint32), wq.reshape(-1)], axis=0)
+        mx.eval(wq_pad)
+        wq = wq_pad[1:].reshape(wq.shape)
     shape_x = (M, K) if B == 0 else (B, M, K)
-    if misalign_x:
-        x_pad = (mx.random.normal((M * K + 2,)) * 0.5).astype(mx.float16)
-        x = x_pad[1 : M * K + 1].reshape(M, K)
-    else:
-        x = (mx.random.normal(shape_x) * 0.5).astype(mx.float16)
+    x = (mx.random.normal(shape_x) * 0.5).astype(mx.float16)
     mx.eval(wq, ws, wb, x); mx.synchronize()
     y = mx.quantized_matmul(x, wq, ws, wb, transpose=True, group_size=gs, bits=bits, mode="affine")
     mx.eval(y); mx.synchronize()
@@ -161,14 +161,14 @@ cases = [
     ("q8_g128_m65_n512", 0, 65, 256, 512, 8, 128, 106, False),
     ("q4_batched_b2_m130", 2, 130, 128, 128, 4, 64, 107, False),
     ("q8_batched_b2_m130", 2, 130, 128, 128, 8, 64, 108, False),
-    ("q4_misalign_x", 0, 128, 128, 128, 4, 64, 109, True),
+    ("q4_misalign_w", 0, 128, 128, 128, 4, 64, 109, True),
 ]
 out = {}
 for name, *args in cases:
-    if mode == "trace" and name not in ("q4_g64_m257_n192", "q8_g64_m257_n192", "q4_misalign_x"):
+    if mode == "trace" and name not in ("q4_g64_m257_n192", "q8_g64_m257_n192", "q4_misalign_w"):
         continue
     if mode == "trace":
-        print(f"CASE {name}", flush=True)
+        print(f"CASE {name}", file=sys.stderr, flush=True)
     raw, ma = run_case(*args)
     out[name] = {"raw": raw, "max_abs": ma}
 if mode == "parity":
@@ -205,16 +205,16 @@ if mode == "parity":
                         by_case[cur].append(int(m.group(1)))
             return by_case
 
-        on_map = parse_by_case(tr_on.stdout + "\n" + tr_on.stderr)
-        off_map = parse_by_case(tr_off.stdout + "\n" + tr_off.stderr)
+        on_map = parse_by_case(tr_on.stderr)
+        off_map = parse_by_case(tr_off.stderr)
         if v1_id not in off_map.get("q4_g64_m257_n192", []):
             self.skipTest("device does not reach QmmPrefillCoopmat16NaxF16")
 
         self.assertIn(v2_q4_id, on_map["q4_g64_m257_n192"])
         self.assertIn(v2_q8_id, on_map["q8_g64_m257_n192"])
-        # Misaligned x must fall back cleanly to V1 (never dispatch V2 with unaligned vec4 reads)
-        self.assertIn(v1_id, on_map["q4_misalign_x"])
-        self.assertNotIn(v2_q4_id, on_map["q4_misalign_x"])
+        # Misaligned w (rhs_offset=1) must fall back cleanly to V1 (never dispatch V2 with unaligned uvec2 reads)
+        self.assertIn(v1_id, on_map["q4_misalign_w"])
+        self.assertNotIn(v2_q4_id, on_map["q4_misalign_w"])
         # Kill switch MLX_OMARCHY_NAX_V2=0 must fall back to V1 for both Q4 and Q8
         self.assertIn(v1_id, off_map["q4_g64_m257_n192"])
         self.assertIn(v1_id, off_map["q8_g64_m257_n192"])
