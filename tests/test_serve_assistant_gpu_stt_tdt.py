@@ -309,6 +309,43 @@ class WindowedSparseTdtDecodeEqualityTest(SparseTdtDecodeEqualityTest):
             self.assertEqual(got_tokens, ref_tokens)
             self.assertEqual(got.text, reference.text)
 
+    def test_equals_reference_loop_blank_dur0_stalls(self):
+        """Forced blank+duration-0 events mid-window: after a blank whose
+        duration is 0 the time does not advance, and the reference
+        re-consults the same frame's joint slice until the max_symbols cap
+        advances it. The windowed walk must re-consult that frame too
+        (absolute indexing), or every later decision is taken from the
+        wrong frame's logits. Every 5th frame is biased blank + duration-0
+        between normal emission frames, so stalls land inside windows."""
+
+        import mlx.core as mx
+
+        model = self._model(max_symbols=2)
+        mel = self._mel(seconds=2, seed=30)
+        features, lengths = model.encoder(mel)
+        mx.eval(features, lengths)
+        features = features[0:1]
+        blank_id = model.blank_id
+        orig_joint = model.joint
+
+        def stalled_joint(f, pred):
+            logits = orig_joint(f, pred)
+            # The slice carries no absolute position; rows of the encoded
+            # features are distinct, so the inner product against the
+            # slice's first frame peaks at the matching frame.
+            dots = (features[0] * f[0, 0]).sum(axis=-1)
+            start = int(mx.argmax(dots))
+            n = logits.shape[1]
+            absolute = mx.arange(start, start + n)
+            stall = ((absolute % 5) == 3).astype(logits.dtype)
+            add = (mx.eye(logits.shape[-1])[blank_id]
+                   + mx.eye(logits.shape[-1])[blank_id + 1]) * 60.0
+            return logits + (stall * 60.0).reshape(1, n, 1, 1) * add.reshape(
+                1, 1, -1)
+
+        model.joint = stalled_joint
+        self._check_equal(model, mel, windows=(1, 4, 8, 32))
+
 
 if __name__ == "__main__":
     unittest.main()

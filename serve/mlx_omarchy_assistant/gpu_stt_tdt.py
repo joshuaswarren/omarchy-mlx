@@ -268,10 +268,14 @@ def sparse_tdt_decode(model, mel, window: int = 0) -> object:
             both = mx.stack([pred_ids, decisions], axis=-1)
             mx.eval(both)
             walk = np.asarray(both).tolist()
-            for offset, (pred_token_i, decision_i) in enumerate(walk):
-                if win_start + offset < time:
-                    # The previous duration jump re-entered past this frame.
-                    continue
+            # Absolute-frame indexing: a blank with duration 0 leaves time
+            # unchanged, and the reference re-consults the same frame's joint
+            # slice until the max_symbols cap advances it. Indexing by offset
+            # would read the next frame's entry after a stall, so index by
+            # `time - win_start` like fast_tdt_decode does - exact by
+            # construction.
+            while time < win_end:
+                pred_token_i, decision_i = walk[time - win_start]
                 duration_i = durations[decision_i]
                 if pred_token_i != blank_id:
                     _emit(pred_token_i, time, duration_i)
@@ -290,8 +294,6 @@ def sparse_tdt_decode(model, mel, window: int = 0) -> object:
                 elif max_symbols is not None and max_symbols <= new_symbols:
                     time += 1
                     new_symbols = 0
-                if time >= win_end:
-                    break
             continue
 
         both = joint_step(features[:, time : time + 1], decoder_output)
