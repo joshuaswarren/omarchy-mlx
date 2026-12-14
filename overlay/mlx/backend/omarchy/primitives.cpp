@@ -37497,6 +37497,7 @@ void ScaledDotProductAttention::eval_gpu(
     const int64_t lse_rows = static_cast<int64_t>(batch) * heads * q_len;
     omarchy::ComputeParams lse_params;
     lse_params.count = checked_u32(lse_rows, tag, out);
+    lse_params.matrix_m = checked_u32(q_len, tag, out);
     lse_params.matrix_n = checked_u32(k_len, tag, out);
     lse_params.lhs_offset = checked_item_offset(logits, logits.size(), tag, out);
     lse_params.output_offset = checked_item_offset(lse, lse.size(), tag, out);

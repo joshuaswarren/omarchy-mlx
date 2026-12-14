@@ -6,7 +6,7 @@
 // buffer the backward rebuilds, so P = exp(scale * S - lse) here and in
 // the backward see identical score bits). One workgroup per row:
 //   lse[row] = max + log(sum_j exp(s[row, j] - max))
-// with the causal limit at j == row + diag_off (two's-complement uint;
+// with the causal limit at j == (row % qL) + diag_off (two's-complement uint;
 // a fully masked row - lim < 0 - stores -inf, which the backward's dead
 // guard turns into zero gradients). No subgroup ops; shared tree reduce.
 
@@ -29,7 +29,7 @@ layout(push_constant) uniform Params {
   uint output_offset;
   uint aux_size;
   uint aux_offset;
-  uint matrix_m;
+  uint matrix_m;     // qL (queries per head)
   uint matrix_n;     // kL
   uint matrix_k;
   uint flags;        // bit0: causal
@@ -54,7 +54,9 @@ void main() {
     return;
   }
   bool causal = (params.flags & 1u) != 0u;
-  int lim = causal ? int(row) + int(params.dims) : int(params.matrix_n) - 1;
+  uint q_row = params.matrix_m > 0u ? (row % params.matrix_m) : row;
+  int max_col = int(params.matrix_n) - 1;
+  int lim = causal ? min(int(q_row) + int(params.dims), max_col) : max_col;
   uint base = row * params.matrix_n;
 
   float peak = uintBitsToFloat(0xff800000u);
