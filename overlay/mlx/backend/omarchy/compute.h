@@ -3026,6 +3026,14 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitQ4MsP1R8BF16Hd256,
   QmmPrefillQ4Coopmat16NaxV2M128K32F16,
   QmmPrefillQ8Coopmat16NaxV2M128K32F16,
+  GatherQmmTileAffineQ4Coopmat16V2M64K32F16,
+  GatherQmmTileAffineQ8Coopmat16V2M64K32F16,
+  GatherQmmTileAffineQ4Coopmat16V2M128K32F16,
+  GatherQmmTileAffineQ8Coopmat16V2M128K32F16,
+  GatherQmmTileAffineQ4Coopmat16V2M64K32BF16,
+  GatherQmmTileAffineQ8Coopmat16V2M64K32BF16,
+  GatherQmmTileAffineQ4Coopmat16V2M128K32BF16,
+  GatherQmmTileAffineQ8Coopmat16V2M128K32BF16,
   Count,
 };
 
