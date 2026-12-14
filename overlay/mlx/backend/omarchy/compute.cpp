@@ -1403,6 +1403,8 @@
 #include "gather_qmm_word_q3_fast_f16.h"
 #include "gather_qmm_word_q5_bf16.h"
 #include "gather_qmm_word_q5_f16.h"
+#include "gather_qmm_word_q6_bf16.h"
+#include "gather_qmm_word_q6_f16.h"
 #include "fft_f32.h"
 #include "fft_real_f32.h"
 #include "fft_stage_f32.h"
@@ -1851,6 +1853,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmWordQ3FastF16:
     case ComputeKernel::GatherQmmWordQ5BF16:
     case ComputeKernel::GatherQmmWordQ5F16:
+    case ComputeKernel::GatherQmmWordQ6BF16:
+    case ComputeKernel::GatherQmmWordQ6F16:
     case ComputeKernel::GatherQmmFpWordF32:
     case ComputeKernel::GatherQmmFpWordF16:
     case ComputeKernel::GatherQmmFpWordBF16:
@@ -6183,6 +6187,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_word_q5_bf16, gather_qmm_word_q5_bf16_size};
     case ComputeKernel::GatherQmmWordQ5F16:
       return {gather_qmm_word_q5_f16, gather_qmm_word_q5_f16_size};
+    case ComputeKernel::GatherQmmWordQ6BF16:
+      return {gather_qmm_word_q6_bf16, gather_qmm_word_q6_bf16_size};
+    case ComputeKernel::GatherQmmWordQ6F16:
+      return {gather_qmm_word_q6_f16, gather_qmm_word_q6_f16_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadCheap:
       return {qmm_coopmat_x32_fn_g4_pad_cheap, qmm_coopmat_x32_fn_g4_pad_cheap_size};
     case ComputeKernel::QmmPrefillCoopmatBF16X32FullNLdsPadK32:

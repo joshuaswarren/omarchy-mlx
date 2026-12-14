@@ -3118,6 +3118,10 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillIntelQ2BF16,
   QmmPrefillIntelQ3BF16,
   QmmPrefillIntelQ6BF16,
+  // 6-bit word-per-lane bit-stream decode (shaders/gather_qmm_word.comp -DSTREAM_BITS=6).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmWordQ6BF16,
+  GatherQmmWordQ6F16,
   Count,
 };
 

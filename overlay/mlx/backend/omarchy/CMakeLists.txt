@@ -1630,6 +1630,8 @@ omarchy_shader(gather_qmm_word_q3_fast_bf16 shaders/gather_qmm_word.comp -DSTREA
 omarchy_shader(gather_qmm_word_q3_fast_f16 shaders/gather_qmm_word.comp -DSTREAM_BITS=3 -DQ3_FAST_PTR=1 -DUSE_FP16=1)
 omarchy_shader(gather_qmm_word_q5_bf16 shaders/gather_qmm_word.comp -DSTREAM_BITS=5)
 omarchy_shader(gather_qmm_word_q5_f16 shaders/gather_qmm_word.comp -DSTREAM_BITS=5 -DUSE_FP16=1)
+omarchy_shader(gather_qmm_word_q6_bf16 shaders/gather_qmm_word.comp -DSTREAM_BITS=6)
+omarchy_shader(gather_qmm_word_q6_f16 shaders/gather_qmm_word.comp -DSTREAM_BITS=6 -DUSE_FP16=1)
 omarchy_shader(gather_qmm_nb_sub_f32 shaders/gather_qmm_sub.comp -DNO_BIAS=1)
 omarchy_shader(gather_qmm_nb_sub_f16 shaders/gather_qmm_sub.comp -DUSE_FP16=1 -DNO_BIAS=1)
 omarchy_shader(gather_qmm_nb_sub_bf16 shaders/gather_qmm_sub.comp -DUSE_BF16=1 -DNO_BIAS=1)

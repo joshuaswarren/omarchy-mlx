@@ -5434,8 +5434,8 @@ void dispatch_gather_qmm(
   // a word, the generic pack-factor path of the scalar kernel decodes it); 3- and 5-bit read the
   // K * bits / 32 words per row as a bit stream. Sorted 5-bit prefill also has the coopmat16 tile.
   if ((bits != 4 && bits != 8) &&
-      !((bits == 2 || bits == 3 || bits == 5) && transpose && !fp_mode && biases.has_value() &&
-        x.shape(-1) % 32 == 0)) {
+      !((bits == 2 || bits == 3 || bits == 5 || bits == 6) && transpose && !fp_mode &&
+        biases.has_value() && x.shape(-1) % 32 == 0)) {
     omarchy::unsupported(tag + " bits", out);
   }
   if (group_size != 32 && group_size != 64 && group_size != 128 &&
@@ -5827,8 +5827,8 @@ void dispatch_gather_qmm(
   const bool use_tile_coopmat8 = false;
   const bool use_tile_fp_coopmat8 = false;
 #endif
-  // Word-per-lane bit-stream decode (shaders/gather_qmm_word.comp -DSTREAM_BITS): 3- and
-  // 5-bit affine, bf16 or f16, group 32/64/128, one row per index. The element-per-lane
+  // Word-per-lane bit-stream decode (shaders/gather_qmm_word.comp -DSTREAM_BITS): 3-, 5-,
+  // and 6-bit affine, bf16 or f16, group 32/64/128, one row per index. The element-per-lane
   // kernels cost four loads per weight (word, scale, bias, x); this one loads whole words,
   // one scale and bias per 32 codes and x as uvec4, like the fp word route. Default on: on the
   // M5 Max (G17C) it took 3-bit bf16 from 22.19 to 0.98 ms per call at K 4096, N 8192, 8 experts,
@@ -5836,12 +5836,15 @@ void dispatch_gather_qmm(
   // turns it off.
   const char* word_stream_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD_STREAM");
   const auto& stream_caps = encoder.device().capabilities();
-  const bool word_stream = (bits == 3 || bits == 5) && transpose && !fp_mode && m == 1 &&
+  const bool word_stream = (bits == 3 || bits == 5 || bits == 6) &&
+      transpose && !fp_mode && m == 1 &&
       !no_bias && (word_stream_env == nullptr || word_stream_env[0] != '0') &&
       (out.dtype() == bfloat16 || out.dtype() == float16) && x.dtype() == out.dtype() &&
       scales_d.dtype() == out.dtype() && biases_d->dtype() == out.dtype() &&
       (group_size == 32 || group_size == 64 || group_size == 128) && k % 32 == 0 &&
       params.lhs_offset % 8 == 0 &&
+      stream_caps.storage_buffer_16bit_access && stream_caps.shader_int16 &&
+      (out.dtype() != float16 || stream_caps.shader_float16) &&
       (stream_caps.subgroup_size == 32u || stream_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (stream_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
   // Direct-bound 16x16x16 FP16 NAX tiled sorted-expert affine prefill
@@ -6310,10 +6313,17 @@ void dispatch_gather_qmm(
               ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3FastF16
                                         : omarchy::ComputeKernel::GatherQmmWordQ3FastBF16)
           : word_stream
-              ? (bits == 3 ? (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ3F16
-                                                     : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
-                           : (out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmWordQ5F16
-                                                     : omarchy::ComputeKernel::GatherQmmWordQ5BF16))
+              ? (bits == 3
+                     ? (out.dtype() == float16
+                            ? omarchy::ComputeKernel::GatherQmmWordQ3F16
+                            : omarchy::ComputeKernel::GatherQmmWordQ3BF16)
+                     : bits == 5
+                     ? (out.dtype() == float16
+                            ? omarchy::ComputeKernel::GatherQmmWordQ5F16
+                            : omarchy::ComputeKernel::GatherQmmWordQ5BF16)
+                     : (out.dtype() == float16
+                            ? omarchy::ComputeKernel::GatherQmmWordQ6F16
+                            : omarchy::ComputeKernel::GatherQmmWordQ6BF16))
           : word2_f16 ? omarchy::ComputeKernel::GatherQmmWord2F16
           : word2     ? omarchy::ComputeKernel::GatherQmmWord2BF16
           : word4_f16 ? omarchy::ComputeKernel::GatherQmmWordF16

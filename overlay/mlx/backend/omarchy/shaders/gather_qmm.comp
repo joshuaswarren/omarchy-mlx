@@ -211,7 +211,7 @@ void main() {
   uint value_mask = (1u << bits) - 1u;
   // 3- and 5-bit codes (transposed layout only) are a contiguous little-endian
   // bit stream along K, so a code can straddle two words: K * bits / 32 words per row.
-  bool bit_stream = bits == 3u || bits == 5u;
+  bool bit_stream = bits == 3u || bits == 5u || bits == 6u;
   uint words_per_row = bit_stream ? (params.matrix_k * bits) / 32u
                                   : params.matrix_k / pack_factor;
   uint groups_per_row = params.matrix_k / group_size;
