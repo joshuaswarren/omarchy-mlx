@@ -62,6 +62,7 @@ shared float rot_s;
 shared uint rot_count;
 shared float rot_defect;
 shared uint converged;
+shared int sh_scale_exp;
 shared float norms[1024];
 shared uint perm[1024];
 
@@ -94,6 +95,53 @@ void main() {
   }
   memoryBarrierBuffer();
   barrier();
+
+  // Exact power-of-two prescaling keeps column norms and dot products well
+  // inside normal float32 range across [1e-37, 1e+37] without mantissa
+  // rounding. Clamping the exponent to [-120, 120] keeps 2^(+-exp) normal
+  // under FTZ hardware; typical magnitudes stay unscaled (scale_exp == 0).
+  float local_max = 0.0;
+  float local_nonfinite = 0.0;
+  for (uint idx = tid; idx < r * c; idx += 256u) {
+    float x = work.values[base + idx];
+    if (isnan(x) || isinf(x)) {
+      local_nonfinite = 1.0;
+    } else {
+      local_max = max(local_max, abs(x));
+    }
+  }
+  red[tid] = local_max;
+  red2[tid] = local_nonfinite;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      red[tid] = max(red[tid], red[tid + stride]);
+      red2[tid] = max(red2[tid], red2[tid + stride]);
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    int se = 0;
+    if (red2[0] == 0.0 && red[0] > 0.0) {
+      frexp(red[0], se);
+      if (se >= -15 && se <= 16) {
+        se = 0;
+      } else {
+        se = clamp(se, -120, 120);
+      }
+    }
+    sh_scale_exp = se;
+  }
+  barrier();
+  int scale_exp = sh_scale_exp;
+  if (scale_exp != 0) {
+    for (uint idx = tid; idx < r * c; idx += 256u) {
+      work.values[base + idx] = ldexp(work.values[base + idx], -scale_exp);
+    }
+    memoryBarrierBuffer();
+    barrier();
+  }
+
   const uint max_sweeps = 60u;
   for (uint sweep = 0u; sweep < max_sweeps; ++sweep) {
     if (tid == 0u) {
@@ -135,19 +183,27 @@ void main() {
           float n2j = red3[0];
           // Pair-relative orthogonality defect drives both the skip and
           // the sweep convergence test; f32 rounding noise cannot spin
-          // the sweep loop the way a zero-rotation count can.
-          float defect = (n2i > 0.0 && n2j > 0.0)
-              ? abs(dot) / sqrt(n2i * n2j)
-              : 0.0;
+          // the sweep loop the way a zero-rotation count can. Compute
+          // sqrt(n2i) * sqrt(n2j) instead of sqrt(n2i * n2j) so moderate
+          // magnitudes cannot overflow or flush n2i * n2j.
+          float ni = sqrt(n2i);
+          float nj = sqrt(n2j);
+          float denom_n = ni * nj;
+          float defect = (denom_n > 0.0) ? abs(dot) / denom_n : 0.0;
           rot_defect = max(rot_defect, defect);
           if (defect <= 1e-6f) {
             rot_c = 1.0;
             rot_s = 0.0;
           } else {
             float gamma = (n2j - n2i) / (2.0 * dot);
-            float t = (gamma >= 0.0)
-                ? 1.0 / (gamma + sqrt(1.0 + gamma * gamma))
-                : -1.0 / (-gamma + sqrt(1.0 + gamma * gamma));
+            float ag = abs(gamma);
+            float t;
+            if (ag > 1e8) {
+              t = 0.5 / gamma;
+            } else {
+              float denom = ag + sqrt(1.0 + ag * ag);
+              t = (gamma >= 0.0) ? (1.0 / denom) : (-1.0 / denom);
+            }
             rot_c = 1.0 / sqrt(1.0 + t * t);
             rot_s = t * rot_c;
             rot_count++;
@@ -200,14 +256,38 @@ void main() {
 
   if (params.operation == 1u) {
     // Values-only: the column norms are the singular values; sort them
-    // descending through a shared permutation.
+    // descending through a shared permutation. Prescale each column by
+    // an exact power of two so high-condition-number columns cannot
+    // overflow or underflow before unscaling by scale_exp.
     for (uint j = tid; j < c; j += 256u) {
-      float part = 0.0;
+      float col_max = 0.0;
+      bool nonfinite = false;
       for (uint t = 0u; t < r; ++t) {
         float x = work.values[base + t * c + j];
-        part += x * x;
+        if (isnan(x) || isinf(x)) {
+          nonfinite = true;
+        } else {
+          col_max = max(col_max, abs(x));
+        }
       }
-      norms[j] = sqrt(part);
+      if (!nonfinite && col_max > 0.0) {
+        int ce;
+        frexp(col_max, ce);
+        ce = clamp(ce, -120, 120);
+        float part = 0.0;
+        for (uint t = 0u; t < r; ++t) {
+          float sx = ldexp(work.values[base + t * c + j], -ce);
+          part += sx * sx;
+        }
+        norms[j] = ldexp(ldexp(sqrt(part), ce), scale_exp);
+      } else {
+        float part = 0.0;
+        for (uint t = 0u; t < r; ++t) {
+          float x = work.values[base + t * c + j];
+          part += x * x;
+        }
+        norms[j] = sqrt(part);
+      }
     }
       memoryBarrierBuffer();
     barrier();
@@ -230,6 +310,11 @@ void main() {
     barrier();
     for (uint j = tid; j < c; j += 256u) {
       s_out.values[matrix * c + j] = norms[perm[j]];
+    }
+  } else if (scale_exp != 0) {
+    // Restore original scale in work for the finalize pass.
+    for (uint idx = tid; idx < r * c; idx += 256u) {
+      work.values[base + idx] = ldexp(work.values[base + idx], scale_exp);
     }
   }
 }

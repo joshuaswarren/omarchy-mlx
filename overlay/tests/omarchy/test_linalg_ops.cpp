@@ -1302,6 +1302,156 @@ TEST_CASE("svd full factors reconstruct the matrix") {
   expect_close(to_float(vvt), to_float(host_identity(2)), 1e-4, "Vt^T Vt = I");
 }
 
+TEST_CASE("svd scale invariance across extreme float32 magnitudes") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // [[1, 2, 3], [4, 5, 6], [7, 8, 10]]: non-symmetric full-rank 3x3.
+  // Regression: sqrt(n2i * n2j) overflowed at ~1e10 (giving defect=0 and
+  // skipping all Jacobi rotations) and underflowed at ~1e-10 (stalling past
+  // the 60-sweep cap); raw x*x overflowed/underflowed at 1e+-20.
+  const HostMatrix base = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0};
+  const HostMatrix at = host_transpose(base, 3, 3);
+  const HostMatrix ata = host_matmul(at, base, 3, 3, 3);
+  const HostMatrix eig = host_sym_eigvals(ata, 3);
+  HostMatrix ref_s(3);
+  for (int i = 0; i < 3; ++i) {
+    ref_s[i] = std::sqrt(eig[2 - i]);
+  }
+  const double scales[] = {1e-30, 1e-12, 1e-10, 1e10, 1e20, 1e30};
+  for (double sc : scales) {
+    HostMatrix a(9);
+    for (size_t i = 0; i < 9; ++i) {
+      a[i] = base[i] * sc;
+    }
+    array device = device_matrix(stream, a, Shape{3, 3});
+    auto outs = linalg::svd(device, /*compute_uv=*/true, stream);
+    auto u_flat = readback_f32(stream, outs[0]);
+    auto s_flat = readback_f32(stream, outs[1]);
+    auto vt_flat = readback_f32(stream, outs[2]);
+    auto s_only =
+        readback_f32(stream, linalg::svd(device, /*compute_uv=*/false, stream).at(0));
+    REQUIRE_EQ(s_flat.size(), static_cast<size_t>(3));
+    REQUIRE_EQ(s_only.size(), static_cast<size_t>(3));
+    for (int i = 0; i < 3; ++i) {
+      const double want = ref_s[i] * sc;
+      const double tol = 1e-4 * ref_s[0] * sc;
+      CHECK_MESSAGE(
+          std::abs(static_cast<double>(s_flat[i]) - want) <= tol,
+          "svd full scale=", sc, " s[", i, "]=", s_flat[i], " want=", want);
+      CHECK_MESSAGE(
+          std::abs(static_cast<double>(s_only[i]) - want) <= tol,
+          "svd values-only scale=", sc, " s[", i, "]=", s_only[i], " want=", want);
+    }
+    HostMatrix u = reshape(u_flat, 0, 3, 3);
+    HostMatrix vt = reshape(vt_flat, 0, 3, 3);
+    HostMatrix utu = host_matmul(host_transpose(u, 3, 3), u, 3, 3, 3);
+    HostMatrix vvt = host_matmul(vt, host_transpose(vt, 3, 3), 3, 3, 3);
+    expect_close(to_float(utu), to_float(host_identity(3)), 1e-4, "scaled U^T U = I");
+    expect_close(to_float(vvt), to_float(host_identity(3)), 1e-4, "scaled Vt Vt^T = I");
+    HostMatrix sm(9, 0.0);
+    for (int i = 0; i < 3; ++i) {
+      sm[i * 3 + i] = static_cast<double>(s_flat[i]);
+    }
+    HostMatrix rec = host_matmul(host_matmul(u, sm, 3, 3, 3), vt, 3, 3, 3);
+    for (size_t i = 0; i < 9; ++i) {
+      CHECK_MESSAGE(
+          std::abs(rec[i] - a[i]) <= 1e-4 * ref_s[0] * sc,
+          "svd scaled reconstruction scale=", sc, " idx=", i);
+    }
+  }
+
+  // pinv on [[3, 2], [2, 3]] * 1e10 = [[0.6, -0.4], [-0.4, 0.6]] * 1e-10.
+  HostMatrix sym_hi = {3e10, 2e10, 2e10, 3e10};
+  auto p_flat = readback_f32(
+      stream, linalg::pinv(device_matrix(stream, sym_hi, Shape{2, 2}), stream));
+  REQUIRE_EQ(p_flat.size(), static_cast<size_t>(4));
+  const HostMatrix p_ref = {6e-11, -4e-11, -4e-11, 6e-11};
+  for (int i = 0; i < 4; ++i) {
+    CHECK_MESSAGE(
+        std::abs(static_cast<double>(p_flat[i]) - p_ref[i]) <= 1e-14,
+        "pinv 1e10 idx=", i, " got=", p_flat[i], " want=", p_ref[i]);
+  }
+}
+
+TEST_CASE("svd rank-deficient and zero matrices stay orthonormal") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // Regression:
+  // 1) signs[jj] was left uninitialized for zero singular values, leaking
+  //    shared-memory garbage into Vt (tall/square) and U (wide).
+  // 2) Gram-Schmidt completion initialized column col from e_col, which
+  //    collapsed to zero whenever e_col lay in the span of earlier columns
+  //    (e.g. [[0, 0], [0, 1]], where u[:, 0] == e_1).
+  struct Case {
+    const char* label;
+    int m;
+    int n;
+    HostMatrix a;
+  };
+  std::vector<Case> cases = {
+      {"rank1_2x2_e1", 2, 2, {0.0, 0.0, 0.0, 1.0}},
+      {"zero_2x2", 2, 2, {0.0, 0.0, 0.0, 0.0}},
+      {"rank1_tall_3x2", 3, 2, {0.0, 0.0, 0.0, 0.0, 0.0, 1.0}},
+      {"rank1_wide_2x3", 2, 3, {0.0, 0.0, 0.0, 0.0, 0.0, 1.0}},
+  };
+  // Also cover r > 256 in the parallel basis-vector selection reduction.
+  HostMatrix tall300(300 * 4, 0.0);
+  tall300[299 * 4 + 3] = 5.0;
+  tall300[260 * 4 + 1] = 3.0;
+  cases.push_back({"rank2_tall_300x4", 300, 4, std::move(tall300)});
+
+  for (const auto& tc : cases) {
+    const int m = tc.m;
+    const int n = tc.n;
+    const int k = std::min(m, n);
+    array device = device_matrix(stream, tc.a, Shape{m, n});
+    auto outs = linalg::svd(device, /*compute_uv=*/true, stream);
+    auto u_flat = readback_f32(stream, outs[0]);
+    auto s_flat = readback_f32(stream, outs[1]);
+    auto vt_flat = readback_f32(stream, outs[2]);
+    REQUIRE_EQ(u_flat.size(), static_cast<size_t>(m * m));
+    REQUIRE_EQ(s_flat.size(), static_cast<size_t>(k));
+    REQUIRE_EQ(vt_flat.size(), static_cast<size_t>(n * n));
+    for (float v : u_flat) {
+      CHECK(std::isfinite(v));
+    }
+    for (float v : vt_flat) {
+      CHECK(std::isfinite(v));
+    }
+    HostMatrix u(u_flat.begin(), u_flat.end());
+    HostMatrix vt(vt_flat.begin(), vt_flat.end());
+    HostMatrix utu = host_matmul(host_transpose(u, m, m), u, m, m, m);
+    HostMatrix vvt = host_matmul(vt, host_transpose(vt, n, n), n, n, n);
+    expect_close(
+        to_float(utu),
+        to_float(host_identity(m)),
+        1e-4,
+        std::string(tc.label) + " U^T U = I");
+    expect_close(
+        to_float(vvt),
+        to_float(host_identity(n)),
+        1e-4,
+        std::string(tc.label) + " Vt Vt^T = I");
+    HostMatrix us(m * k, 0.0);
+    for (int i = 0; i < m; ++i) {
+      for (int j = 0; j < k; ++j) {
+        us[i * k + j] = u[i * m + j] * static_cast<double>(s_flat[j]);
+      }
+    }
+    HostMatrix vt_top(vt.begin(), vt.begin() + k * n);
+    HostMatrix rec = host_matmul(us, vt_top, m, k, n);
+    expect_close(
+        to_float(rec),
+        to_float(tc.a),
+        1e-4,
+        std::string(tc.label) + " reconstruction");
+  }
+}
+
 TEST_CASE("cholesky_inv matches the analytic inverse") {
   if (!compute_available()) {
     return;
