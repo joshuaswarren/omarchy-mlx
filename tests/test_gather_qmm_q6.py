@@ -142,11 +142,12 @@ class TestGatherQmmQ6(unittest.TestCase):
         probe = """
 import numpy as np, mlx.core as mx
 
-def ulp_limit(ref_f64, mantissa_bits):
-    abs_r = np.abs(ref_f64)
-    exp = np.floor(np.log2(np.maximum(abs_r, 2.0 ** -14)))
-    ulp = np.ldexp(1.0, exp.astype(np.int32) - mantissa_bits)
-    return np.maximum(1.5 * ulp, 2.0 ** -(mantissa_bits - 1))
+def tensor_ulp_tol(ref_f64, mantissa_bits):
+    # Matches overlay/tests/omarchy/test_matmul_family.cpp:11417:
+    # 1.5 output-dtype steps at the tensor's max_abs scale.
+    max_abs = float(np.max(np.abs(ref_f64)))
+    exp = int(np.floor(np.log2(max(max_abs, 2.0 ** -14))))
+    return 1.5 * float(np.ldexp(1.0, exp - mantissa_bits))
 
 mx.random.seed(2026)
 
@@ -185,10 +186,10 @@ for e, n, k, gs, b, top_k, dt_name, mantissa in decode_cases:
         for tk_i in range(top_k):
             ref[bi_i, tk_i, 0, :] = x_np[bi_i, 0, 0, :] @ wd[idx_np[bi_i, tk_i]].T
     diff = np.abs(y_np.astype(np.float64) - ref)
-    lim = ulp_limit(ref, mantissa)
-    worst_ratio = float(np.max(diff / lim))
-    assert worst_ratio <= 1.0, (
-        f"decode parity fail {(e,n,k,gs,b,dt_name)} max_abs={float(np.max(diff)):.6f} worst_ratio={worst_ratio:.3f}"
+    tol = tensor_ulp_tol(ref, mantissa)
+    max_diff = float(np.max(diff))
+    assert max_diff <= tol, (
+        f"decode parity fail {(e,n,k,gs,b,dt_name)} max_diff={max_diff:.6f} tol={tol:.6f}"
     )
 
 # 2. Multi-row m > 1 (scalar bit_stream path in gather_qmm.comp): BF16, F16, F32 across g=32/64/128.
@@ -218,10 +219,10 @@ for e, n, k, gs, m_rows, dt_name, mantissa in scalar_cases:
     for bi_i in range(2):
         ref[bi_i] = x_np[bi_i] @ wd[idx_np[bi_i]].T
     diff = np.abs(y_np.astype(np.float64) - ref)
-    lim = ulp_limit(ref, mantissa) if mantissa < 23 else np.maximum(1e-4, 1e-4 * np.abs(ref))
-    worst_ratio = float(np.max(diff / lim))
-    assert worst_ratio <= 1.0, (
-        f"scalar parity fail {(e,n,k,gs,m_rows,dt_name)} max_abs={float(np.max(diff)):.6f} worst_ratio={worst_ratio:.3f}"
+    tol = tensor_ulp_tol(ref, mantissa) if mantissa < 23 else max(1e-4, 1e-4 * float(np.max(np.abs(ref))))
+    max_diff = float(np.max(diff))
+    assert max_diff <= tol, (
+        f"scalar parity fail {(e,n,k,gs,m_rows,dt_name)} max_diff={max_diff:.6f} tol={tol:.6f}"
     )
 print("Q6_PARITY_OK")
 """
