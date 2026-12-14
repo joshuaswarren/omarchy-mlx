@@ -702,6 +702,29 @@ VulkanAllocator::VulkanAllocator()
       default_cache_limit(vram_total > 0 ? vram_total : total);
 }
 
+// Reuse-cache floor under ceiling pressure (MLX_OMARCHY_CACHE_FLOOR_MB,
+// default 512 MiB, 0 disables): when resident weights keep the working
+// set above the ceiling permanently, pressure releases must not drain
+// the cache - releasing `held - ceiling` on every activation temporary
+// empties it each time, and the driver frees and re-allocs the same size
+// classes per decode step (37.8K NV_ESC_RM_ALLOC + 30.7K NV_ESC_RM_FREE
+// ioctls on a 17 GB model, ~0.43 tok/s on an RTX 5060 Ti).
+size_t cache_floor_bytes() {
+  static const size_t floor = [] {
+    const char* env = std::getenv("MLX_OMARCHY_CACHE_FLOOR_MB");
+    if (env == nullptr || *env == '\0') {
+      return size_t{512} << 20;
+    }
+    char* end = nullptr;
+    const long mb = std::strtol(env, &end, 10);
+    if (end == env || mb < 0) {
+      return size_t{512} << 20;
+    }
+    return size_t(mb) << 20;
+  }();
+  return floor;
+}
+
 size_t VulkanAllocator::held_bytes(bool device_local, size_t request) const {
   // Weight buffers are device_local on every GPU: on UMA that is the one
   // heap every route shares, on a discrete card it is VRAM, which only
@@ -802,10 +825,18 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   const size_t held = held_bytes(want_device_local, size);
   if (held > ceiling) {
-    cache.release_cached_buffers(held - ceiling);
-    if (alloc_stats().enabled) {
-      alloc_stats().releases++;
-      alloc_stats().released_bytes += held - ceiling;
+    // Bound the release by the reuse floor: a fitting block would already
+    // have been reused above, so what stays under the floor is reserve
+    // the driver cannot reclaim anyway without an OOM - and the OOM
+    // retry below does a full clear when the driver actually refuses.
+    if (const size_t release = cache_release_target(
+            held - ceiling, cache.cache_size(), cache_floor_bytes());
+        release > 0) {
+      cache.release_cached_buffers(release);
+      if (alloc_stats().enabled) {
+        alloc_stats().releases++;
+        alloc_stats().released_bytes += release;
+      }
     }
   }
   // Fail-fast on a discrete card before the driver silently migrates the

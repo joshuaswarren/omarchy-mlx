@@ -538,4 +538,23 @@ inline DeviceTeardownPlan plan_device_teardown(
   };
 }
 
+// Bytes to release from the reuse cache under ceiling pressure, bounded
+// by a floor: at most `over` and never below `floor`. On a discrete card
+// where resident weights keep the working set above the ceiling
+// permanently, an unbounded release flushes the whole cache on every
+// activation temporary - the driver then frees and re-allocs the same
+// size classes per decode (the RTX 5060 Ti flush storm). The floor keeps
+// reusable blocks alive; the OOM retry remains the hard fallback that
+// clears everything when the driver actually refuses.
+inline size_t cache_release_target(
+    size_t over,
+    size_t cache_bytes,
+    size_t floor) {
+  if (cache_bytes <= floor) {
+    return 0;
+  }
+  const size_t releasable = cache_bytes - floor;
+  return over < releasable ? over : releasable;
+}
+
 } // namespace mlx::core::omarchy
