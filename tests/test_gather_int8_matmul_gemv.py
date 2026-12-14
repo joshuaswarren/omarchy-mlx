@@ -125,7 +125,7 @@ class TestGatherInt8MatmulGemv(unittest.TestCase):
         import mlx.core as mx  # type: ignore
 
         dev_name = str(mx.device_info().get("device_name", ""))
-        default_part = ("RADV GFX1201" in dev_name) or ("G14C" in dev_name)
+        default_part = ("RADV GFX1201" in dev_name) or ("G14C" in dev_name) or ("BMG" in dev_name)
         ids = _kernel_ids()
 
         probe = """
