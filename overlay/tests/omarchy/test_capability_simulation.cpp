@@ -4078,6 +4078,34 @@ TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
   CHECK(!qmm_swiglu_r2s19_p2_want(g13c));
 }
 
+// QMM_W2_PIPE twin of the 256-lane R2S8 resnorm fast tile
+// (QmmVecQ4ResNormBF16R2S8W2VecFastP2), the fallback for every
+// non-2560 resnorm-fold width: default ON for RADV GFX1201 (the
+// measured RX 9070 ABBA part); the env veto/opt-in overrides.
+TEST_CASE("resnorm r2s8 pipelined p2 default part") {
+  using namespace omarchy;
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  EnvScope p2("MLX_OMARCHY_RESNORM_R2S8_P2");
+  unsetenv("MLX_OMARCHY_RESNORM_R2S8_P2");
+
+  // Unset: RADV GFX1201 takes the pipelined tile; other parts keep the
+  // serial-load variant.
+  CHECK(qmm_resnorm_r2s8_p2_default_part(radv));
+  CHECK(!qmm_resnorm_r2s8_p2_default_part(g14c));
+  CHECK(!qmm_resnorm_r2s8_p2_default_part(llp));
+
+  // =1 opts any part in; =0 and the empty string behave as a veto /
+  // unset respectively (=0 vetoes even the RADV default).
+  setenv("MLX_OMARCHY_RESNORM_R2S8_P2", "1", 1);
+  CHECK(qmm_resnorm_r2s8_p2_default_part(g14c));
+  CHECK(qmm_resnorm_r2s8_p2_default_part(llp));
+  setenv("MLX_OMARCHY_RESNORM_R2S8_P2", "0", 1);
+  CHECK(!qmm_resnorm_r2s8_p2_default_part(radv));
+}
+
 // BEY-05 wire: the lm_head R2S32W2 arm won the matched 16-inch M1 Max ABBA against
 // R2S16W2FastMidsbB1 on G13C's measured greedy decode, so G13C is in the
 // shared R2S32 default list both lm_head sites consult, while the midsb
