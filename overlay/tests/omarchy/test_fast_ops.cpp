@@ -5711,7 +5711,7 @@ TEST_CASE("scaled_dot_product_attention tiles queries past the score binding ran
   array k(k_data.begin(), Shape{B, KV, kL, D}, float32);
   array v(v_data.begin(), Shape{B, KV, kL, D}, float32);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "causal", std::nullopt, std::nullopt, stream);
+      q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
   require_close(
       flat(out, stream),
       host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
