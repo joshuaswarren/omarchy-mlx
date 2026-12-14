@@ -1816,8 +1816,7 @@ void dispatch_matmul(
   }();
   const bool f16_vec_batch = f16_vec_batch_enabled && !sdpa &&
       causal.second == CausalSkip::None && out.dtype() == float16 &&
-      params.matrix_m >= 1u &&
-      params.matrix_m <= (gemv_batch_g14c_default && params.reduce_size < params.matrix_k ? 4u : 8u) &&
+      params.matrix_m >= 1u && params.matrix_m <= 8u &&
       b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
       params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
       params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
@@ -28450,7 +28449,11 @@ void Int8Matmul::eval_gpu(
       static_cast<uint64_t>(params.matrix_m) * gemv_batch_k16;
   const bool gemv_batch_ready = gemv_batch_part_ok &&
       int8_coop_i8_env == 0u && !int8_imad_forced() && !int8_f32fma_forced() &&
-      params.matrix_m >= 1u && params.matrix_m <= 8u &&
+      params.matrix_m >= 1u &&
+      params.matrix_m <= (gemv_batch_g14c_default &&
+                              params.reduce_size < params.matrix_k
+                          ? 4u
+                          : 8u) &&
       params.matrix_n >= 1u &&
       (params.matrix_k % 64u) == 0u &&
       params.reduce_size >= 64u && (params.reduce_size % 64u) == 0u &&
