@@ -146,10 +146,13 @@ cases = [
     (2, 131, 512, 64, True, False),
     (3, 192, 512, 128, False, True),
     (4, 256, 1024, 256, True, True),
-    (5, 131, 1024, 512, False, False),
-    (6, 256, 2304, 256, True, False),
-    (7, 129, 2304, 64, True, True),
+    (5, 131, 1024, 1024, False, False),
+    (6, 256, 2304, 2304, True, False),
+    (7, 129, 2304, 2304, True, True),
     (8, 256, 2304, 2304, False, True),
+    (2, 256, 1024, 512, False, False),
+    (4, 256, 2304, 256, True, False),
+    (3, 129, 2304, 64, True, True),
     (1, 1, 2304, 128, True, False),
     (1, 1, 2304, 128, True, True),
     (4, 256, 2048, 2048, True, False),
@@ -243,6 +246,36 @@ elif mode == "trace":
                 dispatched_off,
                 f"Kill switch failed: Int8MatmulGemvBatch{b}Op still dispatched",
             )
+
+        # On Apple M2 Max (G14C) default, multi-group M=8 falls back to
+        # Int8MatmulF32CoopDirectOp (measured faster at M>4 multi-group), while
+        # RADV GFX1201 dispatches Int8MatmulGemvBatch8Op for all M<=8.
+        if default_part:
+            mg8_probe = (
+                "import mlx.core as mx\n"
+                "x = mx.zeros((8, 512), dtype=mx.int8)\n"
+                "w = mx.zeros((256, 512), dtype=mx.int8)\n"
+                "xs = mx.ones((8, 2), dtype=mx.float32)\n"
+                "ws = mx.ones((256, 2), dtype=mx.float32)\n"
+                "b = mx.zeros((256,), dtype=mx.float32)\n"
+                "y = mx.fast.int8_matmul(x, xs, w, ws, b, group=256, swiglu=False)\n"
+                "mx.eval(y)\n"
+            )
+            env_mg8 = env_base.copy()
+            env_mg8["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+            p_mg8 = subprocess.run(
+                ["python3", "-c", mg8_probe],
+                env=env_mg8,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+            )
+            mg8_ids = {int(m.group(1)) for m in re.finditer(r"kernel=(\d+)", p_mg8.stdout + "\n" + p_mg8.stderr)}
+            if "G14C" in dev_name:
+                self.assertNotIn(ids["Int8MatmulGemvBatch8Op"], mg8_ids)
+            elif "RADV GFX1201" in dev_name:
+                self.assertIn(ids["Int8MatmulGemvBatch8Op"], mg8_ids)
 
 
 if __name__ == "__main__":

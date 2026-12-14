@@ -1816,7 +1816,8 @@ void dispatch_matmul(
   }();
   const bool f16_vec_batch = f16_vec_batch_enabled && !sdpa &&
       causal.second == CausalSkip::None && out.dtype() == float16 &&
-      params.matrix_m >= 1u && params.matrix_m <= 8u &&
+      params.matrix_m >= 1u &&
+      params.matrix_m <= (gemv_batch_g14c_default && params.reduce_size < params.matrix_k ? 4u : 8u) &&
       b_transposed && !a_transposed && !use_c && alpha == 1.0f &&
       params.matrix_k >= 64u && (params.matrix_k & 3u) == 0u &&
       params.matrix_n >= 64u && (params.lhs_gap & 3u) == 0u &&
@@ -28426,10 +28427,13 @@ void Int8Matmul::eval_gpu(
   // MLX_OMARCHY_INT8_GEMV_BATCH=0 restores fallback, =1 opts in on any
   // subgroup32-capable GPU (e.g., Apple M5 Max G17C, M1 Max G13C, B60).
   const char* gemv_batch_env = omarchy::env_str("MLX_OMARCHY_INT8_GEMV_BATCH");
+  const bool gemv_batch_g14c_default =
+      gemv_batch_env == nullptr &&
+      caps.device_name.find("G14C") != std::string::npos;
   const bool gemv_batch_part_ok = gemv_batch_env != nullptr
       ? (gemv_batch_env[0] != '\0' && std::strcmp(gemv_batch_env, "0") != 0)
       : (caps.device_name.find("RADV GFX1201") != std::string::npos ||
-         caps.device_name.find("G14C") != std::string::npos);
+         gemv_batch_g14c_default);
   constexpr uint32_t kInt8GemvBatchSubgroupOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT |
       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
