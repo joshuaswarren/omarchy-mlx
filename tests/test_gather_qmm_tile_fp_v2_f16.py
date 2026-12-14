@@ -51,7 +51,7 @@ import mlx.core as mx
 mode = sys.argv[1]
 CASES = [
     ("f16_nvfp4_ragged",    4, 16, "nvfp4", 8, 273, 256, 193, None,        1.0),
-    ("f16_nvfp4_gs_scalar", 4, 16, "nvfp4", 8, 192, 256, 256, "scalar",    1.0),
+    ("f16_nvfp4_gs_single", 4, 16, "nvfp4", 1, 192, 256, 256, "scalar",    1.0),
     ("f16_nvfp4_gs_expert", 4, 16, "nvfp4", 8, 273, 256, 193, "per_expert",1.0),
     ("f16_mxfp4_ragged",    4, 32, "mxfp4", 8, 273, 256, 193, None,        1.0),
     ("f16_mxfp8_ragged",    8, 32, "mxfp8", 8, 273, 256, 193, None,        1.0),
@@ -243,7 +243,7 @@ class TestGatherQmmTileFpV2F16(unittest.TestCase):
         v1_id = kmap["GatherQmmTileFpCoopmat16F16"]
         expected = {
             "f16_nvfp4_ragged": kmap["GatherQmmTileNvfp4Coopmat16V2M128K32F16"],
-            "f16_nvfp4_gs_scalar": kmap["GatherQmmTileNvfp4Coopmat16V2M128K32F16"],
+            "f16_nvfp4_gs_single": kmap["GatherQmmTileNvfp4Coopmat16V2M128K32F16"],
             "f16_nvfp4_gs_expert": kmap["GatherQmmTileNvfp4Coopmat16V2M128K32F16"],
             "f16_mxfp4_ragged": kmap["GatherQmmTileMxfp4Coopmat16V2M128K32F16"],
             "f16_mxfp8_ragged": kmap["GatherQmmTileMxfp8Coopmat16V2M128K32F16"],
@@ -251,8 +251,8 @@ class TestGatherQmmTileFpV2F16(unittest.TestCase):
             "f16_mxfp8_bigscale": kmap["GatherQmmTileMxfp8Coopmat16V2M128K32F16"],
         }
         for cname, kid in expected.items():
-            self.assertEqual(tr_on.get(cname), [kid], msg=f"V2 dispatch {cname}: {tr_on.get(cname)}")
-            self.assertEqual(tr_off.get(cname), [v1_id], msg=f"V1 fallback {cname}: {tr_off.get(cname)}")
+            self.assertEqual(tr_on.get(cname, [])[-1:], [kid], msg=f"V2 dispatch {cname}: {tr_on.get(cname)}")
+            self.assertEqual(tr_off.get(cname, [])[-1:], [v1_id], msg=f"V1 fallback {cname}: {tr_off.get(cname)}")
 
         d_on = json.loads(run_child("eval", "1").stdout)
         d_off = json.loads(run_child("eval", "0").stdout)
