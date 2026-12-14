@@ -232,6 +232,23 @@ def _spec_hex_list(value):
     return out or None
 
 
+def _controllers_text(value):
+    # IOInterruptControllers names one controller per IOInterruptSpecifiers
+    # entry. A multi-interrupt node (t8132 ane: two specifiers, both on one
+    # AIC) arrives as a list, which _text() turned into a Python list repr
+    # ("['IOInterruptController0000009F', ...]"). Keep the schema's single
+    # string: the distinct names in first-seen order joined by ",", so a node
+    # whose interrupts share one controller reads like a one-interrupt node.
+    if not isinstance(value, list):
+        return _text(value)
+    names = []
+    for item in value:
+        name = _raw_text(item)
+        if name and name not in names:
+            names.append(name)
+    return _text(",".join(names)) if names else None
+
+
 def _u32_hex(value):
     # IORegistry OSData 4-byte host-endian integer as hex (e.g. dart-options
     # <25000000> -> "0x25"); other binary blobs as raw hex, ints as hex.
@@ -526,9 +543,11 @@ try:
             entry["compatible"] = _compatible(node)
             entry["reg"] = _reg(node)
             entry["reg_ranges"] = _reg_ranges(node)
-            for key in ("IOInterruptControllers", "IOClass"):
-                if key in entry:
-                    entry[key] = _text(entry[key])
+            if "IOInterruptControllers" in entry:
+                entry["IOInterruptControllers"] = _controllers_text(
+                    entry["IOInterruptControllers"])
+            if "IOClass" in entry:
+                entry["IOClass"] = _text(entry["IOClass"])
             if "IOInterruptSpecifiers" in entry:
                 entry["IOInterruptSpecifiers"] = _spec_hex_list(
                     entry["IOInterruptSpecifiers"])
@@ -596,7 +615,7 @@ try:
             entry["reg"] = _reg(node)
             entry["reg_ranges"] = _reg_ranges(node)
             if "IOInterruptControllers" in entry:
-                entry["IOInterruptControllers"] = _text(
+                entry["IOInterruptControllers"] = _controllers_text(
                     entry["IOInterruptControllers"])
             if "IOInterruptSpecifiers" in entry:
                 entry["IOInterruptSpecifiers"] = _spec_hex_list(
