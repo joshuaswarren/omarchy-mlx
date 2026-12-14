@@ -17764,7 +17764,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             icaps.cooperative_matrix_bf16 && icaps.subgroup_size == 32u &&
             omarchy::cooperative_matrix_advertises(
                 icaps.cooperative_matrix_shapes, intel_shape) &&
-            (16u * 32u * 2u + 8u * 16u * 4u) <=
+            (16u * 32u * 2u + 8u * 16u * 4u + 16u * 16u * 2u) <=
                 icaps.max_compute_shared_memory_size &&
             (params.lhs_offset & 7u) == 0u &&
             (params.output_offset & 1u) == 0u;
