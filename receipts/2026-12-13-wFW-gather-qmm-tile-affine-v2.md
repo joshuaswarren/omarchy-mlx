@@ -8,7 +8,7 @@
 
 ## 1. Root Cause
 
-`use_tile_affine_coopmat16_f16` (FP16) and BF16 `use_tile_coopmat16` (affine branch) dispatched `GatherQmmTileAffineCoopmat16{F16,BF16}` (V1: 128 lanes = 4 subgroups, 64x64x32 tile, 12.5 KiB shared, scalar 2-byte input_x/input_w staging with `k0 / group_size` per-K integer division, per-16-weights `sW` bank-conflicting transpose, and `n_m`-conditional accumulator loads). The FP-sibling V2 pattern (`gather_qmm_tile_fp_coopmat16_v2_bf16.comp`, 256 lanes = 8 subgroups, 128x128x32 tile, padded 24 KiB shared, vectorized `bf16vec4` / `uvec2` / `uvec4` staging, zero shared transpose, shift-based group index, hoisted `sLhs` / per-thread row pointer) had **no affine twin** — the highest-traffic MoE prefill family (Qwen1.5-MoE, Qwen4-35B-A3B, Inkling-2-Mini).
+`use_tile_affine_coopmat16_f16` (FP16) and BF16 `use_tile_coopmat16` (affine branch) dispatched `GatherQmmTileAffineCoopmat16{F16,BF16}` (V1: 128 lanes = 4 subgroups, 64x64x32 tile, 12.5 KiB shared, scalar 2-byte input_x/input_w staging with `k0 / group_size` per-K integer division, per-16-weights `sW` bank-conflicting transpose, and `n_m`-conditional accumulator loads). The FP-sibling V2 pattern (`gather_qmm_tile_fp_coopmat16_v2_bf16.comp`, 256 lanes = 8 subgroups, 128x128x32 tile, padded 24 KiB shared, vectorized `bf16vec4` / `uvec2` / `uvec4` staging, zero shared transpose, shift-based group index, hoisted `sLhs` / per-thread row pointer) had **no affine twin** — the highest-traffic MoE prefill family (Qwen1.5-MoE, Qwen4-35B-A3B, Qwen3-30B-A3B, Mixtral).
 
 ## 2. Shader
 
@@ -26,7 +26,7 @@ Mirrors the FP-sibling V2 gate inside both `use_tile_affine_coopmat16_f16` and t
 - `MLX_OMARCHY_NAX_V2` default ON, `=0` kill switch.
 - `MLX_OMARCHY_GATHER_AFFINE_V2_TM` override (unset default: `M64K32` when `mean_rows = index_count / tile_experts < 32`, `M128K32` otherwise — measured crossover, see §5).
 - Shared-memory floor `20,480u` (`M64`) / `26,624u` (`M128`), `wg >= 256u`, `lhs_offset % 4 == 0`, `rhs_offset % 2 == 0` (Q4) / `% 4 == 0` (Q8), `capsim::require_backed("GatherQmmTileAffineCoopmat16V2{F16,BF16}", ...)`.
-- All 8 kernels registered unconditionally in `CMakeLists.txt` (outside `OMARCHY_BF16_DIRECT`), pinned to `256u` in `kernel_subgroup32_workgroup`, wired in `shader_bytes` + `#ifdef MLX_OMARCHY_BF16_DIRECT` `#else` stub fallback. Zero `device.h` edits.
+- 4 FP16 kernels registered unconditionally in `CMakeLists.txt` (outside `OMARCHY_BF16_DIRECT`) and 4 BF16 kernels registered under `if(OMARCHY_BF16_DIRECT)`, pinned to `256u` in `kernel_subgroup32_workgroup`, wired in `shader_bytes` + `#ifdef MLX_OMARCHY_BF16_DIRECT` `#else` stub fallback. Zero `device.h` edits.
 
 ## 4. Live Unit / Dispatch / 0-ULP Parity Suite (`tests/test_gather_qmm_tile_affine_v2.py`)
 
@@ -44,12 +44,12 @@ Result: **3/3 PASS** (`Ran 3 tests in 1.893s`, `OK`):
 
 | Regime | V1 ms | M64 ms | M128 ms |
 |---|---:|---:|---:|
-| mean 512/60 = 8.5 rows/expert (`Qwen1.5-MoE M512`) | `2.35` | `1.21` (`1.94x`) | `1.05` (`2.24x`) |
-| mean 2048/60 = 34.1 rows/expert (`Qwen1.5-MoE M2048`) | `6.52` | `1.69` (`3.85x`) | `1.67` (`3.90x`) |
-| mean 512/256 = 2 rows/expert (`Qwen4 M512`) | `3.90` | `1.52` (`2.56x`) | `1.96` (`1.99x`) |
-| mean 2048/256 = 8 rows/expert (`Qwen4 M2048`) | `7.28` | `1.90` (`3.83x`) | `1.83` (`3.99x`) |
+| mean `(512*4)/60 = 34.1` rows/expert (`Qwen1.5-MoE M512`) | `2.35` | `1.21` (`1.94x`) | `1.05` (`2.24x`) |
+| mean `(2048*4)/60 = 136.5` rows/expert (`Qwen1.5-MoE M2048`) | `6.52` | `1.69` (`3.85x`) | `1.67` (`3.90x`) |
+| mean `(512*8)/256 = 16.0` rows/expert (`Qwen4 M512`) | `3.90` | `1.52` (`2.56x`) | `1.96` (`1.99x`) |
+| mean `(2048*8)/256 = 64.0` rows/expert (`Qwen4 M2048`) | `7.28` | `1.90` (`3.83x`) | `1.83` (`3.99x`) |
 
-`M128` dominates when `mean >= ~8-32` rows/expert; `M64` wins the `2-8` rows/expert regime (less idle `sg_row_base` stall for short runs). Default threshold `index_count >= 32 * tile_experts` picks the measured winner in both regimes.
+`M128` wins at `mean >= 32` rows/expert (`34.1`, `64.0`, `136.5`); `M64` wins at `mean < 32` (`16.0`, avoiding idle `sg_m = 1` subgroups on short runs). Default threshold `index_count >= 32 * tile_experts` picks the measured winner in both regimes.
 
 ## 6. Op-Level Dense F16/BF16 Q4/Q8 Prefill 4-Pair ABBA (`MLX_OMARCHY_NAX_V2=0` V1 vs Unset Default V2)
 
