@@ -3353,3 +3353,102 @@ TEST_CASE("two-level chunked float cumsum matches CPU and single-workgroup ScanR
         static_cast<int64_t>(omarchy::ComputeKernel::ScanRowsF32));
   }
 }
+
+TEST_CASE("scan_suffix and scan_general handle >65535 rows with 256 rows/WG") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream gpu = gpu_stream();
+  Stream cpu = new_stream(Device::cpu);
+  auto check_f32 = [&](array got, array ref, float tol, const char* tag) {
+    eval({got, ref});
+    omarchy::get_command_encoder(gpu).synchronize(tag);
+    REQUIRE_EQ(got.size(), ref.size());
+    const float* gp = got.data<float>();
+    const float* rp = ref.data<float>();
+    for (size_t i = 0; i < got.size(); ++i) {
+      REQUIRE_MESSAGE(
+          std::abs(gp[i] - rp[i]) <= tol * (1.0f + std::abs(rp[i])),
+          tag << " mismatch at " << i << " got=" << gp[i] << " ref=" << rp[i]);
+    }
+  };
+
+  // Suffix float32 cumsum with >65535 rows (70000 x 4): exercises 256-row
+  // workgroup packing + grid-stride without hitting kMaxComputeGroupCountX.
+  {
+    const int rows = 70000;
+    const int cols = 4;
+    std::vector<float> vals(static_cast<size_t>(rows * cols));
+    for (size_t i = 0; i < vals.size(); ++i) {
+      vals[i] = static_cast<float>((i % 19u) - 9.0f) * 0.25f;
+    }
+    array x(vals.data(), {rows, cols}, float32);
+    eval({x});
+    for (bool inclusive : {true, false}) {
+      array got = cumsum(x, 1, false, inclusive, gpu);
+      array ref = cumsum(x, 1, false, inclusive, cpu);
+      check_f32(
+          got, ref, 1e-5f, inclusive ? "suffix >65535 incl" : "suffix >65535 excl");
+    }
+  }
+
+  // General non-last axis scan with >65535 lines (4 x 70000, axis=0) and
+  // reverse + cumprod + byte-packed int8 cumsum (atomic byte lane stores
+  // across 256 concurrent lanes per workgroup).
+  {
+    const int cols = 70000;
+    std::vector<float> vals(static_cast<size_t>(4 * cols));
+    for (size_t i = 0; i < vals.size(); ++i) {
+      vals[i] = 0.5f + static_cast<float>(i % 7u) * 0.125f;
+    }
+    array x(vals.data(), {4, cols}, float32);
+    eval({x});
+    array got_sum = cumsum(x, 0, true, true, gpu);
+    array ref_sum = cumsum(x, 0, true, true, cpu);
+    check_f32(got_sum, ref_sum, 1e-5f, "general axis0 >65535 rev sum");
+
+    array got_prod = cumprod(x, 0, false, true, gpu);
+    array ref_prod = cumprod(x, 0, false, true, cpu);
+    check_f32(got_prod, ref_prod, 1e-5f, "general axis0 >65535 prod");
+
+    std::vector<int8_t> bvals(static_cast<size_t>(70000 * 3));
+    for (size_t i = 0; i < bvals.size(); ++i) {
+      bvals[i] = static_cast<int8_t>((i % 7u) - 3);
+    }
+    array bx(bvals.data(), {70000, 3}, int8);
+    eval({bx});
+    array bgot = cumsum(bx, 1, false, true, gpu);
+    array bref = cumsum(bx, 1, false, true, cpu);
+    eval({bgot, bref});
+    omarchy::get_command_encoder(gpu).synchronize("scan_i8_70k");
+    const int8_t* gp = bgot.data<int8_t>();
+    const int8_t* rp = bref.data<int8_t>();
+    for (size_t i = 0; i < bvals.size(); ++i) {
+      REQUIRE_EQ(static_cast<int>(gp[i]), static_cast<int>(rp[i]));
+    }
+  }
+
+  // Grid-stride second iteration (> 65535 * 256 = 16,776,960 lines): verify
+  // both scan_suffix and scan_general write lines past the capped dispatch
+  // span instead of leaving trailing rows zeroed.
+  {
+    const int n_lines = 65535 * 256 + 64;
+    array sx = full({n_lines, 1}, 2.5f, float32, gpu);
+    array sgot = cumsum(sx, 1, false, true, gpu);
+    eval({sgot});
+    omarchy::get_command_encoder(gpu).synchronize("scan_suffix_stride_wrap");
+    const float* sp = sgot.data<float>();
+    for (int i = n_lines - 80; i < n_lines; ++i) {
+      REQUIRE_EQ(sp[i], 2.5f);
+    }
+
+    array gx = full({1, n_lines}, int8_t{3}, int8, gpu);
+    array ggot = cumsum(gx, 0, false, true, gpu);
+    eval({ggot});
+    omarchy::get_command_encoder(gpu).synchronize("scan_general_stride_wrap");
+    const int8_t* gp = ggot.data<int8_t>();
+    for (int i = n_lines - 80; i < n_lines; ++i) {
+      REQUIRE_EQ(static_cast<int>(gp[i]), 3);
+    }
+  }
+}
