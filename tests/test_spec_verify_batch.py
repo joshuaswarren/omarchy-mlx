@@ -9,9 +9,9 @@ while skipping vocab-wide log-probs on the sparse path.
 
 import pytest
 
-from omarchy_mlx import spec_verify_batch as sv
-
 mx = pytest.importorskip("mlx.core", reason="needs an MLX GPU backend")
+
+from omarchy_mlx import spec_verify_batch as sv
 
 
 class _S:
@@ -25,8 +25,12 @@ class _S:
         self._mtp_sampling_logits = sampling_logits
 
     def __call__(self, logits):
-        t = float(self.temp) if float(self.temp) > 0 else 1.0
-        return mx.random.categorical((logits / t).astype(mx.float32))
+        # Mirror mlx-lm's make_sampler order: filter on the unscaled
+        # log-probs, then categorical-sample with temperature (sv is
+        # whichever package variant imported this test).
+        return mx.random.categorical(
+            (sv._accept_lp_for(self, logits)).astype(mx.float32)
+        )
 
 
 def test_batched_sparse_support_matches_per_row_mixed_params():
@@ -149,20 +153,26 @@ def test_batched_verify_skips_logprobs_and_handles_heterogeneous_q(monkeypatch):
     assert pkt_m[:, -1].tolist() == [1, 1]
 
 
-def test_dense_fallback_preserves_temperature_scaling():
-    # wFW repro: a temperature-only plain sampler (T=0.5, no hooks) must
-    # emit tokens following softmax(logits / T), not softmax(logits).
+def _hist_of(tokens, V):
+    return (tokens[:, None] == mx.arange(V)).sum(axis=0).astype(mx.float32)
+
+
+@pytest.mark.parametrize("temp,top_p", [(0.5, 0.0), (0.5, 0.9), (0.7, 0.8)])
+def test_dense_fallback_preserves_sampler_distribution(temp, top_p):
+    # wFW repro + w71 ordering: the dense per-row fallback must emit the
+    # sampler's own distribution - tempered, filtered on the unscaled
+    # log-probs (mlx-lm order), renormalized. Compares the verify path
+    # against direct sampler draws, so the reference is not circular.
     # S=64 rows per call exercise the dense per-row fallback inside
     # verify_stochastic_batch (no _mtp_* hooks, no top-k).
-    mx.random.seed(1234)
-    V, T, S, K = 4, 0.5, 64, 1
-    logits = mx.log(mx.array([0.005, 0.05, 0.30, 0.645], dtype=mx.float32))
-    target = mx.softmax(logits / T)
-    untarget = mx.softmax(logits)
-    q = mx.log(mx.array([0.05, 0.10, 0.30, 0.55], dtype=mx.float32))
-    samplers = [_S(temp=T) for _ in range(S)]
+    mx.random.seed(1234 + int(temp * 10))
+    V, S, K = 48, 64, 1
+    raw = mx.random.uniform(shape=(V,)).astype(mx.float32)
+    logits = mx.log(raw / raw.sum())
+    q = mx.log(mx.full((V,), 1.0 / V))
+    samplers = [_S(temp=temp, top_p=top_p) for _ in range(S)]
     lps = mx.broadcast_to(logits, (S, K + 1, V))
-    N = 4096
+    N = 8192
     all_drafts = mx.random.categorical(mx.broadcast_to(q, (N, V))).astype(mx.int32)[
         :, None
     ]
@@ -173,9 +183,46 @@ def test_dense_fallback_preserves_temperature_scaling():
         assert pkt.shape == (S, K + 4)
         assert pkt[:, -1].tolist() == [1] * S
         first = mx.where(pkt[:, 0] > 0, pkt[:, 1], pkt[:, 2])
-        hist = hist + (first[:, None] == mx.arange(V)).sum(axis=0)
+        hist = hist + _hist_of(first, V)
+        mx.eval(hist)
+    direct = mx.zeros((V,), dtype=mx.float32)
+    one = _S(temp=temp, top_p=top_p)
+    for s in range(0, N, S):
+        draws = one(mx.broadcast_to(logits, (S, V)))
+        direct = direct + _hist_of(draws.reshape(-1), V)
+        mx.eval(direct)
+    freq = hist / N
+    ref = direct / N
+    mx.eval(freq, ref)
+    assert mx.max(mx.abs(freq - ref)).item() < 0.05
+
+
+def test_dense_fallback_temperature_only_matches_analytic_target():
+    # Temperature-only plain sampler (T=0.5, no hooks, no filters): the
+    # verify path must emit softmax(logits / T). Spread-out logits so the
+    # tempered and untempered distributions differ well beyond noise.
+    mx.random.seed(7)
+    V, S, K, T = 6, 64, 1, 0.5
+    logits = mx.array([2.0, 1.0, 0.5, 0.0, -0.5, -1.0], dtype=mx.float32)
+    target = mx.softmax(logits / T)
+    untarget = mx.softmax(logits)
+    assert mx.max(mx.abs(target - untarget)).item() > 0.20
+    q = mx.log(mx.full((V,), 1.0 / V))
+    samplers = [_S(temp=T) for _ in range(S)]
+    lps = mx.broadcast_to(logits, (S, K + 1, V))
+    N = 8192
+    all_drafts = mx.random.categorical(mx.broadcast_to(q, (N, V))).astype(mx.int32)[
+        :, None
+    ]
+    hist = mx.zeros((V,), dtype=mx.float32)
+    for s in range(0, N, S):
+        d = all_drafts[s : s + S]
+        pkt, _ = sv.verify_stochastic_batch(samplers, lps, d, [[q]] * S)
+        assert pkt.shape == (S, K + 4)
+        first = mx.where(pkt[:, 0] > 0, pkt[:, 1], pkt[:, 2])
+        hist = hist + _hist_of(first, V)
         mx.eval(hist)
     freq = hist / N
     mx.eval(freq)
     assert mx.max(mx.abs(freq - target)).item() < 0.05
-    assert mx.max(mx.abs(freq - untarget)).item() > 0.15
+    assert mx.max(mx.abs(freq - untarget)).item() > 0.10

@@ -156,7 +156,10 @@ def _accept_lp_for(sampler, lp):
     # sampler API, so temperature must be applied and the result
     # renormalized here. Without this, accept/resample target
     # softmax(logits) while sampler() draws softmax(logits / T).
-    out = lp / temp
+    # Order matters (w71): mlx-lm filters on the UNSCALED log-probs, then
+    # categorical-samples with temperature. So mask first, then scale by
+    # 1/T, then renormalize. (Top-k is order-independent, but top-p is not.)
+    out = lp
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
     top_k = int(getattr(sampler, "top_k", 0) or 0)
@@ -169,7 +172,8 @@ def _accept_lp_for(sampler, lp):
             out = apply_min_p(out, min_p)
         if top_k > 0:
             out = apply_top_k(out, top_k)
-    return out - mx.logsumexp(out, axis=-1, keepdims=True)
+    scaled = out / temp
+    return scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
 
 
 def _sparse_top_k(sampler) -> int:
