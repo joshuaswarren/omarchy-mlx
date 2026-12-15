@@ -676,6 +676,23 @@ uint32_t VulkanAllocator::find_memory_type(
       device().memory_properties(), type_bits, required);
 }
 
+// MLX_OMARCHY_CACHE_LIMIT_MB (MiB, 0 disables reuse caching): startup
+// clamp for both cache routes, read once at allocator construction.
+// Returns SIZE_MAX when unset or malformed so the caller keeps the
+// heap-derived default.
+size_t env_cache_limit_bytes() {
+  const char* v = std::getenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+  if (v == nullptr || *v == '\0') {
+    return SIZE_MAX;
+  }
+  char* end = nullptr;
+  const long mb = std::strtol(v, &end, 10);
+  if (end == v || *end != '\0' || mb < 0) {
+    return SIZE_MAX;
+  }
+  return static_cast<size_t>(mb) << 20;
+}
+
 VulkanAllocator::VulkanAllocator()
     : buffer_cache_(
           kPageSize,
@@ -700,6 +717,16 @@ VulkanAllocator::VulkanAllocator()
   device_local_gc_limit_ = default_gc_limit(vram_total > 0 ? vram_total : total);
   device_local_cache_limit_ =
       default_cache_limit(vram_total > 0 ? vram_total : total);
+  // MLX_OMARCHY_CACHE_LIMIT_MB clamps both cache routes the way
+  // mx.set_cache_limit does, for workloads that cannot call the API -
+  // a video/avatar/VL loop on a 62 GiB heap otherwise retains up to
+  // ~15 GiB of freed buffers next to resident weights. An explicit
+  // mx.set_cache_limit still overrides at runtime.
+  if (const size_t env_limit = env_cache_limit_bytes();
+      env_limit != SIZE_MAX) {
+    cache_limit_ = env_limit;
+    device_local_cache_limit_ = env_limit;
+  }
 }
 
 // Reuse-cache floor under ceiling pressure (MLX_OMARCHY_CACHE_FLOOR_MB,
