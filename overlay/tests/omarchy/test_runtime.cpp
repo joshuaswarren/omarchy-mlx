@@ -130,6 +130,18 @@ int run_child_scenario(const std::string& mode) {
     f << "available=" << (ok ? 1 : 0) << "\n" << "poll=" << (v == nullptr ? "(unset)" : v) << "\n";
     return 0;
   }
+  if (mode == "cache_limit_env") {
+    // Construct the allocator under whatever MLX_OMARCHY_CACHE_LIMIT_MB
+    // the parent exported, then report the resulting host-route limit.
+    const char* out_path = std::getenv("MLX_OMARCHY_TEST_OUT");
+    if (out_path == nullptr) {
+      return 2;
+    }
+    auto& alloc = omarchy::allocator();
+    std::ofstream f(out_path);
+    f << "cache_limit=" << alloc.get_cache_limit() << "\n";
+    return 0;
+  }
   if (mode == "bounded_submit") {
     // Queue a wait that can never be satisfied, then block on completion.
     // The submit must return control with a typed Omarchy error instead of
@@ -1468,6 +1480,60 @@ TEST_CASE("get/set cache_limit round-trips and exposes the default") {
   // Restore the prior value.
   alloc.set_cache_limit(prev);
   CHECK(alloc.get_cache_limit() == prev);
+}
+
+TEST_CASE("MLX_OMARCHY_CACHE_LIMIT_MB clamps the reuse caches at startup") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  // The env var is read once inside VulkanAllocator's constructor, so
+  // each case runs in a fresh child that inherits the exported value.
+  auto run = [](const char* value) {
+    std::string path =
+        "/tmp/mlx_omarchy_cache_env_" + std::to_string(::getpid()) + ".txt";
+    ::setenv("MLX_OMARCHY_TEST_OUT", path.c_str(), 1);
+    const char* outer = std::getenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+    std::string saved = outer == nullptr ? "" : outer;
+    bool had = outer != nullptr;
+    if (value != nullptr) {
+      ::setenv("MLX_OMARCHY_CACHE_LIMIT_MB", value, 1);
+    } else {
+      ::unsetenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+    }
+    ChildRun r = run_child("cache_limit_env", 60);
+    if (had) {
+      ::setenv("MLX_OMARCHY_CACHE_LIMIT_MB", saved.c_str(), 1);
+    } else {
+      ::unsetenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+    }
+    ::unsetenv("MLX_OMARCHY_TEST_OUT");
+    size_t limit = SIZE_MAX;
+    std::ifstream f(path);
+    for (std::string line; std::getline(f, line);) {
+      if (line.rfind("cache_limit=", 0) == 0) {
+        limit = std::stoull(line.substr(12));
+      }
+    }
+    std::remove(path.c_str());
+    return std::make_pair(r.code, limit);
+  };
+
+  auto mb256 = run("256");
+  REQUIRE(mb256.first == 0);
+  CHECK(mb256.second == (size_t{256} << 20));
+
+  auto zero = run("0");
+  REQUIRE(zero.first == 0);
+  CHECK(zero.second == 0);
+
+  auto malformed = run("not-a-number");
+  REQUIRE(malformed.first == 0);
+  CHECK(malformed.second > 0);
+
+  auto unset = run(nullptr);
+  REQUIRE(unset.first == 0);
+  CHECK(unset.second > 0);
 }
 
 TEST_CASE("freed buffers past the cache limit go back to the driver (#435)") {

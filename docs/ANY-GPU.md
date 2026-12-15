@@ -180,6 +180,8 @@ On a discrete GPU, general/activation buffers are also placed in unmapped `DEVIC
 
 Freed blocks serve any request they cover, not just sizes inside the upstream 2x/2-page reuse window: the strict window misses on tensors that grow a row per decode token, and every miss is a `vkAllocateMemory`/`vkFreeMemory` ioctl pair. The second chance picks the smallest covering block. `MLX_OMARCHY_NO_CACHE_WIDE=1` restores the strict window. `MLX_OMARCHY_ALLOC_STATS=1` prints reuse/miss/release counters to stderr at exit.
 
+The reuse cache defaults to a quarter of the heap on each route (`mx.set_cache_limit` clamps both at runtime). `MLX_OMARCHY_CACHE_LIMIT_MB=<MiB>` sets that cap at startup for workloads that cannot call the API — a video/avatar/VL loop on a ~62 GiB UMA heap would otherwise retain up to ~15 GiB of freed buffers next to resident weights. `0` disables reuse caching; unset keeps the heap/4 default.
+
 ## Reading a pass/fail
 
 doctest prints the summary at the end:
