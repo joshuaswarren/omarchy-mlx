@@ -871,6 +871,17 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+    if (!mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 3072u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 3584u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 6144u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 9728u) ||
+        !mlx::core::omarchy::qmm_swiglu_r2s32_default_part("RADV GFX1201", 3072u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("RADV GFX1201", 3071u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M2 Max (G14C B1)", 3072u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("llvmpipe (LLVM 15.0.6, 256 bits)", 3072u)) {
+      std::cout << "FAIL: qmm_swiglu_r2s32_default_part part check\n";
+      ++failures;
+    }
     if (!mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M6 (G18G B1)", 6144u) ||
         mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M2 Max (G14C B1)", 6144u) ||
         mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M1 (G13G B1)", 6144u)) {
