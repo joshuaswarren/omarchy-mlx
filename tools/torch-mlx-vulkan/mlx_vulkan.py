@@ -3656,6 +3656,46 @@ def _celu(a, alpha=1.0):
     out = mx.maximum(f, 0.0) + mx.minimum(alpha * (mx.exp(f / alpha) - 1.0), 0.0)
     return out.astype(a.dtype)
 
+def _hardsigmoid(a, inplace=False):
+    # aten.hardsigmoid(input): 0 for x <= -3, 1 for x >= 3, x/6 + 0.5 in
+    # the band — clamp(x + 3, 0, 6) / 6. The inplace flag is an aten
+    # alias detail, not an extra computation.
+    a, f = _opmath_f32(a)
+    return (mx.minimum(mx.maximum(f + 3.0, 0.0), 6.0) / 6.0).astype(a.dtype)
+
+def _hardswish(a, inplace=False):
+    # aten.hardswish(input): x * hardsigmoid(x) — the MobileNetV3
+    # activation, same +-3 thresholds as hardsigmoid.
+    a, f = _opmath_f32(a)
+    return (f * (mx.minimum(mx.maximum(f + 3.0, 0.0), 6.0) / 6.0)).astype(a.dtype)
+
+def _hardshrink(a, lambd=0.5):
+    # aten.hardshrink(input, lambd=0.5): x where |x| > lambd, else 0.
+    # No f32 opmath: torch quantizes the lambd scalar into the input
+    # dtype before comparing, so a bf16 0.6 thresholds at 0.6015625.
+    a = _mx(a)
+    return mx.where(mx.greater(mx.abs(a), lambd), a, mx.zeros_like(a))
+
+def _softshrink(a, lambd=0.5):
+    # aten.softshrink(input, lambd=0.5): x - lambd where x > lambd,
+    # x + lambd where x < -lambd, else 0. Compares and subtracts in the
+    # input dtype like torch — lambd quantizes there first.
+    a = _mx(a)
+    return mx.where(mx.greater(a, lambd), a - lambd,
+                    mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a)))
+
+def _tanhshrink(a):
+    # F.tanhshrink(input): x - tanh(x). No aten op — reaches the table
+    # through FUNC_TABLE's functional mapping. No params.
+    a, f = _opmath_f32(a)
+    return (f - mx.tanh(f)).astype(a.dtype)
+
+def _softsign(a):
+    # F.softsign(input): x / (1 + |x|). No aten op — FUNC_TABLE
+    # functional mapping. No params.
+    a, f = _opmath_f32(a)
+    return (f / (1.0 + mx.abs(f))).astype(a.dtype)
+
 def _elu_backward(g, alpha, scale, input_scale, is_result, sor):
     # aten.elu_backward(g, alpha, scale, input_scale, is_result, self_or_result)
     a, f = _opmath_f32(g)
@@ -7570,14 +7610,14 @@ _FUNC_SPECS = {
     # PT-AL-d: aten.glu (GDN gate, Conformer)
     "glu": _glu,
     # PT-AL-b: the piecewise activation family (MobileNetV3 et al.)
-    "hardsigmoid": lambda a, inplace=False: mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0,
-    "hardswish": lambda a, inplace=False: a * (mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0),
-    "hardsigmoid_": lambda a: mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0,
-    "hardswish_": lambda a: a * (mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0),
-    "hardshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(mx.abs(a), lambd), a, mx.zeros_like(a)),
-    "softshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(a, lambd), a - lambd, mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a))),
-    "tanhshrink": lambda a: a - mx.tanh(a),
-    "softsign": lambda a: a / (1.0 + mx.abs(a)),
+    "hardsigmoid": _hardsigmoid,
+    "hardswish": _hardswish,
+    "hardsigmoid_": _hardsigmoid,
+    "hardswish_": _hardswish,
+    "hardshrink": _hardshrink,
+    "softshrink": _softshrink,
+    "tanhshrink": _tanhshrink,
+    "softsign": _softsign,
     # activation forwards (MobileNet relu6/hardtanh, CNN leaky_relu/prelu):
     # threshold(x, t, v) keeps x only where x > t. Q-63 covers the backward
     # nodes; these are the forward surfaces.
