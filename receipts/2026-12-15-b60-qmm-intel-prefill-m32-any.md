@@ -27,3 +27,15 @@ jw16 (Linux, ANV/xe, Intel Arc Pro B60). Wheel diag.e5739d2ed4 in ~/.venvs/w86-a
 ## Pins
 tests/test_qmm_intel_prefill_m32.py updated (4/4): %16 gate, >=32 floor, env
 opt-out, MAT_M clamp; both builds glslc --target-env=vulkan1.3 clean.
+
+## MLX_OMARCHY_QMM_INTEL_ANY (env opt-in, gated m%8==0)
+
+Extends the Intel route to %8-aligned m outside %16 (default off; m%8!=0
+keeps the prior route - the MAT_M clamp would misalign real out rows for
+a partial inner block, w71 review 7745807947).
+
+- prompt 536 (m%16==8): 4-pair ABBA, first-token A 1789/2042/2137/2180
+  vs B(ANY) 1717/2114/2149/2246 ms -> parity within drift; decode med
+  23.2ms both. Token sha 2ebd72d286 identical all legs -> 0-ULP. The m%8
+  fallback is not weight-bound here, so no part takes ANY by default;
+  it stays opt-in for shapes where the route does win.
