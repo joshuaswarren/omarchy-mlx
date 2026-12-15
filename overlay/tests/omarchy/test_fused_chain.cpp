@@ -3626,6 +3626,100 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // GDN in_proj-shaped 4-member group on one x: member 0 carries the
+  // residual+norm epilogue, members 1..3 stay plain. On G14C the
+  // resnorm-4m fold collapses the whole group plus the standalone norm
+  // into one QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M
+  // dispatch (norm weight/output/ticket on bindings 25..27); with
+  // MLX_OMARCHY_RESNORM_4M=0 the same group keeps the generic multi
+  // dispatch + standalone norm (2 dispatches). Both arms must be
+  // bit-exact on every output.
+  const int k = 2560;  // G14C multi route needs k % 512 == 0
+  const int n0 = 2048;  // member-0 width, a multiple of 256
+  auto m0 = make_linear(n0, k, bfloat16, stream);
+  auto m1 = make_linear(16, k, bfloat16, stream);
+  auto m2 = make_linear(16, k, bfloat16, stream);
+  auto m3 = make_linear(6144, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n0}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array nw = astype(
+      random::normal(Shape{n0}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    // Tape order matches the live GDN in_proj window: all four
+    // projections, then the residual+norm consuming the carrier
+    // member's output. The eval tape places the carrier wherever its
+    // consumer lands; the fold rotates it into member slot 0.
+    array y1 = project(x, m1, stream);
+    array y2 = project(x, m2, stream);
+    array y3 = project(x, m3, stream);
+    array y0 = project(x, m0, stream);
+    array sum = add(resid, y0, stream);
+    array normed = fast::rms_norm(sum, nw, 1e-6f, stream);
+    return std::vector<array>{normed, y1, y2, y3};
+  };
+  setenv("MLX_OMARCHY_RESNORM_4M", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2], baseline[3]});
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_RESNORM_4M", "1", 1);
+  omarchy::env_note_eval();
+  omarchy::clear_fold_plan_cache();
+  // The =1 override admits every part that meets the dispatch contract
+  // (G14C by default; lavapipe and others by env), so the folded arm
+  // must collapse the window to one dispatch wherever it can run.
+  const bool fold_admits =
+      omarchy::qmm_g14c_resnorm_4m_default_part(
+          omarchy::device().capabilities().device_name);
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2], candidate[3]});
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+  const int64_t fused_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  if (fold_admits) {
+    // Composed: the 4-member group is refused on the epilogue-only
+    // route, so every projection plus the residual+norm runs eager.
+    // Folded: the whole window in one Resnorm4M dispatch.
+    CHECK_EQ(fused, 1);
+    CHECK_LT(fused, per_node);
+    CHECK_EQ(
+        fused_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::
+                QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M));
+  } else {
+    CHECK_EQ(fused, per_node);
+  }
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_RESNORM_4M");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 variant is bit-exact") {
   if (!compute_available()) {
     return;
