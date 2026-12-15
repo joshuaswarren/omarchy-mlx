@@ -5546,10 +5546,14 @@ void dispatch_gather_qmm(
   // m == 1 and runs latency-bound serial K loops (measured 4.2 ms per
   // dispatch on the M2: 80% of a DeepSeek MoE decode step). Requires
   // subgroup arithmetic and an unclamped one-workgroup-per-output
-  // dispatch (counts above 65535 workgroups are z-chunked), so it is
-  // gated to m == 1.
+  // dispatch (counts above 65535 workgroups are z-chunked).
+  // m > 1 takes the same route: gather_qmm_sub.comp already indexes
+  // (batch = element / (m * n), row, column) from the flat output index,
+  // so the word-tier kernels below keep their m == 1 mapping and multi-row
+  // gathers land on the m-general GatherQmmSubDirect*/GatherQmmSub* tiers.
+  // MLX_OMARCHY_GATHER_QMM_MROWS=0 keeps m > 1 on the scalar kernel.
   bool use_sub = false;
-  if (!fp_mode && m == 1) {
+  if (!fp_mode) {
     // MLX_OMARCHY_GATHER_QMM_SUB=0 forces the scalar kernel. Selector is
     // restricted to the layout class proven correct end to end (bf16 and
     // f16, 4-bit, group-64, transposed affine - the MoE decode cases;
@@ -5562,7 +5566,13 @@ void dispatch_gather_qmm(
     const auto& sub_caps = encoder.device().capabilities();
     // gather_qmm_sub_default_part reads MLX_OMARCHY_GATHER_QMM_SUB and
     // defaults the route off on G18G (mesa#737 uniform-load defect).
-    use_sub = omarchy::gather_qmm_sub_default_part(sub_caps.device_name, sub_caps.driver_sha) &&
+    // m > 1 (batched / draft-verify gathers) is admitted separately:
+    // default ON, MLX_OMARCHY_GATHER_QMM_MROWS=0 keeps the scalar kernel.
+    const char* mrows_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_MROWS");
+    const bool m_rows_ok = m == 1 ||
+        (mrows_env == nullptr || mrows_env[0] == '\0' || mrows_env[0] != '0');
+    use_sub = m_rows_ok &&
+        omarchy::gather_qmm_sub_default_part(sub_caps.device_name, sub_caps.driver_sha) &&
         transpose &&
         ((bits == 4u && group_size == 64u) ||
          // 2-bit codes never straddle a word, so the generic decode of the subgroup
@@ -6305,8 +6315,10 @@ void dispatch_gather_qmm(
         x.dtype() == float16 && scales_d.dtype() == float16 &&
         biases_d->dtype() == float16 &&
         encoder.device().capabilities().shader_float16;
+    // The word/q4_w2 kernels map one output row per gather index (m == 1
+    // math); m > 1 falls through to the m-general GatherQmmSubDirect* tier.
     if (word_stream ||
-        (!use_sub_q3 &&
+        (!use_sub_q3 && m == 1 &&
          (((word4 || word2) && out.dtype() == bfloat16) || word4_f16 || word2_f16) &&
          params.lhs_offset % 8 == 0)) {
       const auto& word_caps = encoder.device().capabilities();
