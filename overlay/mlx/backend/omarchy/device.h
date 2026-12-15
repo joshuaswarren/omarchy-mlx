@@ -1382,7 +1382,12 @@ inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
 // under the requiredSubgroupSize=32 pin (1024 lanes <= the 32-pin bound):
 // Qwen3.8-9B-4bit decode, ResNormVec4BF16R2S32W2FastD4096 162.4 vs
 // R2S16W2FastD4096 ~204 ms per 4 legs, 0-ULP bit-identical
-// (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md). Pure.
+// (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md). G13G (13-inch M1)
+// pairs R2S32W2 strictly with row_length == 2560 (Qwen3-4B resnorm: 40 WGs
+// replacing 80, +1.54% decode on a 20-pair interleaved ABBA, 15/20 legs up,
+// identical greedy digests; the 2048 arm on Qwen3.8-2B measured neutral
+// +0.13% so it stays on R2S16W2) — receipts/2026-12-15-w7y-g13g-resnorm-r2s32.md.
+// Pure.
 inline bool qmm_resnorm_r2s32_default(
     const std::string& device_name,
     uint32_t row_length) {
@@ -1394,6 +1399,7 @@ inline bool qmm_resnorm_r2s32_default(
   }
   return qmm_resnorm_r2s32_default(device_name) ||
       ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u) ||
+      (device_name.find("G13G") != std::string::npos && row_length == 2560u) ||
       (device_name.find("RADV GFX1201") != std::string::npos && row_length == 4096u);
 }
 

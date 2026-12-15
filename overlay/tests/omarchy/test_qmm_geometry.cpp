@@ -652,6 +652,8 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 4096u) ||
+        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 2560u) ||
+        mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 2048u) ||
         !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2048u) ||
         !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2560u)) {
