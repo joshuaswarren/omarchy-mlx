@@ -6077,6 +6077,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         auto& dev = device(st.device.index);
         const auto& caps = dev.capabilities();
+        // G18G keeps the fold closed with the op route: the fold emits
+        // the same Sg32 conv+delta+norm kernel family that
+        // gdn_conv_delta_norm_default_part refuses on the part (the
+        // raw-gates decode kernel itself is admitted separately through
+        // gdn_g18g_decode_fused_default_part).
+        if (!omarchy::gdn_conv_delta_norm_default_part(caps.device_name)) {
+          continue;
+        }
         if ((caps.subgroup_size != 32u &&
              caps.subgroup_size_32_admitted_max_wg < 1024u) ||
             (caps.subgroup_operations & kGdnSgOps) != kGdnSgOps ||

@@ -1898,11 +1898,14 @@ inline bool qmm_multi_upfront_default(const std::string& device_name) {
       device_name.find("G16G") != std::string::npos;
 }
 
-// Fused GatedDeltaUpdate on G18G (Apple M6): the fused update and raw
-// decode routes miscompute there. On the 2026-11-24 PAR-35 A/B the fused
-// path diverged from the ops reference from layer 1 prefill on, while the
-// composed path was bit-identical at every layer and step. The part
-// composes until the fused kernels match it.
+// Fused GatedDeltaUpdate on G18G (Apple M6): the fused update (non-raw
+// prefill and forward) route miscomputes there. On the 2026-11-24 PAR-35
+// A/B the fused path diverged from the ops reference from layer 1 prefill
+// on, while the composed path was bit-identical at every layer and step;
+// the chunked forward still drifts (~3e-8 f32 state) on the post-#1688
+// driver, so the part composes until the fused forward matches it. The
+// raw-gates decode route is admitted separately through
+// gdn_g18g_decode_fused_default_part below.
 // MLX_OMARCHY_GDN_G18G_FUSED=1 re-enables the fused route for
 // measurement. Pure.
 inline bool gdn_g18g_composed_default(const std::string& device_name) {
@@ -1911,6 +1914,42 @@ inline bool gdn_g18g_composed_default(const std::string& device_name) {
   }
   const char* env = std::getenv("MLX_OMARCHY_GDN_G18G_FUSED");
   return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0;
+}
+
+// Borealis builds whose GDN raw-gates decode kernels are verified correct
+// on G18G (mesa#737 dead for the prefetch decode family): same ten-hex
+// prefix protocol as gather_qmm_sub_driver_fixed. Verified on the M6
+// (2026-12-14, union+ system driver git-3f330c9770): the
+// omarchy_gdn_conv_delta_tests battery passes 17/17 cases, 647
+// assertions with the fused decode route engaged
+// (MLX_OMARCHY_GDN_G18G_FUSED=1) — fused kernel bytes match the
+// production conv + delta + norm sequence, including the f32-A_log GQA
+// (16:32) Qwen4-35B geometry. The coalesced Sg32 decode family
+// (GatedDeltaDecodeBF16Sg32 and the 3-in-1 Sg32 fused op) still diverges
+// on this driver, so gdn_decode_coalesced_default,
+// gdn_conv_coalesced_f32a_default and gdn_conv_delta_norm_default_part
+// keep G18G closed. Each new driver build re-verifies before its sha
+// joins the set — an unlisted or sha-less build keeps the composed
+// reference (fails closed to correct output, slower).
+inline bool gdn_g18g_decode_fused_driver_fixed(const std::string& driver_sha) {
+  return driver_sha.rfind("6f9c4c547a", 0) == 0 ||
+      driver_sha.rfind("3f330c9770", 0) == 0;
+}
+// Non-G18G devices take the fused route unconditionally (same answer the
+// composed_default gate gives them). On G18G, MLX_OMARCHY_GDN_G18G_FUSED set
+// and nonzero forces fused; set to "" or "0" forces the composed reference
+// (the bisection knob, also on whitelisted drivers); unset uses the driver
+// whitelist. Pure.
+inline bool gdn_g18g_decode_fused_default_part(
+    const std::string& device_name,
+    const std::string& driver_sha) {
+  if (device_name.find("G18G") == std::string::npos) {
+    return true;
+  }
+  if (const char* env = std::getenv("MLX_OMARCHY_GDN_G18G_FUSED")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return gdn_g18g_decode_fused_driver_fixed(driver_sha);
 }
 
 // ArgMax, ArgMin and LogSumExp over a long row (8192 to 1048576 columns, the vocabulary row of a decode step): the parts whose default is the chunked

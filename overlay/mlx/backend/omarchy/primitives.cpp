@@ -27465,7 +27465,8 @@ bool GatedDeltaUpdate::use_fallback(
     const int Hv,
     const int Dv,
     const bool has_mask,
-    Stream s) {
+    Stream s,
+    const bool raw_gates) {
   // The mask rides into the primitive (scalar per-token validity): the
   // fused kernels apply load+skip, so a mask no longer forces the
   // composed fallback on its own.
@@ -27474,11 +27475,19 @@ bool GatedDeltaUpdate::use_fallback(
     return true;
   }
   // G18G (Apple M6): the fused forward miscomputes there
-  // (gdn_g18g_composed_default): compose until the kernels match.
-  if (s.device == Device::gpu && omarchy::is_available() &&
-      omarchy::gdn_g18g_composed_default(
-          omarchy::device(s.device.index).capabilities().device_name)) {
-    return true;
+  // (gdn_g18g_composed_default): the prefill and forward routes compose
+  // until the kernels match. The raw-gates decode route is admitted
+  // separately on driver builds where the decode kernels are verified
+  // bit-exact (gdn_g18g_decode_fused_default_part, mesa#737 dead).
+  if (s.device == Device::gpu && omarchy::is_available()) {
+    const auto& caps = omarchy::device(s.device.index).capabilities();
+    if (raw_gates) {
+      return !omarchy::gdn_g18g_decode_fused_default_part(
+          caps.device_name, caps.driver_sha);
+    }
+    if (omarchy::gdn_g18g_composed_default(caps.device_name)) {
+      return true;
+    }
   }
   return false;
 }
