@@ -1126,12 +1126,12 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   // 3071-key cap (receipt 2026-12-08-b60-sdpa-online). HD=256 measured
   // +5.5%/+7.0% decode at ctx512/2048 and +2.4%/+1.9% at ctx~2.4k/3.9k on
   // Qwen3.5-4B-4bit (receipt w7Z-jw16-b60-hd256-online), admitted through
-  // its measured boundary 4031.
+  // its measured boundary 5023.
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3071u, 128));
   CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3072u, 128));
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 512u, 256));
-  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 4031u, 256));
-  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 4032u, 256));
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 5023u, 256));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 5024u, 256));
   // The environment cap overrides the part entry.
   setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
