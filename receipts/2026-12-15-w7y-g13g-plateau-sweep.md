@@ -70,12 +70,25 @@ counts below are complete pairs only (retry loop in abba harness).
   on the 4B — the largest single-dispatch gap left (~+1.2% ceiling);
   #2437's env-opt-in P2 twin targets this surface.
 
+## Driver-version ABBA (mesa-1 avenue, measured same day)
+
+Built `omacom/carry/aurora-7.3` @b55088aa (aurora-wip@701e42f73ba9 intake,
+10 days newer than the installed ea19aab; carries #1631 cached
+DEVICE_LOCAL via DRM_ASAHI_BIND_CACHED, #415/#2126 G15 carries) on jwm1
+and ABBA'd it per-process via VK_ICD_FILENAMES against the system ICD on
+Qwen3-4B: **all 12 surviving legs bit-identical** (ids b22272cc6c4d3abf),
+medians 23.16 vs 22.92 tok/s — wash. The stale packaged .so files in
+/usr/lib/omarchy-mlx/vulkan/ (Nov-19/Nov-26) fail device enumeration
+entirely; only a fresh build enumerates. Driver version is not a decode
+lever on this part for this workload.
+
 ## What is left on this part
 
-All env-gated variants are shipped, washed, or vacuous. The remaining
-levers are structural, in descending order of expected value:
+All env-gated variants are shipped, washed, or vacuous; the driver
+version is measured (wash, bit-exact). The remaining levers are
+structural, in descending order of expected value:
 1. Host-pipeline overlap (~51% GPU busy on the diag wheel; real but
    bounded by the ~82% roofline share above).
-2. mesa-1 / Honeykrisp submit-path work (driver-level, different repo).
-3. Net-new shader algorithms; geometry variants are falsified by the
-   wave-quantization analysis above.
+2. Net-new shader algorithms; geometry variants are falsified by the
+   wave-quantization analysis above, and the resnorm Fast tiles are
+   falsified by the bit-exactness probe above.
