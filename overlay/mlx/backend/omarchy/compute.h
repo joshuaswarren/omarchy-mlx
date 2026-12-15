@@ -3155,6 +3155,12 @@ enum class ComputeKernel : uint16_t {
   // order, double-buffered weight/scale/bias/x loads. Appended before
   // Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4WordSubgroupBF16R2S8W2FastP2,
+  // 32-row m-tile twin of QmmPrefillIntelBF16 (qmm_intel_bf16.comp
+  // -DTILE_M=32): each subgroup owns two 8-row blocks, halving grid
+  // passes over the weight tensor for matrix_m % 32 == 0 calls. Same
+  // operands and K-order accumulation -> bit-identical output.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillIntelBF16M32,
   Count,
 };
 

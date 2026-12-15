@@ -17905,14 +17905,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             params,
             [&](std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
+              // TILE_M=32 twin when the m extent tiles evenly: each
+              // workgroup covers 32 rows, halving passes over the weight
+              // tensor on the weight-stream-bound route. Bit-identical
+              // output; MLX_OMARCHY_QMM_INTEL_M32=0 opts out.
+              const char* m32_env =
+                  omarchy::env_str("MLX_OMARCHY_QMM_INTEL_M32");
+              const bool m32 =
+                  (cp.matrix_m % 32u) == 0u &&
+                  (m32_env == nullptr ||
+                   omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_M32"));
               encoder.dispatch_compute(
-                  omarchy::ComputeKernel::QmmPrefillIntelBF16,
+                  m32 ? omarchy::ComputeKernel::QmmPrefillIntelBF16M32
+                      : omarchy::ComputeKernel::QmmPrefillIntelBF16,
                   cb,
                   cp,
                   std::min((cp.matrix_n + 31u) / 32u,
                            omarchy::kMaxComputeGroupCountX),
-                  std::min((cp.matrix_m + 15u) / 16u,
-                           omarchy::kMaxComputeGroupCountX),
+                  std::min(
+                      (cp.matrix_m + (m32 ? 31u : 15u)) /
+                          (m32 ? 32u : 16u),
+                      omarchy::kMaxComputeGroupCountX),
                   1u);
             });
         return;
