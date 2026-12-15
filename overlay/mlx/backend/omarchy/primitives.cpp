@@ -17856,7 +17856,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         !coopmat_disabled && !coopmat_reachable && q4_g64_transpose &&
         x.ndim() >= 2 && x.shape(-2) > 1 && (params.matrix_k % 64u) == 0u &&
         ((params.matrix_m % 16u) == 0u ||
-         (params.matrix_m >= 8u &&
+         // ANY lifts %8-aligned m only: with the MAT_M clamp a partial
+         // 8-row block must be fully in-bounds or fully duplicated, else
+         // the shifted load start misaligns real out rows (w71 review).
+         ((params.matrix_m % 8u) == 0u &&
           omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY")))) {
       const auto& icaps = encoder.device().capabilities();
       omarchy::CoopmatShape intel_shape;
@@ -17918,7 +17921,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   omarchy::env_str("MLX_OMARCHY_QMM_INTEL_M32");
               const bool m32 =
                   ((cp.matrix_m % 16u) == 0u ||
-                   omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY")) &&
+                   ((cp.matrix_m % 8u) == 0u &&
+                    omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY"))) &&
                   cp.matrix_m >= 32u &&
                   (m32_env == nullptr ||
                    omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_M32"));
