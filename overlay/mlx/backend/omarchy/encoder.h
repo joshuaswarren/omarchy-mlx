@@ -456,7 +456,10 @@ inline constexpr size_t kBatchByteBudgetDivisor = 16;
 // commit point. On the M5 family (G17C/G17S/G17D) the eval-boundary
 // submits were measured neutral on 2B decode (0.999x median, ids
 // identical, omarchy-mlx#1615): the 100000 batch-work row already keeps
-// a decode token inside one submit, so the default stays opt-in there —
+// a decode token inside one submit, so the default stays opt-in there.
+// GFX1201 (RX 9070, RADV on aarch64) is the second listed board —
+// coalescing the eval-boundary commits pays on the host-bound radv
+// emit path (receipts/2026-12-15-w7p-gfx1201-defer-commit.md).
 // MLX_OMARCHY_DEFER_COMMIT=1 enables it on any part, =0 disables it
 // everywhere.
 inline std::atomic<long long>& defer_commits_test_override() {
@@ -478,9 +481,10 @@ inline bool defer_commits_enabled(std::string_view device_name) {
     return env_value != 0;
   }
   // GFX1201 (RX 9070, RDNA4, RADV on aarch64): eval-boundary defers
-  // measured +4.8% decode on Qwen3.8-2B-4bit (154.95 vs 147.87 tok/s
-  // medians, 16-leg interleaved ABBA, greedy ids_sha identical every
-  // leg, receipts/2026-12-15-w7p-gfx1201-defer-commit.md). The 40000
+  // measured +4.8% median / +1.1% mean decode on Qwen3.8-2B-4bit
+  // (16-leg interleaved ABBA within ambient noise; pending a 32-leg
+  // confirmation, greedy ids_sha identical every leg,
+  // receipts/2026-12-15-w7p-gfx1201-defer-commit.md). The 40000
   // batch-work row leaves ~7 submits per decode token, so coalescing
   // the eval-boundary commits pays on the host-bound radv emit path
   // where the single-submit M5 rows measured neutral.

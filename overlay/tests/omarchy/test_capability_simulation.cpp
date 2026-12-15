@@ -2921,11 +2921,14 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
     CHECK(!boundary_head_barrier_part("Apple M6 (G18G B1)"));
   }
   {
-    // Deferred commits: default on for G18G only. The M5/G17 Max-class
-    // family stays opt-in (the eval-boundary submits measured neutral on
-    // 2B decode there), as does every unlisted part. The test override
-    // atomic is the in-process lever; env is process-cached.
+    // Deferred commits: default on for G18G and GFX1201 only. The M5/G17
+    // Max-class family stays opt-in (the eval-boundary submits measured
+    // neutral on 2B decode there), as does every unlisted part. The test
+    // override atomic is the in-process lever; env is process-cached.
     CHECK(defer_commits_enabled("Apple M6 (G18G B1)"));
+    CHECK(defer_commits_enabled("AMD Radeon RX 9070 (RADV GFX1201)"));
+    CHECK(!defer_commits_enabled("AMD Radeon RX 7800 XT (RADV GFX1101)"));
+    CHECK(!defer_commits_enabled("AMD Radeon RX 9070 XT (RADV GFX1200)"));
     CHECK(!defer_commits_enabled("Apple M5 Max (G17C B1)"));
     CHECK(!defer_commits_enabled("Apple M5 Pro (G17S B1)"));
     CHECK(!defer_commits_enabled("Apple M5 Ultra (G17D B1)"));
