@@ -2562,6 +2562,24 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
     }
   };
 
+  // Replay a permutation of two equally shaped leaves. The second
+  // substitution must not rewrite the result of the first one.
+  {
+    const auto a = rng(buf(0x1000), 0, 64);
+    const auto b = rng(buf(0x2000), 0, 64);
+    const std::vector<TrackedRange> captured{a, b};
+    auto live = captured;
+    for (auto [from, to] : {std::pair{a, b}, std::pair{b, a}}) {
+      omarchy::rebind_tracked_ranges(live, captured, from, to);
+    }
+    std::vector<Owned> owned = {{{}, {b}}, {live, {}}, {{}, {b}}};
+    auto nodes = to_nodes(owned);
+    auto level = omarchy::wave_levels(nodes);
+    CHECK(level == std::vector<uint32_t>({0, 1, 2}));
+    CHECK(live[0].buffer == b.buffer);
+    CHECK(live[1].buffer == a.buffer);
+    check(nodes, level);
+  }
   // Read-read sharing stays in one wave.
   {
     VkBuffer b = buf(0x1000);

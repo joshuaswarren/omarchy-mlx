@@ -43,6 +43,20 @@ struct TrackedRange {
   VkDeviceSize end;
 };
 
+// Match the immutable tape, not an earlier substitution (A -> B, B -> A).
+inline void rebind_tracked_ranges(
+    std::span<TrackedRange> live,
+    std::span<const TrackedRange> captured,
+    const TrackedRange& from,
+    const TrackedRange& to) {
+  for (size_t i = 0; i < live.size(); ++i) {
+    const auto& r = captured[i];
+    if (r.buffer == from.buffer && r.offset == from.offset && r.end == from.end) {
+      live[i] = to;
+    }
+  }
+}
+
 // The byte window [lo, hi) of one allocation that a view can name: the
 // view's storage offset plus the element span its shape and strides
 // describe. data_size is the logical item count and understates a strided
