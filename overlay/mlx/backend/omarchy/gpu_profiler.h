@@ -151,22 +151,50 @@ class GpuProfiler {
       return;
     }
     auto ctx = std::make_unique<Ctx>();
-    bool all_created = true;
-    for (int i = 0; i < kProfilerSlots; ++i) {
-      VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-      info.queryCount = kPoolQueries;
-      if (vk::device_table().CreateQueryPool(
-              device.handle(), &info, nullptr, &ctx->slots[i].pool) !=
-          VK_SUCCESS) {
-        all_created = false;
+    // Honeykrisp (Asahi) refuses kPoolQueries for a second encoder
+    // onward (aggregate query budget); halve until the driver accepts.
+    // The effective capacity is per-slot so recording math stays honest.
+    uint32_t queries = kPoolQueries;
+    VkResult last = VK_SUCCESS;
+    for (; queries >= 1024; queries >>= 1) {
+      bool all_created = true;
+      for (int i = 0; i < kProfilerSlots; ++i) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = queries;
+        last = vk::device_table().CreateQueryPool(
+            device.handle(), &info, nullptr, &ctx->slots[i].pool);
+        if (last != VK_SUCCESS) {
+          all_created = false;
+          break;
+        }
+        ctx->slots[i].queries = queries;
+      }
+      if (all_created) {
         break;
       }
+      for (auto& slot : ctx->slots) {
+        if (slot.pool != VK_NULL_HANDLE) {
+          vk::device_table().DestroyQueryPool(
+              device.handle(), slot.pool, nullptr);
+          slot.pool = VK_NULL_HANDLE;
+        }
+        slot.queries = 0;
+      }
     }
-    if (all_created) {
+    if (ctx->slots[0].pool != VK_NULL_HANDLE) {
+      if (queries != kPoolQueries) {
+        std::fprintf(
+            stderr,
+            "[prof] vkCreateQueryPool shrunk to %u queries/slot\n",
+            queries);
+      }
       contexts_[owner] = std::move(ctx);
     } else {
-      std::fprintf(stderr, "[prof] vkCreateQueryPool failed; GPU ticks off\n");
+      std::fprintf(
+          stderr,
+          "[prof] vkCreateQueryPool failed (%d); GPU ticks off\n",
+          static_cast<int>(last));
     }
   }
 
@@ -197,7 +225,7 @@ class GpuProfiler {
       s.cursor = 0;
       s.pending.clear();
       s.buffers.clear();
-      vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, kPoolQueries);
+      vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, s.queries);
       PendingBuffer p{};
       p.owner = owner_id(owner);
       p.begin_cost = begin_cost;
@@ -222,7 +250,7 @@ class GpuProfiler {
     SlotCtx& s = ctx->slots[slot];
     s.cursor = 0;
     s.pending.clear();
-    vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, kPoolQueries);
+    vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, s.queries);
   }
 
   // Called after the pre-dispatch barrier (when one was recorded) and
@@ -249,7 +277,7 @@ class GpuProfiler {
     }
     SlotCtx& s = ctx->slots[slot];
     PendingDispatch p{};
-    p.skipped = s.cursor + 2 > kPoolQueries;
+    p.skipped = s.cursor + 2 > s.queries;
     p.bar = barrier ? 1u : 0u;
     if (p.skipped) {
       dropped_++;
@@ -460,6 +488,7 @@ class GpuProfiler {
   // batch's timestamps survive while a newer batch records.
   struct SlotCtx {
     VkQueryPool pool{VK_NULL_HANDLE};
+    uint32_t queries{0};
     uint32_t cursor{0};
     uint64_t last_sub{0};
     std::vector<PendingDispatch> pending;
