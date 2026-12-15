@@ -10370,6 +10370,20 @@ TEST_CASE("gather_qmm_q4_rows_enabled defaults on G14C only; env 0 kills, any ot
   unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
 }
 
+TEST_CASE("gather_qmm_tile_coopmat8_expert_part: G14C default, env switch") {
+  unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+  CHECK(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M2 Max (G14C B1)"));
+  // Default only where measured.
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M4 Pro (G16S B0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT", "0", 1);
+  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M2 Max (G14C B1)"));
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT", "1", 1);
+  CHECK(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M4 Pro (G16S B0)"));
+  unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+}
+
 TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately") {
   if (!compute_available()) {
     return;

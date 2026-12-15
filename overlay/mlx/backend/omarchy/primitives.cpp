@@ -6066,7 +6066,9 @@ void dispatch_gather_qmm(
           binding(lhs_d),
           binding(rhs_d)};
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8F16,
+          omarchy::gather_qmm_tile_coopmat8_expert_part(cm8_caps.device_name)
+              ? omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpF16
+              : omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8F16,
           cm8_bindings,
           params,
           checked_u32((n + 127) / 128, tag, out),
@@ -6689,7 +6691,9 @@ void dispatch_gather_qmm(
         binding(lhs_d),
         binding(rhs_d)};
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8BF16,
+        omarchy::gather_qmm_tile_coopmat8_expert_part(tile_caps.device_name)
+            ? omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpBF16
+            : omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8BF16,
         affine_tile_bindings,
         params,
         checked_u32((n + 127) / 128, tag, out),
