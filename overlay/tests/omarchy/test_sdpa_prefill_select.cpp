@@ -168,5 +168,34 @@ int main() {
       sdpa_causal_flash_regsm_requested("", "Apple M4 Pro (G16S B1)", true)) {
     return 13;
   }
+
+  // --- sdpa_mask_flash_requested ---
+  // "1" forces the boolean-mask flash route on and "0" off, whatever the
+  // part, the causal-flash kill switch or the Steel selection.
+  if (!sdpa_mask_flash_requested("1", "Apple M1 Max (G13C C0)", false, false) ||
+      sdpa_mask_flash_requested("0", "Apple M4 Pro (G16S B1)", true, true) ||
+      sdpa_mask_flash_requested("0", "Apple M5 Max (G17C B1)", true, false)) {
+    return 14;
+  }
+  // Unset, or any other value, it follows the Steel selection (G16S)
+  // behind the causal-flash kill switch.
+  if (!sdpa_mask_flash_requested(nullptr, "Apple M4 Pro (G16S B1)", true, true) ||
+      !sdpa_mask_flash_requested("", "Apple M4 Pro (G16S B1)", true, true) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M4 Pro (G16S B1)", false, true) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M1 Max (G13C C0)", true, false) ||
+      sdpa_mask_flash_requested("", "Apple M1 Max (G13C C0)", true, false)) {
+    return 15;
+  }
+  // G17C (M5 Max) takes it unset without the Steel selection: every
+  // masked head_dim 256 shape measured there ran faster than composed,
+  // and composed cannot bind Qwen4's prefill scores past 15,360 keys
+  // (receipts/2026-12-14-w7C-g17c-sdpa-mask-flash/). The kill switch
+  // still wins; unmeasured parts (G17S) keep the Steel rule.
+  if (!sdpa_mask_flash_requested(nullptr, "Apple M5 Max (G17C B1)", true, false) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M5 Max (G17C B1)", false, false) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M5 Pro (G17S B1)", true, false) ||
+      sdpa_mask_flash_requested(nullptr, nullptr, true, false)) {
+    return 16;
+  }
   return 0;
 }

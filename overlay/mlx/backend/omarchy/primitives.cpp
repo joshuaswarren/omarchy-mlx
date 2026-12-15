@@ -37323,16 +37323,14 @@ void ScaledDotProductAttention::eval_gpu(
     // (SdpaMaskFlashCoopmatBF16SteelHd256). Serves sliding-window, causal,
     // document-packed, and arbitrary boolean masks (2D/3D/4D broadcast to
     // (B, H, Lq, Lk)) directly without materializing scores or additive masks.
-    // Default ON wherever the Steel 8x8x8 bf16 route is selected (G16S);
-    // MLX_OMARCHY_SDPA_FLASH_STEEL_MASK=0 disables, =1 forces on eligible parts.
-    const char* steel_mask_env =
-        omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_STEEL_MASK");
-    const bool steel_mask_forced_on =
-        steel_mask_env != nullptr && steel_mask_env[0] == '1';
-    const bool steel_mask_forced_off =
-        steel_mask_env != nullptr && steel_mask_env[0] == '0';
-    const bool steel_mask_on = !steel_mask_forced_off &&
-        (steel_mask_forced_on || (cf_on && steel_selected));
+    // Default ON where the Steel 8x8x8 bf16 route is selected (G16S) and on
+    // G17C (sdpa_mask_flash_requested); MLX_OMARCHY_SDPA_FLASH_STEEL_MASK=0
+    // disables, =1 forces on eligible parts.
+    const bool steel_mask_on = omarchy::sdpa_mask_flash_requested(
+        omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_STEEL_MASK"),
+        cf_caps.device_name.c_str(),
+        cf_on,
+        steel_selected);
     constexpr VkSubgroupFeatureFlags kSteelMaskSubgroupOps =
         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
         VK_SUBGROUP_FEATURE_VOTE_BIT;

@@ -1,0 +1,18 @@
+unpacked 268 files
+Mem:             121          60          44          45          66          61
+mlx 0.32.4.dev202612120451+34387a232 /tmp/w7c-kit/site/mlx/core.cpython-314-aarch64-linux-gnu.so
+device Apple M5 Max (G17C B1)
+| shape | mask | density | composed ms | flash ms | speedup | max abs diff | mean abs diff |
+| B=2 Lq=64 K=64 | causal+pad | 0.300 | 0.28 | 0.19 | 1.44x | 1.56e-02 | 2.61e-04 | 37 empty rows
+| B=2 Lq=64 K=64 | window1024 | 0.508 | 0.27 | 0.20 | 1.40x | 1.56e-02 | 2.50e-04 |
+| B=2 Lq=512 K=512 | causal+pad | 0.466 | 2.33 | 0.91 | 2.56x | 1.56e-02 | 1.31e-04 | 37 empty rows
+| B=2 Lq=512 K=512 | window1024 | 0.501 | 2.30 | 0.91 | 2.52x | 1.56e-02 | 1.29e-04 |
+| B=2 Lq=2048 K=2048 | causal+pad | 0.491 | 32.51 | 9.71 | 3.35x | 1.56e-02 | 7.52e-05 | 37 empty rows
+| B=2 Lq=2048 K=2048 | window1024 | 0.375 | 31.86 | 7.73 | 4.12x | 1.56e-02 | 7.96e-05 |
+| B=2 Lq=512 K=4608 | causal+pad | 0.941 | 19.86 | 11.41 | 1.74x | 9.77e-04 | 3.11e-05 |
+| B=2 Lq=512 K=4608 | window1024 | 0.222 | 19.90 | 3.13 | 6.36x | 1.95e-03 | 6.02e-05 |
+| B=1 Lq=2048 K=2048 | causal+pad | 0.500 | 16.53 | 5.27 | 3.14x | 1.56e-02 | 7.49e-05 |
+| B=1 Lq=2048 K=2048 | window1024 | 0.375 | 16.58 | 4.10 | 4.04x | 1.56e-02 | 7.96e-05 |
+| B=1 Lq=2048 K=8192 | causal+pad | 0.875 | 70.44 | 33.42 | 2.11x | 4.88e-04 | 2.46e-05 |
+| B=1 Lq=2048 K=8192 | window1024 | 0.125 | 70.31 | 6.09 | 11.54x | 1.95e-03 | 6.02e-05 |
+Mem:             121          60          44          45          66          61
