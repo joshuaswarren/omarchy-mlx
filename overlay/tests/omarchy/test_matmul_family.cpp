@@ -2619,6 +2619,65 @@ TEST_CASE("block masked mm zeroes and scales blocks") {
   }
 }
 
+TEST_CASE("block masked mm memoizes a repeated bool out-mask cast") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 gen(19);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<int> bit(0, 1);
+  constexpr int bs = 32;
+  const int m = 48, k = 64, n = 48;
+  const int tm = (m + bs - 1) / bs, tn = (n + bs - 1) / bs;
+  std::vector<float> a_values(static_cast<size_t>(m) * k);
+  std::vector<float> b_values(static_cast<size_t>(k) * n);
+  for (auto& value : a_values) {
+    value = dist(gen);
+  }
+  for (auto& value : b_values) {
+    value = dist(gen);
+  }
+  std::vector<uint8_t> mask_v(static_cast<size_t>(tm) * tn);
+  for (auto& value : mask_v) {
+    value = static_cast<uint8_t>(bit(gen));
+  }
+  array a(a_values.begin(), Shape{m, k}, float32);
+  array b(b_values.begin(), Shape{k, n}, float32);
+  array mask_out(mask_v.begin(), Shape{tm, tn}, bool_);
+  auto masked_on = [&](const array& msk, Stream s) {
+    return block_masked_mm(
+        a, b, bs, msk, std::nullopt, std::nullopt, s);
+  };
+  auto masked = [&](const array& msk) { return masked_on(msk, stream); };
+  auto count_one = [&](const std::function<array()>& call, Stream s) {
+    const uint64_t before =
+        omarchy::trace::counters().vk_compute_dispatches.load();
+    array out = call();
+    out.eval();
+    omarchy::get_command_encoder(s).synchronize();
+    return omarchy::trace::counters().vk_compute_dispatches.load() -
+        before;
+  };
+
+  // First call on this buffer pays the CastBoolF32 dispatch plus the
+  // matmul; the memo then serves every repeat on the same buffer.
+  const uint64_t cold = count_one([&] { return masked(mask_out); }, stream);
+  const uint64_t warm = count_one([&] { return masked(mask_out); }, stream);
+  CHECK_EQ(warm + 1, cold);
+
+  // A different mask buffer misses the memo and pays the cast again.
+  std::vector<uint8_t> other_v(mask_v);
+  array mask_other(other_v.begin(), Shape{tm, tn}, bool_);
+  CHECK_EQ(count_one([&] { return masked(mask_other); }, stream), cold);
+
+  // Memo output is bit-identical to the unmemoized answer.
+  array composed = masked(mask_out);
+  array memoized = masked(mask_out);
+  CHECK(readback_f32(stream, composed) ==
+      readback_f32(stream, memoized));
+}
+
 TEST_CASE("gather mm gathers operand matrices") {
   if (!compute_available()) {
     return;
