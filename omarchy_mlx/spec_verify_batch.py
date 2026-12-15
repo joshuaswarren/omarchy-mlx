@@ -18,6 +18,14 @@ Two fast paths, then fallbacks (same shape as upstream):
 
 Draft densities q may be sparse (SparseDraftQ, possibly of different widths
 in one batch), dense, or a mix. Greedy requests are not touched.
+
+Sampler duck-typing: the fast paths key off omlx sampler attributes
+(_mtp_sampling_logits for the nucleus path, _mtp_sampling_density for the
+fused top-k density). Plain mlx-lm style samplers (temp/top_p/top_k/min_p
+only) take the dense per-row fallback, which applies temperature scaling
+and renormalization itself so accept/resample match sampler()'s
+softmax(logits / T). Top-p-only rows from plain samplers therefore never
+use the batched nucleus path.
 """
 
 from __future__ import annotations
@@ -142,7 +150,13 @@ def _accept_lp_for(sampler, lp):
     temp = float(getattr(sampler, "temp", 0.0) or 0.0)
     if temp == 0.0:
         return lp
-    out = lp
+    # Manual branch for hook-less (plain mlx-lm style) samplers: unlike
+    # upstream, which only exercises this path with omlx samplers carrying
+    # _mtp_sampling_logits/_mtp_sampling_density, this port duck-types the
+    # sampler API, so temperature must be applied and the result
+    # renormalized here. Without this, accept/resample target
+    # softmax(logits) while sampler() draws softmax(logits / T).
+    out = lp / temp
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
     top_k = int(getattr(sampler, "top_k", 0) or 0)
@@ -155,7 +169,7 @@ def _accept_lp_for(sampler, lp):
             out = apply_min_p(out, min_p)
         if top_k > 0:
             out = apply_top_k(out, top_k)
-    return out
+    return out - mx.logsumexp(out, axis=-1, keepdims=True)
 
 
 def _sparse_top_k(sampler) -> int:

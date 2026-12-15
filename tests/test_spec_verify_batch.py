@@ -9,9 +9,9 @@ while skipping vocab-wide log-probs on the sparse path.
 
 import pytest
 
-mx = pytest.importorskip("mlx.core", reason="needs an MLX GPU backend")
-
 from omarchy_mlx import spec_verify_batch as sv
+
+mx = pytest.importorskip("mlx.core", reason="needs an MLX GPU backend")
 
 
 class _S:
@@ -25,7 +25,8 @@ class _S:
         self._mtp_sampling_logits = sampling_logits
 
     def __call__(self, logits):
-        return mx.random.categorical(logits.astype(mx.float32))
+        t = float(self.temp) if float(self.temp) > 0 else 1.0
+        return mx.random.categorical((logits / t).astype(mx.float32))
 
 
 def test_batched_sparse_support_matches_per_row_mixed_params():
@@ -42,8 +43,19 @@ def test_batched_sparse_support_matches_per_row_mixed_params():
     b_ids, b_logp = sv._sparse_support(logits, ks, samplers, normalize=True)
     for i, (sampler, k) in enumerate(zip(samplers, ks)):
         r_ids, r_logp = sv._sparse_support(logits[i], [k], [sampler], normalize=True)
-        assert mx.array_equal(b_ids[i, :, :k], r_ids).item()
-        assert mx.array_equal(b_logp[i, :, :k], r_logp).item()
+        # bf16 ties make argpartition order shape/backend dependent, so
+        # compare the top-k as sets: sort by id, then compare values in
+        # id order (binds each log-prob to its token).
+        b_order = mx.argsort(b_ids[i, :, :k], axis=-1)
+        r_order = mx.argsort(r_ids, axis=-1)
+        assert mx.array_equal(
+            mx.take_along_axis(b_ids[i, :, :k], b_order, axis=-1),
+            mx.take_along_axis(r_ids, r_order, axis=-1),
+        ).item()
+        assert mx.array_equal(
+            mx.take_along_axis(b_logp[i, :, :k], b_order, axis=-1),
+            mx.take_along_axis(r_logp, r_order, axis=-1),
+        ).item()
         if k < max(ks):
             assert mx.all(mx.isneginf(b_logp[i, :, k:])).item()
 
@@ -135,3 +147,35 @@ def test_batched_verify_skips_logprobs_and_handles_heterogeneous_q(monkeypatch):
     assert lp_m is None
     assert pkt_m.shape == (2, 7)
     assert pkt_m[:, -1].tolist() == [1, 1]
+
+
+def test_dense_fallback_preserves_temperature_scaling():
+    # wFW repro: a temperature-only plain sampler (T=0.5, no hooks) must
+    # emit tokens following softmax(logits / T), not softmax(logits).
+    # S=64 rows per call exercise the dense per-row fallback inside
+    # verify_stochastic_batch (no _mtp_* hooks, no top-k).
+    mx.random.seed(1234)
+    V, T, S, K = 4, 0.5, 64, 1
+    logits = mx.log(mx.array([0.005, 0.05, 0.30, 0.645], dtype=mx.float32))
+    target = mx.softmax(logits / T)
+    untarget = mx.softmax(logits)
+    q = mx.log(mx.array([0.05, 0.10, 0.30, 0.55], dtype=mx.float32))
+    samplers = [_S(temp=T) for _ in range(S)]
+    lps = mx.broadcast_to(logits, (S, K + 1, V))
+    N = 4096
+    all_drafts = mx.random.categorical(mx.broadcast_to(q, (N, V))).astype(mx.int32)[
+        :, None
+    ]
+    hist = mx.zeros((V,), dtype=mx.float32)
+    for s in range(0, N, S):
+        d = all_drafts[s : s + S]
+        pkt, _ = sv.verify_stochastic_batch(samplers, lps, d, [[q]] * S)
+        assert pkt.shape == (S, K + 4)
+        assert pkt[:, -1].tolist() == [1] * S
+        first = mx.where(pkt[:, 0] > 0, pkt[:, 1], pkt[:, 2])
+        hist = hist + (first[:, None] == mx.arange(V)).sum(axis=0)
+        mx.eval(hist)
+    freq = hist / N
+    mx.eval(freq)
+    assert mx.max(mx.abs(freq - target)).item() < 0.05
+    assert mx.max(mx.abs(freq - untarget)).item() > 0.15
