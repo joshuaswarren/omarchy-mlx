@@ -137,3 +137,22 @@ all-zero tokens at ~3 tok/s with `GPU heap 50GB > 33GB client_limit`
 OOM-corruption on the 24GB card — a memory-fit issue, not a replay bug. The
 +256B leaf_wf write-binding window drift can't be measured until B60 heap-fit
 is healthy; that fix is the real lever (1700→fewer submits/token).
+
+## 2026-12-15 addendum - B60 heap-fit premise corrected (commit c534dc859)
+
+The "50GB > 33GB client_limit" B60 warning was a **false positive**:
+`kernel_client_limit_bytes()` returns the first `renderD*` node's `client_limit`
+regardless of which Vulkan device is active. On jw16 (aurora + xe/B60 +
+nvidia) it read aurora's ~31.1 GiB cap and compared the B60 heap against it.
+The `client_limit` file is an aurora/Asahi kernel-driver feature; xe/nvidia
+render nodes do not expose it.
+
+Fix: gate `note_heap_above_kernel_limit` and the allocator heap clamp on
+`is_apple_driver_id(active device)`. Verified on jw16 - intel_icd no longer
+warns and eager decode emits real tokens; asahi_icd unchanged.
+
+**Reframed blocker:** eager `model()` decode works on B60, so heap-fit was
+never the call_chain gate. The all-zeros on the imported `.mlxfn` is a
+*decode-graph-specific* imported-eval bug on ANV (a trivial `2*x+3`
+imported function works on both B60 and asahi). Unblock = per-node
+`eval_compiled_tape` tensor dump on ANV to find the first divergent node.
