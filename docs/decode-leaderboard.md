@@ -40,10 +40,12 @@ same-board M3 Air row (8) is the clean M3 comparison.
   macOS 128.17 was recorded against.
 - **M6 4B**: no 2B/4B-scope pair is on file — the 1.81/32.70 pair in the same
   receipt is labeled Qwen3.5-9B 4-bit, so it stays out of this table. The
-  newest Linux-side 4B measurement is 32.28 tok/s median on wheel
-  `0.32.4.dev202612142320+897feb83d` (fused GDN decode default, Borealis
-  `git-6f9c4c547a`/`git-3f330c9770`; receipts/2026-12-14-w99-g18g-gdn-raw-decode.md) —
-  no macOS pair is on file for it, so it stays unranked.
+  newest Linux-side 4B measurement is Qwen3.5-4B-4bit at 32.28 tok/s median
+  on wheel `0.32.4.dev202612142320+897feb83d` (fused GDN decode default,
+  Borealis `git-6f9c4c547a`/`git-3f330c9770`;
+  receipts/2026-12-14-w99-g18g-gdn-raw-decode.md) — a different model than
+  this table's Qwen3-4B-Instruct-2507-4bit rows, with no macOS pair on file,
+  so it stays unranked.
 - **M1 13" candidate arm**: the same G401 run's candidate arm (dev Mesa
   line at 1650fc1a33) decoded 47.42 tok/s (2B) and 21.81 tok/s (4B), both
   ctx512 medians quoted from the raw ABBA logs in
