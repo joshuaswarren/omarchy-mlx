@@ -16984,6 +16984,18 @@ int chain_kick_every() {
   return every;
 }
 
+// MLX_OMARCHY_CHAIN_EARLY_KICK=1: split the K-copy chain into per-copy
+// submissions linked by the device completion timeline (the mlx-serve#1785
+// early_kick hardware-fence split). Default 0: the whole chain rides one
+// submission.
+bool early_kick() {
+  static const bool en = [] {
+    const char* v = std::getenv("MLX_OMARCHY_CHAIN_EARLY_KICK");
+    return v != nullptr && v[0] != '0';
+  }();
+  return en;
+}
+
 uint64_t signature(const void* fun, const std::vector<array>& inputs) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
@@ -17364,20 +17376,30 @@ std::vector<array> call_chain(
     // sees it: apply the same budget here, at copy boundaries. Without it
     // K copies share one submission, which holds the queue for K tokens
     // (issue #19) and keeps the GPU idle until the last copy is recorded.
+    // early_kick (mlx-serve#1785 pattern 2, Vulkan port) forces the
+    // boundary at every copy: per-copy command buffers linked by the
+    // device completion timeline — a hardware fence split, zero CPU
+    // wait, so the GPU executes copy k while the host records copy k+1.
+    // Ordering is exact: each copy's held_tok/state writes complete
+    // before the next copy's reads, same as the single-submission path.
+    // Off by default (single submission keeps the fewest timeline waits);
+    // still gated by kick_ok — a shared host-read index input is unsafe
+    // under any mid-chain split.
     ++copies_open;
     if (kick_ok && k + 1 < chain_len &&
-        chain_kick_due(
-            chain_kick_every(),
-            copies_open,
-            batch_over_budget(
-                encoder.nodes(),
-                encoder.batch_work(),
-                batch_node_budget(),
-                batch_work_budget(
-                    encoder.device().hardware_capabilities().device_name,
-                    encoder.batch_has_prefill(),
-                    encoder.batch_has_moe_gather(),
-                    encoder.batch_has_moe_gather_q4())))) {
+        (early_kick() ||
+         chain_kick_due(
+             chain_kick_every(),
+             copies_open,
+             batch_over_budget(
+                 encoder.nodes(),
+                 encoder.batch_work(),
+                 batch_node_budget(),
+                 batch_work_budget(
+                     encoder.device().hardware_capabilities().device_name,
+                     encoder.batch_has_prefill(),
+                     encoder.batch_has_moe_gather(),
+                     encoder.batch_has_moe_gather_q4()))))) {
       if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
         std::fprintf(
             stderr,
