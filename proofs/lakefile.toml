@@ -1,0 +1,8 @@
+name = "vulkanproofs"
+defaultTargets = ["Replay", "Dispatch"]
+
+[[lean_lib]]
+name = "Replay"
+
+[[lean_lib]]
+name = "Dispatch"
