@@ -686,6 +686,16 @@ VulkanAllocator::VulkanAllocator()
           [](VulkanBuffer* buf) { return buf->size; },
           [this](VulkanBuffer* buf) { destroy_buffer(buf); }) {
   size_t total = is_available() ? capability_report(0).total_memory : 0;
+  // Clamp the usable-heap budget at the kernel's per-client object limit.
+  // The client_limit file is an aurora/Asahi kernel-driver feature bounding
+  // per-process gpu_memory on the Apple GPU only; an xe/nvidia device does
+  // not expose it. Apply the cap only when the active device is Apple, so a
+  // discrete GPU's real heap is never wrongly limited to aurora's value.
+  if (is_apple_driver_id(device().capabilities().driver_id)) {
+    if (const auto limit = kernel_client_limit_bytes()) {
+      total = std::min(total, *limit);
+    }
+  }
   heap_bytes_ = total;
   memory_limit_ = default_memory_limit(total);
   // Metal's `gc_limit_` is `min(0.95 * max_rec, 0.95 * memsize)`.
