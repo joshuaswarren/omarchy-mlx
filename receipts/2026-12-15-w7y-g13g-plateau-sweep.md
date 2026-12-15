@@ -57,6 +57,15 @@ counts below are complete pairs only (retry loop in abba harness).
   resnorm 790 x784 + multi 1176->392; identical ids 72109a808ea71e26)
   but is a hard **-5.5% (12/12 pairs)** on the 0.6B. Not admitted;
   patch reverted. The plain FastRmsNorm is already cheap at D=1024.
+- ResNorm Fast tile @2560 (4B, 28% GPU share, latency-bound 5 KB
+  dispatches): the R2S32W2 fast-upgrade block is shape-gated to
+  {2048,4096}; probe wheels admitted 2560. Both reachable variants —
+  the D4096 tile (kernel 819) and the generic R2S32W2Fast (kernel 812)
+  — engage and agree with each other (ids f27d2f9855227ea5) but
+  diverge from the native R2S32W2 baseline (e0f7aa7a75cc787b).
+  Fast-tile reduction order is not bit-identical at D=2560 =>
+  unshippable under 0-ULP; patch reverted. Control: same binary with
+  MLX_OMARCHY_G14C_FAST_ONLY=0 reproduces baseline ids exactly.
 - lm_head Word R2S32W2FastB1 runs ~71% of BW (4.0 ms vs ~2.85 ms floor)
   on the 4B — the largest single-dispatch gap left (~+1.2% ceiling);
   #2437's env-opt-in P2 twin targets this surface.
