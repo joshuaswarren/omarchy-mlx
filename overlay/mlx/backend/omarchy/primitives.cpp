@@ -17855,7 +17855,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         omarchy::qmm_intel_default_part(coopmat_caps.device_name) &&
         !coopmat_disabled && !coopmat_reachable && q4_g64_transpose &&
         x.ndim() >= 2 && x.shape(-2) > 1 && (params.matrix_k % 64u) == 0u &&
-        (params.matrix_m % 16u) == 0u) {
+        ((params.matrix_m % 16u) == 0u ||
+         (params.matrix_m >= 8u &&
+          omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY")))) {
       const auto& icaps = encoder.device().capabilities();
       omarchy::CoopmatShape intel_shape;
       intel_shape.m = 8u;
@@ -17915,7 +17917,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               const char* m32_env =
                   omarchy::env_str("MLX_OMARCHY_QMM_INTEL_M32");
               const bool m32 =
-                  (cp.matrix_m % 16u) == 0u && cp.matrix_m >= 32u &&
+                  ((cp.matrix_m % 16u) == 0u ||
+                   omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY")) &&
+                  cp.matrix_m >= 32u &&
                   (m32_env == nullptr ||
                    omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_M32"));
               encoder.dispatch_compute(
