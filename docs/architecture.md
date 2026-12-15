@@ -100,7 +100,7 @@ flowchart TB
     SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1125):
     gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
     REC --> WAVES["emit_pending (encoder.cpp:1688): dependency barriers in wave order,
-    one full barrier between waves"]
+    one per wave boundary: full, narrowed to compute-scoped when safe"]
     WAVES --> SUB["submit (encoder.cpp:2121): semaphore waits/signals,
     timeline completions, QueueSubmit"]
   end
