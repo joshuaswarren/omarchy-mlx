@@ -29,6 +29,7 @@
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/capability_sim.h"
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
@@ -2909,6 +2910,15 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
     CHECK(!submission_timestamps_supported("Apple M6 (G18G B1)"));
     setenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS", "1", 1);
     CHECK(submission_timestamps_supported("Apple M6 (G18G B1)"));
+  }
+  env_bool("MLX_OMARCHY_HEAD_BARRIER",
+      [&] { return boundary_head_barrier_part(g15g); }, false);
+  {
+    EnvScope scope("MLX_OMARCHY_HEAD_BARRIER");
+    // G18G restores the wave-0 head barrier by default; =0 opts out.
+    CHECK(boundary_head_barrier_part("Apple M6 (G18G B1)"));
+    setenv("MLX_OMARCHY_HEAD_BARRIER", "0", 1);
+    CHECK(!boundary_head_barrier_part("Apple M6 (G18G B1)"));
   }
   {
     // Deferred commits: default on for G18G only. The M5/G17 Max-class

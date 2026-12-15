@@ -73,6 +73,36 @@ struct LinearTracker {
 
 } // namespace
 
+// The wave-0 head barrier restore is G18G-only by default;
+// MLX_OMARCHY_HEAD_BARRIER=0/1 overrides on any part.
+TEST_CASE("boundary head barrier is G18G-only unless the env says otherwise") {
+  using mlx::core::omarchy::boundary_head_barrier_part;
+  const char* name = "MLX_OMARCHY_HEAD_BARRIER";
+  const char* saved = std::getenv(name);
+  struct Restore {
+    const char* n;
+    const char* v;
+    ~Restore() {
+      if (v == nullptr) {
+        unsetenv(n);
+      } else {
+        setenv(n, v, 1);
+      }
+    }
+  } restore{name, saved};
+
+  unsetenv(name);
+  CHECK(boundary_head_barrier_part("Apple M6 (G18G B1)") == true);
+  CHECK(boundary_head_barrier_part("Apple M2 Max (G14C B1)") == false);
+  CHECK(boundary_head_barrier_part("llvmpipe (LLVM 15.0.6, 256 bits)") == false);
+  setenv(name, "1", 1);
+  CHECK(boundary_head_barrier_part("Apple M2 Max (G14C B1)") == true);
+  setenv(name, "0", 1);
+  CHECK(boundary_head_barrier_part("Apple M6 (G18G B1)") == false);
+  setenv(name, "", 1);
+  CHECK(boundary_head_barrier_part("Apple M6 (G18G B1)") == false);
+}
+
 TEST_CASE("an empty tracker needs no barrier") {
   DependencyTracker t;
   CHECK_FALSE(needs(t, {range(1, 0, 64)}, {range(2, 0, 64)}));
