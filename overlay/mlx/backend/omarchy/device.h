@@ -1317,7 +1317,7 @@ inline bool qmm_resnorm_vec4_default(
       (device_name.find("G16S") != std::string::npos &&
        (row_length == 2048u || row_length == 4096u)) ||
       (device_name.find("RADV GFX1201") != std::string::npos &&
-       row_length == 4096u) ||
+       (row_length == 2048u || row_length == 4096u)) ||
       (device_name.find("RTX 5060 Ti") != std::string::npos &&
        row_length == 4096u);
 }
@@ -1360,7 +1360,7 @@ inline bool qmm_radv_resnorm_d4096_fast_default_part(
     }
   }
   return device_name.find("RADV GFX1201") != std::string::npos &&
-      row_length == 4096u;
+      (row_length == 2048u || row_length == 4096u);
 }
 
 // 1024-thread (32 subgroups, 64 cols/WG) coalesced uvec4 ResNormVec4
