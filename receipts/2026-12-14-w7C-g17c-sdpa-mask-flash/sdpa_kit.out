@@ -1,0 +1,10 @@
+unpacked 268 files
+Mem:             121          61          43          45          67          60
+mlx 0.32.4.dev202612120451+34387a232 /tmp/w7c-kit/site/mlx/core.cpython-314-aarch64-linux-gnu.so
+device Apple M5 Max (G17C B1)
+B=1 K=8192 density=0.242: default OK 0.071s (first 0.13s) | flash OK 0.033s (first 0.08s) | max|diff| 1.953e-03 mean 4.476e-05 (mean|out| 2.955e-02) | flash finite True
+B=2 K=4096 density=0.464: default OK 0.068s (first 0.12s) | flash OK 0.030s (first 0.03s) | max|diff| 1.953e-03 mean 4.608e-05 (mean|out| 3.060e-02) | flash finite True
+B=1 K=16384 density=0.124: default ERR [omarchy] ScaledDotProductAttention materializes a 2147483648-byte score matrix; this device's maxStorageBufferRange is 2147483647 bytes, so the composed score buffer can | flash OK 0.071s (first 0.07s) | flash finite True
+B=2 K=8192 density=0.243: default ERR [omarchy] ScaledDotProductAttention materializes a 2147483648-byte score matrix; this device's maxStorageBufferRange is 2147483647 bytes, so the composed score buffer can | flash OK 0.068s (first 0.07s) | flash finite True
+B=1 K=32768 density=0.062: default ERR [omarchy] ScaledDotProductAttention materializes a 4294967296-byte score matrix; this device's maxStorageBufferRange is 2147483647 bytes, so the composed score buffer can | flash OK 0.133s (first 0.13s) | flash finite True
+Mem:             121          62          42          45          67          59

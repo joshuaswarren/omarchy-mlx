@@ -37229,8 +37229,8 @@ void ScaledDotProductAttention::eval_gpu(
     // (SdpaMaskFlashCoopmatBF16SteelHd256). Serves sliding-window, causal,
     // document-packed, and arbitrary boolean masks (2D/3D/4D broadcast to
     // (B, H, Lq, Lk)) directly without materializing scores or additive masks.
-    // Default ON wherever the Steel 8x8x8 bf16 route is selected (G16S)
-    // (sdpa_mask_flash_requested); MLX_OMARCHY_SDPA_FLASH_STEEL_MASK=0
+    // Default ON where the Steel 8x8x8 bf16 route is selected (G16S) and on
+    // G17C (sdpa_mask_flash_requested); MLX_OMARCHY_SDPA_FLASH_STEEL_MASK=0
     // disables, =1 forces on eligible parts.
     const bool steel_mask_on = omarchy::sdpa_mask_flash_requested(
         omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_STEEL_MASK"),

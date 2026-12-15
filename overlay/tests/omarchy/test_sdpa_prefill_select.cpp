@@ -186,5 +186,16 @@ int main() {
       sdpa_mask_flash_requested("", "Apple M1 Max (G13C C0)", true, false)) {
     return 15;
   }
+  // G17C (M5 Max) takes it unset without the Steel selection: every
+  // masked head_dim 256 shape measured there ran faster than composed,
+  // and composed cannot bind Qwen4's prefill scores past 15,360 keys
+  // (receipts/2026-12-14-w7C-g17c-sdpa-mask-flash/). The kill switch
+  // still wins; unmeasured parts (G17S) keep the Steel rule.
+  if (!sdpa_mask_flash_requested(nullptr, "Apple M5 Max (G17C B1)", true, false) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M5 Max (G17C B1)", false, false) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M5 Pro (G17S B1)", true, false) ||
+      sdpa_mask_flash_requested(nullptr, nullptr, true, false)) {
+    return 16;
+  }
   return 0;
 }
