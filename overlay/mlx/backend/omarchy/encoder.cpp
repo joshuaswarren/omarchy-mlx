@@ -3090,18 +3090,12 @@ bool CommandEncoder::replay(
       // Re-derive the whole binding: fresh leaf arrays carry their own
       // storage offset and tracked view window.
       b = binding(inputs[leaf.input_idx]);
-      for (auto& r : node.rd) {
-        if (r.buffer == leaf.old_buffer && r.offset == leaf.old_range.offset &&
-            r.end == leaf.old_range.end) {
-          r = binding_tracked_range(b);
-        }
-      }
-      for (auto& r : node.wr) {
-        if (r.buffer == leaf.old_buffer && r.offset == leaf.old_range.offset &&
-            r.end == leaf.old_range.end) {
-          r = binding_tracked_range(b);
-        }
-      }
+      const auto& captured = cap.nodes[leaf.node_idx];
+      const auto to = binding_tracked_range(b);
+      rebind_tracked_ranges(
+          {node.rd.data(), node.nr}, captured.rd, leaf.old_range, to);
+      rebind_tracked_ranges(
+          {node.wr.data(), node.nw}, captured.wr, leaf.old_range, to);
     } else if (leaf.slot == kReplaySrcSlot) {
       // Rebinding swaps the VkBuffer but the captured src_offset names a
       // byte inside the caller's window: chained calls substitute a leaf
