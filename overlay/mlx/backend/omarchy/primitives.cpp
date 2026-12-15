@@ -38410,13 +38410,26 @@ void ScaledDotProductAttention::eval_gpu(
           static_cast<int>(tile_causal_offset));
       encoder.add_temporary(probs_t);
       array out_t = row_tile_view(out, row0, rows);
-      array result_t(out_t.shape(), float32, nullptr, {});
+      // The PV product must keep the regrouped (B, KV, R, rows, D) shape
+      // probs_t carries: collapse_matmul_batches takes the batch rank
+      // from the output, and a 4-D (B, H, ...) out_t flattens the
+      // (kv, repeat) axes so v32's size-1 repeat axis lands on the head
+      // stride - every head then reads kv head 0 (24577-assertion
+      // failure on real hardware, group 0 verbatim in groups 1+).
+      Shape tile_result_shape = probs_t.shape();
+      tile_result_shape.back() = v_dim;
+      array result_t(tile_result_shape, float32, nullptr, {});
       dispatch_matmul(
           tag, {probs_t, v32}, result_t, 1.0f, 0.0f, false, s,
           {tile_causal_offset, causal_fast ? CausalSkip::K : CausalSkip::None},
           omarchy::ComputeKernel::Count);
       encoder.add_temporary(result_t);
-      copy_gpu_inplace(result_t, out_t, CopyType::General, s);
+      // The regrouped flat order matches out's head order
+      // (head = kv * repeats + r), so a rank-matched contiguous view
+      // drops the tile straight into the strided output rows.
+      array result_rows = reshape_in_eval(result_t, out_t.shape(), s);
+      encoder.add_temporary(result_rows);
+      copy_gpu_inplace(result_rows, out_t, CopyType::General, s);
     }
     return;
   }
