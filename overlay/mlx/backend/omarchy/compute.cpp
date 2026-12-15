@@ -1556,7 +1556,6 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
-#include "qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_resnorm4m.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s19w2_fast_p2.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s32w2_fast.h"
@@ -2546,9 +2545,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M:
       return 480u;
-
-    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M:
-      return 512u;
 
     case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
     case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2:
@@ -6593,10 +6589,6 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m,
           qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m_size};
-    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M:
-      return {
-          qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_resnorm4m,
-          qmm_vec_q4_multi_subgroup_bf16_r2s16w2_up_fast_resnorm4m_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R2S19W2Fast:
       return {
           qmm_vec_q4_swiglu_bf16_r2s19w2_fast,

@@ -305,13 +305,6 @@
       "kernels": [
         "QmmVecQ4SwigluF16R2S16W2Fast"
       ]
-    },
-    "gemv-4m-resnorm-fold": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "eager q4 decode gemv 4-member resnorm fold is bit-exact",
-      "kernels": [
-        "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M"
-      ]
     }
   },
   "tolerances": {
