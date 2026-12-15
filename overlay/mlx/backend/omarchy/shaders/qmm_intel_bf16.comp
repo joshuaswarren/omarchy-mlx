@@ -8,8 +8,8 @@
 // Intel-shaped qmm prefill coopmat pilot (ANV on BMG-G21):
 // bf16 operands on the 8x16x16 bf16 x bf16 -> f32 subgroup shape ANV
 // advertises (the XMX shape llama.cpp uses). A 64-lane workgroup is
-// two subgroups at subgroup size 32; each subgroup owns one 8-row
-// block (TILE_M=16). The A tile loads straight from the bf16
+// two subgroups at subgroup size 32; each subgroup owns BPS 8-row
+// blocks (TILE_M=16 at BPS=1). The A tile loads straight from the bf16
 // activation buffer as a bf16 matrix operand - no widen pass and no
 // x_s staging; B is dequantized 4-bit -> bf16 into shared w_s with the
 // shipped f32 dequant math (rounded on store). Accumulator and drain
@@ -17,8 +17,16 @@
 // (bf16 operand rounding); correctness is verified by token parity on
 // the bench corpus. Q4 group-64 transposed bf16 only; env-gated
 // MLX_OMARCHY_QMM_INTEL=1.
+// TILE_M=32 (BPS=2, -DTILE_M=32): each subgroup owns two 8-row blocks,
+// halving the number of m-tiles - and so the number of passes the grid
+// makes over the weight tensor - for matrix_m % 32 == 0 calls. Same
+// math per output element (same operands, same K-order accumulation),
+// so output stays bit-identical to the TILE_M=16 build.
 
+#ifndef TILE_M
 const uint TILE_M = 16u;
+#endif
+const uint BPS = TILE_M / (2u * 8u);
 const uint TILE_N = 32u;
 const uint STEP_K = 16u;
 const uint CHUNK_K = 64u;
@@ -106,10 +114,12 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
   uint bias_row = bias_slice + column * g_groups_per_row;
 
   coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>
-      acc[NB];
-  for (uint cb = 0u; cb < NB; ++cb) {
-    acc[cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
-        gl_MatrixUseAccumulator>(0.0);
+      acc[BPS][NB];
+  for (uint blk = 0u; blk < BPS; ++blk) {
+    for (uint cb = 0u; cb < NB; ++cb) {
+      acc[blk][cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
+          gl_MatrixUseAccumulator>(0.0);
+    }
   }
 
   for (uint chunk = 0u; chunk < g_k_chunks; ++chunk) {
@@ -142,15 +152,8 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
           bfloat16_t(scale * float(packed >> 28u) + bias);
       barrier();
 
-      // One matmad step: A 8x16 bf16 x B 16x16 bf16 -> acc 8x16 f32.
-      coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
-          mat_a;
-      uint row = row_base + g_sub_rb * MAT_M;
-      row = min(row, params.matrix_m - 1u);
-      coopMatLoad(
-          mat_a, input_x.values,
-          x_slice + row * params.matrix_k + k_base,
-          params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+      // matmad steps: A 8x16 bf16 x B 16x16 bf16 -> acc 8x16 f32, once
+      // per 8-row block the subgroup owns.
       coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_K, MAT_N, gl_MatrixUseB>
           mat_b[NB];
       for (uint cb = 0u; cb < NB; ++cb) {
@@ -158,20 +161,31 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
             mat_b[cb], w_s, cb * MAT_N,
             W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       }
-      for (uint cb = 0u; cb < NB; ++cb) {
-        acc[cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[cb]);
+      for (uint blk = 0u; blk < BPS; ++blk) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
+            mat_a;
+        uint row = row_base + (g_sub_rb * BPS + blk) * MAT_M;
+        row = min(row, params.matrix_m - 1u);
+        coopMatLoad(
+            mat_a, input_x.values,
+            x_slice + row * params.matrix_k + k_base,
+            params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint cb = 0u; cb < NB; ++cb) {
+          acc[blk][cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[blk][cb]);
+        }
       }
       barrier();
     }
   }
 
-  // Each subgroup stores the one 8-row block it owns (g_sub_rb == rb);
-  // lanes then scatter the f32 accumulator elements to the bf16 out.
+  // Each subgroup stores the BPS 8-row blocks it owns (block rb lives in
+  // subgroup rb / BPS, acc slot rb % BPS); lanes then scatter the f32
+  // accumulator elements to the bf16 out.
   for (uint rb = 0u; rb < TILE_M / MAT_M; ++rb) {
     for (uint cb = 0u; cb < NB; ++cb) {
-      if (g_sub_rb == rb) {
+      if (g_sub_rb == rb / BPS) {
         coopMatStore(
-            acc[cb], drain_s, 0u, MAT_N,
+            acc[rb % BPS][cb], drain_s, 0u, MAT_N,
             gl_CooperativeMatrixLayoutRowMajor);
       }
       barrier();
