@@ -477,7 +477,15 @@ inline bool defer_commits_enabled(std::string_view device_name) {
         std::atoll(std::getenv("MLX_OMARCHY_DEFER_COMMIT"));
     return env_value != 0;
   }
-  return device_name.find("G18G") != std::string_view::npos;
+  // GFX1201 (RX 9070, RDNA4, RADV on aarch64): eval-boundary defers
+  // measured +4.8% decode on Qwen3.8-2B-4bit (154.95 vs 147.87 tok/s
+  // medians, 16-leg interleaved ABBA, greedy ids_sha identical every
+  // leg, receipts/2026-12-15-w7p-gfx1201-defer-commit.md). The 40000
+  // batch-work row leaves ~7 submits per decode token, so coalescing
+  // the eval-boundary commits pays on the host-bound radv emit path
+  // where the single-submit M5 rows measured neutral.
+  return device_name.find("G18G") != std::string_view::npos ||
+         device_name.find("GFX1201") != std::string_view::npos;
 }
 
 // Greedy earliest-wave schedule for one batch: level[i] is the smallest
