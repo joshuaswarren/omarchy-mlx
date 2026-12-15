@@ -16993,6 +16993,24 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           vec_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastP2;
         }
+        // W2 twin of the 512-lane R2S16 word tile: same geometry and
+        // per-lane fma order, uvec2 weight loads -> 0-ULP. The W2 word
+        // builds need an even rhs_offset/shape[1] (paired uvec2 reads);
+        // grid shape is unchanged (still 32 cols/WG).
+        // Env-opt-in only: the jw16 B60 matched ABBA measured it within
+        // noise of the serial build (-1.3% kernel GPU, wall parity,
+        // 0-ULP), so no part takes it by default; it stays compiled for
+        // parts where paired weight loads win. =0 vetoes.
+        const char* r2s16w2_env =
+            std::getenv("MLX_OMARCHY_WORD_R2S16W2");
+        if (vec_kernel ==
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16 &&
+            (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
+            r2s16w2_env != nullptr && r2s16w2_env[0] != '\0' &&
+            std::strcmp(r2s16w2_env, "0") != 0) {
+          vec_kernel =
+              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2;
+        }
       }
     }
     // f16 single-weight W2 twin of the bf16 R2S4W2 pick: uvec2 weight loads
