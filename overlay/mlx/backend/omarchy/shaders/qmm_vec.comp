@@ -3684,6 +3684,90 @@ void main() {
         sp[r] = row_base[r] * groups_per_row + g0;
       }
       uint xp = (x_row >> 3u) + (lane_in_slot << 1u);
+#if defined(QMM_W2_PIPE) && defined(QMM_FAST_ONLY) && !defined(QMM_SW_SINKSB)
+      {
+        // Software-pipelined swiglu fast-tile loop: primes iteration 0's
+        // gate/up weight, scale/bias and x loads, then issues iteration
+        // wi_+1's loads BEFORE the wi_ fma block so two iterations of DRAM
+        // requests stay in flight. The dot/acc fma sequence, input_sum
+        // order and per-iteration quad order are identical to the serial
+        // loop (0-ULP by construction); only load issue timing moves.
+        uint iters = pairs_per_row >> 5u;
+        uvec2 wvg[ROWS_PER_SLOT];
+        uvec2 wvu[ROWS_PER_SLOT];
+        float sg[ROWS_PER_SLOT];
+        float bg[ROWS_PER_SLOT];
+        float su[ROWS_PER_SLOT];
+        float bu[ROWS_PER_SLOT];
+        uvec4 xa;
+        uvec4 xb;
+        for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
+          wvg[r] = input_w0.values[wp[r]];
+          wvu[r] = input_w1.values[wp[r]];
+          wp[r] += 32u;
+        }
+        for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
+          sg[r] = LOAD_VALUE(scales0.values[sp[r]]);
+          bg[r] = LOAD_VALUE(biases0.values[sp[r]]);
+          su[r] = LOAD_VALUE(scales1.values[sp[r]]);
+          bu[r] = LOAD_VALUE(biases1.values[sp[r]]);
+          sp[r] += 8u;
+        }
+        xa = input_x.values[xp];
+        xb = input_x.values[xp + 1u];
+        xp += 64u;
+        for (uint wi_ = 0u; wi_ < iters; ++wi_) {
+          precise float dot_g[ROWS_PER_SLOT];
+          precise float dot_u[ROWS_PER_SLOT];
+          precise float input_sum = 0.0;
+          uvec2 cwg[ROWS_PER_SLOT];
+          uvec2 cwu[ROWS_PER_SLOT];
+          float csg[ROWS_PER_SLOT];
+          float cbg[ROWS_PER_SLOT];
+          float csu[ROWS_PER_SLOT];
+          float cbu[ROWS_PER_SLOT];
+          uvec4 cxa = xa;
+          uvec4 cxb = xb;
+          for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
+            dot_g[r] = 0.0;
+            dot_u[r] = 0.0;
+            cwg[r] = wvg[r];
+            cwu[r] = wvu[r];
+            csg[r] = sg[r];
+            cbg[r] = bg[r];
+            csu[r] = su[r];
+            cbu[r] = bu[r];
+          }
+          if (wi_ + 1u < iters) {
+            for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
+              wvg[r] = input_w0.values[wp[r]];
+              wvu[r] = input_w1.values[wp[r]];
+              wp[r] += 32u;
+            }
+            for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
+              sg[r] = LOAD_VALUE(scales0.values[sp[r]]);
+              bg[r] = LOAD_VALUE(biases0.values[sp[r]]);
+              su[r] = LOAD_VALUE(scales1.values[sp[r]]);
+              bu[r] = LOAD_VALUE(biases1.values[sp[r]]);
+              sp[r] += 8u;
+            }
+            xa = input_x.values[xp];
+            xb = input_x.values[xp + 1u];
+            xp += 64u;
+          }
+          Q4_QUAD_SWIGLU(cwg[r].x, cwu[r].x, cxa.x, cxa.y)
+          Q4_QUAD_SWIGLU(cwg[r].x >> 16u, cwu[r].x >> 16u, cxa.z, cxa.w)
+          Q4_QUAD_SWIGLU(cwg[r].y, cwu[r].y, cxb.x, cxb.y)
+          Q4_QUAD_SWIGLU(cwg[r].y >> 16u, cwu[r].y >> 16u, cxb.z, cxb.w)
+          for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
+            precise float bg_term = input_sum * cbg[r];
+            acc_g[r] += fma(csg[r], dot_g[r], bg_term);
+            precise float bu_term = input_sum * cbu[r];
+            acc_u[r] += fma(csu[r], dot_u[r], bu_term);
+          }
+        }
+      }
+#else
 #if defined(QMM_FAST_ONLY)
       uint iters = pairs_per_row >> 5u;
       for (uint wi_ = 0u; wi_ < iters; ++wi_) {
@@ -3752,6 +3836,7 @@ void main() {
         }
 #endif
       }
+#endif
 #else
       for (uint w = lane_in_slot * 2u; w < words_per_row; w += LANES * 2u) {
         precise float dot_g[ROWS_PER_SLOT];
