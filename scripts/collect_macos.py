@@ -282,8 +282,8 @@ def _u32_int(value):
 _DT_KEYS = ("name", "compatible", "reg", "interrupts", "interrupt-names",
             "IOInterruptSpecifiers", "segment-ranges", "ane-type",
             "ane-subtype", "ane-id", "die-id", "die-ane-id", "clock-gates",
-            "power-gates", "iommu-parent", "vm-base", "vm-size",
-            "page-size", "sids", "bypass-15", "instance",
+            "power-gates", "iommu-parent", "AAPL,phandle", "vm-base",
+            "vm-size", "page-size", "sids", "bypass-15", "instance",
             "dapf-instance-0", "dart-id", "dart-options", "role",
             "device_type", "ranges", "#address-cells", "#size-cells")
 MAX_DT_HEX = 8192
@@ -299,11 +299,11 @@ _DT_ITEM_LEN = {"compatible": 256, "interrupt-names": 128}
 _DT_MAX_LEN = {"name": 128, "ane-type": 256, "ane-subtype": 256,
                "ane-id": 64, "die-id": 64, "die-ane-id": 64,
                "clock-gates": 4096, "power-gates": 4096,
-               "iommu-parent": 256, "vm-base": 64, "vm-size": 64,
-               "page-size": 64, "sids": 4096, "bypass-15": 256,
-               "instance": 64, "dapf-instance-0": 4096, "dart-id": 64,
-               "dart-options": 256, "role": 128, "device_type": 128,
-               "ranges": 4096}
+               "iommu-parent": 256, "phandle": 16, "vm-base": 64,
+               "vm-size": 64, "page-size": 64, "sids": 4096,
+               "bypass-15": 256, "instance": 64, "dapf-instance-0": 4096,
+               "dart-id": 64, "dart-options": 256, "role": 128,
+               "device_type": 128, "ranges": 4096}
 
 
 def _full_value(value, truncated, depth=0):
@@ -938,8 +938,7 @@ except Exception as exc:
 # Loaded ANE kexts: bundle id + version; Mach-O size + sha256 when the
 # file is readable (SIP/KDK: say so, never skip silently).
 try:
-    proc = _run(["kmutil", "showloaded", "--list", "--no-statistics"],
-                timeout=60)
+    proc = _run(["kmutil", "showloaded", "--list-only"], timeout=60)
     if proc.returncode == 0:
         text = proc.stdout.decode("utf-8", "replace")
         for line in text.splitlines():
@@ -954,17 +953,19 @@ try:
                      "version": None, "macho_bytes": None,
                      "sha256": None, "unavailable": None}
             if bundle:
-                kpath = "/System/Library/Extensions/%s.kext" % bundle
+                kname = bundle.rsplit(".", 1)[-1]
+                kpath = "/System/Library/Extensions/%s.kext" % kname
                 try:
                     blob = _json_argv_output(
                         ["plutil", "-convert", "json", "-o", "-",
                          kpath + "/Contents/Info.plist"])
-                    entry["version"] = _text(
-                        (blob or {}).get("CFBundleVersion"))
+                    if blob is None:
+                        entry["unavailable"] = "info_plist_unreadable"
+                    else:
+                        entry["version"] = _text(blob.get("CFBundleVersion"))
                 except Exception:
                     entry["unavailable"] = "info_plist_unreadable"
-                macho = "%s/Contents/MacOS/%s" % (
-                    kpath, bundle.rsplit(".", 1)[-1])
+                macho = "%s/Contents/MacOS/%s" % (kpath, kname)
                 try:
                     import hashlib as _khashlib
                     digest = _khashlib.sha256()

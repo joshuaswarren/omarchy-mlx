@@ -3714,6 +3714,114 @@ class SubmitRefusesNoIdentity(unittest.TestCase):
         self.assertIn("public URL: http://r/y", out.getvalue())
 
 
+class MacosKextAndDtPhandle(unittest.TestCase):
+    """ANE_MACOS_DUMP_PROBE must invoke `kmutil showloaded --list-only`
+    and resolve /System/Library/Extensions/<basename>.kext, and _dt_entry
+    must include AAPL,phandle -> phandle as declared by payload-v1."""
+
+    def _helpers(self):
+        import collect_macos as cm
+        ns = {}
+        exec(cm.ANE_PROBE_HELPERS, ns)
+        return ns
+
+    def test_dt_entry_emits_phandle_from_aapl_phandle(self):
+        fn = self._helpers()["_dt_entry"]
+        truncated = []
+        entry = fn({
+            "name": b"ane\x00",
+            "compatible": b"ane,t8020\x00",
+            "AAPL,phandle": b"\x46\x01\x00\x00",
+        }, "/?/device-tree/arm-io/ane", truncated)
+        self.assertEqual(entry["phandle"], "46010000")
+        self.assertNotIn("AAPL,phandle", entry)
+        self.assertEqual(truncated, [])
+
+        # Schema caps dt_nodes[].phandle at 16 characters.
+        trunc_long = []
+        long_entry = fn({
+            "name": b"ane\x00",
+            "AAPL,phandle": b"\xab" * 12,
+        }, "/?/device-tree/arm-io/ane", trunc_long)
+        self.assertEqual(len(long_entry["phandle"]), 16)
+        self.assertTrue(any("AAPL,phandle" in m for m in trunc_long))
+
+    def test_kmutil_uses_list_only_and_kext_basename(self):
+        import collect_macos as cm
+        import subprocess
+
+        kmutil_out = (
+            "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n"
+            "  108    0 0xfffffe00074ac170 0x1e03b8   0x1e03b8   com.apple.driver.AppleH16ANEInterface (10.102.3) 00000000-0000-0000-0000-000000000001 <67>\n"
+            "  118    0 0xfffffe000778b8b0 0x10bf3    0x10bf3    com.apple.driver.AppleT8132ANEHAL (10.102.3) 00000000-0000-0000-0000-000000000002 <30>\n"
+        ).encode("utf-8")
+        seen_kmutil = []
+        seen_plists = []
+
+        def fake_run(argv, capture_output=True, timeout=30):
+            if argv and argv[0] == "kmutil":
+                seen_kmutil.append(argv)
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=kmutil_out, stderr=b"")
+            if argv[:4] == ["plutil", "-convert", "json", "-o"]:
+                plist_path = argv[5]
+                seen_plists.append(plist_path)
+                if plist_path in (
+                    "/System/Library/Extensions/AppleH16ANEInterface.kext/Contents/Info.plist",
+                    "/System/Library/Extensions/AppleT8132ANEHAL.kext/Contents/Info.plist",
+                ):
+                    return subprocess.CompletedProcess(
+                        argv, 0,
+                        stdout=json.dumps({"CFBundleVersion": "10.102.3"}).encode("utf-8"),
+                        stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        buf = io.StringIO()
+        with patch("subprocess.run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            exec(cm.ANE_MACOS_DUMP_PROBE, {})
+        data = json.loads(buf.getvalue())
+        self.assertEqual(seen_kmutil, [["kmutil", "showloaded", "--list-only"]])
+        self.assertEqual(seen_plists, [
+            "/System/Library/Extensions/AppleH16ANEInterface.kext/Contents/Info.plist",
+            "/System/Library/Extensions/AppleT8132ANEHAL.kext/Contents/Info.plist",
+        ])
+        by_id = {k["bundle_id"]: k for k in data["kexts"]}
+        self.assertEqual(set(by_id), {
+            "com.apple.driver.AppleH16ANEInterface",
+            "com.apple.driver.AppleT8132ANEHAL",
+        })
+        for entry in by_id.values():
+            self.assertEqual(entry["version"], "10.102.3")
+            self.assertEqual(entry["unavailable"], "macho: FileNotFoundError")
+
+    def test_kmutil_records_info_plist_unreadable_when_plutil_fails(self):
+        import collect_macos as cm
+        import subprocess
+
+        kmutil_out = (
+            "  108 0 0x1 0x1 0x1 com.apple.driver.AppleFakeANE (1.0) 00000000-0000-0000-0000-000000000003 <1>\n"
+        ).encode("utf-8")
+
+        def fake_run(argv, capture_output=True, timeout=30):
+            if argv and argv[0] == "kmutil":
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=kmutil_out, stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        buf = io.StringIO()
+        with patch("subprocess.run", side_effect=fake_run), \
+                contextlib.redirect_stdout(buf):
+            exec(cm.ANE_MACOS_DUMP_PROBE, {})
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data["kexts"]), 1)
+        self.assertEqual(data["kexts"][0]["bundle_id"],
+                         "com.apple.driver.AppleFakeANE")
+        self.assertIsNone(data["kexts"][0]["version"])
+        self.assertEqual(data["kexts"][0]["unavailable"],
+                         "info_plist_unreadable")
+
+
 class MacosDartOptionsDecode(unittest.TestCase):
     """macOS dart-options is a 4-byte host-endian OSData integer (e.g.
     <25000000> on t6021 and t8132/J715). Decoding it with _text() turned
