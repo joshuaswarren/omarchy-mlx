@@ -95,18 +95,49 @@ venv `~/.venvs/w98-b60`):**
 
 **Speed: 21.3 vs 25.3 tok/s plain (0.84x) after the one-exit readout tuning** (the first pass measured 20.0/25.9 = 0.77x with two exits per step; a single deepest-exit draft per step is exact and ~11% faster — each draft costs a 6-layer coda pass, and the second draft bought a lower hit rate than it cost). The mechanism
 works (346 batched steps for 256 tokens = 2.2x fewer core weight streams than
-plain's 3-per-token), but per-visit Python/MLX graph-dispatch overhead and the
-1.35 steps-per-token stagger eat the saving. The paper's 3.4x comes from a
-CUDA-graph-compiled step. Named follow-ups:
+plain's 3-per-token), but the savings do not cover the extra per-row work.
+The paper's 3.4x comes from a CUDA-graph-compiled step.
 
-1. `mx.compile` the batched step (or a Metal/CUDA fused step kernel) — the
-   overhead is dispatch, not math. The measured wall-clock gap is now the
-   1.4 steps-per-token stagger plus per-visit dispatch; a compiled step with
-   explicit cache-state passing is the remaining lever.
-2. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4
+**Measured since (2026-12-15, jw16, same harness, `realbench2.py` arms):**
+
+- Reproduced the 0.84x at head; a second prompt reads 0.76x and the same
+  harness under host load reads 0.96x — the ratio is prompt- and
+  contention-sensitive but never exceeds 1.0x.
+- `mx.compile(layer.mlp)` on the stacked [M,1,H] expert call: **no gain**
+  (0.83x, exact=True). The MoE call is already one dispatch per layer; the
+  remaining cost is real per-row GPU work (attention/conv/norm bodies plus
+  ~2 serial 6-layer coda/head passes and a serial prelude per step), not
+  graph-dispatch overhead as first hypothesized.
+- Drafting only from stage>=2 exits (deeper exits, fewer coda passes):
+  0.92x **but `exact=False`** — the first divergence at token 54 replays an
+  earlier phrase, a cache-window contamination signature. The shipped
+  schedule stays exact on both prompts tested, but this arm shows the
+  engine's exactness is schedule-fragile: the contamination channel (per-row
+  visit windows vs the shared coda visits) is a known-open correctness item,
+  named below.
+- Restoring the `_LAST_NORMED` memo across the layer-major traversal (seed
+  `row.normed` before each row's generator resume) also diverges: the fused
+  `inkling_post_mlp_conv_res` `next_normed` is not bit-identical to a
+  standalone `unweighted_rms_norm`, so the memo is a numerics-changing
+  shortcut, not a cache. Leave the memo row-local as shipped.
+
+Named follow-ups:
+
+1. A fused/compiled step kernel with explicit cache-state passing — the
+   lever the paper's 3.4x rests on, and the only remaining path that cuts
+   per-row work rather than MoE streams.
+2. Root-cause the schedule-fragile contamination above before any
+   draft-policy change ships (it bounds which scheduling wins are even
+   admissible).
+3. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4
    KV residual) — attacks attention/KV, complementary.
-3. LoopCache cyclic KV — the long-context leg.
-4. AlphaQ — offline HT-SR expert bit allocation (no decode path change).
+4. LoopCache cyclic KV — the long-context leg.
+5. AlphaQ — offline HT-SR expert bit allocation (no decode path change).
+
+**Merge gate:** this PR stays draft until a matched before/after on the
+same harness shows `ratio >= 1.0x` with `exact=True`; the prototype is
+self-contained under `omarchy_mlx/inkling2_loopspec/` and touches none of
+main's decode path.
 
 ## Files
 
