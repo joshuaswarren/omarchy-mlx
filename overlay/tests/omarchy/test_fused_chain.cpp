@@ -3673,10 +3673,6 @@ TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
     array normed = fast::rms_norm(sum, nw, 1e-6f, stream);
     return std::vector<array>{normed, y1, y2, y3};
   };
-  const bool fold_admits =
-      omarchy::qmm_g14c_resnorm_4m_default_part(
-          omarchy::device().capabilities().device_name);
-
   setenv("MLX_OMARCHY_RESNORM_4M", "0", 1);
   omarchy::env_note_eval();
   auto baseline = forward();
@@ -3688,6 +3684,12 @@ TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
   setenv("MLX_OMARCHY_RESNORM_4M", "1", 1);
   omarchy::env_note_eval();
   omarchy::clear_fold_plan_cache();
+  // The =1 override admits every part that meets the dispatch contract
+  // (G14C by default; lavapipe and others by env), so the folded arm
+  // must collapse the window to one dispatch wherever it can run.
+  const bool fold_admits =
+      omarchy::qmm_g14c_resnorm_4m_default_part(
+          omarchy::device().capabilities().device_name);
   auto candidate = forward();
   before = counters().vk_compute_dispatches.load();
   eval({candidate[0], candidate[1], candidate[2], candidate[3]});
