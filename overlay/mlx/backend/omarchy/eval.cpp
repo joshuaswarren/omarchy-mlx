@@ -277,6 +277,49 @@ void eval(array& arr) {
       }
       if (!memo_satisfied) {
         arr.primitive().eval_gpu(arr.inputs(), outputs);
+        // MLX_OMARCHY_EVAL_DUMP (diagnostic): after each node dispatch,
+        // synchronize and read every output buffer back to host, printing
+        // a nonzero-byte census. Finds the first node whose computed
+        // output diverges (e.g. all-zero) on a given driver. Slow: one
+        // full queue drain + device->host copy per node per output.
+        static const bool eval_dump =
+            std::getenv("MLX_OMARCHY_EVAL_DUMP") != nullptr;
+        if (eval_dump) {
+          encoder.synchronize("eval_dump");
+          for (size_t oi = 0; oi < outputs.size(); ++oi) {
+            const auto& o = outputs[oi];
+            const auto* vb =
+                static_cast<const omarchy::VulkanBuffer*>(o.buffer().ptr());
+            if (o.nbytes() == 0 || vb == nullptr ||
+                vb->buffer == VK_NULL_HANDLE) {
+              continue;
+            }
+            std::vector<uint8_t> host(o.nbytes());
+            encoder.device().download_device_to_host(
+                vb->buffer, host.data(), host.size());
+            size_t nz = 0;
+            for (const auto b : host) {
+              nz += (b != 0) ? 1u : 0u;
+            }
+            std::string shp;
+            for (const auto s : o.shape()) {
+              shp += std::to_string(s);
+              shp += 'x';
+            }
+            if (!shp.empty()) {
+              shp.pop_back();
+            }
+            std::fprintf(
+                stderr,
+                "[dump] %s out%zu (%s) dtype=%d nz=%zu/%zu\n",
+                arr.primitive().name(),
+                oi,
+                shp.c_str(),
+                static_cast<int>(o.dtype().val()),
+                nz,
+                host.size());
+          }
+        }
         if (memo_key) {
           const size_t nbytes = outputs[0].nbytes();
           if (nbytes <= kPureMemoMaxEntryBytes) {
