@@ -3150,6 +3150,11 @@ enum class ComputeKernel : uint16_t {
   // 8x16x16 bf16 Q8 prefill (shaders/qmm_intel_q236_bf16.comp -DQBITS=8).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillIntelQ8BF16,
+  // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
+  // (QmmVecQ4WordSubgroupBF16R2S8W2FastP2): identical geometry and fma
+  // order, double-buffered weight/scale/bias/x loads. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4WordSubgroupBF16R2S8W2FastP2,
   Count,
 };
 

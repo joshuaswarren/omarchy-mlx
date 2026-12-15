@@ -291,6 +291,14 @@
       },
       "kernels": []
     },
+    "word-r2s8w2-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv word r2s8w2 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4WordSubgroupBF16R2S8W2FastP2": "QmmVecQ4WordSubgroupBF16R2S8W2"
+      },
+      "kernels": []
+    },
     "gemv-f16-multi-r2s16w2-up-fast": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 f16 decode gemv group r2s16w2 upfront fast is bit-exact",

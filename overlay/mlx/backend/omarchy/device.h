@@ -1524,6 +1524,22 @@ inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
+// QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
+// (QmmVecQ4WordSubgroupBF16R2S8W2FastP2): identical geometry and fma
+// order, double-buffered weight/scale/bias/x loads on the serial
+// fast-tile loop. On BMG (Arc Pro B60, ANV/xe) the decode word GEMV
+// stays on the plain R2S8W2 build because qmm_fast_only_default_part
+// does not list the part; the pipelined build is the only PIPE variant
+// that serves those shapes. Env-opt-in only: the jw16mbp1-linux Arc Pro
+// B60 matched ABBA measured the pipelined tile -1.1% decode tok/s vs
+// the serial build (bit-exact), so no device takes it by default.
+// MLX_OMARCHY_WORD_R2S8W2_P2=1 opts in, =0 vetoes.
+inline bool qmm_word_r2s8w2_p2_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_WORD_R2S8W2_P2");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 // QMM_W2_PIPE twin of the 256-lane serial fast tile
 // (QmmVecQ4ResNormBF16R2S8W2VecFastP2): identical geometry and fma order;
 // only load issue timing moves. Default ON for RADV GFX1201;
