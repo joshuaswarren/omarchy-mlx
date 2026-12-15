@@ -104,3 +104,36 @@ Parity is the M1 gate; B60 speed comes in M3 once ungated.)
 ## Open risk — RESOLVED for M1 scope
 
 (see MoE answer above)
+
+## M2/M3 — mlx-serve#1785 pattern port (measured 2026-12-15, jw16 M1 Max / asahi Honeykrisp)
+
+Audit of @TheDavidTai's Metal PrecompiledGraph PR #1785 three patterns against
+our Vulkan encoder + call_chain — **we already had 2 of 3**:
+
+1. **Persistent output buffer pooling** — already ours: `held_outputs` /
+   `cap->held` pin write targets for the recipe lifetime, fenced by
+   `Event done` + `replay_mu` (fused_chain.cpp:16928). No add needed.
+2. **Coalesced lazy CB chaining / early_kick hardware-fence split** — the
+   one genuinely-new piece; **implemented** (env `MLX_OMARCHY_CHAIN_EARLY_KICK`,
+   default OFF, commit `dbf28d974`). Per-copy `emit_pending()` + `commit()`;
+   the next copy's submission waits on this one's device-completion-timeline
+   value (`submit()` pushes `last_completion_` into `wait_sems`) — a hardware
+   fence split, zero CPU wait, ordering exact.
+3. **Offline topological BFS wave barrier minimization** — already ours:
+   `wave_levels()` / `wave_levels_into()` BFS (encoder.cpp:73-125) +
+   `gated_barriers()` dependency tracker (encoder.cpp:885).
+
+**Measured ABBA** (Qwen3.8-2B `step_pick`, N=64, chain_k=8, paired
+a/b/a/b/a/b): 0-ULP — all legs BITWISE-MATCH. Wall: OFF 10.86/13.38/10.85
+(mean ~11.7 ms/tok) vs EARLY_KICK=1 12.22/13.11/10.57 (mean ~12.0) — within-leg
+noise ~±2.5ms dominates; early_kick ~+2% (wash to slightly negative). **No win**:
+the recipe is GPU-bound (host records ~570 replayed nodes/copy fast), so the
+fence split adds submission overhead with no host-record overlap to hide.
+`early_kick` stays OFF by default; kept env-gated + 0-ULP-verified for any
+future host-record-bound path.
+
+**B60 blocker (below the replay layer):** even *eager* imported-graph emits
+all-zero tokens at ~3 tok/s with `GPU heap 50GB > 33GB client_limit`
+OOM-corruption on the 24GB card — a memory-fit issue, not a replay bug. The
++256B leaf_wf write-binding window drift can't be measured until B60 heap-fit
+is healthy; that fix is the real lever (1700→fewer submits/token).
