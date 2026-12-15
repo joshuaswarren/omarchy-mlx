@@ -41,11 +41,28 @@ uint16_t bf16_store(float value) {
 #else
 #define ROUND_INTERMEDIATE(f) LOAD_VALUE(bf16_store(f))
 #endif
+#elif defined(USE_UINT)
+#define STORAGE_TYPE uint
+#define LOAD_VALUE(x) STORAGE_TYPE(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+// Integer ops are exact: the per-node dispatch performs no intermediate
+// rounding, so the register file keeps the word as-is.
+#define ROUND_INTERMEDIATE(f) (f)
+#define REG_TYPE uint
+#elif defined(USE_INT)
+#define STORAGE_TYPE int
+#define LOAD_VALUE(x) STORAGE_TYPE(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#define ROUND_INTERMEDIATE(f) (f)
+#define REG_TYPE int
 #else
 #define STORAGE_TYPE float
 #define LOAD_VALUE(x) float(x)
 #define STORE_VALUE(f) STORAGE_TYPE(f)
 #define ROUND_INTERMEDIATE(f) (f)
+#endif
+#ifndef REG_TYPE
+#define REG_TYPE float
 #endif
 #include "omarchy_half.h"
 
@@ -121,6 +138,16 @@ uint leaf_subword(uint slot, uint byte_index, uint nbytes) {
 // Element-addressed load over the uint-typed slot-0/1 leaf buffers. The
 // code 0 path must produce exactly the bytes the STORAGE_TYPE-typed read
 // produced: float32 widens two u16 words, the 16-bit storages unpack one.
+#if defined(USE_UINT) || defined(USE_INT)
+// Integer chains admit only same-dtype leaves (AsType cast edges stay
+// float-chain-only), so every leaf word reinterprets into storage as-is.
+// Codes 0 (storage), 5 (int32) and 6 (uint32) all carry the same 32-bit
+// word; the bool/float codes cannot occur.
+STORAGE_TYPE load_typed_leaf(uint slot, uint index) {
+  uint base = params.leaf_offset[slot] + index;
+  return STORAGE_TYPE(leaf_word(slot, base * 4u));
+}
+#else
 float load_typed_leaf(uint slot, uint index) {
   uint code = (params.leaf_dtype >> (slot * 4u)) & 0xfu;
   uint base = params.leaf_offset[slot] + index;
@@ -150,8 +177,9 @@ float load_typed_leaf(uint slot, uint index) {
   }
   return uintBitsToFloat(leaf_word(slot, base * 4u));
 }
+#endif
 
-float load_leaf(uint slot, uint index) {
+REG_TYPE load_leaf(uint slot, uint index) {
   uint offset = params.leaf_offset[slot];
   uint address;
   if (params.leaf_mode[slot] == 1u) {
@@ -169,7 +197,7 @@ float load_leaf(uint slot, uint index) {
   return LOAD_VALUE(leaf_c.values[offset + address]);
 }
 
-float eval_operand(uint operand, uint index, float regs[8]) {
+REG_TYPE eval_operand(uint operand, uint index, REG_TYPE regs[8]) {
   if (operand <= 7u) {
     return regs[operand];
   }
@@ -189,16 +217,55 @@ void main() {
   uint index = gl_GlobalInvocationID.x;
   uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
   while (index < params.count) {
-    float regs[8];
+    REG_TYPE regs[8];
     for (uint i = 0; i < params.instr_count && i < 8u; ++i) {
       uint word = program_words[i];
       uint op = word & 0xffu;
       uint a = (word >> 8) & 0xffu;
       uint b = (word >> 16) & 0xffu;
       uint dst = (word >> 24) & 0xffu;
-      float lhs = eval_operand(a, index, regs);
-      float rhs = eval_operand(b, index, regs);
-      float value;
+      REG_TYPE lhs = eval_operand(a, index, regs);
+      REG_TYPE rhs = eval_operand(b, index, regs);
+      REG_TYPE value;
+#if defined(USE_UINT) || defined(USE_INT)
+      // Integer program space: the standalone int elementwise kernel
+      // computes each of these with the same plain GLSL operator on the
+      // same VALUE_TYPE, so the chain is bit-exact by construction.
+      switch (op) {
+        case 0u: // Add
+          value = lhs + rhs;
+          break;
+        case 3u: // Maximum: plain max; NaN cannot arise for integers.
+          value = lhs > rhs ? lhs : rhs;
+          break;
+        case 9u: // Subtract
+          value = lhs - rhs;
+          break;
+        case 10u: // Negative: wraparound negation (INT_MIN stays itself).
+          value = -lhs;
+          break;
+        case 11u: // Minimum
+          value = lhs < rhs ? lhs : rhs;
+          break;
+        case 14u: // LeftShift
+          value = STORAGE_TYPE(lhs << rhs);
+          break;
+        case 15u: // RightShift: arithmetic on int, logical on uint.
+          value = STORAGE_TYPE(lhs >> rhs);
+          break;
+        case 16u: // BitwiseAnd
+          value = lhs & rhs;
+          break;
+        case 17u: // BitwiseOr
+          value = lhs | rhs;
+          break;
+        case 18u: // BitwiseXor
+          value = lhs ^ rhs;
+          break;
+        default:
+          return;
+      }
+#else
       switch (op) {
         case 0u: // Add
           value = lhs + rhs;
@@ -254,6 +321,7 @@ void main() {
         default:
           return;
       }
+#endif
       regs[dst] = ROUND_INTERMEDIATE(value);
       if (params.materialize_intermediates != 0u) {
         if (i == 0u) {

@@ -3166,6 +3166,14 @@ enum class ComputeKernel : uint16_t {
   // -> bit-identical output.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4WordSubgroupBF16R2S16W2,
+  // int32/uint32 storage builds of fused_chain.comp (-DUSE_INT /
+  // -DUSE_UINT): the eager/compiled elementwise chain for word dtypes -
+  // index math, GDN packed-state masks, KV-offset arithmetic. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  FusedChainI32,
+  FusedChainU32,
+  FusedChainI32L128,
+  FusedChainU32L128,
   Count,
 };
 

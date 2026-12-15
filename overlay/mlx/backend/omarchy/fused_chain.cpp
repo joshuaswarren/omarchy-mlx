@@ -83,6 +83,14 @@ enum ChainOperation : uint32_t {
   // source dtype decodes exactly under the leaf-load path and the
   // destination rounding matches the standalone cast kernel's.
   ChainCopy = 13,
+  // Integer word ops: BitwiseBinary's five variants. These reach the
+  // program only on int32/uint32 chains, so the int switch in
+  // fused_chain.comp handles them; float chains never emit them.
+  ChainShl = 14,
+  ChainShr = 15,
+  ChainBitAnd = 16,
+  ChainBitOr = 17,
+  ChainBitXor = 18,
 };
 
 // leaf_dtype codes (4 bits per slot-0/1 leaf in the leaf_dtype push word).
@@ -171,6 +179,20 @@ std::optional<uint32_t> chain_op_for(const Primitive& p) {
   }
   if (t == typeid(AsType)) {
     return ChainCopy;
+  }
+  if (t == typeid(BitwiseBinary)) {
+    switch (static_cast<const BitwiseBinary&>(p).state()) {
+      case BitwiseBinary::And:
+        return ChainBitAnd;
+      case BitwiseBinary::Or:
+        return ChainBitOr;
+      case BitwiseBinary::Xor:
+        return ChainBitXor;
+      case BitwiseBinary::LeftShift:
+        return ChainShl;
+      default:
+        return ChainShr;
+    }
   }
   return std::nullopt;
 }
@@ -311,11 +333,25 @@ bool FusedChain::can_start(const array& node) {
   if (!node.has_primitive()) {
     return false;
   }
-  if (node.dtype() != float32 && node.dtype() != float16 &&
-      node.dtype() != bfloat16) {
-    return false;
+  if (node.dtype() == float32 || node.dtype() == float16 ||
+      node.dtype() == bfloat16) {
+    return chain_op_for(node.primitive()).has_value();
   }
-  return chain_op_for(node.primitive()).has_value();
+  if (node.dtype() == int32 || node.dtype() == uint32) {
+    const auto op = chain_op_for(node.primitive());
+    if (!op) {
+      return false;
+    }
+    // Integer chains admit the exact-word ops only: arithmetic whose
+    // standalone kernel is the same operator on int storage, plus the
+    // BitwiseBinary family. AsType cast edges stay float-chain-only -
+    // the int leaf decode carries no f32 widening path.
+    return *op == ChainAdd || *op == ChainSubtract ||
+        *op == ChainNegative || *op == ChainMinimum ||
+        *op == ChainMaximum ||
+        (*op >= ChainShl && *op <= ChainBitXor);
+  }
+  return false;
 }
 
 size_t FusedChain::size() const {
@@ -455,9 +491,13 @@ bool FusedChain::try_add(
 
   if (!impl_->open && node.dtype() != float32) {
     const auto& capabilities = device().capabilities();
+    // int32/uint32 chains run word storage and need no 16-bit support;
+    // the buffer access gate applies only to the 16-bit storages.
+    const bool word_chain =
+        node.dtype() == int32 || node.dtype() == uint32;
     if ((node.dtype() == float16 && !capabilities.shader_float16) ||
         (node.dtype() == bfloat16 && !capabilities.shader_int16) ||
-        !capabilities.storage_buffer_16bit_access) {
+        (!word_chain && !capabilities.storage_buffer_16bit_access)) {
       return false;
     }
   }
@@ -874,6 +914,12 @@ void dispatch_chain(
   if (out.dtype() == float16) {
     kernel = lanes128 ? ComputeKernel::FusedChainF16L128
                       : ComputeKernel::FusedChainF16;
+  } else if (out.dtype() == int32) {
+    kernel = lanes128 ? ComputeKernel::FusedChainI32L128
+                      : ComputeKernel::FusedChainI32;
+  } else if (out.dtype() == uint32) {
+    kernel = lanes128 ? ComputeKernel::FusedChainU32L128
+                      : ComputeKernel::FusedChainU32;
   } else if (out.dtype() == bfloat16) {
     if (chain.terminal_cast) {
       kernel = lanes128 ? ComputeKernel::FusedChainF32ToBF16L128

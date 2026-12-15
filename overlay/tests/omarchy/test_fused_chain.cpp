@@ -9785,3 +9785,71 @@ TEST_CASE("eager chain leaves fold-claimed nodes to their own roles") {
   CHECK_EQ(n, 3);  // Greater + AsType + Multiply: no chain may form
   expect_bit_exact(out_ref, out, stream);
 }
+
+TEST_CASE("eager int32/uint32 elementwise chain folds index glue to one dispatch") {
+  // The decode path's index/GDN glue is int32/uint32 elementwise math
+  // that could never chain while can_start was float-only (~30-60
+  // dispatches/token on G14C, dispatch census 2026-12-15). The chain
+  // runs the exact operators the standalone int kernels use, so the
+  // fused result is bit-exact by construction; the check pins the
+  // dispatch count so a silent per-node fallback cannot pass.
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  for (Dtype dtype : {int32, uint32}) {
+    array x = astype(arange(512, int32, stream), dtype, stream);
+    array y = astype(
+        right_shift(arange(1024, int32, stream), array(1, int32), stream),
+        dtype,
+        stream);
+    array mask = astype(
+        bitwise_and(arange(512, int32, stream), array(255, int32), stream),
+        dtype,
+        stream);
+    x.eval();
+    y.eval();
+    mask.eval();
+    sync_stream(stream);
+
+    auto expr = [&](const Stream& s) {
+      return add(
+          bitwise_and(
+              bitwise_or(left_shift(x, array(3, dtype), s), array(5, dtype), s),
+              mask,
+              s),
+          y,
+          s);
+    };
+    setenv("MLX_OMARCHY_FUSED_CHAIN", "0", 1);
+    array baseline = expr(stream);
+    baseline.eval();
+    sync_stream(stream);
+
+    enable_fusion();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    array candidate = expr(stream);
+    candidate.eval();
+    sync_stream(stream);
+    CHECK_EQ(counters().vk_compute_dispatches.load() - before, 1);
+
+    REQUIRE_EQ(baseline.size(), candidate.size());
+    REQUIRE_EQ(baseline.dtype(), candidate.dtype());
+    if (dtype == int32) {
+      const int32_t* bv = baseline.data<int32_t>();
+      const int32_t* cv = candidate.data<int32_t>();
+      for (size_t i = 0; i < baseline.size(); ++i) {
+        INFO("int32 chain mismatch at ", i);
+        CHECK_EQ(bv[i], cv[i]);
+      }
+    } else {
+      const uint32_t* bv = baseline.data<uint32_t>();
+      const uint32_t* cv = candidate.data<uint32_t>();
+      for (size_t i = 0; i < baseline.size(); ++i) {
+        INFO("uint32 chain mismatch at ", i);
+        CHECK_EQ(bv[i], cv[i]);
+      }
+    }
+  }
+}
