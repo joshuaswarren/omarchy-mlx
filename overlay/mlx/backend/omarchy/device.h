@@ -1677,6 +1677,11 @@ inline bool qmm_swiglu_r2s16_default_part(
 // pooled +0.3% e2e gen tok/s across 19 packaged-ICD ABBA pairs (11/19
 // positive, within cross-boot noise, non-regressing; identical greedy ids on
 // every arm; receipts/2026-12-11-g18g-swiglu-r2s19).
+// G13G (13-inch Apple M1, Honeykrisp sg32): admitted for N % 1216 == 0 --
+// Qwen3-4B-4bit (N=9728, 256 WGs) decode, 14 interleaved same-binary
+// pairs (env =1 vs =0 on wheel f466fce): median 23.99 vs 23.46 tok/s
+// (+2.3%, 12/14 pairs), identical greedy ids on all 28 legs
+// (receipts/2026-12-15-w7y-g13g-swiglu-r2s19).
 // The wider multi-GEMV slot siblings (MULTI_R2S16, MULTI_3M_R2S31) were
 // falsified on this part and stay off. Pure.
 inline bool qmm_swiglu_r2s19_default_part(
@@ -1686,6 +1691,7 @@ inline bool qmm_swiglu_r2s19_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos ||
+          device_name.find("G13G") != std::string::npos ||
           device_name.find("G18G") != std::string::npos) && (n % 1216u) == 0u;
 }
 
