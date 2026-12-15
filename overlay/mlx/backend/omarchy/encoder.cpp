@@ -1343,53 +1343,9 @@ void CommandEncoder::dispatch_compute_pipeline(
     }
     omarchy::allocator().note_batch_buffers({owners.data(), owner_count});
   }
-  // Bounded GPU-time proxy for the work budget (encoder.h): the open
-  // batch's summed work-group counts. Each factor is already clamped to
-  // kMaxComputeGroupCountX, so the product fits uint64_t; accumulate
-  // saturating so a pathologic sequence cannot wrap.
-  const uint64_t groups = static_cast<uint64_t>(group_count_x) *
-      group_count_y * group_count_z;
-  batch_work_ =
-      UINT64_MAX - batch_work_ > groups ? batch_work_ + groups : UINT64_MAX;
-  if (!batch_has_prefill_ || !batch_has_moe_gather_ ||
-      !batch_has_moe_gather_q4_) {
-    static const auto kPrefillKernel = []() {
-      std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
-      for (size_t i = 0; i < table.size(); ++i) {
-        table[i] = is_prefill_work_kernel_name(
-            compute_kernel_name(static_cast<ComputeKernel>(i)));
-      }
-      return table;
-    }();
-    static const auto kMoeGatherDecodeKernel = []() {
-      std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
-      for (size_t i = 0; i < table.size(); ++i) {
-        table[i] = is_moe_gather_decode_kernel_name(
-            compute_kernel_name(static_cast<ComputeKernel>(i)));
-      }
-      return table;
-    }();
-    static const auto kMoeGatherQ4DecodeKernel = []() {
-      std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
-      for (size_t i = 0; i < table.size(); ++i) {
-        table[i] = is_moe_gather_q4_decode_kernel_name(
-            compute_kernel_name(static_cast<ComputeKernel>(i)));
-      }
-      return table;
-    }();
-    const auto idx = static_cast<size_t>(profile_kernel);
-    if (idx < kPrefillKernel.size()) {
-      if (kPrefillKernel[idx]) {
-        batch_has_prefill_ = true;
-      }
-      if (kMoeGatherDecodeKernel[idx]) {
-        batch_has_moe_gather_ = true;
-        if (kMoeGatherQ4DecodeKernel[idx]) {
-          batch_has_moe_gather_q4_ = true;
-        }
-      }
-    }
-  }
+  add_batch_work(
+      profile_kernel,
+      static_cast<uint64_t>(group_count_x) * group_count_y * group_count_z);
 
   auto& dt = vk::device_table();
   // Push mode allocates no set: the layout carries PUSH_DESCRIPTOR_BIT,
@@ -1685,6 +1641,55 @@ void CommandEncoder::dispatch_compute_pipeline(
   }
 }
 
+void CommandEncoder::add_batch_work(ComputeKernel kernel, uint64_t groups) {
+  // Bounded GPU-time proxy for the work budget (encoder.h): the open
+  // batch's summed work-group counts. Each factor is already clamped to
+  // kMaxComputeGroupCountX, so the product fits uint64_t; accumulate
+  // saturating so a pathologic sequence cannot wrap.
+  batch_work_ =
+      UINT64_MAX - batch_work_ > groups ? batch_work_ + groups : UINT64_MAX;
+  if (batch_has_prefill_ && batch_has_moe_gather_ &&
+      batch_has_moe_gather_q4_) {
+    return;
+  }
+  static const auto kPrefillKernel = []() {
+    std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
+    for (size_t i = 0; i < table.size(); ++i) {
+      table[i] = is_prefill_work_kernel_name(
+          compute_kernel_name(static_cast<ComputeKernel>(i)));
+    }
+    return table;
+  }();
+  static const auto kMoeGatherDecodeKernel = []() {
+    std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
+    for (size_t i = 0; i < table.size(); ++i) {
+      table[i] = is_moe_gather_decode_kernel_name(
+          compute_kernel_name(static_cast<ComputeKernel>(i)));
+    }
+    return table;
+  }();
+  static const auto kMoeGatherQ4DecodeKernel = []() {
+    std::array<bool, static_cast<size_t>(ComputeKernel::Count)> table{};
+    for (size_t i = 0; i < table.size(); ++i) {
+      table[i] = is_moe_gather_q4_decode_kernel_name(
+          compute_kernel_name(static_cast<ComputeKernel>(i)));
+    }
+    return table;
+  }();
+  const auto idx = static_cast<size_t>(kernel);
+  if (idx < kPrefillKernel.size()) {
+    if (kPrefillKernel[idx]) {
+      batch_has_prefill_ = true;
+    }
+    if (kMoeGatherDecodeKernel[idx]) {
+      batch_has_moe_gather_ = true;
+      if (kMoeGatherQ4DecodeKernel[idx]) {
+        batch_has_moe_gather_q4_ = true;
+      }
+    }
+  }
+}
+
 void CommandEncoder::emit_pending() {
   if (pending_.empty()) {
     return;
@@ -1816,27 +1821,13 @@ void CommandEncoder::emit_pending() {
       const uint32_t lv = levels[i];
       wave_order_[wave_offsets_[lv]++] = static_cast<uint32_t>(i);
     }
-    // Wave 0's leading edge applies the tape path's batch-head rule on
-    // the carried tracker: the submission's first emit batch is
-    // hazard-free (the tracker was cleared at the boundary and the
-    // in-order wait covers earlier work), but replay() emits one batch
-    // per chained copy inside a single command buffer, so a later
-    // batch's wave 0 must barrier on any overlap with ranges left
-    // unsynced since the previous batch's last barrier. Disjoint wave-0
-    // ranges skip on evidence, same as boundary_decision() there.
-    bool head_hazard = false;
-    for (uint32_t k = 0; k < wave_counts_[0] && !head_hazard; ++k) {
-      const PendingNode& n = pending_[wave_order_[k]];
-      head_hazard = tracker_.needs_barrier(
-          {n.rd.data(), n.nr}, {n.wr.data(), n.nw});
-    }
     std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
     std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
     size_t cursor = 0;
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
     const bool wave_pure_dispatch = (wave_has_transfer_[w] == 0);
-    bool barrier_owed = (w > 0) || (w == 0 && (head_hazard || wave0_barrier));
+    bool barrier_owed = (w > 0) || wave0_barrier;
     for (uint32_t k = 0; k < cnt; ++k) {
       const size_t i = wave_order_[cursor++];
       // One dependency barrier per wave, on the wave head; every later node
@@ -2992,10 +2983,12 @@ bool CommandEncoder::replay_preflight(
     }
   }
   for (const auto& leaf : cap.leaves) {
-    auto* vb = static_cast<const VulkanBuffer*>(
-        inputs[leaf.input_idx].buffer().ptr());
-    if (vb == nullptr) {
-      // A lazy input has no buffer to rebind.
+    // A stale recipe indexes past the live node or input lists, and a
+    // lazy input has no buffer to rebind: the caller runs eager.
+    if (leaf.node_idx >= cap.nodes.size() ||
+        leaf.input_idx >= inputs.size() ||
+        inputs[leaf.input_idx].data_shared_ptr() == nullptr ||
+        inputs[leaf.input_idx].buffer().ptr() == nullptr) {
       return false;
     }
   }
@@ -3018,8 +3011,7 @@ bool CommandEncoder::replay(
   }
   if (!replay_preflight(cap, inputs)) {
     if (replay_dbg) {
-      std::fprintf(
-          stderr, "[replay] aborted: index words not host-ready\n");
+      std::fprintf(stderr, "[replay] aborted: preflight refused\n");
     }
     return false;
   }
@@ -3041,33 +3033,11 @@ bool CommandEncoder::replay(
       // the recipe's writes never touch a live caller input.
       continue;
     }
-    // A recipe whose leaf or patch indexes past the live node/input
-    // lists is stale (capture-time layout no longer matches the call);
-    // abort so the caller runs eager instead of dereferencing OOB.
-    if (leaf.node_idx >= nodes.size() || leaf.input_idx >= inputs.size()) {
-      if (replay_dbg) {
-        std::fprintf(
-            stderr,
-            "[replay] aborted: leaf node=%u input=%u outside %zu nodes/%zu inputs\n",
-            leaf.node_idx,
-            leaf.input_idx,
-            nodes.size(),
-            inputs.size());
-      }
-      return false;
-    }
-    const auto& leaf_input = inputs[leaf.input_idx];
-    if (leaf_input.data_shared_ptr() == nullptr) {
-      // A lazy input has no buffer to rebind — run eager instead.
-      return false;
-    }
+    // replay_preflight bounded both indexes and proved the buffer exists.
     auto& node = nodes[leaf.node_idx];
-    auto* vb = static_cast<const VulkanBuffer*>(leaf_input.buffer().ptr());
-    if (vb == nullptr) {
-      // A lazy input has no buffer to rebind — run eager instead.
-      return false;
-    }
-    VkBuffer nb = vb->buffer;
+    VkBuffer nb = static_cast<const VulkanBuffer*>(
+                      inputs[leaf.input_idx].buffer().ptr())
+                      ->buffer;
     if (replay_dbg) {
       std::fprintf(
           stderr,
@@ -3366,6 +3336,10 @@ bool CommandEncoder::replay(
   std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
   for (auto& node : nodes) {
     if (node.kind == PendingNode::Kind::Dispatch) {
+      add_batch_work(
+          node.profile_kernel,
+          static_cast<uint64_t>(node.group_count_x) * node.group_count_y *
+              node.group_count_z);
       for (uint32_t b = 0; b < node.binding_count; ++b) {
         if (auto* vb = omarchy::allocator().note_buffer_handle(
                 node.bindings[b].buffer)) {
@@ -3406,6 +3380,9 @@ bool CommandEncoder::replay(
       pending_write_bufs_.insert(node.dst);
     }
   }
+  // Replayed nodes count toward the open batch like recorded ones, so the
+  // flush budgets and the stream budget see them.
+  node_count_ += static_cast<int>(nodes.size());
   pending_.insert(
       pending_.end(),
       std::make_move_iterator(nodes.begin()),

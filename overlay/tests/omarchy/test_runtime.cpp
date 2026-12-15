@@ -53,9 +53,11 @@
 #include "mlx/backend/omarchy/honeykrisp_identity.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/fused_chain.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/device.h"
+#include "mlx/export.h"
 #include "mlx/ops.h"
 #include "mlx/scheduler.h"
 #include "mlx/stream.h"
@@ -5030,5 +5032,131 @@ TEST_CASE("replay refuses a stale recipe instead of dereferencing bad inputs") {
     p.dims.push_back({0, 0, 1, 4, 1});
     cap.patches.push_back(p);
     CHECK_FALSE(enc.replay(cap, {live}));
+  }
+}
+
+TEST_CASE("chain kick follows the flush budget unless the env pins a cadence") {
+  using omarchy::import_replay::chain_kick_due;
+  // Unset (-1): the eager flush budget alone decides.
+  CHECK_FALSE(chain_kick_due(-1, 1, false));
+  CHECK_FALSE(chain_kick_due(-1, 100, false));
+  CHECK(chain_kick_due(-1, 1, true));
+  // 0: never, even over budget (the single-submission baseline arm).
+  CHECK_FALSE(chain_kick_due(0, 1, true));
+  CHECK_FALSE(chain_kick_due(0, 100, true));
+  // N: after N copies, or earlier when the budget is reached.
+  CHECK(chain_kick_due(1, 1, false));
+  CHECK_FALSE(chain_kick_due(3, 2, false));
+  CHECK(chain_kick_due(3, 3, false));
+  CHECK(chain_kick_due(3, 1, true));
+}
+
+// The eager evaluator flushes on encoder.nodes() and encoder.batch_work().
+// A replay that left both untouched hid its whole batch from those budgets.
+TEST_CASE("replay counts its nodes and dispatch work in the open batch") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  Stream s = default_stream(Device::gpu);
+  array a = mlx::core::ones({64}, float32, s);
+  array b = mlx::core::ones({64}, float32, s);
+  a.eval();
+  b.eval();
+  array c = mlx::core::add(a, b, s);
+  auto& enc = omarchy::get_command_encoder(s);
+  enc.begin_capture({});
+  c.eval();
+  auto cap = enc.end_capture();
+  REQUIRE(cap != nullptr);
+  enc.synchronize();
+  REQUIRE(enc.nodes() == 0);
+  REQUIRE(enc.batch_work() == 0);
+
+  uint64_t work = 0;
+  for (const auto& node : cap->nodes) {
+    if (node.kind == omarchy::CommandEncoder::PendingNode::Kind::Dispatch) {
+      work += static_cast<uint64_t>(node.group_count_x) * node.group_count_y *
+          node.group_count_z;
+    }
+  }
+  REQUIRE(work > 0);
+  REQUIRE(enc.replay(*cap, {}));
+  CHECK(enc.nodes() == static_cast<int>(cap->nodes.size()));
+  CHECK(enc.batch_work() == work);
+  enc.synchronize();
+  CHECK(enc.nodes() == 0);
+  CHECK(c.data<float>()[0] == 2.0f);
+}
+
+// call_chain applies the eager work budget at copy boundaries. With the
+// budget at one work-group, every copy but the last ends its submission.
+// The split is scheduling only: tokens and state match per-token calls.
+TEST_CASE("chained replay kicks at the work budget and keeps its outputs") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  auto i32v = [](int32_t v) { return array(&v, {1}, int32); };
+  auto fresh_state = [] {
+    array st = mlx::core::zeros({8}, float32);
+    st.eval();
+    return st;
+  };
+  // tok' = tok + pos, state[pos] = tok': token feedback plus a slice
+  // update whose index is the per-copy pos leaf.
+  auto step = [](const Args& in) -> std::vector<array> {
+    array tok = astype(add(in[0], in[1]), int32);
+    return {tok, slice_update(in[2], astype(tok, float32), in[1], {0})};
+  };
+  const std::string path =
+      "/tmp/omarchy_chain_kick_" + std::to_string(getpid()) + ".mlxfn";
+  export_function(path, step, {i32v(3), i32v(3), fresh_state()}, true);
+  auto fn = import_function(path);
+  std::remove(path.c_str());
+  for (int i = 0; i < 2; ++i) {
+    auto warm = fn({i32v(3), i32v(3), fresh_state()});
+    warm[0].eval();
+    warm[1].eval();
+  }
+
+  constexpr int K = 4;
+  std::vector<int32_t> want_toks;
+  std::vector<float> want_state;
+  {
+    array tok = i32v(3);
+    array st = fresh_state();
+    for (int k = 0; k < K; ++k) {
+      auto out = fn({tok, i32v(k), st});
+      out[0].eval();
+      out[1].eval();
+      want_toks.push_back(out[0].item<int32_t>());
+      tok = out[0];
+      st = out[1];
+    }
+    want_state.assign(st.data<float>(), st.data<float>() + 8);
+  }
+
+  auto& commits = omarchy::trace::counters().commit_calls_with_work;
+  // Budget 0 is uncapped: one submission. Budget 1: one per copy.
+  const std::pair<long long, uint64_t> arms[] = {{0, 1}, {1, K}};
+  for (const auto& [budget, submissions] : arms) {
+    CAPTURE(budget);
+    const std::vector<array> inputs = {i32v(3), i32v(0), fresh_state()};
+    omarchy::batch_work_budget_test_override().store(budget);
+    const uint64_t before = commits.load();
+    auto outs = fn.call_chain(inputs, 0, 1, 0, K);
+    const uint64_t made = commits.load() - before;
+    omarchy::batch_work_budget_test_override().store(-1);
+    REQUIRE(outs.size() == static_cast<size_t>(K + 2));
+    CHECK(made == submissions);
+    for (auto& o : outs) {
+      o.eval();
+    }
+    for (int k = 0; k < K; ++k) {
+      CHECK(outs[k].item<int32_t>() == want_toks[k]);
+    }
+    const float* st = outs[K + 1].data<float>();
+    CHECK(std::vector<float>(st, st + 8) == want_state);
   }
 }

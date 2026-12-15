@@ -88,6 +88,30 @@ static std::string capture_stderr(const std::function<void()>& fn) {
   return out;
 }
 
+// MLX_OMARCHY_CHAIN_KICK=N commits after every N copies. Unset or 0, these
+// graphs stay under the flush budget and keep one submission.
+static void check_kicks(const std::string& trace, int chain_len) {
+  int kicks = 0;
+  for (size_t at = trace.find("[chain_kick]"); at != std::string::npos;
+       at = trace.find("[chain_kick]", at + 1)) {
+    ++kicks;
+  }
+  const char* every = std::getenv("MLX_OMARCHY_CHAIN_KICK");
+  const int n = every != nullptr ? std::atoi(every) : 0;
+  CHECK(kicks == (n > 0 ? (chain_len - 1) / n : 0),
+        "[chain_kick] count does not match MLX_OMARCHY_CHAIN_KICK");
+}
+
+// sh(tok, pos, st, idx) -> {nt, st', idx}: the slice index is a caller
+// input that every copy shares. A kick would leave its buffer in flight
+// for the next copy's patch read, so this chain must not kick.
+static std::vector<mx::array> shared_index(const mx::Args& ins) {
+  mx::array nt = mx::astype(mx::add(ins[0], ins[1]), mx::int32);
+  mx::array st2 =
+      mx::slice_update(ins[2], mx::astype(nt, mx::float32), ins[3], {0});
+  return {nt, st2, ins[3]};
+}
+
 static std::vector<mx::array> dtype_transition(const mx::Args& ins) {
   mx::array nt = mx::astype(mx::add(ins[0], ins[1]), mx::int32);
   mx::array st2 = mx::astype(mx::add(ins[2], mx::array(1.0f)), mx::int32);
@@ -152,7 +176,14 @@ int main() {
   // Chained: one call_chain from identical seed — inputs must be
   // materialized (call_chain refuses lazy leaves).
   mx::array st_ch = mat(mx::zeros({8}, mx::float32));
-  auto outs = fn.call_chain({i32v(t0), i32v(p0), st_ch}, 0, 1, 0, K);
+  std::vector<mx::array> outs;
+  setenv("MLX_OMARCHY_REPLAY_DEBUG", "1", 1);
+  check_kicks(
+      capture_stderr([&] {
+        outs = fn.call_chain({i32v(t0), i32v(p0), st_ch}, 0, 1, 0, K);
+      }),
+      K);
+  unsetenv("MLX_OMARCHY_REPLAY_DEBUG");
   CHECK(outs.size() == static_cast<size_t>(K + 2),
         "call_chain should return K toks + 2 tail outputs");
   if (outs.empty()) {
@@ -304,6 +335,7 @@ int main() {
     CHECK(trace.find("[chain_bounce]") != std::string::npos,
           "call_chain should stage the aliased carried input through a "
           "bounce copy ([chain_bounce] probe missing)");
+    check_kicks(trace, K);
     if (!outs4.empty()) {
       mx::eval(outs4);
       for (int k = 0; k < K; ++k) {
@@ -320,6 +352,68 @@ int main() {
           std::fprintf(
               stderr, "bounce tail state[%d]: chain=%f seq=%f\n", j, d[j],
               seq4_state[j]);
+          ++failures;
+        }
+      }
+    }
+  }
+
+  // Shared index input: the chain must refuse to kick at any setting and
+  // still match sequential calls.
+  {
+    mx::export_function(
+        "/tmp/chain_smoke_shared.mlxfn", shared_index,
+        {i32v(3), i32v(3), mx::zeros({8}, mx::float32), i32v(5)}, true);
+    auto fn5 = mx::import_function("/tmp/chain_smoke_shared.mlxfn");
+    mx::array idx = mat(i32v(5));
+    {
+      mx::array st = mx::zeros({8}, mx::float32);
+      for (int i = 0; i < 2; ++i) {
+        mx::eval(fn5({i32v(3), i32v(3), st, idx}));
+      }
+    }
+    std::vector<int32_t> seq5_toks;
+    std::vector<float> seq5_state(8, 0.f);
+    {
+      mx::array cur_tok = i32v(t0);
+      mx::array st = mx::zeros({8}, mx::float32);
+      for (int k = 0; k < K; ++k) {
+        auto o = fn5({cur_tok, i32v(p0 + k), st, idx});
+        mx::eval(o);
+        seq5_toks.push_back(o[0].item<int32_t>());
+        st = o[1];
+        cur_tok = o[0];
+      }
+      float* d = st.data<float>();
+      for (int j = 0; j < 8; ++j) seq5_state[j] = d[j];
+    }
+    std::vector<mx::array> outs5;
+    setenv("MLX_OMARCHY_REPLAY_DEBUG", "1", 1);
+    std::string trace = capture_stderr([&] {
+      outs5 = fn5.call_chain(
+          {i32v(t0), i32v(p0), mat(mx::zeros({8}, mx::float32)), idx},
+          0, 1, 0, K);
+    });
+    unsetenv("MLX_OMARCHY_REPLAY_DEBUG");
+    CHECK(!outs5.empty(), "shared-index call_chain should not decline");
+    CHECK(trace.find("[chain_kick]") == std::string::npos,
+          "a chain whose patch reads a shared index input must not kick");
+    if (!outs5.empty()) {
+      mx::eval(outs5);
+      for (int k = 0; k < K; ++k) {
+        if (outs5[k].item<int32_t>() != seq5_toks[k]) {
+          std::fprintf(
+              stderr, "shared tok[%d]: chain=%d seq=%d\n", k,
+              outs5[k].item<int32_t>(), seq5_toks[k]);
+          ++failures;
+        }
+      }
+      float* d = outs5[K + 1].data<float>();
+      for (int j = 0; j < 8; ++j) {
+        if (d[j] != seq5_state[j]) {
+          std::fprintf(
+              stderr, "shared tail state[%d]: chain=%f seq=%f\n", j, d[j],
+              seq5_state[j]);
           ++failures;
         }
       }
