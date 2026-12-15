@@ -16980,6 +16980,19 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             qmm_groups = (params.matrix_n + 63u) / 64u;
           }
         }
+        // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast tile (same geometry
+        // and fma order, double-buffered loads): covers the parts the
+        // fast-only upgrade leaves on the serial build (BMG). Placed after
+        // the lm_head arms so a large-vocab pick keeps its own geometry.
+        // qmm_word_r2s8w2_p2_want is the tri-state override.
+        if (vec_kernel ==
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
+            params.matrix_k % 512u == 0u && params.matrix_n % 8u == 0u &&
+            (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
+            omarchy::qmm_word_r2s8w2_p2_want(caps.device_name)) {
+          vec_kernel =
+              omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastP2;
+        }
       }
     }
     // f16 single-weight W2 twin of the bf16 R2S4W2 pick: uvec2 weight loads
@@ -30873,6 +30886,16 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
           : omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2;
     }
     gemv_groups = (n + 63u) / 64u;
+  }
+  // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast tile: same pick rule as
+  // the QuantizedMatmul word path above. qmm_word_r2s8w2_p2_want is the
+  // tri-state override.
+  if (gemv_kernel ==
+          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2 &&
+      (k % 512u == 0u) && (n % 8u == 0u) && (rhs_offset % 2u == 0u) &&
+      omarchy::qmm_word_r2s8w2_p2_want(caps.device_name)) {
+    gemv_kernel =
+        omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastP2;
   }
   return {gemv_kernel, gemv_groups};
 }

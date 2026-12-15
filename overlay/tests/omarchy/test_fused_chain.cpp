@@ -3386,6 +3386,84 @@ TEST_CASE("eager q4 f16 decode gemv word r2s4w2 sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("eager q4 decode gemv word r2s8w2 pipelined p2 variant is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The QMM_W2_PIPE build of the 256-lane plain-W2 R2S8W2 fast word tile
+  // (QmmVecQ4WordSubgroupBF16R2S8W2FastP2) primes iteration 0's loads
+  // then issues iteration wi_+1's weight/scale/bias/x loads before wi_'s
+  // fma block - identical accumulation order as the serial fast-tile
+  // loop; only load issue timing moves. Env pins hold the pick on the
+  // serial R2S8W2 build (the BMG decode route: fast-only and word-R2S4
+  // both vetoed) so the P2 arm upgrades exactly that kernel; the veto
+  // (P2=0) selects the serial-load variant.
+  const int k = 2560;
+  const int n = 2560;
+  auto down = make_linear(n, k, bfloat16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  h.eval();
+  sync_stream(stream);
+  auto forward = [&] { return project(h, down, stream); };
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "0", 1);
+  setenv("MLX_OMARCHY_WORD_R2S4", "0", 1);
+
+  setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline});
+  sync_stream(stream);
+  uint64_t serial_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t serial_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "1", 1);
+  omarchy::env_note_eval();
+  // Drop the serial arm's cached plan: a cache hit re-instantiates the
+  // prior arm's dispatch instead of planning this arm's own pick.
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate});
+  sync_stream(stream);
+  uint64_t p2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p2_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  INFO("output 0");
+  expect_bit_exact(baseline, candidate, stream);
+  // The baseline arm's own dispatch is the admission probe: when it
+  // dispatched the plain R2S8W2 word tile, this runner admits the
+  // geometry and the P2 pick must dispatch the pipelined variant as the
+  // same single dispatch. Where the baseline took another kernel there
+  // is no identity to pin; bit-exactness above is unconditional either
+  // way.
+  if (serial_kernel ==
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2)) {
+    CHECK_EQ(serial_dispatches, 1);
+    CHECK_EQ(p2_dispatches, 1);
+    CHECK_EQ(
+        p2_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastP2));
+  }
+  unsetenv("MLX_OMARCHY_WORD_R2S8W2_P2");
+  unsetenv("MLX_OMARCHY_WORD_R2S4");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("f16 gather_qmm swiglu fold is bit-exact") {
   if (!compute_available()) {
     return;

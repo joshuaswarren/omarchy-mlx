@@ -4116,6 +4116,38 @@ TEST_CASE("resnorm r2s8 pipelined p2 default part") {
   CHECK(!qmm_resnorm_r2s8_p2_default_part(radv));
 }
 
+// QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
+// (QmmVecQ4WordSubgroupBF16R2S8W2FastP2): env opt-in on every part. The
+// BMG default was falsified by the jw16mbp1-linux Arc Pro B60 matched
+// ABBA (-1.1% decode tok/s, bit-exact), matching the swiglu/resnorm P2
+// twins. MLX_OMARCHY_WORD_R2S8W2_P2=1 opts in, =0 vetoes.
+TEST_CASE("BMG word r2s8w2 pipelined tile pick") {
+  using namespace omarchy;
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+
+  EnvScope p2("MLX_OMARCHY_WORD_R2S8W2_P2");
+  unsetenv("MLX_OMARCHY_WORD_R2S8W2_P2");
+
+  // Unset: every part stays serial (the BMG default was falsified).
+  CHECK(!qmm_word_r2s8w2_p2_want(b60));
+  CHECK(!qmm_word_r2s8w2_p2_want(g14c));
+  CHECK(!qmm_word_r2s8w2_p2_want(radv));
+
+  // =1 opts any part in; =0 vetoes; empty behaves as unset.
+  setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "1", 1);
+  CHECK(qmm_word_r2s8w2_p2_want(b60));
+  CHECK(qmm_word_r2s8w2_p2_want(g14c));
+  CHECK(qmm_word_r2s8w2_p2_want(radv));
+  setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "0", 1);
+  CHECK(!qmm_word_r2s8w2_p2_want(b60));
+  CHECK(!qmm_word_r2s8w2_p2_want(g14c));
+  setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "", 1);
+  CHECK(!qmm_word_r2s8w2_p2_want(b60));
+  CHECK(!qmm_word_r2s8w2_p2_want(g14c));
+}
+
 // BEY-05 wire: the lm_head R2S32W2 arm won the matched 16-inch M1 Max ABBA against
 // R2S16W2FastMidsbB1 on G13C's measured greedy decode, so G13C is in the
 // shared R2S32 default list both lm_head sites consult, while the midsb
