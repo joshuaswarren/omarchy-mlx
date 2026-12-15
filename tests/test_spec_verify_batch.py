@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Parity tests for the vectorized speculative-verify pass.
+
+Port of the jundot/omlx#6203 test additions: the batched support equals
+the per-row support bit for bit (sparse top-k with mixed params; nucleus
+with per-row exact flags), and the batched verify keeps the distribution
+while skipping vocab-wide log-probs on the sparse path.
+"""
+
+import pytest
+
+mx = pytest.importorskip("mlx.core", reason="needs an MLX GPU backend")
+
+from omarchy_mlx import spec_verify_batch as sv
+
+
+class _S:
+    def __init__(self, temp=1.0, top_p=0.0, top_k=0, min_p=0.0, xtc=0.0,
+                 sampling_logits=None):
+        self.temp = temp
+        self.top_p = top_p
+        self.top_k = top_k
+        self.min_p = min_p
+        self.xtc_probability = xtc
+        self._mtp_sampling_logits = sampling_logits
+
+    def __call__(self, logits):
+        return mx.random.categorical(logits.astype(mx.float32))
+
+
+def test_batched_sparse_support_matches_per_row_mixed_params():
+    mx.random.seed(41)
+    logits = mx.random.normal((4, 5, 4096)).astype(mx.bfloat16) * 2.0
+    logits = logits.at[:, :, :12].add(mx.array(14.0, dtype=mx.bfloat16))
+    samplers = [
+        _S(temp=0.7, top_p=0.95, top_k=20),
+        _S(temp=1.0, top_p=0.9, top_k=8),
+        _S(temp=0.5, top_p=1.0, top_k=32),
+        _S(temp=1.2, top_p=0.0, top_k=5),
+    ]
+    ks = [sv._sparse_top_k(s) for s in samplers]
+    b_ids, b_logp = sv._sparse_support(logits, ks, samplers, normalize=True)
+    for i, (sampler, k) in enumerate(zip(samplers, ks)):
+        r_ids, r_logp = sv._sparse_support(logits[i], [k], [sampler], normalize=True)
+        assert mx.array_equal(b_ids[i, :, :k], r_ids).item()
+        assert mx.array_equal(b_logp[i, :, :k], r_logp).item()
+        if k < max(ks):
+            assert mx.all(mx.isneginf(b_logp[i, :, k:])).item()
+
+
+def test_batched_nucleus_support_matches_per_row_and_flags_inexact_row():
+    mx.random.seed(42)
+    logits = mx.random.normal((4, 4, 65536)).astype(mx.bfloat16) * 2.0
+    logits = logits.at[:, :, :12].add(mx.array(18.0, dtype=mx.bfloat16))
+    logits = logits.at[2].multiply(mx.array(0.05, dtype=mx.bfloat16))
+    lp = sv._logprobs(logits)
+    samplers = [
+        _S(temp=0.6, top_p=0.95, sampling_logits=lambda x: x),
+        _S(temp=1.0, top_p=0.9, sampling_logits=lambda x: x),
+        _S(temp=0.8, top_p=0.95, sampling_logits=lambda x: x),
+        _S(temp=1.2, top_p=0.85, sampling_logits=lambda x: x),
+    ]
+    top_p = mx.array([float(s.top_p) for s in samplers], dtype=mx.float32)[
+        :, None, None
+    ]
+    inv_temp = mx.array([1.0 / float(s.temp) for s in samplers], dtype=lp.dtype)[
+        :, None, None
+    ]
+    b_ids, b_logp, b_exact = sv._nucleus_support_core(lp, top_p, inv_temp)
+    assert b_exact.tolist() == [True, True, False, True]
+    for i, sampler in enumerate(samplers):
+        r_ids, r_logp, r_exact = sv._nucleus_support(sampler, lp[i])
+        assert b_exact[i].item() == r_exact.item()
+        assert mx.array_equal(b_ids[i], r_ids).item()
+        assert mx.array_equal(b_logp[i], r_logp).item()
+
+
+def test_batched_verify_skips_logprobs_and_handles_heterogeneous_q(monkeypatch):
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(790)
+        target = mx.array([0.05, 0.1, 0.3, 0.55])
+        filtered = mx.array([0.0, 0.1, 0.3, 0.55]) / 0.95
+        logits = mx.broadcast_to(mx.log(target) + 3.0, (2, 3, 4))
+        samplers = [_S(temp=1.0, top_k=3), _S(temp=1.0, top_k=3)]
+        q_dense = mx.log(mx.array([0.05, 0.8, 0.1, 0.05]))
+        q_copy = sv._copy_draft_q([1, 1], 4)
+        q_sparse = sv.SparseDraftQ(
+            mx.broadcast_to(mx.arange(4, dtype=mx.int32), (2, 4)),
+            mx.broadcast_to(q_dense, (2, 4)),
+            4,
+        )
+
+        def fail_logprobs(_):
+            raise AssertionError("sparse-k batched verify must skip _logprobs")
+
+        monkeypatch.setattr(sv, "_logprobs", fail_logprobs)
+        counts = mx.zeros((2, 4), dtype=mx.int32)
+        for step in range(64):
+            q_list = (
+                [q_copy, q_sparse]
+                if step % 2 == 0
+                else [q_copy, [q_dense, q_dense]]
+            )
+            samples = []
+            for _ in range(64):
+                d1 = mx.random.categorical(mx.broadcast_to(q_dense, (2, 4)))
+                drafts = mx.stack(
+                    [mx.array([1, 1], dtype=mx.int32), d1.astype(mx.int32)]
+                )
+                pkt, lp_all = sv.verify_stochastic_batch(
+                    samplers, logits, drafts, q_list
+                )
+                assert lp_all is None
+                assert pkt.shape == (2, 7)
+                assert pkt[:, -1].tolist() == [1, 1]
+                samples.append(mx.where(pkt[:, 0] > 0, pkt[:, 1], pkt[:, 3]))
+            emitted = mx.stack(samples)
+            counts = counts + (emitted[:, :, None] == mx.arange(4)).sum(axis=0)
+            mx.eval(counts)
+        assert counts[:, 0].tolist() == [0, 0]
+        assert mx.all(mx.abs(counts / 4096 - filtered[None, :]) < 0.03)
+    finally:
+        mx.set_default_device(previous_device)
+
+    mixed_samplers = [_S(temp=1.0, top_k=3), _S(temp=1.0, min_p=0.1)]
+    logits_m = mx.broadcast_to(mx.log(mx.array([0.05, 0.1, 0.3, 0.55])), (2, 3, 4))
+    q_m = mx.log(mx.array([0.25, 0.25, 0.25, 0.25]))
+    drafts_m = mx.array([[1, 2], [2, 3]], dtype=mx.int32)
+    monkeypatch.undo()
+    pkt_m, lp_m = sv.verify_stochastic_batch(
+        mixed_samplers, logits_m, drafts_m, [[q_m, q_m], [q_m, q_m]]
+    )
+    assert lp_m is None
+    assert pkt_m.shape == (2, 7)
+    assert pkt_m[:, -1].tolist() == [1, 1]
