@@ -24,11 +24,11 @@ import io
 import json
 import logging
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mlx_vulkan  # the main-line dynamo backend: FUNC_TABLE and ATEN_TABLE
+from census_heuristic import lowered
 
 import torch  # noqa: E402
 
@@ -101,13 +101,11 @@ def run_graph(fn, args):
 
 
 def _verdict(text: str, op: str) -> str:
-    """The pinned census_ptf.py rule: LOWERED when the log names the op with
-    LOWERED, or when the op appears with no FALLBACK after it."""
-    if re.search(op + r"[^\n]*LOWERED", text) or re.search(r"LOWERED[^\n]*" + op, text):
-        return "LOWERED"
-    if op in text and "FALLBACK" not in text.split(op)[-1][:200]:
-        return "LOWERED"
-    return "FALLBACK"
+    """LOWERED when the log lowered the op, FALLBACK otherwise — the fixed
+    census_heuristic.lowered rule, shared with census_ptf so the two censuses
+    cannot drift (the old split(op)[-1] tail check read a fallback-only op as
+    LOWERED)."""
+    return "LOWERED" if lowered(text, op) else "FALLBACK"
 
 
 def runtime_verdicts() -> dict:
