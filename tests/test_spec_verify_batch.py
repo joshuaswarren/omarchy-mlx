@@ -25,12 +25,27 @@ class _S:
         self._mtp_sampling_logits = sampling_logits
 
     def __call__(self, logits):
-        # Mirror mlx-lm's make_sampler order: filter on the unscaled
-        # log-probs, then categorical-sample with temperature (sv is
-        # whichever package variant imported this test).
-        return mx.random.categorical(
-            (sv._accept_lp_for(self, logits)).astype(mx.float32)
-        )
+        # Independent oracle mirroring mlx-lm's make_sampler order with raw
+        # mx ops only (deliberately NOT sv._accept_lp_for: the reference
+        # must not run the code under test). Filter on the unscaled
+        # log-probs, then categorical-sample with temperature.
+        out = logits.astype(mx.float32)
+        if 0.0 < float(self.top_p) < 1.0:
+            order = mx.argsort(-out, axis=-1)
+            vals = mx.take_along_axis(out, order, axis=-1)
+            probs = mx.exp(vals - mx.max(vals, axis=-1, keepdims=True))
+            mass_above = mx.cumsum(probs, axis=-1, reverse=True, inclusive=False)
+            keep = mass_above < float(self.top_p) * probs.sum(
+                axis=-1, keepdims=True
+            )
+            cutoff = mx.min(
+                mx.where(keep, vals, mx.max(vals, axis=-1, keepdims=True)),
+                axis=-1,
+                keepdims=True,
+            )
+            out = mx.where(out < cutoff, -float("inf"), out)
+        t = float(self.temp) if float(self.temp) > 0 else 1.0
+        return mx.random.categorical(out / t)
 
 
 def test_batched_sparse_support_matches_per_row_mixed_params():
@@ -195,6 +210,39 @@ def test_dense_fallback_preserves_sampler_distribution(temp, top_p):
     ref = direct / N
     mx.eval(freq, ref)
     assert mx.max(mx.abs(freq - ref)).item() < 0.05
+
+
+def test_dense_fallback_top_p_temperature_matches_closed_form():
+    # wFW's separating case: logits [2,1,.5,0,-.5,-1], top_p=0.8, T=0.5.
+    # mlx-lm order (filter unscaled, then temper) keeps {0,1,2} and emits
+    # [0.844,0.114,0.042,0,0,0]. The scale-first mutant keeps only {0}
+    # (tempered top-p sees 0.844 >= 0.8) and emits token 0 always, so this
+    # test fails on the mutant by construction.
+    mx.random.seed(99)
+    V, S, K, T = 6, 64, 1, 0.5
+    logits = mx.array([2.0, 1.0, 0.5, 0.0, -0.5, -1.0], dtype=mx.float32)
+    closed = mx.array([0.844, 0.114, 0.042, 0.0, 0.0, 0.0], dtype=mx.float32)
+    assert abs(closed.sum().item() - 1.0) < 0.002
+    degenerate = mx.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=mx.float32)
+    q = mx.log(mx.full((V,), 1.0 / V))
+    samplers = [_S(temp=T, top_p=0.8) for _ in range(S)]
+    lps = mx.broadcast_to(logits, (S, K + 1, V))
+    N = 8192
+    all_drafts = mx.random.categorical(mx.broadcast_to(q, (N, V))).astype(mx.int32)[
+        :, None
+    ]
+    hist = mx.zeros((V,), dtype=mx.float32)
+    for s in range(0, N, S):
+        d = all_drafts[s : s + S]
+        pkt, _ = sv.verify_stochastic_batch(samplers, lps, d, [[q]] * S)
+        assert pkt.shape == (S, K + 4)
+        first = mx.where(pkt[:, 0] > 0, pkt[:, 1], pkt[:, 2])
+        hist = hist + _hist_of(first, V)
+        mx.eval(hist)
+    freq = hist / N
+    mx.eval(freq)
+    assert mx.max(mx.abs(freq - closed)).item() < 0.03
+    assert mx.max(mx.abs(freq - degenerate)).item() > 0.10
 
 
 def test_dense_fallback_temperature_only_matches_analytic_target():
