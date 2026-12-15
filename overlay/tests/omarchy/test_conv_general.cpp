@@ -1378,6 +1378,45 @@ TEST_CASE("[conv-gaps] 3-D Convolution matches host reference") {
         1, false, stream);
     check_close(actual, expected, stream, 1e-5);
   }
+
+  // Deep-K split-K route (#12929): k_spatial = kH*kW*C = 9216 clears the
+  // 8192 gate, so this groups == 1, kT = 3, unflipped conv takes the
+  // kT-batched GEMM plus plane-reduce path rather than the single
+  // K = kT*k_spatial im2col GEMM. Weights are scaled down so the fp32
+  // accumulation-order difference stays inside a 1e-3 relative margin.
+  {
+    Shape in_shape{1, 3, 4, 4, 1024};
+    Shape wt_shape{8, 3, 3, 3, 1024};
+    std::vector<float> in(1 * 3 * 4 * 4 * 1024);
+    std::vector<float> wt(8 * 3 * 3 * 3 * 1024);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng) * 0.02f;
+    }
+    auto expected = host_conv3d_general(
+        in,
+        wt,
+        in_shape,
+        wt_shape,
+        {1, 1, 1},
+        {1, 1, 1},
+        {1, 1, 1},
+        {1, 1, 1},
+        {1, 1, 1},
+        1,
+        /*flip=*/false);
+    auto actual = conv3d(
+        array(in.begin(), in_shape, float32),
+        array(wt.begin(), wt_shape, float32),
+        std::tuple<int, int, int>(1, 1, 1),
+        std::tuple<int, int, int>(1, 1, 1),
+        std::tuple<int, int, int>(1, 1, 1),
+        1,
+        stream);
+    check_close(actual, expected, stream, 1e-3);
+  }
 }
 
 TEST_CASE(

@@ -10881,17 +10881,21 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
                 static_cast<int64_t>(out.itemsize()),
                 (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
                 cap);
-  // 3-D conv split-K (2026-12-15 #12929, jw16 M1 Max measurement):
-  // the temporal tap is the outermost K index of the (O,kT,kH,kW,C)
-  // weight, so one conv gather feeds a kT-batched GEMM whose batch
-  // strides select each tap's contiguous K-slice, plus an add chain
-  // over kT [rows, O] planes - the same decomposition WearAct's
-  // CausalConv3d runs model-side in kT x conv2d calls. On
-  // Wan2.2-VAE shapes the single K=kT*K2 GEMM measured up to 6x slower
-  // than the decomposition (s3-1024 bf16: 3491 -> 580 ms; s6-512 fp32:
-  // 637 -> 187 ms), with lower peak on 5 of 6 shapes. Gated to groups
-  // == 1, no flip, kT >= 2, and planes under the same scratch cap as
-  // the patches buffer.
+  // 3-D conv split-K (2026-12-15 #12929, jw16 M1 Max A/B vs the
+  // pre-route build): the temporal tap is the outermost K index of the
+  // (O,kT,kH,kW,C) weight, so one conv gather feeds a kT-batched GEMM
+  // whose batch strides select each tap's contiguous K-slice, plus an
+  // add chain over kT [rows, O] planes - the same decomposition
+  // WearAct's CausalConv3d runs model-side in kT x conv2d calls. The
+  // route only pays off in the deep-K regime: at k_spatial >= 8192
+  // every measured cell wins (bf16/fp32 x kT 2/3 at C=1024 3x3, up to
+  // 3.0x on the Wan2.2-VAE 1024-channel shape where the single
+  // K=kT*k_spatial GEMM degenerates), while below it the batched GEMM
+  // plus plane reduce loses to the single GEMM - temporal-only taps
+  // (k_spatial = C <= 1024) measure 2-3x slower and mid-channel 3x3
+  // up to 1.5x slower. Gated to groups == 1, no flip, kT >= 2,
+  // k_spatial >= 8192, and planes under the same scratch cap as the
+  // patches buffer; everything else keeps the single-GEMM im2col route.
   const uint32_t k_time =
       spatial == 3 ? checked_u32(kern_ext[0], "Convolution", out) : 0u;
   const uint32_t k_spatial =
@@ -10902,7 +10906,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
       k_spatial != 0u
           ? static_cast<int64_t>(k_time) * im2col_plan.block_rows * out_cols
           : 0;
-  if (k_spatial != 0u && groups_ == 1 && !flip_ &&
+  if (k_spatial >= 8192u && groups_ == 1 && !flip_ &&
       im2col_plan.block_rows != 0u &&
       planes_elems * static_cast<int64_t>(out.itemsize()) <= cap &&
       planes_elems <=
