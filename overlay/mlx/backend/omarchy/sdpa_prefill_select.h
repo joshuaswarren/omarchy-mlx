@@ -192,6 +192,30 @@ inline bool sdpa_causal_flash_steel_requested(
       std::strstr(device_name, "Apple") != nullptr;
 }
 
+// Default for the boolean-mask head_dim 256 flash prefill route
+// (SdpaMaskFlashCoopmatBF16SteelHd256, shaders/
+// sdpa_prefill_flash_steel_hd256_mask.comp). It never materializes
+// scores, so it also takes masked shapes whose composed f32 score
+// buffer cannot bind. |env| is MLX_OMARCHY_SDPA_FLASH_STEEL_MASK: "1"
+// forces it on and "0" off on any part the call site admits. Unset, or
+// any other value: on wherever the Steel route is selected
+// (|steel_selected|, G16S), behind the causal-flash kill switch
+// |causal_flash_on| (MLX_OMARCHY_SDPA_CAUSAL_FLASH=0). Pure.
+inline bool sdpa_mask_flash_requested(
+    const char* env,
+    const char* device_name,
+    bool causal_flash_on,
+    bool steel_selected) {
+  (void)device_name;
+  if (env != nullptr && env[0] == '0') {
+    return false;
+  }
+  if (env != nullptr && env[0] == '1') {
+    return true;
+  }
+  return causal_flash_on && steel_selected;
+}
+
 // Staged k/v row count for the padded coopmat16 causal flash route in
 // ScaledDotProductAttention::eval_gpu. The shader derives the causal
 // offset as matrix_n - matrix_m, so the staging buffer carries k_len
