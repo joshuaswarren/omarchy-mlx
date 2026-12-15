@@ -40,7 +40,7 @@ the same documented non-0-ULP property as the sibling routes. Tile
 digests are unchanged with the kill switch set, so no existing path
 moved.
 
-## Generated-id parity contract (24/24)
+## Generated-id parity contract (24/24, before the rebase)
 
 8-bit Qwen3-4B (q8 g64, `~/scratch/qwen3-4b-8bit`, converted with
 `mlx_lm convert`), greedy sampling (`make_sampler(temp=0.0)`),
@@ -53,6 +53,60 @@ general relativity predicts that":
   observation of the redshift of light from distant galaxies. The").
 - Measured with `~/scratch/wH4_q8_ids.py` on the branch-head wheel, both
   arms in fresh processes on the same device.
+
+## Accuracy against a float64 reference (w71's request)
+
+Measured on the B60 with a wheel built from `d80ea7daab`
+(`mlx_omarchy-0.32.4.dev202612150028+d80ea7daab`), Mesa ANV pinned with
+`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.json`. N = K = 4096.
+The reference is `x_f64 @ dequantize(w).astype(f64).T`, the same
+reference for both arms; each arm runs in a fresh process and the env
+picks the route. `p99 rel` is the 99th percentile of
+`|err| / (|ref| + 0.01 * rms(ref))`. The plain `max_rel` is not reported:
+it is dominated by outputs whose reference is near zero.
+
+| case | tile max_abs | tile mean_abs | tile p99 rel | Q8 max_abs | Q8 mean_abs | Q8 p99 rel |
+|---|---|---|---|---|---|---|
+| M=512 g64 | 0.04615 | 0.005611 | 0.05866 | 0.03125 | 0.003602 | 0.003379 |
+| M=512 g32 | 0.04707 | 0.005580 | 0.05846 | 0.03581 | 0.003595 | 0.003380 |
+| M=512 g128 | 0.04978 | 0.005649 | 0.05972 | 0.03125 | 0.003593 | 0.003381 |
+| M=1793 g64 | 0.04869 | 0.005597 | 0.05892 | 0.03125 | 0.003590 | 0.003382 |
+| M=1793 g32 | 0.05192 | 0.005581 | 0.05857 | 0.03125 | 0.003594 | 0.003382 |
+| M=1793 g128 | 0.04796 | 0.005647 | 0.05980 | 0.03914 | 0.003595 | 0.003380 |
+
+The Q8 route is closer to the float64 product than the tile route on
+every metric in every case. Its p99 rel (~0.0034) is below one bf16
+half-ULP (2^-8 = 0.0039), i.e. the output rounding; the tile route's is
+about 17x larger. The earlier 0.0625 figure was the difference between
+the two arms, not either arm's error.
+
+Commands (author scratch scripts): `wH4_ref_prep.py M gs`, then `wH4_q8_arm.py`
+once per arm, then `wH4_ref_stats.py M gs`.
+
+## Model contract at the PR head
+
+Same wheel, 8-bit Qwen3-4B, both arms in fresh processes:
+
+- Perplexity on a fixed 2000-token text (sha256 of the decoded text
+  `400e5a80ff68f01bcd71de5079a1687f5456bf18cc3b1e58dd0e0af1a044e790`):
+  mean NLL 0.03616150841116905 on both arms, identical to every printed
+  digit. The text is repetitive on purpose (perplexity 1.0368), so this is
+  an equality check between the arms, not a quality benchmark.
+  `wH4_ppl.py`.
+- 128-token greedy ids, identical 128/128 on both arms at both prompt
+  lengths, no divergence:
+  - 8-token prompt: ids sha256
+    `94802eaefbe6bce523a00f2119e160f46ea11b69bb1147a7f4b6d2a65c8a426b`
+  - 253-token prompt: ids sha256
+    `d247b71625f80729e78e05aec5e7a8d3ba018ee020ff31a682749d6120baa577`
+  - `wH4_gen128.py short|long`.
+
+## CI test on hardware
+
+`tests/test_qmm_prefill_intel_q8.py --require-runtime -v` on the B60 with
+the same wheel: 3/3 OK (wiring, compile at QBITS 2/3/6/8, default arm
+dispatches `QmmPrefillIntelQ8BF16` while the kill-switch arm does not,
+both within tolerance of the float64 reference), rc 0.
 
 ## Shader compile surface
 
