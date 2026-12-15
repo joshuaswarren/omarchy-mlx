@@ -251,10 +251,11 @@ inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
 // probe gates every part; the Apple list stays as the measured exception
 // table for integrated parts (any other integrated part waits for its own
 // A/B). Discrete GPUs qualify by capability: VRAM activations plus the
-// 256-thread 32-wide-subgroup probe. BMG joins the discrete route: on the
-// Arc Pro B60 (BMG G21, ANV/xe) 2x8w2 measured faster than the 2x16w2
-// carve-out it used to hold, bit-identical
-// (receipts/2026-12-07-b60-qmm-geom-2x8w2).
+// 256-thread 32-wide-subgroup probe. BMG joins the discrete route; the
+// B60 default itself is settled in select_default_qmm_geometry_name,
+// which now prefers the 2x16w2 carve-out on re-measurement
+// (receipts/2026-12-15-b60-qmm-geom-2x16w2, superseding the
+// 2026-12-07 2x8w2 receipt).
 inline bool select_qmm_2x8w2(
     std::string_view device_name,
     VkPhysicalDeviceType physical_type,
@@ -285,16 +286,23 @@ inline const char* select_default_qmm_geometry_name(
     // M5 Max: 2x4 word + 2x8w2 multi + 2x8w2 fused aux (comment above).
     return "2x4am";
   }
+  if (device_name.find("BMG") != std::string_view::npos &&
+      select_qmm_wide_2x16(
+          device_name, physical_type, caps, vram_activations_enabled)) {
+    // BMG G21 (Arc Pro B60, ANV/xe) re-measured 2026-12-15: 2x16w2 beats
+    // the 2x8w2 default on both a dense (Qwen3-4B-4bit +1.85%) and a
+    // hybrid GDN (Qwen3.8-9B-mlx-4Bit +0.73%) decode, bit-identical
+    // tokens, matched ABBA - the 2026-12-07 2x8w2 win was measured
+    // before the R2S16/Fast kernel updates and no longer holds
+    // (receipts/2026-12-15-b60-qmm-geom-2x16w2).
+    return "2x16w2";
+  }
   if (select_qmm_2x8w2(
           device_name, physical_type, caps, vram_activations_enabled)) {
     return "2x8w2";
   }
   if (select_qmm_wide_2x16(
           device_name, physical_type, caps, vram_activations_enabled)) {
-    if (device_name.find("BMG") != std::string_view::npos) {
-      // Fallback for BMG parts that fail the 2x8w2 probe.
-      return "2x16w2";
-    }
     return "2x16";
   }
   return "2x4";
