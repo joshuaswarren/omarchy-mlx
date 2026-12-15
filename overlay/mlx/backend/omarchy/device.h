@@ -3260,14 +3260,15 @@ inline uint32_t sdpa_online_max_keys(
   // Numerics: not bit-exact vs split - max|dlogit| 1.41, mean KL
   // 3.05e-4, 0/325 argmax flips on the 5-prompt probe; one borderline
   // greedy flip observed at ctx~2000 over 128 tokens.
-  // HD=256 (Qwen3.5-4B-4bit decode A/B on the same B60,
+  // HD=256 (Qwen3.5-4B-4bit decode ABBA on the same B60,
   // omarchy-mplus-private docs/reports/w7Z-jw16-b60-hd256-online):
   // online beats the composed path +5.5% at ctx512 and +7.0% at
-  // ctx2048 (16-leg ABBA, all legs greedy token-identical). Cap at
-  // the measured boundary 2304; extend after measuring longer.
+  // ctx2048, and still beats Split-K +2.4% at ctx~2.4k and +1.9% at
+  // ctx~3.9k (32 legs, all greedy token-identical). Cap at the
+  // measured boundary 4031; extend after measuring longer.
   if (device_name.find("BMG") != std::string::npos) {
     if (head_dim == 128) return 3071u;
-    if (head_dim == 256) return 2304u;
+    if (head_dim == 256) return 4031u;
     return 0u;
   }
   // NVIDIA GeForce RTX 5060 Ti (proprietary driver 620.73.04, Blackwell):
