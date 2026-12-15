@@ -156,3 +156,32 @@ never the call_chain gate. The all-zeros on the imported `.mlxfn` is a
 *decode-graph-specific* imported-eval bug on ANV (a trivial `2*x+3`
 imported function works on both B60 and asahi). Unblock = per-node
 `eval_compiled_tape` tensor dump on ANV to find the first divergent node.
+
+## 2026-12-15 addendum 2 - B60 zeros = dispatch race on in-place GDN state writes (isolated)
+
+Evidence chain (all on jw16, intel_icd / ANV vs asahi_icd):
+- `client_limit` warning was a false positive: `kernel_client_limit_bytes`
+  returns first renderD node's cap regardless of active device -> aurora's
+  ~31.1 GiB was compared against B60's heap. Scoped to is_apple_driver_id
+  (commit c534dc859 -> branch wG3/client-limit-scope @ 4e52a7df9).
+- Imported prefill produces NONDETERMINISTIC partial/zero f32 [1,16,128,128]
+  GDN recurrent-state outputs on ANV (zero set shifts run-to-run); logits
+  (out0) themselves flip zero/nonzero. On asahi all populated.
+- Not heap-fit: eager model() decode emits real tokens on B60.
+- Not the fused routes or replay path: persists with IMPORT_REPLAY=0 and
+  GDN_CONV_DELTA/GDN_RECUR32/RECUR32_VEC4 all forced to stock(0).
+- NOTE: imported graphs eval via the eager `omarchy::eval` node walk
+  (`import_replay::call`), NOT `eval_compiled_tape` - the TAPE_CENSUS /
+  TAPE_DUMP census hooks in compiled.cpp do not fire for them.
+- MECHANISM: MLX_OMARCHY_BATCH_NODES=1 (one command-buffer submission per
+  node -> timeline drain between) collapses almost all zeros to full
+  262144. MLX_OMARCHY_COMPUTE_BARRIER=1 (lighter pipeline barrier for
+  *detected* hazards) does NOT fix it. Conclusion: the dependency tracker
+  emits NO barrier for the in-place iterative state-write edge (delta-scan
+  writes state[i] in place; successive scans race). Submission-boundary
+  serialization masks it; a pipeline barrier for an edge that was never
+  registered does nothing. asahi's scheduler happens to serialize these
+  dispatches, masking the latent bug; ANV's more-parallel scheduler exposes it.
+- FIX DIRECTION: register the in-place (read+write same buffer) access as a
+  RAW/WAW hazard so record_dependency_barrier fires between scan dispatches,
+  on ANV/discrete. Real driver-scheduler correctness fix.

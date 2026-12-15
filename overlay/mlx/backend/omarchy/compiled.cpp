@@ -5,7 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <sstream>
@@ -542,6 +542,51 @@ void eval_compiled_tape(
     // the next named suspect (receipts/2026-09-03-tape-layer-isolation-
     // switches.md, MEASURED OUTCOME).
     encoder.synchronize();
+  }
+
+  // MLX_OMARCHY_TAPE_DUMP=<path>: after the tape's submissions have
+  // landed, append one line per tape node with a host-side nonzero
+  // count of that node's output buffer. Drives first-divergent-node
+  // bisection between two ICDs (e.g. asahi vs ANV): run with
+  // MLX_OMARCHY_TAPE_NO_REUSE so each buffer holds its own node's value,
+  // then diff the two dumps. Buffer::raw_ptr() already downloads
+  // device-local buffers into host_shadow, so data<T>() is a faithful
+  // read. Debug instrument only; off by default.
+  if (const char* dump_path = std::getenv("MLX_OMARCHY_TAPE_DUMP")) {
+    static FILE* dump_out = std::fopen(dump_path, "a");
+    if (dump_out) {
+      std::fprintf(dump_out, "DUMP nodes=%zu\n", tape.size());
+      for (size_t n = 0; n < tape.size(); ++n) {
+        const auto& node = tape[n];
+        const char* name =
+            node.has_primitive() ? node.primitive().name() : "Const";
+        auto it = resolved.find(node.id());
+        if (it == resolved.end()) {
+          std::fprintf(dump_out, "n%zu %s [unresolved]\n", n, name);
+          continue;
+        }
+        array& a = it->second;
+        a.eval();
+        const size_t nb = a.nbytes();
+        const auto* bytes = a.data<uint8_t>();
+        size_t nonzero = 0;
+        double sum = 0.0;
+        for (size_t b = 0; b < nb; ++b) {
+          nonzero += bytes[b] != 0;
+          sum += bytes[b];
+        }
+        std::fprintf(
+            dump_out,
+            "n%zu %s out=%d nz=%zu/%zu bytesum=%.0f\n",
+            n,
+            name,
+            output_ids.count(node.id()) ? 1 : 0,
+            nonzero,
+            nb,
+            sum);
+      }
+      std::fflush(dump_out);
+    }
   }
 }
 
