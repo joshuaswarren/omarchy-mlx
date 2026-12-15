@@ -3641,7 +3641,7 @@ TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
   // MLX_OMARCHY_RESNORM_4M=0 the same group keeps the generic multi
   // dispatch + standalone norm (2 dispatches). Both arms must be
   // bit-exact on every output.
-  const int k = 896;
+  const int k = 2560;  // G14C multi route needs k % 512 == 0
   const int n0 = 2048;  // member-0 width, a multiple of 256
   auto m0 = make_linear(n0, k, bfloat16, stream);
   auto m1 = make_linear(16, k, bfloat16, stream);
@@ -3661,14 +3661,17 @@ TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
   nw.eval();
   sync_stream(stream);
   auto forward = [&] {
+    // Tape order matches the live GDN in_proj window: all four
+    // projections, then the residual+norm consuming the carrier
+    // member's output. The eval tape places the carrier wherever its
+    // consumer lands; the fold rotates it into member slot 0.
+    array y1 = project(x, m1, stream);
+    array y2 = project(x, m2, stream);
+    array y3 = project(x, m3, stream);
     array y0 = project(x, m0, stream);
     array sum = add(resid, y0, stream);
     array normed = fast::rms_norm(sum, nw, 1e-6f, stream);
-    return std::vector<array>{
-        normed,
-        project(x, m1, stream),
-        project(x, m2, stream),
-        project(x, m3, stream)};
+    return std::vector<array>{normed, y1, y2, y3};
   };
   const bool fold_admits =
       omarchy::qmm_g14c_resnorm_4m_default_part(
@@ -3684,6 +3687,7 @@ TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
 
   setenv("MLX_OMARCHY_RESNORM_4M", "1", 1);
   omarchy::env_note_eval();
+  omarchy::clear_fold_plan_cache();
   auto candidate = forward();
   before = counters().vk_compute_dispatches.load();
   eval({candidate[0], candidate[1], candidate[2], candidate[3]});
@@ -3693,10 +3697,11 @@ TEST_CASE("eager q4 decode gemv 4-member resnorm fold is bit-exact") {
       omarchy::trace::counters().last_dispatched_kernel.load();
 
   if (fold_admits) {
-    // Composed: 4-member multi dispatch (member-0 add epilogue inside)
-    // + standalone norm. Folded: the whole window in one Resnorm4M.
-    CHECK_EQ(per_node, 2);
+    // Composed: the 4-member group is refused on the epilogue-only
+    // route, so every projection plus the residual+norm runs eager.
+    // Folded: the whole window in one Resnorm4M dispatch.
     CHECK_EQ(fused, 1);
+    CHECK_LT(fused, per_node);
     CHECK_EQ(
         fused_kernel,
         static_cast<int64_t>(
