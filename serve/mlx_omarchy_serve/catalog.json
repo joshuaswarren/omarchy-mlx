@@ -1218,6 +1218,132 @@
         "backend": "mlx-lm",
         "module": null
       }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-lossless",
+      "repo": "ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless",
+      "revision": "460273ee9ae2d5744f580006950c7d5e2581a707",
+      "kind": "chat",
+      "priority": 14,
+      "recommended": false,
+      "license": "mit",
+      "family": "deepseek-v4.1-flash-1214",
+      "quant": {
+        "bits": null,
+        "group_size": null,
+        "mode": "mixed"
+      },
+      "memory": {
+        "weights_bytes": 309150020732,
+        "kv_bytes_per_token": 3200,
+        "peak_estimate_bytes": null
+      },
+      "context": {
+        "max_tokens": 1048576,
+        "trained_tokens": 65536
+      },
+      "capability": {
+        "arch": null,
+        "min_mem_gib": 360
+      },
+      "qualification": {
+        "generation": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "http": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "managed": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        }
+      },
+      "serve": null,
+      "availability": {
+        "size_bytes": 512223098308,
+        "refreshed_at": "2026-12-15T00:36:35Z"
+      },
+      "extension": {
+        "scope": "Third-party lossless repack; untested on this stack. Not auto-picked: untested, unrecommended, no serve backend.",
+        "model_type": "deepseek_v41",
+        "model_architecture": "DeepseekV41ForCausalLM",
+        "params_total_b": 763,
+        "params_basis": "release figure (deepseek-ai/DeepSeek-V4.1-Flash-1214 card); 40 layers, hidden 5120, 384 routed experts + 1 shared, 6 active per token",
+        "source_base_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "source_base_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "quant_detail": {
+          "trunk": {
+            "mode": "mxfp8",
+            "bits": 8,
+            "group_size": 32,
+            "scope": "attention, shared expert, engram tables, DSpark stages, vision tower"
+          },
+          "experts": {
+            "mode": "mxfp4",
+            "bits": 4,
+            "group_size": 32,
+            "scope": "384 routed experts"
+          },
+          "activation_scheme": "dynamic",
+          "scale_format": "ue8m0 block-32",
+          "lossless_basis": "bit-exact repack of the release quant; nothing re-quantized (pack card)"
+        },
+        "mla_kv": {
+          "kv_source_layer_ids": [
+            2,
+            8,
+            14,
+            20
+          ],
+          "compress_ratios_at_sources": [
+            2,
+            2,
+            2,
+            1
+          ],
+          "sliding_window": 128,
+          "index_source_layer_ids": [
+            2,
+            8,
+            14,
+            20,
+            24,
+            28,
+            32,
+            36
+          ],
+          "index_topk": 512,
+          "latent_dim": 512,
+          "index_key_dim": 128,
+          "cache_dtype": "bfloat16"
+        },
+        "kv_basis": "computed from mlx_lm 0.32.2 deepseek_v41 cache layout, not measured: per decoded token, kv sources 2/8/14 pool a 512-dim bf16 latent + 128-dim bf16 index key per 2 tokens (3 x 1280/2 = 1920 B) and source 20 pools one per token (ratio 1, 1280 B: 1024 B latent + 256 B index key) = 3200 B. Fixed costs excluded: 128-row sliding window per layer (5,242,880 B) and transient sub-ratio pending rows.",
+        "memory_note": "Pack card: ~288 GB resident weights, ~477 GB download incl. ~189 GB Engram tables (203,073,077,576 B) which stream from the internal SSD per token and are not resident. Needs a 512 GB Mac; load wants ~295 GB free.",
+        "min_mem_gib_basis": "ceil(1.25x weights_bytes) per suite invariant; running class is a 512 GB Mac with 189 GB engram SSD-streamed",
+        "mlx_lm_backend": "mlx_lm 0.32.2 ships deepseek_v41 but refuses engram layers at ModelArgs post-init, so the mlx-lm backend cannot run this 1214 pack. Serve it with the mlx-serve runner pointed at the pack repo, or oMLX with Engram SSD offload on.",
+        "multimodal": true,
+        "image_token_id": 129264,
+        "context_note": "1M tokens via YaRN (factor 16 over 65536); vision tower rides along in the pack",
+        "engram": {
+          "layer_ids": [
+            1,
+            14
+          ],
+          "rows": [
+            384016168,
+            384016682
+          ],
+          "max_ngram_size": 4,
+          "bytes": 203073077576,
+          "placement": "internal SSD, streamed per token"
+        },
+        "dspark": true
+      }
     }
   ],
   "pairs": [

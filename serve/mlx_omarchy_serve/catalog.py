@@ -69,7 +69,7 @@ DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 KINDS = ("chat", "base", "decisions", "embed", "other")
 QUANT_BITS = (2, 3, 4, 5, 6, 8)
-QUANT_MODES = ("affine", "mxfp4", "nvfp4", "mxfp8")
+QUANT_MODES = ("affine", "mxfp4", "nvfp4", "mxfp8", "mixed")
 FP_MODE_SHAPES = {  # mode -> (bits, group_size)
     "mxfp4": (4, 32),
     "nvfp4": (4, 16),
@@ -269,7 +269,24 @@ def validate_catalog(obj) -> None:
             mode = quant["mode"]
             if mode not in QUANT_MODES:
                 _fail(f"{where}.quant.mode: unknown mode {mode!r}")
-            if mode == "affine":
+            if mode == "mixed":
+                # Heterogeneous packs (e.g. an mxfp8 trunk with mxfp4
+                # experts) carry no single bits/group_size; the per-family
+                # truth lives in extension.quant_detail.
+                if quant["bits"] is not None or quant["group_size"] is not None:
+                    _fail(f"{where}.quant: mixed requires bits=null, group_size=null")
+                ext = entry.get("extension")
+                detail = ext.get("quant_detail") if isinstance(ext, dict) else None
+                if not isinstance(detail, dict):
+                    _fail(f"{where}.quant: mixed requires extension.quant_detail")
+                for part in ("trunk", "experts"):
+                    sub = detail.get(part)
+                    if (not isinstance(sub, dict)
+                            or sub.get("mode") not in QUANT_MODES
+                            or sub.get("mode") == "mixed"):
+                        _fail(f"{where}.quant: mixed requires extension.quant_detail."
+                              f"{part}.mode naming a concrete mode")
+            elif mode == "affine":
                 _check_int(quant["bits"], f"{where}.quant.bits", 2, 8)
                 if quant["bits"] not in QUANT_BITS:
                     _fail(f"{where}.quant.bits: {quant['bits']} not a supported affine bitwidth")
