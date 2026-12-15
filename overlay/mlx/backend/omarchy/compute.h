@@ -2961,6 +2961,8 @@ enum class ComputeKernel : uint16_t {
   // plain-W2 (non-upfront) G13C hot tiles — swiglu R2S19 (608 threads) and
   // resnorm-midSB R2S10 (320 threads). Same math, double-buffered loads.
   QmmVecQ4SwigluBF16R2S19W2FastP2,
+  QmmVecQ4SwigluBF16R1S4W2FastP2,
+
   QmmVecQ4ResNormBF16R2S10W2VecFastP2,
   // SealKV Phase 2B: head_dim=256 Split-K P1 + P2 (Qwen3.5/Qwen4/Gemma-3).
   SdpaDecodeSplitMsP2BF16Hd256,

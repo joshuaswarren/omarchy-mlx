@@ -1512,6 +1512,18 @@ inline bool qmm_swiglu_r2s19_p2_want(const std::string& device_name) {
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
+// QMM_W2_PIPE twin of the G14C/G16S default SwiGLU tile
+// (QmmVecQ4SwigluBF16R1S4W2FastP2): identical geometry and fma order; only
+// load issue timing moves. Opt-in only via
+// MLX_OMARCHY_SWIGLU_R1S4_P2 (anything but 0 enables); default OFF until a
+// matched G14C ABBA proves it.
+inline bool qmm_swiglu_r1s4_p2_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R1S4_P2");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+
 inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
   (void)device_name;
   const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_P2");

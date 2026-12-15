@@ -19563,6 +19563,10 @@ bool dispatch_quantized_gemv_group(
       omarchy::qmm_swiglu_r2s19_p2_want(qmm_dev_name)) {
     swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2;
   }
+  if (swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R1S4W2Fast &&
+      omarchy::qmm_swiglu_r1s4_p2_want(qmm_dev_name)) {
+    swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R1S4W2FastP2;
+  }
   ComputeKernel resnorm_kernel =
       dtype == float16 ? ComputeKernel::QmmVecQ4ResNormF16R2S8 : geom.resnorm;
   // The f16 resnorm column is R2S8 (16 columns/workgroup) regardless of the
