@@ -3161,6 +3161,11 @@ enum class ComputeKernel : uint16_t {
   // operands and K-order accumulation -> bit-identical output.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillIntelBF16M32,
+  // W2 twin of the 512-lane R2S16 word tile (qmm_vec.comp -DQMM_W2=1):
+  // same 32 cols/WG geometry and per-lane FMA chain, uvec2 weight loads
+  // -> bit-identical output.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4WordSubgroupBF16R2S16W2,
   Count,
 };
 
