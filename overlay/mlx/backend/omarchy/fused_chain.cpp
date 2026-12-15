@@ -16975,6 +16975,18 @@ bool enabled() {
   return en;
 }
 
+// MLX_OMARCHY_CHAIN_EARLY_KICK=1: split the K-copy chain into per-copy
+// submissions linked by the device completion timeline (the mlx-serve#1785
+// early_kick hardware-fence split). Default 0: the whole chain rides one
+// submission.
+bool early_kick() {
+  static const bool en = [] {
+    const char* v = std::getenv("MLX_OMARCHY_CHAIN_EARLY_KICK");
+    return v != nullptr && v[0] != '0';
+  }();
+  return en;
+}
+
 uint64_t signature(const void* fun, const std::vector<array>& inputs) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
@@ -17340,6 +17352,20 @@ std::vector<array> call_chain(
         held_tok.dtype());
     copy_gpu(held_tok, t, CopyType::Vector, entry->stream);
     toks.push_back(std::move(t));
+    // early_kick (mlx-serve#1785 pattern 2, Vulkan port): split the chain
+    // into per-copy command buffers linked by the device completion
+    // timeline. commit() submits this copy's recorded nodes; the next
+    // copy's ensure_recording() opens a fresh buffer whose submission
+    // waits on this one's timeline value (submit() pushes
+    // last_completion_ into wait_sems) — a hardware fence split, zero
+    // CPU wait, so the GPU executes copy k while the host records copy
+    // k+1. Ordering is exact: each copy's held_tok/state writes complete
+    // before the next copy's reads, same as the single-submission path.
+    // Off by default (single submission keeps the fewest timeline waits).
+    if (early_kick() && k + 1 < chain_len) {
+      encoder.emit_pending();
+      encoder.commit("chain_seg");
+    }
     if (_cdbg_nodes || _cdbg_dump) {
       encoder.synchronize("chain_node");
       const auto& cap = entry->cap;
