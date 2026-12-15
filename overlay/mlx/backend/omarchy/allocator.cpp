@@ -687,7 +687,8 @@ size_t env_cache_limit_bytes() {
   }
   char* end = nullptr;
   const long mb = std::strtol(v, &end, 10);
-  if (end == v || *end != '\0' || mb < 0) {
+  if (end == v || *end != '\0' || mb < 0 ||
+      static_cast<unsigned long>(mb) > (SIZE_MAX >> 20)) {
     return SIZE_MAX;
   }
   return static_cast<size_t>(mb) << 20;
