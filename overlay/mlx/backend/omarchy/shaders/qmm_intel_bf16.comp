@@ -165,7 +165,11 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
         coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
             mat_a;
         uint row = row_base + (g_sub_rb * BPS + blk) * MAT_M;
-        row = min(row, params.matrix_m - 1u);
+        // Clamp the 8-row load start so the whole MAT_M-row tile stays
+        // inside x: a partial m-tile (TILE_M > matrix_m tail) duplicates
+        // real rows into acc slots whose stores are guarded out below.
+        row = min(row, params.matrix_m > MAT_M ? params.matrix_m - MAT_M
+                                               : 0u);
         coopMatLoad(
             mat_a, input_x.values,
             x_slice + row * params.matrix_k + k_base,

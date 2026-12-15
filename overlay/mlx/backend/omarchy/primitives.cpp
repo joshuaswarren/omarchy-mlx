@@ -17905,14 +17905,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             params,
             [&](std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
-              // TILE_M=32 twin when the m extent tiles evenly: each
-              // workgroup covers 32 rows, halving passes over the weight
-              // tensor on the weight-stream-bound route. Bit-identical
-              // output; MLX_OMARCHY_QMM_INTEL_M32=0 opts out.
+              // TILE_M=32 twin whenever the route's %16 gate is met and
+              // m >= 32: each workgroup covers 32 rows, so even a partial
+              // tail tile (m % 32 == 16) still halves weight-stream
+              // passes vs the M16 pick. Tail rows clamp-duplicate their
+              // A-loads and are guarded out of the store - bit-identical
+              // on every written row. MLX_OMARCHY_QMM_INTEL_M32=0 opts
+              // out.
               const char* m32_env =
                   omarchy::env_str("MLX_OMARCHY_QMM_INTEL_M32");
               const bool m32 =
-                  (cp.matrix_m % 32u) == 0u &&
+                  (cp.matrix_m % 16u) == 0u && cp.matrix_m >= 32u &&
                   (m32_env == nullptr ||
                    omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_M32"));
               encoder.dispatch_compute(
