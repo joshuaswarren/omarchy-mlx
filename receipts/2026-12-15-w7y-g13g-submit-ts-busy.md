@@ -29,8 +29,12 @@ profiler's own serialization, not the pipeline's).
   **96.98% GPU-busy**. Median submit window 43 ms (~1 submit/token at
   decode rate); median inter-submit gap 451 us, mean 1.36 ms,
   p90 1.7 ms, max 44 ms. Total idle ~3% of wall.
-- Per-500 ms buckets in the decode region read 86–105% busy; the
-  full-capture 57.5% figure is the load/finalize phases, not decode.
+- Per-500 ms buckets with windows clipped to bucket edges read
+  99.3 / 98.3 / 98.9 / 98.8% across the last ~2 s (the final partial
+  bucket is a 74 ms tail); the earlier ">100%" read came from assigning
+  whole windows to the bucket holding their start, letting ~43 ms
+  submits spill across edges. The full-capture 57.5% figure is the
+  load/finalize phases, not decode.
 
 ## What this closes
 
