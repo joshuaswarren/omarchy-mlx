@@ -236,14 +236,25 @@ void apply_default_hk_sysmem() {
   ::setenv("BRL_SYSMEM", value, 0);
 }
 
+// The client_limit file is an aurora/Asahi kernel-driver feature: it bounds
+// the per-process gpu_memory on the Apple GPU only. An xe/nvidia device
+// exposes no such cap, so comparing its heap against aurora's limit is a
+// false positive. The device's own limit applies only to Apple drivers.
+std::optional<uint64_t> device_client_limit_bytes(int32_t driver_id) {
+  if (!is_apple_driver_id(driver_id)) {
+    return std::nullopt;
+  }
+  return kernel_client_limit_bytes();
+}
+
 // A heap above the kernel client limit can only come from an explicit
 // HK_SYSMEM or drirc heap_memory_percent: both win over the default cap.
 // Say so once, so the allocation failure that follows has a stated cause.
-void note_heap_above_kernel_limit(size_t heap_bytes) {
+void note_heap_above_kernel_limit(size_t heap_bytes, int32_t driver_id) {
   static std::once_flag once;
   std::call_once(once, [&] {
-    const std::string message =
-        kernel_limit_heap_warning(heap_bytes, kernel_client_limit_bytes());
+    const std::string message = kernel_limit_heap_warning(
+        heap_bytes, device_client_limit_bytes(driver_id));
     if (!message.empty()) {
       std::fprintf(stderr, "[omarchy] warning: %s\n", message.c_str());
     }
@@ -1187,7 +1198,7 @@ bool Runtime::init_impl() {
             info.caps.device_name);
       }
     }
-    note_heap_above_kernel_limit(info.caps.total_memory);
+    note_heap_above_kernel_limit(info.caps.total_memory, info.support.driver_id);
     note_stock_driver_identity(
         info.caps.icd_source,
         info.caps.driver_info,
