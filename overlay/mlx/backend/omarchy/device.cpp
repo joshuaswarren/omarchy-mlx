@@ -277,8 +277,9 @@ HoneykrispIcdSelection configure_honeykrisp_icd() {
                                       foreign_allowed);
     selection.user_override = true;
   } else {
-    // No user override: the packaged recipe ICD wins over a stock system
-    // asahi ICD, and the loader variables follow the selection.
+    // No user override: the system Honeykrisp ICD (vulkan-aurora) wins
+    // over the packaged private driver, which remains the fallback when
+    // no system HK ICD exists; the loader variables follow the selection.
     selection = resolve_honeykrisp_icd_detail(
         candidates, nullptr, packaged_honeykrisp_icd_path_or_renamed(
                                   omarchy_system_prefix()));
