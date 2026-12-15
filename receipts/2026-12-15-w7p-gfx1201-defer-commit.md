@@ -1,4 +1,4 @@
-# Receipt: GFX1201 (RX 9070) `MLX_OMARCHY_DEFER_COMMIT` — interleaved ABBA, ids identical
+# Receipt: GFX1201 (RX 9070) `MLX_OMARCHY_DEFER_COMMIT` — 48-leg interleaved ABBA: measured, not established
 
 Date: 2026-12-15. Hardware: AMD Radeon RX 9070 (RDNA4, 56 CU) on the
 jwm2 M2 Max aarch64 host over PCIe, `jwm2-linux`,
@@ -10,16 +10,14 @@ EOS suppressed, 128 decode tokens per leg, fresh process per leg.
 
 ## Claim
 
-`defer_commits_enabled` now defaults on for `GFX1201` (previously
-`G18G`-only; opt-in everywhere else). On this board the shipped
-`{40000, 10000}` `kBatchWorkCalibration` row folds a decode token
-into ~7 submissions, so the per-eval commits still cost measurable
-time on the host-bound radv emit path — unlike the M5 rows that
-already fold a token to a single submit and measured deferral
-neutral (0.999x, omarchy-mlx#1615). **The measured advantage below
-is provisional: round-1 data does not separate the arms from noise.
-A 32-leg round 2 is queued (`w7p-9070-defer-abba2`); if it also
-fails to separate, this default reverts to opt-in.**
+`defer_commits_enabled` stays `G18G`-only; `GFX1201` remains opt-in.
+On this board the shipped `{40000, 10000}` `kBatchWorkCalibration`
+row folds a decode token into ~7 submissions, so the per-eval commits
+still cost measurable time on the host-bound radv emit path — unlike
+the M5 rows that already fold a token to a single submit and measured
+deferral neutral (0.999x, omarchy-mlx#1615). **Two rounds of
+interleaved ABBA (48 legs total) lean the same direction but do not
+exclude a null effect at 95%: measured, not established.**
 
 ## Measurement
 
@@ -68,9 +66,42 @@ default (`DEFER_COMMIT` unset), arm B sets `=1`.
 
 Run log: `m2:/home/joshuawarren/t7/results/w7p-9070-defer-abba/run.log`.
 
+## Round 2 (`w7p-9070-defer-abba2`, 8 cycles = 32 legs)
+
+Same wheel/model/window, identical `ids_sha256_16`
+`defc185469ffe2f7` on every leg.
+
+| cycle | A pair mean | B pair mean | B/A |
+|-------|-------------|-------------|-----|
+| 1 | 150.96 | 159.57 | 1.057 |
+| 2 | 161.43 | 159.52 | 0.988 |
+| 3 | 154.23 | 156.04 | 1.012 |
+| 4 | 150.81 | 160.42 | 1.064 |
+| 5 | 153.26 | 159.73 | 1.042 |
+| 6 | 156.04 | 147.58 | 0.946 |
+| 7 | 143.31 | 158.66 | 1.107 |
+| 8 | 156.92 | 148.03 | 0.944 |
+
+- Medians: A **155.75**, B **159.73** → ratio **1.026**.
+- Means: A **153.37**, B **156.19** → ratio **1.018**.
+- Per-cycle B/A mean **1.020**; five of eight cycles favor B;
+  the t-interval on the paired ratios (~0.97–1.07) and a
+  permutation test do not exclude 1.0.
+- B is consistently ~160 except two low outliers (135.0, 134.2);
+  A spans 137.6–161.7 — the arms differ mainly in A's downside
+  spread, which ambient load can fully account for.
+
+Run log: `m2:/home/joshuawarren/t7/results/w7p-9070-defer-abba2/run.log`.
+
+## Verdict
+
+Pooled 48 legs: mean ratio ~1.015, median ratio ~1.03, both
+consistent with a small real gain *or* ambient noise — the paired
+analysis never excludes 1.0. **Default stays opt-in.** Enabling by
+default would be shipping the noise bar, not the mechanism.
+
 ## Notes
 
-- `MLX_OMARCHY_DEFER_COMMIT=0` still opts out; the per-part default
-  is the only change.
-- Round-2 (`w7p-9070-defer-abba2`, 8 ABBA cycles = 32 legs, same
-  wheel/model/window) is queued to tighten the estimate before merge.
+- `MLX_OMARCHY_DEFER_COMMIT=1` opts in on any part; `=0` opts out.
+- Re-run on a quieter window (or with the emit path instrumented)
+  is the honest path back to a default-on claim.

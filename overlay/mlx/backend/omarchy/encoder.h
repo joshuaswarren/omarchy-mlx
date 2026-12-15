@@ -457,9 +457,10 @@ inline constexpr size_t kBatchByteBudgetDivisor = 16;
 // submits were measured neutral on 2B decode (0.999x median, ids
 // identical, omarchy-mlx#1615): the 100000 batch-work row already keeps
 // a decode token inside one submit, so the default stays opt-in there.
-// GFX1201 (RX 9070, RADV on aarch64) is the second listed board —
-// coalescing the eval-boundary commits pays on the host-bound radv
-// emit path (receipts/2026-12-15-w7p-gfx1201-defer-commit.md).
+// GFX1201 (RX 9070, RADV on aarch64) stays opt-in too: 48 interleaved
+// ABBA legs measured +1.5% mean / +2.6-4.8% median on 2B decode, but
+// per-cycle pairing does not exclude a null effect under ambient load
+// (receipts/2026-12-15-w7p-gfx1201-defer-commit.md).
 // MLX_OMARCHY_DEFER_COMMIT=1 enables it on any part, =0 disables it
 // everywhere.
 inline std::atomic<long long>& defer_commits_test_override() {
@@ -480,16 +481,13 @@ inline bool defer_commits_enabled(std::string_view device_name) {
         std::atoll(std::getenv("MLX_OMARCHY_DEFER_COMMIT"));
     return env_value != 0;
   }
-  // GFX1201 (RX 9070, RDNA4, RADV on aarch64): eval-boundary defers
-  // measured +4.8% median / +1.1% mean decode on Qwen3.8-2B-4bit
-  // (16-leg interleaved ABBA within ambient noise; pending a 32-leg
-  // confirmation, greedy ids_sha identical every leg,
-  // receipts/2026-12-15-w7p-gfx1201-defer-commit.md). The 40000
-  // batch-work row leaves ~7 submits per decode token, so coalescing
-  // the eval-boundary commits pays on the host-bound radv emit path
-  // where the single-submit M5 rows measured neutral.
-  return device_name.find("G18G") != std::string_view::npos ||
-         device_name.find("GFX1201") != std::string_view::npos;
+  // GFX1201 (RX 9070, RDNA4, RADV on aarch64) was measured here:
+  // 48 interleaved ABBA legs at +1.5% mean decode on Qwen3.8-2B-4bit,
+  // per-cycle paired ratios not excluding a null effect — measured,
+  // not established, so the default stays G18G-only and the part opts
+  // in via the env
+  // (receipts/2026-12-15-w7p-gfx1201-defer-commit.md).
+  return device_name.find("G18G") != std::string_view::npos;
 }
 
 // Greedy earliest-wave schedule for one batch: level[i] is the smallest

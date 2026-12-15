@@ -402,8 +402,7 @@ void finalize(Stream s) {
   // node/byte budgets inside eval() and whenever a waiter needs the work:
   // Event::signal queues onto the batch under defer, and every host and
   // GPU-side wait flushes the encoders that owe it first. Default on for
-  // G18G and GFX1201 (defer_commits_enabled); =1 opts in elsewhere, =0
-  // opts out.
+  // G18G (defer_commits_enabled); =1 opts in elsewhere, =0 opts out.
   auto& encoder = omarchy::get_command_encoder(s);
   if (omarchy::defer_commits_enabled(
           encoder.device().hardware_capabilities().device_name)) {
