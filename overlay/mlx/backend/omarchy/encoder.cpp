@@ -1775,6 +1775,12 @@ void CommandEncoder::emit_pending() {
     std::fflush(stderr);
   }
 
+  // Where the dropped head barrier was load-bearing,
+  // boundary_head_barrier_part restores exactly one barrier at the
+  // submission's wave 0, matching the pre-#1404 cadence (G18G bisect).
+  const bool wave0_barrier =
+      !head_synced_ &&
+      omarchy::boundary_head_barrier_part(device_.hardware_capabilities().device_name);
   // Wave 0 has no wave boundary before it, and needs none (M2D-6, phase
   // 3): the tracker was cleared at the submission boundary, so nothing
   // here can hazard on earlier work beyond what the submission's
@@ -1830,7 +1836,7 @@ void CommandEncoder::emit_pending() {
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
     const bool wave_pure_dispatch = (wave_has_transfer_[w] == 0);
-    bool barrier_owed = (w > 0) || (w == 0 && head_hazard);
+    bool barrier_owed = (w > 0) || (w == 0 && (head_hazard || wave0_barrier));
     for (uint32_t k = 0; k < cnt; ++k) {
       const size_t i = wave_order_[cursor++];
       // One dependency barrier per wave, on the wave head; every later node
