@@ -1936,9 +1936,10 @@ inline bool gdn_g18g_decode_fused_driver_fixed(const std::string& driver_sha) {
       driver_sha.rfind("3f330c9770", 0) == 0;
 }
 // Non-G18G devices take the fused route unconditionally (same answer the
-// composed_default gate gives them). On G18G the env keeps its bisection
-// semantics: set and nonzero forces fused, unset/empty/"0" falls through
-// to the driver whitelist. Pure.
+// composed_default gate gives them). On G18G, MLX_OMARCHY_GDN_G18G_FUSED set
+// and nonzero forces fused; set to "" or "0" forces the composed reference
+// (the bisection knob, also on whitelisted drivers); unset uses the driver
+// whitelist. Pure.
 inline bool gdn_g18g_decode_fused_default_part(
     const std::string& device_name,
     const std::string& driver_sha) {
