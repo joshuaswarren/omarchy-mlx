@@ -4856,11 +4856,48 @@ array make_dense_temp(
 
 // Casts a flat-readable bool mask to packed float32 values through the
 // word-per-four-elements CastBoolF32 kernel.
+// Cross-eval memo: decode hands the same bool mask object to every layer's
+// masked call in a step, so a conversion keyed on the mask buffer's identity
+// skips a full cast dispatch per extra layer. Same contract as the SDPA
+// additive-mask memo: the shared-buffer pointer is the key (a recycled
+// allocation gets a new shared_ptr, so stale entries cannot alias), with
+// shape, strides, offset, dtype and stream pinning the view. Only small
+// decode masks qualify: a retained entry pins the converted buffer, so a
+// large prefill mask must never qualify.
+constexpr size_t kCastBoolMaskMemoMaxElems = 131072;
+struct CastBoolMaskMemo {
+  // Weak so a dead source invalidates the entry instead of pinning it;
+  // a recycled allocation expires the weak_ptr before it can alias.
+  std::weak_ptr<void> src;
+  int stream_index = -1;
+  Shape shape;
+  Strides strides;
+  int64_t offset = 0;
+  std::optional<array> out;
+};
 array cast_bool_mask(
     const array& mask,
     const std::string& tag,
     array& out,
-    omarchy::CommandEncoder& encoder) {
+    omarchy::CommandEncoder& encoder,
+    int stream_index = -1) {
+  static thread_local CastBoolMaskMemo memo;
+  static const bool memo_on = [] {
+    if (const char* env = std::getenv("MLX_OMARCHY_CAST_MASK_MEMO")) {
+      return std::strcmp(env, "0") != 0;
+    }
+    return true;
+  }();
+  const std::shared_ptr<void>& src_ptr = mask.data_shared_ptr();
+  const std::shared_ptr<void> memo_src = memo.src.lock();
+  if (memo_on && src_ptr != nullptr && memo.out.has_value() && memo_src != nullptr &&
+      memo_src == src_ptr && memo.stream_index == stream_index &&
+      memo.shape == mask.shape() && memo.strides == mask.strides() &&
+      memo.offset == mask.offset() &&
+      mask.data_size() <= kCastBoolMaskMemoMaxElems) {
+    encoder.add_temporary(*memo.out);
+    return *memo.out;
+  }
   array temp(
       Shape{static_cast<int>(mask.data_size())}, float32, nullptr, {});
   array::Flags flags;
@@ -4889,6 +4926,10 @@ array cast_bool_mask(
       bindings,
       params,
       omarchy::compute_dispatch_group_count((count + 3) / 4));
+  if (memo_on && mask.data_size() <= kCastBoolMaskMemoMaxElems) {
+    memo = {src_ptr, stream_index, mask.shape(), mask.strides(),
+            mask.offset(), temp};
+  }
   return temp;
 }
 
@@ -9268,7 +9309,7 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (mask.dtype() == bool_) {
       logical = &ensure_dense(
           mask, is_flat_readable(mask), dense, encoder, s);
-      values = cast_bool_mask(*logical, tag, out, encoder);
+      values = cast_bool_mask(*logical, tag, out, encoder, s.index);
     } else if (mask.dtype() == float32) {
       logical = &ensure_dense(
           mask, !array_has_negative_stride(mask), dense, encoder, s);
