@@ -107,6 +107,38 @@ int main() {
                                                          packaged, nullptr);
     expect_selects("packaged-path-unaffected", selection, packaged, false,
                    false);
+    if (!selection.packaged) {
+      std::cout << "FAIL packaged-path-unaffected (packaged flag clear)\n";
+      failures++;
+    }
+  }
+
+  // System-first policy (JOSHUA #12780): with both a system Honeykrisp
+  // ICD (vulkan-aurora) and the packaged private driver present, the
+  // system ICD wins; the packaged ICD is selected only when no system
+  // Honeykrisp ICD exists.
+  {
+    const auto packaged = write_json(
+        dir, "honeykrisp_icd.aarch64.json",
+        "/usr/lib/omarchy-mlx/vulkan/libvulkan_honeykrisp.so");
+    const auto asahi = write_json(dir, "asahi_icd.aarch64.json",
+                                  "/usr/lib/libvulkan_asahi.so");
+    const auto selection = resolve_honeykrisp_icd_detail(
+        {asahi}, nullptr, packaged, nullptr);
+    expect_selects("system-icd-beats-packaged", selection, asahi, false,
+                   false);
+    if (selection.packaged) {
+      std::cout << "FAIL system-icd-beats-packaged (packaged flag set)\n";
+      failures++;
+    }
+    // Search order still applies: /etc/vulkan/icd.d entries precede
+    // /usr/share/vulkan/icd.d in the candidate list.
+    const auto etc_asahi = write_json(dir, "etc_asahi_icd.json",
+                                      "/etc/vulkan/icd.d/libvulkan_asahi.so");
+    const auto sel2 = resolve_honeykrisp_icd_detail(
+        {etc_asahi, asahi}, nullptr, packaged, nullptr);
+    expect_selects("system-icd-search-order", sel2, etc_asahi, false,
+                   false);
   }
 
   // 2. hatch-accepts-named-discrete: hatch == the user ICD path is accepted

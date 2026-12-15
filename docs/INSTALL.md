@@ -16,9 +16,11 @@ newest release, v0.7.33, is not packaged yet.
 Where the repository is configured, `omarchy-mac-ml` is the meta
 package. It pulls in `omarchy-mlx` (the runtime, as a system venv under
 `/usr/lib/omarchy-mlx` with launchers in `/usr/bin`),
-`omarchy-mlx-vulkan` (the private Honeykrisp ICD under
-`/usr/lib/omarchy-mlx/vulkan/`), and the ANE packages. The Vulkan
-package leaves the system Mesa driver installed for the desktop. The
+the Aurora driver packages (`vulkan-aurora`, which carries the
+Honeykrisp ICD in the standard loader path; the legacy private
+`omarchy-mlx-vulkan` ICD under `/usr/lib/omarchy-mlx/vulkan/` is being
+retired), and the ANE packages. The system Mesa driver stays installed
+for the desktop. The
 system install builds offline from the vendored, hash-locked wheel set
 attached to each release.
 
@@ -42,8 +44,9 @@ The runtime then uses the system Honeykrisp driver. Use Mesa 26.2.4 or
 newer. Older Mesa can return wrong results from int8 and other
 shift-heavy kernels, and the runtime prints a warning. The known
 differences from the packaged driver are in
-the shipped driver notes. To use the private ICD,
-install `omarchy-mlx-vulkan` from the `[omarchy]` repository.
+the shipped driver notes. The legacy private ICD
+(`omarchy-mlx-vulkan`, being retired) remains installable from the
+`[omarchy]` repository as a fallback on hosts without `vulkan-aurora`.
 
 Prefill can be much slower on the system driver. On issue #104, a
 user benchmarked Qwen3.5-9B 4-bit on an M1 Pro (32 GB, on battery,
@@ -55,7 +58,8 @@ report also notes that the system driver does not expose
 measurement on their machine
 ([issue #104 comment](https://github.com/joshuaswarren/omarchy-mlx/issues/104#issuecomment-6108693960));
 this repository has not reproduced it.
-Install `omarchy-mlx-vulkan` for prefill-heavy models.
+Keep `vulkan-aurora` current instead; the private ICD package is being
+retired (JOSHUA #12780).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/main/install.sh | bash
@@ -104,9 +108,10 @@ The full script install also adds `mlx-omarchy-serve`; its `serve` command
 prints the patch status at launch.
 
 The wheels ship GPU kernels, not the driver. The Omarchy package path
-brings the Honeykrisp driver with it (`omarchy-mlx-vulkan`, a private
-ICD under `/usr/lib/omarchy-mlx/vulkan/`). A script or wheel install
-needs that package. It leaves the system Mesa driver installed. See
+brings the Honeykrisp driver with it (the system `vulkan-aurora` ICD;
+the legacy private `omarchy-mlx-vulkan` ICD remains only as a fallback
+on hosts without a system Honeykrisp ICD). A script or wheel install
+uses the system driver. It leaves the system Mesa driver installed. See
 [docs/install-omarchy.md](install-omarchy.md).
 
 The demo video is 2:47, unedited. It runs from the one-line install to

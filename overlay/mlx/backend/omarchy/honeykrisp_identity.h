@@ -332,8 +332,17 @@ inline HoneykrispIcdSelection resolve_honeykrisp_icd_detail(
         "Honeykrisp ICD selection refused: user Vulkan ICD value excludes Honeykrisp: " +
         value);
   }
-  // The packaged recipe ICD wins over a stock system ICD so a machine
-  // with both never silently runs the system driver build.
+  // The system Honeykrisp ICD (vulkan-aurora's asahi_icd manifest) wins
+  // over the packaged private driver: the packaged recipe was the
+  // workaround from before Aurora shipped its own Mesa/Vulkan packages
+  // (JOSHUA #12780), and on a host with both the system driver is the
+  // maintained line. The packaged ICD stays as the fallback for a host
+  // with no system Honeykrisp ICD at all.
+  for (const auto& candidate : candidates) {
+    if (is_honeykrisp_icd(candidate)) {
+      return {candidate, false, false, false};
+    }
+  }
   if (!packaged_path.empty()) {
     std::error_code existence;
     if (std::filesystem::exists(packaged_path, existence) && !existence) {
@@ -344,11 +353,6 @@ inline HoneykrispIcdSelection resolve_honeykrisp_icd_detail(
             packaged_path);
       }
       return {packaged_path, true, false, false};
-    }
-  }
-  for (const auto& candidate : candidates) {
-    if (is_honeykrisp_icd(candidate)) {
-      return {candidate, false, false, false};
     }
   }
   // #623: fall back to the first hardware Vulkan ICD on non-Apple hosts

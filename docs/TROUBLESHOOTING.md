@@ -5,22 +5,16 @@ Back to the [README](../README.md).
 - `import mlx.core` fails on a missing shared library: install
   `openblas`, `lapack`, and `blas` through pacman. The installers do
   this for you; a manual wheel install has to.
-- `mlx-omarchy-info` does not report `icd_source` `packaged`: the
-  wheels do not ship the driver. Install `omarchy-mlx-vulkan` (the
-  `omarchy-mac-ml` package pulls it in). It places a private Honeykrisp
-  ICD under `/usr/lib/omarchy-mlx/vulkan/` and leaves the system Mesa
-  driver installed. See
-  [docs/install-omarchy.md](install-omarchy.md).
-- `mlx-omarchy-info` reports `icd_source` `search` and names a path in
-  `icd_fallback_from`: the packaged driver was selected but enumerated
-  no supported device on this chip, so the backend retried on the system
-  driver named by `icd_path`. Update `omarchy-mlx-vulkan` to a build that
-  knows the chip; the fallback keeps MLX working meanwhile.
-- After a `mesa-aurora` or `vulkan-aurora` upgrade, the packaged driver
-  enumerates no device and the fallback path takes over: the pinned
-  driver is built against a specific Mesa ABI, and a system Mesa
-  upgrade moves that ABI out from under it. Rebuild or re-pin
-  `omarchy-mlx-vulkan` against the new system Mesa. See
+- `mlx-omarchy-info` reports `icd_source` `search` naming the system
+  `asahi_icd` manifest: that is the expected state on Omarchy — the
+  runtime prefers the `vulkan-aurora` system driver and only falls back
+  to the legacy private ICD (`icd_source` `packaged`,
+  `/usr/lib/omarchy-mlx/vulkan/`) on a host with no system Honeykrisp
+  ICD. See [docs/install-omarchy.md](install-omarchy.md).
+- After a `mesa-aurora` or `vulkan-aurora` upgrade the system driver
+  stops enumerating a device: the packaged fallback only covers hosts
+  with no system Honeykrisp ICD at all, so fix the system package —
+  update or reinstall `vulkan-aurora`/`mesa-aurora`. See
   [docs/2026-12-03-system-mesa-upgrade-breaks-pinned-driver.md](2026-12-03-system-mesa-upgrade-breaks-pinned-driver.md).
 - The backend refuses to start and names a non-Apple GPU. The refusal
   is on purpose. Set `MLX_OMARCHY_ALLOW_NON_APPLE=1` only on a dev
