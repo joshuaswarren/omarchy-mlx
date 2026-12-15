@@ -7,19 +7,29 @@ emits per node."""
 import re
 
 
-def census(text, op, results):
+def lowered(text, op):
+    """Whether the eager-walk log lowered `op` onto the Vulkan path.
+
+    Same-line LOWERED matches win; otherwise every line mentioning the op must
+    be a real mention — a split(op)[-1] tail check puts the FALLBACK word
+    itself before the split point, so a fallback-only op would read as lowered.
+    """
     needle = re.escape(op)
-    lowered = (re.search(needle + r"[^\n]*LOWERED", text)
-               or re.search(r"LOWERED[^\n]*" + needle, text))
-    if not lowered and op in text:
-        # same-line LOWERED matches win; otherwise every line mentioning the
-        # op must be a real mention — the old split(op)[-1] tail check put the
-        # FALLBACK word itself before the split point, so a fallback-only op
-        # read as lowered
-        lowered = not any(ln.startswith("FALLBACK")
-                          for ln in text.splitlines() if op in ln)
-    results[op] = bool(lowered)
-    print(f"census {op}: {'LOWERED' if lowered else 'NOT-LOWERED-IN-LOG'}")
+    hit = (re.search(needle + r"[^\n]*LOWERED", text)
+           or re.search(r"LOWERED[^\n]*" + needle, text))
+    if hit:
+        return True
+    if op not in text:
+        return False
+    return not any(ln.startswith("FALLBACK")
+                   for ln in text.splitlines() if op in ln)
+
+
+def census(text, op, results):
+    lowered_flag = lowered(text, op)
+    results[op] = lowered_flag
+    print(f"census {op}: "
+          f"{'LOWERED' if lowered_flag else 'NOT-LOWERED-IN-LOG'}")
     hits = [ln for ln in text.splitlines() if op in ln]
     for ln in hits[:6]:
         print("  log:", ln.strip()[:160])
