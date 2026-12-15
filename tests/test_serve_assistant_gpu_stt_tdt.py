@@ -281,6 +281,36 @@ class SparseTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
         self.assertEqual(sparse.text, reference.text)
 
 
+@unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
+class FusedTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
+    """fused_tdt_decode(model, mel, window) must equal ParakeetTDT.decode.
+
+    Same fixtures and walk assertions as the fast-path suite; the fused
+    variant runs embed+RNN+joint+argmaxes in one compiled call per
+    emission, so every visited frame and emitted token must still match
+    the reference exactly at every window size.
+    """
+
+    def _check_equal(self, model, mel, windows=(8,)):
+        reference = model.decode(mel)[0]
+        ref_walk = [t[0] for t in self._reference_tokens(model, mel)]
+        ref_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in reference.sentences
+            for t in s.tokens
+        ]
+        for window in windows:
+            fused = self.tdt.fused_tdt_decode(model, mel, window)
+            fused_tokens = [
+                (t.id, round(t.start, 6), round(t.duration, 6))
+                for s in fused.sentences
+                for t in s.tokens
+            ]
+            self.assertEqual([t[0] for t in fused_tokens], ref_walk)
+            self.assertEqual(fused_tokens, ref_tokens)
+            self.assertEqual(fused.text, reference.text)
+
+
 class WindowedSparseTdtDecodeEqualityTest(SparseTdtDecodeEqualityTest):
     """sparse_tdt_decode(model, mel, window=W) must equal the reference too.
 

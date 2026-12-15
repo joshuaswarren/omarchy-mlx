@@ -151,6 +151,147 @@ def fast_tdt_decode(model, mel, window: int = 32) -> object:
     return sentences_to_result(tokens_to_sentences(hypothesis))
 
 
+def fused_tdt_decode(model, mel, window: int = 8) -> object:
+    """Greedy TDT decode of one mel, exact-equivalent to ParakeetTDT.decode.
+
+    ``mel`` is ``[T, mel_dim]`` or ``[1, T, mel_dim]``; the result is the
+    single ``AlignedResult`` for batch entry 0. ``sparse_tdt_decode`` and
+    ``fast_tdt_decode`` each still pay two device calls per emitted token -
+    the decoder step, then the windowed joint - which is what left the
+    decoder stage at ~38 percent of request_total on the jwm2 stage table.
+    This variant fuses the whole emission cycle into one compiled graph:
+    embed + dec_rnn, then the joint over the next ``window`` candidate
+    frames against the new decoder output, both argmaxes stacked. One
+    ``mx.eval`` and one host read per emission. The encoder-side joint
+    projection ``joint.enc`` is decoder-state independent, so it is hoisted
+    once per clip; a window that exhausts on blanks leaves the decoder
+    state untouched and continues with a joint-only call that skips the
+    RNN entirely.
+
+    Visited positions, emitted tokens, the ``max_symbols`` cap and the
+    AlignedToken fields all match the reference bit for bit: entries past
+    an in-window emission were evaluated against the previous decoder
+    output and are recomputed from the new position, so the walk consumes
+    only entries the reference itself would have consulted. The windowed
+    joint evaluates the same slice-shaped inputs ``sparse_tdt_decode``
+    issues, so the bf16 near-tie disclosure there applies unchanged.
+    ``window`` defaults to 8; every positive value walks identically.
+    """
+    import mlx.core as mx
+
+    from mlx_audio.stt.models.nemo.alignment import (
+        AlignedToken,
+        sentences_to_result,
+        tokens_to_sentences,
+    )
+    from mlx_audio.stt.models.parakeet import tokenizer
+
+    if len(mel.shape) == 2:
+        mel = mx.expand_dims(mel, 0)
+
+    batch_features, lengths = model.encoder(mel)
+    mx.eval(batch_features, lengths)
+    features = batch_features[0:1]
+    max_length = int(lengths[0])
+
+    vocabulary = model.vocabulary
+    blank_id = model.blank_id
+    durations = model.durations
+    max_symbols = model.max_symbols
+    subsampling = model.encoder_config.subsampling_factor
+    sample_rate = model.preprocessor_config.sample_rate
+    hop_length = model.preprocessor_config.hop_length
+
+    # The encoder-side joint projection is decoder-state independent, so it
+    # is computed once per clip instead of inside every emission call.
+    enc_proj = model.joint.enc(features)
+    mx.eval(enc_proj)
+
+    def _joint(decoder_output, enc_slice):
+        pred = model.joint.pred(decoder_output)
+        x = mx.expand_dims(enc_slice, 2) + mx.expand_dims(pred, 1)
+        for layer in model.joint.joint_net:
+            x = layer(x)
+        preds = mx.argmax(x[0, :, 0, : blank_id + 1], axis=-1)
+        decs = mx.argmax(x[0, :, 0, blank_id + 1 :], axis=-1)
+        return mx.stack([preds, decs], axis=-1)
+
+    def _step_and_joint(current_token, hidden, cell, enc_slice):
+        embedded = model.decoder.prediction["embed"](current_token)
+        blank_mask = mx.expand_dims(current_token == blank_id, axis=-1)
+        embedded = mx.where(blank_mask, mx.zeros_like(embedded), embedded)
+        decoder_output, (hidden_out, cell_out) = model.decoder.prediction[
+            "dec_rnn"](embedded, (hidden, cell))
+        decoder_output = decoder_output.astype(features.dtype)
+        hidden_out = hidden_out.astype(features.dtype)
+        cell_out = cell_out.astype(features.dtype)
+        return _joint(decoder_output, enc_slice), hidden_out, cell_out, decoder_output
+
+    step_and_joint = mx.compile(_step_and_joint)
+    joint_only = mx.compile(_joint)
+
+    hypothesis: list[AlignedToken] = []
+    last_token = blank_id
+    dec_state = model._make_initial_decoder_state(1, features.dtype)
+    window = max(int(window or 0), 1)
+    time = 0
+    new_symbols = 0
+    decoder_output = None
+
+    while time < max_length:
+        win_start = time
+        win_end = min(win_start + window, max_length)
+        enc_slice = enc_proj[:, win_start:win_end]
+        if decoder_output is None:
+            both, hidden, cell, decoder_output = step_and_joint(
+                mx.array([[last_token]], dtype=mx.int32),
+                dec_state[0],
+                dec_state[1],
+                enc_slice,
+            )
+        else:
+            # The previous window left the decoder state untouched, so the
+            # cached decoder output still applies and the RNN is skipped.
+            both = joint_only(decoder_output, enc_slice)
+            hidden, cell = dec_state
+        mx.eval(both, hidden, cell)
+        walk = np.asarray(both).tolist()
+        while time < win_end:
+            pred_token_i, decision_i = walk[time - win_start]
+            duration_i = durations[decision_i]
+            if pred_token_i != blank_id:
+                last_token = pred_token_i
+                dec_state = (hidden, cell)
+                decoder_output = None
+                if not tokenizer.is_special_token(last_token, vocabulary):
+                    hypothesis.append(AlignedToken(
+                        last_token,
+                        start=time * subsampling / sample_rate * hop_length,
+                        duration=duration_i * subsampling / sample_rate
+                        * hop_length,
+                        text=tokenizer.decode([last_token], vocabulary),
+                    ))
+                # Entries past this point carry the previous decoder
+                # output; the next call re-derives them under the new one.
+                time += duration_i
+                new_symbols += 1
+                if duration_i != 0:
+                    new_symbols = 0
+                elif max_symbols is not None and max_symbols <= new_symbols:
+                    time += 1
+                    new_symbols = 0
+                break
+            time += duration_i
+            new_symbols += 1
+            if duration_i != 0:
+                new_symbols = 0
+            elif max_symbols is not None and max_symbols <= new_symbols:
+                time += 1
+                new_symbols = 0
+
+    return sentences_to_result(tokens_to_sentences(hypothesis))
+
+
 def sparse_tdt_decode(model, mel, window: int = 0) -> object:
     """Greedy TDT decode of one mel, exact-equivalent to ParakeetTDT.decode.
 
