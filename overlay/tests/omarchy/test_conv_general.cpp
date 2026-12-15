@@ -1882,8 +1882,9 @@ TEST_CASE(
     }
   }
 
-  // Unpadded unit-stride depthwise 1-D keeps the specialized ConvDw1dF32 path,
-  // while flipped and input-dilated cases keep falling through to ConvF32.
+  // Unpadded unit-stride depthwise 1-D keeps the specialized ConvDw1dF32 path;
+  // flipped cases keep the transposed-conv GEMM + overlap-add route, and
+  // input-dilated cases keep falling through to ConvF32.
   {
     Shape in_shape{1, 16, 8};
     Shape wt_shape{8, 4, 1};
@@ -1904,12 +1905,9 @@ TEST_CASE(
         in_arr, wt_arr, {1}, {3}, {0}, {1}, {1}, 8, true, stream);
     flipped.eval();
     sync_stream(stream);
-    CHECK_NE(
+    CHECK_EQ(
         omarchy::trace::counters().last_dispatched_kernel.load(),
-        static_cast<int64_t>(omarchy::ComputeKernel::ConvDw2dF32));
-    CHECK_NE(
-        omarchy::trace::counters().last_dispatched_kernel.load(),
-        static_cast<int64_t>(omarchy::ComputeKernel::ConvDw1dF32));
+        static_cast<int64_t>(omarchy::ComputeKernel::ConvTranspose1dOlaF32));
     auto expected_flipped = host_conv1d_general(
         in_data, wt_data, in_shape, wt_shape, 1, 3, 0, 1, 1, 8, true);
     check_close(flipped, expected_flipped, stream, 1e-5);
