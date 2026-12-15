@@ -107,9 +107,15 @@ def _fast_tdt_mode() -> str:
     count, the sparse walk additionally batches the joint itself over that
     many candidate frames per sync (see ``gpu_stt_tdt.sparse_tdt_decode``;
     default 0 keeps the exact per-frame walk).
+
+    ``fused`` picks the single-call walk: embed+RNN+joint+argmaxes for the
+    next ``MLX_OMARCHY_GPU_STT_FUSED_WINDOW`` (default 8) candidate frames
+    in one compiled graph, so an emission costs one device round-trip
+    instead of the two the sparse walk pays (see
+    ``gpu_stt_tdt.fused_tdt_decode``).
     """
     mode = os.environ.get("MLX_OMARCHY_GPU_STT_FAST_TDT", "").strip().lower()
-    return mode if mode in ("on", "sparse") else "off"
+    return mode if mode in ("on", "sparse", "fused") else "off"
 
 
 def _stages_enabled() -> bool:
@@ -286,6 +292,11 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
                         "MLX_OMARCHY_GPU_STT_SPARSE_WINDOW", "0") or 0)
                     text = str(gpu_stt_tdt.sparse_tdt_decode(
                         model, mel, sparse_window).text or "")
+                elif _fast_tdt_mode() == "fused":
+                    fused_window = int(os.environ.get(
+                        "MLX_OMARCHY_GPU_STT_FUSED_WINDOW", "8") or 8)
+                    text = str(gpu_stt_tdt.fused_tdt_decode(
+                        model, mel, fused_window).text or "")
                 else:
                     window = int(os.environ.get(
                         "MLX_OMARCHY_GPU_STT_FAST_TDT_WINDOW", "32") or 32)
