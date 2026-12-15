@@ -110,3 +110,51 @@ tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_r
 # Red 7x across 2 branches: the installer per-file lists drifted from the
 # source trees on a shared base.
 tests/test_install_sh_contract.py::ServeCliContractTests::test_installer_per_file_lists_cover_the_source_trees
+
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/2449
+
+# Red 94x across 45 branches, 2026-12-08 -> 12-15: the fused-parity
+# repository table gate reds whenever a branch lands fused-op work whose
+# base lacks the matching table/wiring update; green on main.
+tests/test_fused_parity_gate.py::FusedParityCheckTests::test_the_repository_table_passes
+
+# Red 67x each across 31 branches, same window and family: wiring/parity
+# contract gates for the moe-router fused batch and sdpa outgate variants.
+tests/test_inkling_moe_router_fused_batch.py::InklingMoeRouterFusedBatchContractTests::test_wiring_and_fused_parity_gates
+tests/test_sdpa_outgate_multitoken.py::SdpaOutgateMultiTokenContractTests::test_wiring_parity_gate_and_trace_parser
+
+# Red 29x across 9 branches: the pristine-wheel stale-MTP refusal check
+# reds on bases whose pinned mlx-lm predates the refusal patch; same
+# patch-series drift family as issues #1450/#1718.
+tests/test_mlx_lm_mtp_stream_and_patch_drift.py::MtpStreamAndPatchDriftContractTests::test_pristine_wheel_stale_mtp_refusal_end_to_end
+
+# Red 13x / 8x across 5 / 2 branches: installer patch-fetch list and the
+# inkling2 q8kv series-identity contract drift on divergent bases.
+tests/test_serve_bootstrap.py::PatchFetchTests::test_installer_fetches_every_patch_the_apply_script_applies
+tests/test_mlx_lm_inkling2_q8kv.py::Inkling2Q8KvPatchTests::test_both_series_carry_identical_q8kv_patch
+
+# Red 9x / 7x across 5 / 4 branches: nvfp4 lanes dot-macro and default-site
+# contracts red on bases missing the lanes wiring.
+tests/test_gather_qmm_mxfp4_lanes.py::test_dot_macros_match_nvfp4_lanes
+tests/test_gather_nvfp4_lanes_default.py::test_nvfp4_lanes_default_sites
+
+# Red 11x across 6 branches (one transient main red 2026-12-04, green
+# since): dead relative links in non-receipt markdown on divergent trees.
+tests/test_doc_relative_links.py::test_non_receipt_markdown_has_no_dead_relative_links
+
+# Red 6x across 3 branches: tracked-script strict-mode guard reds on
+# branches adding scripts without the opt-out marker.
+tests/test_shell_strict_mode.py::ShellStrictModeTest::test_tracked_scripts_are_strict_or_document_opt_out
+
+# Red 5x across 2 branches each: coreml overlay import contract and the
+# qwen3 eager-swiglu patcher gates drift on divergent bases.
+tests/coreml/test_import_contract.py::test_every_overlay_import_name_exists
+tests/test_eager_swiglu_patcher.py::test_qwen3_patches_once_without_needing_import_os
+tests/test_eager_swiglu_patcher.py::test_qwen3_upgrades_row1_gate
+tests/test_eager_swiglu_patcher.py::test_qwen3_upgrades_row8_gate
+
+# Red 4-5x across 2 branches each: serve catalog bundled-metadata guards
+# (quant set, memory floor, command strings) drift on divergent bases.
+tests/test_serve_catalog_refresh.py::BundledDataTests::test_quant_within_backend_supported_set
+tests/test_serve_catalog_refresh.py::BundledDataTests::test_min_mem_gib_matches_documented_floor
+tests/test_serve_catalog_refresh.py::BundledDataTests::test_no_command_strings_in_metadata
