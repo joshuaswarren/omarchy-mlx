@@ -1963,3 +1963,96 @@ TEST_CASE(
     check_close(input_dilated, expected_idil, stream, 1e-5);
   }
 }
+
+// Deep-K 3-D Convolution in half precision (#2457): the split-K route
+// stores each temporal tap's partial GEMM result in the output dtype and
+// reduces the kT planes with elementwise adds, so bf16/fp16 outputs take
+// kT-1 extra roundings versus the single K = kT*k_spatial GEMM. Measured
+// on lavapipe (2026-12-15): route vs single-GEMM both land within ~1
+// output ulp of the f64 host reference (bf16 max_abs 0.0099 vs 0.0092 at
+// |out| ~ 2.7; fp16 0.0018 vs 0.0016), so the epsilons below sit ~2-5x
+// over the observed deltas while still catching a broken route.
+TEST_CASE("[conv-gaps] BF16 deep-K 3-D Convolution matches host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.storage_buffer_16bit_access ||
+      !capabilities.shader_int16) {
+    skip("Vulkan device lacks required BF16 storage and shader features.");
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 rng(977);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (int kT : {3, 2}) {
+    Shape in_shape{1, 3, 4, 4, 1024};
+    Shape wt_shape{8, kT, 3, 3, 1024};
+    std::vector<float> in(1 * 3 * 4 * 4 * 1024);
+    std::vector<float> wt(8 * kT * 3 * 3 * 1024);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng) * 0.02f;
+    }
+    auto expected = host_conv3d_general(
+        in, wt, in_shape, wt_shape,
+        {1, 1, 1}, {1, 1, 1}, {1, 1, 1},
+        {1, 1, 1}, {1, 1, 1}, 1, false);
+    auto actual = astype(
+        conv3d(
+            astype(array(in.begin(), in_shape, float32), bfloat16, stream),
+            astype(array(wt.begin(), wt_shape, float32), bfloat16, stream),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            1,
+            stream),
+        float32,
+        stream);
+    check_close(actual, expected, stream, 2e-2);
+  }
+}
+
+TEST_CASE("[conv-gaps] FP16 deep-K 3-D Convolution matches host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.shader_float16) {
+    skip("Vulkan device lacks required FP16 shader features.");
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 rng(977);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (int kT : {3, 2}) {
+    Shape in_shape{1, 3, 4, 4, 1024};
+    Shape wt_shape{8, kT, 3, 3, 1024};
+    std::vector<float> in(1 * 3 * 4 * 4 * 1024);
+    std::vector<float> wt(8 * kT * 3 * 3 * 1024);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng) * 0.02f;
+    }
+    auto expected = host_conv3d_general(
+        in, wt, in_shape, wt_shape,
+        {1, 1, 1}, {1, 1, 1}, {1, 1, 1},
+        {1, 1, 1}, {1, 1, 1}, 1, false);
+    auto actual = astype(
+        conv3d(
+            astype(array(in.begin(), in_shape, float32), float16, stream),
+            astype(array(wt.begin(), wt_shape, float32), float16, stream),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            1,
+            stream),
+        float32,
+        stream);
+    check_close(actual, expected, stream, 5e-3);
+  }
+}

@@ -10907,6 +10907,7 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
           ? static_cast<int64_t>(k_time) * im2col_plan.block_rows * out_cols
           : 0;
   if (k_spatial >= 8192u && groups_ == 1 && !flip_ &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_CONV3D_SPLITK") &&
       im2col_plan.block_rows != 0u &&
       planes_elems * static_cast<int64_t>(out.itemsize()) <= cap &&
       planes_elems <=
