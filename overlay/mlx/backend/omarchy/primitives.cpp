@@ -10881,6 +10881,144 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
                 static_cast<int64_t>(out.itemsize()),
                 (im2col_direct || im2col_bf16_fma) && k_eff != kernel_products,
                 cap);
+  // 3-D conv split-K (2026-12-15 #12929, jw16 M1 Max A/B vs the
+  // pre-route build): the temporal tap is the outermost K index of the
+  // (O,kT,kH,kW,C) weight, so one conv gather feeds a kT-batched GEMM
+  // whose batch strides select each tap's contiguous K-slice, plus an
+  // add chain over kT [rows, O] planes - the same decomposition
+  // WearAct's CausalConv3d runs model-side in kT x conv2d calls. The
+  // route only pays off in the deep-K regime: at k_spatial >= 8192
+  // every measured cell wins (bf16/fp32 x kT 2/3 at C=1024 3x3, up to
+  // 3.0x on the Wan2.2-VAE 1024-channel shape where the single
+  // K=kT*k_spatial GEMM degenerates), while below it the batched GEMM
+  // plus plane reduce loses to the single GEMM - temporal-only taps
+  // (k_spatial = C <= 1024) measure 2-3x slower and mid-channel 3x3
+  // up to 1.5x slower. Gated to groups == 1, no flip, kT >= 2,
+  // k_spatial >= 8192, and planes under the same scratch cap as the
+  // patches buffer; everything else keeps the single-GEMM im2col route.
+  const uint32_t k_time =
+      spatial == 3 ? checked_u32(kern_ext[0], "Convolution", out) : 0u;
+  const uint32_t k_spatial =
+      k_time > 1u && kernel_products % k_time == 0u
+          ? kernel_products / k_time
+          : 0u;
+  const int64_t planes_elems =
+      k_spatial != 0u
+          ? static_cast<int64_t>(k_time) * im2col_plan.block_rows * out_cols
+          : 0;
+  if (k_spatial >= 8192u && groups_ == 1 && !flip_ &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_CONV3D_SPLITK") &&
+      im2col_plan.block_rows != 0u &&
+      planes_elems * static_cast<int64_t>(out.itemsize()) <= cap &&
+      planes_elems <=
+          static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    const uint32_t block_rows = im2col_plan.block_rows;
+    const auto base_params = params;
+    array patches(
+        Shape{static_cast<int>(
+            checked_u32(static_cast<size_t>(block_rows) * kernel_products, "Convolution", out))},
+        out.dtype(),
+        nullptr,
+        {});
+    patches.set_data(allocate_omarchy(patches.nbytes()));
+    encoder.add_temporary(patches);
+    array planes(
+        Shape{static_cast<int>(planes_elems)}, out.dtype(), nullptr, {});
+    planes.set_data(allocate_omarchy(planes.nbytes()));
+    encoder.add_temporary(planes);
+    auto gemm_kernel = select_float_kernel(
+        out.dtype(),
+        omarchy::ComputeKernel::MatmulF32,
+        omarchy::ComputeKernel::MatmulF16,
+        omarchy::ComputeKernel::MatmulBF16);
+    for (uint32_t row_base = 0; row_base < rows; row_base += block_rows) {
+      const uint32_t block = std::min(block_rows, rows - row_base);
+      params = base_params;
+      params.flags = 16u;
+      params.in_strides[3] = row_base;
+      params.count = block * kernel_products;
+      std::array<omarchy::ComputeBinding, 4> gather_bindings{
+          binding(x), binding(w), binding(x), binding(patches)};
+      encoder.dispatch_compute(
+          kernel,
+          gather_bindings,
+          params,
+          omarchy::compute_dispatch_group_count(params.count));
+      // One batched GEMM: batch axis dt strides both operands by
+      // dt * k_spatial elements so each batch reads tap dt's K-slice
+      // ([rows, k_spatial] lhs rows and [O, k_spatial] rhs rows inside
+      // the kernel_products-strided operands) and writes plane dt of
+      // the [k_time, block, out_cols] planes buffer.
+      omarchy::ComputeParams gemm;
+      gemm.count = k_time * block * out_cols;
+      gemm.reduce_size = k_spatial;
+      gemm.output_size = gemm.count;
+      gemm.matrix_m = block;
+      gemm.matrix_n = out_cols;
+      gemm.matrix_k = k_spatial;
+      gemm.flags = 1u;
+      gemm.lhs_gap = kernel_products;
+      gemm.rhs_gap = kernel_products;
+      gemm.output_offset = 0;
+      gemm.lhs_size = params.count;
+      gemm.rhs_size = checked_u32(w.size(), "Convolution", out);
+      gemm.dims = 1u;
+      gemm.shape[0] = k_time;
+      gemm.in_strides[0] = k_spatial;
+      gemm.out_strides[0] = k_spatial;
+      gemm.rhs_offset = base_params.rhs_offset;
+      std::array<omarchy::ComputeBinding, 4> gemm_bindings{
+          binding(patches), binding(w), binding(planes), binding(planes)};
+      encoder.dispatch_compute(
+          gemm_kernel,
+          gemm_bindings,
+          gemm,
+          matrix_group_count(out_cols, 16u),
+          matrix_group_count(block, 16u),
+          k_time);
+      const int64_t block_plane =
+          static_cast<int64_t>(block) * out_cols;
+      auto make_plane = [&](uint32_t dt) {
+        array plane_arr(
+            Shape{static_cast<int>(block), static_cast<int>(out_cols)},
+            out.dtype(),
+            nullptr,
+            {});
+        plane_arr.copy_shared_buffer(
+            planes,
+            Strides{static_cast<int64_t>(out_cols), 1},
+            {true, true, false},
+            static_cast<size_t>(block_plane),
+            static_cast<int64_t>(dt) * block_plane);
+        encoder.add_temporary(plane_arr);
+        return plane_arr;
+      };
+      array acc = make_plane(0);
+      for (uint32_t dt = 1; dt < k_time; ++dt) {
+        array next(Shape{static_cast<int>(block), static_cast<int>(out_cols)},
+                   out.dtype(), nullptr, {});
+        dispatch_elementwise(
+            name(),
+            AddOperation,
+            {acc, make_plane(dt)},
+            next,
+            out.primitive().stream());
+        acc = next;
+      }
+      copy_gpu_inplace(
+          acc,
+          out,
+          Shape{static_cast<int>(block), static_cast<int>(out_cols)},
+          Strides{static_cast<int64_t>(out_cols), 1},
+          Strides{static_cast<int64_t>(out_cols), 1},
+          0,
+          base_params.output_offset +
+              static_cast<int64_t>(row_base) * out_cols,
+          CopyType::General,
+          out.primitive().stream());
+    }
+    return;
+  }
   if (groups_ == 1 && kernel_products > 0 && im2col_plan.block_rows != 0u) {
     const uint32_t block_rows = im2col_plan.block_rows;
     array patches(
