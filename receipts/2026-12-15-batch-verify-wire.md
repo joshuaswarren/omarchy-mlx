@@ -25,9 +25,17 @@ Upstream's batched sampled draft verification, backported semantically:
 Gate: `PYTHONPATH=. pytest tests/test_sampling.py -k 'batched or fused_topk
 or nucleus_support or stochastic_verify'`
 
-Result: **7/7 passed** — includes `test_batched_sparse_support_matches_
-per_row_mixed_params` and `test_batched_nucleus_support_matches_per_row_and_
-flags_inexact_row` (bit-exact batched-vs-per-row contract).
+Result: **7/7 passed on Apple GPU AND Linux CPU** (mlx-cpu 0.32.5 venv on
+CT 230) — includes `test_batched_sparse_support_matches_per_row_mixed_params`
+and `test_batched_nucleus_support_matches_per_row_and_flags_inexact_row`
+(batched-vs-per-row contract).
+
+Review fixes folded in (w71 CHANGES): `can_batch_predraft`/`_predraft_rows`/
+`batch_predrafted`/`drafter.discard_predraft` dropped from fused_batch.py
+(upstream's DFlash predraft machinery is absent on the pin; ruff --select
+F821 clean on the patched tree); the sparse-support test now asserts
+tie-interchangeable member selection instead of argpartition order
+(bf16 tie-order is backend-dependent; logp rows stay exact).
 
 ## Matched ABBA (seeded logits, B rows x K+1 pos x 248320 vocab bf16, 40
 rounds each arm; per-row = `_verify_stochastic` serial loop, batched =

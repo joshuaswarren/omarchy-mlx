@@ -1,4 +1,4 @@
-From dbeb48264777ba0b5b62d897507989c821a13c06 Mon Sep 17 00:00:00 2001
+From e38cf478a078480e4b705af452c333174061b9c7 Mon Sep 17 00:00:00 2001
 From: joshuaswarren <816217+joshuaswarren@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 05:23:38 -0600
 Subject: perf(speculative): batch sampled draft verification across
@@ -7,10 +7,10 @@ Subject: perf(speculative): batch sampled draft verification across
 Ported-from: f6f8c5190 upstream; conflicts resolved semantically (imports union; _stochastic_verify_tokens_sparse -> shared _sparse_support/_verify_on_support helpers; batched _verify_on_support_batch axis semantics; fused_batch rows -> _verify_stochastic_batch + m_arr anchors).
 ---
  omlx/patches/mlx_lm_mtp/batch_generator.py | 309 +++++++++++++++++----
- omlx/patches/mlx_lm_mtp/fused_batch.py     |  47 +++-
+ omlx/patches/mlx_lm_mtp/fused_batch.py     |  31 ++-
  omlx/utils/sampling.py                     |  32 +++
- tests/test_sampling.py                     | 218 +++++++++++++++
- 4 files changed, 548 insertions(+), 58 deletions(-)
+ tests/test_sampling.py                     | 233 ++++++++++++++++
+ 4 files changed, 547 insertions(+), 58 deletions(-)
 
 diff --git a/omlx/patches/mlx_lm_mtp/batch_generator.py b/omlx/patches/mlx_lm_mtp/batch_generator.py
 index a6c96f89a..6929d91c0 100644
@@ -369,10 +369,10 @@ index a6c96f89a..6929d91c0 100644
      """Build acceptance and correction tokens without a host synchronization."""
      import mlx.core as mx
 diff --git a/omlx/patches/mlx_lm_mtp/fused_batch.py b/omlx/patches/mlx_lm_mtp/fused_batch.py
-index 4b21bf66a..9e8252816 100644
+index 4b21bf66a..2ed0b2cac 100644
 --- a/omlx/patches/mlx_lm_mtp/fused_batch.py
 +++ b/omlx/patches/mlx_lm_mtp/fused_batch.py
-@@ -174,17 +174,42 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
+@@ -174,17 +174,26 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
      elif depth > 0 and all(
          not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
      ):
@@ -393,24 +393,6 @@ index 4b21bf66a..9e8252816 100644
 +        host_arr, lp_all = bg._verify_stochastic_batch(
 +            samplers, logits, drafts, draft_qs
 +        )
-+        if can_batch_predraft:
-+            m_arr = host_arr[:, :1]
-+            anchors = mx.where(
-+                m_arr < depth,
-+                mx.take_along_axis(
-+                    host_arr[:, depth + 1 : 2 * depth + 1],
-+                    mx.minimum(m_arr, depth - 1),
-+                    axis=1,
-+                ),
-+                host_arr[:, 2 * depth + 1 : 2 * depth + 2],
-+            )
-+            batch_predrafted = _predraft_rows(
-+                drafter, rows, captured, host_arr, m_arr + 1, anchors
-+            )
-+        stochastic_results = host_arr.tolist()
-+        if batch_predrafted and not all(host[-1] for host in stochastic_results):
-+            drafter.discard_predraft()
-+            batch_predrafted = False
 +        stochastic_results = [
 +            host[:-1]
 +            if host[-1]
@@ -421,7 +403,9 @@ index 4b21bf66a..9e8252816 100644
 +                state.drafts,
 +                state.draft_accept_lps,
 +            )
-+            for index, (host, (_, _, state)) in enumerate(zip(stochastic_results, rows))
++            for index, (host, (_, _, state)) in enumerate(
++                zip(host_arr.tolist(), rows)
++            )
 +        ]
      else:
          mx.eval(logits, hidden)
@@ -467,7 +451,7 @@ index 87ef45991..04390b4f1 100644
 +    """
 +    return top_k_indices(values, k)
 diff --git a/tests/test_sampling.py b/tests/test_sampling.py
-index caa46b086..974989182 100644
+index caa46b086..f9fc18c48 100644
 --- a/tests/test_sampling.py
 +++ b/tests/test_sampling.py
 @@ -16,12 +16,14 @@ import mlx.core as mx
@@ -485,7 +469,7 @@ index caa46b086..974989182 100644
      make_sampler,
  )
  
-@@ -317,3 +319,219 @@ def test_top_k_indices_matches_full_sort(vocab, top_k):
+@@ -317,3 +319,234 @@ def test_top_k_indices_matches_full_sort(vocab, top_k):
      expected = mx.sort(mx.argsort(-values, axis=-1)[:, :top_k], axis=-1)
      actual = mx.sort(top_k_indices(values, top_k), axis=-1)
      assert mx.array_equal(expected, actual).item()
@@ -607,10 +591,25 @@ index caa46b086..974989182 100644
 +    ]
 +    ks = [bg._sparse_top_k(s) for s in samplers]
 +    b_ids, b_logp = bg._sparse_support(logits, ks, samplers, normalize=True)
++    lp = logits.astype(mx.float32) - mx.logsumexp(
++        logits.astype(mx.float32), axis=-1, keepdims=True
++    )
 +    for i, (sampler, k) in enumerate(zip(samplers, ks)):
 +        r_ids, r_logp = bg._sparse_support(logits[i], [k], [sampler], normalize=True)
-+        assert mx.array_equal(b_ids[i, :, :k], r_ids).item()
++        # bf16 logits tie; argpartition order across (B,pos,V) vs (pos,V) shapes
++        # is not stable on every backend. logp rows are tie-invariant; ids may
++        # only differ where tied members are value-interchangeable.
 +        assert mx.array_equal(b_logp[i, :, :k], r_logp).item()
++        for j in range(b_ids.shape[1]):
++            b_set = set(b_ids[i, j, :k].tolist())
++            r_set = set(r_ids[j].tolist())
++            if b_set != r_set:
++                only_b = sorted(b_set - r_set)
++                only_r = sorted(r_set - b_set)
++                assert len(only_b) == len(only_r)
++                vb = lp[i, j, mx.array(only_b)].tolist()
++                vr = lp[i, j, mx.array(only_r)].tolist()
++                assert sorted(vb) == sorted(vr)
 +        if k < max(ks):
 +            assert mx.all(mx.isneginf(b_logp[i, :, k:])).item()
 +
