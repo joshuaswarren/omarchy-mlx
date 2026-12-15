@@ -252,8 +252,10 @@ def fused_tdt_decode(model, mel, window: int = 8) -> object:
         else:
             # The previous window left the decoder state untouched, so the
             # cached decoder output still applies and the RNN is skipped.
+            # hidden/cell already hold the out-state of the step that
+            # produced decoder_output - the next emission must commit that,
+            # not the step's (older) input state.
             both = joint_only(decoder_output, enc_slice)
-            hidden, cell = dec_state
         mx.eval(both, hidden, cell)
         walk = np.asarray(both).tolist()
         while time < win_end:
