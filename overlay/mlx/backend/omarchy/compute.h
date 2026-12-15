@@ -1247,11 +1247,6 @@ enum class ComputeKernel : uint16_t {
   // f32 8x8x8 route (shaders/qmm_intel_bf16.comp). Appended to keep
   // profile kernel ids stable.
   QmmPrefillIntelBF16,
-  // 32-row m-tile twin of QmmPrefillIntelBF16 (qmm_intel_bf16.comp
-  // -DTILE_M=32): each subgroup owns two 8-row blocks, halving grid
-  // passes over the weight tensor for matrix_m % 32 == 0 calls. Same
-  // operands and K-order accumulation -> bit-identical output.
-  QmmPrefillIntelBF16M32,
   // 16-lane subgroup build of the fused multi-weight kcont column
   // (shaders/qmm_vec.comp, QMM_LANES=16; requiredSubgroupSize 16).
   // Appended to keep profile kernel ids stable.
@@ -3160,6 +3155,12 @@ enum class ComputeKernel : uint16_t {
   // order, double-buffered weight/scale/bias/x loads. Appended before
   // Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4WordSubgroupBF16R2S8W2FastP2,
+  // 32-row m-tile twin of QmmPrefillIntelBF16 (qmm_intel_bf16.comp
+  // -DTILE_M=32): each subgroup owns two 8-row blocks, halving grid
+  // passes over the weight tensor for matrix_m % 32 == 0 calls. Same
+  // operands and K-order accumulation -> bit-identical output.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillIntelBF16M32,
   Count,
 };
 
