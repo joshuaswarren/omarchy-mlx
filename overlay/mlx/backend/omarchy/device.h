@@ -1764,13 +1764,23 @@ inline bool qmm_resnorm_d2560_r2s19_vec_default_part(
 // 2026-12-10-radv-gfx1201-swiglu-r2s32). Enabled strictly when N % 64 == 0
 // so the 64-col tile covers N exactly. Env MLX_OMARCHY_SWIGLU_R2S32=0/1
 // overrides. Pure.
+// G13G (Apple M1): admitted at n == 3072 only (Qwen3-0.6B). 16-pair
+// interleaved same-binary ABBA on jwm1 (48-token legs, identical
+// ids_sha256_16 72109a808ea71e26 all 32 legs): 11/16 pairs B>A,
+// median 120.57 -> 122.97 tok/s (+1.99%). Same kernel is a wash on Qwen3.8-2B
+// (N=6144: 5/10, ~0%) and regresses qwen35-0.8b (N=3584: 2/8, ~-2.5%),
+// and the n % 1216 == 0 R2S19 arm wins earlier in the chain, so the
+// G13G row is pinned to the measured shape
+// (receipts/2026-12-15-w7y-g13g-swiglu-r2s32.md).
 inline bool qmm_swiglu_r2s32_default_part(
     const std::string& device_name,
     uint32_t n) {
   if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("RADV GFX1201") != std::string::npos && (n % 64u) == 0u;
+  return (device_name.find("RADV GFX1201") != std::string::npos &&
+          (n % 64u) == 0u) ||
+      (device_name.find("G13G") != std::string::npos && n == 3072u);
 }
 
 // 1024-thread (64 cols/WG) upfront fast-tile-only Multi GEMV probe
