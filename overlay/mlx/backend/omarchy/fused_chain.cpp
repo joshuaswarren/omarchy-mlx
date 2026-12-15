@@ -15122,6 +15122,10 @@ bool dispatch_inkling_mg_batch(
   // during this settle and that dispatch binds the skip node inputs
   // (weights, indices) as its own arguments.
   auto skip_claimed = [&](std::uintptr_t id) -> bool {
+    if (role_prefilter_on &&
+        es.role_members.find(id) == nullptr) {
+      return false;
+    }
     return in_idx(es.res_norm_skip_roles, id) ||
         in_idx(es.rope_norm_skip_roles, id) ||
         in_idx(es.prologue_skip_roles, id) ||
@@ -15146,6 +15150,10 @@ bool dispatch_inkling_mg_batch(
   // it would strip a member of the primitive or inputs that plan
   // replays or binds.
   auto member_claimed = [&](std::uintptr_t id) -> bool {
+    if (role_prefilter_on &&
+        es.role_members.find(id) == nullptr) {
+      return false;
+    }
     return es.roles.count(id) != 0 || in_idx(es.gemv_roles, id) ||
         in_idx(es.dense_gemv_roles, id) || in_idx(es.slice_update_roles, id) ||
         in_idx(es.rope_redirect_roles, id) ||
