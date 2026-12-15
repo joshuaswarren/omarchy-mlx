@@ -276,6 +276,25 @@ class ValidateTests(unittest.TestCase):
     def test_null_quant_is_honest_full_precision(self):
         catalog.validate_catalog(catalog_of(entry(quant=None)))
 
+    def test_mixed_quant_needs_null_shape_and_detail(self):
+        detail = {"trunk": {"mode": "mxfp8"}, "experts": {"mode": "mxfp4"}}
+        catalog.validate_catalog(catalog_of(entry(
+            quant={"bits": None, "group_size": None, "mode": "mixed"},
+            extension={"quant_detail": detail})))
+        bad = [
+            entry(quant={"bits": 8, "group_size": None, "mode": "mixed"},
+                  extension={"quant_detail": detail}),
+            entry(quant={"bits": None, "group_size": None, "mode": "mixed"}),
+            entry(quant={"bits": None, "group_size": None, "mode": "mixed"},
+                  extension={"quant_detail": {"trunk": {"mode": "mixed"},
+                                              "experts": {"mode": "mxfp4"}}}),
+            entry(quant={"bits": None, "group_size": None, "mode": "mixed"},
+                  extension={"quant_detail": {"trunk": {"mode": "mxfp8"}}}),
+        ]
+        for obj in bad:
+            with self.assertRaises(catalog.CatalogError):
+                catalog.validate_catalog(catalog_of(obj))
+
     def test_extension_optional_object_or_null(self):
         catalog.validate_catalog(catalog_of(entry()))  # absent
         catalog.validate_catalog(catalog_of(entry(extension=None)))

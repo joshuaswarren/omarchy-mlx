@@ -38,10 +38,14 @@ except ImportError:
 # Backend quantization truth table, read from
 # overlay/mlx/backend/omarchy/primitives.cpp (QuantizedMatmul :6841-6846,
 # fp modes :5932-5947). Affine bits {2,3,4,5,6,8} x groups {32,64,128};
-# non-affine mxfp4 4/32, nvfp4 4/16, mxfp8 8/32.
+# non-affine mxfp4 4/32, nvfp4 4/16, mxfp8 8/32. "mixed" is not a kernel
+# mode: it is the catalog composite of two supported modes (mxfp8 trunk +
+# mxfp4 experts), carried with null shape and detailed per-family in
+# extension.quant_detail.
 BACKEND_AFFINE_BITS = {2, 3, 4, 5, 6, 8}
 BACKEND_AFFINE_GROUPS = {32, 64, 128}
-BACKEND_FP_MODES = {("mxfp4", 4, 32), ("nvfp4", 4, 16), ("mxfp8", 8, 32)}
+BACKEND_FP_MODES = {("mxfp4", 4, 32), ("nvfp4", 4, 16), ("mxfp8", 8, 32),
+                    ("mixed", None, None)}
 
 
 def seed_entry(entry_id="m1", repo="org/repo", revision=None, **over):
