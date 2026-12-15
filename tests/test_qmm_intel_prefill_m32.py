@@ -24,16 +24,26 @@ SHADER = ROOT / "overlay/mlx/backend/omarchy/shaders/qmm_intel_bf16.comp"
 CMAKE = ROOT / "overlay/mlx/backend/omarchy/CMakeLists.txt"
 
 
-def test_m32_pick_gated_on_matrix_m_multiple_of_32():
+def test_m32_pick_gated_on_matrix_m_16_aligned_ge_32():
     text = PRIM.read_text()
     i = text.find("QmmPrefillIntelBF16M32")
     assert i > 0, "M32 kernel never dispatched"
     window = text[max(0, i - 2000) : i]
-    assert "cp.matrix_m % 32u" in window, (
-        "M32 pick lost its matrix_m % 32 gate"
+    assert "cp.matrix_m % 16u" in window, (
+        "M32 pick lost its matrix_m % 16 alignment gate"
+    )
+    assert "cp.matrix_m >= 32u" in window, (
+        "M32 pick lost its matrix_m >= 32 floor"
     )
     assert "MLX_OMARCHY_QMM_INTEL_M32" in window, (
         "M32 pick lost its env opt-out"
+    )
+
+
+def test_a_load_clamp_keeps_whole_tile_in_bounds():
+    text = SHADER.read_text()
+    assert "params.matrix_m - MAT_M" in text, (
+        "A-load clamp must bound the whole 8-row tile, not just the start"
     )
 
 
