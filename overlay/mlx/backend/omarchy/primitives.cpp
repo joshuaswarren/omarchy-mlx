@@ -19079,31 +19079,9 @@ bool dispatch_quantized_gemv_group(
   // (bit-identical to the eager 256-thread-per-row norm). The group's
   // norm output is then (rows, n), not a flat n vector.
   const bool res_norm_token = token_route && rows <= 4u;
-  // W9C-RESNORM-4M: a 4-member group admits the same fold when member 0
-  // carries the residual+norm and members 1..3 are plain. The kernel is
-  // the single-row multi with a member-0 resnorm epilogue; single-row
-  // decode only (token_route stays on the token4 kernel).
-  bool resnorm_multi = false;
-  if (res_norm != nullptr && members.size() == 4 && !token_route &&
-      outgate == nullptr && dtype == bfloat16 &&
-      omarchy::qmm_g14c_resnorm_4m_default_part(
-          encoder.device().capabilities().device_name) &&
-      members[0].epilogue.has_value() && members[0].addend.has_value() &&
-      !members[0].sum_window && !members[0].out_view &&
-      members[0].node.inputs().size() == 4) {
-    resnorm_multi = true;
-    for (size_t mi = 1; mi < members.size(); ++mi) {
-      const auto& mm = members[mi];
-      if (mm.epilogue || mm.addend || mm.sum_window || mm.out_view) {
-        resnorm_multi = false;
-        break;
-      }
-    }
-  }
   if (res_norm != nullptr && (!token_route || res_norm_token) &&
       !swiglu_out &&
-      (members.size() == 1 || resnorm_multi) &&
-      members[0].epilogue.has_value() &&
+      members.size() == 1 && members[0].epilogue.has_value() &&
       members[0].addend.has_value() && !members[0].sum_window &&
       (dtype == bfloat16 || dtype == float16) && subgroup_ready &&
       members[0].node.inputs().size() == 4) {
@@ -19113,7 +19091,7 @@ bool dispatch_quantized_gemv_group(
         static_cast<size_t>(token_route ? rows : 1u) *
         static_cast<size_t>(n_cand);
     const size_t min_bindings = outgate != nullptr ? 13u
-        : (token_route || resnorm_multi)        ? 28u
+        : token_route                            ? 28u
                                                  : 10u;
     // The epilogue mirrors whatever kernel the standalone norm would run:
     // widths the Apple predicate admits take the Apple-tree path; other
@@ -19149,14 +19127,11 @@ bool dispatch_quantized_gemv_group(
       if (nw.dtype() == dtype &&
           (nw.size() == 1 || nw.size() == static_cast<size_t>(n_cand)) &&
           whole_dense(nw, nw.size()) && input_ready(nw, stream)) {
-        // The multi kernel indexes the norm weight by column directly;
-        // a broadcast (size-1) weight has no per-column binding.
-        res_norm_active = !(resnorm_multi && nw.size() != static_cast<size_t>(n_cand));
+        res_norm_active = true;
         res_norm_fn_tree = dtype == float16 || !rn_apple_shape;
       }
     }
   }
-  const bool resnorm_multi_active = res_norm_active && resnorm_multi;
   // Fused RMSNorm+RoPE epilogue on a token4 group (planner attach in
   // fused_chain.cpp): the last workgroup of the dispatch norms and
   // rotates the two member rows the Q/K fast::RoPE nodes would have
@@ -19764,8 +19739,7 @@ bool dispatch_quantized_gemv_group(
     }
   }
   const uint32_t group_columns = res_norm_active
-      ? (resnorm_multi_active ? 32u
-         : token_route
+      ? (token_route
              ? 8u
              : (outgate != nullptr ? geom.outgate_resnorm_columns
                                    : resnorm_cols))
@@ -20298,39 +20272,6 @@ bool dispatch_quantized_gemv_group(
     params.alpha = res_norm->eps;
     if (res_norm_fn_tree) {
       params.flags |= 0x4000000u;
-    }
-    if (resnorm_multi_active) {
-      // W9C-RESNORM-4M: full multi binding layout; member 0's addend and
-      // epilogue(sum) slots are live, members 1..3 filler; the norm
-      // weight/output and the last-workgroup ticket ride 25..27.
-      std::array<ComputeBinding, kQmmVecMultiBindings + 3> rn_bindings{};
-      rn_bindings[0] = binding(x);
-      const ComputeBinding rn_filler = binding(members[0].node);
-      for (uint32_t i = 0; i < kQmmVecMultiWeights; ++i) {
-        const uint32_t base = 1u + i * kQmmVecMultiBindingsPerWeight;
-        const auto& member = members[i];
-        rn_bindings[base] = binding(member.node.inputs()[1]);
-        rn_bindings[base + 1] = binding(member.node.inputs()[2]);
-        rn_bindings[base + 2] = binding(member.node.inputs()[3]);
-        rn_bindings[base + 3] = binding(member.node);
-        rn_bindings[base + 4] =
-            member.addend ? binding(*member.addend) : rn_filler;
-        rn_bindings[base + 5] =
-            member.epilogue ? binding(*member.epilogue) : rn_filler;
-      }
-      rn_bindings[kQmmVecMultiBindings] = binding(res_norm->weight);
-      rn_bindings[kQmmVecMultiBindings + 1] = binding(res_norm->out);
-      rn_bindings[kQmmVecMultiBindings + 2] =
-          encoder.resnorm_ticket_binding();
-      encoder.dispatch_compute(
-          ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M,
-          rn_bindings,
-          params,
-          total_groups,
-          1u,
-          1u);
-      *res_norm_done = true;
-      return true;
     }
     // G18G bit 27: this part's standalone fast_norm_apple module
     // contracts total/row_length + eps into a single FMA, so the

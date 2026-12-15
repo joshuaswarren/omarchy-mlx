@@ -3150,12 +3150,6 @@ enum class ComputeKernel : uint16_t {
   // 8x16x16 bf16 Q8 prefill (shaders/qmm_intel_q236_bf16.comp -DQBITS=8).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillIntelQ8BF16,
-  // G14C 4-member multi GEMV with member-0 resnorm epilogue
-  // (shaders/qmm_vec.comp -DQMM_MULTI_4M_RESNORM=1): qkv+z+a+b on one
-  // normed input, the residual+norm folded into member 0's sum with the
-  // norm weight/output/ticket on bindings 25..27. Appended before Count
-  // so earlier ComputeKernel ids stay stable.
-  QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M,
   Count,
 };
 

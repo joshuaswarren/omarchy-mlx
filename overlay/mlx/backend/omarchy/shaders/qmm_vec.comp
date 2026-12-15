@@ -316,9 +316,8 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
 // dispatch (the last finishing workgroup norms the materialized sum), so
 // that variant upgrades every Sum slot to coherent; all other multi
 // builds keep the writeonly store contract.
-#if (defined(QMM_VEC_TOKENS) && \
-    (defined(QMM_VEC_RESNORM) || defined(QMM_VEC_ROPE_EPI))) || \
-    defined(QMM_MULTI_4M_RESNORM)
+#if defined(QMM_VEC_TOKENS) && \
+    (defined(QMM_VEC_RESNORM) || defined(QMM_VEC_ROPE_EPI))
 #define QMM_VEC_SUM_ACCESS coherent
 #else
 #define QMM_VEC_SUM_ACCESS writeonly
@@ -332,14 +331,6 @@ layout(set = 0, binding = 0, std430) readonly buffer InputX {
 #define QMM_VEC_OUTPUT_ACCESS coherent
 #else
 #define QMM_VEC_OUTPUT_ACCESS writeonly
-#endif
-#ifdef QMM_MULTI_4M_RESNORM
-#if defined(QMM_VEC_TOKENS) || !defined(QMM_VEC_MULTI) || \
-    defined(QMM_MULTI_MEMBER) || defined(QMM_MULTI_3M_PLAIN) || \
-    defined(QMM_MULTI_4M_PLAIN) || defined(QMM_VEC_OUTGATE) || \
-    defined(QMM_VEC_SWIGLU) || defined(QMM_VEC_RESNORM)
-#error "QMM_MULTI_4M_RESNORM builds on the single-row 4-member multi column"
-#endif
 #endif
 #ifdef QMM_MULTI_3M_PLAIN
 #if defined(QMM_VEC_TOKENS)
@@ -415,13 +406,10 @@ QMM_VEC_MULTI_WEIGHT(1, 7)
 QMM_VEC_MULTI_WEIGHT(2, 13)
 QMM_VEC_MULTI_WEIGHT(3, 19)
 #endif
-#if (defined(QMM_VEC_TOKENS) && defined(QMM_VEC_RESNORM)) || \
-    defined(QMM_MULTI_4M_RESNORM)
-// Residual+norm epilogue: token variant folds single-member groups only
-// (weights 1..3 stay filler-bound); the 4M variant norms member 0's
-// materialized sum after the four-member row. Either way the norm
-// weight/output and the last-workgroup ticket ride the free slots above
-// binding 24.
+#if defined(QMM_VEC_TOKENS) && defined(QMM_VEC_RESNORM)
+// Token residual+norm epilogue: single-member groups only (weights 1..3
+// stay filler-bound), so the norm weight/output and the last-workgroup
+// ticket ride the free slots above binding 24.
 layout(set = 0, binding = 25, std430) readonly buffer NormWeight {
   STORAGE_TYPE values[];
 } norm_weight;
@@ -2893,71 +2881,6 @@ void main() {
       }
     }
   }
-#if defined(QMM_MULTI_4M_RESNORM)
-  // Member-0 residual+norm epilogue: the same last-workgroup Apple
-  // RMSNorm the single-member resnorm kernel runs, over
-  // sum0.values[0..n0) after the ticket singles out the last finishing
-  // workgroup. Lanes 0..255 run the tree; the wider workgroups'
-  // extra lanes only ride the barriers. The host refuses groups whose
-  // member-0 n is not a multiple of 256, matching the reg path the
-  // standalone norm kernel takes on rows 2048/2560/4096.
-  barrier();
-  memoryBarrierBuffer();
-  if (lane == 0u) {
-    uint prev = atomicAdd(ticket.done, 1u, gl_ScopeDevice,
-                          gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
-    s_resnorm_is_last = (prev == gl_NumWorkGroups.x - 1u) ? 1u : 0u;
-  }
-  barrier();
-  if (s_resnorm_is_last == 0u) {
-    return;
-  }
-  if (lane == 0u) {
-    ticket.done = 0u;
-  }
-  memoryBarrierBuffer();
-  {
-    uint row_length = n0;
-    float eps = params.alpha;
-    uint sub_id = lane / LANES;
-    uint sub_lane = lane % LANES;
-    uint n_reads = row_length / 256u;
-    if (lane < 256u) {
-      float reg_sq = 0.0;
-      uint base = lane * n_reads;
-      for (uint i = 0u; i < n_reads; ++i) {
-        float xv = LOAD_VALUE(sum0.values[base + i]);
-        reg_sq += xv * xv;
-      }
-      float sub_partial = subgroupAdd(reg_sq);
-      if (sub_lane == 0u) {
-        s_resnorm_partial[sub_id] = sub_partial;
-      }
-    }
-    barrier();
-    if (sub_id == 0u && lane < 256u) {
-      float v = (sub_lane < 8u) ? s_resnorm_partial[sub_lane] : 0.0;
-      float total_sq = subgroupAdd(v);
-      if (sub_lane == 0u) {
-        s_resnorm_partial[0] = total_sq;
-      }
-    }
-    barrier();
-    if (lane < 256u) {
-      float mean_square = s_resnorm_partial[0] / float(row_length);
-      float norm = inversesqrt(mean_square + eps);
-      uint base = lane * n_reads;
-      for (uint i = 0u; i < n_reads; ++i) {
-        uint index = base + i;
-        float value = LOAD_VALUE(sum0.values[index]);
-        float weight = LOAD_VALUE(norm_weight.values[index]);
-        precise float norm_weight_v = norm * weight;
-        precise float result = value * norm_weight_v;
-        norm_output.values[index] = STORE_VALUE(result);
-      }
-    }
-  }
-#endif
 }
 #else
 void main() {

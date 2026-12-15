@@ -1629,20 +1629,6 @@ inline bool qmm_g13c_multi_4m_r2s15_default_part(
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("RADV GFX1201") != std::string::npos;
 }
-// G14C-gated 4-member Multi GEMV with member-0 resnorm epilogue
-// (qkv+z+a+b sharing one normed input, the residual+norm that ends the
-// block folded into member 0's last workgroup): saves the standalone
-// resnorm dispatch plus the members' separate x re-reads. Member 0's
-// epilogue contract is the same as the single-member resnorm fold;
-// members 1-3 stay plain. Default on G14C;
-// MLX_OMARCHY_RESNORM_4M=0/1 overrides. Pure.
-inline bool qmm_g14c_resnorm_4m_default_part(
-    const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_4M")) {
-    return env[0] != '\0' && std::strcmp(env, "0") != 0;
-  }
-  return device_name.find("G14C") != std::string::npos;
-}
 
 // G13C-gated 512-thread (32 cols/WG) dedicated SwiGLU decode kernel
 // (QmmVecQ4SwigluBF16R2S16W2Fast): enabled strictly when N is a multiple of

@@ -7512,38 +7512,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           }
         }
       }
-      // W9C-RESNORM-4M: the GDN in_proj window keeps its 4-member group
-      // on the epilogue-only route when exactly one member carries the
-      // residual+norm epilogue and the rest stay plain - the resnorm
-      // fold below rotates the carrier to member 0 and re-verifies the
-      // same contract before it dispatches
-      // QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastResnorm4M.
-      bool resnorm_4m_group = false;
-      if (!node_gemv_enabled(*nodes[start]) && x_rows == 1 &&
-          group.members.size() == 4) {
-        size_t carriers = 0;
-        bool plain_rest = true;
-        const GemvFusionMember* carrier = nullptr;
-        for (const auto& mm : group.members) {
-          if (mm.epilogue && mm.addend && !mm.sum_window) {
-            ++carriers;
-            carrier = &mm;
-          } else if (mm.epilogue || mm.addend || mm.sum_window) {
-            plain_rest = false;
-          }
-        }
-        const Device* d = stream_device(*nodes[start]);
-        resnorm_4m_group =
-            carriers == 1 && plain_rest && carrier != nullptr && d &&
-            omarchy::qmm_g14c_resnorm_4m_default_part(
-                d->capabilities().device_name) &&
-            carrier->node.dtype() == bfloat16 &&
-            carrier->node.inputs()[0].ndim() >= 2 &&
-            carrier->node.inputs()[0].shape(-2) == 1 &&
-            carrier->node.inputs()[1].shape(0) % 256 == 0;
-      }
       if (!node_gemv_enabled(*nodes[start]) && !balanced_qkv &&
-          pair_groups.empty() && !resnorm_4m_group &&
+          pair_groups.empty() &&
           (group.members.size() != 1 || !group.members[0].epilogue)) {
         continue;
       }
@@ -8621,51 +8591,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     if (!res_norms_by_in.empty()) {
       for (size_t gi = 0; gi < state->gemv_groups.size(); ++gi) {
         auto& group = state->gemv_groups[gi];
-        if (group.swiglu_out || group.members.empty()) {
+        if (group.members.size() != 1 || group.swiglu_out ||
+            !group.members[0].epilogue || !group.members[0].addend ||
+            group.members[0].sum_window) {
           continue;
-        }
-        // The residual+norm carrier is the group's only member with an
-        // epilogue; it need not sit first in tape order (the eval tape
-        // places it wherever its consumer lands), so find it and rotate
-        // it to member 0 for the multi-dispatch binding order.
-        size_t carrier_i = SIZE_MAX;
-        bool extra_epi = false;
-        for (size_t mi = 0; mi < group.members.size(); ++mi) {
-          const auto& mm = group.members[mi];
-          if (mm.epilogue && mm.addend && !mm.sum_window) {
-            if (carrier_i != SIZE_MAX) {
-              extra_epi = true;
-            } else {
-              carrier_i = mi;
-            }
-          } else if (mm.epilogue || mm.addend || mm.sum_window) {
-            extra_epi = true;
-          }
-        }
-        if (carrier_i == SIZE_MAX || extra_epi) {
-          continue;
-        }
-        // W9C-RESNORM-4M: a 4-member group (qkv+z+a+b on one normed row)
-        // folds the carrier's residual+norm into the multi dispatch when
-        // the G14C gate admits it and the other members stay plain. The
-        // dispatch re-verifies the full contract and falls back eager.
-        const auto& carrier_member = group.members[carrier_i];
-        const Device* dev0 = stream_device(carrier_member.node);
-        const bool resnorm_multi =
-            group.members.size() == 4 && dev0 != nullptr &&
-            omarchy::qmm_g14c_resnorm_4m_default_part(
-                dev0->hardware_capabilities().device_name) &&
-            carrier_member.node.dtype() == bfloat16 &&
-            carrier_member.node.inputs()[0].ndim() >= 2 &&
-            carrier_member.node.inputs()[0].shape(-2) == 1 &&
-            carrier_member.node.inputs()[1].shape(0) % 256 == 0;
-        if (group.members.size() != 1 && !resnorm_multi) {
-          continue;
-        }
-        if (carrier_i > 0) {
-          std::rotate(
-              group.members.begin(), group.members.begin() + carrier_i,
-              group.members.end());
         }
         const array& qmm = group.members[0].node;
         const array& add = *group.members[0].epilogue;
