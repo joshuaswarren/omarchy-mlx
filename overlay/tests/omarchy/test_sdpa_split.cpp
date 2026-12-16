@@ -1132,6 +1132,16 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 5023u, 256));
   CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 5024u, 256));
+  // RTX 5060 Ti (proprietary 620.73.04): HD=128 admitted through the
+  // no-crossover 17408 cap; HD=256 measured +42% at ctx2048 and +156%
+  // at ctx8000 on Qwen3.5-4B-4bit (receipt
+  // w7Z-jw16-5060ti-hd256-online), admitted through the measured
+  // boundary 7959.
+  CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 17408u, 128));
+  CHECK(!omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 17409u, 128));
+  CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 512u, 256));
+  CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7959u, 256));
+  CHECK(!omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7960u, 256));
   // The environment cap overrides the part entry.
   setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
