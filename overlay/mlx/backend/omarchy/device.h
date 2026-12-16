@@ -1513,19 +1513,19 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
 
 // 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
 // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
-// loop and fma order to ...D4096P2 (0-ULP by construction); the
-// QMM_RESNORM_D4096_512T epilogue runs the last-workgroup norm on 512
-// lanes with 1 uvec4/thread instead of 256 lanes x 2 uvec4, keeping the
-// exact 16-subgroup reduction tree of fast_norm_apple.comp's 512-thread
-// path. Default ON for RADV GFX1201 (RX 9070); MLX_OMARCHY_RESNORM_D4096_P3=0
-// restores the 256-lane P2 epilogue, =1 opts other devices in. Pure.
+// loop to ...D4096P2, but the QMM_RESNORM_D4096_512T epilogue reduces the
+// last workgroup's RMSNorm on 512 lanes (16-term chain / 8 partials)
+// instead of P2's 256 lanes (8-term chain / 16 partials), a different f32
+// association order, so outputs can differ from P2 by ~1 bf16 ULP on a
+// small fraction of rows (w71 review). llvmpipe executes compute at most
+// 16 lanes wide, so the epilogue misexecutes there and no parity gate can
+// run it; it stays on the fused_parity unverified list. Env opt-in only:
+// MLX_OMARCHY_RESNORM_D4096_P3=1 opts any device in, =0 or unset keeps
+// the P2 epilogue. Pure.
 inline bool qmm_resnorm_d4096_p3_want(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_P3")) {
-    if (env[0] != '\0') {
-      return std::strcmp(env, "0") != 0;
-    }
-  }
-  return device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_P3");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
 // QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile

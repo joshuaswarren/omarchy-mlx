@@ -4401,12 +4401,13 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
 
 // 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
 // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): same QMM_W2_PIPE dot loop as
-// the P2 tile, QMM_RESNORM_D4096_512T epilogue. Default ON only for RADV
-// GFX1201 (the 32-lane/1024-workgroup part that admits the tile); llvmpipe
-// and every other part keep the 256-lane P2 epilogue. The env is tri-state:
-// =1 opts any part in, =0 vetoes even the RADV default, and an empty string
-// behaves as unset (part default).
-TEST_CASE("resnorm d4096 512-lane epilogue p3 default part") {
+// the P2 tile, QMM_RESNORM_D4096_512T epilogue. Its 16-term/8-partial
+// reduction tree is a different f32 association order than P2's, so it is
+// not bit-exact, and llvmpipe executes compute at 16 lanes wide so no
+// parity gate can run it - env opt-in only, no device default. The env is
+// tri-state: =1 opts any part in, =0 or unset keeps the P2 epilogue, and
+// an empty string behaves as unset.
+TEST_CASE("resnorm d4096 512-lane epilogue p3 opt-in") {
   using namespace omarchy;
   const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
   const std::string radv_no_drv = "AMD Radeon RX 9070";
@@ -4418,18 +4419,18 @@ TEST_CASE("resnorm d4096 512-lane epilogue p3 default part") {
   unsetenv("MLX_OMARCHY_RESNORM_D4096_P3");
   omarchy::env_note_eval();
 
-  // Unset: only RADV GFX1201 (driver string present) takes the 512-lane
-  // epilogue; every other part keeps the 256-lane P2 epilogue.
-  CHECK(qmm_resnorm_d4096_p3_want(radv));
+  // Unset or empty: no part takes the 512-lane epilogue, RADV included -
+  // every part keeps the 256-lane P2 epilogue.
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
   CHECK(!qmm_resnorm_d4096_p3_want(radv_no_drv));
   CHECK(!qmm_resnorm_d4096_p3_want(g14c));
   CHECK(!qmm_resnorm_d4096_p3_want(b60));
   CHECK(!qmm_resnorm_d4096_p3_want(llp));
 
-  // =1 opts any part in; =0 vetoes even the RADV default; empty behaves as
-  // unset (part default).
+  // =1 opts any part in; =0 vetoes even an opted-in part.
   setenv("MLX_OMARCHY_RESNORM_D4096_P3", "1", 1);
   omarchy::env_note_eval();
+  CHECK(qmm_resnorm_d4096_p3_want(radv));
   CHECK(qmm_resnorm_d4096_p3_want(g14c));
   CHECK(qmm_resnorm_d4096_p3_want(b60));
   CHECK(qmm_resnorm_d4096_p3_want(llp));
@@ -4438,7 +4439,7 @@ TEST_CASE("resnorm d4096 512-lane epilogue p3 default part") {
   CHECK(!qmm_resnorm_d4096_p3_want(radv));
   setenv("MLX_OMARCHY_RESNORM_D4096_P3", "", 1);
   omarchy::env_note_eval();
-  CHECK(qmm_resnorm_d4096_p3_want(radv));
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
   CHECK(!qmm_resnorm_d4096_p3_want(g14c));
 }
 
