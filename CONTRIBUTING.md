@@ -396,13 +396,17 @@ submission file.
 On macOS, the collector reads `hw.ncpu` and `hw.activecpu` through
 `sysctl`. Linux boot-clamp and hotplug checks do not apply.
 
-On Linux, a machine that silently runs fewer cores than it has produces
-misleading host-bound numbers. One line shows your situation:
+On Linux, compare the system's online and present CPU lists with the
+number of CPUs available to the process (`nproc`). Run both commands
+under the same limits as the benchmark.
 
 ```bash
 grep . /sys/devices/system/cpu/{online,present}
+nproc
 ```
 
+If all CPUs are online but `nproc` reports fewer, check process affinity
+and container limits before comparing host-bound benchmark results.
 If fewer cores are online than present, check the boot configuration
 before you benchmark. The summary and the query tool use
 `host.cpu.online` and `host.cpu.present` from sysfs when available.
