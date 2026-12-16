@@ -590,6 +590,14 @@ class Device {
       io::Reader& reader,
       size_t file_offset);
 
+  // Destroy every staging-ring buffer and reset the ring state. Safe to call
+  // with an empty ring and only once no submitted command can still read the
+  // buffers; used by upload_weights on ring resize and by teardown_vulkan().
+  void destroy_weight_staging_ring();
+  // Drop the ring references without destroying the Vulkan allocations (a
+  // submitted copy may still read them); used by the upload error path.
+  void abandon_weight_staging_ring();
+
   // Chunked staging transfers (<= 4 MiB host-visible staging buffer) for
   // opt-in device-local activation buffers on discrete GPUs. Runs on a
   // private transfer command buffer + fence serialized through queue_mutex_,
@@ -684,12 +692,26 @@ class Device {
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
   std::mutex weight_upload_mutex_;
-  // Two staging slots let the host fill one while the device copies out of
-  // the other (upload_weights ping-pong). Allocated lazily per slot.
-  VkBuffer weight_staging_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-  VkDeviceMemory weight_staging_memory_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
-  void* weight_staging_data_[2]{nullptr, nullptr};
-  bool weight_staging_coherent_[2]{false, false};
+  // Submission-coalescing staging ring (RSI-1 #12799, RX 9070): K slots of
+  // kWeightStagingBytes let upload_weights record many DMA copies into the
+  // open command buffer and synchronize only when the ring wraps, instead of
+  // one commit + host join per 4 MiB chunk. A GFX1201 load of a 9B-4bit model
+  // paid 1829 submissions (~8.4 per decode token across a 256-token run) for
+  // ~2.5 MiB tensors, each a full commit+vkQueueSubmit+host-wait; the ring
+  // cuts that to ceil(chunks/K) synchronizes. A slot is rewritten only after a
+  // synchronize on the encoder that recorded its previous copy, so a host
+  // write never races a GPU read of the mapped staging memory.
+  // MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 disables coalescing and
+  // MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the ring depth (default 64;
+  // <=1 restores the legacy one-slot-per-chunk-synchronize behavior).
+  std::vector<VkBuffer> weight_staging_ring_;
+  std::vector<VkDeviceMemory> weight_staging_ring_memory_;
+  std::vector<void*> weight_staging_ring_data_;
+  std::vector<CommandEncoder*> weight_staging_ring_encoder_;
+  std::vector<char> weight_staging_ring_pending_;
+  size_t weight_staging_ring_cursor_{0};
+  size_t weight_staging_ring_pending_count_{0};
+  bool weight_staging_coherent_{false};
   bool weight_staging_in_flight_{false};
   std::mutex transfer_mutex_;
   VkBuffer transfer_staging_{VK_NULL_HANDLE};
@@ -4127,83 +4149,6 @@ inline int rope_half_split_setting(const char* value) {
 // everywhere for re-evaluation. Pure.
 inline bool inkling_mg_predown_fast_part(const std::string& device_name) {
   return device_name.find("G13G") != std::string::npos;
-}
-
-// One-dispatch decode SDPA gate inputs (omarchy-mlx#985): the values
-// ScaledDotProductAttention::eval_gpu checks ahead of the onedisp dispatch,
-// lifted so the refusal reason is one pure function the route and its tests
-// share. The gate fires only when env_on holds (MLX_OMARCHY_SDPA_ONEDISP is
-// an opt-in route); the other fields mirror the call-site clauses in order.
-struct SdpaOnedispGate {
-  bool env_on;
-  bool device_ready;
-  bool decode_env_allows;
-  bool dtypes_bf16;
-  size_t inputs;
-  bool has_sinks;
-  bool output_logsumexp;
-  int batch;
-  int q_len;
-  int heads;
-  int kv_heads;
-  int head_dim;
-  int v_dim;
-  int64_t k_len;
-  bool qkv_nonneg_strides;
-  bool last_strides_unit;
-  bool kv_strides_aligned;
-};
-
-// The first clause of the onedisp gate that declines, or nullptr when the
-// call may dispatch. Short-circuit order matches the eval_gpu gate so the
-// named reason is the condition that actually vetoed the route.
-inline const char* sdpa_onedisp_refusal(const SdpaOnedispGate& g) {
-  if (!g.env_on) {
-    return "env";
-  }
-  if (!g.device_ready) {
-    return "device";
-  }
-  if (!g.decode_env_allows) {
-    return "decode_env";
-  }
-  if (!g.dtypes_bf16) {
-    return "dtype";
-  }
-  if (g.inputs != 3u) {
-    return "inputs";
-  }
-  if (g.has_sinks) {
-    return "sinks";
-  }
-  if (g.output_logsumexp) {
-    return "logsumexp";
-  }
-  if (g.batch != 1) {
-    return "batch";
-  }
-  if (g.q_len != 1) {
-    return "q_len";
-  }
-  if (g.heads != 32 || g.kv_heads != 8) {
-    return "heads";
-  }
-  if (g.head_dim != 128 || g.v_dim != g.head_dim) {
-    return "head_dim";
-  }
-  if (g.k_len < 512 || g.k_len > 640) {
-    return "k_len";
-  }
-  if (!g.qkv_nonneg_strides) {
-    return "strides";
-  }
-  if (!g.last_strides_unit) {
-    return "stride3";
-  }
-  if (!g.kv_strides_aligned) {
-    return "kv_strides4";
-  }
-  return nullptr;
 }
 
 // Whether the R2 (2-rows/lane) vec4 pre-down twin takes the default on a
