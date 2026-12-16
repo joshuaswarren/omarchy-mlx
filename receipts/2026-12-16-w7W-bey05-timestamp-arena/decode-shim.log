@@ -1,0 +1,3 @@
+DRM_IOCTL_ASAHI_GEM_BIND_OBJECT failed: No space left on device (handle=2025)
+[prof] vkCreateQueryPool shrunk to 32768 queries/slot
+tokens: [3840, 315, 9625, 12033, 304, 60286, 487, 13]
