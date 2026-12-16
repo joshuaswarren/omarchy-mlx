@@ -73,7 +73,8 @@ int main(int argc, char** argv) {
         << ",\"wall_ms\":0,\"host_ms\":0}\n";
     // Barrier, compute-scoped barrier and submission counts summed over
     // the chained calls only (capture and per-token fallback excluded).
-    const bool traced =
+    // MLX_OMARCHY_DUP_CHAIN runs a second chain inside the window: off.
+    const bool traced = std::getenv("MLX_OMARCHY_DUP_CHAIN") == nullptr &&
         mlx_omarchy_trace_snapshot_abi_size() == sizeof(TraceSnapshot);
     uint64_t chain_calls = 0, chain_barriers = 0, chain_scoped = 0,
              chain_submits = 0;
