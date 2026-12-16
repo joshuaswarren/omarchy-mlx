@@ -45,6 +45,14 @@
 #ifndef ROWS_PER_WG
 #define ROWS_PER_WG 1
 #endif
+// MG_PREDOWN_HOIST_W=1 (BATCH_MODE=0 only): prefetch the down_w rows into
+// registers before the first workgroup barrier so the weight-load latency
+// overlaps the norm reduction + barrier instead of exposing after it. Loads
+// are side-effect-free reads and every dot/fma keeps its original order, so
+// the bits are identical to the in-place-load build (0-ULP).
+#ifndef MG_PREDOWN_HOIST_W
+#define MG_PREDOWN_HOIST_W 0
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -201,6 +209,32 @@ void main() {
 
   float sq_h = dot(hv0, hv0) + dot(hv1, hv1) + dot(hv2, hv2);
   float sq_m = dot(mv0, mv0) + dot(mv1, mv1) + dot(mv2, mv2);
+#if MG_PREDOWN_HOIST_W
+  // Prefetch the down_w rows now so their load latency hides behind the
+  // norm reduction + barrier below. Pure load hoisting: every value, dot
+  // and fma below keeps its original order, so the output bits are
+  // identical to the in-place-load build.
+  vec4 pwh0 = a0 ? unpack_bf16_vec4(w_data.values[wh4_base + i0]) : vec4(0.0);
+  vec4 pwm0 = a0 ? unpack_bf16_vec4(w_data.values[wm4_base + i0]) : vec4(0.0);
+  vec4 pwh1 = a1 ? unpack_bf16_vec4(w_data.values[wh4_base + i1]) : vec4(0.0);
+  vec4 pwm1 = a1 ? unpack_bf16_vec4(w_data.values[wm4_base + i1]) : vec4(0.0);
+  vec4 pwh2 = a2 ? unpack_bf16_vec4(w_data.values[wh4_base + i2]) : vec4(0.0);
+  vec4 pwm2 = a2 ? unpack_bf16_vec4(w_data.values[wm4_base + i2]) : vec4(0.0);
+#if ROWS_PER_WG == 2
+  vec4 pwh1_0 = (a0 && has_r1)
+      ? unpack_bf16_vec4(w_data.values[wh4_base1 + i0]) : vec4(0.0);
+  vec4 pwm1_0 = (a0 && has_r1)
+      ? unpack_bf16_vec4(w_data.values[wm4_base1 + i0]) : vec4(0.0);
+  vec4 pwh1_1 = (a1 && has_r1)
+      ? unpack_bf16_vec4(w_data.values[wh4_base1 + i1]) : vec4(0.0);
+  vec4 pwm1_1 = (a1 && has_r1)
+      ? unpack_bf16_vec4(w_data.values[wm4_base1 + i1]) : vec4(0.0);
+  vec4 pwh1_2 = (a2 && has_r1)
+      ? unpack_bf16_vec4(w_data.values[wh4_base1 + i2]) : vec4(0.0);
+  vec4 pwm1_2 = (a2 && has_r1)
+      ? unpack_bf16_vec4(w_data.values[wm4_base1 + i2]) : vec4(0.0);
+#endif
+#endif
   float sg_h = subgroupAdd(sq_h);
   float sg_m = subgroupAdd(sq_m);
   if (lane == 0u) {
@@ -225,13 +259,23 @@ void main() {
   if (a0) {
     vec4 rh = bf16_round_vec4(hv0 * inv_h);
     vec4 rm = bf16_round_vec4(mv0 * inv_m);
+#if MG_PREDOWN_HOIST_W
+    vec4 wh = pwh0;
+    vec4 wm = pwm0;
+#else
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i0]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i0]);
+#endif
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
+#if MG_PREDOWN_HOIST_W
+      vec4 wh1 = pwh1_0;
+      vec4 wm1 = pwm1_0;
+#else
       vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i0]);
       vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i0]);
+#endif
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
@@ -239,13 +283,23 @@ void main() {
   if (a1) {
     vec4 rh = bf16_round_vec4(hv1 * inv_h);
     vec4 rm = bf16_round_vec4(mv1 * inv_m);
+#if MG_PREDOWN_HOIST_W
+    vec4 wh = pwh1;
+    vec4 wm = pwm1;
+#else
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i1]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i1]);
+#endif
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
+#if MG_PREDOWN_HOIST_W
+      vec4 wh1 = pwh1_1;
+      vec4 wm1 = pwm1_1;
+#else
       vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i1]);
       vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i1]);
+#endif
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif
@@ -253,13 +307,23 @@ void main() {
   if (a2) {
     vec4 rh = bf16_round_vec4(hv2 * inv_h);
     vec4 rm = bf16_round_vec4(mv2 * inv_m);
+#if MG_PREDOWN_HOIST_W
+    vec4 wh = pwh2;
+    vec4 wm = pwm2;
+#else
     vec4 wh = unpack_bf16_vec4(w_data.values[wh4_base + i2]);
     vec4 wm = unpack_bf16_vec4(w_data.values[wm4_base + i2]);
+#endif
     acc += dot(rh, wh) + dot(rm, wm);
 #if ROWS_PER_WG == 2
     if (has_r1) {
+#if MG_PREDOWN_HOIST_W
+      vec4 wh1 = pwh1_2;
+      vec4 wm1 = pwm1_2;
+#else
       vec4 wh1 = unpack_bf16_vec4(w_data.values[wh4_base1 + i2]);
       vec4 wm1 = unpack_bf16_vec4(w_data.values[wm4_base1 + i2]);
+#endif
       acc1_r += dot(rh, wh1) + dot(rm, wm1);
     }
 #endif

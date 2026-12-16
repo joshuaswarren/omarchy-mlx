@@ -3182,6 +3182,10 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSingleMsShufflePBF16Hd128,
   SdpaDecodeSingleMsOutgateShufflePBF16Hd128,
   SdpaDecodeSingleMsSelfNormShufflePBF16Hd128,
+  // MessageGate pre-down R2 vec4 twin with the down_w loads hoisted above
+  // the first barrier (pure load hoisting, 0-ULP vs the R2 twin).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  InklingMessageGatePreDownR2Vec4HoistWSg32BF16,
   Count,
 };
 

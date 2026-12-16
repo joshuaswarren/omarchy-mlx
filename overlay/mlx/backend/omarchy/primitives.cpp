@@ -42759,9 +42759,19 @@ void InklingMessageGatePreDown::eval_gpu(
         1u);
   } else if (batch4_vec4_r2_ok || vec4_r2_ok) {
     const auto& mg_hw = omarchy::device(s.device.index).hardware_capabilities();
+    // The hoist-W twin prefetches the down_w rows above the first barrier
+    // (pure load hoisting, 0-ULP vs the plain R2 build) and is the default
+    // for the non-batch R2 path; MLX_OMARCHY_MG_PREDOWN_HOIST_W=0 restores
+    // the in-place-load build. Batch4 keeps the in-place R2 build (the hoist
+    // variant is compiled BATCH_MODE=0 only).
+    const char* hoist_env = omarchy::env_str("MLX_OMARCHY_MG_PREDOWN_HOIST_W");
+    const bool hoist_w_on =
+        hoist_env == nullptr || std::strcmp(hoist_env, "0") != 0;
+    const bool use_hoist = !batch4_vec4_r2_ok && vec4_r2_ok && hoist_w_on;
     const char* kname = batch4_vec4_r2_ok
         ? "InklingMessageGatePreDownBatch4R2Vec4Sg32BF16"
-        : "InklingMessageGatePreDownR2Vec4Sg32BF16";
+        : (use_hoist ? "InklingMessageGatePreDownR2Vec4HoistWSg32BF16"
+                      : "InklingMessageGatePreDownR2Vec4Sg32BF16");
     omarchy::capsim::require_backed(
         encoder.device(),
         mg_caps,
@@ -42780,7 +42790,11 @@ void InklingMessageGatePreDown::eval_gpu(
         batch4_vec4_r2_ok
             ? omarchy::ComputeKernel::
                   InklingMessageGatePreDownBatch4R2Vec4Sg32BF16
-            : omarchy::ComputeKernel::InklingMessageGatePreDownR2Vec4Sg32BF16,
+            : (use_hoist
+                   ? omarchy::ComputeKernel::
+                         InklingMessageGatePreDownR2Vec4HoistWSg32BF16
+                   : omarchy::ComputeKernel::
+                         InklingMessageGatePreDownR2Vec4Sg32BF16),
         bindings,
         params,
         checked_u32(static_cast<size_t>((R + 1u) / 2u) *

@@ -25,9 +25,11 @@ def check_wiring() -> None:
     compute_cpp = (OMARCHY_DIR / "compute.cpp").read_text()
     cmake = (OMARCHY_DIR / "CMakeLists.txt").read_text()
     primitives = (OMARCHY_DIR / "primitives.cpp").read_text()
+    device_h = (OMARCHY_DIR / "device.h").read_text()
 
     for sym in (
         "InklingMessageGatePreDownR2Vec4Sg32BF16",
+        "InklingMessageGatePreDownR2Vec4HoistWSg32BF16",
         "InklingMessageGatePreDownBatch4R2Vec4Sg32BF16",
         "InklingMessageGatePostR64Vec2Sg32F32",
         "InklingMessageGatePostBatch4R64Vec2Sg32F32",
@@ -38,6 +40,7 @@ def check_wiring() -> None:
 
     for sh in (
         "inkling_message_gate_pre_down_r2_vec4_sg32_bf16",
+        "inkling_message_gate_pre_down_r2_vec4_hoistw_sg32_bf16",
         "inkling_message_gate_pre_down_batch4_r2_vec4_sg32_bf16",
         "inkling_message_gate_post_r64_vec2_sg32_f32",
         "inkling_message_gate_post_batch4_r64_vec2_sg32_f32",
@@ -45,7 +48,8 @@ def check_wiring() -> None:
         assert sh in cmake, f"missing {sh} in CMakeLists.txt"
 
     assert (OMARCHY_DIR / "shaders" / "inkling_message_gate_post_r64_vec2_sg32.comp").is_file()
-    assert "MLX_OMARCHY_INKLING_MG_PREDOWN_R2" in primitives
+    assert "MLX_OMARCHY_INKLING_MG_PREDOWN_R2" in device_h  # moved to device.h by #2466
+    assert "MLX_OMARCHY_MG_PREDOWN_HOIST_W" in primitives
     assert "MLX_OMARCHY_INKLING_MG_POST_VEC2" in primitives
     print("[wiring] Wave 9I MessageGate pre_down R2 + post R64 vec2 wiring OK")
 
@@ -135,6 +139,12 @@ def run_runtime_parity() -> None:
         d_on = run_child("mg_predown", "pre_on", {"MLX_OMARCHY_INKLING_MG_PREDOWN_R2": "1"})
         d_off = run_child("mg_predown", "pre_off", {"MLX_OMARCHY_INKLING_MG_PREDOWN_R2": "0"})
         compare_dirs("mg_predown_r2_vs_r1", d_on, d_off, tol=0.0)
+
+        # Hoist-W twin (down_w loads prefetched above the first barrier)
+        # must be bit-identical (0-ULP) to the in-place-load R2 build.
+        d_hoist = run_child("mg_predown", "pre_hoist_on", {"MLX_OMARCHY_MG_PREDOWN_HOIST_W": "1"})
+        d_plain = run_child("mg_predown", "pre_hoist_off", {"MLX_OMARCHY_MG_PREDOWN_HOIST_W": "0"})
+        compare_dirs("mg_predown_hoistw_vs_r2", d_hoist, d_plain, tol=0.0)
 
         d_on = run_child("mg_post", "post_on", {"MLX_OMARCHY_INKLING_MG_POST_VEC2": "1"})
         d_off = run_child("mg_post", "post_off", {"MLX_OMARCHY_INKLING_MG_POST_VEC2": "0"})
