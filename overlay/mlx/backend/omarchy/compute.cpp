@@ -2576,9 +2576,6 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatedDeltaNormApplyBF16Sg32:
       return 128u;
 
-    case ComputeKernel::LmHeadQ2ScreenF32:
-      return 128u;
-
     case ComputeKernel::HcMixDownGateBF16:
     case ComputeKernel::HcMixUpCombineBF16:
     case ComputeKernel::HcMixDownGateQ4BF16:
