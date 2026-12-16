@@ -3324,15 +3324,19 @@ inline uint32_t sdpa_online_max_keys(
   // generation headroom; extend after measuring longer.
   // HD=256 on the same part (proprietary 620.73.04, Qwen3.5-4B-4bit):
   // ONLINE_MAX_KEYS=0 vs 32768, 24 legs all greedy token-identical
-  // (digest ecd8ff220800944a). Parity at ctx512 (noise-bound
-  // co-tenant window), +42% at ctx2048 (83.65 vs 58.70 tok/s,
-  // non-overlapping legs), +156% at ctx8000 (105.31 vs 41.15). The
-  // win grows with k_len like HD128. ctx16384 is hardware-infeasible
-  // on this 16GB card in both arms (composed hits
+  // (digest ecd8ff220800944a). ctx512 legs were noise-bound (co-tenant
+  // window, arms interleaved): outputs identical but the tok/s delta
+  // is unmeasured, and admission below ~2k keys is unmeasured on this
+  // part - the shallowest clean win is ctx2048 (83.665 vs 58.70 tok/s
+  // medians, non-overlapping legs, +42.5%). ctx8000 medians 105.275
+  // vs 41.145 (+155.8%); ptok 7831, decode k_len window 7831-7959.
+  // The win grows with k_len like HD128. ctx16384 is
+  // hardware-infeasible on this 16GB card in both arms (composed hits
   // VK_ERROR_OUT_OF_DEVICE_MEMORY, online trips the host-spill
   // guard at ~17.15GB over the 17.1GB heap; ctx10000+ same), so the
   // measured ctx8000 group is the deep boundary - cap at its max
-  // winning k_len 7959 (receipt w7Z-jw16-5060ti-hd256-online).
+  // winning k_len 7959 = ptok 7831 + 128 decode tokens
+  // (receipt w7Z-jw16-5060ti-hd256-online).
   if (device_name.find("RTX 5060 Ti") != std::string::npos) {
     if (head_dim == 128) return 17408u;
     if (head_dim == 256) return 7959u;
