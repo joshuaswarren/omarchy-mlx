@@ -1,0 +1,130 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// 2-bit Lloyd-Max LM-head screen GEMV (fast::lmhead_q2_screen).
+// Ported concept: ROCm/plasm k_head_screen_2bit (arch/gfx1201/engines/
+// qwen4-exl3/kernels/k_head_screen_2bit_b8.asm) - one lane per vocab row
+// streams its packed 2-bit codes once, so DRAM bandwidth is the only
+// limit (~576 B/row at K=2304 vs ~1184 B/row for the 4-bit head).
+//
+// Weight layout (tools/lmhead_q2_pack.py produces it):
+//   codes:  uint32 [V, K/16]  - 16 two-bit codes per u32, little-endian.
+//           Code c dequantizes as (float(c) - 1.5f) * scale.
+//   scales: float32 [V, K/128] - one scale per 128-element group,
+//           least-squares optimal for that group's weights.
+//   x:      float32 [B, K] read as vec4 (K % 4 == 0 implied by K % 128).
+//   out:    float32 [B, V] screening scores (NOT logits; approximate).
+//
+// No subgroup ops, no shared memory, no barriers, no 16-bit/storage
+// extensions: any 128-lane workgroup on any backend runs it. Each lane
+// owns one row for token index gl_GlobalInvocationID.y (grid.y = B).
+//
+// This is a SCREEN, not an exact head: outputs feed a candidate set +
+// exact rescore. Empirical containment data lives in
+// receipts/2026-12-16-lmhead-q2-screen.md.
+
+#version 460
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  vec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Codes {
+  uvec4 values[];
+} codes;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  float values[];
+} scales;
+layout(set = 0, binding = 3, std430) writeonly buffer Scores {
+  float values[];
+} scores;
+
+layout(push_constant) uniform Params {
+  uint count;          // B (token rows)
+  uint operation;
+  uint lhs_size;       // K*4 bytes per x row (unused here)
+  uint rhs_size;       // unused
+  uint reduce_size;    // K
+  uint matrix_m;
+  uint matrix_n;       // V
+  uint matrix_k;       // K
+  uint aux_offset;
+  uint aux_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint in_strides0;    // x row stride in vec4s
+  uint in_strides1;    // codes row stride in uvec4s (= NG*2)
+  uint in_strides2;    // scales row stride in floats (= NG)
+  uint in_strides3;    // unused
+} p;
+
+void main() {
+  const uint row = gl_GlobalInvocationID.x;
+  const uint tok = gl_GlobalInvocationID.y;
+  if (row >= p.matrix_n || tok >= p.count) {
+    return;
+  }
+  const uint ng = p.reduce_size >> 7;             // K/128 groups
+  // Offsets arrive in element units (u32 words for codes, f32 for x/scales);
+  // the uvec4/vec4 views shift down by 2.
+  const uint code_base = row * p.in_strides1 + (p.rhs_offset >> 2);
+  const uint sc_base = row * p.in_strides2 + p.aux_offset;
+  const uint x_base = tok * p.in_strides0 + (p.lhs_offset >> 2);
+  float acc = 0.0;
+  for (uint g = 0u; g < ng; ++g) {
+    const float s = scales.values[sc_base + g];
+    // 128 codes = 8 u32 = 2 uvec4
+    const uvec4 c0 = codes.values[code_base + g * 2u];
+    const uvec4 c1 = codes.values[code_base + g * 2u + 1u];
+    const uint e = g * 128u;
+    for (uint w = 0u; w < 4u; ++w) {
+      const uint pk0 = c0[w];
+      const uint pk1 = c1[w];
+      const uint xb = (e + w * 16u) >> 2;
+      const vec4 x0 = input_x.values[xb];
+      const vec4 x1 = input_x.values[xb + 1u];
+      const vec4 x2 = input_x.values[xb + 2u];
+      const vec4 x3 = input_x.values[xb + 3u];
+      acc += (float(pk0 & 3u) - 1.5f) * s * x0.x;
+      acc += (float((pk0 >> 2) & 3u) - 1.5f) * s * x0.y;
+      acc += (float((pk0 >> 4) & 3u) - 1.5f) * s * x0.z;
+      acc += (float((pk0 >> 6) & 3u) - 1.5f) * s * x0.w;
+      acc += (float((pk0 >> 8) & 3u) - 1.5f) * s * x1.x;
+      acc += (float((pk0 >> 10) & 3u) - 1.5f) * s * x1.y;
+      acc += (float((pk0 >> 12) & 3u) - 1.5f) * s * x1.z;
+      acc += (float((pk0 >> 14) & 3u) - 1.5f) * s * x1.w;
+      acc += (float((pk0 >> 16) & 3u) - 1.5f) * s * x2.x;
+      acc += (float((pk0 >> 18) & 3u) - 1.5f) * s * x2.y;
+      acc += (float((pk0 >> 20) & 3u) - 1.5f) * s * x2.z;
+      acc += (float((pk0 >> 22) & 3u) - 1.5f) * s * x2.w;
+      acc += (float((pk0 >> 24) & 3u) - 1.5f) * s * x3.x;
+      acc += (float((pk0 >> 26) & 3u) - 1.5f) * s * x3.y;
+      acc += (float((pk0 >> 28) & 3u) - 1.5f) * s * x3.z;
+      acc += (float((pk0 >> 30) & 3u) - 1.5f) * s * x3.w;
+      const uint xb2 = (e + 64u + w * 16u) >> 2;
+      const vec4 y0 = input_x.values[xb2];
+      const vec4 y1 = input_x.values[xb2 + 1u];
+      const vec4 y2 = input_x.values[xb2 + 2u];
+      const vec4 y3 = input_x.values[xb2 + 3u];
+      acc += (float(pk1 & 3u) - 1.5f) * s * y0.x;
+      acc += (float((pk1 >> 2) & 3u) - 1.5f) * s * y0.y;
+      acc += (float((pk1 >> 4) & 3u) - 1.5f) * s * y0.z;
+      acc += (float((pk1 >> 6) & 3u) - 1.5f) * s * y0.w;
+      acc += (float((pk1 >> 8) & 3u) - 1.5f) * s * y1.x;
+      acc += (float((pk1 >> 10) & 3u) - 1.5f) * s * y1.y;
+      acc += (float((pk1 >> 12) & 3u) - 1.5f) * s * y1.z;
+      acc += (float((pk1 >> 14) & 3u) - 1.5f) * s * y1.w;
+      acc += (float((pk1 >> 16) & 3u) - 1.5f) * s * y2.x;
+      acc += (float((pk1 >> 18) & 3u) - 1.5f) * s * y2.y;
+      acc += (float((pk1 >> 20) & 3u) - 1.5f) * s * y2.z;
+      acc += (float((pk1 >> 22) & 3u) - 1.5f) * s * y2.w;
+      acc += (float((pk1 >> 24) & 3u) - 1.5f) * s * y3.x;
+      acc += (float((pk1 >> 26) & 3u) - 1.5f) * s * y3.y;
+      acc += (float((pk1 >> 28) & 3u) - 1.5f) * s * y3.z;
+      acc += (float((pk1 >> 30) & 3u) - 1.5f) * s * y3.w;
+    }
+  }
+  scores.values[tok * p.matrix_n + row + p.output_offset] = acc;
+}

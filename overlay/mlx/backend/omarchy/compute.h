@@ -3287,6 +3287,12 @@ enum class ComputeKernel : uint16_t {
   GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16,
   GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16,
   GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16,
+  // 2-bit Lloyd-Max LM-head screen GEMV (shaders/lmhead_q2_screen.comp,
+  // fast::lmhead_q2_screen): one lane per vocab row, no subgroup ops or
+  // shmem - screening scores feed a candidate set + exact rescore; the
+  // op is opt-in only (no production call site defaults to it).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  LmHeadQ2ScreenF32,
   Count,
 };
 
