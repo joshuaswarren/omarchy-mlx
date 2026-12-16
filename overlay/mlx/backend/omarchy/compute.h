@@ -3171,6 +3171,17 @@ enum class ComputeKernel : uint16_t {
   // double-buffered weight/scale/bias/x loads on the serial fast-tile loop.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4SwigluBF16R2S32W2FastP2,
+  // -DSDPA_SHUFFLE_P=1 twins of the Wave 9H single-ms decode kernels
+  // (shaders/sdpa_decode_single_ms_bf16_hd128.comp): the value phase reads
+  // each key's exp score with subgroupShuffle(p, kk & 31) instead of the s_p
+  // shared array + its workgroup barrier, which is only correct where each
+  // warp IS a 32-lane subgroup (pinned). sdpa_shuffle_p_default_part (device.h)
+  // selects these: default-on on BMG, opt-in via MLX_OMARCHY_SDPA_SHUFFLE_P=1,
+  // kill-switch =0, never on llvmpipe or subgroup_size != 32.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  SdpaDecodeSingleMsShufflePBF16Hd128,
+  SdpaDecodeSingleMsOutgateShufflePBF16Hd128,
+  SdpaDecodeSingleMsSelfNormShufflePBF16Hd128,
   Count,
 };
 

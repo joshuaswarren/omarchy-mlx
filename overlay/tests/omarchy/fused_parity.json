@@ -345,7 +345,7 @@
       "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 150,
+  "unverified_cap": 151,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -488,6 +488,7 @@
     "SdpaDecodeOnlineSg32BF16Hd128",
     "SdpaDecodeOnlineSg32BF16Hd256",
     "SdpaDecodeSingleMsOutgateBF16Hd128",
+    "SdpaDecodeSingleMsOutgateShufflePBF16Hd128",
     "SdpaDecodeSplitP2OutgateBF16Hd128",
     "SdpaDecodeSplitP2OutgateBF16Hd256",
     "SdpaDecodeSplitP2OutgateBk32BF16Hd256",

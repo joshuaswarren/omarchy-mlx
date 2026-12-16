@@ -35632,6 +35632,12 @@ void ScaledDotProductAttention::eval_gpu(
                   decode_hw.max_compute_work_group_invocations >= 128u &&
                   decode_hw.max_compute_work_group_size[0] >= 128u &&
                   decode_hw.max_compute_shared_memory_size >= 4096u);
+          // -DSDPA_SHUFFLE_P=1 twins replace s_p + its workgroup barrier with
+          // subgroupShuffle(p, kk & 31); default-on on BMG only, opt-in
+          // (=1) / kill-switch (=0) via MLX_OMARCHY_SDPA_SHUFFLE_P, never on
+          // llvmpipe or subgroup_size != 32.
+          const bool shuffle_p = omarchy::sdpa_shuffle_p_default_part(
+              decode_hw.device_name, decode_hw.subgroup_size);
           if (encoder.device().compute().binding_limit() >= 7u) {
             if (auto og = resolve_sdpa_outgate(true); og.has_value()) {
               array& tail_out = *og->tail;
@@ -35696,8 +35702,10 @@ void ScaledDotProductAttention::eval_gpu(
                   sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
                   binding(*og->gate)};
               encoder.dispatch_compute(
-                  omarchy::ComputeKernel::
-                      SdpaDecodeSingleMsOutgateBF16Hd128,
+                  shuffle_p
+                      ? omarchy::ComputeKernel::
+                            SdpaDecodeSingleMsOutgateShufflePBF16Hd128
+                      : omarchy::ComputeKernel::SdpaDecodeSingleMsOutgateBF16Hd128,
                   sb,
                   sp,
                   checked_u32(heads, tag, out),
@@ -35756,7 +35764,9 @@ void ScaledDotProductAttention::eval_gpu(
               mask_arr != nullptr ? binding(*mask_arr) : binding(q),
               sinks_arr != nullptr ? binding(*sinks_arr) : binding(q)};
           encoder.dispatch_compute(
-              omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128,
+              shuffle_p
+                  ? omarchy::ComputeKernel::SdpaDecodeSingleMsShufflePBF16Hd128
+                  : omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128,
               sb,
               sp,
               checked_u32(heads, tag, out),
@@ -42581,12 +42591,18 @@ void InklingConvSdpaDecode::eval_gpu(
           hw.max_compute_work_group_invocations >= 128u &&
           hw.max_compute_work_group_size[0] >= 128u &&
           hw.max_compute_shared_memory_size >= 4096u);
+  // -DSDPA_SHUFFLE_P=1 twin (MLX_OMARCHY_SDPA_SHUFFLE_P; default-on on BMG
+  // only, never on llvmpipe or subgroup_size != 32).
+  const bool shuffle_p =
+      omarchy::sdpa_shuffle_p_default_part(hw.device_name, hw.subgroup_size);
   std::array<omarchy::ComputeBinding, 16> bindings{
       binding(q), binding(pk), binding(pv), binding(out), binding(qs), binding(sinks),
       binding(gate), binding(kr), binding(vr), binding(r), binding(rs), binding(kst),
       binding(vst), binding(kw), binding(vw), binding(proj)};
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::SdpaDecodeSingleMsSelfNormBF16Hd128,
+      shuffle_p
+          ? omarchy::ComputeKernel::SdpaDecodeSingleMsSelfNormShufflePBF16Hd128
+          : omarchy::ComputeKernel::SdpaDecodeSingleMsSelfNormBF16Hd128,
       bindings,
       p,
       checked_u32(Hq, tag, out),

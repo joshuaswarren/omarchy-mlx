@@ -1324,6 +1324,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     auto x_rt = round_trip(stream, x_values, bfloat16);
     array x(x_rt.begin(), Shape{m, k}, bfloat16);
     unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+    omarchy::env_note_eval();
     unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
     omarchy::env_note_eval();
     // RADV GFX1201's shipped small-m pick is the 16-row Rows4 build
@@ -1355,6 +1356,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     }
     // Env off-switch restores the shipped 64-row pick.
     setenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M", "0", 1);
+    omarchy::env_note_eval();
     setenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M", "0", 1);
     omarchy::env_note_eval();
     array out_shipped = quantized_matmul(
@@ -1366,6 +1368,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
         omarchy::trace::counters().last_dispatched_kernel.load(),
         id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
     unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+    omarchy::env_note_eval();
     unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
     omarchy::env_note_eval();
     // bf16 values widen to f32 exactly, so element equality here is the
@@ -1396,6 +1399,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
         id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
   }
   unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
   omarchy::env_note_eval();
 }
@@ -1637,6 +1641,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     CHECK_EQ(differ, size_t{0});
   }
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_SDPA_ONLINE");
   omarchy::env_note_eval();
 }
@@ -1778,6 +1783,7 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       // class: k_len <= 2304) - split="1" already counts as the explicit
       // split override that keeps the online arm off.
       setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
+      omarchy::env_note_eval();
       setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", split, 1);
       omarchy::env_note_eval();
       array out = fast::scaled_dot_product_attention(
@@ -1786,6 +1792,7 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       *error = evaluation_error(out);
       omarchy::get_command_encoder(stream).synchronize();
       unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+      omarchy::env_note_eval();
       unsetenv("MLX_OMARCHY_SDPA_ONLINE");
       omarchy::env_note_eval();
       return out;
@@ -3382,6 +3389,7 @@ TEST_CASE("capsim g13c swiglu r2s19 prefers over r1") {
   EnvScope r1("MLX_OMARCHY_SWIGLU_R1");
   EnvScope r19("MLX_OMARCHY_SWIGLU_R2S19");
   unsetenv("MLX_OMARCHY_SWIGLU_R1");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
   omarchy::env_note_eval();
 
@@ -3667,6 +3675,43 @@ TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
   // default and gdn_conv_sg32_fast_default; +6.7% measured ABBA).
   CHECK(gdn_conv_coalesced_f32a_default(b60));
   CHECK(gdn_conv_sg32_fast_default(b60));
+}
+
+// SDPA_SHUFFLE_P twins of the single-ms decode kernels (PR #2473): the
+// value phase reads p via subgroupShuffle(p, kk & 31), which needs warp ==
+// 32-lane subgroup, so llvmpipe and any subgroup_size != 32 are refused
+// outright - even with the env opt-in. Default-on on BMG (B60) only;
+// MLX_OMARCHY_SDPA_SHUFFLE_P=0 kills, =1 opts an unmeasured part in.
+TEST_CASE("capsim sdpa shuffle p part resolver") {
+  using namespace omarchy;
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llvmpipe = "llvmpipe (LLVM 19.1.7, 256 bits)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+
+  unsetenv("MLX_OMARCHY_SDPA_SHUFFLE_P");
+  omarchy::env_note_eval();
+  CHECK(sdpa_shuffle_p_default_part(b60, 32u));
+  CHECK(!sdpa_shuffle_p_default_part(g14c, 32u));
+  CHECK(!sdpa_shuffle_p_default_part(radv, 32u));
+  CHECK(!sdpa_shuffle_p_default_part(b60, 64u));
+  CHECK(!sdpa_shuffle_p_default_part(llvmpipe, 32u));
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_SHUFFLE_P");
+    setenv("MLX_OMARCHY_SDPA_SHUFFLE_P", "1", 1);
+    omarchy::env_note_eval();
+    CHECK(sdpa_shuffle_p_default_part(g14c, 32u));
+    CHECK(sdpa_shuffle_p_default_part(b60, 32u));
+    // The llvmpipe / subgroup_size != 32 refusal is absolute.
+    CHECK(!sdpa_shuffle_p_default_part(llvmpipe, 32u));
+    CHECK(!sdpa_shuffle_p_default_part(g14c, 16u));
+    setenv("MLX_OMARCHY_SDPA_SHUFFLE_P", "0", 1);
+    omarchy::env_note_eval();
+    CHECK(!sdpa_shuffle_p_default_part(b60, 32u));
+    CHECK(!sdpa_shuffle_p_default_part(g14c, 32u));
+  }
+  unsetenv("MLX_OMARCHY_SDPA_SHUFFLE_P");
+  omarchy::env_note_eval();
 }
 
 // RTX 5060 Ti (NVIDIA, driver 620.73.04): the five decode fast paths
@@ -4148,6 +4193,7 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   // Unset: the device tables rule - 2048 off on G13C; the 4096 carve-outs on,
   // and R2S32W2 stays G14C-only (2048 and 4096 alike).
   unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_RESNORM_R2S32");
   omarchy::env_note_eval();
   CHECK(!qmm_resnorm_vec4_default(g13c));
@@ -4162,6 +4208,7 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   // overload shapes, including the two-arg vec4 route at the G13C 4096
   // width that the device-table path would otherwise allow.
   setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_RESNORM_R2S32", "0", 1);
   omarchy::env_note_eval();
   CHECK(!qmm_resnorm_vec4_default(g14c));
@@ -4174,10 +4221,12 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   // (Vec4 alone, and R2S32W2 at the 2048 lm_head width with or without
   // Vec4 paired).
   setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_RESNORM_R2S32");
   omarchy::env_note_eval();
   CHECK(qmm_resnorm_vec4_default(g13c));
   unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
   omarchy::env_note_eval();
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
@@ -4199,6 +4248,7 @@ TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
   EnvScope sw_p2("MLX_OMARCHY_SWIGLU_R2S19_P2");
   EnvScope rn_p2("MLX_OMARCHY_RESNORM_D2560_P2");
   unsetenv("MLX_OMARCHY_SWIGLU_R2S19_P2");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_RESNORM_D2560_P2");
   omarchy::env_note_eval();
 
@@ -4210,6 +4260,7 @@ TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
 
   // =1 opts any part in; =0 and the empty string behave as unset.
   setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "1", 1);
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_RESNORM_D2560_P2", "1", 1);
   omarchy::env_note_eval();
   CHECK(qmm_swiglu_r2s19_p2_want(g13c));

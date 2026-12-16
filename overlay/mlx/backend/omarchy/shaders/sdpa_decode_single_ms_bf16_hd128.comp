@@ -21,6 +21,17 @@
 //   and sum fold gl_NumSubgroups partials, because llvmpipe runs this
 //   workgroup as eight 16-lane subgroups while it reports 32-lane ones.
 //
+// -DSDPA_SHUFFLE_P=1 (SdpaDecodeSingleMs{,Outgate,SelfNorm}ShufflePBF16Hd128,
+// selected by sdpa_shuffle_p_default_part in device.h): at the pinned 32-lane
+// subgroup size each warp IS the subgroup that computed its 32 keys' exp
+// scores, so the value phase reads them with subgroupShuffle(p, kk & 31)
+// instead of the s_p[BK] shared array - one workgroup barrier plus BK shared
+// writes/reads per 128-key block removed, p bit-identical. The b_sum fold
+// moves after the value-phase barrier in the same association order, so the
+// output stays bit-exact. The default build (SDPA_SHUFFLE_P=0) keeps the
+// shared-memory path, which also runs on llvmpipe's effective 16-lane
+// subgroups and on unmeasured parts; the shuffle twin is never selected there.
+//
 // -DSDPA_SELFNORM=1 (with -DSDPA_OUTGATE=1, SdpaDecodeSingleMsSelfNormBF16Hd128,
 // mx.fast.inkling_conv_sdpa_decode): one Inkling sliding-attention decode token
 // (q_len 1) straight from its raw q, k, v and rel projections. Before the key
@@ -37,8 +48,14 @@
 // warp w is subgroup w.
 
 #version 460
+#ifndef SDPA_SHUFFLE_P
+#define SDPA_SHUFFLE_P 0
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#if SDPA_SHUFFLE_P
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -156,7 +173,9 @@ const uint WARPS = 4u;
 const uint MAX_SUBGROUPS = 8u;  // 128-wide at 16 lanes
 
 shared float s_q[D];
+#if !SDPA_SHUFFLE_P
 shared float s_p[BK];
+#endif
 shared float s_max[MAX_SUBGROUPS];
 shared float s_sum[MAX_SUBGROUPS];
 shared float s_vred[WARPS * D];
@@ -467,17 +486,26 @@ void main() {
       b_max = max(b_max, s_max[s]);
     }
     float p = (valid && b_max > NEGINF && score > NEGINF) ? exp(score - b_max) : 0.0;
+#if SDPA_SHUFFLE_P
+    // No s_p shared array and no barrier here: the value phase runs on the
+    // same subgroup that computed each key's p (warp == subgroup at the
+    // pinned 32-lane size), so subgroupShuffle broadcasts it - one workgroup
+    // barrier and BK shared writes/reads per block removed. p is bit-identical.
+#else
     s_p[t] = p;
+#endif
     float sg_s = subgroupAdd(p);
     if (lane == 0u) {
       s_sum[sg] = sg_s;
     }
+#if !SDPA_SHUFFLE_P
     barrier();
 
     float b_sum = s_sum[0u];
     for (uint s = 1u; s < gl_NumSubgroups; ++s) {
       b_sum += s_sum[s];
     }
+#endif
 
     // 4. Value phase: 4 warps x 32 keys; each lane owns 4 contiguous dims.
     uint nk = min(BK, k_len - block * BK);
@@ -497,7 +525,11 @@ void main() {
           uintBitsToFloat(vw.x & 0xffff0000u),
           uintBitsToFloat(vw.y << 16u),
           uintBitsToFloat(vw.y & 0xffff0000u));
+#if SDPA_SHUFFLE_P
+      o_blk = fma(vec4(subgroupShuffle(p, kk & 31u)), vv, o_blk);
+#else
       o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+#endif
     }
     if (own_cur) {
       uvec2 vw = uvec2(s_vc[2u * wlane], s_vc[2u * wlane + 1u]);
@@ -506,7 +538,11 @@ void main() {
           uintBitsToFloat(vw.x & 0xffff0000u),
           uintBitsToFloat(vw.y << 16u),
           uintBitsToFloat(vw.y & 0xffff0000u));
+#if SDPA_SHUFFLE_P
+      o_blk = fma(vec4(subgroupShuffle(p, (k_end - 1u) & 31u)), vv, o_blk);
+#else
       o_blk = fma(vec4(s_p[k_end - 1u]), vv, o_blk);
+#endif
     }
 #else
     for (uint kk = k_start; kk < k_end; ++kk) {
@@ -516,7 +552,11 @@ void main() {
           uintBitsToFloat(vw.x & 0xffff0000u),
           uintBitsToFloat(vw.y << 16u),
           uintBitsToFloat(vw.y & 0xffff0000u));
+#if SDPA_SHUFFLE_P
+      o_blk = fma(vec4(subgroupShuffle(p, kk & 31u)), vv, o_blk);
+#else
       o_blk = fma(vec4(s_p[kk]), vv, o_blk);
+#endif
     }
 #endif
 
@@ -527,6 +567,15 @@ void main() {
     s_vred[dst + 2u] = o_blk.z;
     s_vred[dst + 3u] = o_blk.w;
     barrier();
+#if SDPA_SHUFFLE_P
+    // b_sum folds here (after this barrier): s_sum was written before the
+    // value phase, and this barrier orders every subgroup's write before the
+    // fold. Same association order as the shared path -> bit-exact.
+    float b_sum = s_sum[0u];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+      b_sum += s_sum[s];
+    }
+#endif
     float o_t = s_vred[0u * D + t] + s_vred[1u * D + t] +
                 s_vred[2u * D + t] + s_vred[3u * D + t];
     if (block == 0u) {
