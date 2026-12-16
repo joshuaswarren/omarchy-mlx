@@ -393,10 +393,12 @@ void main() {
   float row_max = s_tree[0];
 
   // Denominator: strided sequential exp-sum per lane, then the tree.
-  // The three cross-subgroup levels (128/64/32) stay in shared memory;
-  // the five in-subgroup levels (16..1) run as subgroupShuffleDown, which
-  // pairs lane t with lane t+stride exactly like the shared tree (own value
-  // on the left) and moves bits verbatim, so the total is bit-identical.
+  // On `apple` the three cross-subgroup levels (128/64/32) stay in
+  // shared memory and the five in-subgroup levels (16..1) run as
+  // subgroupShuffleDown, which pairs lane t with lane t+stride exactly
+  // like the shared tree (own value on the left) and moves bits
+  // verbatim, so the total is bit-identical; non-32-lane devices run
+  // the full shared-memory tree for all eight levels.
   {
     float local_sum = 0.0;
     for (uint index = thread; index < key_end; index += 256u) {
@@ -405,42 +407,52 @@ void main() {
     s_qrow[thread] = local_sum;
   }
   barrier();
-  for (uint stride = 128u; stride >= 32u; stride >>= 1u) {
-    if (thread < stride) {
-      s_qrow[thread] += s_qrow[thread + stride];
+  if (apple) {
+    for (uint stride = 128u; stride >= 32u; stride >>= 1u) {
+      if (thread < stride) {
+        s_qrow[thread] += s_qrow[thread + stride];
+      }
+      barrier();
+    }
+    {
+      // The shuffles are collective: every lane in the subgroup calls
+      // subgroupShuffleDown unconditionally and only the add is
+      // guarded, so lane t always receives lane t+stride's current
+      // value.
+      float v = s_qrow[thread];
+      float w = subgroupShuffleDown(v, 16u);
+      if (thread < 16u) {
+        v += w;
+      }
+      w = subgroupShuffleDown(v, 8u);
+      if (thread < 8u) {
+        v += w;
+      }
+      w = subgroupShuffleDown(v, 4u);
+      if (thread < 4u) {
+        v += w;
+      }
+      w = subgroupShuffleDown(v, 2u);
+      if (thread < 2u) {
+        v += w;
+      }
+      w = subgroupShuffleDown(v, 1u);
+      if (thread < 1u) {
+        v += w;
+      }
+      if (thread == 0u) {
+        s_qrow[0] = v;
+      }
     }
     barrier();
-  }
-  {
-    // The shuffles are collective: every lane in the subgroup calls
-    // subgroupShuffleDown unconditionally and only the add is guarded,
-    // so lane t always receives lane t+stride's current value.
-    float v = s_qrow[thread];
-    float w = subgroupShuffleDown(v, 16u);
-    if (thread < 16u) {
-      v += w;
-    }
-    w = subgroupShuffleDown(v, 8u);
-    if (thread < 8u) {
-      v += w;
-    }
-    w = subgroupShuffleDown(v, 4u);
-    if (thread < 4u) {
-      v += w;
-    }
-    w = subgroupShuffleDown(v, 2u);
-    if (thread < 2u) {
-      v += w;
-    }
-    w = subgroupShuffleDown(v, 1u);
-    if (thread < 1u) {
-      v += w;
-    }
-    if (thread == 0u) {
-      s_qrow[0] = v;
+  } else {
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (thread < stride) {
+        s_qrow[thread] += s_qrow[thread + stride];
+      }
+      barrier();
     }
   }
-  barrier();
   float normalizer = 1.0 / s_qrow[0];
 
   // Probs in place: exp recomputed from the stored f32 scores.

@@ -20,16 +20,18 @@ normalizer read) = 10 barriers. New shape, bit-exact by construction:
 - The tree runs on `s_qrow` (dead after the score loop) instead of `s_tree`,
   so the max tree's result stays intact and the barrier after the `row_max`
   read drops.
-- Cross-subgroup levels (strides 128/64/32) stay in shared memory with one
-  barrier each; the five in-subgroup levels (16..1) run as
-  `subgroupShuffleDown`, called unconditionally by every lane (only the add
-  is guarded) so lane t always receives lane t+stride's current value.
-  Pairing and operand order are identical to the shared tree (lane t with
-  lane t+stride, own value on the left) and the shuffle moves bits verbatim,
-  so the total is bit-identical (float32 simulation of both reductions over
+- On 32-lane devices (`apple` flag): cross-subgroup levels (strides
+  128/64/32) stay in shared memory with one barrier each; the five
+  in-subgroup levels (16..1) run as `subgroupShuffleDown`, called
+  unconditionally by every lane (only the add is guarded) so lane t
+  always receives lane t+stride's current value. Pairing and operand
+  order are identical to the shared tree (lane t with lane t+stride,
+  own value on the left) and the shuffle moves bits verbatim, so the
+  total is bit-identical (float32 simulation of both reductions over
   random data: bit-identical; first build with guarded shuffle calls
   diverged — collective ops must not be predicated off, fixed before
-  shipping).
+  shipping). Non-32-lane devices (llvmpipe) keep the full eight-level
+  shared-memory tree.
 - Lane 0 writes the total to `s_qrow[0]`, one barrier, all lanes read it;
   the trailing barrier after the normalizer read drops because the probs
   loop touches only per-lane-owned `s_stream` slots.
