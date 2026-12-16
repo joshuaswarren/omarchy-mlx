@@ -176,7 +176,7 @@ Tools in this layer:
   (platform-gate first, then these three), installs mlx-lm @
   `94cdcae` with `--no-deps` so its `mlx` dep does not pull the
   upstream Metal wheel, installs mlx-vlm @
-  `ea79808` with `--no-deps`, runs
+  `17b6dd1` (v0.8.5) with `--no-deps`, runs
   `OMARCHY_ROOT/scripts/apply-mlx-lm-patches.sh` (which
   auto-selects the 0.32 series via the `StopSequences`
   marker), and prints the server smoke command.
