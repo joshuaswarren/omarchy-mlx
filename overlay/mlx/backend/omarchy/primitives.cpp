@@ -42679,8 +42679,8 @@ void InklingMessageGatePreDown::eval_gpu(
   const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_MG_PREDOWN_VEC4");
   const bool vec4_disabled =
       vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0;
-  const char* r2_env = omarchy::env_str("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
-  const bool r2_disabled = r2_env != nullptr && std::strcmp(r2_env, "0") == 0;
+  const bool r2_part =
+      omarchy::inkling_mg_predown_r2_default_part(mg_caps.device_name);
   constexpr uint32_t kMgPreDownVec4SharedBytes = 384u;
   constexpr uint32_t kMgPreDownVec4R2SharedBytes = 512u;
   const bool vec4_aligned = D > 0u && (D & 3u) == 0u &&
@@ -42708,10 +42708,10 @@ void InklingMessageGatePreDown::eval_gpu(
       mg_caps.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
   const bool vec4_r2_ok = can_vec4_r2 &&
       (sel == "vec4_r2" ||
-       (sel.empty() && !fast_part && !vec4_disabled && !r2_disabled));
+       (sel.empty() && !fast_part && !vec4_disabled && r2_part));
   const bool batch4_vec4_r2_ok = can_batch4_vec4_r2 &&
       (sel == "batch4_vec4_r2" ||
-       (sel.empty() && !rowinv && !fast_part && !vec4_disabled && !r2_disabled));
+       (sel.empty() && !rowinv && !fast_part && !vec4_disabled && r2_part));
   const bool vec4_ok = can_vec4 && !vec4_r2_ok &&
       (sel == "vec4" || (sel.empty() && !fast_part && !vec4_disabled));
   const bool batch4_vec4_ok = can_batch4_vec4 && !batch4_vec4_r2_ok &&

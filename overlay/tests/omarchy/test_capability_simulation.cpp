@@ -2805,6 +2805,20 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!inkling_mg_predown_fast_part(g15g));
   CHECK(!inkling_mg_predown_fast_part("Apple M5 Max (G17C B1)"));
   CHECK(inkling_mg_predown_fast_part("Apple M1 (G13G B1)"));
+  // BMG keeps the plain vec4 pre-down build by default (the R2 twin
+  // measured -2.5% decode on the B60); every other part keeps R2.
+  {
+    unsetenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
+    CHECK(!inkling_mg_predown_r2_default_part(
+        "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
+    CHECK(inkling_mg_predown_r2_default_part(g15g));
+    CHECK(inkling_mg_predown_r2_default_part("Apple M1 (G13G B1)"));
+    setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "1", 1);
+    CHECK(inkling_mg_predown_r2_default_part(
+        "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
+    setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "0", 1);
+    CHECK(!inkling_mg_predown_r2_default_part(g15g));
+  }
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));
   CHECK(wave_sched_default_part(g15g));
