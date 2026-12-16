@@ -826,8 +826,12 @@ def build_payload(kind, quick, manifest, generated_at=None, benchmark=None,
     # apple,t8103 identifies the chip that every other M1 machine shares.
     soc = next((c for c in compatible
                 if re.match(r"^apple,t\d{4}", c)), None)
-    host_cpu = host.get("cpu_online")
     cpu = host.get("cpu") or {}
+    # Pair sysfs online with present. On Linux host.cpu_online is the
+    # collector's affinity, which can be narrower than the machine.
+    host_cpu = cpu.get("online")
+    if not isinstance(host_cpu, int):
+        host_cpu = host.get("cpu_online")
     boot = host.get("boot") or {}
     cmdline = host.get("cmdline")
     ane_dt = (quick.get("ane") or {}).get("devicetree") or {}

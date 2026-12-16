@@ -435,6 +435,15 @@ class FleetGapAccessors(unittest.TestCase):
         self.assertIs(query.record_ane_dt(record)[0], False)
         self.assertIn("v1.5.2", query.record_boot_chain(record) or "")
 
+    def test_pinned_process_does_not_hide_online_cores(self):
+        record = quick_m2_record()
+        host = record["payload"]["host"]
+        host["cpu_online"] = 1
+        host["cpu"] = {"present": 8, "online": 8}
+        self.assertIn("cores=8/8", query.one_line(record))
+        host["cpu"]["online"] = None
+        self.assertEqual(query.record_cpu_online(record), 1)
+
     def test_nested_compatible_list_becomes_blob(self):
         record = nested_shortfall_record()
         record["payload"]["ane"]["devicetree"] = {

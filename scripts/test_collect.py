@@ -940,13 +940,22 @@ class BuildPayload(unittest.TestCase):
                                    benchmark=rows)
         self.assertEqual(len(payload["benchmark"]), 16)
 
-    def test_cpu_online_is_carried(self):
+    def test_cpu_online_without_topology(self):
+        quick = {"host": {"cpu_online": 4, "cpu": {"present": 4}}}
+        payload = cc.build_payload("deep", quick, self.MANIFEST)
+        self.assertEqual(payload["cpu_online"], 4)
+        self.assertIsNone(cc.build_payload("deep", {}, {})["cpu_online"])
+
+    def test_summary_uses_online_cores_when_process_is_pinned(self):
         quick = json.loads(json.dumps(self.QUICK))
         quick["host"]["cpu_online"] = 1
-        payload = cc.build_payload("deep", quick, self.MANIFEST)
-        self.assertEqual(payload["cpu_online"], 1)
-        self.assertIsNone(
-            cc.build_payload("deep", self.QUICK, self.MANIFEST)["cpu_online"])
+        quick["host"]["cpu"] = {"present": 8, "online": 8}
+        quick["host"]["core_shortfall"] = None
+        for kind in ("quick", "deep"):
+            payload = cc.build_payload(kind, quick, self.MANIFEST)
+            self.assertEqual(payload["cpu_online"], 8)
+            self.assertIs(payload["core_shortfall"], False)
+        self.assertEqual(quick["host"]["cpu_online"], 1)
 
     def test_fleet_gap_fields_are_carried(self):
         quick = json.loads(json.dumps(self.QUICK))

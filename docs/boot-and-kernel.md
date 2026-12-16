@@ -290,8 +290,13 @@ rejects unknown fields.
 The payload carries `cpu_online`, `kernel`, `chip`, and a `benchmark`
 array with `tflops` and `median_ms` per case.
 
-This failure has a signature in that data: `cpu_online` is `1` while the
-GPU-bound `tflops` values look normal. A one-core machine produces
-plausible GPU numbers and unusable host-bound numbers. On the test
-machine that signature came from a bootloader device-tree override, so
-treat a low `cpu_online` on a `t8103` submission as the first suspect.
+Since [#2463](https://github.com/joshuaswarren/omarchy-mlx/pull/2463),
+Linux summaries use the sysfs online count for `cpu_online` when
+available. Earlier collectors reported the process affinity count.
+The field alone cannot tell you which meaning applies.
+
+On the test `t8103`, a bootloader device-tree override left one CPU online
+while GPU-bound `tflops` still looked normal. A pinned benchmark can also
+give poor host-bound results with every CPU online. In a deep archive,
+compare `host.cpu_online` (process affinity) with `host.cpu.online`
+(system) in `quick.json` to distinguish the two.
