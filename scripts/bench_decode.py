@@ -267,6 +267,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-tokens", type=int, default=4,
                     help="untimed tokens generated first")
+    ap.add_argument("--prefill-step", type=int, default=None,
+                    help="prefill chunk size passed to generate_step; each "
+                         "chunk is a separate eval, so its temporaries are "
+                         "released between chunks")
     ap.add_argument("--raw-prompt", action="store_true",
                     help="skip the chat template")
     ap.add_argument("--self-test", action="store_true")
@@ -361,6 +365,43 @@ def main():
     detokenizer = tokenizer.detokenizer
     tokenizer._detokenizer_class = lambda _: detokenizer
 
+    # Prefill workspace guard (discrete heaps only). On devices without a
+    # flash-SDPA route the composed prefill materializes an f32
+    # [q_heads, T, L] score plane per layer, and allocator temporaries
+    # are not released until the eval ends — so one eval retains
+    # n_layers * q_heads * T * L * 4 bytes (measured: Qwen3-4B ctx1921
+    # peaked ~17.7GB on a ~15.5GB RTX 5060 Ti heap, w7Z receipt
+    # w7Z-jw16-5060ti-hd256-online). --prefill-step bounds T per eval.
+    # Warns early; the named OOM refusal below is the hard failure.
+    try:
+        di_guard = mx.device_info()
+        margs = getattr(model, "args", None)
+        n_layers = getattr(margs, "num_hidden_layers", None)
+        q_heads = getattr(margs, "num_attention_heads", None)
+        if (not di_guard.get("unified_memory") and n_layers and q_heads
+                and not args.mtp):
+            step = args.prefill_step or 2048
+            length = int(prompt_ids.size)
+            retained = n_layers * q_heads * min(step, length) * length * 4
+            # The device-local heap (card VRAM) is not exposed to Python —
+            # device_info total_memory sums every heap including the BAR.
+            # 8 GiB of retained planes is beyond every discrete card in
+            # the smallest supported class once weights and KV land.
+            bound = 8 << 30
+            if retained > bound:
+                suggest = max(64, int(step * bound / retained / 64) * 64)
+                print(f"WARNING: estimated prefill workspace "
+                      f"{retained / 1e9:.1f}GB "
+                      f"({n_layers} layers x {q_heads} heads x "
+                      f"{min(step, length)}x{length} f32 planes are held "
+                      f"until the eval ends on this device) will not fit "
+                      f"smaller discrete heaps; "
+                      f"--prefill-step {suggest} or smaller keeps it "
+                      f"under ~8GiB",
+                      file=sys.stderr)
+    except Exception:
+        pass  # advisory only; never block a run on the estimate
+
     mtp_stats = {}
 
     def generate(n):
@@ -385,6 +426,8 @@ def main():
                     yield y
             return mtp_iter()
         gen_kwargs = {"max_tokens": n, "sampler": sampler}
+        if args.prefill_step is not None:
+            gen_kwargs["prefill_step_size"] = args.prefill_step
         if args.kv_bits is not None:
             gen_kwargs["kv_bits"] = args.kv_bits
             gen_kwargs["kv_group_size"] = args.kv_group_size
@@ -392,16 +435,30 @@ def main():
         return stream_generate(
             model, tokenizer, prompt_ids, **gen_kwargs)
 
-    if args.warmup_tokens:
-        for _ in generate(args.warmup_tokens):
-            pass
-        mtp_stats.clear()
+    try:
+        if args.warmup_tokens:
+            for _ in generate(args.warmup_tokens):
+                pass
+            mtp_stats.clear()
 
-    t0 = time.monotonic_ns()
-    generated_ids = []
-    run_stats = {"prompt_tokens": int(prompt_ids.size)}
-    times, n = run_generation(generate(args.tokens), generated_ids,
-                              run_stats)
+        t0 = time.monotonic_ns()
+        generated_ids = []
+        run_stats = {"prompt_tokens": int(prompt_ids.size)}
+        times, n = run_generation(generate(args.tokens), generated_ids,
+                                  run_stats)
+    except Exception as exc:
+        if ("out of" in str(exc).lower() and "memory" in str(exc).lower()
+                or "OUT_OF_DEVICE_MEMORY" in str(exc)
+                or "OUT_OF_HOST_MEMORY" in str(exc)):
+            print(f"REFUSING TO EMIT NUMBERS: prefill workspace OOM — "
+                  f"this device held ~{int(prompt_ids.size)} prompt tokens' "
+                  f"worth of per-layer f32 score planes to eval end "
+                  f"({exc}); rerun with --prefill-step to bound the chunk "
+                  f"size (verified: Qwen3-4B ctx1921 completes at "
+                  f"--prefill-step 512 on a ~15.5GB discrete heap)",
+                  file=sys.stderr)
+            sys.exit(4)
+        raise
     prefill_ns = times[0] - t0 if times else 0
     report(prefill_ns, times, args.tokens, generated_ids,
            prompt_tokens=run_stats.get("prompt_tokens"), device=device,
