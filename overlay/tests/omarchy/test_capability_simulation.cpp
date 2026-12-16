@@ -2805,6 +2805,36 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!inkling_mg_predown_fast_part(g15g));
   CHECK(!inkling_mg_predown_fast_part("Apple M5 Max (G17C B1)"));
   CHECK(inkling_mg_predown_fast_part("Apple M1 (G13G B1)"));
+  // BMG keeps the plain vec4 pre-down build by default (the R2 twin
+  // measured -2.5% decode on the B60); every other part keeps R2.
+  // Env reads are cached per eval boundary (device.h
+  // env_str/env_note_eval): cross the boundary after each setenv/unsetenv,
+  // and once more after the final unsetenv, so a stale cached value from an
+  // earlier test case cannot leak into these rows.
+  {
+    unsetenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
+    omarchy::env_note_eval();
+    CHECK(!inkling_mg_predown_r2_default_part(
+        "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
+    CHECK(inkling_mg_predown_r2_default_part(g15g));
+    CHECK(inkling_mg_predown_r2_default_part("Apple M1 (G13G B1)"));
+    setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "1", 1);
+    omarchy::env_note_eval();
+    CHECK(inkling_mg_predown_r2_default_part(
+        "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
+    setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "0", 1);
+    omarchy::env_note_eval();
+    CHECK(!inkling_mg_predown_r2_default_part(g15g));
+    // Empty string keeps the part default (old "only 0 disables" rule):
+    // BMG still off, every other part still on.
+    setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "", 1);
+    omarchy::env_note_eval();
+    CHECK(!inkling_mg_predown_r2_default_part(
+        "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
+    CHECK(inkling_mg_predown_r2_default_part(g15g));
+    unsetenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
+    omarchy::env_note_eval();
+  }
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));
   CHECK(wave_sched_default_part(g15g));
@@ -3725,6 +3755,10 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
   const bool pair_ok = c.max_compute_shared_memory_size >= 20496u;
   const bool fast_part =
       omarchy::inkling_mg_predown_fast_part(c.device_name);
+  // BMG keeps the plain vec4 build by default; the selector mirror must
+  // apply the same R2 part default as eval_gpu.
+  const bool r2_part =
+      omarchy::inkling_mg_predown_r2_default_part(c.device_name);
   // Wave 9A: on non-fast parts at N >= 3, subgroup-32 batch_sg32 preempts
   // legacy batch when the profile claims sg32 + SHUFFLE_RELATIVE + wg>=256 +
   // smem>=8256 (throwing a named capsim refusal if hardware cannot back it);
@@ -3792,7 +3826,7 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
       vec4_backed &&
       h_caps.max_compute_shared_memory_size >= kMgPreDownVec4R2SharedBytes;
   const bool vec4_picks = vec4_claimed && !fast_part;
-  const bool vec4_r2_picks = vec4_r2_claimed && !fast_part;
+  const bool vec4_r2_picks = vec4_r2_claimed && !fast_part && r2_part;
 
   auto run = [&](const char* sel,
                  const array& h,
