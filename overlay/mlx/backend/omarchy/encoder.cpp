@@ -1706,6 +1706,8 @@ void CommandEncoder::emit_pending() {
   // boundary or its wave-0 nodes can overlap that earlier work.
   if (tracker_.tracked_accesses() != 0) {
     record_dependency_barrier();
+    trace::counters().barriers_emitted++;
+    prof::get().on_barrier(true);
   }
 
   wave_nodes_.clear();
