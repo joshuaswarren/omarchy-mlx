@@ -400,13 +400,14 @@ On Linux, a machine that silently runs fewer cores than it has produces
 misleading host-bound numbers. One line shows your situation:
 
 ```bash
-nproc && cat /sys/devices/system/cpu/present
+grep . /sys/devices/system/cpu/{online,present}
 ```
 
-If `nproc` prints fewer cores than the `present` range covers, fix the
-boot before you benchmark. The collector records the same facts in
-every report: `host.cpu_online` counts the cores your process may use,
-`host.cpu.present` and `host.cpu.online` come from sysfs, and
+If fewer cores are online than present, check the boot configuration
+before you benchmark. The summary and the query tool use
+`host.cpu.online` and `host.cpu.present` from sysfs when available.
+The raw report also keeps `host.cpu_online`, the number of cores the
+process may use. Pinning the process can lower that count.
 `host.core_shortfall` is set only when fewer cores are online than
 present and no `maxcpus=` or `nosmp` boot clamp explains the gap.
 

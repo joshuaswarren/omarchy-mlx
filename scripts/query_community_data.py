@@ -219,8 +219,8 @@ def record_mlx_version(record):
 
 
 def record_cpu_online(record):
-    value = _first(record, [("cpu_online",), ("host", "cpu_online"),
-                            ("host", "cpu", "online")])
+    value = _first(record, [("host", "cpu", "online"), ("cpu_online",),
+                            ("host", "cpu_online")])
     return value if isinstance(value, int) else None
 
 
