@@ -16956,6 +16956,17 @@ struct Entry {
   std::vector<int> bounce_src;
   std::vector<array> bounce_inputs;
   bool bounce_done = false;
+  // Persistent per-copy token snapshot pools: call_chain used to
+  // allocator().malloc() one fresh buffer per copy per call, so recording
+  // K chained copies paid K host allocations every call. Two pools
+  // alternate per call, so the arrays one call returns stay valid until
+  // the second following call_chain on this entry rewrites them — a
+  // pipelined caller can hold call N's tokens through call N+1. Safe:
+  // the stream's in-order timeline wait orders a reused buffer's next
+  // write after the prior call's snapshot read, and the entry holds
+  // the arrays.
+  std::vector<array> tok_pool[2];
+  int tok_pool_parity = 0;
 };
 
 std::mutex g_mu;
@@ -17328,6 +17339,18 @@ std::vector<array> call_chain(
   int copies_open = 0;
   std::vector<array> toks;
   toks.reserve(chain_len);
+  // The snapshot pool for this call: alternating parity keeps the
+  // previous call's returned token arrays readable through this call.
+  auto& tok_pool = entry->tok_pool[entry->tok_pool_parity];
+  if (static_cast<int>(tok_pool.size()) < chain_len) {
+    tok_pool.reserve(chain_len);
+    for (int i = static_cast<int>(tok_pool.size()); i < chain_len; ++i) {
+      tok_pool.emplace_back(
+          allocator().malloc(held_tok.nbytes()),
+          held_tok.shape(),
+          held_tok.dtype());
+    }
+  }
   for (int k = 0; k < chain_len; ++k) {
     if (k > 0) {
       for (size_t b = 0; b < entry->bounce_idx.size(); ++b) {
@@ -17353,20 +17376,32 @@ std::vector<array> call_chain(
     }
     // The held buffer is the single captured write target: snapshot
     // this copy's draw inside the same batch before the next copy's
-    // argmax overwrites it.
-    array t(
-        allocator().malloc(held_tok.nbytes()),
-        held_tok.shape(),
-        held_tok.dtype());
+    // argmax overwrites it. The snapshot comes from the entry's
+    // persistent pool, so steady-state chains do no host allocation.
+    array& t = tok_pool[k];
     copy_gpu(held_tok, t, CopyType::Vector, entry->stream);
-    toks.push_back(std::move(t));
+    toks.push_back(t);
     // The replay path records no eval nodes, so the eager flush never
     // sees it: apply the same budget here, at copy boundaries. Without it
     // K copies share one submission, which holds the queue for K tokens
     // (issue #19) and keeps the GPU idle until the last copy is recorded.
     ++copies_open;
+    // Early kick (opt-in, MLX_OMARCHY_CHAIN_KICK_EARLY): when the
+    // completion timeline (the hardware fence) shows every submission
+    // so far has drained, the GPU is idle waiting on host record —
+    // commit the open copies now instead of holding them to the flush
+    // budget, so the remaining copies record while the GPU executes.
+    // Scheduling only, like every kick. Off by default: no regime has
+    // measured a gain yet.
+    bool queue_drained = false;
+    if (env_flag("MLX_OMARCHY_CHAIN_KICK_EARLY")) {
+      const uint64_t last_done = encoder.last_submitted_completion();
+      queue_drained = last_done != 0 &&
+          encoder.device().completions().drained_value() >= last_done;
+    }
     if (kick_ok && k + 1 < chain_len &&
-        chain_kick_due(
+        (queue_drained ||
+         chain_kick_due(
             chain_kick_every(),
             copies_open,
             batch_over_budget(
@@ -17377,7 +17412,7 @@ std::vector<array> call_chain(
                     encoder.device().hardware_capabilities().device_name,
                     encoder.batch_has_prefill(),
                     encoder.batch_has_moe_gather(),
-                    encoder.batch_has_moe_gather_q4())))) {
+                    encoder.batch_has_moe_gather_q4()))))) {
       if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
         std::fprintf(
             stderr,
@@ -17543,6 +17578,7 @@ std::vector<array> call_chain(
     }
     outs.push_back(std::move(tail[j]));
   }
+  entry->tok_pool_parity ^= 1;
   return outs;
 }
 
