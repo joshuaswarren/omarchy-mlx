@@ -1817,6 +1817,15 @@ shared vec2 s_fp4_lut[256];
   } \
   if (params.matrix_k % 64u == 0u && n % 8u == 0u && \
       Q4_KCONT_OK(words_per_row)) { \
+    uvec4 xa; \
+    uvec4 xb; \
+    { \
+      uint w0 = Q4_FAST_W(0u, words_per_row); \
+      if (w0 < words_per_row) { \
+        xa = OUTGATE_XWORDS(x_row + w0 * 8u); \
+        xb = OUTGATE_XWORDS(x_row + w0 * 8u + 8u); \
+      } \
+    } \
     for (uint wi_ = 0u; wi_ < Q4_FAST_ITERS(words_per_row); ++wi_) { \
       uint w = Q4_FAST_W(wi_, words_per_row); \
       if (w >= words_per_row) break; \
@@ -1837,8 +1846,17 @@ shared vec2 s_fp4_lut[256];
         bias_r[r] = LOAD_VALUE(B.values[b_base + \
             row_base[r] * groups_per_row + Q4_ROWS_GROUP(w)]); \
       } \
-      uvec4 xa = OUTGATE_XWORDS(x_row + w * 8u); \
-      uvec4 xb = OUTGATE_XWORDS(x_row + w * 8u + 8u); \
+      uvec4 xa_next; \
+      uvec4 xb_next; \
+      uint w_next = Q4_FAST_W(wi_ + 1u, words_per_row); \
+      if (wi_ + 1u < Q4_FAST_ITERS(words_per_row) && \
+          w_next < words_per_row) { \
+        xa_next = OUTGATE_XWORDS(x_row + w_next * 8u); \
+        xb_next = OUTGATE_XWORDS(x_row + w_next * 8u + 8u); \
+      } else { \
+        xa_next = xa; \
+        xb_next = xb; \
+      } \
       Q4_QUAD_ROWS(wa[r], xa.x, xa.y) \
       Q4_QUAD_ROWS(wa[r] >> 16u, xa.z, xa.w) \
       Q4_QUAD_ROWS(wb[r], xb.x, xb.y) \
@@ -1847,6 +1865,8 @@ shared vec2 s_fp4_lut[256];
         precise float bias_term = input_sum * bias_r[r]; \
         acc[r] += fma(scale_r[r], dot[r], bias_term); \
       } \
+      xa = xa_next; \
+      xb = xb_next; \
     } \
   } else { \
     for (uint w = lane_in_slot; w < words_per_row; w += LANES) { \
