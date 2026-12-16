@@ -347,7 +347,11 @@ void main() {
   }
   barrier();
 
-  // Row max: strided scan then the 256-lane binary tree.
+  // Row max: strided per-lane scan, then on `apple` a subgroupMax over
+  // each 32-lane subgroup and one 8-way combine (IEEE max is exact and
+  // order-independent, so the result is bit-identical to the 256-lane
+  // binary max tree it replaces, which cost 9 barriers; this costs 2).
+  // Non-32-lane devices keep the shared-memory tree.
   {
     float local_max = uintBitsToFloat(0xff800000u);
     for (uint index = thread; index < key_end; index += 256u) {
@@ -356,14 +360,30 @@ void main() {
         local_max = next;
       }
     }
-    s_tree[thread] = local_max;
-  }
-  barrier();
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-    if (thread < stride) {
-      s_tree[thread] = max(s_tree[thread], s_tree[thread + stride]);
+    if (apple) {
+      float sg_max = subgroupMax(local_max);
+      if (gl_SubgroupInvocationID == 0u) {
+        s_parts[gl_SubgroupID] = sg_max;
+      }
+      barrier();
+      float partial = gl_SubgroupID == 0u && gl_SubgroupInvocationID < 8u
+          ? s_parts[gl_SubgroupInvocationID]
+          : -uintBitsToFloat(0x7f800000u);
+      float row_max = subgroupMax(partial);
+      if (thread == 0u) {
+        s_tree[0] = row_max;
+      }
+      barrier();
+    } else {
+      s_tree[thread] = local_max;
+      barrier();
+      for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (thread < stride) {
+          s_tree[thread] = max(s_tree[thread], s_tree[thread + stride]);
+        }
+        barrier();
+      }
     }
-    barrier();
   }
   float row_max = s_tree[0];
   barrier();

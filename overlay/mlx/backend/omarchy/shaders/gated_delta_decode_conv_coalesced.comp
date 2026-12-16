@@ -631,18 +631,23 @@ void main() {
 #endif
 
   uint c0 = lane * 4u;
-  float skg0 = skg[c0 + 0u];
-  float skg1 = skg[c0 + 1u];
-  float skg2 = skg[c0 + 2u];
-  float skg3 = skg[c0 + 3u];
-  float sk0 = sk[c0 + 0u];
-  float sk1 = sk[c0 + 1u];
-  float sk2 = sk[c0 + 2u];
-  float sk3 = sk[c0 + 3u];
-  float sq0 = sq[c0 + 0u];
-  float sq1 = sq[c0 + 1u];
-  float sq2 = sq[c0 + 2u];
-  float sq3 = sq[c0 + 3u];
+  // c0 is a multiple of 4, so each triple below is one 16-byte LDS.128;
+  // the component values are bit-identical to the scalar reads.
+  vec4 skg_v = vec4(skg[c0], skg[c0 + 1u], skg[c0 + 2u], skg[c0 + 3u]);
+  vec4 sk_v = vec4(sk[c0], sk[c0 + 1u], sk[c0 + 2u], sk[c0 + 3u]);
+  vec4 sq_v = vec4(sq[c0], sq[c0 + 1u], sq[c0 + 2u], sq[c0 + 3u]);
+  float skg0 = skg_v.x;
+  float skg1 = skg_v.y;
+  float skg2 = skg_v.z;
+  float skg3 = skg_v.w;
+  float sk0 = sk_v.x;
+  float sk1 = sk_v.y;
+  float sk2 = sk_v.z;
+  float sk3 = sk_v.w;
+  float sq0 = sq_v.x;
+  float sq1 = sq_v.y;
+  float sq2 = sq_v.z;
+  float sq3 = sq_v.w;
 
   {
 #ifdef GDN_SG32_FAST
