@@ -1511,6 +1511,23 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
+// loop and fma order to ...D4096P2 (0-ULP by construction); the
+// QMM_RESNORM_D4096_512T epilogue runs the last-workgroup norm on 512
+// lanes with 1 uvec4/thread instead of 256 lanes x 2 uvec4, keeping the
+// exact 16-subgroup reduction tree of fast_norm_apple.comp's 512-thread
+// path. Default ON for RADV GFX1201 (RX 9070); MLX_OMARCHY_RESNORM_D4096_P3=0
+// restores the 256-lane P2 epilogue, =1 opts other devices in. Pure.
+inline bool qmm_resnorm_d4096_p3_want(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_P3")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 // QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile
 // (QmmVecQ4SwigluBF16R2S32W2FastP2): identical geometry and fma order,
 // double-buffered weight/scale/bias/x loads on the serial fast-tile loop.

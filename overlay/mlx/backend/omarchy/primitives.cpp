@@ -20958,6 +20958,11 @@ bool dispatch_quantized_gemv_group(
                 encoder.device().capabilities().device_name)) {
           resnorm_kernel =
               ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
+          if (omarchy::qmm_resnorm_d4096_p3_want(
+                  encoder.device().capabilities().device_name)) {
+            resnorm_kernel =
+                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3;
+          }
         }
         if (res_norm->dead_qmm_out) {
           params.flags |= 0x1000000u;

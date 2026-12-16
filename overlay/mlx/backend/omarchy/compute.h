@@ -3238,6 +3238,13 @@ enum class ComputeKernel : uint16_t {
   // wide lm_head GEMV). Same per-lane FMA order -> 0-ULP.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4WordSubgroupF16R2S32W2,
+  // 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+  // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
+  // loop and fma order to ...D4096P2, plus QMM_RESNORM_D4096_512T so the
+  // last-workgroup norm runs on 512 lanes with 1 uvec4/thread instead of
+  // 256 lanes x 2 uvec4. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3,
   Count,
 };
 
