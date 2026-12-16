@@ -295,8 +295,13 @@ void Device::abandon_weight_staging_ring() {
 
 namespace {
 // Ring depth for coalesced weight uploads: read once per process.
-// MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces the legacy single-slot path;
-// MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the depth (default 64, <=1 legacy).
+// Default is the legacy single-slot path (per-chunk synchronize):
+// on GFX1201 (RX 9070, RADV) a 64-deep ring measured SLOWER end-to-end than
+// legacy on Qwen3.8-9B-4Bit load (21.4s vs 14.8s wall, 4-token legs; the
+// load phase is per-tensor host-bound, not submission-bound), so coalescing
+// stays opt-in only (receipts/2026-12-16-vibe-rx9070-coalesce.md).
+// MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces legacy;
+// MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the depth (<=1 = legacy).
 size_t weight_staging_ring_slots() {
   static const size_t slots = [] {
     if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE")) {
@@ -308,7 +313,7 @@ size_t weight_staging_ring_slots() {
       const long long n = std::atoll(e);
       return n > 1 ? static_cast<size_t>(n) : size_t{1};
     }
-    return size_t{64};
+    return size_t{1};
   }();
   return slots;
 }
