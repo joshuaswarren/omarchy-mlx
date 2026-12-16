@@ -151,6 +151,7 @@ class GpuProfiler {
       return;
     }
     auto ctx = std::make_unique<Ctx>();
+    ctx->device = device.handle();
     // Honeykrisp (Asahi) refuses kPoolQueries for a second encoder
     // onward (aggregate query budget); halve until the driver accepts.
     // The effective capacity is per-slot so recording math stays honest.
@@ -196,6 +197,13 @@ class GpuProfiler {
           "[prof] vkCreateQueryPool failed (%d); GPU ticks off\n",
           static_cast<int>(last));
     }
+  }
+
+  // Called from ~CommandEncoder once its submissions have all completed
+  // (post-synchronize): releasing the ctx destroys the slot pools and frees
+  // their timestamp bindings for the next encoder.
+  void detach(const void* owner) {
+    contexts_.erase(owner);
   }
 
   // Buffer mode defers the k=b record to flush (it gains the buffer's
@@ -496,7 +504,20 @@ class GpuProfiler {
   };
 
   struct Ctx {
+    // Timestamp query pools bind byte ranges in the driver's shared 64 MiB
+    // kernel-VM window (IOVA_KERN_TIMESTAMP_RANGE on Asahi; ENOSPC when no
+    // contiguous hole remains), so a Ctx must release its pools when its
+    // owner encoder dies rather than leak them for the device lifetime.
+    VkDevice device{VK_NULL_HANDLE};
     std::array<SlotCtx, kProfilerSlots> slots;
+    ~Ctx() {
+      for (auto& slot : slots) {
+        if (slot.pool != VK_NULL_HANDLE) {
+          vk::device_table().DestroyQueryPool(device, slot.pool, nullptr);
+          slot.pool = VK_NULL_HANDLE;
+        }
+      }
+    }
   };
 
   // Generous per-command-buffer budget: 32768 dispatches. Overflow drops
@@ -830,6 +851,7 @@ class GpuProfiler {
   }
 
   void attach(const void*, const Device&) {}
+  void detach(const void*) {}
   void on_begin(const void*, int, VkCommandBuffer, uint64_t) {}
   void before_dispatch(const void*, int, VkCommandBuffer, bool) {}
   void on_buffer_end(const void*, int, VkCommandBuffer) {}
