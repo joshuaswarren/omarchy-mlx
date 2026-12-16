@@ -4121,6 +4121,44 @@ TEST_CASE("resnorm r2s8 pipelined p2 default part") {
   CHECK(!qmm_resnorm_r2s8_p2_default_part(radv));
 }
 
+// QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile
+// (QmmVecQ4SwigluBF16R2S32W2FastP2): default ON for RADV GFX1201 (RX 9070,
+// -5.7% swiglu kernel ticks, receipts/2026-12-16-vibe-rx9070-swiglu-r2s32-p2);
+// every other part keeps the serial-load variant. The env is tri-state:
+// =1 opts any part in, =0 vetoes even the RADV default, and an empty string
+// behaves as unset (part default).
+TEST_CASE("swiglu r2s32 pipelined p2 default part") {
+  using namespace omarchy;
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string radv_no_drv = "AMD Radeon RX 9070";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  EnvScope p2("MLX_OMARCHY_SWIGLU_R2S32_P2");
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S32_P2");
+
+  // Unset: only RADV GFX1201 (driver string present) takes the pipelined
+  // tile; every other part keeps the serial-load variant.
+  CHECK(qmm_swiglu_r2s32_p2_want(radv));
+  CHECK(!qmm_swiglu_r2s32_p2_want(radv_no_drv));
+  CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
+  CHECK(!qmm_swiglu_r2s32_p2_want(b60));
+  CHECK(!qmm_swiglu_r2s32_p2_want(llp));
+
+  // =1 opts any part in; =0 vetoes even the RADV default; empty behaves as
+  // unset (part default).
+  setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "1", 1);
+  CHECK(qmm_swiglu_r2s32_p2_want(g14c));
+  CHECK(qmm_swiglu_r2s32_p2_want(b60));
+  CHECK(qmm_swiglu_r2s32_p2_want(llp));
+  setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "0", 1);
+  CHECK(!qmm_swiglu_r2s32_p2_want(radv));
+  setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "", 1);
+  CHECK(qmm_swiglu_r2s32_p2_want(radv));
+  CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
+}
+
 // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
 // (QmmVecQ4WordSubgroupBF16R2S8W2FastP2): env opt-in on every part. The
 // BMG default was falsified by the jw16mbp1-linux Arc Pro B60 matched
