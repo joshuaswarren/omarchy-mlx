@@ -28,8 +28,8 @@
  // activations one float32 scale per ``group`` channels of every row.
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -5502,4 +5502,81 @@
-       std::move(inputs));
+@@ -4629,4 +4629,81 @@
+       {x, w, scales, biases})[0];
  }
  
 +array lmhead_q2_screen(
