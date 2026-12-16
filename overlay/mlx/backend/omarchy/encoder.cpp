@@ -1824,6 +1824,13 @@ void CommandEncoder::emit_pending() {
     std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
     std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
     size_t cursor = 0;
+    // Push-constant elision state for this command buffer: push constants
+    // persist per pipeline layout inside one command buffer, so a dispatch
+    // that repeats the previous dispatch's pipeline and params byte-for-byte
+    // can skip the CmdPushConstants call. Numerics-inert (the state after
+    // the skipped push is identical); saves one driver call per repeat.
+    ComputeParams last_pushed_params{};
+    bool last_pushed_params_valid = false;
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
     const bool wave_pure_dispatch = (wave_has_transfer_[w] == 0);
@@ -1869,7 +1876,8 @@ void CommandEncoder::emit_pending() {
         prof::get().before_dispatch(
             this, current_slot_, cmd_, preceded_by_barrier);
         VkPipelineLayout pipeline_layout = compute.pipeline_layout();
-        if (node.pipeline != bound_pipeline_) {
+        const bool pipeline_changed = (node.pipeline != bound_pipeline_);
+        if (pipeline_changed) {
           dt.CmdBindPipeline(
               cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, node.pipeline);
           bound_pipeline_ = node.pipeline;
@@ -1914,13 +1922,20 @@ void CommandEncoder::emit_pending() {
               0,
               nullptr);
         }
-        dt.CmdPushConstants(
-            cmd_,
-            pipeline_layout,
-            VK_SHADER_STAGE_COMPUTE_BIT,
-            0,
-            sizeof(node.params),
-            &node.params);
+        if (pipeline_changed || !last_pushed_params_valid ||
+            std::memcmp(
+                &last_pushed_params, &node.params, sizeof(node.params)) !=
+                0) {
+          dt.CmdPushConstants(
+              cmd_,
+              pipeline_layout,
+              VK_SHADER_STAGE_COMPUTE_BIT,
+              0,
+              sizeof(node.params),
+              &node.params);
+          last_pushed_params = node.params;
+          last_pushed_params_valid = true;
+        }
         {
           // Same kernel-tagged event as the direct path records, so a
           // timeline names every kernel recorded into a command buffer.
