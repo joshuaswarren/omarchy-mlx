@@ -21,6 +21,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : require
 #ifdef FUSED_TOPK
 // The fused TopK pass is elected by a last-workgroup counter below. Each
@@ -53,19 +55,12 @@ layout(set = 0, binding = 4, std430) writeonly buffer IdxBuf { uint values[]; } 
 layout(set = 0, binding = 5, std430) writeonly buffer WtBuf { float values[]; } wt_data;
 layout(set = 0, binding = 6, std430) coherent buffer TicketBuf { uint values[]; } ticket;
 shared uint s_is_last;
-// TopK scratch (identical layout to inkling_moe_router_topk.comp USE_SG32).
-// Multi-token batches (BATCH_MAX > 1) keep two per-subgroup banks so sg 0 and
-// sg 1 run TopK on paired tokens (t_base, t_base + 1) in parallel with uniform
-// workgroup barriers (no barrier divergence on odd N).
-#if BATCH_MAX == 1
-shared float s_score[256];
-shared float s_picked_s[16];
-shared float s_inv_d;
-#else
-shared float s_score[2][256];
-shared float s_picked_s[2][16];
-shared float s_inv_d[2];
-#endif
+// TopK scratch lives in registers + subgroup shuffles: no shared arrays and
+// no workgroup barriers beyond the last-arrival election. Each lane keeps
+// its raw scores in s0..s7, the winning lane's score reaches lane 0 through
+// subgroupShuffle, and the picked score / inverse denominator are shared
+// through subgroupBroadcast - the selection and association order stays
+// bit-identical to the split InklingMoeRouterTopKSg32F32 path.
 #endif
 
 layout(push_constant) uniform Params {
@@ -184,26 +179,28 @@ void main() {
   bool a4 = false, a5 = false, a6 = false, a7 = false;
   float b0 = neg_inf, b1 = neg_inf, b2 = neg_inf, b3 = neg_inf;
   float b4 = neg_inf, b5 = neg_inf, b6 = neg_inf, b7 = neg_inf;
+  float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  float s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
   if (sg == 0u) {
     a0 = (e0 < E); a1 = (e1 < E); a2 = (e2 < E); a3 = (e3 < E);
     a4 = (e4 < E); a5 = (e5 < E); a6 = (e6 < E); a7 = (e7 < E);
-    if (a0) { float sc = scores_data.values[sb + e0]; s_score[e0] = sc; b0 = sc + bias_data.values[bb + e0]; }
-    if (a1) { float sc = scores_data.values[sb + e1]; s_score[e1] = sc; b1 = sc + bias_data.values[bb + e1]; }
-    if (a2) { float sc = scores_data.values[sb + e2]; s_score[e2] = sc; b2 = sc + bias_data.values[bb + e2]; }
-    if (a3) { float sc = scores_data.values[sb + e3]; s_score[e3] = sc; b3 = sc + bias_data.values[bb + e3]; }
+    if (a0) { float sc = scores_data.values[sb + e0]; s0 = sc; b0 = sc + bias_data.values[bb + e0]; }
+    if (a1) { float sc = scores_data.values[sb + e1]; s1 = sc; b1 = sc + bias_data.values[bb + e1]; }
+    if (a2) { float sc = scores_data.values[sb + e2]; s2 = sc; b2 = sc + bias_data.values[bb + e2]; }
+    if (a3) { float sc = scores_data.values[sb + e3]; s3 = sc; b3 = sc + bias_data.values[bb + e3]; }
     if (E > 128u) {
-      if (a4) { float sc = scores_data.values[sb + e4]; s_score[e4] = sc; b4 = sc + bias_data.values[bb + e4]; }
-      if (a5) { float sc = scores_data.values[sb + e5]; s_score[e5] = sc; b5 = sc + bias_data.values[bb + e5]; }
-      if (a6) { float sc = scores_data.values[sb + e6]; s_score[e6] = sc; b6 = sc + bias_data.values[bb + e6]; }
-      if (a7) { float sc = scores_data.values[sb + e7]; s_score[e7] = sc; b7 = sc + bias_data.values[bb + e7]; }
+      if (a4) { float sc = scores_data.values[sb + e4]; s4 = sc; b4 = sc + bias_data.values[bb + e4]; }
+      if (a5) { float sc = scores_data.values[sb + e5]; s5 = sc; b5 = sc + bias_data.values[bb + e5]; }
+      if (a6) { float sc = scores_data.values[sb + e6]; s6 = sc; b6 = sc + bias_data.values[bb + e6]; }
+      if (a7) { float sc = scores_data.values[sb + e7]; s7 = sc; b7 = sc + bias_data.values[bb + e7]; }
     }
     if (lane == 0u) {
       ticket.values[t] = 0u;
     }
   }
-  memoryBarrierBuffer();
-  barrier();
   float denom = 0.0;
+  float inv_d = 0.0;
+  float my_ps = 0.0;
   if (sg == 0u) {
     for (uint k = 0u; k < K; ++k) {
       float lv = neg_inf;
@@ -222,37 +219,53 @@ void main() {
       float gmax = subgroupMax(lv);
       uint cand = (has_any && lv == gmax) ? le : 0xffffffffu;
       uint win_e = subgroupMin(cand);
+      float ps = 0.0;
       if (win_e >= E) {
         if (lane == 0u) {
           idx_data.values[ib + k] = 0u;
-          s_picked_s[k] = 0.0;
         }
-        continue;
+      } else {
+        if (win_e == e0) { a0 = false; }
+        else if (win_e == e1) { a1 = false; }
+        else if (win_e == e2) { a2 = false; }
+        else if (win_e == e3) { a3 = false; }
+        else if (E > 128u) {
+          if (win_e == e4) { a4 = false; }
+          else if (win_e == e5) { a5 = false; }
+          else if (win_e == e6) { a6 = false; }
+          else if (win_e == e7) { a7 = false; }
+        }
+        if (lane == 0u) {
+          idx_data.values[ib + k] = win_e;
+        }
+        // subgroupShuffle returns the same value to every lane, so ps is
+        // subgroup-uniform; the raw score bits move exactly as the old
+        // s_score[win_e] shared read did.
+        uint wl = win_e & 31u;
+        uint slot = win_e >> 5u;
+        ps = (slot == 0u) ? subgroupShuffle(s0, wl)
+            : (slot == 1u) ? subgroupShuffle(s1, wl)
+            : (slot == 2u) ? subgroupShuffle(s2, wl)
+            : (slot == 3u) ? subgroupShuffle(s3, wl)
+            : (slot == 4u) ? subgroupShuffle(s4, wl)
+            : (slot == 5u) ? subgroupShuffle(s5, wl)
+            : (slot == 6u) ? subgroupShuffle(s6, wl)
+            : subgroupShuffle(s7, wl);
+        if (lane == 0u) {
+          denom += ps;
+        }
       }
-      if (win_e == e0) { a0 = false; }
-      else if (win_e == e1) { a1 = false; }
-      else if (win_e == e2) { a2 = false; }
-      else if (win_e == e3) { a3 = false; }
-      else if (E > 128u) {
-        if (win_e == e4) { a4 = false; }
-        else if (win_e == e5) { a5 = false; }
-        else if (win_e == e6) { a6 = false; }
-        else if (win_e == e7) { a7 = false; }
-      }
-      if (lane == 0u) {
-        idx_data.values[ib + k] = win_e;
-        float ps = s_score[win_e];
-        s_picked_s[k] = ps;
-        denom += ps;
+      if (lane == k) {
+        my_ps = ps;
       }
     }
     if (lane == 0u) {
-      s_inv_d = params.alpha / (denom + params.beta);
+      inv_d = params.alpha / (denom + params.beta);
     }
   }
-  barrier();
+  float inv_d_b = subgroupBroadcast(inv_d, 0u);
   if (sg == 0u && lane < K) {
-    wt_data.values[wb + lane] = s_picked_s[lane] * s_inv_d;
+    wt_data.values[wb + lane] = my_ps * inv_d_b;
   }
 #endif
 #else
@@ -428,23 +441,25 @@ void main() {
     bool a4 = false, a5 = false, a6 = false, a7 = false;
     float b0 = neg_inf, b1 = neg_inf, b2 = neg_inf, b3 = neg_inf;
     float b4 = neg_inf, b5 = neg_inf, b6 = neg_inf, b7 = neg_inf;
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    float s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
     if (active_sg) {
       a0 = (e0 < E); a1 = (e1 < E); a2 = (e2 < E); a3 = (e3 < E);
       a4 = (e4 < E); a5 = (e5 < E); a6 = (e6 < E); a7 = (e7 < E);
-      if (a0) { float sc = scores_data.values[sb + e0]; s_score[sg][e0] = sc; b0 = sc + bias_data.values[bb + e0]; }
-      if (a1) { float sc = scores_data.values[sb + e1]; s_score[sg][e1] = sc; b1 = sc + bias_data.values[bb + e1]; }
-      if (a2) { float sc = scores_data.values[sb + e2]; s_score[sg][e2] = sc; b2 = sc + bias_data.values[bb + e2]; }
-      if (a3) { float sc = scores_data.values[sb + e3]; s_score[sg][e3] = sc; b3 = sc + bias_data.values[bb + e3]; }
+      if (a0) { float sc = scores_data.values[sb + e0]; s0 = sc; b0 = sc + bias_data.values[bb + e0]; }
+      if (a1) { float sc = scores_data.values[sb + e1]; s1 = sc; b1 = sc + bias_data.values[bb + e1]; }
+      if (a2) { float sc = scores_data.values[sb + e2]; s2 = sc; b2 = sc + bias_data.values[bb + e2]; }
+      if (a3) { float sc = scores_data.values[sb + e3]; s3 = sc; b3 = sc + bias_data.values[bb + e3]; }
       if (E > 128u) {
-        if (a4) { float sc = scores_data.values[sb + e4]; s_score[sg][e4] = sc; b4 = sc + bias_data.values[bb + e4]; }
-        if (a5) { float sc = scores_data.values[sb + e5]; s_score[sg][e5] = sc; b5 = sc + bias_data.values[bb + e5]; }
-        if (a6) { float sc = scores_data.values[sb + e6]; s_score[sg][e6] = sc; b6 = sc + bias_data.values[bb + e6]; }
-        if (a7) { float sc = scores_data.values[sb + e7]; s_score[sg][e7] = sc; b7 = sc + bias_data.values[bb + e7]; }
+        if (a4) { float sc = scores_data.values[sb + e4]; s4 = sc; b4 = sc + bias_data.values[bb + e4]; }
+        if (a5) { float sc = scores_data.values[sb + e5]; s5 = sc; b5 = sc + bias_data.values[bb + e5]; }
+        if (a6) { float sc = scores_data.values[sb + e6]; s6 = sc; b6 = sc + bias_data.values[bb + e6]; }
+        if (a7) { float sc = scores_data.values[sb + e7]; s7 = sc; b7 = sc + bias_data.values[bb + e7]; }
       }
     }
-    memoryBarrierShared();
-    barrier();
     float denom = 0.0;
+    float inv_d = 0.0;
+    float my_ps = 0.0;
     if (active_sg) {
       for (uint k = 0u; k < K; ++k) {
         float lv = neg_inf;
@@ -463,38 +478,52 @@ void main() {
         float gmax = subgroupMax(lv);
         uint cand = (has_any && lv == gmax) ? le : 0xffffffffu;
         uint win_e = subgroupMin(cand);
+        float ps = 0.0;
         if (win_e >= E) {
           if (lane == 0u) {
             idx_data.values[ib + k] = 0u;
-            s_picked_s[sg][k] = 0.0;
           }
-          continue;
+        } else {
+          if (win_e == e0) { a0 = false; }
+          else if (win_e == e1) { a1 = false; }
+          else if (win_e == e2) { a2 = false; }
+          else if (win_e == e3) { a3 = false; }
+          else if (E > 128u) {
+            if (win_e == e4) { a4 = false; }
+            else if (win_e == e5) { a5 = false; }
+            else if (win_e == e6) { a6 = false; }
+            else if (win_e == e7) { a7 = false; }
+          }
+          if (lane == 0u) {
+            idx_data.values[ib + k] = win_e;
+          }
+          uint wl = win_e & 31u;
+          uint slot = win_e >> 5u;
+          ps = (slot == 0u) ? subgroupShuffle(s0, wl)
+              : (slot == 1u) ? subgroupShuffle(s1, wl)
+              : (slot == 2u) ? subgroupShuffle(s2, wl)
+              : (slot == 3u) ? subgroupShuffle(s3, wl)
+              : (slot == 4u) ? subgroupShuffle(s4, wl)
+              : (slot == 5u) ? subgroupShuffle(s5, wl)
+              : (slot == 6u) ? subgroupShuffle(s6, wl)
+              : subgroupShuffle(s7, wl);
+          if (lane == 0u) {
+            denom += ps;
+          }
         }
-        if (win_e == e0) { a0 = false; }
-        else if (win_e == e1) { a1 = false; }
-        else if (win_e == e2) { a2 = false; }
-        else if (win_e == e3) { a3 = false; }
-        else if (E > 128u) {
-          if (win_e == e4) { a4 = false; }
-          else if (win_e == e5) { a5 = false; }
-          else if (win_e == e6) { a6 = false; }
-          else if (win_e == e7) { a7 = false; }
-        }
-        if (lane == 0u) {
-          idx_data.values[ib + k] = win_e;
-          float ps = s_score[sg][win_e];
-          s_picked_s[sg][k] = ps;
-          denom += ps;
+        if (lane == k) {
+          my_ps = ps;
         }
       }
       if (lane == 0u) {
-        s_inv_d[sg] = params.alpha / (denom + params.beta);
+        inv_d = params.alpha / (denom + params.beta);
       }
     }
-    memoryBarrierShared();
-    barrier();
-    if (active_sg && lane < K) {
-      wt_data.values[wb + lane] = s_picked_s[sg][lane] * s_inv_d[sg];
+    if (active_sg) {
+      float inv_d_b = subgroupBroadcast(inv_d, 0u);
+      if (lane < K) {
+        wt_data.values[wb + lane] = my_ps * inv_d_b;
+      }
     }
   }
   memoryBarrierBuffer();
