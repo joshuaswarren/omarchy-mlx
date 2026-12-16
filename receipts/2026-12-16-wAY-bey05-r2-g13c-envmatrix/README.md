@@ -1,7 +1,7 @@
 # BEY-05 r2 — G13C 4B@2048 env-matrix screen: no arm beats ship; >100 tok/s falsified on this boot
 
 Row BEY-05 (M1/M2 beyond parity): push M1 Max (`G13C`) `4B@2048` decode past 100 tok/s
-(from 99.49 on `#1135`). This receipt is the queued jw16 env-matrix screen that picks the
+(from 99.39 on `#1135`). This receipt is the queued jw16 env-matrix screen that picks the
 BLK/R2S winner before wiring. **Result: negative — `ship` wins; no candidate arm beats it,
 and the >100 target is not reachable through any screened variant on this boot.**
 
@@ -41,14 +41,16 @@ and the >100 target is not reachable through any screened variant on this boot.*
    rn32 −12.6% are clear regressions on G13C at this shape. No wiring change is justified;
    shipped defaults stay.
 2. **blk6 is not token-identical on G13C** (`8d16a390…` vs ship `ec901b0b…`, all 4 legs
-   consistent). The BLK=6 blocked-online-softmax build changes decode output here — disqualified
-   on correctness even before the (null) speed case. blk8 is bit-identical but no faster.
+   consistent). The BLK=6 blocked-online-softmax build changes decode output here — not token-identical,
+   so ineligible as a default even before the (null) speed case. The screen does not show
+   which output is right or whether the divergence is a tie-flip. blk8 is bit-identical but no faster.
 3. **The >100 tok/s target is falsified for these arms.** Ship ceiling ~87 tok/s at
-   `ptok≈1921`, matching the 2026-12-11 receipt's ~86.1 on boot `b8007c71` — this is the
+   `ptok≈1921`, approximately matching the 2026-12-11 receipt's ~86.1 on boot `b8007c71`
+   (that cell is ptok=2048 — the match is approximate because the prompts differ by ~6%) — this is the
    current-main G13C ctx-2048 number, not a boot regression (the 99.39 figure in the row was
    an 11-token-prompt artifact; ptok=11 reads ~100.6). The remaining gap to 100 at ctx 2048
-   is host-stack-bound (kernel/Mesa/driver), not reachable by SDPA-block or ResNorm-geometry
-   env variants.
+   is a host-stack hypothesis (kernel/Mesa/driver), not yet measured here; this screen shows
+   only that none of the screened SDPA-block or ResNorm-geometry env variants closes it.
 4. Caveat: the ticket's five arms did not include the lm_head family (`lm16`/`lm16raw`,
    `blk6rn32`/`blk8rn32` remain unscreened); the 2026-12-11 receipt already measured
    `MLX_OMARCHY_LM_R2S32=0` at no gain, so expected value is low.
