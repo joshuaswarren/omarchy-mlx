@@ -146,9 +146,13 @@ Replayed copies count toward the node and work budgets. `call_chain`
 checks the open batch after each copy and submits it when a budget is
 reached. The GPU then starts on the recorded copies while the host records
 the rest. `MLX_OMARCHY_CHAIN_KICK=<n>` also submits after every n copies.
-`MLX_OMARCHY_CHAIN_KICK=0` keeps all copies in one submission. Scheduling
-only: each submission waits on the previous one, and the order proof is
-`kick_order` in `proofs/Replay.lean`. No speed result is recorded.
+`MLX_OMARCHY_CHAIN_KICK=0` keeps all copies in one submission. A chain
+whose patches read an index input shared by all copies is never split, at
+any setting. Scheduling only: each submission waits on the previous one,
+and the order proof is `kick_order` in `proofs/Replay.lean`.
+Measured on a 14-inch M2 Max (G14C): Qwen3.8-2B-4bit, 8 copies per call,
+7.484 -> 7.368 ms per chained token (-1.5%), token ids unchanged
+(`receipts/2026-12-15-chain-kick-abba.md`).
 
 Per-submission GPU-time cap (issue #19). One queue submission holds the GPU
 until it finishes. The desktop compositor only gets the queue between
