@@ -3039,6 +3039,29 @@ inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
   return 320;
 }
 
+// SDPA_SHUFFLE_P twins of the Wave 9H single-ms decode kernels
+// (SdpaDecodeSingleMs{,Outgate,SelfNorm}ShufflePBF16Hd128,
+// -DSDPA_SHUFFLE_P=1): the value phase reads each key's exp score with
+// subgroupShuffle(p, kk & 31) instead of the s_p shared array + its
+// workgroup barrier. That is only correct where each warp IS a 32-lane
+// subgroup, so llvmpipe (64-lane llvmpipe software Vulkan, whose
+// subgroupShuffle resolves over the aligned 16-lane half only) and any
+// device with subgroup_size != 32 are refused outright, env or not.
+// MLX_OMARCHY_SDPA_SHUFFLE_P=0 is the kill switch, =1 opts an unmeasured
+// part in; unset defaults ON only on BMG (Intel Arc Pro B60), where it
+// measured +1.0% e2e / -2.0% kernel time at 0-ULP (PR #2473).
+// Pure.
+inline bool sdpa_shuffle_p_default_part(
+    const std::string& device_name, uint32_t subgroup_size) {
+  if (device_name.find("llvmpipe") != std::string::npos || subgroup_size != 32u) {
+    return false;
+  }
+  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SHUFFLE_P")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("BMG") != std::string::npos;
+}
+
 // Head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers): the smallest cache length from which the route is the default, where a part measured it apart from
 // width 128; every other part uses sdpa_split_min_keys.
 //   G16S (Apple M4 Pro): 768 keys. Width 256 runs the plain pass 1 there (the width-256 value-phase pass 1 has no default on this part), and Qwen3.5-4B 4-bit decode

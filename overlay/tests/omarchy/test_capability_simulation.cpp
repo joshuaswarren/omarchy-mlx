@@ -1111,8 +1111,10 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
   for (const char* rb : {static_cast<const char*>(nullptr), "0"}) {
     if (rb) {
       setenv("MLX_OMARCHY_QMM_TILE_RB", rb, 1);
+      omarchy::env_note_eval();
     } else {
       unsetenv("MLX_OMARCHY_QMM_TILE_RB");
+      omarchy::env_note_eval();
     }
     array out = quantized_matmul(
         x, w_words, scales, biases, true, 64, 4, "affine", stream);
@@ -1234,6 +1236,7 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
               << " max_diff=" << max_diff << " bound=" << bound << "\n";
   }
   unsetenv("MLX_OMARCHY_QMM_TILE_RB");
+  omarchy::env_note_eval();
 }
 
 // Small-m arm of the scalar-FMA bf16 prefill (qmm_fma.comp -DROWS=8,
@@ -1321,7 +1324,9 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     auto x_rt = round_trip(stream, x_values, bfloat16);
     array x(x_rt.begin(), Shape{m, k}, bfloat16);
     unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+    omarchy::env_note_eval();
     unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+    omarchy::env_note_eval();
     // RADV GFX1201's shipped small-m pick is the 16-row Rows4 build
     // (receipts/2026-12-10-w7y-prefill-rows4-radv-gfx1201.md); other
     // profiles keep Rows8.
@@ -1339,6 +1344,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     if (radv_smallm) {
       // R4 off-switch restores the Rows8 pick.
       setenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M", "0", 1);
+      omarchy::env_note_eval();
       array out_rows8 = quantized_matmul(
           x, w_words, scales, biases, true, 64, 4, "affine", stream);
       error = evaluation_error(out_rows8);
@@ -1350,7 +1356,9 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     }
     // Env off-switch restores the shipped 64-row pick.
     setenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M", "0", 1);
+    omarchy::env_note_eval();
     setenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M", "0", 1);
+    omarchy::env_note_eval();
     array out_shipped = quantized_matmul(
         x, w_words, scales, biases, true, 64, 4, "affine", stream);
     error = evaluation_error(out_shipped);
@@ -1360,7 +1368,9 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
         omarchy::trace::counters().last_dispatched_kernel.load(),
         id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
     unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+    omarchy::env_note_eval();
     unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+    omarchy::env_note_eval();
     // bf16 values widen to f32 exactly, so element equality here is the
     // two builds' outputs bit for bit.
     auto got_small = readback_f32(stream, out_small);
@@ -1389,7 +1399,9 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
         id(omarchy::ComputeKernel::QmmPrefillFmaBF16));
   }
   unsetenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("sdpa decode routes per the profile") {
@@ -1466,6 +1478,7 @@ TEST_CASE("sdpa decode routes per the profile") {
   }
 
   setenv("MLX_OMARCHY_SDPA_DECODE_NATIVE", "1", 1);
+  omarchy::env_note_eval();
   array output = fast::scaled_dot_product_attention(
       q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt, false,
       stream);
@@ -1473,6 +1486,7 @@ TEST_CASE("sdpa decode routes per the profile") {
   const bool backed = sdpa_native_backed(static_cast<uint32_t>(keys));
   if (e.sdpa_native_gate && !backed) {
     unsetenv("MLX_OMARCHY_SDPA_DECODE_NATIVE");
+    omarchy::env_note_eval();
     std::cout << "[capsim sdpa] profile=" << g_profile
               << " -> named refusal\n";
     expect_simulated_refusal(
@@ -1484,6 +1498,7 @@ TEST_CASE("sdpa decode routes per the profile") {
   // envelope, tuned by the score f16 rounding (2^-8 relative).
   expect_close(readback_f32(stream, output), expected, 0.08, 0.02);
   unsetenv("MLX_OMARCHY_SDPA_DECODE_NATIVE");
+  omarchy::env_note_eval();
   std::cout << "[capsim sdpa] profile=" << g_profile << " -> "
             << (e.sdpa_native_gate ? "SdpaDecodeNativeF16"
                                    : "composed f16 SDPA")
@@ -1540,6 +1555,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
               !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT"),
           true);
   setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "0", 1);
+  omarchy::env_note_eval();
   // The online-sg32 route must be held off the same way: it preempts the
   // native arm on any part whose sdpa_online_max_keys covers the leg
   // (G13C/G13G 2304, G14C 8448, G16G/G18G), and SDPA_DECODE_NATIVE=1 does
@@ -1548,6 +1564,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
   // falls to a different association - wFK's real-hardware run measured
   // kernel 764 in place of 484 with a 1-word differ.
   setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
+  omarchy::env_note_eval();
   struct Leg {
     const char* label;
     int batch, q_len, keys;
@@ -1584,6 +1601,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     omarchy::get_command_encoder(stream).synchronize();
     auto attend = [&](const char* native) {
       setenv("MLX_OMARCHY_SDPA_DECODE_NATIVE", native, 1);
+      omarchy::env_note_eval();
       array out = fast::scaled_dot_product_attention(
           q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
           {}, std::nullopt, false, stream);
@@ -1596,6 +1614,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     auto [routed, kernel] = attend("1");
     auto [composed, composed_kernel] = attend("0");
     unsetenv("MLX_OMARCHY_SDPA_DECODE_NATIVE");
+    omarchy::env_note_eval();
     const bool leg_arm_ready =
         leg.kernel == omarchy::ComputeKernel::SdpaDecodeRowsBF16Hd128
             ? rows_arm_ready
@@ -1622,7 +1641,9 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
     CHECK_EQ(differ, size_t{0});
   }
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+  omarchy::env_note_eval();
 }
 
 
@@ -1674,11 +1695,13 @@ TEST_CASE("one-dispatch decode sdpa follows the 16-bit storage gate") {
   eval({q, k, v});
   omarchy::get_command_encoder(stream).synchronize();
   setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
+  omarchy::env_note_eval();
   array out = fast::scaled_dot_product_attention(
       q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt,
       false, stream);
   std::string error = evaluation_error(out);
   unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
+  omarchy::env_note_eval();
   REQUIRE_MESSAGE(error.empty(), error);
   omarchy::get_command_encoder(stream).synchronize();
   const int64_t kernel =
@@ -1760,14 +1783,18 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       // class: k_len <= 2304) - split="1" already counts as the explicit
       // split override that keeps the online arm off.
       setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
+      omarchy::env_note_eval();
       setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", split, 1);
+      omarchy::env_note_eval();
       array out = fast::scaled_dot_product_attention(
           q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
           {}, std::nullopt, false, stream);
       *error = evaluation_error(out);
       omarchy::get_command_encoder(stream).synchronize();
       unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+      omarchy::env_note_eval();
       unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+      omarchy::env_note_eval();
       return out;
     };
     std::string split_error;
@@ -2012,9 +2039,11 @@ TEST_CASE("apple norm selection follows the subgroup gate") {
     array on = fast::rms_norm(x, w, 1e-6f, stream);
     eval(on);
     setenv("MLX_OMARCHY_NORM_APPLE", "0", 1);
+    omarchy::env_note_eval();
     array off = fast::rms_norm(x, w, 1e-6f, stream);
     eval(off);
     unsetenv("MLX_OMARCHY_NORM_APPLE");
+    omarchy::env_note_eval();
     array on32 = astype(on, float32, stream);
     array off32 = astype(off, float32, stream);
     eval(on32);
@@ -2074,8 +2103,10 @@ TEST_CASE("apple norm width 2560 selection and fused-vs-composed bits") {
     ~ResetSwitch() {
       if (saved) {
         setenv(kName, saved->c_str(), 1);
+        omarchy::env_note_eval();
       } else {
         unsetenv(kName);
+        omarchy::env_note_eval();
       }
     }
   } reset_switch;
@@ -2132,6 +2163,7 @@ TEST_CASE("apple norm width 2560 selection and fused-vs-composed bits") {
   eval(w);
 
   setenv("MLX_OMARCHY_NORM_APPLE_2560", "1", 1);
+  omarchy::env_note_eval();
   for (int rows : {1, 9, 64, 65}) {
     auto x_data = lattice(size_t(rows) * width, 81 + rows);
     array x = bf16_of(x_data, Shape{rows, width});
@@ -2192,6 +2224,7 @@ TEST_CASE("apple norm width 2560 selection and fused-vs-composed bits") {
 
   // The width-2560 kill switch restores the deployed kernel everywhere.
   setenv("MLX_OMARCHY_NORM_APPLE_2560", "0", 1);
+  omarchy::env_note_eval();
   array off = fast::rms_norm(x, w, 1e-6f, stream);
   CHECK_EQ(dispatched(off), id(omarchy::ComputeKernel::FastRmsNormBF16));
 }
@@ -2217,8 +2250,10 @@ TEST_CASE("apple norm width 4096 selection and fused-vs-composed bits") {
     ~ResetSwitch() {
       if (saved) {
         setenv(kName, saved->c_str(), 1);
+        omarchy::env_note_eval();
       } else {
         unsetenv(kName);
+        omarchy::env_note_eval();
       }
     }
   } reset_switch;
@@ -2275,6 +2310,7 @@ TEST_CASE("apple norm width 4096 selection and fused-vs-composed bits") {
   eval(w);
 
   setenv("MLX_OMARCHY_NORM_APPLE_4096", "1", 1);
+  omarchy::env_note_eval();
   for (int rows : {1, 9, 64, 65}) {
     auto x_data = lattice(size_t(rows) * width, 81 + rows);
     array x = bf16_of(x_data, Shape{rows, width});
@@ -2335,6 +2371,7 @@ TEST_CASE("apple norm width 4096 selection and fused-vs-composed bits") {
 
   // The width-4096 kill switch restores the deployed kernel everywhere.
   setenv("MLX_OMARCHY_NORM_APPLE_4096", "0", 1);
+  omarchy::env_note_eval();
   array off = fast::rms_norm(x, w, 1e-6f, stream);
   CHECK_EQ(dispatched(off), id(omarchy::ComputeKernel::FastRmsNormBF16));
 }
@@ -2420,6 +2457,7 @@ int main(int argc, char** argv) {
   {
     // Unknown profile: loud, names the value and every known profile.
     setenv("MLX_OMARCHY_CAPS_SIM", "no-such-profile", 1);
+    omarchy::env_note_eval();
     bool threw = false;
     std::string message;
     try {
@@ -2436,6 +2474,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     unsetenv("MLX_OMARCHY_CAPS_SIM");
+    omarchy::env_note_eval();
 
     // Registry sanity: every entry carries the metadata apply() stamps.
     // A null const char* field is a load-time crash, so this runs before
@@ -2642,12 +2681,14 @@ int main(int argc, char** argv) {
     return 2;
   }
   setenv("MLX_OMARCHY_CAPS_SIM", g_profile.c_str(), 1);
+  omarchy::env_note_eval();
 
   doctest::Context ctx;
   ctx.applyCommandLine(argc, argv);
   int status = ctx.run();
 
   unsetenv("MLX_OMARCHY_CAPS_SIM");
+  omarchy::env_note_eval();
   return status;
 }
 
@@ -2740,8 +2781,10 @@ struct EnvScope {
   ~EnvScope() {
     if (saved) {
       setenv(name, saved->c_str(), 1);
+      omarchy::env_note_eval();
     } else {
       unsetenv(name);
+      omarchy::env_note_eval();
     }
   }
 };
@@ -2878,10 +2921,13 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   auto env_bool = [](const char* name, auto pred, bool unset_value) {
     EnvScope scope(name);
     unsetenv(name);
+    omarchy::env_note_eval();
     CHECK(pred() == unset_value);
     setenv(name, "1", 1);
+    omarchy::env_note_eval();
     CHECK(pred());
     setenv(name, "0", 1);
+    omarchy::env_note_eval();
     CHECK(!pred());
   };
   env_bool("MLX_OMARCHY_RESNORM_D4096_MIDSB",
@@ -2939,6 +2985,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
     // G18G is the one listed board: default off, =1 opts back in.
     CHECK(!submission_timestamps_supported("Apple M6 (G18G B1)"));
     setenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS", "1", 1);
+    omarchy::env_note_eval();
     CHECK(submission_timestamps_supported("Apple M6 (G18G B1)"));
   }
   env_bool("MLX_OMARCHY_HEAD_BARRIER",
@@ -2948,6 +2995,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
     // G18G restores the wave-0 head barrier by default; =0 opts out.
     CHECK(boundary_head_barrier_part("Apple M6 (G18G B1)"));
     setenv("MLX_OMARCHY_HEAD_BARRIER", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!boundary_head_barrier_part("Apple M6 (G18G B1)"));
   }
   {
@@ -2978,6 +3026,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   auto env_num = [](const char* name, auto pred) {
     EnvScope scope(name);
     setenv(name, "777", 1);
+    omarchy::env_note_eval();
     CHECK(pred() == 777u);
   };
   env_num("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS",
@@ -3001,8 +3050,10 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   {
     EnvScope scope("MLX_OMARCHY_SDPA_G13C_BLK");
     setenv("MLX_OMARCHY_SDPA_G13C_BLK", "4", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_g13c_blk_setting() == 4u);
     setenv("MLX_OMARCHY_SDPA_G13C_BLK", "3", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_g13c_blk_setting() == 0u);
   }
 
@@ -3010,10 +3061,13 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   {
     EnvScope scope("MLX_OMARCHY_GDN_CONV_DELTA");
     setenv("MLX_OMARCHY_GDN_CONV_DELTA", "1", 1);
+    omarchy::env_note_eval();
     CHECK(gdn_conv_delta_resolved_mode(g15g) == 1);
     setenv("MLX_OMARCHY_GDN_CONV_DELTA", "0", 1);
+    omarchy::env_note_eval();
     CHECK(gdn_conv_delta_resolved_mode(g15g) == 0);
     setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+    omarchy::env_note_eval();
     CHECK(gdn_conv_delta_resolved_mode(g15g) == 2);
   }
   env_bool("MLX_OMARCHY_GREEDY_WORD",
@@ -3050,6 +3104,7 @@ TEST_CASE("G17C takes the measured-winner fold admissions, outgate fold off") {
   {
     EnvScope scope("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
     setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "777", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_online_rope_max_keys(g17c, 128) == 777u);
   }
 }
@@ -3173,8 +3228,10 @@ TEST_CASE("G16G stays off the greedy-word QMM route") {
   {
     EnvScope scope("MLX_OMARCHY_GREEDY_WORD");
     setenv("MLX_OMARCHY_GREEDY_WORD", "1", 1);
+    omarchy::env_note_eval();
     CHECK(greedy_word_preferred(g16g));
     setenv("MLX_OMARCHY_GREEDY_WORD", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!greedy_word_preferred("Apple M4 Pro (G16S B1)"));
   }
 }
@@ -3197,8 +3254,10 @@ TEST_CASE("RTX 5060 Ti takes the greedy-word QMM route") {
   {
     EnvScope scope("MLX_OMARCHY_GREEDY_WORD");
     setenv("MLX_OMARCHY_GREEDY_WORD", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!greedy_word_preferred(rtx));
     setenv("MLX_OMARCHY_GREEDY_WORD", "1", 1);
+    omarchy::env_note_eval();
     CHECK(greedy_word_preferred("NVIDIA GeForce RTX 4090"));
   }
 }
@@ -3304,8 +3363,10 @@ TEST_CASE("capsim g18g swiglu r2s19 default") {
   {
     EnvScope scope("MLX_OMARCHY_SWIGLU_R2S19");
     setenv("MLX_OMARCHY_SWIGLU_R2S19", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_swiglu_r2s19_default_part(g18g, 9728u));
     setenv("MLX_OMARCHY_SWIGLU_R2S19", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_swiglu_r2s19_default_part(g18g, 12288u));
   }
 }
@@ -3328,7 +3389,9 @@ TEST_CASE("capsim g13c swiglu r2s19 prefers over r1") {
   EnvScope r1("MLX_OMARCHY_SWIGLU_R1");
   EnvScope r19("MLX_OMARCHY_SWIGLU_R2S19");
   unsetenv("MLX_OMARCHY_SWIGLU_R1");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+  omarchy::env_note_eval();
 
   // Default route: R2S19 wins on G13C/G13D/G18G at N % 1216 == 0
   // (4B N=9728), not on the non-matching N (9B 12288) or a
@@ -3382,8 +3445,10 @@ TEST_CASE("capsim g18g s19 non-upfront siblings") {
   {
     EnvScope scope("MLX_OMARCHY_MULTI_3W_R2S19");
     setenv("MLX_OMARCHY_MULTI_3W_R2S19", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_multi_3w_r2s19_default_part(g18g, 6144u));
     setenv("MLX_OMARCHY_MULTI_3W_R2S19", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_multi_3w_r2s19_default_part(g14c, 6144u));
   }
 
@@ -3393,8 +3458,10 @@ TEST_CASE("capsim g18g s19 non-upfront siblings") {
   {
     EnvScope scope("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC");
     setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 2560u));
     setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 2560u));
     CHECK(qmm_resnorm_d2560_r2s19_vec_default_part(g18g, 4096u));
   }
@@ -3432,8 +3499,10 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   {
     EnvScope scope("MLX_OMARCHY_SWIGLU_R2S16");
     setenv("MLX_OMARCHY_SWIGLU_R2S16", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_swiglu_r2s16_default_part(rx9070, 12288u));
     setenv("MLX_OMARCHY_SWIGLU_R2S16", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_swiglu_r2s16_default_part(rx9070, 9728u));
   }
 
@@ -3447,8 +3516,10 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   {
     EnvScope scope("MLX_OMARCHY_SWIGLU_R2S32");
     setenv("MLX_OMARCHY_SWIGLU_R2S32", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_swiglu_r2s32_default_part(rx9070, 12288u));
     setenv("MLX_OMARCHY_SWIGLU_R2S32", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_swiglu_r2s32_default_part(rx9070, 9736u));
   }
 
@@ -3489,10 +3560,13 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     // MLX_OMARCHY_G14C_FAST_ONLY=0 must still veto the branch.
     EnvScope g14c("MLX_OMARCHY_G14C_FAST_ONLY");
     unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+    omarchy::env_note_eval();
     CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
     setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
     setenv("MLX_OMARCHY_G14C_FAST_ONLY", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
     CHECK(!qmm_g14c_fast_only_default_part(rx9070));
   }
@@ -3553,8 +3627,10 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   {
     EnvScope scope("MLX_OMARCHY_SDPA_NATIVE_ROPE");
     setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "0", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) == 319u);
     setenv("MLX_OMARCHY_SDPA_NATIVE_ROPE", "1", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_online_rope_max_keys(rx9070, 256, true) ==
           kSdpaNativeRopeHd256MaxKeys);
   }
@@ -3572,9 +3648,11 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   {
     EnvScope scope("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS");
     setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "0", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 0u);
     CHECK(!sdpa_online_rope_default(rx9070, 512u));
     setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS", "4096", 1);
+    omarchy::env_note_eval();
     CHECK(sdpa_online_rope_max_keys(rx9070, 128, false) == 4096u);
     CHECK(sdpa_online_rope_default(rx9070, 2048u));
   }
@@ -3597,6 +3675,43 @@ TEST_CASE("capsim bmg g21 coalesced gdn decode default") {
   // default and gdn_conv_sg32_fast_default; +6.7% measured ABBA).
   CHECK(gdn_conv_coalesced_f32a_default(b60));
   CHECK(gdn_conv_sg32_fast_default(b60));
+}
+
+// SDPA_SHUFFLE_P twins of the single-ms decode kernels (PR #2473): the
+// value phase reads p via subgroupShuffle(p, kk & 31), which needs warp ==
+// 32-lane subgroup, so llvmpipe and any subgroup_size != 32 are refused
+// outright - even with the env opt-in. Default-on on BMG (B60) only;
+// MLX_OMARCHY_SDPA_SHUFFLE_P=0 kills, =1 opts an unmeasured part in.
+TEST_CASE("capsim sdpa shuffle p part resolver") {
+  using namespace omarchy;
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llvmpipe = "llvmpipe (LLVM 19.1.7, 256 bits)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+
+  unsetenv("MLX_OMARCHY_SDPA_SHUFFLE_P");
+  omarchy::env_note_eval();
+  CHECK(sdpa_shuffle_p_default_part(b60, 32u));
+  CHECK(!sdpa_shuffle_p_default_part(g14c, 32u));
+  CHECK(!sdpa_shuffle_p_default_part(radv, 32u));
+  CHECK(!sdpa_shuffle_p_default_part(b60, 64u));
+  CHECK(!sdpa_shuffle_p_default_part(llvmpipe, 32u));
+  {
+    EnvScope scope("MLX_OMARCHY_SDPA_SHUFFLE_P");
+    setenv("MLX_OMARCHY_SDPA_SHUFFLE_P", "1", 1);
+    omarchy::env_note_eval();
+    CHECK(sdpa_shuffle_p_default_part(g14c, 32u));
+    CHECK(sdpa_shuffle_p_default_part(b60, 32u));
+    // The llvmpipe / subgroup_size != 32 refusal is absolute.
+    CHECK(!sdpa_shuffle_p_default_part(llvmpipe, 32u));
+    CHECK(!sdpa_shuffle_p_default_part(g14c, 16u));
+    setenv("MLX_OMARCHY_SDPA_SHUFFLE_P", "0", 1);
+    omarchy::env_note_eval();
+    CHECK(!sdpa_shuffle_p_default_part(b60, 32u));
+    CHECK(!sdpa_shuffle_p_default_part(g14c, 32u));
+  }
+  unsetenv("MLX_OMARCHY_SDPA_SHUFFLE_P");
+  omarchy::env_note_eval();
 }
 
 // RTX 5060 Ti (NVIDIA, driver 620.73.04): the five decode fast paths
@@ -3625,26 +3740,31 @@ TEST_CASE("capsim rtx 5060 ti decode fast-path defaults") {
   {
     EnvScope scope("MLX_OMARCHY_MULTI_R2S16");
     setenv("MLX_OMARCHY_MULTI_R2S16", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_g14c_multi_r2s16_default_part(nv));
   }
   {
     EnvScope scope("MLX_OMARCHY_RESNORM_VEC4");
     setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_resnorm_vec4_default(nv, 4096u));
   }
   {
     EnvScope scope("MLX_OMARCHY_SWIGLU_R2S16");
     setenv("MLX_OMARCHY_SWIGLU_R2S16", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_swiglu_r2s16_default_part(nv, 12288u));
   }
   {
     EnvScope scope("MLX_OMARCHY_QMM_FAST_ONLY");
     setenv("MLX_OMARCHY_QMM_FAST_ONLY", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_fast_only_default_part(nv));
   }
   {
     EnvScope scope("MLX_OMARCHY_G14C_FAST_ONLY");
     setenv("MLX_OMARCHY_G14C_FAST_ONLY", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_g14c_fast_only_default_part(nv));
   }
 }
@@ -3709,15 +3829,19 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
   {
     EnvScope scope("MLX_OMARCHY_QMM_NAX_BF16");
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!qmm_prefill_nax_bf16_default_part(nv));
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
+    omarchy::env_note_eval();
     CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
   }
   {
     EnvScope scope("MLX_OMARCHY_GDN_PREFILL_NAX_BF16");
     setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!gdn_prefill_coopmat16_nax_default_part(nv));
     setenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16", "1", 1);
+    omarchy::env_note_eval();
     CHECK(gdn_prefill_coopmat16_nax_default_part(nv_other));
   }
 }
@@ -3834,13 +3958,16 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
                  const array& w) {
     if (sel != nullptr) {
       setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+      omarchy::env_note_eval();
     } else {
       unsetenv("MLX_OMARCHY_MG_PREDOWN");
+      omarchy::env_note_eval();
     }
     array out = fast::inkling_message_gate_pre_down(
         h, m, w, 1e-6f, stream);
     std::string error = evaluation_error(out);
     unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    omarchy::env_note_eval();
     REQUIRE_MESSAGE(error.empty(), error);
     omarchy::get_command_encoder(stream).synchronize();
     return omarchy::trace::counters().last_dispatched_kernel.load();
@@ -3852,13 +3979,16 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
                                 const array& w) {
     if (sel != nullptr) {
       setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+      omarchy::env_note_eval();
     } else {
       unsetenv("MLX_OMARCHY_MG_PREDOWN");
+      omarchy::env_note_eval();
     }
     array out = fast::inkling_message_gate_pre_down(
         h, m, w, 1e-6f, stream);
     std::string error = evaluation_error(out);
     unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    omarchy::env_note_eval();
     REQUIRE(error.find("capability simulation") != std::string::npos);
     REQUIRE(error.find("InklingMessageGatePreDownBatchSg32BF16") !=
         std::string::npos);
@@ -3871,13 +4001,16 @@ TEST_CASE("inkling message_gate_pre_down selector routes per the profile") {
                                 const array& w) {
     if (sel != nullptr) {
       setenv("MLX_OMARCHY_MG_PREDOWN", sel, 1);
+      omarchy::env_note_eval();
     } else {
       unsetenv("MLX_OMARCHY_MG_PREDOWN");
+      omarchy::env_note_eval();
     }
     array out = fast::inkling_message_gate_pre_down(
         h, m, w, 1e-6f, stream);
     std::string error = evaluation_error(out);
     unsetenv("MLX_OMARCHY_MG_PREDOWN");
+    omarchy::env_note_eval();
     REQUIRE(error.find("capability simulation") != std::string::npos);
     REQUIRE(error.find(kname) != std::string::npos);
   };
@@ -4060,7 +4193,9 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   // Unset: the device tables rule - 2048 off on G13C; the 4096 carve-outs on,
   // and R2S32W2 stays G14C-only (2048 and 4096 alike).
   unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  omarchy::env_note_eval();
   CHECK(!qmm_resnorm_vec4_default(g13c));
   CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
   // The pre-existing G13C@4096 default-on carve-outs stay on under unset
@@ -4073,7 +4208,9 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   // overload shapes, including the two-arg vec4 route at the G13C 4096
   // width that the device-table path would otherwise allow.
   setenv("MLX_OMARCHY_RESNORM_VEC4", "0", 1);
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_RESNORM_R2S32", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_resnorm_vec4_default(g14c));
   CHECK(!qmm_resnorm_r2s32_default(g14c, 2048u));
   CHECK(!qmm_resnorm_r2s32_default(g13c, 2048u));
@@ -4084,13 +4221,18 @@ TEST_CASE("BEY-05 G13C resnorm env force-on overrides") {
   // (Vec4 alone, and R2S32W2 at the 2048 lm_head width with or without
   // Vec4 paired).
   setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  omarchy::env_note_eval();
   CHECK(qmm_resnorm_vec4_default(g13c));
   unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
   CHECK(qmm_resnorm_r2s32_default(g13c, 4096u));
   setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_resnorm_r2s32_default(g13c, 2048u));
 }
 
@@ -4106,7 +4248,9 @@ TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
   EnvScope sw_p2("MLX_OMARCHY_SWIGLU_R2S19_P2");
   EnvScope rn_p2("MLX_OMARCHY_RESNORM_D2560_P2");
   unsetenv("MLX_OMARCHY_SWIGLU_R2S19_P2");
+  omarchy::env_note_eval();
   unsetenv("MLX_OMARCHY_RESNORM_D2560_P2");
+  omarchy::env_note_eval();
 
   // Unset: every part keeps the serial tiles.
   CHECK(!qmm_swiglu_r2s19_p2_want(g13c));
@@ -4116,14 +4260,18 @@ TEST_CASE("BEY-05 G13C w2 pipelined tile picks") {
 
   // =1 opts any part in; =0 and the empty string behave as unset.
   setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "1", 1);
+  omarchy::env_note_eval();
   setenv("MLX_OMARCHY_RESNORM_D2560_P2", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_swiglu_r2s19_p2_want(g13c));
   CHECK(qmm_resnorm_d2560_p2_want(g13c));
   CHECK(qmm_swiglu_r2s19_p2_want(g14c));
   CHECK(qmm_resnorm_d2560_p2_want(g14c));
   setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_swiglu_r2s19_p2_want(g13c));
   setenv("MLX_OMARCHY_SWIGLU_R2S19_P2", "", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_swiglu_r2s19_p2_want(g13c));
 }
 
@@ -4139,6 +4287,7 @@ TEST_CASE("resnorm r2s8 pipelined p2 default part") {
 
   EnvScope p2("MLX_OMARCHY_RESNORM_R2S8_P2");
   unsetenv("MLX_OMARCHY_RESNORM_R2S8_P2");
+  omarchy::env_note_eval();
 
   // Unset: RADV GFX1201 takes the pipelined tile; other parts keep the
   // serial-load variant.
@@ -4149,9 +4298,11 @@ TEST_CASE("resnorm r2s8 pipelined p2 default part") {
   // =1 opts any part in; =0 and the empty string behave as a veto /
   // unset respectively (=0 vetoes even the RADV default).
   setenv("MLX_OMARCHY_RESNORM_R2S8_P2", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_resnorm_r2s8_p2_default_part(g14c));
   CHECK(qmm_resnorm_r2s8_p2_default_part(llp));
   setenv("MLX_OMARCHY_RESNORM_R2S8_P2", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_resnorm_r2s8_p2_default_part(radv));
 }
 
@@ -4171,6 +4322,7 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
 
   EnvScope p2("MLX_OMARCHY_SWIGLU_R2S32_P2");
   unsetenv("MLX_OMARCHY_SWIGLU_R2S32_P2");
+  omarchy::env_note_eval();
 
   // Unset: only RADV GFX1201 (driver string present) takes the pipelined
   // tile; every other part keeps the serial-load variant.
@@ -4183,12 +4335,15 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
   // =1 opts any part in; =0 vetoes even the RADV default; empty behaves as
   // unset (part default).
   setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_swiglu_r2s32_p2_want(g14c));
   CHECK(qmm_swiglu_r2s32_p2_want(b60));
   CHECK(qmm_swiglu_r2s32_p2_want(llp));
   setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_swiglu_r2s32_p2_want(radv));
   setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_swiglu_r2s32_p2_want(radv));
   CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
 }
@@ -4206,6 +4361,7 @@ TEST_CASE("BMG word r2s8w2 pipelined tile pick") {
 
   EnvScope p2("MLX_OMARCHY_WORD_R2S8W2_P2");
   unsetenv("MLX_OMARCHY_WORD_R2S8W2_P2");
+  omarchy::env_note_eval();
 
   // Unset: every part stays serial (the BMG default was falsified).
   CHECK(!qmm_word_r2s8w2_p2_want(b60));
@@ -4214,13 +4370,16 @@ TEST_CASE("BMG word r2s8w2 pipelined tile pick") {
 
   // =1 opts any part in; =0 vetoes; empty behaves as unset.
   setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_word_r2s8w2_p2_want(b60));
   CHECK(qmm_word_r2s8w2_p2_want(g14c));
   CHECK(qmm_word_r2s8w2_p2_want(radv));
   setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_word_r2s8w2_p2_want(b60));
   CHECK(!qmm_word_r2s8w2_p2_want(g14c));
   setenv("MLX_OMARCHY_WORD_R2S8W2_P2", "", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_word_r2s8w2_p2_want(b60));
   CHECK(!qmm_word_r2s8w2_p2_want(g14c));
 }
@@ -4239,6 +4398,7 @@ TEST_CASE("BEY-05 G13C lm_head R2S32 default, midsb fallback") {
 
   EnvScope midsb("MLX_OMARCHY_LM_R2S16_MIDSB");
   unsetenv("MLX_OMARCHY_LM_R2S16_MIDSB");
+  omarchy::env_note_eval();
 
   CHECK(qmm_lm_r2s32_default(g13c));
   CHECK(!qmm_lm_r2s32_default(g13d));
@@ -4280,8 +4440,10 @@ TEST_CASE("BEY-05 G13C lm_head R2S32 default, midsb fallback") {
   CHECK(!qmm_lm_wg_fits(1024u, 1024u, 512u));
 
   setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_lm_r2s16_midsb_default_part(g14c));
   setenv("MLX_OMARCHY_LM_R2S16_MIDSB", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
 }
 
@@ -4384,6 +4546,7 @@ TEST_CASE("exl3 gemv mr ksplit names its kernels under the subgroup gate") {
   };
 
   REQUIRE(setenv("MLX_OMARCHY_EXL3_MR_KSPLIT", "2", 1) == 0);
+  omarchy::env_note_eval();
   const uint64_t before = n_dispatches();
 
   if (!claimed || !backed) {
@@ -4409,6 +4572,7 @@ TEST_CASE("exl3 gemv mr ksplit names its kernels under the subgroup gate") {
     }
     REQUIRE(threw);
     REQUIRE(unsetenv("MLX_OMARCHY_EXL3_MR_KSPLIT") == 0);
+    omarchy::env_note_eval();
     return;
   }
 
@@ -4428,6 +4592,7 @@ TEST_CASE("exl3 gemv mr ksplit names its kernels under the subgroup gate") {
 
   // Default arm back on the single-pass kernel.
   REQUIRE(unsetenv("MLX_OMARCHY_EXL3_MR_KSPLIT") == 0);
+  omarchy::env_note_eval();
   array y2 = fast::exl3_gemv_mr(
       x, trellis, suh, svh, in_f, out_f, bits, window, stream);
   eval(y2);
