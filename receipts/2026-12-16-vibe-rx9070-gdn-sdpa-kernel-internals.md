@@ -42,11 +42,13 @@ Both kernels leave most CUs idle (16 and 32 workgroups on 64 CUs).
   scalar shared reads of sk/skg/sq per lane (c0..c0+3, c0 = lane*4) become
   three 16-byte vec4 LDS.128 loads; identical values, identical fma order.
   Kernel: 7.60 -> 7.33 ms (-3.5%) on the 64-token profile.
-- sdpa_decode_native_rope.comp (max phase): the 256-lane binary max tree
-  (9 barriers) becomes strided per-lane scan + subgroupMax per 32-lane
-  subgroup + one 8-way subgroupMax combine (2 barriers). IEEE max is exact
-  and order-independent, so the row max is bit-identical; the exp-sum tree
-  keeps its exact pinned order.
+- sdpa_decode_native_rope.comp (max phase): on 32-lane devices (`apple`
+  flag) the 256-lane binary max tree (9 barriers) becomes strided
+  per-lane scan + subgroupMax per 32-lane subgroup + one 8-way
+  subgroupMax combine (2 barriers); non-32-lane devices keep the
+  shared-memory tree. IEEE max is exact and order-independent, so the
+  row max is bit-identical; the exp-sum tree keeps its exact pinned
+  order.
   Kernel: 6.65 -> 6.59 ms (-1.0%) on the 64-token profile.
 Total decode GPU window: 131.95 -> 130.24 ms (-1.3%).
 
