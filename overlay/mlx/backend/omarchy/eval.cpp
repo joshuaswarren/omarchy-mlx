@@ -147,6 +147,22 @@ bool pure_memo_params(const Primitive& prim, uint64_t bits[3]) {
   }
   return false;
 }
+
+// Epoch-cached MLX_OMARCHY_FOLD gate. env_str is an unordered_map lookup per
+// call and eval() runs once per tape node (~700 nodes per decode token on
+// Qwen3.8-9B); keying the cache on env_epoch() preserves env_str's own
+// caching semantics exactly — a setenv lands at the next env_note_eval()
+// boundary, same as the per-call lookup would observe.
+bool fold_gate_cached() {
+  static thread_local uint64_t ep = 0;
+  static thread_local bool val = true;
+  const uint64_t now = omarchy::env_epoch();
+  if (now != ep) {
+    ep = now;
+    val = omarchy::eager_fold_enabled();
+  }
+  return val;
+}
 } // namespace
 
 void eval(array& arr) {
@@ -175,7 +191,6 @@ void eval(array& arr) {
 #ifdef MLX_OMARCHY_GPU_PROFILING
   ++omarchy::trace::prim_counts()[arr.primitive().name()];
 #endif
-  auto outputs = arr.outputs();
   if (omarchy::env_set("MLX_OMARCHY_TRIO_TRACE")) {
     std::fprintf(
         stderr,
@@ -222,10 +237,10 @@ void eval(array& arr) {
           omarchy::timeline::Kind::Enqueue,
           omarchy::timeline::SubKind::FusionCheck,
           encoder.timeline_id());
-      fused = omarchy::eager_fold_enabled() &&
-          omarchy::try_eval_eager_fusion(arr, stream);
+      fused = fold_gate_cached() && omarchy::try_eval_eager_fusion(arr, stream);
     }
     if (!fused) {
+      auto outputs = arr.outputs();
       omarchy::timeline::ScopedEvent tl_eg(
           omarchy::timeline::Kind::Enqueue,
           omarchy::timeline::SubKind::PrimEvalGpu,
