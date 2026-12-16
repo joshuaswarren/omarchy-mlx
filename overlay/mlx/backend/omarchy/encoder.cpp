@@ -475,6 +475,18 @@ CommandEncoder::~CommandEncoder() {
       omarchy::allocator().free(split_ticket_buf_);
       split_ticket_buf_ = mlx::core::allocator::Buffer{nullptr};
     }
+    // Every submission this encoder made has completed, so its timestamp
+    // bindings can leave the driver's shared timestamp window: the
+    // profiler's slot pools via detach, and this encoder's own submit pool.
+    // The window is byte-limited (64 MiB on Asahi) and shared across
+    // processes, so pools held for the device lifetime crowd out other
+    // consumers' binds (BEY-05 ENOSPC).
+    prof::get().detach(this);
+    if (timestamp_pool_ != VK_NULL_HANDLE) {
+      vk::device_table().DestroyQueryPool(
+          device_.handle(), timestamp_pool_, nullptr);
+      timestamp_pool_ = VK_NULL_HANDLE;
+    }
   } catch (const std::exception&) {
   }
 }
