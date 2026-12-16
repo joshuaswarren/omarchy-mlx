@@ -88,6 +88,10 @@ DEFAULT_CONTEXT_TOKENS = 4096           # when a catalog entry has no max_tokens
 PREFILL_TOKEN_BYTES = 161 * 1024
 PREFILL_SCORE_HEADS = 32
 PREFILL_SCORE_TENSOR_BYTES = 8
+# Discrete heaps hold one f32 score plane per layer until the eval ends
+# (RTX 5060 Ti measured: allocator releases=0 inside a prefill eval);
+# unified-memory hosts recycle mid-eval so callers pass retained_layers=0.
+PREFILL_RETAINED_PLANE_BYTES = 4
 PREFILL_MARGIN = 1.15
 # One fp32 [heads, T, L] score tensor must fit one storage-buffer binding
 # (maxStorageBufferRange 2^31-1): at T=2048, L=8192, 32 heads it is exactly
@@ -118,12 +122,21 @@ def effective_prefill_step(step: int, context_tokens: int) -> int:
     return max(1, min(step, context_tokens, cap))
 
 
-def prefill_scratch_bytes(step: int, context_tokens: int) -> int:
-    """Worst chunk is the last one: T tokens attending over the full context."""
+def prefill_scratch_bytes(step: int, context_tokens: int,
+                          retained_layers: int = 0) -> int:
+    """Worst chunk is the last one: T tokens attending over the full context.
+
+    retained_layers is the count of per-layer f32 score planes the device
+    keeps live until the eval ends — num_hidden_layers on discrete heaps
+    (unified_memory=0), 0 elsewhere.
+    """
     if step < 1 or context_tokens < 1:
         raise BudgetError("prefill step and context must be positive numbers of tokens")
     t = min(step, context_tokens)
-    raw = t * PREFILL_TOKEN_BYTES + t * context_tokens * PREFILL_SCORE_HEADS * PREFILL_SCORE_TENSOR_BYTES
+    raw = (t * PREFILL_TOKEN_BYTES
+           + t * context_tokens * PREFILL_SCORE_HEADS * PREFILL_SCORE_TENSOR_BYTES
+           + retained_layers * t * context_tokens * PREFILL_SCORE_HEADS
+             * PREFILL_RETAINED_PLANE_BYTES)
     return int(raw * PREFILL_MARGIN)
 
 RESERVATIONS_FILE = "reservations.json"

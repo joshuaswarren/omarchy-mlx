@@ -226,6 +226,9 @@ device_info(int device_index) {
             : (is_borealis_family ? std::string("borealis")
                                   : std::string("vulkan"));
     info["total_memory"] = caps.total_memory;
+    // Real VRAM on discrete GPUs; a ~16 MiB carveout on Apple-UMA
+    // drivers — consumers must key on unified_memory, not this alone.
+    info["device_local_memory"] = caps.device_local_memory;
     // Alias for oMLX/TensorFold readers that key on memory_size. Same
     // bytes as total_memory, the actual Vulkan-reported unified heap.
     info["memory_size"] = caps.total_memory;

@@ -579,6 +579,7 @@ CapabilityReport collect_capabilities(
     }
   }
   caps.total_memory = host_visible_heap > 0 ? host_visible_heap : device_local;
+  caps.device_local_memory = device_local;
 
   caps.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
   caps.vulkan_memory_model = f12.vulkanMemoryModel == VK_TRUE;
