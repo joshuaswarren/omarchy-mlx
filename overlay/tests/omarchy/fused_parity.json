@@ -291,6 +291,14 @@
       },
       "kernels": []
     },
+    "swiglu-r2s32-w2pipe-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4SwigluBF16R2S32W2FastP2": "QmmVecQ4SwigluBF16R2S32W2Fast"
+      },
+      "kernels": []
+    },
     "word-r2s8w2-p2": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv word r2s8w2 pipelined p2 variant is bit-exact",

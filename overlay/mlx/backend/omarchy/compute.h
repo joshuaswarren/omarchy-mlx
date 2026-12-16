@@ -3166,6 +3166,11 @@ enum class ComputeKernel : uint16_t {
   // -> bit-identical output.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4WordSubgroupBF16R2S16W2,
+  // QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile
+  // (QmmVecQ4SwigluBF16R2S32W2FastP2): identical geometry and fma order,
+  // double-buffered weight/scale/bias/x loads on the serial fast-tile loop.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4SwigluBF16R2S32W2FastP2,
   Count,
 };
 

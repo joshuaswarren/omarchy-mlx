@@ -1503,6 +1503,23 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile
+// (QmmVecQ4SwigluBF16R2S32W2FastP2): identical geometry and fma order,
+// double-buffered weight/scale/bias/x loads on the serial fast-tile loop.
+// Default ON for RADV GFX1201 (RX 9070): -5.7% swiglu kernel ticks and +2.0%
+// median 9B decode tok/s in the matched ABBA
+// (receipts/2026-12-16-vibe-rx9070-swiglu-r2s32-p2.md).
+// MLX_OMARCHY_SWIGLU_R2S32_P2=0 restores the serial tile, =1 opts any
+// device in; unset or empty takes the part default. Pure.
+inline bool qmm_swiglu_r2s32_p2_want(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32_P2")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 // Pipelined-load twins of the plain-W2 (non-upfront) G13C hot tiles —
 // QmmVecQ4SwigluBF16R2S19W2FastP2 and
 // QmmVecQ4ResNormBF16R2S10W2VecFastP2 (QMM_W2_PIPE on the low-register

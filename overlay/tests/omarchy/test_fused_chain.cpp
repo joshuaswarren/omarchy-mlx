@@ -3969,6 +3969,89 @@ TEST_CASE("eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact")
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The QMM_W2_PIPE build of the 1024-lane R2S32W2 fast swiglu tile
+  // (QmmVecQ4SwigluBF16R2S32W2FastP2) primes iteration 0's loads then
+  // issues iteration wi_+1's weight/scale/bias/x loads before wi_'s fma
+  // block - identical accumulation order as the serial Q4_ROWS_LOWREG_BODY.
+  // Env pins force the dedicated bf16 swiglu fold onto the R2S32 pick on any
+  // part that admits 1024-lane workgroups (n % 64 == 0); the veto
+  // (P2=0) selects the serial-load variant. On runners that cannot admit
+  // the 1024-lane tile (e.g. lavapipe) the serial arm falls back, the
+  // kernel-id check below is skipped, and bit-exactness still holds.
+  const int k = 2560;
+  const int n = 9728; // n % 64 == 0
+  auto gate = make_linear(n, k, bfloat16, stream);
+  auto up = make_linear(n, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array g = project(x, gate, stream);
+    array u = project(x, up, stream);
+    return multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV_SWIGLU", "1", 1);
+  setenv("MLX_OMARCHY_SWIGLU_R1", "0", 1);
+  setenv("MLX_OMARCHY_SWIGLU_R2S32", "1", 1);
+
+  setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "0", 1);
+  omarchy::env_note_eval();
+  array baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline});
+  sync_stream(stream);
+  uint64_t serial_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t serial_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "1", 1);
+  omarchy::env_note_eval();
+  // Drop the serial arm's cached fold plan: a cache hit re-instantiates
+  // the prior arm's plan instead of planning this arm's own dispatch.
+  omarchy::clear_fold_plan_cache();
+  array candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate});
+  sync_stream(stream);
+  uint64_t p2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p2_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  CHECK_EQ(serial_dispatches, 1);
+  CHECK_EQ(p2_dispatches, 1);
+  expect_bit_exact(baseline, candidate, stream);
+  // The baseline arm's own dispatch is the admission probe: when it
+  // dispatched the R2S32W2 fast swiglu tile, this runner admits the
+  // 1024-lane geometry and the P2 pick must dispatch the pipelined
+  // variant. Where the baseline did not take the fast tile (e.g. the
+  // 1024-lane tile cannot run on lavapipe) there is no identity to pin;
+  // bit-exactness above is unconditional either way.
+  if (serial_kernel ==
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast)) {
+    CHECK_EQ(
+        p2_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2));
+  }
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S32_P2");
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S32");
+  unsetenv("MLX_OMARCHY_SWIGLU_R1");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV_SWIGLU");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager f16 moe router neg-partition fold is bit-exact") {
   if (!compute_available()) {
     return;

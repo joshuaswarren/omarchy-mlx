@@ -19731,6 +19731,18 @@ bool dispatch_quantized_gemv_group(
       omarchy::qmm_swiglu_r2s19_p2_want(qmm_dev_name)) {
     swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S19W2FastP2;
   }
+  // QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile (same
+  // geometry and fma order, double-buffered weight/scale/bias/x loads):
+  // covers every arm that lands on the R2S32W2 pick. Default on RADV GFX1201,
+  // where the resnorm R2S8 P2 twin measured -12.8% kernel ticks
+  // (receipts/2026-12-10-w7r); MLX_OMARCHY_SWIGLU_R2S32_P2=0 restores the
+  // serial tile, =1 opts any device in. The tri-state resolver
+  // qmm_swiglu_r2s32_p2_want is pinned by capsim rows.
+  if (swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast) {
+    if (omarchy::qmm_swiglu_r2s32_p2_want(qmm_dev_name)) {
+      swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2;
+    }
+  }
   ComputeKernel resnorm_kernel =
       dtype == float16 ? ComputeKernel::QmmVecQ4ResNormF16R2S8 : geom.resnorm;
   // The f16 resnorm column is R2S8 (16 columns/workgroup) regardless of the
