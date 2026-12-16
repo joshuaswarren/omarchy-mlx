@@ -586,6 +586,14 @@ class Device {
       io::Reader& reader,
       size_t file_offset);
 
+  // Destroy every staging-ring buffer and reset the ring state. Safe to call
+  // with an empty ring and only once no submitted command can still read the
+  // buffers; used by upload_weights on ring resize and by teardown_vulkan().
+  void destroy_weight_staging_ring();
+  // Drop the ring references without destroying the Vulkan allocations (a
+  // submitted copy may still read them); used by the upload error path.
+  void abandon_weight_staging_ring();
+
   // Chunked staging transfers (<= 4 MiB host-visible staging buffer) for
   // opt-in device-local activation buffers on discrete GPUs. Runs on a
   // private transfer command buffer + fence serialized through queue_mutex_,
@@ -680,9 +688,25 @@ class Device {
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
   std::mutex weight_upload_mutex_;
-  VkBuffer weight_staging_{VK_NULL_HANDLE};
-  VkDeviceMemory weight_staging_memory_{VK_NULL_HANDLE};
-  void* weight_staging_data_{nullptr};
+  // Submission-coalescing staging ring (RSI-1 #12799, RX 9070): K slots of
+  // kWeightStagingBytes let upload_weights record many DMA copies into the
+  // open command buffer and synchronize only when the ring wraps, instead of
+  // one commit + host join per 4 MiB chunk. A GFX1201 load of a 9B-4bit model
+  // paid 1829 submissions (~8.4 per decode token across a 256-token run) for
+  // ~2.5 MiB tensors, each a full commit+vkQueueSubmit+host-wait; the ring
+  // cuts that to ceil(chunks/K) synchronizes. A slot is rewritten only after a
+  // synchronize on the encoder that recorded its previous copy, so a host
+  // write never races a GPU read of the mapped staging memory.
+  // MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 disables coalescing and
+  // MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the ring depth (default 64;
+  // <=1 restores the legacy one-slot-per-chunk-synchronize behavior).
+  std::vector<VkBuffer> weight_staging_ring_;
+  std::vector<VkDeviceMemory> weight_staging_ring_memory_;
+  std::vector<void*> weight_staging_ring_data_;
+  std::vector<CommandEncoder*> weight_staging_ring_encoder_;
+  std::vector<char> weight_staging_ring_pending_;
+  size_t weight_staging_ring_cursor_{0};
+  size_t weight_staging_ring_pending_count_{0};
   bool weight_staging_coherent_{false};
   bool weight_staging_in_flight_{false};
   std::mutex transfer_mutex_;
