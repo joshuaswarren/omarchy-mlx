@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PINS = {
     "mlx.lock": "0c3506e0f74e2cde32f39ecdd8b6904eafd2131dc4fe228b82d3a9aaf38e8638",
-    "overlay/mlx/backend/omarchy/encoder.cpp": "8c5c7d89a99abf4654b2c6e13bf2e719b21e1c8250daac450238846fd4e11f7d",
+    "overlay/mlx/backend/omarchy/encoder.cpp": "7e2cb6a8242bfcaff1763181ae08eed433e6a26091b0f7efa12bb1f1493cc1ea",
     "overlay/mlx/backend/omarchy/encoder.h": "1e247ab4c18e4624ac717ef95154580715719c15b61a61214011b5de62f3314f",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "b3d452557e305f938b38a48628e7455e49e4d5dcef1c351cc9d89d0f4ada0768",
     "overlay/mlx/backend/omarchy/fused_chain.cpp": "6c73dc386756a9e742a1868f0c7f6318745ee07b1ec133436e38406ace460e35",

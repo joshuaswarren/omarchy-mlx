@@ -1840,7 +1840,7 @@ void CommandEncoder::emit_pending() {
       // One dependency barrier per wave, on the wave head; every later node
       // of the wave rides it hazard-free. Pure compute waves use
       // record_dispatch_barrier() when compute_barrier() is enabled.
-      bool preceded_by_barrier = barrier_owed;
+      bool preceded_by_barrier = false;
       if (barrier_owed) {
         if (wave_pure_dispatch) {
           // The barrier orders the previous wave; it can stay
@@ -1854,12 +1854,39 @@ void CommandEncoder::emit_pending() {
             wave_transfer_hazard = hazard_involves_transfer(
                 {dep.rd.data(), dep.nr}, {dep.wr.data(), dep.nw});
           }
-          record_dispatch_barrier(wave_transfer_hazard);
+          // Gate the wave-head barrier on the same range evidence the
+          // non-wave path uses: when no node of this wave range-hazards
+          // on work recorded since the last barrier, the barrier is
+          // provably redundant and is skipped (the tracker carries
+          // forward instead of clearing). Submission-boundary heads
+          // (wave 0 under wave0_barrier) stay unconditional per the
+          // #2424 G18G bisect.
+          bool wave_tracker_hazard = false;
+          if (w > 0 && !wave_transfer_hazard) {
+            for (uint32_t j = 0; j < cnt && !wave_tracker_hazard; ++j) {
+              const PendingNode& dep = pending_[wave_order_[wave_base + j]];
+              wave_tracker_hazard =
+                  boundary_decision(
+                      tracker_,
+                      {dep.rd.data(), dep.nr},
+                      {dep.wr.data(), dep.nw}) == BoundaryDecision::Barrier;
+            }
+          }
+          if (w == 0 || wave_transfer_hazard || wave_tracker_hazard) {
+            record_dispatch_barrier(wave_transfer_hazard);
+            trace::counters().barriers_emitted++;
+            prof::get().on_barrier(true);
+            preceded_by_barrier = true;
+          } else {
+            trace::counters().barriers_skipped++;
+            prof::get().on_barrier(false);
+          }
         } else {
           record_dependency_barrier();
+          trace::counters().barriers_emitted++;
+          prof::get().on_barrier(true);
+          preceded_by_barrier = true;
         }
-        trace::counters().barriers_emitted++;
-        prof::get().on_barrier(true);
         barrier_owed = false;
       } else {
         trace::counters().barriers_skipped++;
