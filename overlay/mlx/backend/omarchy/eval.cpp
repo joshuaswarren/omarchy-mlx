@@ -163,6 +163,19 @@ bool fold_gate_cached() {
   }
   return val;
 }
+
+// Same epoch rule as fold_gate_cached for the TRIO_TRACE probe: one env
+// lookup per epoch instead of one unordered_map find per tape node.
+bool trio_trace_cached() {
+  static thread_local uint64_t ep = 0;
+  static thread_local bool val = false;
+  const uint64_t now = omarchy::env_epoch();
+  if (now != ep) {
+    ep = now;
+    val = omarchy::env_set("MLX_OMARCHY_TRIO_TRACE");
+  }
+  return val;
+}
 } // namespace
 
 void eval(array& arr) {
@@ -177,7 +190,7 @@ void eval(array& arr) {
     // A nested settle eval (rope-pair pre-settle) already ran this
     // node and detached it: its kernel is recorded and its data is
     // resident. Re-running it would dispatch on detached inputs.
-    if (omarchy::env_set("MLX_OMARCHY_TRIO_TRACE")) {
+    if (trio_trace_cached()) {
       std::fprintf(
           stderr,
           "[omarchy-eval] skip id=%zu settled=%d status=%d prim=%d\n",
@@ -191,7 +204,7 @@ void eval(array& arr) {
 #ifdef MLX_OMARCHY_GPU_PROFILING
   ++omarchy::trace::prim_counts()[arr.primitive().name()];
 #endif
-  if (omarchy::env_set("MLX_OMARCHY_TRIO_TRACE")) {
+  if (trio_trace_cached()) {
     std::fprintf(
         stderr,
         "[omarchy-eval] run id=%zu prim=%s ninputs=%zu settled=%d\n",
