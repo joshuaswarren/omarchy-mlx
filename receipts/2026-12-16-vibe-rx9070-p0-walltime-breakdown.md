@@ -1,4 +1,4 @@
-# RX 9070 (GFX1201) decode wall-time breakdown: 86% non-GPU wall confirmed; buffer-scoped barrier lever falsified
+# RX 9070 (GFX1201) decode wall-time breakdown: GPU timeline saturated by the serial dispatch chain; buffer-scoped barrier lever falsified
 
 Date: 2026-12-16. Host: jw14m2-linux (Asahi Linux `7.3.0-2-20261110.1-lab-ARCH`,
 AMD Radeon RX 9070 Navi 48 `0001:05:00.0` 1002:7550 rev c3, RADV GFX1201,
@@ -20,9 +20,15 @@ profile (`MLX_OMARCHY_GPU_PROFILE`), per token:
 | host wait on the token's timeline event (event_wait/vkWaitSemaphores) | ~10.3 | ~72% |
 | misc (drain_through, noncoherent flush, Python) | ~0.5 | ~4% |
 
-Inside the 10.3 ms wait, GPU kernel ticks are only **1.34 ms/tok** (kernel-sum over
-the decode window: 90.2 ms of kernels over 1073 ms wall = **8.4% GPU-busy**),
-so **~91% of decode wall is outside kernel execution** — confirms #2483's 86%.
+Inside the 10.3 ms wait the GPU timeline is **saturated**: per-dispatch GPU
+timestamp brackets sum to ~**14.46 ms/tok** against a ~14.57 ms/tok period —
+**~99.2% GPU-occupied**, ~0.106 ms/tok of true inter-dispatch gap. The host is
+blocked on a busy GPU, not an idle one. (Correction: an earlier draft reported
+1.34 ms/tok = 8.4% GPU-busy / ~91% of wall outside kernel execution. The
+profiler emits raw timestamp ticks and GFX1201's `period_ns` is 10.0 — the
+kernel-sum treated tick deltas as nanoseconds, understating kernel time ~10x.
+The host-side table above is unaffected; the #2483 "86% non-GPU wall"
+framing measured host-observed wait, which is real but is wait *on* GPU work.)
 168 dispatches/token; the wave scheduler degenerates to **168 waves** (every
 node its own wave, all RAW: `[wave-diag] nodes=168 waves=168 ... raw=167`),
 i.e. one compute-scoped barrier per dispatch (12641 emitted / 13639 dispatches).
@@ -41,9 +47,11 @@ GPU gap p50 1.13 ms. No per-token copies/fills/readbacks beyond the token item.
 
 ## Conclusion
 
-The 86-92% non-kernel wall decomposes into ~3.6 ms/tok of barrier execution
-drain (168 serial RAW barriers), ~5 ms/tok of per-dispatch launch/latency, and
-~3.5 ms/tok of exposed host tape walk. None of the host-side/scheduling levers
+Decode wall is a saturated GPU timeline: ~14.5 ms/tok of dispatch brackets
+containing ~3.6 ms/tok of barrier execution drain (168 serial RAW barriers)
+plus kernel execution and per-dispatch launch/serialization, while the host
+contributes ~3.5 ms/tok of tape walk and ~10.3 ms/tok blocked on the token's
+timeline event. None of the host-side/scheduling levers
 tried (pipelining depth, wave sched, barrier scoping) moves wall clock >= +2% at
 0-ULP on GFX1201; the unsafe no-barrier ceiling (+34%) shows the remaining head
 room is GPU-side per-dispatch serialization, which needs dispatch-count
