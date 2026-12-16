@@ -33,11 +33,18 @@ shader has 6:6 spills + 1024 B scratch (unrelated norm kernel). No SIMD16.
 `Q4_ROWS` loop (the `QMM_W2 && QGROUP==64 && QMM_LANES==32` non-upfront body used by
 `QmmVecQ4WordSubgroupBF16R2S8W2`): prefetch the next iteration's `xa`/`xb` input
 quads before the current FMA block (1-deep x pipeline, guarded by
-`p_ + 32u < pairs_per_row` so no OOB read). FMA chain and `input_sum` order are
-untouched — 0-ULP by construction.
+`p_ + 32u < pairs_per_row` so no OOB read). The entry prologue's `xa`/`xb`
+load is additionally guarded by `lane_in_slot < pairs_per_row` — for
+K=64..496 (`pairs_per_row < 32`), lanes that never enter the `p_` loop would
+otherwise prefetch past the row end with `robustBufferAccess` off (w71 catch,
+covered by `test_xquad_prologue_prefetch_is_lane_guarded`). FMA chain and
+`input_sum` order are untouched — 0-ULP by construction.
 
 Post-patch ANV stats: same SIMD32 / 128 GRF / 0 spills profile (no register-pressure
-cliff from the prefetch registers).
+cliff from the prefetch registers). The K<512 prologue guard was added after
+the ABBA below — it changes only which lanes issue the entry prefetch for
+`pairs_per_row < 32` (a K range the bench did not cover); the measured math
+path is unchanged, so the +3.10% / 0-ULP result stands.
 
 ## Matched 12-leg interleaved ABBA (ABBA x3 pairs), B60 lock held per leg
 
