@@ -2807,24 +2807,33 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(inkling_mg_predown_fast_part("Apple M1 (G13G B1)"));
   // BMG keeps the plain vec4 pre-down build by default (the R2 twin
   // measured -2.5% decode on the B60); every other part keeps R2.
+  // Env reads are cached per eval boundary (device.h
+  // env_str/env_note_eval): cross the boundary after each setenv/unsetenv,
+  // and once more after the final unsetenv, so a stale cached value from an
+  // earlier test case cannot leak into these rows.
   {
     unsetenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
+    omarchy::env_note_eval();
     CHECK(!inkling_mg_predown_r2_default_part(
         "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
     CHECK(inkling_mg_predown_r2_default_part(g15g));
     CHECK(inkling_mg_predown_r2_default_part("Apple M1 (G13G B1)"));
     setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "1", 1);
+    omarchy::env_note_eval();
     CHECK(inkling_mg_predown_r2_default_part(
         "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
     setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "0", 1);
+    omarchy::env_note_eval();
     CHECK(!inkling_mg_predown_r2_default_part(g15g));
     // Empty string keeps the part default (old "only 0 disables" rule):
     // BMG still off, every other part still on.
     setenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2", "", 1);
+    omarchy::env_note_eval();
     CHECK(!inkling_mg_predown_r2_default_part(
         "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"));
     CHECK(inkling_mg_predown_r2_default_part(g15g));
     unsetenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2");
+    omarchy::env_note_eval();
   }
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));

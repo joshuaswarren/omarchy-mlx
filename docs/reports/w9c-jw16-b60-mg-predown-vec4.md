@@ -19,8 +19,11 @@ arms differ only by env, not by binary:
   arm A = `MLX_OMARCHY_MG_PREDOWN` unset (R2 vec4 default), arm B =
   `MLX_OMARCHY_MG_PREDOWN=vec4` (plain vec4 pinned).
 - Run 2 (`final-abba.log`, venv `~/.venvs/vibe-b60-after`, same pattern):
-  arm A = `MLX_OMARCHY_INKLING_MG_PREDOWN_R2=1` forced, arm B = unset
-  (pre-change default). Control run for the env plumbing.
+  arm A = `MLX_OMARCHY_INKLING_MG_PREDOWN_R2=1` forced (the pre-change R2
+  behavior), arm B = unset (on this branch's wheel, unset is the new
+  plain-vec4 default). Run 1 exercises the pre-existing
+  `MLX_OMARCHY_MG_PREDOWN` selector; only run 2 exercises the new
+  `MLX_OMARCHY_INKLING_MG_PREDOWN_R2` resolver.
 
 ## Per-leg decode tok/s (63 tokens each, EOS suppressed)
 
@@ -30,12 +33,14 @@ Run 1 — arm A (R2 vec4, unset selector):
 Run 1 — arm B (plain vec4, pinned selector):
 17.13, 17.43, 17.41, 17.43 → median 17.42, mean 17.35
 
-Run 2 — arm A (R2 forced =1): 17.22, 16.76, 16.96, 17.22 → median 16.99
-Run 2 — arm B (unset default): 17.39, 17.42, 17.41, 17.42 → median 17.42
+Run 2 — arm A (R2 forced =1): 17.22, 16.76, 16.96, 17.22 → median 17.09, mean 17.04
+Run 2 — arm B (unset, new plain-vec4 default): 17.39, 17.42, 17.41, 17.42 → median 17.42, mean 17.41
 
 Deltas (run 1): +2.5% median (17.42 / 16.99), +2.3% mean (17.35 / 16.97).
-Leg spread is about ±0.1 tok/s within an arm; the two arm medians are
-separated by ~0.43 tok/s.
+Deltas (run 2): +1.9% median (17.42 / 17.09), +2.2% mean (17.41 / 17.04).
+Exact leg ranges per arm — run 1: A 16.91–17.01, B 17.13–17.43; run 2:
+A 16.76–17.22, B 17.39–17.42 tok/s. The run-1 arm medians are separated by
+~0.43 tok/s, beyond the within-arm spread.
 
 ## Token parity
 
