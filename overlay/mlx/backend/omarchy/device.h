@@ -3979,4 +3979,18 @@ inline bool inkling_mg_predown_fast_part(const std::string& device_name) {
   return device_name.find("G13G") != std::string::npos;
 }
 
+// Whether the R2 (2-rows/lane) vec4 pre-down twin takes the default on a
+// part. BMG (Intel Arc Pro B60, ANV/xe) keeps the plain vec4 build: on
+// Inkling-2-Mini-4bit decode the R2 twin measured -2.5% tok/s vs plain vec4
+// in a matched 8-leg ABBA (16.99 vs 17.42 median, all greedy ids
+// identical), so BMG does not take it by default.
+// MLX_OMARCHY_INKLING_MG_PREDOWN_R2=1 opts the R2 twin in, =0 forces the
+// plain vec4 build, on any part. Pure.
+inline bool inkling_mg_predown_r2_default_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_MG_PREDOWN_R2")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("BMG") == std::string::npos;
+}
+
 } // namespace mlx::core::omarchy
