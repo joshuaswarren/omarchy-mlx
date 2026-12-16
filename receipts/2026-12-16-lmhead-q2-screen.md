@@ -53,3 +53,14 @@ temperature-0) + draft (max_tokens=k) and refuses by name:
 SEND_LOGITS (top-N logprobs never fill a V-wide wire), embed/attn/mlp/
 norm stages, KV export/import. Managed spawn: LS_PLASM_SPAWN fork+exec
 + /health gate + close() kill/reap.
+
+## Live verification (m6 RX 7600, 2026-12-16)
+
+- Wheel mlx_omarchy-0.32.4.dev202612161848+d0ede5326, cp314 aarch64-linux,
+  built on m6 from branch head; 0 patch failures in prepare-mlx.
+- tests/test_lmhead_q2_screen.py: 2/2 PASS on real GPU —
+  gpu_maxerr and cpu_maxerr both < 5e-3 vs the f64 packed reference
+  across B=1/4/2, V=300/513/128, K=2304/1024/256; validation refusals pass.
+- Two GPU-path fixes found and fixed by the live test: push-constant
+  layout now mirrors ComputeParams verbatim (4e6410f2b), x reads offset
+  by x_base for B>1 (d0ede5326d).
