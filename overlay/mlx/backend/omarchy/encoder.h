@@ -1151,6 +1151,9 @@ class MLX_API CommandEncoder
       std::span<const TrackedRange> writes) const;
   static bool compute_barrier();
   void reset_dependency_tracking();
+  // Adds one dispatch to the open batch's work accounting: the work-group
+  // sum and the kernel classes that select a batch_work_budget row.
+  void add_batch_work(ComputeKernel kernel, uint64_t groups);
   DependencyTracker tracker_;
   bool head_synced_{false};
   // See find_widened_x_f32. Bounded; cleared on tracker reset.

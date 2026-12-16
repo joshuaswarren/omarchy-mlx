@@ -1,7 +1,7 @@
 // C++ step runner — drives imported prefill+step .mlxfn graphs, zero Python.
 // Usage: step_cpp <prefill.mlxfn> <step.mlxfn> <prompt_ids.txt> <n> [out.ndjson] [chain_k]
 // chain_k > 1 expects a step_pick graph (outs = next_tok, *state) and runs
-// ImportedFunction::call_chain: K recipe copies per submission, token fed
+// ImportedFunction::call_chain: K recipe copies per call, token fed
 // back on-device, one host read per K tokens.
 #include <mlx/mlx.h>
 #include <chrono>
@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
 
   if (chain_k > 0) {
     // step_pick graph: outs = (next_tok, *state). call_chain replays the
-    // captured recipe K times in one submission — copy k reads the token
+    // captured recipe K times with no host round trip — copy k reads the token
     // copy k-1 wrote on-device; one host sync per K tokens. chain_k=1 is
     // the per-token control: call_chain(1) declines and every token takes
     // the operator() path (single-copy replay when captured).

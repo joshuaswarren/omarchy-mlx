@@ -141,6 +141,19 @@ early first batch cost decode about 1%.
 Measured on a 13-inch M1 (T8103): Qwen3.8-2B protocol TTFT 0.1844 -> 0.1590 s (-13.8%),
 decode64 41.48 tok/s, digests unchanged.
 
+Chained replay (`ImportedFunction::call_chain`) uses the same budgets.
+Replayed copies count toward the node and work budgets. `call_chain`
+checks the open batch after each copy and submits it when a budget is
+reached. The GPU then starts on the recorded copies while the host records
+the rest. `MLX_OMARCHY_CHAIN_KICK=<n>` also submits after every n copies.
+`MLX_OMARCHY_CHAIN_KICK=0` keeps all copies in one submission. A chain
+whose patches read an index input shared by all copies is never split, at
+any setting. Scheduling only: each submission waits on the previous one,
+and the order proof is `kick_order` in `proofs/Replay.lean`.
+Measured on a 14-inch M2 Max (G14C): Qwen3.8-2B-4bit, 8 copies per call,
+7.484 -> 7.368 ms per chained token (-1.5%), token ids unchanged
+(`receipts/2026-12-15-chain-kick-abba.md`).
+
 Per-submission GPU-time cap (issue #19). One queue submission holds the GPU
 until it finishes. The desktop compositor only gets the queue between
 submissions. So a ~78 ms submission hitches the desktop for about nine

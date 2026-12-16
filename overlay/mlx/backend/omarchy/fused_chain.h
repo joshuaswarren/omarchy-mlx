@@ -832,8 +832,9 @@ std::vector<array> call(
     const void* fun,
     const std::shared_ptr<const void>& owner,
     const std::vector<array>& inputs);
-// Layer-2 extension: K-step chained replay in ONE submission with
-// device-side token feedback (the Merlin bf12 mechanism). Copy k's
+// Layer-2 extension: K-step chained replay with device-side token
+// feedback (the Merlin bf12 mechanism), in one submission unless a kick
+// splits it (chain_kick_due). Copy k's
 // tok leaf (input index |tok_in|) rebinds to copy k-1's pinned token
 // output (held_outputs[tok_out]) and copy k's pos leaf (input index
 // |pos_in|, skipped when negative) binds a host-prepared pos0+k array,
@@ -863,6 +864,15 @@ std::vector<array> call_chain(
     int pos_in,
     int tok_out,
     int chain_len);
+// True when call_chain commits the open batch after a chained copy, so
+// the GPU starts on the recorded copies while the host records the rest.
+// A kick changes scheduling only: every submission waits on the previous
+// one (proofs/Replay.lean, kick_order). |every| is MLX_OMARCHY_CHAIN_KICK:
+// negative (unset) kicks when the open batch reaches the eager flush
+// budget, N > 0 also kicks after every N copies, 0 never kicks.
+inline bool chain_kick_due(int every, int copies_open, bool over_budget) {
+  return every != 0 && (over_budget || (every > 0 && copies_open >= every));
+}
 void maybe_capture(
     const void* fun,
     const std::shared_ptr<const void>& owner,

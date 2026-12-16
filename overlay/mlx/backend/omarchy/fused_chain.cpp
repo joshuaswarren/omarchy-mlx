@@ -16975,6 +16975,15 @@ bool enabled() {
   return en;
 }
 
+// MLX_OMARCHY_CHAIN_KICK for chain_kick_due: -1 when unset.
+int chain_kick_every() {
+  static const int every = [] {
+    const char* v = std::getenv("MLX_OMARCHY_CHAIN_KICK");
+    return v == nullptr || v[0] == '\0' ? -1 : std::max(0, std::atoi(v));
+  }();
+  return every;
+}
+
 uint64_t signature(const void* fun, const std::vector<array>& inputs) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
@@ -17306,6 +17315,17 @@ std::vector<array> call_chain(
       return {};
     }
   }
+  // A kick leaves every buffer of the committed copies in flight. A patch
+  // host-reads its index input at each replay(), so a kick is safe only
+  // when each copy reads its own index leaf: the per-copy pos arrays.
+  // shortcut: a shared index input keeps one submission, hoist the patch reads above the first kick to lift it.
+  bool kick_ok = true;
+  for (const auto& patch : entry->cap.patches) {
+    for (const auto& d : patch.dims) {
+      kick_ok = kick_ok && static_cast<int>(d.input_idx) == pos_in;
+    }
+  }
+  int copies_open = 0;
   std::vector<array> toks;
   toks.reserve(chain_len);
   for (int k = 0; k < chain_len; ++k) {
@@ -17340,6 +17360,36 @@ std::vector<array> call_chain(
         held_tok.dtype());
     copy_gpu(held_tok, t, CopyType::Vector, entry->stream);
     toks.push_back(std::move(t));
+    // The replay path records no eval nodes, so the eager flush never
+    // sees it: apply the same budget here, at copy boundaries. Without it
+    // K copies share one submission, which holds the queue for K tokens
+    // (issue #19) and keeps the GPU idle until the last copy is recorded.
+    ++copies_open;
+    if (kick_ok && k + 1 < chain_len &&
+        chain_kick_due(
+            chain_kick_every(),
+            copies_open,
+            batch_over_budget(
+                encoder.nodes(),
+                encoder.batch_work(),
+                batch_node_budget(),
+                batch_work_budget(
+                    encoder.device().hardware_capabilities().device_name,
+                    encoder.batch_has_prefill(),
+                    encoder.batch_has_moe_gather(),
+                    encoder.batch_has_moe_gather_q4())))) {
+      if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
+        std::fprintf(
+            stderr,
+            "[chain_kick] call=%d copy=%d nodes=%d work=%llu\n",
+            _chain_call_ctr,
+            k,
+            encoder.nodes(),
+            static_cast<unsigned long long>(encoder.batch_work()));
+      }
+      encoder.commit("import_replay_chain_kick");
+      copies_open = 0;
+    }
     if (_cdbg_nodes || _cdbg_dump) {
       encoder.synchronize("chain_node");
       const auto& cap = entry->cap;
