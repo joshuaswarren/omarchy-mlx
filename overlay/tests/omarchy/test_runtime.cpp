@@ -5089,6 +5089,37 @@ TEST_CASE("replay counts its nodes and dispatch work in the open batch") {
   CHECK(c.data<float>()[0] == 2.0f);
 }
 
+// A flush in the middle of a submission records a full barrier before its
+// wave-0 nodes. barriers_emitted must count it: chained replay flushes once
+// per copy, and a barrier census of call_chain read one barrier low per copy.
+TEST_CASE("a mid-submission flush counts its head barrier") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  Stream s = default_stream(Device::gpu);
+  array a = mlx::core::ones({64}, float32, s);
+  array b = mlx::core::ones({64}, float32, s);
+  a.eval();
+  b.eval();
+  array c = mlx::core::add(a, b, s);
+  auto& enc = omarchy::get_command_encoder(s);
+  enc.begin_capture({});
+  c.eval();
+  auto cap = enc.end_capture();
+  REQUIRE(cap != nullptr);
+  enc.synchronize();
+
+  auto& barriers = omarchy::trace::counters().barriers_emitted;
+  REQUIRE(enc.replay(*cap, {}));
+  const uint64_t before = barriers.load();
+  // One wave, so the only barrier this flush records is its head.
+  REQUIRE(enc.replay(*cap, {}));
+  CHECK(barriers.load() - before == 1);
+  enc.synchronize();
+  CHECK(c.data<float>()[0] == 2.0f);
+}
+
 // call_chain applies the eager work budget at copy boundaries. With the
 // budget at one work-group, every copy but the last ends its submission.
 // The split is scheduling only: tokens and state match per-token calls.
