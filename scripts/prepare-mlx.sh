@@ -495,6 +495,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # only by the omarchy allocator.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-buffer-cache-wide-reuse.patch"
+# Tape-walk hoists: cache the memory limit for the eval loop and skip the
+# redundant open_streams set insert on single-stream tapes. Host-only; the
+# loop body and per-node semantics are unchanged.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-tape-walk-hoist.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
