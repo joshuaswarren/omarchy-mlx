@@ -55,7 +55,7 @@ nothing about Linux execution.
   Linux 7.3, Mesa 26.3.0-devel Borealis (driver ID 35) through the system
   ICD. All four pass the 6 collector probe ops. Decode / prefill 512,
   tokens per second, Qwen3.8-2B 4-bit and Qwen3-4B-Instruct-2507 4-bit:
-  M1 Pro 61.6 / 280.0 and 31.5 / 133.9; M2 38.7 / 168.4 and 19.4 / 78.8;
+  M1 Pro 61.6 / 280.0 and 31.6 / 133.9; M2 38.7 / 168.4 and 19.4 / 78.8;
   M4 Pro 105.5 / 512.6 and 49.3 / 239.6; A18 Pro 33.3 / 108.8 and
   13.5 / 44.1 ([receipt](../receipts/2026-11-13-m1pro-m2-m4pro-a18pro-linux/README.md)).
   The M4 Pro's J616s qualification-r4 row on #537 (machine id
