@@ -25,6 +25,21 @@ If you have not read these yet, do that first:
   sections on "Test rules" and "Verification and receipts" are the ones to
   read.
 
+## Profile before you patch (mandatory for GPU/kernel work)
+
+Any change that claims a GPU/kernel performance win MUST run a Coreglass `xray`
+(or `shaderstats`) profile of the target kernel BEFORE writing the patch, and cite
+the captured profile in the PR. Applies to every GPU lane — Vulkan, CUDA, Metal,
+ANE, shader work. No "this should be faster" edits without a measured before/after;
+reviewers may block on it.
+
+```sh
+coreglass xray <receipt>          # cuda-xray / metal-xray / cpu-xray / shaderstats
+coreglass hawkeye show <cell>     # chip x strategy before/after
+```
+
+(mlx-native harness: `MLX_OMARCHY_GPU_PROFILE=...` + `scripts/profile_analyze.py`.)
+
 ## The hardware split, read this first
 
 Hardware testing is authorized on the 13-inch M1 and 16-inch M1 Max Omarchy
