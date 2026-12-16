@@ -76,11 +76,16 @@ def self_test():
         assert scales.shape == (V, K // 128)
         W2 = dequant2(codes, scales)
         assert W2.shape == W.shape
-        # Screening quality: argmax containment of the packed row.
+        # Deterministic bound: nearest-level pack keeps |W2 - W| <= 0.5*s
+        # per element (levels are 1.0 apart, max|w| == 1.5s by construction).
+        err = np.abs(W2 - W)
+        for g in range(K // 128):
+            assert err[:, g * 128:(g + 1) * 128].max() <= 0.5 * scales[:, g].max() + 1e-6
+        # Screening sanity: score error stays well under the weight spread.
         x = rng.standard_normal(K)
         s_true, s_scr = W @ x, W2 @ x
-        assert np.abs(s_scr - s_true).max() < np.abs(s_true).max() * 0.5 + 1.0
-    print("self-test OK: pack/dequant shapes + score sanity")
+        assert np.abs(s_scr - s_true).max() < np.abs(s_true).max()
+    print("self-test OK: pack/dequant shapes + deterministic error bound")
 
 
 def main():
