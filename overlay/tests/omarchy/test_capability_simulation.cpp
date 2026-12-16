@@ -4135,8 +4135,12 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
   const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
   const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
 
+  // Env reads are cached per eval boundary (device.h
+  // env_str/env_note_eval): cross the boundary after each setenv/unsetenv
+  // so a stale cached value from an earlier test case cannot leak in.
   EnvScope p2("MLX_OMARCHY_SWIGLU_R2S32_P2");
   unsetenv("MLX_OMARCHY_SWIGLU_R2S32_P2");
+  omarchy::env_note_eval();
 
   // Unset: only RADV GFX1201 (driver string present) takes the pipelined
   // tile; every other part keeps the serial-load variant.
@@ -4149,14 +4153,18 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
   // =1 opts any part in; =0 vetoes even the RADV default; empty behaves as
   // unset (part default).
   setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "1", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_swiglu_r2s32_p2_want(g14c));
   CHECK(qmm_swiglu_r2s32_p2_want(b60));
   CHECK(qmm_swiglu_r2s32_p2_want(llp));
   setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "0", 1);
+  omarchy::env_note_eval();
   CHECK(!qmm_swiglu_r2s32_p2_want(radv));
   setenv("MLX_OMARCHY_SWIGLU_R2S32_P2", "", 1);
+  omarchy::env_note_eval();
   CHECK(qmm_swiglu_r2s32_p2_want(radv));
   CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
+  omarchy::env_note_eval();
 }
 
 // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
