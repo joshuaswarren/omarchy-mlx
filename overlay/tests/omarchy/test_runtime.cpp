@@ -5160,3 +5160,65 @@ TEST_CASE("chained replay kicks at the work budget and keeps its outputs") {
     CHECK(std::vector<float>(st, st + 8) == want_state);
   }
 }
+
+// call_chain recycles token snapshots through two alternating pools per
+// entry: a pipelined caller holding call N's token arrays must still
+// read call N's values after issuing call N+1 (which writes the other
+// pool). The probe add forces a fresh GPU read of the held buffer, so
+// the check cannot pass on a cached host copy.
+TEST_CASE("chained replay token outputs survive the next call") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  auto i32v = [](int32_t v) { return array(&v, {1}, int32); };
+  auto fresh_state = [] {
+    array st = mlx::core::zeros({8}, float32);
+    st.eval();
+    return st;
+  };
+  auto step = [](const Args& in) -> std::vector<array> {
+    array tok = astype(add(in[0], in[1]), int32);
+    return {tok, slice_update(in[2], astype(tok, float32), in[1], {0})};
+  };
+  const std::string path =
+      "/tmp/omarchy_chain_pool_" + std::to_string(getpid()) + ".mlxfn";
+  export_function(path, step, {i32v(3), i32v(3), fresh_state()}, true);
+  auto fn = import_function(path);
+  std::remove(path.c_str());
+  for (int i = 0; i < 2; ++i) {
+    auto warm = fn({i32v(3), i32v(3), fresh_state()});
+    warm[0].eval();
+    warm[1].eval();
+  }
+
+  constexpr int K = 4;
+  auto outs1 = fn.call_chain({i32v(3), i32v(0), fresh_state()}, 0, 1, 0, K);
+  REQUIRE(outs1.size() == static_cast<size_t>(K + 2));
+  for (auto& o : outs1) {
+    o.eval();
+  }
+  std::vector<int32_t> first;
+  for (int k = 0; k < K; ++k) {
+    first.push_back(outs1[k].item<int32_t>());
+  }
+
+  auto outs2 = fn.call_chain(
+      {i32v(100), i32v(0), fresh_state()}, 0, 1, 0, K);
+  REQUIRE(outs2.size() == static_cast<size_t>(K + 2));
+  for (auto& o : outs2) {
+    o.eval();
+  }
+  std::vector<int32_t> second;
+  for (int k = 0; k < K; ++k) {
+    second.push_back(outs2[k].item<int32_t>());
+  }
+  REQUIRE(first != second);
+
+  for (int k = 0; k < K; ++k) {
+    CAPTURE(k);
+    auto probe = astype(add(outs1[k], i32v(0)), int32);
+    probe.eval();
+    CHECK(probe.item<int32_t>() == first[k]);
+  }
+}

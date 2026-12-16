@@ -1,4 +1,4 @@
-# call_chain persistent token pool + fence-driven early kick (default-on)
+# call_chain persistent token pool (default-on) + opt-in fence-driven early kick
 
 Date: 2026-12-16. Host: jw14m2-linux (M2 Max 96 GB, Asahi Linux
 `7.3.0-2-20261110.1-lab-ARCH`), devices: `AMD Radeon RX 9070 (RADV GFX1201)`
@@ -63,8 +63,33 @@ scheduling/allocation-only, so it cannot alter values.
 
 ## Verdict
 
-Shipped as a default-on hygiene fix (no per-copy allocation, fence
-aware kicking ready for host-bound regimes). The measured #1 RX 9070
+Shipped as a default-on allocation-hygiene fix: the persistent
+token pool (two alternating pools per entry after review) removes the
+per-copy host allocations. The fence-driven early kick is opt-in via
+MLX_OMARCHY_CHAIN_KICK_EARLY=1 — the census above shows it fired zero
+times on RX 9070 and no regime has measured a gain, so it stays off
+until one does. The measured #1 RX 9070
 decode bottleneck remains GPU kernel time in the QmmVec family (86%
 GPU busy, ~64% QmmVec) — that needs a shader-level RDNA4 qmm_vec change,
 not a scheduling patch; follow-up.
+
+## Revision (wAY, review fixes)
+
+- Token snapshots now come from two alternating pools per entry, so a
+  call's returned token arrays stay valid until the second following
+  `call_chain` on the same entry (previously they were overwritten by
+  the very next call). Documented in `fused_chain.h`; regression test
+  `chained replay token outputs survive the next call` in
+  `test_runtime.cpp`.
+- The fence-driven early kick is now opt-in via
+  `MLX_OMARCHY_CHAIN_KICK_EARLY=1` (off by default): the receipt above
+  shows it fired zero times on RX 9070 and no regime has measured a
+  gain. The allocation pool stays default-on.
+- `proofs/verify_pin.py` re-pinned for `fused_chain.cpp` and
+  `fused_chain.h`, then rebased onto main f40b5615 where the pin set
+  had already moved (`primitives.cpp`, `device.h` ff238c83 via
+  #2466/#2467) — conflict resolved keeping main's digests for files
+  this branch does not touch. `lake build` in proofs/: 5 jobs, clean — the Lean model
+  (`kick_order`/`kicked_tape`, arbitrary segmentation) was re-read and
+  still covers the loop; the early kick is scheduling-only and the
+  pool change does not alter the recorded tape.

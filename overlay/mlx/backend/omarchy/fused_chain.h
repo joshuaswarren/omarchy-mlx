@@ -856,6 +856,10 @@ std::vector<array> call(
 // convention (donated state inputs returned as themselves) — or an
 // empty vector on miss/abort, in which case the caller runs the
 // per-token path unchanged.
+// The returned token arrays are recycled: two snapshot pools alternate
+// per call on each entry, so call N's tokens stay valid until call
+// N+2 on the same entry overwrites them. Read or copy them before
+// issuing a second chained call.
 std::vector<array> call_chain(
     const void* fun,
     const std::shared_ptr<const void>& owner,
@@ -870,6 +874,9 @@ std::vector<array> call_chain(
 // one (proofs/Replay.lean, kick_order). |every| is MLX_OMARCHY_CHAIN_KICK:
 // negative (unset) kicks when the open batch reaches the eager flush
 // budget, N > 0 also kicks after every N copies, 0 never kicks.
+// MLX_OMARCHY_CHAIN_KICK_EARLY=1 additionally kicks whenever the
+// completion fence shows the queue fully drained (opt-in; off by
+// default pending a measured gain).
 inline bool chain_kick_due(int every, int copies_open, bool over_budget) {
   return every != 0 && (over_budget || (every > 0 && copies_open >= every));
 }

@@ -16956,13 +16956,17 @@ struct Entry {
   std::vector<int> bounce_src;
   std::vector<array> bounce_inputs;
   bool bounce_done = false;
-  // Persistent per-copy token snapshot pool: call_chain used to
+  // Persistent per-copy token snapshot pools: call_chain used to
   // allocator().malloc() one fresh buffer per copy per call, so recording
-  // K chained copies paid K host allocations every call. The pool
-  // hands out the same chain_len buffers each call. Safe: the stream's
-  // in-order timeline wait orders a reused buffer's next write after
-  // the prior call's snapshot read, and the entry holds the arrays.
-  std::vector<array> tok_pool;
+  // K chained copies paid K host allocations every call. Two pools
+  // alternate per call, so the arrays one call returns stay valid until
+  // the second following call_chain on this entry rewrites them — a
+  // pipelined caller can hold call N's tokens through call N+1. Safe:
+  // the stream's in-order timeline wait orders a reused buffer's next
+  // write after the prior call's snapshot read, and the entry holds
+  // the arrays.
+  std::vector<array> tok_pool[2];
+  int tok_pool_parity = 0;
 };
 
 std::mutex g_mu;
@@ -17335,6 +17339,18 @@ std::vector<array> call_chain(
   int copies_open = 0;
   std::vector<array> toks;
   toks.reserve(chain_len);
+  // The snapshot pool for this call: alternating parity keeps the
+  // previous call's returned token arrays readable through this call.
+  auto& tok_pool = entry->tok_pool[entry->tok_pool_parity];
+  if (static_cast<int>(tok_pool.size()) < chain_len) {
+    tok_pool.reserve(chain_len);
+    for (int i = static_cast<int>(tok_pool.size()); i < chain_len; ++i) {
+      tok_pool.emplace_back(
+          allocator().malloc(held_tok.nbytes()),
+          held_tok.shape(),
+          held_tok.dtype());
+    }
+  }
   for (int k = 0; k < chain_len; ++k) {
     if (k > 0) {
       for (size_t b = 0; b < entry->bounce_idx.size(); ++b) {
@@ -17362,17 +17378,7 @@ std::vector<array> call_chain(
     // this copy's draw inside the same batch before the next copy's
     // argmax overwrites it. The snapshot comes from the entry's
     // persistent pool, so steady-state chains do no host allocation.
-    if (static_cast<int>(entry->tok_pool.size()) < chain_len) {
-      entry->tok_pool.reserve(chain_len);
-      for (int i = static_cast<int>(entry->tok_pool.size()); i < chain_len;
-           ++i) {
-        entry->tok_pool.emplace_back(
-            allocator().malloc(held_tok.nbytes()),
-            held_tok.shape(),
-            held_tok.dtype());
-      }
-    }
-    array& t = entry->tok_pool[k];
+    array& t = tok_pool[k];
     copy_gpu(held_tok, t, CopyType::Vector, entry->stream);
     toks.push_back(t);
     // The replay path records no eval nodes, so the eager flush never
@@ -17380,14 +17386,19 @@ std::vector<array> call_chain(
     // K copies share one submission, which holds the queue for K tokens
     // (issue #19) and keeps the GPU idle until the last copy is recorded.
     ++copies_open;
-    // Early kick: when the completion timeline (the hardware fence)
-    // shows every submission so far has drained, the GPU is idle waiting
-    // on host record — commit the open copies now instead of holding
-    // them to the flush budget, so the remaining copies record while the
-    // GPU executes. Scheduling only, like every kick.
-    const uint64_t last_done = encoder.last_submitted_completion();
-    const bool queue_drained = last_done != 0 &&
-        encoder.device().completions().drained_value() >= last_done;
+    // Early kick (opt-in, MLX_OMARCHY_CHAIN_KICK_EARLY): when the
+    // completion timeline (the hardware fence) shows every submission
+    // so far has drained, the GPU is idle waiting on host record —
+    // commit the open copies now instead of holding them to the flush
+    // budget, so the remaining copies record while the GPU executes.
+    // Scheduling only, like every kick. Off by default: no regime has
+    // measured a gain yet.
+    bool queue_drained = false;
+    if (env_flag("MLX_OMARCHY_CHAIN_KICK_EARLY")) {
+      const uint64_t last_done = encoder.last_submitted_completion();
+      queue_drained = last_done != 0 &&
+          encoder.device().completions().drained_value() >= last_done;
+    }
     if (kick_ok && k + 1 < chain_len &&
         (queue_drained ||
          chain_kick_due(
@@ -17567,6 +17578,7 @@ std::vector<array> call_chain(
     }
     outs.push_back(std::move(tail[j]));
   }
+  entry->tok_pool_parity ^= 1;
   return outs;
 }
 
