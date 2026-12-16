@@ -28,8 +28,7 @@
  // activations one float32 scale per ``group`` channels of every row.
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2840,7 +2840,84 @@
- bool GreedyHighBits::is_equivalent(const Primitive& other) const {
+@@ -3214,6 +3214,83 @@
    return dynamic_cast<const GreedyHighBits*>(&other) != nullptr;
  }
  
@@ -112,11 +111,10 @@
 +
  bool Int8Matmul::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const Int8Matmul&>(other);
-   return p.group_ == group_ && p.swiglu_ == swiglu_;
+   return p.group_ == group_ && p.swiglu_ == swiglu_ &&
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -697,7 +697,31 @@
-   DEFINE_NAME(GreedyHighBits);
+@@ -777,6 +777,30 @@
    bool is_equivalent(const Primitive& other) const override;
  };
  
