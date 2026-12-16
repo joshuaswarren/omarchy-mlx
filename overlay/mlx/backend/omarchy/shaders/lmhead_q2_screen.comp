@@ -40,24 +40,31 @@ layout(set = 0, binding = 3, std430) writeonly buffer Scores {
   float values[];
 } scores;
 
+// Must mirror ComputeParams (compute.h) field-for-field up to the last
+// member read: the push-constant block is the C struct verbatim.
 layout(push_constant) uniform Params {
   uint count;          // B (token rows)
   uint operation;
-  uint lhs_size;       // K*4 bytes per x row (unused here)
-  uint rhs_size;       // unused
+  uint lhs_size;
+  uint rhs_size;
   uint reduce_size;    // K
-  uint matrix_m;
-  uint matrix_n;       // V
-  uint matrix_k;       // K
-  uint aux_offset;
-  uint aux_size;
+  uint output_size;
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;
-  uint in_strides0;    // x row stride in vec4s
-  uint in_strides1;    // codes row stride in uvec4s (= NG*2)
-  uint in_strides2;    // scales row stride in floats (= NG)
-  uint in_strides3;    // unused
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;       // V
+  uint matrix_k;       // K
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];  // [0] x row stride in vec4s, [1] codes in uvec4s,
+                       // [2] scales in f32s
+  uint out_strides[4];
 } p;
 
 void main() {
@@ -69,9 +76,9 @@ void main() {
   const uint ng = p.reduce_size >> 7;             // K/128 groups
   // Offsets arrive in element units (u32 words for codes, f32 for x/scales);
   // the uvec4/vec4 views shift down by 2.
-  const uint code_base = row * p.in_strides1 + (p.rhs_offset >> 2);
-  const uint sc_base = row * p.in_strides2 + p.aux_offset;
-  const uint x_base = tok * p.in_strides0 + (p.lhs_offset >> 2);
+  const uint code_base = row * p.in_strides[1] + (p.rhs_offset >> 2);
+  const uint sc_base = row * p.in_strides[2] + p.aux_offset;
+  const uint x_base = tok * p.in_strides[0] + (p.lhs_offset >> 2);
   float acc = 0.0;
   for (uint g = 0u; g < ng; ++g) {
     const float s = scales.values[sc_base + g];
