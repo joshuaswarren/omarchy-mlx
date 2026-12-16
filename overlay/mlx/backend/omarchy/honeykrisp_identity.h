@@ -113,7 +113,9 @@ inline bool is_honeykrisp_icd(const std::string& path) {
       lower.find("borealis") != std::string::npos ||
       lower.find("asahi_icd") != std::string::npos ||
       lower.find("libvulkan_asahi") != std::string::npos ||
-      lower.find("libvulkan_borealis") != std::string::npos;
+      lower.find("libvulkan_borealis") != std::string::npos ||
+      lower.find("aurora_icd") != std::string::npos ||
+      lower.find("libvulkan_aurora") != std::string::npos;
 }
 
 // First colon-separated entry in a VK_DRIVER_FILES / VK_ICD_FILENAMES value
@@ -332,7 +334,8 @@ inline HoneykrispIcdSelection resolve_honeykrisp_icd_detail(
         "Honeykrisp ICD selection refused: user Vulkan ICD value excludes Honeykrisp: " +
         value);
   }
-  // The system Honeykrisp ICD (vulkan-aurora's asahi_icd manifest) wins
+  // The system Honeykrisp ICD (vulkan-aurora's system manifest, asahi_icd
+  // before the 20261215 release renamed it aurora_icd) wins
   // over the packaged private driver: the packaged recipe was the
   // workaround from before Aurora shipped its own Mesa/Vulkan packages
   // (JOSHUA #12780), and on a host with both the system driver is the
