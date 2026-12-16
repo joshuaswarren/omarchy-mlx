@@ -20953,15 +20953,15 @@ bool dispatch_quantized_gemv_group(
           }
         }
         if (resnorm_kernel ==
-                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096 &&
-            omarchy::qmm_resnorm_d4096_p2_want(
-                encoder.device().capabilities().device_name)) {
-          resnorm_kernel =
-              ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
-          if (omarchy::qmm_resnorm_d4096_p3_want(
-                  encoder.device().capabilities().device_name)) {
+            ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096) {
+          const std::string& rn_dev =
+              encoder.device().capabilities().device_name;
+          if (omarchy::qmm_resnorm_d4096_p3_want(rn_dev)) {
             resnorm_kernel =
                 ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3;
+          } else if (omarchy::qmm_resnorm_d4096_p2_want(rn_dev)) {
+            resnorm_kernel =
+                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
           }
         }
         if (res_norm->dead_qmm_out) {

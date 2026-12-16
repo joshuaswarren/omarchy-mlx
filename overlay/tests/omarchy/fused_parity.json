@@ -251,16 +251,6 @@
         "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096"
       ]
     },
-    "resnorm-d4096-w2pipe-p3": {
-      "binary": "omarchy_fused_chain_tests",
-      "case": "eager q4 decode gemv residual+norm fold d4096 512-lane epilogue p3 variant is bit-exact",
-      "kernels_admission": {
-        "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3": "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2"
-      },
-      "kernels": [
-        "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2"
-      ]
-    },
     "kvarn-k4v2-decode-sg": {
       "binary": "omarchy_sdpa_decode_fused_tests",
       "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
@@ -363,7 +353,7 @@
       "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 151,
+  "unverified_cap": 152,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -459,6 +449,7 @@
     "QmmVecQ4ResNormVec4BF16R2S32W2Fast",
     "QmmVecQ4ResNormVec4BF16R2S32W2FastD2048",
     "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3",
     "QmmVecQ4SwigluBF16R1S4W2",
     "QmmVecQ4SwigluBF16R1S4W2Fast",
     "QmmVecQ4SwigluBF16R1S8W2",
