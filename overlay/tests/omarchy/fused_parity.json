@@ -337,7 +337,7 @@
       "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 150,
+  "unverified_cap": 151,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -440,6 +440,7 @@
     "QmmVecQ4SwigluBF16R2S16W2Fast",
     "QmmVecQ4SwigluBF16R2S19W2Fast",
     "QmmVecQ4SwigluBF16R2S32W2Fast",
+    "QmmVecQ4SwigluBF16R2S32W2FastP2",
     "QmmVecQ4SwigluBF16R2S8W2",
     "QmmVecQ4SwigluBF16R2S8W2Fast",
     "Qwen4RouterScoresF32",
