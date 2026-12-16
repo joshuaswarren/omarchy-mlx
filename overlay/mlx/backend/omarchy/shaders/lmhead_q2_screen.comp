@@ -89,7 +89,7 @@ void main() {
     for (uint w = 0u; w < 4u; ++w) {
       const uint pk0 = c0[w];
       const uint pk1 = c1[w];
-      const uint xb = (e + w * 16u) >> 2;
+      const uint xb = x_base + ((e + w * 16u) >> 2);
       const vec4 x0 = input_x.values[xb];
       const vec4 x1 = input_x.values[xb + 1u];
       const vec4 x2 = input_x.values[xb + 2u];
@@ -110,7 +110,7 @@ void main() {
       acc += (float((pk0 >> 26) & 3u) - 1.5f) * s * x3.y;
       acc += (float((pk0 >> 28) & 3u) - 1.5f) * s * x3.z;
       acc += (float((pk0 >> 30) & 3u) - 1.5f) * s * x3.w;
-      const uint xb2 = (e + 64u + w * 16u) >> 2;
+      const uint xb2 = x_base + ((e + 64u + w * 16u) >> 2);
       const vec4 y0 = input_x.values[xb2];
       const vec4 y1 = input_x.values[xb2 + 1u];
       const vec4 y2 = input_x.values[xb2 + 2u];
