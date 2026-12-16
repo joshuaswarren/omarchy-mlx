@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -48,6 +48,94 @@
+@@ -48,6 +48,95 @@
  DEFAULT_PREFILL_STEP_SIZE = 2048
  
  
@@ -44,10 +44,11 @@
 +
 +
 +def _omarchy_prefill_headroom_bytes():
-+    """Honeykrisp heap bytes not held by live arrays, or None where this does not apply.
++    """Allocatable heap bytes not held by live arrays, or None where this does not apply.
 +
-+    The heap is the one the backend reports (device_info total_memory), not a value re-derived here: the backend
-+    raises it for its own process on large hosts with a C-level setenv that Python cannot see, and drirc can set it.
++    The heap is the one the backend reports: total_memory on unified hosts, device_local_memory on discrete parts
++    (total_memory there sums every heap incl. the host-mapped BAR). Not re-derived here: the backend raises it for
++    its own process on large hosts with a C-level setenv that Python cannot see, and drirc can set it.
 +    """
 +    import importlib.metadata
 +
