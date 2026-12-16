@@ -28,8 +28,8 @@
  // activations one float32 scale per ``group`` channels of every row.
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3214,6 +3214,83 @@
-   return dynamic_cast<const GreedyHighBits*>(&other) != nullptr;
+@@ -5502,4 +5502,81 @@
+       std::move(inputs));
  }
  
 +array lmhead_q2_screen(
@@ -109,9 +109,7 @@
 +  return dynamic_cast<const LmHeadQ2Screen*>(&other) != nullptr;
 +}
 +
- bool Int8Matmul::is_equivalent(const Primitive& other) const {
-   const auto& p = static_cast<const Int8Matmul&>(other);
-   return p.group_ == group_ && p.swiglu_ == swiglu_ &&
+ } // namespace mlx::core::fast
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
 @@ -777,6 +777,30 @@
