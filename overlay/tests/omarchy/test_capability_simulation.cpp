@@ -4401,8 +4401,9 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
 
 // 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
 // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): same QMM_W2_PIPE dot loop as
-// the P2 tile, QMM_RESNORM_D4096_512T epilogue. Its 16-term/8-partial
-// reduction tree is a different f32 association order than P2's, so it is
+// the P2 tile, QMM_RESNORM_D4096_512T epilogue. Its 8-term/16-partial
+// reduction tree is a different f32 association order than P2's
+// 16-term/8-partial, so it is
 // not bit-exact, and llvmpipe executes compute at 16 lanes wide so no
 // parity gate can run it - env opt-in only, no device default. The env is
 // tri-state: =1 opts any part in, =0 or unset keeps the P2 epilogue, and

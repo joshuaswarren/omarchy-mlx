@@ -3786,8 +3786,8 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 512-lane epilogue p3 va
   // The QMM_RESNORM_D4096_512T build of the pipelined 1024-lane D4096 fast
   // tile (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3) keeps the P2 dot loop
   // and only moves the last-workgroup RMSNorm epilogue to 512 lanes with
-  // 1 uvec4/thread. Its 16-term/8-partial reduction tree is a different
-  // f32 association order than P2's 8-term/16-partial tree, so outputs can
+  // 1 uvec4/thread. Its 8-term/16-partial reduction tree is a different
+  // f32 association order than P2's 16-term/8-partial tree, so outputs can
   // differ by ~1 bf16 ULP on a small fraction of rows - the check below is
   // an allclose bound, not bit-exact. Env pins take the fold through the
   // R2S32W2 vec4 fast-tile route on any subgroup-32 part that admits

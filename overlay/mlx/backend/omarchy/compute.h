@@ -3242,7 +3242,8 @@ enum class ComputeKernel : uint16_t {
   // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
   // loop to ...D4096P2, plus QMM_RESNORM_D4096_512T so the last-workgroup
   // norm runs on 512 lanes with 1 uvec4/thread instead of 256 lanes x 2
-  // uvec4. The epilogue's different f32 reduction order is not bit-exact
+  // uvec4. The epilogue's different f32 reduction order (8-term/16-partial
+  // vs P2's 16-term/8-partial) is not bit-exact
   // (~1 bf16 ULP on a fraction of rows); env opt-in only, unverified on
   // lavapipe. Appended before Count so earlier ComputeKernel ids stay
   // stable.
