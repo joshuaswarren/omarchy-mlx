@@ -1,0 +1,8 @@
+{"leg": 1, "arm": "A", "env": "default", "result": {"decode_tps": 83.9672, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 2, "arm": "B", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "result": {"decode_tps": 84.6018, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 3, "arm": "A", "env": "default", "result": {"decode_tps": 84.1841, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 4, "arm": "B", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "result": {"decode_tps": 84.646, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 5, "arm": "A", "env": "default", "result": {"decode_tps": 84.3471, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 6, "arm": "B", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "result": {"decode_tps": 84.0873, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 7, "arm": "A", "env": "default", "result": {"decode_tps": 84.0228, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
+{"leg": 8, "arm": "B", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "result": {"decode_tps": 84.515, "device": "Apple M5 Max (G17C B1)", "generated": 64, "ids_sha256_16": "f310dfc6130b8d54"}}
