@@ -5,6 +5,7 @@
 // back on-device, one host read per K tokens.
 #include <mlx/mlx.h>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -13,6 +14,17 @@
 
 namespace mx = mlx::core;
 using clk = std::chrono::steady_clock;
+
+// Mirror of MlxOmarchyTraceSnapshot (backend/omarchy/trace.h), read through
+// libmlx's C ABI; main() checks the size before trusting the layout.
+struct TraceSnapshot {
+  uint64_t gpu_primitive_dispatches, vk_submissions, vk_buffer_copies,
+      vk_buffer_fills, vk_compute_dispatches, omarchy_finalize_calls,
+      commit_calls_with_work, commit_calls_noop, barriers_emitted,
+      barriers_skipped, barriers_compute_scoped;
+};
+extern "C" void mlx_omarchy_trace_snapshot(TraceSnapshot* out);
+extern "C" uint64_t mlx_omarchy_trace_snapshot_abi_size(void);
 
 static double ms(clk::time_point a, clk::time_point b) {
   return std::chrono::duration<double, std::milli>(b - a).count();
@@ -59,9 +71,19 @@ int main(int argc, char** argv) {
     gen.push_back(nxt.item<int32_t>());
     out << "{\"runner\":\"cpp\",\"i\":0,\"id\":" << gen.back()
         << ",\"wall_ms\":0,\"host_ms\":0}\n";
+    // Barrier, compute-scoped barrier and submission counts summed over
+    // the chained calls only (capture and per-token fallback excluded).
+    const bool traced =
+        mlx_omarchy_trace_snapshot_abi_size() == sizeof(TraceSnapshot);
+    uint64_t chain_calls = 0, chain_barriers = 0, chain_scoped = 0,
+             chain_submits = 0, chain_dispatches = 0;
     int i = 1;
     while (i < n) {
       int K = std::min(chain_k, n - i);
+      TraceSnapshot before{};
+      if (traced) {
+        mlx_omarchy_trace_snapshot(&before);
+      }
       mx::Args args;
       args.push_back(tok_arr);
       // [1], not scalar: the DSU index readiness gate requires ndim==1.
@@ -114,6 +136,17 @@ int main(int argc, char** argv) {
       mx::eval(toks);
       auto c = clk::now();
       const double wall_chain = ms(a, c);
+      if (traced) {
+        TraceSnapshot after{};
+        mlx_omarchy_trace_snapshot(&after);
+        chain_calls++;
+        chain_barriers += after.barriers_emitted - before.barriers_emitted;
+        chain_scoped +=
+            after.barriers_compute_scoped - before.barriers_compute_scoped;
+        chain_submits += after.vk_submissions - before.vk_submissions;
+        chain_dispatches +=
+            after.vk_compute_dispatches - before.vk_compute_dispatches;
+      }
       for (int k = 0; k < K; k++) {
         int32_t t = toks[k].item<int32_t>();
         gen.push_back(t);
@@ -131,6 +164,18 @@ int main(int argc, char** argv) {
         "cpp-chain: K=%d load=%.1fms prefill=%.1fms(%zu) n=%d wall=%.3fms/tok tok/s=%.1f\n",
         chain_k, load_ms, prefill_ms, ids.size(), n, wall / n,
         1000.0 * n / wall);
+    if (chain_calls > 0) {
+      std::fprintf(
+          stderr,
+          "cpp-chain-trace: calls=%llu dispatches=%llu barriers=%llu "
+          "compute_scoped=%llu submissions=%llu barriers/call=%.2f\n",
+          static_cast<unsigned long long>(chain_calls),
+          static_cast<unsigned long long>(chain_dispatches),
+          static_cast<unsigned long long>(chain_barriers),
+          static_cast<unsigned long long>(chain_scoped),
+          static_cast<unsigned long long>(chain_submits),
+          static_cast<double>(chain_barriers) / chain_calls);
+    }
     return 0;
   }
 

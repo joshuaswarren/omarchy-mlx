@@ -40,6 +40,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -58,6 +59,7 @@
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/device.h"
 #include "mlx/export.h"
+#include "mlx/transforms.h"
 #include "mlx/ops.h"
 #include "mlx/scheduler.h"
 #include "mlx/stream.h"
@@ -2480,90 +2482,95 @@ TEST_CASE("f16 decode sdpa without the cooperative matrix defaults on everywhere
   CHECK_FALSE(omarchy::sdpa_decode_f16_without_coopmat_part("Apple M3 Pro (G15S B1)", 64u));
 }
 
-TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
-  using omarchy::TrackedRange;
-  using omarchy::WaveNode;
-  // The scheduler treats VkBuffer as an opaque key: fake handles suffice.
-  auto buf = [](uintptr_t v) {
-    return reinterpret_cast<VkBuffer>(v);
+namespace wave_test {
+using omarchy::TrackedRange;
+using omarchy::WaveNode;
+// The scheduler treats VkBuffer as an opaque key: fake handles suffice.
+VkBuffer buf(uintptr_t v) {
+  return reinterpret_cast<VkBuffer>(v);
+}
+TrackedRange rng(VkBuffer b, uint64_t off, uint64_t end) {
+  return TrackedRange{
+      b, static_cast<VkDeviceSize>(off), static_cast<VkDeviceSize>(end)};
+}
+// Owning node builder: WaveNode holds non-owning spans, so the range
+// vectors must outlive the wave_levels call (same contract as
+// emit_pending, whose spans point into the buffered PendingNodes).
+struct Owned {
+  std::vector<TrackedRange> reads;
+  std::vector<TrackedRange> writes;
+};
+std::vector<WaveNode> to_nodes(std::vector<Owned>& owned) {
+  std::vector<WaveNode> nodes;
+  nodes.reserve(owned.size());
+  for (auto& o : owned) {
+    nodes.push_back({o.reads, o.writes});
+  }
+  return nodes;
+}
+uint32_t depth(const std::vector<uint32_t>& level) {
+  return level.empty() ? 0 : *std::max_element(level.begin(), level.end());
+}
+// Property checker: (a) no hazard pair shares a wave, (b) every hazard
+// edge crosses waves (later level > earlier level), (c) each level is
+// the earliest legal wave: 0 without hazard sources, else
+// 1 + max(level of hazard sources).
+void check(std::span<const WaveNode> nodes, std::span<const uint32_t> level) {
+  auto overlaps = [](const TrackedRange& a, const TrackedRange& b) {
+    return a.buffer == b.buffer && a.offset < b.end && b.offset < a.end;
   };
-  auto rng = [](VkBuffer b, uint64_t off, uint64_t end) {
-    return TrackedRange{b, static_cast<VkDeviceSize>(off),
-                        static_cast<VkDeviceSize>(end)};
-  };
-  // Owning node builder: WaveNode holds non-owning spans, so the range
-  // vectors must outlive the wave_levels call (same contract as
-  // emit_pending, whose spans point into the buffered PendingNodes).
-  struct Owned {
-    std::vector<TrackedRange> reads;
-    std::vector<TrackedRange> writes;
-  };
-  auto to_nodes = [](std::vector<Owned>& owned) {
-    std::vector<WaveNode> nodes;
-    nodes.reserve(owned.size());
-    for (auto& o : owned) {
-      nodes.push_back({o.reads, o.writes});
-    }
-    return nodes;
-  };
-  // Property checker: (a) no hazard pair shares a wave, (b) every hazard
-  // edge crosses waves (later level > earlier level), (c) each level is
-  // the earliest legal wave: 0 without hazard sources, else
-  // 1 + max(level of hazard sources).
-  auto check = [](std::span<const WaveNode> nodes,
-                  std::span<const uint32_t> level) {
-    auto overlaps = [](const TrackedRange& a, const TrackedRange& b) {
-      return a.buffer == b.buffer && a.offset < b.end && b.offset < a.end;
-    };
-    for (size_t i = 0; i < nodes.size(); ++i) {
-      uint32_t expect = 0;
-      for (size_t j = 0; j < i; ++j) {
-        bool raw = false, war = false, waw = false;
-        for (const auto& r : nodes[i].reads) {
-          for (const auto& w : nodes[j].writes) {
-            raw = raw || overlaps(r, w);
-          }
-        }
-        for (const auto& w : nodes[i].writes) {
-          for (const auto& tw : nodes[j].writes) {
-            waw = waw || overlaps(w, tw);
-          }
-          for (const auto& tr : nodes[j].reads) {
-            war = war || overlaps(w, tr);
-          }
-        }
-        bool hazard = raw || waw || war;
-        if (hazard) {
-          REQUIRE(level[i] > level[j]);
-        }
-        if (hazard) {
-          expect = std::max(expect, level[j] + 1);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    uint32_t expect = 0;
+    for (size_t j = 0; j < i; ++j) {
+      bool raw = false, war = false, waw = false;
+      for (const auto& r : nodes[i].reads) {
+        for (const auto& w : nodes[j].writes) {
+          raw = raw || overlaps(r, w);
         }
       }
-      CHECK(level[i] == expect);
-      for (size_t k = i + 1; k < nodes.size(); ++k) {
-        if (level[i] == level[k]) {
-          // Mirror the hazard test on the ordered pair (i earlier).
-          bool hazard = false;
-          for (const auto& r : nodes[k].reads) {
-            for (const auto& w : nodes[i].writes) {
-              hazard = hazard || overlaps(r, w);
-            }
-          }
-          for (const auto& w : nodes[k].writes) {
-            for (const auto& tw : nodes[i].writes) {
-              hazard = hazard || overlaps(w, tw);
-            }
-            for (const auto& tr : nodes[i].reads) {
-              hazard = hazard || overlaps(w, tr);
-            }
-          }
-          CHECK_FALSE(hazard);
+      for (const auto& w : nodes[i].writes) {
+        for (const auto& tw : nodes[j].writes) {
+          waw = waw || overlaps(w, tw);
+        }
+        for (const auto& tr : nodes[j].reads) {
+          war = war || overlaps(w, tr);
         }
       }
+      bool hazard = raw || waw || war;
+      if (hazard) {
+        REQUIRE(level[i] > level[j]);
+      }
+      if (hazard) {
+        expect = std::max(expect, level[j] + 1);
+      }
     }
-  };
+    CHECK(level[i] == expect);
+    for (size_t k = i + 1; k < nodes.size(); ++k) {
+      if (level[i] == level[k]) {
+        // Mirror the hazard test on the ordered pair (i earlier).
+        bool hazard = false;
+        for (const auto& r : nodes[k].reads) {
+          for (const auto& w : nodes[i].writes) {
+            hazard = hazard || overlaps(r, w);
+          }
+        }
+        for (const auto& w : nodes[k].writes) {
+          for (const auto& tw : nodes[i].writes) {
+            hazard = hazard || overlaps(w, tw);
+          }
+          for (const auto& tr : nodes[i].reads) {
+            hazard = hazard || overlaps(w, tr);
+          }
+        }
+        CHECK_FALSE(hazard);
+      }
+    }
+  }
+}
+} // namespace wave_test
 
+TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
+  using namespace wave_test;
   // Replay a permutation of two equally shaped leaves. The second
   // substitution must not rewrite the result of the first one.
   {
@@ -2586,9 +2593,9 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
   {
     VkBuffer b = buf(0x1000);
     std::vector<Owned> owned = {
-        {{}, {rng(b, 0, 64)}},   // producer writes b
-        {{rng(b, 0, 64)}, {}},   // consumer 1 reads b
-        {{rng(b, 0, 64)}, {}},   // consumer 2 reads b
+        {{}, {rng(b, 0, 64)}}, // producer writes b
+        {{rng(b, 0, 64)}, {}}, // consumer 1 reads b
+        {{rng(b, 0, 64)}, {}}, // consumer 2 reads b
     };
     std::vector<WaveNode> nodes = to_nodes(owned);
     auto level = omarchy::wave_levels(nodes);
@@ -2600,10 +2607,10 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
   {
     VkBuffer b = buf(0x2000);
     std::vector<Owned> owned = {
-        {{rng(b, 0, 64)}, {}},   // reader
-        {{}, {rng(b, 0, 64)}},   // WAR writer
-        {{}, {rng(b, 0, 64)}},   // WAW writer
-        {{rng(b, 0, 64)}, {}},   // RAW reader
+        {{rng(b, 0, 64)}, {}}, // reader
+        {{}, {rng(b, 0, 64)}}, // WAR writer
+        {{}, {rng(b, 0, 64)}}, // WAW writer
+        {{rng(b, 0, 64)}, {}}, // RAW reader
     };
     std::vector<WaveNode> nodes = to_nodes(owned);
     auto level = omarchy::wave_levels(nodes);
@@ -2617,10 +2624,10 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
     VkBuffer b = buf(0x3000);
     VkBuffer c = buf(0x4000);
     std::vector<Owned> owned = {
-        {{}, {rng(b, 0, 100)}},        // A writes b[0,100)
-        {{}, {rng(c, 0, 100)}},        // B writes c (independent)
-        {{rng(b, 0, 100)}, {}},        // C reads b (needs A)
-        {{}, {rng(b, 200, 300)}},      // D writes b[200,300) (independent of A)
+        {{}, {rng(b, 0, 100)}}, // A writes b[0,100)
+        {{}, {rng(c, 0, 100)}}, // B writes c (independent)
+        {{rng(b, 0, 100)}, {}}, // C reads b (needs A)
+        {{}, {rng(b, 200, 300)}}, // D writes b[200,300) (independent of A)
     };
     std::vector<WaveNode> nodes = to_nodes(owned);
     auto level = omarchy::wave_levels(nodes);
@@ -2643,6 +2650,89 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
     const std::vector<uint32_t> want = {0, 1, 1, 2};
     CHECK(level == want);
     check(nodes, level);
+  }
+}
+
+// call_chain with MLX_OMARCHY_CHAIN_MERGE unset buffers the copies of one
+// submission and wave-schedules them as one tape; =0 schedules each copy
+// alone behind a full head barrier. The merged schedule keeps every RAW,
+// WAR and WAW pair across copies ordered and never needs more wave
+// boundaries (proofs/Replay.lean, merged_order and merged_fewest).
+TEST_CASE("merged chain copies keep every hazard and never add waves") {
+  using namespace wave_test;
+  // {per-copy boundaries, merged boundaries}; check() proves the merged
+  // levels hazard-free and earliest.
+  auto boundaries = [](std::vector<std::vector<Owned>> segs) {
+    uint32_t chained = static_cast<uint32_t>(segs.size()) - 1;
+    std::vector<Owned> tape;
+    for (auto& seg : segs) {
+      auto nodes = to_nodes(seg);
+      chained += depth(omarchy::wave_levels(nodes));
+      tape.insert(tape.end(), seg.begin(), seg.end());
+    }
+    auto nodes = to_nodes(tape);
+    auto level = omarchy::wave_levels(nodes);
+    check(nodes, level);
+    return std::pair{chained, depth(level)};
+  };
+  // Copies on disjoint buffers collapse into the first copy's waves.
+  {
+    std::vector<std::vector<Owned>> segs;
+    for (uintptr_t b : {0x1000u, 0x2000u, 0x3000u}) {
+      segs.push_back({{{}, {rng(buf(b), 0, 64)}}, {{rng(buf(b), 0, 64)}, {}}});
+    }
+    CHECK(boundaries(segs) == std::pair<uint32_t, uint32_t>{5, 1});
+  }
+  // A decode chain: copy k+1 embeds the token copy k's argmax wrote, every
+  // copy reuses the scratch x and y, and copy k's token snapshot rides in
+  // copy k+1's segment (as call_chain records it). The token feedback is
+  // the critical path, so merging saves no boundary and loses no order.
+  {
+    const auto tok = rng(buf(0x10), 0, 4);
+    const auto x = rng(buf(0x20), 0, 256);
+    const auto y = rng(buf(0x30), 0, 256);
+    const Owned embed{{tok}, {x}}, mlp{{x}, {y}}, argmax{{y}, {tok}};
+    auto snap = [&](uintptr_t k) {
+      return Owned{{tok}, {rng(buf(0x40 + k), 0, 4)}};
+    };
+    std::vector<std::vector<Owned>> segs = {
+        {embed, mlp, argmax},
+        {snap(0), embed, mlp, argmax},
+        {snap(1), embed, mlp, argmax},
+        {snap(2)}};
+    CHECK(boundaries(segs) == std::pair<uint32_t, uint32_t>{9, 9});
+  }
+  // Random tapes over three buffers with partial overlaps (aliased
+  // windows), cut into 1-5 copies at random points.
+  std::mt19937 gen(1785);
+  auto draw = [&gen](uint32_t lo, uint32_t hi) {
+    return std::uniform_int_distribution<uint32_t>(lo, hi)(gen);
+  };
+  auto window = [&] {
+    const uint32_t off = draw(0, 127);
+    return rng(buf(0x100 * draw(1, 3)), off, off + draw(1, 64));
+  };
+  for (int trial = 0; trial < 300; ++trial) {
+    CAPTURE(trial);
+    std::vector<Owned> tape(draw(4, 24));
+    for (auto& node : tape) {
+      for (uint32_t r = draw(0, 2); r > 0; --r) {
+        node.reads.push_back(window());
+      }
+      node.writes.push_back(window());
+    }
+    std::vector<size_t> cuts = {0, tape.size()};
+    for (uint32_t c = draw(0, 4); c > 0; --c) {
+      cuts.push_back(draw(1, static_cast<uint32_t>(tape.size()) - 1));
+    }
+    std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    std::vector<std::vector<Owned>> segs;
+    for (size_t c = 0; c + 1 < cuts.size(); ++c) {
+      segs.emplace_back(tape.begin() + cuts[c], tape.begin() + cuts[c + 1]);
+    }
+    const auto [chained, merged] = boundaries(segs);
+    CHECK(merged <= chained);
   }
 }
 
@@ -5221,4 +5311,104 @@ TEST_CASE("chained replay token outputs survive the next call") {
     probe.eval();
     CHECK(probe.item<int32_t>() == first[k]);
   }
+}
+
+// In one submission, call_chain schedules its copies as one tape unless
+// MLX_OMARCHY_CHAIN_MERGE=0. The step's position branch (a chain of
+// reductions that never reads the token) lets copy k+1 start inside copy
+// k's waves, so merging emits fewer barriers. Both arms match per-token
+// calls exactly.
+TEST_CASE("chained replay merges its copies into one wave schedule") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  if (const char* w = std::getenv("MLX_OMARCHY_WAVE_SCHED");
+      w != nullptr && std::strcmp(w, "0") == 0) {
+    skip("wave scheduling is off: replay emits every copy");
+    return;
+  }
+  auto i32v = [](int32_t v) { return array(&v, {1}, int32); };
+  auto zeros8 = [] {
+    array st = mlx::core::zeros({8}, float32);
+    st.eval();
+    return st;
+  };
+  auto zeros64 = [] {
+    array st = mlx::core::zeros({64}, float32);
+    st.eval();
+    return st;
+  };
+  auto step = [](const Args& in) -> std::vector<array> {
+    array tok = astype(add(in[0], in[1]), int32);
+    array v = broadcast_to(astype(in[1], float32), {64});
+    for (int i = 0; i < 6; ++i) {
+      v = add(multiply(v, array(0.5f)), sum(v));
+    }
+    return {tok, slice_update(in[2], astype(tok, float32), in[1], {0}), v};
+  };
+  const std::string path =
+      "/tmp/omarchy_chain_merge_" + std::to_string(getpid()) + ".mlxfn";
+  export_function(path, step, {i32v(3), i32v(3), zeros8(), zeros64()}, true);
+  auto fn = import_function(path);
+  std::remove(path.c_str());
+  for (int i = 0; i < 2; ++i) {
+    auto warm = fn({i32v(3), i32v(3), zeros8(), zeros64()});
+    mlx::core::eval(warm);
+  }
+
+  constexpr int K = 4;
+  std::vector<int32_t> want_toks;
+  std::vector<float> want_state, want_branch;
+  {
+    array tok = i32v(3);
+    array st = zeros8();
+    array br = zeros64();
+    for (int k = 0; k < K; ++k) {
+      auto out = fn({tok, i32v(k), st, br});
+      mlx::core::eval(out);
+      want_toks.push_back(out[0].item<int32_t>());
+      tok = out[0];
+      st = out[1];
+      br = out[2];
+    }
+    want_state.assign(st.data<float>(), st.data<float>() + 8);
+    want_branch.assign(br.data<float>(), br.data<float>() + 64);
+  }
+
+  auto& barriers = omarchy::trace::counters().barriers_emitted;
+  auto& commits = omarchy::trace::counters().commit_calls_with_work;
+  omarchy::batch_work_budget_test_override().store(0);
+  uint64_t emitted[2] = {0, 0};
+  for (int merge = 0; merge < 2; ++merge) {
+    CAPTURE(merge);
+    if (merge == 0) {
+      setenv("MLX_OMARCHY_CHAIN_MERGE", "0", 1);
+    } else {
+      unsetenv("MLX_OMARCHY_CHAIN_MERGE");
+    }
+    omarchy::env_note_eval();
+    const std::vector<array> inputs = {i32v(3), i32v(0), zeros8(), zeros64()};
+    const uint64_t b0 = barriers.load();
+    const uint64_t c0 = commits.load();
+    auto outs = fn.call_chain(inputs, 0, 1, 0, K);
+    REQUIRE(outs.size() == static_cast<size_t>(K + 3));
+    mlx::core::eval(outs);
+    emitted[merge] = barriers.load() - b0;
+    CHECK(commits.load() - c0 == 1);
+    for (int k = 0; k < K; ++k) {
+      CHECK(outs[k].item<int32_t>() == want_toks[k]);
+    }
+    const float* st = outs[K + 1].data<float>();
+    CHECK(std::vector<float>(st, st + 8) == want_state);
+    const float* br = outs[K + 2].data<float>();
+    CHECK(std::vector<float>(br, br + 64) == want_branch);
+  }
+  omarchy::batch_work_budget_test_override().store(-1);
+  unsetenv("MLX_OMARCHY_CHAIN_MERGE");
+  omarchy::env_note_eval();
+  MESSAGE(
+      "chain barriers per call: per-copy " << emitted[0] << ", merged "
+                                           << emitted[1]);
+  CHECK(emitted[1] < emitted[0]);
 }

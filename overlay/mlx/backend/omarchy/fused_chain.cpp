@@ -16995,6 +16995,16 @@ int chain_kick_every() {
   return every;
 }
 
+// MLX_OMARCHY_CHAIN_MERGE: chained copies stay buffered between kicks, so
+// each submission segment is one wave schedule instead of one per copy
+// with a full head barrier between copies (proofs/Replay.lean,
+// merged_order and merged_fewest). Unset means on; 0 restores one emit
+// per copy. Read through the eval-boundary env cache.
+bool chain_merge_waves() {
+  const char* v = env_str("MLX_OMARCHY_CHAIN_MERGE");
+  return v == nullptr || std::strcmp(v, "0") != 0;
+}
+
 uint64_t signature(const void* fun, const std::vector<array>& inputs) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
@@ -17336,6 +17346,7 @@ std::vector<array> call_chain(
       kick_ok = kick_ok && static_cast<int>(d.input_idx) == pos_in;
     }
   }
+  const bool merge = chain_merge_waves();
   int copies_open = 0;
   std::vector<array> toks;
   toks.reserve(chain_len);
@@ -17371,7 +17382,7 @@ std::vector<array> call_chain(
         }
       }
     }
-    if (!encoder.replay(entry->cap, inputs_k[k])) {
+    if (!encoder.replay(entry->cap, inputs_k[k], merge)) {
       return {};
     }
     // The held buffer is the single captured write target: snapshot

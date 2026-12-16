@@ -1698,14 +1698,17 @@ void CommandEncoder::emit_pending() {
   auto& compute = device_.compute();
   ensure_recording();
 
-  // A mid-submission flush (import replay emits once per chained copy)
-  // starts a fresh wave schedule whose wave-0 nodes record no barrier
-  // of their own. A nonzero tracked-access count proves earlier work
-  // was already emitted into this submission — the tracker resets only
-  // at submission boundaries — so this batch's head needs a real
-  // boundary or its wave-0 nodes can overlap that earlier work.
+  // A mid-submission flush (import replay with MLX_OMARCHY_CHAIN_MERGE=0
+  // emits once per chained copy) starts a fresh wave schedule whose
+  // wave-0 nodes record no barrier of their own. A nonzero tracked-access
+  // count proves earlier work was already emitted into this submission —
+  // the tracker resets only at submission boundaries — so this batch's
+  // head needs a real boundary or its wave-0 nodes can overlap that
+  // earlier work.
   if (tracker_.tracked_accesses() != 0) {
     record_dependency_barrier();
+    trace::counters().barriers_emitted++;
+    prof::get().on_barrier(true);
   }
 
   wave_nodes_.clear();
@@ -2997,7 +3000,8 @@ bool CommandEncoder::replay_preflight(
 
 bool CommandEncoder::replay(
     const Capture& cap,
-    const std::vector<array>& inputs) {
+    const std::vector<array>& inputs,
+    bool defer_emit) {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
   static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
   if (replay_dbg) {
@@ -3387,7 +3391,9 @@ bool CommandEncoder::replay(
       pending_.end(),
       std::make_move_iterator(nodes.begin()),
       std::make_move_iterator(nodes.end()));
-  emit_pending();
+  if (!defer_emit || !wave_sched()) {
+    emit_pending();
+  }
   return true;
 }
 

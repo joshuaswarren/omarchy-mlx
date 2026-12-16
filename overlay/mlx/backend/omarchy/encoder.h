@@ -1098,12 +1098,19 @@ class MLX_API CommandEncoder
   // Returns false when an index input's host words are not readable
   // now (same readiness gate as DynamicSliceUpdate::eval_gpu's host
   // read); nothing is emitted on failure, so the caller runs eager.
-  bool replay(const Capture& cap, const std::vector<array>& inputs);
+  // |defer_emit| leaves the nodes buffered, so the next emit schedules
+  // them in one wave schedule with the work that follows (call_chain
+  // merges its copies this way). Without wave scheduling arrivals record
+  // at once and would overtake the buffered nodes, so replay emits anyway.
+  bool replay(
+      const Capture& cap,
+      const std::vector<array>& inputs,
+      bool defer_emit = false);
   // The exact gate set replay() applies before emitting anything:
   // every patch-referenced index input must pass the host-words
   // readiness check and every leaf input must carry a real VkBuffer.
   // import_replay::call_chain runs it once per chained copy up front —
-  // replay() emits straight into the open command buffer, so a failure
+  // replayed nodes reach the open batch at once, so a failure
   // discovered mid-chain could not be rolled back; with all copies
   // pre-flighted the loop below cannot fail.
   bool replay_preflight(

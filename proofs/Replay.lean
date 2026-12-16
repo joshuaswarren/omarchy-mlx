@@ -189,9 +189,10 @@ theorem depth_bound {xs : List (Cmd × Nat)} {x : Cmd × Nat} (mem : x ∈ xs) :
     · subst eq; exact Nat.le_max_left _ _
     · exact Nat.le_trans (ih tail) (Nat.le_max_right _ _)
 
--- call_chain without a kick: emit_pending runs once per copy inside one
--- command buffer. The wave index restarts for each copy, and the full
--- barrier at the head of a later copy puts it after every earlier wave.
+-- call_chain with MLX_OMARCHY_CHAIN_MERGE=0 and no kick: emit_pending runs
+-- once per copy inside one command buffer. The wave index restarts for each
+-- copy, and the full barrier at the head of a later copy puts it after
+-- every earlier wave.
 def chained (base : Nat) : List (List Cmd) → List (Cmd × Nat)
   | [] => []
   | s :: ss =>
@@ -228,6 +229,56 @@ theorem chain_order (base : Nat) (segs : List (List Cmd)) :
       have := chained_floor later
       show base + z.2 < y.2
       omega
+
+-- A list in which every conflicting pair sits in increasing waves is an
+-- assignment that Respects any earlier waves below all of its own.
+theorem respects_of_pairwise {past xs : List (Cmd × Nat)}
+    (pre : ∀ x ∈ past, ∀ y ∈ xs, hazard x.1 y.1 = true → x.2 < y.2)
+    (pw : xs.Pairwise (fun x y => hazard x.1 y.1 = true → x.2 < y.2)) :
+    Respects past xs := by
+  induction xs generalizing past with
+  | nil => trivial
+  | cons y ys ih =>
+    obtain ⟨c, k⟩ := y
+    obtain ⟨head, tail⟩ := List.pairwise_cons.mp pw
+    refine ⟨fun p l old edge => pre (p, l) old (c, k) List.mem_cons_self edge, ih ?_ tail⟩
+    intro x mem z later edge
+    rcases List.mem_cons.mp mem with eq | old
+    · subst eq; exact head z later edge
+    · exact pre x old z (List.mem_cons_of_mem _ later) edge
+
+theorem chained_cmds (base : Nat) (segs : List (List Cmd)) :
+    (chained base segs).map Prod.fst = segs.flatten := by
+  induction segs generalizing base with
+  | nil => rfl
+  | cons s ss ih =>
+    rw [chained, List.map_append, ih, List.map_map, List.flatten_cons]
+    exact congrArg (· ++ ss.flatten) (schedule_cmds [] s)
+
+-- call_chain with MLX_OMARCHY_CHAIN_MERGE (default): the copies between
+-- two kicks stay buffered and one emit_pending schedules them as one tape.
+theorem merged_order (segs : List (List Cmd)) :
+    (schedule [] segs.flatten).Pairwise (fun x y => hazard x.1 y.1 = true → x.2 < y.2) :=
+  schedule_pairwise [] segs.flatten
+
+/-- The merged schedule never needs more wave boundaries than one schedule
+    per copy with a head barrier between copies: those boundaries are one
+    valid assignment of the same tape, and the greedy one is least. -/
+theorem merged_fewest (segs : List (List Cmd)) :
+    depth (schedule [] segs.flatten) ≤ depth (chained 0 segs) :=
+  fewest_waves segs.flatten (chained 0 segs) (chained_cmds 0 segs)
+    (respects_of_pairwise (by simp) (chain_order 0 segs))
+
+-- Two copies that touch disjoint buffers. Per copy they take waves 0..3;
+-- merged, the second copy shares the first copy's waves: 1 boundary, not 3.
+example :
+    let a : Cmd := [⟨⟨1, 0, 8⟩, true⟩]
+    let b : Cmd := [⟨⟨1, 0, 8⟩, false⟩]
+    let c : Cmd := [⟨⟨2, 0, 8⟩, true⟩]
+    let d : Cmd := [⟨⟨2, 0, 8⟩, false⟩]
+    (chained 0 [[a, b], [c, d]]).map Prod.snd = [0, 1, 2, 3] ∧
+    (schedule [] [[a, b], [c, d]].flatten).map Prod.snd = [0, 1, 0, 1] := by
+  decide
 
 -- call_chain with an early kick: each segment is its own submission and
 -- starts from an empty tracker. submit() makes each submission wait on the
