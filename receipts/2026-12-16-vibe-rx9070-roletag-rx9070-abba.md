@@ -45,11 +45,12 @@ All legs exit 0, timeline dropped=0 busy_dropped=0, fusion_check count identical
 
 ## RADV GPU profile (MLX_OMARCHY_GPU_PROFILE, one leg per side)
 - Dispatch-identical: 45894 dispatches / 2144 submissions / 1832 joins on BOTH sides.
-- GPU busy fraction only 18.5% (A) / 19.1% (B) of run span; inter-submission gaps total
-  16.2s of 19.9s (p50 1.127ms/gap, 314 gaps). Wall-clock is host-submission-bound, not kernel-bound.
-- Top GPU kernels (share of busy): QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2 28.1%,
+- Top GPU kernels (share of measured GPU-busy time): QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2 28.1%,
   QmmVecQ4SwigluBF16R2S32W2FastP2 27.1%, QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M 13.6%,
   SdpaDecodeNativeRopeOutgateBF16Hd256 6.7%, QmmVecQ4WordSubgroupBF16R2S32W2 6.6%.
+  Note: this profile runs per-dispatch timing (2144 submissions vs 1/token unprofiled), which
+  inflates the measured span and the GPU-idle fraction; a "GPU busy %" or host-bound figure
+  from it is not comparable to the unprofiled decode wall and is not published here.
 
 ## Decision: receipts-only (NOT default-ON)
 The >= +1.5% end-to-end wall-clock gate at 0-ULP parity is NOT met (-0.48%, within leg noise
@@ -57,8 +58,8 @@ The >= +1.5% end-to-end wall-clock gate at 0-ULP parity is NOT met (-0.48%, with
 passes; here it is merged as receipts-only evidence: fusion_check host tape-walk is
 structurally -14.6% with identical dispatch counts and identical token digests.
 
-## Next RX 9070 bottleneck (from this profile)
-Inter-submission host gaps (16.2s of 19.9s span, p50 1.13ms) dominate; GPU busy is ~19%.
-Next lever is host-side submission/launch coalescing (fewer, larger submissions per decode
-step), ahead of kernel work — the top QmmVecQ4 kernels only matter once submission gaps
-shrink.
+## Next RX 9070 bottleneck
+The per-dispatch profile above measures kernel time under instrumentation, not the
+unprofiled decode wall, so it cannot rank host-submission gaps against kernel time. The
+honest next step is an unprofiled (or tick-unit-corrected) GPU-occupancy measurement before
+choosing between submission coalescing and kernel work; this receipt does not pick one.
