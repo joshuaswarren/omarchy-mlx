@@ -691,15 +691,14 @@ class Device {
   // Submission-coalescing staging ring (RSI-1 #12799, RX 9070): K slots of
   // kWeightStagingBytes let upload_weights record many DMA copies into the
   // open command buffer and synchronize only when the ring wraps, instead of
-  // one commit + host join per 4 MiB chunk. A GFX1201 load of a 9B-4bit model
-  // paid 1829 submissions (~8.4 per decode token across a 256-token run) for
-  // ~2.5 MiB tensors, each a full commit+vkQueueSubmit+host-wait; the ring
-  // cuts that to ceil(chunks/K) synchronizes. A slot is rewritten only after a
+  // one commit + host join per 4 MiB chunk. A slot is rewritten only after a
   // synchronize on the encoder that recorded its previous copy, so a host
   // write never races a GPU read of the mapped staging memory.
-  // MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 disables coalescing and
-  // MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the ring depth (default 64;
-  // <=1 restores the legacy one-slot-per-chunk-synchronize behavior).
+  // OPT-IN ONLY: on GFX1201 the ring measured slower than legacy end-to-end
+  // (load is per-tensor host-bound, not submission-bound), so the default
+  // depth is 1 = the legacy one-slot-per-chunk-synchronize path.
+  // MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces legacy;
+  // MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the depth (>1 enables).
   std::vector<VkBuffer> weight_staging_ring_;
   std::vector<VkDeviceMemory> weight_staging_ring_memory_;
   std::vector<void*> weight_staging_ring_data_;
