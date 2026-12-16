@@ -31,13 +31,19 @@ no room for a second WG per CU).
 ## Step 2a — occupancy lever (smaller WG via existing env overrides)
 
 Interleaved 256-token legs (ids identical everywhere, b09e484e74f4037d):
-- base (R2S32 default):            74.71, 74.97, 68.93  (plus 74.07, 73.25, 74.55 earlier)  median ~74.1
-- all R2S16 (RESNORM+SWIGLU+LM+MULTI_3M R2S32=0): 67.99, 68.90, 72.76                median ~68.9  (-6%)
+- base (R2S32 default, 6 non-interleaved legs): 74.07, 73.25, 74.55, 74.71, 74.97, 68.93
+  median 74.31, mean 73.41, range 68.93-74.97
+- all R2S16 (RESNORM+SWIGLU+LM+MULTI_3M R2S32=0, 3 legs): 67.99, 68.90, 72.76
+  median 68.90, mean 69.88, range 67.99-72.76
+  vs base (3-leg vs 6-leg, non-interleaved): -7.3% median (68.90 vs 74.31),
+  -4.8% mean; leg ranges overlap (67.99-72.76 vs 68.93-74.97)
 - swiglu R2S16 only:                 74.38, 75.37                                      ~neutral
 - resnorm R2S16 only:                75.27, 74.04                                      ~neutral
 Conclusion: 512-lane workgroups do NOT raise effective occupancy
 (register-limited either way) and cost dispatch overhead on the
-large-grid lm_head; the 1024-lane R2S32 tile stays.
+large-grid lm_head. R2S32 stays; no default change warranted — the
+all-R2S16 delta is -7.3% median / -4.8% mean over overlapping leg ranges,
+not a clean -6%.
 
 ## Step 2b — x-row LDS staging lever (QMM_X_LDS, new)
 
@@ -53,23 +59,32 @@ multi 3M R2S32. Staged quads are bit-identical to the global loads, so
 RADV confirms the stage engaged: wg=1024 shaders now report shared_size
 8192/8228 B (was 36/3592 B).
 
-Interleaved ABBA, 6 pairs x 256 tokens:
-- B (before): 73.73, 70.53, 68.31, 67.88, 71.30, 69.59  median 70.03
-- A (after):  72.54, 71.70, 65.79, 72.12, 72.12, 66.43  median 72.12
-Kernel-level (64-token profile): ResNorm 36.05 -> 38.07 ms,
-SwiGLU P2 30.83 -> 33.70 ms, Multi3M 5.86 -> 6.22 ms; total 131.7 -> 137.4 ms.
-Conclusion: staging the x row into LDS is a LOSS on GFX1201 — the ~32x
-per-workgroup x re-reads are already L1-resident (the 8 KB row sits in
-the CU L1 while the 16 wave64s run), and the extra barrier plus LDS
-traffic costs more than it saves. The kernels are weight-L2-bound, not
-x-bound.
+Interleaved ABBA, 6 matched pairs x 256 tokens:
+- B (before): 73.73, 70.53, 68.31, 67.88, 71.30, 69.59  median 70.03, mean 70.22
+- A (after):  72.54, 71.70, 65.79, 72.12, 72.12, 66.43  median 72.12, mean 70.12
+e2e: +3.0% median, equal mean; legs span 65.8-73.7 on both arms, so e2e is
+within noise and cannot resolve this lever on this host.
+Kernel-level (64-token profile): ResNorm 36.05 -> 38.07 ms (+5.6%),
+SwiGLU P2 30.83 -> 33.70 ms (+9.3%), Multi3M 5.86 -> 6.22 ms (+6.1%);
+total 131.7 -> 137.4 ms (+4.3% kernel ticks).
+Conclusion: staging the x row into LDS costs +4.3% kernel ticks while e2e
+is within noise (matched Step 2b pairs: base median 70.03 / mean 70.22 vs
+LDS median 72.12 / mean 70.12 = +3.0% median, equal mean, leg spread
+65.8-73.7) — the ~32x per-workgroup x re-reads are already L1-resident (the
+8 KB row sits in the CU L1 while the 16 wave64s run), and the extra
+barrier plus LDS traffic costs more than it saves at kernel level. The
+kernels are weight-L2-bound, not x-bound. No default change warranted.
 
 ## Verdict
 
-Both proposed bottlenecks are falsified on measurement for Qwen3.8-9B
-decode on RX 9070: (1) 1024-lane R2S32 workgroups are not occupancy-
-starved in a way that smaller WGs fix (all16 = -6%); (2) x-row LDS
-staging regresses the top kernels +5-9% each. No code change ships;
+Measured for Qwen3.8-9B decode on RX 9070: (1) 1024-lane R2S32 workgroups
+are not occupancy-starved in a way that smaller WGs fix — all-R2S16 is
+-7.3% median (68.90 vs 74.31) / -4.8% mean against the 6-leg non-interleaved
+base, with overlapping ranges (67.99-72.76 vs 68.93-74.97); R2S32 stays, no
+default change warranted; (2) x-row LDS staging costs +4.3% kernel ticks
+(ResNorm +5.6%, SwiGLU-P2 +9.3%, Multi3M +6.1%) while e2e is within noise
+(matched Step 2b pairs +3.0% median, equal mean); no default change
+warranted. No code change ships;
 this receipt is the deliverable. 0-ULP parity held on every leg
 (greedy ids sha256_16 identical across all builds and geometries).
 M2 Max Honeykrisp regression check: not applicable — no code change
