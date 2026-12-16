@@ -76,13 +76,13 @@
 +def _omarchy_prefill_retained_layers(model):
 +    """Per-layer f32 score planes held until the eval ends, or 0.
 +
-+    On discrete heaps (unified_memory=0) with no flash/coopmat SDPA route
-+    the composed prefill materializes one [q_heads, T, L] f32 score plane
-+    per layer, and allocator temporaries are not released inside one eval:
-+    a single-eval prefill retains num_hidden_layers of them (measured on an
-+    RTX 5060 Ti: 36 x 32 x 1921 x 1921 x 4B = 17 GB; ALLOC_STATS
-+    releases=0). Unified-memory hosts recycle temporaries mid-eval, so the
-+    per-chunk score term alone models them.
++    Discrete heaps (unified_memory=0) charge the conservative bound: a
++    non-flash prefill route can materialize one [q_heads, T, L] f32 score
++    plane per layer, and allocator temporaries are not released inside one
++    eval, so a single-eval prefill can hold num_hidden_layers of them
++    (measured on an RTX 5060 Ti: 36 x 32 x 1921 x 1921 x 4B = 17 GB;
++    ALLOC_STATS releases=0). Unified-memory hosts recycle temporaries
++    mid-eval; the per-chunk score term alone models them.
 +    """
 +    try:
 +        if mx.device_info().get("unified_memory"):

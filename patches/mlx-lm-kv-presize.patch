@@ -1,7 +1,7 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -113,6 +113,40 @@
-         return None
+@@ -184,6 +184,40 @@
+         getattr(getattr(model, "args", model), "num_hidden_layers", 0) or 0)
  
  
 +# KV reserve (mlx-omarchy). KVCache grows by one block per prefill chunk, and each growth builds the larger buffer while the old
@@ -41,7 +41,7 @@
  def str2bool(string):
      return string.lower() not in ["false", "f"]
  
-@@ -503,6 +537,8 @@
+@@ -667,6 +701,8 @@
  
      prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
  
@@ -50,8 +50,8 @@
      prefill_step_size = _omarchy_prefill_step(
          prefill_step_size,
          (len(input_embeddings) if input_embeddings is not None else len(prompt))
-@@ -510,6 +546,13 @@
-         _omarchy_prefill_headroom_bytes(),
+@@ -675,6 +711,13 @@
+         _omarchy_prefill_retained_layers(model),
      )
  
 +    _omarchy_reserved = _omarchy_reserve_kv(
@@ -64,7 +64,7 @@
      quantize_cache_fn = functools.partial(
          maybe_quantize_kv_cache,
          quantized_kv_start=quantized_kv_start,
-@@ -602,6 +645,11 @@
+@@ -767,6 +810,11 @@
                  else input_embeddings
              )
              mx.clear_cache()
@@ -78,7 +78,7 @@
  
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -325,6 +325,7 @@
+@@ -324,6 +324,7 @@
  
  class KVCache(_BaseCache):
      step = 256
@@ -86,7 +86,7 @@
  
      def __init__(self):
          self.keys = None
-@@ -336,7 +337,7 @@
+@@ -335,7 +336,7 @@
          if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
              B, n_kv_heads, _, k_head_dim = keys.shape
              v_head_dim = values.shape[3]
