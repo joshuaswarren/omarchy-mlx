@@ -29,6 +29,7 @@
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_EXT_shader_16bit_storage : require
@@ -211,15 +212,16 @@ void rope_norm_row(uint row_base, uint w_base, bool is_k, bool apple) {
       s_parts[gl_SubgroupID] = subgroup_sum;
     }
     barrier();
-    float partial = gl_SubgroupID == 0u && gl_SubgroupInvocationID < 8u
+    // Every subgroup replays the same 8-partial subgroupAdd (lanes 0..7
+    // hold the partials, lanes 8..31 pad with 0.0, which is exact for a
+    // non-negative sum), so every lane holds row_sum directly and the
+    // s_tree[0] write + barrier + read roundtrip drops. Bit-identical to
+    // the old subgroup-0-only reduction: same lane layout, same tree.
+    float partial = gl_SubgroupInvocationID < 8u
         ? s_parts[gl_SubgroupInvocationID]
         : 0.0;
     float row_sum = subgroupAdd(partial);
-    if (gl_LocalInvocationIndex == 0u) {
-      s_tree[0] = row_sum;
-    }
-    barrier();
-    float mean_square = s_tree[0] / float(256u);
+    float mean_square = row_sum / float(256u);
     precise float norm = inversesqrt(mean_square + eps);
     precise float weight = is_k ? load_k_weight(w_base + thread)
                                 : load_q_weight(w_base + thread);
@@ -352,8 +354,9 @@ void main() {
   // Row max: strided per-lane scan, then on `apple` a subgroupMax over
   // each 32-lane subgroup and one 8-way combine (IEEE max is exact and
   // order-independent, so the result is bit-identical to the 256-lane
-  // binary max tree it replaces, which cost 9 barriers; this costs 2).
+  // binary max tree it replaces, which cost 9 barriers; this costs 1).
   // Non-32-lane devices keep the shared-memory tree.
+  float row_max;
   {
     float local_max = uintBitsToFloat(0xff800000u);
     for (uint index = thread; index < key_end; index += 256u) {
@@ -368,14 +371,14 @@ void main() {
         s_parts[gl_SubgroupID] = sg_max;
       }
       barrier();
-      float partial = gl_SubgroupID == 0u && gl_SubgroupInvocationID < 8u
+      // Every subgroup replays the same 8-partial subgroupMax (lanes
+      // 0..7 hold the partials, lanes 8..31 pad with -inf, which max
+      // discards exactly), so every lane holds row_max directly and the
+      // s_tree[0] write + barrier + read roundtrip drops.
+      float partial = gl_SubgroupInvocationID < 8u
           ? s_parts[gl_SubgroupInvocationID]
           : -uintBitsToFloat(0x7f800000u);
-      float row_max = subgroupMax(partial);
-      if (thread == 0u) {
-        s_tree[0] = row_max;
-      }
-      barrier();
+      row_max = subgroupMax(partial);
     } else {
       s_tree[thread] = local_max;
       barrier();
@@ -385,12 +388,12 @@ void main() {
         }
         barrier();
       }
+      row_max = s_tree[0];
     }
   }
   // No barrier after the row_max read: the denominator tree below runs
   // on s_qrow (dead after the score loop), so s_tree is never written
   // again and the read needs no trailing sync.
-  float row_max = s_tree[0];
 
   // Denominator: strided sequential exp-sum per lane, then the tree.
   // On `apple` the three cross-subgroup levels (128/64/32) stay in
@@ -407,6 +410,7 @@ void main() {
     s_qrow[thread] = local_sum;
   }
   barrier();
+  float total = 0.0;
   if (apple) {
     for (uint stride = 128u; stride >= 32u; stride >>= 1u) {
       if (thread < stride) {
@@ -418,33 +422,38 @@ void main() {
       // The shuffles are collective: every lane in the subgroup calls
       // subgroupShuffleDown unconditionally and only the add is
       // guarded, so lane t always receives lane t+stride's current
-      // value.
-      float v = s_qrow[thread];
+      // value. Each subgroup loads the column sums from subgroup-0's
+      // lanes (s_qrow[0..31] hold them after the shared levels), so
+      // every subgroup's lane 0 reduces to the same total — subgroup 0
+      // sees exactly the old s_qrow[thread] values, so the tree is
+      // bit-identical, and the broadcast below reaches all 256 lanes.
+      float v = s_qrow[gl_SubgroupInvocationID];
       float w = subgroupShuffleDown(v, 16u);
-      if (thread < 16u) {
+      if (gl_SubgroupInvocationID < 16u) {
         v += w;
       }
       w = subgroupShuffleDown(v, 8u);
-      if (thread < 8u) {
+      if (gl_SubgroupInvocationID < 8u) {
         v += w;
       }
       w = subgroupShuffleDown(v, 4u);
-      if (thread < 4u) {
+      if (gl_SubgroupInvocationID < 4u) {
         v += w;
       }
       w = subgroupShuffleDown(v, 2u);
-      if (thread < 2u) {
+      if (gl_SubgroupInvocationID < 2u) {
         v += w;
       }
       w = subgroupShuffleDown(v, 1u);
-      if (thread < 1u) {
+      if (gl_SubgroupInvocationID < 1u) {
         v += w;
       }
-      if (thread == 0u) {
-        s_qrow[0] = v;
-      }
+      // The tree leaves the total in lane 0's v; subgroupBroadcast hands
+      // those bits verbatim to every lane, replacing the s_qrow[0]
+      // write + barrier + read roundtrip (bit-identical).
+      v = subgroupBroadcast(v, 0u);
+      total = v;
     }
-    barrier();
   } else {
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
       if (thread < stride) {
@@ -452,8 +461,9 @@ void main() {
       }
       barrier();
     }
+    total = s_qrow[0];
   }
-  float normalizer = 1.0 / s_qrow[0];
+  float normalizer = 1.0 / total;
 
   // Probs in place: exp recomputed from the stored f32 scores.
   for (uint index = thread; index < key_end; index += 256u) {
