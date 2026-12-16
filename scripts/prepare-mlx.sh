@@ -285,6 +285,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # series: its context lines span edits from the earlier fast.* patches.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-greedy-high-bits.patch"
+# 2-bit Lloyd-Max LM-head screen (shaders/lmhead_q2_screen.comp). Composed
+# fallback in fast.cpp chunks the dequant+GEMV over vocab rows. Applies
+# after greedy-high-bits: its hunks anchor on that patch's additions.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-lmhead-q2-screen.patch"
 # ring data sockets: MSG_NOSIGNAL writes (a dead peer returns EPIPE instead
 # of killing the process with SIGPIPE), EINTR/EWOULDBLOCK no longer count as
 # connection errors, idle waits poll the socket instead of spinning, and the
