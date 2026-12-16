@@ -35,7 +35,7 @@ reviewers may block on it.
 
 ```sh
 coreglass xray <receipt>          # cuda-xray / metal-xray / cpu-xray / shaderstats
-coreglass hawkeye show <cell>     # chip x strategy before/after
+coreglass hawkeye show <chip> <strategy>   # one cell's config + guide
 ```
 
 (mlx-native harness: `MLX_OMARCHY_GPU_PROFILE=...` + `scripts/profile_analyze.py`.)
