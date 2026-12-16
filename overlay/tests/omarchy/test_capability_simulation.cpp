@@ -2510,8 +2510,8 @@ TEST_CASE("lmhead q2 screen matches the f64 host bound on every profile") {
   if (!err.empty()) {
     return;
   }
-  auto outv = out.to_vector<float>();
-  REQUIRE(outv.size() == V);
+  auto outv = readback_f32(stream, out);
+  REQUIRE_EQ(outv.size(), static_cast<size_t>(V));
   double max_abs = 0.0;
   for (int v = 0; v < V; ++v) {
     max_abs = std::max(max_abs, std::abs(expected[v]));
