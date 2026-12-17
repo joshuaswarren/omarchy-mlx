@@ -1,0 +1,15 @@
+
+Qwen3-8B-4bit (2048-token prompt, 3 reps per rung)
+    step  median tok/s  vs step 64  peak GiB  first-token logprobs   greedy ids
+ default         95.83      1.000x     4.779      7db1b4e6fffc12de   350fa051a349b1f2
+      64         95.79      1.000x     4.776      7db1b4e6fffc12de   350fa051a349b1f2
+     128        110.49      1.153x      5.15      5d3554411856bfac   350fa051a349b1f2
+     256        115.43      1.205x      5.97      5d3554411856bfac   350fa051a349b1f2
+     512        119.38      1.246x      8.02      5d3554411856bfac   350fa051a349b1f2
+
+Qwen3-14B-4bit (2048-token prompt, 3 reps per rung)
+    step  median tok/s  vs step 64  peak GiB  first-token logprobs   greedy ids
+ default         57.01      1.027x     9.172      6dc8912fc6c0ae92   350fa051a349b1f2
+      64         55.52      1.000x     9.132      6dc8912fc6c0ae92   350fa051a349b1f2
+     128         59.43      1.070x     9.088      6dc8912fc6c0ae92   350fa051a349b1f2
+     256         67.65      1.219x    10.598      6dc8912fc6c0ae92   350fa051a349b1f2

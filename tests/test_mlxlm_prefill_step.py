@@ -130,6 +130,10 @@ FULL_TABLE = (
     # submission under 80 ms against the 1000 ms drm_sched timeout, greedy
     # ids identical at every rung; paired with the tail alignment.
     ("Pro B60", 1024),
+    # G18G (Apple M6): measured 2026-12-17 ladder
+    # (receipts/2026-12-17-g18g-fence-ladder.md): 8B and 14B dense Q4 at
+    # 256, zero DRM scheduler timeouts, greedy ids identical at every rung.
+    ("G18G", 256),
 )
 
 
@@ -170,6 +174,8 @@ def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
         ("AMD Radeon RX 9070 (RADV GFX1201)", 512),
         # Measured ladder, receipts/2026-12-17-b60-prefill-tail-align.md.
         ("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 1024),
+        # Measured ladder, receipts/2026-12-17-g18g-fence-ladder.md.
+        ("Apple M6 (G18G B1)", 256),
     ],
 )
 def test_measured_devices_lift_the_cap(patched, dev_name, expected):
@@ -182,6 +188,24 @@ def test_unlisted_devices_keep_the_g13g_cap(patched):
     mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M4 Max (G16C)"})
     step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
     assert step(None, 8192, 16 * GIB) == 64
+
+
+def test_the_g18g_row_does_not_leak_to_its_neighbours(patched):
+    # Only the measured M6 board is lifted: another G18 part, or any name that merely
+    # contains the digits, keeps the cap until it has its own ladder.
+    for name in ("Apple M6 Pro (G18P B1)", "Apple M6 Max (G18C B1)", "Apple M6 (G18)", "Apple G180"):
+        mx = SimpleNamespace(device_info=lambda name=name: {"device_name": name})
+        step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+        assert step(None, 8192, 16 * GIB) == 64, name
+
+
+def test_the_g18g_cap_still_yields_to_the_memory_ladder_and_an_explicit_step(patched):
+    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M6 (G18G B1)"})
+    step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+    assert step(None, 8192, 16 * GIB) == 256
+    assert step(None, 32768, 16 * GIB) <= 256  # never above the cap, whatever the memory ladder says
+    assert step(2048, 8192, 16 * GIB) == 2048  # an explicit value always wins
+    assert step(None, 8192, 0) == 64  # no room: the ladder's floor, not the cap
 
 
 def test_the_fence_kill_switch_restores_the_memory_ladder(patched, monkeypatch):

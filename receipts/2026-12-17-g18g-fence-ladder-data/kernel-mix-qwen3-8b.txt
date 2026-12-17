@@ -1,0 +1,76 @@
+Qwen3-8B-4bit, one traced prefill of a 512-token prompt followed by 8 greedy tokens, MLX_OMARCHY_TRACE_DISPATCH=1.
+Counts are dispatches inside the timed region. Nine single-row evals (the held-back last prompt token and the 8 new tokens)
+add the same kernels at every step: 72 QmmVecQ4ResNormBF16R2S8W2Vec each, 648 in all. Wheel 0.32.4.dev202612170403+9fe37e0c0,
+mlx-lm 0.32.2 without the omarchy patches, explicit prefill steps.
+
+== prefill step 64
+timed region: 57031 lines, 7585 dispatches, 17 submits
+     n  enum  kernel / most common grid (gx,gy,gz) x times
+  1976   665  QmmPrefillFmaBF16  (64, 1, 1) x840
+   648   798  QmmVecQ4ResNormBF16R2S8W2Vec  (256, 1, 1) x648
+   568   775  FastRopeNormBF16W128  (512, 1, 1) x252
+   568  1128  CopyGeneralU128  (128, 1, 1) x461
+   560    26  MatmulBF16  (8, 4, 32) x315
+   560   774  FastAddRmsNormAppleBF16  (64, 1, 1) x490
+   482   418  BinaryVecBF16  (768, 1, 1) x482
+   324  1129  SliceUpdatePairU128  (32, 1, 1) x288
+   324  1470  QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w  (162, 1, 1) x324
+   324   801  QmmVecQ4SwigluBF16R2S8W2Fast  (768, 1, 1) x324
+   288   804  SdpaDecodeOnlineRopeSg32BF16Hd128G13C  (32, 1, 1) x288
+   280  1203  FastSoftmaxBF16Sg  (512, 1, 1) x245
+   241   473  UnaryVecBF16  (768, 1, 1) x241
+   216    58  CopyGeneralBF16  (1024, 1, 1) x216
+    72   776  FastRopeNormAppleBF16W128  (8, 1, 1) x36
+    39   421  SwigluBF16  (756, 1, 1) x35
+    36   769  SdpaDecodeOnlineSg32BF16Hd128  (32, 1, 1) x36
+     9   817  GatherDequantNormBF16  (1, 1, 1) x9
+     9   799  QmmVecQ4WordSubgroupBF16R2S8W2Fast  (9496, 1, 1) x9
+     9   638  LogSumExpChunkBF16  (38, 1, 1) x9
+
+== prefill step 128
+timed region: 43171 lines, 5183 dispatches, 13 submits
+     n  enum  kernel / most common grid (gx,gy,gz) x times
+   988   665  QmmPrefillFmaBF16  (64, 2, 1) x420
+   648   798  QmmVecQ4ResNormBF16R2S8W2Vec  (256, 1, 1) x648
+   484   418  BinaryVecBF16  (512, 1, 1) x210
+   428  1128  CopyGeneralU128  (128, 1, 1) x216
+   324  1470  QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w  (162, 1, 1) x324
+   324   801  QmmVecQ4SwigluBF16R2S8W2Fast  (768, 1, 1) x324
+   288   804  SdpaDecodeOnlineRopeSg32BF16Hd128G13C  (32, 1, 1) x288
+   284   235  FastRmsNormBF16  (128, 1, 1) x213
+   284   775  FastRopeNormBF16W128  (1024, 1, 1) x108
+   280    26  MatmulBF16  (8, 8, 32) x175
+   216    58  CopyGeneralBF16  (1024, 1, 1) x216
+   180  1129  SliceUpdatePairU128  (64, 1, 1) x144
+   140  1203  FastSoftmaxBF16Sg  (1024, 1, 1) x105
+   102   473  UnaryVecBF16  (1536, 1, 1) x102
+    72   776  FastRopeNormAppleBF16W128  (8, 1, 1) x36
+    38   421  SwigluBF16  (1524, 1, 1) x35
+    36   769  SdpaDecodeOnlineSg32BF16Hd128  (32, 1, 1) x36
+     9   817  GatherDequantNormBF16  (1, 1, 1) x9
+     9   799  QmmVecQ4WordSubgroupBF16R2S8W2Fast  (9496, 1, 1) x9
+     9   638  LogSumExpChunkBF16  (38, 1, 1) x9
+
+== prefill step 256
+timed region: 34337 lines, 3599 dispatches, 13 submits
+     n  enum  kernel / most common grid (gx,gy,gz) x times
+   648   798  QmmVecQ4ResNormBF16R2S8W2Vec  (256, 1, 1) x648
+   494   665  QmmPrefillFmaBF16  (64, 4, 1) x210
+   358  1128  CopyGeneralU128  (128, 1, 1) x216
+   324  1470  QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w  (162, 1, 1) x324
+   324   801  QmmVecQ4SwigluBF16R2S8W2Fast  (768, 1, 1) x324
+   288   804  SdpaDecodeOnlineRopeSg32BF16Hd128G13C  (32, 1, 1) x288
+   210   418  BinaryVecBF16  (1024, 1, 1) x70
+   144    58  CopyGeneralBF16  (1024, 1, 1) x144
+   142   235  FastRmsNormBF16  (256, 1, 1) x71
+   142   775  FastRopeNormBF16W128  (2048, 1, 1) x36
+   140    26  MatmulBF16  (8, 16, 32) x70
+    72  1129  SliceUpdatePairU128  (128, 1, 1) x36
+    72   776  FastRopeNormAppleBF16W128  (8, 1, 1) x36
+    70  1203  FastSoftmaxBF16Sg  (2048, 1, 1) x35
+    36   769  SdpaDecodeOnlineSg32BF16Hd128  (32, 1, 1) x36
+    35   473  UnaryVecBF16  (3072, 1, 1) x35
+    35   421  SwigluBF16  (3060, 1, 1) x35
+     9   817  GatherDequantNormBF16  (1, 1, 1) x9
+     9   799  QmmVecQ4WordSubgroupBF16R2S8W2Fast  (9496, 1, 1) x9
+     9   638  LogSumExpChunkBF16  (38, 1, 1) x9

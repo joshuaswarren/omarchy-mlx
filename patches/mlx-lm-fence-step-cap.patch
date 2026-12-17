@@ -11,8 +11,8 @@
 # faster than that calibration lift the cap per device_name tag: G17S, G15G,
 # G14G, G13C, G14C and G16S submit whole-2048 prefill evals with no fence event
 # across matched ABBA legs, so their cap is the ladder top; G13S holds 1024 and
-# G15S/G16G/G13G hold 512 at their measured knee; G17C holds 256, GFX1201
-# (RADV, RX 9070) holds 512 and the Arc Pro B60 holds 1024 (with the tail
+# G15S/G16G/G13G hold 512 at their measured knee; G17C and G18G (M6) hold 256,
+# GFX1201 (RADV, RX 9070) holds 512 and the Arc Pro B60 holds 1024 (with the tail
 # alignment below); every unmeasured part keeps 64
 # (receipts/2026-12-12-*-fence-cap.md and the receipt named at each table row).
 # Applies only where the Honeykrisp heap
@@ -22,7 +22,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -69,12 +69,101 @@
+@@ -69,12 +69,107 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -62,6 +62,12 @@
 +    # under 80 ms against the 1000 ms drm_sched timeout, greedy ids identical
 +    # at every rung. Pair with the tail alignment below.
 +    ("Pro B60", 1024),
++    # Apple M6 (G18G B1): measured 2026-12-17 ladder, receipts/
++    # 2026-12-17-g18g-fence-ladder.md. Step 256: zero DRM scheduler
++    # timeouts on Qwen3-8B and Qwen3-14B dense Q4 (a 14B chunk is about
++    # 3.9 s), greedy ids identical at every rung. The GPU profiler cannot
++    # time jobs on this board, so there is no per-job figure.
++    ("G18G", 256),
 +)
 +
 +
@@ -124,7 +130,7 @@
      if headroom_bytes is None:
          return _OMARCHY_PREFILL_STEPS[0]
      for step in _OMARCHY_PREFILL_STEPS:
-@@ -92,7 +181,7 @@
+@@ -92,7 +187,7 @@
              * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
          ) * _OMARCHY_PREFILL_MARGIN
          if scratch <= headroom_bytes:
@@ -133,7 +139,7 @@
      return _OMARCHY_PREFILL_STEPS[-1]
  
  
-@@ -710,6 +799,7 @@
+@@ -710,6 +805,7 @@
          while total_prompt_tokens - prompt_processed_tokens > 1:
              remaining = (total_prompt_tokens - prompt_processed_tokens) - 1
              n_to_process = min(prefill_step_size, remaining)

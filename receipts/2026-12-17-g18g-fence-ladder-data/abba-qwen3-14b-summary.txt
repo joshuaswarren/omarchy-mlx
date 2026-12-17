@@ -1,0 +1,26 @@
+leg arm   tok/s (median of reps)             reps  resolved step  peak GiB
+  1   B                    67.89         [67.895]          [256]    10.722
+  2   A                    56.59         [56.585]           [64]     9.146
+  3   A                    55.88         [55.876]           [64]     9.036
+  4   B                    66.74         [66.736]          [256]    10.639
+  5   B                    67.85          [67.85]          [256]    10.718
+  6   A                    58.22         [58.222]           [64]     9.146
+  7   A                    57.43         [57.426]           [64]     9.147
+  8   B                    65.18          [65.18]          [256]    10.244
+  9   B                    66.54         [66.544]          [256]    10.689
+ 10   A                    57.83         [57.828]           [64]     9.146
+ 11   A                    57.18         [57.182]           [64]     9.146
+ 12   B                    65.23         [65.227]          [256]    10.284
+
+legs: A=6 B=6
+A median 57.30 mean 57.19 range 55.88-58.22
+B median 66.64 mean 66.57 range 65.18-67.89
+B/A of medians 1.1629   B/A of means 1.1641
+round 1 (B A A B): A 56.23  B 67.32  B/A 1.1971
+round 2 (B A A B): A 57.82  B 66.52  B/A 1.1503
+round 3 (B A A B): A 57.51  B 65.89  B/A 1.1457
+resolved steps  A: [(64,)]  B: [(256,)]
+mlx_lm tree     A: ['$ARMS/lm-A/lib/python3.14/site-packages/mlx_lm']  B: ['$ARMS/lm-B/lib/python3.14/site-packages/mlx_lm']
+first-token logprobs sha16  A: ['6dc8912fc6c0ae92']  B: ['6dc8912fc6c0ae92']
+greedy ids sha16            A: ['350fa051a349b1f2']  B: ['350fa051a349b1f2']
+peak GiB  A: [9.036, 9.146, 9.147]  B: [10.244, 10.284, 10.639, 10.689, 10.718, 10.722]
