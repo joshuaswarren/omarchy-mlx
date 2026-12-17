@@ -85,6 +85,24 @@ int main() {
     return 7;
   }
 
+  // --- sdpa_causal_flash_coopmat16_r32_default ---
+  // Unset selects the 32-query-row twin only on RADV GFX1201 (RX 9070);
+  // every other part keeps the 16-row wave64 kernel. Env pins either way:
+  // "1" forces on anywhere, "0"/""/other keeps it off.
+  if (!sdpa_causal_flash_coopmat16_r32_default(
+          nullptr, "AMD Radeon RX 9070 (RADV GFX1201)") ||
+      sdpa_causal_flash_coopmat16_r32_default(nullptr, "Apple M2 Max (G14C B1)") ||
+      sdpa_causal_flash_coopmat16_r32_default(nullptr, "NVIDIA") ||
+      sdpa_causal_flash_coopmat16_r32_default(nullptr, nullptr) ||
+      !sdpa_causal_flash_coopmat16_r32_default(
+          "1", "Apple M2 Max (G14C B1)") ||
+      sdpa_causal_flash_coopmat16_r32_default(
+          "0", "AMD Radeon RX 9070 (RADV GFX1201)") ||
+      sdpa_causal_flash_coopmat16_r32_default(
+          "", "AMD Radeon RX 9070 (RADV GFX1201)")) {
+    return 17;
+  }
+
   // --- sdpa_causal_flash_heads2_requested ---
   // Unset defaults on only for G16S (the part with the measured win;
   // receipts/2026-11-15-m4-pro-g16s-sdpa-flash-kvamort-heads2). The

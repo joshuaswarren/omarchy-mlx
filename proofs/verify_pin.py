@@ -12,7 +12,7 @@ PINS = {
     "overlay/mlx/backend/omarchy/fused_chain.cpp": "aed92d90d514d24970c578edd9427215e6d4c311ed1f20013d00efde4f260cfb",
     "overlay/mlx/backend/omarchy/fused_chain.h": "46c3282d189d85e864a1215bf29debe9f854fd65f3af76c14f60125ecad34db6",
     "overlay/mlx/backend/omarchy/allocator.cpp": "cfb9b98b6fb799b5f6ac4bf3caf21f7a1ea843028246de02f62e0b81b371c414",
-"overlay/mlx/backend/omarchy/primitives.cpp": "f6a7c39d1e75e5cf6aa5353d08ab8c55069048793b72f08ac710b1521bfcf267",
+"overlay/mlx/backend/omarchy/primitives.cpp": "a292ffd3b9cce0af02714906bff8853dfb43b1f8650db8c5d23b5c9cc8a47ef8",
     "overlay/mlx/backend/omarchy/device.h": "d477eb13f941cba2ba0089c3b85b8526280b226ea12085ff482f9e8f8eb08c4f",
     "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "221bebe2c1feac72061eeba7797eb72e2aca968e1095ef17ebba6663e6381cc0",
     "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",

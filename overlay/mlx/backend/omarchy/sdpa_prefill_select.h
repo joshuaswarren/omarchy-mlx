@@ -221,6 +221,28 @@ inline bool sdpa_mask_flash_requested(
   return causal_flash_on && (steel_selected || g17c);
 }
 
+// Dispatch decision for the 32-query-row twin of the wave64 coopmat16
+// causal flash prefill route (SdpaCausalFlashCoopmat16R32BF16{,Hd256},
+// shaders/sdpa_prefill_flash_causal_coopmat16_r32.comp): a 64-lane workgroup
+// is one subgroup owning 32 query rows as two sequential 16-row tiles, so
+// each K/V tile is staged once per 32 rows instead of once per 16. Each
+// 16-row tile runs the identical instruction sequence the 16-row kernel
+// runs for that tile, so rows are bit-exact. |env| is
+// MLX_OMARCHY_SDPA_CAUSAL_FLASH_R32: unset selects the twin on RADV GFX1201
+// (RX 9070), where wave64 is pinned and the 16-row route's K/V re-staging
+// dominates the ragged-padded prefill; "1" forces it on anywhere the
+// parent MLX_OMARCHY_SDPA_CAUSAL_FLASH route is admitted, "0" (or any other
+// value) keeps the 16-row kernel. Pure.
+inline bool sdpa_causal_flash_coopmat16_r32_default(
+    const char* env,
+    const char* device_name) {
+  if (env != nullptr) {
+    return env[0] == '1';
+  }
+  return device_name != nullptr &&
+      std::strstr(device_name, "RADV GFX1201") != nullptr;
+}
+
 // Staged k/v row count for the padded coopmat16 causal flash route in
 // ScaledDotProductAttention::eval_gpu. The shader derives the causal
 // offset as matrix_n - matrix_m, so the staging buffer carries k_len

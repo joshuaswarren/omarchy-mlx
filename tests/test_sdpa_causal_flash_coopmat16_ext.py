@@ -65,6 +65,8 @@ def run_contract_checks() -> None:
 
     for target, enum_name in (
         ("sdpa_prefill_flash_causal_coopmat16_bf16_hd256", "SdpaCausalFlashCoopmat16BF16Hd256"),
+        ("sdpa_prefill_flash_causal_coopmat16_r32_bf16", "SdpaCausalFlashCoopmat16R32BF16"),
+        ("sdpa_prefill_flash_causal_coopmat16_r32_bf16_hd256", "SdpaCausalFlashCoopmat16R32BF16Hd256"),
         ("sdpa_prefill_flash_causal_coopmat16_f16_hd64", "SdpaCausalFlashCoopmat16F16Hd64"),
         ("sdpa_prefill_flash_causal_coopmat16_f16", "SdpaCausalFlashCoopmat16F16"),
         ("sdpa_prefill_flash_causal_coopmat16_f16_hd256", "SdpaCausalFlashCoopmat16F16Hd256"),

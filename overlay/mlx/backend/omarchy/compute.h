@@ -3206,6 +3206,13 @@ enum class ComputeKernel : uint16_t {
   // 128x128 (512 lanes) and 256x128 (1024 lanes) output tiles; bit-identical output.
   MatmulBF16CoopmatXe16T128,
   MatmulBF16CoopmatXe16T256,
+  // 32-query-row twins of SdpaCausalFlashCoopmat16BF16{,Hd256} (shaders/
+  // sdpa_prefill_flash_causal_coopmat16_r32.comp): a 64-lane workgroup owns 32
+  // query rows as two sequential 16-row tiles, so each K/V tile is loaded
+  // once per 32 rows. Bit-exact per row. Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  SdpaCausalFlashCoopmat16R32BF16,
+  SdpaCausalFlashCoopmat16R32BF16Hd256,
   Count,
 };
 

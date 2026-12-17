@@ -1629,6 +1629,8 @@
 #include "sdpa_prefill_flash_mask_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_bf16_hd256.h"
+#include "sdpa_prefill_flash_causal_coopmat16_r32_bf16.h"
+#include "sdpa_prefill_flash_causal_coopmat16_r32_bf16_hd256.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_bf16.h"
 #include "sdpa_prefill_flash_causal_coopmat16_nax_hd256_bf16.h"
 #include "qmm_intel_bf16.h"
@@ -4875,6 +4877,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat16_bf16_hd256,
           sdpa_prefill_flash_causal_coopmat16_bf16_hd256_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16R32BF16:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_r32_bf16,
+          sdpa_prefill_flash_causal_coopmat16_r32_bf16_size};
+    case ComputeKernel::SdpaCausalFlashCoopmat16R32BF16Hd256:
+      return {
+          sdpa_prefill_flash_causal_coopmat16_r32_bf16_hd256,
+          sdpa_prefill_flash_causal_coopmat16_r32_bf16_hd256_size};
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
       return {
           sdpa_prefill_flash_causal_coopmat16_nax_bf16,
@@ -5058,6 +5068,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmatBF16x16:
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256:
+    case ComputeKernel::SdpaCausalFlashCoopmat16R32BF16:
+    case ComputeKernel::SdpaCausalFlashCoopmat16R32BF16Hd256:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16:
     case ComputeKernel::SdpaCausalFlashCoopmat16NaxBF16Hd256:
     case ComputeKernel::GatherQmmTileFpCoopmat16BF16:
@@ -6997,6 +7009,8 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   if (kernel == ComputeKernel::QmmPrefillCoopmatBF16x16 ||
       kernel == ComputeKernel::SdpaCausalFlashCoopmat16BF16 ||
       kernel == ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256 ||
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16R32BF16 ||
+      kernel == ComputeKernel::SdpaCausalFlashCoopmat16R32BF16Hd256 ||
       kernel == ComputeKernel::SdpaCausalFlashCoopmat16F16Hd64 ||
       kernel == ComputeKernel::SdpaCausalFlashCoopmat16F16 ||
       kernel == ComputeKernel::SdpaCausalFlashCoopmat16F16Hd256) {

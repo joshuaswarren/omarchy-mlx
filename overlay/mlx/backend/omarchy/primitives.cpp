@@ -37881,6 +37881,21 @@ void ScaledDotProductAttention::eval_gpu(
            hw.max_compute_work_group_invocations >= 64u &&
            hw.max_compute_work_group_size[0] >= 64u));
       constexpr uint32_t kCausalFlash16WgRows = 16u;
+      // RADV GFX1201 default: the 32-query-row twin (one 64-lane workgroup
+      // owns two sequential 16-row tiles, bit-exact per row) stages each
+      // K/V tile once per 32 rows instead of once per 16.
+      // MLX_OMARCHY_SDPA_CAUSAL_FLASH_R32 overrides either way.
+      const bool cf16_r32 = omarchy::sdpa_causal_flash_coopmat16_r32_default(
+          omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_R32"),
+          cf16_caps.device_name.c_str());
+      const uint32_t cf16_wg_rows = cf16_r32 ? 32u : kCausalFlash16WgRows;
+      const auto cf16_kernel = !cf16_r32
+          ? (head_dim == 256
+                 ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256
+                 : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16)
+          : (head_dim == 256
+                 ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16R32BF16Hd256
+                 : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16R32BF16);
       out.set_data(allocate_omarchy(out.nbytes()));
       omarchy::ComputeParams params;
       params.matrix_m = checked_u32(q_len, tag, out);
@@ -37904,13 +37919,10 @@ void ScaledDotProductAttention::eval_gpu(
       std::array<omarchy::ComputeBinding, 4> cf16_bindings{
           binding(q), binding(k), binding(v), binding(out)};
       encoder.dispatch_compute(
-          head_dim == 256
-              ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256
-              : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16,
+          cf16_kernel,
           cf16_bindings,
           params,
-          (static_cast<uint32_t>(q_len) + kCausalFlash16WgRows - 1u) /
-              kCausalFlash16WgRows,
+          (static_cast<uint32_t>(q_len) + cf16_wg_rows - 1u) / cf16_wg_rows,
           static_cast<uint32_t>(heads),
           static_cast<uint32_t>(batch));
       return;
@@ -38058,13 +38070,27 @@ void ScaledDotProductAttention::eval_gpu(
         std::array<omarchy::ComputeBinding, 4> cf16p_bindings{
             binding(qp), binding(kp), binding(vp), binding(op)};
         constexpr uint32_t kCausalFlash16PadWgRows = 16u;
+        // Same RADV GFX1201 32-row twin as the aligned route above.
+        const bool cf16p_r32 =
+            omarchy::sdpa_causal_flash_coopmat16_r32_default(
+                omarchy::env_str("MLX_OMARCHY_SDPA_CAUSAL_FLASH_R32"),
+                cf16_caps.device_name.c_str());
+        const uint32_t cf16p_wg_rows =
+            cf16p_r32 ? 32u : kCausalFlash16PadWgRows;
+        const auto cf16p_kernel = !cf16p_r32
+            ? (head_dim == 256
+                   ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256
+                   : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16)
+            : (head_dim == 256
+                   ? omarchy::ComputeKernel::
+                         SdpaCausalFlashCoopmat16R32BF16Hd256
+                   : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16R32BF16);
         encoder.dispatch_compute(
-            head_dim == 256
-                ? omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16Hd256
-                : omarchy::ComputeKernel::SdpaCausalFlashCoopmat16BF16,
+            cf16p_kernel,
             cf16p_bindings,
             params,
-            static_cast<uint32_t>(q_len_pad) / kCausalFlash16PadWgRows,
+            (static_cast<uint32_t>(q_len_pad) + cf16p_wg_rows - 1u) /
+                cf16p_wg_rows,
             static_cast<uint32_t>(heads),
             static_cast<uint32_t>(batch));
         out.set_data(allocate_omarchy(out.nbytes()));
