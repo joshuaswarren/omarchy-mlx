@@ -3930,9 +3930,17 @@ inline bool greedy_prune_enabled(const std::string& device_name) {
 // env-forced 0 vs default: +3.8% decode at pf512/gen64 (95.68 vs 92.25
 // tok/s med, 0/8 leg overlap) and +3.3% at pf256/gen128 (93.93 vs 90.95),
 // greedy ids_sha identical on every leg (receipts/2026-12-12-w95-g16g-rsi1/).
+// RADV GFX1201 (RX 9070) admitted per RSI-1 #12799/#13295 wave-2: on clean
+// #2512 (a0eb507446) the composed 5-dispatch greedy tail (LogSumExpChunk +
+// LogSumExpCombine + BinarySimple + ArgReduceChunk + ArgReduceCombine per
+// token) swaps for the 3-dispatch QmmVecGreedyWordBF16 route; matched
+// 12-leg interleaved ABBA on jw14m2-linux, Qwen3.8-9B-4Bit 256 tok:
+// +8.49% median decode tok/s (68.52 -> 74.33), ids_sha256_16 bit-identical
+// (b09e484e74f4037d) on all 12 legs.
 // MLX_OMARCHY_GREEDY_WORD=1/0 overrides on any part. Pure.
 inline bool greedy_word_over_staged_part(const std::string& device_name) {
   return device_name.find("NVIDIA GeForce RTX 5060 Ti") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
       device_name.find("G13S") != std::string::npos ||
