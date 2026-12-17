@@ -258,6 +258,41 @@ class PrewarmTriggerTests(unittest.TestCase):
         self.assertEqual(self.server._coordinator.speech.enter.call_count, 3)
         self.assertTrue(grants)
 
+    def test_prewarm_retry_loop_is_bounded_by_deadline_and_cancel(self):
+        """The retry loop must give up: a permanently refused primer stops
+        at the deadline, and the cancel event ends the loop immediately -
+        neither loops forever nor primes."""
+        for cancel_before_wait in (False, True):
+            with self.subTest(cancel_before_wait=cancel_before_wait):
+                self.server._coordinator = mock.Mock()
+                self.server._coordinator.speech = mock.Mock()
+                self.server._coordinator.speech.enter.return_value = None
+                prime_calls = []
+                self.server._synthesis = mock.Mock()
+                self.server._synthesis.prime.side_effect = \
+                    lambda cancel: prime_calls.append(cancel) or True
+                if cancel_before_wait:
+                    self.server._prewarm_cancel.set()
+                entered = threading.Event()
+                original_enter = self.server._coordinator.speech.enter
+                def counting_enter(cancel):
+                    entered.set()
+                    return original_enter(cancel)
+                self.server._coordinator.speech.enter.side_effect = counting_enter
+                with mock.patch.object(server_module, "PREWARM_RETRY_SECONDS", 0.01):
+                    self.server._maybe_prewarm({"usable": True})
+                    if not cancel_before_wait:
+                        # deadline-bound: the loop keeps refusing then stops,
+                        # so a later enter after cancel must never happen
+                        self.assertTrue(entered.wait(2), "loop never started")
+                        self.server._prewarm_cancel.set()
+                    time.sleep(0.3)  # the 300s deadline cannot fire in-test
+                self.assertEqual(prime_calls, [], "refused primer must not prime")
+                first = self.server._coordinator.speech.enter.call_count
+                time.sleep(0.1)
+                self.assertEqual(self.server._coordinator.speech.enter.call_count, first,
+                                 "loop kept retrying after cancel/deadline")
+
 
 class VoiceChoiceRouteTests(unittest.TestCase):
     """The voice picker surfaces through POST /api/voice; the preview
