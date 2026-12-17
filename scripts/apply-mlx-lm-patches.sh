@@ -118,6 +118,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-inkling2-message-rows.patch
 )
 series_already_applied() {
   local name="$1"
@@ -746,8 +747,14 @@ fi
 # until the parameter is replaced; training keeps the live op. The identity
 # StopGradient on the routed indices (Experts, and the fast router's output) is
 # dropped outside training: two graph nodes per MoE visit. Outputs are
-# bit-identical. Applies last: its hunks anchor on the final layers.py.
+# bit-identical. Its hunks anchor on the layers.py the rest of the series leaves.
 apply mlx-lm-inkling2-parameter-views.patch
+# Message rows: the four message rows of a decode token were each a Slice and a
+# Squeeze node (messages[..., i, :]). One flat view per messages array plus one
+# AsStrided per row is 5 nodes instead of 8 per layer pass. Single-token arrays
+# only; MLX_OMARCHY_INKLING_MESSAGE_ROWS=0 restores the slice. Applies after the
+# parameter-views patch, whose layers.py it anchors on.
+apply mlx-lm-inkling2-message-rows.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
