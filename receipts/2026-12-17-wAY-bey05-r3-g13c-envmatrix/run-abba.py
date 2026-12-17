@@ -72,7 +72,8 @@ def main():
     mkey, prompt_name, tokens = CELLS[args.cell]
     model = MODELS[mkey]
     prompt_path = args.prompt_file or f"{PROMPT_DIR}/w7b-ab-prompt-{prompt_name}.txt"
-    prompt = open(prompt_path).read()
+    with open(prompt_path) as f:
+        prompt = f.read()
     arms = args.arms.split(",")
     for a in arms:
         if a not in ARMS:

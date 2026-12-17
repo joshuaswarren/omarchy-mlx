@@ -42,10 +42,10 @@ faster, and the >100 tok/s target is falsified on this wheel too.**
 
 | arm | mean tok/s | median | min | max | ids digest |
 |---|---|---|---|---|---|
-| ship | **88.87** | 88.91 | 88.64 | 89.25 | `ec901b0bb6d7d999` |
-| blk6 | 87.89 | 88.41 | 87.35 | 88.45 | `8d16a3902e8f7c05` **DIFFERS** |
-| blk8 | 88.20 | 88.23 | 87.96 | 88.44 | identical |
-| lm16 | 87.96 | 88.26 | 87.52 | 88.41 | identical |
+| ship | **88.87** | 88.79 | 88.64 | 89.25 | `ec901b0bb6d7d999` |
+| blk6 | 87.89 | 87.88 | 87.35 | 88.45 | `8d16a3902e8f7c05` **DIFFERS** |
+| blk8 | 88.20 | 88.21 | 87.96 | 88.44 | identical |
+| lm16 | 87.96 | 87.96 | 87.52 | 88.41 | identical |
 
 Regression cells (3 legs/arm):
 
