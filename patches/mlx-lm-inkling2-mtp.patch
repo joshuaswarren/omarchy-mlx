@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..896cb0b
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,1156 @@
+@@ -0,0 +1,1158 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -1021,6 +1021,8 @@ index 00000000..896cb0b
 +        pos0 = 0
 +        while rest.size > 1:
 +            n = min(step, rest.size - 1)
++            if hasattr(generate, "_omarchy_prefill_chunk"):
++                n = generate._omarchy_prefill_chunk(n, rest.size - 1)
 +            _, taps = _run(rest[:n])
 +            mtp.observe(
 +                taps, pos0 + mx.arange(n, dtype=mx.int32), start_pos=pos0
