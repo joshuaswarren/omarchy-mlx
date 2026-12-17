@@ -11,8 +11,10 @@
 # faster than that calibration lift the cap per device_name tag: G17S, G15G,
 # G14G, G13C, G14C and G16S submit whole-2048 prefill evals with no fence event
 # across matched ABBA legs, so their cap is the ladder top; G13S holds 1024 and
-# G15S/G16G/G13G hold 512 at their measured knee; every unmeasured part keeps 64
-# (receipts/2026-12-12-*-fence-cap.md). Applies only where the Honeykrisp heap
+# G15S/G16G/G13G hold 512 at their measured knee; G17C holds 256 and GFX1201
+# (RADV, RX 9070) holds 512; every unmeasured part keeps 64
+# (receipts/2026-12-12-*-fence-cap.md and the receipt named at each table row).
+# Applies only where the Honeykrisp heap
 # applies - _omarchy_prefill_headroom_bytes already returns None off the
 # omarchy Vulkan build, and headroom_bytes is None there, so Metal keeps
 # upstream behavior. An explicit prefill_step_size still wins.
@@ -50,9 +52,9 @@
 +    ("G17C", 256),
 +    # GFX1201 (RADV, AMD Radeon RX 9070): measured 2026-12-17 ladder,
 +    # receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md. Step 512:
-+    # longest single GPU submission 25.4 ms against the 1000 ms
++    # longest single GPU submission 25.2 ms against the 1000 ms
 +    # drm_sched timeout, zero fence/fault lines to 2048, greedy ids
-+    # bit-identical at every rung.
++    # identical on the measured prompt at every rung.
 +    ("GFX1201", 512),
 +)
 +

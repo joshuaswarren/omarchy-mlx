@@ -120,9 +120,9 @@ FULL_TABLE = (
     ("G17C", 256),
     # GFX1201 (RADV RX 9070): measured 2026-12-17 ladder
     # (receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md): longest
-    # GPU submission 25.4 ms at 512 against the 1000 ms drm_sched
-    # timeout, zero fence/fault lines to 2048, greedy ids bit-identical
-    # at every rung.
+    # GPU submission 25.2 ms at 512 against the 1000 ms drm_sched
+    # timeout, zero fence/fault lines to 2048, greedy ids identical on
+    # the measured prompt at every rung.
     ("GFX1201", 512),
 )
 

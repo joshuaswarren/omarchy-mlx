@@ -8,6 +8,21 @@ out (<1.2% or non-0-ULP), so this receipt measures prompt prefill
 cost: the default 64-token fence step cap that GFX1201 never got lifted
 from.
 
+## Result
+
+Raising the GFX1201 prefill fence cap from 64 to 512 speeds prefill by
++58% to +67%: +66.6% at N=512 and +57.9% at N=2048 in the ladder below (same
+wheel, `FENCE_CAP` override, 3 reps each). The strict interleaved ABBA
+below measures the same change at +129.8% (N=512) and +162.6% (N=2048). The
+two were separate harnesses (the ladder with the `FENCE_CAP` override, the
+ABBA with a patched wheel against a main venv) and both arms moved between
+them (the ladder's cap-64 arm 446 and 477 tok/s, the ABBA's 692 and 794), so
+the two are reported here as a range, +58% to +163%, and are not reconciled:
+until one run uses the same wheel and venv for both, treat the ladder as the
+conservative figure. Greedy ids were identical on this prompt
+at every rung and every leg; the longest single GPU submission was 25.2 ms
+against the 1000 ms drm_sched timeout.
+
 ## Setup
 
 - omarchy-mlx `7bc2eac15c` (clean `origin/main`), diagnostics wheel
@@ -55,8 +70,12 @@ any kernel.
 | 2048 | 476.9 | 802.9 (+68.3%) | 748.4 (+56.9%) | 752.9 (+57.9%) | 758.7 (+59.1%) | 750.8 (+57.4%) |
 
 Greedy `ids_sha256_16` identical at every rung of both N:
-`d9ae916329303124` (512), `13a235656a13a1d2` (2048) — 0-ULP across chunk
-sizes on this model, so the cap move does not perturb greedy output.
+`d9ae916329303124` (512), `13a235656a13a1d2` (2048): greedy ids identical on
+this prompt (one sentence repeated to N tokens, 16 greedy tokens). That is a
+weak probe of chunk-size numerics: the G17C ladder
+(`receipts/2026-12-16-g17c-fence-ladder.md`, Decode numerics) saw ids change
+with chunk size after a prefill-2048, so this is not a proof the cap move is
+numerically neutral on other prompts.
 
 Profiled rungs (harness ON) for fence safety: longest single GPU submission
 25.2 ms at cap 512 (N=2048), 25.3 ms at cap 1024, 25.0 ms at cap 2048
@@ -72,24 +91,27 @@ with only the `("GFX1201", 512)` row added to the fence-cap table.
 
 | N | B med tok/s | A med tok/s | median delta | ids_sha256_16 (all 13 legs) |
 |---|-------------|-------------|--------------|------------------------------|
-| 512 | 691.63 | 1589.27 | **+129.79%** | d9ae916329303124, 0-ULP |
-| 2048 | 794.39 | 2086.30 | **+162.63%** | 13a235656a13a1d2, 0-ULP |
+| 512 | 691.63 | 1589.27 | **+129.79%** | d9ae916329303124, identical |
+| 2048 | 794.39 | 2086.30 | **+162.63%** | 13a235656a13a1d2, identical |
 
 Per-pair deltas N=512: +170.61 / +103.36 / +129.79%; N=2048: +158.19 /
-+169.33 / +165.10%. (Absolute legs run hotter than the 3-rep ladder rows
-because each ABBA leg is a fresh single-rep process after the warm leg;
-the arms are strictly interleaved, so the relative delta is the honest
-comparison.)
++169.33 / +165.10%. Both arms run faster here than in the ladder (each ABBA
+leg is a fresh single-rep process after the warm leg), but that does not
+explain why the relative gain is 2x to 3x the ladder's for the same change.
+The ABBA is the upper end of a range with the ladder, not a replacement for
+it, until the two are reconciled on one wheel and venv.
 
 ## Decision
 
-Ship `("GFX1201", 512)` default-on: best rung at N=512 (+66.6% ladder,
-+129.8% ABBA) and within noise of the best at N=2048 (+57.9% ladder,
-+162.6% ABBA), with the longest GPU submission at 25.2 ms against the
-1000 ms fence (39x margin) and 0-ULP greedy parity at every measured rung.
-512 (not 1024) keeps 2048-token prompts at 4 chunks and 8192-token
-prompts at 16, holding the per-chunk submission count moderate while
-capturing ~all of the measured win.
+Ship `("GFX1201", 512)` default-on. 512 is picked for N=512, where it is
+the best ladder rung (+66.6%, ABBA +129.8%), and for fewer chunks on long
+prompts. It is not shown to be best at N=2048: the ladder has cap 128 at
+802.9 tok/s (+68.3%) against cap 512 at 752.9 (+57.9%), 6.6% apart on 3
+reps, and the ABBA did not test 128. The longest GPU submission is 25.2 ms
+against the 1000 ms fence (39x margin) and greedy ids are identical on this
+prompt at every measured rung. 512 (not 1024) keeps 2048-token prompts at 4
+chunks and 8192-token prompts at 16 (cap 128 would be 16 and 64), holding the
+per-chunk submission count moderate while capturing most of the measured win.
 
 ## Gates
 
