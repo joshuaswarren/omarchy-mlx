@@ -370,8 +370,9 @@ def main():
     # [q_heads, T, L] score plane per layer, and allocator temporaries
     # are not released until the eval ends — so one eval retains
     # n_layers * q_heads * T * L * 4 bytes (measured: Qwen3-4B ctx1921
-    # peaked ~17.7GB on a ~15.5GB RTX 5060 Ti heap, w7Z receipt
-    # w7Z-jw16-5060ti-hd256-online). --prefill-step bounds T per eval.
+    # peaked ~17.7GB on a ~15.5GB RTX 5060 Ti heap,
+    # receipts/2026-12-16-rtx5060ti-ctx1921-prefill-oom.md).
+    # --prefill-step bounds T per eval.
     # Warns early; the named OOM refusal below is the hard failure.
     try:
         di_guard = mx.device_info()
@@ -389,13 +390,13 @@ def main():
             # the smallest supported class once weights and KV land.
             bound = 8 << 30
             if retained > bound:
-                suggest = max(64, int(step * bound / retained / 64) * 64)
+                suggest = max(64, int(min(step, length) * bound / retained / 64) * 64)
                 print(f"WARNING: estimated prefill workspace "
-                      f"{retained / 1e9:.1f}GB "
+                      f"{retained / 1e9:.1f}GB (composed-route estimate; "
                       f"({n_layers} layers x {q_heads} heads x "
                       f"{min(step, length)}x{length} f32 planes are held "
                       f"until the eval ends on this device) will not fit "
-                      f"smaller discrete heaps; "
+                      f"smaller discrete heaps on a flash-free route; "
                       f"--prefill-step {suggest} or smaller keeps it "
                       f"under ~8GiB",
                       file=sys.stderr)
