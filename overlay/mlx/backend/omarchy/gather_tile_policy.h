@@ -94,6 +94,22 @@ inline size_t inkling_router_coopmat_min_rows(const std::string& device_name) {
     }
   }
   return device_name.find("G17C") != std::string::npos ? 64u : 128u;
+
+// Whether the dense Q4 V2 NAX prefill qmm uses the 64-row build instead of
+// the 128-row build for a dispatch of `rows` rows. The 128-row build needs
+// 239 registers per thread (one workgroup per core, 4:4 spills) and computes
+// 128 rows even when fewer exist. MLX_OMARCHY_QMM_PREFILL_TILE_M=64/128 pins it
+// on/off on any part; otherwise G17C only, at rows <= kQmmPrefillM64MaxRows. Pure.
+inline constexpr size_t kQmmPrefillM64MaxRows = 64u;
+inline bool qmm_prefill_q4_tile_m64_part(
+    const std::string& device_name,
+    size_t rows) {
+  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PREFILL_TILE_M");
+      env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "64") == 0;
+  }
+  return device_name.find("G17C") != std::string::npos &&
+      rows <= kQmmPrefillM64MaxRows;
 }
 
 } // namespace mlx::core::omarchy
