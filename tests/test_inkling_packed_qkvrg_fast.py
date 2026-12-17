@@ -46,7 +46,7 @@ def layers():
     if spec is None or not spec.submodule_search_locations:
         pytest.skip("mlx_lm is not installed")
     path = Path(next(iter(spec.submodule_search_locations))) / "models/inkling2/layers.py"
-    if not path.is_file() or "_packed_qkvrg_held" not in path.read_text():
+    if not path.is_file() or "_packed_qkvrg_cached" not in path.read_text():
         pytest.skip("the installed mlx_lm does not carry the packed-qkvrg fast-path patch")
     module_spec = importlib.util.spec_from_file_location("inkling_layers_packed", path)
     assert module_spec is not None and module_spec.loader is not None

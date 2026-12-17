@@ -1,41 +1,63 @@
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -371,6 +371,15 @@
-             self.k_proj,
-             self.v_proj,
-         )
+@@ -323,6 +323,8 @@
+     return attn_output.reshape(B, Hq, L, D).transpose(0, 2, 1, 3)
+ 
+ 
++_PACKED_QKVRG_PROJS = ("q_proj", "r_proj", "gate_proj", "sink_proj", "k_proj", "v_proj")
++
+ class Attention(nn.Module):
+     def __init__(self, args: TextArgs, *, sliding: bool):
+         super().__init__()
+@@ -363,14 +365,18 @@
+     def _ensure_packed_qkvrg(self):
+         if self.training or os.environ.get("MLX_OMARCHY_INKLING_FUSED_QKV", "1") == "0":
+             return None, None
+-        projs = (
+-            self.q_proj,
+-            self.r_proj,
+-            self.gate_proj,
+-            self.sink_proj,
+-            self.k_proj,
+-            self.v_proj,
++        # Items, not attributes: Module.__getattr__ is a Python call per hop.
++        projs = tuple(map(self.__getitem__, _PACKED_QKVRG_PROJS))
 +        # Every decode token and every layer asks again. Once packed, the six
 +        # projections keep the same parameter arrays, so one identity check
 +        # answers without re-running the eligibility scan below.
 +        held = tuple(
 +            (id(p), id(p.get("weight")), id(p.get("scales")), id(p.get("biases")))
 +            for p in projs
-+        )
-+        if held == self.__dict__.get("_packed_qkvrg_held"):
-+            return self._packed_qkvrg, self._packed_qrgs
+         )
++        cached = self.__dict__.get("_packed_qkvrg_cached")
++        if cached is not None and cached[0] == held:
++            return cached[1]
          if not all(
              isinstance(p, nn.QuantizedLinear)
              and p.bits == 4
-@@ -383,6 +392,7 @@
+@@ -383,7 +389,9 @@
              return None, None
          sig = tuple((id(p.weight), id(p.scales), id(p.biases)) for p in projs)
          if getattr(self, "_packed_qkvrg_sig", None) == sig:
-+            object.__setattr__(self, "_packed_qkvrg_held", held)
-             return self._packed_qkvrg, self._packed_qrgs
+-            return self._packed_qkvrg, self._packed_qrgs
++            result = (self._packed_qkvrg, self._packed_qrgs)
++            object.__setattr__(self, "_packed_qkvrg_cached", (held, result))
++            return result
          if (
              len({(p.weight.dtype, p.scales.dtype, p.biases.dtype) for p in projs}) != 1
-@@ -410,6 +420,14 @@
+             or len({(p.weight.shape[1], p.scales.shape[1], p.biases.shape[1]) for p in projs}) != 1
+@@ -410,7 +418,13 @@
          self._packed_qkvrg_sig = tuple(
              (id(p.weight), id(p.scales), id(p.biases)) for p in projs
          )
-+        object.__setattr__(
-+            self,
-+            "_packed_qkvrg_held",
-+            tuple(
-+                (id(p), id(p.get("weight")), id(p.get("scales")), id(p.get("biases")))
-+                for p in projs
-+            ),
+-        return self._packed_qkvrg, self._packed_qrgs
++        result = (self._packed_qkvrg, self._packed_qrgs)
++        held = tuple(
++            (id(p), id(p.get("weight")), id(p.get("scales")), id(p.get("biases")))
++            for p in projs
 +        )
-         return self._packed_qkvrg, self._packed_qrgs
++        object.__setattr__(self, "_packed_qkvrg_cached", (held, result))
++        return result
  
      def _attend(
+         self,
