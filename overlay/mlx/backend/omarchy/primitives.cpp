@@ -6663,7 +6663,16 @@ void dispatch_gather_qmm(
       // MLX_OMARCHY_GATHER_QMM_FP_TILE_M=64/128 pins it on/off on any part.
       const bool v2_m64 = v2_is_nvfp4 &&
           omarchy::gather_qmm_fp_tile_m64_part(tile_caps.device_name);
-      const omarchy::ComputeKernel v2_kernel = v2_m64
+      // The K=64 twin of the 64-row build (half the barriers per K, uvec4
+      // weight loads) is the G17C default; it uses 32000 B of shared memory, so
+      // it needs a 32 KiB limit and K % 64 == 0. MLX_OMARCHY_GATHER_QMM_FP_TILE_K
+      // =64/32 pins it on/off on any part.
+      const bool v2_k64 = v2_m64 && (k % 64 == 0) &&
+          tile_caps.max_compute_shared_memory_size >= 32768u &&
+          omarchy::gather_qmm_fp_tile_k64_part(tile_caps.device_name);
+      const omarchy::ComputeKernel v2_kernel = v2_k64
+          ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K64BF16
+          : v2_m64
           ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K32BF16
           : v2_is_nvfp4
           ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16

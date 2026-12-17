@@ -3186,6 +3186,9 @@ enum class ComputeKernel : uint16_t {
   // (fewer GPRs, more resident workgroups per core). Same K order per cell.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmTileNvfp4Coopmat16V2M64K32BF16,
+  // K=64 twin of the 64-row nvfp4 tile: half the barriers per K, uvec4 weight
+  // loads. Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileNvfp4Coopmat16V2M64K64BF16,
   Count,
 };
 

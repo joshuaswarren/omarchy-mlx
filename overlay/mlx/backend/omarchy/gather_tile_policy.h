@@ -62,4 +62,20 @@ inline bool gather_qmm_fp_tile_m64_part(const std::string& device_name) {
   return device_name.find("G17C") != std::string::npos;
 }
 
+// Whether the 64-row nvfp4 V2 gather tile uses the K=64 build (half the
+// barriers per K tile, uvec4 weight loads) instead of K=32. AGX shaderdb:
+// 175 GPRs and 576 threads per core in both, so the 32000 B of shared memory
+// costs no occupancy. gate_up micro at 2048 sorted rows: 4130.6 us (K32) vs
+// 3490.5 us (K64), 0.845x, output bitwise identical (0 of 4,718,592 differ).
+// Default on for G17C only; MLX_OMARCHY_GATHER_QMM_FP_TILE_K=64/32 pins it on
+// or off on any part. The caller still requires K % 64 == 0 and 32 KiB of
+// shared memory. Pure.
+inline bool gather_qmm_fp_tile_k64_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP_TILE_K");
+      env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "64") == 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
+
 } // namespace mlx::core::omarchy
