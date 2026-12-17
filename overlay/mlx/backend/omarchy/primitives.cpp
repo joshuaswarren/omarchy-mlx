@@ -17919,12 +17919,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // values are identical to the K32 build, so output bits are unchanged;
       // only the staged-K step (and with it the barrier count per n-tile)
       // doubles. The wider step needs 40,960 B of shared memory
-      // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here.
+      // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here. The shader
+      // has no K tail, and use_qmm_v2 only guarantees k % 32 == 0, so a k
+      // with k % 64 == 32 would read 32 elements past the row on its last
+      // step: those fall back to the K32 build.
       const char* nax_v2_k64_env =
           omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_K64");
       const bool nax_v2_k64 =
           nax_v2_k64_env != nullptr &&
           std::strcmp(nax_v2_k64_env, "1") == 0 && bits_ == 4 &&
+          (k % 64 == 0) &&
           coopmat_caps.max_compute_shared_memory_size >= 40960u;
       // MLX_OMARCHY_QMM_NAX_V2_PIPE=1 swaps the q4 bf16 V2 kernel for its
       // software-pipelined build: 16-k double-buffered staging so the next
