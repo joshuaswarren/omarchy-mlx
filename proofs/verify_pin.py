@@ -9,16 +9,16 @@ PINS = {
     "overlay/mlx/backend/omarchy/encoder.cpp": "d4f852675ec2257744deda6012fbad085b0f96b28ca24a92cfeb829a125c0798",
     "overlay/mlx/backend/omarchy/encoder.h": "1e247ab4c18e4624ac717ef95154580715719c15b61a61214011b5de62f3314f",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "b3d452557e305f938b38a48628e7455e49e4d5dcef1c351cc9d89d0f4ada0768",
-    "overlay/mlx/backend/omarchy/fused_chain.cpp": "477625ef91003093d5766d3c685fe5e26b891f6e6a5a4403dbbcedb9f0345f16",
+    "overlay/mlx/backend/omarchy/fused_chain.cpp": "aed92d90d514d24970c578edd9427215e6d4c311ed1f20013d00efde4f260cfb",
     "overlay/mlx/backend/omarchy/fused_chain.h": "46c3282d189d85e864a1215bf29debe9f854fd65f3af76c14f60125ecad34db6",
     "overlay/mlx/backend/omarchy/allocator.cpp": "b4f456f3bc10adaaece90ea05ddd2b6f893c1edbe739878c694e84bb27bfdc74",
-    "overlay/mlx/backend/omarchy/primitives.cpp": "c9cdeefe2a69f5f3f6b05821438f4da9827f3e84955806580553016f9f357f22",
-    "overlay/mlx/backend/omarchy/device.h": "9cab57bfd7fef83a1b838f36ef435759d3083ee2fcc94935e644bbac3d05133a",
+    "overlay/mlx/backend/omarchy/primitives.cpp": "c01cb518f0f7f6f02e18dd7eb4fc04bce9cafb283ece5343c2cfb4e23ada360a",
+    "overlay/mlx/backend/omarchy/device.h": "7a4aba21a5d7a18ea4595b44930c4e16bb1b6e4d3eead38a747472b1c583688e",
     "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "246114d7ec21d6d15c3eed90b1a9d4ec530812c332b67159ba5ead61c9fad04b",
     "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",
     # Barrier.lean: shared-memory blocks of the #2481 SDPA path and the QMM tiles.
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_native_rope.comp": "d13ab4730022bfa9d8993a049c74f2bd282db4b53f927a0bbb6d57e919044290",
-    "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "75f7bbfda46df3ed6f52c7036ee95fc56fba8c6c2058252f8b3e95b833cd0e21",
+    "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "78eb7bd6b9c546287e0cb8c32377906c5afb059220ee3713c772cbb34449e7b3",
 }
 
 if __name__ == "__main__":
