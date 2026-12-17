@@ -17,13 +17,10 @@ from omarchy_mlx import nemochonk as nc
 
 PARAMS = ROOT / "tests/fixtures/nemochonk-params.json"
 
-fails = []
-
-
 def check(name, cond, detail=""):
+    """Assert, so a mutant fails pytest instead of only printing a line."""
     print(("ok  " if cond else "FAIL ") + name + (f"  [{detail}]" if detail and not cond else ""))
-    if not cond:
-        fails.append(name)
+    assert cond, f"{name}  [{detail}]" if detail else name
 
 
 def mlx_ok():
@@ -200,5 +197,4 @@ if __name__ == "__main__":
                test_tensor_name_contract, test_moe_layer_detection_round_trip,
                test_dsa_semantics, test_mlx_leg):
         fn()
-    print(f"\n{'ALL PASS' if fails == [] else str(fails) + ' FAILED'}")
-    sys.exit(0 if fails == [] else 1)
+    print("\nALL PASS")
