@@ -3206,6 +3206,12 @@ enum class ComputeKernel : uint16_t {
   // 128x128 (512 lanes) and 256x128 (1024 lanes) output tiles; bit-identical output.
   MatmulBF16CoopmatXe16T128,
   MatmulBF16CoopmatXe16T256,
+  // TILE_K=64 build of the NAX V2 q4 bf16 prefill kernel: same per-16-k
+  // accumulation order as the K32 build, so output bits are identical;
+  // only the staged-K step (and with it the barrier count) changes.
+  // Opt-in via MLX_OMARCHY_QMM_NAX_V2_K64=1 (see primitives.cpp).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillQ4Coopmat16NaxV2M128K64BF16,
   Count,
 };
 

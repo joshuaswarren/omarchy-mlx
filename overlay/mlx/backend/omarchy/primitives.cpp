@@ -17914,6 +17914,18 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const bool qmm_m64 = use_qmm_v2 && bits_ == 4 &&
           omarchy::qmm_prefill_q4_tile_m64_part(
               coopmat_caps.device_name, static_cast<size_t>(params.matrix_m));
+      // MLX_OMARCHY_QMM_NAX_V2_K64=1 swaps the q4 bf16 V2 kernel for its
+      // TILE_K=64 build: the per-16-k accumulation order and the staged
+      // values are identical to the K32 build, so output bits are unchanged;
+      // only the staged-K step (and with it the barrier count per n-tile)
+      // doubles. The wider step needs 40,960 B of shared memory
+      // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here.
+      const char* nax_v2_k64_env =
+          omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_K64");
+      const bool nax_v2_k64 =
+          nax_v2_k64_env != nullptr &&
+          std::strcmp(nax_v2_k64_env, "1") == 0 && bits_ == 4 &&
+          coopmat_caps.max_compute_shared_memory_size >= 40960u;
       const omarchy::ComputeKernel qmm_nax_kernel = !use_qmm_v2
           ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16
           : qmm_m64
@@ -17923,7 +17935,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                  : bits_ == 3
                  ? omarchy::ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16
                  : bits_ == 4
-                 ? omarchy::ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16
+                 ? (nax_v2_k64
+                        ? omarchy::ComputeKernel::
+                              QmmPrefillQ4Coopmat16NaxV2M128K64BF16
+                        : omarchy::ComputeKernel::
+                              QmmPrefillQ4Coopmat16NaxV2M128K32BF16)
                  : bits_ == 6
                  ? omarchy::ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32BF16
                  : omarchy::ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16);
