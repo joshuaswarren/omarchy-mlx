@@ -28,6 +28,7 @@
 
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/allocator.h"
+#include "mlx/backend/omarchy/replay_patch.h"
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -9916,4 +9917,126 @@ TEST_CASE("decode replay: bit-exact across the capture boundary") {
   CHECK_EQ(stats.replay_aborts, 0);
   unsetenv("MLX_OMARCHY_DECODE_REPLAY");
   omarchy::clear_decode_replay_cache();
+}
+
+namespace {
+
+using ReplayNode = omarchy::CommandEncoder::PendingNode;
+
+VkBuffer fake_buffer(uintptr_t id) {
+  return reinterpret_cast<VkBuffer>(id);
+}
+
+// One dispatch of a growing-KV step at KV length |k|: a k_len push word,
+// a group count and hazard windows that scale with k. |mid| is the
+// freshly allocated intermediate of that capture.
+ReplayNode replay_dispatch(VkBuffer leaf, VkBuffer mid, uint32_t k) {
+  ReplayNode n;
+  n.kind = ReplayNode::Kind::Dispatch;
+  n.prim = "sdpa";
+  n.pipeline = reinterpret_cast<VkPipeline>(uintptr_t{7});
+  n.binding_count = 2;
+  n.bindings[0] = {leaf, 0, 4096, nullptr, 0, 4u * k};
+  n.bindings[1] = {mid, 0, 8192, nullptr, 0, 8u * k};
+  n.params.matrix_k = k;
+  n.params.alpha = 0.5f;
+  n.group_count_x = k;
+  n.nr = 1;
+  n.nw = 1;
+  n.rd[0] = {leaf, 0, 4u * k};
+  n.wr[0] = {mid, 0, 8u * k};
+  return n;
+}
+
+std::vector<ReplayNode> replay_capture(uintptr_t mid_base, uint32_t k) {
+  return {
+      replay_dispatch(fake_buffer(1), fake_buffer(mid_base), k),
+      replay_dispatch(fake_buffer(2), fake_buffer(mid_base + 1), k)};
+}
+
+}  // namespace
+
+TEST_CASE("replay patch: affine KV fields are derived, applied and verified") {
+  auto a = replay_capture(100, 64);
+  auto b = replay_capture(200, 65);
+  auto c = replay_capture(300, 66);
+  std::string why;
+  auto plan = omarchy::replay_diff(a, b, &why);
+  REQUIRE_MESSAGE(plan.has_value(), why);
+  // Per node: matrix_k, group x, two binding ranges' tracked ends, one rd
+  // end and one wr end all move; nothing else does.
+  CHECK_EQ(plan->fields.size(), size_t{2 * 6});
+  for (const auto& f : plan->fields) {
+    CHECK_GT(f.slope, 0);
+  }
+  CHECK(omarchy::replay_verify(a, *plan, 2, c, &why));
+  auto patched = a;
+  REQUIRE(omarchy::replay_apply(patched, *plan, 2));
+  CHECK_EQ(patched[1].params.matrix_k, 66u);
+  CHECK_EQ(patched[1].group_count_x, 66u);
+  CHECK_EQ(patched[0].rd[0].end, 4u * 66u);
+  CHECK_EQ(patched[0].wr[0].end, 8u * 66u);
+  // The first capture's own nodes are untouched: apply works on a copy.
+  CHECK_EQ(a[0].params.matrix_k, 64u);
+}
+
+TEST_CASE("replay patch: a non-affine group count fails verification") {
+  auto ceil4 = [](uint32_t k) {
+    auto n = replay_capture(1, k);
+    for (auto& node : n) {
+      node.group_count_x = (k + 3) / 4;
+    }
+    return n;
+  };
+  auto a = ceil4(100);
+  auto b = ceil4(101);
+  auto c = ceil4(102);
+  auto plan = omarchy::replay_diff(a, b);
+  REQUIRE(plan.has_value());
+  std::string why;
+  // 25 -> 26 predicts 27 at delta 2; the real count stays 26.
+  CHECK_FALSE(omarchy::replay_verify(a, *plan, 2, c, &why));
+  CHECK_NE(why.find("not affine"), std::string::npos);
+}
+
+TEST_CASE("replay patch: topology, pipeline and float changes are refused") {
+  auto a = replay_capture(100, 64);
+  std::string why;
+  {
+    // Two bindings of one node share a buffer in B but not in A.
+    auto b = replay_capture(200, 65);
+    b[0].bindings[1].buffer = b[0].bindings[0].buffer;
+    CHECK_FALSE(omarchy::replay_diff(a, b, &why).has_value());
+  }
+  {
+    auto b = replay_capture(200, 65);
+    b[1].pipeline = reinterpret_cast<VkPipeline>(uintptr_t{8});
+    CHECK_FALSE(omarchy::replay_diff(a, b, &why).has_value());
+    CHECK_NE(why.find("pipeline"), std::string::npos);
+  }
+  {
+    auto b = replay_capture(200, 65);
+    b[0].params.alpha = 1.0f;
+    CHECK_FALSE(omarchy::replay_diff(a, b, &why).has_value());
+    CHECK_NE(why.find("float"), std::string::npos);
+  }
+  {
+    auto b = replay_capture(200, 65);
+    b.pop_back();
+    CHECK_FALSE(omarchy::replay_diff(a, b, &why).has_value());
+  }
+}
+
+TEST_CASE("replay patch: apply refuses values outside the unsigned range") {
+  auto a = replay_capture(100, 64);
+  auto b = replay_capture(200, 63);
+  auto plan = omarchy::replay_diff(a, b);
+  REQUIRE(plan.has_value());
+  auto patched = a;
+  // Slope -1 from 64: delta 63 reaches group count 1, delta 64 reaches 0.
+  CHECK(omarchy::replay_apply(patched, *plan, 63));
+  patched = a;
+  CHECK_FALSE(omarchy::replay_apply(patched, *plan, 64));
+  patched = a;
+  CHECK_FALSE(omarchy::replay_apply(patched, *plan, 1000));
 }
