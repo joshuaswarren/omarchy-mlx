@@ -119,4 +119,32 @@ inline bool qmm_prefill_q4_tile_m64_part(
       rows <= kQmmPrefillM64MaxRows;
 }
 
+// Largest average rows per expert (index_count over the leading weight batch)
+// at which sorted nvfp4 prefill gathers run the grouped W2 route instead of the
+// per-row W2R4S8 route or a tile: groups of up to 4 rows of one expert read and
+// dequantize the weights once, in the same FMA order (0-ULP to W2R4S8), in
+// slices of 128 rows through the existing two-pass grouping kernels. The
+// per-row route re-reads each expert's weights once per row and the tiles
+// serialize expert runs; both sit near 120 GB/s of weights (spec peak 573 GB/s). Inkling-2-Mini on
+// G17C (M5 Max), 512 sorted rows over 128 experts, K = N = 2304: gate_up 1299
+// us vs 1927 us per-row (0.674x), down 912 us vs 1282 us (0.711x), outputs
+// bitwise identical. 2048-token prefill, A B B A x2, one wheel: step 64
+// (4 rows per expert) 219.98 -> 272.26 tok/s (1.238x, ids unchanged); step 128
+// (8 rows per expert) 318.87 -> 346.91 (1.088x vs the coopmat8 tile; ids shift
+// to the per-row route's). At 16 rows per expert the V2 tile keeps the rows.
+// 0 turns it off. MLX_OMARCHY_GATHER_QMM_FP4_GROUP4_PREFILL_RPE=<n> pins it on
+// any part. Pure.
+inline size_t gather_qmm_fp4_group4_prefill_max_rows_per_expert(
+    const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4_PREFILL_RPE");
+      env != nullptr && env[0] != '\0') {
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0') {
+      return static_cast<size_t>(v);
+    }
+  }
+  return device_name.find("G17C") != std::string::npos ? 8u : 0u;
+}
+
 } // namespace mlx::core::omarchy
