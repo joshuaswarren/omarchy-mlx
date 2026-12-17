@@ -52,6 +52,7 @@
 #include "mlx/backend/omarchy/cpu_uclamp.h"
 #include "mlx/backend/omarchy/honeykrisp_identity.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/fused_chain.h"
 #include "mlx/backend/omarchy/trace.h"
