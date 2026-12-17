@@ -1,0 +1,820 @@
+diff --git a/overlay/mlx/backend/omarchy/CMakeLists.txt b/overlay/mlx/backend/omarchy/CMakeLists.txt
+index d99f956101..458cf3809a 100644
+--- a/overlay/mlx/backend/omarchy/CMakeLists.txt
++++ b/overlay/mlx/backend/omarchy/CMakeLists.txt
+@@ -477,6 +477,8 @@ omarchy_shader(qmm_vec_q4_word_subgroup_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -
+ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_g128 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DQGROUP=128 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=4)
+ # Decode column-geometry variants (MLX_OMARCHY_QMM_GEOM=<rows>x<slots>): same per-column chain, other columns per workgroup and threads per workgroup.
+ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16)
++# Norm-prologue twin of the plain R2S16 word GEMV: the producer RMSNorm is not dispatched, every workgroup recomputes its scalar factor (same 256-lane f32 tree) and each x quad is returned normalised + bf16-rounded exactly as fast_norm.comp stores it. No atomics, no ticket. Binding 5 = norm weight.
++omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s16_normpro shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQMM_NORM_PROLOGUE=1)
+ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s16w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=16 -DQMM_W2=1)
+ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s8w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_W2=1)
+ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s8w2_fast shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=8 -DQMM_W2=1 -DQMM_FAST_ONLY=1 -DQMM_Q4_MIDSB=1)
+diff --git a/overlay/mlx/backend/omarchy/compute.cpp b/overlay/mlx/backend/omarchy/compute.cpp
+index de859b5c2d..bf00709179 100644
+--- a/overlay/mlx/backend/omarchy/compute.cpp
++++ b/overlay/mlx/backend/omarchy/compute.cpp
+@@ -543,6 +543,7 @@
+ #include "qmm_vec_q4_multi_f32.h"
+ #include "qmm_vec_q4_multi_subgroup_bf16.h"
+ #include "qmm_vec_q4_word_subgroup_bf16_r2s16.h"
++#include "qmm_vec_q4_word_subgroup_bf16_r2s16_normpro.h"
+ #include "qmm_vec_q4_word_subgroup_bf16_r2s16w2.h"
+ #include "qmm_vec_q4_word_subgroup_bf16_r2s8w2.h"
+ #include "qmm_vec_q4_word_subgroup_bf16_r2s8w2_fast.h"
+@@ -2464,6 +2465,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
+ 
+     // 512-lane workgroups (SLOTS_PER_GROUP=16).
+     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16:
++    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16NormPro:
+     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2:
+     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2FastMidsbB1:
+     case ComputeKernel::QmmVecWordSubgroupBF16Q8G64R2S16W2:
+@@ -4210,6 +4212,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
+       return {
+           qmm_vec_q4_word_subgroup_bf16_r2s16,
+           qmm_vec_q4_word_subgroup_bf16_r2s16_size};
++    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16NormPro:
++      return {
++          qmm_vec_q4_word_subgroup_bf16_r2s16_normpro,
++          qmm_vec_q4_word_subgroup_bf16_r2s16_normpro_size};
+     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2:
+       return {
+           qmm_vec_q4_word_subgroup_bf16_r2s16w2,
+diff --git a/overlay/mlx/backend/omarchy/compute.h b/overlay/mlx/backend/omarchy/compute.h
+index 9022a4d5d2..cd04b97afa 100644
+--- a/overlay/mlx/backend/omarchy/compute.h
++++ b/overlay/mlx/backend/omarchy/compute.h
+@@ -3182,6 +3182,12 @@ enum class ComputeKernel : uint16_t {
+   SdpaDecodeSingleMsShufflePBF16Hd128,
+   SdpaDecodeSingleMsOutgateShufflePBF16Hd128,
+   SdpaDecodeSingleMsSelfNormShufflePBF16Hd128,
++  // Norm-prologue twin of QmmVecQ4WordSubgroupBF16R2S16 (shaders/qmm_vec.comp
++  // -DQMM_NORM_PROLOGUE=1): 6 bindings (x_raw, w, scales, biases, out, norm
++  // weight); push constants alpha = eps, rhs_size = norm weight element
++  // offset, dims bit 0 = unit-offset weight. Appended before Count so earlier
++  // ComputeKernel ids stay stable.
++  QmmVecQ4WordSubgroupBF16R2S16NormPro,
+   Count,
+ };
+ 
+diff --git a/overlay/mlx/backend/omarchy/device.h b/overlay/mlx/backend/omarchy/device.h
+index 9e6cc80bef..c53987e9a0 100644
+--- a/overlay/mlx/backend/omarchy/device.h
++++ b/overlay/mlx/backend/omarchy/device.h
+@@ -1179,6 +1179,24 @@ inline bool gdn_conv_sg32_fast_default(const std::string& device_name) {
+       device_name.find("BMG") != std::string::npos;
+ }
+ 
++// Norm-prologue fusion (QmmVecQ4WordSubgroupBF16R2S16NormPro, see
++// NormPrologueRequest in fused_chain.h): a bf16 RMSNorm feeding plain Q4
++// group-64 decode GEMVs is not dispatched; each GEMV recomputes the norm per
++// workgroup (same 256-lane f32 tree, no atomics, no ticket), bit-identical to
++// the standalone norm + base R2S16 GEMV. Default on Intel BMG, where every
++// dependent dispatch pays a ~12 us barrier + state-change penalty and the
++// ticket-based fused columns are net-negative. MLX_OMARCHY_NORM_PROLOGUE=0
++// vetoes, =1 opts any device in (the dispatch still refuses unless the plain
++// R2S16 word build is the pick). Pure.
++inline bool norm_prologue_default(const std::string& device_name) {
++  if (const char* env = std::getenv("MLX_OMARCHY_NORM_PROLOGUE")) {
++    if (env[0] != '\0') {
++      return std::strcmp(env, "0") != 0;
++    }
++  }
++  return device_name.find("BMG") != std::string::npos;
++}
++
+ // 4-way Dv-split GDN decode conv+delta+norm pair
+ // (GatedDeltaDecodeConvNormSplit4BF16Sg32Fast + GatedDeltaNormApplyBF16Sg32):
+ // splits each head's 128 Dv rows across 4 workgroups of 256 threads so all
+diff --git a/overlay/mlx/backend/omarchy/fused_chain.cpp b/overlay/mlx/backend/omarchy/fused_chain.cpp
+index e04dfa2c66..87b0ab3e68 100644
+--- a/overlay/mlx/backend/omarchy/fused_chain.cpp
++++ b/overlay/mlx/backend/omarchy/fused_chain.cpp
+@@ -1055,6 +1055,23 @@ struct RopeNormFold {
+   enum class State : uint8_t { pending, done, failed } state{State::pending};
+ };
+ 
++// A planned norm-prologue fold: a bf16 RMSNorm whose every consumer is a plain
++// Q4 group-64 decode QuantizedMatmul. The norm is skipped while pending; each
++// consumer fires QmmVecQ4WordSubgroupBF16R2S16NormPro on the raw x. If any
++// consumer's dispatch refuses, the stashed norm is replayed once (norm_ran)
++// and that consumer, and every later one, take the ordinary path reading the
++// materialised norm output. Eval detaches tape nodes, so the fold keeps the
++// norm's inputs and primitive.
++struct NormPrologueFold {
++  array norm;
++  array x;
++  array w;
++  std::shared_ptr<Primitive> norm_prim;
++  float eps;
++  std::vector<array> consumers;
++  enum class State : uint8_t { pending, norm_ran } state{State::pending};
++};
++
+ // A planned quantized-embedding prologue fold: a dequantize-direction
+ // fast::Quantize whose three inputs each trace through single-use view
+ // ops to a Gather taking one full row of a table by the same index
+@@ -1678,6 +1695,9 @@ struct EagerFusionState {
+   TapeIndex<size_t> rope_norm_skip_roles;
+   TapeIndex<size_t> rope_norm_roles;
+   std::vector<RopeNormFold> rope_norms;
++  TapeIndex<size_t> norm_pro_skip_roles;
++  TapeIndex<size_t> norm_pro_roles;
++  std::vector<NormPrologueFold> norm_pros;
+   TapeIndex<size_t> prologue_skip_roles;
+   TapeIndex<size_t> prologue_fold_roles;
+   TapeIndex<size_t> prologue_norm_skip_roles;
+@@ -1786,6 +1806,8 @@ struct EagerFusionState {
+       cast_norm_roles.track_ = &role_members;
+       rope_norm_skip_roles.track_ = &role_members;
+       rope_norm_roles.track_ = &role_members;
++      norm_pro_skip_roles.track_ = &role_members;
++      norm_pro_roles.track_ = &role_members;
+       prologue_skip_roles.track_ = &role_members;
+       prologue_fold_roles.track_ = &role_members;
+       prologue_norm_skip_roles.track_ = &role_members;
+@@ -1836,6 +1858,8 @@ struct EagerFusionState {
+     add_norm_roles.prepare(tape_size);
+     rope_norm_skip_roles.prepare(tape_size);
+     rope_norm_roles.prepare(tape_size);
++    norm_pro_skip_roles.prepare(tape_size);
++    norm_pro_roles.prepare(tape_size);
+     prologue_skip_roles.prepare(tape_size);
+     prologue_fold_roles.prepare(tape_size);
+     prologue_norm_skip_roles.prepare(tape_size);
+@@ -1889,6 +1913,7 @@ struct EagerFusionState {
+     norm_norm_pairs.clear();
+     cast_norm_pairs.clear();
+     rope_norms.clear();
++    norm_pros.clear();
+     prologue_folds.clear();
+     gdn_ba_folds.clear();
+     moe_wsum_folds.clear();
+@@ -2622,6 +2647,14 @@ const Device* stream_device(const array& node) {
+   return &device(stream.device.index);
+ }
+ 
++// Norm-prologue fold gate: MLX_OMARCHY_NORM_PROLOGUE, else the device default
++// of the device that executes the node.
++bool node_norm_prologue_enabled(const array& node) {
++  const Device* d = stream_device(node);
++  return d != nullptr &&
++      omarchy::norm_prologue_default(d->capabilities().device_name);
++}
++
+ bool node_gemv_enabled(const array& node) {
+   const Device* d = stream_device(node);
+   return d != nullptr && fused_gemv_enabled(*d);
+@@ -2755,6 +2788,8 @@ void hash_fold_config(FoldKeyHasher& h) {
+   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP"));
+   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_TRIO"));
+   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
++  mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PROLOGUE"));
++  mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PROLOGUE_CONS_MASK"));
+   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
+   mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_FOLD"));
+   mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
+@@ -3187,6 +3222,14 @@ struct CastNormPairTmpl {
+   uint32_t norm_idx{0};
+ };
+ 
++struct NormProTmpl {
++  uint32_t norm_idx{0};
++  std::vector<uint32_t> consumer_idx;
++  NodeRef x;
++  NodeRef w;
++  float eps{0.0f};
++};
++
+ struct RopeNormTmpl {
+   uint32_t norm_idx{0};
+   uint32_t rope_idx{0};
+@@ -3407,6 +3450,7 @@ struct FoldPlanTemplate {
+   std::vector<NormNormPairTmpl> norm_norm_pairs;
+   std::vector<CastNormPairTmpl> cast_norm_pairs;
+   std::vector<RopeNormTmpl> rope_norms;
++  std::vector<NormProTmpl> norm_pros;
+   std::vector<PrologueFoldTmpl> prologue_folds;
+   std::vector<GdnInProjBaTmpl> gdn_ba_folds;
+   std::vector<MoeWeightedSumTmpl> moe_wsum_folds;
+@@ -3904,6 +3948,29 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
+         RopeNormTmpl{*n_idx, *r_idx, view_idx, *x_ref, *w_ref, f.eps});
+   }
+ 
++  // 8b. RMSNorm -> Q4 GEMV norm-prologue folds.
++  tmpl.norm_pros.reserve(state.norm_pros.size());
++  for (const auto& f : state.norm_pros) {
++    auto n_idx = find_tape_pos(f.norm.id(), id_map);
++    if (!n_idx) {
++      return std::nullopt;
++    }
++    auto x_ref = find_node_ref(f.x, *n_idx, tape, id_map);
++    auto w_ref = find_node_ref(f.w, *n_idx, tape, id_map);
++    if (!x_ref || !w_ref) {
++      return std::nullopt;
++    }
++    NormProTmpl t{*n_idx, {}, *x_ref, *w_ref, f.eps};
++    for (const auto& c : f.consumers) {
++      auto c_idx = find_tape_pos(c.id(), id_map);
++      if (!c_idx) {
++        return std::nullopt;
++      }
++      t.consumer_idx.push_back(*c_idx);
++    }
++    tmpl.norm_pros.push_back(std::move(t));
++  }
++
+   // 9. SDPA online-rope plans.
+   tmpl.sdpa_online_rope_plans.reserve(state.sdpa_online_rope_plans.size());
+   for (const auto& p : state.sdpa_online_rope_plans) {
+@@ -5031,6 +5098,31 @@ bool instantiate_fold_plan(
+         ft.eps});
+   }
+ 
++  // 8b. RMSNorm -> Q4 GEMV norm-prologue folds (revalidate privacy).
++  state.norm_pros.reserve(tmpl.norm_pros.size());
++  for (size_t fi = 0; fi < tmpl.norm_pros.size(); ++fi) {
++    const auto& ft = tmpl.norm_pros[fi];
++    const array& n = tape[ft.norm_idx];
++    if (!rope_norm_fold_node_private(n, ft.consumer_idx.size())) {
++      return false;
++    }
++    std::vector<array> consumers;
++    for (uint32_t ci : ft.consumer_idx) {
++      consumers.push_back(tape[ci]);
++    }
++    state.norm_pro_skip_roles.put_if_absent(n.id(), fi);
++    for (const auto& c : consumers) {
++      state.norm_pro_roles.put_if_absent(c.id(), fi);
++    }
++    state.norm_pros.push_back(NormPrologueFold{
++        n,
++        ft.x.resolve(tape),
++        ft.w.resolve(tape),
++        n.primitive_ptr(),
++        ft.eps,
++        std::move(consumers)});
++  }
++
+   // 9. SDPA online-rope plans (revalidate shared Q/K RoPE offsets).
+   state.sdpa_online_rope_plans.reserve(tmpl.sdpa_online_rope_plans.size());
+   for (size_t pi = 0; pi < tmpl.sdpa_online_rope_plans.size(); ++pi) {
+@@ -5793,7 +5885,7 @@ void print_fold_timing(
+   std::fprintf(
+       stderr,
+       "[fold-time] plan tape=%zu us=%.0f gemv=%zu dense=%zu swiglu-roles=%zu "
+-      "rope-pairs=%zu rope-norms=%zu norm-norms=%zu prologues=%zu slice-pairs=%zu "
++      "rope-pairs=%zu rope-norms=%zu norm-pros=%zu norm-norms=%zu prologues=%zu slice-pairs=%zu "
+       "sdpa-folds=%zu rope-epis=%zu cache=%s\n",
+       tape_size,
+       plan_us,
+@@ -5802,6 +5894,7 @@ void print_fold_timing(
+       state.roles.size(),
+       state.rope_pairs.size(),
+       state.rope_norms.size(),
++      state.norm_pros.size(),
+       state.norm_norm_pairs.size(),
+       state.prologue_folds.size(),
+       state.slice_update_pairs.size(),
+@@ -9558,6 +9651,123 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
+     }
+   }
+ 
++  // Planned ahead of the residual Add -> RMSNorm pair below: on devices where
++  // that pair is refused at fire time it still claims the norm at plan time.
++  // RMSNorm -> Q4 GEMV norm prologue (see NormPrologueFold): a bf16 norm
++  // whose every consumer is a plain single-row Q4 group-64 affine
++  // QuantizedMatmul is skipped; each consumer recomputes the norm in its own
++  // workgroups. The bf16 norm must be one the prologue reproduces bit for bit
++  // (scalar kernel tree); the dispatch re-checks that and the GEMV kernel pick
++  // with real offsets and refuses otherwise.
++  {
++    static thread_local std::unordered_map<std::uintptr_t, std::vector<array>>
++        np_consumers;
++    np_consumers.clear();
++    std::vector<const array*> np_norms;
++    // Experiment knob: bit k set allows folds whose norm has k consumers.
++    const char* np_mask_env = omarchy::env_str("MLX_OMARCHY_NORM_PROLOGUE_CONS_MASK");
++    const uint32_t np_cons_mask = (np_mask_env != nullptr && np_mask_env[0] != '\0')
++        ? static_cast<uint32_t>(std::strtoul(np_mask_env, nullptr, 0))
++        : ~0u;
++    const bool np_trace =
++        omarchy::env_str("MLX_OMARCHY_NORM_PROLOGUE_TRACE") != nullptr;
++    for (const array& node : tape) {
++      if (!is_op(&node, typeid(QuantizedMatmul)) ||
++          node.inputs().size() != 4 || node.dtype() != bfloat16 ||
++          claimed.count(node.id()) || !node_norm_prologue_enabled(node)) {
++        if (np_trace && is_op(&node, typeid(QuantizedMatmul))) {
++          const array* nn = lookup(node.inputs()[0]);
++          std::fprintf(
++              stderr,
++              "[norm-pro] qmm rej: in=%zu dt=%d claimed=%d en=%d src=%s\n",
++              node.inputs().size(),
++              static_cast<int>(node.dtype().val()),
++              static_cast<int>(claimed.count(node.id())),
++              static_cast<int>(node_norm_prologue_enabled(node)),
++              nn != nullptr && nn->has_primitive() ? nn->primitive().name()
++                                                   : "<leaf>");
++        }
++        continue;
++      }
++      auto [group_size, bits, mode, transpose] =
++          static_cast<const QuantizedMatmul&>(node.primitive()).state();
++      if (mode != QuantizationMode::Affine || !transpose || bits != 4 ||
++          group_size != 64) {
++        continue;
++      }
++      const array* norm_p = lookup(node.inputs()[0]);
++      if (norm_p == nullptr || !is_op(norm_p, typeid(fast::RMSNorm)) ||
++          norm_p->primitive().stream() != node.primitive().stream()) {
++        continue;
++      }
++      auto& list = np_consumers[norm_p->id()];
++      if (list.empty()) {
++        np_norms.push_back(norm_p);
++      }
++      list.push_back(node);
++    }
++    for (const array* norm_p : np_norms) {
++      const array& n = *norm_p;
++      const auto& cons = np_consumers[n.id()];
++      if (np_cons_mask != ~0u && cons.size() < 32 &&
++          ((np_cons_mask >> cons.size()) & 1u) == 0u) {
++        continue;
++      }
++      if (n.inputs().size() != 2 || n.dtype() != bfloat16 ||
++          claimed.count(n.id()) || uses[n.id()] != cons.size() ||
++          !rope_norm_fold_node_private(n, cons.size())) {
++        if (np_trace) {
++          std::fprintf(
++              stderr,
++              "[norm-pro] norm rej: in=%zu dt=%d claimed=%d uses=%zu cons=%zu "
++              "dcnt=%ld\n",
++              n.inputs().size(),
++              static_cast<int>(n.dtype().val()),
++              static_cast<int>(claimed.count(n.id())),
++              uses[n.id()],
++              cons.size(),
++              static_cast<long>(n.desc_use_count()));
++        }
++        continue;
++      }
++      const array& x = n.inputs()[0];
++      const array& w = n.inputs()[1];
++      const size_t row = n.ndim() > 0 ? static_cast<size_t>(n.shape(-1)) : 0;
++      if (x.dtype() != bfloat16 || w.dtype() != bfloat16 || row == 0 ||
++          row > 4096 || (row & 7) != 0 ||
++          x.size() != row || w.size() != row || !x.flags().row_contiguous ||
++          !rms_norm_bf16_uses_scalar_kernel(
++              n.primitive().stream(), row, 1, 0, 0)) {
++        if (np_trace) {
++          std::fprintf(
++              stderr,
++              "[norm-pro] norm rej2: xdt=%d wdt=%d row=%zu xsz=%zu wsz=%zu "
++              "rowc=%d\n",
++              static_cast<int>(x.dtype().val()),
++              static_cast<int>(w.dtype().val()),
++              row,
++              x.size(),
++              w.size(),
++              static_cast<int>(x.flags().row_contiguous));
++        }
++        continue;
++      }
++      const size_t index = state->norm_pros.size();
++      state->norm_pro_skip_roles.put_if_absent(n.id(), index);
++      for (const auto& c : cons) {
++        state->norm_pro_roles.put_if_absent(c.id(), index);
++        claimed.put_if_absent(c.id(), 1);
++      }
++      claimed.put_if_absent(n.id(), 1);
++      state->norm_pros.push_back(NormPrologueFold{
++          n,
++          x,
++          w,
++          n.primitive_ptr(),
++          static_cast<const fast::RMSNorm&>(n.primitive()).state().second,
++          cons});
++    }
++  }
+   // Fused residual Add -> RMSNorm pairs (M2D-2): a bf16, f32, or f16
+   // same-shape elementwise Add whose reader is an unclaimed
+   // fast::RMSNorm on the same stream folds into ONE fused add+norm
+@@ -15128,6 +15338,7 @@ bool dispatch_inkling_mg_batch(
+     }
+     return in_idx(es.res_norm_skip_roles, id) ||
+         in_idx(es.rope_norm_skip_roles, id) ||
++        in_idx(es.norm_pro_skip_roles, id) ||
+         in_idx(es.prologue_skip_roles, id) ||
+         in_idx(es.prologue_norm_skip_roles, id) ||
+         in_idx(es.gdn_ba_skip_roles, id) ||
+@@ -15160,7 +15371,7 @@ bool dispatch_inkling_mg_batch(
+         in_idx(es.reshape_redirect_roles, id) ||
+         in_idx(es.rope_pair_roles, id) || in_idx(es.add_norm_roles, id) ||
+         in_idx(es.norm_norm_roles, id) || in_idx(es.cast_norm_roles, id) ||
+-        in_idx(es.rope_norm_roles, id) ||
++        in_idx(es.rope_norm_roles, id) || in_idx(es.norm_pro_roles, id) ||
+         in_idx(es.prologue_fold_roles, id) || in_idx(es.gdn_ba_roles, id) ||
+         in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
+         in_idx(es.geglu_roles, id) || in_idx(es.gather_swiglu_roles, id) ||
+@@ -16297,6 +16508,73 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
+     }
+     return true;
+   }
++  if (auto skip = eager_state->norm_pro_skip_roles.find(node.id());
++      skip != nullptr) {
++    // Pending: every consumer fires the prologue GEMV on the raw x and the
++    // norm never dispatches. Once a consumer refused, the norm was replayed
++    // (norm_ran) and its output already exists.
++    return eager_state->norm_pros[*skip].state ==
++        NormPrologueFold::State::pending;
++  }
++  if (auto np_it = eager_state->norm_pro_roles.find(node.id());
++      np_it != nullptr) {
++    auto& fold = eager_state->norm_pros[*np_it];
++    if (fold.state == NormPrologueFold::State::norm_ran) {
++      return false;
++    }
++    if (node.data_shared_ptr() != nullptr) {
++      return true;
++    }
++    const array& wsrc = fold.w;
++    auto uw = peek_unit_weight(wsrc);
++    const array& w = uw ? *uw : wsrc;
++    const size_t row = static_cast<size_t>(fold.x.shape(-1));
++    NormPrologueRequest req;
++    req.norm_w = &w;
++    req.eps = fold.eps;
++    req.row_length = static_cast<uint32_t>(row);
++    req.unit_weight = uw.has_value();
++    // Real offsets decide the standalone norm's kernel pick; recheck.
++    const bool scalar_norm = fold.x.data_shared_ptr() != nullptr &&
++        w.data_shared_ptr() != nullptr &&
++        rms_norm_bf16_uses_scalar_kernel(
++            stream,
++            row,
++            1,
++            static_cast<uint32_t>(fold.x.offset() / fold.x.itemsize()),
++            static_cast<uint32_t>(w.offset() / w.itemsize()));
++    if (scalar_norm) {
++      std::vector<array> in = node.inputs();
++      in[0] = fold.x;
++      std::vector<array> outs{node};
++      auto& encoder = get_command_encoder(stream);
++      encoder.add_temporary(fold.x);
++      omarchy::norm_prologue_request() = &req;
++      try {
++        node.primitive().eval_gpu(in, outs);
++      } catch (...) {
++        omarchy::norm_prologue_request() = nullptr;
++        throw;
++      }
++      omarchy::norm_prologue_request() = nullptr;
++      if (req.applied) {
++        if (uw) {
++          commit_unit_weight(wsrc);
++        }
++        return true;
++      }
++    }
++    // Refused or contract miss: materialise the norm once, then this and
++    // every later consumer take the ordinary path.
++    auto& encoder = get_command_encoder(stream);
++    encoder.add_temporary(fold.x);
++    encoder.add_temporary(fold.w);
++    std::vector<array> norm_in{fold.x, fold.w};
++    std::vector<array> norm_out{fold.norm};
++    fold.norm_prim->eval_gpu(norm_in, norm_out);
++    fold.state = NormPrologueFold::State::norm_ran;
++    return false;
++  }
+   if (auto skip = eager_state->rope_norm_skip_roles.find(node.id());
+       skip != nullptr) {
+     // The rope-side fold owns this norm's dispatch; a failed fold runs
+diff --git a/overlay/mlx/backend/omarchy/fused_chain.h b/overlay/mlx/backend/omarchy/fused_chain.h
+index 9e4cb7b824..e2ace0bd26 100644
+--- a/overlay/mlx/backend/omarchy/fused_chain.h
++++ b/overlay/mlx/backend/omarchy/fused_chain.h
+@@ -689,6 +689,38 @@ std::optional<array> peek_unit_weight(const array& weight);
+ bool commit_unit_weight(const array& weight);
+ bool replay_unit_weight(const array& weight, const Stream& stream);
+ 
++// Norm-prologue fusion: a bf16 RMSNorm whose every consumer is a plain Q4
++// group-64 decode QuantizedMatmul on this device's R2S16 word kernel is not
++// dispatched; each consumer runs QmmVecQ4WordSubgroupBF16R2S16NormPro, which
++// recomputes the norm per workgroup (same 256-lane f32 tree, no atomics, no
++// ticket) and is bit-identical to the standalone norm + base GEMV.
++// MLX_OMARCHY_NORM_PROLOGUE=0 disables, =1 force-enables, unset follows
++// norm_prologue_default (device.h).
++//
++// The consumer fold sets a request around QuantizedMatmul::eval_gpu; the
++// vec-kernel dispatch honours it only when the kernel it picked is the plain
++// R2S16 word build, otherwise it marks the request refused before dispatching
++// and the fold replays the stashed norm and takes the ordinary path.
++struct NormPrologueRequest {
++  const array* norm_w{nullptr}; // dense bf16 [row_length]; base weight if unit
++  float eps{0.0f};
++  uint32_t row_length{0};
++  bool unit_weight{false};
++  bool applied{false};
++  bool refused{false};
++};
++NormPrologueRequest*& norm_prologue_request();
++// True iff RMSNorm::eval_gpu would run the scalar FastRmsNormBF16 kernel for
++// a bf16 norm of this shape on `stream`'s device. The prologue replicates only
++// that kernel's reduction tree, so it must refuse when the norm would pick the
++// Apple or Vec4 build. Kept in lockstep with the selection in RMSNorm::eval_gpu.
++bool rms_norm_bf16_uses_scalar_kernel(
++    const Stream& stream,
++    size_t row_length,
++    size_t rows,
++    uint32_t lhs_offset,
++    uint32_t rhs_offset);
++
+ // Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved
+ // epilogue fold: dispatches the direct FP gather matvec with flags bit 3 set
+ // to apply 0-ULP SoftcappedSwiGLU directly to interleaved (gate, up) pairs in
+diff --git a/overlay/mlx/backend/omarchy/primitives.cpp b/overlay/mlx/backend/omarchy/primitives.cpp
+index eacfb70f81..5429323d13 100644
+--- a/overlay/mlx/backend/omarchy/primitives.cpp
++++ b/overlay/mlx/backend/omarchy/primitives.cpp
+@@ -17167,6 +17167,52 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+           tag + " one-row matvec past 65535 workgroups (no admitted wide build)",
+           out);
+     }
++    // Norm-prologue request (see NormPrologueRequest): only the plain R2S16
++    // word build has the twin. Any other pick, or a contract miss, marks the
++    // request refused BEFORE dispatching so the fold can replay the norm and
++    // take the ordinary path on this same node.
++    if (auto* np = omarchy::norm_prologue_request(); np != nullptr) {
++      const array& nw = *np->norm_w;
++      const uint32_t nw_off = checked_item_offset(nw, nw.size(), tag, out);
++      if (vec_kernel != omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16 ||
++          batch != 1u || params.matrix_m != 1u ||
++          params.matrix_k != np->row_length || (params.lhs_offset & 7u) != 0u ||
++          (nw_off & 7u) != 0u || nw.size() != np->row_length ||
++          np->row_length > 4096u || (np->row_length & 7u) != 0u ||
++          nw.dtype() != bfloat16 || nw.data_shared_ptr() == nullptr) {
++        np->refused = true;
++        return;
++      }
++      std::array<omarchy::ComputeBinding, 6> np_bindings{
++          binding(x_d),
++          binding(w_d),
++          binding(scales_d),
++          binding(biases_d),
++          binding(out),
++          binding(nw)};
++      params.alpha = np->eps;
++      params.lhs_size = np->row_length;
++      params.rhs_size = nw_off;
++      params.dims = np->unit_weight ? 1u : 0u;
++      encoder.add_temporary(nw);
++      // Persistent workgroups: the kernel strides over the column groups, so
++      // the norm prologue is paid once per workgroup rather than once per
++      // group. MLX_OMARCHY_NORM_PROLOGUE_GRID overrides the workgroup count.
++      static const uint32_t np_grid = [] {
++        const char* env = omarchy::env_str("MLX_OMARCHY_NORM_PROLOGUE_GRID");
++        const long v = (env != nullptr && env[0] != '\0') ? std::atol(env) : 0;
++        return v > 0 ? static_cast<uint32_t>(v) : 80u;
++      }();
++      encoder.dispatch_compute(
++          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16NormPro,
++          np_bindings,
++          params,
++          std::min<uint32_t>(qmm_groups, np_grid),
++          1u,
++          1u);
++      np->applied = true;
++      return;
++    }
+     encoder.dispatch_compute(
+         vec_kernel,
+         bindings,
+@@ -22541,6 +22587,47 @@ bool dispatch_add_norm_pair(
+   return true;
+ }
+ 
++namespace {
++thread_local NormPrologueRequest* g_norm_prologue_request = nullptr;
++} // namespace
++
++NormPrologueRequest*& norm_prologue_request() {
++  return g_norm_prologue_request;
++}
++
++// Mirrors the bf16 branch of RMSNorm::eval_gpu's kernel selection (Apple build,
++// then Vec4, then the scalar kernel; the zero-barrier Sg build only exists for
++// rows <= 512). The norm prologue reproduces the SCALAR kernel's reduction
++// tree only, so any other pick must refuse. Keep in lockstep with that code.
++bool rms_norm_bf16_uses_scalar_kernel(
++    const Stream& stream,
++    size_t row_length,
++    size_t rows,
++    uint32_t lhs_offset,
++    uint32_t rhs_offset) {
++  auto& encoder = get_command_encoder(stream);
++  if (apple_norm_enabled(encoder.device(), row_length, rows)) {
++    return false;
++  }
++  const auto& norm_caps = encoder.device().capabilities();
++  const char* vec4_env = omarchy::env_str("MLX_OMARCHY_NORM_BF16_VEC4");
++  const bool vec4_allowed = (vec4_env != nullptr && vec4_env[0] != '\0')
++      ? (std::strcmp(vec4_env, "0") != 0)
++      : (norm_caps.device_name.find("G16S") != std::string::npos);
++  // The norm's output is a fresh array (offset 0); its weight has w.size() > 1.
++  const bool aligned = (lhs_offset & 7u) == 0u && (rhs_offset & 7u) == 0u &&
++      row_length >= 256u && (row_length & 15u) == 0u;
++  const bool sub_arith =
++      (norm_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
++          0u &&
++      (norm_caps.subgroup_size == 32u ||
++       norm_caps.subgroup_size_32_admitted_max_wg >= 256u);
++  if (vec4_allowed && aligned && sub_arith) {
++    return false;
++  }
++  return row_length > 512u;
++}
++
+ // AsType(bf16 -> f32) -> RMSNorm fold: nodes[0] is a single-consumer
+ // AsType widening a bf16 tensor to f32, nodes[1] the fast::RMSNorm
+ // (f32 out) that reads exactly it. One FastRmsNormBF16InF32Vec4
+diff --git a/overlay/mlx/backend/omarchy/shaders/qmm_vec.comp b/overlay/mlx/backend/omarchy/shaders/qmm_vec.comp
+index 05b9f641f7..0958999ebf 100644
+--- a/overlay/mlx/backend/omarchy/shaders/qmm_vec.comp
++++ b/overlay/mlx/backend/omarchy/shaders/qmm_vec.comp
+@@ -229,7 +229,14 @@ uint16_t bf16_store(float value) {
+ // The x fetch inside Q4_WORD / Q4_ROWS: the out-gate prologue variant
+ // (QMM_VEC_OUTGATE, multi-only) transforms the two prologue vectors
+ // instead of reading the product; every other variant reads input_x.
+-#if defined(QMM_VEC_OUTGATE)
++#if defined(QMM_NORM_PROLOGUE)
++// Norm-prologue variant (single-weight word GEMV only): the producer RMSNorm is
++// not dispatched; each workgroup recomputes its scalar factor from the raw x and
++// every x quad is returned already normalised and bf16-rounded exactly as the
++// standalone fast_norm.comp stores it, so the dot path below is untouched.
++#define OUTGATE_XWORDS(x_base) norm_pro_quad((x_base) / 8u)
++#define OUTGATE_XQUAD(q_idx) norm_pro_quad(q_idx)
++#elif defined(QMM_VEC_OUTGATE)
+ #define OUTGATE_XWORDS(x_base) outgate_quad((x_base) / 8u)
+ #define OUTGATE_XQUAD(q_idx) outgate_quad(q_idx)
+ #else
+@@ -827,6 +834,99 @@ layout(push_constant) uniform Params {
+   uint out_strides[4];
+ } params;
+ 
++#ifdef QMM_NORM_PROLOGUE
++#if !defined(USE_BF16) || !defined(QMM_VEC_Q4_WORD) || defined(QMM_VEC_MULTI) || \
++    defined(QMM_VEC_RESNORM) || defined(QMM_W2) || defined(QMM_WORD_BATCH1)
++#error "QMM_NORM_PROLOGUE is the plain bf16 Q4 word GEMV only"
++#endif
++// Binding 5: the RMSNorm weight (bf16, read as uvec4 quads). Push constants for
++// this variant: alpha = eps, matrix_k = row length, rhs_size = weight element
++// offset (multiple of 8), dims bit 0 = unit-offset weight (bf16(w + 1.0)), the
++// same flag the standalone norm uses (params.flags & 16u there).
++layout(set = 0, binding = 5, std430) readonly buffer NormW {
++  uvec4 values[];
++} norm_w;
++shared float np_sq[256];
++shared float np_scale;
++// The normalised x row, staged once per workgroup as bf16-packed quads (the
++// host refuses rows longer than NP_MAX_QUADS * 8 elements).
++#define NP_MAX_QUADS 512u
++shared uvec4 np_xs[NP_MAX_QUADS];
++
++// bf16 element e (absolute index into input_x) widened to f32.
++float np_x_at(uint e) {
++  uint word = input_x.values[e >> 3u][(e >> 1u) & 3u];
++  return uintBitsToFloat((e & 1u) == 0u ? (word << 16u) : (word & 0xFFFF0000u));
++}
++
++uint np_pack2(uint xw, uint ww) {
++  float x0 = uintBitsToFloat(xw << 16u);
++  float x1 = uintBitsToFloat(xw & 0xFFFF0000u);
++  float w0 = uintBitsToFloat(ww << 16u);
++  float w1 = uintBitsToFloat(ww & 0xFFFF0000u);
++  if ((params.dims & 1u) != 0u) {
++    w0 = uintBitsToFloat(uint(bf16_store(w0 + 1.0)) << 16u);
++    w1 = uintBitsToFloat(uint(bf16_store(w1 + 1.0)) << 16u);
++  }
++  float norm = np_scale;
++  float y0 = x0 * norm * w0;
++  float y1 = x1 * norm * w1;
++  return uint(bf16_store(y0)) | (uint(bf16_store(y1)) << 16u);
++}
++
++// One x quad (8 bf16) normalised and bf16-rounded, packed like input_x's quads.
++uvec4 np_quad_compute(uint q_idx) {
++  uvec4 xv = input_x.values[q_idx];
++  uint elem = (q_idx << 3u) - params.lhs_offset;
++  uvec4 wv = norm_w.values[(params.rhs_size + elem) >> 3u];
++  return uvec4(
++      np_pack2(xv.x, wv.x),
++      np_pack2(xv.y, wv.y),
++      np_pack2(xv.z, wv.z),
++      np_pack2(xv.w, wv.w));
++}
++
++// The 256-lane reduction of fast_norm.comp, run by the first 256 of the
++// workgroup's lanes: strided f32 sum of squares, then the halving tree over
++// shared memory. Every lane executes every barrier. Bit-identical to the
++// standalone scalar RMSNorm by construction (same accumulation and tree order).
++// The normalised row is then staged into shared memory (one quad per lane, 512
++// lanes) so the dot loop reads it from there.
++void norm_pro_prepare() {
++  uint t = gl_LocalInvocationID.x;
++  uint k = params.matrix_k;
++  if (t < 256u) {
++    float local_sq = 0.0;
++    for (uint index = t; index < k; index += 256u) {
++      float value = np_x_at(params.lhs_offset + index);
++      local_sq += value * value;
++    }
++    np_sq[t] = local_sq;
++  }
++  barrier();
++  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++    if (t < stride) {
++      np_sq[t] += np_sq[t + stride];
++    }
++    barrier();
++  }
++  if (t == 0u) {
++    float mean_square = np_sq[0] / float(k);
++    np_scale = inversesqrt(mean_square + params.alpha);
++  }
++  barrier();
++  for (uint q = t; q < (k >> 3u); q += 512u) {
++    np_xs[q] = np_quad_compute((params.lhs_offset >> 3u) + q);
++  }
++  barrier();
++}
++
++// Quad q_idx of the normalised row (q_idx is absolute, like input_x's quads).
++uvec4 norm_pro_quad(uint q_idx) {
++  return np_xs[q_idx - (params.lhs_offset >> 3u)];
++}
++#endif
++
+ #ifndef USE_SUBGROUP
+ shared float reduce_scratch[256];
+ #endif
+@@ -5681,6 +5781,30 @@ void inkling_convres_store(uint c, float total) {
+ }
+ #endif
+ void main() {
++#ifdef QMM_NORM_PROLOGUE
++  // Before any lane-dependent branch: every lane must reach the barriers.
++  norm_pro_prepare();
++#ifdef QMM_NP_DUMP
++  // Test-only (never in a shipped build): write the normalised x row to the
++  // output so a harness can compare it bit-for-bit with the standalone norm.
++  {
++    uint dt = gl_LocalInvocationID.x;
++    if (gl_WorkGroupID.x == 0u && dt < params.matrix_k / 8u) {
++      uvec4 dq = norm_pro_quad((params.lhs_offset >> 3u) + dt);
++      uint dbase = params.output_offset + dt * 8u;
++      output_data.values[dbase + 0u] = uint16_t(dq.x & 0xFFFFu);
++      output_data.values[dbase + 1u] = uint16_t(dq.x >> 16u);
++      output_data.values[dbase + 2u] = uint16_t(dq.y & 0xFFFFu);
++      output_data.values[dbase + 3u] = uint16_t(dq.y >> 16u);
++      output_data.values[dbase + 4u] = uint16_t(dq.z & 0xFFFFu);
++      output_data.values[dbase + 5u] = uint16_t(dq.z >> 16u);
++      output_data.values[dbase + 6u] = uint16_t(dq.w & 0xFFFFu);
++      output_data.values[dbase + 7u] = uint16_t(dq.w >> 16u);
++    }
++    return;
++  }
++#endif
++#endif
+   uint lane = gl_LocalInvocationID.x;
+   uint column_slot = lane / LANES;
+   uint lane_in_slot = lane % LANES;
+@@ -5698,6 +5822,15 @@ void main() {
+ #if QBITS == 8
+   uint row_words = params.matrix_k / 4u;
+ #endif
++#ifdef QMM_NORM_PROLOGUE
++  // Persistent workgroups: the host launches fewer workgroups than column
++  // groups, so the norm prologue above is paid once per workgroup, not once per
++  // 32 columns.
++  for (uint np_g = gl_WorkGroupID.x; np_g * COLUMNS_PER_GROUP < n;
++       np_g += gl_NumWorkGroups.x) {
++  column = np_g * COLUMNS_PER_GROUP + column_slot * uint(ROWS_PER_SLOT);
++  column_active = column < n;
++#endif
+ #ifdef QMM_WORD_BATCH1
+   {
+     precise float acc[ROWS_PER_SLOT];
+@@ -5747,6 +5880,9 @@ void main() {
+     }
+   }
+ #endif
++#ifdef QMM_NORM_PROLOGUE
++  }
++#endif
+ }
+ #endif
+ #elif defined(QMM_VEC_GREEDY_WORD)
