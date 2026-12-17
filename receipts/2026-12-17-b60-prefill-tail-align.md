@@ -1,8 +1,8 @@
 # Arc Pro B60 (BMG G21) prefill: cap 1024 plus 16-row tail alignment, +55% at N=512 and +64% at N=2048, ids identical
 
-Prefill of Qwen3.8-9B-4Bit on the Intel Arc Pro B60 is **+55.19% at N=512
-(308.64 -> 478.98 tok/s) and +64.04% at N=2048 (343.25 -> 563.05 tok/s)** in a strict
-interleaved ABBA (1 warmup + B A A B x3 = 13 legs per N, one wheel, one venv),
+Prefill of Qwen3.8-9B-4Bit on the Intel Arc Pro B60 is **+55.71% at N=512
+(306.23 -> 476.83 tok/s) and +75.03% at N=2048 (321.22 -> 562.23 tok/s)** in a strict
+interleaved ABBA (1 warmup + B A A B x3 = 13 legs per N, one release wheel built from the PR commit, one venv),
 `ids_sha256_16` identical on every leg, device `Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)`
 on every leg. Gate: default-ON at >= +3.0%; this is default-ON for the B60 only.
 
@@ -49,7 +49,12 @@ small tail chunk (1,193 dispatches in one submission, 243 qmm calls each reading
 weights); prefill-chunk submissions are 57 ms at chunk 1024. All far under the
 1000 ms drm_sched timeout; no fence or fault lines were seen in any run.
 
-## Ladder (explicit chunk size, 2 reps, same wheel; `ladder.sh`, median tok/s)
+## Ladder (explicit chunk size, 2 reps; `ladder.sh`, median tok/s)
+
+The profiles and ladders ran on builds of a development branch that carried an unrelated
+decode-side fold (default-on for BMG, no prefill kernel change); the gate run below was
+re-run on a release wheel built from the PR commit and supersedes any absolute number here
+(its cap-64 arm at N=2048 is 321 tok/s against 343 in the ladder).
 
 Unaligned (`MLX_OMARCHY_PREFILL_ALIGN=0`); cap 64 is the current default for the B60:
 
@@ -78,17 +83,20 @@ or without alignment (`4938cba0a457972c` at 512, `c3f56a0529a0f6fa` at 2048,
 
 B = main's behaviour on this part (explicit chunk 64, which is exactly what the unlisted-part
 cap of 64 yields, with alignment off); A = the patch's default path (cap table row 1024 plus
-alignment). Same release wheel built from the PR commit, same venv, one process per leg
+alignment). Same release wheel built from the PR commit (the installed `libmlx.so` checked by hash
+against the wheel's), same venv with the full patch series applied, one process per leg
 (1 in-process warm prefill, then the measured prefill; 16 greedy tokens hashed).
 One warmup leg, then B A A B x3.
 
 | N | B median tok/s | A median tok/s | delta | pair deltas | ids (all 12 legs) |
 |---|---|---|---|---|---|
-| 512 | 308.64 | 478.98 | **+55.19%** | +55.9 / +54.1 / +55.1% | `4938cba0a457972c`, identical |
-| 2048 | 343.25 | 563.05 | **+64.04%** | +64.1 / +63.8 / +64.1% | `c3f56a0529a0f6fa`, identical |
+| 512 | 306.23 | 476.83 | **+55.71%** | +56.5 / +54.6 / +55.9% | `4938cba0a457972c`, identical |
+| 2048 | 321.22 | 562.23 | **+75.03%** | +75.1 / +75.3 / +74.9% | `c3f56a0529a0f6fa`, identical |
 
-Per-leg values are in `pf-abba.log`. Spread inside an arm is under 1.5% at N=512 and
-under 0.3% at N=2048.
+Per-leg values are in `pf-abba.log`. Spread inside an arm: B 1.5% / A 0.5% at N=512, B 0.4% / A 0.1% at N=2048.
+An earlier run of the same ABBA on a development-branch wheel (not the PR commit) gave +55.19% at N=512 and
++64.04% at N=2048; the venv's pip shim had installed the wheel into a different venv, which is why the
+run above repeats it with the installed library verified.
 
 ## Caveats
 
