@@ -450,9 +450,17 @@ class _DropRedirectBody(urllib.request.HTTPRedirectHandler):
 
 
 def urlopen(request, timeout):
-    """urllib.request.urlopen(), with redirect bodies closed unread."""
-    return urllib.request.build_opener(_DropRedirectBody).open(
-        request, timeout=timeout)
+    """urllib.request.urlopen(), with redirect bodies closed unread.
+
+    CPython 3.14.11 checks Content-Length is all digits, then int()s it
+    without a guard, so a value past sys.get_int_max_str_digits() raises
+    ValueError while the response opens: refuse it like any bad length.
+    """
+    try:
+        return urllib.request.build_opener(_DropRedirectBody).open(
+            request, timeout=timeout)
+    except ValueError as exc:
+        raise DatasetError(f"invalid Content-Length ({exc})") from None
 
 
 def read_response(response, max_bytes, truncate=False):
