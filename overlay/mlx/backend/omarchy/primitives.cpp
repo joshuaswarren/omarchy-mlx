@@ -29030,13 +29030,19 @@ void GatedDeltaUpdate::eval_gpu(
       has_mask ? binding(*mask) : binding(out),
       binding(g),
       snapshot_binding};
+  // The hoisted-products build is bit-identical to the previous form (see the
+  // shader header); MLX_OMARCHY_GDN_PREFILL_LEGACY=1 runs the previous build.
+  static const omarchy::ComputeKernel scan_kernel =
+      omarchy::env_flag("MLX_OMARCHY_GDN_PREFILL_LEGACY")
+      ? omarchy::ComputeKernel::GatedDeltaPrefillLegacyBF16
+      : omarchy::ComputeKernel::GatedDeltaPrefillBF16;
   // Pass 0: prefix scan, snapshots at chunk boundaries. A single chunk
   // has no boundary to snapshot, so pass 1 restores from h0 directly and
   // pass 0 is skipped (it wrote nothing).
   if (chunks > 1) {
     params.flags = g_flags;
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::GatedDeltaPrefillBF16,
+        scan_kernel,
         bindings,
         params,
         static_cast<uint32_t>(Hv) * kGdnWorkgroupsPerHead,
@@ -29046,7 +29052,7 @@ void GatedDeltaUpdate::eval_gpu(
   // Pass 1: chunk-parallel output replay.
   params.flags = g_flags | 8u;
   encoder.dispatch_compute(
-      omarchy::ComputeKernel::GatedDeltaPrefillBF16,
+      scan_kernel,
       bindings,
       params,
       static_cast<uint32_t>(Hv) * kGdnWorkgroupsPerHead,

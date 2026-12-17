@@ -981,6 +981,7 @@ omarchy_shader(gated_delta_decode_perrow_composed_bf16 shaders/gated_delta_decod
 omarchy_shader(gated_delta_decode_perrow_pf_composed_bf16 shaders/gated_delta_decode_perrow_pf.comp -DQKV_BF16=1 -DGDN_COMPOSED_ORDER=1)
 omarchy_shader(gated_delta_decode_perrow_pf_composed_gqa_bf16 shaders/gated_delta_decode_perrow_pf.comp -DQKV_BF16=1 -DGDN_COMPOSED_ORDER=1 -DGDN_NATIVE_GQA_INDEX=1)
 omarchy_shader(gated_delta_prefill_bf16 shaders/gated_delta_prefill.comp)
+omarchy_shader(gated_delta_prefill_legacy_bf16 shaders/gated_delta_prefill.comp -DLEGACY_PRODUCTS=1)
 omarchy_shader(gated_delta_prefill_coopmat_bf16 shaders/gated_delta_prefill_coopmat.comp)
 omarchy_shader(
     gated_delta_prefill_coopmat_batch_bf16

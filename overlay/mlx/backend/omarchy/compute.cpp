@@ -763,6 +763,7 @@
 #include "gated_delta_decode_perrow_pf_conv_gqa_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_bf16.h"
 #include "gated_delta_prefill_bf16.h"
+#include "gated_delta_prefill_legacy_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
 #include "gated_delta_prefill_coopmat_batch_bf16.h"
 #include "gated_delta_prefill_coopmat_split_prep_bf16.h"
@@ -882,6 +883,7 @@
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
 #include "gated_delta_prefill_bf16.h"
+#include "gated_delta_prefill_legacy_bf16.h"
 #include "qmm_fma_precise_f16.h"
 #include "matmul_fma_bf16.h"
 #include "qmm_fma_f16.h"
@@ -3951,6 +3953,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           gated_delta_decode_perrow_composed_bf16_size};
     case ComputeKernel::GatedDeltaPrefillBF16:
       return {gated_delta_prefill_bf16, gated_delta_prefill_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillLegacyBF16:
+      return {
+          gated_delta_prefill_legacy_bf16,
+          gated_delta_prefill_legacy_bf16_size};
     case ComputeKernel::GatedDeltaPrefillCoopmatBF16:
       return {
           gated_delta_prefill_coopmat_bf16,

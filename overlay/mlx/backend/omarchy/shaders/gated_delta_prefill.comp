@@ -24,6 +24,15 @@
 // Dk in ascending order, handed lane to lane (subgroupShuffleUp) so every
 // partial sum equals the one-thread-per-row form's.
 //
+// The per-element products of the kv and o dots do not depend on the dot chain,
+// so every lane forms its slice's products at once before the divergent chain
+// stages (which then only add); the chain order, and so every rounded value, is
+// the same as forming each product inside its stage.
+//
+// -DLEGACY_PRODUCTS builds the previous form (each product formed inside its
+// chain stage), kept as the MLX_OMARCHY_GDN_PREFILL_LEGACY=1 fallback and as the
+// baseline of the bit-identity bench.
+//
 // Per-token math is unchanged from the single-workgroup kernel and the
 // fast.cpp gated_delta_update fallback with everything promoted to f32;
 // each product is rounded separately (no fused multiply-adds) to match the
@@ -140,6 +149,7 @@ void token_step(
   if (!tok) {
     return;
   }
+#ifdef LEGACY_PRODUCTS
   uint k0 = sub * SLICE;
   // precise: the ops reference rounds each product and each add
   // separately (elementwise kernels then a sequential sum); NoContraction
@@ -185,6 +195,60 @@ void token_step(
     o_acc = row_total(acc, sub);
   }
 }
+#else
+  uint k0 = sub * SLICE;
+  // The elementwise products do not depend on the dot chain, so every lane
+  // forms its own slice's products at once (precise: no fusion, each product
+  // rounded separately as the ops path rounds it) and the divergent chain
+  // stages below only add.
+  precise float dec[SLICE];
+  precise float pr[SLICE];
+  for (uint i = 0u; i < SLICE; ++i) {
+    precise float gi = (params.flags & 1u) != 0u ? sg[buf][k0 + i] : g;
+    precise float d = st[i] * gi;
+    dec[i] = d;
+    pr[i] = d * sk[buf][k0 + i];
+  }
+  precise float acc = 0.0f;
+  for (uint j = 0u; j < LANES; ++j) {
+    precise float prev = subgroupShuffleUp(acc, 1u);
+    if (sub == j) {
+      acc = (j == 0u) ? 0.0f : prev;
+      for (uint i = 0u; i < SLICE; ++i) {
+        acc += pr[i];
+      }
+    }
+  }
+  precise float kv_acc = row_total(acc, sub);
+  precise float delta = (v_row - kv_acc) * beta;
+  for (uint i = 0u; i < SLICE; ++i) {
+    // The ops reference stores the decayed state, then its eager-fused
+    // add(state, k*delta) elementwise kernel contracts the multiply-add;
+    // mirror that with an explicit fma.
+    precise float ns = fma(delta, sk[buf][k0 + i], dec[i]);
+    st[i] = ns;
+  }
+  if (compute_o) {
+    // Output pass only: the prefix scan never reads o_acc, so the
+    // ns*q dot is skipped there (state arithmetic is untouched).
+    precise float po[SLICE];
+    for (uint i = 0u; i < SLICE; ++i) {
+      po[i] = st[i] * sq[buf][k0 + i];
+    }
+    acc = 0.0f;
+    for (uint j = 0u; j < LANES; ++j) {
+      precise float prev = subgroupShuffleUp(acc, 1u);
+      if (sub == j) {
+        acc = (j == 0u) ? 0.0f : prev;
+        for (uint i = 0u; i < SLICE; ++i) {
+          acc += po[i];
+        }
+      }
+    }
+    o_acc = row_total(acc, sub);
+  }
+}
+#endif
 
 void main() {
   uint dv = params.matrix_n;
