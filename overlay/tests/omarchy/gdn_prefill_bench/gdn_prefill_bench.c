@@ -98,7 +98,7 @@ static double run_pass(VkPipeline pipe, VkDescriptorSet set, Params *pp, uint32_
 int main(int argc, char **argv) {
   if (argc < 5) { fprintf(stderr, "usage: T Hv flags base.spv [cand.spv...]\n"); return 2; }
   const uint32_t T = atoi(argv[1]), HV = atoi(argv[2]), FL = atoi(argv[3]);
-  const uint32_t DK = 128, DV = 128, C = 64, CH = (T + C - 1) / C;
+  const uint32_t DK = 128, DV = 128, C = getenv("GDN_C") ? (uint32_t)atoi(getenv("GDN_C")) : 64u, CH = (T + C - 1) / C;
   const int ncand = argc - 5;
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "gdnbench", 1, "x", 1, VK_API_VERSION_1_3};
   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app};
@@ -118,7 +118,8 @@ int main(int argc, char **argv) {
   VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf}; CK(vkCreateCommandPool(dev, &pi, 0, &pool));
 
   const size_t n_qk = (size_t)T * HV * DK, n_v = (size_t)T * HV * DV, n_h = (size_t)HV * DV * DK;
-  const size_t n_snap = (CH > 1 ? (size_t)(CH - 1) : 1) * n_h;
+  const uint32_t CHMAX = (T + 63u) / 64u > CH ? (T + 63u) / 64u : CH;
+  const size_t n_snap = (CHMAX > 1 ? (size_t)(CHMAX - 1) : 1) * n_h;
   // inputs
   const size_t n_g = (FL & 1u) ? n_qk : (size_t)T * HV;
   Buf s_q = mkbuf(n_qk * 2, 1), s_k = mkbuf(n_qk * 2, 1), s_v = mkbuf(n_v * 2, 1), s_g = mkbuf(n_g * 4, 1),
@@ -174,17 +175,24 @@ int main(int argc, char **argv) {
   Params p0; memset(&p0, 0, sizeof p0);
   p0.count = DV; p0.matrix_m = DK; p0.matrix_n = DV; p0.matrix_k = HV; p0.dims = T; p0.chunk = C; p0.chunks = CH; p0.flags = FL;
   Params p1 = p0; p1.flags = FL | 8u;
-  uint32_t wph[8]; VkPipeline pipes[8];
+  // candidate spec: file[:workgroups_per_head[:chunk]]; a candidate chunk other than the baseline's replays the scan
+  // with different chunk boundaries (chunk = T is the single-workgroup scan); y and the final state must still match.
+  uint32_t wph[8], cch[8], cn[8]; VkPipeline pipes[8]; Params pc0[8], pc1[8];
   for (int c = 0; c <= ncand; c++) {
     char name[256]; strncpy(name, argv[4 + c], sizeof name - 1); name[sizeof name - 1] = 0;
-    char *colon = strchr(name, ':'); wph[c] = 4; if (colon) { wph[c] = atoi(colon + 1); *colon = 0; }
+    wph[c] = 4; cch[c] = C;
+    char *colon = strchr(name, ':');
+    if (colon) { wph[c] = atoi(colon + 1); *colon = 0; char *c2 = strchr(colon + 1, ':'); if (c2) cch[c] = atoi(c2 + 1); }
+    cn[c] = (T + cch[c] - 1) / cch[c];
+    pc0[c] = p0; pc0[c].chunk = cch[c]; pc0[c].chunks = cn[c];
+    pc1[c] = pc0[c]; pc1[c].flags = FL | 8u;
     pipes[c] = mkpipe(name);
   }
   double b0[8], b1[8]; for (int c = 0; c <= ncand; c++) { b0[c] = b1[c] = 1e30; }
   // correctness run first (one pass 0 then one pass 1, so snapshots and outputs are final)
   for (int c = 0; c <= ncand; c++) {
-    if (CH > 1) run_pass(pipes[c], sets[c], &p0, HV * wph[c], 1, 1);
-    run_pass(pipes[c], sets[c], &p1, HV * wph[c], CH, 1);
+    if (cn[c] > 1) run_pass(pipes[c], sets[c], &pc0[c], HV * wph[c], 1, 1);
+    run_pass(pipes[c], sets[c], &pc1[c], HV * wph[c], cn[c], 1);
   }
   uint16_t *ry = rb_y.p; float *rh = rb_h.p, *rs_ = rb_s.p;
   uint16_t *ref_y = malloc(n_v * 2); float *ref_h = malloc(n_h * 4), *ref_s = malloc(n_snap * 4);
@@ -196,15 +204,16 @@ int main(int argc, char **argv) {
     else {
       for (size_t i = 0; i < n_v; i++) by += ry[i] != ref_y[i];
       for (size_t i = 0; i < n_h; i++) bh += memcmp(&rh[i], &ref_h[i], 4) != 0;
-      for (size_t i = 0; i < n_snap; i++) bs += memcmp(&rs_[i], &ref_s[i], 4) != 0;
+      // pass 0 writes (chunks - 1) snapshots; compare only those (the rest of the buffer is never written)
+      if (cn[c] == cn[0] && cn[c] > 1) for (size_t i = 0; i < (size_t)(cn[c] - 1) * n_h; i++) bs += memcmp(&rs_[i], &ref_s[i], 4) != 0;
     }
     printf("%-30s %s  mismatches: y=%ld hf=%ld snap=%ld\n", argv[4 + c], c == 0 ? "(baseline)" : (by || bh || bs) ? "MISMATCH" : "bit-identical", by, bh, bs);
     if (by || bh || bs) bad_any = 1;
   }
   for (int round = 0; round < 3; round++) for (int c = 0; c <= ncand; c++) {
-    if (CH > 1) { double u = run_pass(pipes[c], sets[c], &p0, HV * wph[c], 1, 3); if (u < b0[c]) b0[c] = u; }
-    double u1 = run_pass(pipes[c], sets[c], &p1, HV * wph[c], CH, 3); if (u1 < b1[c]) b1[c] = u1;
+    if (cn[c] > 1) { double u = run_pass(pipes[c], sets[c], &pc0[c], HV * wph[c], 1, 3); if (u < b0[c]) b0[c] = u; }
+    double u1 = run_pass(pipes[c], sets[c], &pc1[c], HV * wph[c], cn[c], 3); if (u1 < b1[c]) b1[c] = u1;
   }
-  for (int c = 0; c <= ncand; c++) printf("%-30s pass0 %9.1f us  pass1 %9.1f us  total %9.1f us\n", argv[4 + c], b0[c], b1[c], b0[c] + b1[c]);
+  for (int c = 0; c <= ncand; c++) { if (b0[c] > 1e29) b0[c] = 0; printf("%-30s pass0 %9.1f us  pass1 %9.1f us  total %9.1f us\n", argv[4 + c], b0[c], b1[c], b0[c] + b1[c]); }
   return bad_any;
 }
