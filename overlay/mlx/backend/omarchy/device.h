@@ -1528,6 +1528,19 @@ inline bool qmm_swiglu_r2s32_p2_want(const std::string& device_name) {
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// QMM_W2_UPFRONT twin of the 1024-lane pipelined swiglu tile
+// (QmmVecQ4SwigluBF16R2S32W2FastP2Up): identical geometry and per-lane
+// accumulation order as QmmVecQ4SwigluBF16R2S32W2FastP2 (0-ULP by
+// construction); only the iteration-0 load grouping changes. Env-opt-in
+// only via MLX_OMARCHY_SWIGLU_R2S32_P2_UP=1; =0 vetoes. No device takes it
+// by default until a strict true-ABBA receipt clears the +2.0% gate.
+// Pure.
+inline bool qmm_swiglu_r2s32_p2_up_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32_P2_UP");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 // Pipelined-load twins of the plain-W2 (non-upfront) G13C hot tiles —
 // QmmVecQ4SwigluBF16R2S19W2FastP2 and
 // QmmVecQ4ResNormBF16R2S10W2VecFastP2 (QMM_W2_PIPE on the low-register

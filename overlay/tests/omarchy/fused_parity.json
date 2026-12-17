@@ -321,6 +321,14 @@
       "kernels": [
         "QmmVecQ4SwigluF16R2S16W2Fast"
       ]
+    },
+    "swiglu-r2s32-w2pipe-p2up": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv swiglu r2s32 pipelined p2 upfront variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4SwigluBF16R2S32W2FastP2Up": "QmmVecQ4SwigluBF16R2S32W2FastP2"
+      },
+      "kernels": []
     }
   },
   "tolerances": {
