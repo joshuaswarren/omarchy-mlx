@@ -1364,14 +1364,15 @@
     "peak_estimate_bytes": null,
     "prefill_scratch_bytes_per_token": 8278016
    },
-   "context": {
-    "max_tokens": 32768
-   },
-   "serve": {
+  "context": {
+    "max_tokens": 32768,
+    "trained_tokens": null
+  },
+  "serve": {
     "backend": "mlx-lm",
     "module": null
-   },
-   "family": "inkling2",
+  },
+  "family": "inkling2",
    "capability": {
     "arch": null,
     "min_mem_gib": 24
