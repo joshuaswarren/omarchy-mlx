@@ -1,8 +1,8 @@
 # G17C nvfp4 V2 gather tile: 64-row build
 
 Date: 2026-12-17. Machine: M5 Max (G17C B1), Honeykrisp AGX, Omarchy Linux.
-Model: Inkling-2-Mini-4bit. Lane w7C ran the legs; Coreglass doctor reported
-Honeykrisp AGX live, capture `AGX_MESA_DEBUG=shaderdb`.
+Model: Inkling-2-Mini-4bit. Legs ran on the M5 Max test machine; Coreglass doctor
+reported Honeykrisp AGX live, capture `AGX_MESA_DEBUG=shaderdb`.
 
 ## Shader stats (AGX shaderdb, one micro per kernel, Mesa shader cache off)
 
@@ -33,5 +33,5 @@ A B B A twice per step, all legs clean:
 
 Haiku decode ids `f310dfc6130b8d54` under the pin.
 
-Legs: M5 `~/scratch/w7c-inkling/arms-s256-20261217-023013`, `arms-s512-20261217-023320`,
-`m64-20261217-023011`.
+Legs: per-run directories `arms-s256-20261217-023013`, `arms-s512-20261217-023320` and
+`m64-20261217-023011` under `<scratch>` on the M5 test machine (not in this repo).
