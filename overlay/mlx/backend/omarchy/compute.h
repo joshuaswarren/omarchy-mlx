@@ -3189,6 +3189,11 @@ enum class ComputeKernel : uint16_t {
   // K=64 twin of the 64-row nvfp4 tile: half the barriers per K, uvec4 weight
   // loads. Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmTileNvfp4Coopmat16V2M64K64BF16,
+  // Large-tile twins of QmmPrefillIntelBF16M32 (shaders/qmm_intel_bf16_big.comp):
+  // 128x128 (512 lanes) and 256x128 (1024 lanes) output tiles per workgroup.
+  // Same operands and K-order accumulation -> bit-identical output.
+  QmmPrefillIntelBF16T128,
+  QmmPrefillIntelBF16T256,
   Count,
 };
 

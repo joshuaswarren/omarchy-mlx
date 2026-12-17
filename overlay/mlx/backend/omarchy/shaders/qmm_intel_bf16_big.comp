@@ -1,0 +1,294 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+
+// Large-tile twin of qmm_intel_bf16.comp (ANV on BMG-G21, 8x16x16 bf16 XMX
+// shape, Q4 group-64 transposed bf16). Same operands, same dequant expression and
+// same K-order accumulation per output element as the 64-lane 32x32 kernel, so the
+// output is bit-identical to its TILE_M=32 build (verified over every element by
+// tests/omarchy/qmm_tile_bench); only the work split differs:
+//   * the workgroup is SG_M x SG_N subgroups of 32 lanes, each owning BPS 8-row x
+//     NB 16-column accumulator blocks, so one workgroup covers
+//     TILE_M = SG_M*BPS*8 rows by TILE_N = SG_N*NB*16 columns. Every dequantised
+//     weight element then feeds TILE_M rows of matmad instead of 32, and the grid
+//     makes TILE_M/32 times fewer passes over the weights. The shipped builds are
+//     8 x 4 subgroups (256 x 128 tile, 1024 lanes) and 4 x 4 (128 x 128, 512 lanes);
+//   * one 64-wide K group (one scale/bias per column) is staged at a time: the
+//     weights are dequantised into a shared tile and the activations are copied
+//     into a shared tile with wide coalesced loads (the base kernel gathered 8-row
+//     blocks straight from global memory every 16 K);
+//   * the next group's global loads are issued before the current group's matmads,
+//     so their latency overlaps the matrix work: two workgroup barriers per 64 K
+//     instead of two per 16 K;
+//   * accumulators drain through a per-subgroup slice of the (by then dead)
+//     activation tile, so the output scatter needs only subgroup-scope
+//     synchronisation and no extra shared memory: the static footprint is the
+//     weight tile plus the activation tile (49152 bytes at 256 x 128, the
+//     advertised limit of the B60; 32768 at 128 x 128). A_PAD=0 measured faster
+//     than a padded activation row (2.3 ms against 1.7 ms at 128 x 128).
+// matrix_m % 16 == 0 (the host gate). A partial m-tile clamps its activation rows
+// and guards its stores; columns past matrix_n read zero weights; persistent tile
+// loops stride by the dispatch size like the base kernel.
+
+#ifndef SG_M
+#define SG_M 2
+#endif
+#ifndef SG_N
+#define SG_N 2
+#endif
+#ifndef BPS
+#define BPS 4
+#endif
+#ifndef NB
+#define NB 2
+#endif
+
+const uint MAT_M = 8u;
+const uint MAT_N = 16u;
+const uint MAT_K = 16u;
+const uint SUBGROUPS = uint(SG_M * SG_N);
+const uint LANES = SUBGROUPS * 32u;
+const uint TILE_M = uint(SG_M * BPS) * MAT_M;
+const uint TILE_N = uint(SG_N * NB) * MAT_N;
+const uint CHUNK_K = 64u;
+const uint W_STRIDE = TILE_N;
+const uint PARTS = LANES / TILE_N;     // lanes sharing one column of the dequant
+const uint WORDS_PER_PART = 8u / PARTS; // packed words (8 nibbles) per lane per group
+
+layout(local_size_x = SG_M * SG_N * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  bfloat16_t values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uint values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#ifndef A_PAD
+#define A_PAD 0
+#endif
+const uint A_STRIDE = 32u + uint(A_PAD);   // uints per staged A row (64 bf16 + pad)
+const uint A_QUADS = TILE_M * 8u / LANES;   // uvec4 loads per lane per K group
+shared bfloat16_t w_s[CHUNK_K * W_STRIDE];       // 64 x TILE_N bf16 dequant tile
+shared uint a_s[TILE_M * A_STRIDE];              // TILE_M x 64 bf16 activation tile
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX4 {
+  uvec4 values[];
+} input_x4;
+
+uint16_t out_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// Operands of one K group held in registers between the global loads and the
+// shared-memory stores.
+struct Stage {
+  uvec4 a[A_QUADS];
+  uint packed[WORDS_PER_PART];
+  float scale;
+  float bias;
+};
+
+void load_stage(
+    uint chunk, bool column_ok, uint w_row, uint scale_row, uint bias_row,
+    uint part, in uint aq[A_QUADS], out Stage st) {
+  st.scale = 0.0;
+  st.bias = 0.0;
+  if (column_ok) {
+    st.scale = uintBitsToFloat(uint(scales.values[scale_row + chunk]) << 16u);
+    st.bias = uintBitsToFloat(uint(biases.values[bias_row + chunk]) << 16u);
+  }
+  for (uint j = 0u; j < WORDS_PER_PART; ++j) {
+    st.packed[j] = column_ok
+        ? input_w.values[w_row + chunk * 8u + part * WORDS_PER_PART + j] : 0u;
+  }
+  for (uint i = 0u; i < A_QUADS; ++i) {
+    st.a[i] = input_x4.values[aq[i] + chunk * 8u];
+  }
+}
+
+void store_stage(in Stage st, uint tile_col_lane, uint part) {
+  uint base = tile_col_lane;
+  for (uint j = 0u; j < WORDS_PER_PART; ++j) {
+    uint packed = st.packed[j];
+    uint k0 = (part * WORDS_PER_PART + j) * 8u;
+    w_s[base + (k0 + 0u) * W_STRIDE] = bfloat16_t(st.scale * float(packed & 0xFu) + st.bias);
+    w_s[base + (k0 + 1u) * W_STRIDE] = bfloat16_t(st.scale * float((packed >> 4u) & 0xFu) + st.bias);
+    w_s[base + (k0 + 2u) * W_STRIDE] = bfloat16_t(st.scale * float((packed >> 8u) & 0xFu) + st.bias);
+    w_s[base + (k0 + 3u) * W_STRIDE] = bfloat16_t(st.scale * float((packed >> 12u) & 0xFu) + st.bias);
+    w_s[base + (k0 + 4u) * W_STRIDE] = bfloat16_t(st.scale * float((packed >> 16u) & 0xFu) + st.bias);
+    w_s[base + (k0 + 5u) * W_STRIDE] = bfloat16_t(st.scale * float((packed >> 20u) & 0xFu) + st.bias);
+    w_s[base + (k0 + 6u) * W_STRIDE] = bfloat16_t(st.scale * float((packed >> 24u) & 0xFu) + st.bias);
+    w_s[base + (k0 + 7u) * W_STRIDE] = bfloat16_t(st.scale * float(packed >> 28u) + st.bias);
+  }
+  for (uint i = 0u; i < A_QUADS; ++i) {
+    uint q = gl_LocalInvocationID.x + i * LANES;
+    uint at = (q / 8u) * A_STRIDE + (q % 8u) * 4u;
+    a_s[at + 0u] = st.a[i].x;
+    a_s[at + 1u] = st.a[i].y;
+    a_s[at + 2u] = st.a[i].z;
+    a_s[at + 3u] = st.a[i].w;
+  }
+}
+
+void qmm_tile(uint tile_row, uint tile_col, uint b) {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint sg_row = sg / uint(SG_N);
+  uint sg_col = sg % uint(SG_N);
+  uint row_base = tile_row * TILE_M;
+  uint col_base = tile_col * TILE_N;
+  uint k_chunks = params.matrix_k / CHUNK_K;
+  uint words_per_row = params.matrix_k / 8u;
+  uint groups_per_row = params.matrix_k / 64u;
+  uint w_slice = params.rhs_offset + b * params.shape[1];
+  uint scale_slice = params.aux_offset + b * params.shape[2];
+  uint bias_slice = params.aux_size + b * params.shape[2];
+  uint x_slice = params.lhs_offset + b * params.matrix_m * params.matrix_k;
+  uint out_slice = params.output_offset + b * params.matrix_m * params.matrix_n;
+
+  uint tile_col_lane = lid % TILE_N;
+  uint part = lid / TILE_N;
+  uint column = col_base + tile_col_lane;
+  bool column_ok = column < params.matrix_n;
+  uint w_row = w_slice + column * words_per_row;
+  uint scale_row = scale_slice + column * groups_per_row;
+  uint bias_row = bias_slice + column * groups_per_row;
+
+  // A staging: lane handles uvec4 slots lid, lid + LANES, ...; slot q is row
+  // q / 8, quad q % 8 of the tile's 64-wide K group. Rows past matrix_m are
+  // clamped (their results are guarded out of the store).
+  uint aq[A_QUADS];
+  for (uint i = 0u; i < A_QUADS; ++i) {
+    uint a_row = min(row_base + lid / 8u + i * (LANES / 8u), params.matrix_m - 1u);
+    aq[i] = (x_slice + a_row * params.matrix_k) / 8u + lid % 8u;
+  }
+  coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>
+      acc[BPS][NB];
+  for (uint blk = 0u; blk < uint(BPS); ++blk) {
+    for (uint cb = 0u; cb < uint(NB); ++cb) {
+      acc[blk][cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
+          gl_MatrixUseAccumulator>(0.0);
+    }
+  }
+
+  uint sub_row0 = row_base + sg_row * uint(BPS) * MAT_M;
+
+  Stage st;
+  load_stage(0u, column_ok, w_row, scale_row, bias_row, part, aq, st);
+  for (uint chunk = 0u; chunk < k_chunks; ++chunk) {
+    store_stage(st, tile_col_lane, part);
+    barrier();
+    if (chunk + 1u < k_chunks) {
+      load_stage(chunk + 1u, column_ok, w_row, scale_row, bias_row, part, aq,
+                 st);
+    }
+    for (uint step = 0u; step < CHUNK_K / MAT_K; ++step) {
+      coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_K, MAT_N, gl_MatrixUseB>
+          mat_b[NB];
+      for (uint cb = 0u; cb < uint(NB); ++cb) {
+        coopMatLoad(
+            mat_b[cb], w_s,
+            step * MAT_K * W_STRIDE + (sg_col * uint(NB) + cb) * MAT_N,
+            W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      }
+      for (uint blk = 0u; blk < uint(BPS); ++blk) {
+        coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
+            mat_a;
+        uint arow = (sg_row * uint(BPS) + blk) * MAT_M;
+        coopMatLoad(
+            mat_a, a_s, arow * A_STRIDE + step * (MAT_K / 2u), A_STRIDE,
+            gl_CooperativeMatrixLayoutRowMajor);
+        for (uint cb = 0u; cb < uint(NB); ++cb) {
+          acc[blk][cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[blk][cb]);
+        }
+      }
+    }
+    barrier();
+  }
+
+  // Drain: each subgroup stores one 8x16 f32 block at a time into its own
+  // shared slice and scatters it to the bf16 output with its own 32 lanes.
+  uint slice = sg * MAT_M * MAT_N;
+  uint lane = gl_SubgroupInvocationID;
+  for (uint blk = 0u; blk < uint(BPS); ++blk) {
+    for (uint cb = 0u; cb < uint(NB); ++cb) {
+      coopMatStore(acc[blk][cb], a_s, slice, MAT_N,
+                   gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      uint out_row0 = sub_row0 + blk * MAT_M;
+      uint out_col0 = col_base + (sg_col * uint(NB) + cb) * MAT_N;
+      for (uint idx = lane; idx < MAT_M * MAT_N; idx += 32u) {
+        uint r = idx / MAT_N;
+        uint c = idx % MAT_N;
+        uint out_row = out_row0 + r;
+        uint out_col = out_col0 + c;
+        if (out_row < params.matrix_m && out_col < params.matrix_n) {
+          output_data.values[out_slice + out_row * params.matrix_n + out_col] =
+              out_store(uintBitsToFloat(a_s[slice + idx]));
+        }
+      }
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+    }
+  }
+  // The drain slices live in the activation tile: the next tile of a persistent
+  // loop must not restage it while another subgroup is still scattering.
+  barrier();
+}
+
+void main() {
+  uint batch = params.shape[0];
+  uint m_tiles = (params.matrix_m + TILE_M - 1u) / TILE_M;
+  uint n_tiles = (params.matrix_n + TILE_N - 1u) / TILE_N;
+  for (uint b = 0u; b < batch; ++b) {
+    for (uint tile_row = gl_WorkGroupID.y; tile_row < m_tiles;
+         tile_row += gl_NumWorkGroups.y) {
+      for (uint tile_col = gl_WorkGroupID.x; tile_col < n_tiles;
+           tile_col += gl_NumWorkGroups.x) {
+        qmm_tile(tile_row, tile_col, b);
+      }
+    }
+  }
+}

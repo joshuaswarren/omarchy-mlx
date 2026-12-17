@@ -765,4 +765,41 @@ inline bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, 
           k == 2560);
 }
 
+// Large-tile pick for the Intel bf16 q4 qmm prefill route (shaders/qmm_intel_bf16_big.comp). All three builds
+// (QmmPrefillIntelBF16M32, T128, T256) are bit-identical per output element, so the pick is pure speed. Measured on
+// the Arc Pro B60 (BMG G21), us for the 32x32 / 128x128 / 256x128 build: 512 x 12288 x 4096 4901 / 1666 / 1547,
+// 1024 x 12288 x 4096 9748 / 3206 / 3027, 256 x 12288 x 4096 2480 / 904 / 835, 192 x 12288 x 4096 1884 / 925 / 831,
+// 512 x 4096 x 12288 5423 / 1969 / 1991, 128 x 12288 x 4096 1290 / 539 / 840, 96 x 12288 x 4096 994 / 542 / 853,
+// 64 x 12288 x 4096 718 / 553 / 857, 64 x 4096 x 4096 258 / 261 / 345. So: 192 rows and up take the 256-row tile
+// (the 128-row tile is within 1% when the grid is thin), 64 to 191 rows the 128-row tile, below that the 32x32 build
+// (a 64-row call wastes half of a 128-row tile once N is small). Calls under 256 columns stay on the 32x32 build
+// too: 512 x 32 x 4096 takes 180 / 174 / 206 us and 512 x 128 x 4096 185 / 185 / 222 us (latency-bound), while
+// 512 x 1024 x 4096 takes 397 / 255 / 231 us. The shared-memory and lane counts are each
+// shader's static footprint (the drain reuses the activation tile).
+enum class IntelQmmTile { M32, T128, T256 };
+
+constexpr uint32_t kIntelQmmT128Shared = 16384u + 128u * 32u * 4u; // weight tile + activation tile
+constexpr uint32_t kIntelQmmT256Shared = 16384u + 256u * 32u * 4u; // the B60 advertises exactly 49152
+
+inline IntelQmmTile intel_qmm_tile(
+    uint32_t m,
+    uint32_t n,
+    uint32_t max_invocations,
+    uint32_t max_shared_bytes) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL_BIG");
+  if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") == 0) {
+    return IntelQmmTile::M32;
+  }
+  if (n < 256u) {
+    return IntelQmmTile::M32;
+  }
+  if (m >= 192u && max_invocations >= 1024u && max_shared_bytes >= kIntelQmmT256Shared) {
+    return IntelQmmTile::T256;
+  }
+  if (m >= 64u && max_invocations >= 512u && max_shared_bytes >= kIntelQmmT128Shared) {
+    return IntelQmmTile::T128;
+  }
+  return IntelQmmTile::M32;
+}
+
 } // namespace mlx::core::omarchy

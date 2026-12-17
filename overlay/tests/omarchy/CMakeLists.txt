@@ -1191,6 +1191,12 @@ target_link_libraries(omarchy_sg8_swiglu_gate_tests PRIVATE mlx doctest)
 doctest_discover_tests(omarchy_sg8_swiglu_gate_tests)
 add_test(NAME omarchy_sg8_swiglu_gate_tests COMMAND omarchy_sg8_swiglu_gate_tests)
 
+# Pure selection for the large Intel bf16 qmm prefill tiles (shape and device limits only, no GPU).
+add_executable(omarchy_intel_qmm_tile_tests test_intel_qmm_tile.cpp)
+target_link_libraries(omarchy_intel_qmm_tile_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_intel_qmm_tile_tests)
+add_test(NAME omarchy_intel_qmm_tile_tests COMMAND omarchy_intel_qmm_tile_tests)
+
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode
 # convolve / padded pool keep exact boundary bytes under allocator

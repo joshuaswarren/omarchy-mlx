@@ -18106,6 +18106,31 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   cp.matrix_m >= 32u &&
                   (m32_env == nullptr ||
                    omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_M32"));
+              // Large 128x128 / 256x128 output tiles (same math, bit-identical,
+              // see omarchy::intel_qmm_tile) when the 32-row twin would run.
+              const omarchy::IntelQmmTile big = m32
+                  ? omarchy::intel_qmm_tile(
+                        cp.matrix_m,
+                        cp.matrix_n,
+                        icaps.max_compute_work_group_invocations,
+                        icaps.max_compute_shared_memory_size)
+                  : omarchy::IntelQmmTile::M32;
+              if (big != omarchy::IntelQmmTile::M32) {
+                const bool t256 = big == omarchy::IntelQmmTile::T256;
+                encoder.dispatch_compute(
+                    t256 ? omarchy::ComputeKernel::QmmPrefillIntelBF16T256
+                         : omarchy::ComputeKernel::QmmPrefillIntelBF16T128,
+                    cb,
+                    cp,
+                    std::min((cp.matrix_n + 127u) / 128u,
+                             omarchy::kMaxComputeGroupCountX),
+                    std::min(
+                        (cp.matrix_m + (t256 ? 255u : 127u)) /
+                            (t256 ? 256u : 128u),
+                        omarchy::kMaxComputeGroupCountX),
+                    1u);
+                return;
+              }
               encoder.dispatch_compute(
                   m32 ? omarchy::ComputeKernel::QmmPrefillIntelBF16M32
                       : omarchy::ComputeKernel::QmmPrefillIntelBF16,
