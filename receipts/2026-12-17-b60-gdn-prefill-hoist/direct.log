@@ -1,0 +1,11 @@
+gdn_direct.py on captured prefill inputs, release wheel, arms interleaved (1 = previous build, 0 = hoisted build)
+call10 (T=1024, first chunk, zero initial state)
+legacy=1 T=1024 median 9.629 ms min 9.581 ms out_hash 04f7ad62
+legacy=0 T=1024 median 5.344 ms min 5.306 ms out_hash 04f7ad62
+legacy=1 T=1024 median 9.571 ms min 9.528 ms out_hash 04f7ad62
+legacy=0 T=1024 median 5.359 ms min 5.327 ms out_hash 04f7ad62
+call24 (T=1008, second chunk, nonzero initial state)
+legacy=1 T=1008 median 9.352 ms min 9.325 ms out_hash d0c9d4a4
+legacy=0 T=1008 median 5.247 ms min 5.212 ms out_hash d0c9d4a4
+legacy=1 T=1008 median 9.467 ms min 9.396 ms out_hash d0c9d4a4
+legacy=0 T=1008 median 5.307 ms min 5.279 ms out_hash d0c9d4a4
