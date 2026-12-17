@@ -397,8 +397,9 @@ def test_the_032_cli_no_longer_forces_the_old_default(patched):
     assert isinstance(default, ast.Constant) and default.value is None
 
 
-def test_prefill_cache_between_chunks_only(monkeypatch, tmp_path):
-    root = _pristine_venv(tmp_path, "0.31.3")
+@pytest.mark.parametrize("version", ["0.31.3", "0.32.0"])
+def test_prefill_cache_between_chunks_only(monkeypatch, tmp_path, version):
+    root = _pristine_venv(tmp_path, version)
     _apply(root).check_returncode()
     target = root / "lib/python3.11/site-packages/mlx_lm/generate.py"
     monkeypatch.delenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", raising=False)
@@ -408,11 +409,22 @@ def test_prefill_cache_between_chunks_only(monkeypatch, tmp_path):
         return namespace(target, mx=mx, os=os)["_omarchy_prefill_keep_cache"]
 
     b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"
-    assert keep(b60)(2)
+    assert keep(b60)(2) == (version == "0.32.0")
     assert not keep(b60)(1)
+    assert keep("Apple M5 Max (G17C)")(2) == (version == "0.31.3")
     assert not keep("Intel(R) Arc(tm) B580 Graphics (BMG G21)")(2)
     monkeypatch.setenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", "0")
     assert not keep(b60)(2)
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", "1")
+    assert keep(b60)(2) and not keep(b60)(1)
+
+    if version == "0.31.3":
+        # Upgrade an existing #2578 install without changing the G17C default.
+        original = target.read_bytes()
+        subprocess.run(["patch", "-p1", "--forward", "--fuzz=0", "-d", str(target.parents[1])],
+                       input=(REPO / "patches/mlx-lm-prefill-keep-cache-b60.patch").read_bytes(), check=True)
+        _apply(root).check_returncode()
+        assert target.read_bytes() == original
 
 
 def _align_namespace(source, dev_name):
