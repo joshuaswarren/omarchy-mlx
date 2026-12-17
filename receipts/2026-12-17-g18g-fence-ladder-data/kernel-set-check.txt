@@ -1,0 +1,4 @@
+Qwen3-8B-4bit traced prefill, complete kernel histogram per step (kernel-mix-qwen3-8b.txt shows the top 24):
+step 64: 26 distinct kernels; Coopmat/Nax/Cmat names: 0; qmm prefill kernels: QmmPrefillFmaBF16 
+step 128: 25 distinct kernels; Coopmat/Nax/Cmat names: 0; qmm prefill kernels: QmmPrefillFmaBF16 
+step 256: 25 distinct kernels; Coopmat/Nax/Cmat names: 0; qmm prefill kernels: QmmPrefillFmaBF16 
