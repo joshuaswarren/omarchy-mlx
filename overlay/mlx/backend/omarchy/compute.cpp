@@ -6934,6 +6934,21 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   if (size == 0 || size % sizeof(uint32_t) != 0) {
     throw std::runtime_error("[omarchy] embedded SPIR-V has an invalid size.");
   }
+  // The hoisted-products GDN prefill scan keeps its dot-chain hand-off inside
+  // groups of LANES = 4 lanes, so it is exact at any subgroup size >= 4, and it
+  // runs about 1.8x faster in 16-lane subgroups than in the device-wide 32-lane
+  // pin (the driver picks 16 for it when unpinned). Where 16 is not legal it
+  // keeps the global pin. The legacy build stays on the global pin.
+  if (kernel == ComputeKernel::GatedDeltaPrefillBF16 &&
+      subgroup_size_16_admitted_) {
+    return create_pipeline(
+        std::span<const uint32_t>{
+            reinterpret_cast<const uint32_t*>(bytes),
+            size / sizeof(uint32_t)},
+        "main",
+        nullptr,
+        16u);
+  }
   // Kernels built at a non-default slot width pin their own
   // subgroup size (the QMM_LANES=16 build runs 16-lane subgroups).
   // Fail closed: a 16-lane shader on unpinned 32-lane hardware subgroups

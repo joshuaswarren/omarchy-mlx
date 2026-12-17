@@ -61,8 +61,11 @@ static VkPipeline mkpipe(const char *spv) {
   size_t n; uint32_t *code = load_spv(spv, &n);
   VkShaderModuleCreateInfo si = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, n, code};
   VkShaderModule sm; CK(vkCreateShaderModule(dev, &si, 0, &sm));
+  // GDN_SG=16|32 pins requiredSubgroupSize like the backend does on this device (it pins the reported size).
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+  sg.requiredSubgroupSize = getenv("GDN_SG") ? (uint32_t)atoi(getenv("GDN_SG")) : 0;
   VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, 0, 0,
-    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", 0}, lay, 0, 0};
+    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, sg.requiredSubgroupSize ? &sg : 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", 0}, lay, 0, 0};
   VkPipeline p; CK(vkCreateComputePipelines(dev, 0, 1, &ci, 0, &p)); return p;
 }
 static void cbarrier(VkCommandBuffer cb) {
@@ -106,7 +109,7 @@ int main(int argc, char **argv) {
   uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
   uint32_t qf = 99; for (uint32_t i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
   float prio = 1.f; VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, qf, 1, &prio};
-  VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; f13.synchronization2 = VK_TRUE;
+  VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; f13.synchronization2 = VK_TRUE; f13.subgroupSizeControl = VK_TRUE;
   VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13}; f12.storageBuffer8BitAccess = VK_TRUE; f12.shaderInt8 = VK_TRUE;
   VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12}; f11.storageBuffer16BitAccess = VK_TRUE;
   VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11}; f2.features.shaderInt16 = VK_TRUE;
@@ -129,6 +132,20 @@ int main(int argc, char **argv) {
   }
   for (size_t i = 0; i < (size_t)T * HV; i++) pb[i] = f2bf(0.05f + 0.9f * rndf());
   for (size_t i = 0; i < n_h; i++) ph[i] = gauss() * 0.02f;
+  // Optional real inputs: GDN_CAP_DIR holds q/k/v/beta (bf16), g/state (f32) raw dumps for this T and Hv
+  // (flags 4: scalar f32 decay). Replaces the random fill so timing and numerics see model-shaped data.
+  if (getenv("GDN_CAP_DIR") && *getenv("GDN_CAP_DIR")) {
+    const struct { const char *n; void *dst; size_t bytes; } cap[] = {
+      {"q", pq, n_qk * 2}, {"k", pk, n_qk * 2}, {"v", pv, n_v * 2}, {"g", pg, (size_t)T * HV * 4},
+      {"beta", pb, (size_t)T * HV * 2}, {"state", ph, n_h * 4}};
+    for (int i = 0; i < 6; i++) {
+      char path[512]; snprintf(path, sizeof path, "%s/%s.bin", getenv("GDN_CAP_DIR"), cap[i].n);
+      FILE *fp = fopen(path, "rb"); if (!fp) { perror(path); return 1; }
+      size_t got = fread(cap[i].dst, 1, cap[i].bytes, fp); fclose(fp);
+      if (got != cap[i].bytes) { fprintf(stderr, "%s: short read %zu of %zu\n", path, got, cap[i].bytes); return 1; }
+    }
+    printf("inputs: captured dump %s\n", getenv("GDN_CAP_DIR"));
+  }
   for (uint32_t t = 0; t < T; t++) pm[t] = (FL & 2u) ? ((rnd() % 10) != 0) : 1;
   Buf d_q = mkbuf(n_qk * 2, 0), d_k = mkbuf(n_qk * 2, 0), d_v = mkbuf(n_v * 2, 0), d_g = mkbuf(n_g * 4, 0),
       d_b = mkbuf((size_t)T * HV * 2, 0), d_h0 = mkbuf(n_h * 4, 0), d_m = mkbuf(((size_t)T + 3) & ~3ull, 0);

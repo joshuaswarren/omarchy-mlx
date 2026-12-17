@@ -29,6 +29,11 @@
 // stages (which then only add); the chain order, and so every rounded value, is
 // the same as forming each product inside its stage.
 //
+// The chain hand-off stays inside groups of LANES lanes, so the kernel is exact
+// at any subgroup size >= LANES. The backend pins it to 16-lane subgroups where
+// the device admits that (compute.cpp): in 32-lane subgroups the hoisted form is
+// no faster than the previous one, in 16-lane subgroups it is about 1.8x faster.
+//
 // -DLEGACY_PRODUCTS builds the previous form (each product formed inside its
 // chain stage), kept as the MLX_OMARCHY_GDN_PREFILL_LEGACY=1 fallback and as the
 // baseline of the bit-identity bench.
