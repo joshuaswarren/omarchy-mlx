@@ -1,59 +1,74 @@
-# 2026-12-17 vibe-rx9070 RADV GFX1201 greedy-word route default-on — +8.49% median decode tok/s, 0-ULP all 12 legs
+# 2026-12-17 RADV GFX1201 greedy-word route — strict true-ABBA +0.72% median (gate NOT met, receipts-only), 0-ULP all 12 legs (RSI-1 #12799/#13295)
 
-Lane: vibe-rx9070-wave2 (RSI-1 #12799/#13295). Host: jw14m2-linux (AMD Radeon
-RX 9070, RADV GFX1201, Mesa RADV, 12-core aarch64). Model: Qwen3.8-9B-Distill
-mlx-4Bit (`nvythong/Qwen3.8-9B-Distill-mlx-4Bit`), greedy 256-token decode,
-prompt "What is the capital of France?", seed 0.
+RSI-1 #12799/#13295. Host: AMD Radeon RX 9070 eGPU (RADV GFX1201, Mesa RADV,
+M2 Max Linux host). Model: Qwen3.8-9B-Distill mlx-4Bit
+(`nvythong/Qwen3.8-9B-Distill-mlx-4Bit` snapshot
+`e827c31fbd588828f43180a87ab34415a6d8a4bf`), greedy 256-token decode,
+prompt "What is the capital of France?", seed 0, `MLX_DISABLE_COMPILE=1`,
+`flock /tmp/m1-gpu.lock`, fresh process per leg, host kept >= 15G free.
+No worktree named `wt-*`; no kernel/driver/boot changes.
 
 ## Base
 
-Clean #2512 (branch vibe/rx9070-prologue-norm-gfx1201 @ a0eb507446, rebased
-onto origin/main @ b17bef9a5c) diag wheel
-`mlx_omarchy-0.32.4.dev202612170330+diag.a0eb5074464f5638f4ddad443b1469d9fda34030-cp314-cp314-linux_aarch64.whl`
-built on jw14m2-linux, venv `rx9070-p2512` with mlx-lm@94cdcae13b266c337bcaca09b97b9c5a9c0e2cde`
-+ omarchy patches.
+Clean origin/main @ 9fe37e0c0c diag wheel
+`mlx_omarchy-0.32.4.dev202612170200+diag.fe957bca4c` (code-identical to main
+for the omarchy backend), venv with mlx-lm@94cdcae13b266c337bcaca09b97b9c5a9c0e2cde
++ omarchy patches. This branch does not depend on #2512: the deciding ABBA
+below runs on the clean-main wheel toggling ONLY `MLX_OMARCHY_GREEDY_WORD`.
 
 ## Profile-first evidence (MLX_OMARCHY_GPU_PROFILE + RADV_DEBUG=shaderstats)
 
-64-token profile on clean #2512 (ids_sha256_16 deea6e6347ce531d, matching the
-#2512 receipt): 13569 dispatches, ~207 dispatches/token, 6578/6617 tail
-dispatches barrier-separated — decode is launch/barrier-bound, not GPU-bound
-(122 ms GPU busy over 64 tokens vs 16.4 ms/token wall in that cold run).
-Per-token composed greedy tail confirmed firing: LogSumExpChunkBF16,
-LogSumExpCombineBF16, BinarySimpleBF16, ArgReduceChunkBF16, ArgReduceCombineBF16
-(~5 dispatches + 5 barriers per token) — the 8-stage/5-dispatch staged path
-that `greedy_word_over_staged_part` replaces with the 3-dispatch
-QmmVecGreedyWordBF16 route on other parts.
+64-token profile (ids_sha256_16 deea6e6347ce531d at 64 tok): decode is
+launch/barrier-bound, not GPU-bound; the composed greedy tail fires every
+token — LogSumExpChunkBF16, LogSumExpCombineBF16, BinarySimpleBF16,
+ArgReduceChunkBF16, ArgReduceCombineBF16 (~5 dispatches + 5 barriers per
+token), the staged path that `greedy_word_over_staged_part` replaces with the
+3-dispatch QmmVecGreedyWordBF16 route on other parts. Dispatch-count
+reduction is real (5 -> 3 dispatches in the argmax tail).
 
 ## Candidate
 
 Admit "RADV GFX1201" in `greedy_word_over_staged_part`
-(overlay/mlx/backend/omarchy/device.h): 3-dispatch QmmVecGreedyWordBF16 word
-route over the composed 5-dispatch tail. Env lever MLX_OMARCHY_GREEDY_WORD=1/0
-A/B'd on the clean #2512 wheel first (3-leg probe: +1.15% median, parity
-held), then the full matched 12-leg interleaved ABBA below.
+(overlay/mlx/backend/omarchy/device.h). Env lever MLX_OMARCHY_GREEDY_WORD=1/0
+A/B'd on the clean-main wheel.
 
-## Matched 12-leg interleaved ABBA (b1 a1 ... b6 a6), 256 tokens
+## Strict true-ABBA (deciding measurement): 1 discarded warm-up + exact `B A A B  B A A B  B A A B`, 12 legs, 256 tok greedy, SAME wheel toggling ONLY the env flag
 
-Arm b: MLX_OMARCHY_GREEDY_WORD=0 (current default). Arm a: =1 (candidate).
-Same wheel, same model/prompt/seed, interleaved, GPU flock-serialized.
+Arm B: MLX_OMARCHY_GREEDY_WORD=0 (main default). Arm A: =1 (candidate).
 
-| leg | b tok/s | a tok/s | pair delta |
-|-----|---------|---------|------------|
-| 1 | 74.5403 | 74.6355 | +0.13% |
-| 2 | 68.1583 | 69.7712 | +2.37% |
-| 3 | 68.3596 | 74.9063 | +9.58% |
-| 4 | 68.1583 | 75.3082 | +10.49% |
-| 5 | 75.0083 | 74.0244 | -1.31% |
-| 6 | 68.6730 | 69.6937 | +1.49% |
+| leg | arm | tok/s | ids_sha256_16 |
+|-----|-----|-------|--------------|
+| warmup | A(=1) | 66.8156 (discarded) | b09e484e74f4037d |
+| 01 | B(=0) | 66.4713 | b09e484e74f4037d |
+| 02 | A(=1) | 70.3039 | b09e484e74f4037d |
+| 03 | A(=1) | 68.5883 | b09e484e74f4037d |
+| 04 | B(=0) | 68.4958 | b09e484e74f4037d |
+| 05 | B(=0) | 73.5013 | b09e484e74f4037d |
+| 06 | A(=1) | 71.9419 | b09e484e74f4037d |
+| 07 | A(=1) | 70.0138 | b09e484e74f4037d |
+| 08 | B(=0) | 66.8070 | b09e484e74f4037d |
+| 09 | B(=0) | 70.8170 | b09e484e74f4037d |
+| 10 | A(=1) | 68.7811 | b09e484e74f4037d |
+| 11 | A(=1) | 73.2123 | b09e484e74f4037d |
+| 12 | B(=0) | 71.5379 | b09e484e74f4037d |
 
-- b median 68.5163 tok/s, a median 74.3300 tok/s → **+8.485% median**
-  (+3.651% mean).
+- B median 69.6564 -> A median 70.1589 tok/s = **+0.721% median**
+  (mean +1.248%, paired-leg median +1.238%); pair deltas +5.77, +0.14,
+  -2.12, +4.80, -2.88, +2.34% (4/6 positive).
 - **0-ULP parity: ids_sha256_16 = b09e484e74f4037d on all 12 legs.**
 
 ## Decision
 
-Default-ON (>= +2.0% median with 0-ULP parity across all 12 legs): add
-"RADV GFX1201" to `greedy_word_over_staged_part` in device.h, re-pin
-proofs/verify_pin.py and the kvarn-k4v2 parity receipt source_sha256.
-MLX_OMARCHY_GREEDY_WORD=0/1 still overrides on any part.
+**Receipts-only: true-ABBA median +0.721% < +2.0% gate, so the default-on
+device.h admission and its pin updates are reverted on this branch.** The
+lever stays available via MLX_OMARCHY_GREEDY_WORD=1 on any part. An earlier
+12-leg run on a #2512-based wheel measured +8.49% median (68.52 -> 74.33,
+0-ULP, ids b09e484e74f4037d — see git history); the strict same-wheel
+true-ABBA on clean main is the deciding measurement and lands below the gate.
+
+## Verification gates
+
+- `scripts/ci/fused_parity_gate.py check`: 51 gated kernels, 4 tolerances — pass.
+- `pytest tests/test_fused_parity_gate.py`: 21 passed.
+- `proofs/verify_pin.py`: 13 pins match (device.h at the main digest; net
+  branch diff is this receipt only).
