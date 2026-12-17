@@ -1,9 +1,9 @@
 # G17C Inkling prefill: fused MessageGate pre-down on prefill steps
 
 Date: 2026-12-17. Machine: M5 Max (G17C B1), Borealis Mesa, Omarchy Linux. Model:
-Inkling-2-Mini-4bit, 2048-token ladder prompt, prefill step pinned per leg
-(`knee-leg.py`), allocator peak per leg. Lane w7C ran the legs under
-`/tmp/m5-gpu.lock`; arms differ only in the wheel and env.
+Inkling-2-Mini-4bit, 2048-token ladder prompt, prefill step pinned per leg,
+allocator peak per leg. Legs ran on the M5 Max test machine under its GPU lock;
+arms differ only in the wheel and env.
 
 ## Arms
 
@@ -46,5 +46,5 @@ Per-dispatch profile (diag wheel, same ladder legs): the decomposed route is 96
 `MatmulBF16Coopmat16Nax` per step at M = step, K = 4608, N = 64, 1661 / 1574 /
 1560 / 1529 us per dispatch at steps 64 / 128 / 256 / 512.
 
-Legs: M5 `~/scratch/w7c-inkling/arms-s64-20261217-021412`, `arms-s128-20261217-022053`,
-`arms-s256-20261217-022555`.
+Legs: per-run directories `arms-s64-20261217-021412`, `arms-s128-20261217-022053` and
+`arms-s256-20261217-022555` under `<scratch>` on the M5 test machine (not in this repo).

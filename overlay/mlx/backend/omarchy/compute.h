@@ -3182,6 +3182,10 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSingleMsShufflePBF16Hd128,
   SdpaDecodeSingleMsOutgateShufflePBF16Hd128,
   SdpaDecodeSingleMsSelfNormShufflePBF16Hd128,
+  // 64-row nvfp4 twin of the V2 gather tile: half the accumulators per subgroup
+  // (fewer GPRs, more resident workgroups per core). Same K order per cell.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileNvfp4Coopmat16V2M64K32BF16,
   Count,
 };
 

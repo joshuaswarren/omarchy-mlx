@@ -2,10 +2,10 @@
 
 Purpose: pick the `_OMARCHY_FENCE_STEP_CAP_BY_DEVICE` row for G17C from
 measured rungs, with the memory cost recorded honestly in both unit
-conventions. Executor: lane w7C on the M5 Max under Main's GO (21:39
-CST); harness `~/scratch/w7C/soak/inkling/{legs.sh,mkprompt.py,mem-wrap.py}`;
-receipts on the studio under
-`~/scratch/w7C/soak/inkling/{legs-20261216-204008,knee-20261216-211408,ladder-20261216-214107,prof128-20261216-212838}/`.
+conventions. Run on the M5 Max test machine (2026-12-16, from 21:39 CST); the
+per-run directories `legs-20261216-204008`, `knee-20261216-211408`,
+`ladder-20261216-214107` and `prof128-20261216-212838` live under `<scratch>`
+on that machine (not in this repo).
 
 ## Setup
 
