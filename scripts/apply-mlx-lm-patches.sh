@@ -745,13 +745,17 @@ fi
 # Prefill keeps the allocator cache between chunks: mx.clear_cache() after every
 # chunk returned the chunk's scratch to the system (37 to 148 ms per call on
 # Inkling-2-Mini, G17C), and the next chunk allocated it again. The last chunk
-# still clears before decode. G17C and B60 by default; MLX_OMARCHY_PREFILL_KEEP_CACHE=1/0
-# forces it on/off on any part. 0.31.3 series only (unmeasured on the 0.32 line).
+# still clears before decode. G17C on 0.31.3; B60 on 0.32.
+# MLX_OMARCHY_PREFILL_KEEP_CACHE=1/0 forces it on/off on any part.
 if [[ "$SERIES" == "patches" ]]; then
-  apply mlx-lm-prefill-keep-cache.patch mlx-lm-prefill-keep-cache-b60.patch
-  apply mlx-lm-prefill-keep-cache-b60.patch
+  # Undo #2578 on old installs: the qualifying B60 run used 0.32, not 0.31.3.
+  legacy="$ROOT/$SERIES/mlx-lm-prefill-keep-cache-b60.patch"
+  if patch --dry-run --reverse --force --fuzz=0 -p1 -d "$SITE" < "$legacy" >/dev/null 2>&1; then
+    patch --reverse --force --fuzz=0 -p1 -d "$SITE" < "$legacy"
+  fi
+  apply mlx-lm-prefill-keep-cache.patch
 else
-  echo "prefill-keep-cache: 0.31.3 series only; skipped on $SERIES"
+  apply mlx-lm-prefill-keep-cache-b60.patch
 fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
