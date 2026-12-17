@@ -1671,6 +1671,7 @@
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m64k32_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k64_bf16.h"
+#include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_pipe_bf16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q2_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q3_coopmat16_nax_v2_m128k32_bf16.h"
@@ -2427,6 +2428,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M64K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K64BF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
@@ -4985,6 +4987,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_q4_coopmat16_nax_v2_m128k64_bf16,
           qmm_prefill_q4_coopmat16_nax_v2_m128k64_bf16_size};
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16:
+      return {
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_pipe_bf16,
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_pipe_bf16_size};
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
       return {
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16,
@@ -5088,6 +5094,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M64K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K64BF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
