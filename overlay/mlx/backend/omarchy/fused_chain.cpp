@@ -5876,6 +5876,38 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   if (!fused_chain_enabled()) {
     return;
   }
+  // MLX_OMARCHY_EAGER_CENSUS=<path>: append one line per eager tape of at
+  // least MLX_OMARCHY_EAGER_CENSUS_MIN nodes (default 500, so decode steps
+  // and not scalar fix-ups) with the primitive-name histogram. Measurement
+  // only; off by default. A node with no primitive is a graph input.
+  static const char* const census_path =
+      std::getenv("MLX_OMARCHY_EAGER_CENSUS");
+  if (census_path != nullptr) {
+    static FILE* census_out = std::fopen(census_path, "a");
+    static const size_t census_min = []() {
+      const char* e = std::getenv("MLX_OMARCHY_EAGER_CENSUS_MIN");
+      return e ? static_cast<size_t>(std::strtoull(e, nullptr, 10))
+               : size_t{500};
+    }();
+    if (census_out != nullptr && tape.size() >= census_min) {
+      std::map<std::string, size_t> hist;
+      size_t inputs = 0;
+      for (const auto& node : tape) {
+        if (node.has_primitive()) {
+          ++hist[node.primitive().name()];
+        } else {
+          ++inputs;
+        }
+      }
+      std::string line = "EAGER nodes=" + std::to_string(tape.size()) +
+          " inputs=" + std::to_string(inputs);
+      for (const auto& [name, count] : hist) {
+        line += " " + name + "=" + std::to_string(count);
+      }
+      std::fprintf(census_out, "%s\n", line.c_str());
+      std::fflush(census_out);
+    }
+  }
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   const auto plan_t0 = std::chrono::steady_clock::now();
