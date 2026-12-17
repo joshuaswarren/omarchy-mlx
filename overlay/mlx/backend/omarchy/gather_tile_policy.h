@@ -150,7 +150,7 @@ inline size_t gather_qmm_fp4_group4_prefill_max_rows_per_expert(
 // Widths the Apple row reduction serves, and the row count it serves them at:
 // 256 at every row count, 2048/2560/4096 only up to 64 rows unless `all_rows`
 // (the cutoff exists because the 2048-wide kernel loses from 128 rows up on
-// G13C). Pure.
+// G13C; G18G lifts it, see norm_apple_all_rows_part). Pure.
 inline bool norm_apple_shape_selected(
     size_t row_length,
     size_t rows,
@@ -162,18 +162,21 @@ inline bool norm_apple_shape_selected(
   return row_length < 2048u || rows <= 64u || all_rows;
 }
 
-// Whether the 4096- and 2560-wide Apple norms keep their row reduction past 64
-// rows. The reduction order differs between the Apple kernel and the standard
-// norm, so without this a prefill changes its bits when the chunk grows from 64
-// to 128 rows. Qwen3-8B (hidden 4096): 61,467 of 151,936 first-token logprobs
-// differ, largest 0.5; Qwen3-4B (hidden 2560): 151,235 differ, largest 0.75; in
-// both, forcing MLX_OMARCHY_NORM_APPLE_<width>=0 at step 64 reproduces the
-// step-256 bits exactly (receipts/2026-12-17-g18g-norm-order.md). G18G (Apple
-// M6) takes the Apple order at every row count so a larger prefill chunk reduces
-// like a 64-row chunk and like decode. Only the measured widths are admitted
-// (2048 is not measured here). MLX_OMARCHY_NORM_APPLE_ALL_ROWS=1/0 pins it on or
-// off on any part (width-blind; norm_apple_shape_selected still refuses widths
-// the Apple norm does not serve). Pure.
+// Whether the 4096-, 2560- and 2048-wide Apple norms keep their row reduction
+// past 64 rows. The reduction order differs between the Apple kernel and the
+// standard norm, so without this a prefill changes its bits when the chunk grows
+// from 64 to 128 rows. Qwen3-8B (hidden 4096): 61,467 of 151,936 first-token
+// logprobs differ, largest 0.5; Qwen3-4B (hidden 2560): 151,235 differ, largest
+// 0.75; in both, forcing MLX_OMARCHY_NORM_APPLE_<width>=0 at step 64 reproduces
+// the step-256 bits exactly (receipts/2026-12-17-g18g-norm-order.md). Qwen3.8-2B
+// (hidden 2048): 38,319 of 248,320 differ, largest 0.125; there the Apple norm
+// on at every row count makes step 256 reproduce the step-64 bits exactly
+// (receipts/2026-12-17-g18g-norm-order-2048.md). G18G (Apple M6) takes the Apple
+// order at every row count so a larger prefill chunk reduces like a 64-row chunk
+// and like decode. Only the measured widths are admitted.
+// MLX_OMARCHY_NORM_APPLE_ALL_ROWS=1/0 pins it on or off on any part (width-blind;
+// norm_apple_shape_selected still refuses widths the Apple norm does not serve).
+// Pure.
 inline bool norm_apple_all_rows_part(
     const std::string& device_name,
     size_t row_length) {
@@ -181,7 +184,7 @@ inline bool norm_apple_all_rows_part(
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "0") != 0;
   }
-  return (row_length == 4096u || row_length == 2560u) &&
+  return (row_length == 4096u || row_length == 2560u || row_length == 2048u) &&
       device_name.find("G18G") != std::string::npos;
 }
 
