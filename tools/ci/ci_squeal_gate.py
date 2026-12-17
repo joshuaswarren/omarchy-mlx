@@ -2,8 +2,9 @@
 """Gate for `squeal run <group> --base <ref> --wait --json` output in CI.
 
 Exit codes:
-  0 - every selected test file passed (or none was selected): the classic
-      lane loop may be skipped.
+  0 - a non-empty selection where every selected test file passed: the
+      classic lane loop may be skipped. An EMPTY selection is inconclusive
+      (3): nothing ran, so nothing was verified.
   1 - a selected test file failed: the job fails without a fallback run.
   3 - inconclusive (daemon, store, timeout or usage trouble): the caller
       falls back to the classic full lane loop.
@@ -33,6 +34,15 @@ def main() -> int:
         return 0 if report.get("code") == 0 else 3
     if not isinstance(selected, list):
         print("squeal gate: 'selected' is not a list", file=sys.stderr)
+        return 3
+    if not selected:
+        # an empty selection proves nothing: the narrow run matched no files
+        # (no refs/squeal baseline yet, or a diff outside the import graph) -
+        # skipping the full loop on it would pass CI having verified nothing
+        print(
+            "squeal gate: empty selection; falling back to the full lane loop",
+            file=sys.stderr,
+        )
         return 3
     verdicts = []
     for entry in selected:
