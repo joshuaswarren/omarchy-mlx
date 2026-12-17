@@ -118,6 +118,12 @@ FULL_TABLE = (
     # 49.252 ms at 256 against the 1000 ms drm_sched timeout, zero
     # fault lines to 1024, haiku ids bit-identical at every rung.
     ("G17C", 256),
+    # GFX1201 (RADV RX 9070): measured 2026-12-17 ladder
+    # (receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md): longest
+    # GPU submission 25.2 ms at 512 against the 1000 ms drm_sched
+    # timeout, zero fence/fault lines to 2048, greedy ids identical on
+    # the measured prompt at every rung.
+    ("GFX1201", 512),
 )
 
 
@@ -153,6 +159,9 @@ def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
         ("Apple M1 Pro (G13S)", 1024),
         # Measured ladder, receipts/2026-12-16-g17c-fence-ladder.md.
         ("Apple M5 Max (G17C B1)", 256),
+        # Measured ladder,
+        # receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md.
+        ("AMD Radeon RX 9070 (RADV GFX1201)", 512),
     ],
 )
 def test_measured_devices_lift_the_cap(patched, dev_name, expected):
