@@ -94,6 +94,7 @@ inline size_t inkling_router_coopmat_min_rows(const std::string& device_name) {
     }
   }
   return device_name.find("G17C") != std::string::npos ? 64u : 128u;
+}
 
 // Whether the dense Q4 V2 NAX prefill qmm uses the 64-row build instead of
 // the 128-row build for a dispatch of `rows` rows. The 128-row build needs
