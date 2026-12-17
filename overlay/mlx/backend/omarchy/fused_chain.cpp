@@ -5900,6 +5900,11 @@ struct DecodeReplayEntry {
   std::vector<array> inputs;
   std::vector<DecodeReplayOut> outs;
   uint32_t parity{0};
+  // Exact shape/slice signature of the captured tape. The fold-plan key
+  // masks the KV sequence axis and ignores slice offsets (it exists to
+  // reuse PLANS across decode tokens); a recipe's recorded dispatches
+  // freeze both, so a hit needs this to match as well.
+  uint64_t sig{0};
 };
 
 struct DecodeReplayCapture {
@@ -5912,6 +5917,7 @@ struct DecodeReplayCapture {
   // capture recorded exactly one PendingNode per dispatchable node —
   // a partial capture would replay a partial tape.
   size_t expected_nodes{0};
+  uint64_t sig{0};
 };
 
 namespace {
@@ -5938,9 +5944,46 @@ DecodeReplayStats& decode_replay_stats_cell() {
   return stats;
 }
 
-uint64_t decode_replay_key(const FoldPlanKey& key) {
+// Exact signature over every tape node's shape, dtype and rank, plus the
+// start/end/strides of every Slice and SliceUpdate. Equal fold-plan keys
+// across decode tokens differ here whenever the KV length or a baked
+// slice offset moved, which is exactly when a frozen dispatch list would
+// be wrong.
+uint64_t decode_replay_signature(const std::deque<array>& tape) {
+  FoldKeyHasher h;
+  h.mix(static_cast<uint64_t>(tape.size()));
+  auto mix_vec = [&h](const auto& v) {
+    h.mix(static_cast<uint64_t>(v.size()));
+    for (const auto x : v) {
+      h.mix(static_cast<uint64_t>(static_cast<int64_t>(x)));
+    }
+  };
+  for (const auto& node : tape) {
+    h.mix(static_cast<uint64_t>(node.dtype().val()));
+    mix_vec(node.shape());
+    if (!node.has_primitive()) {
+      mix_vec(node.strides());
+      continue;
+    }
+    const Primitive& p = node.primitive();
+    if (typeid(p) == typeid(Slice)) {
+      const auto& st = static_cast<const Slice&>(p).state();
+      mix_vec(std::get<0>(st));
+      mix_vec(std::get<1>(st));
+      mix_vec(std::get<2>(st));
+    } else if (typeid(p) == typeid(SliceUpdate)) {
+      const auto& st = static_cast<const SliceUpdate&>(p).state();
+      mix_vec(std::get<1>(st));
+      mix_vec(std::get<2>(st));
+      mix_vec(std::get<3>(st));
+    }
+  }
+  return h.lo ^ (h.hi * 0x9e3779b97f4a7c15ull);
+}
+
+uint64_t decode_replay_key(const FoldPlanKey& key, uint64_t sig) {
   uint64_t h = key.lo ^ (key.hi + 0x9e3779b97f4a7c15ull) ^
-      (key.tape_size + 0x165667b19e3779f9ull);
+      (key.tape_size + 0x165667b19e3779f9ull) ^ (sig * 0xff51afd7ed558ccdull);
   h ^= h >> 30;
   h *= 0xbf58476d1ce4e5b9ull;
   h ^= h >> 27;
@@ -5977,7 +6020,11 @@ size_t decode_replay_primitive_count(const std::deque<array>& tape) {
 // External-visible outputs: desc_use_count above this tape's entry
 // plus its consumer edges (the rope_norm_fold_node_private rule).
 // Over-counting an internal node costs one pool copy; under-counting
-// an output would skip its commit, so the rule reads conservative.
+// an output would skip its commit, so the rule reads conservative. A
+// multi-output node (siblings non-empty) holds references to and from
+// its siblings that this count does not separate from external
+// handles, so it is always treated as an output instead of guessing
+// the sibling term.
 std::vector<size_t> decode_replay_tape_outputs(const std::deque<array>& tape) {
   std::unordered_map<std::uintptr_t, size_t> edges;
   for (const auto& node : tape) {
@@ -5996,7 +6043,8 @@ std::vector<size_t> decode_replay_tape_outputs(const std::deque<array>& tape) {
     }
     auto it = edges.find(node.id());
     const size_t consumer_edges = it == edges.end() ? 0 : it->second;
-    if (node.desc_use_count() > static_cast<long>(1 + consumer_edges)) {
+    if (!node.siblings().empty() ||
+        node.desc_use_count() > static_cast<long>(1 + consumer_edges)) {
       outs.push_back(i);
     }
   }
@@ -6025,6 +6073,17 @@ bool decode_replay_can_rebind(
   std::vector<array> inputs = decode_replay_tape_inputs(tape);
   if (inputs.size() != entry.inputs.size()) {
     return false;
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i].shape() != entry.inputs[i].shape() ||
+        inputs[i].strides() != entry.inputs[i].strides() ||
+        inputs[i].dtype() != entry.inputs[i].dtype()) {
+      if (decode_replay_dbg()) {
+        std::fprintf(
+            stderr, "[decode_replay] rebind reject input=%zu layout\n", i);
+      }
+      return false;
+    }
   }
   std::unordered_map<VkBuffer, CommandEncoder::ReplayLeafInput> leaf_map;
   for (size_t i = 0; i < inputs.size(); ++i) {
@@ -6076,9 +6135,11 @@ DecodeReplayStats decode_replay_stats() {
 // scope replays: every primitive node is claimed hollow and the ctor
 // skips the planner entirely.
 bool decode_replay_scope_enter(
-    EagerFusionState& state, const std::deque<array>& tape) {
-  const FoldPlanKey key = compute_fold_plan_key(tape);
-  const uint64_t mk = decode_replay_key(key);
+    EagerFusionState& state,
+    const std::deque<array>& tape,
+    const FoldPlanKey& key,
+    uint64_t sig) {
+  const uint64_t mk = decode_replay_key(key, sig);
   bool hit = false;
   {
     std::lock_guard<std::mutex> lk(decode_replay_mu());
@@ -6086,13 +6147,31 @@ bool decode_replay_scope_enter(
     if (entries.count(mk) != 0) {
       hit = true;
     } else {
-      ++decode_replay_sightings()[mk];
+      auto& seen = decode_replay_sightings();
+      // A growing KV tape mints a new signature every token; bound the
+      // sighting table so those one-off keys cannot accumulate.
+      if (seen.size() >= 4096) {
+        seen.clear();
+      }
+      ++seen[mk];
     }
   }
   if (!hit) {
     return false;
   }
   auto& entry = *decode_replay_entries()[mk];
+  // The 64-bit map key can collide; the stored 128-bit key plus the exact
+  // signature must both match before any recorded dispatch is trusted.
+  if (entry.key.lo != key.lo || entry.key.hi != key.hi ||
+      entry.key.tape_size != key.tape_size || entry.sig != sig) {
+    if (decode_replay_dbg()) {
+      std::fprintf(
+          stderr,
+          "[decode_replay] key collision key=%llx stays eager\n",
+          static_cast<unsigned long long>(mk));
+    }
+    return false;
+  }
   if (!decode_replay_can_rebind(entry, tape)) {
     std::lock_guard<std::mutex> lk(decode_replay_mu());
     decode_replay_retire(mk);
@@ -6134,13 +6213,29 @@ bool decode_replay_scope_enter(
 // Ctor end, after the planner passes (they dispatch nothing): the
 // second sighting arms a capture around this eval's tape walk.
 void decode_replay_scope_arm(
-    EagerFusionState& state, const std::deque<array>& tape) {
-  const FoldPlanKey key = compute_fold_plan_key(tape);
-  const uint64_t mk = decode_replay_key(key);
+    EagerFusionState& state,
+    const std::deque<array>& tape,
+    const FoldPlanKey& key,
+    uint64_t sig) {
+  const uint64_t mk = decode_replay_key(key, sig);
   {
     std::lock_guard<std::mutex> lk(decode_replay_mu());
-    if (decode_replay_entries().count(mk) != 0 ||
-        decode_replay_sightings()[mk] < 2) {
+    const bool already = decode_replay_entries().count(mk) != 0;
+    const int seen = decode_replay_sightings()[mk];
+    // Each recipe owns pooled output buffers; cap the count so a model
+    // with many distinct fixed tapes cannot grow them without bound.
+    if (decode_replay_entries().size() >= 64) {
+      return;
+    }
+    if (already || seen < 2) {
+      if (decode_replay_dbg()) {
+        std::fprintf(
+            stderr,
+            "[decode_replay] arm skip key=%llx %s seen=%d\n",
+            static_cast<unsigned long long>(mk),
+            already ? "recipe-exists" : "warming",
+            seen);
+      }
       return;
     }
   }
@@ -6154,12 +6249,22 @@ void decode_replay_scope_arm(
     out_arrays.push_back(tape[slot]);
   }
   if (expected_nodes == 0) {
+    if (decode_replay_dbg()) {
+      std::fprintf(stderr, "[decode_replay] arm skip key=%llx no-nodes\n",
+                   static_cast<unsigned long long>(mk));
+    }
     return;
   }
   std::unordered_map<VkBuffer, CommandEncoder::ReplayLeafInput> leaf_map;
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto data = inputs[i].data_shared_ptr();
     if (!data) {
+      if (decode_replay_dbg()) {
+        std::fprintf(
+            stderr,
+            "[decode_replay] arm skip key=%llx input=%zu not materialized\n",
+            static_cast<unsigned long long>(mk), i);
+      }
       return;
     }
     auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
@@ -6175,8 +6280,23 @@ void decode_replay_scope_arm(
              .second) {
       // Two caller inputs share one buffer (f(a,a)): the leaf map
       // cannot tell their bindings apart, so this shape stays eager.
+      if (decode_replay_dbg()) {
+        std::fprintf(
+            stderr,
+            "[decode_replay] arm skip key=%llx shared leaf buffer\n",
+            static_cast<unsigned long long>(mk));
+      }
       return;
     }
+  }
+  if (decode_replay_dbg()) {
+    std::fprintf(
+        stderr,
+        "[decode_replay] armed key=%llx nodes=%zu inputs=%zu outs=%zu\n",
+        static_cast<unsigned long long>(mk),
+        expected_nodes,
+        inputs.size(),
+        out_slots.size());
   }
   auto& encoder = get_command_encoder(stream);
   encoder.begin_capture(std::move(leaf_map));
@@ -6188,7 +6308,8 @@ void decode_replay_scope_arm(
       std::move(inputs),
       std::move(out_arrays),
       std::move(out_slots),
-      expected_nodes};
+      expected_nodes,
+      sig};
 }
 
 // Dtor, capture path: finish the capture and, when it recorded the
@@ -6197,7 +6318,7 @@ void decode_replay_scope_finish(EagerFusionState& state) {
   std::unique_ptr<DecodeReplayCapture> ctx(
       static_cast<DecodeReplayCapture*>(state.replay_capture));
   state.replay_capture = nullptr;
-  const uint64_t mk = decode_replay_key(ctx->key);
+  const uint64_t mk = decode_replay_key(ctx->key, ctx->sig);
   auto& encoder = get_command_encoder(ctx->stream);
   auto cap = encoder.end_capture();
   if (!cap || cap->nodes.size() != ctx->expected_nodes) {
@@ -6224,7 +6345,7 @@ void decode_replay_scope_finish(EagerFusionState& state) {
   // leaf-named output must be the exact-layout donation of that input;
   // every other output needs its own buffer and a captured writer.
   auto entry = std::unique_ptr<DecodeReplayEntry>(new DecodeReplayEntry{
-      ctx->key, ctx->stream, std::move(cap), ctx->inputs, {}, 0});
+      ctx->key, ctx->stream, std::move(cap), ctx->inputs, {}, 0, ctx->sig});
   bool reject = false;
   std::unordered_set<VkBuffer> out_seen;
   for (size_t j = 0; j < ctx->out_arrays.size() && !reject; ++j) {
@@ -6289,6 +6410,14 @@ void decode_replay_scope_finish(EagerFusionState& state) {
     }
     return;
   }
+  if (decode_replay_dbg()) {
+    std::fprintf(
+        stderr,
+        "[decode_replay] stored key=%llx nodes=%zu outs=%zu\n",
+        static_cast<unsigned long long>(mk),
+        entry->cap->nodes.size(),
+        entry->outs.size());
+  }
   std::lock_guard<std::mutex> lk(decode_replay_mu());
   decode_replay_entries()[mk] = std::move(entry);
 }
@@ -6307,7 +6436,7 @@ void decode_replay_scope_commit(EagerFusionState& state) {
   // anything on a late failure, so the eager fallback is safe here.
   if (!encoder.replay(*entry.cap, inputs)) {
     std::lock_guard<std::mutex> lk(decode_replay_mu());
-    decode_replay_retire(decode_replay_key(entry.key));
+    decode_replay_retire(decode_replay_key(entry.key, entry.sig));
     if (decode_replay_dbg()) {
       std::fprintf(stderr, "[decode_replay] late-abort\n");
     }
@@ -6417,10 +6546,19 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   }
   eager_state = state;
   state->prepare(tape.size());
-  if (decode_replay_enabled() &&
-      decode_replay_scope_enter(*state, tape)) {
-    // Hollow claims installed; the dtor commits the replayed tape.
-    return;
+  if (decode_replay_enabled()) {
+    const FoldPlanKey replay_key = compute_fold_plan_key(tape);
+    const uint64_t replay_sig = decode_replay_signature(tape);
+    if (decode_replay_scope_enter(*state, tape, replay_key, replay_sig)) {
+      // Hollow claims installed; the dtor commits the replayed tape.
+      return;
+    }
+    // Arm BEFORE the cached-plan path: its hit branch returns from the
+    // ctor without reaching the planner, and a decode tape hits the
+    // cache from the second eval on. The planner and the template
+    // instantiation dispatch nothing, so the capture still records
+    // exactly the tape walk.
+    decode_replay_scope_arm(*state, tape, replay_key, replay_sig);
   }
   std::vector<std::uintptr_t> test_claims;
   test_claims.swap(test_skip_claims);
@@ -13596,9 +13734,6 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   }
   if (fold_timing) {
     print_fold_timing(tape.size(), plan_t0, *state, cache_status);
-  }
-  if (decode_replay_enabled()) {
-    decode_replay_scope_arm(*state, tape);
   }
 }
 
