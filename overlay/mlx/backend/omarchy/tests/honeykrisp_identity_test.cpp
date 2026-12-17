@@ -131,6 +131,32 @@ int main() {
       std::cout << "FAIL system-icd-beats-packaged (packaged flag set)\n";
       failures++;
     }
+    // The aurora names count as Honeykrisp-system too (the 20261215
+    // vulkan-aurora release renamed the manifest aurora_icd and its
+    // library libvulkan_aurora). The manifest name alone selects; a
+    // library name spelled libvulkan_aurora does as well.
+    {
+      const auto aurora = write_json(dir, "aurora_icd.aarch64.json",
+                                     "/usr/lib/libvulkan_aurora.so");
+      const auto aurora_sel = resolve_honeykrisp_icd_detail(
+          {aurora}, nullptr, packaged, nullptr);
+      expect_selects("system-icd-aurora-manifest", aurora_sel, aurora,
+                     false, false);
+      if (aurora_sel.packaged) {
+        std::cout << "FAIL system-icd-aurora-manifest (packaged flag set)\n";
+        failures++;
+      }
+      const auto aurora_lib = write_json(
+          dir, "libvulkan_aurora.aarch64.json", "libvulkan_aurora.so");
+      const auto aurora_lib_sel = resolve_honeykrisp_icd_detail(
+          {aurora_lib}, nullptr, packaged, nullptr);
+      expect_selects("system-icd-aurora-library-name", aurora_lib_sel,
+                     aurora_lib, false, false);
+      if (aurora_lib_sel.packaged) {
+        std::cout << "FAIL system-icd-aurora-library-name (packaged set)\n";
+        failures++;
+      }
+    }
     // Search order still applies: /etc/vulkan/icd.d entries precede
     // /usr/share/vulkan/icd.d in the candidate list.
     const auto etc_asahi = write_json(dir, "etc_asahi_icd.json",
