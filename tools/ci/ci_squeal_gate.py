@@ -2,8 +2,9 @@
 """Gate for `squeal run <group> --base <ref> --wait --json` output in CI.
 
 Exit codes:
-  0 - every selected test file passed (or none was selected): the classic
-      lane loop may be skipped.
+  0 - a non-empty selection where every selected test file passed: the
+      classic lane loop may be skipped. An EMPTY selection is inconclusive
+      (3): nothing ran, so nothing was verified.
   1 - a selected test file failed: the job fails without a fallback run.
   3 - inconclusive (daemon, store, timeout or usage trouble): the caller
       falls back to the classic full lane loop.
