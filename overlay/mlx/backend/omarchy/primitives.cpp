@@ -42621,6 +42621,11 @@ bool InklingMessageGatePreDown::use_fallback(Stream s) {
   return !inkling_caps_ok(s, 4u, 256u, 2048u);
 }
 
+bool InklingMessageGatePreDown::prefill_fused_part(Stream s) {
+  return omarchy::inkling_predown_prefill_fused_part(
+      omarchy::device(s.device.index).capabilities().device_name);
+}
+
 void InklingMessageGatePreDown::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -42697,8 +42702,16 @@ void InklingMessageGatePreDown::eval_gpu(
   const bool tile_ok = can_tile && sel == "tile";
   const bool pair_ok = can_pair &&
       (sel == "pair" || (sel.empty() && fast_part));
+  // A prefill step on a part that keeps the fused op (the decomposed pre +
+  // GEMM is a single-workgroup K loop, ~1.55 ms per dispatch at any step) takes
+  // the workgroup-per-token build. MLX_OMARCHY_INKLING_PREFILL_TILE=0 keeps the
+  // decode kernels, as before.
+  const char* prefill_tile_env = omarchy::env_str("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const bool prefill_token = N >= 64u && sel.empty() &&
+      (prefill_tile_env == nullptr || std::strcmp(prefill_tile_env, "0") != 0) &&
+      omarchy::inkling_predown_prefill_fused_part(mg_caps.device_name);
   const bool token_ok = can_token &&
-      (sel == "token" || (sel.empty() && fast_part && !pair_ok));
+      (sel == "token" || (sel.empty() && fast_part && !pair_ok) || prefill_token);
   const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_MG_PREDOWN_VEC4");
   const bool vec4_disabled =
       vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0;

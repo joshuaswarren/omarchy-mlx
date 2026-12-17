@@ -500,6 +500,12 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # loop body and per-node semantics are unchanged.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-tape-walk-hoist.patch"
+# Inkling MessageGate pre-down on a prefill step (N >= 64 rows): a part that
+# measures the fused kernel faster (G17C) keeps the op instead of the
+# decomposed pre + GEMM. fast::InklingMessageGatePreDown::prefill_fused_part
+# is the per-part switch; the omarchy backend defines it, no_gpu returns false.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-inkling-predown-prefill.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

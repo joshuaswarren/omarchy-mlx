@@ -1,12 +1,14 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 
-// Per-part policy for the sorted-expert gather tiles. Kept out of device.h so a
-// threshold change does not invalidate the G14C kvarn parity receipt, which pins
-// device.h's digest.
+// Per-part policy for the Inkling prefill kernels (sorted-expert gather tiles,
+// MessageGate pre-down). Kept out of device.h so a threshold change does not
+// invalidate the G14C kvarn parity receipt, which pins device.h's digest.
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace mlx::core::omarchy {
@@ -24,6 +26,22 @@ namespace mlx::core::omarchy {
 inline size_t gather_qmm_tile_coopmat16_fp_min_rows_per_expert(
     const std::string& device_name) {
   return device_name.find("G17C") != std::string::npos ? 12u : 8u;
+}
+
+// Whether a prefill step (N >= 64 rows) keeps the fused MessageGate pre-down op
+// (token kernel) instead of the decomposed pre + GEMM. Inkling-2-Mini on G17C
+// (M5 Max), 2048-token prefill, 2048-prompt ids unchanged: the token kernel
+// measured 1.095x at step 256 and 1.184x at step 64 against pre + GEMM, which
+// is one workgroup walking a 144-iteration K loop per 64-row tile and costs
+// about 1.55 ms per dispatch at any step. Decode (N == 1) is untouched. Default
+// on for G17C only; MLX_OMARCHY_INKLING_PREDOWN_PREFILL=gemm restores
+// pre + GEMM and =token forces the fused op on any part. Pure.
+inline bool inkling_predown_prefill_fused_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_PREDOWN_PREFILL");
+      env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "gemm") != 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
 }
 
 } // namespace mlx::core::omarchy
