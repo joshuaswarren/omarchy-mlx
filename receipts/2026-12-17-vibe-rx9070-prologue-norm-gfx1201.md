@@ -1,31 +1,44 @@
-# 2026-12-17 vibe-rx9070: RADV GFX1201 admitted to the fused GatherDequantNormBF16 prologue — dispatch-count reduction 168 -> 167/token, 0-ULP, +5.43% median decode tok/s (12-leg ABBA, default-on) (RSI-1 #12799/#13295)
+# 2026-12-17: RADV GFX1201 fused GatherDequantNormBF16 prologue — dispatch-count reduction 168 -> 167/token, 0-ULP, strict true-ABBA +1.96% median (gate NOT met, receipts-only) (RSI-1 #12799/#13295)
 
-Date: 2026-12-17 (UTC). Host: jw14m2-linux (jwm2-linux, aarch64, AMD Radeon RX
-9070 Navi 48 `0001:05:00.0` 1002:7550 rev c3, RADV GFX1201, Mesa 26.3.1-arch1.3,
-`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`, USB4 eGPU).
+Date: 2026-12-17 (UTC). Host: AMD Radeon RX 9070 eGPU (RADV GFX1201, Mesa
+RADV, M2 Max Linux host; Navi 48 `0001:05:00.0` 1002:7550 rev c3, Mesa
+26.3.1, `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`, USB4 eGPU).
 Model: `models--nvythong--Qwen3.8-9B-Distill-mlx-4Bit` snapshot
 `e827c31fbd588828f43180a87ab34415a6d8a4bf`, greedy via
-`scripts/bench_decode.py --prompt "What is the capital of France?" --raw-prompt --tokens 64 --seed 0`,
+`scripts/bench_decode.py --prompt "What is the capital of France?" --raw-prompt --tokens N --seed 0`,
 `MLX_DISABLE_COMPILE=1`, `flock /tmp/m1-gpu.lock`, fresh process per leg. Host kept
->= 15G free throughout (15G at the tightest point after the build tree was
-removed; 17G at end after temp cleanup). No worktree named `wt-*` on
-jw14m2-linux (build worktree was `scratch/rx9070-fusion-build`); no
-kernel/driver/boot changes — userspace dispatch-gate change only.
+>= 15G free throughout. No worktree named `wt-*` on the lab host (build
+worktree lived under ~/scratch); no kernel/driver/boot changes — userspace
+dispatch-gate change only.
 
 ## Verdict
 
-**Default-ON for RADV GFX1201, gate met.** Matched 12-leg interleaved ABBA
-(b1 a1 .. b6 a6, 64 tokens, unprofiled): base median 65.53 -> candidate
-median 69.09 tok/s = **+5.43% median** (mean +5.60%, paired-leg median
-+5.71%); all 6 paired deltas positive (+7.74, +2.16, +1.43, +3.68, +9.62,
-+9.07 %). 0-ULP parity across all 12 legs: every leg `ids_sha256_16 =
-deea6e6347ce531d`, identical to clean main. Gate (>= +2.0% with 0-ULP on
-all 12 legs) exceeded.
+**Receipts-only: the strict true-ABBA gate (>= +2.0% median) was NOT met, so
+the default-on code change is reverted on this branch.** The fused prologue
+remains env-gated (`MLX_OMARCHY_PROLOGUE_NORM=1` forces it on any part).
 
-## Step 1 — mandatory profile-first (Coreglass xray / shaderstats equivalent)
+Strict true-ABBA (1 discarded warm-up pass, then exact order
+`B A A B  B A A B  B A A B`, 12 measured legs, 256 tok greedy, SAME clean-main
+diag wheel `0.32.4.dev202612170200+diag.fe957bca4c` toggling ONLY
+`MLX_OMARCHY_PROLOGUE_NORM=0` (B) vs `=1` (A)):
 
-`MLX_OMARCHY_GPU_PROFILE` NDJSON + `RADV_DEBUG=shaderstats` on the clean-main
-diag wheel (`0.32.4.dev202612170200+diag.fe957bca4c`, venv `rx9070-main`;
+- B median 69.0951 -> A median 70.4479 tok/s = **+1.958% median**
+  (mean +1.104%, paired-leg median +1.214%); pair deltas +5.63, +6.59,
+  -3.20, -5.38, -3.45, +7.03% (3/6 positive) — below the +2.0% default-on
+  gate and only partly consistent with the profiled ceiling (inter-dispatch
+  gaps bound pure launch/barrier savings at ~1.3%; the fusable head pair is
+  2.6% of kernel time).
+- **0-ULP parity across all 12 legs: every leg `ids_sha256_16 =
+  b09e484e74f4037d`** (256-tok greedy digest).
+
+The earlier 64-token 12-leg run on separate base/candidate wheels measured
++5.43% median (65.53 -> 69.09; all 6 paired deltas positive) — see git
+history. The strict same-wheel true-ABBA at 256 tokens is the deciding
+measurement and lands below the gate.
+
+## Step 1 — mandatory profile-first (MLX_OMARCHY_GPU_PROFILE + RADV_DEBUG=shaderstats)
+
+On the clean-main diag wheel (`0.32.4.dev202612170200+diag.fe957bca4c`,
 code-identical to origin/main `7ecb940446` for the backend), 64-token decode.
 Steady decode submissions: **168 dispatches/token, 143 barriers/token,
 intra-submission gap sum 0.194 ms of 15.04 ms kernel time (1.3%)** — the
@@ -40,49 +53,56 @@ Dispatch barriers emitted=11041 skipped=2734 run-wide (gated mode default-on).
 Headroom analysis: inter-dispatch gaps bound pure barrier/launch savings at
 ~1.3%; the fusable pair is the head GatherDequantBF16 + FastRmsNormAppleBF16
 (2.6% of kernel time in 2 dispatches + 1 barrier) — the existing fused
-`GatherDequantNormBF16` kernel (1 WG, 256 threads) was default-on only for
+`GatherDequantNormBF16` kernel (1 WG, 256 threads) is default-on only for
 G14C/G13G/G18G (`prologue_norm_default_part`, device.h).
 
-## Step 2 — the change (one lever, dispatch-count reduction)
+## Step 2 — the probed change (one lever, dispatch-count reduction; NOT default-on)
 
-`overlay/mlx/backend/omarchy/device.h`: `prologue_norm_default_part` now also
-admits `"RADV GFX1201"`, so the fused GatherDequantNormBF16 prologue is
-default-on on RX 9070. No kernel/shader changes; `MLX_OMARCHY_PROLOGUE_NORM`
-still overrides on any part; prefill (nrows != 1) untouched. Re-pinned
-`device.h` digest in `proofs/verify_pin.py` and in the kvarn-k4v2 parity
-receipt `source_sha256` per the established pattern (f8411ea166).
+`overlay/mlx/backend/omarchy/device.h`: `prologue_norm_default_part` was
+probed with `"RADV GFX1201"` admitted, making the fused GatherDequantNormBF16
+prologue default-on on RX 9070. No kernel/shader changes;
+`MLX_OMARCHY_PROLOGUE_NORM` still overrides on any part; prefill
+(nrows != 1) untouched. Per the strict true-ABBA result above, this branch
+keeps only this receipt — the device.h admission and its pin updates are
+reverted (env probe remains available).
 
-Sides (wheels asserted distinct):
-- B (base) = clean main wheel `0.32.4.dev202612170200+diag.fe957bca4c` (venv `rx9070-main`)
-- A (candidate) = branch `vibe/rx9070-prologue-norm-gfx1201` `10993b0b69` wheel
-  `0.32.4.dev202612170244+diag.10993b0` (venv `rx9070-fusion-cand`)
+## Step 3 — dispatch-count proof (env-forced candidate, DEFAULT-off base)
 
-## Step 3 — dispatch-count proof (candidate, DEFAULT env, no override)
-
-`MLX_OMARCHY_GPU_PROFILE` on the candidate wheel: steady decode =
-**167 dispatches/token** (was 168), head = `GatherDequantNormBF16` with
-`GatherDequantBF16` and `FastRmsNormAppleBF16` both gone; ids_sha256_16
-`deea6e6347ce531d`. Env probe on the base wheel with
-`MLX_OMARCHY_PROLOGUE_NORM=1` showed the same 167-dispatch fused head and
-identical ids, confirming the fused kernel fires on GFX1201 (32-lane subgroup
-admission + 256-thread WG caps all pass) and is bit-identical.
+`MLX_OMARCHY_GPU_PROFILE` with `MLX_OMARCHY_PROLOGUE_NORM=1` on the clean-main
+wheel: steady decode = **167 dispatches/token** (was 168), head =
+`GatherDequantNormBF16` with `GatherDequantBF16` and `FastRmsNormAppleBF16`
+both gone; ids_sha256_16 unchanged, confirming the fused kernel fires on
+GFX1201 (32-lane subgroup admission + 256-thread WG caps all pass) and is
+bit-identical. The lever is real; its measured decode gain is below the
+default-on gate.
 
 ## Verification gates
 
 - `scripts/ci/fused_parity_gate.py check`: 51 gated kernels, 4 tolerances — pass.
 - `pytest tests/test_fused_parity_gate.py`: 21 passed.
-- `proofs/verify_pin.py`: 13 pins match.
+- `proofs/verify_pin.py`: 13 pins match (device.h back at the main digest;
+  no code change on this branch).
 
-## Matched 12-leg interleaved ABBA (b1 a1 .. b6 a6), 64 tok/leg, unprofiled
+## Strict true-ABBA leg table (256 tok greedy, same wheel, env toggle only)
 
-| leg | b tok/s | a tok/s | paired delta |
-|-----|---------|---------|--------------|
-| 1 | 64.67 | 69.68 | +7.74% |
-| 2 | 65.79 | 67.21 | +2.16% |
-| 3 | 65.78 | 66.72 | +1.43% |
-| 4 | 66.06 | 68.49 | +3.68% |
-| 5 | 65.28 | 71.57 | +9.62% |
-| 6 | 65.23 | 71.14 | +9.07% |
+Order `B A A B  B A A B  B A A B`; 1 warm-up pass discarded before leg 01.
 
-Median 65.53 -> 69.09 tok/s = **+5.43%**; mean 65.36 -> 69.02 = **+5.60%**;
-paired-leg median **+5.71%**. All 12 legs `ids_sha256_16 = deea6e6347ce531d`.
+| leg | arm | tok/s | ids_sha256_16 |
+|-----|-----|-------|--------------|
+| warmup | A(=1) | 66.9804 (discarded) | b09e484e74f4037d |
+| 01 | B(=0) | 67.8852 | b09e484e74f4037d |
+| 02 | A(=1) | 71.7086 | b09e484e74f4037d |
+| 03 | A(=1) | 73.4261 | b09e484e74f4037d |
+| 04 | B(=0) | 68.8883 | b09e484e74f4037d |
+| 05 | B(=0) | 71.4775 | b09e484e74f4037d |
+| 06 | A(=1) | 69.1871 | b09e484e74f4037d |
+| 07 | A(=1) | 67.0136 | b09e484e74f4037d |
+| 08 | B(=0) | 70.8263 | b09e484e74f4037d |
+| 09 | B(=0) | 69.3019 | b09e484e74f4037d |
+| 10 | A(=1) | 66.9147 | b09e484e74f4037d |
+| 11 | A(=1) | 71.8181 | b09e484e74f4037d |
+| 12 | B(=0) | 67.1028 | b09e484e74f4037d |
+
+B median 69.0951, A median 70.4479 -> **+1.958% median**; B mean 69.2470,
+A mean 70.0114 -> **+1.104% mean**; paired-leg median **+1.214%**
+(pairs: +5.632, +6.587, -3.204, -5.383, -3.445, +7.027%).
