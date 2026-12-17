@@ -4157,8 +4157,20 @@ void dispatch_softmax(
   // every row count there; f32 wins up to 384 but is a small loss at
   // 512-wide once the grid exceeds ~128K rows, so it caps at 384. Below
   // ~512 output rows the coarser workgroups cost a few percent.
+  // bf16 rows of 513..4096 elements (the attention scores of a prefill
+  // chunk) take the same kernel with every pass re-reading the row, which
+  // measures faster than softmax_suffix.comp's 16 barriers per row on Intel
+  // parts; bit-identical (same reduction tree). Default-on for Intel;
+  // MLX_OMARCHY_SOFTMAX_SG_WIDE=1 admits any part, =0 keeps the scalar kernel
+  // above 512 elements.
+  const char* sm_wide_env = omarchy::env_str("MLX_OMARCHY_SOFTMAX_SG_WIDE");
+  const bool sm_wide = out.dtype() == bfloat16 &&
+      ((sm_wide_env != nullptr && sm_wide_env[0] != '\0')
+           ? sm_wide_env[0] != '0'
+           : sm_caps.device_name.find("Intel") != std::string::npos);
+  const uint32_t sm_sg_max_row = sm_wide ? 4096u : 512u;
   const bool sm_sg_shape =
-      row_length <= 512u && output_size >= 512u &&
+      row_length <= sm_sg_max_row && output_size >= 512u &&
       (out.dtype() != float32 || row_length <= 384u);
   const bool sm_sg_ready =
       sm_sg_allowed && sm_sg_shape && sm_16bit &&
