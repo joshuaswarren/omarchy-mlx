@@ -17914,6 +17914,36 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const bool qmm_m64 = use_qmm_v2 && bits_ == 4 &&
           omarchy::qmm_prefill_q4_tile_m64_part(
               coopmat_caps.device_name, static_cast<size_t>(params.matrix_m));
+      // MLX_OMARCHY_QMM_NAX_V2_K64=1 swaps the q4 bf16 V2 kernel for its
+      // TILE_K=64 build: the per-16-k accumulation order and the staged
+      // values are identical to the K32 build, so output bits are unchanged;
+      // only the staged-K step (and with it the barrier count per n-tile)
+      // doubles. The wider step needs 40,960 B of shared memory
+      // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here. The shader
+      // has no K tail, and use_qmm_v2 only guarantees k % 32 == 0, so a k
+      // with k % 64 == 32 would read 32 elements past the row on its last
+      // step: those fall back to the K32 build.
+      const char* nax_v2_k64_env =
+          omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_K64");
+      const bool nax_v2_k64 =
+          nax_v2_k64_env != nullptr &&
+          std::strcmp(nax_v2_k64_env, "1") == 0 && bits_ == 4 &&
+          (k % 64 == 0) &&
+          coopmat_caps.max_compute_shared_memory_size >= 40960u;
+      // MLX_OMARCHY_QMM_NAX_V2_PIPE=1 swaps the q4 bf16 V2 kernel for its
+      // software-pipelined build: 16-k double-buffered staging so the next
+      // step's loads/dequant overlap the current step's coopmat compute.
+      // The per-16-k accumulation order and staged values are identical to
+      // the K32 build, so output bits are unchanged. The ping-pong buffers
+      // need 28,672 B of shared memory (sX/sW 2x128x24 bf16 + 4 KiB drain),
+      // still <= 32 KiB, so 2 workgroups/CU is kept on 64 KiB-LDS CUs.
+      const char* nax_v2_pipe_env =
+          omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_PIPE");
+      const bool nax_v2_pipe =
+          nax_v2_pipe_env != nullptr &&
+          std::strcmp(nax_v2_pipe_env, "1") == 0 && bits_ == 4 &&
+          !nax_v2_k64 &&
+          coopmat_caps.max_compute_shared_memory_size >= 28672u;
       const omarchy::ComputeKernel qmm_nax_kernel = !use_qmm_v2
           ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16
           : qmm_m64
@@ -17923,7 +17953,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                  : bits_ == 3
                  ? omarchy::ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16
                  : bits_ == 4
-                 ? omarchy::ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16
+                 ? (nax_v2_k64
+                        ? omarchy::ComputeKernel::
+                              QmmPrefillQ4Coopmat16NaxV2M128K64BF16
+                        : nax_v2_pipe
+                        ? omarchy::ComputeKernel::
+                              QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16
+                        : omarchy::ComputeKernel::
+                              QmmPrefillQ4Coopmat16NaxV2M128K32BF16)
                  : bits_ == 6
                  ? omarchy::ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32BF16
                  : omarchy::ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16);

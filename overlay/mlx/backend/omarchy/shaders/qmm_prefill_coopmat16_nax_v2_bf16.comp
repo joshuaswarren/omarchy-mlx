@@ -239,8 +239,15 @@ void main() {
 #else
   uint x_row_local = t >> 1u;
   uint x_chunk = t & 1u;
+#if TILE_K == 64
+  // TILE_M=128 puts two lanes on one row; a 64-deep step needs 16 vec4
+  // per row, so each lane stages 8 of them (chunks at 0 and 32 elems).
+  uint x_v4_off = x_chunk * 8u;
+  const uint X_V4_PER_T = 8u;
+#else
   uint x_v4_off = x_chunk * 4u;
   const uint X_V4_PER_T = 4u;
+#endif
 #endif
   uint sx_write_base = x_row_local * SX_STRIDE + x_v4_off * 4u;
 
