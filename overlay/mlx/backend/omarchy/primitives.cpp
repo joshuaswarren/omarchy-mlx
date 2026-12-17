@@ -40476,7 +40476,9 @@ void InklingMoeRouter::eval_gpu(
       decode_path_override("MLX_OMARCHY_MOE_ROUTER_COOPMAT") == 0;
   const uint32_t wt_elem_off = checked_item_offset(wt, wt.size(), tag, idx_out);
   const bool use_coopmat = prefill_tile && split_enabled &&
-      !router_coopmat_disabled && N >= 128u && E >= 32u && E <= 256u &&
+      !router_coopmat_disabled &&
+      N >= omarchy::inkling_router_coopmat_min_rows(router_caps.device_name) &&
+      E >= 32u && E <= 256u &&
       (E & 1u) == 0u && D >= 8u && (D % 8u) == 0u && top_k_ <= 16 &&
       static_cast<size_t>(top_k_) <= E && (wt_elem_off & 1u) == 0u &&
       router_caps.cooperative_matrix_f32_8 &&

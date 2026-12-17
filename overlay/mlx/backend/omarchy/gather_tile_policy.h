@@ -78,4 +78,22 @@ inline bool gather_qmm_fp_tile_k64_part(const std::string& device_name) {
   return device_name.find("G17C") != std::string::npos;
 }
 
+// Minimum token rows for the Inkling MoE router's prefill scores GEMM
+// (cast + MatmulDirectF32Nt) in place of the scalar ScoresTile kernel. Inkling-
+// 2-Mini on G17C (M5 Max), 2048-token prefill profile: at step 64 ScoresTile
+// is 10.4 percent of prefill GPU time (about 0.68 ms per dispatch) while the
+// GEMM route at step 128 costs about 0.13 ms per dispatch. Other parts keep
+// 128. MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS=<n> pins it on any part. Pure.
+inline size_t inkling_router_coopmat_min_rows(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS");
+      env != nullptr && env[0] != '\0') {
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0' && v > 0) {
+      return static_cast<size_t>(v);
+    }
+  }
+  return device_name.find("G17C") != std::string::npos ? 64u : 128u;
+}
+
 } // namespace mlx::core::omarchy
