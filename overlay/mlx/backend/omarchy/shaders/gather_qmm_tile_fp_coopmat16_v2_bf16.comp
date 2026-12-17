@@ -52,6 +52,18 @@
 #ifndef TILE_K
 #define TILE_K 32u
 #endif
+// PREFETCH=1 (nvfp4 K=64 build only): the next K tile's global loads are issued
+// before the current tile's MMAs and parked in registers, so their latency
+// hides behind the MMAs and the barrier instead of stalling the shared-memory
+// stores. Same values, same K order per cell: bit-identical output.
+#ifndef PREFETCH
+#define PREFETCH 0
+#endif
+#if PREFETCH && TILE_K == 64 && FP_VARIANT == 0
+#define USE_PF 1
+#else
+#define USE_PF 0
+#endif
 #if defined(USE_FP16) && (FP_VARIANT != 0)
 #define DEFERRED_E8M0_SCALE 1
 #else
@@ -364,7 +376,22 @@ void main() {
     ACC_T acc31 = ACC_T(0.0);
 #endif
 
+#if USE_PF
+    ELEM_VEC4 pf_x[X_V4_PER_T];
+    uvec4 pf_w = uvec4(0u);
+    uint pf_sw = 0u;
+    if (x_valid) {
+      [[unroll]] for (uint i = 0u; i < X_V4_PER_T; ++i) {
+        pf_x[i] = input_x.values[x_row_v4 + i];
+      }
+    }
+    if (col_ok) {
+      pf_sw = scales.values[s_word_offset + ((s_row_byte + (kh << 1u)) >> 2u)];
+      pf_w = input_w.values[w_row_base + kh];
+    }
+#endif
     for (uint k0 = 0u; k0 < K; k0 += TK) {
+#if !USE_PF
       // 1. Vectorized bf16vec4 sX staging.
       if (x_valid) {
         uint x_idx = x_row_v4 + (k0 >> 2u);
@@ -457,6 +484,45 @@ void main() {
         }
       }
       barrier();
+#else
+      if (x_valid) {
+        [[unroll]] for (uint i = 0u; i < X_V4_PER_T; ++i) {
+          uint sb = sx_write_base + i * 4u;
+          sX[sb + 0u] = pf_x[i].x;
+          sX[sb + 1u] = pf_x[i].y;
+          sX[sb + 2u] = pf_x[i].z;
+          sX[sb + 3u] = pf_x[i].w;
+        }
+      } else {
+        [[unroll]] for (uint i = 0u; i < X_V4_PER_T * 4u; ++i) {
+          sX[sx_write_base + i] = ELEM(0.0);
+        }
+      }
+      if (col_ok) {
+        vec2 sc = fp8_decode_pair_scaled((pf_sw >> (kh * 16u)) & 0xFFFFu);
+        store_fp4_word(sw_write_base + 0u, pf_w.x, sc.x);
+        store_fp4_word(sw_write_base + 8u, pf_w.y, sc.x);
+        store_fp4_word(sw_write_base + 16u, pf_w.z, sc.y);
+        store_fp4_word(sw_write_base + 24u, pf_w.w, sc.y);
+      } else {
+        [[unroll]] for (uint i = 0u; i < (TK >> 1u); ++i) {
+          sW[sw_write_base + i] = ELEM(0.0);
+        }
+      }
+      barrier();
+      if (k0 + TK < K) {
+        const uint kn = k0 + TK;
+        if (x_valid) {
+          [[unroll]] for (uint i = 0u; i < X_V4_PER_T; ++i) {
+            pf_x[i] = input_x.values[x_row_v4 + (kn >> 2u) + i];
+          }
+        }
+        if (col_ok) {
+          pf_sw = scales.values[s_word_offset + ((s_row_byte + (kn >> 4u) + (kh << 1u)) >> 2u)];
+          pf_w = input_w.values[w_row_base + (kn >> 5u) + kh];
+        }
+      }
+#endif
 
       // 3. NAX 16x16x16 coopMatMulAdd over TK (column-major sW, row-major sX).
       if (sg_row_base < run_len) {
