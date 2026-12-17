@@ -9868,3 +9868,52 @@ TEST_CASE("eager chain leaves fold-claimed nodes to their own roles") {
   CHECK_EQ(n, 3);  // Greater + AsType + Multiply: no chain may form
   expect_bit_exact(out_ref, out, stream);
 }
+
+// Decode tape replay: capture on the second identical tape, replay
+// from the third. Each iteration evaluates one fixed-shape graph three
+// times on identical arrays: sighting 1 is the pure eager reference,
+// sighting 2 captures, sighting 3 replays. The replayed commit must be
+// BIT-EXACT to the pure eager bytes, and the stats counters must prove
+// the recipe engaged — a silent no-op port would pass bit-identity
+// trivially. Donation (KV-cache SliceUpdate in/out) is exercised by
+// the real decode harness, not here: llvmpipe executes submissions
+// synchronously, so this run is a correctness start, not the M5 proof
+// (the ABBA with 0-ULP ids stays the release gate).
+TEST_CASE("decode replay: bit-exact across the capture boundary") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  omarchy::clear_decode_replay_cache();
+  setenv("MLX_OMARCHY_DECODE_REPLAY", "1", 1);
+
+  constexpr int kSteps = 2;
+  for (int i = 0; i < kSteps; ++i) {
+    array x = random::normal(Shape{16, 64}, float32);
+    array y = random::normal(Shape{64, 48}, float32);
+    // Sighting 1: pure eager under the replay machinery.
+    array ref = multiply(matmul(x, y, stream), array(2.0f), stream);
+    ref.eval();
+    sync_stream(stream);
+    // Sighting 2: identical tape -> capture.
+    array captured = multiply(matmul(x, y, stream), array(2.0f), stream);
+    captured.eval();
+    sync_stream(stream);
+    expect_bit_exact(ref, captured, stream);
+    // Sighting 3: identical tape -> replay. Must match the pure eager
+    // bytes on the same input buffers.
+    array replayed = multiply(matmul(x, y, stream), array(2.0f), stream);
+    replayed.eval();
+    sync_stream(stream);
+    expect_bit_exact(ref, replayed, stream);
+  }
+  auto stats = omarchy::decode_replay_stats();
+  CHECK(stats.recipes >= 1);
+  CHECK(stats.replays >= 1);
+  CHECK_EQ(stats.capture_failures, 0);
+  CHECK_EQ(stats.replay_aborts, 0);
+  unsetenv("MLX_OMARCHY_DECODE_REPLAY");
+  omarchy::clear_decode_replay_cache();
+}

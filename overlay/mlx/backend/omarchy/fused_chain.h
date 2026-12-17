@@ -187,6 +187,31 @@ void clear_fold_plan_cache();
 // owner never fires in the next eval scope, so settle rituals exercise
 // their deferred-fallback round. Drained by the next EagerFusionScope.
 void register_skip_claim_for_test(const array& node);
+// Decode tape replay (MLX_OMARCHY_DECODE_REPLAY=1): the scope captures
+// one fixed-shape tape eval into a CommandEncoder recipe keyed by the
+// fold-plan key, and later identical tapes claim their nodes hollow and
+// emit the recorded dispatch list with rebound leaf buffers instead of
+// walking the planner per node. Bit-identity comes from the substrate:
+// replay() re-emits the captured dispatches through the normal wave
+// machinery, so hazard ordering and kernel arguments are the captured
+// ones. Enable only on a receipt-backed part: replay on a device whose
+// driver reorders same-queue submissions corrupts tokens (the BMG
+// incident class), so the env gate stays off until an ABBA at 0-ULP
+// ids passes on the target.
+bool decode_replay_enabled();
+
+// Test seam: drop every replay recipe and sighting counter.Recipes hold
+// pinned buffers; callers must ensure no eval is in flight.
+void clear_decode_replay_cache();
+
+// Replay telemetry for unit tests and the debug log.
+struct DecodeReplayStats {
+  uint64_t recipes{0};        // live recipe entries
+  uint64_t replays{0};        // committed replay commits
+  uint64_t capture_failures{0};
+  uint64_t replay_aborts{0};  // preflight/leaf mismatches fell back eager
+};
+DecodeReplayStats decode_replay_stats();
 
 // Producer-direct KV cache write window. When a SliceUpdate pair's new
 // rows can be stored by the row's PRODUCER (the RoPE kernel for keys,
