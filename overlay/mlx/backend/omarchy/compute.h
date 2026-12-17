@@ -3194,6 +3194,9 @@ enum class ComputeKernel : uint16_t {
   // Same operands and K-order accumulation -> bit-identical output.
   QmmPrefillIntelBF16T128,
   QmmPrefillIntelBF16T256,
+  // 16x64-tile build of the same shader (SG_M=1, SG_N=4, BPS=2, NB=1): serves the
+  // ragged (matrix_m % 16 != 0) tail calls; bit-identical to the 32x32 / Xe builds.
+  QmmPrefillIntelBF16S16,
   // GatedDeltaPrefillBF16 built with -DLEGACY_PRODUCTS (each dot product formed
   // inside its chain stage): the MLX_OMARCHY_GDN_PREFILL_LEGACY=1 fallback.
   GatedDeltaPrefillLegacyBF16,

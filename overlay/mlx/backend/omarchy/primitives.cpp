@@ -18162,7 +18162,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          // 8-row block must be fully in-bounds or fully duplicated, else
          // the shifted load start misaligns real out rows (w71 review).
          ((params.matrix_m % 8u) == 0u &&
-          omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY")))) {
+          omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY")) ||
+         // Ragged rows (the tail chunk of a prompt): the large-tile
+         // shader stages x with 16-byte loads and clamps/masks rows, so it
+         // serves any row count (omarchy::intel_qmm_ragged_tile).
+         omarchy::intel_qmm_ragged_tile(
+             params.matrix_m,
+             params.matrix_n,
+             coopmat_caps.max_compute_work_group_invocations,
+             coopmat_caps.max_compute_shared_memory_size) !=
+             omarchy::IntelQmmTile::M32)) {
       const auto& icaps = encoder.device().capabilities();
       omarchy::CoopmatShape intel_shape;
       intel_shape.m = 8u;
@@ -18198,7 +18207,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           omarchy::cooperative_matrix_advertises(
               icaps.cooperative_matrix_shapes, intel_shape) &&
           (params.shape[0] > 1u || rows_per == 0u ||
-           (rows_per % 16u) == 0u) &&
+           (rows_per % 16u) == 0u ||
+           (params.matrix_m % 16u) != 0u) &&
           // w_s 16x32 bf16 dequant tile + one 8x16 f32 drain block.
           (16u * 32u * 2u + 8u * 16u * 4u) <=
               icaps.max_compute_shared_memory_size &&
@@ -18212,6 +18222,44 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             params,
             [&](std::span<const omarchy::ComputeBinding> cb,
                 const omarchy::ComputeParams& cp) {
+              // Ragged rows (matrix_m not a multiple of 16, the prompt's tail
+              // chunk): the large-tile builds clamp and mask rows, see
+              // omarchy::intel_qmm_ragged_tile.
+              if ((cp.matrix_m % 16u) != 0u &&
+                  !((cp.matrix_m % 8u) == 0u &&
+                    omarchy::env_flag("MLX_OMARCHY_QMM_INTEL_ANY"))) {
+                const omarchy::IntelQmmTile rt = omarchy::intel_qmm_ragged_tile(
+                    cp.matrix_m,
+                    cp.matrix_n,
+                    icaps.max_compute_work_group_invocations,
+                    icaps.max_compute_shared_memory_size);
+                if (rt == omarchy::IntelQmmTile::S16) {
+                  encoder.dispatch_compute(
+                      omarchy::ComputeKernel::QmmPrefillIntelBF16S16,
+                      cb,
+                      cp,
+                      std::min((cp.matrix_n + 63u) / 64u,
+                               omarchy::kMaxComputeGroupCountX),
+                      std::min((cp.matrix_m + 15u) / 16u,
+                               omarchy::kMaxComputeGroupCountX),
+                      1u);
+                } else {
+                  const bool t256 = rt == omarchy::IntelQmmTile::T256;
+                  encoder.dispatch_compute(
+                      t256 ? omarchy::ComputeKernel::QmmPrefillIntelBF16T256
+                           : omarchy::ComputeKernel::QmmPrefillIntelBF16T128,
+                      cb,
+                      cp,
+                      std::min((cp.matrix_n + 127u) / 128u,
+                               omarchy::kMaxComputeGroupCountX),
+                      std::min(
+                          (cp.matrix_m + (t256 ? 255u : 127u)) /
+                              (t256 ? 256u : 128u),
+                          omarchy::kMaxComputeGroupCountX),
+                      1u);
+                }
+                return;
+              }
               // TILE_M=32 twin whenever the route's %16 gate is met and
               // m >= 32: each workgroup covers 32 rows, so even a partial
               // tail tile (m % 32 == 16) still halves weight-stream
