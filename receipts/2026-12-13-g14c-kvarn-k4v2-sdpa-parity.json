@@ -69,7 +69,7 @@
   "timeline_busy_events_dropped": 0,
   "source_sha256": {
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
-    "overlay/mlx/backend/omarchy/device.h": "66813abdd85075f7ca257b22d8741a642c2dffb3e2adb24349e7697db36da86c",
+    "overlay/mlx/backend/omarchy/device.h": "518d9f496fb1ddfc92f78b7ae4fd5b2dcc598403da4994f0d5c7ae10ca70266d",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "ffa4e5bc16a6bfbe71f37689a130ca2a71b7a9b50555065eaa7dcd62f2ac0063"
   },
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists."
