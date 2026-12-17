@@ -1,0 +1,40 @@
+== 1024 1024 256 16 1 alpha=0.0625
+base.spv tile  32x32  grid   32x32  x16     2112.2 us    4.07 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    8x8   x16      684.3 us   12.55 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    8x4   x16      553.7 us   15.51 TFLOP/s  bit-identical
+== 1008 2032 256 16 1 alpha=0.0625
+base.spv tile  32x32  grid   64x32  x16     4087.5 us    4.11 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid   16x8   x16     1212.9 us   13.83 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid   16x4   x16      969.8 us   17.30 TFLOP/s  bit-identical
+== 1024 256 1024 16 0 
+base.spv tile  32x32  grid    8x32  x16     2328.5 us    3.69 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    2x8   x16      599.7 us   14.32 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    2x4   x16      477.9 us   17.98 TFLOP/s  bit-identical
+== 1008 256 2032 16 0 
+base.spv tile  32x32  grid    8x32  x16     4811.7 us    3.49 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    2x8   x16     1118.3 us   15.00 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    2x4   x16      878.9 us   19.09 TFLOP/s  bit-identical
+== 1000 2056 1008 4 1 alpha=0.0625
+base.spv tile  32x32  grid   65x32  x4      4084.8 us    4.06 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid   17x8   x4      1147.2 us   14.45 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid   17x4   x4       880.4 us   18.83 TFLOP/s  bit-identical
+== 1000 264 1040 4 0 
+base.spv tile  32x32  grid    9x32  x4       694.2 us    3.16 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    3x8   x4       323.1 us    6.80 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    3x4   x4       263.4 us    8.34 TFLOP/s  bit-identical
+== 130 136 48 3 1 
+base.spv tile  32x32  grid    5x5   x3        95.8 us    0.05 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    2x2   x3        79.5 us    0.06 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    2x1   x3        73.2 us    0.07 TFLOP/s  bit-identical
+== 130 136 48 3 0 
+base.spv tile  32x32  grid    5x5   x3        93.1 us    0.05 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    2x2   x3        83.8 us    0.06 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    2x1   x3        71.3 us    0.07 TFLOP/s  bit-identical
+== 1000 2056 1008 4 1 alpha=0.0625 grid_div=2
+base.spv tile  32x32  grid   65x32  x4      4074.7 us    4.07 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid   17x8   x4      1283.1 us   12.92 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid   17x4   x4       948.0 us   17.49 TFLOP/s  bit-identical
+== 1000 264 1040 4 0  grid_div=2
+base.spv tile  32x32  grid    9x32  x4       693.6 us    3.17 TFLOP/s  (baseline)
+t128.spv tile 128x128 grid    3x8   x4       489.8 us    4.48 TFLOP/s  bit-identical
+t256.spv tile 256x128 grid    3x4   x4       364.3 us    6.03 TFLOP/s  bit-identical
