@@ -899,7 +899,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 (G14G B0)") == 30000);  // row carries prefill_budget=30000 (receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md)
-  CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 60000);  // row carries prefill_budget=60000 (receipts/2026-12-17-g17c-prefill-budget-60000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 (G16G B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md)
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 (G16G B1)") == 40000);  // row carries moe_q4_decode_budget=40000 (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
@@ -975,12 +975,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_moe_decode_batch_work("Apple M4 Max (G16C B1)") == 80000);
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 Max (G16C B1)") == 40000);
 
-  // The G17C row (M5 Max) takes {100000, 15000, 60000}: decode budget
-  // calibrated mid-band at 100000; the 15000 prefill cap splits prefill
-  // into smaller submissions that pipeline host emit against GPU exec
-  // (+15% Qwen3-4B prefill512, identical greedy ids — the receipt is
-  // receipts/2026-12-10-w80-g17c-prefill-budget-15000.md); MoE-gather
-  // decode batches narrow to 60000 (pinned below).
+  // The G17C row (M5 Max) takes {100000, 60000, 60000}: decode budget
+  // calibrated mid-band at 100000; the 60000 prefill cap cuts the per-submission
+  // idle that 15000 left once prefill ran past ~700 tok/s (Inkling-2-Mini step
+  // 1024 +8.7%, identical ids — receipts/2026-12-17-g17c-prefill-budget-60000.md);
+  // MoE-gather decode batches use 60000 (pinned below).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
   // The fp coopmat16 gather tile takes over from the per-row route at 12 rows
   // per expert on G17C (8 elsewhere): 8 rows/expert measured 1.206x for the
@@ -1195,7 +1194,7 @@ TEST_CASE("work budget resolves per device name, not per process") {
   // kernel shares the batch (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
-  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 35000);
