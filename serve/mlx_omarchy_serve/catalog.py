@@ -218,12 +218,6 @@ def _check_selection_evidence(where: str, evidence) -> None:
                    SHA256_PATTERN)
 
 
-def budget_ids() -> frozenset:
-    """The model ids budget.py carries per-model scratch constants for."""
-    from mlx_omarchy_serve.budget import MODEL_PREFILL_TOKEN_BYTES
-    return frozenset(MODEL_PREFILL_TOKEN_BYTES)
-
-
 def validate_catalog(obj) -> None:
     """Validate a parsed catalog object against schema v1. Raises CatalogError."""
     _check_keys(obj, ("version", "generated_at", "source", "models"), "catalog",
