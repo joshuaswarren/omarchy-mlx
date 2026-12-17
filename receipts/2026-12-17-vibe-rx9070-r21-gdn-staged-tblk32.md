@@ -1,11 +1,14 @@
-# 2026-12-17 vibe-rx9070-r21-finish: RX 9070 GFX1201 GDN recur8-staged TBLK 16->32 candidate — FALSIFIED for default-ON (prefill -1.46% mean / -3.41% median, 0-ULP all 13 legs, receipts-only)
+# 2026-12-17 vibe-rx9070-r21-finish: RX 9070 GFX1201 GDN recur8-staged TBLK 16->32 candidate — gate not met, within noise (prefill -1.46% mean / -3.41% median, token-identical all 13 legs, receipts-only)
 
 Run #22 finishing Run #21 (`vibe-rx9070-r21-finish`). Candidate `bc79cde6e`
 (branch `vibe-rx9070-prefill-nonqmm-r21`, one commit on `dbf760acd` =
 origin/main at run time): `gated_delta_prefill_recur8_staged.comp` TBLK
-16->32, staging-only, bit-exact claim. Strict isolated-venv interleaved ABBA
-against origin/main says the gate is not met, so this PR is receipts-only and
-the candidate stays OFF default (origin/main TBLK 16 remains the staged route).
+16->32, staging-only, token-identical claim. The exact candidate commit is
+committed at `receipts/2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32/patch/`
+(`git format-patch` of `bc79cde6e` — 3-line TBLK 16->32 diff, auditable).
+Strict isolated-venv interleaved ABBA against origin/main says the gate is
+not met, so this PR is receipts-only and the candidate stays OFF default
+(origin/main TBLK 16 remains the staged route).
 
 ## 0. Setup / hygiene
 
@@ -44,7 +47,13 @@ wheel-stage verified, worker pinned).
 - `MLX_OMARCHY_GDN_RECUR8_STAGED` unset in both arms, so each wheel runs its
   code default (base: staged TBLK 16; candidate: staged TBLK 32).
 
-## 3. Per-leg results (raw: `/tmp/r21/abba-strict.ndjson`)
+## 3. Per-leg results
+
+Raw scratch `/tmp/r21/abba-strict.ndjson` was removed in post-run housekeeping;
+`receipts/2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32/runs/abba-strict-reconstructed.ndjson`
+re-serializes every field below verbatim (one JSON object per leg: leg, arm,
+prefill_tps, prefill_s, decode_tps, ids_sha256_16, ids_first, ids_last,
+device, model, snapshot, prompt_sha256_16, N, seed).
 
 | leg | arm | prefill_tps | prefill_s | decode_tps | ids_sha256_16 |
 |---|---|---|---|---|---|
@@ -63,29 +72,37 @@ wheel-stage verified, worker pinned).
 | 13 | B | 3228.717 | 0.6343 | 81.226 | 1dde94333589d748 |
 
 All 13 legs: `ids_first = [8341, 264, 28628]`, `ids_last = [3790, 383, 264]`,
-device `AMD Radeon RX 9070 (RADV GFX1201)` — 0-ULP, bit-identical generations
-on every leg.
+device `AMD Radeon RX 9070 (RADV GFX1201)` — token-identical generations
+(identical `ids_sha256_16 = 1dde94333589d748`) on every leg. This is a
+token-id equality check, not a logit comparison.
 
-## 4. Verdict
+## 4. Verdict — gate not met, deltas within noise
 
 | metric | A (candidate TBLK 32) | B (origin/main TBLK 16) | delta |
 |---|---|---|---|
 | prefill tok/s mean | 3150.2 | 3196.7 | **-1.46%** |
 | prefill tok/s median | 3117.8 | 3227.8 | **-3.41%** |
+| prefill tok/s min–max | 3089.4–3271.2 | 2988.3–3267.2 | ranges overlap |
+| prefill CV | 2.27% | 3.23% | |
 | decode tok/s mean | 85.74 | 83.73 | +2.40% |
 | decode tok/s median | 86.02 | 82.57 | +4.18% |
+| decode tok/s min–max | 80.3–91.8 | 80.6–91.5 | ranges overlap |
+| decode CV | 5.97% | 4.84% | |
 
 Gate: default-ON only if >= +3.0% real wall-clock prefill win with zero decode
-regression. Prefill is **-1.46% mean / -3.41% median** — the gate is NOT met
-(decode shows no regression, +2.40% mean, but that does not rescue a prefill
-loss). Decision: candidate `bc79cde` stays off default; receipts-only PR on a
-fresh origin/main branch (no stacked unmerged PRs).
+regression. The gate is NOT met: prefill deltas (-1.46% mean / -3.41% median)
+sit inside the within-arm scatter (per-arm spreads ~9% peak-to-peak, CVs
+2.3–3.2%), and a staging-only prefill change "gaining" +2.40% decode mean is
+the noise floor, not a decode effect. What the run demonstrates is that no
++3.0% win exists — not that TBLK 32 is slower. Decision: candidate `bc79cde`
+stays off default; receipts-only PR on a fresh origin/main branch (no stacked
+unmerged PRs).
 
 Cross-check — Run #21 staged-toggle ABBA on the candidate wheel alone
 (`MLX_OMARCHY_GDN_RECUR8_STAGED=1` vs `=0`, same venv, 13 legs,
 `/tmp/r21/abba-staged.ndjson`): flag=1 prefill mean 2827.3 vs flag=0 2837.4
 (-0.36%), decode +1.34% mean, `ids_sha256_16 = 1dde94333589d748` on all legs.
-Consistent: TBLK 32 staging buys nothing on GFX1201.
+Consistent: no demonstrated TBLK 32 gain on GFX1201 in either run.
 
 ## 5. Merge gates run on this branch (current origin/main `0d8d5d3`)
 
@@ -94,4 +111,6 @@ Consistent: TBLK 32 staging buys nothing on GFX1201.
 - `python3 proofs/verify_pin.py` -> exit 0 (`13 source pins match`)
 
 Housekeeping: `/tmp/r21*`, `/tmp/pip-*` scratch removed on jw14m2-linux after
-this PR; `/` back to >= 15G free.
+this PR; `/` back to >= 15G free. The auditable artifacts are committed:
+candidate diff at `patch/gdn-recur8-staged-tblk32-bc79cde6e.patch`, per-leg
+data re-serialized at `runs/abba-strict-reconstructed.ndjson`.

@@ -1,0 +1,44 @@
+From bc79cde6edfc8b14e80360ad8e6fb6708695b909 Mon Sep 17 00:00:00 2001
+From: Mistral Vibe <vibe@mistral.ai>
+Date: Thu, 17 Dec 2026 05:37:37 -0600
+Subject: [PATCH] rx9070 prefill R21 candidate: GDN recur8-staged TBLK 16->32
+ (bit-exact staging-only)
+
+---
+ .../omarchy/shaders/gated_delta_prefill_recur8_staged.comp  | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill_recur8_staged.comp b/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill_recur8_staged.comp
+index 852b8215a..7c995358d 100644
+--- a/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill_recur8_staged.comp
++++ b/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill_recur8_staged.comp
+@@ -6,7 +6,7 @@
+ // (head, t) token row of K, Q, V is read by all sixteen state rows a
+ // 128-thread workgroup carries, so the plain kernel fetches the same
+ // 512-byte row sixteen times as scalar u16 loads. Here the whole
+-// workgroup stages a 16-token block into shared memory once — K, Q and
++// workgroup stages a 32-token block into shared memory once — K, Q and
+ // V as coalesced u32 (two packed bf16) reads, g and beta one scalar
+ // each — then the per-token recurrence reads its own slice out of
+ // shared memory:
+@@ -26,7 +26,7 @@
+ // MLX_OMARCHY_GDN_RECUR8_STAGED=0 restores recur8 for A/B. Masked
+ // prefills keep the MASKED recur32 build exactly as recur8 does.
+ //
+-// Shared footprint: 3 * TBLK * 128 u16 + TBLK (f32 + u16) = 12,384 B.
++// Shared footprint: 3 * TBLK * 128 u16 + TBLK (f32 + u16) = 24,768 B.
+ 
+ #version 460
+ 
+@@ -47,7 +47,7 @@
+ #define ROWS_PER_SG 4u
+ #define WG_THREADS 128u
+ #define ROWS_PER_WG (WG_THREADS / RLANES)
+-#define TBLK 16u
++#define TBLK 32u
+ 
+ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+ 
+-- 
+2.39.5
+
