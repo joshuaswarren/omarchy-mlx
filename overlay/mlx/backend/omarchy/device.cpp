@@ -2150,13 +2150,8 @@ Device::TeardownOutcome Device::teardown_vulkan() {
     completions_->shutdown(plan.destroy_completion_semaphore);
     outcome.completion_handles_destroyed = plan.destroy_completion_semaphore;
   }
-  if (plan.destroy_weight_staging && weight_staging_ != VK_NULL_HANDLE) {
-    dt.UnmapMemory(device_, weight_staging_memory_);
-    dt.DestroyBuffer(device_, weight_staging_, nullptr);
-    dt.FreeMemory(device_, weight_staging_memory_, nullptr);
-    weight_staging_ = VK_NULL_HANDLE;
-    weight_staging_memory_ = VK_NULL_HANDLE;
-    weight_staging_data_ = nullptr;
+  if (plan.destroy_weight_staging && !weight_staging_ring_.empty()) {
+    destroy_weight_staging_ring();
   }
   if (plan.destroy_transfer_staging) {
     if (transfer_fence_ != VK_NULL_HANDLE) {
