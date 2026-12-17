@@ -1,5 +1,14 @@
 # B60 (BMG G21) GDN DvSplit occupancy lever: FALSIFIED at +0.22% decode tok/s after porting it into the fused_chain fold, 0-ULP, engagement proven, 12-leg ABBA (RSI-1 #12799/#13295)
 
+> **Erratum (2026-12-17).** Stage 3's release-wheel ABBA did not exercise the Split4 pair:
+> on a release wheel built from the same patch, total backend dispatches under
+> `bench_decode.py` are identical with `MLX_OMARCHY_GDN_DVSPLIT` unset, `=0` and `=1`
+> (34,384 each), so both arms ran the fused kernel and the +0.22% is an A-vs-A noise
+> measurement. Engagement was proven on a diagnostics wheel only. The lever is therefore
+> **unmeasured on the release wheel**, not falsified there; the diagnostics-wheel result
+> (pair slower per layer) and the no-op env flip on unpatched `main` still stand. Details:
+> `2026-12-17-b60-decode-dispatch-floor/README.md`, section 8.
+
 Wave 3 of the B60 Vulkan decode series after PR #2506 (R2S8W2 x-quad prefetch,
 +3.10% default-ON) and PR #2508 (R2S16 x-prefetch, -1.22% falsified). Gate:
 default-ON only if a matched 12-leg interleaved ABBA proves >= +1.5% decode

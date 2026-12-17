@@ -1,0 +1,36 @@
+#version 450
+// Same matmul stand-in, with the RMSNorm folded into the prologue: every
+// workgroup recomputes the norm of x itself (same reduction tree as norm.comp),
+// so there is no cross-workgroup communication and no extra dispatch.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer W { uvec4 w[]; };
+layout(std430, binding = 1) buffer X { float x[]; };
+layout(std430, binding = 2) buffer Wn { float wn[]; };
+layout(std430, binding = 4) buffer O { float o[]; };
+layout(push_constant) uniform P { uint nvec; uint base; } p;
+shared float sm[256];
+shared float ys[4096];
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  float s = 0.0;
+  for (uint i = t; i < 4096u; i += 256u) { float v = x[i]; s += v * v; }
+  sm[t] = s;
+  barrier();
+  for (uint k = 128u; k > 0u; k >>= 1u) {
+    if (t < k) sm[t] += sm[t + k];
+    barrier();
+  }
+  float r = inversesqrt(sm[0] / 4096.0 + 1e-6);
+  for (uint i = t; i < 4096u; i += 256u) ys[i] = x[i] * r * wn[i];
+  barrier();
+  uint gid = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * 256u;
+  float acc = 0.0;
+  for (uint i = gid; i < p.nvec; i += stride) {
+    uvec4 v = w[p.base + i];
+    uint k = (i * 4u) & 4095u;
+    acc += float(v.x & 255u) * ys[k] + float(v.y & 255u) * ys[(k + 1u) & 4095u]
+         + float(v.z & 255u) * ys[(k + 2u) & 4095u] + float(v.w & 255u) * ys[(k + 3u) & 4095u];
+  }
+  o[gid] = acc;
+}
