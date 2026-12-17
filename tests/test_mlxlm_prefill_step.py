@@ -113,6 +113,11 @@ FULL_TABLE = (
     ("G17S", 2048), ("G14G", 2048), ("G13C", 2048), ("G14C", 2048),
     ("G15G", 2048), ("G16S", 2048), ("G15S", 512), ("G16G", 512),
     ("G13G", 512), ("G13S", 1024),
+    # G17C (M5 Max): measured 2026-12-16 ladder
+    # (receipts/2026-12-16-g17c-fence-ladder.md): longest GPU job
+    # 49.252 ms at 256 against the 1000 ms drm_sched timeout, zero
+    # fault lines to 1024, haiku ids bit-identical at every rung.
+    ("G17C", 256),
 )
 
 
@@ -146,6 +151,8 @@ def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
         # (receipts/2026-12-12-w99-g13g-fence-cap.md).
         ("Apple M1 (G13G)", 512),
         ("Apple M1 Pro (G13S)", 1024),
+        # Measured ladder, receipts/2026-12-16-g17c-fence-ladder.md.
+        ("Apple M5 Max (G17C B1)", 256),
     ],
 )
 def test_measured_devices_lift_the_cap(patched, dev_name, expected):

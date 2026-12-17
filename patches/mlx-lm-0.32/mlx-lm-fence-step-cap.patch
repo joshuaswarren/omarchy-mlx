@@ -19,7 +19,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -60,12 +60,50 @@
+@@ -60,12 +60,56 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -42,6 +42,12 @@
 +    ("G17S", 2048), ("G14G", 2048), ("G13C", 2048), ("G14C", 2048),
 +    ("G15G", 2048), ("G16S", 2048), ("G15S", 512), ("G16G", 512),
 +    ("G13G", 512), ("G13S", 1024),
++    # G17C (Apple M5 Max): measured 2026-12-16 ladder, receipts/
++    # 2026-12-16-g17c-fence-ladder.md. Step 256: longest single GPU
++    # job 49.252 ms against the 1000 ms drm_sched timeout, zero
++    # kernel fault lines to 1024, haiku decode ids bit-identical at
++    # every rung.
++    ("G17C", 256),
 +)
 +
  
