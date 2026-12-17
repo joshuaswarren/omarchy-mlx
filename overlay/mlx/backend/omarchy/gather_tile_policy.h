@@ -44,4 +44,22 @@ inline bool inkling_predown_prefill_fused_part(const std::string& device_name) {
   return device_name.find("G17C") != std::string::npos;
 }
 
+// Whether the nvfp4 V2 gather tile uses the 64-row build instead of the 128-row
+// build. The 128-row build needs 239 registers per thread (one 256-lane
+// workgroup per core, 78.7 percent ALU); the 64-row build halves the
+// accumulators: 175 registers, two workgroups per core. Output is bit-identical
+// (0 of 4,718,592 elements differ on the 2048-row gate_up micro) and its cost
+// is 4213 us vs 5172 us (0.815x). Inkling-2-Mini 2048-token prefill on G17C,
+// A B B A x2, one wheel: step 256 370.48 -> 418.75 tok/s (1.130), step 512
+// 557.03 -> 597.39 (1.072), 2048-prompt ids unchanged, haiku decode ids
+// unchanged. Default on for G17C only; MLX_OMARCHY_GATHER_QMM_FP_TILE_M=64
+// forces it on and =128 off on any part. Pure.
+inline bool gather_qmm_fp_tile_m64_part(const std::string& device_name) {
+  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP_TILE_M");
+      env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "64") == 0;
+  }
+  return device_name.find("G17C") != std::string::npos;
+}
+
 } // namespace mlx::core::omarchy

@@ -6658,13 +6658,21 @@ void dispatch_gather_qmm(
               coop_hw.max_compute_work_group_invocations >= 256u &&
               coop_hw.max_compute_work_group_size[0] >= 256u &&
               coop_hw.max_compute_shared_memory_size >= kGatherQmmV2SharedBytes);
-      const omarchy::ComputeKernel v2_kernel = v2_is_nvfp4
+      // The 64-row nvfp4 twin (half the accumulators per subgroup: fewer
+      // registers, two resident workgroups per core) is the default on G17C;
+      // MLX_OMARCHY_GATHER_QMM_FP_TILE_M=64/128 pins it on/off on any part.
+      const bool v2_m64 = v2_is_nvfp4 &&
+          omarchy::gather_qmm_fp_tile_m64_part(tile_caps.device_name);
+      const omarchy::ComputeKernel v2_kernel = v2_m64
+          ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K32BF16
+          : v2_is_nvfp4
           ? omarchy::ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16
           : (v2_is_mxfp4
                  ? omarchy::ComputeKernel::GatherQmmTileMxfp4Coopmat16V2M128K32BF16
                  : omarchy::ComputeKernel::GatherQmmTileMxfp8Coopmat16V2M128K32BF16);
-      const uint32_t v2_row_groups =
-          static_cast<uint32_t>((index_count + 127u) / 128u);
+      const uint32_t v2_tile_rows = v2_m64 ? 64u : 128u;
+      const uint32_t v2_row_groups = static_cast<uint32_t>(
+          (index_count + v2_tile_rows - 1u) / v2_tile_rows);
       encoder.dispatch_compute(
           v2_kernel,
           fp_tile_bindings,

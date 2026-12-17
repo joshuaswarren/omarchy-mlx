@@ -991,6 +991,10 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // only: pre + GEMM is a single-workgroup K loop there (receipts in the PR).
   CHECK(omarchy::inkling_predown_prefill_fused_part("Apple M5 Max (G17C B1)"));
   CHECK(!omarchy::inkling_predown_prefill_fused_part("Apple M1 Max (G13C)"));
+  // The nvfp4 V2 gather tile takes the 64-row build on G17C only (bit-identical
+  // output, 175 vs 239 registers per thread).
+  CHECK(omarchy::gather_qmm_fp_tile_m64_part("Apple M5 Max (G17C B1)"));
+  CHECK(!omarchy::gather_qmm_fp_tile_m64_part("Apple M2 Max (G14C)"));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host
