@@ -1002,6 +1002,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // scalar ScoresTile kernel is 5x slower per dispatch there), 128 elsewhere.
   CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M5 Max (G17C B1)") == 64);
   CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M2 Max (G14C)") == 128);
+  // The dense Q4 V2 NAX prefill qmm takes the 64-row build on G17C at <= 128
+  // rows (bitwise identical; 2 workgroups per core instead of 1).
+  CHECK(omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 128));
+  CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 129));
+  CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M2 Max (G14C)", 128));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host
