@@ -1587,6 +1587,16 @@ shared vec2 s_fp4_lut[256];
       bp[r] = b_base + row_base[r] * groups_per_row + g0; \
     } \
     uint xp = (x_row >> 3u) + (lane_in_slot << 1u); \
+    uvec4 xa; \
+    uvec4 xb; \
+    /* OOB fix (w71): skip the prologue prefetch on lanes that never enter
+       the loop - for K=64..496 (pairs_per_row<32) they would read past the
+       row end with robustBufferAccess off. Only lanes in the loop prefetch. */ \
+    if (lane_in_slot < pairs_per_row) { \
+      xa = OUTGATE_XQUAD(xp); \
+      xb = OUTGATE_XQUAD(xp + 1u); \
+      xp += 64u; \
+    } \
     for (uint p_ = lane_in_slot; p_ < pairs_per_row; p_ += 32u) { \
       precise float dot[ROWS_PER_SLOT]; \
       precise float input_sum = 0.0; \
@@ -1604,9 +1614,16 @@ shared vec2 s_fp4_lut[256];
         sp[r] += 8u; \
         bp[r] += 8u; \
       } \
-      uvec4 xa = OUTGATE_XQUAD(xp); \
-      uvec4 xb = OUTGATE_XQUAD(xp + 1u); \
-      xp += 64u; \
+      uvec4 xa_next; \
+      uvec4 xb_next; \
+      if (p_ + 32u < pairs_per_row) { \
+        xa_next = OUTGATE_XQUAD(xp); \
+        xb_next = OUTGATE_XQUAD(xp + 1u); \
+        xp += 64u; \
+      } else { \
+        xa_next = xa; \
+        xb_next = xb; \
+      } \
       Q4_QUAD_ROWS(wv[r].x, xa.x, xa.y) \
       Q4_QUAD_ROWS(wv[r].x >> 16u, xa.z, xa.w) \
       Q4_QUAD_ROWS(wv[r].y, xb.x, xb.y) \
@@ -1615,6 +1632,8 @@ shared vec2 s_fp4_lut[256];
         precise float bias_term = input_sum * bias_r[r]; \
         acc[r] += fma(scale_r[r], dot[r], bias_term); \
       } \
+      xa = xa_next; \
+      xb = xb_next; \
     } \
   } else { \
     Q4_ROWS_W2_FALLBACK(W, S, B) \

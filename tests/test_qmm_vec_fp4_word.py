@@ -143,6 +143,16 @@ def test_contract() -> None:
     assert "QmmVecFp4WordSubgroupBF16" in pr
 
 
+def test_xquad_prologue_prefetch_is_lane_guarded() -> None:
+    """K=64..496 (pairs_per_row<32): lanes that never enter the p_ loop must
+    not issue the prologue x-quad prefetch past the row end."""
+    src = SHADER.read_text()
+    prologue = src.index("uvec4 xa; \\")
+    guard = src.index("if (lane_in_slot < pairs_per_row) {", prologue)
+    loop = src.index("for (uint p_ = lane_in_slot; p_ < pairs_per_row", prologue)
+    assert prologue < guard < loop
+
+
 def test_word_matches_scalar_and_float64() -> None:
     import random
 
