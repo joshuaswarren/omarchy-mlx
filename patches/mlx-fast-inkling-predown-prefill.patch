@@ -1,0 +1,34 @@
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -237,6 +237,9 @@
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMaskNorm)
+ NO_GPU_USE_FALLBACK(InklingConvSdpaDecode)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
++bool InklingMessageGatePreDown::prefill_fused_part(Stream) {
++  return false;
++}
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+ NO_GPU_MULTI(KvarnSdpaDecode)
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -4720,7 +4720,8 @@
+       (mg_pin == nullptr || mg_pin[0] == '\0') &&
+       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0) &&
+       n_rows >= 64;
+-  if (InklingMessageGatePreDown::use_fallback(s) || prefill_gemm || h.ndim() < 1 || h.size() == 0 ||
++  if (InklingMessageGatePreDown::use_fallback(s) ||
++      (prefill_gemm && !InklingMessageGatePreDown::prefill_fused_part(s)) || h.ndim() < 1 || h.size() == 0 ||
+       h.shape() != msg.shape() || down_w.ndim() != 2 ||
+       h.dtype() != float32 || msg.dtype() != float32 || down_w.dtype() != bfloat16 ||
+       down_w.shape(1) != 2 * h.shape(-1) || h.shape(-1) < 1 || h.shape(-1) > 4096 ||
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2077,6 +2077,7 @@
+   InklingMessageGatePreDown(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
+       : Custom(stream, std::move(fallback)), eps_(eps) {}
+   static bool use_fallback(Stream s);
++  static bool prefill_fused_part(Stream s);
+   float eps() const { return eps_; }
+   void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
+   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;

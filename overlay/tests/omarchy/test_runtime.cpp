@@ -987,6 +987,10 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // per-row route, 16 rows/expert the tile wins.
   CHECK(omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert("Apple M5 Max (G17C B1)") == 12);
   CHECK(omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert("Apple M2 Max (G14C)") == 8);
+  // A prefill step keeps the fused MessageGate pre-down (token kernel) on G17C
+  // only: pre + GEMM is a single-workgroup K loop there (receipts in the PR).
+  CHECK(omarchy::inkling_predown_prefill_fused_part("Apple M5 Max (G17C B1)"));
+  CHECK(!omarchy::inkling_predown_prefill_fused_part("Apple M1 Max (G13C)"));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host
