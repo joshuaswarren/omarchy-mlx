@@ -16,7 +16,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
+try:
+    import mlx.core as mx
+except ImportError:  # config + name contract need no mlx (Linux CI has none)
+    mx = None
+
+
+def _require_mlx():
+    if mx is None:
+        raise RuntimeError("mlx is required for the attention primitives")
+    return mx
 
 # hybrid_layer_pattern character -> layer kind, verified against the released
 # checkpoint: 'E' slots carry no tensors at all.
@@ -315,6 +324,7 @@ def moe_layers_from_weight_names(names: Iterable[str]) -> tuple[int, ...]:
 
 def mqa_broadcast(kv: mx.array, n_heads: int) -> mx.array:
     """Repeat the single KV head across query heads (MQA, n_kv_heads == 1)."""
+    _require_mlx()
     if kv.shape[-3] != 1:
         raise ValueError(f"expected a single KV head, got {kv.shape[-3]}")
     return mx.repeat(kv, n_heads, axis=-3)
@@ -322,6 +332,7 @@ def mqa_broadcast(kv: mx.array, n_heads: int) -> mx.array:
 
 def nope_rotary(x: mx.array, args: NemoChonkArgs) -> mx.array:
     """NoPE: this architecture applies no rotary embedding, so x is returned."""
+    _require_mlx()
     if not args.is_nope:
         raise NotImplementedError("rotary is not part of the NemoChonk config")
     return x
@@ -329,6 +340,7 @@ def nope_rotary(x: mx.array, args: NemoChonkArgs) -> mx.array:
 
 def dsa_topk_indices(scores: mx.array, topk: int) -> mx.array:
     """Per-query top-k key indices from (..., n_q, n_k) scores."""
+    _require_mlx()
     k = min(topk, scores.shape[-1])
     return mx.argpartition(-scores, kth=k - 1, axis=-1)[..., :k]
 
@@ -340,6 +352,7 @@ def dsa_sparse_attention(q: mx.array, k: mx.array, v: mx.array, topk: int,
     q (..., n_q, d), k/v (..., n_k, d) -> (..., n_q, d). The dropped keys
     contribute nothing, so the selected weights still sum to 1.
     """
+    _require_mlx()
     sc = q.shape[-1] ** -0.5 if scale is None else scale
     scores = (q * sc) @ mx.swapaxes(k, -1, -2)
     idx = dsa_topk_indices(scores, topk)
@@ -352,6 +365,7 @@ def dsa_sparse_attention(q: mx.array, k: mx.array, v: mx.array, topk: int,
 def dsa_indexer_scores(q_idx: mx.array, k_idx: mx.array,
                        args: NemoChonkArgs) -> mx.array:
     """Indexer scores are position-free: rope_head_dim is 0 (match_nope)."""
+    _require_mlx()
     if args.dsa.rope_head_dim != 0:
         raise ValueError(
             f"indexer carries rope_head_dim={args.dsa.rope_head_dim}; "
