@@ -3194,6 +3194,9 @@ enum class ComputeKernel : uint16_t {
   // Same operands and K-order accumulation -> bit-identical output.
   QmmPrefillIntelBF16T128,
   QmmPrefillIntelBF16T256,
+  // GatedDeltaPrefillBF16 built with -DLEGACY_PRODUCTS (each dot product formed
+  // inside its chain stage): the MLX_OMARCHY_GDN_PREFILL_LEGACY=1 fallback.
+  GatedDeltaPrefillLegacyBF16,
   Count,
 };
 

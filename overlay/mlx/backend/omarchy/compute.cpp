@@ -763,6 +763,7 @@
 #include "gated_delta_decode_perrow_pf_conv_gqa_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_bf16.h"
 #include "gated_delta_prefill_bf16.h"
+#include "gated_delta_prefill_legacy_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
 #include "gated_delta_prefill_coopmat_batch_bf16.h"
 #include "gated_delta_prefill_coopmat_split_prep_bf16.h"
@@ -882,6 +883,7 @@
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
 #include "gated_delta_prefill_bf16.h"
+#include "gated_delta_prefill_legacy_bf16.h"
 #include "qmm_fma_precise_f16.h"
 #include "matmul_fma_bf16.h"
 #include "qmm_fma_f16.h"
@@ -3951,6 +3953,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           gated_delta_decode_perrow_composed_bf16_size};
     case ComputeKernel::GatedDeltaPrefillBF16:
       return {gated_delta_prefill_bf16, gated_delta_prefill_bf16_size};
+    case ComputeKernel::GatedDeltaPrefillLegacyBF16:
+      return {
+          gated_delta_prefill_legacy_bf16,
+          gated_delta_prefill_legacy_bf16_size};
     case ComputeKernel::GatedDeltaPrefillCoopmatBF16:
       return {
           gated_delta_prefill_coopmat_bf16,
@@ -6927,6 +6933,21 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   auto [bytes, size] = shader_bytes(kernel);
   if (size == 0 || size % sizeof(uint32_t) != 0) {
     throw std::runtime_error("[omarchy] embedded SPIR-V has an invalid size.");
+  }
+  // The hoisted-products GDN prefill scan keeps its dot-chain hand-off inside
+  // groups of LANES = 4 lanes, so it is exact at any subgroup size >= 4, and it
+  // runs about 1.8x faster in 16-lane subgroups than in the device-wide 32-lane
+  // pin (the driver picks 16 for it when unpinned). Where 16 is not legal it
+  // keeps the global pin. The legacy build stays on the global pin.
+  if (kernel == ComputeKernel::GatedDeltaPrefillBF16 &&
+      subgroup_size_16_admitted_) {
+    return create_pipeline(
+        std::span<const uint32_t>{
+            reinterpret_cast<const uint32_t*>(bytes),
+            size / sizeof(uint32_t)},
+        "main",
+        nullptr,
+        16u);
   }
   // Kernels built at a non-default slot width pin their own
   // subgroup size (the QMM_LANES=16 build runs 16-lane subgroups).
