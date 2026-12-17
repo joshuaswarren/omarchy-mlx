@@ -743,7 +743,9 @@ fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
-# until the parameter is replaced; training keeps the live op. Outputs are
+# until the parameter is replaced; training keeps the live op. The identity
+# StopGradient on the routed indices (Experts, and the fast router's output) is
+# dropped outside training: two graph nodes per MoE visit. Outputs are
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
 

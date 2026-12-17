@@ -1,6 +1,25 @@
 --- a/mlx_lm/models/inkling2/layers.py
 +++ b/mlx_lm/models/inkling2/layers.py
-@@ -1338,6 +1338,28 @@
+@@ -1241,7 +1241,8 @@
+ 
+     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+         x = mx.expand_dims(x, (-2, -3))
+-        indices = mx.stop_gradient(indices)
++        if self.training:
++            indices = mx.stop_gradient(indices)
+         do_sort = indices.size >= 128
+         idx, inv_order = indices, None
+         if do_sort:
+@@ -1287,7 +1288,7 @@
+                 self.routed_scaling_factor,
+                 _ROUTER_SCORE_EPS,
+             )
+-            return mx.stop_gradient(indices), weights
++            return indices, weights
+         logits = hidden_states.astype(mx.float32) @ self.weight.T
+         if not self.training and _use_kernels():
+             return expert_routing(
+@@ -1338,6 +1339,28 @@
          return final_hidden_states.astype(hidden_states.dtype)
  
  
@@ -29,7 +48,7 @@
  class BlockAttentionResidual(nn.Module):
      def __init__(self, dims: int, num_queries: int = 1):
          super().__init__()
-@@ -1353,7 +1375,9 @@
+@@ -1353,7 +1376,9 @@
          norm_eps: float = 1e-6,
      ) -> mx.array:
          dims = partial_block_states.shape[-1]
@@ -40,7 +59,7 @@
          if (
              norm_weight is not None
              and not self.training
-@@ -1503,7 +1527,12 @@
+@@ -1503,7 +1528,12 @@
          self.query = mx.zeros((num_looped_layers, 4, dims), mx.float32)
  
      def __call__(self, bank: tuple, loop_layer_idx: int) -> mx.array:

@@ -1,12 +1,15 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""The parameter-views patch keeps BlockAttentionResidual and MessageInput bit-equal.
+"""The parameter-views patch keeps BlockAttentionResidual, MessageInput and Experts bit-equal.
 
 Every decode token rebuilt a reshape of the depth-attention query and a slice plus
 squeeze of the message query, graph nodes on parameters that never change. The patch
 keeps each view until its parameter is replaced. The output must not move, the second
 call's graph must be smaller, a replaced parameter must invalidate the view, training
-must keep the live op, and the cache must stay out of the parameter tree.
+must keep the live op, and the cache must stay out of the parameter tree. The same
+patch drops the StopGradient that Experts put on the routed indices and the fast
+router put on its output outside training, where it is the identity and costs a graph
+node per MoE visit; training keeps it.
 
 The behavior tests run on CPU mlx against an installed mlx_lm that carries the patch;
 the original module is rebuilt by reverse-applying the patch to a copy of it. Without
@@ -157,6 +160,45 @@ def test_a_replaced_parameter_drops_the_cached_view(layers):
     reference.eval()
     reference.query = mx.full((DIMS,), 2.0, mx.float32)
     assert mx.array_equal(live(block, partial), reference(block, partial)).item()
+
+
+def _expert_args():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        hidden_size=DIMS,
+        intermediate_size=16,
+        n_routed_experts=8,
+        mlp_gate_softcap=8.0,
+        mlp_up_softcap=8.0,
+    )
+
+
+def _dot(mx, *outputs):
+    buf = io.StringIO()
+    mx.export_to_dot(buf, *outputs)
+    return buf.getvalue()
+
+
+def test_experts_drop_the_identity_stop_gradient_outside_training(layers):
+    import mlx.core as mx
+
+    original, patched = layers
+    reference, serving = original.Experts(_expert_args()), patched.Experts(_expert_args())
+    serving.update(reference.parameters())
+    reference.eval()
+    serving.eval()
+    mx.random.seed(2)
+    x = mx.random.normal((1, 1, DIMS)).astype(mx.float32)
+    indices = mx.array([[[3, 0, 7, 5]]], dtype=mx.uint32)
+    mx.eval(x, indices, reference.parameters())
+    want, got = reference(x, indices), serving(x, indices)
+    assert "StopGradient" in _dot(mx, want)
+    assert "StopGradient" not in _dot(mx, got)
+    mx.eval(want, got)
+    assert mx.array_equal(want, got).item()
+    serving.train()
+    assert "StopGradient" in _dot(mx, serving(x, indices))
 
 
 def test_training_keeps_the_live_op_and_the_cache_stays_out_of_the_parameters(layers):
