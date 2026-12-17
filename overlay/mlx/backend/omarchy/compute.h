@@ -3197,6 +3197,11 @@ enum class ComputeKernel : uint16_t {
   // GatedDeltaPrefillBF16 built with -DLEGACY_PRODUCTS (each dot product formed
   // inside its chain stage): the MLX_OMARCHY_GDN_PREFILL_LEGACY=1 fallback.
   GatedDeltaPrefillLegacyBF16,
+  // 64-row twin of the dense Q4 V2 NAX qmm tile: half the accumulators per
+  // subgroup (fewer GPRs, more resident workgroups per core, no wasted rows at
+  // M <= 64). Same K order per cell. Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmPrefillQ4Coopmat16NaxV2M64K32BF16,
   Count,
 };
 

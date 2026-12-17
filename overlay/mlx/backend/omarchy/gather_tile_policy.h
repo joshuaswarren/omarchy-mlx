@@ -96,4 +96,27 @@ inline size_t inkling_router_coopmat_min_rows(const std::string& device_name) {
   return device_name.find("G17C") != std::string::npos ? 64u : 128u;
 }
 
+// Whether the dense Q4 V2 NAX prefill qmm uses the 64-row build instead of
+// the 128-row build for a dispatch of `rows` rows. AGX shaderdb: the 128-row
+// build needs 239 registers per thread (384 threads per core: one workgroup,
+// 4:4 spills) and computes 128 rows even when fewer exist; the 64-row build is
+// 199 registers, 512 threads per core (two workgroups), no spills. Output is
+// bitwise identical (same K order per cell). Micro, median of 20 calls, four
+// shapes: 64-row / 128-row time 0.89-0.92 at M=64, 0.83-0.86 at M=128,
+// 0.83-0.98 at M=256, 0.81-1.24 at M=512 (loses on the K=3072 shape). Prefill
+// on G17C, A B B A x2 on one wheel: step 128 1.037x, step 256 1.008x (noise).
+// MLX_OMARCHY_QMM_PREFILL_TILE_M=64/128 pins it on/off on any part; otherwise
+// G17C only, at rows <= kQmmPrefillM64MaxRows. Pure.
+inline constexpr size_t kQmmPrefillM64MaxRows = 128u;
+inline bool qmm_prefill_q4_tile_m64_part(
+    const std::string& device_name,
+    size_t rows) {
+  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PREFILL_TILE_M");
+      env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "64") == 0;
+  }
+  return device_name.find("G17C") != std::string::npos &&
+      rows <= kQmmPrefillM64MaxRows;
+}
+
 } // namespace mlx::core::omarchy
