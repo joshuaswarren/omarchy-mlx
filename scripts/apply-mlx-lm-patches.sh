@@ -118,6 +118,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
   mlx-lm-prefill-keep-cache.patch
+  mlx-lm-prefill-keep-cache-b60.patch
   mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
@@ -744,10 +745,11 @@ fi
 # Prefill keeps the allocator cache between chunks: mx.clear_cache() after every
 # chunk returned the chunk's scratch to the system (37 to 148 ms per call on
 # Inkling-2-Mini, G17C), and the next chunk allocated it again. The last chunk
-# still clears before decode. G17C only by default; MLX_OMARCHY_PREFILL_KEEP_CACHE=1/0
+# still clears before decode. G17C and B60 by default; MLX_OMARCHY_PREFILL_KEEP_CACHE=1/0
 # forces it on/off on any part. 0.31.3 series only (unmeasured on the 0.32 line).
 if [[ "$SERIES" == "patches" ]]; then
-  apply mlx-lm-prefill-keep-cache.patch
+  apply mlx-lm-prefill-keep-cache.patch mlx-lm-prefill-keep-cache-b60.patch
+  apply mlx-lm-prefill-keep-cache-b60.patch
 else
   echo "prefill-keep-cache: 0.31.3 series only; skipped on $SERIES"
 fi
