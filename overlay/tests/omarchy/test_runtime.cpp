@@ -52,6 +52,7 @@
 #include "mlx/backend/omarchy/cpu_uclamp.h"
 #include "mlx/backend/omarchy/honeykrisp_identity.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/fused_chain.h"
 #include "mlx/backend/omarchy/trace.h"
@@ -981,6 +982,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // receipts/2026-12-10-w80-g17c-prefill-budget-15000.md); MoE-gather
   // decode batches narrow to 60000 (pinned below).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
+  // The fp coopmat16 gather tile takes over from the per-row route at 12 rows
+  // per expert on G17C (8 elsewhere): 8 rows/expert measured 1.206x for the
+  // per-row route, 16 rows/expert the tile wins.
+  CHECK(omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert("Apple M5 Max (G17C B1)") == 12);
+  CHECK(omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert("Apple M2 Max (G14C)") == 8);
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host
