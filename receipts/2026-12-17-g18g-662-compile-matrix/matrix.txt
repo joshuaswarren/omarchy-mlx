@@ -1,0 +1,23 @@
+host: m6  kernel: 7.3.0-m6-union+  boot_id: 64fcdda3-62f4-471f-a4bc-44f880cd5eb4  load: 0.57
+driver: vulkan-aurora 1:26.3.0_devel.20261207.235908.3f330c97708-1
+glslc: 2026.4
+probe: ~/icmpsel-repro/compile-probe (vkCreateDevice + vkCreateComputePipelines only; 4 SSBO bindings, 256 B push constants)
+
+== A. issue #662 repro kit (prebuilt SPIR-V)
+divmod_i64                       4152 B  6075312d  VK_SUCCESS
+abs16                            1040 B  f2f14c1e  VK_SUCCESS
+sign16                           1040 B  08c44852  VK_SUCCESS
+eq16                             1244 B  2cb4a74f  VK_SUCCESS
+elementwise_i64                 14444 B  6bd0124c  VK_SUCCESS
+vop_11                           4532 B  32d27943  REFUSED: asr at line 24062 [d32:reg14 s0=32:reg30.cache s1=16:imm#31 lod=0 dim=0]
+
+== B. omarchy-mlx origin/main 8a4b0540 shaders (int_elementwise.comp)
+combined I64                    25124 B  5e8a230c  VK_SUCCESS
+combined U64                    14664 B  99f1d34d  VK_SUCCESS
+single-op I64 op11               4532 B  32d27943  REFUSED: asr at line 24062 [d32:reg14 s0=32:reg30.cache s1=16:imm#31 lod=0 dim=0]
+single-op variants (G18_OP_ONLY 0..18 x I64/U64 = 38): created=37 refused=1 ( I64_op11 )
+
+== C. patched int_elementwise.comp (INT_ABS for USE_I64)
+combined I64                    25148 B  cfd7b419  VK_SUCCESS
+combined U64                    14664 B  99f1d34d  VK_SUCCESS
+single-op variants (G18_OP_ONLY 0..18 x I64/U64 = 38): created=38 refused=0
