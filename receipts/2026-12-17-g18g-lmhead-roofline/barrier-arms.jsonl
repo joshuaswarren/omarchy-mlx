@@ -1,0 +1,12 @@
+{"arm": "default", "env": "(none)", "label": "tiny1", "median_ms": 3.444, "min_ms": 3.0687}
+{"arm": "default", "env": "(none)", "label": "dep200", "median_ms": 7.2788, "min_ms": 6.4543}
+{"arm": "default", "env": "(none)", "label": "indep200", "median_ms": 7.311, "min_ms": 6.1577}
+{"arm": "default", "env": "(none)", "label": "big_dep20", "median_ms": 22.9129, "min_ms": 22.4404}
+{"arm": "gated_off", "env": "MLX_OMARCHY_GATED_BARRIERS=0", "label": "tiny1", "median_ms": 3.2001, "min_ms": 2.9152}
+{"arm": "gated_off", "env": "MLX_OMARCHY_GATED_BARRIERS=0", "label": "dep200", "median_ms": 124.7238, "min_ms": 101.9135}
+{"arm": "gated_off", "env": "MLX_OMARCHY_GATED_BARRIERS=0", "label": "indep200", "median_ms": 129.2601, "min_ms": 100.8255}
+{"arm": "gated_off", "env": "MLX_OMARCHY_GATED_BARRIERS=0", "label": "big_dep20", "median_ms": 53.3685, "min_ms": 53.0305}
+{"arm": "compute_barrier", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "label": "tiny1", "median_ms": 3.3996, "min_ms": 2.5318}
+{"arm": "compute_barrier", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "label": "dep200", "median_ms": 7.3019, "min_ms": 5.9953}
+{"arm": "compute_barrier", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "label": "indep200", "median_ms": 7.013, "min_ms": 6.5256}
+{"arm": "compute_barrier", "env": "MLX_OMARCHY_COMPUTE_BARRIER=1", "label": "big_dep20", "median_ms": 22.852, "min_ms": 22.1025}
