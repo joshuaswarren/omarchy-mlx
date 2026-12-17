@@ -1,0 +1,56 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -1338,6 +1338,28 @@
+         return final_hidden_states.astype(hidden_states.dtype)
+ 
+ 
++def _parameter_view(owner: nn.Module, key: Any, source: mx.array, make) -> mx.array:
++    """make(source), reused while `source` is the same parameter array.
++
++    A reshape or slice of a parameter is rebuilt as graph nodes on every
++    decode token although its value never changes. The view is kept outside
++    the module dict (object.__setattr__) so it is not a parameter, and is
++    rebuilt when the parameter is replaced. Training keeps the live op.
++    """
++    if owner.training:
++        return make(source)
++    cache = owner.__dict__.get("_parameter_views")
++    if cache is None:
++        cache = {}
++        object.__setattr__(owner, "_parameter_views", cache)
++    hit = cache.get(key)
++    if hit is not None and hit[0] is source:
++        return hit[1]
++    view = make(source)
++    cache[key] = (source, view)
++    return view
++
++
+ class BlockAttentionResidual(nn.Module):
+     def __init__(self, dims: int, num_queries: int = 1):
+         super().__init__()
+@@ -1353,7 +1375,9 @@
+         norm_eps: float = 1e-6,
+     ) -> mx.array:
+         dims = partial_block_states.shape[-1]
+-        q = self.query.reshape(-1, dims)
++        q = _parameter_view(
++            self, dims, self.query, lambda p: p.reshape(-1, dims)
++        )
+         if (
+             norm_weight is not None
+             and not self.training
+@@ -1503,7 +1527,12 @@
+         self.query = mx.zeros((num_looped_layers, 4, dims), mx.float32)
+ 
+     def __call__(self, bank: tuple, loop_layer_idx: int) -> mx.array:
+-        q = self.query[loop_layer_idx : loop_layer_idx + 1].squeeze(0)
++        q = _parameter_view(
++            self,
++            loop_layer_idx,
++            self.query,
++            lambda p: p[loop_layer_idx : loop_layer_idx + 1].squeeze(0),
++        )
+         return _depth_attention(*bank, q, use_kernel=not self.training)
+ 
+ 

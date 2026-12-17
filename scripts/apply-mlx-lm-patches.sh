@@ -117,6 +117,7 @@ SERIES_PATCHES=(
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
+  mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
   local name="$1"
@@ -739,6 +740,12 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi
+# Parameter views built once: BlockAttentionResidual reshaped its query and
+# MessageInput sliced and squeezed its query row on every decode token, four
+# graph nodes per loop visit on a value that never changes. The view is now kept
+# until the parameter is replaced; training keeps the live op. Outputs are
+# bit-identical. Applies last: its hunks anchor on the final layers.py.
+apply mlx-lm-inkling2-parameter-views.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
