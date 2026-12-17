@@ -5742,6 +5742,33 @@ void dispatch_gather_qmm(
   // (15.9 MB per call at 128 experts) to select a few, which is 212 of
   // 493 us per call on the M2 (notebook H86).
   const char* direct_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_DIRECT");
+  // Sorted nvfp4 prefill at few rows per expert: the grouped W2 route (weights
+  // read once per group of up to 4 rows of one expert, 0-ULP to the per-row W2
+  // kernel) in slices of 128 rows. It takes the rows before any tile, so it
+  // carries every guard of the group4 block below (kill switches, capabilities,
+  // alignment): a decline there must not have skipped the tiles.
+  const char* g4_pre_group4_env =
+      omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4");
+  const char* g4_pre_lut_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+  const bool fp4_g4_prefill = right_sorted && fp_mode && m == 1 && transpose &&
+      bits == 4 && group_size == 16 && (k % 64) == 0 &&
+      out.dtype() == bfloat16 && (params.flags & 8u) == 0u &&
+      use_fp_word_caps && (direct_env == nullptr || direct_env[0] != '0') &&
+      (g4_pre_group4_env == nullptr || g4_pre_group4_env[0] != '0') &&
+      (g4_pre_lut_env == nullptr || g4_pre_lut_env[0] != '0') &&
+      encoder.device().compute().binding_limit() >= 7 &&
+      (params.lhs_offset % 8u) == 0u && (params.rhs_offset % 2u) == 0u &&
+      scales_d.size() <= std::numeric_limits<uint32_t>::max() &&
+      (tile_caps.subgroup_size == 32u ||
+       tile_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (tile_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      tile_caps.max_compute_work_group_invocations >= 256u &&
+      tile_caps.max_compute_work_group_size[0] >= 256u &&
+      tile_caps.max_compute_shared_memory_size >= 128u * 3u * 4u &&
+      index_count > 128 &&
+      index_count <= omarchy::gather_qmm_fp4_group4_prefill_max_rows_per_expert(
+                         tile_caps.device_name) *
+              tile_experts;
 #ifdef MLX_OMARCHY_BF16_DIRECT
   // Direct 16x16x16 BF16 cooperative-matrix tiled sorted-expert FP prefill
   // (shaders/gather_qmm_tile_fp_coopmat16_bf16.comp): nvfp4 (bits=4, group=16,
@@ -5794,6 +5821,7 @@ void dispatch_gather_qmm(
                   : size_t{8}) *
                  tile_experts);
   const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
+      !fp4_g4_prefill &&
       ((fp_mode && fp_layout_ok) || affine48_layout_ok ||
        (affine5_layout_ok && coopmat16_forced)) &&
       coopmat16_rows_ok &&
@@ -5858,7 +5886,7 @@ void dispatch_gather_qmm(
       ? (index_count >= 16)
       : (index_count >= 64 && index_count >= fp_coopmat8_min_rpe * tile_experts);
   const bool use_tile_fp_coopmat8 = !use_tile_coopmat16 && right_sorted &&
-      m == 1 && transpose && fp_mode && fp_layout_ok &&
+      !fp4_g4_prefill && m == 1 && transpose && fp_mode && fp_layout_ok &&
       fp_coopmat8_rows_ok && !fp_coopmat8_disabled &&
       (fp_coopmat8_forced || !tile_env_disabled) &&
       (direct_env == nullptr || direct_env[0] != '0') &&
@@ -7199,7 +7227,7 @@ void dispatch_gather_qmm(
     }
     const bool use_fp4_group4 = out.dtype() == bfloat16 && bits == 4 &&
         !fp4_lut_disabled && fp4_group4_enabled && aligned_fp4_scales &&
-        index_count >= 16 && index_count <= 128 &&
+        index_count >= 16 && (index_count <= 128 || fp4_g4_prefill) &&
         (fp_caps.subgroup_size == 32u ||
          fp_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
         (fp_caps.subgroup_operations &
@@ -7262,37 +7290,6 @@ void dispatch_gather_qmm(
                 fp_hw.max_compute_shared_memory_size >=
                     kGatherQmmExpertGroup4SharedBytes);
       }
-      array group_table(
-          Shape{static_cast<int>(1 + 10 * index_count)}, uint32, nullptr, {});
-      array::Flags gt_flags;
-      gt_flags.contiguous = true;
-      gt_flags.row_contiguous = true;
-      gt_flags.col_contiguous = true;
-      group_table.set_data(
-          allocate_omarchy(group_table.nbytes()),
-          group_table.size(),
-          Strides{1},
-          gt_flags,
-          0);
-      encoder.add_temporary(group_table);
-      std::array<omarchy::ComputeBinding, 3> group_p1_bindings{
-          binding(lhs_d),
-          binding(rhs_d),
-          binding(group_table)};
-      encoder.dispatch_compute(
-          omarchy::ComputeKernel::GatherQmmExpertGroup4,
-          group_p1_bindings,
-          params,
-          1u,
-          1u,
-          1u);
-      std::array<omarchy::ComputeBinding, 6> group_p2_bindings{
-          binding(x_d),
-          binding(scales_d),
-          binding(w_d),
-          binding(out),
-          binding(group_table),
-          gs_d ? binding(*gs_d) : binding(rhs_d)};
       const auto g4_l8 = nvfp4_group4_lanes8_kernel(fp_caps.device_name);
       const auto mx_g4_l8 = mxfp4_group4_lanes8_kernel(fp_caps.device_name);
       const omarchy::ComputeKernel fp4_group4_kernel =
@@ -7318,16 +7315,61 @@ void dispatch_gather_qmm(
                      : 32u);
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + g4_cols - 1u) / g4_cols;
-      const uint32_t total_wgs = checked_u32(
-          static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
-      encoder.dispatch_compute(
-          fp4_group4_kernel,
-          group_p2_bindings,
-          params,
-          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
-          1u,
-          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-              omarchy::kMaxComputeGroupCountX);
+      // Pass 1 groups one slice of up to 128 rows in shared memory; sorted
+      // prefill runs one pass-1 + pass-2 pair per slice, each with its own
+      // group table and a shifted index/output window.
+      constexpr size_t kGroup4SliceRows = 128u;
+      for (size_t slice_off = 0; slice_off < index_count;
+           slice_off += kGroup4SliceRows) {
+        const size_t slice_rows =
+            std::min(kGroup4SliceRows, static_cast<size_t>(index_count) - slice_off);
+        omarchy::ComputeParams slice_params = params;
+        slice_params.shape[0] = checked_u32(slice_rows, tag, out);
+        slice_params.in_strides[0] += checked_u32(slice_off, tag, out);
+        slice_params.out_strides[0] += checked_u32(slice_off, tag, out);
+        slice_params.output_offset += checked_u32(slice_off * n, tag, out);
+        array group_table(
+            Shape{static_cast<int>(1 + 10 * slice_rows)}, uint32, nullptr, {});
+        array::Flags gt_flags;
+        gt_flags.contiguous = true;
+        gt_flags.row_contiguous = true;
+        gt_flags.col_contiguous = true;
+        group_table.set_data(
+            allocate_omarchy(group_table.nbytes()),
+            group_table.size(),
+            Strides{1},
+            gt_flags,
+            0);
+        encoder.add_temporary(group_table);
+        std::array<omarchy::ComputeBinding, 3> group_p1_bindings{
+            binding(lhs_d),
+            binding(rhs_d),
+            binding(group_table)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::GatherQmmExpertGroup4,
+            group_p1_bindings,
+            slice_params,
+            1u,
+            1u,
+            1u);
+        std::array<omarchy::ComputeBinding, 6> group_p2_bindings{
+            binding(x_d),
+            binding(scales_d),
+            binding(w_d),
+            binding(out),
+            binding(group_table),
+            gs_d ? binding(*gs_d) : binding(rhs_d)};
+        const uint32_t total_wgs = checked_u32(
+            static_cast<uint64_t>(slice_rows) * wg_per_batch, tag, out);
+        encoder.dispatch_compute(
+            fp4_group4_kernel,
+            group_p2_bindings,
+            slice_params,
+            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
+      }
       return;
     }
     const bool fp4_w2_r4_part =

@@ -998,6 +998,10 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // ...and its K=64 build (same output, 0.845x time) on G17C only.
   CHECK(omarchy::gather_qmm_fp_tile_k64_part("Apple M5 Max (G17C B1)"));
   CHECK(!omarchy::gather_qmm_fp_tile_k64_part("Apple M2 Max (G14C)"));
+  // Sorted nvfp4 prefill at up to 8 rows per expert runs the grouped W2 route on
+  // G17C only (0-ULP to the per-row kernel); other parts keep it off.
+  CHECK(omarchy::gather_qmm_fp4_group4_prefill_max_rows_per_expert("Apple M5 Max (G17C B1)") == 8);
+  CHECK(omarchy::gather_qmm_fp4_group4_prefill_max_rows_per_expert("Apple M2 Max (G14C)") == 0);
   // The Inkling router's prefill scores GEMM starts at 64 rows on G17C (the
   // scalar ScoresTile kernel is 5x slower per dispatch there), 128 elsewhere.
   CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M5 Max (G17C B1)") == 64);
