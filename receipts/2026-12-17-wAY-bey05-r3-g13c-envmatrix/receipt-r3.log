@@ -1,0 +1,46 @@
+wheel: /home/joshuawarren/scratch/wAY-bey05-r3/wt/dist/mlx_omarchy-0.32.4.dev202612171014+5994386f6b-cp314-cp314-linux_aarch64.whl
+alias: /home/joshuawarren/scratch/wAY-bey05-r3/wt/dist/mlx-0.32.4.dev202612171014+5994386f6b-py3-none-any.whl
+
+[notice] A new release of pip is available: 26.2.2 -> 26.3.1
+[notice] To update, run: /home/joshuawarren/venvs/wAY-bey05-r3/bin/python -m pip install --upgrade pip
+Traceback (most recent call last):
+  File "<stdin>", line 1, in <module>
+ModuleNotFoundError: No module named 'mlx_omarchy'
+=== --cell 4b2048 --arms ship,blk6,blk8,lGPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-17T10:28:45Z count=2
+FOREIGN-GPU pid=1765 ns=0 cyc=0 dev=other comm=chromium
+FOREIGN-GPU pid=1902 ns=0 cyc=0 dev=other comm=chromium
+FOREIGN-GPU-USED count=0
+okens": 63, "ids": "8d16a3902e8f7c05", "ptok": 1921}
+{"tag": "4b2048-blk8-p0", "rc": 0, "wall_s": 8.5, "tps": 88.44, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-lm16-p0", "rc": 0, "wall_s": 8.5, "tps": 88.26, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-lm16-p1", "rc": 0, "wall_s": 8.5, "tps": 88.41, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-blk8-p1", "rc": 0, "wall_s": 8.4, "tps": 88.23, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-blk6-p1", "rc": 0, "wall_s": 8.5, "tps": 87.35, "gen_tokens": 63, "ids": "8d16a3902e8f7c05", "ptok": 1921}
+{"tag": "4b2048-ship-p1", "rc": 0, "wall_s": 8.5, "tps": 88.64, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-ship-p2", "rc": 0, "wall_s": 8.5, "tps": 88.66, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-blk6-p2", "rc": 0, "wall_s": 8.5, "tps": 88.41, "gen_tokens": 63, "ids": "8d16a3902e8f7c05", "ptok": 1921}
+{"tag": "4b2048-blk8-p2", "rc": 0, "wall_s": 8.5, "tps": 88.18, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-lm16-p2", "rc": 0, "wall_s": 8.9, "tps": 87.52, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-lm16-p3", "rc": 0, "wall_s": 8.9, "tps": 87.66, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-blk8-p3", "rc": 0, "wall_s": 8.5, "tps": 87.96, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+{"tag": "4b2048-blk6-p3", "rc": 0, "wall_s": 8.5, "tps": 87.35, "gen_tokens": 63, "ids": "8d16a3902e8f7c05", "ptok": 1921}
+{"tag": "4b2048-ship-p3", "rc": 0, "wall_s": 8.4, "tps": 88.91, "gen_tokens": 63, "ids": "ec901b0bb6d7d999", "ptok": 1921}
+DONE 4b2048
+=== --cell 4b512 --arms ship,lm16 --pairs 3 ===
+{"tag": "4b512-ship-p0", "rc": 0, "wall_s": 5.1, "tps": 97.09, "gen_tokens": 127, "ids": "4e37a371a63d9050", "ptok": 451}
+{"tag": "4b512-lm16-p0", "rc": 0, "wall_s": 5.0, "tps": 96.73, "gen_tokens": 127, "ids": "4e37a371a63d9050", "ptok": 451}
+{"tag": "4b512-lm16-p1", "rc": 0, "wall_s": 5.1, "tps": 96.58, "gen_tokens": 127, "ids": "4e37a371a63d9050", "ptok": 451}
+{"tag": "4b512-ship-p1", "rc": 0, "wall_s": 5.0, "tps": 97.4, "gen_tokens": 127, "ids": "4e37a371a63d9050", "ptok": 451}
+{"tag": "4b512-ship-p2", "rc": 0, "wall_s": 5.0, "tps": 97.13, "gen_tokens": 127, "ids": "4e37a371a63d9050", "ptok": 451}
+{"tag": "4b512-lm16-p2", "rc": 0, "wall_s": 5.0, "tps": 96.86, "gen_tokens": 127, "ids": "4e37a371a63d9050", "ptok": 451}
+DONE 4b512
+=== --cell 9b2048 --arms ship,lm16 --pairs 3 ===
+{"tag": "9b2048-ship-p0", "rc": 0, "wall_s": 14.8, "tps": 56.48, "gen_tokens": 63, "ids": "9ad473b7f1a465e9", "ptok": 1921}
+{"tag": "9b2048-lm16-p0", "rc": 0, "wall_s": 14.2, "tps": 56.4, "gen_tokens": 63, "ids": "9ad473b7f1a465e9", "ptok": 1921}
+{"tag": "9b2048-lm16-p1", "rc": 0, "wall_s": 13.7, "tps": 56.36, "gen_tokens": 63, "ids": "9ad473b7f1a465e9", "ptok": 1921}
+{"tag": "9b2048-ship-p1", "rc": 0, "wall_s": 13.6, "tps": 56.47, "gen_tokens": 63, "ids": "9ad473b7f1a465e9", "ptok": 1921}
+{"tag": "9b2048-ship-p2", "rc": 0, "wall_s": 13.7, "tps": 56.5, "gen_tokens": 63, "ids": "9ad473b7f1a465e9", "ptok": 1921}
+{"tag": "9b2048-lm16-p2", "rc": 0, "wall_s": 13.8, "tps": 56.2, "gen_tokens": 63, "ids": "9ad473b7f1a465e9", "ptok": 1921}
+DONE 9b2048
+ALL-DONE
