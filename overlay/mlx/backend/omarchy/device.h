@@ -2653,6 +2653,20 @@ inline bool gather_qmm_tile_coopmat16_default_part(
   return device_name.find("G17C") != std::string::npos ||
          device_name.find("RADV GFX1201") != std::string::npos;
 }
+// Minimum average rows per expert (index_count over the leading weight batch)
+// for the unforced coopmat16 route on the fp (nvfp4/mxfp4/mxfp8) gathers. The
+// tile's cost barely moves with rows (the grid is 18 x rows/128 workgroups,
+// occupancy bound), so the per-row W2R4S8 route wins while rows per expert
+// are few. Inkling-2-Mini on G17C (M5 Max), 2048-token prefill, 4 legs per
+// arm: at 8 rows per expert (step 128) MLX_OMARCHY_GATHER_QMM_COOPMAT16=0
+// ran 274.71 vs 227.85 tok/s (1.206x, haiku decode ids unchanged); at 16
+// rows per expert (step 256) the tile is faster by dispatch time (gate_up
+// 5354 us vs 7151 us per-row). The crossover sits between: 12. Every other
+// part keeps 8. Pure.
+inline size_t gather_qmm_tile_coopmat16_fp_min_rows_per_expert(
+    const std::string& device_name) {
+  return device_name.find("G17C") != std::string::npos ? 12u : 8u;
+}
 // Direct 8x8x8 cooperative-matrix tiled sorted-expert affine prefill
 // (gather_qmm_tile_affine_coopmat8.comp, bf16 build): default on for Apple M4 Pro
 // (G16S, 8x8x8 bf16 coopmat) and Apple M2 Max (G14C). On G14C the default

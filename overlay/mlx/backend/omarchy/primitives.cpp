@@ -5747,7 +5747,13 @@ void dispatch_gather_qmm(
       tile_env != nullptr && tile_env[0] == '0';
   const bool coopmat16_rows_ok = coopmat16_forced
       ? (index_count >= 16)
-      : (index_count >= 64 && index_count >= 8 * tile_experts);
+      : (index_count >= 64 &&
+         index_count >=
+             (fp_mode
+                  ? omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert(
+                        tile_caps.device_name)
+                  : size_t{8}) *
+                 tile_experts);
   const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
       ((fp_mode && fp_layout_ok) || affine48_layout_ok ||
        (affine5_layout_ok && coopmat16_forced)) &&
