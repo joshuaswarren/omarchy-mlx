@@ -99,8 +99,10 @@ under 0.3% at N=2048.
   lengths at every rung.
 - Other Intel Arc parts (for example the B580, same BMG G21 die) are not measured and keep
   cap 64 and upstream chunking; the row and the alignment are tagged `Pro B60`.
-- The tail alignment applies to `generate_step` (single request). The batch generator and
-  speculative paths keep upstream chunking.
+- The tail alignment applies to `generate_step` (single request) and to the Inkling2 MTP and
+  LoopAhead prefill loops (`mlx-lm-inkling2-mtp.patch`, `mlx-lm-inkling2-loopahead.patch`,
+  both routed through `_omarchy_prefill_chunk`; the ABBA above measured `generate_step` only).
+  The batch generator and the speculative-decoding prefill keep upstream chunking.
 - Decode is not touched; the decode ids in each leg are part of the hash above.
 - Next lever: `QmmPrefillIntelBF16M32` is 68% of prefill GPU time at about 10 TFLOP/s;
   `GatedDeltaPrefillBF16` is 12%. A faster tile is the next prefill step, and out of scope
@@ -108,9 +110,10 @@ under 0.3% at N=2048.
 
 ## Gates
 
-- `python3 -m pytest tests/test_mlxlm_prefill_step.py`: 79 passed, 1 skipped (both patch
+- `python3 -m pytest tests/test_mlxlm_prefill_step.py`: 85 passed, 1 skipped (both patch
   series apply with `--fuzz=0`; new tests pin the cap row, the B60-only alignment, the
-  kill switch, and the chunk schedule: 512 tokens at chunk 512 -> `[496, 15]`, at 256 ->
+  kill switch, the MTP and LoopAhead prefill loops (their patched loop bodies are executed
+  with a stub model and must produce the `generate_step` schedule), and the chunk schedule: 512 tokens at chunk 512 -> `[496, 15]`, at 256 ->
   `[256, 240, 15]`; other devices keep `[511]`).
 - `bash scripts/apply-mlx-lm-patches.sh` applies the whole series cleanly to a pristine
   mlx-lm 0.32.0 tree. `tests/test_apply_mlxlm_series.py` has the same 8 environment

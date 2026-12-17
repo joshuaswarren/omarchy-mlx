@@ -440,3 +440,107 @@ def test_kill_switch_restores_the_upstream_schedule(patched, monkeypatch):
 def test_generate_step_calls_the_chunk_helper(patched):
     src = patched[1].read_text()
     assert src.count("n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)") == 1
+
+
+def _added_block(series, patch_name, new_file, first, last):
+    """The added lines of `new_file` from the line starting `first` through the one starting `last`,
+    without the diff '+', dedented to run as a function body."""
+    import textwrap
+    text = (REPO / series / patch_name).read_text().split("\n")
+    start = text.index("+++ b/" + new_file)
+    body = []
+    for line in text[start + 2:]:
+        if line.startswith("diff --git"):
+            break
+        if line.startswith("+"):
+            body.append(line[1:])
+    i = next(k for k, l in enumerate(body) if l.startswith(first))
+    j = next(k for k in range(i, len(body)) if body[k].lstrip().startswith(last))
+    return textwrap.dedent("\n".join(body[i:j + 1]))
+
+
+class _Arr:
+    """Just enough of an mx array for the prefill loops: .size, slicing, [None]."""
+
+    def __init__(self, n):
+        self.size = n
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, _ = key.indices(self.size)
+            return _Arr(max(0, stop - start))
+        return self
+
+
+def _run_loop(source, env):
+    exec(compile("def _loop(" + ", ".join(env) + "):\n"
+                 + "\n".join("    " + l for l in source.split("\n"))
+                 + "\n    return sizes\n", "<loop>", "exec"), env_globals := {})
+    return env_globals["_loop"](*env.values())
+
+
+def _generate_stub(source, dev_name):
+    ns = namespace(source, mx=SimpleNamespace(device_info=lambda: {"device_name": dev_name}))
+    return SimpleNamespace(_omarchy_prefill_chunk=ns["_omarchy_prefill_chunk"],
+                           _omarchy_rechoose_step=lambda step, *_: step)
+
+
+def _loopahead_sizes(series, source, dev_name, total, step):
+    code = _added_block(series, "mlx-lm-inkling2-loopahead.patch",
+                        "mlx_lm/models/inkling2/loopahead.py",
+                        "    while prompt.size > 1:", "step = generate._omarchy_rechoose_step")
+    sizes = []
+    model = lambda x, cache=None: sizes.append(x.size)  # noqa: E731
+    mx = SimpleNamespace(eval=lambda *_: None, clear_cache=lambda: None)
+    # the helper is only reached through the hasattr guard in the patched loop
+    env = {"prompt": _Arr(total), "step": step, "model": model, "cache": [SimpleNamespace(state=0)],
+           "mx": mx, "generate": _generate_stub(source, dev_name), "auto": False, "reserved": False,
+           "sizes": sizes}
+    return _run_loop(code, env)
+
+
+def _mtp_sizes(series, source, dev_name, total, step):
+    code = _added_block(series, "mlx-lm-inkling2-mtp.patch", "mlx_lm/models/inkling2/mtp.py",
+                        "        rest = y", "step = generate._omarchy_rechoose_step")
+    sizes = []
+
+    def run(x):
+        sizes.append(x.size)
+        return None, None
+
+    mx = SimpleNamespace(eval=lambda *_: None, clear_cache=lambda: None, arange=lambda *a, **k: 0,
+                         int32=None)
+    mtp = SimpleNamespace(observe=lambda *a, **k: None, _ctx_k=None, _ctx_v=None)
+    env = {"y": _Arr(total), "step": step, "_run": run, "mtp": mtp, "mx": mx,
+           "model_cache": [SimpleNamespace(state=0)], "generate": _generate_stub(source, dev_name),
+           "auto": False, "reserved": False, "sizes": sizes}
+    return _run_loop(code, env)
+
+
+@pytest.mark.parametrize("walker", [_loopahead_sizes, _mtp_sizes])
+def test_mtp_and_loopahead_prefill_loops_round_the_final_chunk(patched, monkeypatch, walker):
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_ALIGN", raising=False)
+    version, source = patched
+    series = "patches" if version == "0.31.3" else "patches/mlx-lm-0.32"
+    # same schedule as generate_step on the B60 ...
+    assert walker(series, source, B60, 512, 512) == [496, 15]
+    assert walker(series, source, B60, 512, 256) == [256, 240, 15]
+    assert walker(series, source, B60, 2048, 1024) == _schedule(source, B60, 2048, 1024)
+    # ... and the upstream schedule everywhere else, or with the kill switch
+    assert walker(series, source, "Apple M1 Max (G13C C0)", 512, 512) == [511]
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_ALIGN", "0")
+    assert walker(series, source, B60, 512, 512) == [511]
+
+
+def test_every_inkling2_prefill_loop_asks_the_chunk_helper(patched):
+    # Any other patch that adds a min(step, <remaining> - 1) prefill loop must route through
+    # generate._omarchy_prefill_chunk too, or the B60 keeps its ragged final chunk there.
+    version, _ = patched
+    series = "patches" if version == "0.31.3" else "patches/mlx-lm-0.32"
+    import re
+    for name in ("mlx-lm-inkling2-mtp.patch", "mlx-lm-inkling2-loopahead.patch"):
+        text = (REPO / series / name).read_text()
+        loops = re.findall(r"^\+\s+n = min\(step, (\S+) - 1\)\n\+\s+if hasattr\(generate, \"_omarchy_prefill_chunk\"\):\n"
+                           r"\+\s+n = generate\._omarchy_prefill_chunk\(n, (\S+) - 1\)$", text, re.M)
+        assert loops and all(a == b for a, b in loops), name
+        assert text.count("n = min(step, ") == len(loops), name
