@@ -86,11 +86,45 @@ difference between traced 8- and 16-token runs).
   not 15-17%.
 - A perfect lm_head kernel at 150 GB/s would save about 0.3 ms (<1%), below the standing +2.0%
   default-on bar. No lm_head kernel change is proposed.
-- The 187 dispatches per token at 17-20 us each are 3.2-3.7 ms (8-10% of the token) and the
-  eval round trip is ~3.4 ms. Both are larger than anything left in the lm_head. Whether they
-  sit on the decode critical path is not measured here: mlx-lm overlaps the next token's graph
-  with the current one, and this board reports `valid_bits: 0`, so there are no per-dispatch
-  GPU timestamps to split host encode time from GPU launch time.
+- The 187 dispatches per token at 17-20 us each are 3.2-3.7 ms (8-10% of the token), larger
+  than anything left in the lm_head. Section 5 shows this cost is GPU-side launch latency, so
+  decode pays it on its critical path.
+
+## 5. The per-dispatch cost is launch latency, not host work and not barriers
+
+`dispatch_split.py` (`host-vs-wait.jsonl`): `mx.async_eval` return time (graph build, encode,
+submit) vs the wait that follows, with process CPU time for each:
+
+| Graph | Host ms | Wait ms | CPU during wait ms |
+|---|---|---|---|
+| 1 tiny dispatch | 0.004 | 3.04 | 0.02 |
+| 200 independent tiny dispatches | 0.25 | 6.51 | 0.37 |
+| 400 independent tiny dispatches | 0.53 | 11.11 | 0.73 |
+| one 64 MB elementwise op | 0.008 | 5.10 | 0.02 |
+| the 64 MB op + 200 tiny dispatches | 0.27 | 8.45 | 0.39 |
+
+Host encode is ~1.3 us per dispatch. The 17-20 us per dispatch is spent while no host thread
+is busy, so it is on the GPU/driver side, and 200 tiny dispatches after a long kernel add the
+same 3.35 ms as on their own: they do not hide behind real work.
+
+Barriers do not explain it. The trace counters (`mlx_omarchy_trace_snapshot`,
+`launch-vs-barrier.jsonl`): 200 dependent dispatches emit 200 compute-scoped barriers and 1
+full barrier and take 6.53 ms; 200 independent dispatches emit 1 + 1 (199 skipped) and take
+6.67 ms. Compute-scoped barriers cost nothing measurable on this board. Full barriers are
+expensive: with `MLX_OMARCHY_GATED_BARRIERS=0` (a full barrier per dispatch) the same 200
+dispatches take 124.7-129.3 ms, ~0.6 ms per full barrier (`barrier-arms.jsonl`).
+
+Decode per token (`decode-counters.jsonl`, tokens 8-24 of a greedy mlx-lm run): 1 submission,
+0 copies, 0 fills, 187 dispatches, 187 compute-scoped barriers, 1 full barrier. The dispatch
+mix (`decode-kernel-census.tsv`) is already about 5 fused dispatches per layer over 36 layers
+(2 ResNorm GEMVs, 1 fused QKV, 1 SDPA with RoPE, 1 SwiGLU GEMV) plus 7 for the embedding,
+lm_head and mlx-lm's logprob/argmax tail.
+
+So on G18G each token pays ~3.2 ms of dispatch launch latency (187 x ~17 us) and one full
+barrier (at most ~0.6 ms). The first is in the dispatch path below this repository (Honeykrisp
+driver or GPU firmware), since host encode is cheap and barriers are not the cost; the decode
+graph leaves little to fuse short of cross-layer kernels. The second is at most ~1.5% of the
+token, under the +2.0% bar on its own.
 
 ## What would re-open lm_head kernel work
 
@@ -99,15 +133,18 @@ board where the N sweep above shows a marginal rate well below the rest of decod
 
 ## What the next step needs
 
-Splitting the 17-20 us per dispatch into host encode time and GPU launch time (host CPU time
-across an eval of 200 dispatches; per-dispatch timestamps if a later driver reports
-`valid_bits > 0`). If it is host encode time that mlx-lm already overlaps, decode is not paying
-it; if it is GPU-side, fewer dispatches per token is the lever, not faster kernels.
+The ~17 us launch latency per dispatch on G18G is the largest fixed cost per decode token
+measured here. Attributing it needs the driver side: whether the Honeykrisp compute launch
+path adds a cache flush or a firmware round trip per dispatch, and how the same 200-dispatch
+probe (`indep_counters.py`) compares on other Apple GPUs running the same ICD.
 
 ## Files
 
 - `lmhead_probe.py` - single-shape GEMV timing and logits digest
 - `lmhead_diag.py` - GB/s vs N, split head, read rate
 - `eval_latency.py`, `barrier_cost.py` - eval round trip and per-dispatch cost
+- `dispatch_split.py` - host encode vs GPU wait
+- `decode_counters.py`, `indep_counters.py` - trace counters per decode token and per graph
 - `route-sweep.jsonl`, `bandwidth-vs-n.jsonl`, `eval-latency.jsonl`, `dispatch-cost.jsonl`,
-  `dispatch-counts.jsonl` - raw rows
+  `dispatch-counts.jsonl`, `host-vs-wait.jsonl`, `barrier-arms.jsonl`, `decode-counters.jsonl`,
+  `launch-vs-barrier.jsonl`, `decode-kernel-census.tsv` - raw rows

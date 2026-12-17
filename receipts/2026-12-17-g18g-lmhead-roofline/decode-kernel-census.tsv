@@ -1,0 +1,12 @@
+per_token	enum	kernel
+72	798	QmmVecQ4ResNormBF16R2S8W2Vec
+36	1470	QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w
+36	804	SdpaDecodeOnlineRopeSg32BF16Hd128G13C
+36	801	QmmVecQ4SwigluBF16R2S8W2Fast
+1	817	GatherDequantNormBF16
+1	799	QmmVecQ4WordSubgroupBF16R2S8W2Fast
+1	730	BinarySimpleBF16
+1	641	LogSumExpCombineBF16
+1	638	LogSumExpChunkBF16
+1	635	ArgReduceCombine
+1	634	ArgReduceChunkBF16
