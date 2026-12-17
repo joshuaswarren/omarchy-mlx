@@ -1,0 +1,8 @@
+{"label": "chain1", "dispatches": 2}
+{"label": "chain100", "dispatches": 200}
+{"label": "chain400", "dispatches": 800}
+{"label": "indep200", "dispatches": 200}
+{"label": "decode_8_tokens", "dispatches_total": 4105}
+{"label": "decode_16_tokens", "dispatches_total": 5601}
+{"label": "decode_per_token", "dispatches": 187.0}
+{"label": "decode64_qwen3_8b_4bit", "decode_tps": 25.8533, "per_token_ms": 38.7, "generated": 64, "ids_sha256_16": "23e27240da41aaa5", "prefill_tps": 57.0801, "defer_tokens": "0"}
