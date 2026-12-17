@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..896cb0b
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/mtp.py
-@@ -0,0 +1,1155 @@
+@@ -0,0 +1,1156 @@
 +# Copyright © 2026 Apple Inc.
 +
 +"""DSpark multi-token-prediction draft head for Inkling 2.
@@ -1010,6 +1010,7 @@ index 00000000..896cb0b
 +                y.size
 +                + max((getattr(c, "offset", 0) for c in model_cache), default=0),
 +                generate._omarchy_prefill_headroom_bytes(),
++                generate._omarchy_prefill_retained_layers(model),
 +            )
 +            reserved = generate._omarchy_reserve_kv(
 +                model_cache, y.size, max_tokens, None

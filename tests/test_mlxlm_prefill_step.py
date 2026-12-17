@@ -22,7 +22,8 @@ from mlx_omarchy_serve import budget  # noqa: E402
 PATCH = "mlx-lm-prefill-step-memory.patch"
 FENCE = "mlx-lm-fence-step-cap.patch"
 GIB = 1024 ** 3
-HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes"}
+HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes",
+           "_omarchy_prefill_retained_layers"}
 
 
 @pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
@@ -179,12 +180,42 @@ def test_estimator_constants_match_the_serve_budget(patched):
     assert ns["_OMARCHY_PREFILL_TOKEN_BYTES"] == budget.PREFILL_TOKEN_BYTES
     assert ns["_OMARCHY_PREFILL_SCORE_HEADS"] == budget.PREFILL_SCORE_HEADS
     assert ns["_OMARCHY_PREFILL_SCORE_TENSOR_BYTES"] == budget.PREFILL_SCORE_TENSOR_BYTES
+    assert ns["_OMARCHY_PREFILL_RETAINED_PLANE_BYTES"] == budget.PREFILL_RETAINED_PLANE_BYTES
     assert ns["_OMARCHY_PREFILL_MARGIN"] == budget.PREFILL_MARGIN
     # the chosen chunk fits under the same estimate the serve path admits requests with
     step = chooser(patched[1])
     for context, headroom in ((8192, 3_050_000_000), (32768, 3_050_000_000), (4096, 2 * GIB)):
         chosen = step(None, context, headroom)
         assert budget.prefill_scratch_bytes(chosen, context) <= headroom or chosen == 64
+
+
+def test_discrete_retained_layers_shrink_the_chunk(patched, monkeypatch):
+    # RTX 5060 Ti, Qwen3-4B-4bit, ctx1921 measured (Q4-2048-OOM-1): a
+    # single-eval prefill retains all 36 layers' [32,T,L] f32 score planes
+    # (17.0 GB) and OOMs a ~13.7 GB headroom; the per-chunk-only estimate
+    # passes 2048 and dies. With the retention term the ladder picks 1024.
+    monkeypatch.setenv("MLX_OMARCHY_FENCE_CAP", "0")
+    step = chooser(patched[1])
+    headroom = 13_700_000_000
+    assert step(None, 1921, headroom) == 2048
+    assert step(None, 1921, headroom, retained_layers=36) == 1024
+    assert budget.prefill_scratch_bytes(1024, 1921, retained_layers=36) <= headroom
+
+
+def test_retained_layers_helper_is_discrete_only(patched):
+    ns = namespace(
+        patched[1],
+        mx=SimpleNamespace(device_info=lambda: {"unified_memory": 0}))
+    model = SimpleNamespace(args=SimpleNamespace(num_hidden_layers=36))
+    assert ns["_omarchy_prefill_retained_layers"](model) == 36
+    unified = namespace(
+        patched[1],
+        mx=SimpleNamespace(device_info=lambda: {"unified_memory": 1}))
+    assert unified["_omarchy_prefill_retained_layers"](model) == 0
+    no_args = namespace(
+        patched[1],
+        mx=SimpleNamespace(device_info=lambda: {"unified_memory": 0}))
+    assert no_args["_omarchy_prefill_retained_layers"](object()) == 0
 
 
 class Fs:
@@ -238,6 +269,33 @@ def test_headroom_follows_a_heap_the_backend_raised_after_python_started(patched
 def test_headroom_does_not_read_hk_sysmem_or_proc_from_python(patched, monkeypatch):
     fn = headroom_fn(patched[1], monkeypatch, total=20 * GIB, active=GIB, hk="1")
     assert fn() == 19 * GIB
+
+
+def test_headroom_uses_device_local_heap_on_discrete(patched, monkeypatch):
+    # device_info total_memory sums every heap including the host-mapped
+    # BAR (50 GB on a 16 GB RTX 5060 Ti); the device-local heap is the one
+    # prefill planes actually allocate from.
+    import importlib.metadata as md
+    monkeypatch.setattr(md, "version", lambda name: "0.32.4.dev")
+    fields = {
+        "get_active_memory": lambda: 2_000_000_000,
+        "device_info": lambda: {
+            "total_memory": 50 * GIB,
+            "unified_memory": 0,
+            "device_local_memory": 16 * GIB,
+        },
+    }
+    ns = namespace(patched[1], mx=SimpleNamespace(**fields),
+                   open=Fs(MEMINFO).open)
+    assert ns["_omarchy_prefill_headroom_bytes"]() == 16 * GIB - 2_000_000_000
+    fields["device_info"] = lambda: {
+        "total_memory": 32 * GIB,
+        "unified_memory": 1,
+        "device_local_memory": 16 * 1024 * 1024,
+    }
+    ns = namespace(patched[1], mx=SimpleNamespace(**fields),
+                   open=Fs(MEMINFO).open)
+    assert ns["_omarchy_prefill_headroom_bytes"]() == 32 * GIB - 2_000_000_000
 
 
 def test_headroom_is_none_off_omarchy(patched, monkeypatch):

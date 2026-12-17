@@ -228,6 +228,14 @@ struct CapabilityReport {
   // 32 on a binned M4 Max J616c vs 40 on the full die).
   uint32_t shader_core_count{0};
   size_t total_memory{0};
+  // Largest heap carrying VK_MEMORY_HEAP_DEVICE_LOCAL_BIT — the card's
+  // real VRAM on discrete GPUs. total_memory alone is the largest
+  // HOST_VISIBLE heap, which on discrete devices can include the
+  // host-mapped BAR window and so over-reports what device-local
+  // allocations can use. On Apple-UMA drivers it reports the whole
+  // memory pool (33.4 GB on Borealis/G13C, same as total_memory);
+  // readers must key on unified_memory, not this value.
+  size_t device_local_memory{0};
   VkDeviceSize max_allocation_size{0};
   VkDeviceSize max_buffer_size{0};
   VkDeviceSize max_storage_buffer_range{0};

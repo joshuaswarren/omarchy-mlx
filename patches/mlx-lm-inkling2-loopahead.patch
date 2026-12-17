@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..3f2ce4f
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/loopahead.py
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,253 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""LoopAhead decoding for a looped Inkling2 model, without training.
@@ -200,6 +200,7 @@ index 0000000..3f2ce4f
 +            prefill_step_size,
 +            total + max((getattr(c, "offset", 0) for c in cache), default=0),
 +            generate._omarchy_prefill_headroom_bytes(),
++            generate._omarchy_prefill_retained_layers(model),
 +        )
 +        reserved = generate._omarchy_reserve_kv(cache, total, max_tokens, None)
 +    else:

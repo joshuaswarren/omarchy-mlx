@@ -19,7 +19,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -67,11 +67,49 @@
+@@ -68,12 +68,50 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -46,7 +46,8 @@
 +
  
  
- def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
+ def _omarchy_prefill_step(requested, context_tokens, headroom_bytes,
+                           retained_layers=0):
      if requested is not None:
          return requested
 +    fence_cap = None
@@ -69,8 +70,8 @@
      if headroom_bytes is None:
          return _OMARCHY_PREFILL_STEPS[0]
      for step in _OMARCHY_PREFILL_STEPS:
-@@ -84,7 +119,7 @@
-             * _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
+@@ -91,7 +129,7 @@
+             * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
          ) * _OMARCHY_PREFILL_MARGIN
          if scratch <= headroom_bytes:
 -            return step

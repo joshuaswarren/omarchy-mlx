@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -56,6 +56,62 @@
+@@ -56,6 +56,95 @@
  DEFAULT_QUANTIZED_KV_START = 5000
  
  
@@ -11,13 +11,15 @@
 +# exceeds 2048, so a host with room is unchanged. The estimate is serve/mlx_omarchy_serve/budget.py PREFILL_*;
 +# tests/test_mlxlm_prefill_step.py keeps the two in step.
 +_OMARCHY_PREFILL_TOKEN_BYTES = 161 * 1024
++_OMARCHY_PREFILL_RETAINED_PLANE_BYTES = 4
 +_OMARCHY_PREFILL_SCORE_HEADS = 32
 +_OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
 +_OMARCHY_PREFILL_MARGIN = 1.15
 +_OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
 +
 +
-+def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
++def _omarchy_prefill_step(requested, context_tokens, headroom_bytes,
++                          retained_layers=0):
 +    if requested is not None:
 +        return requested
 +    if headroom_bytes is None:
@@ -30,6 +32,11 @@
 +            * context_tokens
 +            * _OMARCHY_PREFILL_SCORE_HEADS
 +            * _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
++            + retained_layers
++            * tokens
++            * context_tokens
++            * _OMARCHY_PREFILL_SCORE_HEADS
++            * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
 +        ) * _OMARCHY_PREFILL_MARGIN
 +        if scratch <= headroom_bytes:
 +            return step
@@ -37,16 +44,22 @@
 +
 +
 +def _omarchy_prefill_headroom_bytes():
-+    """Honeykrisp heap bytes not held by live arrays, or None where this does not apply.
++    """Allocatable heap bytes not held by live arrays, or None where this does not apply.
 +
-+    The heap is the one the backend reports (device_info total_memory), not a value re-derived here: the backend
-+    raises it for its own process on large hosts with a C-level setenv that Python cannot see, and drirc can set it.
++    The heap is the one the backend reports: total_memory on unified hosts, device_local_memory on discrete parts
++    (total_memory there sums every heap incl. the host-mapped BAR). Not re-derived here: the backend raises it for
++    its own process on large hosts with a C-level setenv that Python cannot see, and drirc can set it.
 +    """
 +    import importlib.metadata
 +
 +    try:
 +        importlib.metadata.version("mlx-omarchy")
-+        heap = int(mx.device_info()["total_memory"])
++        info = mx.device_info()
++        if info.get("unified_memory"):
++            heap = int(info["total_memory"])
++        else:
++            heap = int(info.get("device_local_memory") or
++                       info["total_memory"])
 +        if heap <= 0:
 +            return None
 +        return heap - mx.get_active_memory()
@@ -60,10 +73,30 @@
 +        return None
 +
 +
++def _omarchy_prefill_retained_layers(model):
++    """Per-layer f32 score planes held until the eval ends, or 0.
++
++    Discrete heaps (unified_memory=0) charge the conservative bound: a
++    non-flash prefill route can materialize one [q_heads, T, L] f32 score
++    plane per layer, and allocator temporaries are not released inside one
++    eval, so a single-eval prefill can hold num_hidden_layers of them
++    (measured on an RTX 5060 Ti: 36 x 32 x 1921 x 1921 x 4B = 17 GB;
++    ALLOC_STATS releases=0). Unified-memory hosts recycle temporaries
++    mid-eval; the per-chunk score term alone models them.
++    """
++    try:
++        if mx.device_info().get("unified_memory"):
++            return 0
++    except Exception:
++        return 0
++    return int(
++        getattr(getattr(model, "args", model), "num_hidden_layers", 0) or 0)
++
++
  def str2bool(string):
      return string.lower() not in ["false", "f"]
  
-@@ -313,7 +369,7 @@
+@@ -313,7 +401,7 @@
      logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]] = None,
      max_kv_size: Optional[int] = None,
      prompt_cache: Optional[Any] = None,
@@ -72,7 +105,7 @@
      kv_bits: Optional[int] = None,
      kv_group_size: int = 64,
      quantized_kv_start: int = 0,
-@@ -376,6 +432,13 @@
+@@ -376,6 +464,14 @@
  
      prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
  
@@ -81,6 +114,7 @@
 +        (len(input_embeddings) if input_embeddings is not None else len(prompt))
 +        + max((getattr(c, "offset", 0) for c in prompt_cache), default=0),
 +        _omarchy_prefill_headroom_bytes(),
++        _omarchy_prefill_retained_layers(model),
 +    )
 +
      quantize_cache_fn = functools.partial(
