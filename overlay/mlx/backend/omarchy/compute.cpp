@@ -1635,6 +1635,8 @@
 #include "qmm_intel_bf16_m32.h"
 #include "qmm_intel_bf16_t128.h"
 #include "qmm_intel_bf16_t256.h"
+#include "matmul_bf16_coopmat_xe16_t128.h"
+#include "matmul_bf16_coopmat_xe16_t256.h"
 #include "qmm_intel_q2_bf16.h"
 #include "qmm_intel_q3_bf16.h"
 #include "qmm_intel_q6_bf16.h"
@@ -4843,6 +4845,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_intel_bf16_t128, qmm_intel_bf16_t128_size};
     case ComputeKernel::QmmPrefillIntelBF16T256:
       return {qmm_intel_bf16_t256, qmm_intel_bf16_t256_size};
+    case ComputeKernel::MatmulBF16CoopmatXe16T128:
+      return {matmul_bf16_coopmat_xe16_t128, matmul_bf16_coopmat_xe16_t128_size};
+    case ComputeKernel::MatmulBF16CoopmatXe16T256:
+      return {matmul_bf16_coopmat_xe16_t256, matmul_bf16_coopmat_xe16_t256_size};
     case ComputeKernel::QmmPrefillIntelQ2BF16:
       return {qmm_intel_q2_bf16, qmm_intel_q2_bf16_size};
     case ComputeKernel::QmmPrefillIntelQ3BF16:
@@ -5046,6 +5052,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillIntelF16:
     case ComputeKernel::QmmPrefillIntelF16M32:
     case ComputeKernel::MatmulBF16CoopmatXe16:
+    case ComputeKernel::MatmulBF16CoopmatXe16T128:
+    case ComputeKernel::MatmulBF16CoopmatXe16T256:
     case ComputeKernel::QmmPrefillCoopmat16XeBF16:
     case ComputeKernel::QmmPrefillCoopmatBF16x16:
     case ComputeKernel::SdpaCausalFlashCoopmat16BF16:
