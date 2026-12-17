@@ -29135,12 +29135,21 @@ void GatedDeltaUpdate::eval_gpu(
     return;
   }
 
-  // Chunked two-pass scan: pass 0 (one workgroup per head) computes the
-  // per-chunk initial states into a snapshot scratch; pass 1 (heads x
-  // chunks) replays the tokens chunk-parallel and writes the outputs.
-  // Chunk-parallel arithmetic is identical token-by-token to the single
-  // workgroup scan, so outputs are bit-identical to it.
-  constexpr uint32_t kGdnChunk = 64;
+  // Scan over the tokens: with a chunk size below T this is a chunked
+  // two-pass scan: pass 0 (one workgroup per head) computes the per-chunk
+  // initial states into a snapshot scratch; pass 1 (heads x chunks) replays
+  // the tokens chunk-parallel and writes the outputs. Chunk-parallel
+  // arithmetic is identical token-by-token to the single workgroup scan, so
+  // outputs are bit-identical to it. The default chunk is the whole sequence
+  // (one pass, one workgroup group per head): the hoisted-products scan runs
+  // the output chain alongside the state chain, so the single pass costs
+  // about 1.3x pass 0 alone and beats pass 0 plus the chunk-parallel pass 1
+  // (3.2 ms against 5.2 ms at T = 1024 on the Arc Pro B60).
+  // MLX_OMARCHY_GDN_PREFILL_CHUNKED=1 restores the 64-token chunks.
+  static const bool gdn_chunked =
+      omarchy::env_flag("MLX_OMARCHY_GDN_PREFILL_CHUNKED");
+  const uint32_t kGdnChunk =
+      gdn_chunked ? 64u : std::max<uint32_t>(static_cast<uint32_t>(T), 1u);
   uint32_t chunks = (static_cast<uint32_t>(T) + kGdnChunk - 1) / kGdnChunk;
   size_t snap_elems = chunks > 1
       ? static_cast<size_t>(Hv) * Dv * Dk * (chunks - 1)
