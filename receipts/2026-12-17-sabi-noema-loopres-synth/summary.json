@@ -1,0 +1,41 @@
+{
+ "date": "2026-12-17",
+ "lane": "wG5",
+ "model": "sabicap/sabi-noema-1.5 (LoopRes R=2)",
+ "claim": "synthetic-exact parity of the MLX LoopRes driver vs a NumPy transcription of the upstream vLLM plugin router; A_FULL per-pass cache isolation; deterministic greedy decode",
+ "router_parity_max_abs": 2.529440012111195e-06,
+ "router_sites": [
+  [
+   2,
+   0
+  ],
+  [
+   2,
+   1
+  ],
+  [
+   2,
+   1
+  ]
+ ],
+ "greedy_ids": [
+  20,
+  6,
+  79,
+  20,
+  32,
+  88,
+  11,
+  40,
+  2,
+  2,
+  26,
+  41
+ ],
+ "greedy_sha256_16": "c9b5bc1c2f943328",
+ "greedy_runs": 2,
+ "greedy_tokens": 12,
+ "tests": "python3 -m pytest tests/test_mlx_lm_qwen35_loopres.py -q: 12 passed",
+ "no_weights_downloaded": true,
+ "host": "opencode-go container, mlx-cpu 0.32.4 (omarchy build)"
+}

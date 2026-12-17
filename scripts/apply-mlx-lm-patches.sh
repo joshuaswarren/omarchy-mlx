@@ -490,6 +490,14 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
 # Max G14C: adapter attaches, syndrome early-exit engages (pass histogram
 # 24/15/26 over 65 decode tokens), coherent output.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-loop.py" "$VENV"
+# Sabi Noema-1.5 LoopRes (R=2) sidecar for qwen3_5: a model directory
+# bundling loopres_adapter/ (adapter_config.json + adapter.safetensors,
+# sabicap/sabi-noema-1.5 layout) replays its middle-layer core R=2 passes
+# with SEPARATE per-pass KV + GDN state slots (A_FULL) and the FP32
+# depth-wise router from the adapter. No bundled adapter means
+# byte-for-byte stock behavior. MLX_OMARCHY_LOOPRES overrides the pass
+# count (1 disables); MLX_OMARCHY_NO_LOOPRES=1 skips attachment.
+python3 "$ROOT/scripts/patch-mlx-lm-qwen35-loopres.py" "$VENV"
 # Qwen3-Next dense MLP, single-token rows: write silu(gate) * up as raw ops so
 # the backend's GEMV store-epilogue fold fires (32 fewer dispatches per
 # Qwen3.5-9B decode token). Same operands and bf16 rounding as the compiled
