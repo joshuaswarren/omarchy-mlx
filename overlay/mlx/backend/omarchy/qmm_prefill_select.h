@@ -802,4 +802,38 @@ inline IntelQmmTile intel_qmm_tile(
   return IntelQmmTile::M32;
 }
 
+// Tile pick for the Xe16 dense bf16 matmul (shaders/matmul_coopmat_xe16_big.comp). The 128x128 and 256x128 builds
+// keep the 32x32 build's ordered 8x16x16 matmad chain over K per output element, so the output bits are identical
+// (verified over every element by tests/omarchy/matmul_tile_bench, including M, N and K tails, both rhs
+// orientations, alpha and the persistent-loop path). Arc Pro B60 (BMG G21), us for the 32x32 / 128x128 / 256x128
+// build, batch 16: 1024 x 2048 x 256 (rhs column-major) 4254 / 1221 / 975, 1024 x 256 x 2048 (rhs row-major)
+// 4702 / 1111 / 839. The staged operands use 16-byte loads, so the lhs must be row-major, K a multiple of 16, N a
+// multiple of 8, and every element offset, row gap and batch stride a multiple of 8 (the caller passes that as
+// `aligned`). The row thresholds and device limits mirror intel_qmm_tile().
+enum class Xe16DenseTile { M32, T128, T256 };
+
+inline Xe16DenseTile xe16_dense_tile(
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t flags,
+    bool aligned,
+    uint32_t max_invocations,
+    uint32_t max_shared_bytes) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_NO_MATMUL_XE16_BIG");
+  if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+    return Xe16DenseTile::M32;
+  }
+  if (!aligned || (flags & 4u) != 0u || k == 0u || k % 16u != 0u || n % 8u != 0u || n < 64u) {
+    return Xe16DenseTile::M32;
+  }
+  if (m >= 192u && max_invocations >= 1024u && max_shared_bytes >= 49152u) {
+    return Xe16DenseTile::T256;
+  }
+  if (m >= 64u && max_invocations >= 512u && max_shared_bytes >= 32768u) {
+    return Xe16DenseTile::T128;
+  }
+  return Xe16DenseTile::M32;
+}
+
 } // namespace mlx::core::omarchy

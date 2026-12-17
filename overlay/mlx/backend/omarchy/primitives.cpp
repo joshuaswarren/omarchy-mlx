@@ -2218,6 +2218,44 @@ void dispatch_matmul(
         checked_u32(batch_count, name, out));
     return;
   }
+#ifdef MLX_OMARCHY_BF16_DIRECT
+  // Large-tile build of the Xe16 dense bf16 matmul (shaders/matmul_coopmat_xe16_big.comp):
+  // 128x128 or 256x128 output tiles per workgroup, same ordered chain of 8x16x16
+  // matmad steps over K per output element, so the stored bits equal the 32x32
+  // build's. It needs 16-byte aligned operand rows (every element offset, row gap
+  // and batch stride a multiple of 8), a row-major lhs, K % 16 == 0 and N % 8 == 0;
+  // anything else keeps the 32x32 build. The attention scores and probs products
+  // (batched, K = head dim or the kv length) are what it serves.
+  // MLX_OMARCHY_NO_MATMUL_XE16_BIG=1 keeps the 32x32 build for A/B runs (xe16_dense_tile()).
+  if (kernel == omarchy::ComputeKernel::MatmulBF16CoopmatXe16) {
+    bool aligned = ((params.lhs_offset | params.rhs_offset | params.lhs_gap |
+                     params.rhs_gap) & 7u) == 0u;
+    for (uint32_t axis = 0; aligned && axis < params.dims; ++axis) {
+      aligned = ((params.in_strides[axis] | params.out_strides[axis]) & 7u) == 0u;
+    }
+    const auto big = omarchy::xe16_dense_tile(
+        params.matrix_m,
+        params.matrix_n,
+        params.matrix_k,
+        params.flags,
+        aligned,
+        caps.max_compute_work_group_invocations,
+        caps.max_compute_shared_memory_size);
+    if (big != omarchy::Xe16DenseTile::M32 &&
+        caps.max_compute_work_group_size[0] >= (big == omarchy::Xe16DenseTile::T256 ? 1024u : 512u)) {
+      const bool t256 = big == omarchy::Xe16DenseTile::T256;
+      encoder.dispatch_compute(
+          t256 ? omarchy::ComputeKernel::MatmulBF16CoopmatXe16T256
+               : omarchy::ComputeKernel::MatmulBF16CoopmatXe16T128,
+          bindings,
+          params,
+          matrix_group_count(params.matrix_n, 128u),
+          matrix_group_count(params.matrix_m, t256 ? 256u : 128u),
+          checked_u32(batch_count, name, out));
+      return;
+    }
+  }
+#endif
   encoder.dispatch_compute(
       kernel,
       bindings,

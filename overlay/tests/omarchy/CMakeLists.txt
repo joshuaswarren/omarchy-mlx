@@ -1197,6 +1197,12 @@ target_link_libraries(omarchy_intel_qmm_tile_tests PRIVATE mlx doctest)
 doctest_discover_tests(omarchy_intel_qmm_tile_tests)
 add_test(NAME omarchy_intel_qmm_tile_tests COMMAND omarchy_intel_qmm_tile_tests)
 
+# Pure selection for the large Xe16 dense bf16 matmul tiles.
+add_executable(omarchy_xe16_big_tile_tests test_xe16_big_tile.cpp)
+target_link_libraries(omarchy_xe16_big_tile_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_xe16_big_tile_tests)
+add_test(NAME omarchy_xe16_big_tile_tests COMMAND omarchy_xe16_big_tile_tests)
+
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode
 # convolve / padded pool keep exact boundary bytes under allocator

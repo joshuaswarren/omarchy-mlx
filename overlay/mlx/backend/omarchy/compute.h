@@ -3202,6 +3202,10 @@ enum class ComputeKernel : uint16_t {
   // M <= 64). Same K order per cell. Appended before Count so earlier
   // ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M64K32BF16,
+  // Large-tile twins of MatmulBF16CoopmatXe16 (shaders/matmul_coopmat_xe16_big.comp):
+  // 128x128 (512 lanes) and 256x128 (1024 lanes) output tiles; bit-identical output.
+  MatmulBF16CoopmatXe16T128,
+  MatmulBF16CoopmatXe16T256,
   Count,
 };
 
