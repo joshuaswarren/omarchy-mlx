@@ -34,7 +34,7 @@ Self-test timings are meaningless; only the assertion behavior is
 verified.
 
 Exit codes: 0 measured; 1 pinned-length violation; 2 bad invocation or
-unusable environment; 3 provenance refusal.
+unusable environment; 3 provenance refusal; 4 memory/OOM refusal.
 """
 
 import argparse
@@ -86,9 +86,56 @@ def run_generation(gen_iter, ids=None, stats=None):
     return times, len(times)
 
 
+def prefill_workspace_retained(n_layers, q_heads, step, length):
+    """Bytes of f32 score planes one composed-route prefill eval holds.
+
+    On flash-free routes each layer materializes a [q_heads, T, L] f32
+    score plane and allocator temporaries are not released until the
+    eval ends, so one eval retains n_layers * q_heads * min(step, L)
+    * L * 4 bytes. T is bounded by min(step, L): a chunk cannot be
+    larger than the prompt itself.
+    """
+    return n_layers * q_heads * min(step, length) * length * 4
+
+
+def prefill_workspace_suggest(step, length, retained, bound=8 << 30):
+    """Largest --prefill-step under `bound` retained bytes (mult. of 64)."""
+    return max(64, int(min(step, length) * bound / retained / 64) * 64)
+
+
+def is_memory_error(exc):
+    """True when the exception is an allocator OOM (mlx or Vulkan)."""
+    s = str(exc)
+    return (("out of" in s.lower() and "memory" in s.lower())
+            or "OUT_OF_DEVICE_MEMORY" in s or "OUT_OF_HOST_MEMORY" in s)
+
+
+def generate_oom_refusal(exc, prompt_tokens, produced):
+    """Exit(4) with a named refusal on memory errors; re-raise others.
+
+    `produced` is the number of measured-run tokens emitted before the
+    failure. Zero means the run died in or before the first token, so
+    the prefill workspace is named outright; otherwise the OOM is only
+    POSSIBLY the prefill workspace (KV growth or a decode-time
+    allocation can OOM the same way) and the message says so.
+    """
+    if not is_memory_error(exc):
+        raise exc
+    kind = ("prefill workspace OOM" if produced == 0
+            else "possible prefill workspace OOM")
+    print(f"REFUSING TO EMIT NUMBERS: {kind} — "
+          f"this device held ~{prompt_tokens} prompt tokens' worth of "
+          f"per-layer f32 score planes to eval end ({exc}); rerun with "
+          f"--prefill-step to bound the chunk size (verified: Qwen3-4B "
+          f"ctx1921 completes at --prefill-step 512 on a ~15.5GB "
+          f"discrete heap)",
+          file=sys.stderr)
+    sys.exit(4)
+
+
 def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
                 device=None, defer_tokens=None, mtp_from_draft=None,
-                kv_bits=None):
+                kv_bits=None, prefill_step=None):
     """One machine-readable JSON line per run (parse with json.loads)."""
     payload = {
         "engine": "bench_decode",
@@ -107,12 +154,14 @@ def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
     }
     if kv_bits is not None:
         payload["kv_bits"] = kv_bits
+    if prefill_step is not None:
+        payload["prefill_step"] = prefill_step
     return json.dumps(payload, sort_keys=True)
 
 
 def report(prefill_ns, token_times, requested, ids=None,
            prompt_tokens=None, device=None, defer_tokens=None,
-           mtp_from_draft=None, kv_bits=None):
+           mtp_from_draft=None, kv_bits=None, prefill_step=None):
     """Print prefill and pinned-length decode rates, or fail loudly."""
     if defer_tokens is None:
         defer_tokens = defer_tokens_guard.require_defer_tokens("bench_decode")
@@ -153,7 +202,8 @@ def report(prefill_ns, token_times, requested, ids=None,
                           prompt_tokens=prompt_tokens, device=device,
                           defer_tokens=defer_tokens,
                           mtp_from_draft=mtp_from_draft,
-                          kv_bits=kv_bits))
+                          kv_bits=kv_bits,
+                          prefill_step=prefill_step))
     return decode_tps
 
 
@@ -232,6 +282,64 @@ def self_test():
     assert missing["prompt_tokens"] is None and missing["prefill_tps"] is None
     print("self-test: prompt_tokens captured from the first response "
           "(unknown when absent, never guessed)")
+
+    # 6. Prefill-workspace estimate and suggestion. The documented case:
+    # Qwen3-4B (36 layers x 32 heads) at ctx1921, ladder-top step 2048.
+    retained = prefill_workspace_retained(36, 32, 2048, 1921)
+    assert retained == 36 * 32 * 1921 * 1921 * 4
+    assert retained > 8 << 30
+    # min(step, length): a chunk cannot exceed the prompt.
+    assert prefill_workspace_retained(36, 32, 2048, 512) == \
+        36 * 32 * 512 * 512 * 4
+    suggest = prefill_workspace_suggest(2048, 1921, retained)
+    assert suggest == 960 and suggest % 64 == 0
+    assert prefill_workspace_retained(36, 32, suggest, 1921) <= 8 << 30
+    print(f"self-test: workspace estimate verified (36x32x1921x1921 "
+          f"f32 = {retained / 1e9:.1f}GB retained, suggest {suggest})")
+
+    # 7. OOM refusal: memory errors exit(4) with the named label —
+    # hard claim only when zero tokens were produced, softened to
+    # "possible" once the run has emitted any; non-memory errors
+    # re-raise untouched.
+    import contextlib
+    import io
+
+    class _Boom(Exception):
+        pass
+
+    def refusal_message(exc, produced):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            try:
+                generate_oom_refusal(exc, 1921, produced)
+            except SystemExit as e:
+                return e.code, buf.getvalue()
+        return None, buf.getvalue()
+
+    code, msg = refusal_message(
+        _Boom("vk::createBuffer: OUT_OF_DEVICE_MEMORY"), 0)
+    assert code == 4 and "prefill workspace OOM" in msg
+    assert "possible" not in msg
+    code, msg = refusal_message(
+        _Boom("vk::createBuffer: OUT_OF_DEVICE_MEMORY"), 7)
+    assert code == 4 and "possible prefill workspace OOM" in msg
+    code, msg = refusal_message(_Boom("out of memory"), 0)
+    assert code == 4
+    try:
+        generate_oom_refusal(_Boom("not a memory failure"), 1921, 0)
+    except _Boom:
+        pass
+    else:
+        raise AssertionError("non-memory error was not re-raised")
+    print("self-test: OOM refusal exits 4, named only at zero tokens, "
+          "non-memory re-raised")
+
+    # 8. result_line carries prefill_step only when set.
+    with_step = json.loads(result_line(1.0, exact, 0, prefill_step=512))
+    without_step = json.loads(result_line(1.0, exact, 0))
+    assert with_step["prefill_step"] == 512
+    assert "prefill_step" not in without_step
+    print("self-test: prefill_step rides the result line when set")
     print("self-test: OK")
 
 
@@ -267,6 +375,14 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-tokens", type=int, default=4,
                     help="untimed tokens generated first")
+    ap.add_argument("--prefill-step", type=int, default=None,
+                    help="prefill chunk size passed to generate_step; each "
+                         "chunk is a separate eval, so its temporaries are "
+                         "released between chunks. An explicit value "
+                         "bypasses the per-device fence-step cap "
+                         "(patches/mlx-lm-fence-step-cap.patch) and can "
+                         "submit an eval past the 1000 ms drm_sched "
+                         "fence timeout on small devices")
     ap.add_argument("--raw-prompt", action="store_true",
                     help="skip the chat template")
     ap.add_argument("--self-test", action="store_true")
@@ -283,6 +399,10 @@ def main():
     if args.tokens < 2:
         ap.error("--tokens must be >= 2: a decode rate needs at least "
                  "one inter-token gap")
+    if args.mtp and args.prefill_step is not None:
+        ap.error("--prefill-step has no effect under --mtp: the "
+                 "draft+verify path runs mtp_generate_step, which does "
+                 "not take a prefill chunk size")
     if args.wheel and not Path(args.wheel).is_file():
         print(f"ERROR: --wheel {args.wheel} does not exist", file=sys.stderr)
         sys.exit(2)
@@ -361,6 +481,85 @@ def main():
     detokenizer = tokenizer.detokenizer
     tokenizer._detokenizer_class = lambda _: detokenizer
 
+    # Prefill workspace guard (discrete heaps only). On devices without a
+    # flash-SDPA route the composed prefill materializes an f32
+    # [q_heads, T, L] score plane per layer, and allocator temporaries
+    # are not released until the eval ends — so one eval retains
+    # n_layers * q_heads * T * L * 4 bytes (measured: Qwen3-4B ctx1921
+    # peaked ~17.7GB on a ~15.5GB RTX 5060 Ti heap,
+    # receipts/2026-12-16-rtx5060ti-ctx1921-prefill-oom.md).
+    # --prefill-step bounds T per eval.
+    # Warns early; the named OOM refusal below is the hard failure.
+    try:
+        di_guard = mx.device_info()
+        margs = getattr(model, "args", None)
+        n_layers = getattr(margs, "num_hidden_layers", None)
+        q_heads = getattr(margs, "num_attention_heads", None)
+        if (not di_guard.get("unified_memory") and n_layers and q_heads
+                and not args.mtp):
+            # Without --prefill-step the auto-chunker picks from a
+            # headroom ladder topped at 2048, so the worst-case chunk
+            # the estimate guards against is the ladder top — an
+            # assumption, not the actual chunk the run will use.
+            if args.prefill_step is not None:
+                step = args.prefill_step
+                step_label = "requested --prefill-step"
+            else:
+                step = 2048
+                step_label = "auto-chunker ladder top estimate"
+            length = int(prompt_ids.size)
+            retained = prefill_workspace_retained(
+                n_layers, q_heads, step, length)
+            # The device-local heap (card VRAM) is not exposed to Python —
+            # device_info total_memory sums every heap including the BAR.
+            # 8 GiB of retained planes is beyond every discrete card in
+            # the smallest supported class once weights and KV land.
+            bound = 8 << 30
+            if retained > bound:
+                suggest = prefill_workspace_suggest(step, length, retained)
+                print(f"WARNING: estimated prefill workspace "
+                      f"{retained / 1e9:.1f}GB (composed-route estimate; "
+                      f"{n_layers} layers x {q_heads} heads x "
+                      f"{min(step, length)}x{length} f32 planes are held "
+                      f"until the eval ends on this device, {step_label}) "
+                      f"will not fit smaller discrete heaps on a "
+                      f"flash-free route; --prefill-step {suggest} or "
+                      f"smaller keeps it under ~8GiB",
+                      file=sys.stderr)
+    except Exception:
+        pass  # advisory only; never block a run on the estimate
+
+    # Fence-step warning: an explicit --prefill-step wins over the
+    # patched mlx_lm fence cap ("an explicit prefill_step_size still
+    # wins" — patches/mlx-lm-fence-step-cap.patch), so a value above
+    # this device's measured cap can submit one eval that outruns the
+    # 1000 ms drm_sched fence timeout. Advisory only; the kill switch
+    # MLX_OMARCHY_FENCE_CAP=0 disables the cap itself, so it also
+    # disables this warning.
+    if args.prefill_step is not None:
+        try:
+            import mlx_lm.generate as _mlxlm_gen
+            fence_cap = None
+            if os.environ.get("MLX_OMARCHY_FENCE_CAP", "1") != "0":
+                fence_cap = getattr(_mlxlm_gen, "_OMARCHY_FENCE_STEP_CAP",
+                                    64)
+                dev_name = str(mx.device_info().get("device_name", ""))
+                for tag, cap in getattr(
+                        _mlxlm_gen,
+                        "_OMARCHY_FENCE_STEP_CAP_BY_DEVICE", ()):
+                    if tag in dev_name:
+                        fence_cap = cap
+                        break
+            if fence_cap is not None and args.prefill_step > fence_cap:
+                print(f"WARNING: --prefill-step {args.prefill_step} "
+                      f"exceeds this device's measured fence-step cap "
+                      f"({fence_cap}); explicit steps bypass the "
+                      f"drm_sched fence protection and risk a submit "
+                      f"past the 1000 ms fence timeout",
+                      file=sys.stderr)
+        except Exception:
+            pass  # advisory only; an unpatched mlx_lm has no cap table
+
     mtp_stats = {}
 
     def generate(n):
@@ -385,6 +584,8 @@ def main():
                     yield y
             return mtp_iter()
         gen_kwargs = {"max_tokens": n, "sampler": sampler}
+        if args.prefill_step is not None:
+            gen_kwargs["prefill_step_size"] = args.prefill_step
         if args.kv_bits is not None:
             gen_kwargs["kv_bits"] = args.kv_bits
             gen_kwargs["kv_group_size"] = args.kv_group_size
@@ -392,23 +593,28 @@ def main():
         return stream_generate(
             model, tokenizer, prompt_ids, **gen_kwargs)
 
-    if args.warmup_tokens:
-        for _ in generate(args.warmup_tokens):
-            pass
-        mtp_stats.clear()
-
-    t0 = time.monotonic_ns()
     generated_ids = []
     run_stats = {"prompt_tokens": int(prompt_ids.size)}
-    times, n = run_generation(generate(args.tokens), generated_ids,
-                              run_stats)
+    times = []
+    try:
+        if args.warmup_tokens:
+            for _ in generate(args.warmup_tokens):
+                pass
+            mtp_stats.clear()
+
+        t0 = time.monotonic_ns()
+        times, n = run_generation(generate(args.tokens), generated_ids,
+                                  run_stats)
+    except Exception as exc:
+        generate_oom_refusal(exc, int(prompt_ids.size), len(generated_ids))
     prefill_ns = times[0] - t0 if times else 0
     report(prefill_ns, times, args.tokens, generated_ids,
            prompt_tokens=run_stats.get("prompt_tokens"), device=device,
            defer_tokens=defer_tokens,
            mtp_from_draft=(mtp_stats.get("from_draft") if args.mtp
                            else None),
-           kv_bits=args.kv_bits)
+           kv_bits=args.kv_bits,
+           prefill_step=args.prefill_step)
 
 
 if __name__ == "__main__":
