@@ -23,7 +23,8 @@ PATCH = "mlx-lm-prefill-step-memory.patch"
 FENCE = "mlx-lm-fence-step-cap.patch"
 GIB = 1024 ** 3
 HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes",
-           "_omarchy_prefill_retained_layers"}
+           "_omarchy_prefill_retained_layers", "_omarchy_prefill_align",
+           "_omarchy_prefill_chunk"}
 
 
 @pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
@@ -124,6 +125,11 @@ FULL_TABLE = (
     # timeout, zero fence/fault lines to 2048, greedy ids identical on
     # the measured prompt at every rung.
     ("GFX1201", 512),
+    # Intel Arc Pro B60 (BMG G21): measured 2026-12-17 ladder
+    # (receipts/2026-12-17-b60-prefill-tail-align.md): longest GPU
+    # submission under 80 ms against the 1000 ms drm_sched timeout, greedy
+    # ids identical at every rung; paired with the tail alignment.
+    ("Pro B60", 1024),
 )
 
 
@@ -162,6 +168,8 @@ def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
         # Measured ladder,
         # receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md.
         ("AMD Radeon RX 9070 (RADV GFX1201)", 512),
+        # Measured ladder, receipts/2026-12-17-b60-prefill-tail-align.md.
+        ("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 1024),
     ],
 )
 def test_measured_devices_lift_the_cap(patched, dev_name, expected):
@@ -362,3 +370,73 @@ def test_the_032_cli_no_longer_forces_the_old_default(patched):
                 and n.args and getattr(n.args[0], "value", "") == "--prefill-step-size")
     default = next(k.value for k in call.keywords if k.arg == "default")
     assert isinstance(default, ast.Constant) and default.value is None
+
+
+def _align_namespace(source, dev_name):
+    mx = SimpleNamespace(device_info=lambda: {"device_name": dev_name})
+    return namespace(source, mx=mx)["_omarchy_prefill_align"]
+
+
+def test_tail_align_is_b60_only(patched, monkeypatch):
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_ALIGN", raising=False)
+    assert _align_namespace(patched[1], "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)")() == 16
+    for other in ("Apple M1 Max (G13C C0)", "AMD Radeon RX 9070 (RADV GFX1201)",
+                  "Intel(R) Arc(tm) B580 Graphics (BMG G21)", ""):
+        assert _align_namespace(patched[1], other)() == 0
+
+
+def test_tail_align_kill_switch(patched, monkeypatch):
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_ALIGN", "0")
+    assert _align_namespace(patched[1], "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)")() == 0
+
+
+def test_tail_align_device_failure_keeps_upstream_chunking(patched):
+    def boom():
+        raise RuntimeError("no device")
+    ns = namespace(patched[1], mx=SimpleNamespace(device_info=boom))
+    assert ns["_omarchy_prefill_align"]() == 0
+
+
+def _schedule(source, dev_name, n_tokens, step):
+    """The chunk sizes generate_step's prefill loop would run, replaying its arithmetic."""
+    mx = SimpleNamespace(device_info=lambda: {"device_name": dev_name})
+    chunk = namespace(source, mx=mx)["_omarchy_prefill_chunk"]
+    sizes, done = [], 0
+    while n_tokens - done > 1:
+        remaining = (n_tokens - done) - 1
+        n = chunk(min(step, remaining), remaining)
+        sizes.append(n)
+        done += n
+    return sizes
+
+
+B60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"
+
+
+def test_b60_schedule_rounds_only_the_final_chunk(patched, monkeypatch):
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_ALIGN", raising=False)
+    src = patched[1]
+    assert _schedule(src, B60, 512, 512) == [496, 15]
+    assert _schedule(src, B60, 512, 256) == [256, 240, 15]
+    # every chunk but the last is a 16-row multiple, the last under 16, total is N - 1
+    for n_tokens, step in ((2048, 1024), (4096, 1024), (300, 128), (33, 64), (17, 64)):
+        sizes = _schedule(src, B60, n_tokens, step)
+        assert sum(sizes) == n_tokens - 1
+        assert all(s % 16 == 0 for s in sizes[:-1])
+        assert sizes[-1] % 16 == 0 or sizes[-1] < 16
+
+
+def test_other_devices_keep_the_upstream_schedule(patched):
+    for dev in ("Apple M1 Max (G13C C0)", "AMD Radeon RX 9070 (RADV GFX1201)"):
+        assert _schedule(patched[1], dev, 512, 512) == [511]
+        assert _schedule(patched[1], dev, 2048, 1024) == [1024, 1023]
+
+
+def test_kill_switch_restores_the_upstream_schedule(patched, monkeypatch):
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_ALIGN", "0")
+    assert _schedule(patched[1], B60, 512, 512) == [511]
+
+
+def test_generate_step_calls_the_chunk_helper(patched):
+    src = patched[1].read_text()
+    assert src.count("n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)") == 1

@@ -11,8 +11,9 @@
 # faster than that calibration lift the cap per device_name tag: G17S, G15G,
 # G14G, G13C, G14C and G16S submit whole-2048 prefill evals with no fence event
 # across matched ABBA legs, so their cap is the ladder top; G13S holds 1024 and
-# G15S/G16G/G13G hold 512 at their measured knee; G17C holds 256 and GFX1201
-# (RADV, RX 9070) holds 512; every unmeasured part keeps 64
+# G15S/G16G/G13G hold 512 at their measured knee; G17C holds 256, GFX1201
+# (RADV, RX 9070) holds 512 and the Arc Pro B60 holds 1024 (with the tail
+# alignment below); every unmeasured part keeps 64
 # (receipts/2026-12-12-*-fence-cap.md and the receipt named at each table row).
 # Applies only where the Honeykrisp heap
 # applies - _omarchy_prefill_headroom_bytes already returns None off the
@@ -21,7 +22,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -60,12 +60,62 @@
+@@ -61,12 +61,101 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -56,8 +57,47 @@
 +    # drm_sched timeout, zero fence/fault lines to 2048, greedy ids
 +    # identical on the measured prompt at every rung.
 +    ("GFX1201", 512),
++    # Intel Arc Pro B60 (BMG G21): measured 2026-12-17 ladder, receipts/
++    # 2026-12-17-b60-prefill-tail-align.md. Longest single GPU submission
++    # under 80 ms against the 1000 ms drm_sched timeout, greedy ids identical
++    # at every rung. Pair with the tail alignment below.
++    ("Pro B60", 1024),
 +)
 +
++
++# Tail alignment (mlx-omarchy): generate_step leaves the last prompt token for the
++# first decode step, so a prompt of N tokens prefills N - 1, and the final chunk is
++# usually not a multiple of 16 rows. On the Intel Arc Pro B60 the fast qmm prefill
++# tile (QmmPrefillIntelBF16M32) takes only 16-row multiples; a ragged chunk falls to
++# the 16x16 coopmat tile, 2.1x slower per row (receipts/2026-12-17-b60-prefill-
++# tail-align.md). Rounding the final chunk down to a 16-row multiple leaves the
++# remainder (under 16 rows) to one more small chunk. Parts listed here only; every
++# other part keeps upstream chunking. Kill switch: MLX_OMARCHY_PREFILL_ALIGN=0.
++_OMARCHY_PREFILL_ALIGN_BY_DEVICE = (("Pro B60", 16),)
++
++
++def _omarchy_prefill_align():
++    try:
++        import os
++
++        if os.environ.get("MLX_OMARCHY_PREFILL_ALIGN", "1") == "0":
++            return 0
++        dev_name = str(mx.device_info().get("device_name", ""))
++    except Exception:
++        return 0
++    for tag, rows in _OMARCHY_PREFILL_ALIGN_BY_DEVICE:
++        if tag in dev_name:
++            return rows
++    return 0
++
++
++def _omarchy_prefill_chunk(n_to_process, remaining):
++    if n_to_process != remaining:
++        return n_to_process
++    rows = _omarchy_prefill_align()
++    if rows and n_to_process > rows:
++        return n_to_process - n_to_process % rows
++    return n_to_process
  
  
  def _omarchy_prefill_step(requested, context_tokens, headroom_bytes,
@@ -84,7 +124,7 @@
      if headroom_bytes is None:
          return _OMARCHY_PREFILL_STEPS[0]
      for step in _OMARCHY_PREFILL_STEPS:
-@@ -83,7 +127,7 @@
+@@ -84,7 +173,7 @@
              * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
          ) * _OMARCHY_PREFILL_MARGIN
          if scratch <= headroom_bytes:
@@ -93,3 +133,11 @@
      return _OMARCHY_PREFILL_STEPS[-1]
  
  
+@@ -693,6 +782,7 @@
+         while total_prompt_tokens - prompt_processed_tokens > 1:
+             remaining = (total_prompt_tokens - prompt_processed_tokens) - 1
+             n_to_process = min(prefill_step_size, remaining)
++            n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
+             processed = prompt[:n_to_process]
+             _model_call(
+                 input_tokens=processed[None],
