@@ -168,12 +168,12 @@ namespace {
 // stay bit-identical at every shape — apart from the 128-wide fused
 // rope+norm carve-out above, where the fused subgroup order is measured
 // against the composed tree by the bit checks instead.
-bool apple_norm_shape_selected(size_t row_length, size_t rows) {
-  if (row_length != 256u && row_length != 2048u && row_length != 2560u &&
-      row_length != 4096u) {
-    return false;
-  }
-  return row_length < 2048u || rows <= 64u;
+//
+// G18G (Apple M6) lifts the 64-row cutoff at width 4096
+// (omarchy::norm_apple_all_rows_part): the two reductions differ in the last
+// bit, so a prefill chunk past 64 rows otherwise changes an 8B model's bits.
+bool apple_norm_shape_selected(size_t row_length, size_t rows, bool all_rows) {
+  return omarchy::norm_apple_shape_selected(row_length, rows, all_rows);
 }
 
 // Decode Qmm column geometry (MLX_OMARCHY_QMM_GEOM=<rows>x<slots>, read
@@ -494,7 +494,11 @@ bool apple_norm_enabled(
     return false;
   }
   return apple_norm_subgroup_ready(device) &&
-      apple_norm_shape_selected(row_length, rows);
+      apple_norm_shape_selected(
+          row_length,
+          rows,
+          omarchy::norm_apple_all_rows_part(
+              device.capabilities().device_name, row_length));
 }
 
 // Keep in lockstep with the switch in shaders/elementwise.comp.

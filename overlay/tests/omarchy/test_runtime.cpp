@@ -1010,6 +1010,16 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 128));
   CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 129));
   CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M2 Max (G14C)", 128));
+  // G18G keeps the Apple row reduction for the 4096-wide norm at every row
+  // count (a 256-row prefill chunk reduces like a 64-row chunk and like
+  // decode); only the measured width, only that part.
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 4096));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 2560));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 4096));
+  CHECK(omarchy::norm_apple_shape_selected(4096, 64, false));
+  CHECK(!omarchy::norm_apple_shape_selected(4096, 65, false));
+  CHECK(omarchy::norm_apple_shape_selected(4096, 2048, true));
+  CHECK(!omarchy::norm_apple_shape_selected(5120, 8, true));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host
