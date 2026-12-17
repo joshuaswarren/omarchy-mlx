@@ -1,0 +1,45 @@
+leg arm   tok/s (median of reps)             reps  resolved step  peak GiB
+  1   B                   184.54 [185.459, 183.628]             []     4.284
+  2   A                   184.19 [184.6, 183.785]             []     3.912
+  3   A                   180.45 [179.555, 181.354]             []     3.897
+  4   B                   179.47 [180.068, 178.873]             []     3.799
+  5   B                   175.67 [175.214, 176.122]             []     3.817
+  6   A                   175.34 [175.593, 175.079]             []     4.136
+  7   A                   172.59 [172.929, 172.244]             []     3.898
+  8   B                   166.13 [172.256, 160.008]             []     3.782
+  9   B                   169.25 [170.357, 168.152]             []     3.936
+ 10   A                   161.32 [156.519, 166.122]             []     3.913
+ 11   A                   166.46 [167.342, 165.587]             []     3.931
+ 12   B                   162.49 [161.921, 163.06]             []     4.037
+
+legs: A=6 B=6
+A median 173.96 mean 173.39 range 161.32-184.19
+B median 172.46 mean 172.93 range 162.49-184.54
+B/A of medians 0.9914   B/A of means 0.9973
+round 1 (B A A B): A 182.32  B 182.01  B/A 0.9983
+round 2 (B A A B): A 173.96  B 170.90  B/A 0.9824
+round 3 (B A A B): A 163.89  B 165.87  B/A 1.0121
+resolved steps  A: [()]  B: [()]
+mlx wheel       A: ['0.32.4.dev202612171214+0d8d5d3276']  B: ['0.32.4.dev202612171654+06e04b5d96']
+mlx_lm tree     A: ['$BASE_VENV/lib/python3.14/site-packages/mlx_lm']  B: ['$WORKDIR/lib/python3.14/site-packages/mlx_lm']
+first-token logprobs sha16  A: ['a0da54e2cec6ea36']  B: ['46ca293f559ae87b']
+greedy ids sha16            A: ['350fa051a349b1f2']  B: ['350fa051a349b1f2']
+peak GiB  A: [3.897, 3.898, 3.912, 3.913, 3.931, 4.136]  B: [3.782, 3.799, 3.817, 3.936, 4.037, 4.284]
+
+== Qwen3-4B first-token logprobs vs the baseline at step 64 (today's default)
+base lp-ref-A64.npy: 151936 logprobs, top1=3197
+lp-leg1-B.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-leg12-B.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-bit-c4-64.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-bit-c4-128.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-bit-c4-512.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-leg2-A.npy: differing=151235  max_abs=7.500e-01  max_abs_in_top100=3.750e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+lp-leg11-A.npy: differing=151235  max_abs=7.500e-01  max_abs_in_top100=3.750e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+
+ref-A64: wheel=0d8d5d3276  154.209 tok/s  logprobs=46ca293f559ae87b  ids=350fa051a349b1f2
+bit-c4-64: wheel=06e04b5d96  139.571 tok/s  logprobs=46ca293f559ae87b  ids=350fa051a349b1f2
+bit-c4-128: wheel=06e04b5d96  152.997 tok/s  logprobs=46ca293f559ae87b  ids=350fa051a349b1f2
+bit-c4-512: wheel=06e04b5d96  176.025 tok/s  logprobs=46ca293f559ae87b  ids=350fa051a349b1f2
+bit-c8-256: wheel=06e04b5d96  107.827 tok/s  logprobs=7db1b4e6fffc12de  ids=350fa051a349b1f2
+(8B main step-64 digest for comparison: 7db1b4e6fffc12de)
+timeouts total: 0

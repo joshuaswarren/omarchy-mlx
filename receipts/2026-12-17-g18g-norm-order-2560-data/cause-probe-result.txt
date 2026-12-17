@@ -1,0 +1,13 @@
+run step=64 norm_apple_2560=default rc=0 timeouts_delta=0
+run step=64 norm_apple_2560=off rc=0 timeouts_delta=0
+run step=256 norm_apple_2560=off rc=0 timeouts_delta=0
+timeouts total: 0
+64-default: 155.297 tok/s  logprobs=46ca293f559ae87b  ids=350fa051a349b1f2  peak_gib=2.806  wheel=0d8d5d3276
+256-default: 185.337 tok/s  logprobs=a0da54e2cec6ea36  ids=350fa051a349b1f2  peak_gib=3.912  wheel=0d8d5d3276
+64-off: 154.976 tok/s  logprobs=a0da54e2cec6ea36  ids=350fa051a349b1f2  peak_gib=2.821  wheel=0d8d5d3276
+256-off: 183.433 tok/s  logprobs=a0da54e2cec6ea36  ids=350fa051a349b1f2  peak_gib=4.055  wheel=0d8d5d3276
+--- bitwise diffs against (256, default):
+base lp-256-default.npy: 151936 logprobs, top1=3197
+lp-64-default.npy: differing=151235  max_abs=7.500e-01  max_abs_in_top100=3.750e-01  max_ulp=262144.0  top1_equal=True  top5_set_equal=True
+lp-64-off.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-256-off.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True

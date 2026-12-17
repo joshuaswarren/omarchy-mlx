@@ -1,0 +1,21 @@
+start 2026-12-17T17:10:31Z host=<test board> kernel=7.3.0-m6-union+ boot=64fcdda3 reps=2
+dmesg lines readable: 1877  timeouts so far: 0  disk free: 18G  mem: Mem:              30           4          10           1          18          25
+leg ref-A64 rc=0 timeouts_delta=0
+leg leg2-A rc=0 timeouts_delta=0
+leg leg3-A rc=0 timeouts_delta=0
+leg leg4-B rc=0 timeouts_delta=0
+leg leg5-B rc=0 timeouts_delta=0
+leg leg6-A rc=0 timeouts_delta=0
+leg leg7-A rc=0 timeouts_delta=0
+leg leg8-B rc=0 timeouts_delta=0
+leg leg9-B rc=0 timeouts_delta=0
+leg leg10-A rc=0 timeouts_delta=0
+leg leg11-A rc=0 timeouts_delta=0
+leg leg12-B rc=0 timeouts_delta=0
+leg bit-c4-64 rc=0 timeouts_delta=0
+leg bit-c4-128 rc=0 timeouts_delta=0
+leg bit-c4-512 rc=0 timeouts_delta=0
+leg bit-c8-256 rc=0 timeouts_delta=0
+timeouts total: 0
+disk after: /dev/nvme0n1p6  253G  232G   18G  94% /  mem: Mem:              30           4           9           1          19          25
+end 2026-12-17T17:21:05Z
