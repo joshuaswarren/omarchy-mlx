@@ -1,0 +1,19 @@
+run c8-64 rc=0 timeouts_delta=0
+run c8-128 rc=0 timeouts_delGPU-TIMEOUTS after=0 delta=0
+run c8-512 rc=0 timeouts_delta=0
+run a14-256 rc=0 timeouts_delta=0
+run c14-256 rc=0 timeouts_delta=0
+timeouts total: 0
+c8-64: wheel=97d2f10c7c  95.015 tok/s  logprobs=7db1b4e6fffc12de  ids=350fa051a349b1f2  peak_gib=5.058
+c8-128: wheel=97d2f10c7c  108.481 tok/s  logprobs=7db1b4e6fffc12de  ids=350fa051a349b1f2  peak_gib=5.302
+c8-512: wheel=97d2f10c7c  116.313 tok/s  logprobs=7db1b4e6fffc12de  ids=350fa051a349b1f2  peak_gib=9.048
+a14-256: wheel=0d8d5d3276  64.152 tok/s  logprobs=6dc8912fc6c0ae92  ids=350fa051a349b1f2  peak_gib=10.761
+c14-256: wheel=97d2f10c7c  65.665 tok/s  logprobs=6dc8912fc6c0ae92  ids=350fa051a349b1f2  peak_gib=10.867
+== candidate 8B vs the baseline step-64 default (lp-ref-A64):
+base lp-ref-A64.npy: 151936 logprobs, top1=3197
+lp-c8-64.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-c8-128.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-c8-512.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+== 14B at 256, baseline wheel vs candidate wheel:
+base lp-a14-256.npy: 151936 logprobs, top1=3197
+lp-c14-256.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True

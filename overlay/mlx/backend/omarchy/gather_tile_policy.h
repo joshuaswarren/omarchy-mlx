@@ -147,4 +147,40 @@ inline size_t gather_qmm_fp4_group4_prefill_max_rows_per_expert(
   return device_name.find("G17C") != std::string::npos ? 8u : 0u;
 }
 
+// Widths the Apple row reduction serves, and the row count it serves them at:
+// 256 at every row count, 2048/2560/4096 only up to 64 rows unless `all_rows`
+// (the cutoff exists because the 2048-wide kernel loses from 128 rows up on
+// G13C). Pure.
+inline bool norm_apple_shape_selected(
+    size_t row_length,
+    size_t rows,
+    bool all_rows) {
+  if (row_length != 256u && row_length != 2048u && row_length != 2560u &&
+      row_length != 4096u) {
+    return false;
+  }
+  return row_length < 2048u || rows <= 64u || all_rows;
+}
+
+// Whether the 4096-wide Apple norm keeps its row reduction past 64 rows. The
+// reduction order differs between the Apple kernel and the standard norm, so
+// without this a Qwen3-8B prefill (hidden 4096) changes its bits when the
+// chunk grows from 64 to 128 rows (first-token logprobs: 61,467 of 151,936
+// entries differ, largest 0.5; forcing MLX_OMARCHY_NORM_APPLE_4096=0 at step
+// 64 reproduces the step-256 bits exactly, receipts/2026-12-17-g18g-norm-
+// order.md). G18G (Apple M6) takes the Apple order at every row count so a
+// larger prefill chunk reduces like a 64-row chunk and like decode. Only the
+// measured width is admitted. MLX_OMARCHY_NORM_APPLE_ALL_ROWS=1/0 pins it on or
+// off on any part (width-blind; norm_apple_shape_selected still refuses widths
+// the Apple norm does not serve). Pure.
+inline bool norm_apple_all_rows_part(
+    const std::string& device_name,
+    size_t row_length) {
+  if (const char* env = std::getenv("MLX_OMARCHY_NORM_APPLE_ALL_ROWS");
+      env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return row_length == 4096u && device_name.find("G18G") != std::string::npos;
+}
+
 } // namespace mlx::core::omarchy
