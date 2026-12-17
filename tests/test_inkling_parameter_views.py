@@ -37,10 +37,10 @@ def test_parameter_views_patch_is_the_same_in_both_series():
     assert one == two
 
 
-def test_parameter_views_patch_is_applied_after_the_rest_of_the_series():
+def test_parameter_views_patch_is_applied_last_in_the_script():
     script = (ROOT / "scripts" / "apply-mlx-lm-patches.sh").read_text(encoding="utf-8")
     series = script.split("SERIES_PATCHES=(", 1)[1].split("\n)", 1)[0].split()
-    assert series[-2:] == [NAME, "mlx-lm-inkling2-message-rows.patch"]
+    assert series[-1] == NAME
     assert script.count(f"apply {NAME}") == 1
 
 
