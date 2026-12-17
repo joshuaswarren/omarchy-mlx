@@ -1,0 +1,41 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -371,6 +371,15 @@
+             self.k_proj,
+             self.v_proj,
+         )
++        # Every decode token and every layer asks again. Once packed, the six
++        # projections keep the same parameter arrays, so one identity check
++        # answers without re-running the eligibility scan below.
++        held = tuple(
++            (id(p), id(p.get("weight")), id(p.get("scales")), id(p.get("biases")))
++            for p in projs
++        )
++        if held == self.__dict__.get("_packed_qkvrg_held"):
++            return self._packed_qkvrg, self._packed_qrgs
+         if not all(
+             isinstance(p, nn.QuantizedLinear)
+             and p.bits == 4
+@@ -383,6 +392,7 @@
+             return None, None
+         sig = tuple((id(p.weight), id(p.scales), id(p.biases)) for p in projs)
+         if getattr(self, "_packed_qkvrg_sig", None) == sig:
++            object.__setattr__(self, "_packed_qkvrg_held", held)
+             return self._packed_qkvrg, self._packed_qrgs
+         if (
+             len({(p.weight.dtype, p.scales.dtype, p.biases.dtype) for p in projs}) != 1
+@@ -410,6 +420,14 @@
+         self._packed_qkvrg_sig = tuple(
+             (id(p.weight), id(p.scales), id(p.biases)) for p in projs
+         )
++        object.__setattr__(
++            self,
++            "_packed_qkvrg_held",
++            tuple(
++                (id(p), id(p.get("weight")), id(p.get("scales")), id(p.get("biases")))
++                for p in projs
++            ),
++        )
+         return self._packed_qkvrg, self._packed_qrgs
+ 
+     def _attend(

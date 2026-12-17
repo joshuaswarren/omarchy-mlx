@@ -118,6 +118,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-inkling2-packed-qkvrg-fast.patch
 )
 series_already_applied() {
   local name="$1"
@@ -748,6 +749,11 @@ fi
 # dropped outside training: two graph nodes per MoE visit. Outputs are
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
+# Packed q/r/gate/sink/k/v: every decode token and layer re-ran the six-projection
+# eligibility scan (a 6-way isinstance and attribute walk) to learn what it already
+# knew. One identity check on the six parameter sets now answers it; a replaced
+# parameter (adapter switch, reload) falls through to the full scan and repacks.
+apply mlx-lm-inkling2-packed-qkvrg-fast.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
