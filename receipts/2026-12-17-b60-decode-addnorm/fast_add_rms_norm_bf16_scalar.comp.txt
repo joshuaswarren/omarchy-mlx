@@ -1,0 +1,194 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused residual Add + bf16 RMSNorm, one 256-thread workgroup per row (decode
+// and other small row counts). The norm half is fast_norm.comp's RMS path
+// (-DUSE_BF16) line for line: the same grid-stride strided partial sums, the
+// same shared-memory tree and the same output expression, so the output is
+// bit-identical to the composed pair BinaryVecBF16(Add) + FastRmsNormBF16. The
+// add half is the elementwise kernel's f32 add rounded once to bf16; the
+// rounded sum is written to out_sum (the residual buffer the standalone add
+// would have written) and is what the norm reads, so one dispatch replaces
+// two and the residual row is read once by the norm.
+//
+// Each thread keeps its residual elements in registers (up to 4096 per row; longer
+// rows re-read the rest from out_sum, which only the same thread wrote), so no extra
+// barrier orders the sum write against the apply pass.
+//
+// Binding layout (same order as the other fused add+norm kernels):
+//   0: InA (u16[], element offset params.lhs_offset)
+//   1: Weight (u16[], element offset params.rhs_offset; lhs_size == 1 reads a
+//      single scalar)
+//   2: InB (u16[], element offset params.aux_offset)
+//   3: OutSum (u16[], element offset params.matrix_m)
+//   4: OutNorm (u16[], element offset params.output_offset)
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InA {
+  STORAGE_TYPE values[];
+} in_a;
+layout(set = 0, binding = 1, std430) readonly buffer Weight {
+  STORAGE_TYPE values[];
+} weight_data;
+layout(set = 0, binding = 2, std430) readonly buffer InB {
+  STORAGE_TYPE values[];
+} in_b;
+layout(set = 0, binding = 3, std430) buffer OutSum {
+  STORAGE_TYPE values[];
+} out_sum;
+layout(set = 0, binding = 4, std430) writeonly buffer OutNorm {
+  STORAGE_TYPE values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+} params;
+
+shared float block_values[256];
+
+// Per-thread register cache of the rounded residual: row_length / 256 elements
+// per thread, so rows up to CACHED * 256 elements (4096 at the default) take
+// the register path and longer rows re-read the elements past it from out_sum
+// (each thread only reads back what it wrote itself).
+#ifndef CACHED
+#define CACHED 16
+#endif
+
+void main() {
+  uint thread = gl_LocalInvocationID.x;
+  uint row_length = params.reduce_size;
+  float eps = params.alpha;
+  uint threads = 256u;
+
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint a_base = params.lhs_offset + row * row_length;
+    uint b_base = params.aux_offset + row * row_length;
+    uint sum_base = params.matrix_m + row * row_length;
+
+    // All of the thread's residual loads first (independent), then the sum
+    // stores, then the partial sum in the scalar kernel's index order.
+    uint cache[CACHED];
+    for (uint j = 0u; j < uint(CACHED); ++j) {
+      uint index = thread + j * threads;
+      uint bits = 0u;
+      if (index < row_length) {
+        bits = uint(STORE_VALUE(
+            LOAD_VALUE(in_a.values[a_base + index]) +
+            LOAD_VALUE(in_b.values[b_base + index])));
+      }
+      cache[j] = bits;
+    }
+    float local_sq = 0.0;
+    for (uint j = 0u; j < uint(CACHED); ++j) {
+      uint index = thread + j * threads;
+      if (index < row_length) {
+        out_sum.values[sum_base + index] = uint16_t(cache[j]);
+        float value = LOAD_VALUE(cache[j]);
+        local_sq += value * value;
+      }
+    }
+    for (uint index = thread + uint(CACHED) * threads; index < row_length;
+         index += threads) {
+      uint16_t r = STORE_VALUE(
+          LOAD_VALUE(in_a.values[a_base + index]) +
+          LOAD_VALUE(in_b.values[b_base + index]));
+      out_sum.values[sum_base + index] = r;
+      float value = LOAD_VALUE(r);
+      local_sq += value * value;
+    }
+    block_values[thread] = local_sq;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (thread < stride) {
+        block_values[thread] += block_values[thread + stride];
+      }
+      barrier();
+    }
+    float mean_square = block_values[0] / float(row_length);
+    barrier();
+    float variance = mean_square;
+    float norm = inversesqrt(variance + eps);
+    uint group_w_off =
+        (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
+
+    for (uint j = 0u; j < uint(CACHED); ++j) {
+      uint index = thread + j * threads;
+      if (index < row_length) {
+        float value = LOAD_VALUE(cache[j]);
+        float weight =
+            (params.lhs_size == 1u)
+                ? LOAD_VALUE(weight_data.values[params.rhs_offset])
+                : LOAD_VALUE(
+                      weight_data.values[params.rhs_offset + group_w_off + index]);
+        if ((params.flags & 16u) != 0u) {
+          weight = uintBitsToFloat(uint(STORE_VALUE(weight + 1.0)) << 16u);
+        }
+        float result;
+        if ((params.flags & 2u) != 0u) {
+          float rn = LOAD_VALUE(STORE_VALUE(value * norm));
+          result = rn * weight;
+        } else {
+          result = value * norm * weight;
+        }
+        output_data.values[params.output_offset + row * row_length + index] =
+            STORE_VALUE(result);
+      }
+    }
+    for (uint index = thread + uint(CACHED) * threads; index < row_length;
+         index += threads) {
+      float value = LOAD_VALUE(out_sum.values[sum_base + index]);
+      float weight =
+          (params.lhs_size == 1u)
+              ? LOAD_VALUE(weight_data.values[params.rhs_offset])
+              : LOAD_VALUE(
+                    weight_data.values[params.rhs_offset + group_w_off + index]);
+      if ((params.flags & 16u) != 0u) {
+        weight = uintBitsToFloat(uint(STORE_VALUE(weight + 1.0)) << 16u);
+      }
+      float result;
+      if ((params.flags & 2u) != 0u) {
+        float rn = LOAD_VALUE(STORE_VALUE(value * norm));
+        result = rn * weight;
+      } else {
+        result = value * norm * weight;
+      }
+      output_data.values[params.output_offset + row * row_length + index] =
+          STORE_VALUE(result);
+    }
+    barrier();
+  }
+}
