@@ -413,6 +413,13 @@ VALUE_TYPE integer_sign(VALUE_TYPE a) {
 #endif
 #if defined(USE_U64) || defined(USE_U32)
 #define INT_ABS(a) (a)
+#elif defined(USE_I64)
+// The i64 shift above lowers to an `asr` of the high word by the 16-bit
+// immediate 31, which the AGX3 packer on the installed G18G driver
+// (vulkan-aurora 3f330c97708) refuses, so the single-op G18_OP_ONLY=11
+// pipeline failed to create (omarchy-mlx#662). A 0/1 compare mask gives the
+// same two's-complement result (INT64_MIN stays INT64_MIN) with no shift.
+#define INT_ABS(a) (((a) ^ -VALUE_TYPE((a) < 0)) + VALUE_TYPE((a) < 0))
 #else
 #define INT_ABS(a) (((a) ^ ((a) >> INT_ABS_SHIFT)) - ((a) >> INT_ABS_SHIFT))
 #endif
