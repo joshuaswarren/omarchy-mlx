@@ -117,6 +117,7 @@ SERIES_PATCHES=(
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
+  mlx-lm-prefill-keep-cache.patch
   mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
@@ -739,6 +740,16 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-twoseg-kv.patch
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
+fi
+# Prefill keeps the allocator cache between chunks: mx.clear_cache() after every
+# chunk returned the chunk's scratch to the system (37 to 148 ms per call on
+# Inkling-2-Mini, G17C), and the next chunk allocated it again. The last chunk
+# still clears before decode. G17C only by default; MLX_OMARCHY_PREFILL_KEEP_CACHE=1/0
+# forces it on/off on any part. 0.31.3 series only (unmeasured on the 0.32 line).
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-prefill-keep-cache.patch
+else
+  echo "prefill-keep-cache: 0.31.3 series only; skipped on $SERIES"
 fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
