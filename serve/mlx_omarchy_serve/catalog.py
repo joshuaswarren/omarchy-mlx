@@ -324,10 +324,17 @@ def validate_catalog(obj) -> None:
         if mem[MEM_FIELDS_SCRATCH] is not None:
             _check_int(mem[MEM_FIELDS_SCRATCH],
                        f"{where}.memory.{MEM_FIELDS_SCRATCH}", 1, 2**24)
-            # the id must be the budget table's key too, or the field is dead
-            if entry["id"] not in budget_ids():
+            # the field and the code table are two copies of one measured
+            # constant (the table is the fallback for bare-id callers); they
+            # must agree or they drift silently (issue #2577 review)
+            from mlx_omarchy_serve.budget import MODEL_PREFILL_TOKEN_BYTES
+            table_value = MODEL_PREFILL_TOKEN_BYTES.get(entry["id"])
+            if table_value is None:
                 _fail(f"{where}.memory.{MEM_FIELDS_SCRATCH}: no "
                       f"MODEL_PREFILL_TOKEN_BYTES entry for id {entry['id']!r}")
+            elif table_value != mem[MEM_FIELDS_SCRATCH]:
+                _fail(f"{where}.memory.{MEM_FIELDS_SCRATCH}: {mem[MEM_FIELDS_SCRATCH]} "
+                      f"disagrees with MODEL_PREFILL_TOKEN_BYTES {table_value}")
 
         ctx = entry["context"]
         # trained_tokens is optional on disk (a pre-469 cache or custom catalog predates it) and

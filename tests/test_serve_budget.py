@@ -113,6 +113,25 @@ class EstimateTests(unittest.TestCase):
         generic = budget.prefill_scratch_bytes(generic_step, 2048)
         self.assertGreater(est.workspace, generic * 5)
 
+    def test_catalog_scratch_field_matches_code_table(self):
+        # the catalog field and MODEL_PREFILL_TOKEN_BYTES are two copies of
+        # one measured constant (the table is the bare-id fallback); when
+        # both exist they must agree, or they drift silently (issue #2577
+        # review). validate_catalog fails a disagreeing pair; this pins it.
+        from mlx_omarchy_serve import catalog as cat_mod
+        # prefer_cache=False: the test pins the bundled catalog this PR
+        # ships, not whatever an older cache on this machine holds
+        entry = cat_mod.load_catalog(prefer_cache=False)
+        models = {m["id"]: m for m in entry["models"]}
+        self.assertIn("inkling-2-mini-4bit", models)
+        cat_mod.validate_catalog(entry)
+        bad = json.loads(json.dumps(entry))
+        next(m for m in bad["models"]
+             if m["id"] == "inkling-2-mini-4bit")["memory"][
+            "prefill_scratch_bytes_per_token"] += 1
+        with self.assertRaises(cat_mod.CatalogError):
+            cat_mod.validate_catalog(bad)
+
     def test_prefill_scratch_added_to_workspace(self):
         base = max(int(0.25 * 2.11 * GiB), GiB)
         est = budget.estimate_required(memory(2.11, kv_per_tok=140 * 1024), 16384, 512)
