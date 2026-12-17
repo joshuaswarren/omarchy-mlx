@@ -37,6 +37,7 @@ adapter; any other value must equal the adapter's ``num_loops``).
 from __future__ import annotations
 
 import json
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,23 @@ def read_loopres_passes(model_path: str | Path) -> int | None:
 
 def _adapter_config(model_path: str | Path) -> dict[str, Any]:
     return json.loads((Path(model_path) / ADAPTER_DIR / ADAPTER_CONFIG).read_text())
+
+
+class _CacheKey:
+    """Hashable wrapper treating a cache list by identity, not contents:
+    mlx_lm mutates cache arrays in place, so value hashing would alias
+    distinct sessions; identity is exactly the session key."""
+
+    __slots__ = ("ref", "__weakref__")
+
+    def __init__(self, cache: list[Any]):
+        self.ref = cache
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _CacheKey) and self.ref is other.ref
+
+    def __hash__(self) -> int:
+        return id(self.ref)
 
 
 class LoopResDriver:
@@ -183,7 +201,12 @@ class LoopResDriver:
             self._rel_bias_g[(r, s)] = mx.take(
                 self.rel_bias[s], mx.array(rids), axis=1
             )
-        self._pass2_caches: list[Any] | None = None
+        # pass-2 slots are keyed to the *caller's* pass-1 cache list: one
+        # driver serves many sessions, and one driver-global slot set would
+        # leak pass-2 KV/GDN state across generations (w7J).
+        self._pass2_by_cache: "weakref.WeakKeyDictionary[Any, list[Any]]" = (
+            weakref.WeakKeyDictionary()
+        )
         mx.eval(self.norm_key_scale, self.k_loop, self.w_pseudo, self.rel_bias)
 
     # -- source tables (upstream _compute_static_sources) -----------------
@@ -259,18 +282,26 @@ class LoopResDriver:
         return h_acc.reshape(T, -1).astype(h_curr.dtype).reshape(out_shape)
 
     # -- pass-2 cache slots (A_FULL) --------------------------------------
-    def _ensure_pass2_caches(self, layers: list[Any]) -> list[Any]:
-        if self._pass2_caches is None:
-            self._pass2_caches = [
-                ArraysCache(size=2) if l.is_linear else KVCache() for l in layers
-            ]
-        return self._pass2_caches
+    def _ensure_pass2_caches(self, layers: list[Any], cache: list[Any]) -> list[Any]:
+        """One pass-2 slot set per pass-1 cache identity: a fresh session
+        (new cache list) gets fresh pass-2 KV/GDN slots; an explicit
+        reset() drops them all. After a COMMIT/RESET trim, offsets.py
+        calls reset(), so the next forward rebuilds from the trimmed
+        position — never reading pass-2 state from the trimmed-away tail.
+        """
+        key = _CacheKey(cache)
+        entry = self._pass2_by_cache.get(key)
+        if entry is None:
+            slots = [ArraysCache(size=2) if l.is_linear else KVCache() for l in layers]
+            # the VALUE holds the only strong ref to the key object, so the
+            # weak-key entry lives exactly as long as the slots it owns
+            entry = (key, slots)
+            self._pass2_by_cache[key] = entry
+        return entry[1]
 
     def reset(self) -> None:
-        """Drop the per-pass state. After a COMMIT/RESET trim the pass-2
-        slots must recompute from the trimmed position; reading them stale
-        would be the one way this driver could corrupt tokens."""
-        self._pass2_caches = None
+        """Drop all per-pass state (all sessions)."""
+        self._pass2_by_cache.clear()
 
     # -- the looped forward ------------------------------------------------
     def forward(
@@ -297,7 +328,7 @@ class LoopResDriver:
             fa_mask = create_attention_mask(hidden_states, cache[fa_idx])
         if ssm_idx is not None and create_ssm_mask is not None:
             ssm_mask = create_ssm_mask(hidden_states, cache[ssm_idx])
-        p2 = self._ensure_pass2_caches(layers)
+        p2 = self._ensure_pass2_caches(layers, cache)
         fa_mask2 = ssm_mask2 = None
         if fa_idx is not None:
             fa_mask2 = create_attention_mask(hidden_states, p2[fa_idx])

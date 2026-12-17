@@ -42,14 +42,21 @@ except Exception:  # pragma: no cover - the battery runs where mlx exists
 
 # Load the vendored driver under its installed name so its relative imports
 # (from .base, from .cache) resolve against the real mlx_lm.models package.
+# Guarded like `import mlx.core` above: hosts without mlx_lm must still
+# COLLECT this file (they just skip every test), or the whole suite errors.
 import importlib.util  # noqa: E402
-import mlx_lm.models as _mm  # noqa: E402
-_spec = importlib.util.spec_from_file_location(
-    "mlx_lm.models.qwen35_loopres", VENDOR / "loopres.py")
-_mod = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = _mod
-_spec.loader.exec_module(_mod)
-lr = _mod  # noqa: E402
+try:
+    _mm = importlib.import_module("mlx_lm.models")  # noqa: E402
+except Exception:
+    _mm = None
+lr = None  # noqa: E402
+if _mm is not None:
+    _spec = importlib.util.spec_from_file_location(
+        "mlx_lm.models.qwen35_loopres", VENDOR / "loopres.py")
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = _mod
+    _spec.loader.exec_module(_mod)
+    lr = _mod  # noqa: E402
 
 
 def _ensure_cpu_fast_op_shims() -> None:
@@ -129,7 +136,8 @@ def _ensure_cpu_fast_op_shims() -> None:
         mx.fast.scaled_dot_product_attention = sdpa_cpu
 
 
-_ensure_cpu_fast_op_shims()
+if mx is not None:
+    _ensure_cpu_fast_op_shims()
 
 
 # -- geometry: tiny but structurally faithful ------------------------------
@@ -266,6 +274,7 @@ def _mx(x):
     return mx.array(x.astype(np.float32))
 
 
+@unittest.skipIf(lr is None, "mlx_lm.models not importable on this box")
 class TestSourceTables(unittest.TestCase):
     def test_matches_upstream(self):
         with tempfile.TemporaryDirectory() as td:
@@ -288,6 +297,7 @@ def _mini_args():
     return A()
 
 
+@unittest.skipIf(lr is None, "mlx_lm.models not importable on this box")
 class TestRouterParity(unittest.TestCase):
     def test_route_matches_numpy_reference(self):
         with tempfile.TemporaryDirectory() as td:
@@ -311,8 +321,51 @@ class TestRouterParity(unittest.TestCase):
                 )
 
 
-@unittest.skipIf(mx is None, "mlx not importable on this box")
+def _ck(caches):
+    return lr._CacheKey(caches)
+
+
+@unittest.skipIf(mx is None or lr is None, "mlx/mlx_lm not importable on this box")
 class TestTwoPassForward(unittest.TestCase):
+    def test_multi_generation_state_isolation(self):
+        """w7J regression: ONE driver attached once (the load path), then
+        multiple generations with fresh pass-1 caches. Before the fix a
+        second generation read the first one's pass-2 KV/GDN state."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            _adapter_dir(tdp)
+            m = _make_text_model()
+            from mlx_lm.models.cache import ArraysCache, KVCache
+            drv = lr.attach_loopres(m, tdp, 2)
+
+            def gen(ids):
+                caches = [ArraysCache(size=2) if l.is_linear else KVCache()
+                          for l in m.model.layers]
+                h = m.model.embed_tokens(mx.array([ids]))
+                out = lr.looped_forward_entry(m.model, drv, h, caches)
+                tok = int(mx.argmax(m.lm_head(out[:, -1:, :]), -1).item())
+                toks = [tok]
+                for _ in range(5):
+                    h = m.model.embed_tokens(mx.array([[tok]]))
+                    out = lr.looped_forward_entry(m.model, drv, h, caches)
+                    tok = int(mx.argmax(m.lm_head(out[:, -1:, :]), -1).item())
+                    toks.append(tok)
+                return toks
+
+            g1 = gen([1, 2, 3])
+            g1_again = gen([1, 2, 3])       # same prompt, fresh caches
+            self.assertEqual(g1, g1_again,
+                             "second generation on the SAME driver diverged")
+            g2 = gen([9, 9, 9])             # different prompt, same driver
+            g2_again = gen([9, 9, 9])
+            self.assertEqual(g2, g2_again,
+                             "third generation on the SAME driver diverged")
+            # pass-2 slot sets are per-session (identity-keyed)
+            self.assertGreaterEqual(len(drv._pass2_by_cache), 2)
+            # and reset() still drops everything (explicit session end)
+            drv.reset()
+            self.assertEqual(len(drv._pass2_by_cache), 0)
+
     def test_pass_state_isolation_and_determinism(self):
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -325,13 +378,13 @@ class TestTwoPassForward(unittest.TestCase):
             ids = mx.array([[1, 2, 3, 4, 5]])
             out1 = lr.looped_forward_entry(m.model, drv, m.model.embed_tokens(ids), caches)
             p1 = caches[4]   # GDN layer inside the loop region (4 is linear: (4+1)%4!=0)
-            p2 = drv._pass2_caches[4]
+            p2 = drv._pass2_by_cache[_ck(caches)][1][4]
             self.assertIsNot(p1, p2, "pass-2 must own separate cache objects")
             s1 = np.asarray(p1.cache[1]); s2 = np.asarray(p2.cache[1])
             self.assertFalse(np.allclose(s1, s2), "pass-2 GDN state equals pass-1")
             # A_FULL caches accumulate across calls; determinism means a
-            # fresh session (reset pass-2, fresh pass-1) replays identically
-            drv.reset()
+            # fresh session (NEW cache identity -> fresh pass-2 slots)
+            # replays identically — no reset() needed, this is the w7J fix.
             caches2 = [ArraysCache(size=2) if l.is_linear else KVCache()
                        for l in m.model.layers]
             out2 = lr.looped_forward_entry(
@@ -341,7 +394,7 @@ class TestTwoPassForward(unittest.TestCase):
                 "two-pass forward is not deterministic on a fresh session",
             )
             # decode step keeps offsets aligned across both cache sets
-            o1 = np.asarray(caches[4].cache[1]); o2 = np.asarray(drv._pass2_caches[4].cache[1])
+            o1 = np.asarray(caches[4].cache[1]); o2 = np.asarray(drv._pass2_by_cache[_ck(caches)][1][4].cache[1])
             self.assertEqual(o1.shape, o2.shape)
             d1 = lr.looped_forward_entry(
                 m.model, drv, m.model.embed_tokens(mx.array([[6]]), ), caches)
@@ -381,7 +434,7 @@ class TestTwoPassForward(unittest.TestCase):
                     for fa in (7,):
                         self.assertEqual(
                             int(caches[fa].offset),
-                            int(drv._pass2_caches[fa].offset),
+                            int(drv._pass2_by_cache[_ck(caches)][1][fa].offset),
                             f"pass-2 KV offset diverged at layer {fa}",
                         )
                 return toks
@@ -400,9 +453,9 @@ class TestTwoPassForward(unittest.TestCase):
                       for l in m.model.layers]
             drv = lr.attach_loopres(m, tdp, 2)
             lr.looped_forward_entry(m.model, drv, m.model.embed_tokens(mx.array([[1, 2]])), caches)
-            self.assertIsNotNone(drv._pass2_caches)
+            self.assertIn(_ck(caches), drv._pass2_by_cache)
             drv.reset()
-            self.assertIsNone(drv._pass2_caches)
+            self.assertEqual(len(drv._pass2_by_cache), 0)
 
     def test_stock_path_without_attachment(self):
         m = _make_text_model()
@@ -415,6 +468,7 @@ class TestTwoPassForward(unittest.TestCase):
         self.assertEqual(a.shape, (1, 3, 128))  # [B, T, vocab]
 
 
+@unittest.skipIf(lr is None, "mlx_lm.models not importable on this box")
 class TestAdapterRefusals(unittest.TestCase):
     def test_wrong_policy_refused(self):
         with tempfile.TemporaryDirectory() as td:
@@ -440,6 +494,7 @@ class TestAdapterRefusals(unittest.TestCase):
                 lr.LoopResDriver(_mini_args(), td, 2)
 
 
+@unittest.skipIf(lr is None, "mlx_lm.models not importable on this box")
 class TestPatcher(unittest.TestCase):
     """The anchor surgery on a fixture site tree (no real site-packages)."""
 
