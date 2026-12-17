@@ -3194,6 +3194,11 @@ enum class ComputeKernel : uint16_t {
   // Same operands and K-order accumulation -> bit-identical output.
   QmmPrefillIntelBF16T128,
   QmmPrefillIntelBF16T256,
+  // 64-row twin of the dense Q4 V2 NAX qmm tile: half the accumulators per
+  // subgroup (fewer GPRs, more resident workgroups per core, no wasted rows at
+  // M <= 64). Same K order per cell. Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmPrefillQ4Coopmat16NaxV2M64K32BF16,
   Count,
 };
 

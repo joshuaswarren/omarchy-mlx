@@ -998,6 +998,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // ...and its K=64 build (same output, 0.845x time) on G17C only.
   CHECK(omarchy::gather_qmm_fp_tile_k64_part("Apple M5 Max (G17C B1)"));
   CHECK(!omarchy::gather_qmm_fp_tile_k64_part("Apple M2 Max (G14C)"));
+  // The dense Q4 V2 NAX prefill qmm takes the 64-row build on G17C at <= 64 rows
+  // (no wasted rows, 2 workgroups per core instead of 1).
+  CHECK(omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 64));
+  CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 65));
+  CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M2 Max (G14C)", 64));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host

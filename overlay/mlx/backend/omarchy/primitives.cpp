@@ -17873,8 +17873,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                 nax_hw.max_compute_work_group_size[0] >= 256u &&
                 nax_hw.max_compute_shared_memory_size >= kQmmV2SharedBytes);
       }
+      const bool qmm_m64 = use_qmm_v2 && bits_ == 4 &&
+          omarchy::qmm_prefill_q4_tile_m64_part(
+              coopmat_caps.device_name, static_cast<size_t>(params.matrix_m));
       const omarchy::ComputeKernel qmm_nax_kernel = !use_qmm_v2
           ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16
+          : qmm_m64
+          ? omarchy::ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M64K32BF16
           : (bits_ == 2
                  ? omarchy::ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16
                  : bits_ == 3
@@ -17885,7 +17890,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                  ? omarchy::ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32BF16
                  : omarchy::ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16);
       const uint32_t qmm_tile_n = use_qmm_v2 ? 128u : 64u;
-      const uint32_t qmm_tile_m = use_qmm_v2 ? 128u : 64u;
+      const uint32_t qmm_tile_m = use_qmm_v2 && !qmm_m64 ? 128u : 64u;
       dispatch_qmm_out_rows(
           encoder,
           out,
