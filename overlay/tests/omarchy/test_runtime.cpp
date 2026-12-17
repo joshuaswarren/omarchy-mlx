@@ -998,6 +998,10 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // ...and its K=64 build (same output, 0.845x time) on G17C only.
   CHECK(omarchy::gather_qmm_fp_tile_k64_part("Apple M5 Max (G17C B1)"));
   CHECK(!omarchy::gather_qmm_fp_tile_k64_part("Apple M2 Max (G14C)"));
+  // The Inkling router's prefill scores GEMM starts at 64 rows on G17C (the
+  // scalar ScoresTile kernel is 5x slower per dispatch there), 128 elsewhere.
+  CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M5 Max (G17C B1)") == 64);
+  CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M2 Max (G14C)") == 128);
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
   // activations) takes 15000 for dense decode (mid-size submits pipeline host
