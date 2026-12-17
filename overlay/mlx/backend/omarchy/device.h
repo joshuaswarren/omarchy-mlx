@@ -2206,8 +2206,8 @@ inline bool sdpa_native_rope_hd256_part(const std::string& device_name) {
 
 // G14C-gated fused GatherDequantBF16 + FastRmsNormAppleBF16 prologue (1 WG,
 // 256 threads; eliminates 1 serial CDM barrier + 1-WG gather on token 0).
-// Bit-identical to the composed sequence. Default on strictly for G14C;
-// MLX_OMARCHY_PROLOGUE_NORM=0/1 overrides on any part. Pure.
+// Bit-identical to the composed sequence. Default on for G14C/G13G/G18G and
+// RADV GFX1201; MLX_OMARCHY_PROLOGUE_NORM=0/1 overrides on any part. Pure.
 inline bool prologue_norm_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_PROLOGUE_NORM")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
@@ -2216,9 +2216,14 @@ inline bool prologue_norm_default_part(const std::string& device_name) {
   // decode) measured the fused prologue at +2.66 percent median (5/5 legs
   // above the default arm's median), 4-bit neutral (-0.38 percent), greedy
   // ids bit-identical across all arms.
+  // RADV GFX1201 (RX 9070) added per RSI-1 #12799/#13295 dispatch-count lane:
+  // env probe on clean main fe957bca4c fired the fused GatherDequantNormBF16
+  // (167 vs 168 dispatches/token, 142 vs 143 barriers) with ids_sha256_16
+  // bit-identical (deea6e6347ce531d); 12-leg ABBA decides default-on.
   return device_name.find("G14C") != std::string::npos ||
       device_name.find("G13G") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 inline bool vocab_tail_chunked_default(const std::string& device_name) {
