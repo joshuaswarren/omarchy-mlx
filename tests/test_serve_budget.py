@@ -69,6 +69,50 @@ class EstimateTests(unittest.TestCase):
         self.assertGreater(budget.prefill_scratch_bytes(512, 16384),
                            2 * budget.prefill_scratch_bytes(512, 4096) * 0.9)
 
+    # Issue #2553: Inkling-2-Mini-4bit scratch is ~9.3 MB per chunk token,
+    # nearly independent of context (12x the generic estimate at ctx 2048).
+    # Measured M5 Max 8f6416d0, unified memory, VmHWM within 1%:
+    # (chunk tokens, estimated scratch MiB from the issue's peak deltas).
+    INKLING_MEASURED_SCRATCH = [
+        (64, 568), (128, 1135), (256, 2271),
+        (512, 4541), (1024, 9082), (2048, 18164),
+    ]
+
+    def test_inkling_per_model_scratch_covers_measured(self):
+        mem = {"weights_bytes": 1, "kv_bytes_per_token": None,
+               "peak_estimate_bytes": None,
+               "prefill_scratch_bytes_per_token": 8084 * 1024}
+        for step, measured_mib in self.INKLING_MEASURED_SCRATCH:
+            got = budget.prefill_scratch_bytes(step, 2048, memory=mem) / 2**20
+            self.assertGreaterEqual(got, measured_mib * 0.98, (step, got))
+            self.assertLessEqual(got, measured_mib * 1.30, (step, got))
+
+    def test_inkling_estimate_is_per_model_not_generic(self):
+        # the generic formula would claim ~0.76 GiB at T=1024 ctx=2048; the
+        # measured scratch is ~9.5 GiB. The per-model field must bite.
+        mem = {"weights_bytes": 1, "kv_bytes_per_token": None,
+               "peak_estimate_bytes": None,
+               "prefill_scratch_bytes_per_token": 8084 * 1024}
+        got = budget.prefill_scratch_bytes(1024, 2048, memory=mem)
+        generic = budget.prefill_scratch_bytes(1024, 2048)
+        self.assertGreater(got, 10 * generic)
+
+    def test_budget_uses_catalog_scratch_field(self):
+        # entry_estimate passes the entry id through: a model with the field
+        # gets the per-model scratch in its admission estimate. The chunk the
+        # fence cap allows at ctx 2048 is 512 rows -> ~4.5 GiB scratch, 6x the
+        # generic ~0.19 GiB the old estimate produced for the same chunk.
+        entry = {"id": "inkling-2-mini-4bit", "serve": {"backend": "mlx-lm"},
+                 "memory": {"weights_bytes": 2**31, "kv_bytes_per_token": 24576,
+                            "peak_estimate_bytes": None,
+                            "prefill_scratch_bytes_per_token": 8084 * 1024}}
+        from mlx_omarchy_serve.__main__ import entry_estimate
+        est = entry_estimate(entry, 2048)
+        generic_step = budget.effective_prefill_step(
+            budget.DEFAULT_PREFILL_STEP_TOKENS, 2048)
+        generic = budget.prefill_scratch_bytes(generic_step, 2048)
+        self.assertGreater(est.workspace, generic * 5)
+
     def test_prefill_scratch_added_to_workspace(self):
         base = max(int(0.25 * 2.11 * GiB), GiB)
         est = budget.estimate_required(memory(2.11, kv_per_tok=140 * 1024), 16384, 512)

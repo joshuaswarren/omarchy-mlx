@@ -319,7 +319,7 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     # explicitly (backend_for), so it carries the chunk too.
     if (entry.get("serve") or {}).get("backend", "mlx-lm") == "mlx-lm":
         step = budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, ctx)
-    return budget.estimate_required(entry["memory"], ctx, step)
+    return budget.estimate_required(entry["memory"], ctx, step, model_id=entry.get("id"))
 
 
 def resolve_target(target: str | None, cat: dict) -> Resolved:
@@ -452,7 +452,8 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
         # context) covers the largest chunk the backend can actually run.
         prefill_step = budget.effective_prefill_step(prefill_step, context_tokens)
     est = budget.estimate_required(
-        memory, context_tokens, prefill_step if backend == "mlx-lm" else None)
+        memory, context_tokens, prefill_step if backend == "mlx-lm" else None,
+        model_id=resolved.target)
     if not est.kv_known and context_tokens > budget.DEFAULT_CONTEXT_TOKENS:
         raise budget.BudgetError(
             f"KV-per-token unknown for this model, so the budget cannot honestly "
@@ -935,7 +936,7 @@ def build_resolved(args, cat) -> Resolved:
             choice = int(answer) if answer.isdigit() and 1 <= int(answer) <= len(fits) else 1
             entry = fits[choice - 1]
         print(f"serving variant: {entry['id']}")
-        resolved = Resolved(None, entry, None, entry["repo"], entry["revision"])
+        resolved = Resolved(entry["id"], entry, None, entry["repo"], entry["revision"])
     return resolved
 
 

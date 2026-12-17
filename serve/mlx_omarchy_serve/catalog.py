@@ -80,6 +80,7 @@ BACKENDS = ("mlx-lm", "omlx", "module")
 
 QUAL_FIELDS = ("status", "receipt", "date")
 MEM_FIELDS = ("weights_bytes", "kv_bytes_per_token", "peak_estimate_bytes")
+MEM_FIELDS_SCRATCH = "prefill_scratch_bytes_per_token"
 
 MAX_PAIRS = 8
 # A pair references model IDs and the adaptive routing policy version; the
@@ -217,6 +218,12 @@ def _check_selection_evidence(where: str, evidence) -> None:
                    SHA256_PATTERN)
 
 
+def budget_ids() -> frozenset:
+    """The model ids budget.py carries per-model scratch constants for."""
+    from mlx_omarchy_serve.budget import MODEL_PREFILL_TOKEN_BYTES
+    return frozenset(MODEL_PREFILL_TOKEN_BYTES)
+
+
 def validate_catalog(obj) -> None:
     """Validate a parsed catalog object against schema v1. Raises CatalogError."""
     _check_keys(obj, ("version", "generated_at", "source", "models"), "catalog",
@@ -305,12 +312,22 @@ def validate_catalog(obj) -> None:
             _fail(f"{where}.extension: must be an object when present")
 
         mem = entry["memory"]
-        _check_keys(mem, MEM_FIELDS, f"{where}.memory")
+        _check_keys(mem, MEM_FIELDS, f"{where}.memory", optional=(MEM_FIELDS_SCRATCH,))
+        # pre-#2553 catalogs and custom catalogs predate the per-model scratch
+        # field: normalize to None so no reader ever sees the key missing
+        mem.setdefault(MEM_FIELDS_SCRATCH, None)
         _check_int(mem["weights_bytes"], f"{where}.memory.weights_bytes", 1, 2**48)
         if mem["kv_bytes_per_token"] is not None:
             _check_int(mem["kv_bytes_per_token"], f"{where}.memory.kv_bytes_per_token", 1, 2**24)
         if mem["peak_estimate_bytes"] is not None:
             _check_int(mem["peak_estimate_bytes"], f"{where}.memory.peak_estimate_bytes", 1, 2**48)
+        if mem[MEM_FIELDS_SCRATCH] is not None:
+            _check_int(mem[MEM_FIELDS_SCRATCH],
+                       f"{where}.memory.{MEM_FIELDS_SCRATCH}", 1, 2**24)
+            # the id must be the budget table's key too, or the field is dead
+            if entry["id"] not in budget_ids():
+                _fail(f"{where}.memory.{MEM_FIELDS_SCRATCH}: no "
+                      f"MODEL_PREFILL_TOKEN_BYTES entry for id {entry['id']!r}")
 
         ctx = entry["context"]
         # trained_tokens is optional on disk (a pre-469 cache or custom catalog predates it) and
