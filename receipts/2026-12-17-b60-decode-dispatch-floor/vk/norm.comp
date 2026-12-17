@@ -1,0 +1,20 @@
+#version 450
+// Stand-alone RMSNorm over a 4096-element vector (one workgroup).
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer X { float x[]; };
+layout(std430, binding = 2) buffer Wn { float wn[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+shared float sm[256];
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  float s = 0.0;
+  for (uint i = t; i < 4096u; i += 256u) { float v = x[i]; s += v * v; }
+  sm[t] = s;
+  barrier();
+  for (uint k = 128u; k > 0u; k >>= 1u) {
+    if (t < k) sm[t] += sm[t + k];
+    barrier();
+  }
+  float r = inversesqrt(sm[0] / 4096.0 + 1e-6);
+  for (uint i = t; i < 4096u; i += 256u) y[i] = x[i] * r * wn[i];
+}

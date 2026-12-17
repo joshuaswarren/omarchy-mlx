@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer B { uvec4 d[]; };
+layout(std430, binding = 1) buffer O { uint o[]; };
+layout(push_constant) uniform P { uint nvec; } p;
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * 256u;
+  uint acc = 0u;
+  for (uint i = gid; i < p.nvec; i += stride) {
+    uvec4 v = d[i];
+    acc += v.x ^ v.y ^ v.z ^ v.w;
+  }
+  o[gid] = acc;
+}
