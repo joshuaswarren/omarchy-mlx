@@ -91,6 +91,14 @@ unset (BMG admitted by default in the patch); GPU lock held per leg.
 | A (fused) | 44.233 | 44.223 | 44.272, 44.083, 44.467, 44.194, 44.406, 43.915 |
 | B (pair) | 44.332 | 44.360 | 44.497, 44.271, 44.479, 44.359, 44.306, 44.245 |
 
+Run order (B-A-A-B x3, one leg per column, tok/s; every leg
+`ids_sha256_16 = d99fc44df1d9dcc5`):
+
+| leg | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| arm | B | A | A | B | B | A | A | B | B | A | A | B |
+| tok/s | 44.497 | 44.272 | 44.083 | 44.271 | 44.479 | 44.467 | 44.194 | 44.359 | 44.306 | 44.406 | 43.915 | 44.245 |
+
 Delta **+0.22%** (median), +0.31% (mean). All 12 legs: device = BMG G21 and
 `ids_sha256_16 = d99fc44df1d9dcc5` (0-ULP). A's own leg-to-leg range (43.92 to
 44.47, 1.25%) is larger than the delta, so the difference is run-to-run noise.
