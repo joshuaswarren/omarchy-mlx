@@ -19,7 +19,7 @@
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -60,12 +60,56 @@
+@@ -60,12 +60,62 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -48,6 +48,12 @@
 +    # kernel fault lines to 1024, haiku decode ids bit-identical at
 +    # every rung.
 +    ("G17C", 256),
++    # GFX1201 (RADV, AMD Radeon RX 9070): measured 2026-12-17 ladder,
++    # receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md. Step 512:
++    # longest single GPU submission 25.4 ms against the 1000 ms
++    # drm_sched timeout, zero fence/fault lines to 2048, greedy ids
++    # bit-identical at every rung.
++    ("GFX1201", 512),
 +)
 +
  
@@ -76,7 +82,7 @@
      if headroom_bytes is None:
          return _OMARCHY_PREFILL_STEPS[0]
      for step in _OMARCHY_PREFILL_STEPS:
-@@ -83,7 +121,7 @@
+@@ -83,7 +127,7 @@
              * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
          ) * _OMARCHY_PREFILL_MARGIN
          if scratch <= headroom_bytes:
