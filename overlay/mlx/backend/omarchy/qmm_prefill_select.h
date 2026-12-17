@@ -776,7 +776,7 @@ inline bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, 
 // too: 512 x 32 x 4096 takes 180 / 174 / 206 us and 512 x 128 x 4096 185 / 185 / 222 us (latency-bound), while
 // 512 x 1024 x 4096 takes 397 / 255 / 231 us. The shared-memory and lane counts are each
 // shader's static footprint (the drain reuses the activation tile).
-enum class IntelQmmTile { M32, T128, T256 };
+enum class IntelQmmTile { M32, T128, T256, S16 };
 
 constexpr uint32_t kIntelQmmT128Shared = 16384u + 128u * 32u * 4u; // weight tile + activation tile
 constexpr uint32_t kIntelQmmT256Shared = 16384u + 256u * 32u * 4u; // the B60 advertises exactly 49152
@@ -834,6 +834,38 @@ inline Xe16DenseTile xe16_dense_tile(
     return Xe16DenseTile::T128;
   }
   return Xe16DenseTile::M32;
+}
+
+// Ragged-row pick for the same Intel bf16 q4 route: calls whose matrix_m is not a multiple of 16 (the 1..15-row
+// tail chunk of a prompt) used to take QmmPrefillCoopmat16XeBF16, a 16x32 tile with scalar-load staging. The large-tile
+// shader stages activations with 16-byte loads, clamps rows past matrix_m and masks their stores, so it serves any
+// row count; every build is bit-identical to that kernel per output element (qmm_tile_bench over M = 7, 15, 31, 47,
+// 100, 1023). The extra S16 build is the same shader at SG_M=1, SG_N=4, BPS=2, NB=1: a 16x64 tile, 128 lanes.
+// Arc Pro B60 (BMG G21), us for the Xe kernel / S16 (K = 4096 unless noted): 15 x 4096 261 / 120, 15 x 12288 411 / 288,
+// 15 x 8192 342 / 177, 15 x 32 241 / 101, 15 x 4096 (K 12288) 844 / 360, 47 x 4096 389 / 279, 100 x 4096 970 / 530
+// (128x128 265), 1023 x 4096 6766 / 4258 (256x128 1094). So the tile height follows intel_qmm_tile() (T256 from 192
+// rows, T128 from 64 rows, both for N >= 256) and everything smaller takes S16. Returns M32 when the route is
+// disabled (MLX_OMARCHY_QMM_INTEL_RAGGED=0) or the device cannot run S16; the caller then keeps the Xe route.
+constexpr uint32_t kIntelQmmS16Shared = 64u * 64u * 2u + 16u * 32u * 4u;
+constexpr uint32_t kIntelQmmS16Lanes = 128u;
+
+inline IntelQmmTile intel_qmm_ragged_tile(
+    uint32_t m,
+    uint32_t n,
+    uint32_t max_invocations,
+    uint32_t max_shared_bytes) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL_RAGGED");
+  if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") == 0) {
+    return IntelQmmTile::M32;
+  }
+  const IntelQmmTile big = intel_qmm_tile(m, n, max_invocations, max_shared_bytes);
+  if (big != IntelQmmTile::M32) {
+    return big;
+  }
+  if (max_invocations >= kIntelQmmS16Lanes && max_shared_bytes >= kIntelQmmS16Shared) {
+    return IntelQmmTile::S16;
+  }
+  return IntelQmmTile::M32;
 }
 
 } // namespace mlx::core::omarchy

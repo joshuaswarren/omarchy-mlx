@@ -16,15 +16,23 @@
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 
 using mlx::core::omarchy::IntelQmmTile;
+using mlx::core::omarchy::intel_qmm_ragged_tile;
 using mlx::core::omarchy::intel_qmm_tile;
+using mlx::core::omarchy::kIntelQmmS16Shared;
 using mlx::core::omarchy::kIntelQmmT128Shared;
 using mlx::core::omarchy::kIntelQmmT256Shared;
 
 namespace {
 
 struct EnvGuard {
-  EnvGuard() { unsetenv("MLX_OMARCHY_QMM_INTEL_BIG"); }
-  ~EnvGuard() { unsetenv("MLX_OMARCHY_QMM_INTEL_BIG"); }
+  EnvGuard() {
+    unsetenv("MLX_OMARCHY_QMM_INTEL_BIG");
+    unsetenv("MLX_OMARCHY_QMM_INTEL_RAGGED");
+  }
+  ~EnvGuard() {
+    unsetenv("MLX_OMARCHY_QMM_INTEL_BIG");
+    unsetenv("MLX_OMARCHY_QMM_INTEL_RAGGED");
+  }
 };
 
 constexpr uint32_t kInvocations = 1024u;
@@ -87,4 +95,36 @@ TEST_CASE("MLX_OMARCHY_QMM_INTEL_BIG=0 restores the 32x32 build") {
   CHECK(pick(128) == IntelQmmTile::M32);
   setenv("MLX_OMARCHY_QMM_INTEL_BIG", "1", 1);
   CHECK(pick(512) == IntelQmmTile::T256);
+}
+
+TEST_CASE("ragged row counts take the small or large tiles, never the 32x32 build") {
+  EnvGuard guard;
+  const auto ragged = [](uint32_t m, uint32_t n = kN) {
+    return intel_qmm_ragged_tile(m, n, kInvocations, kShared);
+  };
+  // The 15-row tail chunk of a 16-aligned prompt, and its neighbours.
+  CHECK(ragged(15) == IntelQmmTile::S16);
+  CHECK(ragged(7) == IntelQmmTile::S16);
+  CHECK(ragged(47) == IntelQmmTile::S16);
+  CHECK(ragged(63) == IntelQmmTile::S16);
+  // Large ragged chunks follow the aligned pick.
+  CHECK(ragged(100) == IntelQmmTile::T128);
+  CHECK(ragged(1023) == IntelQmmTile::T256);
+  // Narrow outputs (the 32-column GDN gate projections) take S16 at any row count.
+  CHECK(ragged(15, 32) == IntelQmmTile::S16);
+  CHECK(ragged(1023, 32) == IntelQmmTile::S16);
+}
+
+TEST_CASE("ragged pick respects device limits and its kill switch") {
+  EnvGuard guard;
+  CHECK(kIntelQmmS16Shared == 10240u);
+  // No room for the small build: the caller keeps the previous route.
+  CHECK(intel_qmm_ragged_tile(15, kN, 64u, kShared) == IntelQmmTile::M32);
+  CHECK(intel_qmm_ragged_tile(15, kN, kInvocations, kIntelQmmS16Shared - 1u) == IntelQmmTile::M32);
+  CHECK(intel_qmm_ragged_tile(15, kN, 128u, kIntelQmmS16Shared) == IntelQmmTile::S16);
+  setenv("MLX_OMARCHY_QMM_INTEL_RAGGED", "0", 1);
+  CHECK(intel_qmm_ragged_tile(15, kN, kInvocations, kShared) == IntelQmmTile::M32);
+  CHECK(intel_qmm_ragged_tile(1023, kN, kInvocations, kShared) == IntelQmmTile::M32);
+  setenv("MLX_OMARCHY_QMM_INTEL_RAGGED", "1", 1);
+  CHECK(intel_qmm_ragged_tile(15, kN, kInvocations, kShared) == IntelQmmTile::S16);
 }
