@@ -1,0 +1,12 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -149,3 +149,3 @@
+     9 MB of scratch per chunk token), and the next chunk allocates the same
+-    buffers again. The last chunk still clears, before decode. G17C only;
++    buffers again. The last chunk still clears, before decode. G17C and B60;
+     MLX_OMARCHY_PREFILL_KEEP_CACHE=1/0 forces it on/off on any part.
+@@ -164,3 +164,3 @@
+                 name = ""
+-            _OMARCHY_PREFILL_KEEP_CACHE = "G17C" in name
++            _OMARCHY_PREFILL_KEEP_CACHE = "G17C" in name or "Pro B60" in name
+     return _OMARCHY_PREFILL_KEEP_CACHE

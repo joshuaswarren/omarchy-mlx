@@ -6,6 +6,7 @@ completes (measured on the 13-inch M1, peak 6.18 GB). The patch makes generate_s
 caller gave none. An explicit value always wins, and the rule never raises the chunk above the old default, so a host with room
 keeps 2048."""
 import ast
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_apply_mlxlm_series import _pristine_venv
+from tests.test_apply_mlxlm_series import _apply, _pristine_venv
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "serve"))
@@ -24,7 +25,7 @@ FENCE = "mlx-lm-fence-step-cap.patch"
 GIB = 1024 ** 3
 HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes",
            "_omarchy_prefill_retained_layers", "_omarchy_prefill_align",
-           "_omarchy_prefill_chunk"}
+           "_omarchy_prefill_chunk", "_omarchy_prefill_keep_cache"}
 
 
 @pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
@@ -394,6 +395,24 @@ def test_the_032_cli_no_longer_forces_the_old_default(patched):
                 and n.args and getattr(n.args[0], "value", "") == "--prefill-step-size")
     default = next(k.value for k in call.keywords if k.arg == "default")
     assert isinstance(default, ast.Constant) and default.value is None
+
+
+def test_prefill_cache_between_chunks_only(monkeypatch, tmp_path):
+    root = _pristine_venv(tmp_path, "0.31.3")
+    _apply(root).check_returncode()
+    target = root / "lib/python3.11/site-packages/mlx_lm/generate.py"
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", raising=False)
+
+    def keep(name):
+        mx = SimpleNamespace(device_info=lambda: {"device_name": name})
+        return namespace(target, mx=mx, os=os)["_omarchy_prefill_keep_cache"]
+
+    b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"
+    assert keep(b60)(2)
+    assert not keep(b60)(1)
+    assert not keep("Intel(R) Arc(tm) B580 Graphics (BMG G21)")(2)
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", "0")
+    assert not keep(b60)(2)
 
 
 def _align_namespace(source, dev_name):
