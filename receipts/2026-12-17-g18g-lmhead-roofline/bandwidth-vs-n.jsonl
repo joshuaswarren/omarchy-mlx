@@ -1,0 +1,8 @@
+{"kind": "nsweep", "label": "N=12288", "bytes": 28311552, "median_ms": 3.789, "min_ms": 3.5042, "gbps_median": 7.47}
+{"kind": "nsweep", "label": "N=24576", "bytes": 56623104, "median_ms": 3.5466, "min_ms": 3.4782, "gbps_median": 15.97}
+{"kind": "nsweep", "label": "N=49152", "bytes": 113246208, "median_ms": 3.9364, "min_ms": 3.8337, "gbps_median": 28.77}
+{"kind": "nsweep", "label": "N=98304", "bytes": 226492416, "median_ms": 4.7082, "min_ms": 4.621, "gbps_median": 48.11}
+{"kind": "nsweep", "label": "N=151936", "bytes": 350060544, "median_ms": 5.6636, "min_ms": 5.6028, "gbps_median": 61.81}
+{"kind": "split", "label": "8x18992", "bytes": 350060544, "median_ms": 5.6884, "min_ms": 5.6304, "gbps_median": 61.54}
+{"kind": "read", "label": "sum_u32_350MB", "bytes": 367001600, "median_ms": 9.6838, "min_ms": 8.7641, "gbps_median": 37.9}
+{"kind": "read", "label": "sum_u32_50MB", "bytes": 52428800, "median_ms": 5.2254, "min_ms": 4.1334, "gbps_median": 10.03}
