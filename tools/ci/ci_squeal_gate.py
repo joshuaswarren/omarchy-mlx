@@ -34,6 +34,15 @@ def main() -> int:
     if not isinstance(selected, list):
         print("squeal gate: 'selected' is not a list", file=sys.stderr)
         return 3
+    if not selected:
+        # an empty selection proves nothing: the narrow run matched no files
+        # (no refs/squeal baseline yet, or a diff outside the import graph) -
+        # skipping the full loop on it would pass CI having verified nothing
+        print(
+            "squeal gate: empty selection; falling back to the full lane loop",
+            file=sys.stderr,
+        )
+        return 3
     verdicts = []
     for entry in selected:
         if not isinstance(entry, dict):
