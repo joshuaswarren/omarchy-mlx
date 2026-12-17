@@ -1,0 +1,40 @@
+leg arm   tok/s (median of reps)             reps  resolved step  peak GiB
+  1   B                    25.20         [25.203]          [256]     1.236
+  2   A                    25.33         [25.329]          [256]     1.226
+  3   A                    24.92         [24.922]          [256]      1.24
+  4   B                    25.21         [25.207]          [256]     1.229
+  5   B                    25.04         [25.044]          [256]     1.227
+  6   A                    25.03         [25.027]          [256]     1.233
+  7   A                    25.05         [25.047]          [256]     1.229
+  8   B                    24.92         [24.921]          [256]     1.237
+  9   B                    24.55         [24.548]          [256]     1.235
+ 10   A                    25.63         [25.629]          [256]     1.233
+ 11   A                    25.67         [25.666]          [256]     1.236
+ 12   B                    25.08          [25.08]          [256]      1.23
+
+legs: A=6 B=6
+A median 25.19 mean 25.27 range 24.92-25.67
+B median 25.06 mean 25.00 range 24.55-25.21
+B/A of medians 0.9950   B/A of means 0.9893
+round 1 (B A A B): A 25.13  B 25.20  B/A 1.0032
+round 2 (B A A B): A 25.04  B 24.98  B/A 0.9978
+round 3 (B A A B): A 25.65  B 24.81  B/A 0.9675
+resolved steps  A: [(256,)]  B: [(256,)]
+mlx wheel       A: ['0.32.4.dev202612171911+8ba4e3bb0b']  B: ['0.32.4.dev202612171911+8ba4e3bb0b']
+mlx_lm tree     A: ['$CAND_VENV/lib/python3.14/site-packages/mlx_lm']  B: ['$CAND_VENV/lib/python3.14/site-packages/mlx_lm']
+first-token logprobs sha16  A: ['71ec170473b63808']  B: ['cbb4cd366c180830']
+greedy ids sha16            A: ['43a847fd2f6ed3a0']  B: ['43a847fd2f6ed3a0']
+peak GiB  A: [1.226, 1.229, 1.233, 1.236, 1.24]  B: [1.227, 1.229, 1.23, 1.235, 1.236, 1.237]
+
+== Qwen3.8-2B first-token logprobs vs the candidate's step-64 reference (also main's step-64 default)
+base lp-ref-64.npy: 248320 logprobs, top1=3095
+lp-leg1-B.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-leg12-B.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-bit-128.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-bit-512.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-leg2-A.npy: differing=38319  max_abs=1.250e-01  max_abs_in_top100=6.250e-02  max_ulp=131072.0  top1_equal=True  top5_set_equal=True
+
+ref-64: wheel=8ba4e3bb0b  14.881 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+bit-128: wheel=8ba4e3bb0b  17.362 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+bit-512: wheel=8ba4e3bb0b  34.82 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+(single unpaired rep each; the step-128 and step-512 rates are not an ABBA)
