@@ -53,6 +53,21 @@ Only 8 of 32 layers have attention, so the attention matmul (15.2% on the 4B mod
   elementwise tail (norm-gated + elementwise + binary) is the only way to reach 3% from
   this group and is not attempted here.
 
+## 3. Bandwidth-excess bound on the small kernels (`bandwidth_excess.py`, `bandwidth-excess-n2048.txt`)
+
+For every dispatch outside the Q4 qmm, GDN scan and attention-matmul families, the
+excess over a 456 GB/s model (sum of the distinct buffer sizes in the record, divided by
+the spec rate; buffer sizes can overstate bytes actually touched, so the excess is a lower
+bound on the real excess for small shapes and an upper bound where a buffer is only partly
+read). Result at N=2048: **all those kernels together carry 12.4% of busy time as excess,
+and the largest single (kernel, shape) group is 0.7%** (`FastNormGatedBF16`, 48 calls);
+`ConvDw1dBF16` is 0.4% per shape (95 GB/s effective, 2-byte scalar loads), `SwigluBF16`
+0.2%. Making every one of them bandwidth-bound would need 25% of that pool to be removed
+for a 3% prefill gain, across a dozen kernels and shapes; no single-kernel change can
+reach the default-ON gate. The many-calls-of-a-few-microseconds shapes (`op32`
+elementwise, 4-32 element `FusedChainF32`, 480-element `BinaryVecBF16`) are dispatch
+cost, not bandwidth.
+
 ## Limits
 
 - One profiling run per N: shares are stable to a point or two between runs, not further.
