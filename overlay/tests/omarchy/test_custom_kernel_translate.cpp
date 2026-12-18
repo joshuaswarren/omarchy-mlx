@@ -211,6 +211,55 @@ TEST_CASE("overloaded helper form that is never called is refused") {
   }
 }
 
+TEST_CASE("a call no definition accepts is refused, not left with its shared array") {
+  // An argument with a comma inside template brackets splits at top level
+  // (the splitter does not read `<>`), so the call reads as one argument too
+  // many. It must be refused by name; skipping it would drop the shared array
+  // from the signature and leave this call passing it.
+  const char* source =
+      "float stage(float acc, threadgroup float* sums, uint lane) {\n"
+      "  sums[lane] = acc;\n"
+      "  return sums[0];\n"
+      "}\n"
+      "[[kernel]] void template_arg(\n"
+      "    device float* res [[buffer(0)]],\n"
+      "    uint lid [[thread_position_in_threadgroup]]) {\n"
+      "  threadgroup float sums[32];\n"
+      "  res[lid] = stage(pick<float, 4>(res[lid]), sums, lid);\n"
+      "}\n";
+  try {
+    translate(source, 1);
+    FAIL("a call with no matching definition must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("matches no definition") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("a shared-array helper with a default argument is refused") {
+  const char* source =
+      "float stage(float acc, threadgroup float* sums, uint lane, "
+      "float eps = 1e-5f) {\n"
+      "  sums[lane] = acc;\n"
+      "  return sums[0] + eps;\n"
+      "}\n"
+      "[[kernel]] void defaulted(\n"
+      "    device float* res [[buffer(0)]],\n"
+      "    uint lid [[thread_position_in_threadgroup]]) {\n"
+      "  threadgroup float sums[32];\n"
+      "  res[lid] = stage(res[lid], sums, lid);\n"
+      "}\n";
+  try {
+    translate(source, 1);
+    FAIL("a default argument on a shared-array helper must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("default argument") !=
+          std::string::npos);
+  }
+}
+
 TEST_CASE("same-arity overloads that name their shared arrays differently are refused") {
   // Two forms with the same arity and the same shared-array position but
   // different parameter names cannot both resolve to the one global the call

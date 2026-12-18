@@ -2318,6 +2318,7 @@ struct ThreadgroupHelper {
   std::vector<size_t> shared_index;      // parameters to drop
   std::vector<std::string> shared_name;  // their declared names
   std::vector<std::string> shared_type;
+  size_t required = 0;  // parameters without a default argument
   size_t calls = 0;
 };
 
@@ -2360,6 +2361,9 @@ void specialize_threadgroup_helper_params(
     for (const auto& [begin, end] :
          top_level_spans(header, helper.open, helper.close)) {
       helper.params.push_back(trim(header.substr(begin, end - begin)));
+      if (helper.params.back().find('=') == std::string::npos) {
+        ++helper.required;
+      }
       std::smatch found;
       if (std::regex_match(helper.params.back(), found, threadgroup_param)) {
         helper.shared_index.push_back(helper.params.size() - 1);
@@ -2367,12 +2371,28 @@ void specialize_threadgroup_helper_params(
         helper.shared_name.push_back(found[2].str());
       }
     }
-    if (!helper.shared_index.empty()) {
-      helpers.push_back(std::move(helper));
+    helpers.push_back(std::move(helper));
+  }
+  // Names with at least one shared-array definition. Same-named definitions
+  // without one are kept too, so a call is only skipped when such an overload
+  // really accepts it.
+  std::vector<std::string> names;
+  for (const auto& helper : helpers) {
+    if (!helper.shared_index.empty() &&
+        std::find(names.begin(), names.end(), helper.name) == names.end()) {
+      names.push_back(helper.name);
     }
   }
-  if (helpers.empty()) {
+  if (names.empty()) {
     return;
+  }
+  for (const auto& helper : helpers) {
+    if (!helper.shared_index.empty() && helper.required != helper.params.size()) {
+      throw std::runtime_error(
+          "unsupported threadgroup helper parameter: `" + helper.name +
+          "` takes a shared array and a default argument (GLSL has no "
+          "default arguments)");
+    }
   }
 
   struct Edit {
@@ -2381,12 +2401,6 @@ void specialize_threadgroup_helper_params(
     std::string replacement;
   };
   std::vector<Edit> body_edits;
-  std::vector<std::string> names;
-  for (const auto& helper : helpers) {
-    if (std::find(names.begin(), names.end(), helper.name) == names.end()) {
-      names.push_back(helper.name);
-    }
-  }
   for (const auto& name : names) {
     size_t search = 0;
     while (true) {
@@ -2409,7 +2423,8 @@ void specialize_threadgroup_helper_params(
       }
       ThreadgroupHelper* match = nullptr;
       for (auto& helper : helpers) {
-        if (helper.name != name || helper.params.size() != arguments.size()) {
+        if (helper.name != name || arguments.size() < helper.required ||
+            arguments.size() > helper.params.size()) {
           continue;
         }
         if (match &&
@@ -2423,11 +2438,20 @@ void specialize_threadgroup_helper_params(
         match = &helper;
       }
       if (!match) {
-        // Another overload of this name: it takes no shared array here.
-        continue;
+        // No definition takes this many arguments: a call this pass cannot
+        // read (an argument with a comma inside template brackets splits
+        // wrongly) must not be left behind with its shared array.
+        throw std::runtime_error(
+            "unsupported threadgroup helper parameter: call of `" + name +
+            "` with " + std::to_string(arguments.size()) +
+            " arguments matches no definition of it");
+      }
+      if (match->shared_index.empty()) {
+        continue;  // an overload that takes no shared array accepts it
       }
       for (auto& helper : helpers) {
-        if (helper.name == name && helper.params.size() == arguments.size()) {
+        if (helper.name == name && arguments.size() >= helper.required &&
+            arguments.size() <= helper.params.size()) {
           ++helper.calls;
         }
       }
@@ -2452,7 +2476,7 @@ void specialize_threadgroup_helper_params(
     }
   }
   for (const auto& helper : helpers) {
-    if (helper.calls == 0) {
+    if (!helper.shared_index.empty() && helper.calls == 0) {
       throw std::runtime_error(
           "unsupported threadgroup helper parameter: `" + helper.name +
           "` takes `threadgroup " + helper.shared_type.front() + "* " +
@@ -2479,6 +2503,9 @@ void specialize_threadgroup_helper_params(
     return a.open > b.open;
   });
   for (const auto& helper : helpers) {
+    if (helper.shared_index.empty()) {
+      continue;
+    }
     std::vector<std::string> kept;
     for (size_t i = 0; i < helper.params.size(); ++i) {
       if (std::find(
