@@ -1,9 +1,10 @@
 # G14C (Apple M2 Max, Borealis): compute-scope dispatch barriers are a small win
 
 **Result.** Routing G14C through `select_compute_barrier` — a COMPUTE_SHADER to COMPUTE_SHADER barrier for
-dispatch-only hazards instead of the full ALL_COMMANDS memory barrier — is a verified positive on the M2 Max, but a
-small one: **+0.44% mean / +0.33% median** decode tok/s on the canonical Qwen3.8-2B-4Bit recipe, 8 of 10 interleaved
-ABBA pairs positive, greedy ids identical in all 40 legs (`d2911863770a7bee`).
+dispatch-only hazards instead of the full ALL_COMMANDS memory barrier — is a verified, statistically significant
+positive on the M2 Max, but a small one: **+0.79% mean paired gain (95% CI [+0.54%, +1.04%], strictly >0)** decode
+tok/s on the canonical Qwen3.8-2B-4Bit recipe, across 30 interleaved ABBA pairs (27/30 positive, paired t=6.43),
+greedy ids identical in all 120 legs (`d2911863770a7bee`).
 
 This is nothing like the precedent that motivated it. The same switch took the RTX 5060 Ti (Qwen3-4B) from 98.76 to
 124.22 tok/s and was admitted for G18G pending its staged ABBA. On G14C the barrier *command* was never the cost: the
@@ -29,16 +30,20 @@ removes; the serial dependency drain remains either way.
 
 ## Data
 
-`data/abba.out` — 10 pairs in `A1 B1 B2 A2` order per pair (ABBA inside each pair), each leg printing
-`decode_tps` and `ids_sha256_16`.
+`data/abba.out` — first 10 pairs; `data/abba2.out` — 20 more pairs after review asked for significance. Both files
+are `A1 B1 B2 A2` legs per pair (ABBA inside each pair), each leg printing `decode_tps` and `ids_sha256_16`. All
+30 pairs ran under the pinned env: arm A `MLX_OMARCHY_COMPUTE_BARRIER=0`, arm B `=1` (the first file's A legs ran
+env-unset on a wheel predating the gate change — same behavior as `=0`, which the second file's explicit `=0`
+legs confirm).
 
 | | tok/s |
 |---|---|
-| A (full barrier), median of 20 | 162.37 |
-| B (compute barrier), median of 20 | 162.91 |
+| A (full barrier), median of 60 | 162.60 |
+| B (compute barrier), median of 60 | 164.09 |
 
-Per-pair B-A diffs (tok/s): -1.98, +0.90, +0.28, +1.93, +3.17, +0.20, +0.27, +1.53, -0.30, +1.14;
-median pair diff +0.59. All 40 ids digests `d2911863770a7bee`.
+Paired stats over 30 pair diffs (mean(B1,B2) − mean(A1,A2) per pair): mean **+1.277 tok/s (+0.79%)**, SD 1.088,
+SE 0.199, t=6.43 (df=29); 95% CI **[+0.87, +1.68] tok/s / [+0.54%, +1.04%]** — strictly above zero. 27/30 pairs
+positive. All 120 ids digests `d2911863770a7bee`.
 
 ## Falsified along the way (this lane)
 
