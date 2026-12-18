@@ -1,0 +1,120 @@
+--- a/omlx/patches/inkling2/kernels.py
++++ b/omlx/patches/inkling2/kernels.py
+@@ -159,14 +159,7 @@
+ # and reduce kernels, so outputs keep their bits. Rerun
+ # test_inkling2_fused_layer_kernels_keep_the_mlx_bits after an MLX pin change.
+ _RMS_INV_HEADER = """
+-inline float omlx_inkling2_rms_inv(
+-    float acc,
+-    threadgroup float* local_sums,
+-    threadgroup float* inv_mean,
+-    uint lane,
+-    uint sg,
+-    float width,
+-    float eps) {
++inline float omlx_inkling2_rms_inv(float acc, threadgroup float* local_sums, threadgroup float* inv_mean, uint lane, uint sg, float width, float eps) {
+     acc = simd_sum(acc);
+     if (sg == 0) {
+         local_sums[lane] = 0.0f;
+@@ -186,36 +179,6 @@
+     return inv_mean[0];
+ }
+ 
+-template <uint KV>
+-inline float omlx_inkling2_rms_inv(
+-    thread float (&acc)[KV],
+-    uint stride,
+-    threadgroup float* local_sums,
+-    threadgroup float* inv_mean,
+-    uint lane,
+-    uint sg,
+-    float width,
+-    float eps) {
+-    if (sg == 0) {
+-        local_sums[lane] = 0.0f;
+-    }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    for (uint k = 0; k < KV; ++k) {
+-        const float s = simd_sum(acc[k]);
+-        if (lane == 0) {
+-            local_sums[k * stride + sg] = s;
+-        }
+-    }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    if (sg == 0) {
+-        const float t = simd_sum(local_sums[lane]);
+-        if (lane == 0) {
+-            inv_mean[0] = metal::precise::rsqrt(t / width + eps);
+-        }
+-    }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    return inv_mean[0];
+-}
+ """
+ _attn_res_fused_kernels: dict = {}
+ 
+@@ -274,7 +237,26 @@
+                 macc[k] = metal::fma(mv[k * RV + i], mv[k * RV + i], macc[k]);
+             }}
+         }}
+-        const float inv = omlx_inkling2_rms_inv(macc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[1]);
++        float inv;
++        if (sg == 0) {{
++            local_sums[lane] = 0.0f;
++        }}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (uint k = 0; k < KV; ++k) {{
++            const float s = simd_sum(macc[k]);
++            if (lane == 0) {{
++                local_sums[k * (TT / 32) + sg] = s;
++            }}
++        }}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (sg == 0) {{
++            const float t = simd_sum(local_sums[lane]);
++            if (lane == 0) {{
++                inv_mean[0] = metal::precise::rsqrt(t / width + eps[1]);
++            }}
++        }}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        inv = inv_mean[0];
+         for (uint k = 0; k < KV; ++k) {{
+             const uint v = k * TT + tid;
+             for (uint i = 0; i < RV; ++i) {{
+@@ -324,7 +306,26 @@
+                 acc[k] = metal::fma(xv[k * RV + i], xv[k * RV + i], acc[k]);
+             }}
+         }}
+-        const float inv = omlx_inkling2_rms_inv(acc, TT / 32, local_sums, inv_mean, lane, sg, width, eps[0]);
++        float inv;
++        if (sg == 0) {{
++            local_sums[lane] = 0.0f;
++        }}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (uint k = 0; k < KV; ++k) {{
++            const float s = simd_sum(acc[k]);
++            if (lane == 0) {{
++                local_sums[k * (TT / 32) + sg] = s;
++            }}
++        }}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (sg == 0) {{
++            const float t = simd_sum(local_sums[lane]);
++            if (lane == 0) {{
++                inv_mean[0] = metal::precise::rsqrt(t / width + eps[0]);
++            }}
++        }}
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        inv = inv_mean[0];
+         for (uint k = 0; k < KV; ++k) {{
+             const uint v = k * TT + tid;
+             for (uint i = 0; i < RV; ++i) {{
+@@ -386,7 +387,7 @@
+         input_names=inputs,
+         output_names=outputs,
+         source=source,
+-        header=_RMS_INV_HEADER,
++        header="",
+     )
+     _attn_res_fused_kernels[key] = kernel
+     return kernel
