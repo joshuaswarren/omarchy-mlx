@@ -1,0 +1,53 @@
+diff --git a/omlx/patches/inkling2/kernels.py b/omlx/patches/inkling2/kernels.py
+index dca9b46d..af9db35c 100644
+--- a/omlx/patches/inkling2/kernels.py
++++ b/omlx/patches/inkling2/kernels.py
+@@ -753,7 +753,7 @@ def _loop_kernel(kind: str, f32: bool = False):
+ 
+ def loop_bf16_supported(hidden: int, rank: int) -> bool:
+     return (
+-        (mx.default_device() == mx.gpu and _cka())
++        (mx.default_device() == mx.gpu and _cka() and not is_omarchy())
+         and 0 < hidden <= 4096
+         and hidden % 128 == 0
+         and rank > 0
+@@ -797,7 +797,7 @@ def loop_message_gates_bf16(low: mx.array, gf_t: mx.array) -> mx.array:
+ def loop_messages_supported(mixed: mx.array, messages: mx.array) -> bool:
+     hidden = mixed.shape[-1]
+     return (
+-        (mx.default_device() == mx.gpu and _cka())
++        (mx.default_device() == mx.gpu and _cka() and not is_omarchy())
+         and _rms_threads(hidden) <= 1024
+         and mixed.dtype == mx.float32
+         and messages.dtype == mx.float32
+@@ -1403,7 +1403,7 @@ def _use_flash_decode(q, k) -> bool:
+     """BF16/FP16 queries on the GPU whose head layout fits the decode kernel."""
+     return (
+         q.dtype in (mx.bfloat16, mx.float16)
+-        and (mx.default_device() == mx.gpu and _cka())
++        and (mx.default_device() == mx.gpu and _cka() and not is_omarchy())
+         and q.shape[-1] % 8 == 0
+         # Bytes of the staged K and V tiles, within Metal's 32 KB of
+         # threadgroup memory (head dimensions up to 400).
+@@ -2040,7 +2040,11 @@ def gqa_flash_decode_attention_q8(
+ 
+ 
+ def _use_flash(length: int, window: int) -> bool:
+-    if length < _FLASH_MIN_QUERIES or (mx.default_device() != mx.gpu or not _cka()):
++    if (
++        length < _FLASH_MIN_QUERIES
++        or is_omarchy()
++        or (mx.default_device() != mx.gpu or not _cka())
++    ):
+         return False
+     return bool(window) or not is_nax_available()
+ 
+@@ -2326,7 +2330,7 @@ def qkv_post(q, k, v, r, q_scale, r_scale, qk_clip, r_clip, tau, heads, kv_heads
+     head_dim = dq // heads
+     d_rel = r.shape[-1] // heads
+     if (
+-        (mx.default_device() != mx.gpu or not _cka())
++        (mx.default_device() != mx.gpu or not _cka() or is_omarchy())
+         or head_dim != 128
+         or dkv != kv_heads * head_dim
+         or not 0 < d_rel <= 64

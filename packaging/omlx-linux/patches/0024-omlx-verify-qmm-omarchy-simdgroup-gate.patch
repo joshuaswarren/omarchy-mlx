@@ -1,0 +1,63 @@
+diff --git a/omlx/patches/qwen35_verify_qmm.py b/omlx/patches/qwen35_verify_qmm.py
+index 7560b780..760fc83d 100644
+--- a/omlx/patches/qwen35_verify_qmm.py
++++ b/omlx/patches/qwen35_verify_qmm.py
+@@ -83,6 +83,7 @@ from functools import wraps
+ import mlx.core as mx
+ import mlx.nn as nn
+ 
++from omlx._compat_gate import is_omarchy
+ from omlx.custom_kernels import nax_skinny_qmm
+ from omlx.custom_kernels.nax import is_nax_available
+ from omlx.utils.gpu_timing import faster_on_this_gpu
+@@ -820,8 +821,10 @@ def sg8_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> b
+         return False
+     nsg, ct = _sg8_geometry(int(K), int(N))
+     return (
++        # simdgroup_matrix tiles have no Omarchy Vulkan lowering.
++        not is_omarchy()
+         # The operand holds 128 + q exactly only up to 7-bit codes.
+-        int(bits) in (2, 3, 4, 5, 6)
++        and int(bits) in (2, 3, 4, 5, 6)
+         and int(group_size) in (32, 64, 128)
+         and dtype in (mx.bfloat16, mx.float16)
+         # Two or three rows stay on split-K, which is faster there in context.
+@@ -1118,7 +1121,9 @@ def mma_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> b
+     import mlx.core as mx
+ 
+     return (
+-        int(bits) in (2, 3, 4, 5, 6, 8)
++        # simdgroup_matrix tiles have no Omarchy Vulkan lowering.
++        not is_omarchy()
++        and int(bits) in (2, 3, 4, 5, 6, 8)
+         and int(group_size) in (32, 64, 128)
+         and dtype in (mx.bfloat16, mx.float16)
+         # Above 24 rows stock qmm fills its 32-row tile and wins.
+@@ -1219,6 +1224,7 @@ def vk_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bo
+         int(bits) in (4, 8)
+         and int(group_size) in (32, 64, 128)
+         and dtype in (mx.bfloat16, mx.float16)
++        and not is_omarchy()
+         and 3 <= int(M) <= 6
+         and int(K) % 64 == 0
+         and int(N) % 4 == 0
+@@ -1350,6 +1356,8 @@ def sg8_group_eligible(linears, x) -> bool:
+     import mlx.core as mx
+     import mlx.nn as nn
+ 
++    if is_omarchy():
++        return False
+     if not (
+         _is_armed()
+         and len(linears) > 1
+@@ -1705,7 +1713,9 @@ def _m1_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
+     """M1-class kernel for a verify projection ("m1", "m1_mma") or None."""
+     if m1_verify_qmv.eligible(rows, K, N, bits, group_size, dtype):
+         return "m1"
+-    if m1_verify_mma.eligible(rows, K, N, bits, group_size, dtype):
++    if not is_omarchy() and m1_verify_mma.eligible(
++        rows, K, N, bits, group_size, dtype
++    ):
+         return "m1_mma"
+     return None
+ 
