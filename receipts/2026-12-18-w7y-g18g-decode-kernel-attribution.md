@@ -1,0 +1,100 @@
+# G18G (M6) decode: per-kernel attribution via opt-in submission timestamps
+
+**Lane:** w7Y · **Date:** 2026-12-18 · **Host:** m6 lab host, Apple M6 (G18G B1)
+**Driver:** PR #97 head code (`5be91cdb6`, cap-256 `libvulkan_asahi.so`, ICD `~/scratch/w7y-b256/icd/icd-b256.json`)
+**Kernel:** `7.3.0-m6-union+` (#1 SMP PREEMPT_DYNAMIC Sat Dec 5 17:38:27 CST 2026)
+**Wheel:** `mlx_omarchy 0.32.4.dev202612011702+diag.fa7101c` (diag build, `~/scratch/w9c-dt-dtc/venv`)
+**Model:** mlx-community Qwen3-4B-Instruct-2507-4bit · greedy · ctx 512 and 2048
+**Artifacts (m6):** `~/scratch/w7Y-g18g-prof/{prof-full,prof-2048,prof-optin}.ndjson`, `win-*.jsonl`, `table-full.json`, vkbw `results/m6-b256-run1.csv`
+
+## 1. Per-dispatch GPU timestamps are unblocked on this kernel
+
+`kBoardsWithoutSubmissionTimestamps` carries `G18G` (device.cpp) because an
+older kernel/firmware refused timestamp-bearing submits (#526: `-EINVAL`
+surfaced as `VK_ERROR_DEVICE_LOST`). On the Dec-5 m6-union kernel the refusal
+does not reproduce: `MLX_OMARCHY_SUBMIT_TIMESTAMPS=1` gives clean
+per-dispatch timestamp streams:
+
+- 16-token probe, stock 7.3.0-6 ICD: **7,703 d-records**, no device-lost
+- 80-token run, cap-256 head ICD: **26,351 d-records**, no device-lost
+- 48-token ctx2048 run: **15,991 d-records**, no device-lost
+
+The blocklist entry is stale for this kernel. `MLX_OMARCHY_SUBMIT_TIMESTAMPS=1`
+is an explicit opt-in; removing `G18G` from the table is a separate claim that
+wants a device-lost sweep across load states — not made here.
+
+## 2. Decode dispatch census (counts are exact, not timing-dependent)
+
+Steady decode, Qwen3-4B-4bit (36 layers), both ctx512 and ctx2048:
+
+| kernel | dispatches/token | per |
+|---|---:|---|
+| `QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w` | ~107 | 3/layer |
+| `FastRmsNormAppleBF16` | ~71 | 2/layer |
+| `QmmVecQ4SwigluBF16R2S8W2Fast` | ~36 | 1/layer |
+| `SdpaDecodeOnlineRopeSg32BF16Hd128G13C[B4]` | ~36 | 1/layer |
+| `QmmVecQ4WordSubgroupBF16R2S8W2Fast` (lm_head) | 1 | token |
+| `ArgReduceChunk`/`GatherDequantNorm`/`LogSumExpChunk+Combine`/`BinarySimple` tail | ~5 | token |
+
+**259 dispatches/token, 1 submission/token** at cap 256 — barrier batching
+packs the whole token into one submit (median `submits_per_token = 1.0`).
+
+## 3. Per-dispatch timing is drain-dominated — caveat quantified
+
+The profiler isolates each dispatch with a timestamp bracket
+(`end.barriers = 26,034` vs `dispatches = 26,610`), so `t1-t0` measures
+drain+kernel latency, not in-stream kernel cost. Measured floor: every
+dispatch family lands at ~1.4–1.9 ms/dispatch isolated — including kernels
+whose real cost is microseconds. Consequences:
+
+- `top_kernels_by_gpu_ms` shares ≈ dispatch-count weights, **not real GPU
+  shares**. (An early read of the same table named `SdpaVjpLseF32` at 28%;
+  that is a mislabel — the analyzer names by `--compute-h` enum while the
+  wheel emits its own `kn` list; regrouping on `kn` shows `SdpaVjpLseF32`
+  has **zero** dispatches in steady decode.)
+- Only `QmmVecQ4WordSubgroupBF16R2S8W2Fast` (lm_head) sits clearly above the
+  drain floor: **p50 4.33 ms/dispatch isolated** — the single largest
+  per-call kernel, consistent with streaming ~311 MB of weights.
+- Buffer mode (`MLX_OMARCHY_GPU_PROFILE_DISPATCH=0`) emits no d-records but
+  gives real submission spans: `s.dur` median **25.78 ms/token**, matching
+  the unprofiled rate (~24.4 ms at 40.9 tok/s) — profiled overhead in buffer
+  mode is small; submission busy fraction stays honest.
+
+## 4. ctx2048 changes nothing structurally
+
+Same kernel set, same shares within noise. `SdpaDecodeOnlineRope` per-dispatch
+grows 1.54 → 1.65 ms (+7%) for 4× KV — drain floor again masks the true delta,
+but there is no regime change at 2K context.
+
+## 5. Achievable stream bandwidth (vkbw, cap-256 driver)
+
+| dispatches × tile | GB/s |
+|---|---:|
+| 2 × any | 114–115 |
+| 4 × 32–512 | 129–132 |
+| 16 × 32–512 | 129–136 |
+
+Ceiling ≈ **136 GB/s**. Decode streams ~3.1–3.3 GB/token (weights ≈ 3.06 GB
+for Qwen3-4B-4bit + KV/activation overhead) in ~24.4 ms → **126–135 GB/s
+effective = ~95–99% of the measured wall.**
+
+## 6. Lever verdict
+
+No kernel family sits far below the achievable stream rate — decode is
+bandwidth-saturated at cap 256. The lever class is **bytes per token**, not
+kernel bandwidth: norm-into-QMM epilogue fusion (71 norm dispatches/token),
+KV traffic (grows with ctx), and CACHED-leaf bindings (see bug below —
+cacheable translation entries could trim TLB pressure on the weight stream).
+
+## 7. Bug filed for the next m6 kernel spin
+
+`DRM_IOCTL_ASAHI_VM_BIND failed: Invalid argument (vm=1, ops=1):
+{addr=0x5bfffcc000 range=0x4000 offset=0 handle=5 flags=0x22}` — once per
+process at init, stock and head drivers alike. `flags=0x22` = READ|CACHED;
+the running kernel predates `75ba30cbbf58` ("add opt-in
+DRM_ASAHI_BIND_CACHED user mappings", Dec 7) which added CACHED to the valid
+flag mask, so a mesa that sends it (mesa#1631 pair) gets EINVAL. Non-fatal —
+driver probes fall back to uncached — but it means **no cached leaf mappings
+on m6 until the kernel is respun**.
+
+Signed-off-by: Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
