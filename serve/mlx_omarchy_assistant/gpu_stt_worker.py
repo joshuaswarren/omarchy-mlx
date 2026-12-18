@@ -161,13 +161,23 @@ def _install_fast_encoder(model) -> None:
         return
     encoder = model.encoder
 
+    # fp16 GEMM chains are token-equal on the production checkpoint and
+    # ~8-10% faster on the encoder wall (R42 receipt, jwm2).
+    import mlx.core as mx
+    compute_dtype = mx.float16
+
     def _fast_encode(*a, **k):
         if (mode == "auto" and a and hasattr(a[0], "shape")
                 and len(a[0].shape) >= 2
                 and a[0].shape[-2] > gpu_stt_encoder.AUTO_MAX_MEL_FRAMES):
             return encoder(*a, **k)
+        # popped so a caller's own value wins and the reference encoder
+        # never sees it on the fallback path
+        cdt = k.pop("compute_dtype", compute_dtype)
         try:
-            return gpu_stt_encoder.fast_conformer_encode(encoder, *a, **k)
+            return gpu_stt_encoder.fast_conformer_encode(
+                encoder, *a, compute_dtype=cdt, **k
+            )
         except Exception as exc:
             print(f"fast conformer encoder fell back: {exc}", file=sys.stderr, flush=True)
             return encoder(*a, **k)
