@@ -78,23 +78,26 @@ but there is no regime change at 2K context.
 | 16 × 32–512 | 129–136 |
 
 Ceiling ≈ **136 GB/s**. Bytes actually moved per token (dense model — every
-weight read once; `tie_word_embeddings` means lm_head re-reads the tied
-embedding table):
+weight read once; `tie_word_embeddings` means there is no separate lm_head
+tensor: the tied table inside the file is read exactly once per token, by
+the lm_head matmul itself — the decode-time embedding lookup reads one row):
 
-- weights: `model.safetensors` = **2,263,022,417 B ≈ 2.26 GB** + lm_head
-  re-read ≈ 219 MB ≈ **2.48 GB**
+- weights: `model.safetensors` = **2,263,022,417 B ≈ 2.26 GB** (the tied
+  output table is included and read once — the lm_head kernel's own 4.33 ms
+  at ~51 GB/s is that read, per section 3)
 - KV at ctx512: 147.5 KB/position × 512 ≈ 75 MB
-- total ≈ **2.55 GB/token** in ~25.0 ms (40.0 tok/s unprofiled) →
-  **~102 GB/s effective = ~75% of the measured wall.**
+- total ≈ **2.34 GB/token** in ~25.0 ms (40.0 tok/s unprofiled) →
+  **~93.5 GB/s effective = ~69% of the measured wall.**
 
 ## 6. Lever verdict
 
-Decode is **not** bandwidth-saturated — ~25% of token time is non-stream
+Decode is **not** bandwidth-saturated — ~31% of token time is non-stream
 time. If the weight-streaming QMMs run at the ceiling for their duration,
-the residual is ~8.4 ms/token spent on launch/serialization gaps and the
+the residual is ~7.8 ms/token spent on launch/serialization gaps and the
 small aux kernels; if they run slower, the headroom is larger still. (An
 earlier revision of this receipt claimed ~95–99% saturation from an
-incorrect 3.06 GB weight estimate; the measured file is 2.26 GB.) The lever
+incorrect 3.06 GB weight estimate; the measured file is 2.26 GB, which
+already includes the tied output table — one basis for both numbers.) The lever
 classes, in order:
 
 1. **Dispatch-count reduction** — 252 of 259 dispatches/token are tiny
