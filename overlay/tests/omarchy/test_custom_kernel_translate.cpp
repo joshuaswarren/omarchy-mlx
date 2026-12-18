@@ -211,6 +211,36 @@ TEST_CASE("overloaded helper form that is never called is refused") {
   }
 }
 
+TEST_CASE("same-arity overloads that name their shared arrays differently are refused") {
+  // Two forms with the same arity and the same shared-array position but
+  // different parameter names cannot both resolve to the one global the call
+  // passes; guessing the last declaration's name would break the other body.
+  const char* source =
+      "float pick(float acc, threadgroup float* left, uint lane) {\n"
+      "  left[lane] = acc;\n"
+      "  return left[0];\n"
+      "}\n"
+      "float pick(half acc, threadgroup float* right, uint lane) {\n"
+      "  right[lane] = float(acc);\n"
+      "  return right[0];\n"
+      "}\n"
+      "[[kernel]] void same_arity(\n"
+      "    device float* res [[buffer(0)]],\n"
+      "    uint lid [[thread_position_in_threadgroup]]) {\n"
+      "  threadgroup float left[32];\n"
+      "  threadgroup float right[32];\n"
+      "  res[lid] = pick(res[lid], left, lid);\n"
+      "}\n";
+  try {
+    translate(source, 1);
+    FAIL("same-arity overloads with different shared names must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("disagree on which shared arrays") !=
+          std::string::npos);
+  }
+}
+
 TEST_CASE("as_type<ushort> on a bf16 value indexes the pattern table") {
   // The real mlx-serve form: a templated kernel whose bf16 local feeds the
   // table lookup (`T g = gate[i]; sigtab[as_type<ushort>(g)]; T act = ...`).

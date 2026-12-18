@@ -2412,11 +2412,13 @@ void specialize_threadgroup_helper_params(
         if (helper.name != name || helper.params.size() != arguments.size()) {
           continue;
         }
-        if (match && match->shared_index != helper.shared_index) {
+        if (match &&
+            (match->shared_index != helper.shared_index ||
+             match->shared_name != helper.shared_name)) {
           throw std::runtime_error(
               "unsupported threadgroup helper parameter: overloads of `" +
               name + "` with " + std::to_string(arguments.size()) +
-              " parameters disagree on which are shared arrays");
+              " parameters disagree on which shared arrays they take");
         }
         match = &helper;
       }
