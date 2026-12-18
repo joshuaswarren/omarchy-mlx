@@ -227,6 +227,45 @@ class TestRowExactVerifyExpertsOmarchyGate(unittest.TestCase):
                 self.assertIn("_cka()", seg, name)
 
 
+class TestSamplingDflashOmarchyGates(unittest.TestCase):
+    """0029: sampling and DFlash2-select custom kernels stay off on Omarchy.
+
+    ``simd_prefix_inclusive_sum``/``simd_prefix_exclusive_sum`` have no
+    Omarchy GLSL mapping (the translator rewrites ``simd_sum``/``simd_max``/
+    ``simd_min``/``simd_shuffle*`` only), so every kernel source that calls
+    them fails shader compilation. ``_dense_rescore`` additionally uses
+    ``static_cast<T>``, a construct the translator refuses outright. The
+    gates route each site to its stock-MLX fallback on Omarchy.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.selection = _tree("omlx/speculative/dflash/selection.py")
+        cls.sampling = _tree("omlx/utils/sampling.py")
+        cls.bg = _tree("omlx/patches/mlx_lm_mtp/batch_generator.py")
+
+    def test_fused_select_eligible_gated(self):
+        self.assertTrue(
+            _calls_is_omarchy(_func(self.selection, "fused_select_eligible"))
+        )
+
+    def test_metal_topk_gated(self):
+        self.assertTrue(
+            _calls_is_omarchy(_func(self.sampling, "_can_use_metal_topk"))
+        )
+
+    def test_fused_topk_sampler_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.sampling, "make_sampler")))
+
+    def test_candidate_sample_fused_gated(self):
+        self.assertTrue(
+            _calls_is_omarchy(_func(self.bg, "_sample_candidates_fused"))
+        )
+
+    def test_dense_rescore_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.bg, "_dense_rescore")))
+
+
 class TestOmarchyDetection(unittest.TestCase):
     def test_is_omarchy_true_on_linux(self):
         from omlx._compat_gate import is_omarchy

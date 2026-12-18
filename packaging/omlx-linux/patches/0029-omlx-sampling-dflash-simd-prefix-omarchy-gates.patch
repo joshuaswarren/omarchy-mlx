@@ -1,0 +1,74 @@
+--- a/omlx/speculative/dflash/selection.py
++++ b/omlx/speculative/dflash/selection.py
+@@ -7,7 +7,7 @@
+ 
+ import mlx.core as mx
+ 
+-from ..._compat_gate import custom_kernels_available as _cka
++from ..._compat_gate import custom_kernels_available as _cka, is_omarchy
+ from ...patches.mlx_lm_mtp import batch_generator as bg
+ from ...patches.mlx_lm_mtp import batched_head
+ from ...utils.sampling import top_k_indices
+@@ -124,6 +124,7 @@
+         and pcb.shape[-1] % 32 == 0
+         and hidden.shape[1] <= 32
+         and _cka()
++        and not is_omarchy()
+     )
+ 
+ 
+--- a/omlx/utils/sampling.py
++++ b/omlx/utils/sampling.py
+@@ -24,6 +24,8 @@
+ import mlx.core as mx
+ import numpy as np
+ 
++from .._compat_gate import is_omarchy
++
+ 
+ def seed_request_stream(seed: int | None) -> None:
+     mx.random.seed(secrets.randbits(64) if seed is None else seed)
+@@ -356,6 +358,7 @@
+         and _TOPK_METAL_MIN_VOCAB <= vocab <= _TOPK_METAL_MAX_VOCAB
+         and values.dtype in (mx.float16, mx.bfloat16, mx.float32)
+         and values.size > 0
++        and not is_omarchy()
+     )
+ 
+ 
+@@ -741,6 +744,7 @@
+             0 < top_k <= 64
+             and xtc_probability <= 0.0
+             and min_tokens_to_keep == 1
++            and not is_omarchy()
+         )
+         fused_params = mx.array(
+             [float(temp), float(top_p), float(min_p)], dtype=mx.float32
+--- a/omlx/patches/mlx_lm_mtp/batch_generator.py
++++ b/omlx/patches/mlx_lm_mtp/batch_generator.py
+@@ -27,6 +27,7 @@
+ import mlx.core as mx
+ import numpy as np
+ 
++from omlx._compat_gate import is_omarchy
+ from omlx.prefill_progress import get_prefill_tracker
+ from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
+ 
+@@ -1894,6 +1895,7 @@
+         or head.weight.shape[1] % 128 != 0
+         or h_row.shape[0] != 1
+         or mx.default_device() != mx.gpu
++        or is_omarchy()
+     ):
+         return (h_row @ head.weight[flat_ids].T).astype(mx.float32)
+     if _DENSE_RESCORE_KERNEL is None:
+@@ -2101,6 +2103,9 @@
+     """``_sample_draft_sparse`` for ``(1, M)`` log-probs, M <= 64, top_k <= 32."""
+     import mlx.core as mx
+ 
++    if is_omarchy():
++        return _sample_draft_sparse(sampler, lp, top_k)
++
+     global _CANDIDATE_SAMPLE_KERNEL
+     if _CANDIDATE_SAMPLE_KERNEL is None:
+         _CANDIDATE_SAMPLE_KERNEL = mx.fast.metal_kernel(
