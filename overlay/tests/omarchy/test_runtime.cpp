@@ -1269,6 +1269,13 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("SdpaDecodeOnlineRopeSg32BF16Hd128G13C"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("GatedDeltaDecodeConvNormBF16Sg32"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulVecBF16"));
+  // The un-tiled fallback matmuls also run inside 1-token decode (MLA
+  // attention), so they are not prefill work; tiled ones still are.
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulF32"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulBF16CoopmatXe16T256"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulF16Coopmat16Nax"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("FastRmsNormBF16"));
 
   // MoE gather decode classifier matches 1-token GatherQmm kernels and
