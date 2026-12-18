@@ -1,0 +1,1 @@
+N=4096: B median 1452.25  A median 1342.85  delta -7.53%  legs=12 ids=['9060bbcbe4c398fd'] identical=True devices=['Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)']

@@ -1,0 +1,10 @@
+case hq=32 hk=8 q=512 k=512 d=128 sha16=5765dbd0a3203710 nan=False
+case hq=32 hk=8 q=1024 k=1024 d=128 sha16=6c88913ca6f53fce nan=False
+case hq=32 hk=8 q=1024 k=2048 d=128 sha16=770d7a2b198f0a8d nan=False
+case hq=32 hk=8 q=1024 k=4096 d=128 sha16=80bbd3be870a7368 nan=False
+case hq=32 hk=8 q=777 k=1801 d=128 sha16=0c7be11dc1b368ee nan=False
+case hq=32 hk=8 q=1000 k=1000 d=128 sha16=c831722f0ae805e5 nan=False
+case hq=16 hk=8 q=300 k=2300 d=128 sha16=b7dd1efffa8e8bd9 nan=False
+case hq=32 hk=8 q=129 k=129 d=128 sha16=e3213843e28ee584 nan=False
+case hq=32 hk=8 q=2048 k=2048 d=128 sha16=b8d6d7da2f87d76e nan=False
+ALL 8181e697986a7fe0
