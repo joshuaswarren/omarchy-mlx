@@ -1,0 +1,321 @@
+--- a/omlx/patches/inkling2/kernels.py
++++ b/omlx/patches/inkling2/kernels.py
+@@ -6,6 +6,7 @@
+ import logging
+ 
+ import mlx.core as mx
++from ..._compat_gate import custom_kernels_available as _cka
+ 
+ from ...custom_kernels.nax import is_nax_available
+ from ...utils import nax_attention
+@@ -129,7 +130,7 @@
+     ``blocks`` holds [B, L, H] FP32 sources, ``partial_n`` is the current
+     partial sum (also unit-RMS) and ``query`` is [Q, H]. Returns [B, L, Q, H].
+     """
+-    if mx.default_device() != mx.gpu:
++    if (mx.default_device() != mx.gpu or not _cka()):
+         src = mx.stack([*blocks, partial_n], axis=-2)
+         logits = (src @ query.T) * scale
+         w = mx.softmax(logits, axis=-2, precise=True)
+@@ -420,7 +421,7 @@
+         tgr, threads = 1024, _ATTN_RES_TG
+     tg_bytes = 4 * (hidden + (len(blocks) + 1) * nq * _ATTN_RES_TG // 32 + 33)
+     if (
+-        mx.default_device() != mx.gpu
++        (mx.default_device() != mx.gpu or not _cka())
+         or tg_bytes > _THREADGROUP_BYTES
+         or any(x.dtype != mx.float32 for x in blocks)
+         or query.dtype != mx.float32
+@@ -752,7 +753,7 @@
+ 
+ def loop_bf16_supported(hidden: int, rank: int) -> bool:
+     return (
+-        mx.default_device() == mx.gpu
++        (mx.default_device() == mx.gpu and _cka())
+         and 0 < hidden <= 4096
+         and hidden % 128 == 0
+         and rank > 0
+@@ -796,7 +797,7 @@
+ def loop_messages_supported(mixed: mx.array, messages: mx.array) -> bool:
+     hidden = mixed.shape[-1]
+     return (
+-        mx.default_device() == mx.gpu
++        (mx.default_device() == mx.gpu and _cka())
+         and _rms_threads(hidden) <= 1024
+         and mixed.dtype == mx.float32
+         and messages.dtype == mx.float32
+@@ -1402,7 +1403,7 @@
+     """BF16/FP16 queries on the GPU whose head layout fits the decode kernel."""
+     return (
+         q.dtype in (mx.bfloat16, mx.float16)
+-        and mx.default_device() == mx.gpu
++        and (mx.default_device() == mx.gpu and _cka())
+         and q.shape[-1] % 8 == 0
+         # Bytes of the staged K and V tiles, within Metal's 32 KB of
+         # threadgroup memory (head dimensions up to 400).
+@@ -1518,7 +1519,7 @@
+             output_names=["part_o", "part_m", "part_l"],
+             header=header,
+             source=source(),
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     return _decode_parts[name]
+ 
+@@ -1531,7 +1532,7 @@
+             input_names=["part_o", "part_m", "part_l", "sink", "fdims"],
+             output_names=["out"],
+             source=_DECODE_FOLD_SOURCE,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     return _decode_fold_kernel
+ 
+@@ -2039,7 +2040,7 @@
+ 
+ 
+ def _use_flash(length: int, window: int) -> bool:
+-    if length < _FLASH_MIN_QUERIES or mx.default_device() != mx.gpu:
++    if length < _FLASH_MIN_QUERIES or (mx.default_device() != mx.gpu or not _cka()):
+         return False
+     return bool(window) or not is_nax_available()
+ 
+@@ -2060,7 +2061,7 @@
+             input_names=["q", "k", "v", "rel", "sink", "dims", "scale"],
+             output_names=["out"],
+             source=_FLASH_SOURCE,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     lp = (
+         left_padding.astype(mx.int32)
+@@ -2325,7 +2326,7 @@
+     head_dim = dq // heads
+     d_rel = r.shape[-1] // heads
+     if (
+-        mx.default_device() != mx.gpu
++        (mx.default_device() != mx.gpu or not _cka())
+         or head_dim != 128
+         or dkv != kv_heads * head_dim
+         or not 0 < d_rel <= 64
+@@ -2351,7 +2352,7 @@
+             output_names=["qo", "ko", "vo", "ro"],
+             source=_QKV_POST_SOURCE,
+             header=_RMS_INV_HEADER,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     has_tau = tau is not None
+     # 0-d arrays would be bound by value; the kernel indexes them.
+@@ -2420,7 +2421,7 @@
+     ``sigmoid(gate)`` in FP32 and cast to ``gate``'s dtype, as one kernel.
+     ``gate`` [B, L, H * D] may be a column slice; it is read in place."""
+     global _output_gate_kernel
+-    if mx.default_device() != mx.gpu:
++    if (mx.default_device() != mx.gpu or not _cka()):
+         return output_gate_reference(out, gate)
+     if _output_gate_kernel is None:
+         _output_gate_kernel = mx.fast.metal_kernel(
+@@ -2428,7 +2429,7 @@
+             input_names=["out", "gate"],
+             output_names=["gated"],
+             source=_OUTPUT_GATE_SOURCE,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     b, heads, length, head_dim = out.shape
+     width = heads * head_dim
+@@ -2494,7 +2495,7 @@
+     """
+     global _router_kernel
+     rows, experts = logits.shape
+-    if mx.default_device() != mx.gpu or experts % 32:
++    if (mx.default_device() != mx.gpu or not _cka()) or experts % 32:
+         scores = mx.sigmoid(logits)
+         inds = mx.argpartition(-(scores + bias), kth=top_k - 1, axis=-1)[..., :top_k]
+         w = mx.take_along_axis(scores, inds, axis=-1)
+@@ -2674,7 +2675,7 @@
+     global _short_conv_kernel
+     dtype = dtype or x.dtype
+     out_dtype = out_dtype or dtype
+-    if mx.default_device() != mx.gpu:
++    if (mx.default_device() != mx.gpu or not _cka()):
+         return short_conv_reference(x, w, state, scale, residual, out_dtype, dtype)
+     if _short_conv_kernel is None:
+         _short_conv_kernel = mx.fast.metal_kernel(
+@@ -2683,7 +2684,7 @@
+             output_names=["out", "xp"],
+             header=_SHORT_CONV_HEADER,
+             source=_SHORT_CONV_SOURCE,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     b, length, channels = x.shape
+     k = w.shape[-1]
+@@ -2767,7 +2768,7 @@
+     global _short_conv_moe_kernel, _short_conv_moe_rows_kernel
+     b, length, experts = weights.shape
+     channels = z.shape[-1]
+-    if mx.default_device() != mx.gpu or experts > _MOE_SUM_MAX_EXPERTS:
++    if (mx.default_device() != mx.gpu or not _cka()) or experts > _MOE_SUM_MAX_EXPERTS:
+         return None
+     if weights.dtype != mx.float32:
+         return None
+@@ -2798,7 +2799,7 @@
+                 output_names=["out", "xp"],
+                 header=_SHORT_CONV_HEADER,
+                 source=_SHORT_CONV_MOE_ROWS_SOURCE,
+-                ensure_row_contiguous=False,
++                ensure_row_contiguous=True,
+             )
+         inputs = [mx.contiguous(z), w, state, residual, scale]
+         inputs += [mx.contiguous(weights), rows]
+@@ -2810,7 +2811,7 @@
+             output_names=["out", "xp"],
+             header=_SHORT_CONV_HEADER,
+             source=_SHORT_CONV_MOE_SOURCE,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     return _short_conv_moe_kernel(
+         inputs=[mx.contiguous(z), w, state, residual, scale, mx.contiguous(weights)],
+@@ -2895,7 +2896,7 @@
+     """
+     global _dynamic_conv_kernel
+     out_dtype = out_dtype or x.dtype
+-    if mx.default_device() != mx.gpu:
++    if (mx.default_device() != mx.gpu or not _cka()):
+         return dynamic_conv_reference(x, dyn, static_w, state, heads, scale, out_dtype)
+     if _dynamic_conv_kernel is None:
+         _dynamic_conv_kernel = mx.fast.metal_kernel(
+@@ -2904,7 +2905,7 @@
+             output_names=["out", "xp"],
+             header=_SHORT_CONV_HEADER,
+             source=_DYNAMIC_CONV_SOURCE,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     b, length, channels = x.shape
+     k = static_w.shape[0]
+--- a/omlx/patches/inkling2/verify_attention.py
++++ b/omlx/patches/inkling2/verify_attention.py
+@@ -13,6 +13,7 @@
+ from functools import cache
+ 
+ import mlx.core as mx
++from ..._compat_gate import custom_kernels_available as _cka
+ 
+ # Lightning MTP copy blocks verify up to 16 rows.
+ MAX_ROWS = 16
+@@ -306,7 +307,7 @@
+         input_names=["q", "k", "v", "rel", "sink", "rows_n", "rows_lo", "scale"],
+         output_names=["partials", "sums", "maxs"],
+         source=_PASS1,
+-        ensure_row_contiguous=False,
++        ensure_row_contiguous=True,
+     )
+ 
+ 
+@@ -317,7 +318,7 @@
+         input_names=["q", "k", "v", "rel", "sink", "rows_n", "scale"],
+         output_names=["partials", "sums", "maxs"],
+         source=_PASS1_SHARED,
+-        ensure_row_contiguous=False,
++        ensure_row_contiguous=True,
+     )
+ 
+ 
+@@ -383,7 +384,7 @@
+     b, hq, length, d = q.shape
+     hkv, s = k.shape[1], k.shape[2]
+     if (
+-        mx.default_device() != mx.gpu
++        (mx.default_device() != mx.gpu or not _cka())
+         or b != 1
+         or not 1 < length <= MAX_ROWS
+         or hq % hkv
+--- a/omlx/patches/inkling2/fused.py
++++ b/omlx/patches/inkling2/fused.py
+@@ -6,6 +6,7 @@
+ from functools import cache
+ 
+ import mlx.core as mx
++from ..._compat_gate import custom_kernels_available as _cka
+ 
+ KEYS_PER_SPLIT = 256
+ _NSG = 8
+@@ -172,7 +173,7 @@
+             input_names=inputs,
+             output_names=outputs,
+             source=source,
+-            ensure_row_contiguous=False,
++            ensure_row_contiguous=True,
+         )
+     return kern
+ 
+@@ -211,7 +212,7 @@
+     """Shapes and dtypes ``long_decode_attention`` covers: one sequence,
+     128-wide heads with contiguous rows, BF16 activations on the GPU."""
+     return (
+-        mx.default_device() == mx.gpu
++        (mx.default_device() == mx.gpu and _cka())
+         and q.shape[0] == 1
+         and q.shape[-1] == HEAD_DIM
+         and q.dtype == mx.bfloat16
+--- a/omlx/patches/inkling2/expert_mma.py
++++ b/omlx/patches/inkling2/expert_mma.py
+@@ -12,6 +12,7 @@
+ from functools import cache
+ 
+ import mlx.core as mx
++from ..._compat_gate import custom_kernels_available as _cka
+ 
+ from ...custom_kernels.nax import is_nax_available
+ 
+@@ -230,7 +231,7 @@
+     stack this kernel runs for ``dtype`` activations."""
+     if (
+         dtype != mx.float16
+-        or mx.default_device() != mx.gpu
++        or (mx.default_device() != mx.gpu or not _cka())
+         or is_nax_available()
+         or proj.mode != "affine"
+         or proj.bits != 3
+--- a/omlx/patches/inkling2/verify_experts.py
++++ b/omlx/patches/inkling2/verify_experts.py
+@@ -27,6 +27,7 @@
+ from functools import cache
+ 
+ import mlx.core as mx
++from ..._compat_gate import custom_kernels_available as _cka
+ 
+ from ..moe_verify_gather import qmv_fast_layout
+ 
+@@ -234,7 +235,7 @@
+     kernel, as ``gather_qmm`` does with ``global_scale``) and whole 8-column
+     output tiles.
+     """
+-    if mx.default_device() != mx.gpu or proj.mode not in ("nvfp4", "mxfp8"):
++    if (mx.default_device() != mx.gpu or not _cka()) or proj.mode not in ("nvfp4", "mxfp8"):
+         return False
+     return dtype in (mx.bfloat16, mx.float16) and proj.weight.shape[-2] % 8 == 0
+ 
+--- a/omlx/patches/inkling2/model.py
++++ b/omlx/patches/inkling2/model.py
+@@ -25,6 +25,7 @@
+ from typing import Any
+ 
+ import mlx.core as mx
++from ..._compat_gate import custom_kernels_available as _cka
+ import mlx.nn as nn
+ import numpy as np
+ from mlx_lm.models.base import BaseModelArgs
+@@ -362,7 +363,7 @@
+         # mlx: gather_qmm takes its sorted kernel from 16 pairs and 4 per expert.
+         min_pairs = max(16, verify_experts.PAIRS_PER_EXPERT * self.weight.shape[0])
+         return (
+-            mx.default_device() == mx.gpu
++            (mx.default_device() == mx.gpu and _cka())
+             and self.mode == "nvfp4"
+             and x.dtype == mx.bfloat16
+             and not is_nax_available()
