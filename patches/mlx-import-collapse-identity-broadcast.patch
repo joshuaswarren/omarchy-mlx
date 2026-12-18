@@ -1,6 +1,8 @@
---- a/mlx/compile.cpp
-+++ b/mlx/compile.cpp
-@@ -1070,6 +1070,17 @@
+diff --git a/mlx/compile/trace.cpp b/mlx/compile/trace.cpp
+index 1c37c37..7492130 100644
+--- a/mlx/compile/trace.cpp
++++ b/mlx/compile/trace.cpp
+@@ -192,6 +192,17 @@ std::vector<array> compile_replace(
        if (a.siblings().empty()) {
          auto shape =
              shapeless ? a.primitive().output_shapes(real_inputs)[0] : a.shape();

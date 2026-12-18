@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/cpu/distributed.cpp b/mlx/backend/cpu/distributed.cpp
+index 88ec269..c67b508 100644
 --- a/mlx/backend/cpu/distributed.cpp
 +++ b/mlx/backend/cpu/distributed.cpp
-@@ -53,6 +53,9 @@
+@@ -53,6 +53,9 @@ void AllReduce::eval_cpu(
        throw std::runtime_error(
            "Only all reduce sum, min and max are supported for now");
    }
@@ -10,7 +12,7 @@
  }
  
  void AllGather::eval_cpu(
-@@ -64,6 +67,7 @@
+@@ -64,6 +67,7 @@ void AllGather::eval_cpu(
    auto [in, copied] = ensure_row_contiguous(inputs[0], stream());
    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
    distributed::detail::all_gather(group(), in, outputs[0], stream());
@@ -18,7 +20,7 @@
    if (copied) {
      auto& enc = cpu::get_command_encoder(stream());
      enc.add_temporary(in);
-@@ -79,6 +83,7 @@
+@@ -79,6 +83,7 @@ void Send::eval_cpu(
    auto [in, copied] = ensure_row_contiguous(inputs[0], stream());
    distributed::detail::send(group(), in, dst_, stream());
    outputs[0].copy_shared_buffer(inputs[0]);
@@ -26,7 +28,7 @@
    if (copied) {
      auto& enc = cpu::get_command_encoder(stream());
      enc.add_temporary(in);
-@@ -93,6 +98,7 @@
+@@ -93,6 +98,7 @@ void Recv::eval_cpu(
  
    outputs[0].set_data(allocator::malloc(outputs[0].nbytes()));
    distributed::detail::recv(group(), outputs[0], src_, stream());
@@ -34,7 +36,7 @@
  }
  
  void ReduceScatter::eval_cpu(
-@@ -111,6 +117,7 @@
+@@ -111,6 +117,7 @@ void ReduceScatter::eval_cpu(
      default:
        throw std::runtime_error("Only scatter sum is supported for now");
    }

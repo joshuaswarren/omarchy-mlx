@@ -1,40 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -635,6 +635,31 @@
-     bool transpose_qkv = false,
-     StreamOrDevice s = {});
- 
-+// inkling_qkvr_norm with the decode/MTP-verify K and V short convolutions folded
-+// in (1 <= L <= 16, K == 4). k_raw and v_raw are the [B, L, Hkv, D] projection
-+// rows; the conv states are [B, K - 1, Hkv * D] and the weights [Hkv * D, K, 1].
-+// Returns {q, k, v, r, k_new_state, v_new_state}, equal op for op to
-+// inkling_short_conv on each of k_raw and v_raw (flattened to [B, L, Hkv * D])
-+// followed by inkling_qkvr_norm(..., transpose_qkv).
-+MLX_API std::vector<array> inkling_qkvr_conv_norm(
-+    const array& q,
-+    const array& q_scale,
-+    const array& k_raw,
-+    const array& v_raw,
-+    const array& r,
-+    const array& r_scale,
-+    const array& k_state,
-+    const array& k_weight,
-+    const array& v_state,
-+    const array& v_weight,
-+    float qk_threshold,
-+    float rel_threshold,
-+    float conv_inv_scale,
-+    float tau = 1.0f,
-+    float eps = 1e-6f,
-+    bool transpose_qkv = false,
-+    StreamOrDevice s = {});
-+
- MLX_API std::vector<array> inkling_post_attn_conv_norm(
-     const array& state,
-     const array& x,
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 51698b2..c2951ed 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -4018,6 +4018,12 @@
+@@ -4274,6 +4274,12 @@ bool InklingQkvrNorm::is_equivalent(const Primitive& other) const {
    return p.qk_threshold_ == qk_threshold_ && p.rel_threshold_ == rel_threshold_ &&
        p.tau_ == tau_ && p.eps_ == eps_ && p.transpose_qkv_ == transpose_qkv_;
  }
@@ -47,7 +15,7 @@
  bool InklingPostAttnConvNorm::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const InklingPostAttnConvNorm&>(other);
    return p.inv_scale_ == inv_scale_ && p.eps_ == eps_ && p.add_res_ == add_res_;
-@@ -4113,6 +4119,66 @@
+@@ -4369,6 +4375,66 @@ std::vector<array> inkling_qkvr_norm(
        {q, q_scale, k, v, r, r_scale});
  }
  
@@ -114,9 +82,47 @@
  std::vector<array> inkling_post_attn_conv_norm(
      const array& state, const array& x, const array& weight, const array& block_res,
      float inv_scale, float eps, bool add_res, StreamOrDevice s_) {
+diff --git a/mlx/fast.h b/mlx/fast.h
+index d76447f..45c04fa 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -666,6 +666,31 @@ MLX_API std::vector<array> inkling_qkvr_norm(
+     bool transpose_qkv = false,
+     StreamOrDevice s = {});
+ 
++// inkling_qkvr_norm with the decode/MTP-verify K and V short convolutions folded
++// in (1 <= L <= 16, K == 4). k_raw and v_raw are the [B, L, Hkv, D] projection
++// rows; the conv states are [B, K - 1, Hkv * D] and the weights [Hkv * D, K, 1].
++// Returns {q, k, v, r, k_new_state, v_new_state}, equal op for op to
++// inkling_short_conv on each of k_raw and v_raw (flattened to [B, L, Hkv * D])
++// followed by inkling_qkvr_norm(..., transpose_qkv).
++MLX_API std::vector<array> inkling_qkvr_conv_norm(
++    const array& q,
++    const array& q_scale,
++    const array& k_raw,
++    const array& v_raw,
++    const array& r,
++    const array& r_scale,
++    const array& k_state,
++    const array& k_weight,
++    const array& v_state,
++    const array& v_weight,
++    float qk_threshold,
++    float rel_threshold,
++    float conv_inv_scale,
++    float tau = 1.0f,
++    float eps = 1e-6f,
++    bool transpose_qkv = false,
++    StreamOrDevice s = {});
++
+ MLX_API std::vector<array> inkling_post_attn_conv_norm(
+     const array& state,
+     const array& x,
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 2acd650..03d6bc2 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1778,6 +1778,28 @@
+@@ -1874,6 +1874,28 @@ class InklingQkvrNorm : public Custom {
    bool transpose_qkv_;
  };
  
@@ -145,9 +151,11 @@
  class InklingPostAttnConvNorm : public Custom {
   public:
    InklingPostAttnConvNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale, float eps, bool add_res)
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 0af8fec..7e035ba 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1392,6 +1392,8 @@
+@@ -1473,6 +1473,8 @@ void init_fast(nb::module_& parent_module) {
          "states"_a, "w_forget"_a, "w_msg"_a, "h"_a, "msg"_a, "ln_w"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_qkvr_norm", &mlx::core::fast::inkling_qkvr_norm,
          "q"_a, "q_scale"_a, "k"_a, "v"_a, "r"_a, "r_scale"_a, "qk_threshold"_a, "rel_threshold"_a, "tau"_a = 1.0f, "eps"_a = 1e-6f, "transpose_qkv"_a = false, nb::kw_only(), "stream"_a = nb::none());

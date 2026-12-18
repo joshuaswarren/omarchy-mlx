@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 606a00d..067c5a4 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -231,6 +231,7 @@
+@@ -236,6 +236,7 @@ NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
  NO_GPU_USE_FALLBACK(DepthAttentionNorm)
  NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
  NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
@@ -8,9 +10,11 @@
  } // namespace fast
  
  namespace distributed {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 281d1a6..4cc21a6 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3616,4 +3616,121 @@
+@@ -4090,4 +4090,121 @@ array inkling_message_gate_pre_down(
        {h, msg, down_w})[0];
  }
  
@@ -132,9 +136,11 @@
 +}
 +
  } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 9668dea..330931f 100644
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -532,4 +532,19 @@
+@@ -616,6 +616,21 @@ MLX_API array inkling_message_gate_pre_down(
      float eps = 1e-6f,
      StreamOrDevice s = {});
  
@@ -154,9 +160,13 @@
 +    StreamOrDevice s = {});
 +
  } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index a0b2f81..a61914c 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1354,4 +1354,62 @@
+@@ -1543,4 +1543,62 @@ class InklingMessageGatePreDown : public Custom {
    float eps_;
  };
  
@@ -219,9 +229,11 @@
 +};
 +
  } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index d02c596..018ad35 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1230,4 +1230,27 @@
+@@ -1363,4 +1363,27 @@ void init_fast(nb::module_& parent_module) {
          "rel_states"_a, "proj"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_message_gate_pre_down", &mlx::core::fast::inkling_message_gate_pre_down,
          "h"_a, "msg"_a, "down_w"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());

@@ -1,57 +1,20 @@
-diff --git a/mlx/fast.h b/mlx/fast.h
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -600,4 +600,19 @@
-     std::optional<array> sinks = std::nullopt,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 067c5a4..763782c 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -236,6 +236,7 @@ NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
+ NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
++NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+ } // namespace fast
  
-+/** Inkling-2 prefill attention with relative-position bias and sinks.
-+ * q (1, Hq, L, D), k and v (1, Hkv, S, D), rel (1, L, Hq, R), sinks (1, L, Hq).
-+ * Query row i sits at key S - L + i; keys below key_start are invisible.
-+ * Returns (1, L, Hq, D). **/
-+MLX_API array inkling_relative_attention(
-+    const array& q,
-+    const array& k,
-+    const array& v,
-+    const array& rel,
-+    const array& sinks,
-+    float scale,
-+    int window,
-+    int key_start,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
-diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -1541,4 +1541,23 @@
-   bool has_sinks_;
- };
- 
-+class InklingRelativeAttention : public Custom {
-+ public:
-+  InklingRelativeAttention(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale, int window, int key_start)
-+      : Custom(stream, std::move(fallback)), scale_(scale), window_(window), key_start_(key_start) {}
-+  static bool use_fallback(Stream s);
-+  float scale() const { return scale_; }
-+  int window() const { return window_; }
-+  int key_start() const { return key_start_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingRelativeAttention);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, scale_, window_, key_start_); }
-+ private:
-+  float scale_;
-+  int window_;
-+  int key_start_;
-+};
-+
- } // namespace mlx::core::fast
 diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 4cc21a6..f66898a 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3916,4 +3916,71 @@
+@@ -4207,4 +4207,71 @@ array quantized_sdpa_decode(
    return std::move(outputs[0]);
  }
  
@@ -123,21 +86,65 @@ diff --git a/mlx/fast.cpp b/mlx/fast.cpp
 +}
 +
  } // namespace mlx::core::fast
-diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -233,6 +233,7 @@
- NO_GPU_USE_FALLBACK(DepthAttentionNorm)
- NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
- NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
-+NO_GPU_USE_FALLBACK(InklingRelativeAttention)
- NO_GPU_MULTI(QuantizedSdpaDecode)
- } // namespace fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 330931f..fd9f11d 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -631,6 +631,21 @@ MLX_API array quantized_sdpa_decode(
+     std::optional<array> sinks = std::nullopt,
+     StreamOrDevice s = {});
  
++/** Inkling-2 prefill attention with relative-position bias and sinks.
++ * q (1, Hq, L, D), k and v (1, Hkv, S, D), rel (1, L, Hq, R), sinks (1, L, Hq).
++ * Query row i sits at key S - L + i; keys below key_start are invisible.
++ * Returns (1, L, Hq, D). **/
++MLX_API array inkling_relative_attention(
++    const array& q,
++    const array& k,
++    const array& v,
++    const array& rel,
++    const array& sinks,
++    float scale,
++    int window,
++    int key_start,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index a61914c..9b886e1 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1601,4 +1601,23 @@ class QuantizedSdpaDecode : public Custom {
+   bool has_sinks_;
+ };
+ 
++class InklingRelativeAttention : public Custom {
++ public:
++  InklingRelativeAttention(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale, int window, int key_start)
++      : Custom(stream, std::move(fallback)), scale_(scale), window_(window), key_start_(key_start) {}
++  static bool use_fallback(Stream s);
++  float scale() const { return scale_; }
++  int window() const { return window_; }
++  int key_start() const { return key_start_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingRelativeAttention);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, scale_, window_, key_start_); }
++ private:
++  float scale_;
++  int window_;
++  int key_start_;
++};
++
+ } // namespace mlx::core::fast
 diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 018ad35..4c77982 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1305,4 +1305,6 @@
+@@ -1386,4 +1386,6 @@ void init_fast(nb::module_& parent_module) {
              Single-dispatch affine-q8 KV decode scaled dot-product attention
              with optional additive mask and per-head attention sinks.
          )");

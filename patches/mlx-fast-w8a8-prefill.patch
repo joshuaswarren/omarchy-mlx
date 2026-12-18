@@ -1,145 +1,21 @@
---- a/mlx/fast.h	2026-12-02 01:25:12.577426679 -0600
-+++ b/mlx/fast.h	2026-12-02 01:25:13.094422413 -0600
-@@ -296,6 +296,40 @@
-     bool swiglu,
-     StreamOrDevice s = {});
- 
-+// Runtime symmetric-int8 activation quantization along the last axis.
-+// Returns {x_i8, x_scale} with x_i8 int8 matching x.shape() and x_scale
-+// float32 of shape [..., K / group]. When hadamard_block > 0 (power of 2 in
-+// [64, 4096], dividing K, with group dividing hadamard_block), fuses an
-+// orthonormal block-Hadamard transform (and optional deterministic Rademacher
-+// sign flips when hadamard_signs is true) in fp32 before quantization.
-+MLX_API std::vector<array> quantize_int8_act(
-+    const array& x,
-+    int group,
-+    int hadamard_block,
-+    bool hadamard_signs,
-+    StreamOrDevice s = {});
-+
-+inline std::vector<array> quantize_int8_act(
-+    const array& x,
-+    int group,
-+    StreamOrDevice s = {}) {
-+  return quantize_int8_act(x, group, 0, false, s);
-+}
-+
-+// Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
-+// expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
-+// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N],
-+// rhs_indices is uint32/int32 [B]. Returns bfloat16 [..., N].
-+MLX_API array gather_int8_matmul(
-+    const array& x,
-+    const array& xscale,
-+    const array& w,
-+    const array& wscale,
-+    const array& rhs_indices,
-+    int group,
-+    bool sorted_indices = false,
-+    StreamOrDevice s = {});
-+
- using TemplateArg = std::variant<int, bool, Dtype>;
- using ScalarArg = std::variant<bool, int, float>;
- 
---- a/mlx/fast_primitives.h	2026-12-02 01:25:12.578426671 -0600
-+++ b/mlx/fast_primitives.h	2026-12-02 01:25:13.094422413 -0600
-@@ -588,6 +588,93 @@
-   bool swiglu_;
- };
- 
-+class QuantizeInt8Act : public Custom {
-+ public:
-+  QuantizeInt8Act(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      int group,
-+      int hadamard_block = 0,
-+      bool hadamard_signs = false)
-+      : Custom(stream, std::move(fallback)),
-+        group_(group),
-+        hadamard_block_(hadamard_block),
-+        hadamard_signs_(hadamard_signs) {}
-+
-+  static bool use_fallback(Stream s);
-+
-+  int group() const {
-+    return group_;
-+  }
-+
-+  int hadamard_block() const {
-+    return hadamard_block_;
-+  }
-+
-+  bool hadamard_signs() const {
-+    return hadamard_signs_;
-+  }
-+
-+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override {
-+    throw std::runtime_error("NYI");
-+  }
-+
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override;
-+
-+  DEFINE_NAME(QuantizeInt8Act);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const {
-+    return std::make_tuple(nullptr, group_, hadamard_block_, hadamard_signs_);
-+  }
-+
-+ private:
-+  int group_;
-+  int hadamard_block_;
-+  bool hadamard_signs_;
-+};
-+
-+class GatherInt8Matmul : public Custom {
-+ public:
-+  GatherInt8Matmul(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      int group,
-+      bool sorted_indices)
-+      : Custom(stream, std::move(fallback)),
-+        group_(group),
-+        sorted_indices_(sorted_indices) {}
-+
-+  static bool use_fallback(Stream s);
-+
-+  int group() const {
-+    return group_;
-+  }
-+
-+  bool sorted_indices() const {
-+    return sorted_indices_;
-+  }
-+
-+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override {
-+    throw std::runtime_error("NYI");
-+  }
-+
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override;
-+
-+  DEFINE_NAME(GatherInt8Matmul);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const {
-+    return std::make_tuple(nullptr, group_, sorted_indices_);
-+  }
-+
-+ private:
-+  int group_;
-+  bool sorted_indices_;
-+};
-+
- class GatedDeltaUpdate : public Custom {
-  public:
-   GatedDeltaUpdate(
---- a/mlx/fast.cpp	2026-12-02 01:25:12.579426663 -0600
-+++ b/mlx/fast.cpp	2026-12-02 01:25:13.095422405 -0600
-@@ -2670,6 +2670,207 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 5cf6a77..1121d23 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -196,6 +196,8 @@ NO_GPU(MaskedScatter)
+ namespace fast {
+ NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
+ NO_GPU_USE_FALLBACK(Int8Matmul)
++NO_GPU_USE_FALLBACK(QuantizeInt8Act)
++NO_GPU_USE_FALLBACK(GatherInt8Matmul)
+ NO_GPU_USE_FALLBACK(CrossEntropy)
+ NO_GPU_MULTI(CrossEntropyVJP)
+ NO_GPU_USE_FALLBACK(LayerNorm)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index ddf63eb..c4e2010 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2023,6 +2023,207 @@ array int8_matmul(
    return std::move(outputs[0]);
  }
  
@@ -347,23 +223,158 @@
  bool Quantize::is_equivalent(const Primitive& other) const {
    const Quantize& p_other = static_cast<const Quantize&>(other);
    return (
---- a/mlx/backend/no_gpu/primitives.cpp	2026-12-02 01:25:12.579426663 -0600
-+++ b/mlx/backend/no_gpu/primitives.cpp	2026-12-02 01:25:13.071422603 -0600
-@@ -193,6 +193,8 @@
- namespace fast {
- NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
- NO_GPU_USE_FALLBACK(Int8Matmul)
-+NO_GPU_USE_FALLBACK(QuantizeInt8Act)
-+NO_GPU_USE_FALLBACK(GatherInt8Matmul)
- NO_GPU_USE_FALLBACK(CrossEntropy)
- NO_GPU_MULTI(CrossEntropyVJP)
- NO_GPU_USE_FALLBACK(LayerNorm)
---- a/python/src/fast.cpp	2026-12-02 01:25:12.580426655 -0600
-+++ b/python/src/fast.cpp	2026-12-02 01:25:13.096422397 -0600
-@@ -709,6 +709,58 @@
+diff --git a/mlx/fast.h b/mlx/fast.h
+index a81204a..61b3e9f 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -197,6 +197,40 @@ MLX_API array int8_matmul(
+     bool swiglu,
+     StreamOrDevice s = {});
+ 
++// Runtime symmetric-int8 activation quantization along the last axis.
++// Returns {x_i8, x_scale} with x_i8 int8 matching x.shape() and x_scale
++// float32 of shape [..., K / group]. When hadamard_block > 0 (power of 2 in
++// [64, 4096], dividing K, with group dividing hadamard_block), fuses an
++// orthonormal block-Hadamard transform (and optional deterministic Rademacher
++// sign flips when hadamard_signs is true) in fp32 before quantization.
++MLX_API std::vector<array> quantize_int8_act(
++    const array& x,
++    int group,
++    int hadamard_block,
++    bool hadamard_signs,
++    StreamOrDevice s = {});
++
++inline std::vector<array> quantize_int8_act(
++    const array& x,
++    int group,
++    StreamOrDevice s = {}) {
++  return quantize_int8_act(x, group, 0, false, s);
++}
++
++// Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
++// expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
++// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N],
++// rhs_indices is uint32/int32 [B]. Returns bfloat16 [..., N].
++MLX_API array gather_int8_matmul(
++    const array& x,
++    const array& xscale,
++    const array& w,
++    const array& wscale,
++    const array& rhs_indices,
++    int group,
++    bool sorted_indices = false,
++    StreamOrDevice s = {});
++
+ using TemplateArg = std::variant<int, bool, Dtype>;
+ using ScalarArg = std::variant<bool, int, float>;
+ 
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index a7a97a2..03cd928 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -558,6 +558,93 @@ class Int8Matmul : public Custom {
+   bool swiglu_;
+ };
+ 
++class QuantizeInt8Act : public Custom {
++ public:
++  QuantizeInt8Act(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group,
++      int hadamard_block = 0,
++      bool hadamard_signs = false)
++      : Custom(stream, std::move(fallback)),
++        group_(group),
++        hadamard_block_(hadamard_block),
++        hadamard_signs_(hadamard_signs) {}
++
++  static bool use_fallback(Stream s);
++
++  int group() const {
++    return group_;
++  }
++
++  int hadamard_block() const {
++    return hadamard_block_;
++  }
++
++  bool hadamard_signs() const {
++    return hadamard_signs_;
++  }
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(QuantizeInt8Act);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, group_, hadamard_block_, hadamard_signs_);
++  }
++
++ private:
++  int group_;
++  int hadamard_block_;
++  bool hadamard_signs_;
++};
++
++class GatherInt8Matmul : public Custom {
++ public:
++  GatherInt8Matmul(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group,
++      bool sorted_indices)
++      : Custom(stream, std::move(fallback)),
++        group_(group),
++        sorted_indices_(sorted_indices) {}
++
++  static bool use_fallback(Stream s);
++
++  int group() const {
++    return group_;
++  }
++
++  bool sorted_indices() const {
++    return sorted_indices_;
++  }
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(GatherInt8Matmul);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, group_, sorted_indices_);
++  }
++
++ private:
++  int group_;
++  bool sorted_indices_;
++};
++
+ class GatedDeltaUpdate : public Custom {
+  public:
+   GatedDeltaUpdate(
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 186cd3d..b31b18f 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -655,6 +655,58 @@ void init_fast(nb::module_& parent_module) {
+                 bfloat16 [..., N] (swiglu: [..., N])
          )");
  
-   m.def(
++  m.def(
 +      "quantize_int8_act",
 +      [](const mx::array& x,
 +         int group,
@@ -415,7 +426,6 @@
 +                bfloat16 [..., N]
 +        )");
 +
-+  m.def(
+   m.def(
        "gdn_conv_update",
        &mlx::core::fast::gdn_conv_update,
-       "state"_a,

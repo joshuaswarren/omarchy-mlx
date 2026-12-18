@@ -304,7 +304,7 @@ TEST_CASE("producer-direct KV write is bit-exact against the merged pair") {
         /*transpose=*/true,
         /*group_size=*/64,
         /*bits=*/4,
-        "affine",
+        "affine", std::nullopt,
         stream);
     array vproj = quantized_matmul(
         x,
@@ -314,7 +314,7 @@ TEST_CASE("producer-direct KV write is bit-exact against the merged pair") {
         /*transpose=*/true,
         /*group_size=*/64,
         /*bits=*/4,
-        "affine",
+        "affine", std::nullopt,
         stream);
     array ksum = add(kproj, kadd, stream);
     array vsum = add(vproj, vadd, stream);

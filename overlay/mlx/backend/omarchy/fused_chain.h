@@ -144,6 +144,12 @@ class EagerFusionScope {
 // by the active eager-fusion scope; false keeps the ordinary eval_gpu path.
 bool try_eval_eager_fusion(array& node, const Stream& stream);
 
+// Returns true when the active eager-fusion scope claims this node id.
+// A claimed node's eval may deliberately leave its outputs without data
+// (fused interior members, folded-away casts), so the debug output check
+// must not require a buffer from it.
+bool fusion_claimed(std::uintptr_t node_id);
+
 // MLX_OMARCHY_FOLD_TIMING: thread-local phase accumulators shared with
 // eval.cpp's per-node timers; the scope dtor prints and resets them.
 // Slots: 0=eval() total, 1=dispatch block, 2=needs_commit bookkeeping,

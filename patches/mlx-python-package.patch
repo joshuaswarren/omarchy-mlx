@@ -1,9 +1,10 @@
 diff --git a/setup.py b/setup.py
+index 525b433..030113d 100644
 --- a/setup.py
 +++ b/setup.py
-@@ -311,7 +311,7 @@
+@@ -320,7 +320,7 @@ if __name__ == "__main__":
              extras["cpu"] = [f'mlx-cpu=={version}; platform_system == "Linux"']
-
+ 
          _setup(
 -            name="mlx",
 +            name="mlx-omarchy",

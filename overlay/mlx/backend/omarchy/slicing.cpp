@@ -36,7 +36,7 @@ void concatenate_gpu(
 
   // Always attach storage (malloc(0) yields a valid empty VulkanBuffer) so
   // eval'd zero-size outputs never leave array_desc_->data null.
-  out.set_data(omarchy::allocator().malloc(out.nbytes()));
+  out.set_data(mlx::core::allocator::malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -196,7 +196,7 @@ array compute_dynamic_offset(
   const int64_t offset =
       omarchy::compute_dynamic_offset_sync(indices, strides, axes, s);
   array result({1}, int64, nullptr, {});
-  result.set_data(omarchy::allocator().malloc(result.nbytes()));
+  result.set_data(mlx::core::allocator::malloc(result.nbytes()));
   *static_cast<int64_t*>(result.buffer().raw_ptr()) = offset;
   return result;
 }

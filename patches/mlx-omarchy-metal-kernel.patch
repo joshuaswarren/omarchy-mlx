@@ -1,13 +1,21 @@
-diff --git a/mlx/backend/common/metal_kernel.cpp b/mlx/backend/common/metal_kernel.cpp
---- a/mlx/backend/common/metal_kernel.cpp
-+++ b/mlx/backend/common/metal_kernel.cpp
-@@ -9,1 +9,4 @@
--#include "mlx/fast_primitives.h"
-+#include "mlx/fast_primitives.h"
+diff --git a/mlx/backend/common/custom_kernel.cpp b/mlx/backend/common/custom_kernel.cpp
+index 397fb6b..e847c63 100644
+--- a/mlx/backend/common/custom_kernel.cpp
++++ b/mlx/backend/common/custom_kernel.cpp
+@@ -8,6 +8,9 @@
+ #include "mlx/backend/metal/metal.h"
+ #include "mlx/fast.h"
+ #include "mlx/fast_primitives.h"
 +#ifdef MLX_OMARCHY_BACKEND
 +#include "mlx/backend/omarchy/device.h"
 +#endif
-@@ -21,1 +24,6 @@
+ #include "mlx/transforms_impl.h"
+ #include "mlx/utils.h"
+ 
+@@ -19,7 +22,12 @@ namespace {
+ constexpr int max_constant_array_size = 8;
+ 
+ Stream resolve_metal_kernel_stream(StreamOrDevice s) {
 -  if (metal::is_available()) {
 +  bool custom_kernel_available = metal::is_available();
 +#ifdef MLX_OMARCHY_BACKEND
@@ -15,3 +23,6 @@ diff --git a/mlx/backend/common/metal_kernel.cpp b/mlx/backend/common/metal_kern
 +#endif
 +
 +  if (custom_kernel_available) {
+     // Default an unspecified stream to the GPU rather than the global default
+     // device. Other inputs go through to_stream so explicit streams, devices
+     // and ThreadLocalStream are handled as before.

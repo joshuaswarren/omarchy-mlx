@@ -1,6 +1,8 @@
+diff --git a/mlx/array.h b/mlx/array.h
+index 2ce6d8a..2ad8e02 100644
 --- a/mlx/array.h
 +++ b/mlx/array.h
-@@ -307,6 +307,14 @@
+@@ -288,6 +288,14 @@ class MLX_API array {
          array_desc_->data->donatable;
    }
  

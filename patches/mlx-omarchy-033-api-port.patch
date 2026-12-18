@@ -1,0 +1,205 @@
+From 707b10e4969a620d807293077275818c259b32c0 Mon Sep 17 00:00:00 2001
+From: Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:21:52 -0600
+Subject: [PATCH] mlx-omarchy-033-api-port.patch
+
+---
+ mlx/backend/gpu/primitives.cpp |  2 +-
+ mlx/fast.cpp                   | 27 ++++++++++++++-------------
+ mlx/fast.h                     |  4 ++--
+ mlx/ops.cpp                    |  2 --
+ mlx/transforms.cpp             |  2 +-
+ 5 files changed, 18 insertions(+), 19 deletions(-)
+
+diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
+index f395562..eeccc96 100644
+--- a/mlx/backend/gpu/primitives.cpp
++++ b/mlx/backend/gpu/primitives.cpp
+@@ -9,7 +9,8 @@
+ #if defined(MLX_USE_CUDA)
+ #include <nvtx3/nvtx3.hpp>
+ #include "mlx/backend/cuda/device.h"
+-#else
++// Omarchy builds route the GPU backend through omarchy::device, not Metal.
++#elif !defined(MLX_OMARCHY_BACKEND)
+ #include "mlx/backend/metal/device.h"
+ #endif
+ 
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 442bb7e..98b018b 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2148,7 +2148,7 @@ array scaled_dot_product_attention_two_segment(
+     auto k = concatenate({in[3], in[1]}, 2, stream);
+     auto v = concatenate({in[4], in[2]}, 2, stream);
+     return std::vector<array>{scaled_dot_product_attention(
+-        in[0], k, v, scale, "", std::nullopt, std::nullopt, false, stream)};
++        in[0], k, v, scale, -1, "", std::nullopt, std::nullopt, false, stream)};
+   };
+   std::vector<array> inputs{
+       queries, tail_keys, tail_values, prefix_keys, prefix_values};
+@@ -2161,6 +2161,7 @@ array scaled_dot_product_attention_two_segment(
+           false,
+           false,
+           false,
++          -1,
+           false,
+           false,
+           false,
+@@ -2168,7 +2169,7 @@ array scaled_dot_product_attention_two_segment(
+     return fallback(std::move(inputs))[0];
+   }
+   auto primitive = std::make_shared<ScaledDotProductAttention>(
+-      stream, fallback, scale, false, false, false, false, true);
++      stream, fallback, scale, false, false, -1, false, false, true);
+   return array(
+       Shape{
+           queries.shape(0),
+@@ -2489,7 +2490,7 @@ std::vector<array> gated_delta_update_raw(
+             s),
+         s);
+     return gated_delta_update(queries, keys, values, g, beta, initial_state,
+-                              mask_, s);
++                              mask_, std::nullopt, false, s);
+   }
+   auto promoted = promote_types(queries.dtype(), keys.dtype());
+   auto out_dtype = issubdtype(promoted, floating)
+@@ -2803,7 +2804,7 @@ std::vector<array> hc_residual_mix(
+     const int wbits_down = in[2].shape(1) * 8 == hd ? 4 : 8;
+     const int wbits_up = in[5].shape(1) * 8 == lowrank ? 4 : 8;
+     auto down = quantized_matmul(
+-        normed, in[2], in[3], in[4], true, 64, wbits_down, "affine", s);
++        normed, in[2], in[3], in[4], true, 64, wbits_down, "affine", std::nullopt, s);
+     auto parts = split(down, Shape{lowrank}, -1, s);
+     // Python `down / hc` and `2 * sigmoid` use int scalars that keep
+     // bf16; an explicit f32 scalar would promote the chain to f32.
+@@ -2815,7 +2816,7 @@ std::vector<array> hc_residual_mix(
+         sigmoid(divide(parts[1], hc_bf16, s), s),
+         s);
+     auto up = quantized_matmul(
+-        u, in[5], in[6], in[7], true, 64, wbits_up, "affine", s);
++        u, in[5], in[6], in[7], true, 64, wbits_up, "affine", std::nullopt, s);
+     Shape up3 = hshape;
+     up3.pop_back();
+     up3.push_back(hc);
+@@ -2962,7 +2963,7 @@ array indexed_attention(
+         q.dtype(),
+         s);
+     return std::vector<array>{scaled_dot_product_attention(
+-        q, kg, vg, scale, "", mask, std::nullopt, false, s)};
++        q, kg, vg, scale, -1, "", mask, std::nullopt, false, s)};
+   };
+   std::vector<array> inputs{q, keys, values, indices};
+   if (IndexedAttention::use_fallback(inputs, s)) {
+@@ -3171,7 +3172,7 @@ std::vector<array> greedy_quantized_argmax(
+   }
+   auto fallback = [group_size, bits, s](const std::vector<array>& in) {
+     auto logits = quantized_matmul(
+-        in[0], in[1], in[2], in[3], true, group_size, bits, "affine", s);
++        in[0], in[1], in[2], in[3], true, group_size, bits, "affine", std::nullopt, s);
+     auto logprobs =
+         subtract(logits, logsumexp(logits, -1, true, s), s);
+     auto n = static_cast<uint32_t>(in[1].shape(0));
+@@ -3955,7 +3956,7 @@ array bonsai_qmv_wide(
+     array out = quantized_matmul(
+         x_ref, w_ref, sc_ref, bi_ref,
+         /*transpose=*/true, /*group_size=*/group, /*bits=*/2,
+-        /*mode=*/"affine", s);
++        /*mode=*/"affine", std::nullopt, s);
+     return std::vector<array>{out};
+   };
+   bool routed = !BonsaiQmvWide::use_fallback(s);
+@@ -4754,7 +4755,7 @@ array inkling_conv_sdpa_decode(
+         squeeze(n[3], 0, s), in[12], S - 1, S, 0, S, sliding_window, false, s);
+     auto o = transpose(
+         scaled_dot_product_attention(
+-            transpose(n[0], {0, 2, 1, 3}, s), keys, values, scale, "", mask, in[13], false, s),
++            transpose(n[0], {0, 2, 1, 3}, s), keys, values, scale, -1, "", mask, in[13], false, s),
+         {0, 2, 1, 3}, s);
+     return std::vector<array>{
+         reshape(inkling_gated_mul(o, reshape(in[14], o.shape(), s), s), {1, 1, -1}, s)};
+@@ -4859,7 +4860,7 @@ array quantized_sdpa_decode(
+         has_sinks ? std::optional<array>(in[has_mask ? 8 : 7]) : std::nullopt;
+     std::string mask_mode = has_mask ? "array" : "";
+     return std::vector<array>{scaled_dot_product_attention(
+-        in[0], k, v, scale, mask_mode, m_arr, s_arr, false, s)};
++        in[0], k, v, scale, -1, mask_mode, m_arr, s_arr, false, s)};
+   };
+ 
+   std::vector<array> inputs{q, k_q, k_scales, k_biases, v_q, v_scales, v_biases};
+@@ -5132,7 +5133,7 @@ array qmm_q4_top1(
+   auto fallback = [group_size, bits, unpadded_n, softcap, s](
+                       std::vector<array> in) {
+     array logits = quantized_matmul(
+-        in[0], in[1], in[2], in[3], true, group_size, bits, "affine", s);
++        in[0], in[1], in[2], in[3], true, group_size, bits, "affine", std::nullopt, s);
+     if (softcap > 0.0f) {
+       array sc = array(softcap, float32);
+       logits = multiply(
+@@ -5322,7 +5323,7 @@ array kvarn_sdpa_decode(
+     }
+     auto qr = matmul(astype(in[0], float32, s), h, s);
+     auto out = scaled_dot_product_attention(
+-        qr, k, v, scale, "", std::nullopt, std::nullopt, false, s);
++        qr, k, v, scale, -1, "", std::nullopt, std::nullopt, false, s);
+     return std::vector<array>{astype(matmul(out, h, s), bfloat16, s)};
+   };
+ 
+@@ -5439,7 +5440,7 @@ array sealkv_sdpa_decode(
+     array v = recon(in[5], in[6], in[7], in[8], vt, v_bits);
+     std::string mask_mode = has_mask ? "array" : "";
+     return std::vector<array>{scaled_dot_product_attention(
+-        in[0], k, v, scale, mask_mode, m_arr, s_arr, false, s)};
++        in[0], k, v, scale, -1, mask_mode, m_arr, s_arr, false, s)};
+   };
+ 
+   std::vector<array> inputs{
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 83c7c00..d964876 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -934,8 +934,6 @@ MLX_API std::vector<array> sealkv_seal_blocks(
+     int block_size = 16,
+     StreamOrDevice s = {});
+ 
+-} // namespace mlx::core::fast
+-
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+ MLX_API array rms_norm_gated(
+     const array& x,
+@@ -951,3 +949,5 @@ MLX_API array rms_norm_scaled(
+     float scale,
+     float eps,
+     StreamOrDevice s = {});
++
++} // namespace mlx::core::fast
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 37f0824..b8c1a0e 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -1,5 +1,8 @@
+ // Copyright © 2023-2024 Apple Inc.
+ 
++#if defined(MLX_BUILD_OMARCHY)
++#include "mlx/backend/omarchy/fused_chain.h"
++#endif
+ #include "mlx/transforms.h"
+ 
+ #include <cmath>
+@@ -33,7 +36,14 @@ namespace {
+ // Throw if a primitive did not set the data of each output.
+ void check_outputs_have_data(const array& arr) {
+   for (auto& out : arr.outputs()) {
+-    if (!out.data_shared_ptr()) {
++#if defined(MLX_BUILD_OMARCHY)
++    if (!out.data_shared_ptr() && omarchy::fusion_claimed(out.id())) {
++      continue;
++    }
++#endif
++    if (!out.data_shared_ptr()) {
+       std::ostringstream msg;
+       msg << "[" << arr.primitive().name() << "] Output with shape "
+           << out.shape() << " has no data after eval.";
+-- 
+2.39.5
+

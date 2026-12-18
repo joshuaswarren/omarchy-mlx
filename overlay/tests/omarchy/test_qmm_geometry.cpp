@@ -245,7 +245,7 @@ int scenario(const std::string& name, const std::string& out) {
     fused.at(0).eval();
     fused.at(1).eval();
     auto logits = quantized_matmul(
-        x, w_odd, a.s, a.b, true, 64, 4, "affine", stream);
+        x, w_odd, a.s, a.b, true, 64, 4, "affine", std::nullopt, stream);
     auto ref = astype(
         argmax(
             subtract(

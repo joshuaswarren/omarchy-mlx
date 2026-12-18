@@ -1,33 +1,20 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -720,6 +720,24 @@
-     bool is_rotating,
-     StreamOrDevice s = {});
- 
-+// inkling_rel_logits_mask on raw relative states [L, Hq, Dr]: the kernel
-+// applies the rel-head ScaledL2Clip (+ tau) of inkling_qkvr_norm with
-+// rel_scale [Hq, Dr] itself, so the mask does not wait for the head norm.
-+// The fallback composes inkling_l2_clip and inkling_rel_logits_mask.
-+MLX_API array inkling_rel_logits_mask_norm(
-+    const array& rel_states,
-+    const array& rel_scale,
-+    const array& proj,
-+    float rel_threshold,
-+    float tau,
-+    int q_start,
-+    int key_end,
-+    int rot_idx,
-+    int num_keys,
-+    int sliding_window,
-+    bool is_rotating,
-+    StreamOrDevice s = {});
-+
- MLX_API array inkling_message_gate_pre_down(
-     const array& h,
-     const array& msg,
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 0220b18..9700922 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -237,6 +237,7 @@ NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
+ NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
+ NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
++NO_GPU_USE_FALLBACK(InklingRelLogitsMaskNorm)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 3e913b3..de0c02a 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -4373,6 +4373,13 @@
+@@ -4588,6 +4588,13 @@ bool InklingRelLogitsMask::is_equivalent(const Primitive& other) const {
        p.rot_idx_ == rot_idx_ && p.num_keys_ == num_keys_ &&
        p.sliding_window_ == sliding_window_ && p.is_rotating_ == is_rotating_;
  }
@@ -41,7 +28,7 @@
  bool InklingMessageGatePreDown::is_equivalent(const Primitive& other) const {
    return static_cast<const InklingMessageGatePreDown&>(other).eps_ == eps_;
  }
-@@ -4401,6 +4408,33 @@
+@@ -4616,6 +4623,33 @@ array inkling_rel_logits_mask(
        {rel_states, proj})[0];
  }
  
@@ -75,9 +62,40 @@
  array inkling_message_gate_pre_down(
      const array& h, const array& msg, const array& down_w, float eps, StreamOrDevice s_) {
    auto s = to_stream(s_);
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 1ac4930..735a50d 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -739,6 +739,24 @@ MLX_API array inkling_rel_logits_mask(
+     bool is_rotating,
+     StreamOrDevice s = {});
+ 
++// inkling_rel_logits_mask on raw relative states [L, Hq, Dr]: the kernel
++// applies the rel-head ScaledL2Clip (+ tau) of inkling_qkvr_norm with
++// rel_scale [Hq, Dr] itself, so the mask does not wait for the head norm.
++// The fallback composes inkling_l2_clip and inkling_rel_logits_mask.
++MLX_API array inkling_rel_logits_mask_norm(
++    const array& rel_states,
++    const array& rel_scale,
++    const array& proj,
++    float rel_threshold,
++    float tau,
++    int q_start,
++    int key_end,
++    int rot_idx,
++    int num_keys,
++    int sliding_window,
++    bool is_rotating,
++    StreamOrDevice s = {});
++
+ MLX_API array inkling_message_gate_pre_down(
+     const array& h,
+     const array& msg,
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 8f6978c..fd6ce9d 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1968,6 +1968,30 @@
+@@ -2038,6 +2038,30 @@ class InklingRelLogitsMask : public Custom {
    bool is_rotating_;
  };
  
@@ -108,19 +126,11 @@
  class InklingMessageGatePreDown : public Custom {
   public:
    InklingMessageGatePreDown(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -233,6 +233,7 @@
- NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
- NO_GPU_USE_FALLBACK(DepthAttentionNorm)
- NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
-+NO_GPU_USE_FALLBACK(InklingRelLogitsMaskNorm)
- NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
- NO_GPU_USE_FALLBACK(InklingRelativeAttention)
- NO_GPU_MULTI(QuantizedSdpaDecode)
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 1cdd7bb..9652b55 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1423,6 +1423,8 @@
+@@ -1491,6 +1491,8 @@ void init_fast(nb::module_& parent_module) {
          "blocks"_a, "partial"_a, "queries"_a, "norm_weight"_a, "scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_rel_logits_mask", &mlx::core::fast::inkling_rel_logits_mask,
          "rel_states"_a, "proj"_a, "q_start"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());

@@ -661,7 +661,7 @@ GreedyInputs make_greedy_inputs(
 // ops so the reference exercises the composed vocab tail.
 uint32_t composed_argmax(const GreedyInputs& in, const Stream& stream) {
   auto logits = quantized_matmul(
-      in.x, in.w, in.scales, in.biases, true, 64, 4, "affine", stream);
+      in.x, in.w, in.scales, in.biases, true, 64, 4, "affine", std::nullopt, stream);
   auto logprobs =
       subtract(logits, logsumexp(logits, -1, true, stream), stream);
   auto token = astype(argmax(logprobs, -1, false, stream), uint32, stream);

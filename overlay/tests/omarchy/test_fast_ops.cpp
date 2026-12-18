@@ -1332,7 +1332,7 @@ TEST_CASE("native-order decode SDPA handles the strided Qwen KV cache") {
   setenv("MLX_OMARCHY_SDPA_DECODE_NATIVE", "1", 1);
   uint64_t before = omarchy::trace::counters().vk_compute_dispatches.load();
   array output = fast::scaled_dot_product_attention(
-      q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt, false,
+      q, k, v, 1.0f / std::sqrt(float(width)), -1, "", {}, std::nullopt, false,
       stream);
   output.eval();
   omarchy::get_command_encoder(stream).synchronize();
@@ -1378,7 +1378,7 @@ TEST_CASE("scaled_dot_product_attention backward matches finite differences") {
   auto fun = [&](const std::vector<array>& inputs) {
     return std::vector<array>{
         fast::scaled_dot_product_attention(
-            inputs[0], inputs[1], inputs[2], scale, "", {}, std::nullopt, false, stream)};
+            inputs[0], inputs[1], inputs[2], scale, -1, "", {}, std::nullopt, false, stream)};
   };
   auto [outputs, grads] = vjp(fun, std::vector<array>{q, k, v}, {cot});
   auto got_dq = flat(grads[0], stream);
@@ -1546,7 +1546,7 @@ TEST_CASE("scaled_dot_product_attention primitive broadcasts additive masks") {
         reshape(result, Shape{B, H, qL, D}, stream)};
   };
   auto primitive = std::make_shared<fast::ScaledDotProductAttention>(
-      stream, fallback, scale, false, false, false, false);
+      stream, fallback, scale, false, false, -1, false, false);
   array out(
       Shape{B, H, qL, D},
       float32,
@@ -1624,7 +1624,7 @@ TEST_CASE("scaled_dot_product_attention broadcasts additive masks through GQA") 
     auto v_ref = flat(v, stream);
     auto mask_ref = flat(mask, stream);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", mask, std::nullopt, false, stream);
+        q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1695,7 +1695,7 @@ TEST_CASE("scaled_dot_product_attention bf16 fast scores scale through MatmulBF1
   auto k_ref = flat(k, stream);
   auto v_ref = flat(v, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", {}, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", {}, std::nullopt, false, stream);
   require_close(
       flat(out, stream),
       host_sdpa(q_ref, k_ref, v_ref, B, H, KV, qL, kL, D, scale, false),
@@ -1717,7 +1717,7 @@ TEST_CASE("scaled_dot_product_attention causal offset keeps kL below qL") {
   array k = array(k_data.begin(), Shape{B, KV, kL, D}, float32);
   array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "causal", {}, std::nullopt, false, stream);
+      q, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
   auto got = flat(out, stream);
   auto want = host_sdpa(
       q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true);
@@ -1741,7 +1741,7 @@ TEST_CASE("scaled_dot_product_attention folds sinks into the denominator") {
     array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
     array sinks = array(sink_data.begin(), Shape{H}, float32);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", {}, sinks, false, stream);
+        q, k, v, scale, -1, "", {}, sinks, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1776,7 +1776,7 @@ TEST_CASE("scaled_dot_product_attention folds sinks into the denominator") {
     array sinks = astype(
         array(sink_data.begin(), Shape{H}, float32), float16, stream);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", {}, sinks, false, stream);
+        q, k, v, scale, -1, "", {}, sinks, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1817,7 +1817,7 @@ TEST_CASE("scaled_dot_product_attention sinks normalize across row-loop iteratio
   array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
   array sinks = array(sink_data.begin(), Shape{H}, float32);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", {}, sinks, false, stream);
+      q, k, v, scale, -1, "", {}, sinks, false, stream);
   require_close(
       flat(out, stream),
       host_sdpa(
@@ -1886,7 +1886,7 @@ TEST_CASE("scaled_dot_product_attention folds bf16 sinks into the denominator") 
       mask_host = flat(*mask, stream);
     }
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, c.mode, mask, sinks, false, stream);
+        q, k, v, scale, -1, c.mode, mask, sinks, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1932,7 +1932,7 @@ TEST_CASE("scaled_dot_product_attention causal matches host on head dims 72 and 
     array v = astype(
         array(v_data.begin(), Shape{B, KV, kL, D}, float32), dtype, stream);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "causal", {}, std::nullopt, false, stream);
+        q, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
@@ -1965,7 +1965,7 @@ TEST_CASE("scaled_dot_product_attention causal matches on sliced cache K/V") {
       stream);
   array q16 = astype(q, float16, stream);
   auto out = fast::scaled_dot_product_attention(
-      q16, k, v, scale, "causal", {}, std::nullopt, false, stream);
+      q16, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
   auto compact = [&](const std::vector<float>& wide) {
     std::vector<float> rows;
     rows.reserve(size_t(B * KV * kL * D));
@@ -2020,7 +2020,7 @@ TEST_CASE("scaled_dot_product_attention causal head dim 256 at kL 2048 and 4096"
     array k = array(k_data.begin(), Shape{B, KV, kL, D}, float32);
     array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "causal", {}, std::nullopt, false, stream);
+        q, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
@@ -2040,7 +2040,7 @@ TEST_CASE("scaled_dot_product_attention respects strided sink storage") {
   array storage = array({99.0f, 0.0f, 99.0f, 1.0f, 99.0f, 2.0f, 99.0f, 3.0f});
   array sinks = slice(storage, {1}, {8}, {2}, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, 1.0f, "", {}, sinks, false, stream);
+      q, k, v, 1.0f, -1, "", {}, sinks, false, stream);
   std::vector<double> want;
   for (int batch = 0; batch < 2; ++batch) {
     for (int head = 0; head < 4; ++head) {
@@ -2065,7 +2065,7 @@ TEST_CASE("scaled_dot_product_attention floors a fully masked bool mask") {
   array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
   array mask = swapaxes(zeros({1, B, qL, kL}, bool_, stream), 0, 1, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", mask, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
   auto got = flat(out, stream);
   for (size_t index = 0; index < got.size(); ++index) {
     CHECK_MESSAGE(
@@ -3653,7 +3653,7 @@ TEST_CASE("sdpa bf16 fast scale==1.0 stays bit-identical to the pre-fix alpha==1
   array v = astype(
       array(v_data.begin(), Shape{B, KV, kL, D}, float32), bfloat16, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", {}, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", {}, std::nullopt, false, stream);
   out.eval();
   synchronize(stream);
   const uint16_t* bits = out.data<uint16_t>();
@@ -3691,7 +3691,7 @@ TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") 
     // all-ones cotangent.
     return sum(
         fast::scaled_dot_product_attention(
-            inputs[0], inputs[1], inputs[2], scale, "", {}, std::nullopt,
+            inputs[0], inputs[1], inputs[2], scale, -1, "", {}, std::nullopt,
             false, stream),
         stream);
   };
@@ -3769,7 +3769,7 @@ TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") 
         inputs[3],
         inputs[4],
         inputs[5],
-        std::nullopt,
+        std::nullopt, std::nullopt, false,
         stream);
     return sum(pair[0], stream);
   };
@@ -3872,7 +3872,7 @@ TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") 
         inputs[3],
         inputs[4],
         inputs[5],
-        std::nullopt,
+        std::nullopt, std::nullopt, false,
         stream);
     return std::vector<array>{pair[0]};
   };
@@ -3948,7 +3948,7 @@ TEST_CASE("sdpa gqa training routes to composed and matches finite differences")
   auto fun = [&](const std::vector<array>& in) {
     return sum(
         fast::scaled_dot_product_attention(
-            in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+            in[0], in[1], in[2], scale, -1, "causal", {}, std::nullopt, false,
             stream),
         stream);
   };
@@ -4056,7 +4056,7 @@ TEST_CASE("sdpa vjp dk dv match finite differences at rep=1 (path per gate)" *
     auto fun = [&](const std::vector<array>& in) {
       return sum(
           fast::scaled_dot_product_attention(
-              in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+              in[0], in[1], in[2], scale, -1, "causal", {}, std::nullopt, false,
               stream),
           stream);
     };
@@ -4150,7 +4150,7 @@ static void sdpa_vjp_fd_case(
   auto fun = [&](const std::vector<array>& in) {
     return sum(
         fast::scaled_dot_product_attention(
-            in[0], in[1], in[2], scale, mask, {}, std::nullopt, false,
+            in[0], in[1], in[2], scale, -1, mask, {}, std::nullopt, false,
             stream),
         stream);
   };
@@ -4242,7 +4242,7 @@ TEST_CASE("sdpa vjp causal multi-head and multi-batch parity (f32 f16 bf16)") {
 
     auto fun = [&](const std::vector<array>& in) {
       array out = fast::scaled_dot_product_attention(
-          in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+          in[0], in[1], in[2], scale, -1, "causal", {}, std::nullopt, false,
           stream);
       return sum(multiply(astype(out, float32, stream),
                           astype(cot, float32, stream), stream),
@@ -4411,7 +4411,7 @@ std::vector<double> gdn_vjp_rel_errors(
   }
   auto fun = [&](const std::vector<array>& in) {
     auto pair = fast::gated_delta_update(
-        in[0], in[1], in[2], in[3], in[4], in[5], std::nullopt, stream);
+        in[0], in[1], in[2], in[3], in[4], in[5], std::nullopt, std::nullopt, false, stream);
     return sum(pair[0], stream);
   };
   // Composed per-token recursion with the fallback's GQA repeat, on a given
@@ -4847,7 +4847,7 @@ TEST_CASE(
   const float scale = 1.0f / std::sqrt(float(D));
   auto got = flat_cpu(
       fast::scaled_dot_product_attention(
-          q, k, v, scale, "", {}, std::nullopt, false, cpu),
+          q, k, v, scale, -1, "", {}, std::nullopt, false, cpu),
       cpu);
   auto want = host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, false);
   require_close(got, want, 1e-5, "sdpa cpu stream");
@@ -5284,9 +5284,9 @@ TEST_CASE("SDPA handles negative-stride QKV across f32 f16 and bf16") {
                           const std::string& mask_mode, std::optional<array> mask_arr,
                           const std::string& label) {
       array got = fast::scaled_dot_product_attention(
-          qi, ki, vi, 0.25f, mask_mode, mask_arr, std::nullopt, false, gpu_s);
+          qi, ki, vi, 0.25f, -1, mask_mode, mask_arr, std::nullopt, false, gpu_s);
       array want = fast::scaled_dot_product_attention(
-          qi, ki, vi, 0.25f, mask_mode, mask_arr, std::nullopt, false, cpu_s);
+          qi, ki, vi, 0.25f, -1, mask_mode, mask_arr, std::nullopt, false, cpu_s);
       require_close(
           flat(astype(got, float32, gpu_s), gpu_s),
           widen(flat_cpu(astype(want, float32, cpu_s), cpu_s)),
@@ -5711,7 +5711,7 @@ TEST_CASE("scaled_dot_product_attention tiles queries past the score binding ran
   array k(k_data.begin(), Shape{B, KV, kL, D}, float32);
   array v(v_data.begin(), Shape{B, KV, kL, D}, float32);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "causal", std::nullopt, std::nullopt, false, stream);
   require_close(
       flat(out, stream),
       host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),

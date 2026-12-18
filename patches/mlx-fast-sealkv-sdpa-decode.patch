@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 92d8bf8..556824a 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -243,6 +243,7 @@
+@@ -247,6 +247,7 @@ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
  NO_GPU_USE_FALLBACK(ErgoPostResNorm)
  NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
  NO_GPU_USE_FALLBACK(QmmQ4Top1)
@@ -8,107 +10,11 @@
  } // namespace fast
  
  namespace distributed {
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -884,4 +884,27 @@
-     int tile,
-     StreamOrDevice s = {});
- 
-+// SealKV Phase 2 (arXiv:2612.02036): fused quantized decode/verify SDPA
-+// with per-channel sealed-block mean offsets and inline raw BF16 tail.
-+MLX_API array sealkv_sdpa_decode(
-+    const array& q,
-+    const array& k_q,
-+    const array& k_scales,
-+    const array& k_biases,
-+    const array& k_mean,
-+    const array& v_q,
-+    const array& v_scales,
-+    const array& v_biases,
-+    const array& v_mean,
-+    float scale,
-+    int group_size = 64,
-+    int k_bits = 4,
-+    int v_bits = 4,
-+    int block_size = 16,
-+    std::optional<array> k_tail = std::nullopt,
-+    std::optional<array> v_tail = std::nullopt,
-+    std::optional<array> mask = std::nullopt,
-+    std::optional<array> sinks = std::nullopt,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -2285,4 +2285,65 @@
-   int kv_heads_;
- };
- 
-+class SealKvSdpaDecode : public Custom {
-+ public:
-+  explicit SealKvSdpaDecode(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      float scale,
-+      int group_size,
-+      int k_bits,
-+      int v_bits,
-+      int block_size,
-+      bool has_tail,
-+      bool has_mask,
-+      bool has_sinks)
-+      : Custom(stream, std::move(fallback)),
-+        scale_(scale),
-+        group_size_(group_size),
-+        k_bits_(k_bits),
-+        v_bits_(v_bits),
-+        block_size_(block_size),
-+        has_tail_(has_tail),
-+        has_mask_(has_mask),
-+        has_sinks_(has_sinks) {}
-+
-+  static bool use_fallback(Stream s);
-+
-+  float scale() const { return scale_; }
-+  int group_size() const { return group_size_; }
-+  int k_bits() const { return k_bits_; }
-+  int v_bits() const { return v_bits_; }
-+  int block_size() const { return block_size_; }
-+  bool has_tail() const { return has_tail_; }
-+  bool has_mask() const { return has_mask_; }
-+  bool has_sinks() const { return has_sinks_; }
-+
-+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override {
-+    throw std::runtime_error("NYI");
-+  }
-+
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override;
-+
-+  DEFINE_NAME(SealKvSdpaDecode);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const {
-+    return std::make_tuple(
-+        nullptr, scale_, group_size_, k_bits_, v_bits_, block_size_,
-+        has_tail_, has_mask_, has_sinks_);
-+  }
-+
-+ private:
-+  float scale_;
-+  int group_size_;
-+  int k_bits_;
-+  int v_bits_;
-+  int block_size_;
-+  bool has_tail_;
-+  bool has_mask_;
-+  bool has_sinks_;
-+};
-+
- } // namespace mlx::core::fast
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index b36db23..df290df 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -5196,4 +5196,162 @@
+@@ -5285,4 +5285,162 @@ array kvarn_sdpa_decode(
    return std::move(outputs[0]);
  }
  
@@ -271,9 +177,115 @@
 +}
 +
  } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 1343431..40ebd30 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -886,6 +886,29 @@ MLX_API array kvarn_sdpa_decode(
+     int tile,
+     StreamOrDevice s = {});
+ 
++// SealKV Phase 2 (arXiv:2612.02036): fused quantized decode/verify SDPA
++// with per-channel sealed-block mean offsets and inline raw BF16 tail.
++MLX_API array sealkv_sdpa_decode(
++    const array& q,
++    const array& k_q,
++    const array& k_scales,
++    const array& k_biases,
++    const array& k_mean,
++    const array& v_q,
++    const array& v_scales,
++    const array& v_biases,
++    const array& v_mean,
++    float scale,
++    int group_size = 64,
++    int k_bits = 4,
++    int v_bits = 4,
++    int block_size = 16,
++    std::optional<array> k_tail = std::nullopt,
++    std::optional<array> v_tail = std::nullopt,
++    std::optional<array> mask = std::nullopt,
++    std::optional<array> sinks = std::nullopt,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index e57557e..f6b9325 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2310,4 +2310,65 @@ class KvarnSdpaDecode : public Custom {
+   int kv_heads_;
+ };
+ 
++class SealKvSdpaDecode : public Custom {
++ public:
++  explicit SealKvSdpaDecode(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float scale,
++      int group_size,
++      int k_bits,
++      int v_bits,
++      int block_size,
++      bool has_tail,
++      bool has_mask,
++      bool has_sinks)
++      : Custom(stream, std::move(fallback)),
++        scale_(scale),
++        group_size_(group_size),
++        k_bits_(k_bits),
++        v_bits_(v_bits),
++        block_size_(block_size),
++        has_tail_(has_tail),
++        has_mask_(has_mask),
++        has_sinks_(has_sinks) {}
++
++  static bool use_fallback(Stream s);
++
++  float scale() const { return scale_; }
++  int group_size() const { return group_size_; }
++  int k_bits() const { return k_bits_; }
++  int v_bits() const { return v_bits_; }
++  int block_size() const { return block_size_; }
++  bool has_tail() const { return has_tail_; }
++  bool has_mask() const { return has_mask_; }
++  bool has_sinks() const { return has_sinks_; }
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(SealKvSdpaDecode);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(
++        nullptr, scale_, group_size_, k_bits_, v_bits_, block_size_,
++        has_tail_, has_mask_, has_sinks_);
++  }
++
++ private:
++  float scale_;
++  int group_size_;
++  int k_bits_;
++  int v_bits_;
++  int block_size_;
++  bool has_tail_;
++  bool has_mask_;
++  bool has_sinks_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 5e1d657..812057a 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1518,4 +1518,26 @@
+@@ -1559,4 +1559,26 @@ void init_fast(nb::module_& parent_module) {
          "scale"_a,
          "tile"_a = 128,
          "stream"_a = nb::none());

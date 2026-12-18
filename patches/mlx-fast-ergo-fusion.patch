@@ -1,83 +1,21 @@
-diff --git a/mlx/fast.h b/mlx/fast.h
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -616,4 +616,21 @@
-     int key_start,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 763782c..693cf9b 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -238,6 +238,8 @@ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
+ NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
+ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
++NO_GPU_USE_FALLBACK(ErgoMoeCombine)
++NO_GPU_USE_FALLBACK(ErgoPostResNorm)
+ } // namespace fast
  
-+MLX_API array ergo_moe_combine(
-+    const array& experts,
-+    const array& expert_norm,
-+    const array& indices,
-+    const array& weights,
-+    float eps = 1e-12f,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> ergo_post_res_norm(
-+    const array& h,
-+    const array& x,
-+    const array& post_weight,
-+    const array& res_scale,
-+    const std::optional<array>& pre_weight = std::nullopt,
-+    float eps = 1e-12f,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
-diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -1561,4 +1561,47 @@
-   int key_start_;
- };
- 
-+class ErgoMoeCombine : public Custom {
-+ public:
-+  ErgoMoeCombine(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      float eps)
-+      : Custom(stream, std::move(fallback)), eps_(eps) {}
-+  static bool use_fallback(Stream s);
-+  float eps() const { return eps_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
-+    throw std::runtime_error("NYI");
-+  }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(ErgoMoeCombine);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_pair(nullptr, eps_); }
-+ private:
-+  float eps_;
-+};
-+
-+class ErgoPostResNorm : public Custom {
-+ public:
-+  ErgoPostResNorm(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      float eps,
-+      bool has_pre)
-+      : Custom(stream, std::move(fallback)), eps_(eps), has_pre_(has_pre) {}
-+  static bool use_fallback(Stream s);
-+  float eps() const { return eps_; }
-+  bool has_pre() const { return has_pre_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
-+    throw std::runtime_error("NYI");
-+  }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(ErgoPostResNorm);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, eps_, has_pre_); }
-+ private:
-+  float eps_;
-+  bool has_pre_;
-+};
-+
- } // namespace mlx::core::fast
+ namespace distributed {
 diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index f66898a..f0372e6 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3983,4 +3983,108 @@
+@@ -4274,4 +4274,108 @@ array inkling_relative_attention(
        {q, k, v, rel, sinks})[0];
  }
  
@@ -186,22 +124,92 @@ diff --git a/mlx/fast.cpp b/mlx/fast.cpp
 +}
 +
  } // namespace mlx::core::fast
-diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -234,6 +234,8 @@
- NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
- NO_GPU_USE_FALLBACK(InklingRelativeAttention)
- NO_GPU_MULTI(QuantizedSdpaDecode)
-+NO_GPU_USE_FALLBACK(ErgoMoeCombine)
-+NO_GPU_USE_FALLBACK(ErgoPostResNorm)
- } // namespace fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index fd9f11d..6514aa1 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -646,6 +646,23 @@ MLX_API array inkling_relative_attention(
+     int key_start,
+     StreamOrDevice s = {});
  
- namespace distributed {
++MLX_API array ergo_moe_combine(
++    const array& experts,
++    const array& expert_norm,
++    const array& indices,
++    const array& weights,
++    float eps = 1e-12f,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> ergo_post_res_norm(
++    const array& h,
++    const array& x,
++    const array& post_weight,
++    const array& res_scale,
++    const std::optional<array>& pre_weight = std::nullopt,
++    float eps = 1e-12f,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 9b886e1..bf71cc5 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1620,4 +1620,47 @@ class InklingRelativeAttention : public Custom {
+   int key_start_;
+ };
+ 
++class ErgoMoeCombine : public Custom {
++ public:
++  ErgoMoeCombine(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float eps)
++      : Custom(stream, std::move(fallback)), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(ErgoMoeCombine);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, eps_); }
++ private:
++  float eps_;
++};
++
++class ErgoPostResNorm : public Custom {
++ public:
++  ErgoPostResNorm(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float eps,
++      bool has_pre)
++      : Custom(stream, std::move(fallback)), eps_(eps), has_pre_(has_pre) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  bool has_pre() const { return has_pre_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(ErgoPostResNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, eps_, has_pre_); }
++ private:
++  float eps_;
++  bool has_pre_;
++};
++
+ } // namespace mlx::core::fast
 diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 4c77982..902810a 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1307,3 +1307,9 @@
+@@ -1388,4 +1388,10 @@ void init_fast(nb::module_& parent_module) {
+         )");
    m.def("inkling_relative_attention", &mlx::core::fast::inkling_relative_attention,
          "q"_a, "k"_a, "v"_a, "rel"_a, "sinks"_a, "scale"_a, "window"_a, "key_start"_a, nb::kw_only(), "stream"_a = nb::none());
 +  m.def("ergo_moe_combine", &mlx::core::fast::ergo_moe_combine,

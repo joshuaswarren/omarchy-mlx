@@ -243,7 +243,7 @@ TEST_CASE("folded split p1 scratch equals the unfused rope+split scratch") {
   // exact layout does not matter to this contract because both arms write
   // the same cells from the same q/k/v.
   array roped = array(raw.shape(), raw.dtype(), nullptr, {});
-  roped.set_data(omarchy::allocator().malloc(roped.nbytes()));
+  roped.set_data(allocator::malloc(roped.nbytes()));
   array scratch_unfused(
       std::vector<float>(heads * (HD + 4u), 0.0f).data(),
       Shape{KV_HEADS, SPLIT_R, HD + 4u}, float32);
@@ -403,7 +403,7 @@ TEST_CASE("folded split p1v_bk64 scratch equals the unfused rope+split scratch")
   array v = bf16_array(v_host, Shape{1, KV_HEADS, K_LEN128, HD128}, s);
 
   array roped = array(raw.shape(), raw.dtype(), nullptr, {});
-  roped.set_data(omarchy::allocator().malloc(roped.nbytes()));
+  roped.set_data(allocator::malloc(roped.nbytes()));
   array scratch_unfused(
       std::vector<float>(heads * nblocks * (HD128 + 4u), 0.0f).data(),
       Shape{heads * nblocks * (HD128 + 4u)},
@@ -525,7 +525,7 @@ TEST_CASE("folded split p1 scratch equals the unfused rope+split scratch at widt
   array v = bf16_array(v_host, Shape{1, KV_HEADS, K_LEN128, HD128}, s);
 
   array roped = array(raw.shape(), raw.dtype(), nullptr, {});
-  roped.set_data(omarchy::allocator().malloc(roped.nbytes()));
+  roped.set_data(allocator::malloc(roped.nbytes()));
   array scratch_unfused(
       std::vector<float>(heads * nblocks * (HD128 + 4u), 0.0f).data(),
       Shape{heads * nblocks * (HD128 + 4u)},

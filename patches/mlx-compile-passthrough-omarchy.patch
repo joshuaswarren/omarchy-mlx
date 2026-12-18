@@ -1,6 +1,8 @@
---- a/mlx/compile.cpp
-+++ b/mlx/compile.cpp
-@@ -1108,6 +1108,19 @@
+diff --git a/mlx/compile/compile.cpp b/mlx/compile/compile.cpp
+index 45140e8..89af9ab 100644
+--- a/mlx/compile/compile.cpp
++++ b/mlx/compile/compile.cpp
+@@ -291,6 +291,19 @@ std::shared_ptr<CompileCache>& compile_cache_unsafe() {
  }
  
  bool skip_compile() {

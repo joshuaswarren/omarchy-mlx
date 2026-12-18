@@ -550,8 +550,8 @@ enum ElementwiseOperation : uint32_t {
 };
 static_assert(PowerFloatOperation == omarchy::kFloatPowerOperation);
 
-allocator::Buffer allocate_omarchy(size_t size) {
-  return omarchy::allocator().malloc(size);
+allocator::Data allocate_omarchy(size_t size) {
+  return allocator::malloc(size);
 }
 
 uint32_t checked_u32(size_t value, const std::string& name, const array& out) {
@@ -770,7 +770,7 @@ array materialize_batched_matrix(
   flags.col_contiguous = materialized.size() <= 1 ||
       materialized.size() == *max_dim;
   materialized.set_data(
-      omarchy::allocator().malloc(materialized.nbytes()),
+      mlx::core::allocator::malloc(materialized.nbytes()),
       materialized.size(),
       strides,
       flags,
@@ -9856,6 +9856,8 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       checked_u32(num_segments, tag, out));
 }
 
+OMARCHY_UNSUPPORTED(GroupedMM)
+
 OMARCHY_UNARY(Ceil, CeilOperation)
 namespace {
 
@@ -11777,7 +11779,7 @@ array make_fft_temp(Shape shape, Dtype dtype, const Stream& s) {
   auto max_dim = std::max_element(temp.shape().begin(), temp.shape().end());
   flags.col_contiguous = temp.size() <= 1 || temp.size() == *max_dim;
   temp.set_data(
-      omarchy::allocator().malloc(temp.nbytes()),
+      mlx::core::allocator::malloc(temp.nbytes()),
       temp.size(),
       strides,
       flags,
@@ -11807,7 +11809,7 @@ array make_fft_input_dense(
   auto max_dim = std::max_element(shape.begin(), shape.end());
   flags.col_contiguous = dense.size() <= 1 || dense.size() == *max_dim;
   dense.set_data(
-      omarchy::allocator().malloc(dense.nbytes()),
+      mlx::core::allocator::malloc(dense.nbytes()),
       dense.size(),
       strides,
       flags,
@@ -13753,7 +13755,9 @@ void Load::eval_gpu(const std::vector<array>& inputs, array& out) {
         }
       }
       if (buffer.ptr() != nullptr) {
-        out.set_data(buffer);
+        out.set_data(allocator::Data(buffer, [](allocator::Buffer b) {
+          omarchy::allocator().free(b);
+        }));
         out.data_shared_ptr()->donatable = false;
         auto* weight = static_cast<omarchy::VulkanBuffer*>(buffer.ptr());
         dev.upload_weights(encoder, weight->buffer, out.nbytes(), *reader_, offset_);
@@ -20358,13 +20362,13 @@ bool dispatch_quantized_gemv_group(
     // The deleted Multiply's output materializes: workgroup 0 of the
     // dispatch writes the product it recomputes, so retained
     // references stay valid.
-    outgate->x.set_data(allocator().malloc(outgate->x.nbytes()));
+    outgate->x.set_data(mlx::core::allocator::malloc(outgate->x.nbytes()));
   }
   if (swiglu_out) {
     // The fold stores only the product; both member outputs alias it
     // so their retained references stay valid (their only readers
     // were the swiglu dispatch this fold deletes).
-    swiglu_out->set_data(allocator().malloc(swiglu_out->nbytes()));
+    swiglu_out->set_data(mlx::core::allocator::malloc(swiglu_out->nbytes()));
     Strides fold_strides(members[0].node.ndim(), 1);
     for (int i = members[0].node.ndim() - 2; i >= 0; --i) {
       fold_strides[i] =
@@ -20410,9 +20414,9 @@ bool dispatch_quantized_gemv_group(
             view.offset);
         continue;
       }
-      member.node.set_data(allocator().malloc(member.node.nbytes()));
+      member.node.set_data(mlx::core::allocator::malloc(member.node.nbytes()));
       if (member.epilogue) {
-        member.epilogue->set_data(allocator().malloc(member.epilogue->nbytes()));
+        member.epilogue->set_data(mlx::core::allocator::malloc(member.epilogue->nbytes()));
       }
       if (member.sum_window) {
         auto& window = *member.sum_window;
@@ -20454,7 +20458,7 @@ bool dispatch_quantized_gemv_group(
     auto& window = *rope_epi->k.window;
     bind_kv_window_storage(window, stream);
     rope_epi->q.rope.set_data(
-        allocator().malloc(rope_epi->q.rope.nbytes()));
+        mlx::core::allocator::malloc(rope_epi->q.rope.nbytes()));
     encoder.add_temporary(rope_epi->q.rope);
     encoder.add_temporary(rope_epi->q.rope.inputs()[2]);
     encoder.add_temporary(rope_epi->k.rope.inputs()[2]);
@@ -20706,7 +20710,7 @@ bool dispatch_quantized_gemv_group(
     return true;
   }
   if (res_norm_active) {
-    res_norm->out.set_data(allocator().malloc(res_norm->out.nbytes()));
+    res_norm->out.set_data(mlx::core::allocator::malloc(res_norm->out.nbytes()));
     encoder.add_temporary(res_norm->weight);
     encoder.add_temporary(res_norm->out);
     params.alpha = res_norm->eps;
@@ -21457,7 +21461,7 @@ bool dispatch_dense_gemv_group(
       any_window = true;
       continue;
     }
-    nodes[i].set_data(allocator().malloc(nodes[i].nbytes()));
+    nodes[i].set_data(mlx::core::allocator::malloc(nodes[i].nbytes()));
   }
   std::array<ComputeBinding, kDenseVecMultiBindings> bindings{};
   bindings[0] = binding(x);
@@ -21630,7 +21634,7 @@ bool dispatch_rope_pair(
         if (it->data_shared_ptr() != nullptr) {
           continue;
         }
-        gpu::eval(*it);
+        gpu::eval(*it, false);
         it->set_status(array::Status::evaluated);
         for (auto& sib : it->siblings()) {
           sib.set_status(array::Status::evaluated);
@@ -21695,7 +21699,7 @@ bool dispatch_rope_pair(
             continue;
           }
           if (n.primitive().device() == mlx::core::Device::gpu) {
-            gpu::eval(n);
+            gpu::eval(n, false);
           } else {
             cpu::eval(n);
           }
@@ -22073,9 +22077,9 @@ bool dispatch_rope_pair(
     auto& window = *kv_window;
     bind_kv_window_storage(window, stream);
   } else {
-    k_node.set_data(allocator().malloc(k_node.nbytes()));
+    k_node.set_data(mlx::core::allocator::malloc(k_node.nbytes()));
   }
-  q_node.set_data(allocator().malloc(q_node.nbytes()));
+  q_node.set_data(mlx::core::allocator::malloc(q_node.nbytes()));
   array& k_out = kv_window ? kv_window->node : k_node;
   if (norm_pair) {
     // One workgroup per rotation row per side. The fields carry the
@@ -27012,6 +27016,90 @@ void Sign::eval_gpu(const std::vector<array>& inputs, array& out) {
   dispatch_elementwise(
       name(), SignFloatOperation, inputs, out, out.primitive().stream());
 }
+
+void SignBit::eval_gpu(const std::vector<array>& inputs, array& out) {
+  const array& in = inputs[0];
+  auto& s = out.primitive().stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto dt = in.dtype();
+  if (dt == bool_ || dt == uint8 || dt == uint16 || dt == uint32 ||
+      dt == uint64) {
+    // Unsigned and bool inputs have no sign bit: every lane is false.
+    out.set_data(allocate_omarchy(out.nbytes()));
+    if (out.size() == 0) {
+      return;
+    }
+    uint32_t zero_words = checked_u32(
+        (static_cast<uint64_t>(out.size()) + 3) / 4, name(), out);
+    omarchy::ComputeParams clear_params;
+    clear_params.count = zero_words;
+    std::array<omarchy::ComputeBinding, 1> clear_bindings{binding(out)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::ClearU32,
+        clear_bindings,
+        clear_params,
+        omarchy::compute_dispatch_group_count(zero_words));
+    return;
+  }
+  if (dt == int8 || dt == int16 || dt == int32 || dt == int64) {
+    // signbit(x) is x < 0 on signed integers.
+    array zero(Shape{1}, dt, nullptr, {});
+    zero.set_data(allocate_omarchy(size_of(dt)));
+    std::memset(zero.data<char>(), 0, size_of(dt));
+    encoder.add_temporary(zero);
+    dispatch_comparison(name(), CompareLess, {in, zero}, out);
+    return;
+  }
+  if (in.size() == 0) {
+    out.set_data(allocate_omarchy(out.nbytes()));
+    return;
+  }
+  // IEEE sign bit = top bit of the storage word; -0.0 and negative
+  // NaN must read true, so the check runs on the bit pattern.
+  Dtype bits_dt = uint32;
+  uint64_t mask;
+  switch (dt) {
+    case float16:
+    case bfloat16:
+      bits_dt = uint16;
+      mask = 0x8000;
+      break;
+    case float32:
+      bits_dt = uint32;
+      mask = 0x80000000;
+      break;
+    case float64:
+      bits_dt = uint64;
+      mask = 0x8000000000000000ull;
+      break;
+    default:
+      omarchy::unsupported(std::string(name()) + " dtype", out);
+  }
+  std::optional<array> in_temp;
+  const array& dense = ensure_dense(
+      in,
+      in.flags().contiguous && !array_has_negative_stride(in),
+      in_temp,
+      encoder,
+      s);
+  array bits(dense.shape(), bits_dt, nullptr, {});
+  bits.copy_shared_buffer(
+      dense, dense.strides(), dense.flags(), dense.data_size());
+  array mask_arr(Shape{1}, bits_dt, nullptr, {});
+  mask_arr.set_data(allocate_omarchy(size_of(bits_dt)));
+  std::memcpy(mask_arr.data<char>(), &mask, size_of(bits_dt));
+  encoder.add_temporary(mask_arr);
+  array masked(dense.shape(), bits_dt, nullptr, {});
+  masked.set_data(allocate_omarchy(masked.nbytes()));
+  dispatch_int_elementwise_to(
+      name(), IntBitwiseAndOperation, bits, mask_arr, masked);
+  encoder.add_temporary(masked);
+  array zero(Shape{1}, bits_dt, nullptr, {});
+  zero.set_data(allocate_omarchy(size_of(bits_dt)));
+  std::memset(zero.data<char>(), 0, size_of(bits_dt));
+  encoder.add_temporary(zero);
+  dispatch_comparison(name(), CompareNotEqual, {masked, zero}, out);
+}
 void Sin::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (out.dtype() == complex64) {
     // Upstream std::sin(complex) goes through glibc csinf, which is
@@ -27798,6 +27886,7 @@ bool ScaledDotProductAttention::use_fallback(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,

@@ -549,7 +549,7 @@ TEST_CASE("q4 g64 decode gemv matches the f64 host reference") {
   array scales(scales_rt.begin(), Shape{n, groups_per_row}, float16);
   array biases(biases_rt.begin(), Shape{n, groups_per_row}, float16);
   array out = quantized_matmul(
-      x, w_words, scales, biases, true, 64, 4, "affine", stream);
+      x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
   // The subgroupAdd variant assumes each 32-lane logical slot IS one
   // physical subgroup. When the profile claims 32+ARITHMETIC and the
   // runtime hardware cannot back it, the dispatch must refuse by name
@@ -628,7 +628,7 @@ TEST_CASE("mxfp4 word-decode gemv names its kernel under the subgroup gate") {
   }
   array x(x_values.begin(), Shape{1, k}, float32);
   array out = quantized_matmul(
-      x, packed[0], packed[1], std::nullopt, true, 32, 4, "mxfp4",
+      x, packed[0], packed[1], std::nullopt, true, 32, 4, "mxfp4", std::nullopt,
       stream);
   std::string gemv_error = evaluation_error(out);
   if (gate_claimed && !gate_backed) {
@@ -711,7 +711,7 @@ TEST_CASE("affine q2/q3 word-decode gemv names its kernel under the subgroup gat
     array x(x_values.begin(), Shape{1, k},
         float16_available() ? bfloat16 : float32);
     array out = quantized_matmul(
-        x, packed[0], packed[1], packed[2], true, 64, bits, "affine",
+        x, packed[0], packed[1], packed[2], true, 64, bits, "affine", std::nullopt,
         stream);
     const char* family =
         bits == 2 ? "QmmVecQ2WordSubgroup" : "QmmVecQ3WordSubgroup";
@@ -1046,7 +1046,7 @@ TEST_CASE("f16 q4 g64 prefill routes per the profile") {
   array scales(scales_rt.begin(), Shape{n, k / 64}, float16);
   array biases(biases_rt.begin(), Shape{n, k / 64}, float16);
   array out = quantized_matmul(
-      x, w_words, scales, biases, true, 64, 4, "affine", stream);
+      x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
   std::string error = evaluation_error(out);
   if (f16_coopmat_claim && !coopmat_backed()) {
     std::cout << "[capsim q4-prefill] profile=" << g_profile
@@ -1117,7 +1117,7 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
       omarchy::env_note_eval();
     }
     array out = quantized_matmul(
-        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+        x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
     std::string error = evaluation_error(out);
     const bool coopmat_arm = coopmat_reachable && !rb;
     if (coopmat_arm && !coopmat_backed()) {
@@ -1333,7 +1333,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     const bool radv_smallm =
         c.device_name.find("RADV GFX1201") != std::string::npos;
     array out_small = quantized_matmul(
-        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+        x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
     std::string error = evaluation_error(out_small);
     REQUIRE_MESSAGE(error.empty(), error);
     omarchy::get_command_encoder(stream).synchronize();
@@ -1346,7 +1346,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
       setenv("MLX_OMARCHY_QMM_FMA_R4_MAX_M", "0", 1);
       omarchy::env_note_eval();
       array out_rows8 = quantized_matmul(
-          x, w_words, scales, biases, true, 64, 4, "affine", stream);
+          x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
       error = evaluation_error(out_rows8);
       REQUIRE_MESSAGE(error.empty(), error);
       omarchy::get_command_encoder(stream).synchronize();
@@ -1360,7 +1360,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     setenv("MLX_OMARCHY_QMM_FMA_R8_MAX_M", "0", 1);
     omarchy::env_note_eval();
     array out_shipped = quantized_matmul(
-        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+        x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
     error = evaluation_error(out_shipped);
     REQUIRE_MESSAGE(error.empty(), error);
     omarchy::get_command_encoder(stream).synchronize();
@@ -1390,7 +1390,7 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
     auto x_rt = round_trip(stream, x_values, bfloat16);
     array x(x_rt.begin(), Shape{m, k}, bfloat16);
     array out = quantized_matmul(
-        x, w_words, scales, biases, true, 64, 4, "affine", stream);
+        x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
     std::string error = evaluation_error(out);
     REQUIRE_MESSAGE(error.empty(), error);
     omarchy::get_command_encoder(stream).synchronize();
@@ -1480,7 +1480,7 @@ TEST_CASE("sdpa decode routes per the profile") {
   setenv("MLX_OMARCHY_SDPA_DECODE_NATIVE", "1", 1);
   omarchy::env_note_eval();
   array output = fast::scaled_dot_product_attention(
-      q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt, false,
+      q, k, v, 1.0f / std::sqrt(float(width)), -1, "", {}, std::nullopt, false,
       stream);
   std::string error = evaluation_error(output);
   const bool backed = sdpa_native_backed(static_cast<uint32_t>(keys));
@@ -1603,7 +1603,7 @@ TEST_CASE("bf16 decode sdpa arm routes per the workgroup and shared-memory gate"
       setenv("MLX_OMARCHY_SDPA_DECODE_NATIVE", native, 1);
       omarchy::env_note_eval();
       array out = fast::scaled_dot_product_attention(
-          q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
+          q, k, v, 1.0f / std::sqrt(float(width)), -1, leg.causal ? "causal" : "",
           {}, std::nullopt, false, stream);
       std::string error = evaluation_error(out);
       REQUIRE_MESSAGE(error.empty(), error);
@@ -1697,7 +1697,7 @@ TEST_CASE("one-dispatch decode sdpa follows the 16-bit storage gate") {
   setenv("MLX_OMARCHY_SDPA_ONEDISP", "1", 1);
   omarchy::env_note_eval();
   array out = fast::scaled_dot_product_attention(
-      q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt,
+      q, k, v, 1.0f / std::sqrt(float(width)), -1, "", {}, std::nullopt,
       false, stream);
   std::string error = evaluation_error(out);
   unsetenv("MLX_OMARCHY_SDPA_ONEDISP");
@@ -1787,7 +1787,7 @@ TEST_CASE("split-p2 dynamic fold matches the composed route per profile") {
       setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", split, 1);
       omarchy::env_note_eval();
       array out = fast::scaled_dot_product_attention(
-          q, k, v, 1.0f / std::sqrt(float(width)), leg.causal ? "causal" : "",
+          q, k, v, 1.0f / std::sqrt(float(width)), -1, leg.causal ? "causal" : "",
           {}, std::nullopt, false, stream);
       *error = evaluation_error(out);
       omarchy::get_command_encoder(stream).synchronize();

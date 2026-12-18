@@ -2071,7 +2071,7 @@ void Device::probe_float_power(CommandEncoder& encoder) {
         2.0f, -8.0f, -std::numeric_limits<float>::infinity(), 1.0f};
     auto scratch = [&] {
       array a(Shape{static_cast<int>(expected.size())}, float32, nullptr, {});
-      a.set_data(allocator().malloc(a.nbytes()));
+      a.set_data(mlx::core::allocator::malloc(a.nbytes()));
       return a;
     };
     auto binding = [](const array& a) {

@@ -1,4 +1,5 @@
 diff --git a/mlx/ops.cpp b/mlx/ops.cpp
+index 8396c78..5ecd402 100644
 --- a/mlx/ops.cpp
 +++ b/mlx/ops.cpp
 @@ -11,6 +11,8 @@
@@ -10,7 +11,7 @@ diff --git a/mlx/ops.cpp b/mlx/ops.cpp
  #include "mlx/fast_primitives.h"
  #include "mlx/ops.h"
  #include "mlx/primitives.h"
-@@ -5048,6 +5050,25 @@ affine_quantize(const array& w, int group_size, int bits, StreamOrDevice s_) {
+@@ -5337,6 +5339,25 @@ affine_quantize(const array& w, int group_size, int bits, StreamOrDevice s_) {
      throw std::invalid_argument(msg.str());
    }
  
@@ -36,7 +37,7 @@ diff --git a/mlx/ops.cpp b/mlx/ops.cpp
    auto fallback = [group_size, bits, s](
                        const std::vector<array>& inputs) -> std::vector<array> {
      auto& w = inputs[0];
-@@ -5288,6 +5308,25 @@ array affine_dequantize(
+@@ -5582,6 +5603,25 @@ array affine_dequantize(
  
    auto s = to_stream(s_);
  

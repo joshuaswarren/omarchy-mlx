@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/common/buffer_cache.h b/mlx/backend/common/buffer_cache.h
+index ee00f5b..51a8e2d 100644
 --- a/mlx/backend/common/buffer_cache.h
 +++ b/mlx/backend/common/buffer_cache.h
-@@ -45,6 +45,23 @@
+@@ -46,6 +46,23 @@ class BufferCache {
      return buf;
    }
  
@@ -21,6 +23,6 @@
 +    return buf;
 +  }
 +
-   void recycle_to_cache(T* buf) {
+   bool recycle_to_cache(T* buf) noexcept {
      assert(buf);
-     // Add to cache.
+     size_t size = get_size_(buf);

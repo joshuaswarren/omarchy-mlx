@@ -1,16 +1,18 @@
+diff --git a/tests/export_import_tests.cpp b/tests/export_import_tests.cpp
+index 85a08ef..11b578e 100644
 --- a/tests/export_import_tests.cpp
 +++ b/tests/export_import_tests.cpp
-@@ -3,6 +3,9 @@
- #include <filesystem>
+@@ -4,6 +4,9 @@
  #include <stdexcept>
+ #include <thread>
  #include <vector>
 +#include <chrono>
 +#include <future>
 +#include <thread>
  
  #include "doctest/doctest.h"
-
-@@ -189,3 +192,70 @@
+ 
+@@ -214,3 +217,70 @@ TEST_CASE("test export import with metadata") {
    }
    CHECK(import_function(file_path).metadata() == metadata);
  }
