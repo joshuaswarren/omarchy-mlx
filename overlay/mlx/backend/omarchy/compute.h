@@ -3224,6 +3224,22 @@ enum class ComputeKernel : uint16_t {
   // Opt-in via MLX_OMARCHY_QMM_NAX_V2_PIPE=1 (see primitives.cpp).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16,
+  // Software-pipelined twin of the 256-lane Multi R2S8W2 upfront fast
+  // tile (QMM_W2_PIPE on the UPFRONT+FAST_ONLY build): identical
+  // geometry and per-iteration fma order; only weight/scale/bias/x
+  // load issue timing moves (0-ULP by construction). Opt-in via
+  // MLX_OMARCHY_MULTI_UPFAST_P2=1 (see primitives.cpp).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFastP2,
+  // The same software-pipelined schedule for the 512-lane R2S16W2
+  // Multi upfront fast tiles (plain and 3-member trimmed): identical
+  // geometry and per-iteration fma order, double-buffered loads ->
+  // 0-ULP by construction. Selected by the same
+  // MLX_OMARCHY_MULTI_UPFAST_P2 opt-in wherever the serial
+  // UpfrontFast/UpfrontFast3M pick is reached (see primitives.cpp).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastP2,
+  QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3MP2,
   Count,
 };
 

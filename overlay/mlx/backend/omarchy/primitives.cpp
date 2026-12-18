@@ -21121,8 +21121,12 @@ bool dispatch_quantized_gemv_group(
                    : (multi_r2s32_trim3_active
                           ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M
                           : (multi_r2s16_trim3_active
-                                 ? ComputeKernel::
-                                       QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
+                                 ? (omarchy::qmm_multi_upfast_p2_want(
+                                        qmm_dev_name)
+                                        ? ComputeKernel::
+                                              QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3MP2
+                                        : ComputeKernel::
+                                              QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M)
                                  : ComputeKernel::
                                        QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M))),
         bindings3m,
@@ -21203,7 +21207,13 @@ bool dispatch_quantized_gemv_group(
                 return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast;
               }
               if (multi_r2s16_active) {
-                return ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast;
+                // Software-pipelined twin (QMM_W2_PIPE): identical
+                // geometry and fma order, double-buffered loads ->
+                // 0-ULP by construction. Env-opt-in until a matched
+                // ABBA lands; =0 vetoes.
+                return omarchy::qmm_multi_upfast_p2_want(qmm_dev_name)
+                    ? ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFastP2
+                    : ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast;
               }
               auto mk = qmm_geometry().multi;
               if (mk == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2) {
@@ -21245,6 +21255,15 @@ bool dispatch_quantized_gemv_group(
           omarchy::qmm_g14c_fast_only_default_part(
               encoder.device().capabilities().device_name)) {
         kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast;
+      }
+      // Software-pipelined twin of the UpfrontFast multi tile:
+      // identical geometry and fma order, double-buffered loads ->
+      // 0-ULP by construction. Env-opt-in only until a matched ABBA
+      // lands; =0 vetoes.
+      if (kernel ==
+              ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast &&
+          omarchy::qmm_multi_upfast_p2_want(qmm_dev_name)) {
+        kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFastP2;
       }
       // G18G 608-thread (38 cols/WG) sibling of the 3-member Fast3w
       // pick: identical UPFIFO+3W code path and in-slot per-column

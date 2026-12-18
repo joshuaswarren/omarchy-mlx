@@ -1565,6 +1565,17 @@ inline bool qmm_word_r2s8w2_p2_want(const std::string& device_name) {
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
+// QMM_W2_PIPE twin of the Multi R2S8W2UpfrontFast tile
+// (QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFastP2): identical geometry
+// and fma order; only weight/scale/bias/x load issue timing moves.
+// Untested until a matched ABBA lands, so no device takes it by
+// default. MLX_OMARCHY_MULTI_UPFAST_P2=1 opts in, =0 vetoes. Pure.
+inline bool qmm_multi_upfast_p2_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_MULTI_UPFAST_P2");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 // QMM_W2_PIPE twin of the 256-lane serial fast tile
 // (QmmVecQ4ResNormBF16R2S8W2VecFastP2): identical geometry and fma order;
 // only load issue timing moves. Default ON for RADV GFX1201;
