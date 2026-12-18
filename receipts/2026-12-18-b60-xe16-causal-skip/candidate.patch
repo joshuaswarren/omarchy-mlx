@@ -1,0 +1,67 @@
+diff --git a/overlay/mlx/backend/omarchy/primitives.cpp b/overlay/mlx/backend/omarchy/primitives.cpp
+index d1e39bae59..242e2ac9ca 100644
+--- a/overlay/mlx/backend/omarchy/primitives.cpp
++++ b/overlay/mlx/backend/omarchy/primitives.cpp
+@@ -1719,8 +1719,15 @@ void dispatch_matmul(
+   if (sdpa) {
+     kernel = sdpa_kernel;
+   }
++  // The Xe16 big tiles (matmul_coopmat_xe16_big.comp) implement both shortcuts; the
++  // 32x32 Xe16 build ignores the bits and computes the full product, which is
++  // still correct because the consumer never reads the skipped part.
++  static const bool xe16_causal_skip_disabled =
++      omarchy::env_flag("MLX_OMARCHY_NO_XE16_CAUSAL_SKIP");
+   if (causal.second != CausalSkip::None &&
+-      (rb || sdpa || kernel == omarchy::ComputeKernel::MatmulF32Coopmat)) {
++      (rb || sdpa || kernel == omarchy::ComputeKernel::MatmulF32Coopmat ||
++       (kernel == omarchy::ComputeKernel::MatmulBF16CoopmatXe16 &&
++        !xe16_causal_skip_disabled))) {
+     params.aux_size = causal.first;
+     params.flags |= causal.second == CausalSkip::Columns ? 8u : 16u;
+   }
+diff --git a/overlay/mlx/backend/omarchy/shaders/matmul_coopmat_xe16_big.comp b/overlay/mlx/backend/omarchy/shaders/matmul_coopmat_xe16_big.comp
+index f4fda6de90..e64f6ecca1 100644
+--- a/overlay/mlx/backend/omarchy/shaders/matmul_coopmat_xe16_big.comp
++++ b/overlay/mlx/backend/omarchy/shaders/matmul_coopmat_xe16_big.comp
+@@ -26,6 +26,14 @@
+ // matrix_n and K past matrix_k stage zero; whole 16-wide K steps past matrix_k are
+ // skipped, so no extra zero product is ever added to an accumulator.
+ //
++// Causal attention shortcuts (same contract as matmul_coopmat.comp), aux_size = key
++// length minus query length, row = query position: flags bit 3 skips output tiles
++// whose every column lies past every row's last valid key (the scores matmul; the
++// causal softmax never reads them), flags bit 4 stops the K-group loop after the
++// last 64-wide group any row of the tile can reach (the probs matmul; the
++// probabilities past it are exact zeros and an accumulator that starts at +0 never
++// moves under a +0 product). Neither changes a stored bit that is read.
++//
+ // Push-constant layout matches matmul.comp. Offsets, gaps, and batch strides are
+ // in ELEMENTS (bf16).
+ 
+@@ -172,15 +180,25 @@ void main() {
+   uint m_tiles = (params.matrix_m + TILE_M - 1u) / TILE_M;
+   uint n_tiles = (params.matrix_n + TILE_N - 1u) / TILE_N;
+   bool b_colmaj = (params.flags & 1u) != 0u;
++  bool causal_columns = (params.flags & 8u) != 0u;
++  bool causal_k = (params.flags & 16u) != 0u;
+   uint k_limit = params.matrix_k;
+-  uint k_chunks = (k_limit + CHUNK_K - 1u) / CHUNK_K;
++  uint k_chunks_all = (k_limit + CHUNK_K - 1u) / CHUNK_K;
+ 
+   for (uint tile_row = gl_WorkGroupID.y; tile_row < m_tiles;
+        tile_row += gl_NumWorkGroups.y) {
+     uint row_base = tile_row * TILE_M;
++    // Last key any row of this tile may attend to.
++    uint last_valid = params.aux_size + row_base + TILE_M - 1u;
++    uint k_chunks = causal_k
++        ? min(k_chunks_all, (last_valid + CHUNK_K) / CHUNK_K)
++        : k_chunks_all;
+     for (uint tile_col = gl_WorkGroupID.x; tile_col < n_tiles;
+          tile_col += gl_NumWorkGroups.x) {
+       uint col_base = tile_col * TILE_N;
++      if (causal_columns && col_base > last_valid) {
++        continue;
++      }
+ 
+       Lane ln;
+       for (uint i = 0u; i < A_QUADS; ++i) {
