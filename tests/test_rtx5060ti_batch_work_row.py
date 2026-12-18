@@ -39,7 +39,7 @@ class Rtx5060TiBatchWorkRow(unittest.TestCase):
     def test_row_fields(self):
         fields, _ = _row()
         # dense decode, prefill, nvfp4 MoE decode, affine-Q4 MoE decode
-        self.assertEqual(fields, (30000, 10000, 80000, 20000))
+        self.assertEqual(fields, (30000, 3000, 80000, 20000))
 
     def test_comment_states_the_value_the_code_carries(self):
         fields, comment = _row()
@@ -48,9 +48,16 @@ class Rtx5060TiBatchWorkRow(unittest.TestCase):
         assert stated, "the row comment must state its budget"
         self.assertEqual(int(stated.group(1)), fields[0])
 
-    def test_comment_names_the_receipt(self):
+    def test_comment_states_the_prefill_value_the_code_carries(self):
+        fields, comment = _row()
+        stated = re.search(r"prefill_budget=(\d+)", comment)
+        assert stated, "the row comment must state its prefill budget"
+        self.assertEqual(int(stated.group(1)), fields[1])
+
+    def test_comment_names_the_receipts(self):
         _, comment = _row()
         self.assertIn("receipts/2026-12-18-rtx5060ti-batch-work-30000", comment)
+        self.assertIn("receipts/2026-12-18-rtx5060ti-prefill-budget-3000", comment)
 
     def test_runtime_assertions_match_the_row(self):
         fields, _ = _row()
@@ -65,7 +72,8 @@ class Rtx5060TiBatchWorkRow(unittest.TestCase):
         )
 
     def test_receipt_directory_exists(self):
-        self.assertTrue((REPO / "receipts" / "2026-12-18-rtx5060ti-batch-work-30000").is_dir())
+        for name in ("2026-12-18-rtx5060ti-batch-work-30000", "2026-12-18-rtx5060ti-prefill-budget-3000"):
+            self.assertTrue((REPO / "receipts" / name).is_dir(), name)
 
 
 if __name__ == "__main__":
