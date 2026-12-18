@@ -7,8 +7,9 @@ Subject: [PATCH] mlx-omarchy-033-api-port.patch
  mlx/backend/gpu/primitives.cpp |  2 +-
  mlx/fast.cpp                   | 27 ++++++++++++++-------------
  mlx/fast.h                     |  4 ++--
+ mlx/ops.cpp                    |  2 --
  mlx/transforms.cpp             | 11 ++++++++---
- 4 files changed, 18 insertions(+), 17 deletions(-)
+ 5 files changed, 18 insertions(+), 19 deletions(-)
 
 diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
 index f395562..eeccc96 100644
@@ -172,6 +173,26 @@ index 83c7c00..d964876 100644
      StreamOrDevice s = {});
 +
 +} // namespace mlx::core::fast
+diff --git a/mlx/ops.cpp b/mlx/ops.cpp
+index 5ecd402..93807f4 100644
+--- a/mlx/ops.cpp
++++ b/mlx/ops.cpp
+@@ -5224,7 +5224,6 @@
+     StreamOrDevice s /* = {} */) {
+   auto stream = to_stream(s);
+   auto qmode = string_to_quantization_mode(mode, "qqmm");
+-  validate_qqmm_mode("qqmm", qmode);
+   // we need to check 2 cases:
+   // 1. w is quantized, scales is provided
+   // 2. w is not quantized, scales is not provided
+@@ -6021,7 +6020,6 @@
+     StreamOrDevice s) {
+   auto stream = to_stream(s);
+   auto qmode = string_to_quantization_mode(mode, "gather_qqmm");
+-  validate_qqmm_mode("gather_qqmm", qmode);
+   auto [group_size, bits] =
+       quantization_params_from_mode(qmode, group_size_, bits_);
+ 
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
 index 37f0824..a8c2e01 100644
 --- a/mlx/transforms.cpp
