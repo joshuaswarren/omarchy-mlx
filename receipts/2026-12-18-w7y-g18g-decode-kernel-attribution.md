@@ -98,3 +98,38 @@ driver probes fall back to uncached — but it means **no cached leaf mappings
 on m6 until the kernel is respun**.
 
 Signed-off-by: Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
+
+## 8. Context-length cost curve (unprofiled, same rig, cap-256 ICD)
+
+Greedy decode, 64 tokens/round, fresh prompt cache per round, median of
+rounds; Qwen3-4B-4bit on the cap-256 head ICD:
+
+| ctx | median decode tok/s | ms/token | Δt vs ctx512 |
+|----:|--------------------:|---------:|-------------:|
+|  512 | 40.0 (39.0–41.2, 5r) | 25.0 | — |
+| 2048 | 35.5 (35.3–36.0, 5r) | 28.2 | +3.2 ms |
+| 4096 | 27.0 (26.1–27.5, 4r) | 37.0 | +12.0 ms |
+| 8192 | **fails** — see below | — | — |
+
+The slope **steepens** with context: 2.1 µs/position (512→2048) then
+4.3 µs/position (2048→4096). KV reads per position are ≈147.5 KB
+(36 layers × 8 KV heads × 128 × K+V × BF16); at 4.3 µs/pos the SDPA
+decode path streams KV at only **~34 GB/s** — a quarter of the 136 GB/s
+ceiling. Two implications:
+
+- The "bandwidth-saturated" verdict holds at short ctx (weights dominate:
+  ~3 GB/token vs ~75 MB KV at ctx512) but **weakens past ~ctx2k**, where
+  the KV stream becomes the drag and runs far below stream rate. The
+  SDPA decode kernel's KV access pattern (not bytes) is the candidate
+  lever at long ctx.
+- **ctx8192 is impossible on this path**: `ScaledDotProductAttention`
+  dispatch binds 4,294,967,296 B at storage-buffer binding 2 vs
+  `maxStorageBufferRange` 2,147,483,632 — the wheel sizes one SDPA
+  buffer ∝ ctx² or with a fixed 4 GiB arena that crosses the Vulkan
+  limit between ctx4096 and ctx8192. Long-ctx decode needs a tiled or
+  multi-binding KV/scores path before it can run at all.
+
+Prefill also degrades with ctx (170 → 110 → 85 tok/s at 512/2048/4096)
+— prefill self-attention is O(ctx²), consistent.
+
+Signed-off-by: Joshua Warren <816217+joshuaswarren@users.noreply.github.com>
