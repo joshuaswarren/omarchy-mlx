@@ -120,6 +120,8 @@ SERIES_PATCHES=(
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-nested-cachelist-uniform-quant.patch
+  mlx-lm-inkling2-prefill-tiling.patch
 )
 series_already_applied() {
   local name="$1"
@@ -763,8 +765,10 @@ fi
 # until the parameter is replaced; training keeps the live op. The identity
 # StopGradient on the routed indices (Experts, and the fast router's output) is
 # dropped outside training: two graph nodes per MoE visit. Outputs are
-# bit-identical. Applies last: its hunks anchor on the final layers.py.
+# bit-identical. Its hunks anchor on the earlier layers.py changes.
 apply mlx-lm-inkling2-parameter-views.patch
+apply mlx-lm-nested-cachelist-uniform-quant.patch
+apply mlx-lm-inkling2-prefill-tiling.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the

@@ -1,0 +1,94 @@
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -14,6 +14,9 @@
+ from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
+ from mlx_lm.models.inkling2.config import TextArgs
+ from mlx_lm.models.inkling2.kernels import depth_attention, relative_attention
++
++# Bound each dense float32 score, mask, or bias tensor separately.
++_ATTENTION_TILE_BYTES = 256 * 1024**2
+ 
+ __all__ = [
+     "Attention",
+@@ -744,40 +747,49 @@
+             return attn_output.transpose(0, 2, 1, 3)
+         if position_bias is None:
+             position_bias = self.rel_logits_proj(relative_states)
+-        if L > 1 and not self.training and _use_kernels() and bf16:
+-            key_start = mx.broadcast_to(S - end, (B,))
+-            return relative_attention(
+-                query,
+-                key,
+-                value,
+-                position_bias,
+-                sinks,
+-                scale=self.scaling,
+-                window=self.sliding_window,
+-                key_start=key_start,
+-            )
+-        if (
+-            B == 1
+-            and L > 16
+-            and not self.training
+-            and bf16
++        metal = L > 1 and not self.training and _use_kernels() and bf16
++        vulkan = (
++            B == 1 and L > 16 and not self.training and bf16
+             and not isinstance(end, mx.array)
+-            and position_bias.dtype == mx.bfloat16
+-            and sinks.dtype == mx.bfloat16
++            and position_bias.dtype == mx.bfloat16 and sinks.dtype == mx.bfloat16
+             and hasattr(mx.fast, "inkling_relative_attention")
+-        ):
+-            # Fused Vulkan twin of relative_attention; parts without the
+-            # fused route compute _attention_reference inside the op.
+-            return mx.fast.inkling_relative_attention(
+-                query,
+-                key,
+-                value,
+-                position_bias,
+-                sinks,
+-                scale=self.scaling,
+-                window=self.sliding_window,
+-                key_start=max(S - int(end), 0),
+-            )
++        )
++        tile_rows = L
++        if L > 16 and not self.training:
++            tile_rows = max(1, _ATTENTION_TILE_BYTES // max(1, B * query.shape[1] * S * 4))
++        if metal or vulkan or tile_rows < L:
++            # The fused ops infer the query origin from K-Q. Drop only keys to
++            # the right of the tile's last causal query to preserve that origin.
++            # A dense fallback instead takes absolute positions and all keys.
++            def block(start, stop):
++                q = query[:, :, start:stop]
++                bias, sink = position_bias[:, start:stop], sinks[:, start:stop]
++                if (metal or vulkan) and S >= L:
++                    key_stop = S - L + stop
++                    k, v = key[:, :, :key_stop], value[:, :, :key_stop]
++                    if metal:
++                        return relative_attention(
++                            q, k, v, bias, sink, scale=self.scaling,
++                            window=self.sliding_window, key_start=mx.broadcast_to(S - end, (B,)),
++                        )
++                    return mx.fast.inkling_relative_attention(
++                        q, k, v, bias, sink, scale=self.scaling,
++                        window=self.sliding_window, key_start=max(S - int(end), 0),
++                    )
++                return _attention_reference(
++                    q, key, value, bias, sink, scale=self.scaling, window=self.sliding_window,
++                    query_positions=_positions(end - L + start, stop - start),
++                    key_positions=_key_positions(cache, S, L, end),
++                )
++
++            if tile_rows >= L:
++                return block(0, L)
++            tiles = []
++            for start in range(0, L, tile_rows):
++                tile = block(start, min(start + tile_rows, L))
++                mx.eval(tile)  # Free this tile's intermediates before building the next graph.
++                tiles.append(tile)
++            return mx.concatenate(tiles, axis=1)
+ 
+         if (
+             1 <= L <= 16
