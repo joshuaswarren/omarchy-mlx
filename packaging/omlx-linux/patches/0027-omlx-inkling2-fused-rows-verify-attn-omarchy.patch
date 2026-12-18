@@ -1,0 +1,38 @@
+--- a/omlx/patches/inkling2/fused.py
++++ b/omlx/patches/inkling2/fused.py
+@@ -24,7 +24,6 @@
+ _ATTN_SOURCE = """
+     constexpr float LOG2E = 1.4426950408889634f;
+     constexpr int RG = HALVES == 1 ? L : (L + 1) / 2;
+-    constexpr int ROWS = GROUP * RG;
+     const uint lane = thread_index_in_simdgroup;
+     const uint sg = simdgroup_index_in_threadgroup;
+     const uint tid = thread_position_in_threadgroup.x;
+@@ -283,6 +282,7 @@
+             ("L", length),
+             ("HALVES", halves),
+             ("HQ", hq),
++            ("ROWS", heads * (length if halves == 1 else (length + 1) // 2)),
+         ],
+         grid=(32 * _NSG, -(-nsplit // (_NSG // halves)), hq // heads),
+         threadgroup=(32 * _NSG, 1, 1),
+--- a/omlx/patches/inkling2/verify_attention.py
++++ b/omlx/patches/inkling2/verify_attention.py
+@@ -13,7 +13,7 @@
+ from functools import cache
+ 
+ import mlx.core as mx
+-from ..._compat_gate import custom_kernels_available as _cka
++from ..._compat_gate import custom_kernels_available as _cka, is_omarchy
+ 
+ # Lightning MTP copy blocks verify up to 16 rows.
+ MAX_ROWS = 16
+@@ -384,7 +384,7 @@
+     b, hq, length, d = q.shape
+     hkv, s = k.shape[1], k.shape[2]
+     if (
+-        (mx.default_device() != mx.gpu or not _cka())
++        (mx.default_device() != mx.gpu or not _cka() or is_omarchy())
+         or b != 1
+         or not 1 < length <= MAX_ROWS
+         or hq % hkv

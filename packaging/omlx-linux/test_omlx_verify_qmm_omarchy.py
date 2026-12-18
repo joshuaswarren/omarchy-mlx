@@ -24,6 +24,7 @@ patched tree at /tmp/omlx-applied and do not need a GPU.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -118,6 +119,61 @@ class TestInkling2AttentionOmarchyGates(unittest.TestCase):
 
     def test_qkv_post_gate(self):
         self.assertTrue(_calls_is_omarchy(_func(self.tree, "qkv_post")))
+
+
+class TestInkling2FusedRowsTemplate(unittest.TestCase):
+    """0027: fused long-attention threadgroup extents must be literals.
+
+    ``_ATTN_SOURCE`` declares ``threadgroup float ps[NSG][ROWS][32]``; the
+    Omarchy translator hoists shared arrays to file scope, so ``ROWS`` must
+    arrive as a template-substituted literal, not a kernel-local constexpr
+    (the same failure class as patch 0019's ``NS``).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = OMLX_SRC / "omlx/patches/inkling2/fused.py"
+        cls.tree = _tree("omlx/patches/inkling2/fused.py")
+        cls.src = cls.path.read_text()
+
+    def test_no_rows_constexpr_in_source(self):
+        m = re.search(r'_ATTN_SOURCE\s*=\s*r?"""(.*?)"""', self.src, re.S)
+        self.assertIsNotNone(m)
+        self.assertNotIn("constexpr int ROWS", m.group(1))
+        self.assertIn("ps[NSG][ROWS][32]", m.group(1))
+
+    def test_rows_template_arg_present(self):
+        fn = _func(self.tree, "_attention_block")
+        seg = ast.get_source_segment(self.src, fn)
+        self.assertIn('("ROWS",', seg)
+
+
+class TestInkling2VerifyAttentionOmarchyGate(unittest.TestCase):
+    """0027: row-exact verify attention stays off on Omarchy.
+
+    ``verify_attention.rows_attention`` builds the two-pass SDPA kernels,
+    which carry constructs the Omarchy translator has not proven
+    (preprocessor macro expansion, ``Limits<T>::`` qualified names,
+    ``fast::`` calls inside macro bodies). On Omarchy it must return None so
+    the caller keeps its per-row decode-attention loop.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tree = _tree("omlx/patches/inkling2/verify_attention.py")
+
+    def test_rows_attention_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.tree, "rows_attention")))
+
+    def test_is_omarchy_imported(self):
+        names = {
+            alias.name
+            for node in ast.walk(self.tree)
+            if isinstance(node, ast.ImportFrom)
+            and (node.module or "").endswith("_compat_gate")
+            for alias in node.names
+        }
+        self.assertIn("is_omarchy", names)
 
 
 class TestOmarchyDetection(unittest.TestCase):
