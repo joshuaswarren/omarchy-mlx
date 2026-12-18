@@ -1,0 +1,72 @@
+--- a/omlx/patches/inkling2/kernels.py
++++ b/omlx/patches/inkling2/kernels.py
+@@ -70,7 +70,6 @@
+     )
+     mix = " + ".join(f"w[{i} * Q + qi] * s{i}" for i in range(len(srcs)))
+     source = f"""
+-    constexpr uint NS = {len(srcs)};
+     uint row = threadgroup_position_in_grid.x;
+     uint tid = thread_position_in_threadgroup.x;
+     uint lane = thread_index_in_simdgroup;
+@@ -146,7 +145,7 @@
+             query.astype(mx.float32),
+             mx.array([scale], dtype=mx.float32),
+         ],
+-        template=[("H", hidden), ("Q", nq), ("TG", _ATTN_RES_TG)],
++        template=[("H", hidden), ("Q", nq), ("TG", _ATTN_RES_TG), ("NS", len(blocks) + 1)],
+         grid=(rows * _ATTN_RES_TG, 1, 1),
+         threadgroup=(_ATTN_RES_TG, 1, 1),
+         output_shapes=[(b, length, nq, hidden)],
+@@ -280,9 +279,8 @@
+     }}
+ """
+     source = f"""
+-    constexpr uint NS = {nsrc};
+-    constexpr uint KV = (TGR + TT - 1) / TT;
+-    constexpr uint RV = (H + TGR * 4 - 1) / (TGR * 4) * 4;
++    constexpr int KV = (TGR + TT - 1) / TT;
++    constexpr int RV = (H + TGR * 4 - 1) / (TGR * 4) * 4;
+     const uint row = threadgroup_position_in_grid.x;
+     const uint tid = thread_position_in_threadgroup.x;
+     const uint lane = thread_index_in_simdgroup;
+@@ -476,6 +474,7 @@
+         ("TGM", _ATTN_RES_TG),
+         ("TGR", tgr),
+         ("TT", threads),
++        ("NS", len(blocks) + 1),
+     ]
+     if norm:
+         template.append(("T", out_type))
+@@ -603,8 +602,8 @@
+ # their bits differ from the FP32 matmul path. Each row runs on its own, so
+ # verify rows keep the bits of serial decode.
+ _LOOP_DOWN_BF16_SOURCE = """
+-    constexpr uint VECS = H / 4;
+-    constexpr uint STEPS = (VECS + 127) / 128;
++    constexpr int VECS = H / 4;
++    constexpr int STEPS = (VECS + 127) / 128;
+     const uint tid = thread_position_in_threadgroup.x;
+     const uint sg = tid / 32;
+     const uint lane = tid % 32;
+@@ -680,9 +679,9 @@
+ """
+ 
+ _LOOP_GATES_BF16_SOURCE = """
+-    constexpr uint COLS_PER_SG = 4;
+-    constexpr uint R_WORDS = R / 2;
+-    constexpr uint R_STEPS = R / 64;
++    constexpr int COLS_PER_SG = 4;
++    constexpr int R_WORDS = R / 2;
++    constexpr int R_STEPS = R / 64;
+     const uint rows = low_shape[1];
+     uint sg = simdgroup_index_in_threadgroup;
+     uint lane = thread_index_in_simdgroup;
+@@ -2446,7 +2445,7 @@
+ _ROUTER_SOURCE = """
+     uint row = threadgroup_position_in_grid.x;
+     uint lane = thread_index_in_simdgroup;
+-    constexpr uint PER = E / 32;
++    constexpr int PER = E / 32;
+     float sc[PER];
+     float key[PER];
+     for (uint j = 0; j < PER; ++j) {
