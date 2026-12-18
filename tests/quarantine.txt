@@ -113,11 +113,7 @@ tests/test_install_sh_contract.py::ServeCliContractTests::test_installer_per_fil
 
 # Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/2579
 
-# Red 9x in the 2026-12-10 -> 12-17 window incl. 3 consecutive main
-# pushes (54cfa86f, a8487659, fe957bc) and 4 branch runs; the two
-# >4300-digit Content-Length subtests raise ValueError out of
-# http.client int() instead of the expected "invalid Content-Length"
-# refusal. Same-tree nondeterminism proven twice: push runs
-# 49846113287 and 49944689488 failed attempt 1 and passed attempt 2
-# on identical trees; ~15 later main pushes green.
-tests/test_community_data.py::FetchUrlBoundsTests::test_malformed_content_length_is_refused
+# (removed: runner CPython skew, not a same-tree flake — both red
+# attempts ran the Linux 3.14 leg on 3.14.11 and both green reruns on
+# 3.14.10, and all 9 red trees predate #2520, which fixed the 3.14.11
+# path; green on 3.14.11 at 679aa23d88 before the quarantine landed)
