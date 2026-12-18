@@ -1,0 +1,14 @@
+== Qwen3.5-2B-MLX-4bit ctx512: legs=13 distinct-ids-hashes=1
+   prefill_tps BB med   657.67 mean   659.00 | BF med   653.21 mean   654.25 | median paired ratio  -0.66% wins 0/6  ratios 0.997 0.993 0.994 0.992 0.986 0.996
+   decode_tps  BB med   222.67 mean   222.22 | BF med   220.89 mean   219.86 | median paired ratio  -1.11% wins 2/6  ratios 0.987 0.980 0.968 0.991 1.005 1.006
+== Qwen3.5-2B-MLX-4bit ctx2048: legs=13 distinct-ids-hashes=1
+   prefill_tps BB med   911.84 mean   911.95 | BF med   910.48 mean   911.18 | median paired ratio  -0.19% wins 2/6  ratios 0.996 0.996 0.998 0.998 1.002 1.005
+   decode_tps  BB med   216.40 mean   216.31 | BF med   215.67 mean   215.74 | median paired ratio  -0.29% wins 2/6  ratios 0.985 0.997 0.997 1.014 0.984 1.008
+== Qwen3.8-9B-mlx-4Bit ctx512: legs=13 distinct-ids-hashes=1
+   prefill_tps BB med   393.42 mean   390.99 | BF med   391.51 mean   389.00 | median paired ratio  -0.75% wins 1/6  ratios 1.043 0.995 0.970 0.992 0.993 0.979
+   decode_tps  BB med    76.53 mean    74.95 | BF med    77.01 mean    77.07 | median paired ratio  +0.32% wins 4/6  ratios 0.987 1.005 1.010 1.001 1.196 0.997
+== Qwen3.8-9B-mlx-4Bit ctx2048: legs=13 distinct-ids-hashes=1
+   prefill_tps BB med   447.24 mean   447.24 | BF med   483.78 mean   457.36 | median paired ratio  -0.44% wins 2/6  ratios 0.985 0.980 1.186 0.996 0.996 1.007
+   decode_tps  BB med    75.58 mean    75.64 | BF med    75.63 mean    75.64 | median paired ratio  -0.05% wins 3/6  ratios 0.995 1.002 0.996 1.006 1.004 0.997
+cells: prefill_tps median paired ratio per cell, min -0.75% mean -0.51% max -0.19%
+cells: decode_tps median paired ratio per cell, min -1.11% mean -0.28% max +0.32%

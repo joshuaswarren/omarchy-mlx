@@ -291,6 +291,17 @@ inline uint64_t calibrated_moe_q4_decode_batch_work(
   return best->moe_decode_budget > 0 ? best->moe_decode_budget : best->budget;
 }
 
+// The three un-tiled Matmul kernels are the small-shape fallback (ragged,
+// unaligned or 16..31-row shapes) and also run inside 1-token decode: MLA
+// attention in DeepSeek-V2 decode dispatches 54 MatmulF16 per token, so
+// counting them as prefill work put every decode submission under
+// prefill_budget (receipts/2026-12-18-scalar-matmul-not-prefill-work). Tiled
+// and direct Matmul kernels (Coopmat, Direct, Rb, Xe16) stay prefill work.
+inline constexpr bool is_scalar_matmul_fallback_kernel_name(
+    std::string_view name) {
+  return name == "MatmulF32" || name == "MatmulF16" || name == "MatmulBF16";
+}
+
 // True when a ComputeKernel name belongs to a multi-token prefill or tiled
 // matrix-multiply family (never 1-token decode GEMV/SDPA/GDN kernels). Used
 // with BatchWorkCalibration::prefill_budget so a board can keep single-submit
@@ -305,7 +316,8 @@ inline constexpr bool is_prefill_work_kernel_name(std::string_view name) {
       name.starts_with("SdpaCausalFlash") ||
       name.starts_with("GatedDeltaPrefill") ||
       name == "QmmF32" || name == "QmmF16" || name == "QmmBF16" ||
-      (name.starts_with("Matmul") && !name.starts_with("MatmulVec"));
+      (name.starts_with("Matmul") && !name.starts_with("MatmulVec") &&
+       !is_scalar_matmul_fallback_kernel_name(name));
 }
 
 // True when a ComputeKernel name belongs to a 1-token MoE gather-QMM decode
