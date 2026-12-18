@@ -1,0 +1,99 @@
+--- a/omlx/patches/inkling2/verify_experts.py
++++ b/omlx/patches/inkling2/verify_experts.py
+@@ -27,7 +27,7 @@
+ from functools import cache
+ 
+ import mlx.core as mx
+-from ..._compat_gate import custom_kernels_available as _cka
++from ..._compat_gate import custom_kernels_available as _cka, is_omarchy
+ 
+ from ..moe_verify_gather import qmv_fast_layout
+ 
+@@ -235,7 +235,12 @@
+     kernel, as ``gather_qmm`` does with ``global_scale``) and whole 8-column
+     output tiles.
+     """
+-    if (mx.default_device() != mx.gpu or not _cka()) or proj.mode not in ("nvfp4", "mxfp8"):
++    if (
++        mx.default_device() != mx.gpu
++        or not _cka()
++        or is_omarchy()
++        or proj.mode not in ("nvfp4", "mxfp8")
++    ):
+         return False
+     return dtype in (mx.bfloat16, mx.float16) and proj.weight.shape[-2] % 8 == 0
+ 
+--- a/omlx/patches/row_exact_qmv.py
++++ b/omlx/patches/row_exact_qmv.py
+@@ -29,6 +29,7 @@
+ import mlx.core as mx
+ import mlx.nn as nn
+ 
++from .._compat_gate import custom_kernels_available as _cka, is_omarchy
+ from . import live_rows
+ from .moe_verify_gather import _GROUP_SIZES, _HEADER, qmv_fast_layout
+ 
+@@ -456,7 +457,10 @@
+ def _kernel_supported(linear: nn.QuantizedLinear, x: mx.array) -> bool:
+     bits, group_size = linear.bits, linear.group_size
+     if (
+-        getattr(linear, "mode", "affine") != "affine"
++        mx.default_device() != mx.gpu
++        or not _cka()
++        or is_omarchy()
++        or getattr(linear, "mode", "affine") != "affine"
+         or bits not in _BITS
+         or group_size not in _GROUP_SIZES
+         or linear.biases is None
+@@ -832,7 +836,14 @@
+ 
+ def one_row_qmv(weight, scales, biases, bits, group_size, mode, dtype, rps):
+     """A ``OneRowQmv`` on a ``_qmv_fast_layout``, else None."""
+-    if not _qmv_fast_layout(weight, scales, biases, bits, group_size, mode, dtype, rps):
++    if (
++        mx.default_device() != mx.gpu
++        or not _cka()
++        or is_omarchy()
++        or not _qmv_fast_layout(
++            weight, scales, biases, bits, group_size, mode, dtype, rps
++        )
++    ):
+         return None
+     return OneRowQmv(weight, scales, biases, bits, group_size, dtype, rps)
+ 
+@@ -914,7 +925,14 @@
+ def rows_qmv(weight, scales, biases, bits, group_size, mode, dtype, geometry, unrolled=False):
+     """A ``RowsQmv`` on a ``_qmv_fast_layout`` (checked at one column per
+     simdgroup; ``__call__`` checks the tile ``geometry`` picks), else None."""
+-    if not _qmv_fast_layout(weight, scales, biases, bits, group_size, mode, dtype, 1):
++    if (
++        mx.default_device() != mx.gpu
++        or not _cka()
++        or is_omarchy()
++        or not _qmv_fast_layout(
++            weight, scales, biases, bits, group_size, mode, dtype, 1
++        )
++    ):
+         return None
+     return RowsQmv(weight, scales, biases, bits, group_size, dtype, geometry, unrolled)
+ 
+--- a/omlx/patches/row_exact_gemv.py
++++ b/omlx/patches/row_exact_gemv.py
+@@ -17,6 +17,8 @@
+ 
+ import mlx.core as mx
+ 
++from .._compat_gate import custom_kernels_available as _cka, is_omarchy
++
+ MAX_ROWS = 16
+ 
+ # A simdgroup computes 4 output columns for up to 4 rows: 16 accumulators,
+@@ -106,6 +108,8 @@
+         or n < 4
+         or not 1 < rows <= MAX_ROWS
+         or mx.default_device() != mx.gpu
++        or not _cka()
++        or is_omarchy()
+     ):
+         return None
+     groups = (rows + 3) // 4

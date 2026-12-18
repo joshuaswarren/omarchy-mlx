@@ -176,6 +176,57 @@ class TestInkling2VerifyAttentionOmarchyGate(unittest.TestCase):
         self.assertIn("is_omarchy", names)
 
 
+class TestRowExactVerifyExpertsOmarchyGate(unittest.TestCase):
+    """0028: row-exact verify matmuls and NVFP4/MXFP8 expert gather stay off
+    on Omarchy.
+
+    ``row_exact_qmv``/``row_exact_gemv`` ignore ``custom_kernels_available``
+    and their headers carry a multi-parameter ``template <...>`` the
+    Omarchy translator refuses ("unsupported user header declaration");
+    ``verify_experts`` headers decode fp4/fp8 through ``as_type<half>``,
+    which the translator rejects as ``as_type<float16_t>``. All three must
+    fall back to stock MLX paths on Omarchy (and honor
+    ``OMLX_LINUX_CUSTOM_KERNELS=0`` everywhere).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.experts = _tree("omlx/patches/inkling2/verify_experts.py")
+        cls.qmv = _tree("omlx/patches/row_exact_qmv.py")
+        cls.gemv = _tree("omlx/patches/row_exact_gemv.py")
+
+    def test_verify_experts_supported_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.experts, "supported")))
+
+    def test_row_exact_qmv_supported_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.qmv, "_kernel_supported")))
+
+    def test_one_row_qmv_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.qmv, "one_row_qmv")))
+
+    def test_rows_qmv_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.qmv, "rows_qmv")))
+
+    def test_row_exact_gemv_gated(self):
+        self.assertTrue(_calls_is_omarchy(_func(self.gemv, "linear")))
+
+    def test_cka_consulted(self):
+        cases = (
+            (self.experts, "omlx/patches/inkling2/verify_experts.py", ("supported",)),
+            (
+                self.qmv,
+                "omlx/patches/row_exact_qmv.py",
+                ("_kernel_supported", "one_row_qmv", "rows_qmv"),
+            ),
+            (self.gemv, "omlx/patches/row_exact_gemv.py", ("linear",)),
+        )
+        for tree, rel, names in cases:
+            src = (OMLX_SRC / rel).read_text()
+            for name in names:
+                seg = ast.get_source_segment(src, _func(tree, name))
+                self.assertIn("_cka()", seg, name)
+
+
 class TestOmarchyDetection(unittest.TestCase):
     def test_is_omarchy_true_on_linux(self):
         from omlx._compat_gate import is_omarchy
