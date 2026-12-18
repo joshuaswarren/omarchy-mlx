@@ -364,17 +364,27 @@ void Device::upload_weights(
       // This slot's previous chunk may still be read by the GPU from the
       // mapped staging memory. Synchronize on the encoder that recorded it
       // (committing its open batch and joining its completion timeline), so
-      // the host write below can never race that copy. One synchronize covers
-      // every pending slot, not just this one.
+      // the host write below can never race that copy. Clear only slots whose
+      // copy was recorded on this encoder — other streams may still be pending.
       CommandEncoder* slot_encoder =
           weight_staging_ring_encoder_[slot] != nullptr
               ? weight_staging_ring_encoder_[slot]
               : &encoder;
       slot_encoder->synchronize("inference weight upload");
-      std::fill(weight_staging_ring_pending_.begin(),
-                weight_staging_ring_pending_.end(), char{0});
-      weight_staging_ring_pending_count_ = 0;
-      weight_staging_in_flight_ = false;
+      for (size_t i = 0; i < weight_staging_ring_pending_.size(); ++i) {
+        if (!weight_staging_ring_pending_[i]) {
+          continue;
+        }
+        if (weight_staging_ring_encoder_[i] == slot_encoder) {
+          weight_staging_ring_pending_[i] = 0;
+          if (weight_staging_ring_pending_count_ > 0) {
+            weight_staging_ring_pending_count_--;
+          }
+        }
+      }
+      if (weight_staging_ring_pending_count_ == 0) {
+        weight_staging_in_flight_ = false;
+      }
     }
     auto* data = static_cast<char*>(weight_staging_ring_data_[slot]);
     reader.read(data, chunk.read_bytes, file_offset + offset);
