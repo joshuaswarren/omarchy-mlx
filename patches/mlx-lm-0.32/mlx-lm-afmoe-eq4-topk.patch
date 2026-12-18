@@ -48,7 +48,7 @@
  
          selected_scores = mx.take_along_axis(scores, inds, axis=-1)
 +        train_mass = selected_scores.sum(axis=-1, keepdims=True)
- 
++
 +        if eq4_r > 0 and eq4_r != k and self.route_norm and self.num_experts_per_tok > 1:
 +            # Top-r by the same masked selection scores training used.
 +            inds = mx.argpartition(-selection_scores, kth=eq4_r - 1, axis=-1)[
@@ -56,7 +56,7 @@
 +            ]
 +            inds = mx.stop_gradient(inds)
 +            selected_scores = mx.take_along_axis(scores, inds, axis=-1)
-+
+ 
          if self.route_norm and self.num_experts_per_tok > 1:
              denominator = selected_scores.sum(axis=-1, keepdims=True)
              selected_scores = selected_scores / denominator
@@ -76,7 +76,7 @@
          y = self.experts(x, inds)
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -66,6 +66,16 @@
+@@ -300,6 +300,16 @@
          default=None,
      )
      parser.add_argument(
@@ -93,18 +93,18 @@
          "--trust-remote-code",
          action="store_true",
          help="Enable trusting remote code for tokenizer",
-@@ -2258,6 +2268,8 @@
+@@ -2780,6 +2790,8 @@
              )
      model_path = model_path or DEFAULT_MODEL
  
 +    if args.moe_top_k is not None:
 +        os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(args.moe_top_k)
-     model, tokenizer = load(
+     model, tokenizer, config = load(
          model_path,
          adapter_path=args.adapter_path,
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -1944,6 +1944,15 @@
+@@ -2074,6 +2074,15 @@
          help="The path to the MLX model weights, tokenizer, and config",
      )
      parser.add_argument(
@@ -120,7 +120,7 @@
          "--adapter-path",
          type=str,
          help="Optional path for the trained adapter weights and config.",
-@@ -2108,6 +2117,8 @@
+@@ -2238,6 +2247,8 @@
          help="Require this bearer key on every route but /health",
      )
      args = parser.parse_args()

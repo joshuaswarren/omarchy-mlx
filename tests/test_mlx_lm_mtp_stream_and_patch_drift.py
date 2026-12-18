@@ -261,25 +261,17 @@ class MtpStreamAndPatchDriftContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             dl = root / "dl"
+            from tests.test_apply_mlxlm_series import mlx_lm_pip_args
+
             r = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "download",
-                    "--no-deps",
-                    "--quiet",
-                    "-d",
-                    str(dl),
-                    "mlx-lm==0.32.0",
-                ],
+                mlx_lm_pip_args("0.32.0", dl),
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=600,
             )
             if r.returncode != 0:
                 self.skipTest(
-                    f"pip download mlx-lm==0.32.0 unavailable: {r.stderr.strip()[-120:]}"
+                    f"pristine mlx-lm 0.32.0 build unavailable: {r.stderr.strip()[-120:]}"
                 )
             (wheel,) = dl.glob("mlx_lm-*.whl")
             site = root / "lib" / "python3.11" / "site-packages"

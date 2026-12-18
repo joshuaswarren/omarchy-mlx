@@ -25,6 +25,7 @@ case when pip or the network cannot provide them.
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -37,15 +38,43 @@ SCRIPT = REPO / "scripts" / "apply-mlx-lm-patches.sh"
 VERSIONS = ["0.31.3", "0.32.0"]
 
 
+def _mlx_lm_pin() -> str:
+    """The mlx-lm commit install.sh pins for the 0.32 patch series."""
+    m = re.search(
+        r'^MLX_LM_PIN="([0-9a-f]{40})"',
+        (REPO / "packaging" / "omlx-linux" / "install.sh").read_text(),
+        re.M,
+    )
+    assert m, "MLX_LM_PIN not found in packaging/omlx-linux/install.sh"
+    return m.group(1)
+
+
+def mlx_lm_pip_args(version: str, out_dir: pathlib.Path) -> list[str]:
+    """pip argv that produces the pristine mlx_lm wheel for a series line.
+
+    "0.31.3" downloads the released wheel. "0.32.0" is the 0.32 series'
+    selector: the series tracks the git commit install.sh pins
+    (MLX_LM_PIN), which is ahead of every released wheel, so the pristine
+    tree is built from that commit with `pip wheel`.
+    """
+    if version == "0.31.3":
+        return [sys.executable, "-m", "pip", "download", "--no-deps",
+                "--quiet", "-d", str(out_dir), "mlx-lm==0.31.3"]
+    assert version == "0.32.0", f"unknown mlx-lm series line: {version}"
+    spec = ("mlx-lm @ git+https://github.com/ml-explore/mlx-lm@"
+            + _mlx_lm_pin())
+    return [sys.executable, "-m", "pip", "wheel", "--no-deps", "--quiet",
+            "-w", str(out_dir), spec]
+
+
 def _pristine_venv(root: pathlib.Path, version: str) -> pathlib.Path:
-    """A venv-shaped tree whose mlx_lm comes straight from the pinned wheel."""
+    """A venv-shaped tree whose mlx_lm comes straight from the pinned build."""
     dl = root / "dl"
     r = subprocess.run(
-        [sys.executable, "-m", "pip", "download", "--no-deps", "--quiet",
-         "-d", str(dl), f"mlx-lm=={version}"],
+        mlx_lm_pip_args(version, dl),
         capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
-        pytest.skip(f"pip download mlx-lm=={version} failed, "
+        pytest.skip(f"pristine mlx-lm {version} build failed, "
                     f"no pristine tree: {r.stderr.strip()[-160:]}")
     (wheel,) = dl.glob("mlx_lm-*.whl")
     with zipfile.ZipFile(wheel) as z:

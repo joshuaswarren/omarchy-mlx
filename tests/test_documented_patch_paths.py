@@ -49,13 +49,14 @@ PATCH_COMMAND = ("curl -fsSL https://raw.githubusercontent.com/joshuaswarren/"
 
 
 def _download_wheel(root: pathlib.Path, version: str) -> pathlib.Path:
+    from tests.test_apply_mlxlm_series import mlx_lm_pip_args
+
     dl = root / "dl"
     r = subprocess.run(
-        [sys.executable, "-m", "pip", "download", "--no-deps", "--quiet",
-         "-d", str(dl), f"mlx-lm=={version}"],
+        mlx_lm_pip_args(version, dl),
         capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
-        pytest.skip(f"pip download mlx-lm=={version} failed, "
+        pytest.skip(f"pristine mlx-lm {version} build failed, "
                     f"no pristine tree: {r.stderr.strip()[-160:]}")
     (wheel,) = dl.glob("mlx_lm-*.whl")
     return dl / wheel.name

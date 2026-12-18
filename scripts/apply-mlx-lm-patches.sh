@@ -274,13 +274,21 @@ apply() {
     return 1
   fi
 }
-apply mlx-lm-tool-call-arguments.patch
-# Qwen3 Coder untyped tool arguments (upstream #1910): without a top-level
-# "type", only JSON objects/arrays parse; text and scalars stay strings.
-apply mlx-lm-qwen3-coder-untyped-args.patch
-# max_tokens min_val 1 (upstream #1935): the handler answers 400 for a
-# max_tokens: 0 request instead of 200-then-generator-reject.
-apply mlx-lm-max-tokens-min-one.patch
+# The next three backports are upstream at the 0.32 pin (server.py isinstance
+# guard, Qwen3 Coder untyped tool arguments #1910, max_tokens min_val 1
+# #1935), so the 0.32 series dropped its copies; the 0.31.3 wheel still
+# needs them.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-tool-call-arguments.patch
+  # Qwen3 Coder untyped tool arguments (upstream #1910): without a top-level
+  # "type", only JSON objects/arrays parse; text and scalars stay strings.
+  apply mlx-lm-qwen3-coder-untyped-args.patch
+  # max_tokens min_val 1 (upstream #1935): the handler answers 400 for a
+  # max_tokens: 0 request instead of 200-then-generator-reject.
+  apply mlx-lm-max-tokens-min-one.patch
+else
+  echo "tool-call-arguments/qwen3-coder-untyped-args/max-tokens-min-one: upstream at the 0.32 pin; skipped on $SERIES"
+fi
 # Server decode loops: both the batched (batch_results[uid] entry) and the
 # single path read the sampled token's logprob off the device for EVERY
 # token - a gather graph plus a blocking read (3.48 ms/token of the 19%
@@ -611,8 +619,13 @@ apply mlx-lm-inkling2-loop.patch
 # Load NVFP4 weights that carry a global scale (Inkling-2-Mini-4bit's experts).
 # load_model infers each quantized layer's group size, bits and mode from the
 # saved tensors and builds a layer with a global scale when the checkpoint has
-# one, as upstream mlx-lm does. The 0.31.3 series gains infer_quant_config.
-apply mlx-lm-load-global-scale.patch
+# one, as upstream mlx-lm does. The 0.32 pin has infer_quant_config natively,
+# so only the 0.31.3 series still applies its backport.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-load-global-scale.patch
+else
+  echo "load-global-scale: infer_quant_config is upstream at the 0.32 pin; skipped on $SERIES"
+fi
 # DSpark MTP draft head for the vendored inkling2: mtp.py plus the
 # residual-tap capture hooks in model.py and the conv-window stash in
 # layers.py. Optional at runtime; plain generate paths are unchanged.

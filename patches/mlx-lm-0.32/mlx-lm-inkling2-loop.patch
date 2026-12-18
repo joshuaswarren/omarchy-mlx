@@ -1,59 +1,4 @@
-diff --git a/mlx_lm/kernels/__init__.py b/mlx_lm/kernels/__init__.py
-new file mode 100644
-index 00000000..5b9e9cd
---- /dev/null
-+++ b/mlx_lm/kernels/__init__.py
-@@ -0,0 +1,3 @@
-+# Copyright © 2026 Apple Inc.
-+
-+"""Fused Metal kernels that more than one model uses, one kernel per file."""
-diff --git a/mlx_lm/kernels/common.py b/mlx_lm/kernels/common.py
-new file mode 100644
-index 00000000..0f350a1
---- /dev/null
-+++ b/mlx_lm/kernels/common.py
-@@ -0,0 +1,41 @@
-+# Copyright © 2026 Apple Inc.
-+
-+"""Helpers that the kernels share."""
-+
-+from functools import lru_cache
-+
-+import mlx.core as mx
-+
-+__all__ = [
-+    "BLOCK_SUM_HEADER",
-+    "row_threads",
-+    "scalar",
-+]
-+
-+# A sum over all threads of a threadgroup of TG threads.
-+BLOCK_SUM_HEADER = """
-+template <int TG>
-+inline float block_sum(float v, threadgroup float* buf, uint lane, uint sg) {
-+    v = simd_sum(v);
-+    if (TG > 32) {
-+        if (lane == 0) {
-+            buf[sg] = v;
-+        }
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
-+        v = simd_sum(lane < TG / 32 ? buf[lane] : 0.0f);
-+        threadgroup_barrier(mem_flags::mem_threadgroup);
-+    }
-+    return v;
-+}
-+"""
-+
-+
-+@lru_cache
-+def scalar(value: float, dtype: mx.Dtype = mx.float32) -> mx.array:
-+    """A cached 0-d array, which a kernel gets as a constant."""
-+    return mx.array(value, dtype=dtype)
-+
-+
-+def row_threads(dim: int) -> int:
-+    """Threads for a threadgroup that handles one row of dim values."""
-+    return min(1024, max(32, dim // 8 // 32 * 32))
+
 diff --git a/mlx_lm/kernels/bitlinear.py b/mlx_lm/kernels/bitlinear.py
 new file mode 100644
 index 00000000..a3c3cad
@@ -166,114 +111,6 @@ index 00000000..a3c3cad
 +    if len(original_shape) > 2:
 +        out = out.reshape(*original_shape[:-1], out_features)
 +    return out
-diff --git a/mlx_lm/kernels/expert_routing.py b/mlx_lm/kernels/expert_routing.py
-new file mode 100644
-index 00000000..9a2d891
---- /dev/null
-+++ b/mlx_lm/kernels/expert_routing.py
-@@ -0,0 +1,102 @@
-+# Copyright © 2026 Apple Inc.
-+
-+"""The routing after the router matmul, in one kernel."""
-+
-+import mlx.core as mx
-+
-+from mlx_lm.kernels.common import scalar
-+
-+__all__ = [
-+    "expert_routing",
-+]
-+
-+_ROUTING_SOURCE = """
-+    constexpr int R = (E + 31) / 32;
-+    uint token = thread_position_in_grid.x / 32;
-+    uint lane = thread_index_in_simdgroup;
-+    auto row = logits + size_t(token) * E;
-+
-+    float score[R];
-+    float biased[R];
-+    for (int i = 0; i < R; i++) {
-+        int e = lane + 32 * i;
-+        score[i] = 0.0f;
-+        biased[i] = -INFINITY;
-+        if (e < E) {
-+            float x = row[e] * multiplier;
-+            float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-+            score[i] = x < 0 ? y : 1.0f - y;
-+            biased[i] = score[i] + bias[e];
-+        }
-+    }
-+
-+    float w[K];
-+    for (int k = 0; k < K; k++) {
-+        float best = -INFINITY;
-+        int best_e = E;
-+        for (int i = 0; i < R; i++) {
-+            int e = lane + 32 * i;
-+            if (biased[i] > best || (biased[i] == best && e < best_e)) {
-+                best = biased[i];
-+                best_e = e;
-+            }
-+        }
-+        float top = simd_max(best);
-+        int winner = simd_min(best == top ? best_e : E);
-+        float s = 0.0f;
-+        for (int i = 0; i < R; i++) {
-+            if (lane + 32 * i == winner) {
-+                s = score[i];
-+                biased[i] = -INFINITY;
-+            }
-+        }
-+        w[k] = simd_sum(s);
-+        if (lane == 0) {
-+            inds[size_t(token) * K + k] = winner;
-+        }
-+    }
-+
-+    float total = 0.0f;
-+    for (int k = 0; k < K; k++) {
-+        total = w[k] + total;
-+    }
-+    if (lane == 0) {
-+        for (int k = 0; k < K; k++) {
-+            weights[size_t(token) * K + k] = w[k] / (total + eps) * scale;
-+        }
-+    }
-+"""
-+
-+_routing_kernel = mx.fast.metal_kernel(
-+    name="expert_routing",
-+    input_names=["logits", "bias", "multiplier", "eps", "scale"],
-+    output_names=["inds", "weights"],
-+    source=_ROUTING_SOURCE,
-+)
-+
-+
-+def expert_routing(
-+    logits: mx.array,
-+    expert_bias: mx.array,
-+    *,
-+    top_k: int,
-+    multiplier: float,
-+    score_eps: float,
-+    route_scale: float,
-+) -> list[mx.array]:
-+    """The experts and their weights from the router logits, in one kernel."""
-+    E = logits.shape[-1]
-+    return _routing_kernel(
-+        inputs=[
-+            logits,
-+            expert_bias,
-+            scalar(multiplier),
-+            scalar(score_eps),
-+            scalar(route_scale),
-+        ],
-+        template=[("E", E), ("K", top_k)],
-+        grid=(logits.size // E * 32, 1, 1),
-+        threadgroup=(256, 1, 1),
-+        output_shapes=[logits.shape[:-1] + (top_k,)] * 2,
-+        output_dtypes=[mx.uint32, mx.float32],
-+    )
 diff --git a/mlx_lm/layers/__init__.py b/mlx_lm/layers/__init__.py
 new file mode 100644
 index 00000000..d16c775
@@ -1276,7 +1113,7 @@ index 00000000..6279769
 +
 +import mlx.core as mx
 +
-+from mlx_lm.kernels.common import row_threads, scalar
++from mlx_lm.kernels._common import row_threads, scalar
 +
 +__all__ = [
 +    "depth_attention",

@@ -385,6 +385,26 @@ RESET_032_NEW = '''    def reset(self) -> None:
         self._adapter_registry = None
 '''
 
+RESET_032_PROC_OLD = '''    def reset(self) -> None:
+        self.model_key = None
+        self.model = None
+        self.tokenizer = None
+        self.processor = None
+        self.draft_model = None
+        self.is_batchable = False
+'''
+
+RESET_032_PROC_NEW = '''    def reset(self) -> None:
+        self.model_key = None
+        self.model = None
+        self.tokenizer = None
+        self.processor = None
+        self.draft_model = None
+        self.is_batchable = False
+        self._base_key = None
+        self._adapter_registry = None
+'''
+
 RESET_031_OLD = '''        # Remove the old model if it exists.
         self.model_key = None
         self.model = None
@@ -507,6 +527,8 @@ def patch_text(text: str, path: str = "<memory>") -> tuple[str, str]:
 
     if text.count(RESET_032_OLD) == 1:
         reset_old, reset_new = RESET_032_OLD, RESET_032_NEW
+    elif text.count(RESET_032_PROC_OLD) == 1:
+        reset_old, reset_new = RESET_032_PROC_OLD, RESET_032_PROC_NEW
     elif text.count(RESET_031_OLD) == 1:
         reset_old, reset_new = RESET_031_OLD, RESET_031_NEW
     else:

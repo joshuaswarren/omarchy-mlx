@@ -1,16 +1,18 @@
 # mlx-omarchy original, not an upstream backport: nothing to drop at an mlx-lm pin.
 # mlx-lm is MIT licensed; this patch changes no upstream license or notice.
+diff --git a/mlx_lm/server.py b/mlx_lm/server.py
+index a6a9a6d..bfbc883 100644
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -4,6 +4,7 @@
- import gc
+@@ -7,6 +7,7 @@ import hashlib
+ import io
  import json
  import logging
 +import os
  import pickle
  import platform
  import socket
-@@ -48,6 +49,15 @@
+@@ -54,6 +55,15 @@ from .utils import (
      sharded_load,
  )
  
@@ -26,7 +28,7 @@
  
  def get_system_fingerprint():
      gpu_arch = mx.device_info()["architecture"]
-@@ -230,9 +240,9 @@
+@@ -336,9 +346,9 @@ class GenerationContext:
  class Response:
      text: str
      token: int
@@ -38,8 +40,8 @@
  
  
  class TimeBudget:
-@@ -754,6 +764,13 @@
-                         "detokenizer": current_tokenizer.detokenizer,
+@@ -874,6 +884,13 @@ class ResponseGenerator:
+                         "stop_reader": stop_sm.reader(),
                          "segment_types": segment_types[::-1],
                          "top_logprobs": args.top_logprobs,
 +                        # mlx-omarchy: computed once per request so the decode
@@ -52,7 +54,7 @@
                      }
                      # just making sure we don't leave a reference around
                      del cache
-@@ -863,7 +880,13 @@
+@@ -988,7 +1005,13 @@ class ResponseGenerator:
                              Response(
                                  text,
                                  r.token,
@@ -64,10 +66,10 @@
 +                                r.logprobs[r.token].item()
 +                                if result["need_logprobs"]
 +                                else None,
-                                 r.finish_reason,
+                                 finish_reason,
                                  _format_top_logprobs(
                                      r.logprobs,
-@@ -939,6 +962,12 @@
+@@ -1079,6 +1102,12 @@ class ResponseGenerator:
              # Make the sampler and logit processor
              sampler = _make_sampler(args, tokenizer)
              logits_processors = _make_logits_processors(args)
@@ -80,9 +82,9 @@
  
              # Load the KV cache
              self._log_cache_stats()
-@@ -982,7 +1011,7 @@
+@@ -1132,7 +1161,7 @@ class ResponseGenerator:
                      Response(
-                         gen.text,
+                         text,
                          gen.token,
 -                        gen.logprobs[gen.token].item(),
 +                        gen.logprobs[gen.token].item() if need_logprobs else None,
