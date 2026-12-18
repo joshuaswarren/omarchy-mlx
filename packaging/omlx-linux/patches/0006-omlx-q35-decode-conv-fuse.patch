@@ -1,14 +1,16 @@
+diff --git a/omlx/patches/mlx_lm_mtp/qwen35_model.py b/omlx/patches/mlx_lm_mtp/qwen35_model.py
+index daf285d..ceddd4d 100644
 --- a/omlx/patches/mlx_lm_mtp/qwen35_model.py
 +++ b/omlx/patches/mlx_lm_mtp/qwen35_model.py
-@@ -49,6 +49,7 @@
- from __future__ import annotations
+@@ -50,6 +50,7 @@ from __future__ import annotations
  
+ import copy
  import logging
 +import os
+ from types import SimpleNamespace
  from typing import Any, Optional
  
- from ..dflash_lifecycle import get_dflash_guard_base, set_dflash_guard_base
-@@ -265,16 +266,54 @@
+@@ -271,15 +272,53 @@ def _patch_gated_delta_net(q35: Any) -> None:
          lengths=None,
      ):
          B, S_chunk = qkv_chunk.shape[:2]
@@ -21,7 +23,7 @@
 -        else:
 -            new_conv_state = mx.contiguous(conv_in[:, -n_keep:])
 -        conv_out = nn.silu(self.conv1d(conv_in))
- 
++
 +        # mlx-omarchy decode fast route: single-token chunks fold the conv1d,
 +        # the silu activation, and the GDN q/k rms_norm_scaled pair into one
 +        # mx.fast.gdn_conv_update dispatch, exactly like the qwen3_5 series
@@ -68,11 +70,10 @@
 +            else:
 +                new_conv_state = mx.contiguous(conv_in[:, -n_keep:])
 +            conv_out = nn.silu(self.conv1d(conv_in))
-+
+ 
          q, k, v = [
              t.reshape(B, S_chunk, h, d)
-             for t, h, d in zip(
-@@ -283,7 +322,8 @@
+@@ -289,7 +328,8 @@ def _patch_gated_delta_net(q35: Any) -> None:
                  [self.head_k_dim, self.head_k_dim, self.head_v_dim],
              )
          ]

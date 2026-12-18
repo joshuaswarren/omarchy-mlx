@@ -17,10 +17,13 @@ This directory contains the patch series that wires omlx's
     `max_recommended_working_set_size` defaulted to 0 on Linux
     (the runtime probe that would populate it is owned by the
     OmlxLinux lane, #7).
-- Rewires 16 gate sites (A7 DFlash wired-limit, A15 memory
+- Rewires 17 gate sites (A15 memory
   monitor baseline, A26/A27 JIT-mx.fast.metal_kernel patches +
   SDPA256 native force-fused route) from
   `mx.metal.is_available()` to `custom_kernels_available()`.
+  The two A7 DFlash sites from the v0.7.x series are gone: upstream
+  moved DFlash to `omlx/speculative/dflash/` and the wired-limit
+  handling to `process_memory_enforcer.py` (covered by patch 0003).
 
 The macOS path is unchanged: on macOS, `custom_kernels_available()`
 returns `mx.metal.is_available()` because that's checked first.
@@ -31,13 +34,12 @@ design and stay `n/a` on M1/M2 hosts per the parity matrix.
 ## Files
 
 - `apply-platform-gate.sh` — installer step; pins to omlx
-  `c0b1056b41ebde9422af316cf5038a423eb8f24c` (upstream tag v0.7.1.dev1, commit sha pin); refuses
+  `3fa9e6ef1863f34025c68d7a5afd2075d89d26cd` (upstream tag v0.8.6, commit sha pin); refuses
   non-pinned HEAD; idempotent.
 - `patches/01-add-compat-gate.patch` — adds
   `omlx/_compat_gate.py`.
-- `patches/02-gate-sites.patch` — rewires 16 gate sites across
-  `omlx/{engine/memory_monitor/custom_kernels/...}/*.py` and
-  `omlx/patches/*`.
+- `patches/02-gate-sites.patch` — rewires 17 gate sites across
+  `omlx/{memory_monitor,patches/*}/*.py`.
 - `patches/_build_patch.py` — generator that produces the two
   patches against a fresh pinned clone. Re-run with the pinned
   clone as argv[1] when omlx ships a new tag.
@@ -173,8 +175,9 @@ Tools in this layer:
 
 - `install.sh` — user-level venv installer that consumes the
   shared-omarchy-venv wheel, applies *both* series in order
-  (platform-gate first, then these three), installs mlx-lm @
-  `94cdcae` with `--no-deps` so its `mlx` dep does not pull the
+  (platform-gate first, then the numbered compat patches), installs omlx @
+  `3fa9e6ef` (v0.8.6), mlx-lm @
+  `0d4d3d0` with `--no-deps` so its `mlx` dep does not pull the
   upstream Metal wheel, installs mlx-vlm @
   `17b6dd1` (v0.8.5) with `--no-deps`, runs
   `OMARCHY_ROOT/scripts/apply-mlx-lm-patches.sh` (which
@@ -195,8 +198,8 @@ Tools in this layer:
 ```sh
 # 1. Clone pinned source (only if /tmp/omlx-pin is not present)
 git clone --depth 1 https://github.com/jundot/omlx /tmp/omlx-pin
-git -C /tmp/omlx-pin fetch --depth 1 origin c0b1056b41ebde9422af316cf5038a423eb8f24c
-git -C /tmp/omlx-pin checkout c0b1056b41ebde9422af316cf5038a423eb8f24c
+git -C /tmp/omlx-pin fetch --depth 1 origin v0.8.6
+git -C /tmp/omlx-pin checkout 3fa9e6ef1863f34025c68d7a5afd2075d89d26cd
 
 # 2. Verify the platform-gate series would apply cleanly
 packaging/omlx-linux/apply-platform-gate.sh /tmp/omlx-pin --verify-only
@@ -234,8 +237,17 @@ green on this machine today.
 
 ```
 $ git -C /tmp/omlx-pin log -1 --format='%H %s'
-c0b1056b41ebde9422af316cf5038a423eb8f24c chore: bump version to 0.7.1.dev1
+3fa9e6ef1863f34025c68d7a5afd2075d89d26cd chore: bump version to 0.8.6
 ```
+
+v0.8.6 absorbed the old `0014-omlx-batch-stochastic-verify.patch`
+natively (upstream jundot/omlx#6203: `_verify_stochastic_batch`,
+`_sparse_support`, `_verify_on_support_batch`, `fused_topk_logprobs`,
+`top_k_indices_wide` are all present in the pinned tree), so the
+patch was dropped rather than rebased. It also ships native Inkling 2
+DFlash2 drafter support (`omlx/speculative/dflash/` loads
+`incoai/Inkling-2-Mini-DFlash2` through mlx-vlm's `DFlash2DraftModel`
+when `dflash_enabled` + `dflash_draft_model` are set).
 
 If upstream moves the commit, regenerate both patch series
 (platform-gate uses `_build_patch.py`; the Linux compat series is

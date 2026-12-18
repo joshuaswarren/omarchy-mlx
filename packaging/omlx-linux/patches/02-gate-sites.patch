@@ -3,40 +3,9 @@
 # now delegate to omlx._compat_gate.custom_kernels_available() which is True on
 # both macOS Metal (passes through mx.metal.is_available) and omarchy-mlx (canary probe).
 # Target commit: jundot/omlx c0b1056b41ebde9422af316cf5038a423eb8f24c (tag v0.7.1.dev1).
---- a/omlx/engine/dflash.py
-+++ b/omlx/engine/dflash.py
-@@ -41,6 +41,15 @@
- from ..utils.model_loading import maybe_apply_pre_load_patches
- from ..utils.proc_memory import get_phys_footprint
- from ..utils.tokenizer import create_streaming_detokenizer
-+try:
-+    from omlx._compat_gate import custom_kernels_available as _cka
-+    from omlx._compat_gate import set_wired_limit_enabled as _wire_enabled
-+    from omlx._compat_gate import device_info_keys as _device_info_keys
-+except ImportError:  # platform-gate patch not applied
-+    _cka = lambda: mx.metal.is_available()
-+    _wire_enabled = lambda: mx.metal.is_available()
-+    _device_info_keys = lambda: mx.device_info() if hasattr(mx, "device_info") else {}
-+
- from .base import (
-     ActivityTrackingMixin,
-     BaseEngine,
-@@ -520,10 +529,10 @@
- 
-     def _acquire_wired_limit(self) -> None:
-         """Mirror BatchGenerator's recommended working-set wired limit."""
--        if self._wired_limit_owned or not mx.metal.is_available():
-+        if self._wired_limit_owned or not _wire_enabled():
-             return
-         recommended = int(
--            mx.device_info().get("max_recommended_working_set_size", 0) or 0
-+            _device_info_keys().get("max_recommended_working_set_size", 0) or 0
-         )
-         if recommended <= 0:
-             raise RuntimeError("MLX did not report a recommended working set size")
 --- a/omlx/memory_monitor.py
 +++ b/omlx/memory_monitor.py
-@@ -32,8 +32,9 @@
+@@ -43,8 +43,9 @@
  # Check if MLX Metal is available
  try:
      import mlx.core as mx
@@ -50,15 +19,15 @@
      mx = None
 --- a/omlx/patches/bailing_hybrid/bailing_hybrid_model.py
 +++ b/omlx/patches/bailing_hybrid/bailing_hybrid_model.py
-@@ -7,6 +7,7 @@
+@@ -8,6 +8,7 @@
  from typing import Any, Dict, Optional, Tuple, Union
  
  import mlx.core as mx
 +from omlx._compat_gate import custom_kernels_available as _cka
  import mlx.nn as nn
  
- from .activations import swiglu
-@@ -405,7 +406,7 @@
+ from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
+@@ -439,7 +440,7 @@
      if (
          head_dim % 32 == 0
          and mx.default_device() == mx.gpu
@@ -86,9 +55,9 @@
          return None
  
      source = """
-@@ -240,7 +241,7 @@
-         use_ops = (
-             self.training
+@@ -234,7 +235,7 @@
+             or D % 4
+             or self.training
              or mx.default_device() != mx.gpu
 -            or not mx.metal.is_available()
 +            or not _cka()
@@ -159,10 +128,10 @@
 +    if not _cka():
          return None
  
-     source = r"""
+     # MLX: every distinct template value compiles a separate kernel.
 --- a/omlx/patches/m5_gather_qmm.py
 +++ b/omlx/patches/m5_gather_qmm.py
-@@ -46,6 +46,7 @@
+@@ -48,6 +48,7 @@
  import logging
  
  import mlx.core as mx
@@ -170,7 +139,7 @@
  
  from omlx.custom_kernels.nax import is_nax_available
  
-@@ -82,7 +83,7 @@
+@@ -86,7 +87,7 @@
      global _defective
      if _defective is not None:
          return _defective
@@ -181,15 +150,15 @@
      n, e, out_dim, k = 64, 8, 64, 96
 --- a/omlx/patches/qwen35_fa256_attention.py
 +++ b/omlx/patches/qwen35_fa256_attention.py
-@@ -21,6 +21,7 @@
+@@ -22,6 +22,7 @@
  import time
  
  import mlx.core as mx
 +from omlx._compat_gate import custom_kernels_available as _cka
  
+ from omlx.custom_kernels.attention import fast as _attention_fast
  from omlx.custom_kernels.nax import is_nax_available
- from omlx.custom_kernels.qwen35_prefill import fast as _fa256_fast
-@@ -159,7 +160,7 @@
+@@ -275,7 +276,7 @@
      # it must not be inspected before the quantized-cache check declines.
      if queries.ndim != 4 or queries.shape[-2] < _MIN_ROUTE_Q_LEN:
          return False
@@ -219,26 +188,26 @@
      try:
 --- a/omlx/patches/qwen35_gdn_prework.py
 +++ b/omlx/patches/qwen35_gdn_prework.py
-@@ -38,6 +38,7 @@
- import sys
+@@ -39,6 +39,7 @@
+ import types
  
  import mlx.core as mx
 +from omlx._compat_gate import custom_kernels_available as _cka
  import mlx.nn as nn
  from mlx_lm.models.gated_delta import normalize_qk
- 
-@@ -1955,7 +1956,7 @@
+ from mlx_vlm.speculative.ops import linear as vlm_linear
+@@ -2313,7 +2314,7 @@
      apply_qwen35_vlm_qk_norm_patch()
      if _PATCHED:
          return True
 -    if not mx.metal.is_available():
 +    if not _cka():
          return False
+     vlm_linear._decode_quantized_linears_fused = _decode_quantized_linears_fused
  
-     from mlx_vlm.models.qwen3_5 import language as q35
 --- a/omlx/patches/qwen35_moe_routed_decode.py
 +++ b/omlx/patches/qwen35_moe_routed_decode.py
-@@ -82,6 +82,7 @@
+@@ -83,6 +83,7 @@
  from typing import NamedTuple
  
  import mlx.core as mx
@@ -246,7 +215,7 @@
  import mlx.nn as nn
  import numpy as np
  
-@@ -988,7 +989,7 @@
+@@ -1317,7 +1318,7 @@
      Needs ``qwen35_moe_router`` applied first: the fast arm reuses its fused
      routing launch, so it selects the same experts with the same scores as
      the body it replaces."""
@@ -263,9 +232,9 @@
  import mlx.core as mx
 +from omlx._compat_gate import custom_kernels_available as _cka
  
- logger = logging.getLogger(__name__)
+ from . import live_rows
  
-@@ -733,7 +734,7 @@
+@@ -730,7 +731,7 @@
      experts, and shared expert; prefill rows and sharded runs keep the
      original body untouched."""
      global _ENGAGED_LOGGED
@@ -301,9 +270,9 @@
  import mlx.core as mx
 +from omlx._compat_gate import custom_kernels_available as _cka
  
+ from ..utils.hardware import get_apple_gpu_generation, get_gpu_core_count
  from .qwen35_verify_qmm import is_row_exact_armed
- 
-@@ -909,7 +910,7 @@
+@@ -973,7 +974,7 @@
      global _PATCHED
      if _PATCHED:
          return True
@@ -314,7 +283,7 @@
      try:
 --- a/omlx/patches/sdpa256_attention.py
 +++ b/omlx/patches/sdpa256_attention.py
-@@ -25,6 +25,7 @@
+@@ -29,6 +29,7 @@
  import time
  
  import mlx.core as mx
@@ -322,7 +291,7 @@
  
  from omlx.custom_kernels.nax import is_nax_available
  
-@@ -256,7 +257,7 @@
+@@ -266,7 +267,7 @@
          and mask == "causal"
          and queries.shape[-2] > keys.shape[-2]
      )

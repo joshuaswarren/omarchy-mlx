@@ -1,7 +1,9 @@
---- a/omlx/utils/sampling.py	2026-10-06 20:03:35.358156194 -0500
-+++ b/omlx/utils/sampling.py	2026-10-06 20:56:06.902110927 -0500
-@@ -185,6 +185,9 @@
-     """
+diff --git a/omlx/utils/sampling.py b/omlx/utils/sampling.py
+index 9363cec..9003e62 100644
+--- a/omlx/utils/sampling.py
++++ b/omlx/utils/sampling.py
+@@ -714,6 +714,9 @@ def make_sampler(
+         xtc_special_tokens = []
      if temp == 0:
          sampler = lambda x: mx.argmax(x, axis=-1)
 +        # Plain argmax: the mlx-omarchy BatchGenerator decodes batches whose

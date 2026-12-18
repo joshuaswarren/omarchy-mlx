@@ -1,5 +1,5 @@
 diff --git a/omlx/process_memory_enforcer.py b/omlx/process_memory_enforcer.py
-index 0585b79b..baf5fa82 100644
+index da8c9a9..eef06f5 100644
 --- a/omlx/process_memory_enforcer.py
 +++ b/omlx/process_memory_enforcer.py
 @@ -30,6 +30,7 @@ from __future__ import annotations
@@ -9,8 +9,8 @@ index 0585b79b..baf5fa82 100644
 +import platform
  import subprocess
  import time
- from contextlib import suppress
-@@ -275,6 +276,16 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
+ from collections import deque
+@@ -295,6 +296,16 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
                  suggestion // (1024**2),
              )
          else:

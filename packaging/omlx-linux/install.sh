@@ -29,9 +29,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OMARCHY_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-OMLX_REF="c0b1056b41ebde9422af316cf5038a423eb8f24c"
-OMLX_PIN="c0b1056b41ebde9422af316cf5038a423eb8f24c"
-MLX_LM_PIN="94cdcae13b266c337bcaca09b97b9c5a9c0e2cde"
+OMLX_REF="v0.8.6"
+OMLX_PIN="3fa9e6ef1863f34025c68d7a5afd2075d89d26cd"
+MLX_LM_PIN="0d4d3d04f8ab7ce4a51e7209e8615755a48ba94d"
 MLX_VLM_PIN="17b6dd1de772062a1255798e1d6f811c54fae1bd"
 
 VENV=""
@@ -120,10 +120,10 @@ if [[ -n $(git -C "$OMLX_DIR" status --porcelain) ]]; then
   exit 3
 fi
 
-echo "==> applying platform-gate series (16 gate sites across mx.metal.is_available() calls)"
+echo "==> applying platform-gate series (17 gate sites across mx.metal.is_available() calls)"
 bash "$SCRIPT_DIR/apply-platform-gate.sh" "$OMLX_DIR"
 
-echo "==> applying Linux compat patches (3 macOS-only helpers)"
+echo "==> applying Linux compat patches (12 macOS-only compat patches)"
 for p in "$SCRIPT_DIR"/patches/*.patch; do
   if git -C "$OMLX_DIR" apply --check "$p" 2>/dev/null; then
     git -C "$OMLX_DIR" apply "$p"

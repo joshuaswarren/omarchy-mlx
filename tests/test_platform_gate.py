@@ -332,13 +332,11 @@ class GateSiteIntegrationTests(unittest.TestCase):
         """Every wired omlx gate site predicate references the compat helper.
 
         We strip the fallback lambda bodies (only used when the patch
-        itself isn't applied -- they appear inside `except ImportError:`
-        blocks in dflash.py) before checking the rewritten gates.
+        itself isn't applied) before checking the rewritten gates.
         """
         import re as _re
 
         gate_files = [
-            "omlx/engine/dflash.py",
             "omlx/memory_monitor.py",
             "omlx/patches/bailing_hybrid/bailing_hybrid_model.py",
             "omlx/patches/qwen35_moe_weighted_sum.py",

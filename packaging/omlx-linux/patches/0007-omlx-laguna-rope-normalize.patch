@@ -71,19 +71,19 @@ index 0000000..db0871b
 +    _ROPE_GUARD_INSTALLED = True
 +    return True
 diff --git a/omlx/utils/model_loading.py b/omlx/utils/model_loading.py
-index 608d4fb..f8f2216 100644
+index b2fac5f..79020a1 100644
 --- a/omlx/utils/model_loading.py
 +++ b/omlx/utils/model_loading.py
-@@ -13,6 +13,8 @@ import mlx.core as mx
- import mlx.nn as nn
- from mlx.utils import tree_flatten
+@@ -32,6 +32,8 @@ from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
+ from ..patches.raon1_mini import normalize_raon1_mini_model_file
+ from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
  
 +from .laguna_rope import install_rope_parameters_guard
 +
- logger = logging.getLogger(__name__)
- 
- _VLM_TEXT_PREFIX = "language_model."
-@@ -67,6 +69,7 @@ def preflight_text_remote_code(
+ try:
+     import mlx_vlm.utils as mlx_vlm_utils
+ except ImportError:
+@@ -124,6 +126,7 @@ def preflight_text_remote_code(
      metadata first and, only when it advertises custom Transformers code, ask
      the real tokenizer loader to resolve the same trust decision up front.
      """

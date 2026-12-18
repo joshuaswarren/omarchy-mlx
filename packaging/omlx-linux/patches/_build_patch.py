@@ -56,50 +56,6 @@ def add_helper() -> str:
 # itself comes first, then the predicate body.  This is a smaller diff
 # than changing every gate site to a from-omlx import.
 SITES: list[tuple[str, str, str, list[str]]] = [
-    # ----- A7 DFlash speculative decoding (engine/dflash.py) -----
-    (
-        "omlx/engine/dflash.py",
-        # original:
-        #     if self._wired_limit_owned or not mx.metal.is_available():
-        # new:
-        #     from omlx._compat_gate import custom_kernels_available as _cka
-        #     if self._wired_limit_owned or not _cka():
-        # (local import keeps the helper optional for tooling that
-        # imports DFlash without touching the GPU.)
-        "from .base import (",
-        (
-            "try:\n"
-            "    from omlx._compat_gate import custom_kernels_available as _cka\n"
-            "    from omlx._compat_gate import set_wired_limit_enabled as _wire_enabled\n"
-            "    from omlx._compat_gate import device_info_keys as _device_info_keys\n"
-            "except ImportError:  # platform-gate patch not applied\n"
-            "    _cka = lambda: mx.metal.is_available()\n"
-            "    _wire_enabled = lambda: mx.metal.is_available()\n"
-            "    _device_info_keys = lambda: mx.device_info() if hasattr(mx, \"device_info\") else {}\n"
-            "\n"
-            "from .base import ("
-        ),
-        ["A7 dflash.py: wired-limit gate"],
-    ),
-    (
-        "omlx/engine/dflash.py",
-        (
-            "        if self._wired_limit_owned or not mx.metal.is_available():\n"
-            "            return\n"
-            "        recommended = int(\n"
-            "            mx.device_info().get(\"max_recommended_working_set_size\", 0) or 0\n"
-            "        )"
-        ),
-        (
-            "        if self._wired_limit_owned or not _wire_enabled():\n"
-            "            return\n"
-            "        recommended = int(\n"
-            "            _device_info_keys().get(\"max_recommended_working_set_size\", 0) or 0\n"
-            "        )"
-        ),
-        ["A7 dflash.py: wired-limit body"],
-    ),
-
     # ----- A15 memory monitor -----
     (
         "omlx/memory_monitor.py",
@@ -266,8 +222,8 @@ SITES: list[tuple[str, str, str, list[str]]] = [
     ),
     (
         "omlx/patches/deepseek_v4/hyper_connection.py",
-        "            self.training\n            or mx.default_device() != mx.gpu\n            or not mx.metal.is_available()\n        )",
-        "            self.training\n            or mx.default_device() != mx.gpu\n            or not _cka()\n        )",
+        "            or not mx.metal.is_available()\n        )\n        hc_func = _hc_ops if use_ops else _hc_kernel",
+        "            or not _cka()\n        )\n        hc_func = _hc_ops if use_ops else _hc_kernel",
         ["A26 deepseek_v4/hyper_connection: HC body selector"],
     ),
 

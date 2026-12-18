@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Apply the omlx platform-gate patch series to a clean clone of
-# jundot/omlx at the pinned commit (c0b1056b41ebde9422af316cf5038a423eb8f24c,
-# upstream tag v0.7.1.dev1, see install.sh).
+# jundot/omlx at the pinned commit (3fa9e6ef1863f34025c68d7a5afd2075d89d26cd,
+# upstream tag v0.8.6, see install.sh).
 #
 #   packaging/omlx-linux/apply-platform-gate.sh SRC_DIR [--verify-only]
 #
 # SRC_DIR must be a clean working tree at the pinned commit (see
 # receipts/2026-10-04-platform-gate/README.md for the pin verification
 # command).  Patches are applied in order with `git apply`; on success the
-# repo carries omlx/_compat_gate.py (added) and ~16 gate-site edits.
+# repo carries omlx/_compat_gate.py (added) and 17 gate-site edits.
 #
 # Idempotent: a second run on an already-patched tree refuses to apply
 # the same hunk twice and exits non-zero.  Use `git apply -R` to revert.
@@ -35,12 +35,12 @@ if [[ ! -d $src/.git ]]; then
     exit 1
 fi
 
-PINNED_HEAD="c0b1056b41ebde9422af316cf5038a423eb8f24c"
+PINNED_HEAD="3fa9e6ef1863f34025c68d7a5afd2075d89d26cd"
 actual="$(git -C "$src" rev-parse HEAD)"
 if [[ "$actual" != "$PINNED_HEAD" ]]; then
     echo "error: $src HEAD is $actual; expected $PINNED_HEAD (jundot/omlx, the pinned commit)" >&2
     echo "  pin verification: git -C $src log -1 --format='%H %s'" >&2
-    echo "  to re-pin: git -C $src fetch --depth 1 origin v0.7.0 && git -C $src reset --hard $PINNED_HEAD" >&2
+    echo "  to re-pin: git -C $src fetch --depth 1 origin v0.8.6 && git -C $src reset --hard $PINNED_HEAD" >&2
     exit 1
 fi
 

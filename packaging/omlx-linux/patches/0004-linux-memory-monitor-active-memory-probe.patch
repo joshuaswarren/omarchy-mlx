@@ -1,8 +1,8 @@
 diff --git a/omlx/memory_monitor.py b/omlx/memory_monitor.py
-index c158f7a1..61ed7cae 100644
+index 7f2a7df..36193a8 100644
 --- a/omlx/memory_monitor.py
 +++ b/omlx/memory_monitor.py
-@@ -39,6 +39,14 @@ except ImportError:
+@@ -50,6 +50,14 @@ except ImportError:
      HAS_MLX_METAL = False
      mx = None
  
@@ -14,10 +14,10 @@ index c158f7a1..61ed7cae 100644
 +    getattr(mx, "get_active_memory", None)
 +)
 +
- # Mirrors MLX Metal ScaledDotProductAttention::use_fallback for the
- # generation/inference path. Full prefill and short vector kernels support
- # different head dimensions; unsupported cases fall back to an unfused
-@@ -311,7 +319,7 @@ class MemoryMonitor:
+ try:
+     from omlx.custom_kernels.attention import fast as attention_fast
+ except ImportError:
+@@ -332,7 +340,7 @@ class MemoryMonitor:
          This allows accurate detection of memory pressure from KV cache growth
          while ignoring static model memory.
          """
@@ -26,7 +26,7 @@ index c158f7a1..61ed7cae 100644
              try:
                  self._baseline_memory = mx.get_active_memory()
                  logger.info(
-@@ -322,7 +330,7 @@ class MemoryMonitor:
+@@ -343,7 +351,7 @@ class MemoryMonitor:
                  self._baseline_memory = 0
          else:
              self._baseline_memory = 0

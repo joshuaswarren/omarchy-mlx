@@ -1,0 +1,54 @@
+diff --git a/omlx/engine/lfm3_realtime.py b/omlx/engine/lfm3_realtime.py
+index e5fd3a4..1b1ff65 100644
+--- a/omlx/engine/lfm3_realtime.py
++++ b/omlx/engine/lfm3_realtime.py
+@@ -17,7 +17,10 @@ from collections import deque
+ 
+ import mlx.core as mx
+ import numpy as np
+-from mlx_audio.utils import resample_audio
++try:
++    from mlx_audio.utils import resample_audio
++except ImportError:  # mlx-audio is an optional install on omarchy
++    resample_audio = None
+ from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+ from mlx_vlm.models.lfm3_audio.depth import (
+     embed_frames,
+@@ -155,6 +158,10 @@ class LFM3VoiceBackend(VoiceBackend):
+         return config.get("model_type") == "lfm3_omni"
+ 
+     def __init__(self, model, processor):
++        if resample_audio is None:
++            raise RealtimeVoiceError(
++                "mlx-audio is not installed; realtime voice is unavailable"
++            )
+         # LFM3-Omni adds a vision tower to LFM3-Audio.
+         self.input_image = hasattr(model, "vision_tower")
+         self.model = model
+diff --git a/omlx/engine/qwen3_omni_realtime.py b/omlx/engine/qwen3_omni_realtime.py
+index 782d6a0..4d63964 100644
+--- a/omlx/engine/qwen3_omni_realtime.py
++++ b/omlx/engine/qwen3_omni_realtime.py
+@@ -20,7 +20,10 @@ import time
+ 
+ import mlx.core as mx
+ import numpy as np
+-from mlx_audio.utils import resample_audio
++try:
++    from mlx_audio.utils import resample_audio
++except ImportError:  # mlx-audio is an optional install on omarchy
++    resample_audio = None
+ from mlx_vlm.models.cache import KVCache, make_prompt_cache
+ 
+ from ..api.tool_calling import parse_tool_calls
+@@ -117,6 +120,10 @@ class Qwen3OmniVoiceBackend(VoiceBackend):
+         return list((config.get("talker_config") or {}).get("speaker_id") or {})
+ 
+     def __init__(self, model, processor):
++        if resample_audio is None:
++            raise RealtimeVoiceError(
++                "mlx-audio is not installed; realtime voice is unavailable"
++            )
+         config = model.config
+         talker_config = config.talker_config
+         self.model = model
