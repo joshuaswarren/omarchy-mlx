@@ -29,15 +29,16 @@ Steady decode, Qwen3-4B-4bit (36 layers), both ctx512 and ctx2048:
 
 | kernel | dispatches/token | per |
 |---|---:|---|
-| `QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w` | ~107 | 3/layer |
-| `FastRmsNormAppleBF16` | ~71 | 2/layer |
-| `QmmVecQ4SwigluBF16R2S8W2Fast` | ~36 | 1/layer |
-| `SdpaDecodeOnlineRopeSg32BF16Hd128G13C[B4]` | ~36 | 1/layer |
+| `QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w` | 108 | 3/layer |
+| `FastRmsNormAppleBF16` | 72 | 2/layer |
+| `QmmVecQ4SwigluBF16R2S8W2Fast` | 36 | 1/layer |
+| `SdpaDecodeOnlineRopeSg32BF16Hd128G13C` | 36 | 1/layer |
 | `QmmVecQ4WordSubgroupBF16R2S8W2Fast` (lm_head) | 1 | token |
-| `ArgReduceChunk`/`GatherDequantNorm`/`LogSumExpChunk+Combine`/`BinarySimple` tail | ~5 | token |
+| `GatherDequantNormBF16`, `LogSumExpChunkBF16`, `LogSumExpCombineBF16`, `BinarySimpleBF16`, `ArgReduceChunkBF16`, `ArgReduceCombine` | 6 | token |
 
-**259 dispatches/token, 1 submission/token** at cap 256 — barrier batching
-packs the whole token into one submit (median `submits_per_token = 1.0`).
+**259 dispatches/token exactly** — min = max = median = 259 over the last 40
+steady submissions — and **1 submission/token** at cap 256 (barrier batching
+packs the whole token into one submit).
 
 ## 3. Per-dispatch timing is drain-dominated — caveat quantified
 
@@ -54,7 +55,9 @@ whose real cost is microseconds. Consequences:
   has **zero** dispatches in steady decode.)
 - Only `QmmVecQ4WordSubgroupBF16R2S8W2Fast` (lm_head) sits clearly above the
   drain floor: **p50 4.33 ms/dispatch isolated** — the single largest
-  per-call kernel, consistent with streaming ~311 MB of weights.
+  per-call kernel. With `tie_word_embeddings`, the head re-reads the
+  151,936 × 2,560 4-bit g64 table: ≈ 194.5 MB packed + 24.3 MB scales/biases
+  ≈ **219 MB** (≈ 51 GB/s even at the drain-inflated duration).
 - Buffer mode (`MLX_OMARCHY_GPU_PROFILE_DISPATCH=0`) emits no d-records but
   gives real submission spans: `s.dur` median **25.78 ms/token**, matching
   the unprofiled rate (~24.4 ms at 40.9 tok/s) — profiled overhead in buffer
@@ -74,17 +77,33 @@ but there is no regime change at 2K context.
 | 4 × 32–512 | 129–132 |
 | 16 × 32–512 | 129–136 |
 
-Ceiling ≈ **136 GB/s**. Decode streams ~3.1–3.3 GB/token (weights ≈ 3.06 GB
-for Qwen3-4B-4bit + KV/activation overhead) in ~24.4 ms → **126–135 GB/s
-effective = ~95–99% of the measured wall.**
+Ceiling ≈ **136 GB/s**. Bytes actually moved per token (dense model — every
+weight read once; `tie_word_embeddings` means lm_head re-reads the tied
+embedding table):
+
+- weights: `model.safetensors` = **2,263,022,417 B ≈ 2.26 GB** + lm_head
+  re-read ≈ 219 MB ≈ **2.48 GB**
+- KV at ctx512: 147.5 KB/position × 512 ≈ 75 MB
+- total ≈ **2.55 GB/token** in ~25.0 ms (40.0 tok/s unprofiled) →
+  **~102 GB/s effective = ~75% of the measured wall.**
 
 ## 6. Lever verdict
 
-No kernel family sits far below the achievable stream rate — decode is
-bandwidth-saturated at cap 256. The lever class is **bytes per token**, not
-kernel bandwidth: norm-into-QMM epilogue fusion (71 norm dispatches/token),
-KV traffic (grows with ctx), and CACHED-leaf bindings (see bug below —
-cacheable translation entries could trim TLB pressure on the weight stream).
+Decode is **not** bandwidth-saturated — ~25% of token time is non-stream
+time. If the weight-streaming QMMs run at the ceiling for their duration,
+the residual is ~8.4 ms/token spent on launch/serialization gaps and the
+small aux kernels; if they run slower, the headroom is larger still. (An
+earlier revision of this receipt claimed ~95–99% saturation from an
+incorrect 3.06 GB weight estimate; the measured file is 2.26 GB.) The lever
+classes, in order:
+
+1. **Dispatch-count reduction** — 252 of 259 dispatches/token are tiny
+   per-layer ops (108 QMM + 72 norm + 36 SDPA + 36 swiglu). Norm-into-QMM
+   epilogue fusion and smaller-kernel merging attack the ~8 ms residual.
+2. **KV access pattern** — at ctx≥2k the SDPA KV stream runs ~34 GB/s
+   (section 8), far below stream rate; a real kernel-level lever.
+3. **Bytes/token** — KV traffic grows with ctx; CACHED-leaf bindings (bug
+   below) could trim TLB pressure on the weight stream.
 
 ## 7. Bug filed for the next m6 kernel spin
 
@@ -117,11 +136,10 @@ The slope **steepens** with context: 2.1 µs/position (512→2048) then
 decode path streams KV at only **~34 GB/s** — a quarter of the 136 GB/s
 ceiling. Two implications:
 
-- The "bandwidth-saturated" verdict holds at short ctx (weights dominate:
-  ~3 GB/token vs ~75 MB KV at ctx512) but **weakens past ~ctx2k**, where
-  the KV stream becomes the drag and runs far below stream rate. The
-  SDPA decode kernel's KV access pattern (not bytes) is the candidate
-  lever at long ctx.
+- Weights dominate at short ctx (~2.5 GB/token vs ~75 MB KV at ctx512) but
+  the KV drag grows ~147.5 KB/position: past ~ctx2k the KV stream is the
+  lever and it runs far below stream rate. The SDPA decode kernel's KV
+  access pattern (not bytes) is the candidate lever at long ctx.
 - **ctx8192 is impossible on this path**: `ScaledDotProductAttention`
   dispatch binds 4,294,967,296 B at storage-buffer binding 2 vs
   `maxStorageBufferRange` 2,147,483,632 — the wheel sizes one SDPA
