@@ -2195,6 +2195,10 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, ui
 // ctx=1341; see receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md);
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 //
+// Excluded on RADV GFX1201 (RX 9070): e2e decode ABBA −0.45% despite
+// targeting the hot SdpaDecodeOnlineRopeSg32BF16Hd128 kernel
+// (receipts/2026-12-18-wg3-radv-gfx1201-coreglass-p0.md).
+//
 // Excluded on G13G (Apple M1): the 0-ULP claim was falsified there by the
 // AN-4 bisect — #1104 (b4765af4) flipped greedy decode output vs its parent
 // on a real prompt (vocab-tail near-tie), and MLX_OMARCHY_SDPA_G13C_FAST=0

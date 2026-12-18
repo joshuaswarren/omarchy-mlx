@@ -3484,6 +3484,10 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!resnorm_vec_default_part(rx9070_no_drv));
   CHECK(sdpa_g14c_hd256_fast_default_part(rx9070));
   CHECK(!sdpa_g14c_hd256_fast_default_part(rx9070_no_drv));
+  // G13C HD=128 SDPA fast shader: falsified on this part (-0.45% e2e ABBA,
+  // receipts/2026-12-18-wg3-radv-gfx1201-coreglass-p0.md); env override only.
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070_no_drv));
   CHECK(qmm_word_r2s4_default(rx9070));
   CHECK(!qmm_word_r2s4_default(rx9070_no_drv));
   CHECK(gdn_decode_coalesced_default(rx9070, 8, 4));
