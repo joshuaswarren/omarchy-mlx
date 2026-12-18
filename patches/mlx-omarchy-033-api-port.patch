@@ -173,32 +173,19 @@ index 83c7c00..d964876 100644
 +
 +} // namespace mlx::core::fast
 diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
-index 37f0824..b8c1a0e 100644
+index 37f0824..a8c2e01 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -1,5 +1,8 @@
- // Copyright © 2023-2024 Apple Inc.
- 
-+#if defined(MLX_BUILD_OMARCHY)
-+#include "mlx/backend/omarchy/fused_chain.h"
-+#endif
- #include "mlx/transforms.h"
- 
- #include <cmath>
-@@ -33,7 +36,14 @@ namespace {
+@@ -33,6 +33,11 @@ namespace {
  // Throw if a primitive did not set the data of each output.
  void check_outputs_have_data(const array& arr) {
    for (auto& out : arr.outputs()) {
--    if (!out.data_shared_ptr()) {
-+#if defined(MLX_BUILD_OMARCHY)
++#ifdef MLX_OMARCHY_BACKEND
 +    if (!out.data_shared_ptr() && omarchy::fusion_claimed(out.id())) {
 +      continue;
 +    }
 +#endif
-+    if (!out.data_shared_ptr()) {
+     if (!out.data_shared_ptr()) {
        std::ostringstream msg;
        msg << "[" << arr.primitive().name() << "] Output with shape "
-           << out.shape() << " has no data after eval.";
--- 
-2.39.5
 
