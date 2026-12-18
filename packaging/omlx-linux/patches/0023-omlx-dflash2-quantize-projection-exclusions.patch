@@ -1,0 +1,21 @@
+diff --git a/omlx/speculative/dflash/__init__.py b/omlx/speculative/dflash/__init__.py
+index 558fd8ce1..8059d366c 100644
+--- a/omlx/speculative/dflash/__init__.py
++++ b/omlx/speculative/dflash/__init__.py
+@@ -154,12 +154,16 @@ def quantize_drafter(model: nn.Module, *, bits: int, group_size: int) -> int:
+     """Affine-quantize the drafter's linear layers; returns the layer count."""
+     quantized = 0
+ 
++    # The conv kernel projections and the DFlash2 candidate selector shape the
++    # drafts themselves; quantizing them costs acceptance for little speed.
+     def predicate(path: str, module: nn.Module) -> bool:
+         nonlocal quantized
+         if not isinstance(module, nn.Linear):
+             return False
+         if module.weight.shape[-1] % group_size:
+             return False
++        if "kernel_projection" in path or "candidate_selector" in path:
++            return False
+         quantized += 1
+         return True
+ 
