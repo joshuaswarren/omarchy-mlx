@@ -1,0 +1,47 @@
+--- a/omlx/patches/inkling2/kernels.py
++++ b/omlx/patches/inkling2/kernels.py
+@@ -6,7 +6,7 @@
+ import logging
+ 
+ import mlx.core as mx
+-from ..._compat_gate import custom_kernels_available as _cka
++from ..._compat_gate import custom_kernels_available as _cka, is_omarchy
+ 
+ from ...custom_kernels.nax import is_nax_available
+ from ...utils import nax_attention
+@@ -2523,6 +2523,8 @@
+     return inds, weights
+ 
+ 
++# Multi-param template<> helpers cannot survive the omarchy header
++# translation, so its kernels take the *_reference / caller fallbacks there.
+ _SHORT_CONV_HEADER = """
+ // Row i of the padded window [state, x], x rounded to T; the state has p rows.
+ template <typename T, typename S, typename X>
+@@ -2675,7 +2677,7 @@
+     global _short_conv_kernel
+     dtype = dtype or x.dtype
+     out_dtype = out_dtype or dtype
+-    if (mx.default_device() != mx.gpu or not _cka()):
++    if (mx.default_device() != mx.gpu or not _cka() or is_omarchy()):
+         return short_conv_reference(x, w, state, scale, residual, out_dtype, dtype)
+     if _short_conv_kernel is None:
+         _short_conv_kernel = mx.fast.metal_kernel(
+@@ -2768,7 +2770,7 @@
+     global _short_conv_moe_kernel, _short_conv_moe_rows_kernel
+     b, length, experts = weights.shape
+     channels = z.shape[-1]
+-    if (mx.default_device() != mx.gpu or not _cka()) or experts > _MOE_SUM_MAX_EXPERTS:
++    if (mx.default_device() != mx.gpu or not _cka() or is_omarchy()) or experts > _MOE_SUM_MAX_EXPERTS:
+         return None
+     if weights.dtype != mx.float32:
+         return None
+@@ -2896,7 +2898,7 @@
+     """
+     global _dynamic_conv_kernel
+     out_dtype = out_dtype or x.dtype
+-    if (mx.default_device() != mx.gpu or not _cka()):
++    if (mx.default_device() != mx.gpu or not _cka() or is_omarchy()):
+         return dynamic_conv_reference(x, dyn, static_w, state, heads, scale, out_dtype)
+     if _dynamic_conv_kernel is None:
+         _dynamic_conv_kernel = mx.fast.metal_kernel(
