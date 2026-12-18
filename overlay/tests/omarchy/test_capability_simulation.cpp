@@ -3769,6 +3769,54 @@ TEST_CASE("capsim rtx 5060 ti decode fast-path defaults") {
   }
 }
 
+// RTX 5060 Ti QKV multi-weight R2S16: width-scoped (receipts/
+// 2026-12-18-rtx5060ti-multi-r2s16-k-gate). Isolated on one binary, the
+// generic R2S8W2 3w tile wins at K=2048 and K=2560 and R2S16 wins at K=4096,
+// all with identical logprobs. Only the two measured widths move; unmeasured
+// widths and an unknown width keep R2S16, and no other part reads k.
+TEST_CASE("capsim rtx 5060 ti multi r2s16 width gate") {
+  using namespace omarchy;
+  const std::string nv = "NVIDIA GeForce RTX 5060 Ti";
+  const std::string nv_other = "NVIDIA GeForce RTX 4090";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g15g = "Apple M2 (G15G)";
+  const std::string rdna4 = "AMD Radeon RX 9070 (RADV GFX1201)";
+
+  CHECK(!qmm_g14c_multi_r2s16_default_part(nv, 2048u));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(nv, 2560u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(nv, 4096u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(nv, 3072u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(nv, 1024u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(nv, 0u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(nv));
+
+  // Nothing outside the 5060 Ti reads the width.
+  CHECK(qmm_g14c_multi_r2s16_default_part(g14c, 2560u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(g14c, 2048u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(g13c, 2560u));
+  CHECK(qmm_g14c_multi_r2s16_default_part(rdna4, 2560u));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(g15g, 4096u));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(nv_other, 4096u));
+  CHECK(!qmm_g14c_multi_r2s16_default_part(nv_other, 2560u));
+
+  // The env override wins over the width rule in both directions.
+  {
+    EnvScope scope("MLX_OMARCHY_MULTI_R2S16");
+    setenv("MLX_OMARCHY_MULTI_R2S16", "1", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_g14c_multi_r2s16_default_part(nv, 2560u));
+    CHECK(qmm_g14c_multi_r2s16_default_part(nv, 2048u));
+    CHECK(qmm_g14c_multi_r2s16_default_part(nv_other, 2560u));
+    setenv("MLX_OMARCHY_MULTI_R2S16", "0", 1);
+    omarchy::env_note_eval();
+    CHECK(!qmm_g14c_multi_r2s16_default_part(nv, 4096u));
+    CHECK(!qmm_g14c_multi_r2s16_default_part(nv, 0u));
+    CHECK(!qmm_g14c_multi_r2s16_default_part(g14c, 2560u));
+  }
+  omarchy::env_note_eval();
+}
+
 // Paired rope+RMSNorm decode-row default: on only on the part where the
 // ABBA landed (RTX 5060 Ti, ~209.2 vs ~207.2 med decode_tps, bit-exact),
 // off on a non-verified NVIDIA sibling and on every Apple part.

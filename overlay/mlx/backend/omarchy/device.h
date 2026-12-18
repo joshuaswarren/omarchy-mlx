@@ -2137,6 +2137,30 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
          device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
+// Width-aware overload for the QKV multi-weight group's reduction width k.
+// RTX 5060 Ti: the 2026-12-11 combo admitted R2S16 on a K=4096 model
+// (Qwen3.8-9B) without isolating it. Isolated A/B on one binary, 12
+// interleaved legs per cell after a warm leg, every pair and every leg
+// separated, full float32 logprob vector identical at all 128 decode steps:
+//   K=2048 (Qwen3.5-2B)  generic R2S8W2 3w tile ahead by +1.29% ctx512, +0.75% ctx2048
+//   K=2560 (Qwen3-4B)    generic tile ahead by +1.61% ctx512, +1.54% ctx2048
+//   K=4096 (Qwen3.8-9B)  R2S16 ahead: the generic tile is 1.49% slower ctx512, 4.87% slower ctx2048
+// (receipts/2026-12-18-rtx5060ti-multi-r2s16-k-gate). Only the two measured
+// widths move to the generic tile; every other width, and an unknown one
+// (k == 0), keeps R2S16 as before. The kernel-level time of the QKV launch
+// differs by far less than the end-to-end gap, so the mechanism is not
+// established; the rule is a measured shape table, not a model. The env
+// override wins in both directions and every other part ignores k. Pure.
+inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, uint32_t k) {
+  if (std::getenv("MLX_OMARCHY_MULTI_R2S16") != nullptr) {
+    return qmm_g14c_multi_r2s16_default_part(device_name);
+  }
+  if (device_name.find("RTX 5060 Ti") != std::string::npos && (k == 2048u || k == 2560u)) {
+    return false;
+  }
+  return qmm_g14c_multi_r2s16_default_part(device_name);
+}
+
 // HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE
 // trig + 2-barrier subgroupShuffleDown K pack via disjoint s_q[128] + preloaded
 // epilogue with single 1/denom). Bit-identical (0 ULP) to the default HD=128

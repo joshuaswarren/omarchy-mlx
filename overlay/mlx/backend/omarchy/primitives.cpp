@@ -20105,7 +20105,8 @@ bool dispatch_quantized_gemv_group(
     if (all_n8) {
       if (encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
           encoder.device().capabilities().max_compute_work_group_size[0] >= 512u &&
-          omarchy::qmm_g14c_multi_r2s16_default_part(qmm_dev_name)) {
+          omarchy::qmm_g14c_multi_r2s16_default_part(
+              qmm_dev_name, static_cast<uint32_t>(k))) {
         multi_r2s16_active = true;
         multi_r2s16_trim3_active = members.size() <= 3u && !any_epi_or_view;
         if ((encoder.device().hardware_capabilities().subgroup_size == 32u ||
