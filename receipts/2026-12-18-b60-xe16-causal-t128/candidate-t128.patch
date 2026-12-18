@@ -1,0 +1,18 @@
+diff --git a/overlay/mlx/backend/omarchy/qmm_prefill_select.h b/overlay/mlx/backend/omarchy/qmm_prefill_select.h
+index 0dc5c4d067..68c82578f1 100644
+--- a/overlay/mlx/backend/omarchy/qmm_prefill_select.h
++++ b/overlay/mlx/backend/omarchy/qmm_prefill_select.h
+@@ -827,7 +827,12 @@ inline Xe16DenseTile xe16_dense_tile(
+   if (!aligned || (flags & 4u) != 0u || k == 0u || k % 16u != 0u || n % 8u != 0u || n < 64u) {
+     return Xe16DenseTile::M32;
+   }
+-  if (m >= 192u && max_invocations >= 1024u && max_shared_bytes >= 49152u) {
++  // Causal attention products (flags bit 3 / 4, matmul_coopmat_xe16_big.comp) skip whole column tiles or K groups
++  // past the diagonal; a 128-row tile has a finer diagonal than a 256-row one, so it skips more of the masked
++  // triangle. MLX_OMARCHY_XE16_CAUSAL_T256=1 keeps the 256-row build for those calls (A/B).
++  const char* t256 = omarchy::env_str("MLX_OMARCHY_XE16_CAUSAL_T256");
++  const bool causal_fine = (flags & 24u) != 0u && !(t256 != nullptr && t256[0] != '\0' && std::strcmp(t256, "0") != 0);
++  if (!causal_fine && m >= 192u && max_invocations >= 1024u && max_shared_bytes >= 49152u) {
+     return Xe16DenseTile::T256;
+   }
+   if (m >= 64u && max_invocations >= 512u && max_shared_bytes >= 32768u) {
