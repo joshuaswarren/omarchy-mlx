@@ -1,26 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -286,6 +286,17 @@
-     const array& x,
-     const array& inject,
-     int hc,
-+    StreamOrDevice s = {});
-+
-+// Fused shared-expert gated residual (Qwen4 MoE __call__):
-+// residual + expert * sigmoid(gate)[..., None] with the composed
-+// Sigmoid -> Multiply -> Add bf16 rounding in one dispatch. Equivalent,
-+// op for op, to the composed fallback. Returns the residual stream
-+// [*, d].
-+MLX_API array moe_shared_residual(
-+    const array& residual,
-+    const array& expert,
-+    const array& gate,
-     StreamOrDevice s = {});
- 
- // Decode attention of each query over a selected list of K/V cache rows:
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index fa85b34..51698b2 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2578,6 +2578,31 @@
+@@ -2814,6 +2814,31 @@ array hc_inject(
        /* inputs */ inputs)[0];
  }
  
@@ -52,9 +34,33 @@
  array indexed_attention(
      const array& q,
      const array& keys,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 0aa7d5d..d76447f 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -306,6 +306,17 @@ MLX_API array hc_inject(
+     int hc,
+     StreamOrDevice s = {});
+ 
++// Fused shared-expert gated residual (Qwen4 MoE __call__):
++// residual + expert * sigmoid(gate)[..., None] with the composed
++// Sigmoid -> Multiply -> Add bf16 rounding in one dispatch. Equivalent,
++// op for op, to the composed fallback. Returns the residual stream
++// [*, d].
++MLX_API array moe_shared_residual(
++    const array& residual,
++    const array& expert,
++    const array& gate,
++    StreamOrDevice s = {});
++
+ // Decode attention of each query over a selected list of K/V cache rows:
+ // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
+ // (Qwen4 sparse attention). Equivalent to gather + masked
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 31d89d8..2acd650 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1064,6 +1064,54 @@
+@@ -1166,6 +1166,54 @@ class HcInject : public Custom {
    int hc_;
  };
  
@@ -109,12 +115,15 @@
  // Decode attention over a selected K/V row list (Qwen4 sparse attention).
  // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
  // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 4dd236b..0af8fec 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -886,6 +886,19 @@
+@@ -966,6 +966,19 @@ void init_fast(nb::module_& parent_module) {
+             geometry): hyper + x[..., None, :] * inject[..., None] with
              the composed Multiply -> Add rounding in one dispatch.
          )");
-   m.def(
++  m.def(
 +      "moe_shared_residual",
 +      &mlx::core::fast::moe_shared_residual,
 +      "residual"_a,
@@ -127,7 +136,6 @@
 +            composed Sigmoid -> Multiply -> Add rounding in one
 +            dispatch.
 +        )");
-+  m.def(
+   m.def(
        "indexed_attention",
        &mlx::core::fast::indexed_attention,
-       "q"_a,

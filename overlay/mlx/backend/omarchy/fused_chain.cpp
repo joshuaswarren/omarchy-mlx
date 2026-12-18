@@ -732,11 +732,11 @@ void dispatch_chain(
     const Stream& stream,
     bool materialize_intermediates) {
   auto& encoder = get_command_encoder(stream);
-  out.set_data(allocator().malloc(out.nbytes()));
+  out.set_data(mlx::core::allocator::malloc(out.nbytes()));
   if (materialize_intermediates) {
     for (size_t i = 0; i + 1 < chain.node_arrays.size(); ++i) {
       chain.node_arrays[i].set_data(
-          allocator().malloc(chain.node_arrays[i].nbytes()));
+          mlx::core::allocator::malloc(chain.node_arrays[i].nbytes()));
     }
   }
   const bool materialize_nodes =
@@ -807,7 +807,8 @@ void dispatch_chain(
   }
 
   const size_t program_bytes = chain.program.size() * sizeof(uint32_t);
-  Buffer program_buffer = allocator().malloc(program_bytes);
+  auto program_data = mlx::core::allocator::malloc(program_bytes);
+  Buffer program_buffer = program_data.buffer();
   std::memcpy(program_buffer.raw_ptr(), chain.program.data(), program_bytes);
   array program_keeper(
       Shape{static_cast<int>(chain.program.size())}, uint32, nullptr, {});
@@ -816,7 +817,7 @@ void dispatch_chain(
   keeper_flags.row_contiguous = true;
   keeper_flags.col_contiguous = true;
   program_keeper.set_data(
-      program_buffer,
+      std::move(program_data),
       program_keeper.size(),
       Strides{1},
       keeper_flags,
@@ -14132,7 +14133,7 @@ void bind_kv_window_storage(KvDirectWindow& window, const Stream& stream) {
         window.base.flags(),
         window.base.data_size());
   } else {
-    window.node.set_data(allocator().malloc(window.node.nbytes()));
+    window.node.set_data(mlx::core::allocator::malloc(window.node.nbytes()));
     copy_gpu(
         window.base,
         window.node,
@@ -14319,7 +14320,7 @@ bool dispatch_prologue_fold(
       ids.offset() / ids.itemsize() > max32) {
     return false;
   }
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   if (node.size() == 0) {
     return true;
   }
@@ -14344,7 +14345,7 @@ bool dispatch_prologue_fold(
         caps.max_compute_work_group_size[0] >= 256u) {
       array& norm_out = *fold.norm_out;
       const array& nw = *fold.norm_weight;
-      norm_out.set_data(allocator().malloc(norm_out.nbytes()));
+      norm_out.set_data(mlx::core::allocator::malloc(norm_out.nbytes()));
       encoder.add_temporary(nw);
       encoder.add_temporary(norm_out);
       ComputeParams params;
@@ -14449,7 +14450,7 @@ bool dispatch_moe_weighted_sum_fold(
   if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
     return false;
   }
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   encoder.add_temporary(experts);
   encoder.add_temporary(scores);
   if (has_add) {
@@ -14515,9 +14516,9 @@ bool dispatch_moe_router_fold(
       caps.max_compute_work_group_size[0] < 256u) {
     return false;
   }
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   array& scores = fold.scores_out;
-  scores.set_data(allocator().malloc(scores.nbytes()));
+  scores.set_data(mlx::core::allocator::malloc(scores.nbytes()));
   encoder.add_temporary(logits);
   encoder.add_temporary(scores);
   ComputeParams params{};
@@ -14594,7 +14595,7 @@ bool dispatch_geglu_fold(
     return false;
   }
   auto& encoder = get_command_encoder(stream);
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   encoder.add_temporary(gate);
   if (has_up) {
     encoder.add_temporary(up);
@@ -14663,8 +14664,8 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
     }
   }
   array x_f32(x.shape(), float32, nullptr, {});
-  x_f32.set_data(allocator().malloc(x_f32.nbytes()));
-  node.set_data(allocator().malloc(node.nbytes()));
+  x_f32.set_data(mlx::core::allocator::malloc(x_f32.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   for (const array* input : inputs) {
     encoder.add_temporary(*input);
   }
@@ -14777,7 +14778,7 @@ bool dispatch_gather_qmm_swiglu_fold(
       encoder.device().compute().binding_limit() < 10u) {
     return false;
   }
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   encoder.add_temporary(x);
   encoder.add_temporary(gw);
   encoder.add_temporary(gs);
@@ -14864,7 +14865,7 @@ bool dispatch_bf16_router_matmul_fold(
     return false;
   }
   auto& encoder = get_command_encoder(stream);
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   encoder.add_temporary(x);
   encoder.add_temporary(w);
   ComputeParams params{};
@@ -14961,7 +14962,7 @@ bool dispatch_gather_qmm_wsum_fold(
       encoder.device().compute().binding_limit() < 8u) {
     return false;
   }
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   encoder.add_temporary(x);
   encoder.add_temporary(w);
   encoder.add_temporary(s);
@@ -15044,7 +15045,7 @@ bool dispatch_grouped_rms_norm_fold(
     return false;
   }
   auto& encoder = get_command_encoder(stream);
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   encoder.add_temporary(x);
   encoder.add_temporary(w);
   ComputeParams params{};
@@ -15291,7 +15292,7 @@ bool dispatch_inkling_mg_batch(
           continue;
         }
         if (n.primitive().device() == mlx::core::Device::gpu) {
-          gpu::eval(n);
+          gpu::eval(n, false);
         } else {
           cpu::eval(n);
         }
@@ -15408,9 +15409,9 @@ bool dispatch_inkling_mg_batch(
       fold.plan.pre_in[0][2].shape(0));
   for (int ch = 0; ch < 3; ++ch) {
     fold.plan.pre[ch].set_data(
-        allocator().malloc(fold.plan.pre[ch].nbytes()));
+        mlx::core::allocator::malloc(fold.plan.pre[ch].nbytes()));
     fold.plan.post[ch].set_data(
-        allocator().malloc(fold.plan.post[ch].nbytes()));
+        mlx::core::allocator::malloc(fold.plan.post[ch].nbytes()));
     encoder.add_temporary(fold.plan.pre[ch]);
     encoder.add_temporary(fold.plan.post[ch]);
     encoder.add_temporary(fold.plan.pre_in[ch][0]);
@@ -15545,13 +15546,13 @@ bool dispatch_gdn_eager_conv_fold(
     return false;
   }
 
-  node.set_data(allocator().malloc(node.nbytes()));
+  node.set_data(mlx::core::allocator::malloc(node.nbytes()));
   array& hf = fold.hf_out;
-  hf.set_data(allocator().malloc(hf.nbytes()));
+  hf.set_data(mlx::core::allocator::malloc(hf.nbytes()));
   array cso_tmp(
       Shape{1, 3, static_cast<int>(fold.conv_dim)}, bfloat16, nullptr, {});
   array& cso = fold.conv_state_out ? *fold.conv_state_out : cso_tmp;
-  cso.set_data(allocator().malloc(cso.nbytes()));
+  cso.set_data(mlx::core::allocator::malloc(cso.nbytes()));
 
   encoder.add_temporary(cs);
   encoder.add_temporary(qkv);
@@ -15646,6 +15647,11 @@ bool dispatch_gdn_eager_conv_fold(
 }
 
 
+
+bool fusion_claimed(std::uintptr_t node_id) {
+  return eager_state != nullptr &&
+      eager_state->role_members.find(node_id) != nullptr;
+}
 
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
   static const bool fold_timing =
@@ -16989,7 +16995,7 @@ struct Entry {
   std::vector<array> bounce_inputs;
   bool bounce_done = false;
   // Persistent per-copy token snapshot pools: call_chain used to
-  // allocator().malloc() one fresh buffer per copy per call, so recording
+  // allocator::malloc() one fresh buffer per copy per call, so recording
   // K chained copies paid K host allocations every call. Two pools
   // alternate per call, so the arrays one call returns stay valid until
   // the second following call_chain on this entry rewrites them — a
@@ -17134,7 +17140,7 @@ std::vector<array> call(
     } else {
       const array& src = entry->held_outputs[j];
       array fresh(
-          allocator().malloc(src.nbytes()), src.shape(), src.dtype());
+          allocator::malloc(src.nbytes()), src.shape(), src.dtype());
       copy_gpu(src, fresh, CopyType::Vector, entry->stream);
       outs.push_back(std::move(fresh));
     }
@@ -17341,7 +17347,7 @@ std::vector<array> call_chain(
         entry->bounce_idx.push_back(static_cast<int>(i));
         entry->bounce_src.push_back(carry[i]);
         entry->bounce_inputs.emplace_back(
-            allocator().malloc(held.nbytes()), held.shape(), held.dtype());
+            allocator::malloc(held.nbytes()), held.shape(), held.dtype());
       }
     }
     entry->bounce_done = true;
@@ -17378,7 +17384,7 @@ std::vector<array> call_chain(
     tok_pool.reserve(chain_len);
     for (int i = static_cast<int>(tok_pool.size()); i < chain_len; ++i) {
       tok_pool.emplace_back(
-          allocator().malloc(held_tok.nbytes()),
+          allocator::malloc(held_tok.nbytes()),
           held_tok.shape(),
           held_tok.dtype());
     }
@@ -17586,7 +17592,7 @@ std::vector<array> call_chain(
     } else {
       const array& src = entry->held_outputs[j];
       array fresh(
-          allocator().malloc(src.nbytes()), src.shape(), src.dtype());
+          allocator::malloc(src.nbytes()), src.shape(), src.dtype());
       copy_gpu(src, fresh, CopyType::Vector, entry->stream);
       tail.push_back(std::move(fresh));
     }
@@ -17680,7 +17686,7 @@ void maybe_capture(
     if (!data) {
       return;
     }
-    auto* vb = static_cast<const VulkanBuffer*>(data->buffer.ptr());
+    auto* vb = static_cast<const VulkanBuffer*>(data->buffer().ptr());
     if (!vb) {
       continue;
     }
@@ -17750,7 +17756,7 @@ void maybe_capture(
   for (size_t j = 0; j < outs.size() && !reject; ++j) {
     auto data = outs[j].data_shared_ptr();
     auto* vb = data
-        ? static_cast<const VulkanBuffer*>(data->buffer.ptr())
+        ? static_cast<const VulkanBuffer*>(data->buffer().ptr())
         : nullptr;
     const VkBuffer buf = vb ? vb->buffer : VK_NULL_HANDLE;
     int src = -1;
@@ -17830,7 +17836,7 @@ void maybe_capture(
         }
         auto data = entry.held_outputs[j].data_shared_ptr();
         auto* jvb = data
-            ? static_cast<const VulkanBuffer*>(data->buffer.ptr())
+            ? static_cast<const VulkanBuffer*>(data->buffer().ptr())
             : nullptr;
         if (jvb == nullptr || jvb->buffer != wbuf) {
           continue;
@@ -17863,7 +17869,7 @@ void maybe_capture(
     if (entry.out_src[j] < 0) {
       const array& held = entry.held_outputs[j];
       array fresh(
-          allocator().malloc(held.nbytes()), held.shape(), held.dtype());
+          allocator::malloc(held.nbytes()), held.shape(), held.dtype());
       copy_gpu(held, fresh, CopyType::Vector, stream);
       outs[j] = std::move(fresh);
     }

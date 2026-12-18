@@ -1,7 +1,8 @@
-diff -ruN a/mlx/fast.cpp b/mlx/fast.cpp
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index caf0541..f89f9d7 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -891,6 +891,129 @@
+@@ -890,6 +890,129 @@ array exl3_moe(
         slots, scores})[0];
  }
  
@@ -131,24 +132,25 @@ diff -ruN a/mlx/fast.cpp b/mlx/fast.cpp
  std::vector<array> RMSNorm::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
-@@ -968,6 +1091,13 @@
-   return in_features_ == a_other.in_features_ &&
-       out_features_ == a_other.out_features_ && bits_ == a_other.bits_ &&
+@@ -969,6 +1092,13 @@ bool Exl3Decode::is_equivalent(const Primitive& other) const {
        window_ == a_other.window_;
-+}
-+
+ }
+ 
 +bool Exl3GemvMr::is_equivalent(const Primitive& other) const {
 +  const Exl3GemvMr& a_other = static_cast<const Exl3GemvMr&>(other);
 +  return in_features_ == a_other.in_features_ &&
 +      out_features_ == a_other.out_features_ && bits_ == a_other.bits_ &&
 +      window_ == a_other.window_;
- }
- 
++}
++
  bool RMSNormVJP::is_equivalent(const Primitive& other) const {
-diff -ruN a/mlx/fast.h b/mlx/fast.h
+   const RMSNormVJP& a_other = static_cast<const RMSNormVJP&>(other);
+   return eps_ == a_other.eps_;
+diff --git a/mlx/fast.h b/mlx/fast.h
+index f22ff8d..998598b 100644
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -101,6 +101,23 @@
+@@ -85,6 +85,23 @@ MLX_API array exl3_moe(
      Dtype out_dtype,
      StreamOrDevice s = {});
  
@@ -170,12 +172,13 @@ diff -ruN a/mlx/fast.h b/mlx/fast.h
 +    StreamOrDevice s = {});
 +
  
+ /** Fused layer normalization. */
  MLX_API array layer_norm(
-     const array& x,
-diff -ruN a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 95d5912..347dab2 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -177,6 +177,51 @@
+@@ -177,6 +177,51 @@ class Exl3Decode : public Custom {
    int window_;
  };
  
@@ -227,13 +230,15 @@ diff -ruN a/mlx/fast_primitives.h b/mlx/fast_primitives.h
  class RMSNormVJP : public Custom {
   public:
    RMSNormVJP(
-diff -ruN a/python/src/fast.cpp b/python/src/fast.cpp
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index b17227f..fc45fc3 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -296,6 +296,33 @@
+@@ -295,6 +295,33 @@ void init_fast(nb::module_& parent_module) {
+             array: ``[rows, hidden]`` mixed expert outputs.
        )pbdoc");
  
-   m.def(
++  m.def(
 +      "exl3_gemv_mr",
 +      &mx::fast::exl3_gemv_mr,
 +      "x"_a,
@@ -260,7 +265,6 @@ diff -ruN a/python/src/fast.cpp b/python/src/fast.cpp
 +            array: ``[rows, out_features]`` float32.
 +      )pbdoc");
 +
-+  m.def(
+   m.def(
        "layer_norm",
        &mx::fast::layer_norm,
-       "x"_a,

@@ -1474,6 +1474,17 @@ bool can_reuse_alien_buffer(void*) {
   return true;
 }
 
+bool over_memory_limit() {
+  return omarchy::allocator().get_active_memory() >
+      omarchy::allocator().get_memory_limit();
+}
+
+void move_to_device_memory(Buffer, StreamOrDevice) {
+  // Omarchy buffers are host-visible coherent storage; host writes are
+  // tracked through Buffer::raw_ptr()'s sync_state and flushed by the
+  // next dispatch's barrier, so nothing moves here.
+}
+
 } // namespace allocator
 
 size_t get_active_memory() {

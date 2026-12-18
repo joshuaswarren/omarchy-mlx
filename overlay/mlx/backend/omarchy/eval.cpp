@@ -178,7 +178,11 @@ bool trio_trace_cached() {
 }
 } // namespace
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
+  // Output buffers are always retained to submission (the temporary pin
+  // covers donated storage too), so a cross-stream fence needs no extra
+  // work here.
+  (void)needs_fence;
   static const bool fold_timing =
       std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer total_timer(0, fold_timing);
@@ -322,6 +326,12 @@ void eval(array& arr) {
     }
   }
 
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
+
   // Temporaries flush contract. A buffer must be pinned against
   // incomplete GPU work if and only if some recorded dispatch references
   // it. The eval that records work pins its inputs, outputs, and
@@ -348,9 +358,8 @@ void eval(array& arr) {
       // attached when the batch opens so that every close path
       // (finalize, event flush contract, node budget, host read sync)
       // carries the pairing exactly once.
-      scheduler::notify_new_task(stream);
-      encoder.add_completed_handler(
-          [stream]() { scheduler::notify_task_completion(stream); });
+      auto active = std::make_shared<scheduler::ActiveTask>(stream);
+      encoder.add_completed_handler([active]() { active->done(); });
     }
     // Keep used buffers alive until the submitted work completes. The
     // output is retained too (covers donated storage, where the output

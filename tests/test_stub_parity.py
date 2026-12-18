@@ -4,7 +4,8 @@ series must also gain a cpu-off stub in the same patch.
 The 2026-10-12 report: patches/mlx-floor-divide.patch added NO_GPU(FloorDivide)
 but no NO_CPU(FloorDivide), so MLX_BUILD_CPU=OFF failed to link with an
 undefined vtable. The runtime CI gate builds with the CPU backend on, so it
-never sees that configuration.
+never sees that configuration. That patch was dropped at the v0.33.0 pin —
+FloorDivide, its CPU body and both stubs are upstream now.
 
 This test parses every patches/*.patch for a C++ member definition matching
 `X::eval_cpu(` and requires the same patch to add a `NO_CPU[_MULTI](X)` line.
@@ -49,9 +50,6 @@ class StubParityTests(unittest.TestCase):
                 uncovered[patch.name] = sorted(missing)
         self.assertEqual(uncovered, {}, f"eval_cpu bodies without a NO_CPU stub: {uncovered}")
 
-    def test_floor_divide_stub_is_present(self):
-        text = (PATCHES / "mlx-floor-divide.patch").read_text()
-        self.assertIn("+NO_CPU(FloorDivide)", text.splitlines())
 
 
 if __name__ == "__main__":

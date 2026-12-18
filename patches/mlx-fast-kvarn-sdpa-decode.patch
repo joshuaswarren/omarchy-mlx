@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 618a19d..92d8bf8 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -237,6 +237,7 @@
+@@ -242,6 +242,7 @@ NO_GPU_USE_FALLBACK(InklingConvSdpaDecode)
  NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
  NO_GPU_USE_FALLBACK(InklingRelativeAttention)
  NO_GPU_MULTI(QuantizedSdpaDecode)
@@ -8,110 +10,14 @@
  NO_GPU_USE_FALLBACK(ErgoMoeCombine)
  NO_GPU_USE_FALLBACK(ErgoPostResNorm)
  NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -860,4 +860,25 @@
-     const std::optional<array>& key = std::nullopt,
-     StreamOrDevice s = {});
-
-+// Single-dispatch KVarN K4V2 decode SDPA over packed dual-axis-normalized
-+// tiles (arXiv:2606.03458): 4-bit keys in the per-channel [D, tile]
-+// orientation, 2-bit values in the per-token [tile, D] orientation,
-+// plus an unrotated bf16 residual tail. Decode only (batch 1, q_len 1,
-+// head_dim 128, bf16); every other shape runs the composed fallback.
-+MLX_API array kvarn_sdpa_decode(
-+    const array& q,
-+    const array& k_q,
-+    const array& k_scol,
-+    const array& k_zp,
-+    const array& k_srow,
-+    const array& v_q,
-+    const array& v_srow,
-+    const array& v_zp,
-+    const array& v_scol,
-+    const array& k_res,
-+    const array& v_res,
-+    float scale,
-+    int tile,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -2245,5 +2245,44 @@
-   DEFINE_NAME(CategoricalGumbelArgmax);
-   bool is_equivalent(const Primitive& other) const override;
- };
-
-+// Single-dispatch online-softmax decode SDPA over KVarN K4V2 packed
-+// tiles. 1024-thread workgroup per query head; rotates q once and
-+// un-rotates the P*V accumulator once per subgroup.
-+class KvarnSdpaDecode : public Custom {
-+ public:
-+  explicit KvarnSdpaDecode(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      float scale,
-+      int tile,
-+      int kv_heads)
-+      : Custom(stream, std::move(fallback)),
-+        scale_(scale),
-+        tile_(tile),
-+        kv_heads_(kv_heads) {}
-+
-+  static bool use_fallback(Stream s);
-+
-+  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-+      override {
-+    throw std::runtime_error("NYI");
-+  }
-+
-+  void eval_gpu(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs) override;
-+
-+  DEFINE_NAME(KvarnSdpaDecode);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const {
-+    return std::make_tuple(nullptr, scale_, tile_, kv_heads_);
-+  }
-+
-+ private:
-+  float scale_;
-+  int tile_;
-+  int kv_heads_;
-+};
-+
- } // namespace mlx::core::fast
---- a/python/src/fast.cpp
-+++ b/python/src/fast.cpp
-@@ -1500,4 +1500,21 @@
-         nb::kw_only(),
-         "key"_a = nb::none(),
-         "stream"_a = nb::none());
-+  m.def("kvarn_sdpa_decode",
-+        &mlx::core::fast::kvarn_sdpa_decode,
-+        "q"_a,
-+        "k_q"_a,
-+        "k_scol"_a,
-+        "k_zp"_a,
-+        "k_srow"_a,
-+        "v_q"_a,
-+        "v_srow"_a,
-+        "v_zp"_a,
-+        "v_scol"_a,
-+        "k_res"_a,
-+        "v_res"_a,
-+        nb::kw_only(),
-+        "scale"_a,
-+        "tile"_a = 128,
-+        "stream"_a = nb::none());
- }
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 0190997..b36db23 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -5032,3 +5032,158 @@
+@@ -5130,4 +5130,159 @@ bool CategoricalGumbelArgmax::is_equivalent(const Primitive& other) const {
+   return typeid(other) == typeid(CategoricalGumbelArgmax);
  }
-
+ 
 +bool KvarnSdpaDecode::is_equivalent(const Primitive& other) const {
 +  const auto& p = static_cast<const KvarnSdpaDecode&>(other);
 +  return p.scale_ == scale_ && p.tile_ == tile_ &&
@@ -268,3 +174,109 @@
 +}
 +
  } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index f90af53..1343431 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -865,6 +865,27 @@ MLX_API array categorical_gumbel_argmax(
+     const std::optional<array>& key = std::nullopt,
+     StreamOrDevice s = {});
+ 
++// Single-dispatch KVarN K4V2 decode SDPA over packed dual-axis-normalized
++// tiles (arXiv:2606.03458): 4-bit keys in the per-channel [D, tile]
++// orientation, 2-bit values in the per-token [tile, D] orientation,
++// plus an unrotated bf16 residual tail. Decode only (batch 1, q_len 1,
++// head_dim 128, bf16); every other shape runs the composed fallback.
++MLX_API array kvarn_sdpa_decode(
++    const array& q,
++    const array& k_q,
++    const array& k_scol,
++    const array& k_zp,
++    const array& k_srow,
++    const array& v_q,
++    const array& v_srow,
++    const array& v_zp,
++    const array& v_scol,
++    const array& k_res,
++    const array& v_res,
++    float scale,
++    int tile,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 9f8c8ae..e57557e 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2271,4 +2271,43 @@ class CategoricalGumbelArgmax : public Custom {
+   bool is_equivalent(const Primitive& other) const override;
+ };
+ 
++// Single-dispatch online-softmax decode SDPA over KVarN K4V2 packed
++// tiles. 1024-thread workgroup per query head; rotates q once and
++// un-rotates the P*V accumulator once per subgroup.
++class KvarnSdpaDecode : public Custom {
++ public:
++  explicit KvarnSdpaDecode(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float scale,
++      int tile,
++      int kv_heads)
++      : Custom(stream, std::move(fallback)),
++        scale_(scale),
++        tile_(tile),
++        kv_heads_(kv_heads) {}
++
++  static bool use_fallback(Stream s);
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++
++  DEFINE_NAME(KvarnSdpaDecode);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(nullptr, scale_, tile_, kv_heads_);
++  }
++
++ private:
++  float scale_;
++  int tile_;
++  int kv_heads_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 2040ebb..5e1d657 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1542,4 +1542,21 @@ void init_fast(nb::module_& parent_module) {
+         nb::kw_only(),
+         "key"_a = nb::none(),
+         "stream"_a = nb::none());
++  m.def("kvarn_sdpa_decode",
++        &mlx::core::fast::kvarn_sdpa_decode,
++        "q"_a,
++        "k_q"_a,
++        "k_scol"_a,
++        "k_zp"_a,
++        "k_srow"_a,
++        "v_q"_a,
++        "v_srow"_a,
++        "v_zp"_a,
++        "v_scol"_a,
++        "k_res"_a,
++        "v_res"_a,
++        nb::kw_only(),
++        "scale"_a,
++        "tile"_a = 128,
++        "stream"_a = nb::none());
+ }

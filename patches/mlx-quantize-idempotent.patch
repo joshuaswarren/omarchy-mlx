@@ -1,6 +1,8 @@
+diff --git a/python/mlx/nn/layers/quantized.py b/python/mlx/nn/layers/quantized.py
+index 556057f..70d4a6e 100644
 --- a/python/mlx/nn/layers/quantized.py
 +++ b/python/mlx/nn/layers/quantized.py
-@@ -90,6 +90,9 @@
+@@ -92,6 +92,9 @@ def quantize(
                          "``class_predicate`` must return a bool"
                          " or a dict of parameters to pass to ``to_quantized``"
                      )
@@ -10,10 +12,12 @@
              else:
                  raise ValueError(f"Unable to quantize model of type {type(m)}")
          else:
+diff --git a/python/tests/test_nn.py b/python/tests/test_nn.py
+index d3435b8..14138f9 100644
 --- a/python/tests/test_nn.py
 +++ b/python/tests/test_nn.py
-@@ -266,6 +266,22 @@
-         with self.assertRaises(ValueError) as context:
+@@ -268,6 +268,22 @@ class TestBase(mlx_tests.MLXTestCase):
+         with self.assertRaises(ValueError):
              nn.quantize(m, group_size=32, mode="mxfp8", quantize_input=True)
  
 +    def test_quantize_idempotent(self):

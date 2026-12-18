@@ -1,38 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -257,6 +257,29 @@
-     float norm_eps = 0.0f,
-     StreamOrDevice s = {});
- 
-+// Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual, decode
-+// geometry): group RMSNorm -> g64 affine GEMV -> silu gate -> second
-+// g64 GEMV -> sigmoid*normed mean combine as two dispatches. The weight
-+// row width picks the variant: 4-bit packs (hd/8 u32) and 8-bit (hd/4).
-+// Store-level equivalent of the composed fallback: the outputs agree at
-+// every bf16 store (the fused GEMVs replay the per-word non-fast Q4_ROW
-+// chain, while the composed up GEMV takes qmm_vec's Q4_ROW fast branch,
-+// so the f32 accumulations pair differently). Returns
-+// {mixed [*, d], inject [*, hc]} where d = hyper.shape(-1) / hc.
-+MLX_API std::vector<array> hc_residual_mix(
-+    const array& hyper,
-+    const array& norm_weight,
-+    const array& w_down,
-+    const array& s_down,
-+    const array& b_down,
-+    const array& w_up,
-+    const array& s_up,
-+    const array& b_up,
-+    int lowrank,
-+    int hc,
-+    float eps,
-+    StreamOrDevice s = {});
-+
- // Decode attention of each query over a selected list of K/V cache rows:
- // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
- // (Qwen4 sparse attention). Equivalent to gather + masked
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index d27caee..7e1d094 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2464,6 +2464,86 @@
+@@ -2675,6 +2675,86 @@ std::vector<array> gdn_conv_delta_update(
        /* inputs */ inputs);
  }
  
@@ -119,9 +89,45 @@
  array indexed_attention(
      const array& q,
      const array& keys,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index ca80133..859420a 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -272,6 +272,29 @@ MLX_API std::vector<array> gdn_conv_delta_update(
+     float norm_eps = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Fused Qwen4 hyper-connection mixer (qwen4_exp GatedResidual, decode
++// geometry): group RMSNorm -> g64 affine GEMV -> silu gate -> second
++// g64 GEMV -> sigmoid*normed mean combine as two dispatches. The weight
++// row width picks the variant: 4-bit packs (hd/8 u32) and 8-bit (hd/4).
++// Store-level equivalent of the composed fallback: the outputs agree at
++// every bf16 store (the fused GEMVs replay the per-word non-fast Q4_ROW
++// chain, while the composed up GEMV takes qmm_vec's Q4_ROW fast branch,
++// so the f32 accumulations pair differently). Returns
++// {mixed [*, d], inject [*, hc]} where d = hyper.shape(-1) / hc.
++MLX_API std::vector<array> hc_residual_mix(
++    const array& hyper,
++    const array& norm_weight,
++    const array& w_down,
++    const array& s_down,
++    const array& b_down,
++    const array& w_up,
++    const array& s_up,
++    const array& b_up,
++    int lowrank,
++    int hc,
++    float eps,
++    StreamOrDevice s = {});
++
+ // Decode attention of each query over a selected list of K/V cache rows:
+ // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
+ // (Qwen4 sparse attention). Equivalent to gather + masked
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 3de2405..293f169 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -913,6 +913,112 @@
+@@ -974,6 +974,112 @@ class GdnConvDeltaUpdate : public Custom {
    float norm_eps_;
  };
  
@@ -234,12 +240,15 @@
  // Decode attention over a selected K/V row list (Qwen4 sparse attention).
  // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
  // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 44555ef..c3c0771 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -850,6 +850,29 @@
+@@ -930,6 +930,29 @@ void init_fast(nb::module_& parent_module) {
+             instead. Returns (delta or normed output [B, 1, Hv, Dv], recurrent
              state [B, Hv, Dv, Dk], conv carry-out state [B, K-1, C]).
          )");
-   m.def(
++  m.def(
 +      "hc_residual_mix",
 +      &mlx::core::fast::hc_residual_mix,
 +      "hyper"_a,
@@ -262,7 +271,6 @@
 +            (mixed [*, d], inject [*, hc]); d = hyper.shape(-1) / hc.
 +            Everything it cannot fuse composes exactly those ops.
 +        )");
-+  m.def(
+   m.def(
        "indexed_attention",
        &mlx::core::fast::indexed_attention,
-       "q"_a,

@@ -1,5 +1,7 @@
---- a/mlx/fast.cpp	2026-10-10 17:28:07.995405534 -0500
-+++ b/mlx/fast.cpp	2026-10-10 17:28:08.380402094 -0500
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index caa28a1..b11b11b 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
 @@ -1,5 +1,7 @@
  // Copyright © 2023-2026 Apple Inc.
  #include <cassert>
@@ -8,7 +10,7 @@
  #include <numeric>
  
  #include "mlx/fast.h"
-@@ -253,6 +255,417 @@
+@@ -253,6 +255,417 @@ array rms_norm_scaled(
    return fallback({x, passed_weight})[0];
  }
  
@@ -426,7 +428,7 @@
  std::vector<array> RMSNorm::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
-@@ -325,6 +722,13 @@
+@@ -325,6 +738,13 @@ bool RMSNormScaled::is_equivalent(const Primitive& other) const {
    return eps_ == a_other.eps_ && scale_ == a_other.scale_;
  }
  
@@ -440,17 +442,19 @@
  bool RMSNormVJP::is_equivalent(const Primitive& other) const {
    const RMSNormVJP& a_other = static_cast<const RMSNormVJP&>(other);
    return eps_ == a_other.eps_;
---- a/mlx/fast.h	2026-10-10 17:28:07.995405534 -0500
-+++ b/mlx/fast.h	2026-10-10 17:28:08.380402094 -0500
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 6fe5bf0..0fb7a66 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
 @@ -2,6 +2,7 @@
  
  #pragma once
  
 +#include <cstdint>
  #include <optional>
- #include <variant>
  
-@@ -33,6 +34,44 @@
+ #include "mlx/api.h"
+@@ -17,6 +18,44 @@ MLX_API array rms_norm(
      float eps,
      StreamOrDevice s = {});
  
@@ -492,12 +496,14 @@
 +    float* mid_out);
 +
 +
+ /** Fused layer normalization. */
  MLX_API array layer_norm(
      const array& x,
-     const std::optional<array>& weight,
---- a/mlx/fast_primitives.h	2026-10-10 17:28:07.995405534 -0500
-+++ b/mlx/fast_primitives.h	2026-10-10 17:28:08.380402094 -0500
-@@ -132,6 +132,51 @@
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 13372f2..95d5912 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -132,6 +132,51 @@ class RMSNormScaled : public Custom {
    float scale_;
  };
  
@@ -549,12 +555,15 @@
  class RMSNormVJP : public Custom {
   public:
    RMSNormVJP(
---- a/python/src/fast.cpp	2026-10-10 17:28:07.995405534 -0500
-+++ b/python/src/fast.cpp	2026-10-10 17:28:08.380402094 -0500
-@@ -202,6 +202,46 @@
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 3074629..6677d76 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -201,6 +201,46 @@ void init_fast(nb::module_& parent_module) {
+             array: The normalized, scaled array.
        )pbdoc");
  
-   m.def(
++  m.def(
 +      "exl3_decode",
 +      &mx::fast::exl3_decode,
 +      "trellis"_a,
@@ -594,7 +603,6 @@
 +            array: The decoded weight matrix.
 +      )pbdoc");
 +
-+  m.def(
+   m.def(
        "layer_norm",
        &mx::fast::layer_norm,
-       "x"_a,

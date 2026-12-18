@@ -1952,7 +1952,7 @@ QuantizedLinear make_linear(int n, int k, Dtype dtype, const Stream& stream) {
 }
 
 array project(const array& x, const QuantizedLinear& l, const Stream& s) {
-  return quantized_matmul(x, l.w, l.scales, l.biases, true, 64, 4, "affine", s);
+  return quantized_matmul(x, l.w, l.scales, l.biases, true, 64, 4, "affine", std::nullopt, s);
 }
 
 std::vector<float> flat32(const array& value, const Stream& stream) {
@@ -4864,7 +4864,7 @@ TEST_CASE("fused planner leaves CPU-stream nodes to the CPU") {
   eval({w, q[0], q[1], q[2], x, wb, xb, g, u});
   auto legs = [&](const Stream& s) {
     return std::vector<array>{
-        quantized_matmul(x, q[0], q[1], q[2], true, 64, 4, "affine", s),
+        quantized_matmul(x, q[0], q[1], q[2], true, 64, 4, "affine", std::nullopt, s),
         matmul(xb, transpose(wb, {1, 0}, s), s),
         multiply(multiply(g, sigmoid(g, s), s), u, s)};
   };
@@ -5430,11 +5430,11 @@ RopeEpiOut rope_epi_eval(
     float k_base,
     float k_scale) {
   array qp = quantized_matmul(
-      tp.x, tp.qw, tp.qs, tp.qb, true, 64, 4, "affine", stream);
+      tp.x, tp.qw, tp.qs, tp.qb, true, 64, 4, "affine", std::nullopt, stream);
   array kp = quantized_matmul(
-      tp.x, tp.kw, tp.ks, tp.kb, true, 64, 4, "affine", stream);
+      tp.x, tp.kw, tp.ks, tp.kb, true, 64, 4, "affine", std::nullopt, stream);
   array vp = quantized_matmul(
-      tp.x, tp.vw, tp.vs, tp.vb, true, 64, 4, "affine", stream);
+      tp.x, tp.vw, tp.vs, tp.vb, true, 64, 4, "affine", std::nullopt, stream);
   array qv = transpose(
       reshape(
           qp, Shape{1, tp.t, tp.q_heads, tp.head_dim}, stream),
@@ -6048,7 +6048,7 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
     array k_view = slice(keys_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     uint64_t before = counters().vk_compute_dispatches.load();
     eval({values_out, keys_out, attn, qproj, kproj});
     sync_stream(stream);
@@ -6175,7 +6175,7 @@ TEST_CASE("sdpa online rope batch2: keys-direct window, per-row dispatch, bit-ex
     array v_view = slice(
         values_out, Shape{0, 0, 0, 0}, Shape{B, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     uint64_t before = counters().vk_compute_dispatches.load();
     eval({values_out, keys_out, attn, vproj});
     sync_stream(stream);
@@ -6902,7 +6902,7 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
     array k_view = slice(keys_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     array attn_flat = reshape(
         transpose(attn, {0, 2, 1, 3}, stream), Shape{1, 1, H * D}, stream);
     array gate_flat = reshape(parts[1], Shape{1, 1, H * D}, stream);
@@ -7097,7 +7097,7 @@ TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and r
     array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = transpose(
         fast::scaled_dot_product_attention(
-            qr, k_view, v_view, scale, "", std::nullopt, std::nullopt,
+            qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt,
             false, stream),
         {0, 2, 1, 3},
         stream);
@@ -7370,9 +7370,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
                         bool distinct_x) {
     const array& x2 = distinct_x ? x_alt : in_x;
     array y0 = quantized_matmul(
-        in_x, qa[0], qa[1], qa[2], true, group_size, bits, "affine", s);
+        in_x, qa[0], qa[1], qa[2], true, group_size, bits, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x2, qb[0], qb[1], qb[2], true, group_size, bits, "affine", s);
+        x2, qb[0], qb[1], qb[2], true, group_size, bits, "affine", std::nullopt, s);
     array sum = add(y0, r, s);
     array normed = fast::rms_norm(sum, nw, eps, s);
     array prod = multiply(y1, normed, s);
@@ -7388,9 +7388,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
   // 2. Op change (add vs subtract with same shapes/dtypes).
   {
     array y0 = quantized_matmul(
-        x, q4_a[0], q4_a[1], q4_a[2], true, 64, 4, "affine", s);
+        x, q4_a[0], q4_a[1], q4_a[2], true, 64, 4, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x, q4_b[0], q4_b[1], q4_b[2], true, 64, 4, "affine", s);
+        x, q4_b[0], q4_b[1], q4_b[2], true, 64, 4, "affine", std::nullopt, s);
     array diff = subtract(y0, r, s);
     array normed = fast::rms_norm(diff, nw, 1e-6f, s);
     array prod = multiply(y1, normed, s);
@@ -7404,9 +7404,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     array nw_w = zeros(Shape{256}, bfloat16, s);
     eval({nw_w});
     array y0 = quantized_matmul(
-        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", s);
+        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", s);
+        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", std::nullopt, s);
     array sum = add(y0, r_w, s);
     array normed = fast::rms_norm(sum, nw_w, 1e-6f, s);
     array prod = multiply(y1, normed, s);
@@ -7420,9 +7420,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     array nw_f16 = zeros(Shape{128}, float16, s);
     eval({nw_f16});
     array y0 = quantized_matmul(
-        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", s);
+        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", s);
+        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", std::nullopt, s);
     array sum = add(y0, r_f16, s);
     array normed = fast::rms_norm(sum, nw_f16, 1e-6f, s);
     array prod = multiply(y1, normed, s);
@@ -7491,7 +7491,7 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     array k_view = slice(k_out, Shape{0, 0, 0, 0}, Shape{1, 2, k_len, 128}, s);
     array v_view = slice(v_out, Shape{0, 0, 0, 0}, Shape{1, 2, k_len, 128}, s);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, 0.0883883476f, "", std::nullopt, std::nullopt, false, s);
+        qr, k_view, v_view, 0.0883883476f, -1, "", std::nullopt, std::nullopt, false, s);
     return collect_lazy_tape({k_out, v_out, attn});
   };
   auto k_kv10 = build_kv_step(256, 10, 128, false, 10000.0f, 1.0f, {0, 2, 1, 3});
@@ -7669,11 +7669,11 @@ TEST_CASE("FoldPlanCache reuses decode fold plan bit-exact with fresh KV offsets
       sync_stream(stream);
 
       array qproj = quantized_matmul(
-          step_x, wq[0], wq[1], wq[2], true, 64, 4, "affine", stream);
+          step_x, wq[0], wq[1], wq[2], true, 64, 4, "affine", std::nullopt, stream);
       array kproj = quantized_matmul(
-          step_x, wk[0], wk[1], wk[2], true, 64, 4, "affine", stream);
+          step_x, wk[0], wk[1], wk[2], true, 64, 4, "affine", std::nullopt, stream);
       array vproj = quantized_matmul(
-          step_x, wv[0], wv[1], wv[2], true, 64, 4, "affine", stream);
+          step_x, wv[0], wv[1], wv[2], true, 64, 4, "affine", std::nullopt, stream);
       array qg = reshape(qproj, Shape{1, 1, H, D * 2}, stream);
       auto parts = split(qg, 2, -1, stream);
       array q_t = transpose(parts[0], {0, 2, 1, 3}, stream);
@@ -7698,7 +7698,7 @@ TEST_CASE("FoldPlanCache reuses decode fold plan bit-exact with fresh KV offsets
       array v_view = slice(
           values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
       array attn = fast::scaled_dot_product_attention(
-          qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+          qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
       array attn_flat = reshape(
           transpose(attn, {0, 2, 1, 3}, stream), Shape{1, 1, H * D}, stream);
       array gate_flat = reshape(parts[1], Shape{1, 1, H * D}, stream);
@@ -7706,12 +7706,12 @@ TEST_CASE("FoldPlanCache reuses decode fold plan bit-exact with fresh KV offsets
 
       // SwiGLU + Residual-RMSNorm block in the same eval tape.
       array g = quantized_matmul(
-          step_x, wgate[0], wgate[1], wgate[2], true, 64, 4, "affine", stream);
+          step_x, wgate[0], wgate[1], wgate[2], true, 64, 4, "affine", std::nullopt, stream);
       array u = quantized_matmul(
-          step_x, wup[0], wup[1], wup[2], true, 64, 4, "affine", stream);
+          step_x, wup[0], wup[1], wup[2], true, 64, 4, "affine", std::nullopt, stream);
       array swiglu = multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
       array down = quantized_matmul(
-          swiglu, wdown[0], wdown[1], wdown[2], true, 64, 4, "affine", stream);
+          swiglu, wdown[0], wdown[1], wdown[2], true, 64, 4, "affine", std::nullopt, stream);
       array res_sum = add(down, resid, stream);
       array res_norm = fast::rms_norm(res_sum, norm_post, 1e-6f, stream);
 
@@ -7896,7 +7896,7 @@ TEST_CASE(
     array v_view =
         slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     eval({values_out, keys_out, attn, qproj, kproj});
     sync_stream(stream);
     int64_t last_k = counters().last_dispatched_kernel.load();
@@ -8186,7 +8186,7 @@ TEST_CASE("SdpaCausalFlashCoopmatBF16Steel folds out-transpose bit-exactly") {
       array y = reshape(
           transpose(
               fast::scaled_dot_product_attention(
-                  q, k, v, 1.0f / std::sqrt(static_cast<float>(D)), "causal",
+                  q, k, v, 1.0f / std::sqrt(static_cast<float>(D)), -1, "causal",
                   std::nullopt, std::nullopt, false, stream),
               {0, 2, 1, 3},
               stream),
@@ -8998,7 +8998,7 @@ struct OprojConvNormDepth {
   // o_proj row last when `keep_x`.
   std::vector<array> forward(const Stream& stream, bool keep_x) const {
     array x = quantized_matmul(
-        attn, wq[0], wq[1], wq[2], true, 64, 4, "affine", stream);
+        attn, wq[0], wq[1], wq[2], true, 64, 4, "affine", std::nullopt, stream);
     auto conv = fast::inkling_post_attn_conv_norm(
         st, x, cw, res, 0.4472136f, 1e-6f, true, stream);
     std::vector<array> outs{conv[0], conv[2]};

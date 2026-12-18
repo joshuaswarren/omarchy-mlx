@@ -1,3 +1,5 @@
+diff --git a/mlx/export.cpp b/mlx/export.cpp
+index b2f74ab..0c82571 100644
 --- a/mlx/export.cpp
 +++ b/mlx/export.cpp
 @@ -7,6 +7,9 @@
@@ -10,7 +12,7 @@
  #include "mlx/utils.h"
  #include "mlx/version.h"
  
-@@ -1075,10 +1085,41 @@
+@@ -1076,9 +1079,40 @@ std::vector<array> ImportedFunction::operator()(
    for (auto& [_, v] : sorted_kwargs) {
      inputs.push_back(v);
    }
@@ -30,8 +32,8 @@
    return detail::compile_replace(
        fun->tape, fun->inputs, fun->outputs, inputs, ftable->shapeless);
 +#endif
- }
- 
++}
++
 +#ifdef MLX_OMARCHY_BACKEND
 +std::vector<array> ImportedFunction::call_chain(
 +    const Args& args,
@@ -46,19 +48,19 @@
 +  }
 +  return omarchy::import_replay::call_chain(
 +      fun, ftable, args, tok_in, pos_in, tok_out, chain_len);
-+}
+ }
 +#endif
-+
+ 
  ImportedFunction import_function(const std::string& file) {
    return ImportedFunction{file};
- }
+diff --git a/mlx/export_impl.h b/mlx/export_impl.h
+index 7fd053a..66da6af 100644
 --- a/mlx/export_impl.h
 +++ b/mlx/export_impl.h
-@@ -93,6 +93,19 @@
-   std::vector<array> operator()(const Args& args) const;
+@@ -93,6 +93,19 @@ struct MLX_API ImportedFunction {
    std::vector<array> operator()(const Kwargs& kwargs) const;
    std::vector<array> operator()(const Args& args, const Kwargs& kwargs) const;
-+
+ 
 +  // omarchy: K-step chained dispatch replay — K recipe copies in one
 +  // submission with the sampled token fed back on-device. Returns
 +  // {tok_0..tok_{K-1}} then the outputs under operator()'s convention.
@@ -71,7 +73,7 @@
 +      int pos_in,
 +      int tok_out,
 +      int chain_len) const;
- 
++
    // The metadata saved with the function when it was exported.
    const std::string& metadata() const {
-
+     return metadata_;

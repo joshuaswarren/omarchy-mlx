@@ -1,6 +1,8 @@
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 1df435c..8f6978c 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -363,7 +363,14 @@
+@@ -414,7 +414,14 @@ class RoPE : public Custom {
    DEFINE_INPUT_OUTPUT_SHAPE()
    auto state() const {
      return std::make_tuple(
@@ -16,7 +18,7 @@
    }
    // The fused row RMS norm (rope_rms_norm): inputs[2] carries the weight.
    bool has_norm() const {
-@@ -431,7 +438,15 @@
+@@ -485,7 +492,15 @@ class ScaledDotProductAttention : public Custom {
    bool is_equivalent(const Primitive& other) const override;
  
    DEFINE_NAME(ScaledDotProductAttention);
@@ -33,7 +35,7 @@
    auto state() const {
      return std::make_tuple(
          nullptr,
-@@ -750,7 +765,19 @@
+@@ -818,7 +833,19 @@ class GatedDeltaUpdate : public Custom {
        const std::vector<array>& outputs) override;
  
    DEFINE_NAME(GatedDeltaUpdate);
@@ -54,7 +56,7 @@
    auto state() const {
      return std::make_tuple(nullptr, raw_gates_);
    }
-@@ -820,7 +847,12 @@
+@@ -891,7 +918,12 @@ class GdnConvUpdate : public Custom {
      return qk_eps_;
    }
    DEFINE_NAME(GdnConvUpdate)
@@ -68,7 +70,7 @@
    auto state() const {
      return std::make_tuple(
          nullptr, activate_, qk_key_dim_, qk_scale_q_, qk_scale_k_, qk_eps_);
-@@ -923,7 +955,15 @@
+@@ -994,7 +1026,15 @@ class GdnConvDeltaUpdate : public Custom {
      return norm_eps_;
    }
    DEFINE_NAME(GdnConvDeltaUpdate)
@@ -85,54 +87,11 @@
    auto state() const {
      return std::make_tuple(
          nullptr, key_dim_, qk_scale_q_, qk_scale_k_, qk_eps_, norm_eps_);
---- a/mlx/primitives.h
-+++ b/mlx/primitives.h
-@@ -434,6 +434,10 @@
-   DEFINE_GRADS()
-   DEFINE_NAME(AsStrided)
-   bool is_equivalent(const Primitive& other) const override;
-+  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
-+      override {
-+    return {shape_};
-+  }
-   auto state() const {
-     return std::make_tuple(shape_, strides_, offset_);
-   }
-@@ -1595,6 +1599,7 @@
-   DEFINE_GRADS()
-   DEFINE_NAME(Pad)
-   bool is_equivalent(const Primitive& other) const override;
-+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
-   auto state() const {
-     return std::make_tuple(axes_, low_pad_size_, high_pad_size_);
-   }
-@@ -2111,6 +2116,7 @@
-   DEFINE_GRADS()
-   DEFINE_NAME(Slice)
-   bool is_equivalent(const Primitive& other) const override;
-+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
-   auto state() const {
-     return std::make_tuple(start_indices_, end_indices_, strides_);
-   }
-@@ -2296,6 +2302,7 @@
-   DEFINE_GRADS()
-   DEFINE_NAME(Split)
-   bool is_equivalent(const Primitive& other) const override;
-+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
-   std::pair<Shape, int> state() const {
-     return {indices_, axis_};
-   };
-@@ -2468,6 +2475,7 @@
-   DEFINE_VMAP()
-   const char* name() const override;
-   bool is_equivalent(const Primitive& other) const override;
-+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
-   auto state() const {
-     return dtype_;
-   }
+diff --git a/mlx/primitives.cpp b/mlx/primitives.cpp
+index 717914b..39be4ff 100644
 --- a/mlx/primitives.cpp
 +++ b/mlx/primitives.cpp
-@@ -3419,6 +3419,14 @@
+@@ -3549,6 +3549,14 @@ std::pair<std::vector<array>, std::vector<int>> Pad::vmap(
        {ax}};
  }
  
@@ -147,7 +106,7 @@
  bool Pad::is_equivalent(const Primitive& other) const {
    const Pad& p_other = static_cast<const Pad&>(other);
    return (
-@@ -5066,6 +5074,29 @@
+@@ -5291,6 +5299,29 @@ std::vector<array> Slice::jvp(
    return {slice(tangents[0], start_indices_, end_indices_, strides_, stream())};
  }
  
@@ -177,7 +136,7 @@
  bool Slice::is_equivalent(const Primitive& other) const {
    const Slice& s_other = static_cast<const Slice&>(other);
    return (
-@@ -5588,6 +5619,18 @@
+@@ -5821,6 +5852,18 @@ std::vector<array> Split::jvp(
    return split(tangents[0], indices_, axis_, stream());
  }
  
@@ -196,7 +155,7 @@
  bool Split::is_equivalent(const Primitive& other) const {
    const Split& s_other = static_cast<const Split&>(other);
    return axis_ == s_other.axis_ && indices_ == s_other.indices_;
-@@ -6312,6 +6355,20 @@
+@@ -6617,6 +6660,20 @@ const char* View::name() const {
    return name_.c_str();
  }
  
@@ -217,3 +176,50 @@
  bool View::is_equivalent(const Primitive& other) const {
    const View& a_other = static_cast<const View&>(other);
    return (dtype_ == a_other.dtype_);
+diff --git a/mlx/primitives.h b/mlx/primitives.h
+index 61f304a..d75b291 100644
+--- a/mlx/primitives.h
++++ b/mlx/primitives.h
+@@ -433,6 +433,10 @@ class AsStrided : public UnaryPrimitive {
+   DEFINE_GRADS()
+   DEFINE_NAME(AsStrided)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    return {shape_};
++  }
+   auto state() const {
+     return std::make_tuple(shape_, strides_, offset_);
+   }
+@@ -1607,6 +1611,7 @@ class Pad : public UnaryPrimitive {
+   DEFINE_GRADS()
+   DEFINE_NAME(Pad)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+     return std::make_tuple(axes_, low_pad_size_, high_pad_size_);
+   }
+@@ -2137,6 +2142,7 @@ class Slice : public UnaryPrimitive {
+   DEFINE_GRADS()
+   DEFINE_NAME(Slice)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+     return std::make_tuple(start_indices_, end_indices_, strides_);
+   }
+@@ -2322,6 +2328,7 @@ class Split : public Primitive {
+   DEFINE_GRADS()
+   DEFINE_NAME(Split)
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   std::pair<Shape, int> state() const {
+     return {indices_, axis_};
+   };
+@@ -2494,6 +2501,7 @@ class View : public UnaryPrimitive {
+   DEFINE_VMAP()
+   const char* name() const override;
+   bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+   auto state() const {
+     return dtype_;
+   }

@@ -156,7 +156,7 @@ CacheInputs make_cache(Dtype dtype, Stream stream) {
 
 array sdpa_call(const CacheInputs& in, Stream stream) {
   return fast::scaled_dot_product_attention(
-      in.q, in.k, in.v, kScale, "", {}, std::nullopt, false, stream);
+      in.q, in.k, in.v, kScale, -1, "", {}, std::nullopt, false, stream);
 }
 
 // The f32-score composition the fused route replaced, expressed with the
@@ -243,13 +243,13 @@ TEST_CASE("decode shapes the fused route must refuse fall through to the composi
   uint64_t dispatches = dispatches_for(
       [&] {
         return fast::scaled_dot_product_attention(
-            q2, kv.k, kv.v, kScale, "", {}, std::nullopt, false, stream);
+            q2, kv.k, kv.v, kScale, -1, "", {}, std::nullopt, false, stream);
       },
       stream);
   CHECK(dispatches > 1);
   require_close(
       flat(fast::scaled_dot_product_attention(
-               q2, kv.k, kv.v, kScale, "", {}, std::nullopt, false, stream),
+               q2, kv.k, kv.v, kScale, -1, "", {}, std::nullopt, false, stream),
            stream),
       flat(composition_reference(q2_inputs, stream), stream),
       0.01,
@@ -267,7 +267,7 @@ TEST_CASE("decode shapes the fused route must refuse fall through to the composi
   uint64_t mask_dispatches = dispatches_for(
       [&] {
         return fast::scaled_dot_product_attention(
-            kv.q, kv.k, kv.v, kScale, "", mask, std::nullopt, false, stream);
+            kv.q, kv.k, kv.v, kScale, -1, "", mask, std::nullopt, false, stream);
       },
       stream);
   CHECK(mask_dispatches > 1);
@@ -301,7 +301,7 @@ TEST_CASE("decode shapes the fused route must refuse fall through to the composi
       stream);
   require_close(
       flat(fast::scaled_dot_product_attention(
-               kv.q, kv.k, kv.v, kScale, "", mask, std::nullopt, false, stream),
+               kv.q, kv.k, kv.v, kScale, -1, "", mask, std::nullopt, false, stream),
            stream),
       flat(reshape(masked_out, Shape{1, kHeads, 1, kWidth}, stream), stream),
       0.01,
@@ -498,7 +498,7 @@ HdCacheInputs make_hd_cache(Dtype dtype, int keys, int capacity, Stream stream) 
 
 array hd_sdpa(const HdCacheInputs& in, Stream stream) {
   return fast::scaled_dot_product_attention(
-      in.q, in.k, in.v, kHdScale, "", {}, std::nullopt, false, stream);
+      in.q, in.k, in.v, kHdScale, -1, "", {}, std::nullopt, false, stream);
 }
 
 // The f32-score composition, narrowed like the real route. The head width
@@ -619,7 +619,7 @@ TEST_CASE("batched bf16 decode is one dispatch and per-row bit-identical") {
     const float scale = 1.0f / std::sqrt(float(w.hd));
     auto sdpa = [&](const HdCacheInputs& in) {
       return fast::scaled_dot_product_attention(
-          in.q, in.k, in.v, scale, "", {}, std::nullopt, false, stream);
+          in.q, in.k, in.v, scale, -1, "", {}, std::nullopt, false, stream);
     };
     for (int keys : {37, 263}) {
       CAPTURE(w.hd);
@@ -708,7 +708,7 @@ TEST_CASE("masked batch-2 BF16 decode keeps the composed score semantics") {
   omarchy::get_command_encoder(stream).synchronize();
   auto sdpa = [&](const array& m) {
     return fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(128.0f), "", m, std::nullopt, false, stream);
+        q, k, v, 1.0f / std::sqrt(128.0f), -1, "", m, std::nullopt, false, stream);
   };
   setenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK", "0", 1);
   const auto composed_dispatches = dispatches_for([&] { return sdpa(mask); }, stream);
@@ -771,7 +771,7 @@ TEST_CASE("masked batch-8 BF16 decode keeps the composed score semantics") {
   omarchy::get_command_encoder(stream).synchronize();
   auto sdpa = [&](const array& m) {
     return fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(128.0f), "", m, std::nullopt, false, stream);
+        q, k, v, 1.0f / std::sqrt(128.0f), -1, "", m, std::nullopt, false, stream);
   };
   setenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK", "0", 1);
   const auto composed_dispatches = dispatches_for([&] { return sdpa(mask); }, stream);
@@ -900,7 +900,7 @@ TEST_CASE("G15S f16 decode stays on one-pass below 1024 keys and avoids two-pass
 
     auto run = [&] {
       return fast::scaled_dot_product_attention(
-          q, k, v, kHdScale, "", {}, std::nullopt, false, stream);
+          q, k, v, kHdScale, -1, "", {}, std::nullopt, false, stream);
     };
     const uint64_t expected_dispatches =
         keys < 1024 ? uint64_t{1} : uint64_t{3};

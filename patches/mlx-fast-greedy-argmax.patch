@@ -1,35 +1,20 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -160,6 +160,26 @@
-     float qk_eps = 0.0f,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 15e7177..dab1ecb 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -194,6 +194,7 @@ NO_GPU(View)
+ NO_GPU(MaskedScatter)
  
-+// Greedy token of a transposed affine-quantized projection: the index
-+// argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
-+// logits = quantized_matmul(x, w, scales, biases, transpose=true).
-+// high_bits packs q >> 1 of every 4-bit code q, code e of each 64-code
-+// group at bit 3e of that group's six uint32 words ([N, K * 3 / 32]); a
-+// backend may use it to certify rows that cannot hold the argmax and skip
-+// their exact evaluation. Returns {token (x.shape()[:-1], uint32), stats
-+// (uint32 [3]: rows evaluated exactly, 1 when the full exact path decided
-+// the token, float bits of the max logit or, on the full path, of the
-+// logsumexp; 0 when composed)}.
-+MLX_API std::vector<array> greedy_quantized_argmax(
-+    const array& x,
-+    const array& w,
-+    const array& scales,
-+    const array& biases,
-+    const array& high_bits,
-+    int group_size,
-+    int bits,
-+    StreamOrDevice s = {});
-+
- using TemplateArg = std::variant<int, bool, Dtype>;
- using ScalarArg = std::variant<bool, int, float>;
- 
+ namespace fast {
++NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
+ NO_GPU_USE_FALLBACK(CrossEntropy)
+ NO_GPU_MULTI(CrossEntropyVJP)
+ NO_GPU_USE_FALLBACK(LayerNorm)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index e2a66cb..34b5468 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -1782,6 +1782,62 @@
+@@ -1866,6 +1866,62 @@ std::vector<array> GatedDeltaUpdate::vjp(
    return returned_vjps;
  }
  
@@ -92,9 +77,42 @@
  bool Quantize::is_equivalent(const Primitive& other) const {
    const Quantize& p_other = static_cast<const Quantize&>(other);
    return (
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 5acdf82..574269f 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -158,6 +158,26 @@ MLX_API std::vector<array> gdn_conv_update(
+     float qk_eps = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Greedy token of a transposed affine-quantized projection: the index
++// argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
++// logits = quantized_matmul(x, w, scales, biases, transpose=true).
++// high_bits packs q >> 1 of every 4-bit code q, code e of each 64-code
++// group at bit 3e of that group's six uint32 words ([N, K * 3 / 32]); a
++// backend may use it to certify rows that cannot hold the argmax and skip
++// their exact evaluation. Returns {token (x.shape()[:-1], uint32), stats
++// (uint32 [3]: rows evaluated exactly, 1 when the full exact path decided
++// the token, float bits of the max logit or, on the full path, of the
++// logsumexp; 0 when composed)}.
++MLX_API std::vector<array> greedy_quantized_argmax(
++    const array& x,
++    const array& w,
++    const array& scales,
++    const array& biases,
++    const array& high_bits,
++    int group_size,
++    int bits,
++    StreamOrDevice s = {});
++
+ using TemplateArg = std::variant<int, bool, Dtype>;
+ using ScalarArg = std::variant<bool, int, float>;
+ 
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 3349fb9..54d5cfa 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -450,7 +450,6 @@
+@@ -465,7 +465,6 @@ class ConvertFP8 : public Primitive {
  
    void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
        override;
@@ -102,7 +120,7 @@
    const char* name() const override {
      if (to_fp8_) {
        return "ToFP8";
-@@ -461,13 +460,44 @@
+@@ -476,13 +475,44 @@ class ConvertFP8 : public Primitive {
    bool state() const {
      return to_fp8_;
    };
@@ -149,19 +167,11 @@
  
  class GatedDeltaUpdate : public Custom {
   public:
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -190,6 +190,7 @@
- NO_GPU(MaskedScatter)
- 
- namespace fast {
-+NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
- NO_GPU_USE_FALLBACK(CrossEntropy)
- NO_GPU_MULTI(CrossEntropyVJP)
- NO_GPU_USE_FALLBACK(LayerNorm)
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 401391d..ec81986 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -549,6 +549,38 @@
+@@ -590,6 +590,38 @@ void init_fast(nb::module_& parent_module) {
              Returns:
                  Tuple of (output [B, 1, Hv, Dv], final_state [B, Hv, Dv, Dk])
          )");

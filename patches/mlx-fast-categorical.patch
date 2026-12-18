@@ -1,21 +1,17 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -694,4 +694,15 @@
-     float softcap = 0.0f,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 3d31939..a10f941 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -241,6 +241,7 @@ NO_GPU_USE_FALLBACK(InklingRelativeAttention)
+ NO_GPU_MULTI(QuantizedSdpaDecode)
+ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
+ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
++NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
+ NO_GPU_USE_FALLBACK(QmmQ4Top1)
+ } // namespace fast
  
-+// Sampled tokens of last-axis logits rows under the gumbel-max trick:
-+// argmax(gumbel + logits, axis) per row, with the gumbel draw taken
-+// from `key` (or the default key sequence when nullopt). A backend may
-+// run the whole draw + reduce in one fused dispatch pair; the composed
-+// fallback reproduces random::categorical's elementwise chain exactly.
-+MLX_API array categorical_gumbel_argmax(
-+    const array& logits,
-+    int axis,
-+    const std::optional<array>& key = std::nullopt,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 015fac1..d27caee 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
 @@ -7,6 +7,7 @@
@@ -26,7 +22,7 @@
  #include "mlx/transforms.h"
  #include "mlx/transforms_impl.h"
  
-@@ -4445,4 +4446,42 @@
+@@ -4713,4 +4714,42 @@ array qmm_q4_top1(
        {x, w, scales, biases})[0];
  }
  
@@ -69,9 +65,33 @@
 +}
 +
  } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 890d042..ca80133 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -725,6 +725,17 @@ MLX_API array qmm_q4_top1(
+     float softcap = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Sampled tokens of last-axis logits rows under the gumbel-max trick:
++// argmax(gumbel + logits, axis) per row, with the gumbel draw taken
++// from `key` (or the default key sequence when nullopt). A backend may
++// run the whole draw + reduce in one fused dispatch pair; the composed
++// fallback reproduces random::categorical's elementwise chain exactly.
++MLX_API array categorical_gumbel_argmax(
++    const array& logits,
++    int axis,
++    const std::optional<array>& key = std::nullopt,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index b062875..3de2405 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1818,4 +1818,21 @@
+@@ -1878,4 +1878,21 @@ class QmmQ4Top1 : public Custom {
    float softcap_;
  };
  
@@ -93,11 +113,13 @@
 +};
 +
  } // namespace mlx::core::fast
+diff --git a/mlx/random.cpp b/mlx/random.cpp
+index 652d7d2..31704e2 100644
 --- a/mlx/random.cpp
 +++ b/mlx/random.cpp
-@@ -2,8 +2,11 @@
- 
- #include <algorithm>
+@@ -4,8 +4,11 @@
+ #include <atomic>
+ #include <chrono>
  #include <cmath>
 +#include <cctype>
 +#include <cstdlib>
@@ -107,7 +129,7 @@
  #include "mlx/linalg.h"
  #include "mlx/ops.h"
  #include "mlx/primitives.h"
-@@ -420,6 +423,50 @@
+@@ -445,6 +448,50 @@ array categorical_impl(
      StreamOrDevice s) {
    // searchsorted only takes 1D sequence.
    auto n = logits.shape(axis);
@@ -158,19 +180,11 @@
    if (n > 0 && logits.size() == static_cast<size_t>(n) && !shape.empty()) {
      return categorical_inverse_cdf(reshape(logits, {n}, s), shape, key, s);
    }
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -238,6 +238,7 @@
- NO_GPU_MULTI(QuantizedSdpaDecode)
- NO_GPU_USE_FALLBACK(ErgoMoeCombine)
- NO_GPU_USE_FALLBACK(ErgoPostResNorm)
-+NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
- NO_GPU_USE_FALLBACK(QmmQ4Top1)
- } // namespace fast
- 
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index fe8bba4..44555ef 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1392,4 +1392,10 @@
+@@ -1473,4 +1473,10 @@ void init_fast(nb::module_& parent_module) {
          "unpadded_n"_a = 0,
          "softcap"_a = 0.0f,
          "stream"_a = nb::none());

@@ -1,80 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -907,4 +907,14 @@
-     std::optional<array> sinks = std::nullopt,
-     StreamOrDevice s = {});
- 
-+// SealKV Phase 3 (arXiv:2612.02036): fused GPU block sealing (block mean +
-+// 4-bit offset quantization + residual subtraction + affine quantization).
-+// Returns {q, scales, biases, mean}.
-+MLX_API std::vector<array> sealkv_seal_blocks(
-+    const array& x,
-+    int group_size = 64,
-+    int bits = 4,
-+    int block_size = 16,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -2346,4 +2346,54 @@
-   bool has_sinks_;
- };
- 
-+class SealKvSealBlocks : public Custom {
-+ public:
-+  explicit SealKvSealBlocks(
-+      Stream stream,
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
-+      int group_size,
-+      int bits,
-+      int block_size)
-+      : Custom(stream, std::move(fallback)),
-+        group_size_(group_size),
-+        bits_(bits),
-+        block_size_(block_size) {}
-+
-+  void eval_cpu(
-+      const std::vector<array>& /*inputs*/,
-+      std::vector<array>& /*outputs*/) override {
-+    throw std::runtime_error("[SealKvSealBlocks] CPU eval uses fallback");
-+  }
-+
-+  void eval_gpu(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs) override;
-+
-+  static bool use_fallback(Stream s);
-+
-+  const char* name() const override {
-+    return "SealKvSealBlocks";
-+  }
-+
-+  bool is_equivalent(const Primitive& other) const override {
-+    const auto& o = static_cast<const SealKvSealBlocks&>(other);
-+    return group_size_ == o.group_size_ && bits_ == o.bits_ &&
-+        block_size_ == o.block_size_;
-+  }
-+
-+  std::pair<bool, bool> output_shapes(
-+      const std::vector<array>& /*inputs*/) const {
-+    return {true, true};
-+  }
-+
-+  auto state() const {
-+    return std::make_tuple(group_size_, bits_, block_size_);
-+  }
-+
-+ private:
-+  int group_size_;
-+  int bits_;
-+  int block_size_;
-+};
-+
- } // namespace mlx::core::fast
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 556824a..d40ba3d 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -244,6 +244,7 @@
+@@ -248,6 +248,7 @@ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
  NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
  NO_GPU_USE_FALLBACK(QmmQ4Top1)
  NO_GPU_MULTI(SealKvSdpaDecode)
@@ -82,9 +10,11 @@
  } // namespace fast
  
  namespace distributed {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index bb92ba3..41adcee 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -5354,4 +5354,70 @@
+@@ -5520,4 +5520,70 @@ array sealkv_sdpa_decode(
    return std::move(outputs[0]);
  }
  
@@ -155,9 +85,91 @@
 +}
 +
  } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index dbee1ee..83c7c00 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -924,6 +924,16 @@ MLX_API array sealkv_sdpa_decode(
+     std::optional<array> sinks = std::nullopt,
+     StreamOrDevice s = {});
+ 
++// SealKV Phase 3 (arXiv:2612.02036): fused GPU block sealing (block mean +
++// 4-bit offset quantization + residual subtraction + affine quantization).
++// Returns {q, scales, biases, mean}.
++MLX_API std::vector<array> sealkv_seal_blocks(
++    const array& x,
++    int group_size = 64,
++    int bits = 4,
++    int block_size = 16,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index fab59ed..c5fc374 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2375,4 +2375,54 @@ class SealKvSdpaDecode : public Custom {
+   bool has_sinks_;
+ };
+ 
++class SealKvSealBlocks : public Custom {
++ public:
++  explicit SealKvSealBlocks(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group_size,
++      int bits,
++      int block_size)
++      : Custom(stream, std::move(fallback)),
++        group_size_(group_size),
++        bits_(bits),
++        block_size_(block_size) {}
++
++  void eval_cpu(
++      const std::vector<array>& /*inputs*/,
++      std::vector<array>& /*outputs*/) override {
++    throw std::runtime_error("[SealKvSealBlocks] CPU eval uses fallback");
++  }
++
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++
++  static bool use_fallback(Stream s);
++
++  const char* name() const override {
++    return "SealKvSealBlocks";
++  }
++
++  bool is_equivalent(const Primitive& other) const override {
++    const auto& o = static_cast<const SealKvSealBlocks&>(other);
++    return group_size_ == o.group_size_ && bits_ == o.bits_ &&
++        block_size_ == o.block_size_;
++  }
++
++  std::pair<bool, bool> output_shapes(
++      const std::vector<array>& /*inputs*/) const {
++    return {true, true};
++  }
++
++  auto state() const {
++    return std::make_tuple(group_size_, bits_, block_size_);
++  }
++
++ private:
++  int group_size_;
++  int bits_;
++  int block_size_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index af49bee..6fff3d7 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1540,4 +1540,21 @@
+@@ -1602,4 +1602,21 @@ void init_fast(nb::module_& parent_module) {
          "mask"_a = nb::none(),
          "sinks"_a = nb::none(),
          "stream"_a = nb::none());

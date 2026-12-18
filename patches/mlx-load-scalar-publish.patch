@@ -7,6 +7,8 @@
 # widened I/O window, 40/100 indices-first in the original report).
 # Size-1 loads publish synchronously so the fence is truthful; every
 # multi-element load keeps the pipelined I/O path.
+diff --git a/mlx/backend/common/load.cpp b/mlx/backend/common/load.cpp
+index b53c924..b0fe615 100644
 --- a/mlx/backend/common/load.cpp
 +++ b/mlx/backend/common/load.cpp
 @@ -50,6 +50,14 @@ void Load::eval_cpu(const std::vector<array>& inputs, array& out) {

@@ -1,43 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -270,6 +270,34 @@
-     float scale,
-     StreamOrDevice s = {});
- 
-+// Per-block relevance scores for the Qwen4 sparse-attention indexer:
-+// out[b, s, n] = n < (offset + 1 + s) / compress_ratio
-+//   ? scale * sum_h relu(q[b, h, s] . block_keys[b, n])
-+//   : -inf
-+// Equivalent to relu(q @ block_keys^T).sum(heads) * scale under a causal
-+// block mask, which is what the fallback composes.
-+MLX_API array indexer_scores(
-+    const array& q,
-+    const array& block_keys,
-+    int offset,
-+    int compress_ratio,
-+    float scale,
-+    StreamOrDevice s = {});
-+
-+// Expand a top-k block-column pick into the token-index and visibility
-+// mask pair sparse attention consumes: for output column blk * r + j of
-+// row (b, s), tok = min(col * r + j, kv_len - 1) and valid marks the pick
-+// unmasked (-inf score) and inside the query's causal range. Column k is
-+// the query's own partial block at (offset + 1 + s) / compress_ratio.
-+// Returns {tok [B, S, (k+1)*r] int32, valid [B, S, (k+1)*r] bool}.
-+MLX_API std::vector<array> indexer_expand(
-+    const array& scores,
-+    const array& top,
-+    int offset,
-+    int kv_len,
-+    int compress_ratio,
-+    StreamOrDevice s = {});
-+
- // Greedy token of a transposed affine-quantized projection: the index
- // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
- // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 9e92756..149f2ee 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2523,6 +2523,133 @@
+@@ -2734,6 +2734,133 @@ array indexed_attention(
        /* inputs */ inputs)[0];
  }
  
@@ -171,9 +136,50 @@
  std::vector<array> GatedDeltaUpdate::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index f42fe8c..15ce2df 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -285,6 +285,34 @@ MLX_API array indexed_attention(
+     float scale,
+     StreamOrDevice s = {});
+ 
++// Per-block relevance scores for the Qwen4 sparse-attention indexer:
++// out[b, s, n] = n < (offset + 1 + s) / compress_ratio
++//   ? scale * sum_h relu(q[b, h, s] . block_keys[b, n])
++//   : -inf
++// Equivalent to relu(q @ block_keys^T).sum(heads) * scale under a causal
++// block mask, which is what the fallback composes.
++MLX_API array indexer_scores(
++    const array& q,
++    const array& block_keys,
++    int offset,
++    int compress_ratio,
++    float scale,
++    StreamOrDevice s = {});
++
++// Expand a top-k block-column pick into the token-index and visibility
++// mask pair sparse attention consumes: for output column blk * r + j of
++// row (b, s), tok = min(col * r + j, kv_len - 1) and valid marks the pick
++// unmasked (-inf score) and inside the query's causal range. Column k is
++// the query's own partial block at (offset + 1 + s) / compress_ratio.
++// Returns {tok [B, S, (k+1)*r] int32, valid [B, S, (k+1)*r] bool}.
++MLX_API std::vector<array> indexer_expand(
++    const array& scores,
++    const array& top,
++    int offset,
++    int kv_len,
++    int compress_ratio,
++    StreamOrDevice s = {});
++
+ // Greedy token of a transposed affine-quantized projection: the index
+ // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
+ // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 9f1e091..dbd14d0 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -943,6 +943,116 @@
+@@ -1004,6 +1004,116 @@ class IndexedAttention : public Custom {
    float scale_;
  };
  
@@ -290,12 +296,15 @@
  class GatedDeltaUpdateVJP : public Custom {
   public:
    GatedDeltaUpdateVJP(
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index e758a69..906c4e3 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -848,6 +848,41 @@
+@@ -928,6 +928,41 @@ void init_fast(nb::module_& parent_module) {
+             scaled_dot_product_attention over the picked rows; backends
              without the fused kernel compose exactly that.
          )");
-   m.def(
++  m.def(
 +      "indexer_scores",
 +      &mlx::core::fast::indexer_scores,
 +      "q"_a,
@@ -330,7 +339,6 @@
 +            query's own partial block. Backends without the fused kernel
 +            compose gather + concat + repeat + compare + clamp.
 +        )");
-+  m.def(
+   m.def(
        "metal_kernel",
        [](const std::string& name,
-          const std::vector<std::string>& input_names,

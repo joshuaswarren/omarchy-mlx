@@ -1,3 +1,5 @@
+diff --git a/python/src/buffer.h b/python/src/buffer.h
+index 693fe87..7fa65de 100644
 --- a/python/src/buffer.h
 +++ b/python/src/buffer.h
 @@ -7,6 +7,9 @@
@@ -10,7 +12,7 @@
  
  // Only defined in >= Python 3.9
  // https://github.com/python/cpython/blob/f6cdc6b4a191b75027de342aa8b5d344fb31313e/Include/typeslots.h#L2-L3
-@@ -133,15 +136,35 @@
+@@ -133,15 +136,35 @@ extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
      bool copied = false;
      mx::array* src = &a;
      std::optional<mx::array> packed;

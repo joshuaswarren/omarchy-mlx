@@ -1,3 +1,5 @@
+diff --git a/mlx/linalg.cpp b/mlx/linalg.cpp
+index 9ae6c88..a4b9c14 100644
 --- a/mlx/linalg.cpp
 +++ b/mlx/linalg.cpp
 @@ -12,24 +12,23 @@

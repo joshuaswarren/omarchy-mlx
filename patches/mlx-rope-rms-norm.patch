@@ -1,44 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -48,6 +48,35 @@
-     const std::optional<array>& freqs = std::nullopt,
-     StreamOrDevice s = {});
- 
-+// rope + row RMS norm fused (the attention q/k q_norm/k_norm -> rope chain):
-+// the row-wise RMS normalization `rms_norm(x, weight, eps)` is computed
-+// inside the rope dispatch and the rotation consumes the rounded normalized
-+// values, so the result is bit-identical to
-+// `rope(rms_norm(x, weight, eps), ...)` while saving one dependent dispatch
-+// per call. Freqs are not supported (base variant only); everything the
-+// backend cannot fuse composes the exact eager chain via the fallback.
-+MLX_API array rope_rms_norm(
-+    const array& x,
-+    int dims,
-+    const array& weight,
-+    float eps,
-+    bool traditional,
-+    std::optional<float> base,
-+    float scale,
-+    int offset,
-+    StreamOrDevice s = {});
-+
-+MLX_API array rope_rms_norm(
-+    const array& x,
-+    int dims,
-+    const array& weight,
-+    float eps,
-+    bool traditional,
-+    std::optional<float> base,
-+    float scale,
-+    const array& offset,
-+    StreamOrDevice s = {});
-+
- /** Computes: O = softmax(Q @ K.T) @ V **/
- MLX_API array scaled_dot_product_attention(
-     const array& queries,
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 51ca63f..cfedea6 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -472,7 +472,9 @@
+@@ -472,7 +472,9 @@ array rope(
      float base,
      float scale,
      bool forward,
@@ -49,7 +13,7 @@
    auto& x = inputs[0];
    auto& offset = inputs[1];
    if (x.ndim() < 3) {
-@@ -531,10 +533,61 @@
+@@ -531,10 +533,61 @@ array rope(
          << " but got shape " << inputs[2].shape() << ".";
      throw std::invalid_argument(msg.str());
    }
@@ -113,7 +77,7 @@
      auto shape = x.shape();
      if (x.ndim() == 3) {
        x = expand_dims(x, 1, s);
-@@ -566,8 +619,9 @@
+@@ -566,8 +619,9 @@ array rope(
            s);
      };
  
@@ -125,7 +89,7 @@
      auto theta = multiply(expand_dims(positions, -1, s), inv_freqs, s);
      auto coss = astype(cos(theta, s), t, s);
      auto sins = astype(sin(theta, s), t, s);
-@@ -618,17 +672,104 @@
+@@ -618,17 +672,104 @@ array rope(
      }
    };
    auto stream = to_stream(s);
@@ -233,7 +197,7 @@
  array rope(
      const array& x,
      int dims,
-@@ -677,6 +818,14 @@
+@@ -677,6 +818,14 @@ std::vector<array> RoPE::vjp(
      const std::vector<int>& argnums,
      const std::vector<array>& outputs) {
    auto s = stream();
@@ -248,7 +212,7 @@
    auto fallback = [dims = dims_,
                     traditional = traditional_,
                     base = base_,
-@@ -707,7 +856,8 @@
+@@ -707,7 +856,8 @@ bool RoPE::is_equivalent(const Primitive& other) const {
    return (
        dims_ == a_other.dims_ && base_ == a_other.base_ &&
        scale_ == a_other.scale_ && traditional_ == a_other.traditional_ &&
@@ -258,9 +222,51 @@
  }
  
  /** Computes: O = softmax(Q @ K.T) @ V **/
+diff --git a/mlx/fast.h b/mlx/fast.h
+index f837b53..d067d18 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -51,6 +51,35 @@ MLX_API array rope(
+     const std::optional<array>& freqs = std::nullopt,
+     StreamOrDevice s = {});
+ 
++// rope + row RMS norm fused (the attention q/k q_norm/k_norm -> rope chain):
++// the row-wise RMS normalization `rms_norm(x, weight, eps)` is computed
++// inside the rope dispatch and the rotation consumes the rounded normalized
++// values, so the result is bit-identical to
++// `rope(rms_norm(x, weight, eps), ...)` while saving one dependent dispatch
++// per call. Freqs are not supported (base variant only); everything the
++// backend cannot fuse composes the exact eager chain via the fallback.
++MLX_API array rope_rms_norm(
++    const array& x,
++    int dims,
++    const array& weight,
++    float eps,
++    bool traditional,
++    std::optional<float> base,
++    float scale,
++    int offset,
++    StreamOrDevice s = {});
++
++MLX_API array rope_rms_norm(
++    const array& x,
++    int dims,
++    const array& weight,
++    float eps,
++    bool traditional,
++    std::optional<float> base,
++    float scale,
++    const array& offset,
++    StreamOrDevice s = {});
++
+ /** Computes: O = softmax(Q @ K.T) @ V **/
+ MLX_API array scaled_dot_product_attention(
+     const array& queries,
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index ceae8f2..4ce3eaa 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -226,13 +226,17 @@
+@@ -232,13 +232,17 @@ class RoPE : public Custom {
        bool traditional,
        float base,
        float scale,
@@ -280,7 +286,7 @@
  
    static bool use_fallback(Stream s);
  
-@@ -256,6 +260,13 @@
+@@ -262,6 +266,13 @@ class RoPE : public Custom {
      return std::make_tuple(
          nullptr, dims_, traditional_, base_, scale_, forward_);
    }
@@ -294,7 +300,7 @@
  
   private:
    int dims_;
-@@ -263,6 +274,8 @@
+@@ -269,6 +280,8 @@ class RoPE : public Custom {
    float base_;
    float scale_;
    bool forward_;
@@ -303,12 +309,15 @@
  };
  
  class ScaledDotProductAttention : public Custom {
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 2539931..7ff1e43 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -257,6 +257,56 @@
+@@ -256,6 +256,56 @@ void init_fast(nb::module_& parent_module) {
+             array: The output array.
        )pbdoc");
  
-   m.def(
++  m.def(
 +      "rope_rms_norm",
 +      [](const mx::array& a,
 +         int dims,
@@ -358,7 +367,6 @@
 +            array: The output array.
 +      )pbdoc");
 +
-+  m.def(
+   m.def(
        "scaled_dot_product_attention",
        [](const mx::array& queries,
-          const mx::array& keys,

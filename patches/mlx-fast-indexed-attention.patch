@@ -1,28 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -257,6 +257,19 @@
-     float norm_eps = 0.0f,
-     StreamOrDevice s = {});
- 
-+// Decode attention of each query over a selected list of K/V cache rows:
-+// softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
-+// (Qwen4 sparse attention). Equivalent to gather + masked
-+// scaled_dot_product_attention over the picked rows, which is what the
-+// fallback composes.
-+MLX_API array indexed_attention(
-+    const array& q,
-+    const array& keys,
-+    const array& values,
-+    const array& indices,
-+    float scale,
-+    StreamOrDevice s = {});
-+
- // Greedy token of a transposed affine-quantized projection: the index
- // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
- // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 1ab0a57..9e92756 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2463,6 +2463,65 @@
+@@ -2674,6 +2674,65 @@ std::vector<array> gdn_conv_delta_update(
        /* inputs */ inputs);
  }
  
@@ -88,9 +68,35 @@
  
  std::vector<array> GatedDeltaUpdate::vjp(
      const std::vector<array>& primals,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index f59a587..f42fe8c 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -272,6 +272,19 @@ MLX_API std::vector<array> gdn_conv_delta_update(
+     float norm_eps = 0.0f,
+     StreamOrDevice s = {});
+ 
++// Decode attention of each query over a selected list of K/V cache rows:
++// softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
++// (Qwen4 sparse attention). Equivalent to gather + masked
++// scaled_dot_product_attention over the picked rows, which is what the
++// fallback composes.
++MLX_API array indexed_attention(
++    const array& q,
++    const array& keys,
++    const array& values,
++    const array& indices,
++    float scale,
++    StreamOrDevice s = {});
++
+ // Greedy token of a transposed affine-quantized projection: the index
+ // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
+ // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 23c1254..9f1e091 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -891,6 +891,58 @@
+@@ -952,6 +952,58 @@ class GdnConvDeltaUpdate : public Custom {
    float norm_eps_;
  };
  
@@ -149,12 +155,15 @@
  class GatedDeltaUpdateVJP : public Custom {
   public:
    GatedDeltaUpdateVJP(
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 7561af6..e758a69 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -831,6 +831,23 @@
+@@ -911,6 +911,23 @@ void init_fast(nb::module_& parent_module) {
+             instead. Returns (delta or normed output [B, 1, Hv, Dv], recurrent
              state [B, Hv, Dv, Dk], conv carry-out state [B, K-1, C]).
          )");
-   m.def(
++  m.def(
 +      "indexed_attention",
 +      &mlx::core::fast::indexed_attention,
 +      "q"_a,
@@ -171,7 +180,6 @@
 +            scaled_dot_product_attention over the picked rows; backends
 +            without the fused kernel compose exactly that.
 +        )");
-+  m.def(
+   m.def(
        "metal_kernel",
        [](const std::string& name,
-          const std::vector<std::string>& input_names,
