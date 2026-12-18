@@ -1,0 +1,90 @@
+--- a/omlx/speculative/dflash/kernels.py
++++ b/omlx/speculative/dflash/kernels.py
+@@ -5,6 +5,8 @@
+ 
+ import mlx.core as mx
+ 
++from ..._compat_gate import custom_kernels_available as _cka
++
+ # ``_grouped_dynamic_convolve`` for one of the two kernel sets in
+ # ``dynamic`` (B, L, 2, KS, G), one thread per output element, with the bf16
+ # rounding of each op in the composed version.
+@@ -27,8 +29,35 @@
+ _CONV_KERNEL = None
+ 
+ 
++def _convolve_reference(conv, hidden: mx.array, dynamic: mx.array, which: int) -> mx.array:
++    """``_convolve`` in plain MLX ops for backends without fast kernels."""
++    batch, length, width = hidden.shape
++    taps = conv.kernel_size
++    base = mx.reshape(conv.base_kernel, (2 * taps, width))[
++        which * taps : (which + 1) * taps
++    ]
++    dyn = mx.repeat(dynamic[:, :, which], conv.group_size, axis=-1)
++    out = mx.zeros_like(hidden)
++    for o in range(taps):
++        shifted = (
++            hidden
++            if o == 0
++            else mx.concatenate(
++                [
++                    mx.zeros((batch, o, width), dtype=hidden.dtype),
++                    hidden[:, : length - o],
++                ],
++                axis=1,
++            )
++        )
++        out = out + (base[o][None, None, :] + dyn[:, :, o, :]) * shifted
++    return out
++
++
+ def _convolve(conv, hidden: mx.array, dynamic: mx.array, which: int) -> mx.array:
+     global _CONV_KERNEL
++    if not _cka():
++        return _convolve_reference(conv, hidden, dynamic, which)
+     if _CONV_KERNEL is None:
+         _CONV_KERNEL = mx.fast.metal_kernel(
+             name="omlx_dflash2_conv",
+@@ -74,7 +103,6 @@
+ # (as ``selection.sample_candidates``) and draws by inverse CDF. Temperature <= 0
+ # takes the first argmax.
+ _SELECT_SOURCE = """
+-    constexpr int C = 16;
+     uint lane = thread_index_in_simdgroup;
+     uint sg = simdgroup_index_in_threadgroup;
+     uint b = threadgroup_position_in_grid.x;
+@@ -298,6 +326,7 @@
+         and mask.dtype == mx.bool_
+         and mask.ndim == 4
+         and mask.shape[:3] == (1, 1, queries.shape[2])
++        and _cka()
+     )
+ 
+ 
+--- a/omlx/speculative/dflash/selection.py
++++ b/omlx/speculative/dflash/selection.py
+@@ -7,6 +7,7 @@
+ 
+ import mlx.core as mx
+ 
++from ..._compat_gate import custom_kernels_available as _cka
+ from ...patches.mlx_lm_mtp import batch_generator as bg
+ from ...patches.mlx_lm_mtp import batched_head
+ from ...utils.sampling import top_k_indices
+@@ -122,6 +123,7 @@
+         and not hasattr(selector.successor_codebook, "scales")
+         and pcb.shape[-1] % 32 == 0
+         and hidden.shape[1] <= 32
++        and _cka()
+     )
+ 
+ 
+@@ -183,7 +185,7 @@
+             params,
+             mx.random.uniform(shape=(batch, length)),
+         ],
+-        template=[("P", length), ("R", pcb.shape[-1])],
++        template=[("P", length), ("R", pcb.shape[-1]), ("C", 16)],
+         grid=(32 * selector.top_k * batch, 1, 1),
+         threadgroup=(32 * selector.top_k, 1, 1),
+         output_shapes=[
