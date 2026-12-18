@@ -1,0 +1,14 @@
+diff --git a/omlx/engine_core.py b/omlx/engine_core.py
+index cd30aa9..0e07760 100644
+--- a/omlx/engine_core.py
++++ b/omlx/engine_core.py
+@@ -61,7 +61,8 @@
+ logger = logging.getLogger(__name__)
+ 
+ # mlx: the first head dim 72 or 80 attention call fixes its padding for the process
+-mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)
++if hasattr(mx, "config"):
++    mx.config.update("MLX_SDPA_PAD_HEAD_DIM", 1)
+ 
+ # Text that shows a client nothing: whitespace and whole tags such as <think>
+ # or <|channel|>. Decided on shape, so no model's tag names live here.
