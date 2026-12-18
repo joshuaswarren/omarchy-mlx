@@ -1,0 +1,83 @@
+##### dose pass 1 (Qwen3-4B only; the 9B legs of this pass failed on a missing chat template and were rerun in pass 2)
+== Qwen3-4B-4bit: legs=19 distinct-ids-hashes=1 ['b6e673343c844fa0']
+arm    n   median     mean      min      max    vs N  per-round ratio to N
+N      3   130.92   130.81   130.05   131.47  +0.00%  1.000 1.000 1.000
+D10    3   131.49   131.31   130.56   131.87  +0.44%  1.014 1.004 0.993
+D15    3   130.90   130.76   130.37   131.01  -0.02%  1.007 0.996 0.997
+D20    3   135.79   135.99   135.30   136.88  +3.72%  1.044 1.046 1.029
+D25    3   131.54   131.55   131.21   131.90  +0.47%  1.009 1.007 1.001
+D30    3   138.03   137.58   136.32   138.38  +5.43%  1.048 1.057 1.050
+
+##### dose pass 2
+== Qwen3-4B-4bit: legs=19 distinct-ids-hashes=1 ['b6e673343c844fa0']
+arm    n   median     mean      min      max    vs N  per-round ratio to N
+N      3   130.92   130.82   130.43   131.10  +0.00%  1.000 1.000 1.000
+D20    3   136.08   136.08   134.99   137.16  +3.94%  1.035 1.046 1.039
+D30    3   135.03   135.70   134.97   137.11  +3.14%  1.051 1.030 1.031
+D35    3   142.33   142.19   141.40   142.83  +8.72%  1.084 1.089 1.087
+D40    3   140.76   140.68   140.43   140.85  +7.52%  1.077 1.074 1.075
+D50    3   134.82   134.82   134.42   135.22  +2.98%  1.031 1.028 1.033
+== Qwen3.5-2B-MLX-4bit: legs=19 distinct-ids-hashes=1 ['d4d472c6cdf80f56']
+arm    n   median     mean      min      max    vs N  per-round ratio to N
+N      3   206.33   206.06   205.35   206.50  +0.00%  1.000 1.000 1.000
+D20    3   192.64   188.71   179.03   194.47  -6.64%  0.943 0.872 0.933
+D30    3   211.92   216.17   211.43   225.17  +2.71%  1.027 1.030 1.090
+D35    3   215.94   217.50   210.68   225.87  +4.66%  1.021 1.052 1.094
+D40    3   188.10   188.15   181.94   194.41  -8.84%  0.942 0.916 0.881
+D50    3   189.38   190.49   187.60   194.49  -8.21%  0.909 0.922 0.942
+== Qwen3.8-9B-mlx-4Bit: legs=19 distinct-ids-hashes=1 ['ecd8ff220800944a']
+arm    n   median     mean      min      max    vs N  per-round ratio to N
+N      3    69.16    69.18    69.08    69.29  +0.00%  1.000 1.000 1.000
+D20    3    68.86    68.93    68.79    69.13  -0.43%  0.995 1.001 0.994
+D30    3    71.55    71.50    71.40    71.56  +3.46%  1.032 1.036 1.033
+D35    3    71.17    71.09    70.85    71.26  +2.91%  1.029 1.032 1.023
+D40    3    71.17    71.14    71.07    71.19  +2.91%  1.028 1.031 1.027
+D50    3    71.24    71.22    71.07    71.35  +3.01%  1.028 1.033 1.028
+
+##### dose pass 3 (small model)
+== qwen35-0.8b-4bit: legs=19 distinct-ids-hashes=1 ['ecd8ff220800944a']
+arm    n   median     mean      min      max    vs N  per-round ratio to N
+N      3   222.55   221.30   215.20   226.14  +0.00%  1.000 1.000 1.000
+D20    3   239.50   241.23   238.34   245.86  +7.62%  1.105 1.059 1.108
+D25    3   264.65   264.06   261.64   265.89 +18.92%  1.195 1.170 1.216
+D30    3   261.74   263.34   261.21   267.08 +17.61%  1.176 1.155 1.241
+D35    3   198.03   197.59   195.12   199.61 -11.02%  0.890 0.863 0.928
+D40    3   198.07   198.03   197.19   198.84 -11.00%  0.893 0.872 0.920
+
+##### confirmatory parity and ABBA
+=== PARITY: full float32 logprob vector hashed at every decode step, arm A vs arm B
+Qwen3-4B-4bit          ctx512   prompt_tokens=459   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3-4B-4bit          ctx2048  prompt_tokens=1929  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.8-9B-mlx-4Bit    ctx512   prompt_tokens=451   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.8-9B-mlx-4Bit    ctx2048  prompt_tokens=1921  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.5-2B-MLX-4bit    ctx512   prompt_tokens=460   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.5-2B-MLX-4bit    ctx2048  prompt_tokens=1930  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+qwen35-0.8b-4bit       ctx512   prompt_tokens=451   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+qwen35-0.8b-4bit       ctx2048  prompt_tokens=1921  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+
+=== ABBA: 12 interleaved legs per cell after one discarded warm leg (A B B A B A A B A B B A)
+Qwen3-4B-4bit          ctx512   A med  130.50  B med  137.34  B/A 1.0524 (+5.24%)  nA=6 nC=6  pairs B>A 6/6  pair B/A min 1.0392 max 1.0622  B legs all above A legs  ids=['b6e673343c84']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [129.64, 130.14, 130.42, 130.59, 130.84, 131.24]
+   B legs [135.97, 136.84, 137.22, 137.46, 137.7, 138.02]
+Qwen3-4B-4bit          ctx2048  A med  119.25  B med  124.81  B/A 1.0465 (+4.65%)  nA=6 nC=6  pairs B>A 5/6  pair B/A min 0.8895 max 1.0496  legs overlap  ids=['01e769fe835f']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [113.24, 118.98, 119.18, 119.33, 119.49, 119.81]
+   B legs [100.73, 124.34, 124.79, 124.82, 124.88, 125.04]
+Qwen3.8-9B-mlx-4Bit    ctx512   A med   62.18  B med   67.47  B/A 1.0850 (+8.50%)  nA=6 nC=6  pairs B>A 6/6  pair B/A min 1.0236 max 1.1426  legs overlap  ids=['ecd8ff220800']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [61.62, 61.98, 62.07, 62.29, 64.12, 69.8]
+   B legs [67.04, 67.3, 67.37, 67.56, 71.17, 71.45]
+Qwen3.8-9B-mlx-4Bit    ctx2048  A med   55.25  B med   58.84  B/A 1.0648 (+6.48%)  nA=6 nC=6  pairs B>A 6/6  pair B/A min 1.0161 max 1.1399  legs overlap  ids=['ecd8ff220800']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [51.91, 52.22, 55.1, 55.41, 57.02, 57.19]
+   B legs [56.3, 56.59, 58.71, 58.96, 59.02, 59.17]
+Qwen3.5-2B-MLX-4bit    ctx512   A med  206.05  B med  220.44  B/A 1.0698 (+6.98%)  nA=6 nC=6  pairs B>A 6/6  pair B/A min 1.0273 max 1.1312  B legs all above A legs  ids=['d4d472c6cdf8']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [205.2, 205.68, 205.88, 206.22, 206.3, 206.31]
+   B legs [211.25, 211.94, 215.46, 225.42, 231.07, 233.37]
+Qwen3.5-2B-MLX-4bit    ctx2048  A med  171.25  B med  198.17  B/A 1.1572 (+15.72%)  nA=6 nC=6  pairs B>A 6/6  pair B/A min 1.1508 max 1.1699  B legs all above A legs  ids=['32b9cad325b1']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [170.08, 170.11, 171.13, 171.37, 171.41, 171.86]
+   B legs [196.94, 197.58, 197.77, 198.57, 198.68, 199.01]
+qwen35-0.8b-4bit       ctx512   A med  225.77  B med  254.31  B/A 1.1264 (+12.64%)  nA=6 nC=6  pairs B>A 6/6  pair B/A min 1.0813 max 1.1688  B legs all above A legs  ids=['ecd8ff220800']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [218.92, 220.87, 224.5, 227.04, 235.04, 240.52]
+   B legs [244.62, 253.58, 254.15, 254.47, 262.4, 264.91]
+qwen35-0.8b-4bit       ctx2048  A med  235.09  B med  239.25  B/A 1.0177 (+1.77%)  nA=6 nC=6  pairs B>A 4/6  pair B/A min 0.9581 max 1.1167  legs overlap  ids=['ecd8ff220800']  dev=NVIDIA GeForce RTX 5060 Ti
+   A legs [224.68, 233.99, 234.56, 235.61, 235.62, 235.64]
+   B legs [224.19, 227.63, 236.62, 241.87, 250.63, 250.89]
+
