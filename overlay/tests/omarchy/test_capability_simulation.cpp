@@ -2916,6 +2916,9 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   // COMPUTE_BARRIER resolves the setting arg upstream; -1 is unset.
   CHECK(!select_compute_barrier(g15g, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1));
   CHECK(select_compute_barrier(g15g, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1));
+  // G14C joined the compute-scoped route on its own m2-host ABBA
+  // (receipts/2026-12-18-g14c-compute-barrier, +0.44% mean, ids identical).
+  CHECK(select_compute_barrier("Apple M2 Max (G14C B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1));
 
   // -- In-body env overrides toggle on the M3 names -----------------------
   auto env_bool = [](const char* name, auto pred, bool unset_value) {
