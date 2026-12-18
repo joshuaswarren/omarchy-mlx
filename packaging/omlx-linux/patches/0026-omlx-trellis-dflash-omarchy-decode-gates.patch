@@ -1,0 +1,112 @@
+--- a/omlx/oqh/trellis.py
++++ b/omlx/oqh/trellis.py
+@@ -25,6 +25,7 @@
+ from mlx.utils import tree_unflatten
+ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+ 
++from .._compat_gate import is_omarchy
+ from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
+ from ..patches.moe_slot_cache import expert_groups
+ from ..patches.qwen35_moe_router import (
+@@ -110,6 +111,17 @@
+         rows = x.size // x.shape[-1]
+         if rows == 0:
+             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
++        if is_omarchy():
++            # DensePrefill's GEMM_SIMD source uses simdgroup_matrix, which
++            # the Omarchy Vulkan backend refuses; decode is row-exact, so
++            # run it in QMV_MAX_ROWS chunks for any row count.
++            flat = x.reshape(rows, -1)
++            outs = [
++                self._decoded(flat[i : i + QMV_MAX_ROWS], decode)
++                for i in range(0, rows, QMV_MAX_ROWS)
++            ]
++            y = outs[0] if len(outs) == 1 else mx.concatenate(outs)
++            return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+         if rows <= gemv.MAX_ROWS or (
+             rows <= QMV_MAX_ROWS
+             and (
+@@ -289,7 +301,7 @@
+         ids = indices.reshape(-1, k)
+         weights = scores.reshape(-1, k) if scores is not None else None
+         skip = residual.reshape(-1, hidden) if residual is not None else None
+-        if len(rows) > moe.decode_rows():
++        if len(rows) > moe.decode_rows() and not is_omarchy():
+             return self._prefill(rows, ids, weights, skip).reshape(shape)
+         step = self.cache.capacity // k
+         outputs = []
+--- a/omlx/custom_kernels/trellis/moe.py
++++ b/omlx/custom_kernels/trellis/moe.py
+@@ -26,6 +26,7 @@
+ 
+ import mlx.core as mx
+ 
++from ..._compat_gate import is_omarchy
+ from ...patches import live_rows
+ from ...patches.qwen35_moe_router import TOPK_HEADER
+ from ..nax import is_nax_available
+@@ -1382,6 +1383,28 @@
+         x, scores = x.astype(mx.bfloat16), scores.astype(mx.bfloat16)
+         if rows <= decode_rows():
+             return self.decode(x, inds, scores, residual, dtype)
++        if is_omarchy():
++            # The prefill GEMM uses simdgroup_matrix, which the Omarchy
++            # Vulkan backend refuses; decode is row-exact, so chunk the
++            # rows through it instead.
++            step = decode_rows()
++            xf = x.reshape(rows, self.hidden)
++            indf = inds.reshape(rows, -1)
++            socf = scores.reshape(rows, -1)
++            resf = (
++                None if residual is None else residual.reshape(rows, self.hidden)
++            )
++            outs = [
++                self.decode(
++                    xf[s : s + step],
++                    indf[s : s + step],
++                    socf[s : s + step],
++                    None if resf is None else resf[s : s + step],
++                    dtype,
++                )
++                for s in range(0, rows, step)
++            ]
++            return mx.concatenate(outs).reshape(x.shape)
+         res = mx.zeros_like(x) if residual is None else residual
+         return self.prefill(
+             x.reshape(rows, self.hidden),
+@@ -1404,6 +1427,16 @@
+             y = self._contributions(flat_x, flat_i, ones)
+             if y.dtype == mx.float32:
+                 y = y.reshape(rows, k, -1, h).sum(axis=2)
++        elif is_omarchy():
++            step = decode_rows()
++            ys = []
++            for s in range(0, rows, step):
++                part = slice(s, min(s + step, rows))
++                y = self._contributions(flat_x[part], flat_i[part], ones[part])
++                if y.dtype == mx.float32:
++                    y = y.reshape(-1, k, -1, h).sum(axis=2)
++                ys.append(y)
++            y = mx.concatenate(ys)
+         else:
+             contrib, inv = self._prefill_contributions(flat_x, flat_i, ones)
+             y = contrib[inv]
+--- a/omlx/speculative/dflash/kernels.py
++++ b/omlx/speculative/dflash/kernels.py
+@@ -5,7 +5,7 @@
+ 
+ import mlx.core as mx
+ 
+-from ..._compat_gate import custom_kernels_available as _cka
++from ..._compat_gate import custom_kernels_available as _cka, is_omarchy
+ 
+ # ``_grouped_dynamic_convolve`` for one of the two kernel sets in
+ # ``dynamic`` (B, L, 2, KS, G), one thread per output element, with the bf16
+@@ -327,6 +327,7 @@
+         and mask.ndim == 4
+         and mask.shape[:3] == (1, 1, queries.shape[2])
+         and _cka()
++        and not is_omarchy()
+     )
+ 
+ 
