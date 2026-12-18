@@ -1,0 +1,54 @@
+T128-default
+q=512 k=512 median_ms=1.60
+q=1024 k=1024 median_ms=2.68
+q=1024 k=2048 median_ms=4.11
+q=1024 k=4096 median_ms=23.12
+q=1024 k=8192 median_ms=41.46
+T256-causal
+q=512 k=512 median_ms=4.53
+q=1024 k=1024 median_ms=7.33
+q=1024 k=2048 median_ms=11.29
+q=1024 k=4096 median_ms=17.57
+q=1024 k=8192 median_ms=30.53
+skip-off
+q=512 k=512 median_ms=5.22
+q=1024 k=1024 median_ms=7.65
+q=1024 k=2048 median_ms=9.56
+q=1024 k=4096 median_ms=18.55
+q=1024 k=8192 median_ms=12.53
+T128-default
+q=512 k=512 median_ms=1.53
+q=1024 k=1024 median_ms=2.38
+q=1024 k=2048 median_ms=3.88
+q=1024 k=4096 median_ms=7.39
+q=1024 k=8192 median_ms=14.55
+T256-causal
+q=512 k=512 median_ms=1.45
+q=1024 k=1024 median_ms=2.24
+q=1024 k=2048 median_ms=3.53
+q=1024 k=4096 median_ms=16.90
+q=1024 k=8192 median_ms=29.47
+skip-off
+q=512 k=512 median_ms=5.00
+q=1024 k=1024 median_ms=6.85
+q=1024 k=2048 median_ms=10.61
+q=1024 k=4096 median_ms=18.38
+q=1024 k=8192 median_ms=27.48
+T128-default
+q=512 k=512 median_ms=5.86
+q=1024 k=1024 median_ms=7.80
+q=1024 k=2048 median_ms=10.16
+q=1024 k=4096 median_ms=23.59
+q=1024 k=8192 median_ms=24.97
+T256-causal
+q=512 k=512 median_ms=1.37
+q=1024 k=1024 median_ms=2.09
+q=1024 k=2048 median_ms=3.48
+q=1024 k=4096 median_ms=6.45
+q=1024 k=8192 median_ms=12.64
+skip-off
+q=512 k=512 median_ms=1.60
+q=1024 k=1024 median_ms=2.24
+q=1024 k=2048 median_ms=3.79
+q=1024 k=4096 median_ms=6.71
+q=1024 k=8192 median_ms=12.39
