@@ -1,0 +1,5 @@
+# nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.sm,power.draw,memory.used, sampled for the whole run of each ticket
+profile-run            samples=66  max_util=97%  mean_util=72.2%  samples>=50%=55  max_sm_clock=2977 MHz  max_power=85.0 W
+screen-run             samples=212  max_util=100%  mean_util=64.2%  samples>=50%=150  max_sm_clock=2977 MHz  max_power=134.8 W
+ab-run-dense-and-2b    samples=1137  max_util=100%  mean_util=64.1%  samples>=50%=775  max_sm_clock=2977 MHz  max_power=126.5 W
+ab-run-9b              samples=680  max_util=100%  mean_util=73.2%  samples>=50%=531  max_sm_clock=2977 MHz  max_power=130.3 W

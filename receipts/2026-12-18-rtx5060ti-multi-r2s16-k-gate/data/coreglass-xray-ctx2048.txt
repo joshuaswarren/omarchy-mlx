@@ -1,0 +1,38 @@
+# Coreglass x-ray: xray
+
+Tools: omarchy-mlx:gpu-profile
+
+## Compiler pressure / caveats
+- [gpu-profile] per-dispatch profile: two timestamps and a barrier per dispatch perturb scheduling; these timings are not release performance
+
+## Roofline headroom (largest factor first)
+| factor | achieved | ceiling | headroom | label | prov | src |
+|---|---|---|---|---|---|---|
+| 5.435x | 18.4 % | 100.0 % | 81.6% | gpu busy in the trace window | modeled | `trace/prof-ctx2048.ndjson` |
+
+## Bottleneck attribution
+| share | value | component | label | note | src |
+|---|---|---|---|---|---|
+| 46.4% | 1672.276 ms | gpu | QmmPrefillQ4Coopmat16NaxV2M128K32BF16 | 7410 spans, avg 225.7 us | `trace/prof-ctx2048.ndjson` |
+| 40.2% | 7524.006 ms | host | join wait | share of the process's profiled host time; includes waiting for the GPU | `trace/prof-ctx2048.ndjson` |
+| 16.9% | 3165.923 ms | host | command-buffer begin | share of the process's profiled host time | `trace/prof-ctx2048.ndjson` |
+| 15.5% | 558.723 ms | gpu | MatmulBF16 | 2170 spans, avg 257.5 us | `trace/prof-ctx2048.ndjson` |
+| 9.0% | 324.659 ms | gpu | QmmVecQ4SwigluBF16R2S8W2Fast | 4644 spans, avg 69.9 us | `trace/prof-ctx2048.ndjson` |
+| 7.2% | 258.101 ms | gpu | QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M | 4644 spans, avg 55.6 us | `trace/prof-ctx2048.ndjson` |
+| 5.9% | 212.466 ms | gpu | QmmVecQ4ResNormBF16R2S8W2 | 9288 spans, avg 22.9 us | `trace/prof-ctx2048.ndjson` |
+| 5.0% | 179.874 ms | gpu | SwigluBF16 | 1065 spans, avg 168.9 us | `trace/prof-ctx2048.ndjson` |
+| 4.9% | 175.382 ms | gpu | FastRopeNormBF16W128 | 2165 spans, avg 81.0 us | `trace/prof-ctx2048.ndjson` |
+| 1.8% | 65.843 ms | gpu | QmmVecQ4WordSubgroupBF16R2S8W2Fast | 129 spans, avg 510.4 us | `trace/prof-ctx2048.ndjson` |
+| 1.8% | 334.377 ms | host | submit | share of the process's profiled host time | `trace/prof-ctx2048.ndjson` |
+| 1.6% | 56.436 ms | gpu | SdpaDecodeOnlineSg32BF16Hd128 | 4644 spans, avg 12.2 us | `trace/prof-ctx2048.ndjson` |
+| 0.8% | 27.017 ms | gpu | SoftmaxBF16 | 805 spans, avg 33.6 us | `trace/prof-ctx2048.ndjson` |
+| 0.7% | 24.025 ms | gpu | FastRopeNormPairAppleBF16 | 4644 spans, avg 5.2 us | `trace/prof-ctx2048.ndjson` |
+| 0.5% | 18.706 ms | gpu | CopyGeneralU128 | 1085 spans, avg 17.2 us | `trace/prof-ctx2048.ndjson` |
+| – | 2887.0 us/dispatch | host | dispatch record, median | host time from queueing a dispatch to recording it | `trace/prof-ctx2048.ndjson` |
+
+## Timeline
+| track | spans | busy | wall | busy share | median | p99 | tool | src |
+|---|---|---|---|---|---|---|---|---|
+| gpu | 47640 | 3404.14 ms | 18502 ms | 18.4% | 28.9 us | 523.52 us | omarchy-mlx | `trace/prof-ctx2048.ndjson` |
+
+prov: measured = parsed counter; modeled = derived by a stated rule. No stand-in values: a missing ceiling renders as 'no ceiling'.
