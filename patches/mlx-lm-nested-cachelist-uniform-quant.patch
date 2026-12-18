@@ -1,0 +1,35 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -544,12 +544,29 @@
+     finish_reason: Optional[str] = None
+ 
+ 
++def _quantize_uniform_entry(entry, start, group_size, bits, *, nested=False):
++    # CacheList.offset reflects its first child, not every KV leaf.
++    if isinstance(entry, CacheList):
++        entry.caches = _quantize_uniform_entry(entry.caches, start, group_size, bits, nested=True)
++    elif isinstance(entry, list):
++        for i, child in enumerate(entry):
++            entry[i] = _quantize_uniform_entry(child, start, group_size, bits, nested=True)
++    elif isinstance(entry, tuple):
++        children = tuple(_quantize_uniform_entry(c, start, group_size, bits, nested=True) for c in entry)
++        return entry if all(a is b for a, b in zip(entry, children)) else children
++    elif nested and isinstance(entry, RotatingKVCache):
++        # The sliding window is bounded; keep its physical ring and write cursor.
++        return entry
++    elif hasattr(entry, "to_quantized") and entry.offset >= start:
++        return entry.to_quantized(group_size=group_size, bits=bits)
++    return entry
++
++
+ def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
+     if kv_bits is None:
+         return
+-    for e, c in enumerate(prompt_cache):
+-        if hasattr(c, "to_quantized") and c.offset >= quantized_kv_start:
+-            prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
++    for i, entry in enumerate(prompt_cache):
++        prompt_cache[i] = _quantize_uniform_entry(entry, quantized_kv_start, kv_group_size, kv_bits)
+ 
+ 
+ def _greedy_head(model):

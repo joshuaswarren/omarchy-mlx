@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/matmul_direct_select.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/device.h"
@@ -9416,6 +9417,95 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
       CHECK_LE(worst_def, tolerance);
     }
   }
+}
+
+TEST_CASE("direct NVFP4 R8 schedule is an opt-in for one G17C shape") {
+  const std::string part = "Apple M5 Max (G17C B1)";
+  EnvGuard flag("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  unsetenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  CHECK_FALSE(omarchy::gather_nvfp4_direct_r8(part, 1152, 2304, 8));
+  setenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8", "1", 1);
+  CHECK(omarchy::gather_nvfp4_direct_r8(part, 1152, 2304, 8));
+  CHECK_FALSE(omarchy::gather_nvfp4_direct_r8("G13C", 1152, 2304, 8));
+  CHECK_FALSE(omarchy::gather_nvfp4_direct_r8(part, 2304, 2304, 8));
+  CHECK_FALSE(omarchy::gather_nvfp4_direct_r8(part, 1152, 2304, 16));
+  CHECK_FALSE(omarchy::gather_nvfp4_direct_r8(part, 1152, 2048, 8));
+}
+
+TEST_CASE("gather nvfp4 down R8S8: 0-ULP vs R4 on G17C device") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (caps.device_name.find("G17C") == std::string::npos) {
+    return;
+  }
+  const int k = 1152;
+  const int n = 2304;
+  const int index_count = 8;
+  const int experts = 8;
+  std::mt19937 gen(9418);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<uint32_t> word_dist(0u, 0xFFFFFFFFu);
+  std::uniform_int_distribution<int> fp8_scale_dist(0x28, 0x48);
+  std::uniform_real_distribution<float> gs_dist(0.05f, 0.6f);
+  const int words_per_row = k * 4 / 32;
+  const int groups = k / 16;
+  std::vector<float> x_all(static_cast<size_t>(index_count) * k);
+  for (auto& v : x_all) {
+    v = dist(gen);
+  }
+  std::vector<uint32_t> w_all(static_cast<size_t>(experts) * n * words_per_row);
+  for (auto& w : w_all) {
+    w = word_dist(gen);
+  }
+  std::vector<uint8_t> s_all(static_cast<size_t>(experts) * n * groups);
+  for (auto& s : s_all) {
+    s = static_cast<uint8_t>(fp8_scale_dist(gen));
+  }
+  std::vector<uint32_t> rhs_v{2, 0, 3, 1, 2, 0, 3, 1};
+  std::vector<uint32_t> lhs_v{0, 1, 2, 3, 4, 5, 6, 7};
+  std::vector<float> gs_v(experts);
+  for (auto& g : gs_v) {
+    g = gs_dist(gen);
+  }
+  array x = astype(array(x_all.begin(), Shape{index_count, 1, k}, float32), bfloat16, stream);
+  array w_words(w_all.begin(), Shape{experts, n, words_per_row}, uint32);
+  array scales(s_all.begin(), Shape{experts, n, groups}, uint8);
+  array lhs(lhs_v.begin(), Shape{index_count}, uint32);
+  array rhs(rhs_v.begin(), Shape{index_count}, uint32);
+  array gs(gs_v.begin(), Shape{experts}, float32);
+
+  EnvGuard sub_guard("MLX_OMARCHY_GATHER_QMM_SUB");
+  EnvGuard fp4_lut_guard("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+  EnvGuard down_r8_guard("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  EnvGuard fp4_r2_guard("MLX_OMARCHY_GATHER_FP4_R2");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_FP4_LUT");
+  unsetenv("MLX_OMARCHY_GATHER_FP4_R2");
+  unsetenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SUB");
+  array r4 = gather_qmm(
+      x, w_words, scales, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4",
+      std::optional<array>(gs), false, stream);
+  REQUIRE(evaluation_error(r4).empty());
+  CHECK_EQ(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16));
+
+  setenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8", "1", 1);
+  array r8 = gather_qmm(
+      x, w_words, scales, std::nullopt, lhs, rhs, true, 16, 4, "nvfp4",
+      std::optional<array>(gs), false, stream);
+  REQUIRE(evaluation_error(r8).empty());
+  CHECK_EQ(
+      omarchy::trace::counters().last_dispatched_kernel.load(),
+      static_cast<int64_t>(omarchy::ComputeKernel::GatherQmmNvfp4W2R8S8BF16));
+  std::vector<float> r4_f = readback_f32(stream, r4);
+  std::vector<float> r8_f = readback_f32(stream, r8);
+  REQUIRE_EQ(r4_f.size(), static_cast<size_t>(n * index_count));
+  REQUIRE_EQ(r8_f.size(), r4_f.size());
+  CHECK(std::memcmp(r4_f.data(), r8_f.data(), r4_f.size() * sizeof(float)) == 0);
 }
 
 TEST_CASE("gather_qmm fp_word direct: Inkling-2-Mini shapes, partial rows, nonzero offsets, scalar global scale") {

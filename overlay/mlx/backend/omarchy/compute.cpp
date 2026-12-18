@@ -1346,6 +1346,7 @@
 #include "sdpa_decode_single_ms_outgate_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
+#include "gather_qmm_nvfp4_w2_r8s8_bf16.h"
 #include "gather_qmm_nvfp4_l8s8_bf16.h"
 #include "gather_qmm_nvfp4_combine_l8s8_bf16.h"
 #include "gather_qmm_nvfp4_combine_l16s8_bf16.h"
@@ -2377,6 +2378,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRmsNormBF16InF32Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
+    case ComputeKernel::GatherQmmNvfp4W2R8S8BF16:
     case ComputeKernel::GatherQmmNvfp4L8S8BF16:
     case ComputeKernel::GatherQmmNvfp4L16S8BF16:
     case ComputeKernel::GatherQmmNvfp4L8S8R2BF16:
@@ -6005,6 +6007,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_nvfp4_w2_r2s8_bf16,
           gather_qmm_nvfp4_w2_r2s8_bf16_size};
+    case ComputeKernel::GatherQmmNvfp4W2R8S8BF16:
+      return {
+          gather_qmm_nvfp4_w2_r8s8_bf16,
+          gather_qmm_nvfp4_w2_r8s8_bf16_size};
     case ComputeKernel::GatherQmmNvfp4L8S8BF16:
       return {
           gather_qmm_nvfp4_l8s8_bf16,
