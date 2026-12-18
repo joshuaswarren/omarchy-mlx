@@ -565,6 +565,14 @@ void main() {
           ? gdn_compute_g_from_a(head, a_in)
           : a_in;
     }
+#ifdef GDN_SG32_FAST
+    // The a/b GEMVs are short; issue this SG's own state rows afterwards so
+    // their DRAM latency still overlaps the rest of Phase 1.
+    w0 = s_in.v[s_in_base_q + r0 * 32u + lane];
+    w1 = s_in.v[s_in_base_q + r1 * 32u + lane];
+    w2 = s_in.v[s_in_base_q + r2 * 32u + lane];
+    w3 = s_in.v[s_in_base_q + r3 * 32u + lane];
+#endif
   } else if (sg == 13u) {
     float b_in = gdn_ba_dot_b(head, lane);
     if (lane == 0u) {
@@ -572,7 +580,21 @@ void main() {
           ? gdn_compute_beta_from_b(b_in)
           : b_in;
     }
+#ifdef GDN_SG32_FAST
+    w0 = s_in.v[s_in_base_q + r0 * 32u + lane];
+    w1 = s_in.v[s_in_base_q + r1 * 32u + lane];
+    w2 = s_in.v[s_in_base_q + r2 * 32u + lane];
+    w3 = s_in.v[s_in_base_q + r3 * 32u + lane];
+#endif
   }
+#ifdef GDN_SG32_FAST
+  else {
+    w0 = s_in.v[s_in_base_q + r0 * 32u + lane];
+    w1 = s_in.v[s_in_base_q + r1 * 32u + lane];
+    w2 = s_in.v[s_in_base_q + r2 * 32u + lane];
+    w3 = s_in.v[s_in_base_q + r3 * 32u + lane];
+  }
+#endif
 #elif defined(GDN_SG32_FAST)
   else {
     w0 = s_in.v[s_in_base_q + r0 * 32u + lane];

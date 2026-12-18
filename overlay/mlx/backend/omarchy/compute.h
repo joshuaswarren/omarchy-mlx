@@ -3224,6 +3224,11 @@ enum class ComputeKernel : uint16_t {
   // Opt-in via MLX_OMARCHY_QMM_NAX_V2_PIPE=1 (see primitives.cpp).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16,
+  // Sg32Fast build of the in_proj_a/b fold kernel (sg12/sg13 run the a/b
+  // GEMVs then still issue their state prefetch so the fold keeps the
+  // FAST schedule; addresses the DEC-03 receipt's serialisation finding).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaDecodeConvNormBaBF16Sg32Fast,
   Count,
 };
 

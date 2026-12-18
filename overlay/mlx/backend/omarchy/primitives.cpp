@@ -32655,8 +32655,27 @@ void GdnConvDeltaUpdate::eval_gpu(
         binding(ba_fold->s_b),
         binding(ba_fold->b_b)};
     omarchy::commit_gdn_inproj_ba_fold(outputs.at(0));
+    // Sg32Fast build of the fold (same eligibility as the non-Ba Sg32Fast
+    // pick below): sg12/sg13 run the a/b GEMVs and still prefetch their own
+    // state rows, keeping the FAST phase-1 schedule the plain Ba variant
+    // gives up. Addresses the DEC-03 receipt's serialisation finding.
+    const char* ba_fast_env = omarchy::env_str("MLX_OMARCHY_GDN_SG32_FAST");
+    const bool ba_sg32_fast =
+        (ba_fast_env != nullptr && ba_fast_env[0] != '\0')
+        ? (std::strcmp(ba_fast_env, "0") != 0)
+        : omarchy::gdn_conv_sg32_fast_default(device_name);
+    const uint32_t ba_hv_b = params.in_strides[2];
+    const uint32_t ba_hk_b = params.in_strides[3];
+    const bool ba_pow2_gqa = (ba_hk_b == 0u) ||
+        (ba_hv_b != 0u && (ba_hv_b & (ba_hv_b - 1u)) == 0u &&
+         (ba_hk_b & (ba_hk_b - 1u)) == 0u && ba_hv_b >= ba_hk_b);
+    const bool ba_fast_elig = ba_sg32_fast && B == 1 &&
+        params.operation == 4u && params.lhs_size == 3u && ba_pow2_gqa &&
+        (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
     encoder.dispatch_compute(
-        omarchy::ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32,
+        ba_fast_elig
+            ? omarchy::ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32Fast
+            : omarchy::ComputeKernel::GatedDeltaDecodeConvNormBaBF16Sg32,
         ba_bindings,
         params,
         static_cast<uint32_t>(B * Hv),
