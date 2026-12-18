@@ -1344,6 +1344,60 @@
         },
         "dspark": true
       }
+    },
+    {
+      "id": "inkling-2-mini-4bit",
+      "repo": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+      "revision": "3eea042751cd296b7266628a8342c1749242e1fe",
+      "kind": "chat",
+      "priority": 20,
+      "recommended": false,
+      "license": "apache-2.0",
+      "quant": {
+        "bits": 4,
+        "group_size": 32,
+        "mode": "affine"
+      },
+      "memory": {
+        "weights_bytes": 20167000000,
+        "kv_bytes_per_token": 24576,
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": 8278016
+      },
+      "context": {
+        "max_tokens": 32768,
+        "trained_tokens": null
+      },
+      "serve": {
+        "backend": "mlx-lm",
+        "module": null
+      },
+      "family": "inkling2",
+      "capability": {
+        "arch": null,
+        "min_mem_gib": 24
+      },
+      "qualification": {
+        "generation": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "http": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "managed": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        }
+      },
+      "availability": {
+        "size_bytes": 20167000000,
+        "refreshed_at": "2026-12-17T00:00:00Z"
+      }
     }
   ],
   "pairs": [
