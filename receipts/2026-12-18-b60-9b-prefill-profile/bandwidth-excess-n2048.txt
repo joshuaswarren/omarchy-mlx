@@ -1,0 +1,24 @@
+total busy us 1464703
+FastNormGatedBF16                  op1   n=2064384   calls=48   t=   10.7ms ideal=   1.1ms excess= 0.7%
+FastNormGatedOnlyBF16              op0   n=4128768   calls=24   t=    9.9ms ideal=   1.5ms excess= 0.6%
+FastNormGatedOnlyBF16              op0   n=4194304   calls=24   t=   10.1ms ideal=   1.8ms excess= 0.6%
+BinaryVecBF16                      op1   n=12582912  calls=60   t=   14.9ms ideal=   6.7ms excess= 0.6%
+ElementwiseBF16                    op32  n=32256     calls=24   t=    7.9ms ideal=   0.1ms excess= 0.5%
+ElementwiseBF16                    op32  n=32768     calls=24   t=    7.6ms ideal=   0.0ms excess= 0.5%
+FastNormGatedBF16                  op1   n=2097152   calls=48   t=    8.3ms ideal=   1.5ms excess= 0.5%
+FusedChainF32                      op3   n=32        calls=72   t=    6.7ms ideal=   0.1ms excess= 0.5%
+ConvDw1dBF16                       op4   n=8257536   calls=24   t=    8.4ms ideal=   1.9ms excess= 0.4%
+ConvDw1dBF16                       op4   n=8388608   calls=24   t=    8.5ms ideal=   2.3ms excess= 0.4%
+BinaryVecBF16                      op0   n=32256     calls=24   t=    5.3ms ideal=   0.1ms excess= 0.4%
+CopyGeneralBF16                    op0   n=24576     calls=24   t=    5.1ms ideal=   0.0ms excess= 0.3%
+BinaryVecBF16                      op0   n=480       calls=24   t=    4.3ms ideal=   0.0ms excess= 0.3%
+SwigluBF16                         op0   n=12386304  calls=31   t=   12.2ms ideal=   8.6ms excess= 0.2%
+FusedChainF32                      op3   n=32256     calls=24   t=    3.6ms ideal=   0.1ms excess= 0.2%
+FastSoftmaxBF16Sg                  op0   n=32772096  calls=7    t=    5.5ms ideal=   2.1ms excess= 0.2%
+FastRmsNormBF16                    op0   n=4096      calls=130  t=    3.4ms ideal=   0.0ms excess= 0.2%
+BinaryVecBF16                      op0   n=32768     calls=24   t=    2.9ms ideal=   0.0ms excess= 0.2%
+ElementwiseBF16                    op32  n=480       calls=24   t=    2.8ms ideal=   0.0ms excess= 0.2%
+CopyGeneralBF16                    op0   n=2359296   calls=16   t=    3.1ms ideal=   0.5ms excess= 0.2%
+CopyGeneralF32                     op0   n=524288    calls=24   t=    2.7ms ideal=   0.1ms excess= 0.2%
+BinaryVecBF16                      op0   n=4194304   calls=62   t=    5.7ms ideal=   3.2ms excess= 0.2%
+sum excess % of busy: 12.4
