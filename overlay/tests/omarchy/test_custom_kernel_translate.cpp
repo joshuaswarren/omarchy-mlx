@@ -145,6 +145,72 @@ TEST_CASE("helper with threadgroup parameter that is never called is refused") {
   }
 }
 
+// oMLX's inkling2 rms_inv: one name, two forms that differ in arity, both
+// taking two shared arrays. Each call resolves to the definition with its
+// argument count, so dropping one form's parameters never touches the other's
+// calls (regression: the call-site scan keyed on the name only and read the
+// second form's `TT / 32` argument as the first form's shared array).
+const char* overloaded_helper_style =
+    "float rms_inv(float acc, threadgroup float* sums, "
+    "threadgroup float* inv, uint lane, float eps) {\n"
+    "  acc = simd_sum(acc);\n"
+    "  sums[lane] = acc;\n"
+    "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "  inv[0] = rsqrt(acc + eps);\n"
+    "  return inv[0];\n"
+    "}\n"
+    "float rms_inv(float acc, uint stride, threadgroup float* sums, "
+    "threadgroup float* inv, uint lane, float eps) {\n"
+    "  sums[lane * stride] = simd_sum(acc);\n"
+    "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "  inv[0] = rsqrt(sums[lane] + eps);\n"
+    "  return inv[0];\n"
+    "}\n"
+    "float rms_inv(float acc, uint lane) {\n"
+    "  return acc * float(lane);\n"
+    "}\n"
+    "[[kernel]] void two_forms(\n"
+    "    device float* res [[buffer(0)]],\n"
+    "    uint lid [[thread_position_in_threadgroup]]) {\n"
+    "  threadgroup float sums[32];\n"
+    "  threadgroup float inv[1];\n"
+    "  float a = rms_inv(res[lid], sums, inv, lid, 1e-6f);\n"
+    "  float b = rms_inv(fma(a, a, 1.0f), 640 / 32, sums, inv, lid, 1e-6f);\n"
+    "  float c = rms_inv(b, lid);\n"
+    "  res[lid] = a + b + c;\n"
+    "}\n";
+
+TEST_CASE("overloaded helpers drop shared arrays per definition and call") {
+  const auto glsl = translate(overloaded_helper_style, 1);
+  CHECK(glsl.find("threadgroup") == std::string::npos);
+  // Each form keeps its own remaining parameters; the arity-2 form is untouched.
+  CHECK(glsl.find("float rms_inv(float acc, uint lane, float eps)") !=
+        std::string::npos);
+  CHECK(glsl.find("float rms_inv(float acc, uint stride, uint lane, float eps)") !=
+        std::string::npos);
+  CHECK(glsl.find("float rms_inv(float acc, uint lane)") != std::string::npos);
+  // Calls: shared arrays gone, nested-comma and division arguments intact.
+  CHECK(glsl.find("float a = rms_inv(") != std::string::npos);
+  CHECK(glsl.find("], lid, 1e-6f);") != std::string::npos);
+  CHECK(glsl.find("rms_inv(fma(a, a, 1.0f), 640 / 32, lid, 1e-6f)") !=
+        std::string::npos);
+  CHECK(glsl.find("rms_inv(b, lid)") != std::string::npos);
+}
+
+TEST_CASE("overloaded helper form that is never called is refused") {
+  std::string source(overloaded_helper_style);
+  const auto call = source.find("  float b = rms_inv(fma");
+  REQUIRE(call != std::string::npos);
+  source.replace(call, source.find('\n', call) - call, "  float b = a;");
+  try {
+    translate(source, 1);
+    FAIL("an uncalled shared-array form must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("never calls it") != std::string::npos);
+  }
+}
+
 TEST_CASE("as_type<ushort> on a bf16 value indexes the pattern table") {
   // The real mlx-serve form: a templated kernel whose bf16 local feeds the
   // table lookup (`T g = gate[i]; sigtab[as_type<ushort>(g)]; T act = ...`).
