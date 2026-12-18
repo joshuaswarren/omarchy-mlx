@@ -1029,13 +1029,15 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(!omarchy::norm_apple_shape_selected(5120, 8, true));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
-  // activations) takes 15000 for dense decode (mid-size submits pipeline host
-  // emit against GPU exec on the host-bound eGPU path, +39% Qwen3.8-2B
-  // decode at the 20000 dose and +~2% more at 15000), 10000 for prefill
-  // (+63% on ~1024-token prefill), 80000 for nvfp4 MoE decode, and 20000 for
-  // affine-Q4 MoE decode.
-  // The receipt is receipts/2026-12-12-w7z-rtx-5060ti-batch-work-20000.md.
-  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 15000);
+  // activations) takes 30000 for dense decode (mid-size submits pipeline host
+  // emit against GPU exec on the host-bound eGPU path; +39% Qwen3.8-2B decode
+  // at the 20000 dose, then 30000 over the former 15000 on Qwen3-4B, Qwen3.8-9B,
+  // Qwen3.5-2B and Qwen3.5-0.8B with the logprob vector unchanged), 10000 for
+  // prefill (+63% on ~1024-token prefill), 80000 for nvfp4 MoE decode, and
+  // 20000 for affine-Q4 MoE decode.
+  // The receipts are the 2026-12-12 batch-work-20000 receipt for this card and
+  // receipts/2026-12-18-rtx5060ti-batch-work-30000.
+  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 30000);
   CHECK(omarchy::calibrated_prefill_batch_work("NVIDIA GeForce RTX 5060 Ti") == 10000);
   CHECK(omarchy::calibrated_moe_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 80000);
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
