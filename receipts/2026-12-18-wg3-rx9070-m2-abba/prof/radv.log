@@ -1,0 +1,99 @@
+WARNING: radv is not a conformant Vulkan implementation, testing use only.
+[omarchy] warning: The mlx-lm in this environment has no omarchy serve patches. Hybrid models (Qwen3.5, Qwen3.6, Qwen3.8 and others) prefill several times slower on stock mlx-lm (measured 4.1x on Qwen3.6-35B-A3B prefill). Fix: install.sh --patch-venv <this venv>. Silence with MLX_OMARCHY_NO_MLXLM_WARNING=1.
+mx.metal.device_info is deprecated and will be removed in a future version. Use mx.device_info instead.
+
+Compute Shader:
+*** SHADER STATS ***
+Driver pipeline hash: 13379241925758674632
+SGPRs: 108
+VGPRs: 72
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 8252
+LDS size: 4096
+Scratch size: 0
+Subgroups per SIMD: 20
+Combined inputs: 0
+Combined outputs: 0
+Hash: 2451576630
+Instructions: 1595
+Copies: 33
+Branches: 13
+Latency: 390761
+Inverse Throughput: 187652
+VMEM Clause: 11
+SMEM Clause: 6
+Pre-Sched SGPRs: 43
+Pre-Sched VGPRs: 52
+VALU: 1163
+SALU: 61
+VMEM: 14
+SMEM: 7
+VOPD: 0
+********************
+
+
+
+Compute Shader:
+*** SHADER STATS ***
+Driver pipeline hash: 16435924114283667091
+SGPRs: 108
+VGPRs: 24
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1460
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 3529921966
+Instructions: 288
+Copies: 28
+Branches: 20
+Latency: 54173
+Inverse Throughput: 6772
+VMEM Clause: 4
+SMEM Clause: 6
+Pre-Sched SGPRs: 27
+Pre-Sched VGPRs: 19
+VALU: 94
+SALU: 86
+VMEM: 4
+SMEM: 6
+VOPD: 2
+********************
+
+
+
+Compute Shader:
+*** SHADER STATS ***
+Driver pipeline hash: 5196645017473465186
+SGPRs: 108
+VGPRs: 36
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 8584
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 32
+Combined inputs: 0
+Combined outputs: 0
+Hash: 2655806527
+Instructions: 1575
+Copies: 64
+Branches: 21
+Latency: 13363
+Inverse Throughput: 3895
+VMEM Clause: 11
+SMEM Clause: 15
+Pre-Sched SGPRs: 40
+Pre-Sched VGPRs: 15
+VALU: 951
+SALU: 173
+VMEM: 19
+SMEM: 20
+VOPD: 0
+********************
+
+
