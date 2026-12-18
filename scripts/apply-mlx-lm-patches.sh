@@ -119,9 +119,9 @@ SERIES_PATCHES=(
   mlx-lm-twoseg-kv.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
-  mlx-lm-inkling2-parameter-views.patch
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
+  mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
   local name="$1"
@@ -759,16 +759,16 @@ if [[ "$SERIES" == "patches" ]]; then
 else
   apply mlx-lm-prefill-keep-cache-b60.patch
 fi
+apply mlx-lm-nested-cachelist-uniform-quant.patch
+apply mlx-lm-inkling2-prefill-tiling.patch
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
 # until the parameter is replaced; training keeps the live op. The identity
 # StopGradient on the routed indices (Experts, and the fast router's output) is
 # dropped outside training: two graph nodes per MoE visit. Outputs are
-# bit-identical. Its hunks anchor on the earlier layers.py changes.
+# bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
-apply mlx-lm-nested-cachelist-uniform-quant.patch
-apply mlx-lm-inkling2-prefill-tiling.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the

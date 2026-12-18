@@ -10,7 +10,7 @@
  
  __all__ = [
      "Attention",
-@@ -744,40 +747,49 @@
+@@ -744,40 +747,53 @@
              return attn_output.transpose(0, 2, 1, 3)
          if position_bias is None:
              position_bias = self.rel_logits_proj(relative_states)
@@ -54,8 +54,12 @@
 -            )
 +        )
 +        tile_rows = L
-+        if L > 16 and not self.training:
-+            tile_rows = max(1, _ATTENTION_TILE_BYTES // max(1, B * query.shape[1] * S * 4))
++        # With fewer keys than queries the first tile has no valid K-Q origin.
++        # Leave that layout, and the explicit off switch, on the untiled route.
++        if L > 16 and S >= L and not self.training:
++            import os
++            if os.environ.get("MLX_OMARCHY_INKLING2_PREFILL_TILING", "1") != "0":
++                tile_rows = max(1, _ATTENTION_TILE_BYTES // max(1, B * query.shape[1] * S * 4))
 +        if metal or vulkan or tile_rows < L:
 +            # The fused ops infer the query origin from K-Q. Drop only keys to
 +            # the right of the tile's last causal query to preserve that origin.
@@ -63,7 +67,7 @@
 +            def block(start, stop):
 +                q = query[:, :, start:stop]
 +                bias, sink = position_bias[:, start:stop], sinks[:, start:stop]
-+                if (metal or vulkan) and S >= L:
++                if metal or vulkan:
 +                    key_stop = S - L + stop
 +                    k, v = key[:, :, :key_stop], value[:, :, :key_stop]
 +                    if metal:

@@ -15,7 +15,7 @@ from tests.test_apply_mlxlm_series import VERSIONS, _patched_mlx_lm, _run_patche
 def test_long_prefill_query_tiling_matches_reference(tmp_path, version):
     site = _patched_mlx_lm(tmp_path, version)
     code = r'''
-import sys, types
+import os, sys, types
 pkg = types.ModuleType("mlx_lm"); pkg.__path__ = [sys.argv[1]]; sys.modules["mlx_lm"] = pkg
 from mlx_provenance import native_provenance, provenance_line
 
@@ -42,7 +42,8 @@ attn = layers.Attention(args, sliding=False)
 attn.eval()
 reference = layers._attention_reference
 
-def run(dtype, bits=None):
+def run(dtype, bits=None, *, tiled=True):
+    os.environ["MLX_OMARCHY_INKLING2_PREFILL_TILING"] = "1" if tiled else "0"
     mx.random.seed(19)
     B, H, Hk, L, S, D, R = 1, 4, 2, 19, 31, 64, 4
     q = mx.random.normal((B, H, L, D)).astype(dtype)
@@ -62,7 +63,7 @@ def run(dtype, bits=None):
     def fused(qt, kt, vt, bt, st, scale, window, key_start):
         n = qt.shape[2]
         ks = kt.shape[2]
-        assert n < L
+        assert n < L if tiled else n == L
         assert ks <= S
         calls["fused"] += 1
         qpos = mx.arange(ks - n, ks) - key_start
@@ -83,7 +84,7 @@ def run(dtype, bits=None):
     layers._use_kernels = lambda: False
     mx.fast.inkling_relative_attention = fused
     got = attn._attention(q, k, v, bias, sinks, cache, relative_states=rel)
-    assert rows == [6, 6, 6, 1], rows
+    assert rows == ([6, 6, 6, 1] if tiled else [L]), rows
     expected = reference(
         q, kr, vr, bias, sinks, scale=attn.scaling, window=attn.sliding_window,
         query_positions=layers._positions(cache.offset - L, L),
@@ -94,11 +95,12 @@ def run(dtype, bits=None):
     rtol = 0.02 if dtype == mx.bfloat16 else 1e-5
     assert mx.allclose(got, expected, atol=atol, rtol=rtol).item()
     if dtype == mx.bfloat16:
-        assert calls["fused"] == 4
+        assert calls["fused"] == (4 if tiled else 1)
 
 for dt in (mx.float32, mx.bfloat16):
     for bits in (None, 4, 8):
         run(dt, bits)
+    run(dt, tiled=False)
 print("ok")
 '''
     _run_patched(code, site)
