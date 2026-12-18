@@ -7,9 +7,8 @@ Subject: [PATCH] mlx-omarchy-033-api-port.patch
  mlx/backend/gpu/primitives.cpp |  2 +-
  mlx/fast.cpp                   | 27 ++++++++++++++-------------
  mlx/fast.h                     |  4 ++--
- mlx/ops.cpp                    |  2 --
- mlx/transforms.cpp             |  2 +-
- 5 files changed, 18 insertions(+), 19 deletions(-)
+ mlx/transforms.cpp             | 11 ++++++++---
+ 4 files changed, 18 insertions(+), 17 deletions(-)
 
 diff --git a/mlx/backend/gpu/primitives.cpp b/mlx/backend/gpu/primitives.cpp
 index f395562..eeccc96 100644
