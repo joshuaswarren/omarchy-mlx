@@ -1,10 +1,12 @@
 # M2 Max (G14C) decode: last Multi arms — R2S31 at non-native shapes loses ~1%, R2S16=0 is a wash
 
 Receipts-only; no code change. Fifth and closing falsification receipt of the
-G14C decode sweep (siblings in #2601: `2026-12-18-g14c-decode-variant-sweep-falsified.md`,
-`2026-12-18-g14c-inproj-ba-fold-sg32fast-falsified.md`,
-`2026-12-18-g14c-multi-upfast-p2-falsified.md`,
-`2026-12-18-g14c-multi-r2s32-wrong-results.md`). This closes the CARD-QUEUE
+G14C decode sweep. The first two siblings are on main via #2601
+(`2026-12-18-g14c-decode-variant-sweep-falsified.md`,
+`2026-12-18-g14c-inproj-ba-fold-sg32fast-falsified.md`); the other two
+(`2026-12-18-g14c-multi-upfast-p2-falsified.md`,
+`2026-12-18-g14c-multi-r2s32-wrong-results.md`) were committed to the #2601
+branch after it merged and land here instead. This closes the CARD-QUEUE
 row "G14C multi-matvec kernel efficiency" at the env-variant level: every
 schedule arm is now measured.
 
@@ -38,9 +40,10 @@ Disables the `R2S16W2UpfrontFast(3M)` picks → falls back to
 | 1 | 165.49 | 166.69 |
 | 2 | 166.23 | 164.67 |
 
-±0.5% across legs, ids identical — the R2S16 pick is a small win at these
-shapes, matching its documented +0.22%/+0.42% origin numbers. Default
-confirmed, not a regression to fix.
+Opposite-sign legs (−0.72%, +0.95%) on a 2-leg spot check, ids identical —
+a wash at n=2, too coarse to resolve the documented +0.22%/+0.42% origin
+numbers. The default is confirmed only in the weak sense that disabling it
+buys nothing measurable; not evidence of a regression to fix.
 
 ## Env-variant screen, final state
 
