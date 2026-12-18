@@ -1,0 +1,99 @@
+{
+ "schema": "coreglass/xray-summary/v1",
+ "tools": [
+  "omarchy-mlx:gpu-profile"
+ ],
+ "sources": [
+  "prof-A.jsonl"
+ ],
+ "counts": {
+  "receipts": 1,
+  "attribution": 16,
+  "headroom": 1,
+  "timeline": 1,
+  "compile": 0,
+  "skipped": 0
+ },
+ "bottlenecks": [
+  {
+   "rank": 1,
+   "component": "gpu",
+   "label": "GatherQmmNvfp4W2R4S8BF16",
+   "share": 0.2374,
+   "value": 256.519966,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "prof-A.jsonl",
+   "note": "5615 spans, avg 45.7 us"
+  },
+  {
+   "rank": 2,
+   "component": "gpu",
+   "label": "QmmVecQ4WordSubgroupBF16",
+   "share": 0.1609,
+   "value": 173.85199,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "prof-A.jsonl",
+   "note": "10710 spans, avg 16.2 us"
+  },
+  {
+   "rank": 3,
+   "component": "gpu",
+   "label": "SdpaDecodeSingleMsSelfNormBF16Hd128",
+   "share": 0.0746,
+   "value": 80.650627,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "prof-A.jsonl",
+   "note": "2550 spans, avg 31.6 us"
+  }
+ ],
+ "headroom": [
+  {
+   "rank": 1,
+   "label": "gpu busy in the trace window",
+   "factor": 4.255,
+   "headroom_pct": 76.5,
+   "value": 23.5,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "modeled",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "prof-A.jsonl",
+   "note": "time covered by spans / first start to last end"
+  }
+ ],
+ "tracks": [
+  {
+   "rank": 1,
+   "track": "gpu",
+   "label": null,
+   "spans": 63610,
+   "busy_pct": 23.5,
+   "busy_ms": 1080.476996,
+   "wall_ms": 4601.202875,
+   "median_us": 10.71,
+   "p99_us": 87.62,
+   "tool": "omarchy-mlx",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "prof-A.jsonl"
+  }
+ ],
+ "caveats": [
+  "[gpu-profile] per-dispatch profile: two timestamps and a barrier per dispatch perturb scheduling; these timings are not release performance"
+ ],
+ "skipped": []
+}

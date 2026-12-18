@@ -13,6 +13,17 @@
 
 namespace mlx::core::omarchy {
 
+// Experimental direct W2 gather geometry for the measured single-token down projection.
+inline bool gather_nvfp4_direct_r8(
+    const std::string& device_name, int k, int n, size_t index_count) {
+  if (k != 1152 || n != 2304 || index_count != 8 ||
+      device_name.find("G17C") == std::string::npos) {
+    return false;
+  }
+  const char* env = std::getenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
 // Minimum average rows per expert (index_count over the leading weight batch)
 // for the unforced coopmat16 route on the fp (nvfp4/mxfp4/mxfp8) gathers. The
 // tile's cost barely moves with rows (the grid is 18 x rows/128 workgroups,

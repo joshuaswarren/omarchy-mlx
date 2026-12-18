@@ -3224,6 +3224,11 @@ enum class ComputeKernel : uint16_t {
   // Opt-in via MLX_OMARCHY_QMM_NAX_V2_PIPE=1 (see primitives.cpp).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16,
+  // 8-row-per-subgroup NVFP4 W2 decode (gather_qmm_fp4_w2.comp ROWS_PER_SG=8):
+  // doubles cols/WG vs R4S8; Inkling down_proj N=2304 is an exact 36-WG tile.
+  // Opt-in G17C down-only via MLX_OMARCHY_GATHER_FP4_DOWN_R8. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  GatherQmmNvfp4W2R8S8BF16,
   Count,
 };
 

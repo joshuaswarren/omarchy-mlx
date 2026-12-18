@@ -7494,24 +7494,27 @@ void dispatch_gather_qmm(
         fp_caps.max_compute_work_group_invocations >= 256u &&
         fp_caps.max_compute_work_group_size[0] >= 256u;
     if (use_fp4_w2) {
+      const bool use_r8 = fp4_r2_env < 0 && is_nvfp4 && aligned_scales &&
+          omarchy::gather_nvfp4_direct_r8(fp_caps.device_name, k, n, index_count);
       omarchy::capsim::require_backed(
           encoder.device(),
           fp_caps,
           true,
-          use_fp4_r2 ? "GatherQmmNvfp4W2R2S8BF16" : "GatherQmmFp4W2R4S8BF16",
+          use_r8 ? "GatherQmmNvfp4W2R8S8BF16" :
+              use_fp4_r2 ? "GatherQmmNvfp4W2R2S8BF16" : "GatherQmmFp4W2R4S8BF16",
           "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256",
           (fp_hw.subgroup_size == 32u || fp_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
               (fp_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
               fp_hw.max_compute_work_group_invocations >= 256u &&
               fp_hw.max_compute_work_group_size[0] >= 256u);
       const omarchy::ComputeKernel fp4_w2_kernel =
-          use_fp4_r2
+          use_r8 ? omarchy::ComputeKernel::GatherQmmNvfp4W2R8S8BF16 : use_fp4_r2
               ? omarchy::ComputeKernel::GatherQmmNvfp4W2R2S8BF16
               : (aligned_scales
                      ? (is_nvfp4 ? omarchy::ComputeKernel::GatherQmmNvfp4W2R4S8BF16
                                  : omarchy::ComputeKernel::GatherQmmMxfp4W2R4S8BF16)
                      : omarchy::ComputeKernel::GatherQmmFp4W2R4S8BF16);
-      const uint64_t l1_cols = use_fp4_r2 ? 16u : 32u;
+      const uint64_t l1_cols = use_r8 ? 64u : use_fp4_r2 ? 16u : 32u;
       const uint64_t wg_per_batch =
           (static_cast<uint64_t>(n) + l1_cols - 1u) / l1_cols;
       const uint32_t total_wgs = checked_u32(
