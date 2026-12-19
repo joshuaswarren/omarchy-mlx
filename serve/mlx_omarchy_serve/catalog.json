@@ -1346,6 +1346,69 @@
       }
     },
     {
+      "id": "qwen4-35b-a3b-4bit",
+      "repo": "mlx-community/Qwen4-35B-A3B-4bit",
+      "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+      "kind": "chat",
+      "priority": 15,
+      "recommended": false,
+      "license": "apache-2.0",
+      "quant": {
+        "bits": 4,
+        "group_size": 64,
+        "mode": "affine"
+      },
+      "memory": {
+        "weights_bytes": 32154957785,
+        "kv_bytes_per_token": 20480,
+        "peak_estimate_bytes": null
+      },
+      "context": {
+        "max_tokens": 1048576,
+        "trained_tokens": null
+      },
+      "capability": {
+        "min_mem_gib": 38,
+        "arch": null
+      },
+      "qualification": {
+        "generation": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "http": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "managed": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        }
+      },
+      "availability": {
+        "size_bytes": 32154957785,
+        "refreshed_at": "2026-12-14T07:00:00Z"
+      },
+      "family": "qwen4-35b-a3b",
+      "extension": {
+        "scope": "Untested on this stack; third-party community conversion (mlx-community), not produced or verified by this project. Candidate for the quality pair.",
+        "model_type": "qwen4_moe",
+        "multimodal": true,
+        "mtp": true,
+        "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30); static weights floor, not a measured peak",
+        "kv_basis": "kv_bytes_per_token = 2 (K+V) x 10 full-attention layers (40/4) x 2 kv heads x 256 head_dim x 2 bytes (bf16), from the pinned config; linear-attention layers carry fixed recurrent state, not a growing cache; MTP excluded",
+        "variant": "4bit",
+        "model_architecture": "Qwen4MoeForConditionalGeneration"
+      },
+      "serve": {
+        "backend": "mlx-lm",
+        "module": null
+      }
+    },
+    {
       "id": "inkling-2-mini-4bit",
       "repo": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
       "revision": "3eea042751cd296b7266628a8342c1749242e1fe",
@@ -1436,6 +1499,20 @@
       "chat_model": "qwen3.5-4b-mlx-4bit",
       "decision_model": "laya-mlx",
       "priority": 3,
+      "max_questions": 8,
+      "routing_policy": "1",
+      "qualification": {
+        "status": "untested",
+        "receipt": null,
+        "date": null
+      }
+    },
+    {
+      "id": "quality-35b",
+      "label": "Quality 35B",
+      "chat_model": "qwen4-35b-a3b-4bit",
+      "decision_model": "laya-mlx",
+      "priority": 4,
       "max_questions": 8,
       "routing_policy": "1",
       "qualification": {
