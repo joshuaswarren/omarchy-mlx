@@ -7,7 +7,7 @@ Offline tests validate shader/enum/CMake/dispatch/capsim contracts with zero
 MLX runtime dependency.
 
 Run with --require-runtime on a Vulkan GPU host to verify 0-ULP bit-exact
-parity against GatherQmmQ4W2R4S8{BF16,F16} (MLX_OMARCHY_GATHER_QMM_Q4_GROUP4=0)
+parity: stock default (GROUP4 unset) vs GatherQmmQ4W2R4S8{BF16,F16} (GROUP4=0)
 across bf16/f16, group sizes 32/64/128, overlapping/unique/all-same/cnt>4-split
 patterns, unaligned N, and >128-row slice boundaries.
 """
