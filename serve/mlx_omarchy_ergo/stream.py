@@ -19,7 +19,7 @@ from pathlib import Path
 # omarchy_mlx/ lives one level above serve/; `python -m mlx_omarchy_ergo.run` puts serve/ on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from omarchy_mlx import mflashkv_io  # noqa: E402
+from omarchy_mlx import lumi_expert_cache, mflashkv_io  # noqa: E402
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,15 +32,20 @@ READ_BATCH = 16  # bound in-flight pread results per step (~16 x 5.7 MiB numpy)
 
 
 class ExpertStore:
-    """Packed expert slices read on demand from the native (Amazon-FMR/Ergo, Ergo-mxfp8) shard files, LRU-cached."""
+    """Packed expert slices read on demand from native FP8/MXFP4/MXFP8 shards, with 1-anchor-slot/layer LRU."""
 
-    def __init__(self, path, cache_bytes):
+    def __init__(self, path, cache_bytes, *, anchor_per_layer=1):
         self.path = Path(path)
         self.weight_map = json.loads((self.path / "model.safetensors.index.json").read_text())["weight_map"]
         self.cache_bytes = int(cache_bytes)
+        self.anchor_per_layer = int(anchor_per_layer)
         self.cache = OrderedDict()
         self.held = 0
         self.hits = self.misses = self.read_bytes = 0
+        self.anchor_protections = 0
+        self._freq = {}  # (layer, fc) -> {expert: count}
+        self._recency = {}  # (layer, fc, expert) -> monotonic rank
+        self._recency_seq = 0
         # MFlashKV-shaped Linux io_uring reader by default (omarchy_mlx/mflashkv_io); OMARCHY_EXPERT_IO=0
         # forces the pread threads. The ring needs liburing on Linux; elsewhere the reader IS the pread pool.
         self._io = mflashkv_io.ExpertReader(
@@ -49,6 +54,41 @@ class ExpertStore:
 
         self._files = {}
         self._pool = None
+
+    def _record_access(self, layer, fc, expert):
+        freq_map = getattr(self, "_freq", None)
+        if freq_map is None:
+            return
+        per_layer = freq_map.setdefault((layer, fc), {})
+        per_layer[expert] = per_layer.get(expert, 0) + 1
+        self._recency_seq = getattr(self, "_recency_seq", 0) + 1
+        self._recency[(layer, fc, expert)] = self._recency_seq
+
+    def _evict_one(self):
+        """Evict the LRU entry while protecting 1 hottest anchor per (layer, fc) when non-anchors exist."""
+        anchor_per_layer = getattr(self, "anchor_per_layer", 0)
+        freq_map = getattr(self, "_freq", None)
+        recency = getattr(self, "_recency", {})
+        if anchor_per_layer > 0 and freq_map:
+            anchors = {}
+            for key in self.cache:
+                grp = (key[0], key[1])
+                score = (freq_map.get(grp, {}).get(key[2], 0), recency.get(key, 0))
+                if grp not in anchors or score > anchors[grp][0]:
+                    anchors[grp] = (score, key)
+            protected = {pair[1] for pair in anchors.values()}
+            skipped = False
+            for key in self.cache:
+                if key in protected:
+                    skipped = True
+                    continue
+                if skipped:
+                    self.anchor_protections = getattr(self, "anchor_protections", 0) + 1
+                old = self.cache.pop(key)
+                self.held -= old[0].nbytes + old[1].nbytes
+                return
+        _, old = self.cache.popitem(last=False)
+        self.held -= old[0].nbytes + old[1].nbytes
 
     def _tensor(self, name):
         """(fd, absolute byte offset, shape) of a one-byte-per-element tensor in its shard."""
@@ -87,6 +127,7 @@ class ExpertStore:
         # Take this step's hits first: a miss inserted below may evict them from the cache.
         pairs = {}
         for k in dict.fromkeys(wanted):
+            self._record_access(layer, k[0], k[1])
             hit = self.cache.get((layer, *k))
             if hit is not None:
                 self.cache.move_to_end((layer, *k))
@@ -117,8 +158,6 @@ class ExpertStore:
                     stem = f"layers.{layer}.feed_forward.{_PROJ[k[0]]}"
                     w_shape = self._tensor(stem)[2]
                     s_shape = self._tensor(stem + "_scale")[2]
-                    w_bytes = int(np.prod(w_shape[1:]))
-                    s_bytes = int(np.prod(s_shape[1:]))
                     raw[k] = (
                         np.frombuffer(got[at], np.uint8).reshape(w_shape[1], -1).view(np.uint32),
                         np.frombuffer(got[at + 1], np.uint8).reshape(s_shape[1], -1),
@@ -134,8 +173,7 @@ class ExpertStore:
                 self.read_bytes += size
                 if size <= self.cache_bytes:
                     while self.cache and self.held + size > self.cache_bytes:
-                        _, old = self.cache.popitem(last=False)
-                        self.held -= old[0].nbytes + old[1].nbytes
+                        self._evict_one()
                     self.cache[(layer, *k)] = pair
                     self.held += size
                 pairs[k] = pair
@@ -184,13 +222,203 @@ class StreamedSwitchMLP(nn.Module):
         return out
 
 
-def stream_experts(model, path, layers, cache_bytes):
-    """Stream the routed experts of `layers` (layer numbers this rank holds) from the shards under `path`.
-    Call after the pipeline split and before evaluating the parameters, so the dropped experts are never read.
-    Returns the shared ExpertStore (hits, misses and read_bytes count its traffic)."""
+class LumiExpertStore:
+    """Inclusive GPU <= Host <= SSD expert store with 1-anchor-slot/layer + overlapped wave prefill."""
+
+    def __init__(
+        self,
+        path,
+        layers,
+        gpu_cache_bytes,
+        host_cache_bytes=None,
+        *,
+        aligned_pack_dir=None,
+        anchor_per_layer=1,
+        unified_memory=False,
+        wave_size=None,
+    ):
+        self.path = Path(path)
+        if aligned_pack_dir is not None:
+            source = lumi_expert_cache.AlignedExpertPack.open(aligned_pack_dir)
+        else:
+            bindings = lumi_expert_cache.discover_ergo_bindings(self.path, sorted(layers))
+            source = lumi_expert_cache.SafetensorsExpertSource(self.path, bindings)
+        row_bytes = max(1, source.row_bytes)
+        gpu_slots = max(1, int(gpu_cache_bytes) // row_bytes)
+        effective_host_bytes = int(host_cache_bytes) if host_cache_bytes is not None else int(gpu_cache_bytes)
+        host_slots = max(gpu_slots, effective_host_bytes // row_bytes)
+        self.row_bytes = row_bytes
+        self.cache = lumi_expert_cache.InclusiveExpertCache(
+            source,
+            gpu_slots=gpu_slots,
+            host_slots=host_slots,
+            anchor_per_layer=anchor_per_layer,
+            unified_memory=unified_memory,
+            force_pread=os.environ.get("OMARCHY_EXPERT_IO", "1") == "0",
+        )
+        self.wave_scheduler = lumi_expert_cache.WavePrefillScheduler(self.cache, wave_size=wave_size)
+
+    @property
+    def stats(self):
+        return self.cache.stats
+
+    @property
+    def hits(self):
+        return self.cache.stats.gpu_hits + self.cache.stats.host_hits
+
+    @property
+    def misses(self):
+        return self.cache.stats.ssd_misses
+
+    @property
+    def read_bytes(self):
+        return self.cache.stats.ssd_read_bytes
+
+    @property
+    def held(self):
+        return len(self.cache.resident_gpu_keys()) * self.row_bytes
+
+    def close(self):
+        self.wave_scheduler.close()
+        self.cache.close()
+
+
+class LumiStreamedSwitchMLP(nn.Module):
+    """SwitchMLP backed by InclusiveExpertCache (overlapped H2D/SSD decode + double-buffered wave prefill)."""
+
+    def __init__(self, switch, store: LumiExpertStore, layer: int):
+        super().__init__()
+        self.switch = switch
+        self._store, self._layer = store, layer
+        self._empty()
+
+    def _empty(self):
+        for fc in _PROJ:
+            linear = getattr(self.switch, fc)
+            linear.weight = mx.zeros((0, *linear.weight.shape[1:]), linear.weight.dtype)
+            linear.scales = mx.zeros((0, *linear.scales.shape[1:]), linear.scales.dtype)
+
+    def _bind_banks(self, expert_ids, banks_by_expert):
+        for fc in _PROJ:
+            linear = getattr(self.switch, fc)
+            linear.weight = mx.stack([banks_by_expert[e][f"{fc}.weight"] for e in expert_ids])
+            linear.scales = mx.stack([banks_by_expert[e][f"{fc}.scales"] for e in expert_ids])
+
+    def __call__(self, x, indices):
+        idx_np = np.array(indices, dtype=np.int64)
+        picked = np.unique(idx_np)
+        if len(picked) == 0:
+            return mx.zeros((*indices.shape, x.shape[-1]), dtype=x.dtype)
+
+        # Single-wave decode / small chunk: overlapped H2D + SSD fetch (Eq. 2), single GPU dispatch.
+        is_single_token = idx_np.size <= (idx_np.shape[-1] if idx_np.ndim >= 1 else 1)
+        if len(picked) <= self._store.wave_scheduler.wave_size or (
+            is_single_token and len(picked) <= self._store.cache.gpu_slots
+        ):
+            expert_ids = [int(e) for e in picked]
+            banks = self._store.cache.fetch_experts(self._layer, expert_ids, keep_pinned=True)
+            try:
+                self._bind_banks(expert_ids, banks)
+                local = np.searchsorted(picked, idx_np).astype(np.uint32)
+                out = self.switch(x, mx.array(local, dtype=indices.dtype))
+                mx.eval(out)
+            finally:
+                self._empty()
+                self._store.cache.release_experts(self._layer, expert_ids)
+            return out
+
+        # Multi-token prefill exceeding one wave: double-buffered alternating A/B wave prefill (Appendix A.4).
+        orig_shape = indices.shape
+        k = int(orig_shape[-1])
+        d = int(x.shape[-1])
+        x_rows = x.reshape(-1, d)
+        idx_flat = idx_np.reshape(-1)
+
+        def _compute_wave(wave_experts, banks, flat_positions):
+            self._bind_banks(wave_experts, banks)
+            tok_ids = (flat_positions // k).astype(np.int32)
+            local = np.searchsorted(np.asarray(wave_experts, dtype=np.int64), idx_flat[flat_positions]).astype(np.uint32)
+            x_sub = mx.take(x_rows, mx.array(tok_ids, dtype=mx.uint32), axis=0)
+            out_sub = self.switch(x_sub, mx.array(local[:, None], dtype=indices.dtype))
+            self._empty()
+            return out_sub.reshape(len(flat_positions), d)
+
+        wave_outs = self._store.wave_scheduler.run_layer(self._layer, idx_flat, _compute_wave)
+        parts = [w_out for _, _, w_out in wave_outs]
+        all_pos = np.concatenate([pos for _, pos, _ in wave_outs])
+        inv = np.empty(len(idx_flat), dtype=np.uint32)
+        inv[all_pos] = np.arange(len(idx_flat), dtype=np.uint32)
+        cat = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+        return mx.take(cat, mx.array(inv, dtype=mx.uint32), axis=0).reshape(*orig_shape, d)
+
+
+def stream_experts_lumi(
+    model,
+    path,
+    layers,
+    gpu_cache_bytes,
+    host_cache_bytes=None,
+    *,
+    aligned_pack_dir=None,
+    anchor_per_layer=1,
+    unified_memory=False,
+    wave_size=None,
+):
+    """Stream routed experts using LUMI inclusive GPU/Host/SSD cache + overlapped wave prefill."""
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
-    store = ExpertStore(path, cache_bytes)
+    store = LumiExpertStore(
+        path,
+        layers,
+        gpu_cache_bytes,
+        host_cache_bytes=host_cache_bytes,
+        aligned_pack_dir=aligned_pack_dir,
+        anchor_per_layer=anchor_per_layer,
+        unified_memory=unified_memory,
+        wave_size=wave_size,
+    )
+    for i, layer in enumerate(model.model.layers):
+        if layer is None or i not in layers:
+            continue
+        switch = getattr(layer.mlp, "switch_mlp", None)
+        if switch is None:
+            continue
+        if not isinstance(switch.fc1, QuantizedSwitchLinear):
+            raise ValueError(f"layer {i}: only packed MXFP4/MXFP8 experts stream")
+        layer.mlp.switch_mlp = LumiStreamedSwitchMLP(switch, store, i)
+    return store
+
+
+def stream_experts(
+    model,
+    path,
+    layers,
+    cache_bytes,
+    *,
+    host_cache_bytes=None,
+    aligned_pack_dir=None,
+    anchor_per_layer=1,
+    unified_memory=False,
+    wave_size=None,
+):
+    """Stream the routed experts of `layers` (layer numbers this rank holds) from the shards under `path`.
+    Call after the pipeline split and before evaluating the parameters, so the dropped experts are never read.
+    Returns the shared store (`LumiExpertStore` when host_cache_bytes or aligned_pack_dir is set, else `ExpertStore`)."""
+    if host_cache_bytes is not None or aligned_pack_dir is not None:
+        return stream_experts_lumi(
+            model,
+            path,
+            layers,
+            cache_bytes,
+            host_cache_bytes=host_cache_bytes,
+            aligned_pack_dir=aligned_pack_dir,
+            anchor_per_layer=anchor_per_layer,
+            unified_memory=unified_memory,
+            wave_size=wave_size,
+        )
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+    store = ExpertStore(path, cache_bytes, anchor_per_layer=anchor_per_layer)
     for i, layer in enumerate(model.model.layers):
         if layer is None or i not in layers:
             continue
