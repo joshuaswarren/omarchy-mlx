@@ -3484,6 +3484,13 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!resnorm_vec_default_part(rx9070_no_drv));
   CHECK(sdpa_g14c_hd256_fast_default_part(rx9070));
   CHECK(!sdpa_g14c_hd256_fast_default_part(rx9070_no_drv));
+  // G13C HD=128 on GFX1201: off without k_len / short ctx; on at k_len>=1024.
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070_no_drv));
+  CHECK(sdpa_g13c_fast_default_part(rx9070, 1341u));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070, 512u));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070, 1023u));
+  CHECK(sdpa_g13c_fast_default_part(rx9070, 1024u));
   CHECK(qmm_word_r2s4_default(rx9070));
   CHECK(!qmm_word_r2s4_default(rx9070_no_drv));
   CHECK(gdn_decode_coalesced_default(rx9070, 8, 4));
