@@ -113,7 +113,10 @@ class TestNaxV2K64Guard(unittest.TestCase):
     def test_runtime_k_not_a_multiple_of_64_falls_back_to_k32_and_keeps_the_bits(self) -> None:
         ids = _kernel_ids()
         k64_id = ids["QmmPrefillQ4Coopmat16NaxV2M128K64BF16"]
-        k32_id = ids["QmmPrefillQ4Coopmat16NaxV2M128K32BF16"]
+        k32_ids = {
+            ids["QmmPrefillQ4Coopmat16NaxV2M128K32BF16"],
+            ids["QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16"],
+        }
         pipe_id = ids["QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16"]
         probe = r"""
 import json, sys
@@ -159,7 +162,7 @@ if mode == "parity":
             self.skipTest("device does not reach the NAX V2 K64 kernel")
         for k in ("K96", "K160", "K224"):  # K % 64 == 32: never the K64 build
             self.assertNotIn(k64_id, by_case[k], k)
-            self.assertIn(k32_id, by_case[k], k)
+            self.assertTrue(any(kid in k32_ids for kid in by_case[k]), (k, by_case[k]))
 
         # Both flags set: K % 64 == 32 must take PIPE (nax_v2_pipe only yields to a K64 that was actually selected).
         both = child("trace", {

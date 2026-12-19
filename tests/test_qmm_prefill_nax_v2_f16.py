@@ -121,7 +121,10 @@ class TestQmmPrefillNaxV2F16(unittest.TestCase):
             self.skipTest("no GPU available")
         ids = _kernel_ids()
         v1_id = ids["QmmPrefillCoopmat16NaxF16"]
-        v2_q4_id = ids["QmmPrefillQ4Coopmat16NaxV2M128K32F16"]
+        v2_q4_ids = {
+            ids["QmmPrefillQ4Coopmat16NaxV2M128K32F16"],
+            ids["QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16"],
+        }
         v2_q8_id = ids["QmmPrefillQ8Coopmat16NaxV2M128K32F16"]
 
         probe = r"""
@@ -210,15 +213,24 @@ if mode == "parity":
         if v1_id not in off_map.get("q4_g64_m257_n192", []):
             self.skipTest("device does not reach QmmPrefillCoopmat16NaxF16")
 
-        self.assertIn(v2_q4_id, on_map["q4_g64_m257_n192"])
+        self.assertTrue(
+            any(kid in v2_q4_ids for kid in on_map["q4_g64_m257_n192"]),
+            on_map["q4_g64_m257_n192"],
+        )
         self.assertIn(v2_q8_id, on_map["q8_g64_m257_n192"])
         # Misaligned w (rhs_offset=1) must fall back cleanly to V1 (never dispatch V2 with unaligned uvec2 reads)
         self.assertIn(v1_id, on_map["q4_misalign_w"])
-        self.assertNotIn(v2_q4_id, on_map["q4_misalign_w"])
+        self.assertFalse(
+            any(kid in v2_q4_ids for kid in on_map["q4_misalign_w"]),
+            on_map["q4_misalign_w"],
+        )
         # Kill switch MLX_OMARCHY_NAX_V2=0 must fall back to V1 for both Q4 and Q8
         self.assertIn(v1_id, off_map["q4_g64_m257_n192"])
         self.assertIn(v1_id, off_map["q8_g64_m257_n192"])
-        self.assertNotIn(v2_q4_id, off_map["q4_g64_m257_n192"])
+        self.assertFalse(
+            any(kid in v2_q4_ids for kid in off_map["q4_g64_m257_n192"]),
+            off_map["q4_g64_m257_n192"],
+        )
         self.assertNotIn(v2_q8_id, off_map["q8_g64_m257_n192"])
 
         # Full 0-ULP parity between V2 (default) and V1 (NAX_V2=0) + f64 reference
