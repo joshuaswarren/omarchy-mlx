@@ -1,9 +1,8 @@
 diff --git a/mlx_lm/models/inkling2/dflash2.py b/mlx_lm/models/inkling2/dflash2.py
 new file mode 100644
-index 0000000..1111111 100644
+index 0000000..1111111
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1229 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -580,7 +579,7 @@ index 0000000..1111111 100644
 +    ) -> mx.array:
 +        P = int(logits.shape[1])
 +        V = int(logits.shape[2])
-+        if _kernels_enabled() and self.top_k == 16 and self.rank % 32 == 0:
++        if _kernels_enabled() and V >= 16 and self.top_k == 16 and self.rank % 32 == 0:
 +            _, top16_k, sel_k = _get_kernels()
 +            cands, unary = top16_k(
 +                inputs=[logits[0]],
@@ -927,6 +926,10 @@ index 0000000..1111111 100644
 +    with open(p / "config.json", "r", encoding="utf-8") as f:
 +        cfg = _normalize_dflash2_config(json.load(f))
 +
++    text = model.args.text
++    if cfg["hidden_size"] != text.hidden_size or cfg["vocab_size"] != text.vocab_size:
++        raise ValueError("DFlash2 hidden size or vocabulary does not match the Inkling target")
++
 +    raw: dict[str, mx.array] = {}
 +    weight_files = sorted(p.glob("*.safetensors"))
 +    if not weight_files:
@@ -973,6 +976,12 @@ index 0000000..1111111 100644
 +    prefill_step_size: Optional[int] = None,
 +    block_size: Optional[int] = None,
 +    gate: Optional[bool] = None,
++    prompt_copy: bool = False,
++    draft_vocab=None,
++    draft_vocab_dynamic: int = 4096,
++    kv_bits=None,
++    kv_group_size: int = 64,
++    quantized_kv_start: int = 0,
 +    **kwargs,
 +) -> Generator[Tuple[int, mx.array, bool], None, None]:
 +    """DFlash2 speculative generator for Inkling-2.
@@ -995,6 +1004,17 @@ index 0000000..1111111 100644
 +    gate_ctrl = _DFlash2Gate(enabled=use_gate)
 +    tap_visits = set(dflash.target_layer_ids[:-1])
 +    dv = dflash.draft_vocab
++    if draft_vocab:
++        from ...omarchy_shortlist import DraftShortlist
++
++        dv = DraftShortlist(
++            model.lm_head, model.args.text.unpadded_vocab_size, draft_vocab, dynamic=draft_vocab_dynamic
++        )
++    copier = None
++    if prompt_copy:
++        from ...omarchy_maya import PromptCopy
++
++        copier = PromptCopy(prompt.tolist())
 +
 +    y = prompt.astype(mx.uint32)
 +    model_cache = prompt_cache if prompt_cache is not None else model.make_cache()
@@ -1011,6 +1031,20 @@ index 0000000..1111111 100644
 +            return logits, taps
 +
 +        generate = importlib.import_module("mlx_lm.generate")
++
++        def quantize():
++            if kv_bits is not None:
++                generate.maybe_quantize_kv_cache(model_cache, quantized_kv_start, kv_group_size, kv_bits)
++
++        def observe(token):
++            nonlocal non_common
++            if copier is not None:
++                copier.append(token)
++            if draft_vocab:
++                dv.observe((token,))
++            elif dv is not None and token not in dv.id_set:
++                non_common = True
++
 +        head = (
 +            generate._greedy_head(model)
 +            if is_greedy and hasattr(generate, "_greedy_head")
@@ -1027,15 +1061,17 @@ index 0000000..1111111 100644
 +                raw = logits[0, -1].astype(mx.float32)
 +                lp = raw - mx.logsumexp(raw, -1, keepdims=True)
 +                tok = sampler(lp[None])
++            quantize()
 +            raw_taps = tuple(capture["taps"]) + (capture["out"],)
 +            return tok.reshape(1).astype(mx.uint32), lp, raw_taps
 +
 +        non_common = False
 +        if dv is not None:
-+            for tid in y.tolist():
-+                if int(tid) not in dv.id_set:
-+                    non_common = True
-+                    break
++            ids = copier.tokens if copier is not None else y.tolist()
++            if draft_vocab:
++                dv.observe(ids)
++            else:
++                non_common = any(tid not in dv.id_set for tid in ids)
 +
 +        # Prefill prompt[:-1] in generate_step's chunk schedule, ingesting taps
 +        # directly into the draft sliding-window KV caches so long prompts stay
@@ -1051,7 +1087,7 @@ index 0000000..1111111 100644
 +                generate._omarchy_prefill_retained_layers(model),
 +            )
 +            reserved = generate._omarchy_reserve_kv(
-+                model_cache, y.size, max_tokens, None
++                model_cache, y.size, max_tokens, kv_bits
 +            )
 +        else:
 +            step = prefill_step_size or 2048
@@ -1062,6 +1098,7 @@ index 0000000..1111111 100644
 +            if hasattr(generate, "_omarchy_prefill_chunk"):
 +                n = generate._omarchy_prefill_chunk(n, rest.size - 1)
 +            _, taps = _run(rest[:n])
++            quantize()
 +            dflash.observe(taps, draft_cache)
 +            mx.eval(
 +                [c.state for c in model_cache],
@@ -1074,6 +1111,7 @@ index 0000000..1111111 100644
 +                step = generate._omarchy_rechoose_step(step, model_cache, rest.size)
 +
 +        logits, tl = _run(rest)
++        quantize()
 +        raw_last = logits[0, -1].astype(mx.float32)
 +        if logits_processors:
 +            for proc in logits_processors:
@@ -1087,8 +1125,7 @@ index 0000000..1111111 100644
 +            a_tok = sampler(logprobs[None])[0]
 +            mx.eval(a_tok, tl)
 +            anchor = int(a_tok.item()) if hasattr(a_tok, "item") else int(a_tok)
-+        if dv is not None and anchor not in dv.id_set:
-+            non_common = True
++        observe(anchor)
 +        ctx_h: Optional[mx.array] = tl
 +        history = y if logits_processors else None
 +        if history is not None:
@@ -1098,9 +1135,10 @@ index 0000000..1111111 100644
 +        ntoks = 1
 +        _bf_set = "MLX_OMARCHY_BATCH_FIRST" not in os.environ
 +        try:
-+            while ntoks < max_tokens:
-+                rem = max_tokens - ntoks
-+                if gate_ctrl.should_go_plain() and rem >= 4 and not logits_processors:
++            while max_tokens < 0 or ntoks < max_tokens:
++                rem = max_tokens - ntoks if max_tokens >= 0 else bs
++                copied = copier.propose(min(bs - 1, rem)) if copier is not None else []
++                if not copied and gate_ctrl.should_go_plain() and rem >= 4 and not logits_processors:
 +                    if _bf_set:
 +                        os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
 +                    n_plain = min(gate_ctrl.next_stretch(), rem)
@@ -1116,8 +1154,7 @@ index 0000000..1111111 100644
 +                        if i == 0:
 +                            t_plain0 = time.perf_counter()
 +                        fed_taps.append(tp_a)
-+                        if dv is not None and anchor not in dv.id_set:
-+                            non_common = True
++                        observe(anchor)
 +                        if history is not None:
 +                            history = mx.concatenate(
 +                                [history, mx.array([anchor], dtype=mx.uint32)]
@@ -1154,9 +1191,15 @@ index 0000000..1111111 100644
 +                if _bf_set:
 +                    os.environ["MLX_OMARCHY_BATCH_FIRST"] = "64"
 +                t_r0 = time.perf_counter()
-+                da = dflash.draft_block(
-+                    anchor, ctx_h, draft_cache, model, b, dv, non_common
-+                )
++                if copied:
++                    # The next neural proposal must see the context skipped by this copy.
++                    dflash.observe(ctx_h, draft_cache)
++                    da = mx.array(copied, mx.int32)
++                    b = len(copied) + 1
++                else:
++                    da = dflash.draft_block(
++                        anchor, ctx_h, draft_cache, model, b, dv, non_common
++                    )
 +                mx.async_eval(da)
 +                ver = mx.concatenate(
 +                    [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
@@ -1204,18 +1247,18 @@ index 0000000..1111111 100644
 +                        history = mx.concatenate(
 +                            [history, mx.array([t_out], dtype=mx.uint32)]
 +                        )
-+                    yield t_out, lp_i, True
++                    observe(t_out)
 +                    ntoks += 1
 +                    n_acc += 1
-+                    if ntoks >= max_tokens:
++                    yield t_out, lp_i, True
++                    if ntoks == max_tokens:
 +                        break
 +
-+                if ntoks < max_tokens:
++                if max_tokens < 0 or ntoks < max_tokens:
 +                    t_bonus = int(toks[n_acc])
 +                    raw_i = logits[0, n_acc].astype(mx.float32)
 +                    lp_i = raw_i - mx.logsumexp(raw_i, -1, keepdims=True)
-+                    if dv is not None and t_bonus not in dv.id_set:
-+                        non_common = True
++                    observe(t_bonus)
 +                    if history is not None:
 +                        history = mx.concatenate(
 +                            [history, mx.array([t_bonus], dtype=mx.uint32)]
@@ -1227,6 +1270,7 @@ index 0000000..1111111 100644
 +                keep = n_acc + 1
 +                _rewind_kv_cache(model_cache, (b - 1) - n_acc)
 +                _rewind_conv_states(model_cache, keep)
++                quantize()
 +                ctx_h = taps[:, :keep, :]
 +                gate_ctrl.record_round(keep, r_ms)
 +        finally:
