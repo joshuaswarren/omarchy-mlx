@@ -28720,9 +28720,16 @@ void GatedDeltaUpdate::eval_gpu(
       (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
           0u &&
       gdn_coal_caps.storage_buffer_16bit_access;
-  const bool pre_will_recur8 = pre_will_recur32 &&
-      (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
-       omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+  // Recur8 trades reduction order for throughput and is not greedy-bit-identical
+  // to recur32 on measured Qwen3.8-4B/9B 128-token runs; RADV GFX1201 keeps
+  // recur32 (or vec4) as the default prefill route after beta=f32 admission.
+  const char* recur8_pre_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8");
+  const bool recur8_pre_default =
+      gdn_coal_caps.device_name.find("RADV GFX1201") == std::string::npos;
+  const bool recur8_pre_on = recur8_pre_env == nullptr
+      ? recur8_pre_default
+      : omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8");
+  const bool pre_will_recur8 = pre_will_recur32 && recur8_pre_on &&
       static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
       (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
           0u &&
@@ -29044,9 +29051,12 @@ void GatedDeltaUpdate::eval_gpu(
     // for A/B (read per call like RECUR32: the battery toggles it
     // in-process). Outputs are NOT bit-identical to recur32 (3-step
     // vs 5-step reduction trees) - same fp64 tolerance gate.
-    const bool gdn_recur8 = !has_mask &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+    const char* recur8_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8");
+    const bool recur8_default =
+        gdn_caps.device_name.find("RADV GFX1201") == std::string::npos;
+    const bool recur8_on = recur8_env == nullptr ? recur8_default
+                                                  : omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8");
+    const bool gdn_recur8 = !has_mask && recur8_on &&
         static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
         (gdn_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
         (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
@@ -29065,12 +29075,13 @@ void GatedDeltaUpdate::eval_gpu(
     // K/Q/V/g/beta enter shared memory once per block via coalesced u32
     // pairs instead of sixteen scalar loads per token per row. Needs
     // even K/Q/V element offsets and Dv == 128; bit-identical output.
-    // Default ON where recur8 runs; MLX_OMARCHY_GDN_RECUR8_STAGED=0
-    // A/Bs back to recur8 (read per call like RECUR8).
+    // Opt-in only: staged is 0-ULP to recur8 but not to recur32; unset keeps
+    // recur8 (or recur32 when RECUR8=0). MLX_OMARCHY_GDN_RECUR8_STAGED=1
+    // selects the shared-memory block path.
     const bool gdn_recur8_staged = gdn_recur8 && !gdn_recur8_r2 &&
         Dv == 128u &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_STAGED") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED")) &&
+        omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_STAGED") != nullptr &&
+        omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED") &&
         (params.lhs_offset % 2u) == 0u && (params.rhs_offset % 2u) == 0u &&
         (params.aux_size % 2u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or

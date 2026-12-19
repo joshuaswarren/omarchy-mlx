@@ -2278,7 +2278,7 @@ enum class ComputeKernel : uint16_t {
   // workgroup carries read the same token rows, so staging them once
   // via coalesced u32 pairs replaces sixteen scalar-load passes.
   // Bit-identical to GatedDeltaPrefillRecur8BF16 on even K/Q/V offsets;
-  // MLX_OMARCHY_GDN_RECUR8_STAGED=0 keeps recur8. Appended before Count.
+  // Opt-in: MLX_OMARCHY_GDN_RECUR8_STAGED=1 selects staged; unset keeps recur8/recur32. Appended before Count.
   GatedDeltaPrefillRecur8StagedBF16,
   // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
   // prefill builds: consecutive flattened workgroups cover one row band
