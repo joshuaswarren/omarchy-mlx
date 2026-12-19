@@ -225,6 +225,14 @@ A/B gating and qualification, not for normal operation.
   ("m,...") replaces the model with an explicit efficient verify-row list for shapes it does
   not cover. The same snap runs in the Ergo pipeline verify (`mtp.py`); it is opt-in pending
   an ABBA receipt on the target part.
+- `mlx-lm-dspark-serve-ids.patch` (both series). The DSpark draft shim
+  (`serve/mlx_omarchy_ergo/mtp.py`) serves each proposal to the speculative
+  loop as a vocab-wide peaked array — an ``-1e9`` fill whose argmax is the id
+  the shim already holds, plus a full-vocab logsumexp the draft side discards.
+  When the draft model exposes `serve_token_id`/`serve_token_ids` and no
+  `logits_processors` are installed, `_prefill` and `_draft_generate` take the
+  ids directly; the peaked contract stays the fallback for other draft models
+  and unpatched consumers. Token ids served are bit-identical either way.
 - `mlx-lm-inkling2-kv-conv-norm.patch` (both series): for one bf16 decode token, an Inkling2
   sliding-attention layer calls `mx.fast.inkling_qkvr_conv_norm`, which runs the K and V short
   convolutions inside the Q/K/V/Rel head-norm kernel (`InklingQkvrNormSg32KvConvBF16`): one
