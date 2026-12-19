@@ -2973,6 +2973,17 @@ TEST_CASE("f16 resnorm epilogue pins 32-lane subgroups on non-32-native drivers"
             ComputeKernel::QmmVecQ4ResNormF16R2S8) == 256u);
   CHECK(kernel_subgroup32_workgroup(
             ComputeKernel::QmmVecQ4ResNormBF16R2S8W2) == 256u);
+  // Every blocked G13C HD=128 online-rope SDPA variant runs 32 x 32-lane
+  // subgroups (1024 lanes); missing B6/B8 previously left them unpinned at
+  // wave64 on RADV.
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8) == 1024u);
 }
 
 TEST_CASE("eager q4 decode gemv residual+norm fold f16 at width 3072") {

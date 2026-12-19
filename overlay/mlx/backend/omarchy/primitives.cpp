@@ -35213,27 +35213,22 @@ void ScaledDotProductAttention::eval_gpu(
                                break;
                            }
                            // BEY-05: at k_len>=1024 the default is BLK=4 on
-                           // every sdpa_g13c part except G13D. The earlier
-                           // G13C BLK=8 carve-out (+0.5% on Honeykrisp) is
-                           // superseded by the 2026-12-13 Borealis
-                           // re-measurement on the same box: interleaved ABBA
-                           // on Qwen3-4B-4bit ctx2048 decode, BLK=4 10.89 vs
-                           // BLK=8 10.97 ms/tok median (+0.7%, 2/3 pairs +
-                           // one tie), toksha identical; BLK=4 is also the
-                           // 1-bf16-ULP-exact tile vs baseline where BLK=8
-                           // drifts to 2 ULP. G13D keeps BLK=8 unmeasured.
-                           if (rp.matrix_k >= 1024u) {
-                             return encoder.device()
-                                            .capabilities()
-                                            .device_name.find("G13D") !=
-                                        std::string::npos
-                                 ? omarchy::ComputeKernel::
-                                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
-                                 : omarchy::ComputeKernel::
-                                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4;
+                           // every sdpa_g13c part except G13D (BLK=8) and
+                           // RADV GFX1201 (BLK=2: wave32 VGPR pressure makes
+                           // larger BLK monotonically slower on RDNA4).
+                           switch (omarchy::sdpa_g13c_default_blk(
+                               encoder.device().capabilities().device_name,
+                               rp.matrix_k)) {
+                             case 8u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8;
+                             case 4u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4;
+                             default:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
                            }
-                           return omarchy::ComputeKernel::
-                               SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
                          }()
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd128);
