@@ -124,6 +124,23 @@ cases = [
     run_case(2, 128, 256),      # minimum two-group case
 ]
 
+# Offset views must match a dense copy (GPU path uses vec4 loads).
+W0 = rng.standard_normal((64, 256)).astype(np.float32)
+c0, s0 = pack2(W0)
+base_x = rng.standard_normal((1, 272)).astype(np.float32)
+x_off = base_x[:, 5:5 + 256]
+x_dense = np.asarray(base_x[:, 5:5 + 256], np.float32).copy()
+want_off = ref_scores(x_dense, c0, s0)
+off_path = "gpu" if have_gpu else "cpu"
+got_off = mx.fast.lmhead_q2_screen(
+    mx.array(x_off), mx.array(c0), mx.array(s0),
+    stream=mx.gpu if have_gpu else mx.cpu)
+mx.eval(got_off)
+off_err = float(np.abs(np.asarray(got_off, np.float64) - want_off).max())
+cases.append({"B": 1, "V": 64, "K": 256, "offset_view": True,
+              off_path + "_maxerr": off_err,
+              off_path + "_close": bool(off_err < 5e-3)})
+
 # Validation refusals.
 def expect_fail(fn, frag):
     try:
@@ -142,6 +159,12 @@ bad = [
         x, mx.array(np.zeros((16, 15), np.uint32)), sc), "K / 16"),
     expect_fail(lambda: mx.fast.lmhead_q2_screen(
         x, w, mx.array(np.zeros((15, 2), np.float32))), "w2_scales"),
+    expect_fail(lambda: mx.fast.lmhead_q2_screen(
+        mx.array(rng.standard_normal((1, 129)).astype(np.float32)), w, sc),
+        "K % 128"),
+    expect_fail(lambda: mx.fast.lmhead_q2_screen(
+        mx.array(rng.standard_normal(256).astype(np.float32)).reshape(2, 8, 16),
+        w, sc), "float32"),
 ]
 print("JSON:" + json.dumps({"cases": cases, "bad": bad}))
 """

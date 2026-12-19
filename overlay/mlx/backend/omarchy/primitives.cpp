@@ -32339,12 +32339,18 @@ void LmHeadQ2Screen::eval_gpu(
   const array& scales = inputs.at(2);
   array& out = outputs.at(0);
   std::optional<array> x_temp, w_temp, sc_temp;
-  const array& xd =
-      ensure_dense(x, x.flags().row_contiguous, x_temp, encoder, s);
-  const array& wd =
-      ensure_dense(w, w.flags().row_contiguous, w_temp, encoder, s);
-  const array& scd = ensure_dense(
-      scales, scales.flags().row_contiguous, sc_temp, encoder, s);
+  // Shader reads x as vec4 and codes as uvec4; element offsets must be
+  // multiples of 4 or scores silently skew.
+  auto vec4_row_dense = [](const array& value) {
+    if (!value.flags().row_contiguous) {
+      return false;
+    }
+    return (value.offset() / value.itemsize()) % 4u == 0u;
+  };
+  const array& xd = ensure_dense(x, vec4_row_dense(x), x_temp, encoder, s);
+  const array& wd = ensure_dense(w, vec4_row_dense(w), w_temp, encoder, s);
+  const array& scd =
+      ensure_dense(scales, vec4_row_dense(scales), sc_temp, encoder, s);
   const uint32_t V = static_cast<uint32_t>(wd.shape(0));
   const uint32_t K = static_cast<uint32_t>(xd.shape(-1));
   const uint32_t B = static_cast<uint32_t>(xd.size() / K);

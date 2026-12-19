@@ -38,9 +38,18 @@
 +    const array& w2_scales,
 +    StreamOrDevice s_) {
 +  auto s = to_stream(s_);
++  if (x.ndim() != 1 && x.ndim() != 2) {
++    throw std::invalid_argument(
++        "[lmhead_q2_screen] x must be [B, K] (or [K]) float32, "
++        "K % 128 == 0.");
++  }
++  if (x.dtype() != float32) {
++    throw std::invalid_argument(
++        "[lmhead_q2_screen] x must be [B, K] (or [K]) float32, "
++        "K % 128 == 0.");
++  }
 +  int K = x.shape(-1);
-+  if ((x.ndim() != 1 && x.ndim() != 2) || x.dtype() != float32 ||
-+      K % 128 != 0) {
++  if (K < 128 || (K % 128) != 0) {
 +    throw std::invalid_argument(
 +        "[lmhead_q2_screen] x must be [B, K] (or [K]) float32, "
 +        "K % 128 == 0.");
