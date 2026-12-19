@@ -1,6 +1,6 @@
 # 2026-12-17 — vibe-rx9070-r29b-finish (Run #29): 2-way Dv-split GDN decode (GDN_DVSPLIT2) on RADV GFX1201 — gate NOT met, receipts-only
 
-Run: vibe-rx9070-r29 (finished by vibe-rx9070-r29b-finish) on jw14m2-linux,
+Run: vibe-rx9070-r29 (finished by vibe-rx9070-r29b-finish) on RX 9070 lab host,
 AMD Radeon RX 9070 (RADV GFX1201, 0001:05:00.0) ONLY —
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` +
 `MLX_OMARCHY_FOREIGN_ICD=/usr/share/vulkan/icd.d/radeon_icd.json` +
@@ -27,8 +27,9 @@ replaying the fused epilogue's exact reduction order), wg=512 in
 Run #29b: `GDN_SLICE_SHIFT`/`GDN_IS_SPLIT` macros dropped the `u` suffix
 (GLSL preprocessor rejects unsigned literals in `#if`); all three shader
 variants (fused, DVSPLIT4, DVSPLIT2) compile with glslc after the fix.
-The patch lived only in the cand venv build; the git branch carries no code
-change, so this PR is receipts-only.
+The patch lived only in the cand venv build (rebuild anchor: cand wheel
+`libmlx.so` md5 `308e09d272d42ffb2a69622f39a35880` vs base `fe7e27b290a1a7fc4a1efc538428cd14`);
+this PR is receipts-only and does not commit the overlay diff.
 
 ## Wheels / provenance
 
@@ -37,7 +38,7 @@ change, so this PR is receipts-only.
 - cand venv r29-cand: mlx 0.32.4.dev202612171635+diag.ebcfeb1 wheel
   (649527e-lineage + the DVSPLIT2 patch), libmlx.so md5
   308e09d272d42ffb2a69622f39a35880 (distinct from base)
-- No wt-* worktrees created on jw14m2-linux; edits applied in the
+- No wt-* worktrees created on RX 9070 lab host; edits applied in the
   omarchy-mlx-rx9070 checkout, branch agent/rx9070-r29-gdn-dvsplit2.
 
 ## Strict interleaved ABBA — 1 warmup + B A A B x3 (A = cand, B = base), N=2048, 256 decode tokens
@@ -63,16 +64,19 @@ Raw ndjson: receipts/2026-12-17-vibe-rx9070-r29-gdn-dvsplit2/abba-N2048.ndjson
 
 Timed legs (12: 6 A + 6 B): decode median A=90.5456 vs B=88.7664 tok/s →
 **+2.00%** (mean A=91.40 vs B=90.97 → +0.47%); prefill median A=3001.83 vs
-B=2985.20 tok/s → **+0.56%** (no regression). Parity: strict 0-ULP —
-single ids_sha256_16 b5be24b2685caed3 across all 13 legs (warmup included).
+B=2985.20 tok/s → **+0.56%** (no regression). Parity: token-identical over
+256 greedy tokens × 13 ABBA legs — single ids_sha256_16 b5be24b2685caed3
+(warmup included); no per-op or logits digests.
 
 ## Gate decision
 
-Default-ON requires >= +3.0% real decode speedup with 0-ULP parity and
-zero prefill regression. Decode median +2.00% < +3.0% → **gate not met →
+Default-ON requires >= +3.0% real decode speedup with token parity and
+zero prefill regression. Decode mean +0.47% is the stable summary; median
++2.00% is within leg-to-leg bimodality (~13% intra-arm spread) and still
+< +3.0% → **gate not met →
 receipts-only PR; the DVSPLIT2 path stays default-OFF** (env-gated behind
 MLX_OMARCHY_GDN_DVSPLIT2 and the RADV GFX1201 device default in the
 unmerged candidate patch).
 
-- `python3 scripts/ci/fused_parity_gate.py check` → exit 0 on clean origin/main
-- `python3 proofs/verify_pin.py` → 13 source pins match on clean origin/main
+- `python3 scripts/ci/fused_parity_gate.py check` → exit 0 on clean origin/main (repo hygiene; not the cand venv build)
+- `python3 proofs/verify_pin.py` → 13 source pins match on clean origin/main (repo hygiene; not the cand venv build)
