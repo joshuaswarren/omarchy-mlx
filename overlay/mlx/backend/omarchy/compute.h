@@ -3256,6 +3256,18 @@ enum class ComputeKernel : uint16_t {
   // GFX1201. Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16,
   QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16,
+  // Fused MoE down-projection GatherQMM(Q4, gs=64, m==1, bf16) + weighted
+  // combine + optional MoeSharedResidual (flags & 32) + optional HcInject
+  // (flags & 64). 128 threads (2 rows/sg x 4 sg = 8 cols/WG), zero shmem,
+  // zero barriers, 0-ULP bit-identical to the unfused GatherQmmQ4W2R4S8BF16 +
+  // InklingMoeCombine + MoeSharedResidual + HcInject chain. Appended before
+  // Count so earlier ids stay stable.
+  GatherQmmQ4W2R2S4MoeEpiBF16,
+  // Fused bf16-weight Qwen4 MoE router linear + top-K + softmax in one
+  // dispatch via split_ticket_buf last-WG handoff (0-ULP bit-identical to
+  // Qwen4RouterScoresF32 Mode 1 + MoeRegTopkRenormBF16 Mode 1).
+  // Appended before Count so earlier ids stay stable.
+  Qwen4RouterFusedTopkRenormBF16,
   Count,
 };
 

@@ -10163,3 +10163,186 @@ TEST_CASE("qmm f16 gemv unfused default policy and bit-exact parity") {
   }
   restore_env();
 }
+
+TEST_CASE("q4 gather_qmm moe epilogue fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  const int E = 16;
+  const int K = 128;
+  const int N = 256;
+  const int top_k = 8;
+  const int HC = 4;
+  array wf = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.05f),
+      stream);
+  auto q = quantize(wf, 64, 4, "affine", std::nullopt, stream);
+  array w = q[0];
+  array s = astype(q[1], bfloat16, stream);
+  array b = astype(q[2], bfloat16, stream);
+  eval(std::vector<array>{w, s, b});
+  sync_stream(stream);
+
+  for (int M : {1, 4}) {
+    const int idx_n = M * top_k;
+    array x = astype(
+        random::normal(Shape{1, M, top_k, 1, K}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    std::vector<uint32_t> rhs_vec(idx_n);
+    for (int i = 0; i < idx_n; ++i) {
+      rhs_vec[i] = static_cast<uint32_t>((i * 7 + 3) % E);
+    }
+    array rhs = array(rhs_vec.data(), Shape{1, M, top_k}, uint32);
+    array weights = softmax(
+        random::normal(Shape{1, M, top_k}, float32, std::nullopt, stream),
+        -1,
+        true,
+        stream);
+    array shared_exp = astype(
+        random::normal(Shape{1, M, N}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array shared_gate = astype(
+        random::normal(Shape{1, M, 1}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array hyper = astype(
+        random::normal(Shape{1, M, HC * N}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array inject = astype(
+        random::normal(Shape{1, M, HC}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    eval(std::vector<array>{
+        x, rhs, weights, shared_exp, shared_gate, hyper, inject});
+    sync_stream(stream);
+
+    auto run_chain = [&](bool with_hc) {
+      array lhs = reshape(
+          arange(idx_n, uint32, stream), Shape{1, M, top_k}, stream);
+      array g = gather_qmm(
+          x, w, s, b, lhs, rhs, true, 64, 4, "affine", std::nullopt, false,
+          stream);
+      array g_sq = squeeze(g, -2, stream);
+      array cmb = fast::inkling_moe_combine(g_sq, weights, stream);
+      array shr =
+          fast::moe_shared_residual(cmb, shared_exp, shared_gate, stream);
+      return with_hc ? fast::hc_inject(hyper, shr, inject, HC, stream) : shr;
+    };
+
+    for (bool with_hc : {false, true}) {
+      setenv("MLX_OMARCHY_GATHER_Q4_WSUM", "0", 1);
+      omarchy::env_note_eval();
+      uint64_t before = counters().vk_compute_dispatches.load();
+      array ref = run_chain(with_hc);
+      eval({ref});
+      sync_stream(stream);
+      uint64_t ref_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      unsetenv("MLX_OMARCHY_GATHER_Q4_WSUM");
+      unsetenv("MLX_OMARCHY_GATHER_Q4_MOE_EPI");
+      omarchy::env_note_eval();
+      before = counters().vk_compute_dispatches.load();
+      array got = run_chain(with_hc);
+      eval({got});
+      sync_stream(stream);
+      uint64_t fused_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      // Second eval exercises FoldPlanTemplate instantiation cache.
+      array got2 = run_chain(with_hc);
+      eval({got2});
+      sync_stream(stream);
+
+      CHECK_LT(fused_dispatches, ref_dispatches);
+      expect_bit_exact(ref, got, stream);
+      expect_bit_exact(ref, got2, stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_GATHER_Q4_WSUM");
+  unsetenv("MLX_OMARCHY_GATHER_Q4_MOE_EPI");
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  const int K_dim = 256;
+  const int top_k = 8;
+  for (int E : {256, 37}) {
+    array w = astype(
+        multiply(
+            random::normal(Shape{E, K_dim}, float32, std::nullopt, stream),
+            array(0.1f),
+            stream),
+        bfloat16,
+        stream);
+    eval({w});
+    sync_stream(stream);
+    for (int M : {1, 4}) {
+      array x = astype(
+          random::normal(Shape{1, M, K_dim}, float32, std::nullopt, stream),
+          bfloat16,
+          stream);
+      eval({x});
+      sync_stream(stream);
+
+      auto run_router = [&]() -> std::pair<array, array> {
+        array xf = reshape(astype(x, float32, stream), Shape{M, K_dim}, stream);
+        array wf = astype(transpose(w, {1, 0}, stream), float32, stream);
+        array logits = reshape(matmul(xf, wf, stream), Shape{1, M, E}, stream);
+        array neg = negative(logits, stream);
+        array part = argpartition(neg, top_k - 1, -1, stream);
+        array sl = slice(part, {0, 0, 0}, {1, M, top_k}, {1, 1, 1}, stream);
+        array inds = stop_gradient(sl, stream);
+        array gathered = take_along_axis(logits, inds, -1, stream);
+        array scores = softmax(gathered, -1, true, stream);
+        return {inds, scores};
+      };
+
+      setenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED", "0", 1);
+      omarchy::env_note_eval();
+      uint64_t before = counters().vk_compute_dispatches.load();
+      auto [ref_inds, ref_scores] = run_router();
+      eval(std::vector<array>{ref_inds, ref_scores});
+      sync_stream(stream);
+      uint64_t ref_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");
+      omarchy::env_note_eval();
+      before = counters().vk_compute_dispatches.load();
+      auto [got_inds, got_scores] = run_router();
+      eval(std::vector<array>{got_inds, got_scores});
+      sync_stream(stream);
+      uint64_t fused_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      // Second eval exercises FoldPlanTemplate instantiation cache.
+      auto [got2_inds, got2_scores] = run_router();
+      eval(std::vector<array>{got2_inds, got2_scores});
+      sync_stream(stream);
+
+      CHECK_LT(fused_dispatches, ref_dispatches);
+      expect_bit_exact(ref_inds, got_inds, stream);
+      expect_bit_exact(ref_scores, got_scores, stream);
+      expect_bit_exact(ref_inds, got2_inds, stream);
+      expect_bit_exact(ref_scores, got2_scores, stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");
+  omarchy::env_note_eval();
+}
