@@ -7,9 +7,9 @@ Offline tests validate shader/enum/CMake/dispatch/capsim contracts with zero
 MLX runtime dependency.
 
 Run with --require-runtime on a Vulkan GPU host to verify 0-ULP bit-exact
-parity: stock default (GROUP4 unset) vs GatherQmmQ4W2R4S8{BF16,F16} (GROUP4=0)
+parity: opt-in GatherQmmQ4W2Group4{BF16,F16} (GROUP4=1) vs GatherQmmQ4W2R4S8{BF16,F16} (GROUP4=0)
 across bf16/f16, group sizes 32/64/128, overlapping/unique/all-same/cnt>4-split
-patterns, unaligned N, and >128-row slice boundaries.
+patterns, unaligned N, and the >128-row index_count fallback boundary.
 """
 
 from __future__ import annotations
@@ -213,7 +213,7 @@ class Q4Group4GpuParityTests(unittest.TestCase):
             {"MLX_OMARCHY_GATHER_QMM_Q4_GROUP4": "0"}, _GPU_PARITY_SCRIPT
         )
         cand, cand_traces = _run_gpu_child_with_trace(
-            {"MLX_OMARCHY_GATHER_QMM_Q4_GROUP4": None}, _GPU_PARITY_SCRIPT
+            {"MLX_OMARCHY_GATHER_QMM_Q4_GROUP4": "1"}, _GPU_PARITY_SCRIPT
         )
         self.assertEqual(set(base.keys()), set(cand.keys()))
         g4_pass1 = f"DISPATCH kernel={ids['GatherQmmExpertGroup4']} "
