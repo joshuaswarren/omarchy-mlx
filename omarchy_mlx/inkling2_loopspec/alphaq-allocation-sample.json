@@ -1,0 +1,2579 @@
+{
+ "model_dir": "/home/joshuawarren/.cache/huggingface/hub/models--mlx-community--Inkling-2-Mini-oQ4e-mtp/snapshots/3eea042751cd296b7266628a8342c1749242e1fe/",
+ "budget": 3.5,
+ "achieved_avg_bits": 3.029,
+ "projections": 512,
+ "grid": [
+  2,
+  3,
+  4,
+  6,
+  8
+ ],
+ "allocation": {
+  "0": [
+   {
+    "proj": "w13",
+    "alpha": 0.0657,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0496,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0545,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0517,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0545,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0492,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.053,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0564,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0519,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0611,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0485,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0582,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0487,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0536,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0505,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0514,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0558,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0502,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0493,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0589,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0597,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.055,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0523,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0642,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0522,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0505,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0602,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0525,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0511,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0548,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0562,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0519,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0529,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0533,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0502,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0501,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0497,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0599,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0502,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0554,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0545,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0558,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.051,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0565,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0565,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0495,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0506,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0489,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0522,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0522,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0494,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0549,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.059,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0541,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0501,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0576,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0547,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0521,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0522,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0488,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0487,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0709,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0521,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0514,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0525,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0486,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0513,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0511,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0517,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0563,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0521,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0536,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0544,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0486,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.05,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0516,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0519,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0588,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0509,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.05,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.057,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0566,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0623,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0498,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0643,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0561,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0471,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0569,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0492,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0544,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0584,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0551,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0567,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0479,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.049,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0541,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0673,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0588,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0553,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.055,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0595,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0517,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0491,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0491,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0511,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.057,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0567,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0542,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0512,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0506,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0617,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.055,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0554,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0501,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0486,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0533,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0583,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0547,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0571,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0537,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0497,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0553,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0501,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0519,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0514,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0542,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.055,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0516,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0578,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0575,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0547,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0549,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0482,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0569,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0717,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0556,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.064,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0491,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0514,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0496,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0582,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0587,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.05,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0509,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0485,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0498,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0485,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0481,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.053,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0498,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0471,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0551,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0544,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0591,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0552,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0564,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0636,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0505,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0493,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0489,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0595,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0603,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0537,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0536,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0486,
+    "bits": 3
+   }
+  ],
+  "1": [
+   {
+    "proj": "w13",
+    "alpha": 0.0583,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.061,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0537,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0564,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.054,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0597,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0569,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.053,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0626,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0536,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0551,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0584,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0555,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0517,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0613,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0513,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0581,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0554,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0549,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0536,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0521,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0597,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0537,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0575,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.058,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0523,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0565,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0552,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.053,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0555,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0562,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0578,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0509,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0541,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0563,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0593,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0546,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0556,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0505,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.057,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0516,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0688,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0533,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0516,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.06,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0603,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0718,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0546,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0519,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0544,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0596,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0537,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0587,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0564,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0628,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0576,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0557,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0534,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0559,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0545,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.052,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0571,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0554,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0575,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0529,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0525,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0539,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0578,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0566,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0529,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0559,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0541,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.066,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0546,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0545,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0514,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0563,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0583,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0494,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0619,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0538,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0595,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0549,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0556,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0541,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0546,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0513,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0623,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0542,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0518,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0567,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0583,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.064,
+    "bits": 4
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0527,
+    "bits": 3
+   },
+   {
+    "proj": "w13",
+    "alpha": 0.0572,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0521,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0568,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0461,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0512,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0574,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0478,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0574,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0452,
+    "bits": 2
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0542,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.061,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0512,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0472,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.056,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0465,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0627,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0501,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0533,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0489,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0475,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0568,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0494,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0494,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0519,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0599,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0488,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0535,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0491,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0501,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0586,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0531,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0532,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0482,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.048,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0502,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0509,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0544,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0513,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0579,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0676,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0479,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0508,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0542,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0486,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0616,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0586,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0825,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0493,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0495,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.049,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0586,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0524,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0483,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0625,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.05,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.053,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.054,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0491,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.047,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0617,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0511,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0639,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0635,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0514,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0521,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.066,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0596,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0522,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0486,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0586,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0586,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0601,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.05,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0484,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0525,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0582,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0543,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0486,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0643,
+    "bits": 4
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0483,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0487,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0512,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0555,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0511,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0485,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.049,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0558,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0558,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0504,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.062,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.048,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0495,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.05,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0586,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0571,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0528,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0499,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0477,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0526,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0507,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0597,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0554,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0506,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0515,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0473,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0503,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.061,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0475,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0622,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0497,
+    "bits": 3
+   },
+   {
+    "proj": "w2",
+    "alpha": 0.0619,
+    "bits": 3
+   }
+  ]
+ }
+}
