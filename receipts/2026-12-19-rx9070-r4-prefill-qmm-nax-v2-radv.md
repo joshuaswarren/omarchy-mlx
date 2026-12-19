@@ -6,7 +6,7 @@
 - **Host class**: `m2max-aarch64-egpu` (aarch64 Linux, P-core pinned `taskset -c 4-11`, serialized under GPU lock)
 - **Driver**: Mesa RADV `26.3.1` (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`, `MLX_OMARCHY_ALLOW_NON_APPLE=1`)
 - **Runtime settings**: Default-ON (zero optimization env overrides), `HF_HUB_OFFLINE=1`, `MLX_DISABLE_COMPILE=1`, `MLX_OMARCHY_DEFER_TOKENS=0`, greedy (`temp=0.0`, `seed=0`).
-- **Base commit**: `0c2b30e523bee0220f2e5d888178013ffc4acfb5` (`origin/main` merge-base at this head). The baseline bench wheel was built from `245168518` (`origin/main`, immediately after PR #2629), an ancestor of the merge-base.
+- **Base commit**: `fb8995519a864aeee8fbf47ee5cc51275ff8bd64` (`git merge-base origin/main HEAD` at this head; `origin/main` tip is `0c2b30e52` after #2634). The baseline bench wheel was built from `245168518` (`origin/main`, immediately after PR #2629), an ancestor of the merge-base.
 - **Candidate code commit**: `8de81024a` (shader/policy commit on this branch). `5befad5ff` and `f3903a03` are pre-rebase measured snapshots — the bench wheels were built from `5befad5ff`, which is no longer in history after the #2478 rebase. The PR's own delta is identical via git range-diff and all PR-introduced files are byte-identical between the snapshots.
 
 ## 1. Coreglass Vulkan/RADV Xray Profiling (Baseline)
