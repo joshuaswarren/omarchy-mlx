@@ -7115,8 +7115,7 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // native-32 device takes the default below; anything else fails
   // closed rather than running the workgroup at the wrong width.
   const uint32_t subgroup32_wg = kernel_subgroup32_workgroup(kernel);
-  if ((kernel == ComputeKernel::GatherQmmExpertGroup4 ||
-       kernel == ComputeKernel::GatherQmmQ4W2Group4BF16 ||
+  if ((kernel == ComputeKernel::GatherQmmQ4W2Group4BF16 ||
        kernel == ComputeKernel::GatherQmmQ4W2Group4F16) &&
       subgroup32_wg != 0u) {
     // Pin requiredSubgroupSize = 32 whenever legally admitted (even on
