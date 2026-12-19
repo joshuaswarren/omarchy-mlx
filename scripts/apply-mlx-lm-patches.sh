@@ -489,17 +489,19 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen35-gdn-conv-delta.py" "$VENV"
 # after them, a fresh venv skipped all three and only a second run patched
 # qwen4_exp (#2562).
 bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
-# Qwen4-35B hyper-connection mixers (qwen4_exp/layers.py): the GatedResidual
-# chain (group RMSNorm + two Q8-g64 mixer GEMVs + silu/sigmoid combine) runs as
-# two fused dispatches through mx.fast.hc_residual_mix. Decode geometry only;
-# every other shape/dtype keeps the composed ops, and a wheel without the op
-# or an mlx-lm without qwen4_exp is a no-op. Kill switch MLX_OMARCHY_HC_MIX=0.
+# Qwen4-35B hyper-connection mixers + inject (qwen4_exp/layers.py): the
+# GatedResidual chain (group RMSNorm + two Q4/Q8-g64 affine mixer GEMVs +
+# silu/sigmoid combine) runs as two fused dispatches through
+# mx.fast.hc_residual_mix on 1..8 row decode/verify geometry, and _inject
+# runs as one fused dispatch through mx.fast.hc_inject. Every other shape/dtype
+# keeps the composed ops, and a wheel without the ops or an mlx-lm without
+# qwen4_exp is a no-op. Kill switch MLX_OMARCHY_HC_MIX=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-hc-mix.py" "$VENV"
-# Qwen4-35B MoE expert combine (qwen4_exp/layers.py): the per-layer
-# (experts * weights).sum(-2).astype chain runs as one fused dispatch
-# through mx.fast.inkling_moe_combine, bit-identical to the composed ops.
-# Wheels without the op or mlx-lm without qwen4_exp are a no-op. Kill
-# switch MLX_OMARCHY_MOE_COMBINE=0.
+# Qwen4-35B MoE expert combine + shared-expert residual (qwen4_exp/layers.py):
+# (experts * weights).sum(-2).astype runs as one fused dispatch through
+# mx.fast.inkling_moe_combine and out + sigmoid(gate) * shared_expert runs as
+# one fused dispatch through mx.fast.moe_shared_residual, bit-identical to the
+# composed ops. Kill switch MLX_OMARCHY_MOE_COMBINE=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
 # Qwen4-35B looped-core sidecar (qwen4_exp/model.py + new loop.py): a model
 # directory bundling loop_adapter_mlx.json + loop_adapter_mlx.safetensors

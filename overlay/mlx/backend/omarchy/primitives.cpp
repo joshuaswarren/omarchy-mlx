@@ -33016,17 +33016,19 @@ void HcResidualMix::eval_gpu(
   array& inject = outputs.at(1);
   mixed.set_data(allocate_omarchy(mixed.nbytes()));
   inject.set_data(allocate_omarchy(inject.nbytes()));
+  const uint32_t matrix_m = static_cast<uint32_t>(lowrank + hc);
+  const uint32_t n_wg = (matrix_m + 1u) / 2u;
   omarchy::ComputeParams p{};
   p.shape[0] = d;
   p.shape[1] = static_cast<uint32_t>(hc);
   p.shape[2] = static_cast<uint32_t>(lowrank);
-  p.shape[3] = 32u;                 // K1 workgroup count (8192/32 = 256)
-  p.matrix_m = static_cast<uint32_t>(lowrank + hc);
+  p.shape[3] = n_wg;                // 2 output rows per WG (130 WGs on Qwen4)
+  p.matrix_m = matrix_m;
   p.matrix_n = hd;
   p.matrix_k = hd / 64u;
   p.lhs_offset = checked_item_offset(inputs.at(0), hd, tag, mixed);
   p.rhs_offset = checked_item_offset(inputs.at(1), hd, tag, mixed);
-  p.flags = 32u * 8u;               // total subgroup count for row spread
+  p.flags = n_wg;
   p.alpha = eps_;
   std::array<omarchy::ComputeBinding, 8> down_bindings{
       binding(inputs.at(0)),
@@ -33048,14 +33050,15 @@ void HcResidualMix::eval_gpu(
               : omarchy::ComputeKernel::HcMixDownGateBF16,
       down_bindings,
       p,
-      32u,
+      n_wg,
       rows,
       1);
   omarchy::ComputeParams p2{};
-  const uint32_t isw = 256u / static_cast<uint32_t>(hc);
+  // 8 subgroups/WG, 1 output channel per subgroup (256 WGs at d=2048).
+  const uint32_t k2_wgs = d / 8u;
   p2.shape[0] = d;
   p2.shape[1] = static_cast<uint32_t>(hc);
-  p2.shape[2] = isw;                // i-stripe width per workgroup
+  p2.shape[2] = 8u;                 // i-stripe width per workgroup
   p2.matrix_m = hd;
   p2.matrix_n = static_cast<uint32_t>(lowrank);
   p2.matrix_k = static_cast<uint32_t>(lowrank / 64);
@@ -33071,7 +33074,7 @@ void HcResidualMix::eval_gpu(
             : omarchy::ComputeKernel::HcMixUpCombineBF16,
       up_bindings,
       p2,
-      d / isw,
+      k2_wgs,
       rows,
       1);
 }
@@ -33113,7 +33116,9 @@ void HcInject::eval_gpu(
       omarchy::ComputeKernel::HcInjectBF16,
       bindings,
       p,
-      omarchy::compute_dispatch_group_count(hd),
+      std::min(
+          omarchy::compute_dispatch_group_count(n),
+          omarchy::kMaxComputeGroupCountX),
       1,
       1);
 }
@@ -33150,7 +33155,9 @@ void MoeSharedResidual::eval_gpu(
       omarchy::ComputeKernel::MoeSharedResidualBF16,
       bindings,
       p,
-      omarchy::compute_dispatch_group_count(n),
+      std::min(
+          omarchy::compute_dispatch_group_count(n),
+          omarchy::kMaxComputeGroupCountX),
       1,
       1);
 }
