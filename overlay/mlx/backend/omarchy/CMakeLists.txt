@@ -1863,6 +1863,7 @@ omarchy_shader(sdpa_decode_single_ms_bf16_hd128 shaders/sdpa_decode_single_ms_bf
 omarchy_shader(sdpa_decode_single_ms_outgate_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_OUTGATE=1)
 omarchy_shader(sdpa_decode_single_ms_selfnorm_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_OUTGATE=1 -DSDPA_SELFNORM=1)
 omarchy_shader(sdpa_decode_single_ms_shufflep_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_SHUFFLE_P=1)
+omarchy_shader(lmhead_q2_screen shaders/lmhead_q2_screen.comp)
 omarchy_shader(sdpa_decode_single_ms_outgate_shufflep_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_OUTGATE=1 -DSDPA_SHUFFLE_P=1)
 omarchy_shader(sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128 shaders/sdpa_decode_single_ms_bf16_hd128.comp -DSDPA_OUTGATE=1 -DSDPA_SELFNORM=1 -DSDPA_SHUFFLE_P=1)
 omarchy_shader(gather_qmm_nvfp4_w2_r2s8_bf16 shaders/gather_qmm_fp4_w2.comp -DROWS_PER_SG=2u -DSUBGROUPS=8u -DIS_NVFP4=1)
