@@ -6404,7 +6404,7 @@ void dispatch_gather_qmm(
       constexpr uint32_t kQ4Group4SharedBytes = 128u * 3u * 4u;
       const char* q4_g4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q4_GROUP4");
       const bool q4_g4_enabled =
-          (q4_g4_env == nullptr || q4_g4_env[0] != '0');
+          (q4_g4_env != nullptr && q4_g4_env[0] == '1');
       const bool q4_g4_sg32_ok = q4g_caps.subgroup_size_fixed_32 ||
           q4g_caps.subgroup_size_32_admitted_max_wg >= 256u;
       const bool use_q4_group4 = q4_g4_enabled && !right_sorted &&
@@ -6648,11 +6648,11 @@ void dispatch_gather_qmm(
         // any n > 0): reuses GatherQmmExpertGroup4 to group colliding expert
         // assignments (cnt in 1..4) so each expert weight/scale/bias matrix
         // streams once per group. 0-ULP bit-exact to GatherQmmQ4W2R4S8{BF16,F16}.
-        // Default ON; MLX_OMARCHY_GATHER_QMM_Q4_GROUP4=0 disables.
+        // Default OFF; MLX_OMARCHY_GATHER_QMM_Q4_GROUP4=1 enables.
         constexpr uint32_t kQ4Group4SharedBytes = 128u * 3u * 4u;
         const char* q4_g4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q4_GROUP4");
         const bool q4_g4_enabled =
-            (q4_g4_env == nullptr || q4_g4_env[0] != '0');
+            (q4_g4_env != nullptr && q4_g4_env[0] == '1');
         const bool q4_g4_type_ok = word_caps.storage_buffer_16bit_access &&
             (out.dtype() == float16 ? word_caps.shader_float16
                                     : word_caps.shader_int16);
