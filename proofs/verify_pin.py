@@ -13,12 +13,11 @@ PINS = {
     "overlay/mlx/backend/omarchy/fused_chain.h": "c39b4cbc4984b4d5067d2e10719edcd059b0a3655639079d79354a84dcb94aaf",
     "overlay/mlx/backend/omarchy/allocator.cpp": "7fa9e5b704729bd58e89176a740d32e8fbce98acc1b0a46a20bdeb3c7bbe3fe3",
     "overlay/mlx/backend/omarchy/primitives.cpp": "9105058589195c77a3d8628cc4e944ada25ec39b77db5375d95a83e96f0ddb28",
-    "overlay/mlx/backend/omarchy/device.h": "e0fe4966b3adc9fd3bfe5f28d46bf9f5fab2a41e8f2cd20ed91588c4de4cf621",
+    "overlay/mlx/backend/omarchy/device.h": "2ae3a36232c1fd6f9b99dd343ccf2c8568398ba8b7a05dcd3d77ee9a72952c69",
     "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "12a4081a5a1894250ddad335b15a67a388627b7faecaa60bb1bae4c1194d33df",
     "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",
-    # Barrier.lean: shared-memory blocks of the #2481 SDPA path and the QMM tiles.
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_native_rope.comp": "d13ab4730022bfa9d8993a049c74f2bd282db4b53f927a0bbb6d57e919044290",
-    "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "78eb7bd6b9c546287e0cb8c32377906c5afb059220ee3713c772cbb34449e7b3",
+    "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "78eb7bd6b9c546287e0cb8c32377906c5afb059220ee3713c772cbb34449e7b3"
 }
 
 if __name__ == "__main__":
