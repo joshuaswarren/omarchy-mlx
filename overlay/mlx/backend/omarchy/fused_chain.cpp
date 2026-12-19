@@ -1994,11 +1994,18 @@ static bool qmm_convres_fold_nodes(const array& qmm, const array& conv_node) {
       rope_norm_fold_node_private(qmm, conv_node.siblings().size() + 1);
 }
 
-// MLX_OMARCHY_INKLING_GATHER_CONVRES=0 keeps the expert output GEMM out of
-// the combine conv-res fold.
+// MLX_OMARCHY_INKLING_GATHER_CONVRES=0/1 forces the expert output GEMM out of
+// or into the combine conv-res fold. Default OFF on Apple G17C (M5 Max, 40 GPU
+// cores): GatherQmmNvfp4L8S8R2ConvResEpiBF16 dispatches 36 workgroups at
+// C=2304 and serializes 8 experts per workgroup, which under-subscribes G17C
+// and loses ~1.4 tok/s at M=1 vs parallel GatherQmmNvfp4L8S8R2BF16 +
+// MoeCombineConvResFold.
 static bool gather_convres_enabled() {
   const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_GATHER_CONVRES");
-  return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return device().capabilities().device_name.find("G17C") == std::string::npos;
 }
 
 // The combine conv-res fold's expert output GEMM: a bf16 nvfp4 GatherQMM

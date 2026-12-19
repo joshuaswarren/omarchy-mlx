@@ -1788,8 +1788,10 @@ void translate_as_type(
       return;
     }
     const auto destination = trim(code.substr(open_angle, close_angle - open_angle));
+    const bool dest_f16 =
+        destination == "half" || destination == "float16_t";
     const auto mapped = float_bitcasts.find(destination);
-    if (mapped == float_bitcasts.end()) {
+    if (!dest_f16 && mapped == float_bitcasts.end()) {
       throw std::runtime_error("unsupported MSL feature `as_type<" + destination + ">`");
     }
     const auto open_paren = code.find('(', close_angle + 1);
@@ -1800,7 +1802,9 @@ void translate_as_type(
     const auto argument =
         code.substr(open_paren + 1, close_paren - open_paren - 1);
     std::string replacement;
-    if (destination == "uint" || destination == "uint32_t" ||
+    if (dest_f16) {
+      replacement = "float16_t(unpackHalf2x16(uint(" + argument + ")).x)";
+    } else if (destination == "uint" || destination == "uint32_t" ||
         destination == "int" || destination == "int32_t") {
       const auto converted = int_conversions.find(destination);
       if (param_is_integer(argument)) {
@@ -4170,9 +4174,13 @@ Translation translate_msl(
   bool needs_bfloat = false;
 
   // _Pragma("clang loop unroll(full)") and friends are optimization hints
-  // with no GLSL equivalent; dropping them keeps the loop semantics.
+  // with no GLSL equivalent; dropping them keeps the loop semantics. Match
+  // quoted strings first so pragmas containing nested parens such as
+  // unroll(full) are stripped completely.
+  body = std::regex_replace(body, std::regex(R"(_Pragma\s*\(\s*"[^"]*"\s*\))"), "");
   body = std::regex_replace(body, std::regex(R"(_Pragma\s*\([^()]*\))"), "");
   replace_all(header, "_Pragma", "_MLX_NO_PRAGMA");
+  header = std::regex_replace(header, std::regex(R"(_MLX_NO_PRAGMA\s*\(\s*"[^"]*"\s*\))"), "");
   header = std::regex_replace(header, std::regex(R"(_MLX_NO_PRAGMA\s*\([^()]*\))"), "");
 
   // The `device` address space has no GLSL meaning; buffer parameters are

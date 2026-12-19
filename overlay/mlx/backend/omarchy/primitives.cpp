@@ -5383,7 +5383,8 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
 // =0/32 keeps the W2 kernels, on any part.
 int nvfp4_direct_lanes_mode(const omarchy::CapabilityReport& caps) {
   int mode = (caps.device_name.find("G13C") != std::string::npos ||
-              caps.device_name.find("G13D") != std::string::npos)
+              caps.device_name.find("G13D") != std::string::npos ||
+              caps.device_name.find("G17C") != std::string::npos)
       ? 8
       : 32;
   if (const char* s = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
@@ -5409,7 +5410,8 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel(
   const char* r2_env = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
   const bool use_r2 = (r2_env != nullptr && r2_env[0] != '\0')
       ? (std::strcmp(r2_env, "0") != 0)
-      : (device_name.find("G13C") != std::string::npos);
+      : (device_name.find("G13C") != std::string::npos ||
+         device_name.find("G17C") != std::string::npos);
   if (!use_r2) {
     return {omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16, 32u};
   }
@@ -8911,9 +8913,11 @@ static std::optional<omarchy::ComputeKernel> qmv_batch_r4_kernel(
     bool bf16_out,
     const omarchy::ComputeParams& params) {
   const int forced = decode_path_override("MLX_OMARCHY_QMV_BATCH_R4");
+  const std::string& dev = encoder.device().capabilities().device_name;
   const bool enabled = forced >= 0
       ? forced != 0
-      : encoder.device().capabilities().device_name.find("G13C") != std::string::npos;
+      : (dev.find("G13C") != std::string::npos ||
+         dev.find("G17C") != std::string::npos);
   if (!enabled || !bf16_out || rows < 2u || rows > 3u ||
       params.matrix_k % 64u != 0u || params.matrix_n % 8u != 0u ||
       (params.lhs_offset & 7u) != 0u || (params.in_strides[0] & 7u) != 0u ||
@@ -40878,8 +40882,16 @@ void InklingMoeRouter::eval_gpu(
                  decode_path_override("MLX_OMARCHY_INKLING_ROUTER_VEC4") != 0) {
         const auto& rt_caps = encoder.device().capabilities();
         const auto& rt_hw = encoder.device().hardware_capabilities();
-        const bool allow_batch =
-            decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0;
+        // On Apple G17C (M5 Max, 40 GPU cores, 48 MB SLC), serializing 2..8
+        // router rows into 64 workgroups under-subscribes the GPU (~51 us vs
+        // ~10 us parallel); default to parallel grid=(ceil(E/2), N) fused
+        // Vec4+TopK (0-ULP bit-identical to N == 1). MLX_OMARCHY_MOE_ROUTER_BATCH=0/1
+        // still forces either path on any part.
+        const int router_batch_env =
+            decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH");
+        const bool allow_batch = router_batch_env >= 0
+            ? (router_batch_env != 0)
+            : (rt_caps.device_name.find("G17C") == std::string::npos);
         const bool use_b4 = allow_batch && N >= 2u && N <= 4u;
         const bool use_b8 = allow_batch && N >= 5u && N <= 8u;
         // Keep N=5..8 on split ScoresBatch8 + parallel TopK (measured 0.82x on

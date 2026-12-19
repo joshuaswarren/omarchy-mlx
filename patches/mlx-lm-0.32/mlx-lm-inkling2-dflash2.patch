@@ -1,0 +1,1149 @@
+diff --git a/mlx_lm/models/inkling2/dflash2.py b/mlx_lm/models/inkling2/dflash2.py
+new file mode 100644
+index 0000000..1111111 100644
+--- /dev/null
++++ b/mlx_lm/models/inkling2/dflash2.py
+@@ -0,0 +1,1143 @@
++# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
++# SPDX-License-Identifier: MIT
++"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
++
++Supports checkpoints with ``architectures: ["DFlash2DraftModel"]`` (e.g.
++``incoai/Inkling-2-Mini-DFlash2``) alongside an Inkling-2 target model.
++
++Design notes:
++- Fuses all 5 draft layers' context K/V projections into a single matmul,
++  per-layer Q/K/V into one matmul, and MLP gate/up into one matmul, then
++  optionally quantizes the draft weights (default affine Q8/g64: matches
++  BF16 acceptance while cutting weight reads in half).
++- Provides three Vulkan-compatible ``mx.fast.metal_kernel`` dispatches
++  (grouped dynamic causal conv, single-pass 256-thread top-16 extraction,
++  and 16-subgroup sequential greedy candidate selector) with an automatic
++  pure-MLX fallback when custom kernels are unavailable or disabled via
++  ``MLX_OMARCHY_DFLASH2_KERNELS=0``.
++- ``DraftVocabulary`` restricts the draft ``lm_head`` projection to common
++  ASCII / punctuation / math / symbol / special tokens (~54% of the 200k
++  vocabulary) and automatically falls back to the full target vocabulary
++  if any prompt or generated token falls outside the subset.
++- Overlaps draft GPU execution (``mx.async_eval``) with target verification
++  graph construction, verifying at most ``MAX_VERIFY_ROWS`` (8) rows per
++  round so every verified row is 0-ULP bit-identical to single-token decode.
++- Includes a binary plain-decode gate (``MLX_OMARCHY_DFLASH2_GATE``, default
++  ON) that keeps ``block_size`` fixed during drafting (preventing shader and
++  fold-plan cache thrashing) and switches to pipelined plain decode on
++  low-acceptance stretches.
++"""
++
++from __future__ import annotations
++
++from collections import deque
++import importlib
++import json
++import os
++from pathlib import Path
++import time
++import unicodedata
++from typing import Any, Generator, Optional, Tuple
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from ..cache import RotatingKVCache
++from .mtp import (
++    MAX_VERIFY_ROWS,
++    _greedy_sampler,
++    _rewind_conv_states,
++    _rewind_kv_cache,
++    _set_conv_capture,
++)
++
++
++def _kernels_enabled() -> bool:
++    if os.environ.get("MLX_OMARCHY_DFLASH2_KERNELS", "1") == "0":
++        return False
++    return hasattr(mx.fast, "metal_kernel")
++
++
++_CONV_KERNEL = None
++_TOP16_KERNEL = None
++_SELECT_GREEDY_KERNEL = None
++
++
++def _get_kernels():
++    global _CONV_KERNEL, _TOP16_KERNEL, _SELECT_GREEDY_KERNEL
++    if _CONV_KERNEL is not None:
++        return _CONV_KERNEL, _TOP16_KERNEL, _SELECT_GREEDY_KERNEL
++
++    _CONV_KERNEL = mx.fast.metal_kernel(
++        name="omarchy_dflash2_conv",
++        input_names=["x", "dyn", "base"],
++        output_names=["out"],
++        source="""
++            uint e = thread_position_in_grid.x;
++            uint c = e % H;
++            uint t = (e / H) % L;
++            uint bl = e / H;
++            uint g = c / GS;
++            T acc = T(0);
++            for (int o = 0; o < KS; ++o) {
++                T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
++                T k = static_cast<T>(
++                    float(base[(SET * KS + o) * H + c]) +
++                    float(dyn[((bl * 2 + SET) * KS + o) * G + g]));
++                T prod = static_cast<T>(float(k) * float(xv));
++                acc = static_cast<T>(float(acc) + float(prod));
++            }
++            out[e] = acc;
++        """,
++    )
++
++    # Single-pass 256-thread workgroup top-16 extraction per row (zero
++    # simd_broadcast so it translates cleanly on Vulkan subgroup-32 devices).
++    _TOP16_KERNEL = mx.fast.metal_kernel(
++        name="omarchy_dflash2_top16",
++        input_names=["logits"],
++        output_names=["ids", "vals"],
++        source="""
++            uint row = threadgroup_position_in_grid.x;
++            uint tid = thread_index_in_threadgroup;
++            uint lane = thread_index_in_simdgroup;
++            uint sg = simdgroup_index_in_threadgroup;
++            const device T* src = logits + size_t(row) * V;
++            float v0 = -1e30f, v1 = -1e30f, v2 = -1e30f, v3 = -1e30f;
++            int i0 = 0, i1 = 0, i2 = 0, i3 = 0;
++            for (uint j = tid; j < uint(V); j += 256u) {
++                float x = float(src[j]);
++                if (x > v3) {
++                    int ij = int(j);
++                    if (x > v0) {
++                        v3 = v2; i3 = i2; v2 = v1; i2 = i1;
++                        v1 = v0; i1 = i0; v0 = x; i0 = ij;
++                    } else if (x > v1) {
++                        v3 = v2; i3 = i2; v2 = v1; i2 = i1;
++                        v1 = x; i1 = ij;
++                    } else if (x > v2) {
++                        v3 = v2; i3 = i2; v2 = x; i2 = ij;
++                    } else {
++                        v3 = x; i3 = ij;
++                    }
++                }
++            }
++            threadgroup float s_v[8];
++            threadgroup int s_i[8];
++            threadgroup int win_tid;
++            for (int k = 0; k < 16; ++k) {
++                float best = simd_max(v0);
++                uint pick = (v0 == best) ? lane : 32u;
++                uint wlane = simd_min(pick);
++                if (lane == wlane) {
++                    s_v[sg] = best;
++                    s_i[sg] = i0;
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                if (sg == 0u && lane == 0u) {
++                    float gv = s_v[0];
++                    int gi = s_i[0];
++                    for (int s = 1; s < 8; ++s) {
++                        if (s_v[s] > gv) { gv = s_v[s]; gi = s_i[s]; }
++                    }
++                    ids[row * 16u + uint(k)] = gi;
++                    vals[row * 16u + uint(k)] = gv;
++                    win_tid = gi & 255;
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                if (int(tid) == win_tid) {
++                    v0 = v1; i0 = i1;
++                    v1 = v2; i1 = i2;
++                    v2 = v3; i2 = i3;
++                    v3 = -1e30f; i3 = 0;
++                }
++            }
++        """,
++    )
++
++    # 16-subgroup (512-thread) sequential greedy selector over P positions x
++    # C=16 candidates with rank-R bilinear predecessor/successor edge scores.
++    _SELECT_GREEDY_KERNEL = mx.fast.metal_kernel(
++        name="omarchy_dflash2_select_greedy",
++        input_names=["cand", "unary", "proj", "anchor", "pcb", "scb"],
++        output_names=["out_tokens"],
++        source="""
++            uint lane = thread_index_in_simdgroup;
++            uint sg = simdgroup_index_in_threadgroup;
++            threadgroup float scores[C];
++            threadgroup int pred_tg;
++            if (sg == 0u && lane == 0u) {
++                pred_tg = anchor[0];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            for (int p = 0; p < P; ++p) {
++                int pred = pred_tg;
++                int cid = cand[p * C + int(sg)];
++                float acc = 0.0f;
++                for (int i = 0; i < R / 32; ++i) {
++                    int d = int(lane) + i * 32;
++                    acc += float(pcb[size_t(pred) * R + d])
++                         * float(proj[size_t(p) * R + d])
++                         * float(scb[size_t(cid) * R + d]);
++                }
++                acc = simd_sum(acc);
++                if (lane == 0u) {
++                    scores[sg] = unary[p * C + int(sg)] + acc;
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++                if (sg == 0u && lane == 0u) {
++                    float best = scores[0];
++                    int best_c = 0;
++                    for (int c = 1; c < C; ++c) {
++                        if (scores[c] > best) { best = scores[c]; best_c = c; }
++                    }
++                    int tok = cand[p * C + best_c];
++                    out_tokens[p] = tok;
++                    pred_tg = tok;
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++            }
++        """,
++    )
++
++    return _CONV_KERNEL, _TOP16_KERNEL, _SELECT_GREEDY_KERNEL
++
++
++def _gpt2_byte_decoder() -> dict[str, int]:
++    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
++    cs = bs[:]
++    n = 0
++    for b in range(256):
++        if b not in bs:
++            bs.append(b)
++            cs.append(256 + n)
++            n += 1
++    return {chr(c): b for b, c in zip(bs, cs)}
++
++
++class DraftVocabulary:
++    """Common-script row subset of the target ``lm_head`` for fast drafting.
++
++    Slices the quantized (or dense) ``lm_head`` once at load time to keep
++    ASCII, punctuation, math/symbol, number, special, and raw-byte tokens
++    (~54% of the 200k Inkling-2 vocabulary). Automatically falls back to the
++    full valid vocabulary whenever ``full=True`` (triggered when a prompt or
++    emitted token lies outside ``id_set``).
++    """
++
++    def __init__(self, lm_head, tokenizer, valid_vocab: int):
++        self.head = lm_head
++        self.valid_vocab = int(valid_vocab)
++        vocab_size = min(int(lm_head.weight.shape[0]), self.valid_vocab)
++        keep: list[int] = []
++        if tokenizer is not None and hasattr(tokenizer, "convert_ids_to_tokens"):
++            byte_dec = _gpt2_byte_decoder()
++            toks = tokenizer.convert_ids_to_tokens(list(range(vocab_size)))
++            for idx, t in enumerate(toks):
++                if t is None:
++                    continue
++                if t.startswith("<") and t.endswith(">"):
++                    keep.append(idx)
++                    continue
++                try:
++                    raw_bytes = bytes(byte_dec[ch] for ch in t)
++                    text = raw_bytes.decode("utf-8")
++                except Exception:
++                    keep.append(idx)
++                    continue
++                is_common = True
++                for ch in text:
++                    o = ord(ch)
++                    if o <= 0x007F or (0x2000 <= o <= 0x27BF):
++                        continue
++                    if unicodedata.category(ch)[0] in ("P", "S", "N", "Z", "C"):
++                        continue
++                    is_common = False
++                    break
++                if is_common:
++                    keep.append(idx)
++
++        if not keep or len(keep) >= int(vocab_size * 0.9):
++            self.ids = None
++            self.id_set: set[int] = set(range(vocab_size))
++            self.sub_w = None
++            self.sub_s = None
++            self.sub_b = None
++            self.group_size = None
++            self.bits = None
++            self.mode = None
++            return
++
++        rem = len(keep) % 64
++        if rem:
++            extra = 64 - rem
++            seen = set(keep)
++            for idx in range(vocab_size):
++                if idx not in seen:
++                    keep.append(idx)
++                    extra -= 1
++                    if extra == 0:
++                        break
++
++        self.ids = mx.array(keep, dtype=mx.int32)
++        self.id_set = set(keep)
++        self.sub_w = lm_head.weight[self.ids]
++        self.sub_s = lm_head.scales[self.ids] if hasattr(lm_head, "scales") else None
++        self.sub_b = lm_head.biases[self.ids] if hasattr(lm_head, "biases") else None
++        self.group_size = getattr(lm_head, "group_size", None)
++        self.bits = getattr(lm_head, "bits", None)
++        self.mode = getattr(lm_head, "mode", "affine")
++        to_eval = [self.ids, self.sub_w]
++        if self.sub_s is not None:
++            to_eval.append(self.sub_s)
++        if self.sub_b is not None:
++            to_eval.append(self.sub_b)
++        mx.eval(*to_eval)
++
++    def logits_and_ids(
++        self, hidden: mx.array, full: bool = False
++    ) -> Tuple[mx.array, Optional[mx.array]]:
++        if full or self.ids is None:
++            logits = self.head(hidden)
++            if logits.shape[-1] > self.valid_vocab:
++                logits = logits[..., : self.valid_vocab]
++            return logits, None
++        if self.sub_s is not None:
++            logits = mx.quantized_matmul(
++                hidden,
++                self.sub_w,
++                scales=self.sub_s,
++                biases=self.sub_b,
++                transpose=True,
++                group_size=self.group_size,
++                bits=self.bits,
++                mode=self.mode,
++            )
++        else:
++            logits = hidden @ self.sub_w.T
++        return logits, self.ids
++
++
++class _GroupedDynamicConv(nn.Module):
++    def __init__(self, hidden_size: int, kernel_size: int, group_size: int):
++        super().__init__()
++        self.hidden_size = int(hidden_size)
++        self.kernel_size = int(kernel_size)
++        self.group_size = int(group_size)
++        self.num_groups = self.hidden_size // self.group_size
++        self.base_kernel = mx.zeros(
++            (2, self.kernel_size, self.hidden_size), dtype=mx.bfloat16
++        )
++        self.kernel_projection = nn.Linear(
++            self.hidden_size, 2 * self.kernel_size * self.num_groups, bias=False
++        )
++
++    def _apply_set(self, x: mx.array, dyn: mx.array, set_idx: int) -> mx.array:
++        B, L, H = x.shape
++        if _kernels_enabled():
++            conv_k, _, _ = _get_kernels()
++            return conv_k(
++                inputs=[x, dyn, self.base_kernel],
++                template=[
++                    ("T", x.dtype),
++                    ("H", H),
++                    ("L", L),
++                    ("KS", self.kernel_size),
++                    ("GS", self.group_size),
++                    ("G", self.num_groups),
++                    ("SET", set_idx),
++                ],
++                grid=(B * L * H, 1, 1),
++                threadgroup=(256, 1, 1),
++                output_shapes=[x.shape],
++                output_dtypes=[x.dtype],
++            )[0]
++
++        # Pure-MLX fallback (matches kernel arithmetic in float32).
++        k_dyn = mx.repeat(dyn[:, :, set_idx, :, :], self.group_size, axis=-1)
++        k = (self.base_kernel[set_idx][None, None, :, :] + k_dyn).astype(mx.float32)
++        xf = x.astype(mx.float32)
++        acc = k[:, :, 0, :] * xf
++        for o in range(1, self.kernel_size):
++            if L > o:
++                shifted = mx.concatenate(
++                    [mx.zeros((B, o, H), dtype=mx.float32), xf[:, : L - o, :]],
++                    axis=1,
++                )
++                acc = acc + k[:, :, o, :] * shifted
++        return acc.astype(x.dtype)
++
++    def prepare(self, x: mx.array) -> Tuple[mx.array, mx.array]:
++        B, L, _ = x.shape
++        dyn = self.kernel_projection(x).reshape(
++            B, L, 2, self.kernel_size, self.num_groups
++        )
++        return self._apply_set(x, dyn, 0), dyn
++
++    def finish(self, x: mx.array, dyn: mx.array) -> mx.array:
++        return self._apply_set(x, dyn, 1)
++
++
++class _DFlash2Attention(nn.Module):
++    def __init__(self, cfg: dict[str, Any]):
++        super().__init__()
++        d = int(cfg["hidden_size"])
++        self.n_heads = int(cfg["num_attention_heads"])
++        self.n_kv_heads = int(cfg["num_key_value_heads"])
++        self.head_dim = int(cfg["head_dim"])
++        self.scale = self.head_dim**-0.5
++        self.sliding_window = int(cfg["sliding_window"])
++        self.q_proj = nn.Linear(d, self.n_heads * self.head_dim, bias=False)
++        self.k_proj = nn.Linear(d, self.n_kv_heads * self.head_dim, bias=False)
++        self.v_proj = nn.Linear(d, self.n_kv_heads * self.head_dim, bias=False)
++        self.o_proj = nn.Linear(self.n_heads * self.head_dim, d, bias=False)
++        self.q_norm = nn.RMSNorm(self.head_dim, eps=float(cfg["rms_norm_eps"]))
++        self.k_norm = nn.RMSNorm(self.head_dim, eps=float(cfg["rms_norm_eps"]))
++        self._qkv_fused: Optional[nn.Module] = None
++
++    def fuse_qkv(self, bits: Optional[int] = 8, group_size: int = 64) -> None:
++        w = mx.concatenate(
++            [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0
++        )
++        lin = nn.Linear(w.shape[1], w.shape[0], bias=False)
++        lin.weight = w
++        if bits in (4, 8):
++            lin = nn.QuantizedLinear.from_linear(lin, group_size=group_size, bits=bits)
++        self._qkv_fused = lin
++
++    def observe_context(
++        self, ck_raw: mx.array, cv_raw: mx.array, rope: nn.RoPE, cache: RotatingKVCache
++    ) -> None:
++        B, S, _ = ck_raw.shape
++        if S == 0:
++            return
++        keep_ctx = self.sliding_window - 1
++        if S > keep_ctx:
++            skip = S - keep_ctx
++            ck_raw = ck_raw[:, skip:]
++            cv_raw = cv_raw[:, skip:]
++            S = ck_raw.shape[1]
++            cache.offset += skip
++        ck = self.k_norm(
++            ck_raw.reshape(B, S, self.n_kv_heads, self.head_dim)
++        ).transpose(0, 2, 1, 3)
++        cv = cv_raw.reshape(B, S, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
++        ck = rope(ck, offset=cache.offset)
++        cache.update_and_fetch(ck, cv)
++
++    def __call__(
++        self,
++        x: mx.array,
++        ck_raw: Optional[mx.array],
++        cv_raw: Optional[mx.array],
++        rope: nn.RoPE,
++        cache: RotatingKVCache,
++    ) -> mx.array:
++        B, L, _ = x.shape
++        S = 0 if ck_raw is None else int(ck_raw.shape[1])
++        if S > 0:
++            keep_ctx = self.sliding_window - 1
++            if S > keep_ctx:
++                skip = S - keep_ctx
++                ck_raw = ck_raw[:, skip:]
++                cv_raw = cv_raw[:, skip:]
++                S = int(ck_raw.shape[1])
++                cache.offset += skip
++
++        if self._qkv_fused is not None:
++            qkv = self._qkv_fused(x)
++            qd = self.n_heads * self.head_dim
++            kvd = self.n_kv_heads * self.head_dim
++            q_raw = qkv[..., :qd]
++            pk_raw = qkv[..., qd : qd + kvd]
++            pv_raw = qkv[..., qd + kvd :]
++        else:
++            q_raw = self.q_proj(x)
++            pk_raw = self.k_proj(x)
++            pv_raw = self.v_proj(x)
++
++        q = self.q_norm(
++            q_raw.reshape(B, L, self.n_heads, self.head_dim)
++        ).transpose(0, 2, 1, 3)
++        pk = self.k_norm(
++            pk_raw.reshape(B, L, self.n_kv_heads, self.head_dim)
++        ).transpose(0, 2, 1, 3)
++        pv = pv_raw.reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
++
++        if S > 0:
++            ck = self.k_norm(
++                ck_raw.reshape(B, S, self.n_kv_heads, self.head_dim)
++            ).transpose(0, 2, 1, 3)
++            cv = cv_raw.reshape(B, S, self.n_kv_heads, self.head_dim).transpose(
++                0, 2, 1, 3
++            )
++            q = rope(q, offset=cache.offset + S)
++            ck = rope(ck, offset=cache.offset)
++            pk = rope(pk, offset=cache.offset + S)
++            k, v = cache.update_and_fetch(ck, cv)
++            k = mx.concatenate([k, pk], axis=2)
++            v = mx.concatenate([v, pv], axis=2)
++        else:
++            q = rope(q, offset=cache.offset)
++            pk = rope(pk, offset=cache.offset)
++            if cache.offset > 0 and cache.keys is not None:
++                # Trim rotating cache view to current offset without mutating it.
++                k_ctx, v_ctx = cache.state
++                k = mx.concatenate([k_ctx, pk], axis=2)
++                v = mx.concatenate([v_ctx, pv], axis=2)
++            else:
++                k, v = pk, pv
++
++        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=None)
++        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
++
++
++class _DFlash2MLP(nn.Module):
++    def __init__(self, hidden_size: int, intermediate_size: int):
++        super().__init__()
++        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
++        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
++        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
++        self._gu_fused: Optional[nn.Module] = None
++        self._inter = int(intermediate_size)
++
++    def fuse_gu(self, bits: Optional[int] = 8, group_size: int = 64) -> None:
++        w = mx.concatenate([self.gate_proj.weight, self.up_proj.weight], axis=0)
++        lin = nn.Linear(w.shape[1], w.shape[0], bias=False)
++        lin.weight = w
++        if bits in (4, 8):
++            lin = nn.QuantizedLinear.from_linear(lin, group_size=group_size, bits=bits)
++        self._gu_fused = lin
++
++    def __call__(self, x: mx.array) -> mx.array:
++        if self._gu_fused is not None:
++            gu = self._gu_fused(x)
++            return self.down_proj(nn.silu(gu[..., : self._inter]) * gu[..., self._inter :])
++        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
++
++
++class _DFlash2Layer(nn.Module):
++    def __init__(self, cfg: dict[str, Any]):
++        super().__init__()
++        d = int(cfg["hidden_size"])
++        dc = cfg["dflash_config"]
++        eps = float(cfg["rms_norm_eps"])
++        self.input_layernorm = nn.RMSNorm(d, eps=eps)
++        self.post_attention_layernorm = nn.RMSNorm(d, eps=eps)
++        self.attention_conv = _GroupedDynamicConv(
++            d, int(dc["conv_kernel_size"]), int(dc["conv_group_size"])
++        )
++        self.mlp_conv = _GroupedDynamicConv(
++            d, int(dc["conv_kernel_size"]), int(dc["conv_group_size"])
++        )
++        self.self_attn = _DFlash2Attention(cfg)
++        self.mlp = _DFlash2MLP(d, int(cfg["intermediate_size"]))
++
++    def __call__(
++        self,
++        x: mx.array,
++        ck_raw: Optional[mx.array],
++        cv_raw: Optional[mx.array],
++        rope: nn.RoPE,
++        cache: RotatingKVCache,
++    ) -> mx.array:
++        res = x
++        h, dyn = self.attention_conv.prepare(self.input_layernorm(x))
++        x = res + self.attention_conv.finish(
++            self.self_attn(h, ck_raw, cv_raw, rope, cache), dyn
++        )
++        res = x
++        h, dyn = self.mlp_conv.prepare(self.post_attention_layernorm(x))
++        return res + self.mlp_conv.finish(self.mlp(h), dyn)
++
++
++class _DFlash2Selector(nn.Module):
++    def __init__(self, cfg: dict[str, Any]):
++        super().__init__()
++        dc = cfg["dflash_config"]
++        self.top_k = int(dc["selector_top_k"])
++        self.rank = int(dc["selector_rank"])
++        vocab_size = int(cfg["vocab_size"])
++        self.predecessor_codebook = nn.Embedding(vocab_size, self.rank)
++        self.successor_codebook = nn.Embedding(vocab_size, self.rank)
++        self.hidden_projection = nn.Linear(int(cfg["hidden_size"]), self.rank, bias=False)
++
++    def select_greedy(
++        self,
++        hidden: mx.array,
++        logits: mx.array,
++        anchor_id: int,
++        id_map: Optional[mx.array] = None,
++    ) -> mx.array:
++        P = int(logits.shape[1])
++        V = int(logits.shape[2])
++        if _kernels_enabled() and self.top_k == 16 and self.rank % 32 == 0:
++            _, top16_k, sel_k = _get_kernels()
++            cands, unary = top16_k(
++                inputs=[logits[0]],
++                template=[("T", logits.dtype), ("V", V)],
++                grid=(P * 256, 1, 1),
++                threadgroup=(256, 1, 1),
++                output_shapes=[(P, 16), (P, 16)],
++                output_dtypes=[mx.int32, mx.float32],
++            )
++            if id_map is not None:
++                cands = id_map[cands]
++            proj = self.hidden_projection(hidden)[0]
++            (out_toks,) = sel_k(
++                inputs=[
++                    cands,
++                    unary,
++                    proj,
++                    mx.array([int(anchor_id)], dtype=mx.int32),
++                    self.predecessor_codebook.weight,
++                    self.successor_codebook.weight,
++                ],
++                template=[("P", P), ("R", self.rank), ("C", 16)],
++                grid=(16 * 32, 1, 1),
++                threadgroup=(16 * 32, 1, 1),
++                output_shapes=[(P,)],
++                output_dtypes=[mx.int32],
++            )
++            return out_toks
++
++        # Pure-MLX fallback
++        k = min(self.top_k, V)
++        row_logits = logits[0].astype(mx.float32)
++        cands = mx.argpartition(-row_logits, kth=k - 1, axis=-1)[:, :k].astype(mx.int32)
++        unary = mx.take_along_axis(row_logits, cands, axis=-1)
++        if id_map is not None:
++            cands = id_map[cands]
++        proj = self.hidden_projection(hidden)[0].astype(mx.float32)  # (P, R)
++        pcb = self.predecessor_codebook.weight
++        scb = self.successor_codebook.weight
++        pred = mx.array(int(anchor_id), dtype=mx.int32)
++        chosen = []
++        for p in range(P):
++            p_vec = (pcb[pred].astype(mx.float32) * proj[p])[None, :]  # (1, R)
++            s_mat = scb[cands[p]].astype(mx.float32)  # (k, R)
++            edge = mx.sum(s_mat * p_vec, axis=-1)
++            best_i = mx.argmax(unary[p] + edge, axis=-1)
++            pred = cands[p][best_i]
++            chosen.append(pred)
++        return mx.stack(chosen, axis=0)
++
++
++class Inkling2DFlash2(nn.Module):
++    """5-layer DFlash2 block-diffusion drafter for Inkling-2."""
++
++    def __init__(self, cfg: dict[str, Any]):
++        super().__init__()
++        self.cfg = cfg
++        dc = cfg["dflash_config"]
++        d = int(cfg["hidden_size"])
++        self.block_size = min(int(dc["block_size"]), MAX_VERIFY_ROWS)
++        self.target_layer_ids = [int(i) for i in dc["target_layer_ids"]]
++        self.mask_token_id = int(dc["mask_token_id"])
++        self.sliding_window = int(cfg["sliding_window"])
++        self.fc = nn.Linear(len(self.target_layer_ids) * d, d, bias=False)
++        self.hidden_norm = nn.RMSNorm(d, eps=float(cfg["rms_norm_eps"]))
++        self.layers = [_DFlash2Layer(cfg) for _ in range(int(cfg["num_hidden_layers"]))]
++        self.norm = nn.RMSNorm(d, eps=float(cfg["rms_norm_eps"]))
++        self.candidate_selector = _DFlash2Selector(cfg)
++        self.rope = nn.RoPE(
++            int(cfg["head_dim"]),
++            traditional=False,
++            base=float(cfg["rope_parameters"]["rope_theta"]),
++        )
++        self._ctx_kv_fused: Optional[nn.Module] = None
++        self.draft_vocab: Optional[DraftVocabulary] = None
++
++    def prepare_fused(
++        self, bits: Optional[int] = 8, group_size: int = 64
++    ) -> None:
++        kvs = []
++        for layer in self.layers:
++            kvs.append(layer.self_attn.k_proj.weight)
++            kvs.append(layer.self_attn.v_proj.weight)
++            layer.self_attn.fuse_qkv(bits=bits, group_size=group_size)
++            layer.mlp.fuse_gu(bits=bits, group_size=group_size)
++        w_ctx = mx.concatenate(kvs, axis=0)
++        lin_ctx = nn.Linear(w_ctx.shape[1], w_ctx.shape[0], bias=False)
++        lin_ctx.weight = w_ctx
++        if bits in (4, 8):
++            lin_ctx = nn.QuantizedLinear.from_linear(
++                lin_ctx, group_size=group_size, bits=bits
++            )
++        self._ctx_kv_fused = lin_ctx
++        if bits in (4, 8):
++            nn.quantize(
++                self,
++                group_size=group_size,
++                bits=bits,
++                class_predicate=lambda p, m: (
++                    isinstance(m, nn.Linear) and m.weight.shape[-1] % group_size == 0
++                ),
++            )
++        mx.eval(self.parameters(), self._ctx_kv_fused.parameters())
++
++    def make_cache(self) -> list[RotatingKVCache]:
++        return [
++            RotatingKVCache(max_size=self.sliding_window - 1, keep=0)
++            for _ in self.layers
++        ]
++
++    def _project_context_kv(self, ctx_hidden: mx.array) -> mx.array:
++        h_ctx = self.hidden_norm(self.fc(ctx_hidden))
++        if self._ctx_kv_fused is not None:
++            return self._ctx_kv_fused(h_ctx)
++        parts = []
++        for layer in self.layers:
++            parts.append(layer.self_attn.k_proj(h_ctx))
++            parts.append(layer.self_attn.v_proj(h_ctx))
++        return mx.concatenate(parts, axis=-1)
++
++    def observe(self, ctx_hidden: mx.array, cache: list[RotatingKVCache]) -> None:
++        """Ingest target hidden taps into the draft sliding-window KV caches."""
++        if ctx_hidden.shape[1] == 0:
++            return
++        all_kv = self._project_context_kv(ctx_hidden)
++        kvd = self.layers[0].self_attn.n_kv_heads * self.layers[0].self_attn.head_dim
++        for i, (layer, c) in enumerate(zip(self.layers, cache)):
++            base = i * 2 * kvd
++            layer.self_attn.observe_context(
++                all_kv[..., base : base + kvd],
++                all_kv[..., base + kvd : base + 2 * kvd],
++                self.rope,
++                c,
++            )
++
++    def draft_block(
++        self,
++        anchor_id: int,
++        ctx_hidden: Optional[mx.array],
++        cache: list[RotatingKVCache],
++        target_model,
++        block_size: int,
++        draft_vocab: Optional[DraftVocabulary] = None,
++        non_common: bool = False,
++    ) -> mx.array:
++        prop_len = int(block_size) - 1
++        inp = mx.array(
++            [[int(anchor_id)] + [self.mask_token_id] * prop_len], dtype=mx.int32
++        )
++        h = target_model.model.language_model.embed(inp)
++        kvd = self.layers[0].self_attn.n_kv_heads * self.layers[0].self_attn.head_dim
++        if ctx_hidden is not None and ctx_hidden.shape[1] > 0:
++            all_kv = self._project_context_kv(ctx_hidden)
++            for i, (layer, c) in enumerate(zip(self.layers, cache)):
++                base = i * 2 * kvd
++                h = layer(
++                    h,
++                    all_kv[..., base : base + kvd],
++                    all_kv[..., base + kvd : base + 2 * kvd],
++                    self.rope,
++                    c,
++                )
++        else:
++            for layer, c in zip(self.layers, cache):
++                h = layer(h, None, None, self.rope, c)
++        h = self.norm(h)[:, 1:]
++        dv = draft_vocab if draft_vocab is not None else self.draft_vocab
++        if dv is not None:
++            logits, id_map = dv.logits_and_ids(h, full=non_common)
++        else:
++            valid_vocab = getattr(
++                getattr(target_model, "args", None),
++                "text",
++                None,
++            )
++            vv = getattr(valid_vocab, "unpadded_vocab_size", None)
++            logits = target_model.lm_head(h)
++            if vv is not None and logits.shape[-1] > int(vv):
++                logits = logits[..., : int(vv)]
++            id_map = None
++        return self.candidate_selector.select_greedy(
++            h, logits, int(anchor_id), id_map=id_map
++        )
++
++
++class _DFlash2Gate:
++    """Fixed-block plain-decode gate for DFlash2.
++
++    Unlike per-round variable draft lengths (which change ``L`` and thrash
++    custom-kernel and fold-plan caches), this gate keeps the draft block size
++    fixed during drafting and switches to pipelined plain decode stretches
++    whenever rolling speculative throughput drops below plain decode.
++    """
++
++    WINDOW = 4
++    MIN_RUN = 3
++    THRESHOLD = 0.94
++    STRETCH_MIN = 16
++    STRETCH_MAX = 64
++
++    def __init__(self, enabled: bool = True):
++        self.enabled = enabled
++        self.plain_ms: Optional[float] = None
++        self._run: deque[Tuple[int, float]] = deque(maxlen=self.WINDOW)
++        self._stretch = self.STRETCH_MIN
++        self._probing = False
++
++    def time_plain(self, ms: float) -> None:
++        if ms <= 0.0:
++            return
++        if self.plain_ms is None:
++            self.plain_ms = ms
++        else:
++            self.plain_ms += 0.25 * (ms - self.plain_ms)
++
++    def record_round(self, tokens: int, ms: float) -> None:
++        if self.plain_ms is None:
++            # Conservative seed (~3.25x plain step per full block verify round)
++            # refined on the first plain stretch.
++            self.plain_ms = ms / 3.25
++        if self._probing:
++            self._probing = False
++            self._run.clear()
++        self._run.append((tokens, ms))
++
++    def should_go_plain(self) -> bool:
++        if not self.enabled or self.plain_ms is None or len(self._run) < self.MIN_RUN:
++            return False
++        tot_toks = sum(t for t, _ in self._run)
++        tot_ms = sum(m for _, m in self._run)
++        if tot_ms <= 0.0:
++            return False
++        rate_vs_plain = (tot_toks * self.plain_ms) / tot_ms
++        if rate_vs_plain >= self.THRESHOLD:
++            if len(self._run) >= self.WINDOW:
++                self._stretch = self.STRETCH_MIN
++            return False
++        return True
++
++    def next_stretch(self) -> int:
++        n = self._stretch
++        self._stretch = min(2 * n, self.STRETCH_MAX)
++        self._probing = True
++        self._run.clear()
++        return n
++
++
++def load_dflash2(
++    model,
++    draft_path: str | Path,
++    *,
++    tokenizer=None,
++    quant_bits: Optional[int] = 8,
++    group_size: int = 64,
++) -> Inkling2DFlash2:
++    """Load and fuse a DFlash2 drafter checkpoint for an Inkling-2 target model."""
++    p = Path(draft_path)
++    if not p.exists():
++        from huggingface_hub import snapshot_download
++
++        p = Path(snapshot_download(str(draft_path)))
++
++    with open(p / "config.json", "r", encoding="utf-8") as f:
++        cfg = json.load(f)
++
++    raw: dict[str, mx.array] = {}
++    weight_files = sorted(p.glob("*.safetensors"))
++    if not weight_files:
++        raise FileNotFoundError(f"No .safetensors weights found in {p}")
++    for wf in weight_files:
++        raw.update(mx.load(str(wf)))
++
++    sanitized: dict[str, mx.array] = {}
++    for k, v in raw.items():
++        k2 = k[6:] if k.startswith("model.") else k
++        if k2 in (
++            "candidate_selector.predecessor_codebook",
++            "candidate_selector.successor_codebook",
++        ):
++            k2 = k2 + ".weight"
++        sanitized[k2] = v
++
++    dflash = Inkling2DFlash2(cfg)
++    dflash.load_weights(list(sanitized.items()), strict=True)
++    dflash.prepare_fused(bits=quant_bits, group_size=group_size)
++
++    if tokenizer is not None and hasattr(model, "lm_head"):
++        text_args = getattr(getattr(model, "args", None), "text", None)
++        valid_vocab = int(
++            getattr(text_args, "unpadded_vocab_size", model.lm_head.weight.shape[0])
++        )
++        dflash.draft_vocab = DraftVocabulary(model.lm_head, tokenizer, valid_vocab)
++
++    return dflash
++
++
++def dflash2_generate_step(
++    prompt: mx.array,
++    model,
++    dflash: Inkling2DFlash2,
++    stream=None,
++    *,
++    max_tokens: int = 256,
++    sampler=None,
++    logits_processors=None,
++    prompt_cache=None,
++    prefill_step_size: Optional[int] = None,
++    block_size: Optional[int] = None,
++    gate: Optional[bool] = None,
++    **kwargs,
++) -> Generator[Tuple[int, mx.array, bool], None, None]:
++    """DFlash2 speculative generator for Inkling-2.
++
++    Yields ``(token, logprobs, from_draft)`` like ``mtp_generate_step``.
++    With a greedy sampler the emitted tokens are bit-identical to plain
++    ``generate_step`` for the same prompt and cache.
++    """
++    sampler = sampler or _greedy_sampler
++    is_greedy = sampler is _greedy_sampler
++    bs = min(
++        MAX_VERIFY_ROWS,
++        dflash.block_size if block_size is None else max(2, int(block_size)),
++    )
++    use_gate = (
++        os.environ.get("MLX_OMARCHY_DFLASH2_GATE", "1") != "0"
++        if gate is None
++        else bool(gate)
++    )
++    gate_ctrl = _DFlash2Gate(enabled=use_gate)
++    tap_visits = set(dflash.target_layer_ids[:-1])
++    dv = dflash.draft_vocab
++
++    y = prompt.astype(mx.uint32)
++    model_cache = prompt_cache if prompt_cache is not None else model.make_cache()
++    draft_cache = dflash.make_cache()
++
++    ctx = mx.stream(stream) if stream is not None else mx.stream(mx.default_device())
++    with ctx:
++        capture: dict[str, Any] = {"tap_visits": tap_visits}
++
++        def _run(tokens: mx.array):
++            capture["taps"] = []
++            logits = model(tokens[None], cache=model_cache, capture=capture)
++            taps = mx.concatenate(capture["taps"] + [capture["out"]], axis=-1)
++            return logits, taps
++
++        generate = importlib.import_module("mlx_lm.generate")
++        head = (
++            generate._greedy_head(model)
++            if is_greedy and hasattr(generate, "_greedy_head")
++            else None
++        )
++
++        def _plain(tokens: mx.array):
++            capture["taps"] = []
++            if head is not None:
++                hidden = head.body(tokens[None], cache=model_cache, capture=capture)
++                tok, lp = head(hidden[:, -1, :])
++            else:
++                logits = model(tokens[None], cache=model_cache, capture=capture)
++                raw = logits[0, -1].astype(mx.float32)
++                lp = raw - mx.logsumexp(raw, -1, keepdims=True)
++                tok = sampler(lp[None])
++            raw_taps = tuple(capture["taps"]) + (capture["out"],)
++            return tok.reshape(1).astype(mx.uint32), lp, raw_taps
++
++        non_common = False
++        if dv is not None:
++            for tid in y.tolist():
++                if int(tid) not in dv.id_set:
++                    non_common = True
++                    break
++
++        # Prefill prompt[:-1] in generate_step's chunk schedule, ingesting taps
++        # directly into the draft sliding-window KV caches so long prompts stay
++        # bounded in memory.
++        auto = reserved = False
++        if hasattr(generate, "_omarchy_prefill_step"):
++            auto = prefill_step_size is None
++            step = generate._omarchy_prefill_step(
++                prefill_step_size,
++                y.size
++                + max((getattr(c, "offset", 0) for c in model_cache), default=0),
++                generate._omarchy_prefill_headroom_bytes(),
++                generate._omarchy_prefill_retained_layers(model),
++            )
++            reserved = generate._omarchy_reserve_kv(
++                model_cache, y.size, max_tokens, None
++            )
++        else:
++            step = prefill_step_size or 2048
++
++        rest = y
++        while rest.size > 1:
++            n = min(step, rest.size - 1)
++            if hasattr(generate, "_omarchy_prefill_chunk"):
++                n = generate._omarchy_prefill_chunk(n, rest.size - 1)
++            _, taps = _run(rest[:n])
++            dflash.observe(taps, draft_cache)
++            mx.eval(
++                [c.state for c in model_cache],
++                [c.state for c in draft_cache],
++            )
++            mx.clear_cache()
++            rest = rest[n:]
++            if auto and reserved:
++                auto = False
++                step = generate._omarchy_rechoose_step(step, model_cache, rest.size)
++
++        logits, tl = _run(rest)
++        raw_last = logits[0, -1].astype(mx.float32)
++        if logits_processors:
++            for proc in logits_processors:
++                raw_last = proc(y, raw_last[None])[0]
++        logprobs = raw_last - mx.logsumexp(raw_last, -1, keepdims=True)
++        if is_greedy and not logits_processors:
++            a_tok = mx.argmax(logits[0, -1], axis=-1)
++            mx.eval(a_tok, tl)
++            anchor = int(a_tok.item())
++        else:
++            a_tok = sampler(logprobs[None])[0]
++            mx.eval(a_tok, tl)
++            anchor = int(a_tok.item()) if hasattr(a_tok, "item") else int(a_tok)
++        if dv is not None and anchor not in dv.id_set:
++            non_common = True
++        ctx_h: Optional[mx.array] = tl
++        history = y if logits_processors else None
++        if history is not None:
++            history = mx.concatenate([history, mx.array([anchor], dtype=mx.uint32)])
++        yield anchor, logprobs, False
++
++        ntoks = 1
++        _bf_set = "MLX_OMARCHY_BATCH_FIRST" not in os.environ
++        try:
++            while ntoks < max_tokens:
++                rem = max_tokens - ntoks
++                if gate_ctrl.should_go_plain() and rem >= 4 and not logits_processors:
++                    if _bf_set:
++                        os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
++                    n_plain = min(gate_ctrl.next_stretch(), rem)
++                    fed_taps: list[tuple[mx.array, ...]] = []
++                    tok_a, lp_a, tp_a = _plain(mx.array([anchor], mx.uint32))
++                    mx.async_eval(tok_a)
++                    t_plain0 = None
++                    for i in range(n_plain):
++                        nxt = _plain(tok_a) if i + 1 < n_plain else None
++                        if nxt is not None:
++                            mx.async_eval(nxt[0])
++                        anchor = int(tok_a.item())
++                        if i == 0:
++                            t_plain0 = time.perf_counter()
++                        fed_taps.append(tp_a)
++                        if dv is not None and anchor not in dv.id_set:
++                            non_common = True
++                        if history is not None:
++                            history = mx.concatenate(
++                                [history, mx.array([anchor], dtype=mx.uint32)]
++                            )
++                        yield anchor, lp_a, False
++                        ntoks += 1
++                        if nxt is not None:
++                            tok_a, lp_a, tp_a = nxt
++                    if n_plain > 1 and t_plain0 is not None:
++                        gate_ctrl.time_plain(
++                            (time.perf_counter() - t_plain0) * 1e3 / (n_plain - 1)
++                        )
++                    # Consolidate plain stretch taps once before next draft probe.
++                    merged = [
++                        mx.concatenate(list(t_tuple), axis=-1) for t_tuple in fed_taps
++                    ]
++                    if ctx_h is not None:
++                        ctx_h = mx.concatenate([ctx_h] + merged, axis=1)
++                    else:
++                        ctx_h = mx.concatenate(merged, axis=1)
++                    continue
++
++                b = min(bs, rem + 1)
++                if b <= 1:
++                    if _bf_set:
++                        os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
++                    tok_a, lp_a, _ = _plain(mx.array([anchor], mx.uint32))
++                    mx.eval(tok_a)
++                    anchor = int(tok_a.item())
++                    yield anchor, lp_a, False
++                    ntoks += 1
++                    break
++
++                if _bf_set:
++                    os.environ["MLX_OMARCHY_BATCH_FIRST"] = "64"
++                t_r0 = time.perf_counter()
++                da = dflash.draft_block(
++                    anchor, ctx_h, draft_cache, model, b, dv, non_common
++                )
++                mx.async_eval(da)
++                ver = mx.concatenate(
++                    [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
++                )
++                _set_conv_capture(model_cache, True)
++                logits, taps = _run(ver)
++                _set_conv_capture(model_cache, False)
++
++                if is_greedy and not logits_processors:
++                    ta = mx.argmax(logits[0, :b], axis=-1)
++                    mx.eval(ta, da)
++                    toks = ta.tolist()
++                    drafts = da.tolist()
++                else:
++                    raw_rows = logits[0, :b].astype(mx.float32)
++                    lps_rows = raw_rows - mx.logsumexp(raw_rows, -1, keepdims=True)
++                    mx.eval(lps_rows, da)
++                    drafts = da.tolist()
++                    toks = []
++                    h_cur = history
++                    for i in range(b):
++                        row_lp = lps_rows[i]
++                        if logits_processors and h_cur is not None:
++                            row_raw = raw_rows[i]
++                            for proc in logits_processors:
++                                row_raw = proc(h_cur, row_raw[None])[0]
++                            row_lp = row_raw - mx.logsumexp(row_raw, -1, keepdims=True)
++                        s_tok = sampler(row_lp[None])[0]
++                        tid = int(s_tok.item()) if hasattr(s_tok, "item") else int(s_tok)
++                        toks.append(tid)
++                        if h_cur is not None:
++                            h_cur = mx.concatenate(
++                                [h_cur, mx.array([tid], dtype=mx.uint32)]
++                            )
++                        if i < b - 1 and tid != drafts[i]:
++                            break
++                r_ms = (time.perf_counter() - t_r0) * 1e3
++
++                n_acc = 0
++                while n_acc < b - 1 and n_acc < len(toks) and toks[n_acc] == drafts[n_acc]:
++                    t_out = int(toks[n_acc])
++                    raw_i = logits[0, n_acc].astype(mx.float32)
++                    lp_i = raw_i - mx.logsumexp(raw_i, -1, keepdims=True)
++                    if history is not None:
++                        history = mx.concatenate(
++                            [history, mx.array([t_out], dtype=mx.uint32)]
++                        )
++                    yield t_out, lp_i, True
++                    ntoks += 1
++                    n_acc += 1
++                    if ntoks >= max_tokens:
++                        break
++
++                if ntoks < max_tokens:
++                    t_bonus = int(toks[n_acc])
++                    raw_i = logits[0, n_acc].astype(mx.float32)
++                    lp_i = raw_i - mx.logsumexp(raw_i, -1, keepdims=True)
++                    if dv is not None and t_bonus not in dv.id_set:
++                        non_common = True
++                    if history is not None:
++                        history = mx.concatenate(
++                            [history, mx.array([t_bonus], dtype=mx.uint32)]
++                        )
++                    yield t_bonus, lp_i, False
++                    ntoks += 1
++                    anchor = t_bonus
++
++                keep = n_acc + 1
++                _rewind_kv_cache(model_cache, (b - 1) - n_acc)
++                _rewind_conv_states(model_cache, keep)
++                ctx_h = taps[:, :keep, :]
++                gate_ctrl.record_round(keep, r_ms)
++        finally:
++            if _bf_set:
++                os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
++            _set_conv_capture(model_cache, False)

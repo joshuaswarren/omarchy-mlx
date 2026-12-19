@@ -4488,7 +4488,7 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       array x = make_arr({1, N, c.D}, bfloat16, 0.5f);
       x.eval();
       unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
-      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
+      setenv("MLX_OMARCHY_MOE_ROUTER_BATCH", "1", 1);
       setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH", "1", 1);
       const uint64_t d0 = dispatches();
       auto fused = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
@@ -4502,6 +4502,7 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       eval(split);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc_split = dispatches() - d1;
+      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
 
       INFO("E=" << c.E << " D=" << c.D << " K=" << c.K << " N=" << N);
       CHECK(array_equal(fused[0], split[0], stream).item<bool>());

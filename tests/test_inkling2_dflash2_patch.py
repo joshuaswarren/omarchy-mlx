@@ -1,0 +1,159 @@
+"""Contract tests for the Inkling-2 Vulkan DFlash2 drafter patches."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+PATCH_031 = REPO / "patches" / "mlx-lm-inkling2-dflash2.patch"
+PATCH_032 = REPO / "patches" / "mlx-lm-0.32" / "mlx-lm-inkling2-dflash2.patch"
+APPLY_SH = REPO / "scripts" / "apply-mlx-lm-patches.sh"
+
+
+def _extract_added_file(patch_path: Path) -> str:
+    lines: list[str] = []
+    in_hunk = False
+    for raw in patch_path.read_text(encoding="utf-8").splitlines():
+        if raw.startswith("@@ "):
+            in_hunk = True
+            continue
+        if in_hunk and raw.startswith("+"):
+            lines.append(raw[1:])
+    return "\n".join(lines) + "\n"
+
+
+class TestInkling2DFlash2Patch(unittest.TestCase):
+    def test_both_series_present_identical_and_registered(self) -> None:
+        self.assertTrue(PATCH_031.is_file(), f"missing {PATCH_031}")
+        self.assertTrue(PATCH_032.is_file(), f"missing {PATCH_032}")
+        self.assertEqual(
+            PATCH_031.read_text(encoding="utf-8"),
+            PATCH_032.read_text(encoding="utf-8"),
+            "0.31.3 and 0.32 dflash2 patches must stay in sync",
+        )
+        script = APPLY_SH.read_text(encoding="utf-8")
+        self.assertIn("mlx-lm-inkling2-dflash2.patch", script)
+        self.assertIn("apply mlx-lm-inkling2-dflash2.patch", script)
+
+    def test_patch_applies_and_reverses_cleanly(self) -> None:
+        for patch_path in (PATCH_031, PATCH_032):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "mlx_lm" / "models" / "inkling2").mkdir(parents=True)
+                res = subprocess.run(
+                    ["patch", "-p1", "-d", str(root)],
+                    input=patch_path.read_bytes(),
+                    capture_output=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+                target = root / "mlx_lm" / "models" / "inkling2" / "dflash2.py"
+                self.assertTrue(target.is_file())
+                ast.parse(target.read_text(encoding="utf-8"))
+                rev = subprocess.run(
+                    ["patch", "--dry-run", "--reverse", "--force", "--fuzz=0", "-p1", "-d", str(root)],
+                    input=patch_path.read_bytes(),
+                    capture_output=True,
+                )
+                self.assertEqual(rev.returncode, 0, rev.stderr.decode("utf-8", "replace"))
+
+    def test_stream_contract_and_no_simd_broadcast(self) -> None:
+        src = _extract_added_file(PATCH_031)
+        tree = ast.parse(src)
+        funcs = {
+            n.name: n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef)
+        }
+        self.assertIn("load_dflash2", funcs)
+        self.assertIn("dflash2_generate_step", funcs)
+        # Vulkan subgroup-32 translation must not call simd_broadcast().
+        self.assertNotIn("simd_broadcast(", src)
+        # stream=None must default to mx.default_device() (never hardcoded gpu).
+        self.assertIn("mx.default_device()", src)
+        # Must obey MAX_VERIFY_ROWS cap for 0-ULP greedy exactness.
+        self.assertIn("MAX_VERIFY_ROWS", src)
+
+    def test_gate_stays_on_for_fast_runs_and_triggers_plain_for_slow(self) -> None:
+        src = _extract_added_file(PATCH_031)
+        # Load _DFlash2Gate cleanly with stubbed mlx/mlx_lm imports so this test
+        # runs in pure CPU dev environments without libmlx installed.
+        stub_mx = types.ModuleType("mlx")
+        stub_core = types.ModuleType("mlx.core")
+        stub_core.array = object
+        stub_nn = types.ModuleType("mlx.nn")
+        stub_nn.Module = object
+        stub_mx.core = stub_core
+        stub_mx.nn = stub_nn
+
+        pkg_root = types.ModuleType("mlx_lm")
+        pkg_models = types.ModuleType("mlx_lm.models")
+        pkg_cache = types.ModuleType("mlx_lm.models.cache")
+        pkg_cache.RotatingKVCache = object
+        pkg_ink = types.ModuleType("mlx_lm.models.inkling2")
+        pkg_mtp = types.ModuleType("mlx_lm.models.inkling2.mtp")
+        pkg_mtp.MAX_VERIFY_ROWS = 8
+        pkg_mtp._greedy_sampler = lambda x: x
+        pkg_mtp._rewind_conv_states = lambda *a, **k: None
+        pkg_mtp._rewind_kv_cache = lambda *a, **k: None
+        pkg_mtp._set_conv_capture = lambda *a, **k: None
+
+        injected = {
+            "mlx": stub_mx,
+            "mlx.core": stub_core,
+            "mlx.nn": stub_nn,
+            "mlx_lm": pkg_root,
+            "mlx_lm.models": pkg_models,
+            "mlx_lm.models.cache": pkg_cache,
+            "mlx_lm.models.inkling2": pkg_ink,
+            "mlx_lm.models.inkling2.mtp": pkg_mtp,
+        }
+        saved = {k: sys.modules.get(k) for k in injected}
+        try:
+            sys.modules.update(injected)
+            mod = types.ModuleType("mlx_lm.models.inkling2.dflash2")
+            mod.__package__ = "mlx_lm.models.inkling2"
+            exec(compile(src, "dflash2.py", "exec"), mod.__dict__)
+            gate = mod._DFlash2Gate(enabled=True)
+            gate.time_plain(12.0)  # 83.3 tok/s plain
+            # Fast run (~130 tok/s: 5 tokens in 38 ms) stays in draft mode.
+            for _ in range(5):
+                gate.record_round(5, 38.0)
+                self.assertFalse(gate.should_go_plain())
+            # Slow run (~60 tok/s: 2 tokens in 38 ms) triggers plain stretch
+            # after MIN_RUN rounds and backs off exponentially.
+            slow = mod._DFlash2Gate(enabled=True)
+            slow.time_plain(12.0)
+            slow.record_round(2, 38.0)
+            self.assertFalse(slow.should_go_plain())
+            slow.record_round(2, 38.0)
+            self.assertFalse(slow.should_go_plain())
+            slow.record_round(2, 38.0)
+            self.assertTrue(slow.should_go_plain())
+            self.assertEqual(slow.next_stretch(), 16)
+            for _ in range(3):
+                slow.record_round(2, 38.0)
+            self.assertTrue(slow.should_go_plain())
+            self.assertEqual(slow.next_stretch(), 32)
+            # Disabled gate never triggers plain decode.
+            off = mod._DFlash2Gate(enabled=False)
+            off.time_plain(12.0)
+            for _ in range(5):
+                off.record_round(1, 40.0)
+                self.assertFalse(off.should_go_plain())
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+
+if __name__ == "__main__":
+    unittest.main()

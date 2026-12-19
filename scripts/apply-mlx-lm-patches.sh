@@ -122,6 +122,7 @@ SERIES_PATCHES=(
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-inkling2-dflash2.patch
 )
 series_already_applied() {
   local name="$1"
@@ -769,6 +770,11 @@ apply mlx-lm-inkling2-prefill-tiling.patch
 # dropped outside training: two graph nodes per MoE visit. Outputs are
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
+# Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2
+# (mlx_lm/models/inkling2/dflash2.py): fused context K/V + QKV + gate/up,
+# 3 Vulkan-compatible mx.fast.metal_kernel dispatches with pure-MLX fallback,
+# common-script DraftVocabulary, and fixed-block binary plain-decode gate.
+apply mlx-lm-inkling2-dflash2.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
