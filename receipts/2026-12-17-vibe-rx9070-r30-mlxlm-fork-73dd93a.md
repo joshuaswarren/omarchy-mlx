@@ -1,13 +1,13 @@
 # 2026-12-17 — vibe-rx9070-r30b-finish (Run #30): mlx-lm fork @73dd93aae8 (qwen4_exp fused GDN verify checkpoints + greedy/follower fast paths) on RADV GFX1201 — gate NOT met (decode +0.80% med, prefill +10.63%, 0-ULP 13/13 legs), receipts-only
 
-Run: vibe-rx9070-r30 (finished by vibe-rx9070-r30b-finish) on jw14m2-linux,
+Run: vibe-rx9070-r30 (finished by vibe-rx9070-r30b-finish) on RX 9070 lab host,
 AMD Radeon RX 9070 (RADV GFX1201, 0001:05:00.0) ONLY —
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json` +
 `MLX_OMARCHY_FOREIGN_ICD=/usr/share/vulkan/icd.d/radeon_icd.json` +
 `MLX_OMARCHY_ALLOW_NON_APPLE=1` + `MESA_VK_DEVICE_SELECT=1002:7550`;
 the asahi (M2 iGPU) ICD is never loaded. Every leg reports
 `device = "AMD Radeon RX 9070 (RADV GFX1201)"`.
-No wt-* worktrees created on jw14m2-linux.
+No wt-* worktrees created on RX 9070 lab host.
 
 Model: nvythong/Qwen3.8-4B-Distill-mlx-4Bit
 (snapshot d3ac95d42bdc150af78561857c7236b3d8520d14). The staged
