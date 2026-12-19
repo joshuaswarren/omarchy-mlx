@@ -7,7 +7,7 @@
 // streams its packed 2-bit codes once, so DRAM bandwidth is the only
 // limit (~576 B/row at K=2304 vs ~1184 B/row for the 4-bit head).
 //
-// Weight layout (tools/lmhead_q2_pack.py produces it):
+// Weight layout (scripts/lmhead_q2_pack.py produces it):
 //   codes:  uint32 [V, K/16]  - 16 two-bit codes per u32, little-endian.
 //           Code c dequantizes as (float(c) - 1.5f) * scale.
 //   scales: float32 [V, K/128] - one scale per 128-element group,
