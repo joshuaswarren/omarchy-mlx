@@ -24,17 +24,23 @@ VGPR max. Evidence under receipts/2026-12-18-wg3-rsi1-rx9070-profile/ (gpu-dispa
 
 ## ABBA (median tok/s, parity fd93bd676dcc51ec all legs)
 
-Falsified or neutral: QMM_FAST_ONLY -2.75%; full fast stack -5.9%;
-BATCH_WORK=0 -3.1%; RESNORM_D4096_MIDSB=1 -2.0%; MULTI_R2S16=0 -10.4%;
-SWIGLU_R2S16=1 -2.0%; CHAIN_KICK=1 -3.7%; TAPE_PER_NODE +0.5% (diagnostic).
-Best headroom: BATCH_WORK=100000 +3.6% (68.82 vs 71.30), 120000 +3.1%;
-200000 regresses. ABBA leg logs and scripts: receipts/2026-12-18-wg3-rsi1-rx9070-abba/.
+Falsified or neutral (8-leg ABBA, logs in bundle): QMM_FAST_ONLY -2.75%;
+full fast stack -5.9%; BATCH_WORK=0 -3.1%; RESNORM_D4096_MIDSB=1 -2.0%;
+MULTI_R2S16=0 -10.4%; SWIGLU_R2S16=1 -2.0%; CHAIN_KICK=1 -3.7%;
+TAPE_PER_NODE +0.5% (diagnostic). ABBA legs and scripts:
+`receipts/2026-12-18-wg3-rsi1-rx9070-abba/` (`a1`–`a4`, `b1`–`b4`, `prof.log`;
+parity digest `fd93bd676dcc51ec` on every bundled leg).
 
-All below +5% gate.
+Exploratory single shots (no bundled legs — do not treat as ABBA-verified):
+BATCH_WORK=100000 median +3.6% vs baseline (68.82 vs 71.30 tok/s), 120000 +3.1%,
+200000 regresses. Re-run with matched legs before any admission claim.
+
+All reported ABBA arms remain below the +5% gate.
 
 ## Conclusion
 
-Top kernels are already GFX1201 defaults (ResNorm/Swiglu P2). Further
-decode wins likely need quiet-window built-in BATCH_WORK row tuning
-(encoder.h GFX1201 commentary) or same-process paired traces, not new
-fast-math variants. No code PR from this row.
+Top kernels are already GFX1201 defaults (ResNorm/Swiglu P2). The exploratory
+BATCH_WORK=100000/120000 headroom is worth a quiet-window matched ABBA, but
+is unbundled today. Otherwise decode wins likely need encoder.h GFX1201
+BATCH_WORK row tuning or same-process paired traces, not new fast-math
+variants. No code PR from this row.
