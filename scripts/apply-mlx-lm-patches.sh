@@ -89,6 +89,7 @@ SERIES_PATCHES=(
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
   mlx-lm-speculative-verify.patch
+  mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
   mlx-lm-spec-split-rows.patch
   mlx-lm-kv-host-offset.patch
@@ -540,6 +541,13 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen3-eager-swiglu.py" "$VENV"
 # stream_generate). Both series; the 0.32 file carries the same change on the
 # newer generate.py API (direct cache imports, the stream parameter).
 apply mlx-lm-speculative-verify.patch
+# DSpark draft shim (serve/mlx_omarchy_ergo/mtp.py): its peaked vocab-wide
+# logits are a -1e9 fill whose argmax is the id the shim already served, and
+# the speculative loop discards draft logprobs. _prefill and _draft_generate
+# take serve_token_id/serve_token_ids from the shim when present and no
+# logits_processors are installed, skipping the fill and the full-vocab
+# logsumexp per drafted token. Both series.
+apply mlx-lm-dspark-serve-ids.patch
 # Qwen3.5 GDN layers in a verify pass: the S > 1 route (conv1d over the window and the
 # multi-token gated delta) does not give the S == 1 route's bits, so prompt lookup
 # changed the greedy ids of a hybrid model (Qwen3.8-2B code prompt). Verify and replay
