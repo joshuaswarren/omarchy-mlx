@@ -1,7 +1,7 @@
-"""Regression:
+"""Regression: mlx preflight must use OMARCHY_MLX_PYTHON, not the shebang interpreter.
 
 Run: python3 packaging/test_maclab_smoke.py (not python -m unittest packaging.*).
- mlx preflight must use OMARCHY_MLX_PYTHON, not the shebang interpreter."""
+"""
 from __future__ import annotations
 
 import json
