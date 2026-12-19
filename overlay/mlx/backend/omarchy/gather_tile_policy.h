@@ -130,6 +130,18 @@ inline bool qmm_prefill_q4_tile_m64_part(
       rows <= kQmmPrefillM64MaxRows;
 }
 
+// RADV GFX1201 (RDNA4, RX 9070, Mesa 26.3.1) specialized Q4 128x128x32
+// cooperative-matrix prefill kernels (QmmPrefillQ4Coopmat16NaxV2M128K32Radv{F16,BF16}):
+// 20,480 B LDS (3 workgroups/CU vs 2 WGs/CU on 64 KiB CU LDS; 2-way
+// bank-conflict-free stride 36), packed uint32 sX/sW staging with ubyte0..3 Q4
+// extraction, unbranched WMMA loop, and 64-K scale/bias reuse. Default ON for
+// RADV GFX1201 with zero opt-in flags; 0-ULP bit-exact to
+// QmmPrefillQ4Coopmat16NaxV2M128K32{F16,BF16}. Pure.
+inline bool qmm_prefill_q4_nax_v2_radv_default_part(
+    const std::string& device_name) {
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 // Largest average rows per expert (index_count over the leading weight batch)
 // at which sorted nvfp4 prefill gathers run the grouped W2 route instead of the
 // per-row W2R4S8 route or a tile: groups of up to 4 rows of one expert read and
