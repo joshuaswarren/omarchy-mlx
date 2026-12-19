@@ -21,7 +21,7 @@ bottleneck like the RX 9070's inter-submission idle debt?
 
 - decode 48.00 tok/s (20.8 ms/token), prefill 48.14 tok/s
 - step wall 830.0 ms over 39 steps = 21.28 ms/step
-- host-side work (all non-wait kinds): 323.2 ms = 10.10 ms/step, overlapped
+- host-side work (all non-wait kinds): 323.2 ms over 39 steps = 8.29 ms/step, overlapped
 - inter-submission host gap: 21.28 − 20.8 = 0.5 ms/step = 2.3% of wall
 
 Top sync waits are timeline_wait 682.0 ms and event_wait 664.8 ms — the host
