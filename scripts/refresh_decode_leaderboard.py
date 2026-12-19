@@ -4,8 +4,10 @@
 Reads scripts/leaderboard_rows.tsv (one row per leaderboard entry), verifies
 each cited receipt exists in omarchy-mplus-private/receipts/ (or omarchy-mlx
 receipts/, or an absolute path), spot-checks that the cited decode numbers
-appear in the receipt text for verify=1 rows, ranks by Linux/macOS ratio
-ascending, and rewrites the table between the LEADERBOARD markers.
+appear in the receipt text for verify=1 rows (a presence check — it does not
+prove the two arms form a matched pair), ranks by Linux/macOS ratio
+ascending, rewrites the table between the LEADERBOARD markers, and verifies
+prose "row (N)" references against the rendered ranks.
 
 Usage: scripts/refresh_decode_leaderboard.py [--check]
   --check   verify + report only; exit 1 on any drift (missing receipt,
@@ -89,6 +91,19 @@ def main():
     if BEGIN not in doc or END not in doc:
         print(f"markers missing in {DOC}", file=sys.stderr)
         return 2
+    prose = doc[:doc.index(BEGIN)] + doc[doc.index(END):]
+    by_len = sorted(enumerate(ranked, 1),
+                    key=lambda p: len(p[1]["mac"].split(" (")[0]),
+                    reverse=True)
+    for m in re.finditer(r"([^\n]*?)\s+row \((\d+)\)", prose):
+        ctx, rank = m.group(1).lower(), int(m.group(2))
+        for i, r in by_len:
+            name = r["mac"].split(" (")[0].lower()
+            if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(name), ctx):
+                if i != rank:
+                    problems.append(
+                        f"{DOC}: \"row ({rank})\" names {r['mac']} but it ranks {i}")
+                break
     new = doc[:doc.index(BEGIN)] + BEGIN + "\n" + "\n".join(out) + "\n" \
         + doc[doc.index(END):]
     if check:
