@@ -76,6 +76,7 @@ SERIES_PATCHES=(
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
+  mlx-lm-gated-delta-ops-fallback.patch
   mlx-lm-greedy-prune.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
@@ -318,6 +319,14 @@ apply mlx-lm-gated-delta-fast-route.patch
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.
 apply mlx-lm-gated-delta-fast-route-repeat.patch
 apply mlx-lm-gated-delta-raw.patch
+# Non-Metal composed fallback behind the fast route: the 0.31.3 fast-route
+# patch dropped upstream's `not mx.metal.is_available()` guard, so a wheel
+# without the fused op on a non-Metal part called the (None) Metal kernel
+# instead of gated_delta_ops. The 0.32 twin carries the guard inside its own
+# fast-route patch; a separate patch here so already-patched venvs get it.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-gated-delta-ops-fallback.patch
+fi
 # Serve-path GDN prefill fallback fix: the batched route's ArraysCache sets
 # left_padding=[0]*B even unpadded, so make_mask hands an all-True mask into
 # gated_delta_update and the fused coopmat prefill loses its maskless gate

@@ -47,6 +47,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -r requirements-dev.txt
+      - name: Check mlx-lm twin-patch parity
+        # #2613: same-basename twins across patches/ and patches/mlx-lm-0.32/
+        # must stay payload-identical or be declared in mlx-lm-twin-sync.json.
+        run: python3 scripts/ci/mlx_lm_twin_sync.py check
       - run: python scripts/test_collect.py
       - run: python scripts/test_collect_macos.py
       - run: python scripts/test_m5_perf_diag.py
