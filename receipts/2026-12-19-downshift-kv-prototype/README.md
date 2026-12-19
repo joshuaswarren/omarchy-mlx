@@ -20,4 +20,8 @@ Run bench (GPU/MLX host):
 python3 tools/downshift_kv_bench.py --out receipts/2026-12-19-downshift-kv-prototype/bench.json
 ```
 
-CI: `tests/test_downshift_kv.py` skips when `mlx` absent; runs on macOS/ubuntu MLX jobs.
+CI: `tests/test_downshift_kv.py` skips unless a real MLX GPU backend is reachable
+(same probe as `test_greedy_fused_identity`); no silent skip on import/type errors.
+
+Committed `bench.json` is from `tools/downshift_kv_bench.py` on a Lavapipe route
+(studio smoke — use Honeykrisp/Metal host for production numbers).

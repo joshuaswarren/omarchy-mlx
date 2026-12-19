@@ -30,8 +30,21 @@ try:
     )
 
     _HAS_MLX = True
-except (ImportError, TypeError):
+except ImportError:
     _HAS_MLX = False
+
+
+def _mlx_gpu_ok() -> bool:
+    if not _HAS_MLX:
+        return False
+    try:
+        prev = mx.default_device()
+        mx.set_default_device(mx.gpu)
+        mx.eval(mx.array(0))
+        mx.set_default_device(prev)
+        return True
+    except (ImportError, RuntimeError, OSError, ValueError):
+        return False
 
 NLAYERS = 4
 B, H, D = 1, 4, 128
@@ -41,7 +54,7 @@ def _block(seed: int, t: int) -> mx.array:
     return mx.random.normal((B, H, t, D), dtype=mx.bfloat16, key=mx.random.key(seed))
 
 
-@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
+@unittest.skipUnless(_mlx_gpu_ok(), "mlx GPU backend required")
 class TestDownshift(unittest.TestCase):
     def test_q4_fits_in_q8_span(self):
         shape = (1, H, TOKENS_PER_BLOCK, D)
