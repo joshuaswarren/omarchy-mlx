@@ -42,7 +42,7 @@ run_leg() {
   echo "leg $1 exit=$? :: $(grep -E '^decode ' "$2" | tail -1) :: $(grep -E 'generated_ids' "$2" | tail -1)"
 }
 
-echo "== matched ABBA: base vs MLX_OMARCHY_QMM_FAST_ONLY=1 =="
+echo "== matched BABA (process-per-leg): base vs MLX_OMARCHY_QMM_FAST_ONLY=1 =="
 for leg in b1 a1 b2 a2 b3 a3 b4 a4; do
   case $leg in
     a*) export MLX_OMARCHY_QMM_FAST_ONLY=1 ;;
