@@ -23,8 +23,10 @@ Needs network for `pip download --no-deps` of the pinned wheels; skips that
 case when pip or the network cannot provide them.
 """
 
+import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -102,6 +104,38 @@ def test_second_run_is_idempotent(venv):
     detail = r.stdout[-800:] + r.stderr[-400:]
     assert r.returncode == 0, f"second run failed on mlx-lm {version}:\n{detail}"
     assert "already patched:" in r.stdout
+
+
+def _tree_digest(pkg: pathlib.Path) -> str:
+    """sha256 over every file under ``pkg`` (relative path and bytes), bytecode caches excluded."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in pkg.rglob("*")
+                       if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(str(path.relative_to(pkg)).encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_one_run_is_a_fixed_point(tmp_path, version):
+    """#2562: after one run on a fresh tree, a second run changes no file.
+
+    The Qwen4 patchers used to run before the vendored qwen4_exp package was
+    installed, so a fresh venv skipped all three and only a second run patched
+    qwen4_exp; and mlx-lm-q4-sdpa-decode.patch applied again on every run,
+    adding another def _q4_sdpa_decode_ok to base.py each time.
+    """
+    root = _pristine_venv(tmp_path, version)
+    pkg = root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+    first = _apply(root)
+    assert "no qwen4_exp/" not in first.stdout, (
+        f"a Qwen4 patcher ran before qwen4_exp was installed on mlx-lm {version}")
+    after_first = _tree_digest(pkg)
+    second = _apply(root)
+    reapplied = re.findall(r"^applied: .*$", second.stdout, re.M)
+    assert not reapplied, f"second run re-applied on mlx-lm {version}: {reapplied}"
+    assert _tree_digest(pkg) == after_first, (
+        f"second run changed mlx_lm on mlx-lm {version}:\n{second.stdout[-800:]}")
 
 
 @pytest.mark.parametrize("version", VERSIONS)

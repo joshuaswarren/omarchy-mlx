@@ -260,6 +260,13 @@ apply() {
   if (( forward_rc == 127 )); then
     echo "error: patch(1) is not installed; install it (e.g. pacman -S patch) and rerun." >&2
     exit 6
+  elif (( forward_rc == 0 )) && patch --dry-run --directory="$SITE" --strip=1 \
+      --reverse --force --fuzz=0 < "$ROOT/$SERIES/$name" >/dev/null 2>&1; then
+    # Applies forward AND reverses exactly: its hunks are already in place and
+    # their context recurs, so applying again would duplicate them. The q4
+    # sdpa-decode block repeats the q8 block's lines, so a second run used to
+    # add a second def _q4_sdpa_decode_ok (#2562).
+    echo "already applied: $name"
   elif (( forward_rc == 0 )); then
     patch --directory="$SITE" --strip=1 --forward --fuzz=0 \
       < "$ROOT/$SERIES/$name"
@@ -473,6 +480,15 @@ python3 "$ROOT/scripts/patch-mlx-lm-gdn-raw-repeat.py" "$VENV"
 # or the C ABI symbol composes the old path, so applying it everywhere is safe. Apply it
 # after the conv, norm and raw-gates patches above. MLX_OMARCHY_GDN_CONV_DELTA=0 turns it off.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen35-gdn-conv-delta.py" "$VENV"
+# Vendored model packages (Qwen4-35B "qwen4_moe" and its qwen4_exp trunk):
+# every mlx-lm line this script supports predates those modules, so
+# `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
+# (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
+# (install.sh --system / --patch-venv) can also call it directly. Installed
+# here, before the three Qwen4 patchers below that edit these files: run
+# after them, a fresh venv skipped all three and only a second run patched
+# qwen4_exp (#2562).
+bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
 # Qwen4-35B hyper-connection mixers (qwen4_exp/layers.py): the GatedResidual
 # chain (group RMSNorm + two Q8-g64 mixer GEMVs + silu/sigmoid combine) runs as
 # two fused dispatches through mx.fast.hc_residual_mix. Decode geometry only;
@@ -791,12 +807,6 @@ apply mlx-lm-inkling2-parameter-views.patch
 # unadapted base). Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
-# Vendored model packages (Qwen4-35B "qwen4_moe" and its qwen4_exp trunk):
-# every mlx-lm line this script supports predates those modules, so
-# `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
-# (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
-# (install.sh --system / --patch-venv) can also call it directly.
-bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
