@@ -95,16 +95,16 @@ flowchart TB
     (primitives.cpp, the Vulkan backend)"]
     PRIM --> ENC["CommandEncoder buffers ops
     (encoder.cpp: dep_tracker ranges, wave scheduling)"]
-    ENC --> SHADER["kernel selection: 358 SPIR-V .comp shaders among the directory's 362 entries,
+    ENC --> SHADER["kernel selection: 366 SPIR-V .comp shaders among the directory's 370 entries,
     runtime fusion + content-addressed cache (compute.cpp shader_bytes)"]
-    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1125):
+    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1149):
     gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
-    REC --> WAVES["emit_pending (encoder.cpp:1688): dependency barriers in wave order,
+    REC --> WAVES["emit_pending (encoder.cpp:1717): dependency barriers in wave order,
     one per wave boundary: full, narrowed to compute-scoped when safe"]
-    WAVES --> SUB["submit (encoder.cpp:2121): semaphore waits/signals,
+    WAVES --> SUB["submit (encoder.cpp:2138): semaphore waits/signals,
     timeline completions, QueueSubmit"]
   end
-  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2389)"| ICD["Vulkan ICD: Honeykrisp
+  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2406)"| ICD["Vulkan ICD: Honeykrisp
   (sha-pinned per chip, DRIVER-AND-KERNEL.md)"]
   ICD --> MESA["Honeykrisp userspace driver (Mesa-derived):
     command stream + AGX kernel-mode submission"]
