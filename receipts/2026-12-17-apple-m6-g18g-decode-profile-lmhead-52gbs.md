@@ -45,16 +45,18 @@ A timing probe over that exact shape (weights as shape-only zero tensors,
 
     # lm_head GEMV 6.812 ms  (45.7 GB/s weight-stream)
 
-Byte basis: the probe timer covers **311.2 MiB** per matmul — packed 4-bit
-weights for K×N only (what the shape-only timing harness attributes). Full
-affine-q4 g64 storage including per-group scales would be **350.1 MiB**;
-re-scaling the same latencies to that footprint yields **~51–58 GB/s** on the
-route-pin table below. Every **GB/s figure in this section divides by
-311.2 MiB** unless noted.
+Byte basis: the probe timer covers **311.2 MB** (296.7 MiB) per matmul — packed
+4-bit weights for K×N only (K×N/2 = 151936×4096/2 = 311,164,928 bytes; what
+the shape-only timing harness attributes). Full affine-q4 g64 storage including
+per-group scales would be **350.1 MB** (333.8 MiB); re-scaling the same
+latencies to that footprint yields **~51–58 GB/s** on the route-pin table
+below. Every **GB/s figure in this section divides by 311.2 MB** unless noted.
 
-The lm_head timed stream is therefore **311.2 MiB** per token and lands at
-**6.0-6.8 ms = 15-17% of the 40.3 ms token** while the rest of the token
-(excluding lm_head's 311 MiB, ~4.0 GB of other weight traffic in ~33.5 ms)
+The lm_head timed stream is therefore **311.2 MB** per token and lands at
+**6.0-6.8 ms = 15-17% of the 39.6 ms token** (default baseline **25.265 tok/s**
+from the table above) while the rest of the token (excluding lm_head's 311.2 MB
+stream, **~4.2 GB** of other 4-bit layer weights per decode step — ≈(9.0B−0.62B
+parameters)×0.5 B/param — in **~32.8 ms**, i.e. 39.6 ms minus 6.8 ms lm_head)
 sustains **~120 GB/s on the same byte-accounting basis**. Every route pin lands in the same
 band on G18G (45-52 GB/s):
 
