@@ -2189,8 +2189,10 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, ui
 // Split-K with sdpa_split_min_keys=768, bit-exact).
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 //
-// RADV GFX1201 (RX 9070): default-on only when k_len >= 1024 (long-context
-// Qwen3-4B BLK=2 G13C family: +4.29%/+0.51% prefill/decode at ctx=1341 with
+// RADV GFX1201 (RX 9070): default-on only when k_len >= 1024 (matches
+// sdpa_g13c_default_blk long-context split; receipts/2026-12-19-rx9070-sdpa-
+// g13c-fast-k-len-scope-evidence.md). Qwen3-4B BLK=2 G13C: +4.29%/+0.51%
+// prefill/decode at ctx=1341 with
 // bit-exact greedy digests, receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md).
 // Below 1024 keys, default stays off: Qwen3.8-9B ctx~128 e2e ABBA −0.45% with
 // the same lever forced on (receipts/2026-12-18-wg3-radv-gfx1201-coreglass-p0.md).
