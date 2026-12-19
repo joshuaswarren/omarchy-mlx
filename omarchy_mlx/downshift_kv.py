@@ -31,7 +31,7 @@ from omarchy_mlx.allotrope import (
 )
 
 
-@dataclass(frozen=True)
+@dataclass
 class DownshiftPolicy(Policy):
     """Middle layers: store INT8 first; cold blocks downshift to INT4."""
 

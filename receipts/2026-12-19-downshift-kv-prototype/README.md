@@ -6,7 +6,7 @@ tiering (no slab realloc on downshift).
 ## Code
 
 - `omarchy_mlx/downshift_kv.py` — `DownshiftCache`, `DownshiftPolicy`, `kv_tier_footprint`
-- `tests/test_downshift_kv.py` — Q4-in-Q8 span fit, post-downshift parity vs direct Q4, span stability
+- `tests/test_downshift_kv.py` — Q4-in-Q8 span fit, post-downshift parity vs nested Q8→Q4 requant, span stability
 - `tools/downshift_kv_bench.py` — memory + dense_view latency arms
 
 ## NeuralSplice

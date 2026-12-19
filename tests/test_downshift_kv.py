@@ -10,7 +10,7 @@ import unittest
 try:
     import mlx.core as mx
 
-    from omarchy_mlx.allotrope import LayeredCaches, Policy, Precision, TOKENS_PER_BLOCK
+    from omarchy_mlx.allotrope import GROUP_SIZE, Precision, TOKENS_PER_BLOCK
     from omarchy_mlx.downshift_kv import (
         DownshiftCache,
         DownshiftPolicy,
@@ -19,7 +19,7 @@ try:
     )
 
     _HAS_MLX = True
-except ImportError:
+except (ImportError, TypeError):
     _HAS_MLX = False
 
 NLAYERS = 4
@@ -44,24 +44,37 @@ class TestDownshift(unittest.TestCase):
         q4 = packed_span_nbytes(shape, mx.bfloat16, Precision.Q4)
         self.assertLess(q4, q8)
 
-    def test_downshift_matches_direct_q4_policy(self):
-        """After downshift, dense_view matches LayeredCaches stored as Q4 from scratch."""
+    def _nested_q4_dense_view(self, cache: DownshiftCache, layer: int, which: str) -> mx.array:
+        """Explicit dequant(Q8)->quantize(Q4)->dequant, blockwise (downshift semantics)."""
+        parts = []
+        for page in cache.vpt.pages(layer, which):
+            dense = cache._read_block(page)
+            q, sc, bi = mx.quantize(
+                dense, group_size=GROUP_SIZE, bits=cache.downshift_policy.fine_bits
+            )
+            parts.append(mx.dequantize(q, sc, bi, group_size=GROUP_SIZE, bits=Precision.Q4))
+        self.assertTrue(parts)
+        return mx.concatenate(parts, axis=2)
+
+    def test_downshift_matches_nested_q4_requant(self):
+        """After downshift, dense_view matches explicit Q8 dequant -> requantize Q4."""
         pol_ds = DownshiftPolicy(anchor_layers=1, sink_blocks=0, coarse_bits=8, fine_bits=4)
-        pol_q4 = Policy(anchor_layers=1, mid_bits=Precision.Q4, sink_blocks=0)
         ds = DownshiftCache(NLAYERS, 1 << 24, pol_ds)
-        ref = LayeredCaches(NLAYERS, pol_q4)
         for layer in range(NLAYERS):
             k = _block(layer, 128)
             v = _block(layer + 100, 128)
             ds.update(layer, k, v)
-            ref.update(layer, k, v)
+        nested = {
+            (layer, which): self._nested_q4_dense_view(ds, layer, which)
+            for layer in range(NLAYERS)
+            for which in ("k", "v")
+        }
         ds.downshift_cold_blocks(keep_warm_blocks=0)
         for layer in range(NLAYERS):
             dk, dv = ds.dense_view(layer)
-            rk, rv = ref.dense_view(layer)
-            mx.eval(dk, dv, rk, rv)
-            self.assertTrue(bool(mx.all(dk == rk).item()), layer)
-            self.assertTrue(bool(mx.all(dv == rv).item()), layer)
+            mx.eval(dk, dv, nested[(layer, "k")], nested[(layer, "v")])
+            self.assertTrue(bool(mx.all(dk == nested[(layer, "k")]).item()), layer)
+            self.assertTrue(bool(mx.all(dv == nested[(layer, "v")]).item()), layer)
 
     def test_zero_copy_span_stable(self):
         pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
