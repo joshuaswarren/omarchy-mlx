@@ -7,9 +7,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = {
     "mlx.lock": "47fee8fa7eadbc47e06e57c30821c5029eeafb7bdb7a3bdca1391e0ddd8e44b5",
     "overlay/mlx/backend/omarchy/encoder.cpp": "4934dbc985824f31db534d6efb092991c100236ae187ad71159b4f895446487b",
-    "overlay/mlx/backend/omarchy/encoder.h": "d26fcec98b265d57e6697e6d92a456e76b7568303b91b6b58ae39ff90ec70033",
+    "overlay/mlx/backend/omarchy/encoder.h": "56a07720931a9809f2510d1a70ec767bcbb9bf2ef62f393ed2491efaa3e67487",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "b3d452557e305f938b38a48628e7455e49e4d5dcef1c351cc9d89d0f4ada0768",
-    "overlay/mlx/backend/omarchy/fused_chain.cpp": "5afd512ca14d598917197d7e74231d81bf2090da3f789c417cc8a9b3d87eb6ce",
+    "overlay/mlx/backend/omarchy/fused_chain.cpp": "323c7ef4f4426d346e5ed5dfc0e193bb5f9b41999f7d8a64a80ae25a75ee3d2f",
     "overlay/mlx/backend/omarchy/fused_chain.h": "58eb49bf4be87b54356bf8d8490083a8f1c0f9d15b29a9f25656e05546e2b6ef",
     "overlay/mlx/backend/omarchy/allocator.cpp": "7fa9e5b704729bd58e89176a740d32e8fbce98acc1b0a46a20bdeb3c7bbe3fe3",
     "overlay/mlx/backend/omarchy/primitives.cpp": "f56068bb2b87566ecb30c718df5e51405da5123030a5b6cf9b349fd5a97d69f3",
