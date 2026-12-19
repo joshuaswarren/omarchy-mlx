@@ -516,3 +516,55 @@ assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, f"{rate} tok/s; {provenance_line(pr
 """
     monkeypatch.setenv("DEFER_UNDER_TEST", defer)
     _run_patched(code, mlx_lm_dir)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_gated_delta_nonmetal_fallback_is_ops(tmp_path, version):
+    """#2613 audit: a wheel without mx.fast.gated_delta_update on a non-Metal
+    part must reach the composed gated_delta_ops, never the Metal kernel
+    (which is None off Metal). The 0.31.3 fast-route patch had dropped that
+    upstream guard; the twin-sync audit restored it as
+    mlx-lm-gated-delta-ops-fallback.patch. Both series now share the
+    fallback contract.
+    """
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, version)
+    module = mlx_lm_dir / "models" / "gated_delta.py"
+    code = """
+import importlib.util
+import sys
+import types
+
+import mlx.core as mx
+
+spec = importlib.util.spec_from_file_location("gated_delta", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+calls = []
+def ops(*args):
+    calls.append("ops")
+    return None, None
+def kernel(*args, **kwargs):
+    calls.append("kernel")
+    return None, None
+mod.gated_delta_ops = ops
+mod.gated_delta_kernel = kernel
+
+# A GPU-default, non-Metal host without the fused op: the dispatch must
+# fall to the composed ops path, not the (None) Metal kernel.
+mx.default_device = lambda: mx.gpu
+mx.metal.is_available = lambda: False
+mx.fast = types.SimpleNamespace()
+
+q = mx.zeros((1, 2, 1, 64))
+k = mx.zeros((1, 2, 1, 64))
+v = mx.zeros((1, 2, 1, 64))
+a = mx.zeros((1, 2, 1))
+b = mx.zeros((1, 2, 1))
+A_log = mx.zeros((1,))
+dt_bias = mx.zeros((1,))
+mod.gated_delta_update(q, k, v, a, b, A_log, dt_bias)
+assert calls == ["ops"], f"fallback dispatched {calls}, want ['ops']"
+print("gated_delta fallback: composed ops on non-Metal without the fused op")
+"""
+    _run_patched(code, module)
