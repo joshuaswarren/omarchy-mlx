@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -39,6 +39,8 @@
+@@ -39,6 +39,8 @@ from .utils import (
      maybe_set_recommended_wired_limit,
  )
  
@@ -9,7 +9,7 @@
  DEFAULT_PROMPT = "hello"
  DEFAULT_MAX_TOKENS = 100
  DEFAULT_TEMP = 0.0
-@@ -473,12 +475,12 @@
+@@ -473,12 +475,12 @@ def setup_arg_parser():
          help="When --kv-bits is set, start quantizing the KV cache "
          "from this step onwards.",
          type=int,
@@ -24,7 +24,7 @@
          default=None,
      )
      parser.add_argument(
-@@ -487,6 +489,7 @@
+@@ -487,6 +489,7 @@ def setup_arg_parser():
          help="Number of tokens to draft when using speculative decoding.",
          default=3,
      )
@@ -32,7 +32,7 @@
      return parser
  
  
-@@ -590,7 +593,13 @@
+@@ -590,7 +593,13 @@ def _quantize_uniform_entry(entry, start
          # The sliding window is bounded; keep its physical ring and write cursor.
          return entry
      elif hasattr(entry, "to_quantized") and entry.offset >= start:
@@ -47,7 +47,7 @@
      return entry
  
  
-@@ -1025,22 +1034,6 @@
+@@ -1025,22 +1034,6 @@ def _omarchy_verify_pass(rows):
                  os.environ[k] = v
  
  
@@ -70,7 +70,7 @@
  def _omarchy_snapshot(prompt_cache):
      # Recurrent layers (ArraysCache: GDN, conv state) cannot be trimmed; keep
      # their state so a rejected draft can be rolled back. The state tuples hold
-@@ -1127,6 +1120,8 @@
+@@ -1127,6 +1120,8 @@ def speculative_generate_step(
      if prompt_cache is None:
          model_cache = make_prompt_cache(model)
          draft_cache = [] if lookup else make_prompt_cache(draft_model)
@@ -79,7 +79,7 @@
      else:
          model_cache = prompt_cache[: len(model.layers)]
          draft_cache = prompt_cache[len(model.layers) :]
-@@ -1140,7 +1135,7 @@
+@@ -1140,7 +1135,7 @@ def speculative_generate_step(
      # (q_len > 16) and plain decode (q_len 1) do not take this route.
      if os.environ.get("MLX_OMARCHY_SDPA_SPLIT_ROWS") is None:
          os.environ["MLX_OMARCHY_SDPA_SPLIT_ROWS"] = "1"
@@ -88,7 +88,7 @@
      hit_rate = 1.0
      # mlx-omarchy adaptive num_draft (draft-model path): shrink the draft run by a
      # running EMA of the acceptance fraction so low-acceptance text drafts fewer
-@@ -1235,11 +1230,9 @@
+@@ -1235,11 +1230,9 @@ def speculative_generate_step(
          model_snap = None
          try:
              while True:
@@ -102,7 +102,7 @@
                      if not draft_list or hit_rate < lookup_min_hit_rate:
                          # Plain decode for a stretch, pipelined like generate_step;
                          # each token still scores what the lookup would have drafted.
-@@ -1254,7 +1247,7 @@
+@@ -1254,7 +1247,7 @@ def speculative_generate_step(
                                  nxt = _step(model, model_cache, cur[0])
                                  mx.async_eval(nxt[0])
                              tok = cur[0].item()
@@ -111,7 +111,7 @@
                              if guess:
                                  hit_rate = 0.8 * hit_rate + 0.2 * (guess[0] == tok)
                              history.append(tok)
-@@ -1297,7 +1290,7 @@
+@@ -1297,7 +1290,7 @@ def speculative_generate_step(
                      hit_rate = 0.8 * hit_rate + 0.2 * (n > 0)
                  elif spec_adapt and num_draft > 0:
                      accept_ema = 0.8 * accept_ema + 0.2 * (n / num_draft)
@@ -120,7 +120,7 @@
                      ntoks += 1
                      if lookup:
                          history.append(tokens[n])
-@@ -1400,7 +1393,22 @@
+@@ -1400,7 +1393,22 @@ def stream_generate(
      # Unset, empty or 0 keeps plain decode, as does max_kv_size. A draft model takes precedence.
      lookup_k = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "")
      lookup_k = int(lookup_k) if lookup_k.strip().isdigit() else 0
@@ -144,7 +144,7 @@
          kwargs["num_draft_tokens"] = min(lookup_k, 7)
          for k in ("prompt_progress_callback", "input_embeddings", "max_kv_size"):
              kwargs.pop(k, None)
-@@ -2750,6 +2758,7 @@
+@@ -2750,6 +2758,7 @@ def batch_generate(
  def main():
      parser = setup_arg_parser()
      args = parser.parse_args()
@@ -152,7 +152,7 @@
  
      if args.seed is not None:
          mx.random.seed(args.seed)
-@@ -2788,6 +2797,7 @@
+@@ -2788,6 +2797,7 @@ def main():
                  "is an error."
              )
      model_path = model_path or DEFAULT_MODEL
@@ -160,7 +160,7 @@
  
      if args.moe_top_k is not None:
          os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(args.moe_top_k)
-@@ -2840,7 +2850,10 @@
+@@ -2840,7 +2850,10 @@ def main():
      else:
          prompt = tokenizer.encode(prompt)
  
@@ -172,7 +172,7 @@
          draft_model, draft_tokenizer = load(args.draft_model)
          if draft_tokenizer.vocab_size != tokenizer.vocab_size:
              raise ValueError("Draft model tokenizer does not match model tokenizer.")
-@@ -2872,6 +2885,9 @@
+@@ -2872,6 +2885,9 @@ def main():
          quantized_kv_start=args.quantized_kv_start,
          draft_model=draft_model,
          num_draft_tokens=args.num_draft_tokens,
@@ -184,7 +184,7 @@
          print(response)
 --- a/mlx_lm/models/deepseek_v32.py
 +++ b/mlx_lm/models/deepseek_v32.py
-@@ -99,6 +99,7 @@
+@@ -99,6 +99,7 @@ class Indexer(nn.Module):
          k = self.rope(k, offset=offset)
  
          if cache is not None:
@@ -192,7 +192,7 @@
              k, _ = cache.update_and_fetch(k, k)
              # Avoid unevaluated graph growing infinitely
              cache.values = mx.zeros_like(cache.keys)
-@@ -212,6 +213,19 @@
+@@ -212,6 +213,19 @@ class DeepseekV32Attention(nn.Module):
              cache = [None] * 2
  
          topk_indices = self.indexer(x, qr, mask, cache=cache[1])
@@ -212,7 +212,7 @@
          if topk_indices is not None:
              topk_indices = mx.stop_gradient(topk_indices)
              if L == 1:
-@@ -241,7 +255,7 @@
+@@ -241,7 +255,7 @@ class DeepseekV32Attention(nn.Module):
          # Ensure the indexer cache is evaluated even if the topk_indices are unused
          # to keep the graph from getting too large
          if cache is not None and cache[0] is not None:
