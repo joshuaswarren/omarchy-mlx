@@ -1179,6 +1179,8 @@
 #include "gather_qmm_nvfp4_w2_group4_bf16.h"
 #include "gather_qmm_mxfp4_w2_group4_bf16.h"
 #include "gather_qmm_mxfp8_w4_group4_bf16.h"
+#include "gather_qmm_q4_w2_group4_bf16.h"
+#include "gather_qmm_q4_w2_group4_f16.h"
 #include "depth_attention_f32.h"
 #include "inkling_short_conv_bf16.h"
 #include "inkling_message_gate_pre_bf16.h"
@@ -2424,6 +2426,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmNvfp4W2Group4BF16:
     case ComputeKernel::GatherQmmMxfp4W2Group4BF16:
     case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
+    case ComputeKernel::GatherQmmQ4W2Group4BF16:
+    case ComputeKernel::GatherQmmQ4W2Group4F16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K32BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K64BF16:
@@ -5640,6 +5644,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_mxfp4_w2_group4_bf16, gather_qmm_mxfp4_w2_group4_bf16_size};
     case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
       return {gather_qmm_mxfp8_w4_group4_bf16, gather_qmm_mxfp8_w4_group4_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2Group4BF16:
+      return {gather_qmm_q4_w2_group4_bf16, gather_qmm_q4_w2_group4_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2Group4F16:
+      return {gather_qmm_q4_w2_group4_f16, gather_qmm_q4_w2_group4_f16_size};
     case ComputeKernel::DepthAttentionF32:
       return {depth_attention_f32, depth_attention_f32_size};
     case ComputeKernel::InklingShortConvBF16:
@@ -6857,7 +6865,8 @@ ComputeRuntime::ComputeRuntime(
     bool subgroup_size_32_admitted,
     bool subgroup_size_64_admitted,
     bool subgroup_size_32_wide_admitted,
-    uint32_t subgroup_size_32_admitted_max_wg)
+    uint32_t subgroup_size_32_admitted_max_wg,
+    bool subgroup_size_fixed_32)
     : device_(device),
       binding_limit_(binding_limit),
       subgroup_size_(subgroup_size),
@@ -6867,7 +6876,8 @@ ComputeRuntime::ComputeRuntime(
       subgroup_size_64_admitted_(subgroup_size_64_admitted),
       subgroup_size_32_wide_admitted_(subgroup_size_32_wide_admitted),
       subgroup_size_32_admitted_max_wg_(
-          subgroup_size_32_admitted_max_wg) {
+          subgroup_size_32_admitted_max_wg),
+      subgroup_size_fixed_32_(subgroup_size_fixed_32) {
   auto& dt = vk::device_table();
   if (binding_limit_ == 0 || binding_limit_ > kComputeBindingBudget) {
     throw std::invalid_argument("[omarchy] invalid compute binding budget.");
@@ -7105,6 +7115,37 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // native-32 device takes the default below; anything else fails
   // closed rather than running the workgroup at the wrong width.
   const uint32_t subgroup32_wg = kernel_subgroup32_workgroup(kernel);
+  if ((kernel == ComputeKernel::GatherQmmExpertGroup4 ||
+       kernel == ComputeKernel::GatherQmmQ4W2Group4BF16 ||
+       kernel == ComputeKernel::GatherQmmQ4W2Group4F16) &&
+      subgroup32_wg != 0u) {
+    // Pin requiredSubgroupSize = 32 whenever legally admitted (even on
+    // native-32 devices) so SPIR-V 1.6 varying subgroup sizes cannot widen
+    // the 32-lane compaction/reduction passes; otherwise require fixed-width
+    // 32-lane hardware and fail closed on unpinnable varying-width devices.
+    if (subgroup32_wg <= subgroup_size_32_admitted_max_wg_) {
+      return create_pipeline(
+          std::span<const uint32_t>{
+              reinterpret_cast<const uint32_t*>(bytes),
+              size / sizeof(uint32_t)},
+          "main",
+          nullptr,
+          32u);
+    }
+    if (!subgroup_size_fixed_32_) {
+      throw std::runtime_error(
+          "[omarchy] Group4 kernel requires a guaranteed 32-lane subgroup in a " +
+          std::to_string(subgroup32_wg) +
+          "-lane workgroup; hardware is neither fixed-32 nor legally pinnable to 32.");
+    }
+    return create_pipeline(
+        std::span<const uint32_t>{
+            reinterpret_cast<const uint32_t*>(bytes),
+            size / sizeof(uint32_t)},
+        "main",
+        nullptr,
+        0u);
+  }
   if (subgroup32_wg != 0u && subgroup_size_ != 32u) {
     if (subgroup32_wg > subgroup_size_32_admitted_max_wg_) {
       throw std::runtime_error(
