@@ -17362,6 +17362,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2;
       qmm_groups = (params.matrix_n + 7u) / 8u;
     }
+    // Wide 64-col/WG (1024-lane) F16 lm_head twin of BF16 R2S32W2: same
+    // qmm_lm_r2s32_want gate and 1024-lane sg32 admission as BF16.
+    if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2 &&
+        batch == 1u && params.matrix_n >= 65536u) {
+      const auto& lm_hw = encoder.device().hardware_capabilities();
+      const bool sg32_1024 =
+          lm_hw.subgroup_size == 32u ||
+          lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
+      const bool lm_r2s32_admitted = sg32_1024 &&
+          omarchy::qmm_lm_wg_fits(
+              1024u, caps.max_compute_work_group_invocations,
+              caps.max_compute_work_group_size[0]);
+      const bool past_grid = qmm_groups > omarchy::kMaxComputeGroupCountX;
+      if (lm_r2s32_admitted &&
+          (past_grid ||
+           omarchy::qmm_lm_r2s32_want(
+               caps.device_name, omarchy::env_str("MLX_OMARCHY_LM_R2S32")))) {
+        vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2;
+        qmm_groups = (params.matrix_n + 63u) / 64u;
+      }
+    }
     // Every vec build maps each workgroup to fixed columns. A head that no
     // admitted build covers within the X limit is refused, not truncated.
     if (qmm_groups > omarchy::kMaxComputeGroupCountX) {
@@ -28453,10 +28474,15 @@ void GatedDeltaUpdate::eval_gpu(
         (A_log.dtype() == bfloat16 || A_log.dtype() == float32) &&
         dt_bias.dtype() == bfloat16;
   } else {
-    fused_ready = fused_ready && beta.dtype() == bfloat16;
+    // Upstream MLX v0.33.0 keeps beta in float32 alongside g (mlx/fast.cpp);
+    // prefill shaders load float32 beta via flag bit 16u while preserving
+    // bfloat16 compatibility for callers and exported graphs.
+    fused_ready = fused_ready &&
+        (beta.dtype() == bfloat16 || beta.dtype() == float32);
   }
   bool decode_shape = fused_ready && T == 1 &&
-      (raw_gates_mode || g.dtype() == bfloat16);
+      (raw_gates_mode ||
+       (g.dtype() == bfloat16 && beta.dtype() == bfloat16));
   // compute_g produces float32 gates (exp of f32), so the fused path
   // takes g in f32 or bf16; the shader selects by flag bit2. Raw-gates
   // mode carries no precomputed g.
@@ -28694,9 +28720,16 @@ void GatedDeltaUpdate::eval_gpu(
       (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
           0u &&
       gdn_coal_caps.storage_buffer_16bit_access;
-  const bool pre_will_recur8 = pre_will_recur32 &&
-      (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
-       omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+  // Recur8 trades reduction order for throughput and is not greedy-bit-identical
+  // to recur32 on measured Qwen3.8-4B/9B 128-token runs; RADV GFX1201 keeps
+  // recur32 (or vec4) as the default prefill route after beta=f32 admission.
+  const char* recur8_pre_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8");
+  const bool recur8_pre_default =
+      gdn_coal_caps.device_name.find("RADV GFX1201") == std::string::npos;
+  const bool recur8_pre_on = recur8_pre_env == nullptr
+      ? recur8_pre_default
+      : omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8");
+  const bool pre_will_recur8 = pre_will_recur32 && recur8_pre_on &&
       static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
       (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
           0u &&
@@ -28988,9 +29021,10 @@ void GatedDeltaUpdate::eval_gpu(
     params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
     params.dims = static_cast<uint32_t>(T);
     // Scalar g only: [B=1, T, Hv] (ndim gate; B==1 comes from fused_ready).
-    // Bit2 selects the f32 gate load. A mask (offset in shape[3]) selects the
-    // MASKED build of the kernel below.
-    params.flags = (g.dtype() == float32 ? 4u : 0u);
+    // Bit2 selects the f32 gate load, bit4 selects the f32 beta load. A mask
+    // (offset in shape[3]) selects the MASKED build of the kernel below.
+    params.flags = (g.dtype() == float32 ? 4u : 0u) |
+        (beta.dtype() == float32 ? 16u : 0u);
     if (has_mask) {
       params.shape[3] = checked_item_offset(*mask, mask->size(), tag, out);
     }
@@ -29017,9 +29051,12 @@ void GatedDeltaUpdate::eval_gpu(
     // for A/B (read per call like RECUR32: the battery toggles it
     // in-process). Outputs are NOT bit-identical to recur32 (3-step
     // vs 5-step reduction trees) - same fp64 tolerance gate.
-    const bool gdn_recur8 = !has_mask &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+    const char* recur8_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8");
+    const bool recur8_default =
+        gdn_caps.device_name.find("RADV GFX1201") == std::string::npos;
+    const bool recur8_on = recur8_env == nullptr ? recur8_default
+                                                  : omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8");
+    const bool gdn_recur8 = !has_mask && recur8_on &&
         static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
         (gdn_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
         (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
@@ -29038,12 +29075,13 @@ void GatedDeltaUpdate::eval_gpu(
     // K/Q/V/g/beta enter shared memory once per block via coalesced u32
     // pairs instead of sixteen scalar loads per token per row. Needs
     // even K/Q/V element offsets and Dv == 128; bit-identical output.
-    // Default ON where recur8 runs; MLX_OMARCHY_GDN_RECUR8_STAGED=0
-    // A/Bs back to recur8 (read per call like RECUR8).
+    // Opt-in only: staged is 0-ULP to recur8 but not to recur32; unset keeps
+    // recur8 (or recur32 when RECUR8=0). MLX_OMARCHY_GDN_RECUR8_STAGED=1
+    // selects the shared-memory block path.
     const bool gdn_recur8_staged = gdn_recur8 && !gdn_recur8_r2 &&
         Dv == 128u &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_STAGED") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED")) &&
+        omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_STAGED") != nullptr &&
+        omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED") &&
         (params.lhs_offset % 2u) == 0u && (params.rhs_offset % 2u) == 0u &&
         (params.aux_size % 2u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
@@ -29153,7 +29191,8 @@ void GatedDeltaUpdate::eval_gpu(
       params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
       params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
       params.dims = static_cast<uint32_t>(T);
-      params.flags = (g.dtype() == float32 ? 4u : 0u);
+      params.flags = (g.dtype() == float32 ? 4u : 0u) |
+          (beta.dtype() == float32 ? 16u : 0u);
       std::array<omarchy::ComputeBinding, 11> bindings{
           binding(q),      // 0 QBuf
           binding(k),      // 1 KBuf
@@ -29205,7 +29244,8 @@ void GatedDeltaUpdate::eval_gpu(
     params.dims = static_cast<uint32_t>(T);
     // Scalar g only: [B=1, T, Hv] (ndim gate; B==1 comes from fused_ready).
     // Bit2 selects the f32 gate load.
-    params.flags = (g.dtype() == float32 ? 4u : 0u);
+    params.flags = (g.dtype() == float32 ? 4u : 0u) |
+        (beta.dtype() == float32 ? 16u : 0u);
     std::array<omarchy::ComputeBinding, 11> bindings{
         binding(q),      // 0 QBuf
         binding(k),      // 1 KBuf
@@ -29371,7 +29411,9 @@ void GatedDeltaUpdate::eval_gpu(
   params.dims = static_cast<uint32_t>(T);
   params.lhs_gap = kGdnChunk;
   params.rhs_gap = chunks;
-  uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) | (g.dtype() == float32 ? 4u : 0u);
+  uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) |
+      (g.dtype() == float32 ? 4u : 0u) |
+      (beta.dtype() == float32 ? 16u : 0u);
   if (has_mask) {
     params.shape[3] =
         checked_item_offset(*mask, mask->size(), tag, out);
@@ -31460,11 +31502,18 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
   const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
   const bool lm_r2s32_want =
       omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env);
-  // R2S32W2's 1024-lane workgroup is over the 512-lane bound the 32-pin
-  // admission was derived at: native-32 only, checked on hardware truth so a
-  // simulated subgroup_size cannot arm it.
+  // Mirror QuantizedMatmul's subgroup-32 pin admission (primitives.cpp:17198):
+  // native-32 parts and wave64 drivers with requiredSubgroupSize=32 pin up to
+  // 512 / 1024 lanes (e.g. RADV GFX1201) take the same wide lm_head tiles.
+  const auto& lm_hw = encoder.device().hardware_capabilities();
+  const bool sg32 =
+      lm_hw.subgroup_size == 32u ||
+      lm_hw.subgroup_size_32_admitted_max_wg >= 512u;
+  const bool sg32_1024 =
+      lm_hw.subgroup_size == 32u ||
+      lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
   const bool lm_r2s32_admitted = n >= 65536u && (rhs_offset % 2u == 0u) &&
-      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      sg32_1024 &&
       omarchy::qmm_lm_wg_fits(
           1024u, caps.max_compute_work_group_invocations,
           caps.max_compute_work_group_size[0]);
@@ -31472,7 +31521,7 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
       caps.device_name, lm_r2s16_env, lm_r2s32_env, lm_r2s32_admitted);
   if (lm_r2s16_want && n >= 65536u && (rhs_offset % 2u == 0u) &&
       (k % 512u == 0u) && (n % 8u == 0u) && x_size == static_cast<size_t>(k) &&
-      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      sg32 &&
       omarchy::qmm_lm_wg_fits(
           512u, caps.max_compute_work_group_invocations,
           caps.max_compute_work_group_size[0])) {

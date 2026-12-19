@@ -93,10 +93,19 @@ shared uint16_t s_k[TBLK * DK];
 shared uint16_t s_q[TBLK * DK];
 shared uint16_t s_v[TBLK * DK];
 shared float s_g[TBLK];
-shared uint16_t s_b[TBLK];
+shared float s_b[TBLK];
 
 float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
+}
+
+float load_beta(uint idx) {
+  if ((params.flags & 16u) != 0u) {
+    uint lo = uint(b_buf.v[2u * idx]);
+    uint hi = uint(b_buf.v[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+  }
+  return bf16_load(b_buf.v[idx]);
 }
 
 uint16_t bf16_store(float value) {
@@ -150,7 +159,7 @@ void main() {
       s_g[tid] = g_f32
           ? g_buf_f.v[params.shape[0] + act]
           : bf16_load(g_buf.v[params.shape[0] + act]);
-      s_b[tid] = b_buf.v[params.aux_offset + act];
+      s_b[tid] = load_beta(params.aux_offset + act);
     }
     for (uint j = tid; j < nblk * (DK / 2u); j += WG_THREADS) {
       uint tt = j / (DK / 2u);
@@ -172,7 +181,7 @@ void main() {
       uint t = t0 + tt;
       uint act = t * hv + head;
       float g = s_g[tt];
-      float beta = bf16_load(s_b[tt]);
+      float beta = s_b[tt];
       float v_row = bf16_load(s_v[tt * DK + dv]);
       float kp[SLICE];
       float qp[SLICE];
