@@ -112,10 +112,14 @@ def normalize_config(cfg):
         return cfg
     if cfg.get('speculators_model_type') != 'dflash2':
         raise ValueError('Expected an Inkling DFlash2 drafter')
+    keys = ('mask_token_id', 'block_size', 'conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k')
+    required = ('aux_hidden_state_layer_ids', 'transformer_layer_config', *keys)
+    missing = [key for key in required if key not in cfg]
+    if missing:
+        raise ValueError(f'DFlash2 config lacks {", ".join(missing)}')
     taps = cfg['aux_hidden_state_layer_ids']
     if not taps or taps != sorted(set(taps)) or taps[0] < 0:
         raise ValueError('Expected increasing DFlash2 tap positions')
-    keys = ('mask_token_id', 'block_size', 'conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k')
     draft = {key: cfg[key] for key in keys}
     draft['target_layer_ids'] = taps
     draft['sample_from_anchor'] = cfg.get('sample_from_anchor', False)
