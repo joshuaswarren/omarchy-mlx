@@ -5450,6 +5450,41 @@ std::pair<omarchy::ComputeKernel, uint32_t> mxfp4_group4_lanes8_kernel(
   }
   return {omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8R2BF16, 64u};
 }
+
+// The V2 sorted-expert affine gather walks a row window's expert runs one after
+// another. On G17C a prefill chunk is 256 tokens (fence cap), so top-8 routing
+// over 256 experts gives ~8 rows per expert and a 64-row window holds ~8 runs.
+// Grid z spreads a window's runs over that many workgroups (at most 8); 1 keeps
+// the serial walk. Pure: the expected runs per window, tile_m * experts / rows.
+constexpr uint32_t gather_v2_run_slots(uint32_t tile_m, size_t experts,
+                                       size_t rows) {
+  if (experts == 0 || rows == 0) {
+    return 1u;
+  }
+  const size_t runs = (static_cast<size_t>(tile_m) * experts + rows - 1) / rows;
+  return runs > 8 ? 8u : (runs < 1 ? 1u : static_cast<uint32_t>(runs));
+}
+static_assert(gather_v2_run_slots(64u, 256, 2048) == 8u, "G17C chunk: ~8 rows/expert");
+static_assert(gather_v2_run_slots(64u, 256, 256) == 8u, "capped at 8");
+static_assert(gather_v2_run_slots(128u, 4, 256) == 2u, "64 rows/expert, M128");
+static_assert(gather_v2_run_slots(64u, 4, 4096) == 1u, "long runs keep one walk");
+static_assert(gather_v2_run_slots(64u, 0, 2048) == 1u, "no expert count");
+
+// MLX_OMARCHY_GATHER_V2_SLOTS=N (1..64) overrides the run slots for A/B;
+// N=1 restores the serial walk.
+static uint32_t gather_v2_dispatch_slots(uint32_t tile_m, size_t experts,
+                                         size_t rows) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_GATHER_V2_SLOTS");
+  if (v != nullptr && *v != '\0') {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(v, &end, 10);
+    if (end != v && *end == '\0' && parsed >= 1 && parsed <= 64) {
+      return static_cast<uint32_t>(parsed);
+    }
+  }
+  return gather_v2_run_slots(tile_m, experts, rows);
+}
+
 // Shared body for the gathered quantized matmuls: GatherQMM (scale +
 // bias), GatherQQMM and the quantized-weight QQMatmul path (scale
 // only, no_bias) in the affine modes, and GatherQMM / GatherQQMM in
@@ -6083,7 +6118,7 @@ void dispatch_gather_qmm(
             params,
             checked_u32((n + 127u) / 128u, tag, out),
             static_cast<uint32_t>((index_count + v2_tm - 1u) / v2_tm),
-            1u);
+            gather_v2_dispatch_slots(v2_tm, tile_experts, index_count));
         return;
       }
       encoder.dispatch_compute(
@@ -6745,7 +6780,7 @@ void dispatch_gather_qmm(
             params,
             checked_u32((n + 127u) / 128u, tag, out),
             static_cast<uint32_t>((index_count + v2_tm - 1u) / v2_tm),
-            1u);
+            gather_v2_dispatch_slots(v2_tm, tile_experts, index_count));
         return;
       }
       encoder.dispatch_compute(
