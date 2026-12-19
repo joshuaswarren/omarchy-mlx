@@ -1,8 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/dflash2.py b/mlx_lm/models/inkling2/dflash2.py
 new file mode 100644
-index 0000000..1111111
+index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
+@@ -0,0 +1,1274 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
