@@ -2171,9 +2171,11 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, ui
 // G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
 // Split-K with sdpa_split_min_keys=768, bit-exact), and
 // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1: Qwen3-4B-Instruct-2507-4bit
-// BLK=2 keeps high wave32 occupancy across all k_len; P-core-pinned ABBA
-// +9.52% decode at ctx=451 and +5.80% at ctx=1341, matching unfused greedy
-// digests at both depths; Coreglass xray -22.2% SDPA GPU time at ctx=1341);
+// BLK=2 keeps high wave32 occupancy across all k_len; P-core-pinned matched
+// two-wheel ABBA +4.29% prefill / +0.51% decode at ctx=1341 and +5.73% prefill
+// / +1.46% decode at ctx=451, matching unfused greedy digests at both depths;
+// Coreglass xray -20.3% raw / -18.4% clock-normalized SDPA GPU time at
+// ctx=1341; see receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md);
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 //
 // Excluded on G13G (Apple M1): the 0-ULP claim was falsified there by the
