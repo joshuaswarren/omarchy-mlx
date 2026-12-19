@@ -29,10 +29,20 @@ PREPARE = ROOT / "scripts" / "prepare-mlx.sh"
 SHADER = ROOT / "overlay" / "mlx" / "backend" / "omarchy" / "shaders" / "lmhead_q2_screen.comp"
 PATCH = ROOT / "patches" / "mlx-fast-lmhead-q2-screen.patch"
 
+_KERNEL_ENUM = re.compile(
+    r"enum class ComputeKernel : uint16_t \{(.*?)\n\};", re.DOTALL)
+_KERNEL_NAMES = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=[^,]+)?,", re.MULTILINE)
+
+
+def _compute_kernel_enum_body(text: str) -> str:
+    m = _KERNEL_ENUM.search(text)
+    assert m is not None, "ComputeKernel enum block missing"
+    return m.group(1)
+
 
 def test_kernel_is_registered_end_to_end():
-    body = re.search(r"enum class ComputeKernel : uint16_t \{(.*?)\n\};", COMPUTE_H.read_text(), re.S).group(1)
-    names = re.findall(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=[^,]+)?,", body, re.M)
+    body = _compute_kernel_enum_body(COMPUTE_H.read_text())
+    names = _KERNEL_NAMES.findall(body)
     assert "LmHeadQ2ScreenF32" in names
     assert "omarchy_shader(lmhead_q2_screen" in CMAKE.read_text()
     prepare = PREPARE.read_text()
@@ -45,8 +55,7 @@ def test_kernel_is_registered_end_to_end():
 
 
 def kernel_id(name):
-    body = re.search(r"enum class ComputeKernel : uint16_t \{(.*?)\n\};", COMPUTE_H.read_text(), re.S).group(1)
-    names = re.findall(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*(?:=[^,]+)?,", body, re.M)
+    names = _KERNEL_NAMES.findall(_compute_kernel_enum_body(COMPUTE_H.read_text()))
     return names.index(name)
 
 
