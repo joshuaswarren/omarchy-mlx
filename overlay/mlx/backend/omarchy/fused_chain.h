@@ -893,4 +893,17 @@ void maybe_capture(
     std::vector<array>& outs);
 } // namespace import_replay
 
+// Whether to skip forming single-token F16 GemvGroups (multi-weight and
+// SwiGLU store-epilogue folds) so every single-token F16 projection runs on
+// the wave-balanced 128-lane QmmVecQ4WordSubgroupF16R2S4W2 (and lm_head on
+// R2S32W2), while leaving swiglu_plans intact so GatherQmmQ4W2R2S8SwigluF16
+// stays fused. On RADV GFX1201 (RX 9070, 56 CUs), 512-lane F16 R2S16W2
+// kernels suffer severe wave-tail imbalance (gx=64/176/192) and unaligned N
+// (e.g. Qwen1.5-MoE router N=60 + shared_expert_gate N=1) falls back to the
+// 27.4 KiB QmmVecQ4MultiSubgroupF16R2S8W2 shader.
+// MLX_OMARCHY_F16_GEMV_UNFUSED=1/0 overrides on any part; when unset, an
+// explicit non-zero MLX_OMARCHY_FUSED_GEMV forces fused F16 GEMV groups on
+// (matching fused_gemv_off_default_part).
+bool qmm_f16_gemv_unfused_default(const std::string& device_name);
+
 } // namespace mlx::core::omarchy
