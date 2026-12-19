@@ -2347,9 +2347,12 @@ void gather_qmm_rhs(
       global_scale ? "_hgs_1" : "_hgs_0",
       transpose ? "_t_1" : "_t_0");
 
+  // fp_quantized.h declares its own function constants at 211/212 since the
+  // quantized.h ones (201/202) collide when both headers land in one TU.
+  const bool is_affine = (mode == "affine");
   metal::MTLFCList func_consts = {
-      {&align_N, MTL::DataType::DataTypeBool, 201},
-      {&align_K, MTL::DataType::DataTypeBool, 202},
+      {&align_N, MTL::DataType::DataTypeBool, is_affine ? 201 : 211},
+      {&align_K, MTL::DataType::DataTypeBool, is_affine ? 202 : 212},
   };
 
   // And the kernel hash that includes the function constants

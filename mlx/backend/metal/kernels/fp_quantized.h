@@ -6,24 +6,24 @@
 #include "mlx/backend/metal/kernels/fp4.h"
 #include "mlx/backend/metal/kernels/fp8.h"
 
-constant bool align_M [[function_constant(200)]];
-constant bool align_N [[function_constant(201)]];
-constant bool align_K [[function_constant(202)]];
+constant bool fp_align_M [[function_constant(210)]];
+constant bool fp_align_N [[function_constant(211)]];
+constant bool fp_align_K [[function_constant(212)]];
 
 using namespace metal;
 
 #define MLX_MTL_CONST static constant constexpr const
 
-MLX_MTL_CONST int SIMD_SIZE = 32;
-MLX_MTL_CONST int QUAD_SIZE = 4;
+MLX_MTL_CONST int fp_SIMD_SIZE = 32;
+MLX_MTL_CONST int fp_QUAD_SIZE = 4;
 
 template <int wsize = 8, int bits = 4>
-inline constexpr short get_pack_factor() {
+inline constexpr short fp_get_pack_factor() {
   return wsize / bits;
 }
 
 template <int wsize = 8>
-inline constexpr short get_bytes_per_pack() {
+inline constexpr short fp_get_bytes_per_pack() {
   return wsize / 8;
 }
 
@@ -154,9 +154,9 @@ template <
     short tgp_size,
     short group_size,
     short bits>
-struct QuantizedBlockLoader {
-  MLX_MTL_CONST short pack_factor = get_pack_factor<8, bits>();
-  MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack();
+struct QuantizedBlockLoaderFp {
+  MLX_MTL_CONST short pack_factor = fp_get_pack_factor<8, bits>();
+  MLX_MTL_CONST short bytes_per_pack = fp_get_bytes_per_pack();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads =
       (BCOLS_PACKED * BROWS < tgp_size) ? 1 : (BCOLS_PACKED * BROWS) / tgp_size;
@@ -185,7 +185,7 @@ struct QuantizedBlockLoader {
   const device uint8_t* src;
   const device uint8_t* scales;
 
-  QuantizedBlockLoader(
+  QuantizedBlockLoaderFp(
       const device uint8_t* src_,
       const device uint8_t* scales_,
       const int src_ld_,
@@ -353,9 +353,9 @@ METAL_FUNC void fp_qmv_quad_impl(
     uint3 tid [[threadgroup_position_in_grid]],
     uint quad_gid [[quadgroup_index_in_threadgroup]],
     uint quad_lid [[thread_index_in_quadgroup]]) {
-  constexpr int quads_per_simd = SIMD_SIZE / QUAD_SIZE;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
-  constexpr int values_per_thread = D / QUAD_SIZE;
+  constexpr int quads_per_simd = fp_SIMD_SIZE / fp_QUAD_SIZE;
+  constexpr int pack_factor = fp_get_pack_factor<32, bits>();
+  constexpr int values_per_thread = D / fp_QUAD_SIZE;
   constexpr int steps_per_thread =
       values_per_thread < group_size ? 1 : values_per_thread / group_size;
   constexpr int values_per_step = values_per_thread / steps_per_thread;
@@ -424,10 +424,10 @@ METAL_FUNC void fp_qmv_fast_impl(
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int packs_per_thread = 2;
   constexpr int num_simdgroups = 2;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<32>();
+  constexpr int pack_factor = fp_get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack<32>();
   constexpr int values_per_thread = pack_factor * packs_per_thread;
-  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int block_size = values_per_thread * fp_SIMD_SIZE;
   constexpr int scale_step_per_thread = group_size / values_per_thread;
 
   const device uint8_t* ws = (const device uint8_t*)w;
@@ -508,11 +508,11 @@ METAL_FUNC void fp_qmv_impl(
   constexpr int num_simdgroups = 2;
   constexpr int results_per_simdgroup = 4;
   constexpr int packs_per_thread = 1;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<32>();
+  constexpr int pack_factor = fp_get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack<32>();
 
   constexpr int values_per_thread = pack_factor * packs_per_thread;
-  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int block_size = values_per_thread * fp_SIMD_SIZE;
   constexpr int scale_step_per_thread = group_size / values_per_thread;
 
   const device uint8_t* ws = (const device uint8_t*)w;
@@ -674,9 +674,9 @@ METAL_FUNC void fp_qmv_wide_impl(
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int num_simdgroups = 2;
-  constexpr int results_per_simdgroup = SIMD_SIZE / k_lanes;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<32>();
+  constexpr int results_per_simdgroup = fp_SIMD_SIZE / k_lanes;
+  constexpr int pack_factor = fp_get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack<32>();
   constexpr int nf4 = group_size / 4; // float4 lanes per quant group
 
   typedef float U;
@@ -800,11 +800,11 @@ METAL_FUNC void fp_qvm_impl(
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   constexpr int num_simdgroups = 2;
-  constexpr int pack_factor = get_pack_factor<32, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
+  constexpr int pack_factor = fp_get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack();
 
   constexpr int tn = group_size / pack_factor;
-  constexpr int block_size = SIMD_SIZE;
+  constexpr int block_size = fp_SIMD_SIZE;
 
   using W_T = uint32_t;
   const device W_T* ws = (const device W_T*)w;
@@ -923,15 +923,15 @@ METAL_FUNC void fp_qmm_t_impl(
     uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
-  static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
+  static_assert(BK >= fp_SIMD_SIZE, "BK should be larger than fp_SIMD_SIZE");
+  static_assert(BK % fp_SIMD_SIZE == 0, "BK should be divisible by fp_SIMD_SIZE");
 
   (void)lid;
 
   constexpr int WM = 2;
   constexpr int WN = 2;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
+  constexpr int pack_factor = fp_get_pack_factor<8, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack();
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
@@ -939,18 +939,18 @@ METAL_FUNC void fp_qmm_t_impl(
   using mma_t = mlx::steel::
       BlockMMA<T, U, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
   using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * fp_SIMD_SIZE>;
   // Use shortcut when loading fp4 quants to half weights
   using loader_w_t = metal::conditional_t<
       metal::is_same_v<TW, half> && (bits == 4),
-      Fp4HalfLoader<BN, BK, BK_padded, WM * WN * SIMD_SIZE, group_size>,
-      QuantizedBlockLoader<
+      Fp4HalfLoader<BN, BK, BK_padded, WM * WN * fp_SIMD_SIZE, group_size>,
+      QuantizedBlockLoaderFp<
           T,
           BN,
           BK,
           BK_padded,
           1,
-          WM * WN * SIMD_SIZE,
+          WM * WN * fp_SIMD_SIZE,
           group_size,
           bits>>;
 
@@ -1082,15 +1082,15 @@ METAL_FUNC void fp_qmm_n_impl(
     uint lid [[thread_index_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  static_assert(BK >= SIMD_SIZE, "BK should be larger than SIMD_SIZE");
-  static_assert(BK % SIMD_SIZE == 0, "BK should be divisible by SIMD_SIZE");
+  static_assert(BK >= fp_SIMD_SIZE, "BK should be larger than fp_SIMD_SIZE");
+  static_assert(BK % fp_SIMD_SIZE == 0, "BK should be divisible by fp_SIMD_SIZE");
 
   (void)lid;
 
   constexpr int WM = 2;
   constexpr int WN = 2;
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
+  constexpr int pack_factor = fp_get_pack_factor<8, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack();
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
@@ -1099,14 +1099,14 @@ METAL_FUNC void fp_qmm_n_impl(
   using mma_t = mlx::steel::
       BlockMMA<T, T, BM, BN, BK, WM, WN, false, false, BK_padded, BN_padded>;
   using loader_x_t = mlx::steel::
-      BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE, 1, 4>;
-  using loader_w_t = QuantizedBlockLoader<
+      BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * fp_SIMD_SIZE, 1, 4>;
+  using loader_w_t = QuantizedBlockLoaderFp<
       T,
       BK,
       BN,
       BN_padded,
       0,
-      WM * WN * SIMD_SIZE,
+      WM * WN * fp_SIMD_SIZE,
       group_size,
       bits>;
 
@@ -2314,8 +2314,8 @@ template <
   (void)lid;
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
+  constexpr int pack_factor = fp_get_pack_factor<8, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack();
   using TW =
       metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
 
@@ -2464,8 +2464,8 @@ template <
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]]) {
-  constexpr int pack_factor = get_pack_factor<8, bits>();
-  constexpr int bytes_per_pack = get_bytes_per_pack();
+  constexpr int pack_factor = fp_get_pack_factor<8, bits>();
+  constexpr int bytes_per_pack = fp_get_bytes_per_pack();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
@@ -2482,14 +2482,14 @@ template <
       BK_padded,
       transpose ? BK_padded : BN_padded>;
   using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
+      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * fp_SIMD_SIZE>;
+  using loader_w_t = QuantizedBlockLoaderFp<
       T,
       transpose ? BN : BK,
       transpose ? BK : BN,
       transpose ? BK_padded : BN_padded,
       transpose,
-      WM * WN * SIMD_SIZE,
+      WM * WN * fp_SIMD_SIZE,
       group_size,
       bits>;
 
@@ -2516,7 +2516,7 @@ template <
   const size_t y_col_long = size_t(y_col);
 
   // Prepare threadgroup bounds
-  const short tgp_bn = align_N ? BN : short(min(BN, N - y_col));
+  const short tgp_bn = fp_align_N ? BN : short(min(BN, N - y_col));
 
   // Calculate the final tiles in the case that K is not aligned
   const int k_remain = K - K_it * BK;
@@ -2545,19 +2545,19 @@ template <
       simd_lane_id);
 
   // Tile aligned so check outside of the hot loop
-  if (tgp_bm == BM && (align_N || tgp_bn == BN)) {
+  if (tgp_bm == BM && (fp_align_N || tgp_bn == BN)) {
     gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, K_it);
-    if (!align_K) {
+    if (!fp_align_K) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
   }
 
   // Tile partially aligned check rows
-  else if (align_N || tgp_bn == BN) {
+  else if (fp_align_N || tgp_bn == BN) {
     gemm_loop_unaligned<false, true, transpose>(
         Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (!align_K) {
+    if (!fp_align_K) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
@@ -2567,7 +2567,7 @@ template <
   else if (tgp_bm == BM) {
     gemm_loop_unaligned<true, false, transpose>(
         Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (!align_K) {
+    if (!fp_align_K) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
@@ -2577,7 +2577,7 @@ template <
   else {
     gemm_loop_unaligned<false, false, transpose>(
         Xs, Ws, mma_op, loader_x, loader_w, K_it, tgp_bm, tgp_bn, BK);
-    if (!align_K) {
+    if (!fp_align_K) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
@@ -2591,11 +2591,11 @@ template <
     }
   }
 
-  if (tgp_bm == BM && (align_N || tgp_bn == BN)) {
+  if (tgp_bm == BM && (fp_align_N || tgp_bn == BN)) {
     mma_op.store_result(y, N);
   } else {
     mma_op.store_result_safe(
-        y, N, short2((align_N || tgp_bn == BN) ? BN : tgp_bn, tgp_bm));
+        y, N, short2((fp_align_N || tgp_bn == BN) ? BN : tgp_bn, tgp_bm));
   }
 }
 
