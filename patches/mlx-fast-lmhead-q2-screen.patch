@@ -28,7 +28,7 @@
  // activations one float32 scale per ``group`` channels of every row.
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2972,6 +2972,83 @@
+@@ -2972,6 +2972,92 @@
    return dynamic_cast<const GreedyHighBits*>(&other) != nullptr;
  }
  
