@@ -1079,6 +1079,18 @@ target_link_options(omarchy_step_timeline_tests
 add_test(NAME omarchy_step_timeline_tests
          COMMAND omarchy_step_timeline_tests)
 
+# ICD selection policy (system Honeykrisp ICD beats the packaged driver, retry
+# onto the system ICD, actionable error). Header-only, no mlx linkage; it was
+# only runnable by hand (tests/run-identity-tests.sh) before this target.
+add_executable(omarchy_honeykrisp_identity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/tests/honeykrisp_identity_test.cpp)
+target_compile_options(omarchy_honeykrisp_identity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_honeykrisp_identity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_honeykrisp_identity_tests
+         COMMAND omarchy_honeykrisp_identity_tests)
+
 # One-op GPU eval ordering test: proves eval.cpp stamps step_begin/batch_open
 # before the first primitive's pipeline_lookup/desc_update/cmd_begin/cmd_record.
 add_executable(omarchy_step_timeline_eval_tests
