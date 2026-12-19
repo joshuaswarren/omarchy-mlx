@@ -7,7 +7,7 @@
 - **Driver**: Mesa RADV `26.3.1` (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`, `MLX_OMARCHY_ALLOW_NON_APPLE=1`)
 - **Runtime settings**: Default-ON (zero optimization env overrides), `HF_HUB_OFFLINE=1`, `MLX_DISABLE_COMPILE=1`, `MLX_OMARCHY_DEFER_TOKENS=0`, greedy (`temp=0.0`, `seed=0`).
 - **Base commit**: `245168518` (`origin/main`, immediately after PR #2629)
-- **Candidate code commit**: `f3903a03` (shader/policy commit on this branch). Bench wheels were built from pre-rebase `5befad5ff`, which is no longer in history after the #2478 rebase. `5befad5ff` is the pre-rebase form of `f3903a03`; `git range-diff 5befad5ff^..5befad5ff f3903a03^..f3903a03` shows identical added lines for this PR's shader/policy patch (the radv `.comp` shader and `qmm_prefill_q4_nax_v2_radv_default_part` gate are byte-identical — any `git diff 5befad5ff f3903a03` on PR-touched paths is upstream #2478 context, not a change to the wheel argument).
+- **Candidate code commit**: `8de81024a` (shader/policy commit on this branch). `5befad5ff` and `f3903a03` are pre-rebase measured snapshots — the bench wheels were built from `5befad5ff`, which is no longer in history after the #2478 rebase. The PR's own delta is identical via git range-diff and all PR-introduced files are byte-identical between the snapshots.
 
 ## 1. Coreglass Vulkan/RADV Xray Profiling (Baseline)
 
