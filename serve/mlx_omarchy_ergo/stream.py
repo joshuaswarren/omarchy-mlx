@@ -241,13 +241,21 @@ class LumiExpertStore:
         if aligned_pack_dir is not None:
             source = lumi_expert_cache.AlignedExpertPack.open(aligned_pack_dir)
         else:
-            bindings = lumi_expert_cache.discover_ergo_bindings(self.path, sorted(layers))
+            sorted_layers = sorted(layers)
+            bindings = lumi_expert_cache.discover_ergo_bindings(self.path, sorted_layers)
+            if not bindings:
+                bindings = lumi_expert_cache.discover_moe_3bank_bindings(self.path, sorted_layers)
+            if not bindings:
+                raise ValueError(f"No MoE expert bindings discovered under {self.path} for layers {sorted_layers}")
             source = lumi_expert_cache.SafetensorsExpertSource(self.path, bindings)
-        row_bytes = max(1, source.row_bytes)
+        row_bytes = int(source.row_bytes)
+        if row_bytes <= 0:
+            raise ValueError(f"LUMI expert source under {aligned_pack_dir or self.path} has zero row_bytes")
         gpu_slots = max(1, int(gpu_cache_bytes) // row_bytes)
         effective_host_bytes = int(host_cache_bytes) if host_cache_bytes is not None else int(gpu_cache_bytes)
         host_slots = max(gpu_slots, effective_host_bytes // row_bytes)
         self.row_bytes = row_bytes
+        self.bank_names = tuple(source.bank_names)
         self.cache = lumi_expert_cache.InclusiveExpertCache(
             source,
             gpu_slots=gpu_slots,
@@ -275,8 +283,17 @@ class LumiExpertStore:
         return self.cache.stats.ssd_read_bytes
 
     @property
-    def held(self):
+    def gpu_held(self):
         return len(self.cache.resident_gpu_keys()) * self.row_bytes
+
+    @property
+    def host_held(self):
+        return len(self.cache.resident_host_keys()) * self.row_bytes
+
+    @property
+    def held(self):
+        # Inclusive cache invariant (GPU <= Host): host_held covers total resident RAM bytes.
+        return self.host_held
 
     def close(self):
         self.wave_scheduler.close()
@@ -288,6 +305,10 @@ class LumiStreamedSwitchMLP(nn.Module):
 
     def __init__(self, switch, store: LumiExpertStore, layer: int):
         super().__init__()
+        required = {f"{fc}.{kind}" for fc in _PROJ for kind in ("weight", "scales")}
+        missing = sorted(required - set(store.bank_names))
+        if missing:
+            raise ValueError(f"LumiStreamedSwitchMLP missing required expert banks {missing} (got {list(store.bank_names)})")
         self.switch = switch
         self._store, self._layer = store, layer
         self._empty()

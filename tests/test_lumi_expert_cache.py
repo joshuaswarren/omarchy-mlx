@@ -666,8 +666,52 @@ with tempfile.TemporaryDirectory() as tmp:
     ref_dec = resident(x_dec, idx_dec)
     np.testing.assert_array_equal(got_dec, ref_dec)
     assert store.stats.ssd_misses == 7
+    # Inclusive cache: held reports total host-resident bytes (>= gpu_held when host_slots > gpu_slots).
+    assert store.held == store.host_held == 7 * row_b, (store.held, store.host_held, store.gpu_held)
+    assert store.gpu_held == 4 * row_b, store.gpu_held
     store.cache.assert_invariants()
     store.close()
+
+    # 3) Empty-binding checkpoint must fail fast instead of falling back to row_bytes=1.
+    empty_src = Path(tmp) / "empty_src"
+    empty_src.mkdir()
+    (empty_src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+    try:
+        LumiExpertStore(empty_src, [0], gpu_cache_bytes=1 << 30)
+        raise AssertionError("expected ValueError on empty bindings")
+    except ValueError:
+        pass
+
+    # 4) 3-bank checkpoint is discovered automatically by LumiExpertStore, and mismatched
+    #    bank names are refused cleanly by LumiStreamedSwitchMLP.
+    src3 = Path(tmp) / "src3"
+    src3.mkdir()
+    g_w = rng.integers(0, 16, size=(4, 4, 8), dtype=np.uint8)
+    g_s = rng.integers(1, 8, size=(4, 4, 1), dtype=np.uint8)
+    t3 = {
+        "model.layers.0.mlp.experts.gate_proj.weight": g_w,
+        "model.layers.0.mlp.experts.gate_proj.scales": g_s,
+        "model.layers.0.mlp.experts.up_proj.weight": g_w,
+        "model.layers.0.mlp.experts.up_proj.scales": g_s,
+        "model.layers.0.mlp.experts.down_proj.weight": g_w,
+        "model.layers.0.mlp.experts.down_proj.scales": g_s,
+    }
+    h3, b3 = {}, b""
+    for name, arr in t3.items():
+        raw = arr.tobytes()
+        h3[name] = {"dtype": "U8", "shape": list(arr.shape), "data_offsets": [len(b3), len(b3) + len(raw)]}
+        b3 += raw
+    e3 = json.dumps(h3).encode()
+    (src3 / "s.safetensors").write_bytes(struct.pack("<Q", len(e3)) + e3 + b3)
+    (src3 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(t3, "s.safetensors")}))
+    store3 = LumiExpertStore(src3, [0], gpu_cache_bytes=2 * 600, host_cache_bytes=4 * 600)
+    assert "gate_proj.weight" in store3.bank_names and "down_proj.scales" in store3.bank_names
+    try:
+        LumiStreamedSwitchMLP(FakeSwitchMLP(up_w.view(np.uint32).copy(), up_s.copy(), dn_w.view(np.uint32).copy(), dn_s.copy()), store3, 0)
+        raise AssertionError("expected ValueError on bank name mismatch")
+    except ValueError:
+        pass
+    store3.close()
 print("ok")
 """
         r = subprocess.run([sys.executable, "-c", script, str(SERVE_DIR)], capture_output=True, text=True, timeout=60)

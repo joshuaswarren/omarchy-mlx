@@ -253,6 +253,8 @@ class AlignedExpertPack:
         self.entries: dict[tuple[int, int], ExpertRowEntry] = dict(entries)
         self.metadata = dict(metadata)
         self.row_bytes = max((e.row_nbytes for e in self.entries.values()), default=0)
+        first = next(iter(self.entries.values()), None)
+        self.bank_names: tuple[str, ...] = tuple(b.name for b in first.banks) if first is not None else ()
 
     @classmethod
     def open(cls, pack_dir: str | Path) -> AlignedExpertPack:
@@ -442,6 +444,8 @@ class SafetensorsExpertSource:
         self._headers: dict[str, tuple[int, dict[str, Any]]] = {}
         self._lock = threading.Lock()
         self.row_bytes = self._estimate_row_bytes()
+        first_binds = next(iter(self.bindings.values()), ())
+        self.bank_names: tuple[str, ...] = tuple(b.bank_name for b in first_binds)
 
     def _header(self, shard_name: str) -> tuple[int, dict[str, Any]]:
         with self._lock:
@@ -528,29 +532,73 @@ def discover_moe_3bank_bindings(
     checkpoint_dir: str | Path,
     layers: Sequence[int],
     *,
-    num_experts: int,
+    num_experts: int | None = None,
     prefix_template: str = "model.layers.{layer}.mlp.experts.{expert}",
     scale_suffix: str = "weight_scale_inv",
     view_uint32: bool = False,
 ) -> dict[tuple[int, int], tuple[ExpertTensorBinding, ...]]:
     """Build native FP8/MXFP4 bindings for 3-bank gate/up/down MoE checkpoints (DeepSeek/Qwen layout)."""
-    wmap = _load_weight_map(Path(checkpoint_dir))
+    root = Path(checkpoint_dir)
+    wmap = _load_weight_map(root)
+    headers: dict[str, dict[str, Any]] = {}
     out: dict[tuple[int, int], tuple[ExpertTensorBinding, ...]] = {}
+    scale_candidates = (scale_suffix,) if scale_suffix == "scales" else (scale_suffix, "scales")
     for layer in layers:
-        for e in range(num_experts):
-            stem = prefix_template.format(layer=layer, expert=e)
+        # 1) Stacked axis-0 3-bank tensors (e.g. model.layers.L.mlp.{experts,switch_mlp}.gate_proj.weight)
+        stacked_found = False
+        for container in ("experts", "switch_mlp"):
+            gate_w = f"model.layers.{layer}.mlp.{container}.gate_proj.weight"
+            if gate_w not in wmap:
+                continue
+            shard = wmap[gate_w]
+            if shard not in headers:
+                headers[shard] = _read_safetensors_header(root / shard)[1]
+            shape = headers[shard][gate_w]["shape"]
+            if len(shape) != 3:
+                continue
+            detected = int(shape[0])
             binds: list[ExpertTensorBinding] = []
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                w_name = f"model.layers.{layer}.mlp.{container}.{proj}.weight"
+                if w_name not in wmap:
+                    binds = []
+                    break
+                binds.append(ExpertTensorBinding(f"{proj}.weight", w_name, stacked_axis0=True, view_uint32=view_uint32))
+                for suf in scale_candidates:
+                    s_name = f"model.layers.{layer}.mlp.{container}.{proj}.{suf}"
+                    if s_name in wmap:
+                        binds.append(ExpertTensorBinding(f"{proj}.scales", s_name, stacked_axis0=True, view_uint32=False))
+                        break
+            if binds:
+                count = detected if num_experts is None else min(detected, num_experts)
+                for e in range(count):
+                    out[(layer, e)] = tuple(binds)
+                stacked_found = True
+                break
+        if stacked_found:
+            continue
+
+        # 2) Per-expert tensors (e.g. model.layers.L.mlp.experts.E.gate_proj.weight)
+        e = 0
+        while num_experts is None or e < num_experts:
+            stem = prefix_template.format(layer=layer, expert=e)
+            binds = []
             for proj in ("gate_proj", "up_proj", "down_proj"):
                 w_name = f"{stem}.{proj}.weight"
                 if w_name not in wmap:
                     binds = []
                     break
                 binds.append(ExpertTensorBinding(f"{proj}.weight", w_name, stacked_axis0=False, view_uint32=view_uint32))
-                s_name = f"{stem}.{proj}.{scale_suffix}"
-                if s_name in wmap:
-                    binds.append(ExpertTensorBinding(f"{proj}.scales", s_name, stacked_axis0=False, view_uint32=False))
+                for suf in scale_candidates:
+                    s_name = f"{stem}.{proj}.{suf}"
+                    if s_name in wmap:
+                        binds.append(ExpertTensorBinding(f"{proj}.scales", s_name, stacked_axis0=False, view_uint32=False))
+                        break
             if binds:
                 out[(layer, e)] = tuple(binds)
+            elif num_experts is None:
+                break
+            e += 1
     return out
 
 
