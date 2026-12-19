@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -44,6 +44,8 @@
+@@ -44,6 +44,8 @@ from .sample_utils import make_sampler
  from .tokenizer_utils import TokenizerWrapper
  from .utils import does_model_support_input_embeddings, load
  
@@ -9,7 +9,7 @@
  DEFAULT_PROMPT = "hello"
  DEFAULT_MAX_TOKENS = 100
  DEFAULT_TEMP = 0.0
-@@ -453,12 +455,12 @@
+@@ -453,12 +455,12 @@ def setup_arg_parser():
          help="When --kv-bits is set, start quantizing the KV cache "
          "from this step onwards.",
          type=int,
@@ -24,7 +24,7 @@
          default=None,
      )
      parser.add_argument(
-@@ -467,6 +469,7 @@
+@@ -467,6 +469,7 @@ def setup_arg_parser():
          help="Number of tokens to draft when using speculative decoding.",
          default=3,
      )
@@ -32,7 +32,7 @@
      return parser
  
  
-@@ -558,7 +561,13 @@
+@@ -558,7 +561,13 @@ def _quantize_uniform_entry(entry, start
          # The sliding window is bounded; keep its physical ring and write cursor.
          return entry
      elif hasattr(entry, "to_quantized") and entry.offset >= start:
@@ -47,7 +47,7 @@
      return entry
  
  
-@@ -1037,22 +1046,6 @@
+@@ -1037,22 +1046,6 @@ def _omarchy_verify_pass(rows):
                  os.environ[k] = v
  
  
@@ -70,7 +70,7 @@
  def _omarchy_snapshot(prompt_cache):
      # Recurrent layers (ArraysCache: GDN, conv state) cannot be trimmed; keep
      # their state so a rejected draft can be rolled back. A state container can
-@@ -1137,6 +1130,8 @@
+@@ -1137,6 +1130,8 @@ def speculative_generate_step(
      if prompt_cache is None:
          model_cache = cache.make_prompt_cache(model)
          draft_cache = [] if lookup else cache.make_prompt_cache(draft_model)
@@ -79,7 +79,7 @@
      else:
          model_cache = prompt_cache[: len(model.layers)]
          draft_cache = prompt_cache[len(model.layers) :]
-@@ -1150,7 +1145,7 @@
+@@ -1150,7 +1145,7 @@ def speculative_generate_step(
      # (q_len > 16) and plain decode (q_len 1) do not take this route.
      if os.environ.get("MLX_OMARCHY_SDPA_SPLIT_ROWS") is None:
          os.environ["MLX_OMARCHY_SDPA_SPLIT_ROWS"] = "1"
@@ -88,7 +88,7 @@
      hit_rate = 1.0
      # mlx-omarchy adaptive num_draft (draft-model path): shrink the draft run by a
      # running EMA of the acceptance fraction so low-acceptance text drafts fewer
-@@ -1250,11 +1245,9 @@
+@@ -1250,11 +1245,9 @@ def speculative_generate_step(
      model_snap = None
      try:
          while True:
@@ -102,7 +102,7 @@
                  if not draft_list or hit_rate < lookup_min_hit_rate:
                      # Plain decode for a stretch, pipelined like generate_step;
                      # each token still scores what the lookup would have drafted.
-@@ -1269,7 +1262,7 @@
+@@ -1269,7 +1262,7 @@ def speculative_generate_step(
                              nxt = _step(model, model_cache, cur[0])
                              mx.async_eval(nxt[0])
                          tok = cur[0].item()
@@ -111,7 +111,7 @@
                          if guess:
                              hit_rate = 0.8 * hit_rate + 0.2 * (guess[0] == tok)
                          history.append(tok)
-@@ -1310,7 +1303,7 @@
+@@ -1310,7 +1303,7 @@ def speculative_generate_step(
                  hit_rate = 0.8 * hit_rate + 0.2 * (n > 0)
              elif spec_adapt and num_draft > 0:
                  accept_ema = 0.8 * accept_ema + 0.2 * (n / num_draft)
@@ -120,7 +120,7 @@
                  ntoks += 1
                  if lookup:
                      history.append(tokens[n])
-@@ -1408,7 +1401,22 @@
+@@ -1408,7 +1401,22 @@ def stream_generate(
      lookup_k = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "")
      lookup_k = int(lookup_k) if lookup_k.strip().isdigit() else 0
      ready = None  # token read-back stamps from generate_step (plain decode path only)
@@ -144,7 +144,7 @@
          kwargs["num_draft_tokens"] = min(lookup_k, 7)
          for k in ("prompt_progress_callback", "input_embeddings", "max_kv_size"):
              kwargs.pop(k, None)
-@@ -2694,6 +2702,7 @@
+@@ -2694,6 +2702,7 @@ def batch_generate(
  def main():
      parser = setup_arg_parser()
      args = parser.parse_args()
@@ -152,7 +152,7 @@
  
      if args.seed is not None:
          mx.random.seed(args.seed)
-@@ -2732,6 +2741,7 @@
+@@ -2732,6 +2741,7 @@ def main():
                  "is an error."
              )
      model_path = model_path or DEFAULT_MODEL
@@ -160,7 +160,7 @@
  
      model, tokenizer = load(
          model_path,
-@@ -2781,7 +2791,10 @@
+@@ -2781,7 +2791,10 @@ def main():
      else:
          prompt = tokenizer.encode(prompt)
  
@@ -172,7 +172,7 @@
          draft_model, draft_tokenizer = load(args.draft_model)
          if draft_tokenizer.vocab_size != tokenizer.vocab_size:
              raise ValueError("Draft model tokenizer does not match model tokenizer.")
-@@ -2811,6 +2824,9 @@
+@@ -2811,6 +2824,9 @@ def main():
          quantized_kv_start=args.quantized_kv_start,
          draft_model=draft_model,
          num_draft_tokens=args.num_draft_tokens,
@@ -184,7 +184,7 @@
          print(response)
 --- a/mlx_lm/models/deepseek_v32.py
 +++ b/mlx_lm/models/deepseek_v32.py
-@@ -97,6 +97,7 @@
+@@ -97,6 +97,7 @@ class Indexer(nn.Module):
          k = self.rope(k, offset=offset)
  
          if cache is not None:
@@ -192,7 +192,7 @@
              k, _ = cache.update_and_fetch(k, mx.zeros([b, 1, s, 0]))
          if k.shape[2] <= self.index_topk:
              return None
-@@ -204,6 +205,19 @@
+@@ -204,6 +205,19 @@ class DeepseekV32Attention(nn.Module):
              cache = [None] * 2
  
          topk_indices = self.indexer(x, qr, mask, cache=cache[1])
@@ -212,7 +212,7 @@
          if topk_indices is not None:
              if L == 1:
                  idx = topk_indices[:, :, 0, :, None]
-@@ -232,7 +246,7 @@
+@@ -232,7 +246,7 @@ class DeepseekV32Attention(nn.Module):
          # Ensure the indexer cache is evaluated even if the topk_indices are unused
          # to keep the graph from getting too large
          if cache is not None and cache[0] is not None:
@@ -221,199 +221,3 @@
  
          pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
          if mask is not None:
---- a/mlx_lm/models/inkling2/dflash2.py
-+++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -571,7 +571,7 @@
-     ) -> mx.array:
-         P = int(logits.shape[1])
-         V = int(logits.shape[2])
--        if _kernels_enabled() and self.top_k == 16 and self.rank % 32 == 0:
-+        if _kernels_enabled() and V >= 16 and self.top_k == 16 and self.rank % 32 == 0:
-             _, top16_k, sel_k = _get_kernels()
-             cands, unary = top16_k(
-                 inputs=[logits[0]],
-@@ -881,6 +888,12 @@
-     prefill_step_size: Optional[int] = None,
-     block_size: Optional[int] = None,
-     gate: Optional[bool] = None,
-+    prompt_copy: bool = False,
-+    draft_vocab=None,
-+    draft_vocab_dynamic: int = 4096,
-+    kv_bits=None,
-+    kv_group_size: int = 64,
-+    quantized_kv_start: int = 0,
-     **kwargs,
- ) -> Generator[Tuple[int, mx.array, bool], None, None]:
-     """DFlash2 speculative generator for Inkling-2.
-@@ -903,7 +916,18 @@
-     gate_ctrl = _DFlash2Gate(enabled=use_gate)
-     tap_visits = set(dflash.target_layer_ids[:-1])
-     dv = dflash.draft_vocab
-+    if draft_vocab:
-+        from ...omarchy_shortlist import DraftShortlist
- 
-+        dv = DraftShortlist(
-+            model.lm_head, model.args.text.unpadded_vocab_size, draft_vocab, dynamic=draft_vocab_dynamic
-+        )
-+    copier = None
-+    if prompt_copy:
-+        from ...omarchy_maya import PromptCopy
-+
-+        copier = PromptCopy(prompt.tolist())
-+
-     y = prompt.astype(mx.uint32)
-     model_cache = prompt_cache if prompt_cache is not None else model.make_cache()
-     draft_cache = dflash.make_cache()
-@@ -919,6 +943,20 @@
-             return logits, taps
- 
-         generate = importlib.import_module("mlx_lm.generate")
-+
-+        def quantize():
-+            if kv_bits is not None:
-+                generate.maybe_quantize_kv_cache(model_cache, quantized_kv_start, kv_group_size, kv_bits)
-+
-+        def observe(token):
-+            nonlocal non_common
-+            if copier is not None:
-+                copier.append(token)
-+            if draft_vocab:
-+                dv.observe((token,))
-+            elif dv is not None and token not in dv.id_set:
-+                non_common = True
-+
-         head = (
-             generate._greedy_head(model)
-             if is_greedy and hasattr(generate, "_greedy_head")
-@@ -935,15 +973,17 @@
-                 raw = logits[0, -1].astype(mx.float32)
-                 lp = raw - mx.logsumexp(raw, -1, keepdims=True)
-                 tok = sampler(lp[None])
-+            quantize()
-             raw_taps = tuple(capture["taps"]) + (capture["out"],)
-             return tok.reshape(1).astype(mx.uint32), lp, raw_taps
- 
-         non_common = False
-         if dv is not None:
--            for tid in y.tolist():
--                if int(tid) not in dv.id_set:
--                    non_common = True
--                    break
-+            ids = copier.tokens if copier is not None else y.tolist()
-+            if draft_vocab:
-+                dv.observe(ids)
-+            else:
-+                non_common = any(tid not in dv.id_set for tid in ids)
- 
-         # Prefill prompt[:-1] in generate_step's chunk schedule, ingesting taps
-         # directly into the draft sliding-window KV caches so long prompts stay
-@@ -959,7 +999,7 @@
-                 generate._omarchy_prefill_retained_layers(model),
-             )
-             reserved = generate._omarchy_reserve_kv(
--                model_cache, y.size, max_tokens, None
-+                model_cache, y.size, max_tokens, kv_bits
-             )
-         else:
-             step = prefill_step_size or 2048
-@@ -970,6 +1010,7 @@
-             if hasattr(generate, "_omarchy_prefill_chunk"):
-                 n = generate._omarchy_prefill_chunk(n, rest.size - 1)
-             _, taps = _run(rest[:n])
-+            quantize()
-             dflash.observe(taps, draft_cache)
-             mx.eval(
-                 [c.state for c in model_cache],
-@@ -982,6 +1023,7 @@
-                 step = generate._omarchy_rechoose_step(step, model_cache, rest.size)
- 
-         logits, tl = _run(rest)
-+        quantize()
-         raw_last = logits[0, -1].astype(mx.float32)
-         if logits_processors:
-             for proc in logits_processors:
-@@ -995,8 +1037,7 @@
-             a_tok = sampler(logprobs[None])[0]
-             mx.eval(a_tok, tl)
-             anchor = int(a_tok.item()) if hasattr(a_tok, "item") else int(a_tok)
--        if dv is not None and anchor not in dv.id_set:
--            non_common = True
-+        observe(anchor)
-         ctx_h: Optional[mx.array] = tl
-         history = y if logits_processors else None
-         if history is not None:
-@@ -1006,9 +1047,10 @@
-         ntoks = 1
-         _bf_set = "MLX_OMARCHY_BATCH_FIRST" not in os.environ
-         try:
--            while ntoks < max_tokens:
--                rem = max_tokens - ntoks
--                if gate_ctrl.should_go_plain() and rem >= 4 and not logits_processors:
-+            while max_tokens < 0 or ntoks < max_tokens:
-+                rem = max_tokens - ntoks if max_tokens >= 0 else bs
-+                copied = copier.propose(min(bs - 1, rem)) if copier is not None else []
-+                if not copied and gate_ctrl.should_go_plain() and rem >= 4 and not logits_processors:
-                     if _bf_set:
-                         os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
-                     n_plain = min(gate_ctrl.next_stretch(), rem)
-@@ -1024,8 +1066,7 @@
-                         if i == 0:
-                             t_plain0 = time.perf_counter()
-                         fed_taps.append(tp_a)
--                        if dv is not None and anchor not in dv.id_set:
--                            non_common = True
-+                        observe(anchor)
-                         if history is not None:
-                             history = mx.concatenate(
-                                 [history, mx.array([anchor], dtype=mx.uint32)]
-@@ -1062,9 +1103,15 @@
-                 if _bf_set:
-                     os.environ["MLX_OMARCHY_BATCH_FIRST"] = "64"
-                 t_r0 = time.perf_counter()
--                da = dflash.draft_block(
--                    anchor, ctx_h, draft_cache, model, b, dv, non_common
--                )
-+                if copied:
-+                    # The next neural proposal must see the context skipped by this copy.
-+                    dflash.observe(ctx_h, draft_cache)
-+                    da = mx.array(copied, mx.int32)
-+                    b = len(copied) + 1
-+                else:
-+                    da = dflash.draft_block(
-+                        anchor, ctx_h, draft_cache, model, b, dv, non_common
-+                    )
-                 mx.async_eval(da)
-                 ver = mx.concatenate(
-                     [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
-@@ -1112,18 +1159,18 @@
-                         history = mx.concatenate(
-                             [history, mx.array([t_out], dtype=mx.uint32)]
-                         )
--                    yield t_out, lp_i, True
-+                    observe(t_out)
-                     ntoks += 1
-                     n_acc += 1
--                    if ntoks >= max_tokens:
-+                    yield t_out, lp_i, True
-+                    if ntoks == max_tokens:
-                         break
- 
--                if ntoks < max_tokens:
-+                if max_tokens < 0 or ntoks < max_tokens:
-                     t_bonus = int(toks[n_acc])
-                     raw_i = logits[0, n_acc].astype(mx.float32)
-                     lp_i = raw_i - mx.logsumexp(raw_i, -1, keepdims=True)
--                    if dv is not None and t_bonus not in dv.id_set:
--                        non_common = True
-+                    observe(t_bonus)
-                     if history is not None:
-                         history = mx.concatenate(
-                             [history, mx.array([t_bonus], dtype=mx.uint32)]
-@@ -1135,6 +1182,7 @@
-                 keep = n_acc + 1
-                 _rewind_kv_cache(model_cache, (b - 1) - n_acc)
-                 _rewind_conv_states(model_cache, keep)
-+                quantize()
-                 ctx_h = taps[:, :keep, :]
-                 gate_ctrl.record_round(keep, r_ms)
-         finally:
