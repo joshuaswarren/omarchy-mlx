@@ -1408,6 +1408,7 @@
 #include "gather_qmm_q4_w2_r2s8_swiglu_bf16.h"
 #include "gather_qmm_q4_w2_r2s8_swiglu_f16.h"
 #include "gather_qmm_q4_w2_r2s8_wsum_bf16.h"
+#include "gather_qmm_q4_w2_r2s4_moe_epi_bf16.h"
 #include "gather_qmm_q4_w2_r2s8_wsum_f16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word2_f16.h"
@@ -1564,6 +1565,7 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m.h"
 #include "qwen4_router_scores_f32.h"
+#include "qwen4_router_fused_topk_renorm_bf16.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
@@ -2006,8 +2008,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256:
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
     case ComputeKernel::GatherQmmExpertGroup4:
-    // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
+    // 128-lane workgroups (four 32-lane subgroups, four experts/cols per WG).
     case ComputeKernel::Qwen4RouterScoresF32:
+    case ComputeKernel::Qwen4RouterFusedTopkRenormBF16:
+    case ComputeKernel::GatherQmmQ4W2R2S4MoeEpiBF16:
     // Multi-WG barrier-free coalesced GDN decode (4 subgroups x 32 lanes).
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
     // 128-lane workgroups (four 32-lane subgroups, four rows per WG).
@@ -6300,6 +6304,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_q4_w2_r2s8_wsum_bf16,
           gather_qmm_q4_w2_r2s8_wsum_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2R2S4MoeEpiBF16:
+      return {
+          gather_qmm_q4_w2_r2s4_moe_epi_bf16,
+          gather_qmm_q4_w2_r2s4_moe_epi_bf16_size};
     case ComputeKernel::GatherQmmQ4W2R2S8WsumF16:
       return {
           gather_qmm_q4_w2_r2s8_wsum_f16,
@@ -6711,6 +6719,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m_size};
     case ComputeKernel::Qwen4RouterScoresF32:
       return {qwen4_router_scores_f32, qwen4_router_scores_f32_size};
+    case ComputeKernel::Qwen4RouterFusedTopkRenormBF16:
+      return {
+          qwen4_router_fused_topk_renorm_bf16,
+          qwen4_router_fused_topk_renorm_bf16_size};
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m,

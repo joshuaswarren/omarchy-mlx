@@ -128,6 +128,20 @@
         "InklingMoeRouterFusedBatch4Vec4Sg32F32"
       ]
     },
+    "q4-gather-moe-epi": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 gather_qmm moe epilogue fold is bit-exact",
+      "kernels": [
+        "GatherQmmQ4W2R2S4MoeEpiBF16"
+      ]
+    },
+    "qwen4-router-fused-topk": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "qwen4 fused bf16 router topk fold is bit-exact",
+      "kernels": [
+        "Qwen4RouterFusedTopkRenormBF16"
+      ]
+    },
     "moe-combine-conv-res": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager moe combine folds into the post-mlp conv-res split",
