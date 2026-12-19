@@ -36,8 +36,10 @@ Host: jw14m2-linux, `rx9070-main` wheel venv, model
 | default (`SDPA_G13C_FAST` off) | 68.7713 |
 | `MLX_OMARCHY_SDPA_G13C_FAST=1` | 68.4618 |
 
-**ratio 0.9955 (−0.45%), wins 4/6** — **FAIL** fleet ≥1.05× gate; **do not**
-add `RADV GFX1201` to `sdpa_g13c_fast_default_part`.
+**ratio 0.9955 (−0.45%), wins 4/6** — **FAIL** fleet ≥1.05× gate at this
+short-ctx shape (Qwen3.8-9B, ctx~128). Ship scoped default-off for `k_len < 1024`
+on GFX1201; long-context Qwen3-4B `k_len >= 1024` stays on the validated BLK=2
+route (`receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md`).
 
 ## Secondary probe: `MLX_OMARCHY_Q4_UPFRONT=1`
 

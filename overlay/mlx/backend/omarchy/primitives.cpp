@@ -35271,7 +35271,7 @@ void ScaledDotProductAttention::eval_gpu(
             const bool sdpa_g13c =
                 !is_hd256 &&
                 omarchy::sdpa_g13c_fast_default_part(
-                    encoder.device().capabilities().device_name);
+                    encoder.device().capabilities().device_name, rp.matrix_k);
             const bool sdpa_hd256_fast = is_hd256 &&
                 (rot_half & 1u) == 0u &&
                 omarchy::sdpa_g14c_hd256_fast_default_part(
@@ -35320,7 +35320,7 @@ void ScaledDotProductAttention::eval_gpu(
           const bool sdpa_g13c =
               !is_hd256 &&
               omarchy::sdpa_g13c_fast_default_part(
-                  encoder.device().capabilities().device_name);
+                  encoder.device().capabilities().device_name, rp.matrix_k);
           const bool sdpa_hd256_fast = is_hd256 &&
               (rot_half & 1u) == 0u &&
               omarchy::sdpa_g14c_hd256_fast_default_part(
