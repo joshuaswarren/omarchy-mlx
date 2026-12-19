@@ -3229,6 +3229,11 @@ enum class ComputeKernel : uint16_t {
   // Opt-in G17C down-only via MLX_OMARCHY_GATHER_FP4_DOWN_R8. Appended before
   // Count so earlier ComputeKernel ids stay stable.
   GatherQmmNvfp4W2R8S8BF16,
+  // Grouped duplicate-expert 8-bit affine gathered matvec with 0-alloca
+  // scalar-register lane_sum4_reg butterfly (gather_qmm_q8_w4_group4.comp).
+  // Opt-in via MLX_OMARCHY_GATHER_QMM_Q8_GROUP4=1. Appended before Count.
+  GatherQmmQ8W4Group4BF16,
+  GatherQmmQ8W4Group4F16,
   Count,
 };
 
