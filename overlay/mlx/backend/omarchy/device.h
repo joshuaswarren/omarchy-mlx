@@ -2186,14 +2186,19 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, ui
 // 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
 // G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode),
 // G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
-// Split-K with sdpa_split_min_keys=768, bit-exact), and
-// RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1: Qwen3-4B-Instruct-2507-4bit
-// BLK=2 keeps high wave32 occupancy across all k_len; P-core-pinned matched
-// two-wheel ABBA +4.29% prefill / +0.51% decode at ctx=1341 and +5.73% prefill
-// / +1.46% decode at ctx=451, matching unfused greedy digests at both depths;
-// Coreglass xray -20.3% raw / -18.4% clock-normalized SDPA GPU time at
-// ctx=1341; see receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md);
+// Split-K with sdpa_split_min_keys=768, bit-exact).
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
+//
+// RADV GFX1201 (RX 9070): default-on only when k_len >= 1024 (matches
+// sdpa_g13c_default_blk long-context split; receipts/2026-12-19-rx9070-sdpa-
+// g13c-fast-k-len-scope-evidence.md). Qwen3-4B BLK=2 G13C: +4.29%/+0.51%
+// prefill/decode at ctx=1341 with
+// bit-exact greedy digests, receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md).
+// Below 1024 keys, default stays off: Qwen3.8-9B ctx~128 e2e ABBA −0.45% with
+// the same lever forced on (receipts/2026-12-18-wg3-radv-gfx1201-coreglass-p0.md).
+// Dispatch passes live k_len into sdpa_g13c_fast_default_part(name, k_len); the
+// single-argument probe keeps GFX1201 false for capsim. RoPE Sg128 default-on
+// on GFX1201 is unchanged (same rdna4 receipt).
 //
 // Excluded on G13G (Apple M1): the 0-ULP claim was falsified there by the
 // AN-4 bisect — #1104 (b4765af4) flipped greedy decode output vs its parent
@@ -2204,10 +2209,24 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return false;
+  }
+  return (device_name.find("G13C") != std::string::npos ||
+          device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos ||
-      device_name.find("RADV GFX1201") != std::string::npos;
+      device_name.find("G18G") != std::string::npos;
+}
+
+inline bool sdpa_g13c_fast_default_part(
+    const std::string& device_name, uint32_t k_len) {
+  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return k_len >= 1024u;
+  }
+  return sdpa_g13c_fast_default_part(device_name);
 }
 
 // Default key-unroll block size (2, 4, or 8) for the G13C HD=128

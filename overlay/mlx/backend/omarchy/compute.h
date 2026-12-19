@@ -3248,6 +3248,14 @@ enum class ComputeKernel : uint16_t {
   // lavapipe. Appended before Count so earlier ComputeKernel ids stay
   // stable.
   QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3,
+  // RADV GFX1201 (RDNA4) Q4 128x128x32 coopmat16 prefill kernels
+  // (shaders/qmm_prefill_coopmat16_nax_v2_radv.comp): 20,480 B LDS (3 WGs/CU,
+  // 2-way bank-conflict-free stride 36), packed uint32 sX/sW staging with
+  // ubyte0..3 Q4 extraction, unbranched WMMA loop, and 64-K scale/bias reuse.
+  // 0-ULP bit-exact to QmmPrefillQ4Coopmat16NaxV2M128K32{F16,BF16} on RADV
+  // GFX1201. Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16,
+  QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16,
   Count,
 };
 

@@ -20,7 +20,7 @@
   "exit_status": 0,
   "kernel": "7.3.0-2-20261110.1-lab-ARCH",
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists.",
-  "production_source_commit": "agy/rdna4-sdpa-rope-sg32 (device.h adds RADV GFX1201 clauses to sdpa_g13c_fast_default_part and rope_norm_sg128_default_part; kvarn gate sources bit-identical)",
+  "production_source_commit": "agy/rdna4-sdpa-rope-sg32 (device.h: rope_norm_sg128_default_part admits RADV GFX1201; sdpa_g13c_fast_default_part admits GFX1201 only when dispatch k_len>=1024 per wg3/coreglass falsification at short ctx; kvarn gate sources bit-identical)",
   "shapes": [
     {
       "case": "mixed packed+residual",
@@ -63,7 +63,7 @@
     }
   ],
   "source_sha256": {
-    "overlay/mlx/backend/omarchy/device.h": "2ae3a36232c1fd6f9b99dd343ccf2c8568398ba8b7a05dcd3d77ee9a72952c69",
+    "overlay/mlx/backend/omarchy/device.h": "7fb541f3e8b5504dec025fbe9a69c9589a42efb0cb399373e5758762b56d067e",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "470e9bad3ec2007d10556b78faa59049399446b1237e7ca41049fd0f6003d01a"
   },

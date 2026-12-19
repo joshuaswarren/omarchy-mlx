@@ -122,6 +122,7 @@ SERIES_PATCHES=(
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
   mlx-lm-inkling2-dflash2.patch
+  mlx-lm-maya.patch
   mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
@@ -793,6 +794,10 @@ apply mlx-lm-inkling2-prefill-tiling.patch
 # 3 Vulkan-compatible mx.fast.metal_kernel dispatches with pure-MLX fallback,
 # common-script DraftVocabulary, and fixed-block binary plain-decode gate.
 apply mlx-lm-inkling2-dflash2.patch
+# Keep request policies shared between the two generator APIs.
+cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
+   "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
+apply mlx-lm-maya.patch
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept

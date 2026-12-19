@@ -40,7 +40,13 @@ def helpers(site, *names, extra_ns=None):
 
 
 def test_lookup_takes_the_longest_latest_match(site):
-    (draft,) = helpers(site, "_omarchy_lookup_draft")
+    import runpy
+
+    copy = runpy.run_path(str(site / "omarchy_maya.py"))["PromptCopy"]
+
+    def draft(history, count, maximum, minimum):
+        return copy(history, minimum, maximum).propose(count)
+
     h = [1, 2, 3, 9, 9, 1, 2, 3, 7, 8, 5, 2, 3]
     assert draft(h, 3, 3, 2) == [7, 8, 5]  # suffix (2, 3): latest earlier match at 6
     assert draft(h + [7], 2, 3, 2) == [8, 5]  # suffix (2, 3, 7)

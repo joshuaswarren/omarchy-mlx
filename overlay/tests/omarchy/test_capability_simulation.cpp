@@ -28,6 +28,7 @@
 
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/capability_sim.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
@@ -3484,6 +3485,13 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!resnorm_vec_default_part(rx9070_no_drv));
   CHECK(sdpa_g14c_hd256_fast_default_part(rx9070));
   CHECK(!sdpa_g14c_hd256_fast_default_part(rx9070_no_drv));
+  // G13C HD=128 on GFX1201: off without k_len / short ctx; on at k_len>=1024.
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070_no_drv));
+  CHECK(sdpa_g13c_fast_default_part(rx9070, 1341u));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070, 512u));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070, 1023u));
+  CHECK(sdpa_g13c_fast_default_part(rx9070, 1024u));
   CHECK(qmm_word_r2s4_default(rx9070));
   CHECK(!qmm_word_r2s4_default(rx9070_no_drv));
   CHECK(gdn_decode_coalesced_default(rx9070, 8, 4));
@@ -4716,4 +4724,18 @@ TEST_CASE("G14C GQA GDN coalesced and G14C/RADV norm_gated_sg128 row thresholds"
   CHECK(norm_gated_sg128_default(radv, 4096u));
   CHECK(!norm_gated_sg128_default(g13c, 65536u));
   CHECK(!norm_gated_sg128_default(navi31, 65536u));
+}
+
+TEST_CASE("RADV GFX1201 Q4 NAX V2 prefill default part policy") {
+  using namespace omarchy;
+  CHECK(qmm_prefill_q4_nax_v2_radv_default_part(
+      "AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "Apple M5 Max (G17C B0)"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "NVIDIA GeForce RTX 5060 Ti"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "Intel(R) Arc(TM) Pro B60 Graphics (BMG G21)"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "AMD Radeon RX 7600 (RADV NAVI33)"));
 }
