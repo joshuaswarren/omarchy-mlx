@@ -6,15 +6,18 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import mlx.core as mx
-from mlx_lm.models.cache import RotatingKVCache
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+pytest.importorskip("mlx_lm")
+from mlx_lm.models.cache import RotatingKVCache  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 for path in (REPO / "serve",):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from mlx_omarchy_muse.muse_glimmer import (
+from mlx_omarchy_muse.muse_glimmer import (  # noqa: E402
     FractionalQ4KVCache,
     Model,
     ModelArgs,
