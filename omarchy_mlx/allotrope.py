@@ -336,7 +336,8 @@ class LayeredCaches:
         out = []
         for which in ("k", "v"):
             blocks = []
-            for kind, fmt, _nt, _dtype, _shape, payload in self._store.get((layer, which), []):
+            for block in self._store.get((layer, which), []):
+                kind, fmt, payload = block[0], block[1], block[5]
                 if kind == "q":
                     q, sc, bi = payload
                     blocks.append(mx.dequantize(q, sc, bi, group_size=fmt.group_size, bits=fmt.bits))
