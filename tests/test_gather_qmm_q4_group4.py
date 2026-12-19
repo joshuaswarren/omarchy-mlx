@@ -164,9 +164,15 @@ run_cases()
 """
 
 
-def _run_gpu_child_with_trace(env_extra: dict[str, str], script: str, timeout_s: int = 120) -> tuple[dict, dict[str, str]]:
+def _run_gpu_child_with_trace(
+    env_extra: dict[str, str | None], script: str, timeout_s: int = 120
+) -> tuple[dict, dict[str, str]]:
     env = os.environ.copy()
-    env.update(env_extra)
+    for key, val in env_extra.items():
+        if val is None:
+            env.pop(key, None)
+        else:
+            env[key] = val
     env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -207,7 +213,7 @@ class Q4Group4GpuParityTests(unittest.TestCase):
             {"MLX_OMARCHY_GATHER_QMM_Q4_GROUP4": "0"}, _GPU_PARITY_SCRIPT
         )
         cand, cand_traces = _run_gpu_child_with_trace(
-            {"MLX_OMARCHY_GATHER_QMM_Q4_GROUP4": "1"}, _GPU_PARITY_SCRIPT
+            {"MLX_OMARCHY_GATHER_QMM_Q4_GROUP4": None}, _GPU_PARITY_SCRIPT
         )
         self.assertEqual(set(base.keys()), set(cand.keys()))
         g4_pass1 = f"DISPATCH kernel={ids['GatherQmmExpertGroup4']} "
