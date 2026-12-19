@@ -130,14 +130,13 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
             # after MIN_RUN rounds and backs off exponentially.
             slow = mod._DFlash2Gate(enabled=True)
             slow.time_plain(12.0)
-            slow.record_round(2, 38.0)
-            self.assertFalse(slow.should_go_plain())
-            slow.record_round(2, 38.0)
-            self.assertFalse(slow.should_go_plain())
+            for _ in range(3):
+                slow.record_round(2, 38.0)
+                self.assertFalse(slow.should_go_plain())
             slow.record_round(2, 38.0)
             self.assertTrue(slow.should_go_plain())
             self.assertEqual(slow.next_stretch(), 16)
-            for _ in range(3):
+            for _ in range(4):
                 slow.record_round(2, 38.0)
             self.assertTrue(slow.should_go_plain())
             self.assertEqual(slow.next_stretch(), 32)

@@ -772,9 +772,9 @@ index 0000000..1111111 100644
 +    whenever rolling speculative throughput drops below plain decode.
 +    """
 +
-+    WINDOW = 4
-+    MIN_RUN = 3
-+    THRESHOLD = 0.94
++    WINDOW = 5
++    MIN_RUN = 4
++    THRESHOLD = 0.85
 +    STRETCH_MIN = 16
 +    STRETCH_MAX = 64
 +
@@ -795,9 +795,9 @@ index 0000000..1111111 100644
 +
 +    def record_round(self, tokens: int, ms: float) -> None:
 +        if self.plain_ms is None:
-+            # Conservative seed (~3.25x plain step per full block verify round)
++            # Conservative seed (~3.4x plain step per full block verify round)
 +            # refined on the first plain stretch.
-+            self.plain_ms = ms / 3.25
++            self.plain_ms = ms / 3.4
 +        if self._probing:
 +            self._probing = False
 +            self._run.clear()
