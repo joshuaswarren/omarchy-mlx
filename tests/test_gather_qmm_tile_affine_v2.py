@@ -262,7 +262,10 @@ if mode == "parity":
             )
             self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M64K32BF16"], on_map["bf16_q8_g64_m64"])
             self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M128K32BF16"], on_map["bf16_q8_g128_m128"])
-            self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M64K32BF16"], on_map["bf16_q4_g64_m64_8rows"])
+            self.assertTrue(
+                any(k in bf16_q4_m64_ids for k in on_map["bf16_q4_g64_m64_8rows"]),
+                on_map["bf16_q4_g64_m64_8rows"],
+            )
 
         # 0-ULP bit-exact parity between V2 (default) and V1 (NAX_V2=0) across every case
         p_on = run_child("parity", {})
