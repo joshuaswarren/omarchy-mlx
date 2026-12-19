@@ -285,12 +285,16 @@ class FractionalQ4KVCache(CacheList):
         return mx.dequantize(packed.view(mx.uint32), scale, bias, group_size=32, bits=4).astype(dtype)
 
     def update_and_fetch(self, keys, values):
-        stored = (
-            cache.update_and_fetch(k, v)
-            for cache, k, v in zip(self.caches, self._quantize(keys), self._quantize(values))
+        codes, scales, offsets = self.caches
+        k_packed, k_scale, k_offset = self._quantize(keys)
+        v_packed, v_scale, v_offset = self._quantize(values)
+        k_packed, v_packed = codes.update_and_fetch(k_packed, v_packed)
+        k_scale, v_scale = scales.update_and_fetch(k_scale, v_scale)
+        k_offset, v_offset = offsets.update_and_fetch(k_offset, v_offset)
+        return (
+            self._dequantize(k_packed, k_scale, k_offset, keys.dtype),
+            self._dequantize(v_packed, v_scale, v_offset, values.dtype),
         )
-        k, v = zip(*stored)
-        return self._dequantize(*k, keys.dtype), self._dequantize(*v, values.dtype)
 
 
 class MLP(nn.Module):
