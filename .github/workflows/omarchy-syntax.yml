@@ -150,6 +150,7 @@ jobs:
           cmake --build .work/build --target omarchy_custom_kernel_translate_tests \
             omarchy_vocab_tail_tests omarchy_sdpa_decode_mask_layout_tests \
             omarchy_step_timeline_tests omarchy_step_timeline_eval_tests \
+            omarchy_honeykrisp_identity_tests \
             omarchy_vram_activations_tests omarchy_runtime_tests \
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
@@ -196,6 +197,8 @@ jobs:
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
           ctest --test-dir .work/build -R '^omarchy_sdpa_causal_ragged_tests$' --no-tests=error --output-on-failure
+      - name: Run standalone ICD selection unit tests
+        run: ctest --test-dir .work/build -R '^omarchy_honeykrisp_identity_tests$' --no-tests=error --output-on-failure
       - name: Run standalone step-timeline unit tests
         run: ctest --test-dir .work/build -R '^omarchy_step_timeline_tests$' --no-tests=error --output-on-failure
       - name: Run standalone vram-activations unit tests
