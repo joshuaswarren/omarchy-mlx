@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import copy
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -27,6 +29,86 @@ def _extract_added_file(patch_path: Path) -> str:
         if in_hunk and raw.startswith("+"):
             lines.append(raw[1:])
     return "\n".join(lines) + "\n"
+
+
+# RedHatAI/Inkling-2-Mini-speculator.dflash2 @9098214c config.json, trimmed to
+# the fields the loader reads (speculators schema).
+REDHAT_DFLASH2_CONFIG = {
+    "architectures": ["DFlash2DraftModel"],
+    "speculators_model_type": "dflash2",
+    "aux_hidden_state_layer_ids": [0, 41, 42, 47, 48],
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "draft_vocab_size": 201024,
+    "mask_token_id": 200058,
+    "sample_from_anchor": True,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "sliding_window_non_causal": True,
+    "target_hidden_size": None,
+    "transformer_layer_config": {
+        "hidden_size": 2304,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 9216,
+        "num_hidden_layers": 3,
+        "rms_norm_eps": 1e-06,
+        "sliding_window": 1024,
+        "vocab_size": 201024,
+        "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
+    },
+}
+
+
+@contextlib.contextmanager
+def _stubbed_dflash2(src: str):
+    """Exec the patched dflash2 module against stubbed mlx/mlx_lm imports so
+    tests run in pure CPU dev environments without libmlx installed."""
+    stub_mx = types.ModuleType("mlx")
+    stub_core = types.ModuleType("mlx.core")
+    stub_core.array = object
+    stub_nn = types.ModuleType("mlx.nn")
+    stub_nn.Module = object
+    stub_mx.core = stub_core
+    stub_mx.nn = stub_nn
+
+    pkg_root = types.ModuleType("mlx_lm")
+    pkg_models = types.ModuleType("mlx_lm.models")
+    pkg_cache = types.ModuleType("mlx_lm.models.cache")
+    pkg_cache.RotatingKVCache = object
+    pkg_ink = types.ModuleType("mlx_lm.models.inkling2")
+    pkg_mtp = types.ModuleType("mlx_lm.models.inkling2.mtp")
+    pkg_mtp.MAX_VERIFY_ROWS = 8
+    pkg_mtp._greedy_sampler = lambda x: x
+    pkg_mtp._rewind_conv_states = lambda *a, **k: None
+    pkg_mtp._rewind_kv_cache = lambda *a, **k: None
+    pkg_mtp._set_conv_capture = lambda *a, **k: None
+
+    injected = {
+        "mlx": stub_mx,
+        "mlx.core": stub_core,
+        "mlx.nn": stub_nn,
+        "mlx_lm": pkg_root,
+        "mlx_lm.models": pkg_models,
+        "mlx_lm.models.cache": pkg_cache,
+        "mlx_lm.models.inkling2": pkg_ink,
+        "mlx_lm.models.inkling2.mtp": pkg_mtp,
+    }
+    saved = {k: sys.modules.get(k) for k in injected}
+    try:
+        sys.modules.update(injected)
+        mod = types.ModuleType("mlx_lm.models.inkling2.dflash2")
+        mod.__package__ = "mlx_lm.models.inkling2"
+        exec(compile(src, "dflash2.py", "exec"), mod.__dict__)
+        yield mod
+    finally:
+        for k, old in saved.items():
+            if old is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old
 
 
 class TestInkling2DFlash2Patch(unittest.TestCase):
@@ -82,44 +164,7 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
 
     def test_gate_stays_on_for_fast_runs_and_triggers_plain_for_slow(self) -> None:
         src = _extract_added_file(PATCH_031)
-        # Load _DFlash2Gate cleanly with stubbed mlx/mlx_lm imports so this test
-        # runs in pure CPU dev environments without libmlx installed.
-        stub_mx = types.ModuleType("mlx")
-        stub_core = types.ModuleType("mlx.core")
-        stub_core.array = object
-        stub_nn = types.ModuleType("mlx.nn")
-        stub_nn.Module = object
-        stub_mx.core = stub_core
-        stub_mx.nn = stub_nn
-
-        pkg_root = types.ModuleType("mlx_lm")
-        pkg_models = types.ModuleType("mlx_lm.models")
-        pkg_cache = types.ModuleType("mlx_lm.models.cache")
-        pkg_cache.RotatingKVCache = object
-        pkg_ink = types.ModuleType("mlx_lm.models.inkling2")
-        pkg_mtp = types.ModuleType("mlx_lm.models.inkling2.mtp")
-        pkg_mtp.MAX_VERIFY_ROWS = 8
-        pkg_mtp._greedy_sampler = lambda x: x
-        pkg_mtp._rewind_conv_states = lambda *a, **k: None
-        pkg_mtp._rewind_kv_cache = lambda *a, **k: None
-        pkg_mtp._set_conv_capture = lambda *a, **k: None
-
-        injected = {
-            "mlx": stub_mx,
-            "mlx.core": stub_core,
-            "mlx.nn": stub_nn,
-            "mlx_lm": pkg_root,
-            "mlx_lm.models": pkg_models,
-            "mlx_lm.models.cache": pkg_cache,
-            "mlx_lm.models.inkling2": pkg_ink,
-            "mlx_lm.models.inkling2.mtp": pkg_mtp,
-        }
-        saved = {k: sys.modules.get(k) for k in injected}
-        try:
-            sys.modules.update(injected)
-            mod = types.ModuleType("mlx_lm.models.inkling2.dflash2")
-            mod.__package__ = "mlx_lm.models.inkling2"
-            exec(compile(src, "dflash2.py", "exec"), mod.__dict__)
+        with _stubbed_dflash2(src) as mod:
             gate = mod._DFlash2Gate(enabled=True)
             gate.time_plain(12.0)  # 83.3 tok/s plain
             # Fast run (~130 tok/s: 5 tokens in 38 ms) stays in draft mode.
@@ -146,12 +191,88 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
             for _ in range(5):
                 off.record_round(1, 40.0)
                 self.assertFalse(off.should_go_plain())
-        finally:
-            for k, old in saved.items():
-                if old is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = old
+
+    def test_speculators_config_maps_to_the_nested_schema(self) -> None:
+        with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+            cfg = mod._normalize_dflash2_config(copy.deepcopy(REDHAT_DFLASH2_CONFIG))
+        # Every key the drafter reads, with RedHatAI's 3-layer geometry.
+        self.assertEqual(
+            (cfg["hidden_size"], cfg["num_hidden_layers"], cfg["num_attention_heads"]),
+            (2304, 3, 24),
+        )
+        self.assertEqual(
+            (cfg["num_key_value_heads"], cfg["head_dim"], cfg["intermediate_size"]),
+            (8, 128, 9216),
+        )
+        self.assertEqual((cfg["sliding_window"], cfg["vocab_size"]), (1024, 201024))
+        self.assertEqual(cfg["rope_parameters"]["rope_theta"], 1000000.0)
+        self.assertEqual(
+            cfg["dflash_config"],
+            {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 200058,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 41, 42, 47, 48],
+                "sample_from_anchor": True,
+            },
+        )
+        self.assertNotIn("quantization_config", cfg)
+
+    def test_nested_schema_passes_through_and_fp8_config_is_carried(self) -> None:
+        nested = {"hidden_size": 2304, "dflash_config": {"target_layer_ids": [5, 23, 41, 48]}}
+        fp8 = copy.deepcopy(REDHAT_DFLASH2_CONFIG)
+        fp8["quantization_config"] = {"format": "float-quantized"}
+        with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+            self.assertIs(mod._normalize_dflash2_config(nested), nested)
+            self.assertEqual(
+                mod._normalize_dflash2_config(fp8)["quantization_config"],
+                {"format": "float-quantized"},
+            )
+
+    def test_unsupported_speculators_variants_are_refused(self) -> None:
+        cases = {
+            "sliding_window_non_causal": (False, NotImplementedError),
+            "draft_vocab_size": (32000, NotImplementedError),
+            "target_hidden_size": (4096, NotImplementedError),
+            "speculators_model_type": ("eagle3", ValueError),
+        }
+        with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+            for key, (value, exc) in cases.items():
+                with self.subTest(key=key):
+                    cfg = copy.deepcopy(REDHAT_DFLASH2_CONFIG)
+                    cfg[key] = value
+                    with self.assertRaises(exc):
+                        mod._normalize_dflash2_config(cfg)
+
+    def test_fp8_dequant_refuses_foreign_formats_and_mistiled_scales(self) -> None:
+        block_fp8 = {
+            "format": "float-quantized",
+            "config_groups": {
+                "group_0": {
+                    "weights": {
+                        "type": "float",
+                        "num_bits": 8,
+                        "strategy": "block",
+                        "block_structure": [128, 128],
+                    }
+                }
+            },
+        }
+        packed = copy.deepcopy(block_fp8)
+        packed["format"] = "pack-quantized"
+        # A 256x384 weight tiles into 2x3 blocks of 128; a 3x2 scale is transposed.
+        mistiled = {
+            "w.weight": types.SimpleNamespace(shape=(256, 384)),
+            "w.weight_scale": types.SimpleNamespace(shape=(3, 2)),
+        }
+        with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+            with self.assertRaises(NotImplementedError):
+                mod._dequantize_fp8_blocks({}, packed)
+            with self.assertRaisesRegex(ValueError, "does not tile"):
+                mod._dequantize_fp8_blocks(mistiled, block_fp8)
 
 
 if __name__ == "__main__":
