@@ -1,4 +1,4 @@
-# 2026-12-19 — RX 9070 (RADV GFX1201) Round 4: Q4 Coopmat16 Prefill Optimization (+10.47% Qwen3.8-9B / +5.45% Qwen3.8-4B / +3.62% Qwen1.5-MoE Prefill, +33% to +48% Kernel TFLOPS, 0-ULP Exact)
+# 2026-12-19 — RX 9070 (RADV GFX1201) Round 4: Q4 Coopmat16 Prefill Optimization (+10.47% Qwen3.8-9B / +5.45% Qwen3.8-4B / +3.62% Qwen1.5-MoE Prefill, +6% to +48% Kernel TFLOPS (+33% to +48% at M=2048, +6.2% to +34.7% at M=460), 0-ULP Exact)
 
 ## Environment
 
