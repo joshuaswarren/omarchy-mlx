@@ -164,6 +164,9 @@ cases = [
     ("bf16_q4_g32_m128",       "bf16",  4, 256, 128, 256, 4,  32, 207, False),
     ("bf16_q8_g64_m64",        "bf16", 16, 256, 256, 256, 8,  64, 208, False),
     ("bf16_q8_g128_m128",      "bf16",  4, 256, 256, 256, 8, 128, 209, False),
+    # G17C prefill chunk regime (256 tokens x top-8 over 256 experts): ~8 rows per expert, the lowest
+    # the tile route admits, so a 64-row window's ~8 runs spread over 8 workgroups.
+    ("bf16_q4_g64_m64_8rows",  "bf16", 256, 2048, 256, 256, 4, 64, 210, False),
 ]
 out = {}
 for name, *args in cases:
@@ -178,7 +181,8 @@ if mode == "parity":
 
         def run_child(mode: str, env_extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
             env = os.environ.copy()
-            for k in ("MLX_OMARCHY_NAX_V2", "MLX_OMARCHY_GATHER_AFFINE_V2_TM", "MLX_OMARCHY_TRACE_DISPATCH"):
+            for k in ("MLX_OMARCHY_NAX_V2", "MLX_OMARCHY_GATHER_AFFINE_V2_TM", "MLX_OMARCHY_GATHER_V2_SLOTS",
+                      "MLX_OMARCHY_TRACE_DISPATCH"):
                 env.pop(k, None)
             env.update(env_extra)
             return subprocess.run(
@@ -227,8 +231,9 @@ if mode == "parity":
             self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M128K32BF16"], on_map["bf16_q4_g32_m128"])
             self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M64K32BF16"], on_map["bf16_q8_g64_m64"])
             self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M128K32BF16"], on_map["bf16_q8_g128_m128"])
+            self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M64K32BF16"], on_map["bf16_q4_g64_m64_8rows"])
 
-        # 0-ULP bit-exact parity between V2 (default) and V1 (NAX_V2=0) across all 9 cases
+        # 0-ULP bit-exact parity between V2 (default) and V1 (NAX_V2=0) across every case
         p_on = run_child("parity", {})
         self.assertEqual(p_on.returncode, 0, p_on.stderr)
         p_off = run_child("parity", {"MLX_OMARCHY_NAX_V2": "0"})
@@ -237,6 +242,14 @@ if mode == "parity":
         d_off = json.loads(p_off.stdout)
         for name in d_on:
             self.assertEqual(d_on[name], d_off[name], f"{name}: V2 output differed from V1!")
+        # The run slots (grid z) only reorder whole runs across workgroups: the serial walk (1) and an odd
+        # stride (3, several runs per slot) must match the default bit for bit.
+        for slots in ("1", "3"):
+            p_s = run_child("parity", {"MLX_OMARCHY_GATHER_V2_SLOTS": slots})
+            self.assertEqual(p_s.returncode, 0, p_s.stderr)
+            d_s = json.loads(p_s.stdout)
+            for name in d_on:
+                self.assertEqual(d_on[name], d_s[name], f"{name}: {slots} run slots changed the output!")
 
 
 if __name__ == "__main__":
