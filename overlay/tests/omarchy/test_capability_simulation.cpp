@@ -4739,3 +4739,26 @@ TEST_CASE("RADV GFX1201 Q4 NAX V2 prefill default part policy") {
   CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
       "AMD Radeon RX 7600 (RADV NAVI33)"));
 }
+
+TEST_CASE("RADV GFX1201 Q4 affine gather_qmm V2 default part and min_rpe policy") {
+  using namespace omarchy;
+  CHECK(gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "Apple M5 Max (G17C B0)"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "NVIDIA GeForce RTX 5060 Ti"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "Intel(R) Arc(TM) Pro B60 Graphics (BMG G21)"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "AMD Radeon RX 7600 (RADV NAVI33)"));
+
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "AMD Radeon RX 9070 (RADV GFX1201)") == 6u);
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "Apple M5 Max (G17C B0)") == 8u);
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "NVIDIA GeForce RTX 5060 Ti") == 8u);
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "AMD Radeon RX 7600 (RADV NAVI33)") == 8u);
+}

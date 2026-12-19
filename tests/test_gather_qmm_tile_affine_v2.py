@@ -215,20 +215,51 @@ if mode == "parity":
             self.skipTest("device does not reach GatherQmmTileAffineCoopmat16F16")
 
         # Verify exact V2 dispatch for F16 Q4/Q8 M64 & M128, plus V1 fallback on misalign & NAX_V2=0
-        self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M64K32F16"], on_map["f16_q4_g64_m64_ragged"])
-        self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M128K32F16"], on_map["f16_q4_g32_m128"])
+        f16_q4_m64_ids = {
+            ids["GatherQmmTileAffineQ4Coopmat16V2M64K32F16"],
+            ids["GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16"],
+        }
+        f16_q4_m128_ids = {
+            ids["GatherQmmTileAffineQ4Coopmat16V2M128K32F16"],
+            ids["GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16"],
+        }
+        self.assertTrue(
+            any(k in f16_q4_m64_ids for k in on_map["f16_q4_g64_m64_ragged"]),
+            on_map["f16_q4_g64_m64_ragged"],
+        )
+        self.assertTrue(
+            any(k in f16_q4_m128_ids for k in on_map["f16_q4_g32_m128"]),
+            on_map["f16_q4_g32_m128"],
+        )
         self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M64K32F16"], on_map["f16_q8_g128_m64"])
         self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M128K32F16"], on_map["f16_q8_g64_m128"])
         self.assertIn(v1_f16, on_map["f16_q4_misalign_w"])
-        self.assertNotIn(ids["GatherQmmTileAffineQ4Coopmat16V2M64K32F16"], on_map["f16_q4_misalign_w"])
+        self.assertFalse(
+            any(k in (f16_q4_m64_ids | f16_q4_m128_ids) for k in on_map["f16_q4_misalign_w"]),
+            on_map["f16_q4_misalign_w"],
+        )
         self.assertIn(v1_f16, off_map["f16_q4_g64_m64_ragged"])
         self.assertIn(v1_f16, off_map["f16_q8_g64_m128"])
 
         # Verify BF16 V2 dispatch when device supports BF16 coopmat16
         v1_bf16 = ids["GatherQmmTileAffineCoopmat16BF16"]
         if v1_bf16 in off_map.get("bf16_q4_g64_m64", []):
-            self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M64K32BF16"], on_map["bf16_q4_g64_m64"])
-            self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M128K32BF16"], on_map["bf16_q4_g32_m128"])
+            bf16_q4_m64_ids = {
+                ids["GatherQmmTileAffineQ4Coopmat16V2M64K32BF16"],
+                ids["GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16"],
+            }
+            bf16_q4_m128_ids = {
+                ids["GatherQmmTileAffineQ4Coopmat16V2M128K32BF16"],
+                ids["GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16"],
+            }
+            self.assertTrue(
+                any(k in bf16_q4_m64_ids for k in on_map["bf16_q4_g64_m64"]),
+                on_map["bf16_q4_g64_m64"],
+            )
+            self.assertTrue(
+                any(k in bf16_q4_m128_ids for k in on_map["bf16_q4_g32_m128"]),
+                on_map["bf16_q4_g32_m128"],
+            )
             self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M64K32BF16"], on_map["bf16_q8_g64_m64"])
             self.assertIn(ids["GatherQmmTileAffineQ8Coopmat16V2M128K32BF16"], on_map["bf16_q8_g128_m128"])
             self.assertIn(ids["GatherQmmTileAffineQ4Coopmat16V2M64K32BF16"], on_map["bf16_q4_g64_m64_8rows"])
