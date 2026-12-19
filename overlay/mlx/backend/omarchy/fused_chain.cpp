@@ -2737,6 +2737,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GDN_INPROJ_BA_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GDN_COALESCED"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_GEMV"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_F16_GEMV_UNFUSED"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_EPILOGUE_GEMV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEMV_BALANCED_QKV"));
   mix_env(omarchy::env_str("MLX_OMARCHY_FUSED_GEMV_SWIGLU"));
@@ -5828,6 +5829,18 @@ bool fold_plan_cache_enabled() {
   return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
 }
 
+bool qmm_f16_gemv_unfused_default(const std::string& device_name) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  const char* fg_env = omarchy::env_str("MLX_OMARCHY_FUSED_GEMV");
+  if (fg_env != nullptr && fg_env[0] != '\0' && std::strcmp(fg_env, "0") != 0) {
+    return false;
+  }
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
 FoldPlanKey compute_fold_plan_key(const std::deque<array>& tape) {
   env_note_eval();
   static thread_local TapeIndex<uint32_t> standalone_id_map;
@@ -7363,6 +7376,21 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         raw_nodes.empty() ? 1 : raw_nodes.front()->inputs()[0].shape(-2);
     if (x_rows > 1) {
       x_has_plan = false;
+    }
+    // On RADV GFX1201, single-token F16 GemvGroups route through 512-lane
+    // R2S16W2 kernels (wave-tail imbalance on 56 CUs, e.g. gx=64/176/192) or
+    // fall back to 27.4 KiB R2S8W2 on unaligned N (e.g. Qwen1.5-MoE router
+    // N=60 + shared_expert_gate N=1). Keeping single-token F16 projections
+    // unfused routes every projection to the wave-balanced 128-lane
+    // QmmVecQ4WordSubgroupF16R2S4W2 (and lm_head to R2S32W2), while leaving
+    // swiglu_plans intact so GatherQmmQ4W2R2S8SwigluF16 stays fused.
+    if (x_rows == 1 && !raw_nodes.empty() &&
+        raw_nodes.front()->dtype() == float16) {
+      const Device* d = stream_device(*raw_nodes.front());
+      if (d != nullptr &&
+          qmm_f16_gemv_unfused_default(d->capabilities().device_name)) {
+        continue;
+      }
     }
     // Extract SwiGLU (gate, up) pairs out of 3+-way shared-input GEMV windows
     // (e.g., shared_expert_gate [N=1] + gate_proj [N=512] + up_proj [N=512] in

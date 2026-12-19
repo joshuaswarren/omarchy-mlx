@@ -2273,8 +2273,11 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue env gate off keeps the chain") {
   CHECK_EQ(n_on, 2);
   CHECK_GT(n_off, n_on);
   CHECK_GE(n_master_off, n_off);
-  const bool part_on = !omarchy::fused_gemv_off_default_part(
-      omarchy::get_command_encoder(stream).device().capabilities().device_name);
+  const std::string& dev_name =
+      omarchy::get_command_encoder(stream).device().capabilities().device_name;
+  omarchy::env_note_eval();
+  const bool part_on = !omarchy::fused_gemv_off_default_part(dev_name) &&
+      !omarchy::qmm_f16_gemv_unfused_default(dev_name);
   CHECK_EQ(n_unset, part_on ? n_on : n_off);
   expect_bit_exact(off, on, stream);
   expect_bit_exact(off, unset, stream);
@@ -9949,4 +9952,108 @@ TEST_CASE("eager chain leaves fold-claimed nodes to their own roles") {
   uint64_t n = counters().vk_compute_dispatches.load() - before;
   CHECK_EQ(n, 3);  // Greater + AsType + Multiply: no chain may form
   expect_bit_exact(out_ref, out, stream);
+}
+
+TEST_CASE("qmm f16 gemv unfused default policy and bit-exact parity") {
+  using namespace omarchy;
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string radv_no_drv = "AMD Radeon RX 9070";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  const char* saved_env = std::getenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  std::optional<std::string> saved =
+      saved_env ? std::optional<std::string>(saved_env) : std::nullopt;
+  const char* saved_fg_env = std::getenv("MLX_OMARCHY_FUSED_GEMV");
+  std::optional<std::string> saved_fg =
+      saved_fg_env ? std::optional<std::string>(saved_fg_env) : std::nullopt;
+  auto restore_env = [&]() {
+    if (saved) {
+      setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", saved->c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+    }
+    if (saved_fg) {
+      setenv("MLX_OMARCHY_FUSED_GEMV", saved_fg->c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_FUSED_GEMV");
+    }
+    omarchy::env_note_eval();
+  };
+
+  unsetenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  omarchy::env_note_eval();
+  CHECK(qmm_f16_gemv_unfused_default(radv));
+  CHECK(!qmm_f16_gemv_unfused_default(radv_no_drv));
+  CHECK(!qmm_f16_gemv_unfused_default(g14c));
+  CHECK(!qmm_f16_gemv_unfused_default(b60));
+  CHECK(!qmm_f16_gemv_unfused_default(llp));
+
+  setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", "", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_f16_gemv_unfused_default(radv));
+  CHECK(!qmm_f16_gemv_unfused_default(g14c));
+
+  // Explicit MLX_OMARCHY_FUSED_GEMV=1 overrides the RADV default unless
+  // MLX_OMARCHY_F16_GEMV_UNFUSED is explicitly set.
+  unsetenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_f16_gemv_unfused_default(radv));
+
+  setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_f16_gemv_unfused_default(radv));
+  CHECK(qmm_f16_gemv_unfused_default(g14c));
+  CHECK(qmm_f16_gemv_unfused_default(llp));
+
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", "0", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_f16_gemv_unfused_default(radv));
+
+  if (compute_available()) {
+    Stream stream = gpu_stream();
+    enable_fusion();
+    set_compile_mode(CompileMode::disabled);
+    // Qwen1.5-MoE unaligned pair (N=60, N=1) and aligned SwiGLU pair (N=512, K=2048).
+    array x = random::normal(Shape{1, 1, 2048}, float16);
+    array w0_f = random::normal(Shape{60, 2048}, float16);
+    array w1_f = random::normal(Shape{1, 2048}, float16);
+    array wg_f = random::normal(Shape{512, 2048}, float16);
+    array wu_f = random::normal(Shape{512, 2048}, float16);
+    auto q0 = quantize(w0_f, 64, 4, "affine", std::nullopt, stream);
+    auto q1 = quantize(w1_f, 64, 4, "affine", std::nullopt, stream);
+    auto qg = quantize(wg_f, 64, 4, "affine", std::nullopt, stream);
+    auto qu = quantize(wu_f, 64, 4, "affine", std::nullopt, stream);
+    eval(std::vector<array>{x, q0[0], q0[1], q0[2], q1[0], q1[1], q1[2],
+                            qg[0], qg[1], qg[2], qu[0], qu[1], qu[2]});
+    sync_stream(stream);
+
+    auto run_block = [&](const char* flag) {
+      setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", flag, 1);
+      omarchy::env_note_eval();
+      array r0 = quantized_matmul(
+          x, q0[0], q0[1], q0[2], true, 64, 4, "affine", std::nullopt, stream);
+      array r1 = quantized_matmul(
+          x, q1[0], q1[1], q1[2], true, 64, 4, "affine", std::nullopt, stream);
+      array g = quantized_matmul(
+          x, qg[0], qg[1], qg[2], true, 64, 4, "affine", std::nullopt, stream);
+      array u = quantized_matmul(
+          x, qu[0], qu[1], qu[2], true, 64, 4, "affine", std::nullopt, stream);
+      array sw = multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
+      eval(std::vector<array>{r0, r1, sw});
+      sync_stream(stream);
+      return std::tuple<array, array, array>{r0, r1, sw};
+    };
+
+    auto [r0_f, r1_f, sw_f] = run_block("0");
+    auto [r0_u, r1_u, sw_u] = run_block("1");
+    expect_bit_exact(r0_f, r0_u, stream);
+    expect_bit_exact(r1_f, r1_u, stream);
+    expect_bit_exact(sw_f, sw_u, stream);
+  }
+  restore_env();
 }
