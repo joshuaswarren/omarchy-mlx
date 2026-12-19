@@ -76,7 +76,7 @@ cp "$wheel" "$stage/wheel/"
 cp "$root/scripts/wheel_card_row.py" "$stage/scripts/"
 cp "$root/scripts/defer_tokens_guard.py" "$stage/scripts/"
 cp "$root/scripts/apply-mlx-lm-patches.sh" "$stage/scripts/"
-for helper in "$root"/scripts/patch-mlx-lm-*.py; do
+for helper in "$root"/scripts/{patch-mlx-lm-*,omarchy_maya,omarchy_shortlist,omarchy_drafter}.py; do
   [ -e "$helper" ] || continue
   cp "$helper" "$stage/scripts/"
 done

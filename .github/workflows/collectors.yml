@@ -137,6 +137,8 @@ jobs:
             tests/test_apply_mlxlm_series.py::test_host_offset_mirror_tracks_device_through_transitions \
             tests/test_apply_mlxlm_series.py::test_bitlinear_fallback_on_upstream_cpu \
             tests/test_mlxlm_speculative_lookup.py \
+            tests/test_maya_generation.py \
+            tests/test_omarchy_shortlist.py \
             tests/test_transformers_advisory.py \
             tests/test_chat_torch_free.py \
             tests/test_mlxlm_kv_presize.py \
