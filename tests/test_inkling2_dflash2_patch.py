@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 PATCH_031 = REPO / "patches" / "mlx-lm-inkling2-dflash2.patch"
 PATCH_032 = REPO / "patches" / "mlx-lm-0.32" / "mlx-lm-inkling2-dflash2.patch"
 APPLY_SH = REPO / "scripts" / "apply-mlx-lm-patches.sh"
+BENCH = REPO / "scripts" / "inkling2_dflash2_bench.py"
 
 
 def _extract_added_file(patch_path: Path) -> str:
@@ -274,6 +275,19 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
                 mod._dequantize_fp8_blocks({}, packed)
             with self.assertRaisesRegex(ValueError, "does not tile"):
                 mod._dequantize_fp8_blocks(mistiled, block_fp8)
+
+    def test_bench_self_test_runs_and_unpinned_drafter_is_refused(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(BENCH), "--self-test"], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("self-test: OK", proc.stdout)
+        proc = subprocess.run(
+            [sys.executable, str(BENCH), "--target", "t@r", "--drafter", "d=RedHatAI/x"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("NAME=REPO@REVISION", proc.stderr)
 
 
 if __name__ == "__main__":
