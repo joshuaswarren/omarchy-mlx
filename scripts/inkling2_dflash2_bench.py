@@ -30,6 +30,7 @@ import json
 import statistics
 import sys
 import time
+from pathlib import Path
 
 SKIP = 4
 OFFSETS = (0, 1, 2)
@@ -154,7 +155,7 @@ def main():
 
 def run(args, trepo, trev, specs, out):
     import mlx.core as mx
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import try_to_load_from_cache
     from mlx_lm import utils
     from mlx_lm.generate import stream_generate
     from mlx_lm.models.cache import make_prompt_cache
@@ -162,7 +163,12 @@ def run(args, trepo, trev, specs, out):
     from mlx_lm.sample_utils import make_sampler
 
     def snap(repo, rev):
-        return snapshot_download(repo, revision=rev, local_files_only=True)
+        # Drafter pulls are partial (weights + config), which snapshot_download(local_files_only=True) refuses.
+        path = try_to_load_from_cache(repo, "config.json", revision=rev)
+        if not isinstance(path, str):
+            print(f"{repo}@{rev}: config.json is not in the local Hugging Face cache", file=sys.stderr)
+            raise SystemExit(2)
+        return str(Path(path).parent)
 
     orig_load_model = utils.load_model
 
