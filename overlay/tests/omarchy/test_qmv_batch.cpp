@@ -673,11 +673,13 @@ TEST_CASE("four-column batch GEMV takes 2-3 rows (default on G13C, MLX_OMARCHY_Q
     return !ran(kernels, want[0]) && !ran(kernels, want[1]);
   };
   Weight q64 = make_weight(1024, 2304, s);
-  // Unset: on for G13C only. =0: off everywhere.
+  // Unset: on for G13C and G17C. =0: off everywhere.
   unsetenv("MLX_OMARCHY_QMV_BATCH_R4");
-  const bool g13c = caps.device_name.find("G13C") != std::string::npos;
-  CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, 2, 2304}), q64, "", s); }), want[0]) == g13c);
-  CHECK(ran(traced_kernels([&] { gemv(mk(Shape{3, 1, 2304}), q64, true, s); }), want[1]) == g13c);
+  const bool default_r4 =
+      caps.device_name.find("G13C") != std::string::npos ||
+      caps.device_name.find("G17C") != std::string::npos;
+  CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, 2, 2304}), q64, "", s); }), want[0]) == default_r4);
+  CHECK(ran(traced_kernels([&] { gemv(mk(Shape{3, 1, 2304}), q64, true, s); }), want[1]) == default_r4);
   setenv("MLX_OMARCHY_QMV_BATCH_R4", "0", 1);
   CHECK(ran_none(traced_kernels([&] { short_pass(mk(Shape{1, 3, 2304}), q64, "", s); })));
   CHECK(ran_none(traced_kernels([&] { gemv(mk(Shape{2, 1, 2304}), q64, true, s); })));

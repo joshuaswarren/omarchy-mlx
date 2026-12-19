@@ -598,12 +598,24 @@ void CommandEncoder::ensure_recording() {
         cmd_, slots_[chosen].started, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     slot_timestamp_armed_ = false;
     if (timestamp_pool_ != VK_NULL_HANDLE) {
-      auto& dt = vk::device_table();
-      const uint32_t qbase = static_cast<uint32_t>(chosen * 2);
-      dt.CmdResetQueryPool(cmd_, timestamp_pool_, qbase, 2u);
-      dt.CmdWriteTimestamp(
-          cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_pool_, qbase);
-      slot_timestamp_armed_ = true;
+      // Only pay per-submit vkCmdResetQueryPool + vkCmdWriteTimestamp barriers
+      // when StreamBudget is actively rate-limiting this stream (or explicitly
+      // forced via MLX_OMARCHY_SUBMIT_TIMESTAMPS=1). Unlimited streams still
+      // account wall-clock usage in the completion handler without stalling the
+      // GPU pipeline on every submission (~1.2 ms saved per M=8 Inkling step
+      // and +3.3 tok/s on M=1 decode on Apple M5 Max G17C).
+      const char* ts_env = std::getenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS");
+      const bool want_submit_ts = (ts_env != nullptr && ts_env[0] != '\0')
+          ? (std::strcmp(ts_env, "0") != 0)
+          : (budget_ && budget_->is_limited());
+      if (want_submit_ts) {
+        auto& dt = vk::device_table();
+        const uint32_t qbase = static_cast<uint32_t>(chosen * 2);
+        dt.CmdResetQueryPool(cmd_, timestamp_pool_, qbase, 2u);
+        dt.CmdWriteTimestamp(
+            cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_pool_, qbase);
+        slot_timestamp_armed_ = true;
+      }
     }
   }
   prof::get().on_begin(

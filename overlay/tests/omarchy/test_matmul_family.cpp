@@ -9257,6 +9257,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
   };
   const bool is_g13c_r2 =
       caps.device_name.find("G13C") != std::string::npos;
+  const bool is_nv_r2 =
+      is_g13c_r2 || caps.device_name.find("G17C") != std::string::npos;
   const std::vector<Layout> layouts{
       {"mxfp4", 32, false, "MLX_OMARCHY_GATHER_MXFP4_GROUP4_LANES",
        omarchy::ComputeKernel::GatherQmmMxfp4W2Group4BF16,
@@ -9265,8 +9267,8 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
        omarchy::ComputeKernel::GatherQmmMxfp4Group4L16S8BF16},
       {"nvfp4", 16, true, "MLX_OMARCHY_GATHER_NVFP4_GROUP4_LANES",
        omarchy::ComputeKernel::GatherQmmNvfp4W2Group4BF16,
-       is_g13c_r2 ? omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8R2BF16
-                  : omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16,
+       is_nv_r2 ? omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8R2BF16
+                : omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16,
        omarchy::ComputeKernel::GatherQmmNvfp4Group4L16S8BF16},
   };
   std::vector<float> gs_v(experts);
@@ -9382,16 +9384,15 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
       CHECK_LE(worst_w2, tolerance);
       // Default-resolution guard: with the env unset the site must pick
       // the measured part default — mxfp4 lanes-8 on G13G (R1) and G13C (R2),
-      // nvfp4 lanes-8 on G13G/G13C/G13D, nvfp4 lanes-16 on G17C (measured
-      // A/B pin, receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16),
-      // W2 everywhere else. A revert of any default would fail this arm.
+      // nvfp4 lanes-8 on G13G/G13C/G13D/G17C (R2 on G13C/G17C for 0-ULP
+      // row-count parity), W2 everywhere else. A revert of any default would
+      // fail this arm.
       const bool is_g13g =
           caps.device_name.find("G13G") != std::string::npos;
       const bool nv_default_lanes =
           is_g13g ||
           caps.device_name.find("G13C") != std::string::npos ||
-          caps.device_name.find("G13D") != std::string::npos;
-      const bool nv_default_lanes16 =
+          caps.device_name.find("G13D") != std::string::npos ||
           caps.device_name.find("G17C") != std::string::npos;
       int64_t expected_default;
       if (layout.group == 32) {
@@ -9400,9 +9401,7 @@ TEST_CASE("gather_qmm fp4 Group4 lanes kernels match a host reference in the 16-
             : static_cast<int64_t>(layout.w2_kernel);
       } else {
         expected_default =
-            (nv_default_lanes16 && has_lanes)
-                ? static_cast<int64_t>(layout.l16_kernel)
-            : (nv_default_lanes && has_lanes)
+            (nv_default_lanes && has_lanes)
                 ? static_cast<int64_t>(layout.l8_kernel)
                 : static_cast<int64_t>(layout.w2_kernel);
       }

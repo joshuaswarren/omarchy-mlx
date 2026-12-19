@@ -121,6 +121,7 @@ SERIES_PATCHES=(
   mlx-lm-prefill-keep-cache-b60.patch
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
+  mlx-lm-inkling2-dflash2.patch
   mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
@@ -761,6 +762,11 @@ else
 fi
 apply mlx-lm-nested-cachelist-uniform-quant.patch
 apply mlx-lm-inkling2-prefill-tiling.patch
+# Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2
+# (mlx_lm/models/inkling2/dflash2.py): fused context K/V + QKV + gate/up,
+# 3 Vulkan-compatible mx.fast.metal_kernel dispatches with pure-MLX fallback,
+# common-script DraftVocabulary, and fixed-block binary plain-decode gate.
+apply mlx-lm-inkling2-dflash2.patch
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept

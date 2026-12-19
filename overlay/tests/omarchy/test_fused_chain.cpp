@@ -9478,7 +9478,7 @@ struct ExpertsConvNormDepth {
       const Stream& stream, bool fold, bool keep_rows = false) const {
     enable_fusion();
     if (fold) {
-      unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+      setenv("MLX_OMARCHY_INKLING_GATHER_CONVRES", "1", 1);
     } else {
       setenv("MLX_OMARCHY_INKLING_GATHER_CONVRES", "0", 1);
       omarchy::clear_fold_plan_cache();
@@ -9627,6 +9627,24 @@ TEST_CASE("eager expert output GEMM fold replays or declines off its contract") 
     for (size_t i = 0; i < 3; ++i) {
       INFO("output ", i);
       expect_same_bits(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("G17C leaves the gather conv-res fold off by default") {
+    auto& dev = omarchy::get_command_encoder(stream).device();
+    if (dev.capabilities().device_name.find("G17C") != std::string::npos) {
+      auto [ref_n, ref] = g.run(stream, false);
+      enable_fusion();
+      unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+      auto outs = g.forward(stream, false);
+      const uint64_t before = counters().vk_compute_dispatches.load();
+      eval(outs);
+      sync_stream(stream);
+      const uint64_t default_n = counters().vk_compute_dispatches.load() - before;
+      CHECK_EQ(default_n, ref_n);
+      for (size_t i = 0; i < 3; ++i) {
+        INFO("output ", i);
+        expect_bit_exact(ref[i], outs[i], stream);
+      }
     }
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");

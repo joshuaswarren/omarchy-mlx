@@ -2566,3 +2566,24 @@ TEST_CASE("literal ternary conditions fold; runtime conditions survive") {
   CHECK(glsl.find("8.0f") != std::string::npos);
   CHECK(glsl.find("4.0f") != std::string::npos);
 }
+
+TEST_CASE("quoted _Pragma with nested parens and as_type<half> translate cleanly") {
+  const char* source =
+      "[[kernel]] void k(\n"
+      "    device float* out [[buffer(0)]],\n"
+      "    const device uint* inp [[buffer(1)]],\n"
+      "    uint t [[thread_position_in_grid]]) {\n"
+      "  float acc = 0.0f;\n"
+      "  _Pragma(\"clang loop unroll(full)\")\n"
+      "  for (int i = 0; i < 4; ++i) {\n"
+      "    half h = as_type<half>(ushort(inp[t] >> (i * 4)));\n"
+      "    acc += float(h);\n"
+      "  }\n"
+      "  out[t] = acc;\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("_Pragma") == std::string::npos);
+  CHECK(glsl.find("unroll(full)") == std::string::npos);
+  CHECK(glsl.find("as_type<") == std::string::npos);
+  CHECK(glsl.find("unpackHalf2x16") != std::string::npos);
+}
