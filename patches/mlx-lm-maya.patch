@@ -232,48 +232,6 @@
              _, top16_k, sel_k = _get_kernels()
              cands, unary = top16_k(
                  inputs=[logits[0]],
-@@ -634,6 +634,7 @@
-         self.block_size = min(int(dc["block_size"]), MAX_VERIFY_ROWS)
-         self.target_layer_ids = [int(i) for i in dc["target_layer_ids"]]
-         self.mask_token_id = int(dc["mask_token_id"])
-+        self.sample_from_anchor = dc.get("sample_from_anchor", False)
-         self.sliding_window = int(cfg["sliding_window"])
-         self.fc = nn.Linear(len(self.target_layer_ids) * d, d, bias=False)
-         self.hidden_norm = nn.RMSNorm(d, eps=float(cfg["rms_norm_eps"]))
-@@ -719,7 +720,8 @@
-     ) -> mx.array:
-         prop_len = int(block_size) - 1
-         inp = mx.array(
--            [[int(anchor_id)] + [self.mask_token_id] * prop_len], dtype=mx.int32
-+            [[int(anchor_id)] + [self.mask_token_id] * (prop_len - int(self.sample_from_anchor))],
-+            dtype=mx.int32,
-         )
-         h = target_model.model.language_model.embed(inp)
-         kvd = self.layers[0].self_attn.n_kv_heads * self.layers[0].self_attn.head_dim
-@@ -737,7 +739,7 @@
-         else:
-             for layer, c in zip(self.layers, cache):
-                 h = layer(h, None, None, self.rope, c)
--        h = self.norm(h)[:, 1:]
-+        h = self.norm(h)[:, -prop_len:]
-         dv = draft_vocab if draft_vocab is not None else self.draft_vocab
-         if dv is not None:
-             logits, id_map = dv.logits_and_ids(h, full=non_common)
-@@ -834,8 +836,13 @@
- 
-         p = Path(snapshot_download(str(draft_path)))
- 
-+    from ...omarchy_drafter import normalize_config
-+
-     with open(p / "config.json", "r", encoding="utf-8") as f:
--        cfg = json.load(f)
-+        cfg = normalize_config(json.load(f))
-+    text = model.args.text
-+    if cfg["hidden_size"] != text.hidden_size or cfg["vocab_size"] != text.vocab_size:
-+        raise ValueError("DFlash2 hidden size or vocabulary does not match the Inkling target")
- 
-     raw: dict[str, mx.array] = {}
-     weight_files = sorted(p.glob("*.safetensors"))
 @@ -881,6 +888,12 @@
      prefill_step_size: Optional[int] = None,
      block_size: Optional[int] = None,
