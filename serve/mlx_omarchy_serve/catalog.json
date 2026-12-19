@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-11-18T07:10:45Z",
+  "generated_at": "2026-12-18T04:44:53Z",
   "source": "https://huggingface.co/api/models",
   "models": [
     {
@@ -19,7 +19,8 @@
       "memory": {
         "weights_bytes": 16054541349,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -101,7 +102,8 @@
       "memory": {
         "weights_bytes": 29501218479,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -159,7 +161,8 @@
       "memory": {
         "weights_bytes": 54713606485,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -221,7 +224,8 @@
       "memory": {
         "weights_bytes": 8595477990,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -298,7 +302,8 @@
       "memory": {
         "weights_bytes": 71903778536,
         "kv_bytes_per_token": 20480,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -394,7 +399,8 @@
       "memory": {
         "weights_bytes": 39498128455,
         "kv_bytes_per_token": 20480,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -456,7 +462,8 @@
       "memory": {
         "weights_bytes": 15214058084,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -518,7 +525,8 @@
       "memory": {
         "weights_bytes": 16054475404,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -580,7 +588,8 @@
       "memory": {
         "weights_bytes": 28660735192,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -638,7 +647,8 @@
       "memory": {
         "weights_bytes": 842609210,
         "kv_bytes_per_token": null,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 512,
@@ -722,7 +732,8 @@
       "memory": {
         "weights_bytes": 5950221072,
         "kv_bytes_per_token": 32768,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -851,7 +862,8 @@
       "memory": {
         "weights_bytes": 2263022417,
         "kv_bytes_per_token": 147456,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -982,7 +994,8 @@
       "memory": {
         "weights_bytes": 5146800534,
         "kv_bytes_per_token": 16384,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 131072,
@@ -1099,7 +1112,8 @@
       "memory": {
         "weights_bytes": 3034300695,
         "kv_bytes_per_token": 32768,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -1236,7 +1250,8 @@
       "memory": {
         "weights_bytes": 309150020732,
         "kv_bytes_per_token": 3200,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 1048576,
@@ -1395,8 +1410,8 @@
         }
       },
       "availability": {
-        "size_bytes": 20167000000,
-        "refreshed_at": "2026-12-17T00:00:00Z"
+        "size_bytes": 16847493355,
+        "refreshed_at": "2026-12-18T04:44:53Z"
       }
     }
   ],
