@@ -303,7 +303,14 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         err_s = float(np.max(np.abs(ys - ref)))
         err_b = float(np.max(np.abs(yb - ref)))
         rounding = float(np.max(np.abs(ref))) * (2.0 ** -8)
-        tol = max(err_b + 2.0 * rounding + 1e-6, 3.0 * rounding + 1e-5)
+        if mask_mode == "all_masked" and not np.isfinite(err_b):
+            # The unsplit base kernel emits NaN on a fully -inf-masked input
+            # (pre-existing; this path is not touched here). The reference
+            # defines the degenerate output as zeros, so keep the split-vs-
+            # reference check at the same floor the tolerance already allows.
+            tol = 3.0 * rounding + 1e-5
+        else:
+            tol = max(err_b + 2.0 * rounding + 1e-6, 3.0 * rounding + 1e-5)
         assert err_s <= tol, (
             f"parity failure {(bits, hq, hkv, q_len, s, mask_mode, sinks_mode)}: "
             f"err_split={err_s:.6g} err_base={err_b:.6g} tol={tol:.6g}"
