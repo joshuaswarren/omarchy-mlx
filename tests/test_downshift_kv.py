@@ -4,13 +4,24 @@
 
 from __future__ import annotations
 
-import hashlib
 import unittest
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import mlx.core as mx
+
+    from omarchy_mlx.allotrope import GROUP_SIZE, TOKENS_PER_BLOCK, Precision
+    from omarchy_mlx.downshift_kv import (
+        DownshiftCache,
+        DownshiftPolicy,
+        kv_tier_footprint,
+        packed_span_nbytes,
+    )
 
 try:
     import mlx.core as mx
 
-    from omarchy_mlx.allotrope import GROUP_SIZE, Precision, TOKENS_PER_BLOCK
+    from omarchy_mlx.allotrope import GROUP_SIZE, TOKENS_PER_BLOCK, Precision
     from omarchy_mlx.downshift_kv import (
         DownshiftCache,
         DownshiftPolicy,
@@ -26,12 +37,6 @@ NLAYERS = 4
 B, H, D = 1, 4, 128
 
 
-def _sha(a: mx.array) -> str:
-    mx.eval(a)
-    flat = mx.reshape(mx.view(mx.contiguous(a), mx.uint8), (-1,))
-    return hashlib.sha256(bytes(flat.tolist())).hexdigest()[:16]
-
-
 def _block(seed: int, t: int) -> mx.array:
     return mx.random.normal((B, H, t, D), dtype=mx.bfloat16, key=mx.random.key(seed))
 
@@ -44,7 +49,9 @@ class TestDownshift(unittest.TestCase):
         q4 = packed_span_nbytes(shape, mx.bfloat16, Precision.Q4)
         self.assertLess(q4, q8)
 
-    def _nested_q4_dense_view(self, cache: DownshiftCache, layer: int, which: str) -> mx.array:
+    def _nested_q4_dense_view(
+        self, cache: DownshiftCache, layer: int, which: str
+    ) -> mx.array:
         """Explicit dequant(Q8)->quantize(Q4)->dequant, blockwise (downshift semantics)."""
         parts = []
         for page in cache.vpt.pages(layer, which):
@@ -52,13 +59,17 @@ class TestDownshift(unittest.TestCase):
             q, sc, bi = mx.quantize(
                 dense, group_size=GROUP_SIZE, bits=cache.downshift_policy.fine_bits
             )
-            parts.append(mx.dequantize(q, sc, bi, group_size=GROUP_SIZE, bits=Precision.Q4))
+            parts.append(
+                mx.dequantize(q, sc, bi, group_size=GROUP_SIZE, bits=Precision.Q4)
+            )
         self.assertTrue(parts)
         return mx.concatenate(parts, axis=2)
 
     def test_downshift_matches_nested_q4_requant(self):
         """After downshift, dense_view matches explicit Q8 dequant -> requantize Q4."""
-        pol_ds = DownshiftPolicy(anchor_layers=1, sink_blocks=0, coarse_bits=8, fine_bits=4)
+        pol_ds = DownshiftPolicy(
+            anchor_layers=1, sink_blocks=0, coarse_bits=8, fine_bits=4
+        )
         ds = DownshiftCache(NLAYERS, 1 << 24, pol_ds)
         for layer in range(NLAYERS):
             k = _block(layer, 128)

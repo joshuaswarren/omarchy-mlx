@@ -18,6 +18,7 @@ import mlx.core as mx
 
 from omarchy_mlx.allotrope import (
     GROUP_SIZE,
+    TOKENS_PER_BLOCK,
     AllotropeCache,
     Format,
     LayeredCaches,
@@ -25,7 +26,6 @@ from omarchy_mlx.allotrope import (
     Policy,
     Precision,
     Span,
-    TOKENS_PER_BLOCK,
     _pack_quantized,
     _packed_sizes,
 )
@@ -45,7 +45,9 @@ class DownshiftPolicy(Policy):
         return Format(self.coarse_bits, base.group_size)
 
 
-def packed_span_nbytes(shape: tuple, dtype: mx.Dtype, bits: int, group_size: int = GROUP_SIZE) -> int:
+def packed_span_nbytes(
+    shape: tuple, dtype: mx.Dtype, bits: int, group_size: int = GROUP_SIZE
+) -> int:
     fmt = Format(bits, group_size)
     if not fmt.quantized:
         b, h, t, d = shape
@@ -72,14 +74,17 @@ def kv_tier_footprint(
     n_coarse = n_blocks - n_fine
     tpb = tokens_per_block
     block_shape = (1, n_heads_kv, tpb, head_dim)
-    coarse_b = packed_span_nbytes(block_shape, dtype, coarse_bits) * 2 * n_layers
     fine_per = packed_span_nbytes(block_shape, dtype, fine_bits) * 2 * n_layers * n_fine
-    warm_b = packed_span_nbytes(block_shape, dtype, coarse_bits) * 2 * n_layers * n_coarse
+    warm_b = (
+        packed_span_nbytes(block_shape, dtype, coarse_bits) * 2 * n_layers * n_coarse
+    )
     pending = n_tokens % tokens_per_block
     dense_tail = 0
     if pending:
         tail_shape = (1, n_heads_kv, pending, head_dim)
-        dense_tail = packed_span_nbytes(tail_shape, dtype, Precision.FP16) * 2 * n_layers
+        dense_tail = (
+            packed_span_nbytes(tail_shape, dtype, Precision.FP16) * 2 * n_layers
+        )
     total = warm_b + fine_per + dense_tail
     return {
         "kv_bytes_coarse_warm": warm_b,
@@ -115,7 +120,9 @@ class DownshiftCache(AllotropeCache):
         super().__init__(n_layers, capacity_bytes, pol, tokens_per_block)
         self.downshift_policy: DownshiftPolicy = pol
 
-    def _alloc_quantized_span(self, shape: tuple, dtype: mx.Dtype, coarse_bits: int) -> Span:
+    def _alloc_quantized_span(
+        self, shape: tuple, dtype: mx.Dtype, coarse_bits: int
+    ) -> Span:
         """Reserve span sized for coarse tier; must still hold a later fine pack."""
         coarse = packed_span_nbytes(shape, dtype, coarse_bits)
         fine = packed_span_nbytes(shape, dtype, self.downshift_policy.fine_bits)
@@ -127,7 +134,9 @@ class DownshiftCache(AllotropeCache):
             packed = mx.reshape(mx.view(mx.contiguous(x), mx.uint8), (-1,))
             sp = self.slab.alloc(int(packed.size))
             self.slab.write(sp, packed)
-            self.vpt.append(layer, which, Page(sp, fmt, int(x.shape[2]), x.dtype, tuple(x.shape)))
+            self.vpt.append(
+                layer, which, Page(sp, fmt, int(x.shape[2]), x.dtype, tuple(x.shape))
+            )
             return
         q, sc, bi = mx.quantize(x, group_size=fmt.group_size, bits=fmt.bits)
         packed = _pack_quantized(q, sc, bi)
@@ -147,13 +156,17 @@ class DownshiftCache(AllotropeCache):
             return 0
         fine_fmt = Format(self.downshift_policy.fine_bits, page.fmt.group_size)
         dense = self._read_block(page)
-        q, sc, bi = mx.quantize(dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits)
+        q, sc, bi = mx.quantize(
+            dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits
+        )
         packed = _pack_quantized(q, sc, bi)
         mx.eval(packed)
         if int(packed.size) > page.span.nbytes:
             raise ValueError("fine pack exceeds coarse span")
         self.slab.write(page.span, _pad_to_span(packed, page.span.nbytes))
-        pages[block_index] = Page(page.span, fine_fmt, page.n_tokens, page.dtype, page.shape)
+        pages[block_index] = Page(
+            page.span, fine_fmt, page.n_tokens, page.dtype, page.shape
+        )
         before = page.span.nbytes
         after = int(packed.size)
         return max(0, before - after)
@@ -172,7 +185,7 @@ class DownshiftCache(AllotropeCache):
     def tier_stats(self) -> dict[str, int]:
         q8_pages = q4_pages = fp_pages = 0
         used = self.slab.used_bytes
-        for _key, pages in self.vpt.all_pages():
+        for _, pages in self.vpt.all_pages():
             for p in pages:
                 if p.fmt.bits == Precision.FP16:
                     fp_pages += 1
@@ -188,13 +201,17 @@ class DownshiftCache(AllotropeCache):
         }
 
 
-def direct_q4_reference(cache: LayeredCaches, layer: int, which: str, block_index: int) -> mx.array:
+def direct_q4_reference(
+    cache: LayeredCaches, layer: int, which: str, block_index: int
+) -> mx.array:
     """LayeredCaches block dequant at Q4 (parity target after downshift)."""
     blocks = []
-    for kind, fmt, _nt, dtype, shape, payload in cache._store.get((layer, which), []):
+    for kind, fmt, _nt, _dtype, _shape, payload in cache._store.get((layer, which), []):
         if kind == "q":
             q, sc, bi = payload
-            blocks.append(mx.dequantize(q, sc, bi, group_size=fmt.group_size, bits=fmt.bits))
+            blocks.append(
+                mx.dequantize(q, sc, bi, group_size=fmt.group_size, bits=fmt.bits)
+            )
         else:
             blocks.append(payload)
     return blocks[block_index]
