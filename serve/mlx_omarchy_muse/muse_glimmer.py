@@ -33,7 +33,6 @@
 # KV cache: fractional Q4 gs=32 along head_dim on the 13 NoPE layers only
 # (K post-qk-norm, V post-v_proj); the 39 sliding layers stay BF16.
 
-import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -46,7 +45,7 @@ from mlx_lm.models.base import (
     create_attention_mask,
     scaled_dot_product_attention,
 )
-from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
 from mlx_lm.models.rope_utils import initialize_rope
 
 
@@ -72,6 +71,7 @@ class ModelArgs(BaseModelArgs):
     layer_types: Optional[List[str]] = None
     attention_bias: bool = False
     tie_word_embeddings: bool = False
+    quantization_config: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_dict(cls, params):
@@ -93,6 +93,17 @@ class ModelArgs(BaseModelArgs):
                 "full_attention" if i % 4 == 3 else "sliding_attention"
                 for i in range(self.num_hidden_layers)
             ]
+        if len(self.layer_types) != self.num_hidden_layers or not set(self.layer_types) <= {
+            "sliding_attention", "full_attention"
+        }:
+            raise ValueError("layer_types must specify sliding_attention or full_attention for each layer")
+        config = self.quantization_config or {}
+        if config.get("quant_method") == "fractional_q4" and (
+            config.get("format", "packed") != "packed"
+            or config.get("bits", 4) != 4
+            or config.get("group_size", 256) != 256
+        ):
+            raise ValueError("Muse Glimmer requires packed fractional_q4 weights with bits=4 and group_size=256")
 
     @property
     def global_layer_indices(self) -> List[int]:
@@ -211,6 +222,11 @@ class Attention(nn.Module):
             keys = self.rope(keys, offset=offset)
 
         if cache is not None:
+            if self.is_sliding:
+                # The fp32 affine scales can promote all three projections to fp32.
+                queries = queries.astype(mx.bfloat16)
+                keys = keys.astype(mx.bfloat16)
+                values = values.astype(mx.bfloat16)
             keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
@@ -222,76 +238,62 @@ class Attention(nn.Module):
         return self.o_proj(output)
 
 
-class FractionalQ4KVCache:
-    """KV cache for the NoPE global layers: fractional Q4 (gs=32) along
-    head_dim, per token per KV head — the trained runtime setup (K quantized
-    post-qk-norm, V post-v_proj; the attention reads dequantized values)."""
+class FractionalQ4KVCache(CacheList):
+    """Global K/V use separate buffers for packed codes, fp16 scales and fractional offsets."""
 
     def __init__(self):
-        self.keys = None  # (packed uint8 [B,H,T,D/2], scale, offset)
-        self.values = None
-        self.offset = 0
-        self.n_tokens = 0
+        # Let mlx-lm grow each buffer in blocks and trim all three together.
+        super().__init__(KVCache(), KVCache(), KVCache())
 
-    def _quantize(self, x):
-        # x [B, H, T, D]; group of 32 along head_dim; fractional offset grid.
+    @property
+    def offset(self):
+        return self[0].offset
+
+    @property
+    def keys(self):
+        if not self.empty():
+            return tuple(c.keys[..., :self.offset, :] for c in self.caches)
+
+    @property
+    def values(self):
+        if not self.empty():
+            return tuple(c.values[..., :self.offset, :] for c in self.caches)
+
+    def make_mask(self, *args, **kwargs):
+        return self[0].make_mask(*args, **kwargs)
+
+    @staticmethod
+    def _quantize(x):
+        # Each token and KV head has an independent grid per 32 channels.
         B, H, T, D = x.shape
         xf = x.astype(mx.float32).reshape(B, H, T, D // 32, 32)
         low = mx.min(xf, axis=-1, keepdims=True)
         high = mx.max(xf, axis=-1, keepdims=True)
-        span = mx.where(high - low > 0, high - low, mx.abs(high))
+        span = mx.where(high > low, high - low, mx.abs(high))
         scale = mx.maximum(span / 15.0, 2.0**-24).astype(mx.float16)
-        offset = (low.astype(mx.float16).astype(mx.float32) / scale.astype(mx.float32)).astype(
-            mx.float16
-        )
-        codes = _rtne(xf / scale.astype(mx.float32) - offset.astype(mx.float32))
+        scale32 = scale.astype(mx.float32)
+        offset = (low / scale32).astype(mx.float16)
+        codes = _rtne(xf / scale32 - offset.astype(mx.float32))
         codes = mx.clip(codes, 0, 15).astype(mx.uint8)
-        even = codes[..., 0::2]
-        odd = codes[..., 1::2]
-        packed = even + odd * 16
-        deq = (
-            codes.astype(mx.float32) + offset.astype(mx.float32)
-        ) * scale.astype(mx.float32)
-        return packed.reshape(B, H, T, D // 2), (
-            deq.reshape(B, H, T, D).astype(x.dtype),
-            scale,
-            offset,
-        )
+        packed = codes[..., 0::2] + codes[..., 1::2] * 16
+        return packed.reshape(B, H, T, D // 2), scale[..., 0], offset[..., 0]
 
-    def _dequantize(self, packed, scale, offset, dtype):
-        B, H, T, half = packed.shape
-        D = half * 2
-        even = (packed % 16).astype(mx.float32)
-        odd = (packed // 16).astype(mx.float32)
-        # element n at nibble n; groups of 32 run along head_dim.
-        codes = mx.stack([even, odd], axis=-1).reshape(B, H, T, D)
-        codes = codes.reshape(B, H, T, D // 32, 32)
-        out = (codes + offset.astype(mx.float32)) * scale.astype(mx.float32)
-        return out.reshape(B, H, T, D).astype(dtype)
+    @staticmethod
+    def _dequantize(packed, scale, offset, dtype):
+        scale = scale.astype(mx.float32)
+        bias = offset.astype(mx.float32) * scale
+        return mx.dequantize(packed.view(mx.uint32), scale, bias, group_size=32, bits=4).astype(dtype)
 
     def update_and_fetch(self, keys, values):
-        B, H, T, D = keys.shape
-        kp, (kd, ks, ko) = self._quantize(keys)
-        vp, (vd, vs, vo) = self._quantize(values)
-        if self.keys is None:
-            self.keys = (kp, ks, ko)
-            self.values = (vp, vs, vo)
-        else:
-            self.keys = (
-                mx.concatenate([self.keys[0], kp], axis=2),
-                mx.concatenate([self.keys[1], ks], axis=2),
-                mx.concatenate([self.keys[2], ko], axis=2),
-            )
-            self.values = (
-                mx.concatenate([self.values[0], vp], axis=2),
-                mx.concatenate([self.values[1], vs], axis=2),
-                mx.concatenate([self.values[2], vo], axis=2),
-            )
-        self.offset += T
-        self.n_tokens = self.offset
+        codes, scales, offsets = self.caches
+        k_packed, k_scale, k_offset = self._quantize(keys)
+        v_packed, v_scale, v_offset = self._quantize(values)
+        k_packed, v_packed = codes.update_and_fetch(k_packed, v_packed)
+        k_scale, v_scale = scales.update_and_fetch(k_scale, v_scale)
+        k_offset, v_offset = offsets.update_and_fetch(k_offset, v_offset)
         return (
-            self._dequantize(*self.keys, keys.dtype),
-            self._dequantize(*self.values, values.dtype),
+            self._dequantize(k_packed, k_scale, k_offset, keys.dtype),
+            self._dequantize(v_packed, v_scale, v_offset, values.dtype),
         )
 
 
@@ -348,6 +350,8 @@ class MuseGlimmerModel(nn.Module):
         )
         if cache is None:
             cache = [None] * len(self.layers)
+        elif len(cache) != len(self.layers):
+            raise ValueError("Muse Glimmer needs one cache per decoder layer")
 
         masks = {}
         for layer, c in zip(self.layers, cache):
@@ -401,9 +405,19 @@ class Model(nn.Module):
                 key = "model." + key[len("model.language_model.") :]
             elif key.startswith("language_model."):
                 key = key[len("language_model.") :]
+            elif key.startswith("model.lm_head."):
+                key = key[len("model.") :]
+            if self.args.tie_word_embeddings and key.startswith("lm_head."):
+                continue
+            if key in out:
+                raise ValueError(f"Duplicate Muse Glimmer tensor: {key}")
             out[key] = value
-        if self.args.tie_word_embeddings:
-            out.pop("lm_head.weight", None)
+
+        config = self.args.quantization_config or {}
+        if config.get("quant_method") == "fractional_q4" or any(
+            key.endswith((".weight_packed", ".weight_scale", ".weight_offset")) for key in out
+        ):
+            _prepare_fractional_q4(self, out)
         return out
 
     @property
@@ -480,119 +494,55 @@ def fractional_q4_to_mlx_state(weight_packed, weight_scale, weight_offset):
     spec values are exact in fp32, so the dequantization is bit-exact and the
     Omarchy backend has the fp32-scale kernel.
     """
-    n, k = _unpack_codes(weight_packed.astype(mx.uint8)).shape
-    # MLX packs 4-bit codes two per byte, low nibble = even element — the
-    # spec's byte stream read as little-endian uint32 words.
-    words = mx.view(weight_packed.astype(mx.uint8), mx.uint32).reshape(n, k // 8)
-    scales = mx.repeat(weight_scale.astype(mx.float32), _Q4_GROUP_REPLICATE, axis=-1)
-    # MLX affine dequantizes as scale * q + bias (bias in value space), so
-    # the fractional offset enters as offset * scale; codes stay untouched.
-    biases = weight_offset.astype(mx.float32) * weight_scale.astype(mx.float32)
-    biases = mx.repeat(biases, _Q4_GROUP_REPLICATE, axis=-1)
-    return words, scales, biases
+    if weight_packed.dtype != mx.uint8 or weight_packed.ndim != 2 or weight_packed.shape[1] % 128:
+        raise ValueError("weight_packed must be uint8 [N, K/2] with K divisible by 256")
+    rows, byte_width = weight_packed.shape
+    grid = (rows, byte_width // 128)
+    for name, tensor in (("weight_scale", weight_scale), ("weight_offset", weight_offset)):
+        if tensor.dtype != mx.float16 or tensor.shape != grid:
+            raise ValueError(f"{name} must be float16 with shape {grid}")
+
+    # The byte order already matches MLX. Never expand the code matrix.
+    words = weight_packed.view(mx.uint32)
+    scale = weight_scale.astype(mx.float32)
+    bias = weight_offset.astype(mx.float32) * scale
+    return (
+        words,
+        mx.repeat(scale, _Q4_GROUP_REPLICATE, axis=-1),
+        mx.repeat(bias, _Q4_GROUP_REPLICATE, axis=-1),
+    )
+
+
+def _prepare_fractional_q4(model, weights):
+    """Convert Meta's text tensors before mlx-lm applies its strict weight checks."""
+    for path, module in model.named_modules():
+        if not isinstance(module, (nn.Embedding, nn.Linear)):
+            continue
+        if any(f"{path}.{name}" in weights for name in ("weight", "scales", "biases")):
+            raise ValueError(f"{path}: expected only the fractional_q4 triple")
+        try:
+            words, scales, biases = fractional_q4_to_mlx_state(
+                weights.pop(f"{path}.weight_packed"),
+                weights.pop(f"{path}.weight_scale"),
+                weights.pop(f"{path}.weight_offset"),
+            )
+        except KeyError as exc:
+            raise ValueError(f"Missing fractional_q4 tensor: {exc.args[0]}") from exc
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        weights[f"{path}.weight"] = words
+        weights[f"{path}.scales"] = scales
+        weights[f"{path}.biases"] = biases
+
+    # Only the uninitialized module graph changes here. The checkpoint stays
+    # outside the model until load_weights installs the original codes.
+    nn.quantize(model, group_size=64, bits=4, mode="affine")
 
 
 def build_fractional_q4_model(args, weights):
-    """Build the model with every fractional-Q4 module swapped for an exact
-    MLX quantized module (codes preserved, gs=256 scale/offset replicated to
-    gs=64), and the remaining bf16 tensors (norms, ...) applied on top.
-
-    The 418 quantized modules are known structurally: embed_tokens, lm_head,
-    and per-layer q/k/v/o/gate_proj + mlp gate/up/down_proj. Nothing is
-    re-quantized: the stored codes and scales flow into MLX's affine
-    convention (scale * q + bias, bias = offset * scale) unchanged.
-    """
+    """Load an in-memory checkpoint through the same strict path as mlx_lm.load_model."""
     model = Model(args)
-    consumed = set()
-
-    def take(prefix, child):
-        packed = weights.get(f"{prefix}.weight_packed")
-        scale = weights.get(f"{prefix}.weight_scale")
-        offset = weights.get(f"{prefix}.weight_offset")
-        if packed is None or scale is None or offset is None:
-            return False
-        words, scales, biases = fractional_q4_to_mlx_state(packed, scale, offset)
-        out_n, in_n = words.shape[0], words.shape[1] * 8
-        if isinstance(child, nn.Embedding):
-            q = nn.QuantizedEmbedding(out_n, in_n, group_size=64, bits=4, mode="affine")
-        else:
-            q = nn.QuantizedLinear(
-                in_n, out_n, bias=False, group_size=64, bits=4, mode="affine"
-            )
-        q.weight = words
-        # fp32 scales/biases: scale * q + bias is then exact in fp32 (both
-        # operands are exact fp16-value products), so mx.dequantize reproduces
-        # the trained bfloat16 grid bit for bit.
-        q.scales = scales.astype(mx.float32)
-        q.biases = biases.astype(mx.float32)
-        consumed.add(prefix)
-        return q
-
-    def swap(module, name, q):
-        if q is False:
-            return
-        module[name] = q
-
-    swap(
-        model.model,
-        "embed_tokens",
-        take("model.embed_tokens", model.model.embed_tokens),
-    )
-    if not args.tie_word_embeddings:
-        swap(model, "lm_head", take("model.lm_head", model.lm_head))
-    for i, layer in enumerate(model.model.layers):
-        attn, mlp = layer.self_attn, layer.mlp
-        for name, module in (
-            ("q_proj", attn.q_proj),
-            ("k_proj", attn.k_proj),
-            ("v_proj", attn.v_proj),
-            ("o_proj", attn.o_proj),
-            ("gate_proj", attn.gate_proj),
-        ):
-            swap(attn, name, take(f"model.layers.{i}.self_attn.{name}", module))
-        for name, module in (
-            ("gate_proj", mlp.gate_proj),
-            ("up_proj", mlp.up_proj),
-            ("down_proj", mlp.down_proj),
-        ):
-            swap(mlp, name, take(f"model.layers.{i}.mlp.{name}", module))
-
-    _check_complete(
-        {k[: -len(".weight_packed")] for k in weights if k.endswith(".weight_packed")},
-        consumed,
-    )
-    # Apply every remaining (non-quantized) tensor: norms and any stray keys.
-    rest = {
-        k: v
-        for k, v in weights.items()
-        if not (
-            k.endswith(".weight_packed")
-            or k.endswith(".weight_scale")
-            or k.endswith(".weight_offset")
-        )
-    }
-    _apply_named(model, rest)
+    state = model.sanitize(weights)
+    model.load_weights(list(state.items()), strict=True)
     model.eval()
-    return model, consumed
-
-
-def _apply_named(model, weights):
-    """Set tensors by dotted path (MLX Module.update cannot address
-    list-indexed submodules like layers.0.input_layernorm.weight)."""
-    for key, value in weights.items():
-        parts = key.split(".")
-        obj = model
-        for part in parts[:-1]:
-            obj = obj[int(part)] if part.isdigit() else getattr(obj, part)
-        setattr(obj, parts[-1], value)
-
-
-def _check_complete(expected, consumed):
-    missing = expected - consumed
-    extra = consumed - expected
-    if missing or extra:
-        raise ValueError(
-            f"fractional_q4 coverage mismatch: missing={sorted(missing)[:4]} "
-            f"extra={sorted(extra)[:4]}"
-        )
-    return True
+    return model, {k.removesuffix(".scales") for k in state if k.endswith(".scales")}

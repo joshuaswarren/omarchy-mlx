@@ -2,6 +2,7 @@
 # preservation, gs=256 -> 4x64 scale replication without re-quantization),
 # the hybrid KV cache, the layer-type layout, and a tiny end-to-end forward.
 
+import json
 import sys
 from pathlib import Path
 
@@ -10,13 +11,16 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
-from mlx_lm.models.cache import RotatingKVCache  # noqa: E402
+from mlx_lm.generate import generate_step  # noqa: E402
+from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache  # noqa: E402
+from mlx_lm.utils import load_model  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 for path in (REPO / "serve",):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
+import mlx_omarchy_muse  # noqa: E402
 from mlx_omarchy_muse.muse_glimmer import (  # noqa: E402
     FractionalQ4KVCache,
     Model,
@@ -103,10 +107,8 @@ def test_mlx_state_preserves_codes_and_replicates_scales():
         offsets.astype(np.float32) * scales.astype(np.float32), 4, axis=-1
     )
     assert np.array_equal(np.asarray(mx_biases, np.float32), rep_biases)
-    # MLX affine dequant (scale * (q - bias)) with the replicated grid equals
-    # the spec dequant: 0-error code preservation through the loader.
+    assert np.array_equal(np.asarray(words).view(np.uint8), packed)
     deq = mx.dequantize(words, mx_scales, mx_biases, group_size=64, bits=4)
-    got = np.asarray(deq.astype(mx.float32))
     expected = np.asarray(
         fractional_q4_dequantize(
             _mx(packed), _mx(scales, "float16"), _mx(offsets, "float16")
@@ -124,15 +126,46 @@ def test_layer_types_match_global_nope_indices():
 
 
 def test_hybrid_cache_layout():
-    args = ModelArgs()
+    # Keep the full schedule, not the 30B parameter shapes.
+    args = ModelArgs(
+        hidden_size=64, intermediate_size=128, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=32, vocab_size=16,
+    )
     model = Model(args)
-    caches = model.make_cache()
-    assert len(caches) == args.num_hidden_layers
-    for i, cache in enumerate(caches):
+    caches = make_prompt_cache(model)
+    assert len(caches) == len(model.layers) == 52
+    for i, (layer, cache) in enumerate(zip(model.layers, caches)):
+        assert layer.mlp.up_proj.weight.shape == (128, 64)
         if i % 4 == 3:
+            assert layer.self_attn.rope is None
             assert isinstance(cache, FractionalQ4KVCache)
         else:
+            assert layer.self_attn.rope is not None
             assert isinstance(cache, RotatingKVCache)
+            assert cache.max_size == 2048
+
+
+@pytest.mark.parametrize("layout", [["full_attention"], ["sliding_attention", "typo"]])
+def test_invalid_schedule_does_not_silently_change_attention(layout):
+    with pytest.raises(ValueError, match="layer_types"):
+        ModelArgs(num_hidden_layers=2, layer_types=layout)
+
+
+def test_fractional_config_rejects_a_different_grid():
+    with pytest.raises(ValueError, match="group_size=256"):
+        ModelArgs.from_dict({"quantization_config": {"quant_method": "fractional_q4", "group_size": 64}})
+
+
+def test_dense_text_weights_stay_dense_and_a_short_cache_cannot_skip_layers():
+    args = ModelArgs(hidden_size=64, intermediate_size=128, num_attention_heads=2,
+                     num_key_value_heads=1, head_dim=32, vocab_size=16, num_hidden_layers=2)
+    model = Model(args)
+    dense = mx.ones((16, 64), mx.bfloat16)
+    state = model.sanitize({"model.language_model.embed_tokens.weight": dense})
+    assert state["model.embed_tokens.weight"] is dense
+    assert not hasattr(model.model.embed_tokens, "bits")
+    with pytest.raises(ValueError, match="one cache per decoder layer"):
+        model(mx.array([[1]]), cache=model.make_cache()[:-1])
 
 
 def test_kv_cache_grid_stability():
@@ -142,71 +175,136 @@ def test_kv_cache_grid_stability():
     kd, _vd = cache.update_and_fetch(x, x)
     # The quantized values sit on the (q + offset) * scale grid: quantizing
     # the dequantized output again reproduces the same dequantized values.
-    kd2, _ = cache._quantize(kd)
-    kd3 = cache._dequantize(*cache.keys, kd.dtype)
-    got2 = np.asarray(cache._dequantize(kd2, cache.keys[1], cache.keys[2], kd.dtype).astype(mx.float32))
-    got3 = np.asarray(kd3.astype(mx.float32))
-    assert np.allclose(got2, got3, atol=2e-2, rtol=0)
+    other = FractionalQ4KVCache()
+    kd2, _ = other.update_and_fetch(kd, kd)
+    np.testing.assert_allclose(np.asarray(kd2), np.asarray(kd), atol=2e-2, rtol=0)
 
 
-def test_tiny_end_to_end_forward():
-    args = ModelArgs(
-        hidden_size=256,
-        num_hidden_layers=5,
-        intermediate_size=512,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=64,
-        vocab_size=256,
-        max_position_embeddings=512,
+def test_fractional_cache_stores_independent_32_wide_groups():
+    rng = np.random.default_rng(14)
+    x = rng.normal(size=(1, 2, 3, 64)).astype(np.float32)
+    x[0, 0, 0, :32] = 0
+    x[0, 1, 1, 32:] = -0.75
+    cache = FractionalQ4KVCache()
+    for part in (x[:, :, :2], x[:, :, 2:]):
+        k, v = cache.update_and_fetch(mx.array(part), mx.array(-part))
+    for source, stored, fetched in ((x, cache.keys, k), (-x, cache.values, v)):
+        groups = source.reshape(-1, 32)
+        codes, scales, offsets = map(np.array, zip(*map(_spec_quantize_group, groups)))
+        packed = codes[:, ::2] + 16 * codes[:, 1::2]
+        assert stored[0].dtype == mx.uint8
+        assert stored[1].dtype == stored[2].dtype == mx.float16
+        for actual, expected in zip(stored, (packed, scales, offsets)):
+            np.testing.assert_array_equal(np.asarray(actual).reshape(expected.shape), expected)
+        expected = (codes + offsets[:, None].astype(np.float32)) * scales[:, None].astype(np.float32)
+        np.testing.assert_array_equal(np.asarray(fetched), expected.reshape(source.shape))
+    assert cache.trim(1) == 1
+    k2, v2 = cache.update_and_fetch(mx.array(x[:, :, 2:]), mx.array(-x[:, :, 2:]))
+    np.testing.assert_array_equal(np.asarray(k2), np.asarray(k))
+    np.testing.assert_array_equal(np.asarray(v2), np.asarray(v))
+
+
+@pytest.fixture
+def packed_checkpoint():
+    # Meta's nested text layout, with non-square projections and a top-level head.
+    text = dict(
+        model_type="muse_glimmer_text", hidden_size=256, num_hidden_layers=4,
+        intermediate_size=512, num_attention_heads=8, num_key_value_heads=2,
+        head_dim=64, vocab_size=48, sliding_window=3,
+        layer_types=["sliding_attention"] * 3 + ["full_attention"],
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
     )
-    assert args.global_layer_indices == [3]
+    config = dict(
+        model_type="muse_glimmer", text_config=text,
+        quantization_config=dict(quant_method="fractional_q4", format="packed", bits=4, group_size=256),
+    )
     rng = np.random.default_rng(5)
-    weights = {}
-    names = ["model.embed_tokens", "model.lm_head"]
-    for i in range(args.num_hidden_layers):
-        for name in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj"):
-            names.append(f"model.layers.{i}.self_attn.{name}")
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            names.append(f"model.layers.{i}.mlp.{name}")
-    dims = {"model.embed_tokens": (args.vocab_size, args.hidden_size), "model.lm_head": (args.hidden_size, args.vocab_size)}
-    for i in range(args.num_hidden_layers):
+    weights = {"model.vision_tower.layers.0.attn.q_proj.weight_packed": mx.zeros((1, 16), mx.uint8)}
+
+    def packed(name, rows, cols):
+        shape = (rows, cols // 256)
+        weights[name + ".weight_packed"] = mx.array(rng.integers(256, size=(rows, cols // 2), dtype=np.uint8))
+        weights[name + ".weight_scale"] = mx.array(rng.uniform(0.003, 0.008, shape), mx.float16)
+        weights[name + ".weight_offset"] = mx.array(rng.uniform(-9, -6, shape), mx.float16)
+
+    packed("model.language_model.embed_tokens", 48, 256)
+    packed("lm_head", 48, 256)
+    for i in range(text["num_hidden_layers"]):
+        layer = f"model.language_model.layers.{i}"
         for name in ("q_proj", "gate_proj"):
-            dims[f"model.layers.{i}.self_attn.{name}"] = (args.hidden_size, args.num_attention_heads * args.head_dim)
+            packed(f"{layer}.self_attn.{name}", 512, 256)
         for name in ("k_proj", "v_proj"):
-            dims[f"model.layers.{i}.self_attn.{name}"] = (args.num_key_value_heads * args.head_dim, args.hidden_size)
-        dims[f"model.layers.{i}.self_attn.o_proj"] = (args.num_attention_heads * args.head_dim, args.hidden_size)
-        dims[f"model.layers.{i}.mlp.gate_proj"] = (args.intermediate_size, args.hidden_size)
-        dims[f"model.layers.{i}.mlp.up_proj"] = (args.intermediate_size, args.hidden_size)
-        dims[f"model.layers.{i}.mlp.down_proj"] = (args.hidden_size, args.intermediate_size)
-    for name, (out_n, in_n) in dims.items():
-        if out_n % 256 or in_n % 256:
-            continue  # tiny fixture: keep modules whose dims fit gs=256
-        packed, scales, offsets, _ = _make_packed_module(out_n, in_n, seed=hash(name) % 1000)
-        weights[f"{name}.weight_packed"] = _mx(packed)
-        weights[f"{name}.weight_scale"] = _mx(scales, "float16")
-        weights[f"{name}.weight_offset"] = _mx(offsets, "float16")
-    # Norms as plain bf16 tensors.
-    for i in range(args.num_hidden_layers):
+            packed(f"{layer}.self_attn.{name}", 128, 256)
+        packed(f"{layer}.self_attn.o_proj", 256, 512)
+        packed(f"{layer}.mlp.gate_proj", 512, 256)
+        packed(f"{layer}.mlp.up_proj", 512, 256)
+        packed(f"{layer}.mlp.down_proj", 256, 512)
         for norm in ("input_layernorm", "post_attention_layernorm",
                      "pre_feedforward_layernorm", "post_feedforward_layernorm"):
-            weights[f"model.layers.{i}.{norm}.weight"] = mx.array(
-                rng.normal(0, 0.01, args.hidden_size).astype(np.float32), dtype=mx.bfloat16
-            )
-    weights["model.norm.weight"] = mx.array(rng.normal(0, 0.01, args.hidden_size).astype(np.float32), dtype=mx.bfloat16)
+            weights[f"{layer}.{norm}.weight"] = mx.array(rng.normal(0, 0.01, 256), mx.bfloat16)
+    weights["model.language_model.norm.weight"] = mx.ones((256,), mx.bfloat16)
+    return config, weights
 
+
+def test_tiny_end_to_end_forward(packed_checkpoint):
+    config, weights = packed_checkpoint
+    args = ModelArgs.from_dict(config)
     model, consumed = build_fractional_q4_model(args, weights)
-    # Every module with dims divisible by 256 was quantized exactly.
-    assert len(consumed) > 0
-    tokens = mx.array(np.array([[1, 2, 3, 4]], dtype=np.int32))
-    logits = np.asarray(model(tokens).astype(mx.float32))
+    assert len(consumed) == 2 + 8 * args.num_hidden_layers
+    assert {"model.embed_tokens", "lm_head", "model.layers.3.self_attn.k_proj"} <= consumed
+    logits = np.asarray(model(mx.array([[1, 2, 3, 4]])).astype(mx.float32))
     assert logits.shape == (1, 4, args.vocab_size)
-    assert np.abs(logits).max() <= args.final_logit_softcapping + 1e-6
-    # Decode step with the hybrid cache keeps the same argmax path.
-    cache = model.make_cache()
-    full = np.asarray(model(tokens).astype(mx.float32))
-    next_tok = mx.array(np.array([[5]], dtype=np.int32))
-    logits_step = np.asarray(model(next_tok, cache=cache).astype(mx.float32))
-    assert logits_step.shape == (1, 1, args.vocab_size)
-    assert np.isfinite(logits_step).all()
-    assert np.isfinite(full).all()
+    assert 0 < np.abs(logits).max() <= args.final_logit_softcapping
+
+
+def test_native_load_and_chunked_generation(tmp_path, packed_checkpoint):
+    config, weights = packed_checkpoint
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    mlx_omarchy_muse.register()
+    model, _ = load_model(tmp_path, strict=True)
+    assert type(model).__module__ == mlx_omarchy_muse.GLIMMER_NAME
+    assert model.model_type == "muse_glimmer"
+    modules = dict(model.named_modules())
+    for key, packed in weights.items():
+        if key.startswith("model.vision_") or not key.endswith(".weight_packed"):
+            continue
+        src = key.removesuffix(".weight_packed")
+        module = modules[src.replace("model.language_model.", "model.")]
+        assert (module.bits, module.group_size) == (4, 64)
+        np.testing.assert_array_equal(np.asarray(module.weight).view(np.uint8), np.asarray(packed))
+        scale = np.asarray(weights[src + ".weight_scale"], np.float32)
+        offset = np.asarray(weights[src + ".weight_offset"], np.float32)
+        np.testing.assert_array_equal(np.asarray(module.scales), scale.repeat(4, axis=1))
+        np.testing.assert_array_equal(np.asarray(module.biases), (offset * scale).repeat(4, axis=1))
+
+    # Use the same Q4 policy in both runs. Uncached attention reads unrounded K/V.
+    prompt = mx.array([1, 2, 3, 4, 5, 6, 7])
+    reference = model(prompt[None], cache=make_prompt_cache(model))[0, -1]
+    cache = make_prompt_cache(model)
+    generated = list(generate_step(prompt, model, max_tokens=2, prefill_step_size=2, prompt_cache=cache))
+    assert len(generated) == 2
+    assert generated[0][0] == mx.argmax(reference).item()
+    assert np.isfinite(np.asarray(generated[1][1].astype(mx.float32))).all()
+    for local in cache[:3]:
+        assert local.keys.dtype == local.values.dtype == mx.bfloat16
+        assert local.size() == 3
+    global_cache = cache[3]
+    assert global_cache.size() == cache[0].offset > len(prompt)
+    assert global_cache.keys[0].shape == (1, 2, global_cache.size(), 32)
+    assert global_cache.values[0].dtype == global_cache.keys[0].dtype == mx.uint8
+
+
+@pytest.mark.parametrize("problem", ["missing", "shape", "dtype", "mixed"])
+def test_bad_packed_head_is_rejected(packed_checkpoint, problem):
+    config, weights = packed_checkpoint
+    if problem == "missing":
+        del weights["lm_head.weight_offset"]
+    elif problem == "shape":
+        weights["lm_head.weight_scale"] = mx.ones((48, 2), mx.float16)
+    elif problem == "dtype":
+        weights["lm_head.weight_packed"] = weights["lm_head.weight_packed"].astype(mx.int32)
+    else:
+        weights["lm_head.weight"] = mx.zeros((48, 256))
+    with pytest.raises(ValueError, match="lm_head"):
+        build_fractional_q4_model(ModelArgs.from_dict(config), weights)
