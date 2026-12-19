@@ -3771,6 +3771,112 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 decode gemv residual+norm fold d4096 512-lane epilogue p3 variant matches p2 within bf16 rounding") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const std::string p3_dev =
+      omarchy::get_command_encoder(stream).device().capabilities().device_name;
+  if (p3_dev.find("llvmpipe") != std::string::npos ||
+      p3_dev.find("lavapipe") != std::string::npos) {
+    skip("the 512-lane RMSNorm epilogue misexecutes on lavapipe "
+         "(16-lane halves; no parity gate can run it there)");
+    return;
+  }
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The QMM_RESNORM_D4096_512T build of the pipelined 1024-lane D4096 fast
+  // tile (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3) keeps the P2 dot loop
+  // and only moves the last-workgroup RMSNorm epilogue to 512 lanes with
+  // 1 uvec4/thread. Its 8-term/16-partial reduction tree is a different
+  // f32 association order than P2's 16-term/8-partial tree, so outputs can
+  // differ by ~1 bf16 ULP on a small fraction of rows - the check below is
+  // an allclose bound, not bit-exact. Env pins take the fold through the
+  // R2S32W2 vec4 fast-tile route on any subgroup-32 part that admits
+  // 1024-lane workgroups; P3=1 selects the 512-lane epilogue, P3=0 the
+  // 256-lane P2 epilogue.
+  const int k = 4096;
+  const int n = 4096;
+  auto down = make_linear(n, k, bfloat16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-5f, stream)};
+  };
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
+  setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_D4096_P2", "1", 1);
+
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t p2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p2_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "1", 1);
+  omarchy::env_note_eval();
+  // Drop the P2 arm's cached fold plan: a cache hit re-instantiates
+  // the prior arm's plan instead of planning this arm's own dispatch.
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t p3_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p3_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  CHECK_EQ(p2_dispatches, 1);
+  CHECK_EQ(p3_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    // The 512-lane epilogue's different f32 reduction order allows ~1
+    // bf16 ULP on a small fraction of rows; bf16 granularity bound.
+    CHECK(allclose(baseline[i], candidate[i], 1e-2, 1e-2, false, stream)
+              .item<bool>());
+  }
+  // Where the baseline arm dispatched the pipelined D4096 tile, the P3
+  // arm must dispatch the 512-lane-epilogue variant.
+  if (p2_kernel ==
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2)) {
+    CHECK_EQ(
+        p3_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::
+                QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3));
+  }
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P3");
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P2");
+  unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 variant is bit-exact") {
   if (!compute_available()) {
     return;

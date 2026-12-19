@@ -4399,6 +4399,51 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
   CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
 }
 
+// 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): same QMM_W2_PIPE dot loop as
+// the P2 tile, QMM_RESNORM_D4096_512T epilogue. Its 8-term/16-partial
+// reduction tree is a different f32 association order than P2's
+// 16-term/8-partial, so it is
+// not bit-exact, and llvmpipe executes compute at 16 lanes wide so no
+// parity gate can run it - env opt-in only, no device default. The env is
+// tri-state: =1 opts any part in, =0 or unset keeps the P2 epilogue, and
+// an empty string behaves as unset.
+TEST_CASE("resnorm d4096 512-lane epilogue p3 opt-in") {
+  using namespace omarchy;
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string radv_no_drv = "AMD Radeon RX 9070";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  EnvScope p3("MLX_OMARCHY_RESNORM_D4096_P3");
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P3");
+  omarchy::env_note_eval();
+
+  // Unset or empty: no part takes the 512-lane epilogue, RADV included -
+  // every part keeps the 256-lane P2 epilogue.
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
+  CHECK(!qmm_resnorm_d4096_p3_want(radv_no_drv));
+  CHECK(!qmm_resnorm_d4096_p3_want(g14c));
+  CHECK(!qmm_resnorm_d4096_p3_want(b60));
+  CHECK(!qmm_resnorm_d4096_p3_want(llp));
+
+  // =1 opts any part in; =0 vetoes even an opted-in part.
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_resnorm_d4096_p3_want(radv));
+  CHECK(qmm_resnorm_d4096_p3_want(g14c));
+  CHECK(qmm_resnorm_d4096_p3_want(b60));
+  CHECK(qmm_resnorm_d4096_p3_want(llp));
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "0", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
+  CHECK(!qmm_resnorm_d4096_p3_want(g14c));
+}
+
 // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
 // (QmmVecQ4WordSubgroupBF16R2S8W2FastP2): env opt-in on every part. The
 // BMG default was falsified by the jw16mbp1-linux Arc Pro B60 matched

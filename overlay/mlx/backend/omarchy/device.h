@@ -1511,6 +1511,23 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
+// loop to ...D4096P2, but the QMM_RESNORM_D4096_512T epilogue reduces the
+// last workgroup's RMSNorm on 512 lanes (8-term chain / 16 partials)
+// instead of P2's 256 lanes (16-term chain / 8 partials), a different f32
+// association order, so outputs can differ from P2 by ~1 bf16 ULP on a
+// small fraction of rows (w71 review). llvmpipe executes compute at most
+// 16 lanes wide, so the epilogue misexecutes there and no parity gate can
+// run it; it stays on the fused_parity unverified list. Env opt-in only:
+// MLX_OMARCHY_RESNORM_D4096_P3=1 opts any device in, =0 or unset keeps
+// the P2 epilogue. Pure.
+inline bool qmm_resnorm_d4096_p3_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_P3");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
 // QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile
 // (QmmVecQ4SwigluBF16R2S32W2FastP2): identical geometry and fma order,
 // double-buffered weight/scale/bias/x loads on the serial fast-tile loop.
