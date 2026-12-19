@@ -1,0 +1,285 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of grouped duplicate-expert 8-bit affine gathered matvec
+// (decode shape m == 1, transposed weights, group_size in {32, 64, 128},
+// K % 32 == 0, K % group_size == 0, N > 0, rhs_offset % 4 == 0,
+// lhs_offset % 8 == 0, 16 <= index_count <= 128).
+//
+// Cross-pollinated from mlx.fast Wave 3 Coreglass metal-xray findings:
+//   1. Reads group_table produced by gather_qmm_expert_group4.comp: each WG
+//      handles one expert group of cnt in 1..4 colliding tokens (WG-uniform).
+//      16-byte uvec4 Q8 weights, scales, and biases are loaded ONCE per K-step
+//      and reused across all cnt grouped tokens in registers.
+//   2. Uses 0-alloca scalar-register shared-stride butterfly reduction
+//      (lane_sum4_reg over subgroupShuffleXor strides 1, 2, 4, 8, 16) to
+//      reduce all 4 output rows per token in 6 shuffles instead of 4x
+//      subgroupAdd (20 shuffles), with coalesced 4-lane stores by lanes 0..3.
+//
+// Zero shared memory, zero workgroup barriers, exact GatherQmmQ8W4R4S8
+// inner-loop FMA and summation order.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  vec2 _p0 = unpackHalf2x16(lo); \
+  vec2 _p1 = unpackHalf2x16(hi); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y;
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#endif
+
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 4u
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8u
+#endif
+const uint COLS_PER_WG = uint(SUBGROUPS) * uint(ROWS_PER_SG);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales { STORAGE_TYPE values[]; } scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW { uvec4 values[]; } input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { STORAGE_TYPE values[]; } output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Biases { STORAGE_TYPE values[]; } biases;
+layout(set = 0, binding = 5, std430) readonly buffer GroupTable { uint values[]; } group_table;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;      // bits (8)
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group_size (32, 64, or 128)
+  uint output_size;
+  uint lhs_offset;     // input_x element offset (multiple of 8)
+  uint rhs_offset;     // input_w uint32 word offset (multiple of 4)
+  uint output_offset;  // output_data element offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;       // N > 0
+  uint matrix_k;       // K (multiple of 32 and group_size)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=index_count, [2]=scales elem offset, [3]=biases elem offset
+  uint in_strides[4];  // [0]=lhs_index word offset
+  uint out_strides[4]; // [0]=rhs_index word offset
+} params;
+
+// Scalar-register shared-stride XOR butterfly reduction across 32 lanes.
+// Lane l in {0, 1, 2, 3} receives the exact butterfly sum of v[l] across all
+// 32 lanes in 6 shuffles (vs 4 separate subgroupAdd = 20 shuffles) with zero
+// private-array stack allocas.
+float lane_sum4_reg(float v0, float v1, float v2, float v3, uint lane) {
+  bool u1 = (lane & 1u) != 0u;
+  precise float a0 = (u1 ? v1 : v0) + subgroupShuffleXor(u1 ? v0 : v1, 1u);
+  precise float a1 = (u1 ? v3 : v2) + subgroupShuffleXor(u1 ? v2 : v3, 1u);
+  bool u2 = (lane & 2u) != 0u;
+  precise float x = (u2 ? a1 : a0) + subgroupShuffleXor(u2 ? a0 : a1, 2u);
+  x = x + subgroupShuffleXor(x, 4u);
+  x = x + subgroupShuffleXor(x, 8u);
+  x = x + subgroupShuffleXor(x, 16u);
+  return x;
+}
+
+#define Q8_WORD_ACC(w, x0, x1, x2, x3, dst) { \
+  uint _wv = (w); \
+  dst += fma((x3), float((_wv >> 24u) & 0xFFu), \
+      fma((x2), float((_wv >> 16u) & 0xFFu), \
+          fma((x1), float((_wv >>  8u) & 0xFFu), \
+              (x0) * float(_wv & 0xFFu)))); \
+}
+
+#define Q8_TOKEN_STEP(XP, A0, A1, A2, A3) { \
+  uvec4 _xa = input_x.values[(XP)]; \
+  uvec4 _xb = input_x.values[(XP) + 1u]; \
+  (XP) += 64u; \
+  precise float _isum = 0.0; \
+  precise float _d0 = 0.0, _d1 = 0.0, _d2 = 0.0, _d3 = 0.0; \
+  { \
+    UNPACK_X4(_xa.x, _xa.y, _x0, _x1, _x2, _x3) \
+    _isum += ((_x0 + _x1) + _x2) + _x3; \
+    Q8_WORD_ACC(_w0.x, _x0, _x1, _x2, _x3, _d0) \
+    Q8_WORD_ACC(_w1.x, _x0, _x1, _x2, _x3, _d1) \
+    Q8_WORD_ACC(_w2.x, _x0, _x1, _x2, _x3, _d2) \
+    Q8_WORD_ACC(_w3.x, _x0, _x1, _x2, _x3, _d3) \
+  } \
+  { \
+    UNPACK_X4(_xa.z, _xa.w, _x0, _x1, _x2, _x3) \
+    _isum += ((_x0 + _x1) + _x2) + _x3; \
+    Q8_WORD_ACC(_w0.y, _x0, _x1, _x2, _x3, _d0) \
+    Q8_WORD_ACC(_w1.y, _x0, _x1, _x2, _x3, _d1) \
+    Q8_WORD_ACC(_w2.y, _x0, _x1, _x2, _x3, _d2) \
+    Q8_WORD_ACC(_w3.y, _x0, _x1, _x2, _x3, _d3) \
+  } \
+  { \
+    UNPACK_X4(_xb.x, _xb.y, _x0, _x1, _x2, _x3) \
+    _isum += ((_x0 + _x1) + _x2) + _x3; \
+    Q8_WORD_ACC(_w0.z, _x0, _x1, _x2, _x3, _d0) \
+    Q8_WORD_ACC(_w1.z, _x0, _x1, _x2, _x3, _d1) \
+    Q8_WORD_ACC(_w2.z, _x0, _x1, _x2, _x3, _d2) \
+    Q8_WORD_ACC(_w3.z, _x0, _x1, _x2, _x3, _d3) \
+  } \
+  { \
+    UNPACK_X4(_xb.z, _xb.w, _x0, _x1, _x2, _x3) \
+    _isum += ((_x0 + _x1) + _x2) + _x3; \
+    Q8_WORD_ACC(_w0.w, _x0, _x1, _x2, _x3, _d0) \
+    Q8_WORD_ACC(_w1.w, _x0, _x1, _x2, _x3, _d1) \
+    Q8_WORD_ACC(_w2.w, _x0, _x1, _x2, _x3, _d2) \
+    Q8_WORD_ACC(_w3.w, _x0, _x1, _x2, _x3, _d3) \
+  } \
+  (A0) += fma(_sc0, _d0, _isum * _bi0); \
+  (A1) += fma(_sc1, _d1, _isum * _bi1); \
+  (A2) += fma(_sc2, _d2, _isum * _bi2); \
+  (A3) += fma(_sc3, _d3, _isum * _bi3); \
+}
+
+#define LOAD_WEIGHT_SB() \
+  uvec4 _w0 = input_w.values[wp0]; wp0 += 32u; \
+  uvec4 _w1 = input_w.values[wp1]; wp1 += 32u; \
+  uvec4 _w2 = input_w.values[wp2]; wp2 += 32u; \
+  uvec4 _w3 = input_w.values[wp3]; wp3 += 32u; \
+  float _sc0 = LOAD_VALUE(scales.values[s_base + sp0]); \
+  float _bi0 = LOAD_VALUE(biases.values[b_base + sp0]); sp0 += g_step; \
+  float _sc1 = LOAD_VALUE(scales.values[s_base + sp1]); \
+  float _bi1 = LOAD_VALUE(biases.values[b_base + sp1]); sp1 += g_step; \
+  float _sc2 = LOAD_VALUE(scales.values[s_base + sp2]); \
+  float _bi2 = LOAD_VALUE(biases.values[b_base + sp2]); sp2 += g_step; \
+  float _sc3 = LOAD_VALUE(scales.values[s_base + sp3]); \
+  float _bi3 = LOAD_VALUE(biases.values[b_base + sp3]); sp3 += g_step;
+
+#define STORE_TOKEN_4(OUT_BATCH, A0, A1, A2, A3) { \
+  float _s4 = lane_sum4_reg((A0), (A1), (A2), (A3), lane); \
+  if (lane < 4u && (col0 + lane) < n) { \
+    output_data.values[params.output_offset + (OUT_BATCH) * n + col0 + lane] = STORE_VALUE(_s4); \
+  } \
+}
+
+void main() {
+  uint sg_in_wg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint group_count = group_table.values[0];
+  uint group_idx = wg_idx / wg_per_batch;
+  if (group_idx >= group_count) {
+    return;
+  }
+
+  uint col0 = (wg_idx - group_idx * wg_per_batch) * COLS_PER_WG + sg_in_wg * 4u;
+  if (col0 >= n) {
+    return;
+  }
+
+  uint base = 1u + group_idx * 10u;
+  uint rhs = group_table.values[base + 0u];
+  uint cnt = group_table.values[base + 1u];
+
+  uint chunks_per_row = k >> 4u;
+  uint group_shift = (params.reduce_size == 32u) ? 1u : ((params.reduce_size == 64u) ? 2u : 3u);
+  uint groups_per_row = chunks_per_row >> group_shift;
+  uint g_step = 32u >> group_shift;
+  uint g0 = lane >> group_shift;
+  uint w_base_chunk = params.rhs_offset >> 2u;
+  uint s_base = params.shape[2];
+  uint b_base = params.shape[3];
+
+  uint r0 = rhs * n + min(col0 + 0u, n - 1u);
+  uint r1 = rhs * n + min(col0 + 1u, n - 1u);
+  uint r2 = rhs * n + min(col0 + 2u, n - 1u);
+  uint r3 = rhs * n + min(col0 + 3u, n - 1u);
+  uint wp0 = w_base_chunk + r0 * chunks_per_row + lane;
+  uint wp1 = w_base_chunk + r1 * chunks_per_row + lane;
+  uint wp2 = w_base_chunk + r2 * chunks_per_row + lane;
+  uint wp3 = w_base_chunk + r3 * chunks_per_row + lane;
+  uint sp0 = r0 * groups_per_row + g0;
+  uint sp1 = r1 * groups_per_row + g0;
+  uint sp2 = r2 * groups_per_row + g0;
+  uint sp3 = r3 * groups_per_row + g0;
+
+  uint xp0 = ((params.lhs_offset + group_table.values[base + 2u] * k) >> 3u) + (lane << 1u);
+  if (cnt == 1u) {
+    precise float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    for (uint p = lane; p < chunks_per_row; p += 32u) {
+      LOAD_WEIGHT_SB()
+      Q8_TOKEN_STEP(xp0, a00, a01, a02, a03)
+    }
+    STORE_TOKEN_4(group_table.values[base + 6u], a00, a01, a02, a03)
+  } else if (cnt == 2u) {
+    uint xp1 = ((params.lhs_offset + group_table.values[base + 3u] * k) >> 3u) + (lane << 1u);
+    precise float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    precise float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    for (uint p = lane; p < chunks_per_row; p += 32u) {
+      LOAD_WEIGHT_SB()
+      Q8_TOKEN_STEP(xp0, a00, a01, a02, a03)
+      Q8_TOKEN_STEP(xp1, a10, a11, a12, a13)
+    }
+    STORE_TOKEN_4(group_table.values[base + 6u], a00, a01, a02, a03)
+    STORE_TOKEN_4(group_table.values[base + 7u], a10, a11, a12, a13)
+  } else if (cnt == 3u) {
+    uint xp1 = ((params.lhs_offset + group_table.values[base + 3u] * k) >> 3u) + (lane << 1u);
+    uint xp2 = ((params.lhs_offset + group_table.values[base + 4u] * k) >> 3u) + (lane << 1u);
+    precise float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    precise float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    precise float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    for (uint p = lane; p < chunks_per_row; p += 32u) {
+      LOAD_WEIGHT_SB()
+      Q8_TOKEN_STEP(xp0, a00, a01, a02, a03)
+      Q8_TOKEN_STEP(xp1, a10, a11, a12, a13)
+      Q8_TOKEN_STEP(xp2, a20, a21, a22, a23)
+    }
+    STORE_TOKEN_4(group_table.values[base + 6u], a00, a01, a02, a03)
+    STORE_TOKEN_4(group_table.values[base + 7u], a10, a11, a12, a13)
+    STORE_TOKEN_4(group_table.values[base + 8u], a20, a21, a22, a23)
+  } else {
+    uint xp1 = ((params.lhs_offset + group_table.values[base + 3u] * k) >> 3u) + (lane << 1u);
+    uint xp2 = ((params.lhs_offset + group_table.values[base + 4u] * k) >> 3u) + (lane << 1u);
+    uint xp3 = ((params.lhs_offset + group_table.values[base + 5u] * k) >> 3u) + (lane << 1u);
+    precise float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+    precise float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    precise float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
+    precise float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
+    for (uint p = lane; p < chunks_per_row; p += 32u) {
+      LOAD_WEIGHT_SB()
+      Q8_TOKEN_STEP(xp0, a00, a01, a02, a03)
+      Q8_TOKEN_STEP(xp1, a10, a11, a12, a13)
+      Q8_TOKEN_STEP(xp2, a20, a21, a22, a23)
+      Q8_TOKEN_STEP(xp3, a30, a31, a32, a33)
+    }
+    STORE_TOKEN_4(group_table.values[base + 6u], a00, a01, a02, a03)
+    STORE_TOKEN_4(group_table.values[base + 7u], a10, a11, a12, a13)
+    STORE_TOKEN_4(group_table.values[base + 8u], a20, a21, a22, a23)
+    STORE_TOKEN_4(group_table.values[base + 9u], a30, a31, a32, a33)
+  }
+}
