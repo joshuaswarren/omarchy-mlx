@@ -14,7 +14,7 @@ bottleneck like the RX 9070's inter-submission idle debt?
 - Model nvythong/Qwen3.8-9B-Distill-mlx-4Bit (32 layers, hidden 4096),
   decode 64 tokens, prompt 11.
 - `MLX_OMARCHY_DEVICE_INDEX=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
-  MLX_OMARCHY_STEP_TIMELINE=/tmp/w7b-m2-steps.ndjson bench_decode.py
+  MLX_OMARCHY_STEP_TIMELINE=/tmp/m2-igpu-host-gap-steps.ndjson bench_decode.py
   --model nvythong/Qwen3.8-9B-Distill-mlx-4Bit --prompt Hello --tokens 64`
 
 ## Numbers (39 recorded steps, 262,146 events)
