@@ -94,7 +94,8 @@ class TestDownshift(unittest.TestCase):
             for which in ("k", "v")
         }
         ds.downshift_cold_blocks(keep_warm_blocks=0)
-        for layer in range(NLAYERS):
+        # Anchor layers stay FP16; only middle layers use INT8->INT4 downshift.
+        for layer in range(pol_ds.anchor_layers, NLAYERS - pol_ds.anchor_layers):
             dk, dv = ds.dense_view(layer)
             mx.eval(dk, dv, nested[(layer, "k")], nested[(layer, "v")])
             self.assertTrue(bool(mx.all(dk == nested[(layer, "k")]).item()), layer)

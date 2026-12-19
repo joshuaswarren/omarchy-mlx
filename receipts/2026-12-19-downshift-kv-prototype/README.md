@@ -23,5 +23,5 @@ python3 tools/downshift_kv_bench.py --out receipts/2026-12-19-downshift-kv-proto
 CI: `tests/test_downshift_kv.py` skips unless a real MLX GPU backend is reachable
 (same probe as `test_greedy_fused_identity`); no silent skip on import/type errors.
 
-Committed `bench.json` is from `tools/downshift_kv_bench.py` on a Lavapipe route
-(studio smoke — use Honeykrisp/Metal host for production numbers).
+Committed `bench.json` from `tools/downshift_kv_bench.py` (4 layers, 512 tokens;
+studio Lavapipe smoke, wall 16.6s). downshift dense_view 0.29s vs Q8 0.35s.

@@ -255,7 +255,8 @@ class AllotropeCache:
         q_b, sc_b, bi_b = _packed_sizes(page.shape, page.dtype, page.fmt)
         q = mx.reshape(mx.view(raw[:q_b], mx.uint32), (b, h, t, (d * page.fmt.bits) // 32))
         sc = mx.reshape(mx.view(raw[q_b : q_b + sc_b], page.dtype), (b, h, t, d // page.fmt.group_size))
-        bi = mx.reshape(mx.view(raw[q_b + sc_b :], page.dtype), (b, h, t, d // page.fmt.group_size))
+        end = q_b + sc_b + bi_b
+        bi = mx.reshape(mx.view(raw[q_b + sc_b : end], page.dtype), (b, h, t, d // page.fmt.group_size))
         return mx.dequantize(q, sc, bi, group_size=page.fmt.group_size, bits=page.fmt.bits)
 
     def dense_view(self, layer: int) -> tuple[mx.array, mx.array]:
