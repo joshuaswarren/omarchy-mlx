@@ -1172,6 +1172,8 @@ bool Runtime::init_impl() {
                   32ull * p13.maxComputeWorkgroupSubgroups,
                   info.caps.max_compute_work_group_invocations))
             : 0u;
+    info.caps.subgroup_size_fixed_32 = info.caps.subgroup_size == 32u &&
+        p13.minSubgroupSize == 32u && p13.maxSubgroupSize == 32u;
     // 64-lane admission: the one-subgroup 16x16x16 coopmat builds run a
     // 64-wide wave, so a device whose native subgroup is narrower needs a
     // legal requiredSubgroupSize = 64 pin for the whole workgroup.
@@ -2048,7 +2050,8 @@ Device::Device(uint32_t physical_device_index) {
       hardware_caps_.subgroup_size_32_admitted,
       hardware_caps_.subgroup_size_64_admitted,
       hardware_caps_.subgroup_size_32_wide_admitted,
-      hardware_caps_.subgroup_size_32_admitted_max_wg);
+      hardware_caps_.subgroup_size_32_admitted_max_wg,
+      hardware_caps_.subgroup_size_fixed_32);
   completions_ = std::make_unique<CompletionDispatcher>(device_, this);
 }
 

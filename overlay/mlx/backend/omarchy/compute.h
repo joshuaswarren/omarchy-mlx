@@ -3268,6 +3268,13 @@ enum class ComputeKernel : uint16_t {
   // Qwen4RouterScoresF32 Mode 1 + MoeRegTopkRenormBF16 Mode 1).
   // Appended before Count so earlier ids stay stable.
   Qwen4RouterFusedTopkRenormBF16,
+  // Grouped duplicate-expert affine 4-bit (g32/g64/g128) gather matvec for
+  // multi-token decode / speculative verify (reuses GatherQmmExpertGroup4,
+  // cnt in 1..4 tokens per expert group, 0-ULP bit-exact to
+  // GatherQmmQ4W2R4S8{BF16,F16}). Appended before Count.
+  GatherQmmQ4W2Group4BF16,
+  GatherQmmQ4W2Group4F16,
+
   Count,
 };
 
@@ -3356,7 +3363,8 @@ class ComputeRuntime {
       bool subgroup_size_32_admitted,
       bool subgroup_size_64_admitted,
       bool subgroup_size_32_wide_admitted,
-      uint32_t subgroup_size_32_admitted_max_wg);
+      uint32_t subgroup_size_32_admitted_max_wg,
+      bool subgroup_size_fixed_32 = false);
   ~ComputeRuntime();
 
   ComputeRuntime(const ComputeRuntime&) = delete;
@@ -3435,6 +3443,7 @@ class ComputeRuntime {
   bool subgroup_size_64_admitted_{false};
   bool subgroup_size_32_wide_admitted_{false};
   uint32_t subgroup_size_32_admitted_max_wg_{0};
+  bool subgroup_size_fixed_32_{false};
   bool push_descriptors_{false};
 
   VkDevice device_;

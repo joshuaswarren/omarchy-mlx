@@ -302,6 +302,10 @@ struct CapabilityReport {
   // on it so RADV (native 64) and ANV-class parts run the NVIDIA
   // 32-lane routes under a requiredSubgroupSize = 32 pipeline pin.
   uint32_t subgroup_size_32_admitted_max_wg{0};
+  // True when hardware guarantees fixed 32-lane compute subgroups
+  // (subgroup_size == 32 && minSubgroupSize == 32 && maxSubgroupSize == 32),
+  // so SPIR-V 1.6 shaders cannot run at another width even unpinned.
+  bool subgroup_size_fixed_32{false};
   // True: this hardware can pin requiredSubgroupSize = 64 for a 64-lane
   // compute workgroup (the one-subgroup 16x16x16 coopmat builds). Same
   // derivation rule as subgroup_size_16_admitted.

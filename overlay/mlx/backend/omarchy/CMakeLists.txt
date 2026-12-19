@@ -1691,6 +1691,8 @@ omarchy_shader(gather_qmm_mxfp8_w4_group4_bf16 shaders/gather_qmm_mxfp8_w4_group
 omarchy_shader(gather_qmm_expert_group4 shaders/gather_qmm_expert_group4.comp)
 omarchy_shader(gather_qmm_nvfp4_w2_group4_bf16 shaders/gather_qmm_fp4_w2_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DIS_NVFP4=1)
 omarchy_shader(gather_qmm_mxfp4_w2_group4_bf16 shaders/gather_qmm_fp4_w2_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DIS_NVFP4=0)
+omarchy_shader(gather_qmm_q4_w2_group4_bf16 shaders/gather_qmm_q4_w2_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u)
+omarchy_shader(gather_qmm_q4_w2_group4_f16 shaders/gather_qmm_q4_w2_group4.comp -DROWS_PER_SG=4u -DSUBGROUPS=8u -DUSE_FP16=1)
 omarchy_shader(depth_attention_f32 shaders/depth_attention.comp)
 omarchy_shader(inkling_short_conv_bf16 shaders/inkling_short_conv.comp)
 omarchy_shader(inkling_message_gate_pre_bf16 shaders/inkling_message_gate_pre.comp)
