@@ -2210,8 +2210,7 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos ||
-      device_name.find("RADV GFX1201") != std::string::npos;
+      device_name.find("G18G") != std::string::npos;
 }
 
 // Default key-unroll block size (2, 4, or 8) for the G13C HD=128

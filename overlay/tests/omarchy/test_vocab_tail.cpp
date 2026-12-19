@@ -976,7 +976,7 @@ TEST_CASE("sdpa g13c fast default: the part rule and env override") {
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M1 (G13G B1)"));
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M6 (G18G B1)"));
-  CHECK(omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M4 (G16G B0)"));
   CHECK(omarchy::sdpa_g13c_default_blk("AMD Radeon RX 9070 (RADV GFX1201)", 512u) == 2u);
   CHECK(omarchy::sdpa_g13c_default_blk("AMD Radeon RX 9070 (RADV GFX1201)", 1341u) == 2u);
