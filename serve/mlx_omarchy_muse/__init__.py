@@ -1,4 +1,8 @@
-"""mlx_omarchy_muse: load the published Muse Spark Open community checkpoints through mlx-lm.
+"""Load Muse Glimmer 1.5 and Muse Spark Open text models through mlx-lm.
+
+For Muse Glimmer 1.5 INT4, register the adapter before mlx_lm.load(). Pass the local checkpoint
+directory with its original config.json. The adapter preserves the packed fractional Q4 codes.
+Use the model's default cache for 4-bit global attention and BF16 sliding windows.
 
 The mlx-community Muse Spark Open quantizations (3bit, 4bit) carry model_type "muse_spark" and the
 Hugging Face text_config layout. mlx-lm main has no loader for that name: its muse_spark_open class
@@ -11,7 +15,7 @@ The licence text is LICENSES/mlx-lm.txt.
 
     import mlx_omarchy_muse
     mlx_omarchy_muse.register()
-    # mlx_lm.load(...) now resolves model_type "muse_spark"
+    # mlx_lm.load(...) now resolves "muse_glimmer" and "muse_spark"
 
 register() installs this class as mlx_lm.models.muse_spark, also when the installed mlx-lm ships its own module of that name. mlx-lm 0.32.2 and later do: that module
 reads the native checkpoint layout and imports the eight fused Metal kernels, so it does not load the community checkpoints on a Vulkan backend. Set
