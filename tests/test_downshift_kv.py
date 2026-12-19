@@ -1,0 +1,95 @@
+# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+# SPDX-License-Identifier: MIT
+"""Downshift nested INT8->INT4 KV cache: in-span tiering, accuracy vs direct Q4, memory."""
+
+from __future__ import annotations
+
+import hashlib
+import unittest
+
+try:
+    import mlx.core as mx
+
+    from omarchy_mlx.allotrope import LayeredCaches, Policy, Precision, TOKENS_PER_BLOCK
+    from omarchy_mlx.downshift_kv import (
+        DownshiftCache,
+        DownshiftPolicy,
+        kv_tier_footprint,
+        packed_span_nbytes,
+    )
+
+    _HAS_MLX = True
+except ImportError:
+    _HAS_MLX = False
+
+NLAYERS = 4
+B, H, D = 1, 4, 128
+
+
+def _sha(a: mx.array) -> str:
+    mx.eval(a)
+    flat = mx.reshape(mx.view(mx.contiguous(a), mx.uint8), (-1,))
+    return hashlib.sha256(bytes(flat.tolist())).hexdigest()[:16]
+
+
+def _block(seed: int, t: int) -> mx.array:
+    return mx.random.normal((B, H, t, D), dtype=mx.bfloat16, key=mx.random.key(seed))
+
+
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
+class TestDownshift(unittest.TestCase):
+    def test_q4_fits_in_q8_span(self):
+        shape = (1, H, TOKENS_PER_BLOCK, D)
+        q8 = packed_span_nbytes(shape, mx.bfloat16, Precision.Q8)
+        q4 = packed_span_nbytes(shape, mx.bfloat16, Precision.Q4)
+        self.assertLess(q4, q8)
+
+    def test_downshift_matches_direct_q4_policy(self):
+        """After downshift, dense_view matches LayeredCaches stored as Q4 from scratch."""
+        pol_ds = DownshiftPolicy(anchor_layers=1, sink_blocks=0, coarse_bits=8, fine_bits=4)
+        pol_q4 = Policy(anchor_layers=1, mid_bits=Precision.Q4, sink_blocks=0)
+        ds = DownshiftCache(NLAYERS, 1 << 24, pol_ds)
+        ref = LayeredCaches(NLAYERS, pol_q4)
+        for layer in range(NLAYERS):
+            k = _block(layer, 128)
+            v = _block(layer + 100, 128)
+            ds.update(layer, k, v)
+            ref.update(layer, k, v)
+        ds.downshift_cold_blocks(keep_warm_blocks=0)
+        for layer in range(NLAYERS):
+            dk, dv = ds.dense_view(layer)
+            rk, rv = ref.dense_view(layer)
+            mx.eval(dk, dv, rk, rv)
+            self.assertTrue(bool(mx.all(dk == rk).item()), layer)
+            self.assertTrue(bool(mx.all(dv == rv).item()), layer)
+
+    def test_zero_copy_span_stable(self):
+        pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
+        c = DownshiftCache(NLAYERS, 1 << 23, pol)
+        c.update(0, _block(1, 64), _block(2, 64))
+        offs = [(p.span.offset, p.span.nbytes) for p in c.vpt.pages(0, "k")]
+        c.downshift_block(0, "k", 0)
+        after = [(p.span.offset, p.span.nbytes) for p in c.vpt.pages(0, "k")]
+        self.assertEqual(offs, after)
+
+    def test_downshift_saves_logical_bytes(self):
+        pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
+        c = DownshiftCache(NLAYERS, 1 << 24, pol)
+        for layer in range(NLAYERS):
+            c.update(layer, _block(layer, 192), _block(layer + 9, 192))
+        used_q8 = c.slab.used_bytes
+        saved = c.downshift_cold_blocks(keep_warm_blocks=1)
+        self.assertGreater(saved, 0)
+        st = c.tier_stats()
+        self.assertGreater(st["pages_q4"], 0)
+        # span not shrunk — slab footprint unchanged; saved counts packed payload shrink
+        self.assertEqual(c.slab.used_bytes, used_q8)
+
+    def test_kv_tier_footprint_monotone(self):
+        small = kv_tier_footprint(NLAYERS, 4096, H, D, fine_block_fraction=0.0)
+        large = kv_tier_footprint(NLAYERS, 4096, H, D, fine_block_fraction=1.0)
+        self.assertLess(large["kv_bytes_total"], small["kv_bytes_total"])
+
+
+if __name__ == "__main__":
+    unittest.main()
