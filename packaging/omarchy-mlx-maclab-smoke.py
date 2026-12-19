@@ -37,6 +37,7 @@ def _venv_has_mlx(py: str) -> bool:
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -49,7 +50,7 @@ def _run_once(model: str) -> dict:
         PY, str(BENCH), "--model", model, "--prompt", PROMPT,
         "--tokens", str(TOKENS), "--temp", "0", "--warmup-tokens", "0",
     ]
-    done = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
+    done = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600, check=False)
     if done.returncode == 4:
         _emit("decode benchmark refused (likely OOM)")
     if done.returncode == 3:

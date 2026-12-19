@@ -59,6 +59,7 @@ class MaclabSmokeInterpreterTest(unittest.TestCase):
                 text=True,
                 timeout=60,
                 cwd=REPO,
+                check=False,
             )
             self.assertEqual(done.returncode, 0, msg=done.stderr)
             out = json.loads(done.stdout.strip())
