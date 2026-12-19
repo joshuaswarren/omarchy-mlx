@@ -1769,6 +1769,8 @@ omarchy_shader(sdpa_decode_split_q8_ms_p1_r1_bf16_hd256 shaders/sdpa_decode_spli
 omarchy_shader(sdpa_decode_split_q8_ms_p1_r2_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=2 -DSPLIT_BITS=8 -DHEAD_DIM=256)
 omarchy_shader(sdpa_decode_split_q8_ms_p1_r4_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=4 -DSPLIT_BITS=8 -DHEAD_DIM=256)
 omarchy_shader(sdpa_decode_split_q8_ms_p1_r8_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=8 -DSPLIT_BITS=8 -DHEAD_DIM=256)
+omarchy_shader(sdpa_decode_split_q8_ms_p1_r8_stage64_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp
+               -DSPLIT_R=8 -DSPLIT_BITS=8 -DHEAD_DIM=256 -DSTAGE_K64=1)
 omarchy_shader(sdpa_decode_split_q4_ms_p1_r1_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=1 -DSPLIT_BITS=4 -DHEAD_DIM=256)
 omarchy_shader(sdpa_decode_split_q4_ms_p1_r2_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=2 -DSPLIT_BITS=4 -DHEAD_DIM=256)
 omarchy_shader(sdpa_decode_split_q4_ms_p1_r4_bf16_hd256 shaders/sdpa_decode_split_q8_ms_p1.comp -DSPLIT_R=4 -DSPLIT_BITS=4 -DHEAD_DIM=256)

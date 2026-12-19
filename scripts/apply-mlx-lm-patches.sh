@@ -113,6 +113,7 @@ SERIES_PATCHES=(
   mlx-lm-deferred-yield-timing.patch
   mlx-lm-q8-sdpa-decode.patch
   mlx-lm-q4-sdpa-decode.patch
+  mlx-lm-kv8-qsa.patch
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
@@ -732,6 +733,8 @@ apply mlx-lm-q8-sdpa-decode.patch
 # mirrored-gate contract as the q8 patch. Opt out:
 # MLX_OMARCHY_Q4_SDPA_DECODE=0.
 apply mlx-lm-q4-sdpa-decode.patch
+# Route HD256, eight queries per KV head, before the generic QMM path scales Q.
+apply mlx-lm-kv8-qsa.patch
 # Admit affine-q4 KV caches (bits == 4) into the fused
 # mx.fast.quantized_sdpa_decode decode block: the C++ kernel family gained
 # the bits==4 sibling this cycle (SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128),

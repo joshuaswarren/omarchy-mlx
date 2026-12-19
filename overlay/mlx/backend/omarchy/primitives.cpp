@@ -43848,6 +43848,14 @@ void QuantizedSdpaDecode::eval_gpu(
     p1.dims = (mask != nullptr && mask->shape(2) > 1)
         ? checked_u32(mask->strides()[2], tag, out)
         : 0u;
+    // 64 packed keys, 128 mask entries, scores, maxima/sums and the PV fold.
+    constexpr uint32_t kStage64Bytes =
+        64u * 256u + (128u + 8u * 128u + 2u * 8u * 4u + 4u * 256u) * sizeof(float);
+    const bool stage64 = hd256 && bits_ == 8 && q8_group == 8u &&
+        q8_caps.max_compute_shared_memory_size >= kStage64Bytes &&
+        (omarchy::is_apple_driver_id(q8_caps.driver_id) ||
+         q8_caps.driver_id == VK_DRIVER_ID_MESA_RADV) &&
+        decode_path_override("MLX_OMARCHY_SDPA_KV8_STAGE64") != 0;
     const omarchy::ComputeKernel p1_kernel = hd256
         ? (bits_ == 4
                ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd256
@@ -43857,7 +43865,8 @@ void QuantizedSdpaDecode::eval_gpu(
                : (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd256
                   : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd256
                   : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd256
-                                   : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256))
+                  : stage64 ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256
+                            : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256))
         : (bits_ == 4
                ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128
                   : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128

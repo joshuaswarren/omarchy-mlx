@@ -3256,6 +3256,7 @@ enum class ComputeKernel : uint16_t {
   // GFX1201. Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16,
   QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16,
+  SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256,
   Count,
 };
 
