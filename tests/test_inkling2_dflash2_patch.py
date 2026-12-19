@@ -234,6 +234,16 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
                 {"format": "float-quantized"},
             )
 
+    def test_invalid_speculator_taps_and_missing_fields(self) -> None:
+        with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+            for taps in ([], [-1, 48], [41, 41, 48], [42, 41, 48]):
+                with self.assertRaisesRegex(ValueError, "tap positions"):
+                    mod._normalize_dflash2_config(dict(REDHAT_DFLASH2_CONFIG, aux_hidden_state_layer_ids=taps))
+            cfg = REDHAT_DFLASH2_CONFIG.copy()
+            del cfg["mask_token_id"]
+            with self.assertRaisesRegex(ValueError, "mask_token_id"):
+                mod._normalize_dflash2_config(cfg)
+
     def test_unsupported_speculators_variants_are_refused(self) -> None:
         cases = {
             "sliding_window_non_causal": (False, NotImplementedError),

@@ -71,16 +71,3 @@ def test_only_a_matching_relation_selects_a_drafter(monkeypatch):
     assert od.discover_drafter(TARGET) == DRAFT
     with pytest.raises(FileNotFoundError, match=DRAFT):
         od.cached_drafter(DRAFT)
-
-
-def test_speculators_config_uses_input_taps_including_embedding_zero():
-    cfg = {
-        **CONFIG, 'speculators_model_type': 'dflash2', 'aux_hidden_state_layer_ids': [0, 41, 42, 47, 48],
-        'mask_token_id': 200058, 'block_size': 8, 'conv_kernel_size': 2, 'conv_group_size': 16,
-        'selector_rank': 256, 'selector_top_k': 16,
-        'transformer_layer_config': {'hidden_size': 2304, 'num_hidden_layers': 3},
-    }
-    native = od.normalize_config(cfg)
-    assert native['dflash_config']['target_layer_ids'] == [0, 41, 42, 47, 48]
-    assert native['num_hidden_layers'] == 3 and native['dflash_config']['mask_token_id'] == 200058
-    assert od.normalize_config(native) == native

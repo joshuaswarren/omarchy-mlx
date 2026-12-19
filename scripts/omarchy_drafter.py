@@ -104,23 +104,3 @@ def cached_drafter(repo_id: str) -> Path:
         if not file.is_file() or not file.stat().st_size:
             raise FileNotFoundError(f'Drafter {repo_id} lacks {name}. Run: hf download {repo_id}')
     return path
-
-
-def normalize_config(cfg):
-    """Translate Speculators taps to Inkling's zero-based layer inputs plus final output."""
-    if 'dflash_config' in cfg:
-        return cfg
-    if cfg.get('speculators_model_type') != 'dflash2':
-        raise ValueError('Expected an Inkling DFlash2 drafter')
-    keys = ('mask_token_id', 'block_size', 'conv_kernel_size', 'conv_group_size', 'selector_rank', 'selector_top_k')
-    required = ('aux_hidden_state_layer_ids', 'transformer_layer_config', *keys)
-    missing = [key for key in required if key not in cfg]
-    if missing:
-        raise ValueError(f'DFlash2 config lacks {", ".join(missing)}')
-    taps = cfg['aux_hidden_state_layer_ids']
-    if not taps or taps != sorted(set(taps)) or taps[0] < 0:
-        raise ValueError('Expected increasing DFlash2 tap positions')
-    draft = {key: cfg[key] for key in keys}
-    draft['target_layer_ids'] = taps
-    draft['sample_from_anchor'] = cfg.get('sample_from_anchor', False)
-    return {**cfg['transformer_layer_config'], 'dflash_config': draft}

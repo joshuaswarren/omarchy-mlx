@@ -130,8 +130,9 @@ def exercise_dflash(root):
     from mlx.utils import tree_flatten
     from mlx_lm.generate import generate_step, stream_generate
     from mlx_lm.models.inkling2 import Model
-    from mlx_lm.models.inkling2.dflash2 import Inkling2DFlash2, load_dflash2
-    from mlx_lm.omarchy_drafter import normalize_config
+    from mlx_lm.models.inkling2.dflash2 import (
+        Inkling2DFlash2, _normalize_dflash2_config, dflash2_generate_step, load_dflash2,
+    )
     from mlx_lm.tokenizer_utils import TokenizerWrapper
     from tests.test_mlx_lm_inkling2_load import micro_model_args
 
@@ -140,7 +141,7 @@ def exercise_dflash(root):
     cfg = {
         'architectures': ['DFlash2DraftModel'], 'speculators_model_type': 'dflash2',
         'aux_hidden_state_layer_ids': [0, 41, 42, 47, 48], 'sample_from_anchor': True,
-        'mask_token_id': 127, 'block_size': 4, 'selector_rank': 8, 'selector_top_k': 4,
+        'mask_token_id': 127, 'block_size': 8, 'selector_rank': 8, 'selector_top_k': 4,
         'conv_kernel_size': 2, 'conv_group_size': 16,
         'transformer_layer_config': {
             'hidden_size': 64, 'num_hidden_layers': 1, 'num_attention_heads': 4,
@@ -149,12 +150,13 @@ def exercise_dflash(root):
             'vocab_size': 128, 'intermediate_size': 128,
         },
     }
-    model = Inkling2DFlash2(normalize_config(cfg))
+    model = Inkling2DFlash2(_normalize_dflash2_config(cfg))
     weights = {k.removesuffix('.weight') if 'codebook' in k else k: v
                for k, v in tree_flatten(model.parameters())}
     mx.save_safetensors(str(root / 'model.safetensors'), weights)
     (root / 'config.json').write_text(json.dumps(cfg))
     draft = load_dflash2(target, root)
+    assert draft.sample_from_anchor and not draft.input_embed_norm
     vocab = root / 'draft.bin'
     vocab.write_bytes(struct.pack('<32i', *range(32)))
 
@@ -179,6 +181,46 @@ def exercise_dflash(root):
     rows = list(stream_generate(target, Tokens(), prompt, draft_model=draft, max_tokens=8,
                                 draft_vocab=vocab, prompt_copy=True, gate=False))
     assert [int(row.token) for row in rows] == reference
+
+    # Force four misses after one accepted proposal, then accept the whole prefix.
+    reference = [int(t) for t, _ in generate_step(prompt, target, max_tokens=32)]
+    widths = []
+    positions = []
+
+    class TracedTarget:
+        def __getattr__(self, name):
+            return getattr(target, name)
+
+        def __call__(self, x, cache, capture):
+            if positions:
+                widths.append(x.shape[1])
+                assert cache[0][0].offset == prompt.size + positions[-1] - 1
+            return target(x, cache=cache, capture=capture)
+
+    def propose(anchor, ctx, cache, model, block_size, *args):
+        draft.observe(ctx, cache)
+        pos = cache[0].offset - prompt.size + 1
+        positions.append(pos)
+        assert anchor == reference[pos - 1]
+        proposal = reference[pos:pos + block_size - 1]
+        if pos < 9:
+            proposal[1] = (proposal[1] + 1) % 128
+        return mx.array(proposal, mx.int32)
+
+    draft.draft_block = propose
+    for block_size in (None, 8):
+        positions.clear()
+        widths.clear()
+        tokens = list(dflash2_generate_step(
+            prompt, TracedTarget(), draft, max_tokens=len(reference), gate=False, block_size=block_size,
+        ))
+        assert [t for t, _, _ in tokens] == reference
+        assert positions[:4] == [1, 3, 5, 7]
+        assert all(2 <= w <= 8 for w in widths)
+        if block_size is None:
+            assert min(widths[:4]) < 8
+        else:
+            assert widths[:4] == [8] * 4
 
 
 if __name__ == '__main__':

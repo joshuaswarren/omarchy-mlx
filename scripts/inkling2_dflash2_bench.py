@@ -14,6 +14,11 @@ off. --slot-probe replaces the timing pass with a teacher-forced probe: for
 anchors p in the plain greedy output, which token S[p+s+o] each draft slot s
 predicts, with normed (embed) and raw (embed_tokens) block embeddings.
 
+--verify-abba PROMPT compares explicit fixed width (A) to the adaptive
+default (B) in ABBA order, for each gate setting. Check every target
+width from 2 to 8 against the same single-row context before timing.
+Use a release wheel without GPU profiling for this measurement.
+
 Done rules: every drafted run token-identical to plain decode, and 0 bit
 diffs between M=1 and M=8 rows. Draft+verify is greedy-exact by
 construction, so any divergence is a defect, not a slower kernel.
@@ -69,6 +74,8 @@ def summarize(rows):
             arm = "plain"
         elif r.get("kind") == "dflash2":
             arm = f"{r['drafter']}/gate={'on' if r['gate'] else 'off'}"
+            if "verify" in r:
+                arm += "/" + r["verify"]
         else:
             continue
         cells.setdefault((r["prompt"], arm), []).append(r)
@@ -83,7 +90,7 @@ def summarize(rows):
 
 
 def defects(rows):
-    return [r for r in rows if r.get("parity") is False or r.get("m1_vs_m8_bit_diffs", 0) != 0]
+    return [r for r in rows if r.get("parity") is False or r.get("m1_vs_m8_bit_diffs") or r.get("bit_diffs")]
 
 
 def parse_spec(spec):
@@ -112,6 +119,12 @@ def self_test():
     assert s["p"]["d/gate=off"] == {"tok_s_median": 165.0, "drafted_median": 214.0, "rounds": 2}, s
     assert defects(rows) == []
     assert len(defects(rows + [{"kind": "dflash2", "parity": False}, {"kind": "row_exact", "m1_vs_m8_bit_diffs": 3}])) == 2
+    assert defects([{"kind": "row_exact", "width": 3, "bit_diffs": 1}])
+    paired = [dict(rows[-1], verify=arm, tok_s=speed) for arm, speed in
+              [("fixed", 90), ("adaptive", 110), ("adaptive", 114), ("fixed", 92)]]
+    summary = summarize(paired)["p"]
+    assert summary["d/gate=off/fixed"]["tok_s_median"] == 91
+    assert summary["d/gate=off/adaptive"]["tok_s_median"] == 112
     assert parse_spec("rh=RedHatAI/x@abc") == ("rh", "RedHatAI/x", "abc")
     try:
         parse_spec("rh=RedHatAI/x")
@@ -131,12 +144,21 @@ def main():
     ap.add_argument("--fp8-check", default=None, help="FP8NAME:BF16NAME")
     ap.add_argument("--alignment-ab", default=None, help="drafter NAME to rerun with sample_from_anchor off")
     ap.add_argument("--slot-probe", default=None, help="prompt name: teacher-forced slot probe instead of timing")
+    ap.add_argument("--verify-abba", choices=PROMPTS, help="fixed vs adaptive verification on one prompt")
     ap.add_argument("--out", default=None, help="also append JSON lines here")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         self_test()
         return 0
+    if args.verify_abba:
+        if args.slot_probe or args.alignment_ab or args.fp8_check:
+            ap.error("--verify-abba requires a separate run")
+        if args.tokens <= SKIP or args.rounds < 1:
+            ap.error("--verify-abba requires more than four tokens and at least one round")
+        from mlx_provenance import require_match
+
+        print(require_match(), file=sys.stderr)
     if not args.target or not args.drafter:
         ap.error("--target and at least one --drafter are required")
     try:
@@ -219,9 +241,10 @@ def run(args, trepo, trev, specs, out):
                 t0 = time.perf_counter()
         return toks, (len(toks) - SKIP) / (time.perf_counter() - t0)
 
-    def drafted(d, pid, n, gate):
+    def drafted(d, pid, n, gate, block_size=None):
         toks, nd, t0 = [], 0, None
-        for i, item in enumerate(df2.dflash2_generate_step(mx.array(pid), model, d, max_tokens=n, gate=gate)):
+        stream = df2.dflash2_generate_step(mx.array(pid), model, d, max_tokens=n, gate=gate, block_size=block_size)
+        for i, item in enumerate(stream):
             toks.append(int(item[0]))
             nd += bool(item[2])
             if i == SKIP - 1:
@@ -231,6 +254,10 @@ def run(args, trepo, trev, specs, out):
     if args.slot_probe:
         probe(args, mx, model, ids[args.slot_probe], plain, drafts, make_prompt_cache, record)
         return rows
+
+    if args.verify_abba:
+        ids = {args.verify_abba: ids[args.verify_abba]}
+        record(kind="module", sha256=hashlib.sha256(Path(df2.__file__).read_bytes()).hexdigest())
 
     for p, pid in ids.items():
         ctx, nxt = pid[:-8], pid[-8:]
@@ -247,10 +274,23 @@ def run(args, trepo, trev, specs, out):
         record(kind="row_exact", prompt=p, m1_vs_m8_bit_diffs=int((one.view(view) != many.view(view)).sum().item()),
                dtype=str(one.dtype), elements=int(one.size))
 
-    plain(ids["chat"], 32)
+        if args.verify_abba:
+            for width in range(2, 8):
+                cache = make_prompt_cache(model)
+                mx.eval(model(mx.array([ctx]), cache=cache))
+                block = model(mx.array([nxt[:width]]), cache=cache)[0]
+                diff = (one[:width].view(view) != block.view(view)).sum().item()
+                record(kind="row_exact", prompt=p, width=width, bit_diffs=int(diff), elements=int(block.size))
+            if defects(rows):
+                return rows
+
+    warm = ids[args.verify_abba or "chat"]
+    plain(warm, 32)
     for d in drafts.values():
-        drafted(d, ids["chat"], 32, False)
-        drafted(d, ids["chat"], 32, True)
+        for gate in (False, True):
+            if args.verify_abba:
+                drafted(d, warm, 32, gate, d.block_size)
+            drafted(d, warm, 32, gate)
 
     for r in range(1, args.rounds + 1):
         for p, pid in ids.items():
@@ -259,10 +299,19 @@ def run(args, trepo, trev, specs, out):
             record(kind="plain", round=r, prompt=p, tok_s=round(tps, 2), tokens=len(ref), sha=sha16(ref))
             for name, d in drafts.items():
                 for gate in (False, True):
-                    toks, dtps, nd = drafted(d, pid, args.tokens, gate)
-                    ok, first = parity(toks, ref)
-                    record(kind="dflash2", round=r, prompt=p, drafter=name, gate=gate, tok_s=round(dtps, 2), x=round(dtps / tps, 3),
-                           drafted=nd, tokens=len(toks), parity=ok, first_diff=first, sha=sha16(toks[: len(ref)]))
+                    order = ("fixed", "adaptive", "adaptive", "fixed") if args.verify_abba else (None,)
+                    for leg, mode in enumerate(order, 1):
+                        if mode:
+                            mx.clear_cache()
+                        width = d.block_size if mode == "fixed" else None
+                        toks, dtps, nd = drafted(d, pid, args.tokens, gate, width)
+                        ok, first = parity(toks, ref)
+                        if mode:
+                            ok = ok and len(toks) == len(ref) == args.tokens
+                        record(kind="dflash2", round=r, prompt=p, drafter=name, gate=gate,
+                               tok_s=round(dtps, 2), x=round(dtps / tps, 3), drafted=nd, tokens=len(toks),
+                               parity=ok, first_diff=first, sha=sha16(toks[: len(ref)]),
+                               **({"verify": mode, "leg": leg} if mode else {}))
 
     # CONTRIBUTING.md asks speed results for memory use: the process peak over every timed run, target and drafters loaded.
     record(kind="memory", peak_gb=round(mx.get_peak_memory() / 2**30, 2), active_gb=round(mx.get_active_memory() / 2**30, 2))
