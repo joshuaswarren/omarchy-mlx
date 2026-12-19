@@ -264,6 +264,9 @@ def run(args, trepo, trev, specs, out):
                     record(kind="dflash2", round=r, prompt=p, drafter=name, gate=gate, tok_s=round(dtps, 2), x=round(dtps / tps, 3),
                            drafted=nd, tokens=len(toks), parity=ok, first_diff=first, sha=sha16(toks[: len(ref)]))
 
+    # CONTRIBUTING.md asks speed results for memory use: the process peak over every timed run, target and drafters loaded.
+    record(kind="memory", peak_gb=round(mx.get_peak_memory() / 2**30, 2), active_gb=round(mx.get_active_memory() / 2**30, 2))
+
     if args.alignment_ab:
         d = drafts[args.alignment_ab]
         d.sample_from_anchor = not d.sample_from_anchor
