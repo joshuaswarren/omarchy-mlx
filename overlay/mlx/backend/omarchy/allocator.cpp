@@ -250,6 +250,75 @@ VulkanBuffer make_weight_buffer(
 
 } // namespace
 
+// Destroy every staging-ring buffer. Only safe once no submitted command can
+// still read them (teardown runs DeviceWaitIdle first); the upload error path
+// must NOT use this — it drops the references and lets VkDevice destruction
+// reclaim the memory, exactly like the legacy single-slot path did.
+void Device::destroy_weight_staging_ring() {
+  auto& dt = vk::device_table();
+  for (size_t i = 0; i < weight_staging_ring_.size(); ++i) {
+    if (weight_staging_ring_[i] != VK_NULL_HANDLE) {
+      if (weight_staging_ring_memory_[i] != VK_NULL_HANDLE) {
+        dt.UnmapMemory(device_, weight_staging_ring_memory_[i]);
+      }
+      dt.DestroyBuffer(device_, weight_staging_ring_[i], nullptr);
+      if (weight_staging_ring_memory_[i] != VK_NULL_HANDLE) {
+        dt.FreeMemory(device_, weight_staging_ring_memory_[i], nullptr);
+      }
+    }
+  }
+  weight_staging_ring_.clear();
+  weight_staging_ring_memory_.clear();
+  weight_staging_ring_data_.clear();
+  weight_staging_ring_encoder_.clear();
+  weight_staging_ring_pending_.clear();
+  weight_staging_ring_cursor_ = 0;
+  weight_staging_ring_pending_count_ = 0;
+  weight_staging_coherent_ = false;
+  weight_staging_in_flight_ = false;
+}
+
+// Drop the ring references without destroying: a submitted copy may still be
+// reading the mapped memory, so the allocations are left for VkDevice
+// destruction to reclaim (the legacy error path's contract).
+void Device::abandon_weight_staging_ring() {
+  weight_staging_ring_.clear();
+  weight_staging_ring_memory_.clear();
+  weight_staging_ring_data_.clear();
+  weight_staging_ring_encoder_.clear();
+  weight_staging_ring_pending_.clear();
+  weight_staging_ring_cursor_ = 0;
+  weight_staging_ring_pending_count_ = 0;
+  weight_staging_coherent_ = false;
+  weight_staging_in_flight_ = false;
+}
+
+namespace {
+// Ring depth for coalesced weight uploads: read once per process.
+// Default is the legacy single-slot path (per-chunk synchronize):
+// on GFX1201 (RX 9070, RADV) a 64-deep ring measured SLOWER end-to-end than
+// legacy on Qwen3.8-9B-4Bit load (21.4s vs 14.8s wall, 4-token legs; the
+// load phase is per-tensor host-bound, not submission-bound), so coalescing
+// stays opt-in only (receipts/2026-12-16-vibe-rx9070-coalesce.md).
+// MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces legacy;
+// MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the depth (<=1 = legacy).
+size_t weight_staging_ring_slots() {
+  static const size_t slots = [] {
+    if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE")) {
+      if (std::strcmp(e, "0") == 0) {
+        return size_t{1};
+      }
+    }
+    if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_STAGING_RING")) {
+      const long long n = std::atoll(e);
+      return n > 1 ? static_cast<size_t>(n) : size_t{1};
+    }
+    return size_t{1};
+  }();
+  return slots;
+}
+} // namespace
+
 void Device::upload_weights(
     CommandEncoder& encoder,
     VkBuffer destination,
@@ -257,48 +326,107 @@ void Device::upload_weights(
     io::Reader& reader,
     size_t file_offset) {
   std::lock_guard lk(weight_upload_mutex_);
-  if (weight_staging_in_flight_) {
+  if (weight_staging_in_flight_ && weight_staging_ring_slots() <= 1) {
     throw std::runtime_error("[omarchy] previous weight upload did not complete");
   }
-  if (weight_staging_ == VK_NULL_HANDLE) {
-    const auto staging = make_weight_buffer(*this, kWeightStagingBytes, true, 0);
-    weight_staging_ = staging.buffer;
-    weight_staging_memory_ = staging.memory;
-    weight_staging_data_ = staging.data;
-    weight_staging_coherent_ = staging.coherent;
+  const size_t slots = weight_staging_ring_slots();
+  if (weight_staging_ring_.size() != slots) {
+    // (Re)allocate the ring: the first call, or an env change between calls
+    // in tests. Every pending slot's copy must be covered by a synchronize
+    // on the encoder that recorded it before the buffers are destroyed.
+    for (size_t i = 0; i < weight_staging_ring_pending_.size(); ++i) {
+      if (weight_staging_ring_pending_[i] &&
+          weight_staging_ring_encoder_[i] != nullptr) {
+        weight_staging_ring_encoder_[i]->synchronize("inference weight upload");
+      }
+    }
+    weight_staging_ring_pending_count_ = 0;
+    std::fill(weight_staging_ring_pending_.begin(),
+              weight_staging_ring_pending_.end(), char{0});
+    weight_staging_in_flight_ = false;
+    destroy_weight_staging_ring();
+    for (size_t i = 0; i < slots; ++i) {
+      const auto staging = make_weight_buffer(*this, kWeightStagingBytes, true, 0);
+      weight_staging_ring_.push_back(staging.buffer);
+      weight_staging_ring_memory_.push_back(staging.memory);
+      weight_staging_ring_data_.push_back(staging.data);
+      weight_staging_ring_encoder_.push_back(nullptr);
+      weight_staging_ring_pending_.push_back(0);
+      weight_staging_coherent_ = staging.coherent;
+    }
+    weight_staging_ring_cursor_ = 0;
   }
-  auto* data = static_cast<char*>(weight_staging_data_);
   size_t copies = 0;
   for (size_t offset = 0; offset < bytes;) {
     const auto chunk = weight_upload_chunk(bytes, offset);
+    const size_t slot = weight_staging_ring_cursor_ % slots;
+    if (weight_staging_ring_pending_[slot]) {
+      // This slot's previous chunk may still be read by the GPU from the
+      // mapped staging memory. Synchronize on the encoder that recorded it
+      // (committing its open batch and joining its completion timeline), so
+      // the host write below can never race that copy. Clear only slots whose
+      // copy was recorded on this encoder — other streams may still be pending.
+      CommandEncoder* slot_encoder =
+          weight_staging_ring_encoder_[slot] != nullptr
+              ? weight_staging_ring_encoder_[slot]
+              : &encoder;
+      slot_encoder->synchronize("inference weight upload");
+      for (size_t i = 0; i < weight_staging_ring_pending_.size(); ++i) {
+        if (!weight_staging_ring_pending_[i]) {
+          continue;
+        }
+        if (weight_staging_ring_encoder_[i] == slot_encoder) {
+          weight_staging_ring_pending_[i] = 0;
+          if (weight_staging_ring_pending_count_ > 0) {
+            weight_staging_ring_pending_count_--;
+          }
+        }
+      }
+      if (weight_staging_ring_pending_count_ == 0) {
+        weight_staging_in_flight_ = false;
+      }
+    }
+    auto* data = static_cast<char*>(weight_staging_ring_data_[slot]);
     reader.read(data, chunk.read_bytes, file_offset + offset);
     std::memset(data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
     if (!weight_staging_coherent_) {
       VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-      range.memory = weight_staging_memory_;
+      range.memory = weight_staging_ring_memory_[slot];
       range.size = VK_WHOLE_SIZE;
       VKX_CHECK(vk::device_table().FlushMappedMemoryRanges(device_, 1, &range));
     }
-    InFlightFlag in_flight(weight_staging_in_flight_);
     try {
-      encoder.copy_buffer(weight_staging_, destination, chunk.copy_bytes, 0, offset);
-      encoder.synchronize("inference weight upload");
+      encoder.copy_buffer(
+          weight_staging_ring_[slot], destination, chunk.copy_bytes, 0, offset);
     } catch (...) {
-      // The submitted copy may still read the staging buffer. Leave it
+      // A submitted copy may still read the staging ring. Leave it
       // unreferenced so the next upload allocates fresh storage instead of
-      // overwriting mapped memory the GPU is reading; DestroyDevice reclaims
-      // the abandoned allocation at teardown.
-      weight_staging_ = VK_NULL_HANDLE;
-      weight_staging_memory_ = VK_NULL_HANDLE;
-      weight_staging_data_ = nullptr;
-      weight_staging_coherent_ = false;
+      // overwriting mapped memory the GPU is reading; VkDevice destruction
+      // reclaims the abandoned allocation at teardown.
+      abandon_weight_staging_ring();
       throw;
     }
+    weight_staging_ring_encoder_[slot] = &encoder;
+    weight_staging_ring_pending_[slot] = 1;
+    weight_staging_ring_pending_count_++;
+    weight_staging_in_flight_ = true;
+    weight_staging_ring_cursor_++;
     offset += chunk.read_bytes;
     ++copies;
   }
+  if (slots <= 1) {
+    // Legacy path: every chunk synchronized inside the loop above would
+    // double-wait; the single-slot ring synchronizes on the next wrap, so
+    // flush here to keep the old per-upload completion contract.
+    encoder.synchronize("inference weight upload");
+    std::fill(weight_staging_ring_pending_.begin(),
+              weight_staging_ring_pending_.end(), char{0});
+    weight_staging_ring_pending_count_ = 0;
+    weight_staging_in_flight_ = false;
+  }
   if (env_flag("MLX_OMARCHY_VRAM_WEIGHTS_LOG")) {
-    std::fprintf(stderr, "[omarchy-weights] uploaded_bytes=%zu copies=%zu\n", bytes, copies);
+    std::fprintf(stderr, "[omarchy-weights] uploaded_bytes=%zu copies=%zu slots=%zu pending=%zu\n",
+                 bytes, copies, slots, weight_staging_ring_pending_count_);
   }
 }
 
