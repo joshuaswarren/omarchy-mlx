@@ -24,18 +24,19 @@ VGPR max. Evidence under receipts/2026-12-18-wg3-rsi1-rx9070-profile/ (gpu-dispa
 
 ## ABBA (median tok/s, parity fd93bd676dcc51ec all legs)
 
-Falsified or neutral (8-leg ABBA, logs in bundle): QMM_FAST_ONLY -2.75%;
-full fast stack -5.9%; BATCH_WORK=0 -3.1%; RESNORM_D4096_MIDSB=1 -2.0%;
-MULTI_R2S16=0 -10.4%; SWIGLU_R2S16=1 -2.0%; CHAIN_KICK=1 -3.7%;
-TAPE_PER_NODE +0.5% (diagnostic). ABBA legs and scripts:
-`receipts/2026-12-18-wg3-rsi1-rx9070-abba/` (`a1`–`a4`, `b1`–`b4`, `prof.log`;
-parity digest `fd93bd676dcc51ec` on every bundled leg).
+Falsified or neutral (8-leg ABBA, logs in bundle — **QMM_FAST_ONLY only**;
+`scripts/m2-rx9070-run.sh` toggles that one env across `a1`–`a4` / `b1`–`b4`):
+QMM_FAST_ONLY -2.75%. Parity digest `fd93bd676dcc51ec` on every bundled leg;
+logs under `receipts/2026-12-18-wg3-rsi1-rx9070-abba/` (`a1`–`a4`, `b1`–`b4`, `prof.log`).
 
 Exploratory single shots (no bundled legs — do not treat as ABBA-verified):
-BATCH_WORK=100000 median +3.6% vs baseline (68.82 vs 71.30 tok/s), 120000 +3.1%,
-200000 regresses. Re-run with matched legs before any admission claim.
+full fast stack -5.9%; BATCH_WORK=0 -3.1%; RESNORM_D4096_MIDSB=1 -2.0%;
+MULTI_R2S16=0 -10.4%; SWIGLU_R2S16=1 -2.0%; CHAIN_KICK=1 -3.7%;
+TAPE_PER_NODE +0.5% (diagnostic); BATCH_WORK=100000 median +3.6% vs baseline
+(68.82 vs 71.30 tok/s), 120000 +3.1%, 200000 regresses. Re-run any lever
+with matched legs before an admission claim.
 
-All reported ABBA arms remain below the +5% gate.
+All single-shot / falsified arms reported here remain below the +5% gate.
 
 ## Conclusion
 
