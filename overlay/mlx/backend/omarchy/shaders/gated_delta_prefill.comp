@@ -108,6 +108,15 @@ float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
 }
 
+float load_beta(uint idx) {
+  if ((params.flags & 16u) != 0u) {
+    uint lo = uint(b_buf.v[2u * idx]);
+    uint hi = uint(b_buf.v[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+  }
+  return bf16_load(b_buf.v[idx]);
+}
+
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if ((bits & 0x7fff0000u) == 0x7f800000u) {
@@ -317,7 +326,7 @@ void main() {
     }
     barrier();
 
-    float beta = bf16_load(b_buf.v[params.aux_offset + t * hv + head]);
+    float beta = load_beta(params.aux_offset + t * hv + head);
     float g = (params.flags & 1u) != 0u ? 0.0f : load_g_scalar(t, head, hv);
     float v_row = bf16_load(v_buf.v[params.aux_size + t_head * dv + row]);
 

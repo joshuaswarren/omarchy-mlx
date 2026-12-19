@@ -17362,6 +17362,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2;
       qmm_groups = (params.matrix_n + 7u) / 8u;
     }
+    // Wide 64-col/WG (1024-lane) F16 lm_head twin of BF16 R2S32W2: same
+    // qmm_lm_r2s32_want gate and 1024-lane sg32 admission as BF16.
+    if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2 &&
+        batch == 1u && params.matrix_n >= 65536u) {
+      const auto& lm_hw = encoder.device().hardware_capabilities();
+      const bool sg32_1024 =
+          lm_hw.subgroup_size == 32u ||
+          lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
+      const bool lm_r2s32_admitted = sg32_1024 &&
+          omarchy::qmm_lm_wg_fits(
+              1024u, caps.max_compute_work_group_invocations,
+              caps.max_compute_work_group_size[0]);
+      const bool past_grid = qmm_groups > omarchy::kMaxComputeGroupCountX;
+      if (lm_r2s32_admitted &&
+          (past_grid ||
+           omarchy::qmm_lm_r2s32_want(
+               caps.device_name, omarchy::env_str("MLX_OMARCHY_LM_R2S32")))) {
+        vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2;
+        qmm_groups = (params.matrix_n + 63u) / 64u;
+      }
+    }
     // Every vec build maps each workgroup to fixed columns. A head that no
     // admitted build covers within the X limit is refused, not truncated.
     if (qmm_groups > omarchy::kMaxComputeGroupCountX) {
@@ -28453,10 +28474,15 @@ void GatedDeltaUpdate::eval_gpu(
         (A_log.dtype() == bfloat16 || A_log.dtype() == float32) &&
         dt_bias.dtype() == bfloat16;
   } else {
-    fused_ready = fused_ready && beta.dtype() == bfloat16;
+    // Upstream MLX v0.33.0 keeps beta in float32 alongside g (mlx/fast.cpp);
+    // prefill shaders load float32 beta via flag bit 16u while preserving
+    // bfloat16 compatibility for callers and exported graphs.
+    fused_ready = fused_ready &&
+        (beta.dtype() == bfloat16 || beta.dtype() == float32);
   }
   bool decode_shape = fused_ready && T == 1 &&
-      (raw_gates_mode || g.dtype() == bfloat16);
+      (raw_gates_mode ||
+       (g.dtype() == bfloat16 && beta.dtype() == bfloat16));
   // compute_g produces float32 gates (exp of f32), so the fused path
   // takes g in f32 or bf16; the shader selects by flag bit2. Raw-gates
   // mode carries no precomputed g.
@@ -28988,9 +29014,10 @@ void GatedDeltaUpdate::eval_gpu(
     params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
     params.dims = static_cast<uint32_t>(T);
     // Scalar g only: [B=1, T, Hv] (ndim gate; B==1 comes from fused_ready).
-    // Bit2 selects the f32 gate load. A mask (offset in shape[3]) selects the
-    // MASKED build of the kernel below.
-    params.flags = (g.dtype() == float32 ? 4u : 0u);
+    // Bit2 selects the f32 gate load, bit4 selects the f32 beta load. A mask
+    // (offset in shape[3]) selects the MASKED build of the kernel below.
+    params.flags = (g.dtype() == float32 ? 4u : 0u) |
+        (beta.dtype() == float32 ? 16u : 0u);
     if (has_mask) {
       params.shape[3] = checked_item_offset(*mask, mask->size(), tag, out);
     }
@@ -29153,7 +29180,8 @@ void GatedDeltaUpdate::eval_gpu(
       params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
       params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
       params.dims = static_cast<uint32_t>(T);
-      params.flags = (g.dtype() == float32 ? 4u : 0u);
+      params.flags = (g.dtype() == float32 ? 4u : 0u) |
+          (beta.dtype() == float32 ? 16u : 0u);
       std::array<omarchy::ComputeBinding, 11> bindings{
           binding(q),      // 0 QBuf
           binding(k),      // 1 KBuf
@@ -29205,7 +29233,8 @@ void GatedDeltaUpdate::eval_gpu(
     params.dims = static_cast<uint32_t>(T);
     // Scalar g only: [B=1, T, Hv] (ndim gate; B==1 comes from fused_ready).
     // Bit2 selects the f32 gate load.
-    params.flags = (g.dtype() == float32 ? 4u : 0u);
+    params.flags = (g.dtype() == float32 ? 4u : 0u) |
+        (beta.dtype() == float32 ? 16u : 0u);
     std::array<omarchy::ComputeBinding, 11> bindings{
         binding(q),      // 0 QBuf
         binding(k),      // 1 KBuf
@@ -29371,7 +29400,9 @@ void GatedDeltaUpdate::eval_gpu(
   params.dims = static_cast<uint32_t>(T);
   params.lhs_gap = kGdnChunk;
   params.rhs_gap = chunks;
-  uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) | (g.dtype() == float32 ? 4u : 0u);
+  uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) |
+      (g.dtype() == float32 ? 4u : 0u) |
+      (beta.dtype() == float32 ? 16u : 0u);
   if (has_mask) {
     params.shape[3] =
         checked_item_offset(*mask, mask->size(), tag, out);
@@ -31460,11 +31491,18 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
   const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
   const bool lm_r2s32_want =
       omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env);
-  // R2S32W2's 1024-lane workgroup is over the 512-lane bound the 32-pin
-  // admission was derived at: native-32 only, checked on hardware truth so a
-  // simulated subgroup_size cannot arm it.
+  // Mirror QuantizedMatmul's subgroup-32 pin admission (primitives.cpp:17198):
+  // native-32 parts and wave64 drivers with requiredSubgroupSize=32 pin up to
+  // 512 / 1024 lanes (e.g. RADV GFX1201) take the same wide lm_head tiles.
+  const auto& lm_hw = encoder.device().hardware_capabilities();
+  const bool sg32 =
+      lm_hw.subgroup_size == 32u ||
+      lm_hw.subgroup_size_32_admitted_max_wg >= 512u;
+  const bool sg32_1024 =
+      lm_hw.subgroup_size == 32u ||
+      lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
   const bool lm_r2s32_admitted = n >= 65536u && (rhs_offset % 2u == 0u) &&
-      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      sg32_1024 &&
       omarchy::qmm_lm_wg_fits(
           1024u, caps.max_compute_work_group_invocations,
           caps.max_compute_work_group_size[0]);
@@ -31472,7 +31510,7 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
       caps.device_name, lm_r2s16_env, lm_r2s32_env, lm_r2s32_admitted);
   if (lm_r2s16_want && n >= 65536u && (rhs_offset % 2u == 0u) &&
       (k % 512u == 0u) && (n % 8u == 0u) && x_size == static_cast<size_t>(k) &&
-      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      sg32 &&
       omarchy::qmm_lm_wg_fits(
           512u, caps.max_compute_work_group_invocations,
           caps.max_compute_work_group_size[0])) {

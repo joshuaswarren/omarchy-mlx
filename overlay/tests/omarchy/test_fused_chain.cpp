@@ -2984,6 +2984,8 @@ TEST_CASE("f16 resnorm epilogue pins 32-lane subgroups on non-32-native drivers"
             ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6) == 1024u);
   CHECK(kernel_subgroup32_workgroup(
             ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2) == 1024u);
 }
 
 TEST_CASE("eager q4 decode gemv residual+norm fold f16 at width 3072") {
@@ -3347,6 +3349,57 @@ TEST_CASE("eager q4 f16 decode swiglu r2s16w2 fast is bit-exact") {
             omarchy::ComputeKernel::QmmVecQ4SwigluF16R2S16W2Fast));
   }
   expect_bit_exact(base, cand, stream);
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 f16 decode gemv word r2s32w2 is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 512;
+  const int n = 65536;
+  auto w = make_linear(n, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] { return project(x, w, stream); };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  setenv("MLX_OMARCHY_LM_R2S32", "0", 1);
+  omarchy::env_note_eval();
+  array base = forward();
+  base.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_LM_R2S32", "1", 1);
+  omarchy::env_note_eval();
+  array cand = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  cand.eval();
+  sync_stream(stream);
+  uint64_t cand_disps = counters().vk_compute_dispatches.load() - before;
+  int64_t cand_kernel = counters().last_dispatched_kernel.load();
+
+  const auto& hw = omarchy::device(0).hardware_capabilities();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32_1024 =
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u;
+  CHECK_EQ(cand_disps, 1);
+  if (sg32_1024) {
+    CHECK_EQ(
+        cand_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2));
+  }
+  expect_bit_exact(base, cand, stream);
+  unsetenv("MLX_OMARCHY_LM_R2S32");
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 

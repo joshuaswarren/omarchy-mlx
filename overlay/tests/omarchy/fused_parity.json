@@ -321,6 +321,14 @@
       "kernels": [
         "QmmVecQ4SwigluF16R2S16W2Fast"
       ]
+    },
+    "gemv-f16-word-r2s32w2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode gemv word r2s32w2 is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4WordSubgroupF16R2S32W2": "QmmVecQ4WordSubgroupF16R2S4W2"
+      },
+      "kernels": []
     }
   },
   "tolerances": {

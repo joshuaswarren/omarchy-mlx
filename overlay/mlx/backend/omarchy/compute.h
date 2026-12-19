@@ -3234,6 +3234,10 @@ enum class ComputeKernel : uint16_t {
   // Opt-in via MLX_OMARCHY_GATHER_QMM_Q8_GROUP4=1. Appended before Count.
   GatherQmmQ8W4Group4BF16,
   GatherQmmQ8W4Group4F16,
+  // F16 twin of QmmVecQ4WordSubgroupBF16R2S32W2 (64 cols/WG, 1024 lanes,
+  // wide lm_head GEMV). Same per-lane FMA order -> 0-ULP.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4WordSubgroupF16R2S32W2,
   Count,
 };
 
