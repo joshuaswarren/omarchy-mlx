@@ -20,7 +20,7 @@ xray. Rank-1 bottleneck: host join wait share 0.7901. Top GPU kernels by
 dispatch time: QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2 458ms/7296 disp;
 QmmVecQ4SwigluBF16R2S32W2FastP2 445ms/3648; QmmVecQ4MultiSubgroup...;
 SdpaDecodeNativeRopeOutgateBF16Hd256 135ms. Shaderstats: spill-free, 72
-VGPR max. Evidence under receipts/2026-12-18-wg3-rsi1-rx9070-profile/.
+VGPR max. Evidence under receipts/2026-12-18-wg3-rsi1-rx9070-profile/ (gpu-dispatch.ndjson.gz, xray-summary.txt, radv.log).
 
 ## ABBA (median tok/s, parity fd93bd676dcc51ec all legs)
 
@@ -28,7 +28,9 @@ Falsified or neutral: QMM_FAST_ONLY -2.75%; full fast stack -5.9%;
 BATCH_WORK=0 -3.1%; RESNORM_D4096_MIDSB=1 -2.0%; MULTI_R2S16=0 -10.4%;
 SWIGLU_R2S16=1 -2.0%; CHAIN_KICK=1 -3.7%; TAPE_PER_NODE +0.5% (diagnostic).
 Best headroom: BATCH_WORK=100000 +3.6% (68.82 vs 71.30), 120000 +3.1%;
-200000 regresses. All below +5% gate.
+200000 regresses. ABBA leg logs and scripts: receipts/2026-12-18-wg3-rsi1-rx9070-abba/.
+
+All below +5% gate.
 
 ## Conclusion
 
