@@ -362,6 +362,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-cuda-quantize-strided-input.patch"
 
+# `__shared__` is a GNU attribute macro under HIP, so a C++11 alignas placed
+# after it lands among the decl-specifiers and ROCm 7.2's clang-21 rejects it
+# (Project Maya #1864: RX 7900 XTX / gfx1100 build stop). alignas-first is
+# accepted by nvcc, HIP clang, and SYCL alike.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-cuda-fp-quantize-alignas-order.patch"
+
 # InklingRelLogitsMask on raw relative states with the rel-head norm folded in
 # (fast::inkling_rel_logits_mask_norm), so the mask does not wait for
 # InklingQkvrConvNorm. Written against the tree above; the omarchy eval and
