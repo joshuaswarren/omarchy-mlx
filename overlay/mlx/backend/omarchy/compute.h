@@ -3294,6 +3294,7 @@ enum class ComputeKernel : uint16_t {
   // op is opt-in only (no production call site defaults to it).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   LmHeadQ2ScreenF32,
+  SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256,
   Count,
 };
 

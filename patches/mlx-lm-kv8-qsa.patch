@@ -1,0 +1,38 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -148,3 +148,34 @@
+     n_repeats = n_q_heads // n_kv_heads
+-
++
++    # QSA gives every head the same boolean selection. Split-K expects
++    # an additive BF16 mask and applies scale inside the score kernel.
++    S = q_keys[0].shape[2]
++    if (
++        bits == 8 and group_size == 64 and D == 256 and B == 1
++        and 1 <= L <= 8 and 0 < S <= 1048576
++        and n_q_heads == n_kv_heads * 8 and n_q_heads <= 65535
++        and queries.dtype == mx.bfloat16
++        and (mask is None or (
++            isinstance(mask, mx.array) and mask.dtype == mx.bool_
++            and mask.shape == (1, 1, L, S)
++        ))
++        and hasattr(mx.fast, "quantized_sdpa_decode")
++        and mx.default_device() == mx.gpu
++        and ("Apple" in (name := mx.device_info().get("device_name", "")) or "RADV" in name)
++        and os.environ.get("MLX_OMARCHY_Q8_SDPA") != "0"
++        and os.environ.get("MLX_OMARCHY_SDPA_SPLIT_Q8") != "0"
++        and all(
++            codes.dtype == mx.uint32 and codes.shape == (1, n_kv_heads, S, 64)
++            and scales.dtype == biases.dtype == mx.bfloat16
++            and scales.shape == biases.shape == (1, n_kv_heads, S, 4)
++            for codes, scales, biases in (q_keys, q_values)
++        )
++    ):
++        if mask is not None:
++            mask = mx.where(mask, mx.array(0, mx.bfloat16), mx.array(-mx.inf, mx.bfloat16))
++        return mx.fast.quantized_sdpa_decode(
++            queries, *q_keys, *q_values, scale=scale, mask=mask,
++            group_size=group_size, bits=bits,
++        )
++
+     queries *= scale

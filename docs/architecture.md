@@ -76,6 +76,15 @@ Each storage-buffer binding covers its array's bytes, not the binned allocation 
 
 `MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
 
+With an affine 8-bit KV cache (group size 64), Qwen4 decode and verification use
+Split-K attention for one to eight BF16 queries. The QSA selection becomes an
+additive mask. On Apple Vulkan and RADV, each workgroup stages 64 packed
+256-element keys in 16 KiB. Two groups of four query heads share each tile.
+The shader keeps the 128-key softmax reduction and skips empty mask blocks.
+It needs 25,344 bytes of shared memory including the scores, mask and value fold.
+Set `MLX_OMARCHY_SDPA_KV8_STAGE64=0` to read keys directly with the same
+Split-K reduction. Set `MLX_OMARCHY_Q8_SDPA=0` to use the mlx-lm matrix products.
+
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 

@@ -173,7 +173,7 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         raise RuntimeError(
             f"EXPECTED_REV_MISMATCH: want {expected_rev!r} in mx.__version__={mx.__version__!r}"
         )
-    if not mx.metal.is_available() and str(mx.default_device()) == "Device(cpu, 0)":
+    if mx.default_device() == mx.cpu:
         if require_runtime:
             raise RuntimeError("GPU device unavailable under --require-runtime")
         print("SKIP: no GPU device available", flush=True)
@@ -203,6 +203,11 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         (8, 16, 4, 9, 513, 0, "per_head", "2d"),
         (4, 16, 4, 12, 260, 0, "bcast", "1d"),
         (8, 16, 2, 17, 131, 0, "per_head", None),
+        (8, 16, 2, 1, 63, 96, "bcast", None),
+        (8, 16, 2, 1, 64, 96, None, None),
+        (8, 16, 2, 2, 65, 96, "bcast", "2d"),
+        (8, 16, 2, 4, 128, 160, "all_masked", None),
+        (8, 16, 2, 8, 257, 320, "qsa", "2d"),
     ]
 
     for bits, hq, hkv, q_len, s, cap, mask_mode, sinks_mode in cases:
@@ -218,10 +223,13 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         mask_mx = None
         mask_np = None
         if mask_mode is not None:
-            mh = 1 if mask_mode == "bcast" else hq
+            mh = hq if mask_mode == "per_head" else 1
             mv = rng.normal(0.0, 1.0, (1, mh, q_len, s)).astype(np.float32)
             if mask_mode == "all_masked":
                 mv.fill(-np.inf)
+            elif mask_mode == "qsa":
+                mv.fill(-np.inf)
+                mv[:, :, :, [0, 31, 32, 63, 64, 127, 256]] = 0.0
             else:
                 mv[:, :, :, ::7] = -np.inf
             mask_mx = mx.array(mv).astype(mx.bfloat16)
@@ -265,6 +273,21 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
             mask=mask_mx, sinks=sinks_mx,
         )
         mx.eval(y_split)
+        if bits == 8 and hq == 8 * hkv:
+            stage = "MLX_OMARCHY_SDPA_KV8_STAGE64"
+            os.environ[stage] = "0"
+            try:
+                direct = mx.fast.quantized_sdpa_decode(
+                    q_mx, kq, ks, kb, vq, vs, vb, scale=scale, group_size=64,
+                    bits=bits, mask=mask_mx, sinks=sinks_mx,
+                )
+                mx.eval(direct)
+                np.testing.assert_array_equal(
+                    np.asarray(y_split.view(mx.uint16)), np.asarray(direct.view(mx.uint16)),
+                    err_msg=f"KV8 stage64 differs from direct: {q_len=} {s=} {mask_mode=}",
+                )
+            finally:
+                os.environ.pop(stage, None)
         os.environ[flag] = "0"
         y_base = mx.fast.quantized_sdpa_decode(
             q_mx, kq, ks, kb, vq, vs, vb,
@@ -295,7 +318,9 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
     p1_q4_r4 = ids["SdpaDecodeSplitQ4MsP1R4BF16Hd256"]
     p1_q8_r4 = ids["SdpaDecodeSplitQ8MsP1R4BF16Hd256"]
     p2_hd256 = ids["SdpaDecodeSplitMsP2BF16Hd256"]
-    for label, bits, q_len, flag_val, expect_ids, forbid_ids in (
+    stage64 = ids["SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256"]
+    direct = ids["SdpaDecodeSplitQ8MsP1R8BF16Hd256"]
+    cases = [
         ("q4_default_L1_S1024", 4, 1, None, (p1_q4_r4, p2_hd256), ()),
         ("q8_default_L1_S1024", 8, 1, None, (p1_q8_r4, p2_hd256), ()),
         ("q4_default_L4_S1024", 4, 4, None, (p1_q4_r4, p2_hd256), ()),
@@ -303,13 +328,21 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         ("q4_default_L12_S1024", 4, 12, None, (p1_q4_r4, p2_hd256), ()),
         ("q4_kill_L1_S1024", 4, 1, "0", (), (p1_q4_r4, p2_hd256)),
         ("q8_kill_L1_S1024", 8, 1, "0", (), (p1_q8_r4, p2_hd256)),
-    ):
+    ]
+    name = mx.device_info().get("device_name", "")
+    if "Apple" in name or "RADV" in name:
+        cases.extend([
+            ("stage64_default", 8, 1, None, (stage64, p2_hd256), (direct,)),
+            ("stage64_kill", 8, 1, "0", (direct, p2_hd256), (stage64,)),
+        ])
+    for label, bits, q_len, flag_val, expect_ids, forbid_ids in cases:
+        kv_heads = 2 if label.startswith("stage64") else 4
         trace_code = (
             "import os, mlx.core as mx\n"
             "mx.random.seed(7)\n"
             f"q = mx.random.normal((1, 16, {q_len}, 256), dtype=mx.bfloat16)\n"
-            "k = mx.random.normal((1, 4, 1024, 256), dtype=mx.bfloat16)\n"
-            "v = mx.random.normal((1, 4, 1024, 256), dtype=mx.bfloat16)\n"
+            f"k = mx.random.normal((1, {kv_heads}, 1024, 256), dtype=mx.bfloat16)\n"
+            f"v = mx.random.normal((1, {kv_heads}, 1024, 256), dtype=mx.bfloat16)\n"
             f"qk = mx.quantize(k, group_size=64, bits={bits})\n"
             f"qv = mx.quantize(v, group_size=64, bits={bits})\n"
             "mx.eval(q, *qk, *qv); mx.synchronize()\n"
@@ -319,7 +352,7 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         )
         env = dict(os.environ)
         env.pop("MLX_OMARCHY_TRACE_DISPATCH", None)
-        flag = f"MLX_OMARCHY_SDPA_SPLIT_Q{bits}"
+        flag = "MLX_OMARCHY_SDPA_KV8_STAGE64" if kv_heads == 2 else f"MLX_OMARCHY_SDPA_SPLIT_Q{bits}"
         if flag_val is None:
             env.pop(flag, None)
         else:
@@ -354,8 +387,10 @@ class TestSdpaSplitQkvHd256(unittest.TestCase):
             self.skipTest("glslc/glslangValidator not installed")
         shader = REPO / "overlay/mlx/backend/omarchy/shaders/sdpa_decode_split_q8_ms_p1.comp"
         with tempfile.TemporaryDirectory() as td:
-            for bits in (4, 8):
-                for r in (1, 2, 4, 8):
+            variants = [(bits, r, []) for bits in (4, 8) for r in (1, 2, 4, 8)]
+            variants.append((8, 8, ["-DSTAGE_K64=1"]))
+            for bits, r, extra in variants:
+                with self.subTest(bits=bits, repeats=r, flags=extra):
                     out = pathlib.Path(td) / f"hd256_q{bits}_r{r}.spv"
                     if glslc:
                         subprocess.run(
@@ -366,6 +401,7 @@ class TestSdpaSplitQkvHd256(unittest.TestCase):
                                 f"-DSPLIT_R={r}",
                                 f"-DSPLIT_BITS={bits}",
                                 "-DHEAD_DIM=256",
+                                *extra,
                                 str(shader),
                                 "-o",
                                 str(out),
@@ -385,6 +421,7 @@ class TestSdpaSplitQkvHd256(unittest.TestCase):
                                 f"-DSPLIT_R={r}",
                                 f"-DSPLIT_BITS={bits}",
                                 "-DHEAD_DIM=256",
+                                *extra,
                                 str(shader),
                                 "-o",
                                 str(out),
