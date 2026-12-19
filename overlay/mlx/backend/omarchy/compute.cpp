@@ -2536,6 +2536,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8:
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd256:
     case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256:

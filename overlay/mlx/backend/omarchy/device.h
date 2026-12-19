@@ -2167,9 +2167,15 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, ui
 // kernel. Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode,
 // DEFER_TOKENS=0: #1055 +1.27% / -0.132 ms/tok + #1059 +0.39% / -0.039 ms/tok
 // 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
-// G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode), and
+// G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode),
 // G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
-// Split-K with sdpa_split_min_keys=768, bit-exact);
+// Split-K with sdpa_split_min_keys=768, bit-exact), and
+// RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1: Qwen3-4B-Instruct-2507-4bit
+// BLK=2 keeps high wave32 occupancy across all k_len; P-core-pinned matched
+// two-wheel ABBA +4.29% prefill / +0.51% decode at ctx=1341 and +5.73% prefill
+// / +1.46% decode at ctx=451, matching unfused greedy digests at both depths;
+// Coreglass xray -20.3% raw / -18.4% clock-normalized SDPA GPU time at
+// ctx=1341; see receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md);
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
 //
 // Excluded on G13G (Apple M1): the 0-ULP claim was falsified there by the
@@ -2183,7 +2189,35 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos ||
-      device_name.find("G18G") != std::string::npos;
+      device_name.find("G18G") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// Default key-unroll block size (2, 4, or 8) for the G13C HD=128
+// SdpaOnlineRope kernel when MLX_OMARCHY_SDPA_G13C_BLK is unset.
+// - Below 1024 keys, every part uses BLK=2 (SdpaDecodeOnlineRopeSg32BF16Hd128G13C).
+// - At k_len >= 1024:
+//   - G13D keeps BLK=8 (unmeasured against BEY-05).
+//   - RADV GFX1201 (RX 9070, RDNA4) keeps BLK=2: Coreglass xray at ctx=1341
+//     shows clock-normalized SDPA time rising monotonically with block size
+//     (BLK=2 132.01 ms / 0.610x QmmRes < BLK=4 155.03 ms / 0.681x < BLK=6
+//     161.39 ms / 0.725x < BLK=8 164.11 ms / 0.731x < base 169.65 ms / 0.748x),
+//     and P-core-pinned interleaved ABBA gives BLK=2 +5.80% decode over base
+//     (+6.90% over BLK=4, 4/4 rounds) while matching the unfused greedy digest.
+//   - All other sdpa_g13c parts take BLK=4 at k_len >= 1024 (BEY-05).
+// Pure.
+inline uint32_t sdpa_g13c_default_blk(
+    const std::string& device_name, uint32_t k_len) {
+  if (k_len < 1024u) {
+    return 2u;
+  }
+  if (device_name.find("G13D") != std::string::npos) {
+    return 8u;
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return 2u;
+  }
+  return 4u;
 }
 
 // G14C-gated HD=256 non-split SdpaOnlineRope fast path (parallel Phase-A
@@ -3794,11 +3828,14 @@ inline bool rope_norm_pair_decode_default_part(const std::string& device_name) {
 // full-width half-split RoPE for head_dim == 128 (FastRopeNormSg128BF16):
 // the same subgroupShuffleXor 128-element tree, 0-ULP bit-identical to
 // FastRopeNormBF16W128, at 8 rows per workgroup. Default on for the parts
-// whose paired ABBA lands positive; MLX_OMARCHY_ROPE_NORM_SG128=0/1
-// overrides on any part. Pure.
+// whose paired ABBA lands positive (G13C, G16S, and RADV GFX1201: RX 9070
+// Qwen3-4B prefill -30.0% kernel time 100.73->70.51 ms, +4.16% disjoint
+// prefill at ctx=449, +2.11% at ctx=1345, 0-ULP bit-exact);
+// MLX_OMARCHY_ROPE_NORM_SG128=0/1 overrides on any part. Pure.
 inline bool rope_norm_sg128_default_part(const std::string& device_name) {
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G16S") != std::string::npos;
+      device_name.find("G16S") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // The 128-wide subgroup norm at the fused rope+norm dispatch
