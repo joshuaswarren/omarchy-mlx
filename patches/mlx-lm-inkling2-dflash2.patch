@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1223 @@
+@@ -0,0 +1,1229 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -645,6 +645,8 @@ index 0000000..1111111 100644
 +        self.mask_token_id = int(dc["mask_token_id"])
 +        # speculators' slot contract: with sample_from_anchor slot k predicts p+k+1; without it, p+k (slot 0 untrained).
 +        self.sample_from_anchor = bool(dc.get("sample_from_anchor", False))
++        # Block inputs: embed_norm(embed_tokens(x)) for nested-schema drafters, the raw table for speculators ones.
++        self.input_embed_norm = bool(dc.get("input_embed_norm", True))
 +        self.sliding_window = int(cfg["sliding_window"])
 +        self.fc = nn.Linear(len(self.target_layer_ids) * d, d, bias=False)
 +        self.hidden_norm = nn.RMSNorm(d, eps=float(cfg["rms_norm_eps"]))
@@ -732,7 +734,8 @@ index 0000000..1111111 100644
 +        inp = mx.array(
 +            [[int(anchor_id)] + [self.mask_token_id] * prop_len], dtype=mx.int32
 +        )
-+        h = target_model.model.language_model.embed(inp)
++        lm = target_model.model.language_model
++        h = lm.embed(inp) if self.input_embed_norm else lm.embed_tokens(inp)
 +        kvd = self.layers[0].self_attn.n_kv_heads * self.layers[0].self_attn.head_dim
 +        if ctx_hidden is not None and ctx_hidden.shape[1] > 0:
 +            all_kv = self._project_context_kv(ctx_hidden)
@@ -838,7 +841,9 @@ index 0000000..1111111 100644
 +    (``speculators_model_type: dflash2``) keep the transformer shape under
 +    ``transformer_layer_config`` and the DFlash2 fields at the top level. Their
 +    ``aux_hidden_state_layer_ids`` follow the ``target_layer_ids`` convention:
-+    the state entering that layer visit, so 0 is the embedding output.
++    the state entering that layer visit, so 0 is the embedding output. They
++    train on the verifier's raw token embedding table (speculators' own
++    ``embed_tokens``), so their block inputs skip the target's ``embed_norm``.
 +    """
 +    if "dflash_config" in cfg:
 +        return cfg
@@ -863,6 +868,7 @@ index 0000000..1111111 100644
 +        "selector_top_k": cfg["selector_top_k"],
 +        "target_layer_ids": cfg["aux_hidden_state_layer_ids"],
 +        "sample_from_anchor": bool(cfg.get("sample_from_anchor", False)),
++        "input_embed_norm": False,
 +    }
 +    if "quantization_config" in cfg:
 +        out["quantization_config"] = cfg["quantization_config"]

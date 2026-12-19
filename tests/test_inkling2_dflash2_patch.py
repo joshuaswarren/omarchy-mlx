@@ -217,6 +217,7 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
                 "selector_top_k": 16,
                 "target_layer_ids": [0, 41, 42, 47, 48],
                 "sample_from_anchor": True,
+                "input_embed_norm": False,
             },
         )
         self.assertNotIn("quantization_config", cfg)
