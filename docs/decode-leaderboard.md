@@ -15,17 +15,18 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | Rank | Mac | Linux dec tok/s | macOS dec tok/s | ratio | 2B or 4B | ctx | Receipt path |
 |---|---|---|---|---|---|---|---|
 | 1 | M6 | 3.38 | 128.17 | **0.026** | 2B | 512 | receipts/2026-11-24-m6-linux-macos-gpu-table.md (same-box pair) |
-| 2 | M5 Max | 38.9 | ~220 | **0.177** | 2B | 512 | receipts/2026-11-29-m5-g17c-decode-gap-levers.md (the ~220 macOS figure is this receipt's backlog reference) |
+| 2 | M5 Max | 38.9 | 220.36 | **0.177** | 2B | 512 | receipts/2026-11-29-m5-g17c-decode-gap-levers.md;receipts/2026-11-23-m5-macos-mlx.md (Linux arm: g17c levers run; macOS arm: the measured method-matched wall median (was a ~220 backlog reference)) |
 | 3 | M2 Max 14" | 106.40 | 211.76 | **0.502** | 2B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38, method-exact pair) |
 | 4 | M2 Max 14" | 61.61 | 99.87 | **0.617** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38 cells) |
 | 5 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict) |
 | 6 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
-| 7 | M1 Max 16" | 74.15 | 105.16 | **0.705** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same receipt) |
-| 8 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board) |
-| 9 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
-| 10 | M1 13" | 21.49 | 23.51 | **0.914** | 4B | 512 | receipts/beat-macos/scoreboard.md;receipts/2026-11-30-g401-abba-decode-medians.md (macOS arm: scoreboard row; Linux arm: 4B base-arm ctx512 median from the G401 3-pair ABBA raw logs (second cite)) |
-| 11 | M1 13" | 49.905 | 49.062 | **1.017** | 2B | 512 | receipts/2026-12-03-r70-jwm1-2b-refresh.md (R70 refresh on wheel 5fef97a6 (2026-12-03): 49.905-50.030 vs 49.062, the only over-parity row; receipt transcribes the committed r9 cross-Mac leaderboard numbers) |
-| 12 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
+| 7 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board) |
+| 8 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
+| 9 | M1 Max 16" | 95.54 | 104.53 | **0.914** | 4B | 512 | receipts/2026-11-26-par45-matched-abba/;receipts/2026-11-26-jw16-macos-4b/ (matched-cell ABBA on wheel eface08, PAR-45 method-exact with DEFER_TOKENS=0 (median-of-medians; supersedes the Nov-24 row and the retracted pre-correction 107.16)) |
+| 10 | M1 13" | 44.13 | 48.018 | **0.919** | 2B | 2048 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (same stock-driver run; three bounded dips (21.38/33.71/34.37) recorded with the GPU lock held through cooldowns, no collapse) |
+| 11 | M1 13" | 21.49 | 23.172 | **0.927** | 4B | 512 | receipts/2026-11-30-g401-abba-decode-medians.md;receipts/2026-11-27-jwm1-final-parity-d56f6af03f/README.md (macOS arm: PAR-45 final-parity median (newer than the Nov-05 scoreboard 23.51); Linux arm: 4B base-arm ctx512 median from the G401 3-pair ABBA raw logs (first cite)) |
+| 12 | M1 13" | 49.20 | 49.062 | **1.003** | 2B | 512 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (R70 refresh on wheel 891a9d0c4 (2026-12-05), SYSTEM driver - the packaged Honeykrisp pin is still broken after the Dec-3 mesa 26.3.x ABI upgrade; pinned-driver row was 49.905/50.030 (12-03)) |
+| 13 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
 <!-- LEADERBOARD:END -->
 
 Row 5 carries a cross-board pair and its ratio is weaker evidence than the
@@ -37,15 +38,21 @@ same-board M3 Air row (8) is the clean M3 comparison.
 - **M6 2B rerun**: the shader-audit receipt's lvPRp4b2 rerun read 5.3208 tok/s
   median (receipts/2026-11-22-m6-g18g-shader-audit-and-decode.md) on a later
   boot and protocol; the ranked row keeps the same-method pair (3.38) that the
-  macOS 128.17 was recorded against.
+  macOS 128.17 was recorded against. The newest 2B single-arm read is the
+  Dec-30 DEC-33 scorecard on the M6 mini: 6.58-6.63 @ ctx512 and
+  6.43-6.59 @ ctx2048 (receipts/2026-11-30-dec33-m6-g18g/).
 - **M6 4B**: no 2B/4B-scope pair is on file — the 1.81/32.70 pair in the same
   receipt is labeled Qwen3.5-9B 4-bit, so it stays out of this table. The
-  newest Linux-side 4B measurement is Qwen3.5-4B-4bit at 32.28 tok/s median
-  on wheel `0.32.4.dev202612142320+897feb83d` (fused GDN decode default,
-  Borealis `git-6f9c4c547a`/`git-3f330c9770`;
-  receipts/2026-12-14-w99-g18g-gdn-raw-decode.md) — a different model than
-  this table's Qwen3-4B-Instruct-2507-4bit rows, with no macOS pair on file,
-  so it stays unranked.
+  newest Linux-side 4B measurement is on this table's own
+  Qwen3-4B-Instruct-2507-4bit at ctx512: **35.87 tok/s** stock / **36.26**
+  shipped-default (env=64) / **40.90** on the batch-256 bump
+  (mesa-1#97, filed, not yet merged) — the Dec-18 R19 ABBA,
+  bit-exact across arms
+  (receipts/w7Y/2026-12-18-r19-g18g-batch256-decode-abba.md). Earlier
+  single-arm reads for the record: 4.07 (Dec-30 DEC-33,
+  Qwen3.5-4B-MLX-4bit) and 32.28 on wheel `897feb83d` (Dec-14 fused-GDN
+  default, also Qwen3.5-4B; receipts/2026-12-14-w99-g18g-gdn-raw-decode.md).
+  All unranked — no macOS pair on file.
 - **M1 13" candidate arm**: the same G401 run's candidate arm (dev Mesa
   line at 1650fc1a33) decoded 47.42 tok/s (2B) and 21.81 tok/s (4B), both
   ctx512 medians quoted from the raw ABBA logs in
@@ -57,16 +64,30 @@ same-board M3 Air row (8) is the clean M3 comparison.
   as the latest 2B card.
 - **M1 Max 16" drift is named, not resolved**: the 2026-11-26 wheel-drift check
   read 124.72 (2B, current main) with a named digest DRIFT, and the same-day
-  decode census on the newer boot read 4B at 18.16 median — far off the
-  105.16-band macOS pair. The table keeps the 2026-11-24 method-exact pair;
-  the drift receipts supersede it for any parity claim.
+  decode census on the newer boot read 4B at 18.16 median — far off every
+  later measurement; the Dec-7 wAY verify read 4B at 94.0 @ ctx512 /
+  82.4 @ ctx2048 (Linux single-arm, receipts/wAY-bey05-g13c-4b2048-verify-20261207.md),
+  consistent with the ranked par45 pair. Newer 2B single-arm reads: the
+  Dec-1 P21 Linux leg banked 170.13 @ ctx512 (parity anchor
+  `843b1ebeead23a`, macOS leg still unlanded;
+  receipts/2026-12-01-p21-jw16-linux-leg-and-window-state.md) and the
+  Dec-1 DEC-33 context curve read 2B flat at 108.42-110.94 @ ctx<=1024 and
+  104.61-106.56 @ ctx2048 on the production-venv wheel
+  (receipts/2026-12-01-dec33-jw16-2b-context-curve/). The ranked 2B row
+  keeps the 2026-11-24 method-exact pair; these single-arm lines are the
+  drift record, not a parity claim.
 - **M2 Max 14" 2B/4B cells are the Nov-6 wheel (rel38)** — the only
   method-exact pairs on file. The current-wheel scorecard reads 2B at 123.34
   (different harness, not method-identical; ~0.58 ratio if taken at face
-  value). The 9B story inverts (gap closes to ~4-8%); outside this table's 2B/4B
-  scope.
+  value). The Nov-24 par30 same-runner 4B pair read ~80.5 Linux vs ~119.6
+  macOS decode (~67%) on the current-main wheel — consistent direction with
+  the rel38 row (receipts/2026-11-24-par30-m2-4b-prefill.md). The 9B story
+  inverts (gap closes to ~4-8%); outside this table's 2B/4B scope.
 
 Method: paired rows share the harness (greedy, temp 0, fixed seed, digest
 recorded) across Linux (Honeykrisp/Aurora Vulkan) and macOS (Metal) unless a
-note says otherwise. A ratio of 1.0 is parity. As of 2026-12-03 the M1 13" 2B row is the
-first >= 1.0 paired row on file (1.017; receipts/2026-12-03-r70-jwm1-2b-refresh.md).
+note says otherwise. A ratio of 1.0 is parity. As of the 2026-12-05 refresh the
+M1 13" 2B@512 row is still >= 1.0 (1.003) but now measured on the system
+driver — the packaged Honeykrisp pin has been broken since the Dec-3 mesa
+26.3.x ABI upgrade; the pinned-driver row read 49.905-50.030 vs 49.062
+(receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md).
