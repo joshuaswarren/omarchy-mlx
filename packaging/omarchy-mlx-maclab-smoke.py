@@ -29,6 +29,20 @@ def _emit(unavailable: str) -> None:
     raise SystemExit(2)
 
 
+def _venv_has_mlx(py: str) -> bool:
+    """True when the interpreter selected for bench_decode can import mlx."""
+    try:
+        done = subprocess.run(
+            [py, "-c", "import mlx.core"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
 def _run_once(model: str) -> dict:
     env = {**os.environ, "MLX_DISABLE_COMPILE": os.environ.get("MLX_DISABLE_COMPILE", "1")}
     cmd = [
@@ -68,10 +82,8 @@ def main() -> None:
         _emit("no model path (set OMARCHY_MLX_MACLAB_MODEL or pass --model)")
     if not BENCH.is_file():
         _emit("bench_decode.py is not installed with this package")
-    try:
-        import mlx.core  # noqa: F401
-    except ModuleNotFoundError:
-        _emit("mlx is not importable")
+    if not _venv_has_mlx(PY):
+        _emit("mlx is not importable in the selected Python")
     rows = [_run_once(model) for _ in range(CALLS)]
     digests = {r["ids_sha256_16"] for r in rows}
     if len(digests) != 1:
