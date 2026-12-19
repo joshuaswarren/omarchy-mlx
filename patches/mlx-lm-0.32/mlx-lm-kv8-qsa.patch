@@ -21,6 +21,7 @@
 +        and ("Apple" in (name := mx.device_info().get("device_name", "")) or "RADV" in name)
 +        and os.environ.get("MLX_OMARCHY_Q8_SDPA") != "0"
 +        and os.environ.get("MLX_OMARCHY_SDPA_SPLIT_Q8") != "0"
++        and sinks is None
 +        and all(
 +            codes.dtype == mx.uint32 and codes.shape == (1, n_kv_heads, S, 64)
 +            and scales.dtype == biases.dtype == mx.bfloat16
