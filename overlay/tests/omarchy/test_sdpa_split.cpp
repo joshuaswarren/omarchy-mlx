@@ -515,6 +515,9 @@ TEST_CASE("one-dispatch gate refusal names the vetoed clause (omarchy-mlx#985 de
   g.inputs = 5;
   g.k_len = 9999;
   CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  // The remaining debug reason, "kv_offsets4", is emitted eval-side: it
+  // fires only after the gate accepts, when the K/V buffer offsets are not
+  // 4-aligned, so the pure helper never returns it (primitives.cpp).
 }
 
 TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers), groups 1, 2, 4 and 8") {
