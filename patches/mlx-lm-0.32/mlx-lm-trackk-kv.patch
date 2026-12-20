@@ -59,9 +59,11 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          model,
          tokenizer,
 diff --git a/mlx_lm/models/trackk_kv.py b/mlx_lm/models/trackk_kv.py
+new file mode 100644
+index 0000000..72e1de3
 --- /dev/null
 +++ b/mlx_lm/models/trackk_kv.py
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,437 @@
 +"""Track K compact KV cache (robbiemu/sufficient-work, MIT).
 +
 +Layer-selective asymmetric K10/V6 tile seals: every full 128-row tile of a
@@ -86,6 +88,11 @@ diff --git a/mlx_lm/models/trackk_kv.py b/mlx_lm/models/trackk_kv.py
 +
 +def _bf16_round(x):
 +    return x.astype(mx.bfloat16).astype(mx.float32)
++def _rint(x):
++    # mx.round is half-away-from-zero where np.rint is half-to-even; the
++    # codec's error bounds are measured from the actual residuals, so the
++    # tie direction cannot invalidate them.
++    return mx.round(x)
 +
 +
 +def _upper_norm(sq):
@@ -110,15 +117,15 @@ diff --git a/mlx_lm/models/trackk_kv.py b/mlx_lm/models/trackk_kv.py
 +    slope = _bf16_round(
 +        mx.maximum((mu - low) / half, (high - mu) / (half - 1))
 +    )
-+    mu = mx.rint(mu * 2.0**34) * 2.0**-34
-+    slope = mx.rint(slope * 2.0**34) * 2.0**-34
++    mu = _rint(mu * 2.0**34) * 2.0**-34
++    slope = _rint(slope * 2.0**34) * 2.0**-34
 +    if float(mx.abs(mu).max()) > 2.0**16 or float(slope.max()) > min(
 +        2.0**16, 2.0**17 / half
 +    ):
 +        raise ValueError("affine header exceeds the proved magnitude limit")
 +    shifted = x - mu
 +    code = mx.clip(
-+        mx.rint(shifted / mx.where(slope == 0, 1.0, slope)), -half, half - 1
++        _rint(shifted / mx.where(slope == 0, 1.0, slope)), -half, half - 1
 +    )
 +    product = slope * code
 +    proxy = mu + product
@@ -288,12 +295,13 @@ diff --git a/mlx_lm/models/trackk_kv.py b/mlx_lm/models/trackk_kv.py
 +        self._vbound[..., i, :] = vbound
 +        self._sealed += 1
 +        rem = self._tail - TILE
++        cap = max(TILE, ((rem + TILE - 1) // TILE) * TILE)
 +        nk = mx.zeros(
-+            (*self._k_tail.shape[:-2], TILE, self._k_tail.shape[-1]),
++            (*self._k_tail.shape[:-2], cap, self._k_tail.shape[-1]),
 +            self._k_tail.dtype,
 +        )
 +        nv = mx.zeros(
-+            (*self._v_tail.shape[:-2], TILE, self._v_tail.shape[-1]),
++            (*self._v_tail.shape[:-2], cap, self._v_tail.shape[-1]),
 +            self._v_tail.dtype,
 +        )
 +        nk[..., :rem, :] = self._k_tail[..., TILE : self._tail, :]

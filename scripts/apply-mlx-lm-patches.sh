@@ -124,8 +124,8 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-prefill-tiling.patch
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-maya.patch
-  mlx-lm-inkling2-parameter-views.patch
   mlx-lm-trackk-kv.patch
+  mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
   local name="$1"
@@ -808,6 +808,12 @@ apply mlx-lm-inkling2-dflash2.patch
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
    "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
 apply mlx-lm-maya.patch
+# Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
+# per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
+# per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
+# layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
+# Both 0.31.3 and 0.32 series.
+apply mlx-lm-trackk-kv.patch
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
@@ -816,13 +822,6 @@ apply mlx-lm-maya.patch
 # dropped outside training: two graph nodes per MoE visit. Outputs are
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
-
-# Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
-# per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
-# per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
-# layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
-# Both 0.31.3 and 0.32 series.
-apply mlx-lm-trackk-kv.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
