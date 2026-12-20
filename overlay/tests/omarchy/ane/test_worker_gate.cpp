@@ -432,6 +432,10 @@ TEST_CASE("a packaged ICD that finds no supported device falls back to the syste
       "/usr/share/vulkan/icd.d/asahi_icd.json"};
   // Packaged ICD selected: the retry target is the first system Honeykrisp ICD.
   CHECK(system_icd_fallback(candidates, {packaged, true, false}) == candidates[1]);
+  const std::string aurora = "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json";
+  CHECK(system_icd_fallback({candidates[0], aurora}, {packaged, true, false}) == aurora);
+  CHECK(resolve_honeykrisp_icd({aurora}, nullptr) == aurora);
+  CHECK(is_honeykrisp_icd("/usr/lib/libvulkan_aurora.so"));
   // Never second-guess an explicit user choice, and never retry the system ICD
   // with itself.
   CHECK(system_icd_fallback(candidates, {"/tmp/mine-asahi_icd.json", false, true}).empty());

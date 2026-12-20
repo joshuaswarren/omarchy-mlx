@@ -47,7 +47,9 @@ inline bool is_honeykrisp_icd(const std::string& path) {
   });
   return lower.find("honeykrisp") != std::string::npos ||
       lower.find("asahi_icd") != std::string::npos ||
-      lower.find("libvulkan_asahi") != std::string::npos;
+      lower.find("libvulkan_asahi") != std::string::npos ||
+      lower.find("aurora_icd") != std::string::npos ||
+      lower.find("libvulkan_aurora") != std::string::npos;
 }
 
 struct HoneykrispIcdSelection {
