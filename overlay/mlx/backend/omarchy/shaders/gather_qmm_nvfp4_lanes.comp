@@ -50,6 +50,13 @@ const uint kLanesPerRow = uint(LANES_PER_ROW);
 const uint kRowsPerLane = uint(ROWS_PER_LANE);
 const uint ROWS_PER_SG = 32u / kLanesPerRow * kRowsPerLane;
 const uint COLS_PER_WG = ROWS_PER_SG * uint(SUBGROUPS);
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = SUBGROUPS * 32) in;
 #ifdef CMB_CONVRES
 #if LANES_PER_ROW != 8 || ROWS_PER_LANE != 2 || SUBGROUPS != 8
@@ -390,8 +397,8 @@ void main() {
         }
         float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u);
         float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u);
-        float g_cap = tanh(g / params.alpha) * params.alpha;
-        float u_cap = tanh(u / params.beta) * params.beta;
+        float g_cap = safe_tanh(g / params.alpha) * params.alpha;
+        float u_cap = safe_tanh(u / params.beta) * params.beta;
         float sig = 1.0 / (1.0 + exp(-g));
         output_data.values[params.output_offset + batch * (n >> 1u) + (col >> 1u)] =
             bf16_store(g_cap * sig * u_cap);
@@ -483,8 +490,8 @@ void main() {
       }
       float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u);
       float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u);
-      float g_cap = tanh(g / params.alpha) * params.alpha;
-      float u_cap = tanh(u / params.beta) * params.beta;
+      float g_cap = safe_tanh(g / params.alpha) * params.alpha;
+      float u_cap = safe_tanh(u / params.beta) * params.beta;
       float sig = 1.0 / (1.0 + exp(-g));
       output_data.values[params.output_offset + batch * (n >> 1u) + (col >> 1u)] =
           bf16_store(g_cap * sig * u_cap);

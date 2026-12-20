@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1281 @@
+@@ -0,0 +1,1291 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -610,8 +610,9 @@ index 0000000..1111111 100644
 +            )
 +            return out_toks
 +
-+        # Pure-MLX fallback
-+        k = min(self.top_k, V)
++        # Pure-MLX fallback. Bound the per-row candidate heap at 64 (the
++        # per-shard limit in the reference selector) and keep it non-empty.
++        k = max(1, min(self.top_k, 64, V))
 +        row_logits = logits[0].astype(mx.float32)
 +        cands = mx.argpartition(-row_logits, kth=k - 1, axis=-1)[:, :k].astype(mx.int32)
 +        unary = mx.take_along_axis(row_logits, cands, axis=-1)
@@ -992,6 +993,12 @@ index 0000000..1111111 100644
 +    With a greedy sampler the emitted tokens are bit-identical to plain
 +    ``generate_step`` for the same prompt and cache.
 +    """
++    if prompt.ndim > 2 or (prompt.ndim == 2 and prompt.shape[0] != 1):
++        raise ValueError(
++            "dflash2_generate_step is single-sequence: prompt must be 1-D "
++            "(batch_size == 1)"
++        )
++    prompt = prompt.reshape(-1)
 +    sampler = sampler or _greedy_sampler
 +    is_greedy = sampler is _greedy_sampler
 +    use_io = expert_io is not None and is_greedy and not logits_processors
@@ -1030,7 +1037,10 @@ index 0000000..1111111 100644
 +        def _run(tokens: mx.array):
 +            capture["taps"] = []
 +            logits = model(tokens[None], cache=model_cache, capture=capture)
-+            taps = mx.concatenate(capture["taps"] + [capture["out"]], axis=-1)
++            taps = mx.concatenate(
++                capture["taps"] + [capture.get("out_raw", capture["out"])],
++                axis=-1,
++            )
 +            return logits, taps
 +
 +        generate = importlib.import_module("mlx_lm.generate")
@@ -1065,7 +1075,7 @@ index 0000000..1111111 100644
 +                lp = raw - mx.logsumexp(raw, -1, keepdims=True)
 +                tok = sampler(lp[None])
 +            quantize()
-+            raw_taps = tuple(capture["taps"]) + (capture["out"],)
++            raw_taps = tuple(capture["taps"]) + (capture.get("out_raw", capture["out"]),)
 +            return tok.reshape(1).astype(mx.uint32), lp, raw_taps
 +
 +        non_common = False
