@@ -441,6 +441,17 @@ doctest_discover_tests(omarchy_dep_tracker_tests)
 add_test(NAME omarchy_dep_tracker_tests
          COMMAND omarchy_dep_tracker_tests)
 
+# Per-eval env cache: pure host logic inside libmlx (device.cpp), no GPU.
+add_executable(omarchy_env_cache_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_env_cache.cpp)
+target_link_libraries(omarchy_env_cache_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_env_cache_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_env_cache_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_env_cache_tests)
+add_test(NAME omarchy_env_cache_tests COMMAND omarchy_env_cache_tests)
+
 # KernelRecheck debug entry: translate one generated-MSL file from argv.
 add_executable(omarchy_custom_kernel_translate_dump
                ${CMAKE_CURRENT_SOURCE_DIR}/translate_dump_main.cpp

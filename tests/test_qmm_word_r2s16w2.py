@@ -41,6 +41,6 @@ def test_dispatch_pick_gated_by_predicate_and_even_guard():
     text = (BACKEND / "primitives.cpp").read_text()
     pick = text.index("QmmVecQ4WordSubgroupBF16R2S16W2;")
     window = text[max(0, pick - 800):pick]
-    assert 'std::getenv("MLX_OMARCHY_WORD_R2S16W2")' in window
+    assert 'omarchy::env_str("MLX_OMARCHY_WORD_R2S16W2")' in window
     assert "params.rhs_offset & 1u" in window
     assert "params.shape[1] & 1u" in window
