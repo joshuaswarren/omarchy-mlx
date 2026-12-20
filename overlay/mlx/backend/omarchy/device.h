@@ -684,10 +684,12 @@ class Device {
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
   std::mutex weight_upload_mutex_;
-  VkBuffer weight_staging_{VK_NULL_HANDLE};
-  VkDeviceMemory weight_staging_memory_{VK_NULL_HANDLE};
-  void* weight_staging_data_{nullptr};
-  bool weight_staging_coherent_{false};
+  // Two staging slots let the host fill one while the device copies out of
+  // the other (upload_weights ping-pong). Allocated lazily per slot.
+  VkBuffer weight_staging_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDeviceMemory weight_staging_memory_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  void* weight_staging_data_[2]{nullptr, nullptr};
+  bool weight_staging_coherent_[2]{false, false};
   bool weight_staging_in_flight_{false};
   std::mutex transfer_mutex_;
   VkBuffer transfer_staging_{VK_NULL_HANDLE};
