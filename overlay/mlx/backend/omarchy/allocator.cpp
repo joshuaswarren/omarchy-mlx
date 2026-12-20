@@ -274,7 +274,7 @@ void Device::destroy_weight_staging_ring() {
   weight_staging_ring_pending_.clear();
   weight_staging_ring_cursor_ = 0;
   weight_staging_ring_pending_count_ = 0;
-  weight_staging_coherent_ = false;
+  weight_staging_ring_coherent_ = false;
   weight_staging_in_flight_ = false;
 }
 
@@ -289,29 +289,22 @@ void Device::abandon_weight_staging_ring() {
   weight_staging_ring_pending_.clear();
   weight_staging_ring_cursor_ = 0;
   weight_staging_ring_pending_count_ = 0;
-  weight_staging_coherent_ = false;
+  weight_staging_ring_coherent_ = false;
   weight_staging_in_flight_ = false;
 }
 
 namespace {
-// Ring depth for coalesced weight uploads: frozen at first call in-process.
-// Default 1 = legacy per-chunk synchronize (same as main when not coalescing).
-// Ping-pong overlap needs MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 (2 slots) or
-// MLX_OMARCHY_WEIGHT_STAGING_RING=<n>. Deeper rings are receipts-only; on
-// GFX1201 a 64-deep ring measured slower on Qwen3.8-9B-4Bit load
-// (receipts/2026-12-16-vibe-rx9070-coalesce.md).
-size_t weight_staging_ring_slots() {
+// Coalescing ring depth when MLX_OMARCHY_WEIGHT_STAGING_RING names n > 2.
+// Depths 1–2 and unset env use the ping-pong upload path (#2658).
+size_t weight_staging_coalesce_ring_slots() {
   static const size_t slots = [] {
-    if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE")) {
-      if (std::strcmp(e, "0") == 0) {
-        return size_t{2};
-      }
-    }
     if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_STAGING_RING")) {
       const long long n = std::atoll(e);
-      return n >= 1 ? static_cast<size_t>(n) : size_t{1};
+      if (n > 2) {
+        return static_cast<size_t>(n);
+      }
     }
-    return size_t{1};
+    return size_t{0};
   }();
   return slots;
 }
@@ -324,10 +317,75 @@ void Device::upload_weights(
     io::Reader& reader,
     size_t file_offset) {
   std::lock_guard lk(weight_upload_mutex_);
-  if (weight_staging_in_flight_ && weight_staging_ring_slots() <= 2) {
-    throw std::runtime_error("[omarchy] previous weight upload did not complete");
+  const size_t slots = weight_staging_coalesce_ring_slots();
+  if (slots == 0) {
+    if (weight_staging_in_flight_) {
+      throw std::runtime_error("[omarchy] previous weight upload did not complete");
+    }
+    // Ping-pong staging (#2658): host fills one slot while the device copies
+    // the other; each chunk commits and tracks a completion value, one join at
+    // the end.
+    uint64_t slot_completion[2] = {0, 0};
+    size_t copies = 0;
+    uint32_t slot = 0;
+    InFlightFlag in_flight(weight_staging_in_flight_);
+    try {
+      for (size_t offset = 0; offset < bytes;) {
+        const auto chunk = weight_upload_chunk(bytes, offset);
+        if (weight_staging_[slot] == VK_NULL_HANDLE) {
+          const auto staging =
+              make_weight_buffer(*this, kWeightStagingBytes, true, 0);
+          weight_staging_[slot] = staging.buffer;
+          weight_staging_memory_[slot] = staging.memory;
+          weight_staging_data_[slot] = staging.data;
+          weight_staging_coherent_[slot] = staging.coherent;
+        }
+        if (slot_completion[slot] != 0) {
+          flush_deferred_signal_encoders();
+          completions().wait(slot_completion[slot]);
+          slot_completion[slot] = 0;
+        }
+        auto* data = static_cast<char*>(weight_staging_data_[slot]);
+        reader.read(data, chunk.read_bytes, file_offset + offset);
+        std::memset(
+            data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
+        if (!weight_staging_coherent_[slot]) {
+          VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+          range.memory = weight_staging_memory_[slot];
+          range.size = VK_WHOLE_SIZE;
+          VKX_CHECK(
+              vk::device_table().FlushMappedMemoryRanges(device_, 1, &range));
+        }
+        encoder.copy_buffer(
+            weight_staging_[slot], destination, chunk.copy_bytes, 0, offset);
+        encoder.commit("inference weight upload");
+        slot_completion[slot] = encoder.last_submitted_completion();
+        slot ^= 1u;
+        offset += chunk.read_bytes;
+        ++copies;
+      }
+      if (copies > 0) {
+        encoder.synchronize("inference weight upload");
+      }
+    } catch (...) {
+      for (uint32_t s = 0; s < 2; ++s) {
+        if (slot_completion[s] != 0 &&
+            completions().drained_value() < slot_completion[s]) {
+          weight_staging_[s] = VK_NULL_HANDLE;
+          weight_staging_memory_[s] = VK_NULL_HANDLE;
+          weight_staging_data_[s] = nullptr;
+          weight_staging_coherent_[s] = false;
+        }
+      }
+      throw;
+    }
+    if (env_flag("MLX_OMARCHY_VRAM_WEIGHTS_LOG")) {
+      std::fprintf(stderr, "[omarchy-weights] uploaded_bytes=%zu copies=%zu\n",
+                   bytes, copies);
+    }
+    return;
   }
-  const size_t slots = weight_staging_ring_slots();
+
   size_t copies = 0;
   try {
   if (weight_staging_ring_.size() != slots) {
@@ -352,7 +410,7 @@ void Device::upload_weights(
       weight_staging_ring_data_.push_back(staging.data);
       weight_staging_ring_encoder_.push_back(nullptr);
       weight_staging_ring_pending_.push_back(0);
-      weight_staging_coherent_ = staging.coherent;
+      weight_staging_ring_coherent_ = staging.coherent;
     }
     weight_staging_ring_cursor_ = 0;
   }
@@ -388,7 +446,7 @@ void Device::upload_weights(
     auto* data = static_cast<char*>(weight_staging_ring_data_[slot]);
     reader.read(data, chunk.read_bytes, file_offset + offset);
     std::memset(data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
-    if (!weight_staging_coherent_) {
+    if (!weight_staging_ring_coherent_) {
       VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
       range.memory = weight_staging_ring_memory_[slot];
       range.size = VK_WHOLE_SIZE;
@@ -412,14 +470,6 @@ void Device::upload_weights(
     weight_staging_ring_cursor_++;
     offset += chunk.read_bytes;
     ++copies;
-  }
-  if (slots <= 2) {
-    // Legacy ping-pong (2 slots) and single-slot debug: one join at upload end.
-    encoder.synchronize("inference weight upload");
-    std::fill(weight_staging_ring_pending_.begin(),
-              weight_staging_ring_pending_.end(), char{0});
-    weight_staging_ring_pending_count_ = 0;
-    weight_staging_in_flight_ = false;
   }
   } catch (...) {
     // reader.read / flush / synchronize throws must reset in-flight state.

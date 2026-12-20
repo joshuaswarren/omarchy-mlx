@@ -692,17 +692,16 @@ class Device {
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
   std::mutex weight_upload_mutex_;
-  // Submission-coalescing staging ring (RSI-1 #12799, RX 9070): K slots of
-  // kWeightStagingBytes let upload_weights record many DMA copies into the
-  // open command buffer and synchronize only when the ring wraps, instead of
-  // one commit + host join per 4 MiB chunk. A slot is rewritten only after a
-  // synchronize on the encoder that recorded its previous copy, so a host
-  // write never races a GPU read of the mapped staging memory.
-  // OPT-IN ONLY: on GFX1201 the ring measured slower than legacy end-to-end
-  // (load is per-tensor host-bound, not submission-bound), so the default
-  // depth is 1 = the legacy one-slot-per-chunk-synchronize path.
-  // MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces legacy;
-  // MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the depth (>1 enables).
+  // Two staging slots let the host fill one while the device copies out of
+  // the other (upload_weights ping-pong, #2658). Allocated lazily per slot.
+  VkBuffer weight_staging_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDeviceMemory weight_staging_memory_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  void* weight_staging_data_[2]{nullptr, nullptr};
+  bool weight_staging_coherent_[2]{false, false};
+  // Submission-coalescing staging ring (RSI-1 #12799, RX 9070), opt-in via
+  // MLX_OMARCHY_WEIGHT_STAGING_RING=<n> with n > 2 only: K slots record many
+  // DMA copies into the open command buffer and synchronize only when the
+  // ring wraps. Default upload_weights stays on the ping-pong path above.
   std::vector<VkBuffer> weight_staging_ring_;
   std::vector<VkDeviceMemory> weight_staging_ring_memory_;
   std::vector<void*> weight_staging_ring_data_;
@@ -710,7 +709,7 @@ class Device {
   std::vector<char> weight_staging_ring_pending_;
   size_t weight_staging_ring_cursor_{0};
   size_t weight_staging_ring_pending_count_{0};
-  bool weight_staging_coherent_{false};
+  bool weight_staging_ring_coherent_{false};
   bool weight_staging_in_flight_{false};
   std::mutex transfer_mutex_;
   VkBuffer transfer_staging_{VK_NULL_HANDLE};
