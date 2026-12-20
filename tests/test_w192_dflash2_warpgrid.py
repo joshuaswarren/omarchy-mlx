@@ -37,16 +37,59 @@ def _extract_added_file(patch_path: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _final_states_body(src: str) -> str:
+    m = re.search(r"^    def _final_states.*?(?=^    def |\Z)", src, re.S | re.M)
+    assert m is not None, "_final_states not found in added lines"
+    return m.group(0)
+
+
 class TestRawBlockReadoutTap(unittest.TestCase):
-    def test_final_read_stashes_raw_before_norm(self) -> None:
+    def test_capture_arms_tap_through_final_input_sink(self) -> None:
         for path in (LOOP_031, LOOP_032):
             src = _extract_added_file(path)
-            stash = src.find('capture["out_raw"] = raw')
-            self.assertGreater(stash, -1, f"{path.name}: out_raw not stashed")
-            normed = src.find("self.norm(raw)", stash)
-            self.assertGreater(normed, stash,
-                               f"{path.name}: out_raw must be stored before self.norm")
-            self.assertIn("dtype, capture", src)
+            self.assertIn(
+                "raw_capture: dict | None = None",
+                src,
+                f"{path.name}: final_input must accept the raw_capture sink",
+            )
+            self.assertIn(
+                'raw_capture["out_raw"] = _depth_attention(',
+                src,
+                f"{path.name}: fused path must stash the unfused raw read",
+            )
+            self.assertIn(
+                'raw_capture["out_raw"] = out[..., 0, :]',
+                src,
+                f"{path.name}: unfused path must stash out_raw",
+            )
+            body = _final_states_body(src)
+            self.assertEqual(body.count("raw_capture=capture"), 2,
+                             f"{path.name}: both capture call sites must arm the sink")
+
+    def test_bf16_capture_returns_the_fused_result(self) -> None:
+        """w7P parity finding: armed capture must not force the unfused
+        self.norm(raw) path for bf16. The returned states have to come from
+        the same fused final_input(norm_weight, norm_eps) call the
+        non-capture path makes, so captured verify logits stay bit-identical
+        to plain generate_step on fused-kernel builds.
+        """
+        for path in (LOOP_031, LOOP_032):
+            body = _final_states_body(_extract_added_file(path))
+            capture_idx = body.index("if capture is not None:")
+            bf16_idx = body.index("if dtype == mx.bfloat16:", capture_idx)
+            fused_block = body[bf16_idx:body.index("raw = self.final_input(", bf16_idx)]
+            self.assertIn("return self.final_input(", fused_block)
+            self.assertIn("norm_weight=self.norm.weight,", fused_block)
+            self.assertIn("raw_capture=capture,", fused_block)
+            self.assertIn("norm_eps=self.norm.eps,", fused_block)
+            # The non-bf16 capture path keeps the unfused raw + self.norm form
+            # (identical to what the non-capture path computes for f32).
+            self.assertIn("return self.norm(raw).astype(dtype)", body)
+            # The non-capture bf16 branch is the same fused call minus the sink.
+            noncap = body[body.rindex("if dtype == mx.bfloat16:"):]
+            self.assertIn("norm_weight=self.norm.weight,", noncap)
+            self.assertIn("norm_eps=self.norm.eps,", noncap)
+            self.assertNotIn("raw_capture", noncap)
 
     def test_dflash2_consumes_raw_tap(self) -> None:
         src = _extract_added_file(PATCH_031)
