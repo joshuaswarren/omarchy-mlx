@@ -51,6 +51,12 @@ class DSparkArgs:
     enable_confidence_head: bool = True
     confidence_head_with_markov: bool = True
 
+    def __post_init__(self):
+        # Apple Silicon DFlash-2 verify budget is 8 rows per round; released
+        # checkpoints ship block_size=16. Clamp drafts to what the verify
+        # path scores in one round (Workbook #186).
+        self.block_size = min(int(self.block_size), 8)
+
     @classmethod
     def from_dict(cls, cfg):
         def pick(key, default=None):

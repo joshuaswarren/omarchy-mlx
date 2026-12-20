@@ -51,6 +51,7 @@ from mlx_lm.models.base import (
 )
 from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
 from mlx_lm.models.rope_utils import initialize_rope
+from mlx.nn.layers.quantized import QuantizedLinear
 
 
 @dataclass
@@ -76,6 +77,13 @@ class ModelArgs(BaseModelArgs):
     attention_bias: bool = False
     tie_word_embeddings: bool = False
     quantization_config: Optional[Dict[str, Any]] = None
+    # Multimodal top level (MuseGlimmerForConditionalGeneration).
+    vision_config: Optional[Dict[str, Any]] = None
+    image_token_id: int = 200092
+    video_token_id: int = 200091
+    out_hidden_size: int = 6144
+    projector_hidden_size: int = 4096
+    projector_hidden_act: str = "gelu"
 
     @classmethod
     def from_dict(cls, params):
@@ -133,7 +141,11 @@ class CenteredRMSNorm(nn.Module):
         self.eps = eps
 
     def __call__(self, x):
-        return _norm_fp32(x, 1.0 + self.weight, self.eps)
+        # The reference adds the +1 offset in fp32 (1.0 + weight.float()) and
+        # rounds to bf16 once at the end. `1.0 + self.weight` would compute in
+        # the parameter's bf16 dtype and round (1 + w) twice; that cost
+        # -0.0037 KLD in the parity run.
+        return _norm_fp32(x, 1.0 + self.weight.astype(mx.float32), self.eps)
 
 
 class WeightlessRMSNorm(nn.Module):
@@ -385,6 +397,17 @@ class Model(nn.Module):
         self.model = MuseGlimmerModel(args)
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+        if args.vision_config:
+            vargs = VisionArgs.from_config(args.vision_config)
+            self.vision_tower = MuseGlimmerVisionTower(vargs)
+            self.vision_adapter = VisionAdapter(
+                vargs.hidden_size * vargs.merge_size * vargs.merge_size,
+                args.projector_hidden_size,
+                args.projector_hidden_act,
+            )
+            self.vision_projection = nn.Linear(
+                args.projector_hidden_size, args.hidden_size, bias=False
+            )
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
         out = self.model(inputs, cache, input_embeddings)
@@ -399,12 +422,23 @@ class Model(nn.Module):
     def sanitize(self, weights):
         out = {}
         for key, value in weights.items():
-            # Drop the vision tower and adapter of the multimodal checkpoint;
-            # the text track never exercises them.
-            if key.startswith(
-                ("model.vision_", "model.audio_tower.", "vision_", "audio_tower.")
+            # Route the multimodal checkpoint's vision tower/adapter/projection
+            # to this model's vision_* modules; audio stays dropped, and so
+            # does vision when the config carries no vision_config.
+            if key.startswith(("model.audio_tower.", "audio_tower.")):
+                continue
+            if self.args.vision_config is None and key.startswith(
+                ("model.vision_", "vision_")
             ):
                 continue
+            for pre, rep in (
+                ("model.vision_tower.", "vision_tower."),
+                ("model.vision_adapter.", "vision_adapter."),
+                ("model.vision_projection.", "vision_projection."),
+            ):
+                if key.startswith(pre):
+                    key = rep + key[len(pre) :]
+                    break
             if key.startswith("model.language_model."):
                 key = "model." + key[len("model.language_model.") :]
             elif key.startswith("language_model."):
@@ -419,9 +453,17 @@ class Model(nn.Module):
 
         config = self.args.quantization_config or {}
         if config.get("quant_method") == "fractional_q4" or any(
-            key.endswith((".weight_packed", ".weight_scale", ".weight_offset")) for key in out
+            key.endswith((".weight_packed", ".weight_scale", ".weight_offset"))
+            and not key.startswith(_VISION_PREFIXES)
+            for key in out
         ):
             _prepare_fractional_q4(self, out)
+        elif any(
+            key.startswith("vision_tower.")
+            and key.endswith((".weight_packed", ".weight_scale"))
+            for key in out
+        ):
+            _prepare_vision(self, out)
         return out
 
     @property
@@ -447,6 +489,56 @@ class Model(nn.Module):
             )
             for layer in self.layers
         ]
+
+    def get_image_features(self, pixel_values, grid_thw):
+        """Vision tower + adapter/projection -> per-image text-dim features.
+
+        pixel_values: (P, patch_temporal*3*patch_size**2) pre-patchified
+        tokens; grid_thw: (I, 3) int [t, h, w] per image. Returns a list of
+        I arrays (n_i, hidden_size) matching each image's
+        t*h*w/merge_size**2 vision tokens.
+        """
+        if self.args.vision_config is None:
+            raise ValueError("model has no vision_config")
+        hidden = self.vision_tower(pixel_values, grid_thw)
+        hidden = self.vision_adapter(hidden)
+        hidden = self.vision_projection(hidden)
+        # perception_emb_norm: weightless RMSNorm at the text epsilon.
+        hidden = hidden.astype(mx.float32)
+        hidden = hidden / mx.sqrt(
+            (hidden * hidden).mean(axis=-1, keepdims=True)
+            + self.args.rms_norm_eps
+        )
+        hidden = hidden.astype(self.model.embed_tokens.weight.dtype)
+        grids = _vision_grid_list(grid_thw)
+        merge2 = self.vision_tower.merge_size ** 2
+        out, offset = [], 0
+        for t, h, w in grids:
+            n = t * h * w // merge2
+            out.append(hidden[offset : offset + n])
+            offset += n
+        return out
+
+    def merge_image_features(self, inputs_embeds, input_ids, image_features):
+        """Splice per-image vision features into the embedding sequence at
+        image_token_id positions (the reference mask->scatter path)."""
+        mask = input_ids == self.args.image_token_id
+        n_image = int(mask.sum())
+        if n_image == 0:
+            return inputs_embeds
+        if not image_features:
+            raise ValueError(
+                f"{n_image} image_token_id positions but no image_features"
+            )
+        flat = mx.concatenate(image_features, axis=0)
+        if flat.shape[0] != n_image:
+            raise ValueError(
+                f"{flat.shape[0]} vision features for {n_image} image tokens"
+            )
+        # Position i takes flat[cumsum(mask)[i] - 1].
+        feat_idx = mx.cumsum(mask.astype(mx.int32), axis=-1) - 1
+        gathered = flat[feat_idx]
+        return mx.where(mask[..., None], gathered, inputs_embeds)
 
 
 # ---------------------------------------------------------------------------
@@ -493,10 +585,13 @@ def fractional_q4_dequantize(weight_packed, weight_scale, weight_offset):
 def fractional_q4_to_mlx_state(weight_packed, weight_scale, weight_offset):
     """Exact packed codes + gs-256 scale/offset replicated to gs=64.
 
-    Returns (weight uint32 [N, K/8], scales fp32 [N, K/64], biases fp32
+    Returns (weight uint32 [N, K/8], scales bf16 [N, K/64], biases bf16
     [N, K/64]) in MLX's affine convention (scale * q + bias). The fp16-stored
-    spec values are exact in fp32, so the dequantization is bit-exact and the
-    Omarchy backend has the fp32-scale kernel.
+    spec values are exact in fp32, but the affine scales/biases are stored in
+    bfloat16: the Omarchy backend promotes x, scales and biases to one affine
+    dtype, so fp16 or fp32 scales silently promote every projection to an
+    fp32 matmul (-16.5% decode on M4/M5). bf16 keeps the trained compute
+    dtype; the residual scale rounding is below the bf16 weight grid.
     """
     if weight_packed.dtype != mx.uint8 or weight_packed.ndim != 2 or weight_packed.shape[1] % 128:
         raise ValueError("weight_packed must be uint8 [N, K/2] with K divisible by 256")
@@ -512,14 +607,92 @@ def fractional_q4_to_mlx_state(weight_packed, weight_scale, weight_offset):
     bias = weight_offset.astype(mx.float32) * scale
     return (
         words,
-        mx.repeat(scale, _Q4_GROUP_REPLICATE, axis=-1),
-        mx.repeat(bias, _Q4_GROUP_REPLICATE, axis=-1),
+        mx.repeat(scale, _Q4_GROUP_REPLICATE, axis=-1).astype(mx.bfloat16),
+        mx.repeat(bias, _Q4_GROUP_REPLICATE, axis=-1).astype(mx.bfloat16),
     )
+
+
+def vision_int8_symmetric_dequantize(weight, weight_scale):
+    """int8 symmetric gs=32 -> bf16, bit-exact to GGUF Q8_0 per the spec."""
+    if weight.dtype != mx.int8 or weight.ndim != 2:
+        raise ValueError("weight must be int8 [N, K]")
+    n, k = weight.shape
+    if weight_scale.dtype != mx.float16 or weight_scale.shape != (n, k // 32):
+        raise ValueError("weight_scale must be float16 [N, K/32]")
+    grouped = weight.reshape(n, k // 32, 32).astype(mx.float32)
+    out = grouped * weight_scale.astype(mx.float32)[..., None]
+    return out.reshape(n, k).astype(mx.bfloat16)
+
+
+def _module_at(model, path):
+    cur = model
+    for part in path.split("."):
+        cur = cur[int(part)] if part.isdigit() else getattr(cur, part)
+    return cur
+
+
+def _set_module_at(model, path, module):
+    *parents, name = path.split(".")
+    parent = _module_at(model, ".".join(parents))
+    if name.isdigit():
+        parent[int(name)] = module
+    else:
+        setattr(parent, name, module)
+
+
+def _prepare_vision(model, weights):
+    """Convert vision_encoder quantized tensors and swap int4 Linears.
+
+    int4_affine modules become QuantizedLinear(group_size=32, bits=4)
+    carrying the stored codes verbatim; int8_symmetric modules dequantize
+    to plain bf16 Linear weights. Runs before nn.quantize so the class
+    predicate can leave every vision module in bf16.
+    """
+    int4_paths = set()
+    for key in list(weights):
+        if not (key.startswith("vision_tower.") and key.endswith(".weight_packed")):
+            continue
+        base = key[: -len(".weight_packed")]
+        packed = weights.pop(key)
+        scale = weights.pop(base + ".weight_scale")
+        minimum = weights.pop(base + ".weight_min")
+        words, scales, biases = vision_affine_q4_to_mlx_state(
+            packed, scale, minimum
+        )
+        weights[base + ".weight"] = words
+        weights[base + ".scales"] = scales
+        weights[base + ".biases"] = biases
+        int4_paths.add(base)
+    for key in list(weights):
+        if not (key.startswith("vision_tower.") and key.endswith(".weight_scale")):
+            continue
+        base = key[: -len(".weight_scale")]
+        weight = weights.get(base + ".weight")
+        if weight is None or weight.dtype != mx.int8:
+            continue  # int4_affine scales were consumed above
+        scale = weights.pop(key)
+        weights[base + ".weight"] = vision_int8_symmetric_dequantize(weight, scale)
+    for path in sorted(int4_paths):
+        mod = _module_at(model, path)
+        if not isinstance(mod, nn.Linear):
+            raise ValueError(f"{path}: expected nn.Linear for int4_affine")
+        out_dim, in_dim = mod.weight.shape
+        ql = QuantizedLinear(
+            in_dim,
+            out_dim,
+            bias=mod.bias is not None,
+            group_size=32,
+            bits=4,
+            mode="affine",
+        )
+        _set_module_at(model, path, ql)
 
 
 def _prepare_fractional_q4(model, weights):
     """Convert Meta's text tensors before mlx-lm applies its strict weight checks."""
     for path, module in model.named_modules():
+        if path.startswith(_VISION_PREFIXES):
+            continue
         if not isinstance(module, (nn.Embedding, nn.Linear)):
             continue
         if any(f"{path}.{name}" in weights for name in ("weight", "scales", "biases")):
@@ -538,9 +711,28 @@ def _prepare_fractional_q4(model, weights):
         weights[f"{path}.scales"] = scales
         weights[f"{path}.biases"] = biases
 
+    if any(
+        key.startswith(_VISION_PREFIXES) and (
+            key.endswith((".weight_packed", ".weight_scale", ".weight_min", ".weight"))
+        )
+        for key in weights
+    ):
+        _prepare_vision(model, weights)
+
     # Only the uninitialized module graph changes here. The checkpoint stays
-    # outside the model until load_weights installs the original codes.
-    nn.quantize(model, group_size=64, bits=4, mode="affine")
+    # outside the model until load_weights installs the original codes. The
+    # vision tower keeps bf16 weights: its int4 modules were already swapped
+    # for QuantizedLinear and its int8/norm modules must not quantize again.
+    nn.quantize(
+        model,
+        group_size=64,
+        bits=4,
+        mode="affine",
+        class_predicate=lambda path, module: hasattr(
+            module, "to_quantized"
+        )
+        and not path.startswith(_VISION_PREFIXES),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +763,7 @@ def _validate_vision_q4(weight_packed, weight_scale, weight_min):
     rows, byte_width = weight_packed.shape
     grid = (rows, byte_width // (_VISION_Q4_GROUP // 2))
     for name, tensor in (("weight_scale", weight_scale), ("weight_min", weight_min)):
-        if tensor.dtype != mx.float16 or tensor.shape != grid:
+        if tensor is None or tensor.dtype != mx.float16 or tensor.shape != grid:
             raise ValueError(f"{name} must be float16 with shape {grid}")
 
 
@@ -593,12 +785,18 @@ def vision_affine_q4_dequantize(weight_packed, weight_scale, weight_min):
 def vision_affine_q4_to_mlx_state(weight_packed, weight_scale, weight_min):
     """Exact packed codes + gs=32 scale and bias for MLX affine quantization.
 
-    Returns (weight uint32 [N, K/8], scales fp32 [N, K/32], biases fp32
+    Returns (weight uint32 [N, K/8], scales bf16 [N, K/32], biases bf16
     [N, K/32]); the biases are weight_min, the spec's value-space minimum.
+    Scales/biases are bf16 for the same reason as the text path: fp16/fp32
+    affine operands promote the matmul to fp32.
     """
     _validate_vision_q4(weight_packed, weight_scale, weight_min)
     words = weight_packed.view(mx.uint32)
-    return words, weight_scale.astype(mx.float32), weight_min.astype(mx.float32)
+    return (
+        words,
+        weight_scale.astype(mx.bfloat16),
+        weight_min.astype(mx.bfloat16),
+    )
 
 
 def build_fractional_q4_model(args, weights):
@@ -608,3 +806,414 @@ def build_fractional_q4_model(args, weights):
     model.load_weights(list(state.items()), strict=True)
     model.eval()
     return model, {k.removesuffix(".scales") for k in state if k.endswith(".scales")}
+
+
+# ---------------------------------------------------------------------------
+# Vision tower (MuseGlimmerVisionModel + adapter/projection).
+#
+# Ported from transformers modeling_muse_glimmer.py (Apache-2.0). The tower
+# is a 50-layer encoder over packed patch tokens:
+#   patch_embedder.patch_embedding  Linear(2*3*14*14 -> 1536, no bias)
+#   patch_embedder.position_embedding_table  Embedding(32*32 -> 1536),
+#     bilinearly resampled per image grid (zeros padding, align_corners=False)
+#   ln_pre -> per-layer (LN -> window/full attn + axial 2D RoPE -> LN ->
+#   GELU MLP) -> ln_post -> pixel_shuffle(merge=2) -> 6144-d tokens
+#   vision_adapter fc1/fc2 (GELU) -> vision_projection -> text hidden size
+#   -> weightless RMSNorm at the text eps (perception_emb_norm)
+#
+# packed_quant_config.json, vision_encoder:
+#   int4_affine (200 modules): attn.{q,k,proj}_proj + mlp.fc1 on a gs=32
+#     grid, dequant = q * scale + weight_min — weight_min IS the MLX affine
+#     bias, kept verbatim (see vision_affine_q4_to_mlx_state).
+#   int8_symmetric (100 modules): attn.v_proj + mlp.fc2, int8 codes x fp16
+#     gs=32 scale (GGUF Q8_0). Dequantized to bf16 at load: the checkpoint's
+#     row-major int8 layout is not MLX's packed 8-bit layout.
+#   everything else bf16 (norms, patch embedder, adapter, projection, biases).
+#
+# use_ij_pos_encoding: the learned position table is indexed
+# [h * pos_emb_width + w] — i is the row (h) axis, j the column (w) axis.
+# Every helper below keeps h and w as separate axes end to end, so
+# non-square image grids (h != w in grid_thw) get correct per-axis
+# coordinates; upstream transformers 5.23 still assumes a square grid
+# (its own FIXME in MuseGlimmerVisionPatchEmbedder).
+# ---------------------------------------------------------------------------
+
+_VISION_PREFIXES = ("vision_tower.", "vision_adapter.", "vision_projection.")
+
+
+@dataclass
+class VisionArgs:
+    hidden_size: int = 1536
+    intermediate_size: int = 8960
+    num_hidden_layers: int = 50
+    num_attention_heads: int = 16
+    patch_size: int = 14
+    patch_temporal: int = 2
+    merge_size: int = 2
+    pos_emb_height: int = 32
+    pos_emb_width: int = 32
+    layer_norm_eps: float = 1e-5
+    rope_theta: float = 10000.0
+    layer_types: Optional[List[str]] = None
+    use_ij_pos_encoding: bool = True
+    hidden_act: str = "gelu"
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_attention_heads
+
+    @classmethod
+    def from_config(cls, cfg: Dict[str, Any]):
+        cfg = dict(cfg or {})
+        rope = cfg.get("rope_parameters") or {}
+        if "rope_theta" in rope:
+            cfg["rope_theta"] = rope["rope_theta"]
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in cfg.items() if k in known})
+
+
+def _vision_grid_list(grid_thw):
+    """grid_thw mx/sequence (I,3) -> list of (t, h, w) ints."""
+    if isinstance(grid_thw, mx.array):
+        grid_thw = grid_thw.tolist()
+    return [tuple(int(v) for v in row) for row in grid_thw]
+
+
+def _vision_cu_seqlens(grid_thw):
+    """Full-attention segment boundaries: one segment per frame (h*w tokens)."""
+    out = [0]
+    for t, h, w in _vision_grid_list(grid_thw):
+        for _ in range(t):
+            out.append(out[-1] + h * w)
+    return mx.array(out, mx.int32)
+
+
+def _vision_window_index(grid_thw, window_size, patch_size):
+    """Window-attention reorder + cu seqlens (port of transformers'
+    get_vision_window_index at spatial_merge_size=1)."""
+    vit_win = window_size // patch_size  # patches per window side
+    indices = []
+    cu = [0]
+    base = 0
+    for t, h, w in _vision_grid_list(grid_thw):
+        lh, lw = h, w
+        idx = mx.arange(t * lh * lw, dtype=mx.int32).reshape(t, lh, lw)
+        pad_h = vit_win - lh % vit_win
+        pad_w = vit_win - lw % vit_win
+        nw_h = (lh + pad_h) // vit_win
+        nw_w = (lw + pad_w) // vit_win
+        idx = mx.pad(
+            idx,
+            [(0, 0), (0, pad_h), (0, pad_w)],
+            mode="constant",
+            constant_values=-100,
+        )
+        idx = (
+            idx.reshape(t, nw_h, vit_win, nw_w, vit_win)
+            .transpose(0, 1, 3, 2, 4)
+            .reshape(t, nw_h * nw_w, vit_win * vit_win)
+        )
+        valid = (idx != -100).reshape(-1)
+        # Per-window token counts in window order.
+        counts = valid.reshape(t * nw_h * nw_w, vit_win * vit_win).sum(
+            axis=-1
+        )
+        counts_list = [int(c) for c in counts.tolist()]
+        run = cu[-1]
+        for c in counts_list:
+            run += c
+            cu.append(run)
+        flat = idx.reshape(-1)
+        # Stable-sort positions so valid (>=0) entries come first in order.
+        order = mx.argsort((flat < 0).astype(mx.int32))
+        n_valid = int(mx.count_nonzero(flat >= 0).item())
+        keep = order[:n_valid]
+        indices.append(flat[keep].astype(mx.int64) + base)
+        base += t * lh * lw
+    return (
+        mx.concatenate(indices),
+        mx.array(cu, mx.int32),
+    )
+
+
+def _vision_position_ids(grid_thw):
+    """(total, 2) position ids in raster (h, w) order per patch.
+
+    Returns the reference convention: columns flipped to (w, h) and offset
+    by +1 (the reference position offset is 1).
+    """
+    outs = []
+    for t, h, w in _vision_grid_list(grid_thw):
+        flat = mx.arange(h * w)
+        hp = flat // w
+        wp = flat % w
+        hw = mx.stack([hp, wp], axis=-1).astype(mx.int64)
+        if t > 1:
+            hw = mx.concatenate([hw] * t, axis=0)
+        outs.append(hw)
+    pos = mx.concatenate(outs, axis=0) if outs else mx.zeros((0, 2), mx.int64)
+    return mx.flip(pos, axis=-1) + 1
+
+
+def _interp_axis_taps(pos, size, side):
+    """Bilinear (align_corners=False, zeros padding) taps/weights on one axis.
+
+    pos: (P,) target coords in [0, size); side: learned-table length.
+    Returns taps (P, 2) int32 and weights (P, 2) float32.
+    """
+    src = (pos.astype(mx.float32) + 0.5) * (side / size) - 0.5
+    fl = mx.floor(src)
+    offs = mx.array([0.0, 1.0], mx.float32)
+    raw = fl[:, None] + offs[None, :]
+    taps = mx.clip(raw, 0, side - 1).astype(mx.int32)
+    dist = mx.abs(src[:, None] - fl[:, None] - offs[None, :])
+    w = mx.clip(1.0 - dist, 0.0, None)
+    w = w * ((raw >= 0) & (raw <= side - 1))
+    return taps, w
+
+
+def _vision_interp_indices_weights(grid_thw, pos_emb_h, pos_emb_w, use_ij):
+    """Per-patch (indices (P,4), weights (P,4)) resampling the learned
+    pos_emb_height x pos_emb_width table onto each image's (h, w) patch grid.
+
+    h taps stride pos_emb_width, w taps stride 1 when use_ij_pos_encoding
+    (i = row = h); the axes are never collapsed into a single 'side', which
+    is what upstream's square-grid helper cannot express for h != w.
+    """
+    rows = _vision_grid_list(grid_thw)
+    counts = [t * h * w for t, h, w in rows]
+    total = sum(counts)
+    # Per-patch grid height/width and frame-local patch index.
+    ph = []
+    pw = []
+    within = []
+    offset = 0
+    for (t, h, w), c in zip(rows, counts):
+        ph.extend([h] * c)
+        pw.extend([w] * c)
+        within.extend([(i % (h * w)) for i in range(c)])
+        offset += c
+    ph = mx.array(ph, mx.int32)
+    pw = mx.array(pw, mx.int32)
+    within = mx.array(within, mx.int32)
+    row = within // pw
+    col = within % pw
+    h_taps, h_w = _interp_axis_taps(row, ph, pos_emb_h)
+    w_taps, w_w = _interp_axis_taps(col, pw, pos_emb_w)
+    if use_ij:
+        idx = (
+            h_taps[:, :, None] * pos_emb_w + w_taps[:, None, :]
+        ).reshape(total, 4)
+    else:
+        idx = (
+            w_taps[:, :, None] * pos_emb_h + h_taps[:, None, :]
+        ).reshape(total, 4)
+    w2 = (h_w[:, :, None] * w_w[:, None, :]).reshape(total, 4)
+    return idx.astype(mx.int32), w2.astype(mx.float32)
+
+
+def _rotate_half(x):
+    h = x.shape[-1] // 2
+    return mx.concatenate([-x[..., h:], x[..., :h]], axis=-1)
+
+
+def _vision_rope_cos_sin(position_ids, head_dim, theta):
+    """Axial 2D RoPE cos/sin, (S, 1, head_dim) for (S, heads, head_dim) q/k.
+
+    position_ids columns are the reference's post-flip (w, h) + 1 order.
+    """
+    spatial = head_dim // 2
+    inv = 1.0 / (
+        theta ** (mx.arange(0, spatial, 2, dtype=mx.float32) / spatial)
+    )
+    freqs = position_ids.astype(mx.float32)[..., None] * inv  # (S, 2, spatial/2)
+
+    def recomp(f):
+        fh, fw = f[:, 0], f[:, 1]
+        fhw = mx.concatenate([fh, fw], axis=-1)
+        return mx.concatenate([fhw, fhw], axis=-1)
+
+    return recomp(mx.cos(freqs))[..., None, :], recomp(mx.sin(freqs))[
+        ..., None, :
+    ]
+
+
+def _vision_pixel_shuffle_index(grid_thw, merge):
+    """Gather order grouping each merge x merge block into merge**2 rows."""
+    indices = []
+    offset = 0
+    for t, h, w in _vision_grid_list(grid_thw):
+        perm = (
+            mx.arange(h * w)
+            .reshape(h // merge, merge, w // merge, merge)
+            .transpose(0, 2, 1, 3)
+            .reshape(-1)
+        )
+        if t > 1:
+            frames = mx.arange(t, dtype=mx.int64)[:, None] * (h * w)
+            perm = (perm[None, :] + frames).reshape(-1)
+        indices.append(perm.astype(mx.int32) + offset)
+        offset += t * h * w
+    return mx.concatenate(indices)
+
+
+class VisionAttention(nn.Module):
+    def __init__(self, args: VisionArgs):
+        super().__init__()
+        dim = args.hidden_size
+        self.n_heads = args.num_attention_heads
+        self.head_dim = args.head_dim
+        self.scale = self.head_dim**-0.5
+        self.q_proj = nn.Linear(dim, dim, bias=True)
+        self.k_proj = nn.Linear(dim, dim, bias=True)
+        self.v_proj = nn.Linear(dim, dim, bias=True)
+        self.proj = nn.Linear(dim, dim, bias=True)
+
+    def __call__(self, x, cos, sin, cu_seqlens):
+        S = x.shape[0]
+        q = self.q_proj(x).reshape(S, self.n_heads, self.head_dim)
+        k = self.k_proj(x).reshape(S, self.n_heads, self.head_dim)
+        v = self.v_proj(x).reshape(S, self.n_heads, self.head_dim)
+        qf = q.astype(mx.float32)
+        kf = k.astype(mx.float32)
+        q = (qf * cos + _rotate_half(qf) * sin).astype(x.dtype)
+        k = (kf * cos + _rotate_half(kf) * sin).astype(x.dtype)
+        outs = []
+        for i in range(cu_seqlens.shape[0] - 1):
+            s, e = int(cu_seqlens[i]), int(cu_seqlens[i + 1])
+            if e <= s:
+                continue
+            qs = q[s:e].transpose(1, 0, 2)[None]
+            ks = k[s:e].transpose(1, 0, 2)[None]
+            vs = v[s:e].transpose(1, 0, 2)[None]
+            outs.append(
+                mx.fast.scaled_dot_product_attention(
+                    qs, ks, vs, scale=self.scale, mask=None
+                )[0].transpose(1, 0, 2)
+            )
+        attn = mx.concatenate(outs, axis=0) if outs else mx.zeros((0, x.shape[-1]))
+        return self.proj(attn.reshape(S, -1))
+
+
+def _vision_act(name: str):
+    """HF ACT2FN name -> mlx activation; unknown names fail loudly."""
+    if name == "gelu":
+        return nn.gelu
+    if name in ("gelu_pytorch_tanh", "gelu_new"):
+        return nn.gelu_approx
+    if name in ("silu", "swish"):
+        return nn.silu
+    if name == "relu":
+        return nn.relu
+    raise ValueError(f"unsupported vision activation: {name!r}")
+
+
+class VisionMLP(nn.Module):
+    def __init__(self, args: VisionArgs):
+        super().__init__()
+        self.fc1 = nn.Linear(args.hidden_size, args.intermediate_size, bias=True)
+        self.act = _vision_act(args.hidden_act)
+        self.fc2 = nn.Linear(args.intermediate_size, args.hidden_size, bias=True)
+
+    def __call__(self, x):
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class VisionEncoderLayer(nn.Module):
+    def __init__(self, args: VisionArgs):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(args.hidden_size, eps=args.layer_norm_eps)
+        self.norm2 = nn.LayerNorm(args.hidden_size, eps=args.layer_norm_eps)
+        self.attn = VisionAttention(args)
+        self.mlp = VisionMLP(args)
+
+    def __call__(self, x, cos, sin, cu_seqlens):
+        x = x + self.attn(self.norm1(x), cos, sin, cu_seqlens)
+        return x + self.mlp(self.norm2(x))
+
+
+class VisionPatchEmbedder(nn.Module):
+    def __init__(self, args: VisionArgs):
+        super().__init__()
+        patch = args.patch_temporal * 3 * args.patch_size * args.patch_size
+        self.patch_embedding = nn.Linear(patch, args.hidden_size, bias=False)
+        self.position_embedding_table = nn.Embedding(
+            args.pos_emb_height * args.pos_emb_width, args.hidden_size
+        )
+        self.args = args
+
+    def __call__(self, pixel_values, grid_thw):
+        pixel_values = pixel_values.astype(self.patch_embedding.weight.dtype)
+        x = self.patch_embedding(pixel_values)
+        idx, w = _vision_interp_indices_weights(
+            grid_thw,
+            self.args.pos_emb_height,
+            self.args.pos_emb_width,
+            self.args.use_ij_pos_encoding,
+        )
+        pos = self.position_embedding_table(idx)
+        pos = (pos.astype(mx.float32) * w[:, :, None]).sum(axis=1)
+        return x + pos.astype(x.dtype)
+
+
+class VisionAdapter(nn.Module):
+    def __init__(self, in_dim: int, proj_dim: int, act: str = "gelu"):
+        super().__init__()
+        self.act = _vision_act(act)
+        self.fc1 = nn.Linear(in_dim, proj_dim, bias=False)
+        self.fc2 = nn.Linear(proj_dim, proj_dim, bias=False)
+
+    def __call__(self, x):
+        return self.act(self.fc2(self.act(self.fc1(x))))
+
+
+class MuseGlimmerVisionTower(nn.Module):
+    def __init__(self, args: VisionArgs):
+        super().__init__()
+        self.args = args
+        self.patch_embedder = VisionPatchEmbedder(args)
+        self.ln_pre = nn.LayerNorm(args.hidden_size, eps=args.layer_norm_eps)
+        self.layers = [
+            VisionEncoderLayer(args) for _ in range(args.num_hidden_layers)
+        ]
+        self.ln_post = nn.LayerNorm(args.hidden_size, eps=args.layer_norm_eps)
+        self.window_size = args.pos_emb_height * args.patch_size
+        self.merge_size = args.merge_size
+        if args.layer_types is None:
+            # Config pattern: full attention every 4th layer from index 3,
+            # and always on the last layer (HF MuseGlimmerVisionConfig).
+            args.layer_types = [
+                "full_attention"
+                if i % 4 == 3 or i == args.num_hidden_layers - 1
+                else "window_attention"
+                for i in range(args.num_hidden_layers)
+            ]
+
+    def pixel_shuffle(self, hidden_states, grid_thw):
+        factor = self.merge_size
+        dim = hidden_states.shape[-1]
+        idx = _vision_pixel_shuffle_index(grid_thw, factor)
+        hidden_states = hidden_states[idx]
+        return (
+            hidden_states.reshape(-1, factor * factor, dim)
+            .transpose(0, 2, 1)
+            .reshape(-1, dim * factor * factor)
+        )
+
+    def __call__(self, pixel_values, grid_thw):
+        window_index, cu_window = _vision_window_index(
+            grid_thw, self.window_size, self.args.patch_size
+        )
+        cu_full = _vision_cu_seqlens(grid_thw)
+        pos_ids = _vision_position_ids(grid_thw)[window_index]
+        cos, sin = _vision_rope_cos_sin(
+            pos_ids, self.args.head_dim, self.args.rope_theta
+        )
+        hidden = self.ln_pre(self.patch_embedder(pixel_values, grid_thw))
+        hidden = hidden[window_index]
+        for i, layer in enumerate(self.layers):
+            cu = cu_window if self.args.layer_types[i] == "window_attention" else cu_full
+            hidden = layer(hidden, cos, sin, cu)
+        hidden = hidden[mx.argsort(window_index.astype(mx.int32))]
+        hidden = self.ln_post(hidden)
+        return self.pixel_shuffle(hidden, grid_thw)

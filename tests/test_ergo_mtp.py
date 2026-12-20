@@ -152,6 +152,15 @@ class DSparkAttachTests(unittest.TestCase):
         self.assertIsNotNone(inner._mtp_capture)
         self.assertEqual(list(inner._mtp_tap_ids), DSPARK_CFG["target_layer_ids"])
 
+    def test_block_size_is_pinned_to_verify_budget(self):
+        # Workbook #186: Apple Silicon DFlash-2 defaults pin block_size to
+        # the 8-row verify budget even when the checkpoint ships 16.
+        model = _dense_model()
+        with tempfile.TemporaryDirectory() as td:
+            draft = model.load_mtp(_stage(td, dict(DSPARK_CFG, block_size=16)))
+        self.assertEqual(draft.args.block_size, 8)
+        self.assertEqual(draft.num_draft_tokens, 8)
+
     def test_capture_packs_taps_and_out(self):
         model = _dense_model()
         with tempfile.TemporaryDirectory() as td:
