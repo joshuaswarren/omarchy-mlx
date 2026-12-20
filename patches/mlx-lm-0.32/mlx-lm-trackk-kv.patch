@@ -1,0 +1,495 @@
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -478,6 +478,19 @@
+         default=None,
+     )
+     parser.add_argument(
++        "--trackk-kv",
++        action="store_true",
++        help="Use Track K asymmetric K10/V6 compact KV tiles on layers "
++        "--trackk-start-layer and beyond (robbiemu/sufficient-work, MIT).",
++    )
++    parser.add_argument(
++        "--trackk-start-layer",
++        type=int,
++        default=1,
++        help="First transformer layer converted to Track K compact KV; "
++        "earlier layers stay dense BF16. Default: 1.",
++    )
++    parser.add_argument(
+         "--draft-model",
+         type=str,
+         help="Draft model, local DFlash2 path, or auto to discover a cached Hub drafter.",
+@@ -603,7 +616,28 @@
+     return entry
+ 
+ 
++_TRACKK_KV = False
++_TRACKK_START_LAYER = 1
++
++
++def configure_trackk_kv(enabled: bool, start_layer: int = 1):
++    """mlx-omarchy: Track K asymmetric K10/V6 compact KV cache
++    (robbiemu/sufficient-work, MIT). When enabled, ``maybe_quantize_kv_cache``
++    converts KVCache leaves at layer ``start_layer`` and beyond into
++    :class:`TrackKKVCache` tiles; earlier layers stay dense BF16."""
++    global _TRACKK_KV, _TRACKK_START_LAYER
++    _TRACKK_KV = enabled
++    _TRACKK_START_LAYER = start_layer
++
++
+ def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
++    if _TRACKK_KV:
++        from mlx_lm.models.trackk_kv import trackk_entry
++
++        for i, entry in enumerate(prompt_cache):
++            if i >= _TRACKK_START_LAYER:
++                prompt_cache[i] = trackk_entry(entry, quantized_kv_start)
++        return
+     if kv_bits is None:
+         return
+     if _SEAL_KV:
+@@ -2870,6 +2904,7 @@
+         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
+     )
+     configure_seal_kv(getattr(args, "seal_kv", False), getattr(args, "kv_vbits", None))
++    configure_trackk_kv(getattr(args, "trackk_kv", False), getattr(args, "trackk_start_layer", 1))
+     response = generate(
+         model,
+         tokenizer,
+diff --git a/mlx_lm/models/trackk_kv.py b/mlx_lm/models/trackk_kv.py
+--- /dev/null
++++ b/mlx_lm/models/trackk_kv.py
+@@ -0,0 +1,431 @@
++"""Track K compact KV cache (robbiemu/sufficient-work, MIT).
++
++Layer-selective asymmetric K10/V6 tile seals: every full 128-row tile of a
++KV cache is stored as two int8 code planes (key_high, shared) plus BF16
++affine headers and per-32-row Euclidean error bounds, ~52% of dense BF16.
++Rows that have not filled a tile stay dense BF16, so decode is always
++correct; the codec is lossy but bounded by the stored geometry.
++
++Ported from ``artifacts/rekv-engineering/seal/seal.py`` with the ``frobenius``
++operator-geometry mode (per-page max-row and Frobenius bounds). Gram-power
++modes are documented upstream but not ported.
++"""
++
++import mlx.core as mx
++
++TILE = 128
++PAGE = 32
++PAGES = TILE // PAGE
++ADD_MARGIN = 1.0 + 2.0**-22
++CHUNK = 2048
++
++
++def _bf16_round(x):
++    return x.astype(mx.bfloat16).astype(mx.float32)
++
++
++def _upper_norm(sq):
++    return mx.sqrt(sq) * (1.0 + 2.0**-15)
++
++
++def _lower_norm(sq):
++    return mx.sqrt(sq) * (1.0 - 2.0**-15)
++
++
++def _sq_all(x):
++    """Sum of squares over the last two axes of a (…,1,C) header vector."""
++    return mx.sum(mx.sum(x * x, axis=-1), axis=-1)
++
++
++def _codec(x, bits):
++    """Per-channel affine codec over the row axis (-2). x is fp32."""
++    half = 1 << (bits - 1)
++    low = mx.min(x, axis=-2, keepdims=True)
++    high = mx.max(x, axis=-2, keepdims=True)
++    mu = _bf16_round((low + high) * 0.5 + (high - low) * (0.5 / (2 * half - 1)))
++    slope = _bf16_round(
++        mx.maximum((mu - low) / half, (high - mu) / (half - 1))
++    )
++    mu = mx.rint(mu * 2.0**34) * 2.0**-34
++    slope = mx.rint(slope * 2.0**34) * 2.0**-34
++    if float(mx.abs(mu).max()) > 2.0**16 or float(slope.max()) > min(
++        2.0**16, 2.0**17 / half
++    ):
++        raise ValueError("affine header exceeds the proved magnitude limit")
++    shifted = x - mu
++    code = mx.clip(
++        mx.rint(shifted / mx.where(slope == 0, 1.0, slope)), -half, half - 1
++    )
++    product = slope * code
++    proxy = mu + product
++    return mu, slope, code.astype(mx.int32), proxy, shifted, shifted - product
++
++
++def _page_stats(x):
++    """Per-32-row-page (max row norm, Frobenius norm) upper bounds."""
++    p = x.reshape(*x.shape[:-2], PAGES, PAGE, x.shape[-1])
++    row_sq = mx.sum(p * p, axis=-1)
++    row = _upper_norm(mx.max(row_sq, axis=-1))
++    frob = _upper_norm(mx.sum(row_sq, axis=-1))
++    return row, frob
++
++
++def _residual_geometry(shifted, residual):
++    row, op = _page_stats(residual)
++    shifted_row = _page_stats(shifted)[0]
++    error = (shifted_row + row) * 2.0**-22
++    return (row + error) * ADD_MARGIN, (op + 8.0 * error) * ADD_MARGIN
++
++
++def seal_tile(k, v):
++    """Seal one (B,H,128,128) fp32 K/V tile pair.
++
++    Returns (packed int8 (B,H,128,128,2), headers bf16 (B,H,4,128),
++    metadata fp32 (B,H,4,10), value bounds fp32 (B,H,3)).
++    """
++    if float(mx.abs(k).max()) > 2.0**16 or float(mx.abs(v).max()) > 2.0**16:
++        raise ValueError("KV operands exceed the finite magnitude limit")
++    km, ks, kc, kp, k_shifted, k_residual = _codec(k, 10)
++    vm, vs, vc, vp, v_shifted, v_residual = _codec(v, 6)
++
++    kc4 = mx.floor(kc.astype(mx.float32) / 4).astype(mx.int32)
++    rem = kc - kc4 * 4
++    key_high = kc4.astype(mx.int8)
++    shared = (vc * 4 + rem).astype(mx.int8)
++    packed = mx.stack((key_high, shared), axis=-1)
++
++    kp_row = _page_stats(kp)[0]
++    vp_row = _page_stats(vp)[0]
++    mu_row = _upper_norm(_sq_all(km))
++    k_row = _page_stats(k)[0]
++    v_row, v_op = _page_stats(v)
++    kr_row, kr_op = _residual_geometry(k_shifted, k_residual)
++    vr_row, vr_op = _residual_geometry(v_shifted, v_residual)
++    kc_row, kc_op = _page_stats(kc.astype(mx.float32))
++    kp_upper = mx.maximum(
++        kp_row * ADD_MARGIN,
++        mx.broadcast_to(mu_row[..., None], (*mu_row.shape, PAGES)),
++    )
++
++    meta = mx.stack(
++        (
++            kp_upper,
++            k_row,
++            v_row,
++            mx.minimum(v_op, 8.0 * v_row),
++            kr_row,
++            mx.minimum(kr_op, 8.0 * kr_row),
++            vr_row,
++            mx.minimum(vr_op, 8.0 * vr_row),
++            kc_row,
++            mx.minimum(kc_op, 8.0 * kc_row),
++        ),
++        axis=-1,
++    ).astype(mx.float32)
++
++    v_row_all = mx.max(mx.sum(v * v, axis=-1), axis=-1)
++    value_lower = _lower_norm(v_row_all)
++    value_upper = mx.max(
++        mx.maximum(v_row, vp_row * ADD_MARGIN), axis=-1
++    )
++    value_affine = (
++        _upper_norm(_sq_all(vm)) + 32.0 * _upper_norm(_sq_all(vs))
++    ) * ADD_MARGIN
++    vbound = mx.stack(
++        (value_lower, value_upper, value_affine), axis=-1
++    ).astype(mx.float32)
++
++    hdr = mx.stack(
++        (
++            km[..., 0, :],
++            ks[..., 0, :],
++            vm[..., 0, :],
++            vs[..., 0, :],
++        ),
++        axis=-2,
++    ).astype(mx.bfloat16)
++    return packed, hdr, meta, vbound
++
++
++def open_tile(packed, hdr):
++    """Decode a sealed tile pair to bf16 (…,128,128) K and V."""
++    kh = packed[..., 0].astype(mx.int32)
++    s = packed[..., 1].astype(mx.int32)
++    vc = mx.floor(s.astype(mx.float32) / 4).astype(mx.int32)
++    rem = s - vc * 4
++    kc = kh * 4 + rem
++    km, ks, vm, vs = (hdr[..., i, :].astype(mx.float32) for i in range(4))
++    k = km[..., None, :] + ks[..., None, :] * kc.astype(mx.float32)
++    v = vm[..., None, :] + vs[..., None, :] * vc.astype(mx.float32)
++    return k.astype(mx.bfloat16), v.astype(mx.bfloat16)
++
++
++class TrackKKVCache:
++    """KV cache storing full 128-row tiles as Track K seals.
++
++    Mirrors the KVCache interface: ``update_and_fetch`` returns dense
++    (keys, values); unsealed tail rows stay dense. ``state`` /
++    ``meta_state`` serialize the compact form.
++    """
++
++    def __init__(self):
++        self.offset = 0
++        self._sealed = 0
++        self._tail = 0
++        self._dense_only = False
++        self._dtype = None
++        self._packed = None
++        self._hdr = None
++        self._meta = None
++        self._vbound = None
++        self._k_tail = None
++        self._v_tail = None
++
++    # -- storage ---------------------------------------------------------
++
++    def _ensure_tiles(self, n):
++        if self._packed is not None and self._packed.shape[-4] >= n:
++            return
++        cap = max(4, (n + 3) // 4 * 4)
++        B, H = self._k_tail.shape[0], self._k_tail.shape[1]
++        packed = mx.zeros((B, H, cap, TILE, TILE, 2), mx.int8)
++        hdr = mx.zeros((B, H, cap, 4, TILE), mx.bfloat16)
++        meta = mx.zeros((B, H, cap, PAGES, 10), mx.float32)
++        vbound = mx.zeros((B, H, cap, 3), mx.float32)
++        if self._packed is not None:
++            packed[..., : self._sealed, :, :, :] = self._packed[
++                ..., : self._sealed, :, :, :
++            ]
++            hdr[..., : self._sealed, :, :] = self._hdr[
++                ..., : self._sealed, :, :
++            ]
++            meta[..., : self._sealed, :, :] = self._meta[
++                ..., : self._sealed, :, :
++            ]
++            vbound[..., : self._sealed, :] = self._vbound[
++                ..., : self._sealed, :
++            ]
++        self._packed, self._hdr, self._meta, self._vbound = (
++            packed,
++            hdr,
++            meta,
++            vbound,
++        )
++
++    def _seal_next(self):
++        k = self._k_tail[..., :TILE, :].astype(mx.float32)
++        v = self._v_tail[..., :TILE, :].astype(mx.float32)
++        self._ensure_tiles(self._sealed + 1)
++        packed, hdr, meta, vbound = seal_tile(k, v)
++        i = self._sealed
++        self._packed[..., i, :, :, :] = packed
++        self._hdr[..., i, :, :] = hdr
++        self._meta[..., i, :, :] = meta
++        self._vbound[..., i, :] = vbound
++        self._sealed += 1
++        rem = self._tail - TILE
++        nk = mx.zeros(
++            (*self._k_tail.shape[:-2], TILE, self._k_tail.shape[-1]),
++            self._k_tail.dtype,
++        )
++        nv = mx.zeros(
++            (*self._v_tail.shape[:-2], TILE, self._v_tail.shape[-1]),
++            self._v_tail.dtype,
++        )
++        nk[..., :rem, :] = self._k_tail[..., TILE : self._tail, :]
++        nv[..., :rem, :] = self._v_tail[..., TILE : self._tail, :]
++        self._k_tail, self._v_tail = nk, nv
++        self._tail = rem
++
++    def _dequant_tile(self, i):
++        k, v = open_tile(self._packed[..., i, :, :, :], self._hdr[..., i, :, :])
++        return k.astype(self._dtype), v.astype(self._dtype)
++
++    def _dequant_all(self):
++        if self._sealed == 0:
++            return None, None
++        k, v = open_tile(
++            self._packed[..., : self._sealed, :, :, :],
++            self._hdr[..., : self._sealed, :, :],
++        )
++        k = k.reshape(*k.shape[:-3], self._sealed * TILE, TILE)
++        v = v.reshape(*v.shape[:-3], self._sealed * TILE, TILE)
++        return k.astype(self._dtype), v.astype(self._dtype)
++
++    # -- cache API ---------------------------------------------------------
++
++    def _ingest(self, keys, values):
++        B, H, S, Dk = keys.shape
++        Dv = values.shape[-1]
++        if self._k_tail is None:
++            self._dtype = keys.dtype
++            self._dense_only = Dk != TILE or Dv != TILE or Dk != Dv
++            cap = max(TILE, ((S + TILE - 1) // TILE) * TILE)
++            self._k_tail = mx.zeros((B, H, cap, Dk), keys.dtype)
++            self._v_tail = mx.zeros((B, H, cap, Dv), values.dtype)
++        need = self._tail + S
++        if need > self._k_tail.shape[-2]:
++            cap = max(self._k_tail.shape[-2] * 2, need)
++            cap = ((cap + TILE - 1) // TILE) * TILE
++            nk = mx.zeros((B, H, cap, Dk), self._k_tail.dtype)
++            nv = mx.zeros((B, H, cap, Dv), self._v_tail.dtype)
++            nk[..., : self._tail, :] = self._k_tail[..., : self._tail, :]
++            nv[..., : self._tail, :] = self._v_tail[..., : self._tail, :]
++            self._k_tail, self._v_tail = nk, nv
++        self._k_tail[..., self._tail : self._tail + S, :] = keys
++        self._v_tail[..., self._tail : self._tail + S, :] = values
++        self._tail += S
++        self.offset += S
++        if not self._dense_only:
++            while self._tail >= TILE:
++                self._seal_next()
++
++    def update_and_fetch(self, keys, values):
++        self._ingest(keys, values)
++        return self.keys_and_values()
++
++    def keys_and_values(self):
++        dk, dv = self._dequant_all()
++        kt = self._k_tail[..., : self._tail, :]
++        vt = self._v_tail[..., : self._tail, :]
++        k = kt if dk is None else mx.concatenate((dk, kt), axis=-2)
++        v = vt if dv is None else mx.concatenate((dv, vt), axis=-2)
++        return k, v
++
++    @property
++    def keys(self):
++        if self.offset == 0:
++            return None
++        return self.keys_and_values()[0]
++
++    @property
++    def values(self):
++        if self.offset == 0:
++            return None
++        return self.keys_and_values()[1]
++
++    def trim(self, n):
++        n = min(self.offset, n)
++        new_offset = self.offset - n
++        while self._sealed * TILE > new_offset:
++            self._sealed -= 1
++            dk, dv = self._dequant_tile(self._sealed)
++            cap = self._tail + TILE
++            B, H = self._k_tail.shape[0], self._k_tail.shape[1]
++            nk = mx.zeros((B, H, cap, dk.shape[-1]), self._dtype)
++            nv = mx.zeros((B, H, cap, dv.shape[-1]), self._dtype)
++            nk[..., :TILE, :] = dk
++            nk[..., TILE:, :] = self._k_tail[..., : self._tail, :]
++            nv[..., :TILE, :] = dv
++            nv[..., TILE:, :] = self._v_tail[..., : self._tail, :]
++            self._k_tail, self._v_tail = nk, nv
++            self._tail += TILE
++        self.offset = new_offset
++        self._tail = new_offset - self._sealed * TILE
++        return n
++
++    def make_mask(self, *args, **kwargs):
++        from mlx_lm.models.cache import create_attention_mask
++
++        return create_attention_mask(*args, offset=self.offset, **kwargs)
++
++    def is_trimmable(self):
++        return True
++
++    def empty(self):
++        return self.offset == 0
++
++    @property
++    def state(self):
++        if self._k_tail is None:
++            return None
++        return (
++            self._packed,
++            self._hdr,
++            self._meta,
++            self._vbound,
++            self._k_tail,
++            self._v_tail,
++        )
++
++    @state.setter
++    def state(self, v):
++        if v is None:
++            self.__init__()
++            return
++        (
++            self._packed,
++            self._hdr,
++            self._meta,
++            self._vbound,
++            self._k_tail,
++            self._v_tail,
++        ) = v
++        self._dtype = self._k_tail.dtype
++        self._dense_only = self._packed is None
++
++    @property
++    def meta_state(self):
++        return (self.offset, self._sealed, self._tail, int(self._dense_only))
++
++    @meta_state.setter
++    def meta_state(self, v):
++        self.offset, self._sealed, self._tail, dense = v
++        self._dense_only = bool(dense)
++
++    @property
++    def nbytes(self):
++        total = 0
++        for a in (
++            self._packed,
++            self._hdr,
++            self._meta,
++            self._vbound,
++            self._k_tail,
++            self._v_tail,
++        ):
++            if a is not None:
++                total += a.nbytes
++        return total
++
++    @property
++    def sealed_tiles(self):
++        return self._sealed
++
++
++def trackk_entry(entry, start):
++    """Recursively convert KVCache leaves to TrackKKVCache past ``start``."""
++    from mlx_lm.models.cache import CacheList, KVCache, RotatingKVCache
++
++    if start is None:
++        start = 0
++
++    if isinstance(entry, CacheList):
++        entry.caches = trackk_entry(entry.caches, start)
++        return entry
++    if isinstance(entry, list):
++        for i, child in enumerate(entry):
++            entry[i] = trackk_entry(child, start)
++        return entry
++    if isinstance(entry, tuple):
++        children = tuple(trackk_entry(c, start) for c in entry)
++        return entry if all(a is b for a, b in zip(entry, children)) else children
++    if isinstance(entry, RotatingKVCache) or not isinstance(entry, KVCache):
++        return entry
++    if entry.offset < start or entry.keys is None:
++        return entry
++    if getattr(entry, "_omarchy_indexer", False):
++        return entry
++    keys = entry.keys
++    values = entry.values
++    if (
++        keys.shape[-1] != TILE
++        or values.shape[-1] != TILE
++        or keys.shape[-1] != values.shape[-1]
++    ):
++        return entry
++    cache = TrackKKVCache()
++    for s in range(0, entry.offset, CHUNK):
++        e = min(s + CHUNK, entry.offset)
++        cache._ingest(keys[:, :, s:e, :], values[:, :, s:e, :])
++    return cache

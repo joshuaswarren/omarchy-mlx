@@ -125,6 +125,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-maya.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-trackk-kv.patch
 )
 series_already_applied() {
   local name="$1"
@@ -815,6 +816,13 @@ apply mlx-lm-maya.patch
 # dropped outside training: two graph nodes per MoE visit. Outputs are
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
+
+# Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
+# per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
+# per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
+# layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
+# Both 0.31.3 and 0.32 series.
+apply mlx-lm-trackk-kv.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
