@@ -32,6 +32,10 @@
 # about +3.1% to +3.7% perplexity).
 # KV cache: fractional Q4 gs=32 along head_dim on the 13 NoPE layers only
 # (K post-qk-norm, V post-v_proj); the 39 sliding layers stay BF16.
+# The vision encoder ships int4_affine gs=32 weights whose affine bias is
+# weight_min; vision_affine_q4_to_mlx_state converts them exactly for a
+# caller that builds the perception encoder, while sanitize() drops the
+# tower for the text track.
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -537,6 +541,64 @@ def _prepare_fractional_q4(model, weights):
     # Only the uninitialized module graph changes here. The checkpoint stays
     # outside the model until load_weights installs the original codes.
     nn.quantize(model, group_size=64, bits=4, mode="affine")
+
+
+# ---------------------------------------------------------------------------
+# Vision encoder int4_affine (post-training quantization, gs=32).
+#
+# packed_quant_config.json (vision_encoder.int4_affine): per module
+#   weight_packed uint8 [N, K/2]  - the same low_nibble_even_col packing
+#   weight_scale  fp16 [N, K/32]
+#   weight_min    fp16 [N, K/32]  - the affine minimum, in value space
+#   dequant = q * scale + weight_min; the spec calls this bit-exact to MLX
+# 4-bit affine (biases = weight_min) and to GGUF Q4_1. gs=32 already equals
+# MLX's group size, so nothing is replicated and the codes are never
+# re-rounded.
+# ---------------------------------------------------------------------------
+
+_VISION_Q4_GROUP = 32
+
+
+def _validate_vision_q4(weight_packed, weight_scale, weight_min):
+    if (
+        weight_packed.dtype != mx.uint8
+        or weight_packed.ndim != 2
+        or weight_packed.shape[1] % (_VISION_Q4_GROUP // 2)
+    ):
+        raise ValueError(
+            "weight_packed must be uint8 [N, K/2] with K divisible by 32"
+        )
+    rows, byte_width = weight_packed.shape
+    grid = (rows, byte_width // (_VISION_Q4_GROUP // 2))
+    for name, tensor in (("weight_scale", weight_scale), ("weight_min", weight_min)):
+        if tensor.dtype != mx.float16 or tensor.shape != grid:
+            raise ValueError(f"{name} must be float16 with shape {grid}")
+
+
+def vision_affine_q4_dequantize(weight_packed, weight_scale, weight_min):
+    """Exact dequantization of one vision module: q * scale + weight_min."""
+    _validate_vision_q4(weight_packed, weight_scale, weight_min)
+    codes = _unpack_codes(weight_packed.astype(mx.uint8))
+    n, k = codes.shape
+    grouped = codes.reshape(
+        n, k // _VISION_Q4_GROUP, _VISION_Q4_GROUP
+    ).astype(mx.float32)
+    out = (
+        grouped * weight_scale.astype(mx.float32)[..., None]
+        + weight_min.astype(mx.float32)[..., None]
+    )
+    return out.reshape(n, k).astype(mx.bfloat16)
+
+
+def vision_affine_q4_to_mlx_state(weight_packed, weight_scale, weight_min):
+    """Exact packed codes + gs=32 scale and bias for MLX affine quantization.
+
+    Returns (weight uint32 [N, K/8], scales fp32 [N, K/32], biases fp32
+    [N, K/32]); the biases are weight_min, the spec's value-space minimum.
+    """
+    _validate_vision_q4(weight_packed, weight_scale, weight_min)
+    words = weight_packed.view(mx.uint32)
+    return words, weight_scale.astype(mx.float32), weight_min.astype(mx.float32)
 
 
 def build_fractional_q4_model(args, weights):

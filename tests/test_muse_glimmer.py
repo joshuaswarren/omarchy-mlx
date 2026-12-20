@@ -22,6 +22,7 @@ for path in (REPO / "serve",):
 
 import mlx_omarchy_muse  # noqa: E402
 from mlx_omarchy_muse.muse_glimmer import (  # noqa: E402
+    CenteredRMSNorm,
     FractionalQ4KVCache,
     Model,
     ModelArgs,
@@ -29,7 +30,32 @@ from mlx_omarchy_muse.muse_glimmer import (  # noqa: E402
     build_fractional_q4_model,
     fractional_q4_dequantize,
     fractional_q4_to_mlx_state,
+    vision_affine_q4_dequantize,
+    vision_affine_q4_to_mlx_state,
 )
+
+
+def _make_vision_module(n, k, seed):
+    """Synthetic vision int4_affine module (gs=32, biases = weight_min)."""
+    rng = np.random.default_rng(seed)
+    codes = rng.integers(0, 16, size=(n, k), dtype=np.uint8)
+    scales = rng.uniform(0.003, 0.008, size=(n, k // 32)).astype(np.float16)
+    mins = rng.uniform(-0.05, 0.05, size=(n, k // 32)).astype(np.float16)
+    packed = (codes[:, 0::2] + codes[:, 1::2] * 16).astype(np.uint8)
+    deq = (
+        codes.reshape(n, k // 32, 32).astype(np.float32)
+        * scales.astype(np.float32)[:, :, None]
+        + mins.astype(np.float32)[:, :, None]
+    ).reshape(n, k)
+    bf16 = np.asarray(mx.array(deq, dtype=mx.bfloat16).astype(mx.float32))
+    return packed, scales, mins, bf16
+
+
+def _bf16(x):
+    """Round a float32 array to the bfloat16 grid (round half to even)."""
+    bits = np.ascontiguousarray(x, np.float32).view(np.uint32)
+    rounded = (bits + np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1)))
+    return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
 
 
 def _spec_quantize_group(block):
@@ -308,3 +334,76 @@ def test_bad_packed_head_is_rejected(packed_checkpoint, problem):
         weights["lm_head.weight"] = mx.zeros((48, 256))
     with pytest.raises(ValueError, match="lm_head"):
         build_fractional_q4_model(ModelArgs.from_dict(config), weights)
+
+
+def test_vision_affine_dequantize_matches_spec_formula():
+    n, k = 3, 128
+    packed, scales, mins, expected = _make_vision_module(n, k, seed=21)
+    got = np.asarray(
+        vision_affine_q4_dequantize(
+            _mx(packed), _mx(scales, "float16"), _mx(mins, "float16")
+        ).astype(mx.float32)
+    )
+    assert got.shape == (n, k)
+    # Bit for bit: q * scale + weight_min reproduces the stored grid exactly.
+    got_bf16 = np.asarray(mx.array(got).astype(mx.bfloat16).astype(mx.float32))
+    assert np.array_equal(got_bf16, expected)
+
+
+def test_vision_affine_mlx_state_is_bit_exact():
+    n, k = 2, 128
+    packed, scales, mins, expected = _make_vision_module(n, k, seed=23)
+    words, mx_scales, mx_biases = vision_affine_q4_to_mlx_state(
+        _mx(packed), _mx(scales, "float16"), _mx(mins, "float16")
+    )
+    # gs=32 already equals MLX's group size: nothing is replicated, the codes
+    # stay verbatim, and the affine bias is weight_min in value space.
+    assert np.array_equal(np.asarray(words).view(np.uint8), packed)
+    assert np.array_equal(np.asarray(mx_scales, np.float32), scales.astype(np.float32))
+    assert np.array_equal(np.asarray(mx_biases, np.float32), mins.astype(np.float32))
+    deq = mx.dequantize(words, mx_scales, mx_biases, group_size=32, bits=4)
+    got_bf16 = np.asarray(deq.astype(mx.bfloat16).astype(mx.float32))
+    assert np.array_equal(got_bf16, expected)
+
+
+@pytest.mark.parametrize(
+    "problem", ["packed_dtype", "scale_dtype", "min_dtype", "scale_shape", "width"]
+)
+def test_vision_affine_state_rejects_bad_tensors(problem):
+    n, k = 2, 128
+    packed, scales, mins, _ = _make_vision_module(n, k, seed=29)
+    p, s, m = _mx(packed), _mx(scales, "float16"), _mx(mins, "float16")
+    if problem == "packed_dtype":
+        p = mx.array(packed, dtype=mx.float16)
+    elif problem == "scale_dtype":
+        s = mx.array(scales.astype(np.float32))
+    elif problem == "min_dtype":
+        m = mx.array(mins.astype(np.float32))
+    elif problem == "scale_shape":
+        s = mx.array(scales[:, :1], dtype=mx.float16)
+    else:
+        p = mx.array(packed[:, :8], dtype=mx.uint8)  # K=16: not a gs=32 multiple
+    with pytest.raises(ValueError):
+        vision_affine_q4_to_mlx_state(p, s, m)
+
+
+def test_centered_rmsnorm_matches_fp32_reference():
+    rng = np.random.default_rng(31)
+    x = _bf16(rng.normal(0, 1.5, size=(2, 3, 64)))
+    w = _bf16(rng.normal(0, 0.02, size=(64,)))
+    eps = 1e-5
+    # The reference: fp32 norm, fp32 scale by (1 + w), one bf16 rounding at
+    # the end.
+    x32 = x.astype(np.float32)
+    x32 = x32 * (1.0 / np.sqrt(np.mean(x32 * x32, axis=-1, keepdims=True) + eps))
+    one_plus = _bf16(1.0 + w.astype(np.float32))
+    expected = _bf16(x32 * one_plus.astype(np.float32))
+    # The trap the fix avoids: rounding the normalized value to bf16 BEFORE
+    # the weight multiply, which is what the fused fast path does.
+    trapped = _bf16(_bf16(x32) * one_plus.astype(np.float32))
+    assert not np.array_equal(expected, trapped)
+
+    norm = CenteredRMSNorm(64, eps)
+    norm.weight = mx.array(w, dtype=mx.bfloat16)
+    got = np.asarray(norm(mx.array(x, dtype=mx.bfloat16)).astype(mx.float32))
+    assert np.array_equal(got, expected)
