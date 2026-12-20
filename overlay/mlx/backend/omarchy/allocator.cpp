@@ -295,12 +295,11 @@ void Device::abandon_weight_staging_ring() {
 
 namespace {
 // Ring depth for coalesced weight uploads: frozen at first call in-process.
-// Default 2 matches main ping-pong staging (host fills one slot while the
-// device copies the other). Deeper rings are opt-in only; on GFX1201 a
-// 64-deep ring measured slower than legacy on Qwen3.8-9B-4Bit load
+// Default 1 = legacy per-chunk synchronize (same as main when not coalescing).
+// Ping-pong overlap needs MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 (2 slots) or
+// MLX_OMARCHY_WEIGHT_STAGING_RING=<n>. Deeper rings are receipts-only; on
+// GFX1201 a 64-deep ring measured slower on Qwen3.8-9B-4Bit load
 // (receipts/2026-12-16-vibe-rx9070-coalesce.md).
-// MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces the 2-slot legacy path.
-// MLX_OMARCHY_WEIGHT_STAGING_RING=<n> overrides depth (2 = legacy).
 size_t weight_staging_ring_slots() {
   static const size_t slots = [] {
     if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE")) {
@@ -310,9 +309,9 @@ size_t weight_staging_ring_slots() {
     }
     if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_STAGING_RING")) {
       const long long n = std::atoll(e);
-      return n >= 1 ? static_cast<size_t>(n) : size_t{2};
+      return n >= 1 ? static_cast<size_t>(n) : size_t{1};
     }
-    return size_t{2};
+    return size_t{1};
   }();
   return slots;
 }

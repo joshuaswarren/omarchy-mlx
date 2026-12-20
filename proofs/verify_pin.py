@@ -11,7 +11,7 @@ PINS = {
     "overlay/mlx/backend/omarchy/dep_tracker.h": "b3d452557e305f938b38a48628e7455e49e4d5dcef1c351cc9d89d0f4ada0768",
     "overlay/mlx/backend/omarchy/fused_chain.cpp": "50e0c5fa36acaa3e78b85dea225851ac7fc57c50c2976132226686814af11f3c",
     "overlay/mlx/backend/omarchy/fused_chain.h": "58eb49bf4be87b54356bf8d8490083a8f1c0f9d15b29a9f25656e05546e2b6ef",
-    "overlay/mlx/backend/omarchy/allocator.cpp": "c37cc95e66f8c4ed5ddd444e9f43a6d2f7a895ce42c5203067425ff9c5b3be7c",
+    "overlay/mlx/backend/omarchy/allocator.cpp": "ab17ac7cb52ab00903abd27dc932768c31f0429e925c1d10504467607539b07a",
     "overlay/mlx/backend/omarchy/primitives.cpp": "541daa4222e12911bbebfca47905168adc886eedd61444e08e11c423b8f57515",
     "overlay/mlx/backend/omarchy/device.h": "b77e7474a4862d979330fb2f66aad1899fee70a413e6eafe774a461636439c18",
     "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "12a4081a5a1894250ddad335b15a67a388627b7faecaa60bb1bae4c1194d33df",
