@@ -434,6 +434,89 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
   }
 }
 
+TEST_CASE("one-dispatch gate refusal names the vetoed clause (omarchy-mlx#985 debug line)") {
+  // The eval_gpu gate delegates its clause order to
+  // omarchy::sdpa_onedisp_refusal so MLX_OMARCHY_SDPA_ONEDISP_DEBUG can name
+  // the veto; this matrix pins every reason string in order.
+  omarchy::SdpaOnedispGate ok;
+  ok.env_on = true;
+  ok.device_ready = true;
+  ok.decode_env_allows = true;
+  ok.dtypes_bf16 = true;
+  ok.inputs = 3;
+  ok.has_sinks = false;
+  ok.output_logsumexp = false;
+  ok.batch = 1;
+  ok.q_len = 1;
+  ok.heads = 32;
+  ok.kv_heads = 8;
+  ok.head_dim = 128;
+  ok.v_dim = 128;
+  ok.k_len = 512;
+  ok.qkv_nonneg_strides = true;
+  ok.last_strides_unit = true;
+  ok.kv_strides_aligned = true;
+  CHECK(omarchy::sdpa_onedisp_refusal(ok) == nullptr);
+
+  omarchy::SdpaOnedispGate g = ok;
+  g.env_on = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "env") == 0);
+  g = ok;
+  g.device_ready = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "device") == 0);
+  g = ok;
+  g.decode_env_allows = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "decode_env") == 0);
+  g = ok;
+  g.dtypes_bf16 = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "dtype") == 0);
+  g = ok;
+  g.inputs = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  g = ok;
+  g.has_sinks = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "sinks") == 0);
+  g = ok;
+  g.output_logsumexp = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "logsumexp") == 0);
+  g = ok;
+  g.batch = 2;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "batch") == 0);
+  g = ok;
+  g.q_len = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "q_len") == 0);
+  g = ok;
+  g.kv_heads = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "heads") == 0);
+  g = ok;
+  g.head_dim = 256;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.v_dim = 64;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.k_len = 511;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.k_len = 641;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.qkv_nonneg_strides = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "strides") == 0);
+  g = ok;
+  g.last_strides_unit = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "stride3") == 0);
+  g = ok;
+  g.kv_strides_aligned = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "kv_strides4") == 0);
+  // Order: an early clause masks a later failure so the named reason is the
+  // actual veto.
+  g = ok;
+  g.inputs = 5;
+  g.k_len = 9999;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+}
+
 TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers), groups 1, 2, 4 and 8") {
   if (!compute_available()) {
     return;
