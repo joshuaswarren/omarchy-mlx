@@ -390,12 +390,21 @@ class ErgoMTPDraft(nn.Module):
             self._sync(tokens)
         if self._pending:
             tok = self._pending.popleft()
+            tok = self._peaked_id(tok)
             self._served.append(tok)
         elif self._anchor is not None:
-            tok = self._anchor
+            tok = self._peaked_id(self._anchor)
         else:
             tok = 0
         return tok
+
+    def _peaked_id(self, tok):
+        """The id the peaked logits argmax to for a served ``tok``: the
+        token itself when it fits the (possibly capped) draft vocab, else
+        0 — an out-of-range mark sets no 30.0 entry, so the row argmaxes
+        to its first index. ``serve_token_ids`` must hand the loop that
+        same id or the two paths propose different tokens."""
+        return tok if tok < self.args.vocab_size else 0
 
     def __call__(self, tokens, cache=None):
         tok = self._serve(tokens)
@@ -411,7 +420,10 @@ class ErgoMTPDraft(nn.Module):
         ``_draft_generate`` contract: the speculative loop only consumes the
         drafted ids, so the peaked full-vocab logits (an ``-1e9`` fill plus
         logsumexp per token) carry no information. Under greedy sampling
-        ``argmax`` of the peaked row is exactly the served id."""
+        ``argmax`` of the peaked row is exactly the served id — including
+        the degenerate case where a served id at or above the (possibly
+        capped) draft vocab marks no 30.0 entry and argmaxes to 0, which
+        ``_peaked_id`` reproduces."""
         ids = []
         for _ in range(num_draft):
             tok = self._serve(y)
@@ -480,7 +492,13 @@ class ErgoMTPDraft(nn.Module):
         # received proposals).
         if self.head is not None:
             pad = self._anchor if self._anchor is not None else 0
-            block = mx.array(props + [pad] * (self.args.block_size - len(props)), mx.int32)
+            block = mx.array(
+                [
+                    self._peaked_id(int(t))
+                    for t in props + [pad] * (self.args.block_size - len(props))
+                ],
+                mx.int32,
+            )
         else:
             block = mx.zeros((self.args.block_size,), mx.int32)
         if self._world > 1:
