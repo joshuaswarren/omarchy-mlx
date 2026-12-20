@@ -232,7 +232,9 @@ A/B gating and qualification, not for normal operation.
   When the draft model exposes `serve_token_id`/`serve_token_ids` and no
   `logits_processors` are installed, `_prefill` and `_draft_generate` take the
   ids directly; the peaked contract stays the fallback for other draft models
-  and unpatched consumers. Token ids served are bit-identical either way.
+  and unpatched consumers. Token ids served are bit-identical either way —
+  a served id at or above a capped draft vocab argmaxes to 0 in the peaked
+  row, and `_peaked_id` serves that same 0 on the ids path.
 - `mlx-lm-inkling2-kv-conv-norm.patch` (both series): for one bf16 decode token, an Inkling2
   sliding-attention layer calls `mx.fast.inkling_qkvr_conv_norm`, which runs the K and V short
   convolutions inside the Q/K/V/Rel head-norm kernel (`InklingQkvrNormSg32KvConvBF16`): one
