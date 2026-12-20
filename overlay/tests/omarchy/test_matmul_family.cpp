@@ -10106,6 +10106,7 @@ TEST_CASE("gather_qmm sorted-expert tile route matches the f32 reference and the
 
 TEST_CASE("gather_qmm_tile_fp_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M2 Max (G14C C0)"));
@@ -10113,24 +10114,31 @@ TEST_CASE("gather_qmm_tile_fp_default_part gates to G17C only") {
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
   CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
   setenv("MLX_OMARCHY_GATHER_QMM_TILE", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_fp_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_TILE", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::gather_qmm_tile_fp_default_part("Apple M5 Max (G17C B1)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("matmul_direct_c16_nax_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M2 Max (G14C C0)"));
   CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M4 Pro (G16S A0)"));
   CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("NVIDIA GB10"));
   CHECK(omarchy::matmul_direct_c16_nax_default_part("Apple M5 Max (G17C B1)"));
   setenv("MLX_OMARCHY_MATMUL_NAX_C16", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::matmul_direct_c16_nax_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_MATMUL_NAX_C16", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::matmul_direct_c16_nax_default_part("Apple M5 Max (G17C B1)"));
   unsetenv("MLX_OMARCHY_MATMUL_NAX_C16");
+  omarchy::env_note_eval();
 }
 
 // The route G17C takes by default, forced on any device advertising the
@@ -10401,6 +10409,7 @@ TEST_CASE("gather_qmm_tile_fp handles sorted nvfp4, mxfp4, and mxfp8 prefill acc
 
 TEST_CASE("gather_qmm_tile_coopmat16_default_part gates to G17C and RADV GFX1201") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M2 Max (G14C C0)"));
@@ -10410,15 +10419,19 @@ TEST_CASE("gather_qmm_tile_coopmat16_default_part gates to G17C and RADV GFX1201
   CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("gather_qmm_tile_coopmat8_default_part gates to G16S and G14C with per-part row floors") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+  omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M4 Pro (G16S B0)"));
   CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M1 Max (G13C C0)"));
@@ -10433,13 +10446,16 @@ TEST_CASE("gather_qmm_tile_coopmat8_default_part gates to G16S and G14C with per
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M4 Pro (G16S B0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M4 Pro (G16S B0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M2 Max (G14C B1)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M4 Pro (G16S B0)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("gather_qmm_q4_rows_enabled defaults on G14C only; env 0 kills, any other value forces") {
@@ -10840,6 +10856,7 @@ TEST_CASE("gather_qmm_tile_affine_coopmat16 5-bit equals the bf16 gather_mm tile
 
 TEST_CASE("qmm_prefill_fp_nax_bf16_default_part gates to G17C and RADV GFX1201") {
   unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
@@ -10849,11 +10866,14 @@ TEST_CASE("qmm_prefill_fp_nax_bf16_default_part gates to G17C and RADV GFX1201")
   CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("qmm_prefill_fp_coopmat16_nax_bf16 handles nvfp4, mxfp4, and mxfp8 prefill accurately") {
@@ -14414,6 +14434,7 @@ TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16Hd256 default gate and numerical parit
 }
 TEST_CASE("qmm_prefill_nax_bf16_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_QMM_NAX_BF16");
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
@@ -14421,10 +14442,13 @@ TEST_CASE("qmm_prefill_nax_bf16_default_part gates to G17C only") {
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
   CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
   setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
   unsetenv("MLX_OMARCHY_QMM_NAX_BF16");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("qmm_prefill_coopmat16_nax_bf16 handles q4 and q8 ragged and batched prefill") {
