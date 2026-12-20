@@ -16,7 +16,7 @@
 #include <sstream>
 #include <vector>
 
-#include "mlx/backend/omarchy/device.h"
+#include "device.h"
 
 namespace mlx::core::omarchy {
 
