@@ -51,7 +51,12 @@ def run_contract_checks() -> None:
 
     assert "MLX_OMARCHY_QMV_Q8_BATCH" in prims
     assert "MLX_OMARCHY_MOE_ROUTER_BATCH" in prims
-    assert "q_len >= 1 && q_len <= 8" in prims
+    assert "q_len >= 1 && q_len <= 64" in prims, (
+        "Split-K multi-row route must admit chunked q_len in [1, 64]"
+    )
+    assert "for (int64_t row0 = 0; row0 < q_len; row0 += 8)" in prims, (
+        "primitives.cpp must row-chunk Split-K dispatch in 8-row tiles"
+    )
     print("WAVE6C_MTP_VERIFY_CONTRACT_OK", flush=True)
 
 
@@ -171,9 +176,13 @@ def run_runtime_parity(bench: bool, require_verified: bool) -> int:
         assert diff_f64 <= 5e-2, f"MsgGatePreDownBatch N={N}: diff_f64={diff_f64}"
         print(f"msg_gate_pre_down_batch N={N}: bit-exact (diff=0.0, vs_f64={diff_f64:.2e})", flush=True)
 
-    # 4. SdpaDecodeSplitMs multi-row (q_len in {2, 4, 8}, k_len >= 32, 2D sinks, per-row mask)
+    # 4. SdpaDecodeSplitMs multi-row (q_len in {2, 4, 8, 9, 12}, k_len >= 32,
+    #    2D sinks, per-row mask; q_len > 8 exercises the 8-row chunked dispatch)
     scale = 1.0 / math.sqrt(128.0)
-    for q_len, k_len, hq, hkv in [(2, 32, 24, 8), (2, 129, 24, 8), (4, 513, 24, 3), (8, 256, 32, 8)]:
+    for q_len, k_len, hq, hkv in [
+        (2, 32, 24, 8), (2, 129, 24, 8), (4, 513, 24, 3), (8, 256, 32, 8),
+        (9, 129, 24, 8), (12, 513, 24, 3),
+    ]:
         q = mx.array(rng.normal(0.0, 0.5, size=(1, hq, q_len, 128)).astype(np.float32)).astype(mx.bfloat16)
         k = mx.array(rng.normal(0.0, 0.5, size=(1, hkv, k_len, 128)).astype(np.float32)).astype(mx.bfloat16)
         v = mx.array(rng.normal(0.0, 0.5, size=(1, hkv, k_len, 128)).astype(np.float32)).astype(mx.bfloat16)
