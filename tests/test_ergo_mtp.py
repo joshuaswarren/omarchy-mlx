@@ -19,8 +19,12 @@ sys.path.insert(0, str(FIXTURES))
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
 
+from mlx_lm.sample_utils import make_sampler  # noqa: E402
+
 import mlx_omarchy_ergo  # noqa: E402
 import weights  # noqa: E402
+
+greedy_sampler = make_sampler(temp=0.0)
 
 
 def setUpModule():
@@ -262,7 +266,6 @@ class DSparkShimTests(unittest.TestCase):
 
     def test_speculative_generate_step_end_to_end(self):
         from mlx_lm.generate import speculative_generate_step
-        from mlx_lm.sample_utils import greedy_sampler
 
         with tempfile.TemporaryDirectory() as td:
             model, draft = self._model_with_draft(td)
@@ -415,17 +418,59 @@ class DSparkRingTests(unittest.TestCase):
             self.assertEqual(draft._served[-1], 21)
             self.assertEqual(list(draft._pending), [22])
 
+    def test_partial_residency_draft_io_matches_resident_greedy(self):
+        from mlx_lm.generate import generate_step, generation_stream
+        from mlx_lm.utils import load_model
+
+        from mlx_omarchy_ergo.stream import stream_experts
+        from omarchy_mlx.lumi_expert_cache import DraftExpertPlanner
+
+        _module()
+        prompt = mx.array([3, 4, 5, 6, 7])
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as head:
+            path = weights.write_checkpoint(td, weights.make_weights()[1], "mxfp4")
+            resident, _ = load_model(path)
+            expected = [int(t) for t, _ in generate_step(prompt, resident, max_tokens=8)]
+            model, _ = load_model(path, lazy=True)
+            draft = model.load_mtp(_stage(head))
+            store = stream_experts(
+                model, path, set(range(2, 8)), cache_bytes=10_240,
+                host_cache_bytes=14_336, unified_memory=True,
+            )
+            self.addCleanup(store.close)
+            # Cross the eight-row sliding window with and without draft I/O.
+            plain = draft.pipeline_spec_step(prompt, model, draft, generation_stream, max_tokens=8)
+            self.assertEqual([int(t) for t, _, _ in plain], expected)
+            # Predict a full layer so a zero budget must leave only the anchor.
+            layer = [(2, e) for e in range(weights.CONFIG["num_experts"])]
+            self.assertLess(store.cache.host_slots, len(layer))
+            for budget in (0, store.row_bytes):
+                routes = {t: layer[:1] if budget else layer for t in range(weights.CONFIG["vocab_size"])}
+                policy = DraftExpertPlanner(
+                    store.cache, routes, bytes_per_token=32 * store.row_bytes, max_bytes=budget
+                )
+                actual = [
+                    int(t) for t, _, _ in draft.pipeline_spec_step(
+                        prompt, model, draft, generation_stream, max_tokens=8, expert_io=policy
+                    )
+                ]
+                self.assertEqual(actual, expected)
+                self.assertEqual(bool(policy._tried), bool(budget))
+                store.cache.assert_invariants()
+
     def test_pipeline_spec_step_matches_stock_single_rank(self):
         # World-size-1 leader path must emit the identical greedy rollout the
         # stock step produces (spec decode never changes the target's tokens).
         from mlx_lm.generate import generation_stream, speculative_generate_step
-        from mlx_lm.sample_utils import greedy_sampler
 
         prompt = mx.array([3, 4, 5, 6, 7])
         with tempfile.TemporaryDirectory() as tda:
             model_a, draft_a = self._model_with_draft(tda)
         with tempfile.TemporaryDirectory() as tdb:
             model_b, draft_b = self._model_with_draft(tdb)
+        # Stock trim cannot rewind a filled window. Its parity check is valid
+        # before wrap; the partial-residency test above checks wrap against greedy.
+        model_a.args.local_attention_window = model_b.args.local_attention_window = 32
         stock = [
             t
             for t, _lp, _fd in speculative_generate_step(
@@ -565,7 +610,6 @@ class DSparkRingTests(unittest.TestCase):
         counts cover every target forward after the first yield — i.e. each
         decode verify pass."""
         from mlx_lm.generate import generation_stream
-        from mlx_lm.sample_utils import greedy_sampler
 
         draft.head.draft = lambda *a: [bad_id] * draft.args.block_size
         rows = []
