@@ -14943,8 +14943,10 @@ void dispatch_qmm_tile(
 // Small-M / MTP verify NAX 16x32x32 BF16 cooperative-matrix gate
 // (MLX_OMARCHY_QMM_NAX_VERIFY, read live):
 //   unset or "0" -> disabled (0) until M5 Max live ABBA locks crossover
-//   "1"          -> minimum M = 5 (covers L=5..8 MTP verify and M=9..16)
-//   "2".."16"    -> explicit minimum M for crossover sweeps in one build
+//   "1"          -> minimum M = 5 (covers L=5..8 MTP verify and M=9..32)
+//   "2".."32"    -> explicit minimum M for crossover sweeps in one build
+// The kernel strides 16-row tiles over gl_WorkGroupID.y, so M in 17..32
+// runs the same arithmetic as two stacked M<=16 tiles.
 int qmm_nax_verify_min_m() {
   const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_VERIFY");
   if (env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0) {
@@ -14955,7 +14957,7 @@ int qmm_nax_verify_min_m() {
   }
   char* end = nullptr;
   long parsed = std::strtol(env, &end, 10);
-  if (end != env && *end == '\0' && parsed >= 2 && parsed <= 16) {
+  if (end != env && *end == '\0' && parsed >= 2 && parsed <= 32) {
     return static_cast<int>(parsed);
   }
   return 0;
@@ -16109,7 +16111,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         out.dtype() == bfloat16 && x.dtype() == bfloat16 &&
         scales.dtype() == bfloat16 && biases.dtype() == bfloat16 &&
         x.ndim() >= 2 && small_t_rows >= nax_verify_min_m &&
-        small_t_rows <= 16 && out_n > 0 && x_k > 0 &&
+        small_t_rows <= 32 && out_n > 0 && x_k > 0 &&
         (x_k % 32 == 0) && (x_k % group_size_ == 0) &&
         omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
         qmm_nax_m16_device_ready(
