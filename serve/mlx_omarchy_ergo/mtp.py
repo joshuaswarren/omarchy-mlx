@@ -492,6 +492,13 @@ class ErgoMTPDraft(nn.Module):
         # MLX_OMARCHY_SPEC_ADAPT=0 restores the fixed num_draft_tokens behaviour.
         accept_ema = 1.0
         spec_adapt = os.environ.get("MLX_OMARCHY_SPEC_ADAPT", "1") != "0"
+        # Same verify band snap as the patched stock step (Workbook #179):
+        # opt-in via MLX_OMARCHY_SPEC_BAND; absent omarchy_mlx the count is
+        # unchanged. num_draft is broadcast-identical on every rank.
+        try:
+            from omarchy_mlx.spec_band import snap_num_draft as _spec_band_snap
+        except ImportError:
+            _spec_band_snap = None
 
         greedy_sampler = make_sampler(temp=0.0)
         sampler = sampler or greedy_sampler
@@ -590,6 +597,13 @@ class ErgoMTPDraft(nn.Module):
                     if spec_adapt and num_draft > 0:
                         num_draft = max(
                             1, min(num_draft, math.ceil(num_draft_tokens * accept_ema))
+                        )
+                    if _spec_band_snap is not None:
+                        num_draft = _spec_band_snap(
+                            num_draft,
+                            num_draft_tokens
+                            if max_tokens < 0
+                            else min(num_draft_tokens, max_tokens - ntoks),
                         )
                     draft_tokens = _draft_generate(draft_y, num_draft)
                     if expert_io is not None:
