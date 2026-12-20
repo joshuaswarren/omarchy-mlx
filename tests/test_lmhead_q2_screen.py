@@ -87,8 +87,11 @@ def pack2(W):
     for v in range(V):
         for g in range(G):
             blk = W[v, g * 128:(g + 1) * 128]
-            s = float(np.abs(blk).max() / 1.5) or 1.0
-            scales[v, g] = s
+            s32 = np.float32(np.abs(blk).max() / 1.5)
+            if s32 == 0.0:
+                continue
+            scales[v, g] = s32
+            s = float(s32)
             c = np.clip(np.round(blk / s + 1.5), 0, 3).astype(np.uint32)
             for k in range(128):
                 codes[v, (g * 128 + k) // 16] |= c[k] << ((k % 16) * 2)
@@ -204,7 +207,132 @@ def test_lmhead_q2_screen_matches_the_packed_reference():
     assert all(out["bad"]), f"validation did not refuse bad inputs: {out['bad']}"
 
 
+def _load_packer():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "lmhead_q2_pack", SCRIPTS / "lmhead_q2_pack.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_lmhead_q2_pack_zero_blocks_and_validation():
+    np = pytest.importorskip("numpy")
+    packer = _load_packer()
+
+    rng = np.random.default_rng(2026)
+    W = np.zeros((3, 256), dtype=np.float32)
+    # Row 0: all zeros (e.g. zero-padded vocab slot).
+    # Row 1: first group nonzero, second group all zeros.
+    W[1, :128] = rng.standard_normal(128).astype(np.float32)
+    # Row 2: both groups nonzero.
+    W[2, :] = rng.standard_normal(256).astype(np.float32)
+
+    codes, scales = packer.pack2(W)
+    assert scales[0, 0] == 0.0 and scales[0, 1] == 0.0
+    assert scales[1, 1] == 0.0
+
+    W2 = packer.dequant2(codes, scales)
+    assert np.all(W2[0] == 0.0), f"zero row corrupted: max={np.abs(W2[0]).max()}"
+    assert np.all(W2[1, 128:] == 0.0)
+    x = rng.standard_normal(256)
+    assert float(W2[0] @ x) == 0.0
+
+    # Float64 values whose scale underflows float32 to 0.0 pack cleanly as zero.
+    W_tiny = np.full((1, 128), 1e-46, dtype=np.float64)
+    c_tiny, s_tiny = packer.pack2(W_tiny)
+    assert s_tiny[0, 0] == 0.0
+    assert np.all(packer.dequant2(c_tiny, s_tiny) == 0.0)
+
+    with pytest.raises(ValueError):
+        packer.pack2(np.zeros((256,), dtype=np.float32))
+    with pytest.raises(ValueError):
+        packer.pack2(np.zeros((2, 0), dtype=np.float32))
+    with pytest.raises(ValueError):
+        packer.pack2(np.zeros((2, 130), dtype=np.float32))
+    bad_nan = np.zeros((2, 128), dtype=np.float32)
+    bad_nan[0, 3] = np.nan
+    with pytest.raises(ValueError):
+        packer.pack2(bad_nan)
+    bad_inf = np.zeros((2, 128), dtype=np.float32)
+    bad_inf[1, 7] = np.inf
+    with pytest.raises(ValueError):
+        packer.pack2(bad_inf)
+
+
+def test_lmhead_q2_pack_dequant_affine_bits_and_cli(tmp_path):
+    np = pytest.importorskip("numpy")
+    packer = _load_packer()
+
+    rng = np.random.default_rng(77)
+    V, K, group = 3, 128, 64
+    for bits in (2, 4, 8):
+        per_word = 32 // bits
+        max_q = (1 << bits) - 1
+        q = rng.integers(0, max_q + 1, size=(V, K), dtype=np.uint32)
+        packed = np.zeros((V, K // per_word), dtype=np.uint32)
+        for k in range(K):
+            packed[:, k // per_word] |= q[:, k] << ((k % per_word) * bits)
+        scales = rng.uniform(0.05, 0.5, size=(V, K // group)).astype(np.float32)
+        biases = rng.uniform(-0.2, 0.2, size=(V, K // group)).astype(np.float32)
+
+        expected = (
+            q.astype(np.float32)
+            * np.repeat(scales, group, axis=1)
+            + np.repeat(biases, group, axis=1)
+        )
+        got = packer.dequant_affine(packed, scales, biases, group=group, bits=bits)
+        assert got.shape == (V, K)
+        assert np.allclose(got, expected, atol=1e-6), f"bits={bits} mismatch"
+
+    with pytest.raises(ValueError):
+        packer.dequant_affine(
+            np.zeros((2, 16), np.uint32),
+            np.ones((2, 2), np.float32),
+            np.zeros((2, 2), np.float32),
+            group=64,
+            bits=3,
+        )
+    with pytest.raises(ValueError):
+        packer.dequant_affine(
+            np.zeros((2, 16), np.uint32),
+            np.ones((2, 4), np.float32),  # wrong group count for K=128, group=64
+            np.zeros((2, 2), np.float32),
+            group=64,
+            bits=4,
+        )
+
+    # CLI must honor 'bits' and 'group_size' stored in the input .npz.
+    bits = 8
+    per_word = 32 // bits
+    q = rng.integers(0, 256, size=(V, K), dtype=np.uint32)
+    packed = np.zeros((V, K // per_word), dtype=np.uint32)
+    for k in range(K):
+        packed[:, k // per_word] |= q[:, k] << ((k % per_word) * bits)
+    scales = rng.uniform(0.05, 0.5, size=(V, K // group)).astype(np.float32)
+    biases = rng.uniform(-0.2, 0.2, size=(V, K // group)).astype(np.float32)
+
+    in_npz = tmp_path / "head_q8.npz"
+    out_npz = tmp_path / "head_q2.npz"
+    np.savez(in_npz, weight=packed, scales=scales, biases=biases,
+             group_size=group, bits=bits)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "lmhead_q2_pack.py"),
+         str(in_npz), str(out_npz)],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    out = np.load(out_npz)
+    want_codes, want_scales = packer.pack2(
+        packer.dequant_affine(packed, scales, biases, group=group, bits=bits))
+    assert np.array_equal(out["codes"], want_codes)
+    assert np.array_equal(out["scales"], want_scales)
+
+
 if __name__ == "__main__":
     test_kernel_is_registered_end_to_end()
+    test_lmhead_q2_pack_zero_blocks_and_validation()
     test_lmhead_q2_screen_matches_the_packed_reference()
     print("PASS test_lmhead_q2_screen")
