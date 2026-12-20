@@ -9,19 +9,16 @@ learned bigram bias conditioned on the previous (in-block teacher-forced)
 token. Proposals are served to the stock mlx_lm speculative path as peaked
 logits, so every emitted token stays target-verified.
 
-Bookkeeping: the shim reconstructs the accept count from the target's own
-normed hidden states. The target forward already produces full-vocab logits,
-so ``Model.__call__`` stashes each row's greedy argmax into ``_mtp_preds``
-and the shim reads those instead of re-running ``lm_head`` — exact under
-greedy sampling (this mlx_lm's speculative loop accepts only on exact token
-match anyway) and degrading gracefully for samplers that stray from argmax.
+Bookkeeping: ``Model.__call__`` stores each row's argmax from the target
+logits used for sampling. Reapplying ``lm_head`` to float32 tap captures
+can give a different argmax near a tie. Only target verification accepts
+proposals; the shim uses these predictions to advance draft context.
 
-Proposal drafting uses a draft-only vocabulary shortlist (Workbook #187,
-ported from danveloper/frankenstein-engine, MIT): ``draft()`` argmaxes the
-lm_head over lead rows + special rows + a capped session tail of emitted
-ids instead of the full vocabulary. Verify stays full-vocab, so output is
-unchanged; only acceptance rate is affected. ``MLX_OMARCHY_DRAFT_SHORTLIST=0``
-restores the full-vocab draft head.
+Proposal drafting uses the full vocabulary by default. Set
+``MLX_OMARCHY_DRAFT_SHORTLIST=1`` to restrict proposals to lead rows,
+special rows and a capped session tail of emitted ids (Workbook #187,
+ported from danveloper/frankenstein-engine, MIT). Target verification
+always uses the full vocabulary.
 """
 
 import functools
@@ -424,8 +421,7 @@ class ErgoMTPDraft(nn.Module):
                     continue
                 p = preds[ei] if ei < len(preds) else None
                 if p is not None and p.shape[0] == rows:
-                    # Greedy argmax the target forward already computed —
-                    # identical to argmax(lm_head(out)) without the re-run.
+                    # Use the actual forward's predictions, not a float32 recomputation.
                     toks = p.tolist()
                 else:
                     out = packed[:, -1, :].astype(mx.float32)

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -716,17 +717,9 @@ class DraftShortlistUnitTests(unittest.TestCase):
     }
 
     def _sl(self, head, markov=None, **env):
-        merged = dict(self.ENV, **env)
-        old = {k: os.environ.get(k) for k in merged}
-        os.environ.update({k: str(v) for k, v in merged.items()})
-        try:
+        with patch.dict(os.environ, self.ENV, MLX_OMARCHY_DRAFT_SHORTLIST="1"):
+            os.environ.update(env)
             return DraftShortlist(head, markov)
-        finally:
-            for k, v in old.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
 
     def _parity(self, head, x, sl):
         """Subset logits must equal the full head's rows at col_ids, exactly."""
@@ -863,20 +856,20 @@ class DraftShortlistUnitTests(unittest.TestCase):
             got = sl.markov_bias(prev)
             self.assertTrue(bool(mx.all(got == want)))
 
-    def test_disabled_by_env_and_tiny_vocab(self):
+    def test_shortlist_requires_opt_in(self):
+        head = nn.Linear(8, 64, bias=False)
+        with patch.dict(os.environ, self.ENV):
+            os.environ.pop("MLX_OMARCHY_DRAFT_SHORTLIST", None)
+            self.assertFalse(DraftShortlist(head).enabled)
+        self.assertFalse(self._sl(head, MLX_OMARCHY_DRAFT_SHORTLIST="0").enabled)
+        self.assertFalse(self._sl(head, MLX_OMARCHY_DRAFT_SHORTLIST="typo").enabled)
+        self.assertTrue(self._sl(head).enabled)
+
+    def test_disabled_for_tiny_vocab_and_unsupported_heads(self):
         mx.random.seed(6)
         h, v = 8, 64
         head = nn.Linear(h, v, bias=False)
         head.weight = mx.random.normal((v, h))
-        old = os.environ.get("MLX_OMARCHY_DRAFT_SHORTLIST")
-        os.environ["MLX_OMARCHY_DRAFT_SHORTLIST"] = "0"
-        try:
-            self.assertFalse(self._sl(head).enabled)
-        finally:
-            if old is None:
-                os.environ.pop("MLX_OMARCHY_DRAFT_SHORTLIST", None)
-            else:
-                os.environ["MLX_OMARCHY_DRAFT_SHORTLIST"] = old
         # Base covering the whole vocab disables the shortlist.
         self.assertFalse(
             self._sl(
@@ -909,6 +902,7 @@ class DraftShortlistShimTests(unittest.TestCase):
     """End-to-end: shortlist drafting + _mtp_preds accept accounting."""
 
     SHORTLIST_ENV = {
+        "MLX_OMARCHY_DRAFT_SHORTLIST": "1",
         "MLX_OMARCHY_DRAFT_LEAD_ROWS": "32",
         "MLX_OMARCHY_DRAFT_SPECIAL_ROWS": "16",
         "MLX_OMARCHY_DRAFT_TAIL_MAX": "8",

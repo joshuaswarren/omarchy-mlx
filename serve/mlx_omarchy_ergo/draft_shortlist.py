@@ -28,7 +28,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "1").strip().lower() not in ("0", "false", "off", "no")
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "on", "yes")
 
 
 class _Bank:
