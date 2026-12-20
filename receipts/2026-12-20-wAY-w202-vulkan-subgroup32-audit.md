@@ -4,7 +4,7 @@ Clean-room audit of the omarchy Vulkan backend's subgroup-size, bank-conflict
 and batched-causality guards. Host facts: RX 9070 = "AMD Radeon RX 9070
 (RADV GFX1201)", native `subgroupSize = 64`, `minSubgroupSize = 32`,
 `maxSubgroupSize = 64`, `subgroupSizeControl = true`
-(`vulkaninfo --summary` on jw14m2-linux, 2026-12-20).
+(`vulkaninfo --summary` on the AMD RX 9070 host, 2026-12-20).
 
 ## (1) Wave32 / VK_EXT_subgroup_size_control guards — DEFECT FOUND, FIXED
 
@@ -16,11 +16,16 @@ native-32 nor an admitted pin exists, otherwise pipeline creation either
 throws (fail-closed) or — worse — runs the shader unpinned on a 64-lane
 device.
 
-Population sweep: every `ComputeKernel` with a compiled shader build
-cross-referenced against the pin table (~1300 builds, /tmp/w202-k2s.json),
-then each out-of-table kernel's GLSL source checked for hardcoded 32-lane
-assumptions (`tid >> 5`, `tid & 31`, `gl_SubgroupID` quarter maps,
-`gl_SubgroupInvocationID` with fixed trees, `#error SUBGROUPS!=32`).
+Coverage statement (narrowed per PR #2666 review): every entry of the pin
+table (`kernel_subgroup32_workgroup` in compute.cpp) was checked against
+its kernel's shader source for hardcoded 32-lane assumptions (`tid >> 5`,
+`tid & 31`, `gl_SubgroupID` quarter maps, `gl_SubgroupInvocationID` with
+fixed trees, `#error SUBGROUPS!=32`). An independent enumeration run from
+the tree (review on this PR) counts 113 shaders using subgroup operations
+/ 555 CMake builds: 309 builds map to in-table kernels, 55 builds map to
+14 out-of-table shaders (resolved below), and 191 builds in 31 sources
+cannot be attributed without the kernel-to-build map. Each of the 14
+out-of-table shaders was read; all are safe:
 
 Defects fixed:
 
@@ -44,21 +49,25 @@ Defects fixed:
   had table entries but lacked the admission clause, so pin-illegal
   devices hit the fail-closed throw instead of falling back).
 
-Verified safe (sampled, all out-of-table suspects resolved):
+The 14 out-of-table shaders (55 builds), each resolved by reading:
 
-- `int8_matmul_coop.comp` (`Int8MatmulCoopOp`/`I8Op`): strict
-  `caps.subgroup_size == 32u` gate at dispatch.
-- `QmmDirectQ4BF16` (qmm_coopmat_direct_q4.comp, 256 threads "8
-  subgroups"): reachable only under `coopmat_reachable`, which requires
-  `subgroup_size == 32u` strictly.
-- `depth_attention*.comp`, `inkling_*` variants, `qmm_coopmat.comp`
-  `SUBGROUP_DRAIN`, `bonsai_qmv_q1.comp`: 32-lane code paths are behind
-  `USE_SG32`/equivalent defines with shared-memory tree fallbacks, or
-  gated natively.
-- V2 int8 coopmat kernels (`Int8MatmulS8Coop16V2Op`,
-  `GatherInt8MatmulS8Coop16V2Op`, `Int8MatmulS8Coop16V2RawF32Op`):
-  256-lane table entries with `admitted >= 256` gate clauses already in
-  place.
+- `fast_norm_gated.comp`, `fast_rope_norm.comp`,
+  `fast_rope_norm_pair.comp`, `gdn_conv_decode.comp`: the subgroup tree
+  is compiled only under `APPLE_REDUCTION`; the plain builds reduce
+  through shared memory, and the Apple and Sg128 builds are in the table.
+- `matmul_coopmat_direct.comp` (the builds without `CMAT16`),
+  `matmul_coopmat_xe16.comp`, `matmul_coopmat_xe16_big.comp`,
+  `gated_delta_prefill_coopmat.comp`,
+  `gated_delta_prefill_coopmat_hoist.comp`,
+  `gated_delta_prefill_kktqkt.comp`, `qmm_coopmat_direct_q4.comp`: the
+  dispatch needs a native `subgroup_size == 32u` (primitives.cpp), so
+  they never reach a pin.
+- `sdpa_decode_native.comp` with `BF16_IO`: no subgroup operation is
+  compiled in; the arm is gated on workgroup, shared memory and device
+  name, and the F16 builds are in the table.
+- `sealkv_seal_blocks_bf16.comp`: subgroup-width agnostic by its own
+  header.
+- `matmul_vec.comp` F16 and F32: declared, no dispatch site.
 
 Test: `tests/test_subgroup32_pin_coverage.py` (6 tests) pins the table
 entries and regex-parses the five gate sites in primitives.cpp for the
