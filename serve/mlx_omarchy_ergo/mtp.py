@@ -284,13 +284,20 @@ class DSparkDraft(nn.Module):
         sl = self._shortlist
         use_sl = sl is not None and sl.enabled
         base = sl.logits(hidden) if use_sl else target.lm_head(hidden)
+        if base.shape[-1] > self.args.vocab_size:
+            # Capped draft vocab: score and argmax on the first
+            # ``vocab_size`` rows; those ids are already global target ids.
+            base = base[..., : self.args.vocab_size]
         prev = anchor_id
         proposals = []
         for i in range(self.block_size):
             logits = base[i]
             if self.markov_head is not None:
                 bias = sl.markov_bias(prev) if use_sl else None
-                logits = logits + (bias if bias is not None else self.markov_head.bias(prev))
+                if bias is not None:
+                    logits = logits + bias
+                elif prev < self.args.vocab_size:
+                    logits = logits + self.markov_head.bias(prev)
             j = int(mx.argmax(logits))
             proposals.append(sl.decode(j) if use_sl else j)
             prev = proposals[-1]
@@ -364,7 +371,7 @@ class ErgoMTPDraft(nn.Module):
         if pred_sink is not None:
             del pred_sink[:]
 
-    def __call__(self, tokens, cache=None):
+    def _serve(self, tokens):
         sink = getattr(self._inner(), "_mtp_capture", None) or []
         if self._pending and (
             sink
@@ -383,13 +390,46 @@ class ErgoMTPDraft(nn.Module):
             self._sync(tokens)
         if self._pending:
             tok = self._pending.popleft()
+            tok = self._peaked_id(tok)
             self._served.append(tok)
         elif self._anchor is not None:
-            tok = self._anchor
+            tok = self._peaked_id(self._anchor)
         else:
             tok = 0
+        return tok
+
+    def _peaked_id(self, tok):
+        """The id the peaked logits argmax to for a served ``tok``: the
+        token itself when it fits the (possibly capped) draft vocab, else
+        0 — an out-of-range mark sets no 30.0 entry, so the row argmaxes
+        to its first index. ``serve_token_ids`` must hand the loop that
+        same id or the two paths propose different tokens."""
+        return tok if tok < self.args.vocab_size else 0
+
+    def __call__(self, tokens, cache=None):
+        tok = self._serve(tokens)
         vocab = self.args.vocab_size
         return mx.where(mx.arange(vocab, dtype=mx.int32) == tok, 30.0, -1e9).astype(mx.float32)[None, None, :]
+
+    def serve_token_id(self, tokens):
+        """Prefill-shaped serve without the vocab-wide peaked array."""
+        self._serve(tokens)
+
+    def serve_token_ids(self, y, num_draft):
+        """Serve ``num_draft`` proposal ids directly, matching the patched
+        ``_draft_generate`` contract: the speculative loop only consumes the
+        drafted ids, so the peaked full-vocab logits (an ``-1e9`` fill plus
+        logsumexp per token) carry no information. Under greedy sampling
+        ``argmax`` of the peaked row is exactly the served id — including
+        the degenerate case where a served id at or above the (possibly
+        capped) draft vocab marks no 30.0 entry and argmaxes to 0, which
+        ``_peaked_id`` reproduces."""
+        ids = []
+        for _ in range(num_draft):
+            tok = self._serve(y)
+            ids.append(tok)
+            y = mx.array([tok], mx.uint32)
+        return mx.array(ids, mx.uint32)
 
     def _sync(self, tokens):
         served = self._served
@@ -452,7 +492,13 @@ class ErgoMTPDraft(nn.Module):
         # received proposals).
         if self.head is not None:
             pad = self._anchor if self._anchor is not None else 0
-            block = mx.array(props + [pad] * (self.args.block_size - len(props)), mx.int32)
+            block = mx.array(
+                [
+                    self._peaked_id(int(t))
+                    for t in props + [pad] * (self.args.block_size - len(props))
+                ],
+                mx.int32,
+            )
         else:
             block = mx.zeros((self.args.block_size,), mx.int32)
         if self._world > 1:
@@ -589,9 +635,13 @@ class ErgoMTPDraft(nn.Module):
             return _process_and_sample(None, logits.squeeze(0))
 
         def _prefill(m, cache, y):
+            serve = getattr(m, "serve_token_id", None)
             while y.size > 1:
                 n_to_process = min(prefill_step_size, y.size - 1)
-                m(y[:n_to_process][None], cache=cache)
+                if serve is None:
+                    m(y[:n_to_process][None], cache=cache)
+                else:
+                    serve(y[:n_to_process])
                 quantize_cache_fn(cache)
                 mx.eval([c.state for c in cache])
                 y = y[n_to_process:]
@@ -617,6 +667,8 @@ class ErgoMTPDraft(nn.Module):
         def _draft_generate(y, num_draft):
             if num_draft == 0:
                 return mx.array([], mx.uint32)
+            if logits_processors is None:
+                return draft.serve_token_ids(y, num_draft)
             ys = []
             for _ in range(num_draft):
                 y, _ = _step(draft, draft_cache, y)

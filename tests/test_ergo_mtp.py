@@ -209,6 +209,110 @@ class DSparkShimTests(unittest.TestCase):
             # One block of block_size proposals is queued for this round.
             self.assertEqual(len(draft._served) + len(draft._pending), DSPARK_CFG["block_size"])
 
+    def test_serve_token_ids_matches_peaked_serves(self):
+        """``serve_token_ids`` must emit the identical ids the peaked-logits
+        ``__call__`` argmaxes to, and advance the same queue state — the
+        speculative loop only consumes the ids."""
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
+            model_a, peaked = self._model_with_draft(td)
+            model_b, served = self._model_with_draft(td2)
+            prompt = mx.array([[3, 4, 5, 6]])
+            for d in (peaked, served):
+                d.make_cache()
+            for m in (model_a, model_b):
+                m(prompt, cache=m.make_cache())
+            mx.eval(model_a.model._mtp_capture, model_b.model._mtp_capture)
+            peaked(prompt[:, -1:])
+            served(prompt[:, -1:])
+            num_draft = peaked.args.block_size - 1
+            via_call = []
+            for _ in range(num_draft):
+                logits = peaked(mx.array([[peaked._served[-1]]], mx.int32))
+                via_call.append(int(mx.argmax(logits[0, 0])))
+            via_serve = served.serve_token_ids(
+                mx.array([served._served[-1]], mx.uint32), num_draft
+            )
+            self.assertEqual(via_serve.tolist(), via_call)
+            self.assertEqual(served._served, peaked._served)
+            self.assertEqual(list(served._pending), list(peaked._pending))
+
+    def test_serve_token_id_advances_like_call(self):
+        """``serve_token_id`` (the prefill-side serve) runs the same queue
+        bookkeeping as ``__call__`` for the same chunk sequence, without
+        building the peaked array."""
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
+            model_a, peaked = self._model_with_draft(td)
+            model_b, served = self._model_with_draft(td2)
+            peaked.make_cache()
+            served.make_cache()
+            for m in (model_a, model_b):
+                m(mx.array([[3, 4, 5, 6]]), cache=m.make_cache())
+            chunks = [mx.array([3, 4]), mx.array([5, 6]), mx.array([6])]
+            for chunk in chunks:
+                mx.eval(peaked(chunk))
+                served.serve_token_id(chunk)
+            self.assertEqual(served._served, peaked._served)
+            self.assertEqual(list(served._pending), list(peaked._pending))
+            self.assertEqual(served._pos, peaked._pos)
+
+    def test_capped_vocab_keeps_served_ids_in_range(self):
+        """A head whose ``vocab_size`` caps the draft vocab proposes only
+        ids < cap — ``draft()`` trims the lm_head rows instead of padding
+        the markov bias out to full width."""
+        cap = dict(DSPARK_CFG, vocab_size=DSPARK_CFG["vocab_size"] // 2)
+        with tempfile.TemporaryDirectory() as td:
+            model = _dense_model()
+            draft = model.load_mtp(_stage(td, cap))
+            self.assertEqual(draft.args.vocab_size, cap["vocab_size"])
+            draft.make_cache()
+            model(mx.array([[3, 4, 5, 6]]), cache=model.make_cache())
+            draft(mx.array([[6]]))
+            ids = draft.serve_token_ids(
+                mx.array([6], mx.uint32), draft.args.block_size
+            ).tolist()
+            self.assertTrue(ids)
+            for t in ids:
+                self.assertGreaterEqual(t, 0)
+                self.assertLess(t, cap["vocab_size"])
+            # The peaked contract still works under the cap, at capped width.
+            logits = draft(mx.array([[draft._served[-1]]], mx.int32))
+            self.assertEqual(logits.shape, (1, 1, cap["vocab_size"]))
+            self.assertLess(int(mx.argmax(logits[0, 0])), cap["vocab_size"])
+
+    def test_anchor_above_cap_serves_peaked_argmax(self):
+        """w71: with a capped draft vocab, an anchor at or above the cap
+        marks no 30.0 entry in the peaked row, whose argmax is 0 — the
+        ids path must serve that same 0, not the raw anchor id."""
+        cap = dict(DSPARK_CFG, vocab_size=DSPARK_CFG["vocab_size"] // 2)
+        anchor = cap["vocab_size"] + 10  # valid target id, >= cap
+        self.assertLess(anchor, weights.CONFIG["vocab_size"])
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as td2:
+            model_a = _dense_model()
+            peaked = model_a.load_mtp(_stage(td, cap))
+            model_b = _dense_model()
+            served = model_b.load_mtp(_stage(td2, cap))
+            for d in (peaked, served):
+                d.make_cache()
+            # No target forward yet: _pos == 0, so the queued block is
+            # all anchor pads — the case that diverged before _peaked_id.
+            prompt = mx.array([[anchor]])
+            peaked(prompt)
+            served.serve_token_id(mx.array([anchor], mx.uint32))
+            num_draft = peaked.args.block_size - 1
+            via_call = []
+            for _ in range(num_draft):
+                logits = peaked(mx.array([[peaked._served[-1]]], mx.int32))
+                via_call.append(int(mx.argmax(logits[0, 0])))
+            via_serve = served.serve_token_ids(
+                mx.array([served._served[-1]], mx.uint32), num_draft
+            )
+            self.assertEqual(via_serve.tolist(), via_call)
+            self.assertTrue(via_serve.tolist())
+            for t in via_serve.tolist():
+                self.assertEqual(t, 0)
+            self.assertEqual(served._served, peaked._served)
+            self.assertEqual(list(served._pending), list(peaked._pending))
+
     def test_shim_verify_round_advances_ctx(self):
         with tempfile.TemporaryDirectory() as td:
             model, draft = self._model_with_draft(td)
