@@ -798,6 +798,21 @@ class DraftShortlistUnitTests(unittest.TestCase):
         self.assertTrue(sl.enabled)
         self._parity(head, x, sl)
 
+    def test_tied_quantized_embedding_parity(self):
+        mx.random.seed(7)
+        emb = nn.QuantizedEmbedding(64, 128, group_size=32, bits=4)
+        head = emb.as_linear
+        x = mx.random.normal((3, 128)).astype(emb.scales.dtype)
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        self._parity(head, x, sl)
+        sl.record([20, 40])
+        self.assertEqual(sl.size, 26)
+        self._parity(head, x, sl)
+        sl.reset()
+        self.assertEqual(sl.size, 24)
+        self._parity(head, x, sl)
+
     def test_chunked_parity(self):
         mx.random.seed(4)
         h, v = 8, 64

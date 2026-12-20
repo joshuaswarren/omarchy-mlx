@@ -113,18 +113,15 @@ def _head_weight(h):
     """Return ``(weight, bias_or_None)`` for dense lm_head flavours."""
     w = getattr(h, "weight", None)
     if isinstance(w, mx.array) and w.ndim == 2:
-        bias = h["bias"] if hasattr(h, "get") and h.get("bias") is not None else None
-        return w, bias
-    owner = getattr(h, "__self__", None)  # e.g. embed_tokens.as_linear bound method
-    w = getattr(owner, "weight", None)
-    if isinstance(w, mx.array) and w.ndim == 2:
-        return w, None
+        return w, h.get("bias") if hasattr(h, "get") else None
     return None, None
 
 
 def _make_banks(lm_head) -> Optional[List[_Bank]]:
     """Split lm_head into contiguous row banks, or None when unsupported."""
-    if isinstance(lm_head, nn.QuantizedLinear):
+    # Resolve tied embed_tokens.as_linear before treating any rank-2 weight as dense.
+    lm_head = getattr(lm_head, "__self__", lm_head)
+    if isinstance(lm_head, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
         w = lm_head["weight"]
         bank = _Bank(0, w.shape[0], "quant")
         bank.group_size = lm_head.group_size
