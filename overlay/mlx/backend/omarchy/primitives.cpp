@@ -36570,7 +36570,7 @@ void ScaledDotProductAttention::eval_gpu(
               1u);
           return;
         }
-        if (split_ms_wanted && q_len >= 1 && q_len <= 8 && ms_group_ok &&
+        if (split_ms_wanted && q_len >= 1 && q_len <= 64 && ms_group_ok &&
             k_len > 0 && k_len < 1048577 &&
             out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
             (ms_params.rhs_offset % 8u) == 0u &&
@@ -36593,8 +36593,8 @@ void ScaledDotProductAttention::eval_gpu(
           const uint32_t nblocks =
               static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
           array scratch(
-              Shape{static_cast<int>(q_len), static_cast<int>(heads),
-                    static_cast<int>(nblocks), 132},
+              Shape{static_cast<int>(std::min<int64_t>(q_len, 8)),
+                    static_cast<int>(heads), static_cast<int>(nblocks), 132},
               float32,
               nullptr,
               {});
@@ -36640,13 +36640,6 @@ void ScaledDotProductAttention::eval_gpu(
               binding(v),
               binding(scratch),
               mask_arr != nullptr ? binding(*mask_arr) : binding(q)};
-          encoder.dispatch_compute(
-              p1_kernel,
-              b1,
-              p1,
-              checked_u32(kv_heads, tag, out),
-              nblocks,
-              checked_u32(q_len, tag, out));
 
           omarchy::ComputeParams p2;
           array& p2_out = og.has_value() ? *og->tail : out;
@@ -36682,13 +36675,64 @@ void ScaledDotProductAttention::eval_gpu(
               binding(p2_out),
               sinks_arr != nullptr ? binding(*sinks_arr) : binding(scratch),
               og.has_value() ? binding(*og->gate) : binding(scratch)};
-          encoder.dispatch_compute(
-              omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
-              b2,
-              p2,
-              checked_u32(heads, tag, out),
-              checked_u32(q_len, tag, out),
-              1u);
+
+          // Row-chunked dispatch: the SPLIT_R kernels pack <=8 query rows
+          // per workgroup, so verify windows wider than 8 rows run
+          // consecutive 8-row chunks over the same scratch tile instead of
+          // dropping off the packed GQA route into the serial per-row
+          // kernel below.
+          for (int64_t row0 = 0; row0 < q_len; row0 += 8) {
+            const uint32_t rows = checked_u32(
+                static_cast<size_t>(std::min<int64_t>(q_len - row0, 8)),
+                tag, out);
+            omarchy::ComputeParams p1c = p1;
+            p1c.lhs_offset = checked_u32(
+                static_cast<size_t>(p1.lhs_offset) +
+                    static_cast<size_t>(row0) *
+                        static_cast<size_t>(q.strides()[2]),
+                tag, out);
+            if (mask_arr != nullptr) {
+              p1c.aux_size = checked_u32(
+                  static_cast<size_t>(p1.aux_size) +
+                      static_cast<size_t>(row0) *
+                          static_cast<size_t>(p1.out_strides[1]),
+                  tag, out);
+            }
+            encoder.dispatch_compute(
+                p1_kernel,
+                b1,
+                p1c,
+                checked_u32(kv_heads, tag, out),
+                nblocks,
+                rows);
+            omarchy::ComputeParams p2c = p2;
+            p2c.output_offset = checked_u32(
+                static_cast<size_t>(p2.output_offset) +
+                    static_cast<size_t>(row0) *
+                        static_cast<size_t>(p2.out_strides[2]),
+                tag, out);
+            if (sinks_arr != nullptr) {
+              p2c.aux_size = checked_u32(
+                  static_cast<size_t>(p2.aux_size) +
+                      static_cast<size_t>(row0) *
+                          static_cast<size_t>(p2.out_strides[1]),
+                  tag, out);
+            }
+            if (og.has_value()) {
+              p2c.rhs_size = checked_u32(
+                  static_cast<size_t>(p2.rhs_size) +
+                      static_cast<size_t>(row0) *
+                          static_cast<size_t>(p2.operation),
+                  tag, out);
+            }
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+                b2,
+                p2c,
+                checked_u32(heads, tag, out),
+                rows,
+                1u);
+          }
           if (og.has_value()) {
             omarchy::commit_sdpa_outgate(out);
           }
@@ -44077,9 +44121,9 @@ void QuantizedSdpaDecode::eval_gpu(
 
   // Split-K affine-q8 decode/verify SDPA with GQA K/V sharing (fixed 128-key
   // chunks, deterministic fold via SdpaDecodeSplitMsP2BF16Hd128, rep in
-  // {1,2,3,4,8}, 1 <= q_len <= 8). Replaces the single-WG-per-head serial loop
-  // at long context (k_len >= 1024) and handles all multi-token verify passes
-  // (q_len in [2, 8]) without dequantizing K/V to bf16.
+  // {1,2,3,4,8}, 1 <= q_len <= 64 in 8-row dispatch chunks). Replaces the
+  // single-WG-per-head serial loop at long context (k_len >= 1024) and
+  // handles all multi-token verify passes without dequantizing K/V to bf16.
   // MLX_OMARCHY_SDPA_SPLIT_Q8=0/1 controls q8; MLX_OMARCHY_SDPA_SPLIT_Q4=0/1 controls q4.
   const int split_q_env = decode_path_override(
       bits_ == 4 ? "MLX_OMARCHY_SDPA_SPLIT_Q4" : "MLX_OMARCHY_SDPA_SPLIT_Q8");
@@ -44094,7 +44138,7 @@ void QuantizedSdpaDecode::eval_gpu(
       ? (split_q_env != 0)
       : (split_q_env > 0 || (split_q_env < 0 && (k_len >= 1024 || q_len >= 2)));
   const auto& q8_caps = encoder.device().capabilities();
-  if ((bits_ == 8 || bits_ == 4) && split_q_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
+  if ((bits_ == 8 || bits_ == 4) && split_q_wanted && q_len >= 1 && q_len <= 64 && q8_group_ok &&
       k_len > 0 && k_len < 1048577 &&
       out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
       kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
@@ -44106,8 +44150,9 @@ void QuantizedSdpaDecode::eval_gpu(
     const uint32_t nblocks =
         static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
     array scratch(
-        Shape{static_cast<int>(q_len), static_cast<int>(heads),
-              static_cast<int>(nblocks), hd256 ? 260 : 132},
+        Shape{static_cast<int>(std::min<int64_t>(q_len, 8)),
+              static_cast<int>(heads), static_cast<int>(nblocks),
+              hd256 ? 260 : 132},
         float32,
         nullptr,
         {});
@@ -44152,14 +44197,6 @@ void QuantizedSdpaDecode::eval_gpu(
         binding(vb),
         binding(scratch),
         mask != nullptr ? binding(*mask) : binding(q)};
-    encoder.dispatch_compute(
-        p1_kernel,
-        b1,
-        p1,
-        nblocks,
-        static_cast<uint32_t>(kv_heads),
-        static_cast<uint32_t>(q_len));
-
     omarchy::ComputeParams p2;
     p2.count = checked_u32(out.size(), tag, out);
     p2.matrix_m = p.matrix_m;
@@ -44181,14 +44218,55 @@ void QuantizedSdpaDecode::eval_gpu(
         binding(out),
         sinks != nullptr ? binding(*sinks) : binding(out),
         binding(scratch)};
-    encoder.dispatch_compute(
-        hd256 ? omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256
-              : omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
-        b2,
-        p2,
-        static_cast<uint32_t>(heads),
-        static_cast<uint32_t>(q_len),
-        1u);
+
+    // Row-chunked dispatch: the SPLIT_R kernels pack <=8 query rows per
+    // workgroup, so verify windows wider than 8 rows run consecutive 8-row
+    // chunks over the same scratch tile instead of missing the Split-K
+    // admission gate entirely.
+    for (int64_t row0 = 0; row0 < q_len; row0 += 8) {
+      const uint32_t rows = checked_u32(
+          static_cast<size_t>(std::min<int64_t>(q_len - row0, 8)), tag, out);
+      omarchy::ComputeParams p1c = p1;
+      p1c.lhs_offset = checked_u32(
+          static_cast<size_t>(p1.lhs_offset) +
+              static_cast<size_t>(row0) *
+                  static_cast<size_t>(q.strides()[2]),
+          tag, out);
+      if (mask != nullptr) {
+        p1c.shape[3] = checked_u32(
+            static_cast<size_t>(p1.shape[3]) +
+                static_cast<size_t>(row0) * static_cast<size_t>(p1.dims),
+            tag, out);
+      }
+      encoder.dispatch_compute(
+          p1_kernel,
+          b1,
+          p1c,
+          nblocks,
+          static_cast<uint32_t>(kv_heads),
+          rows);
+      omarchy::ComputeParams p2c = p2;
+      p2c.output_offset = checked_u32(
+          static_cast<size_t>(p2.output_offset) +
+              static_cast<size_t>(row0) *
+                  static_cast<size_t>(p2.out_strides[2]),
+          tag, out);
+      if (sinks != nullptr) {
+        p2c.aux_size = checked_u32(
+            static_cast<size_t>(p2.aux_size) +
+                static_cast<size_t>(row0) *
+                    static_cast<size_t>(p2.out_strides[1]),
+            tag, out);
+      }
+      encoder.dispatch_compute(
+          hd256 ? omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256
+                : omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+          b2,
+          p2c,
+          static_cast<uint32_t>(heads),
+          rows,
+          1u);
+    }
     return;
   }
 

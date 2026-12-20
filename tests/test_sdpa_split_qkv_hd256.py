@@ -77,6 +77,15 @@ def run_contract_checks() -> None:
 
     assert "SdpaDecodeSplitMsP2BF16Hd256" in prims
     assert "head_dim == 256" in patch
+    assert "q_len >= 1 && q_len <= 64" in prims, (
+        "primitives.cpp must admit chunked q_len in [1, 64]"
+    )
+    assert "for (int64_t row0 = 0; row0 < q_len; row0 += 8)" in prims, (
+        "primitives.cpp must row-chunk Split-K dispatch in 8-row tiles"
+    )
+    assert "q_len <= 64" in patch, (
+        "fast.cpp patch must admit chunked q_len up to 64"
+    )
 
 
 def np_dequant_f64(
@@ -190,6 +199,10 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         (8, 16, 4, 4, 513, 0, "bcast", "2d"),
         (4, 8, 4, 8, 260, 0, None, "1d"),
         (8, 16, 2, 2, 131, 0, "per_head", None),
+        # q_len > 8: row-chunked Split-K dispatch (2x P1/P2 per call)
+        (8, 16, 4, 9, 513, 0, "per_head", "2d"),
+        (4, 16, 4, 12, 260, 0, "bcast", "1d"),
+        (8, 16, 2, 17, 131, 0, "per_head", None),
     ]
 
     for bits, hq, hkv, q_len, s, cap, mask_mode, sinks_mode in cases:
@@ -286,6 +299,8 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         ("q4_default_L1_S1024", 4, 1, None, (p1_q4_r4, p2_hd256), ()),
         ("q8_default_L1_S1024", 8, 1, None, (p1_q8_r4, p2_hd256), ()),
         ("q4_default_L4_S1024", 4, 4, None, (p1_q4_r4, p2_hd256), ()),
+        ("q8_default_L9_S1024", 8, 9, None, (p1_q8_r4, p2_hd256), ()),
+        ("q4_default_L12_S1024", 4, 12, None, (p1_q4_r4, p2_hd256), ()),
         ("q4_kill_L1_S1024", 4, 1, "0", (), (p1_q4_r4, p2_hd256)),
         ("q8_kill_L1_S1024", 8, 1, "0", (), (p1_q8_r4, p2_hd256)),
     ):
