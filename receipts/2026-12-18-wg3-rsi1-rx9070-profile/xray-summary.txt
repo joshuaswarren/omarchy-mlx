@@ -4,7 +4,7 @@
   "omarchy-mlx:gpu-profile"
  ],
  "sources": [
-  "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson"
+  "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson"
  ],
  "counts": {
   "receipts": 1,
@@ -26,7 +26,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "share of the process's profiled host time; includes waiting for the GPU"
   },
   {
@@ -40,7 +40,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "7296 spans, avg 62.8 us"
   },
   {
@@ -54,7 +54,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "3648 spans, avg 122.2 us"
   },
   {
@@ -68,7 +68,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "2736 spans, avg 81.5 us"
   },
   {
@@ -82,7 +82,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "486 spans, avg 353.9 us"
   },
   {
@@ -96,7 +96,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "912 spans, avg 148.2 us"
   },
   {
@@ -110,7 +110,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "114 spans, avg 933.4 us"
   },
   {
@@ -124,7 +124,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "2736 spans, avg 37.1 us"
   },
   {
@@ -138,7 +138,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "912 spans, avg 85.5 us"
   },
   {
@@ -152,7 +152,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "116 spans, avg 254.1 us"
   },
   {
@@ -166,7 +166,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "130 spans, avg 130.3 us"
   },
   {
@@ -180,7 +180,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "share of the process's profiled host time"
   }
  ],
@@ -197,7 +197,7 @@
    "tool": "omarchy-mlx:gpu-profile",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
    "note": "time covered by spans / first start to last end"
   }
  ],
@@ -215,7 +215,7 @@
    "tool": "omarchy-mlx",
    "tool_name": "omarchy-mlx",
    "tool_kind": "omarchy-mlx:gpu-profile",
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson"
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson"
   }
  ],
  "caveats": [
@@ -223,7 +223,7 @@
  ],
  "skipped": [
   {
-   "src": "/home/joshuawarren/scratch/wG3-rsi1/prof/radv-dispatch.log",
+   "src": "$HOME/scratch/wG3-rsi1/prof/radv-dispatch.log",
    "error": "unrecognized receipt format"
   }
  ]

@@ -1,9 +1,9 @@
 #!/bin/bash
-# wG3: RX 9070 (gfx1201) matched benchmark + profiling capture on jw14m2-linux-ts
-set -u
-OUT=~/scratch/wG3-rx9070
+# wG3: RX 9070 (gfx1201) matched benchmark + profiling capture on <lab-host>
+set -euo pipefail
+OUT="${RX9070_SCRATCH:-$HOME/scratch/wG3-rx9070}"
 mkdir -p "$OUT/prof" "$OUT/logs"
-cd ~/src/omarchy-mlx
+cd "${OMARCHY_MLX_SRC:-$HOME/src/omarchy-mlx}" || { echo "missing omarchy-mlx checkout" >&2; exit 1; }
 
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 export MLX_OMARCHY_FOREIGN_ICD=/usr/share/vulkan/icd.d/radeon_icd.json

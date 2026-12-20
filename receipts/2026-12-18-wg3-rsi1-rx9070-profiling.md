@@ -8,7 +8,7 @@ gate under ambient load.
 
 ## Platform
 
-Host jwm2-linux (jw14m2-linux-ts), kernel 7.3.0-2-20261110.1-lab-ARCH.
+Host `<lab-host>` (lab Linux), kernel 7.3.0-2-20261110.1-lab-ARCH.
 RX 9070 0001:05:00.0 (RADV GFX1201), Mesa 26.3.1-arch1.3, ICD pinned to
 radeon_icd.json. Wheel mlx-omarchy 0.32.4.dev202612170200+diag on venv
 rx9070-main. Qwen3.8-9B-mlx-4Bit, greedy, --raw-prompt, 96 tokens, 16
@@ -18,12 +18,12 @@ warmup, MLX_DISABLE_COMPILE=1.
 
 **Dispatch bundle** (`receipts/2026-12-18-wg3-rsi1-rx9070-profile/`): one
 decode with `MLX_OMARCHY_GPU_PROFILE_DISPATCH=1`, label `wG3-rsi1-dispatch`,
-source `~/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson` (copied as
+source `$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson` (copied as
 `gpu-dispatch.ndjson.gz`). This run is separate from the ABBA script bundle.
 
 **Shaderstats leg** (`receipts/2026-12-18-wg3-rsi1-rx9070-abba/`):
 `scripts/m2-rx9070-run.sh` warms with `MLX_OMARCHY_GPU_PROFILE_DISPATCH=0`,
-writes `~/scratch/wG3-rx9070/prof/radv.log` (three compute shaders captured:
+writes `$HOME/scratch/wG3-rx9070/prof/radv.log` (three compute shaders captured:
 VGPR 72 / 24 / 36, all spill-free — not an exhaustive kernel list).
 
 Coreglass xray on the dispatch capture: host "join wait" share **0.7901** is

@@ -1,7 +1,8 @@
 #!/bin/bash
-# wG3 setup on jw14m2-linux-ts: coreglass venv + local target config
-set -u
-cd ~/scratch/wG3-rx9070
+# wG3 setup on <lab-host>: coreglass venv + local target config
+set -euo pipefail
+ROOT="${RECEIPT_WS:-$HOME/scratch/wG3-rx9070}"
+cd "$ROOT" || { echo "cd failed: $ROOT" >&2; exit 1; }
 rm -rf venv
 python3 -m venv venv 2>&1 | tail -2
 if [ ! -x venv/bin/pip ]; then
