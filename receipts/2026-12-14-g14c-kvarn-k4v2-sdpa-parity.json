@@ -20,7 +20,7 @@
   "exit_status": 0,
   "kernel": "7.3.0-2-20261110.1-lab-ARCH",
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists.",
-  "production_source_commit": "d407891 (#2624 GatherQmmQ4W2Group4: device.h adds subgroup_size_fixed_32; additive CapabilityReport field, no shader/dispatch change)",
+  "production_source_commit": "0e3ddbf (#2653: device.h adds SdpaOnedispGate + sdpa_onedisp_refusal host helper for the onedisp debug line; additive host-side code, no shader/dispatch change)",
   "shapes": [
     {
       "case": "mixed packed+residual",
@@ -63,7 +63,7 @@
     }
   ],
   "source_sha256": {
-    "overlay/mlx/backend/omarchy/device.h": "88925a788f7c69a87c386aa2614c1b38102c9625da0b580989a30d45f4b6c02e",
+    "overlay/mlx/backend/omarchy/device.h": "64d635e18d6b439242aac3b57d211780d533aea108cb326bce4e1f7d45e62431",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "470e9bad3ec2007d10556b78faa59049399446b1237e7ca41049fd0f6003d01a"
   },

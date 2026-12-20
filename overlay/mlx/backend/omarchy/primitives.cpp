@@ -36220,16 +36220,39 @@ void ScaledDotProductAttention::eval_gpu(
         decode_caps.max_compute_work_group_size[0] >= 32u &&
         (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures &&
         decode_caps.shader_int16 && decode_caps.storage_buffer_16bit_access;
-    if (onedisp_env > 0 && onedisp_device_ready &&
-        (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
-        q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && q_len == 1 &&
-        heads == 32 && kv_heads == 8 && head_dim == 128 && v_dim == head_dim &&
-        k_len >= 512 && k_len <= 640 &&
-        qkv_nonneg_strides &&
-        q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 && out.strides()[3] == 1 &&
-        k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
-        v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
+    // The gate clauses evaluate through omarchy::sdpa_onedisp_refusal so a
+    // refused opt-in call can name its veto: MLX_OMARCHY_SDPA_ONEDISP_DEBUG
+    // (non-"0") prints one line per refused call with the reason and the
+    // gate values (omarchy-mlx#985 - the kernel fired on synthetic gate
+    // shapes but not in real Qwen3-4B decode; the line shows which clause
+    // declined without a debugger).
+    omarchy::SdpaOnedispGate onedisp_gate;
+    onedisp_gate.env_on = onedisp_env > 0;
+    onedisp_gate.device_ready = onedisp_device_ready;
+    onedisp_gate.decode_env_allows =
+        decode_env == nullptr || std::strcmp(decode_env, "0") != 0;
+    onedisp_gate.dtypes_bf16 = q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        v.dtype() == bfloat16 && out.dtype() == bfloat16;
+    onedisp_gate.inputs = inputs.size();
+    onedisp_gate.has_sinks = has_sinks_;
+    onedisp_gate.output_logsumexp = output_logsumexp_;
+    onedisp_gate.batch = batch;
+    onedisp_gate.q_len = q_len;
+    onedisp_gate.heads = heads;
+    onedisp_gate.kv_heads = kv_heads;
+    onedisp_gate.head_dim = head_dim;
+    onedisp_gate.v_dim = v_dim;
+    onedisp_gate.k_len = k_len;
+    onedisp_gate.qkv_nonneg_strides = qkv_nonneg_strides;
+    onedisp_gate.last_strides_unit = q.strides()[3] == 1 && k.strides()[3] == 1 &&
+        v.strides()[3] == 1 && out.strides()[3] == 1;
+    onedisp_gate.kv_strides_aligned = k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
+        v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0;
+    const char* onedisp_refused = omarchy::sdpa_onedisp_refusal(onedisp_gate);
+    auto onedisp_debug = [env = omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP_DEBUG")] {
+      return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    };
+    if (onedisp_refused == nullptr) {
       omarchy::ComputeParams onedisp_params;
       onedisp_params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
       onedisp_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
@@ -36252,6 +36275,32 @@ void ScaledDotProductAttention::eval_gpu(
             omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128, onedisp_bindings, onedisp_params, onedisp_params.matrix_m);
         return;
       }
+      onedisp_refused = "kv_offsets4";
+    }
+    if (onedisp_gate.env_on && onedisp_debug()) {
+      std::fprintf(
+          stderr,
+          "SDPA-ONEDISP refuse=%s inputs=%zu dtypes=%d/%d/%d/%d batch=%d "
+          "q_len=%d heads=%d kv=%d hd=%d/%d k_len=%d sinks=%d lse=%d "
+          "nonneg=%d s3=%d kv4=%d\n",
+          onedisp_refused,
+          onedisp_gate.inputs,
+          int(q.dtype() == bfloat16),
+          int(k.dtype() == bfloat16),
+          int(v.dtype() == bfloat16),
+          int(out.dtype() == bfloat16),
+          onedisp_gate.batch,
+          onedisp_gate.q_len,
+          onedisp_gate.heads,
+          onedisp_gate.kv_heads,
+          onedisp_gate.head_dim,
+          onedisp_gate.v_dim,
+          int(onedisp_gate.k_len),
+          int(onedisp_gate.has_sinks),
+          int(onedisp_gate.output_logsumexp),
+          int(onedisp_gate.qkv_nonneg_strides),
+          int(onedisp_gate.last_strides_unit),
+          int(onedisp_gate.kv_strides_aligned));
     }
   }
   // Single-dispatch online-softmax bf16 decode route (HD=128 or HD=256,
