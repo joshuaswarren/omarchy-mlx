@@ -559,8 +559,25 @@ def _prepare_fractional_q4(model, weights):
 _VISION_Q4_GROUP = 32
 
 
+def _validate_vision_q4(weight_packed, weight_scale, weight_min):
+    if (
+        weight_packed.dtype != mx.uint8
+        or weight_packed.ndim != 2
+        or weight_packed.shape[1] % (_VISION_Q4_GROUP // 2)
+    ):
+        raise ValueError(
+            "weight_packed must be uint8 [N, K/2] with K divisible by 32"
+        )
+    rows, byte_width = weight_packed.shape
+    grid = (rows, byte_width // (_VISION_Q4_GROUP // 2))
+    for name, tensor in (("weight_scale", weight_scale), ("weight_min", weight_min)):
+        if tensor.dtype != mx.float16 or tensor.shape != grid:
+            raise ValueError(f"{name} must be float16 with shape {grid}")
+
+
 def vision_affine_q4_dequantize(weight_packed, weight_scale, weight_min):
     """Exact dequantization of one vision module: q * scale + weight_min."""
+    _validate_vision_q4(weight_packed, weight_scale, weight_min)
     codes = _unpack_codes(weight_packed.astype(mx.uint8))
     n, k = codes.shape
     grouped = codes.reshape(
@@ -579,19 +596,7 @@ def vision_affine_q4_to_mlx_state(weight_packed, weight_scale, weight_min):
     Returns (weight uint32 [N, K/8], scales fp32 [N, K/32], biases fp32
     [N, K/32]); the biases are weight_min, the spec's value-space minimum.
     """
-    if (
-        weight_packed.dtype != mx.uint8
-        or weight_packed.ndim != 2
-        or weight_packed.shape[1] % (_VISION_Q4_GROUP // 2)
-    ):
-        raise ValueError(
-            "weight_packed must be uint8 [N, K/2] with K divisible by 32"
-        )
-    rows, byte_width = weight_packed.shape
-    grid = (rows, byte_width // (_VISION_Q4_GROUP // 2))
-    for name, tensor in (("weight_scale", weight_scale), ("weight_min", weight_min)):
-        if tensor.dtype != mx.float16 or tensor.shape != grid:
-            raise ValueError(f"{name} must be float16 with shape {grid}")
+    _validate_vision_q4(weight_packed, weight_scale, weight_min)
     words = weight_packed.view(mx.uint32)
     return words, weight_scale.astype(mx.float32), weight_min.astype(mx.float32)
 
