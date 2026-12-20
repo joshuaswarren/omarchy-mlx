@@ -23,12 +23,29 @@ import numpy as np
 
 
 def dequant_affine(weight, scales, biases, group=64, bits=4):
-    """MLX affine layout -> f32 [V, K]. 8 codes/word, low nibble first."""
+    """MLX affine layout -> f32 [V, K]. Packs 32 // bits codes/word, LSB first."""
+    if bits not in (2, 4, 8):
+        raise ValueError(f"unsupported affine bitwidth: {bits} (expected 2, 4, or 8)")
+    if group <= 0:
+        raise ValueError(f"group size must be positive, got {group}")
+    weight = np.asarray(weight, np.uint32)
+    scales = np.asarray(scales, np.float32)
+    biases = np.asarray(biases, np.float32)
+    if weight.ndim != 2 or scales.ndim != 2 or biases.ndim != 2:
+        raise ValueError("weight, scales, and biases must be 2D arrays")
     V, words = weight.shape
-    K = words * 8
+    per_word = 32 // bits
+    mask = (1 << bits) - 1
+    K = words * per_word
+    if K == 0 or K % group != 0:
+        raise ValueError(f"K={K} must be a positive multiple of group={group}")
+    expected_groups = (V, K // group)
+    if scales.shape != expected_groups or biases.shape != expected_groups:
+        raise ValueError(
+            f"scales {scales.shape} and biases {biases.shape} must match {expected_groups}")
     W = np.empty((V, K), np.float32)
     for k in range(K):
-        c = (weight[:, k // 8] >> ((k % 8) * 4)) & 0xF
+        c = (weight[:, k // per_word] >> ((k % per_word) * bits)) & mask
         W[:, k] = c.astype(np.float32) * scales[:, k // group] + biases[:, k // group]
     return W
 
@@ -37,19 +54,29 @@ def pack2(W):
     """Lloyd-Max-style nearest-level 2-bit pack, 128-code groups.
 
     Scale = max|w| / 1.5 so every element lands inside the codebook
-    [-1.5s, 1.5s]; levels are the Lloyd-Max Gaussian points.
+    [-1.5s, 1.5s]; levels are the Lloyd-Max Gaussian points. All-zero
+    blocks (or blocks whose scale underflows to f32 0) keep scale = 0.0
+    so (c - 1.5) * 0.0 dequantizes to exact 0.0.
     """
+    W = np.asarray(W, np.float64)
+    if W.ndim != 2:
+        raise ValueError(f"W must be 2D, got shape {W.shape}")
     V, K = W.shape
-    assert K % 128 == 0, "K must be a multiple of 128"
+    if K == 0 or K % 128 != 0:
+        raise ValueError(f"K={K} must be a positive multiple of 128")
+    if not np.all(np.isfinite(W)):
+        raise ValueError("W must contain only finite values")
     G = K // 128
     codes = np.zeros((V, K // 16), np.uint32)
     scales = np.zeros((V, G), np.float32)
-    W = np.asarray(W, np.float64)
     for v in range(V):
         for g in range(G):
             blk = W[v, g * 128 : (g + 1) * 128]
-            s = float(np.abs(blk).max() / 1.5) or 1.0
-            scales[v, g] = s
+            s32 = np.float32(np.abs(blk).max() / 1.5)
+            if s32 == 0.0:
+                continue
+            scales[v, g] = s32
+            s = float(s32)
             c = np.clip(np.rint(blk / s + 1.5), 0, 3).astype(np.uint32)
             for k in range(128):
                 codes[v, (g * 128 + k) // 16] |= c[k] << ((k % 16) * 2)
@@ -58,6 +85,13 @@ def pack2(W):
 
 def dequant2(codes, scales):
     """Reference unpack - the exact math the shader computes (f64)."""
+    codes = np.asarray(codes, np.uint32)
+    scales = np.asarray(scales, np.float64)
+    if codes.ndim != 2 or scales.ndim != 2:
+        raise ValueError("codes and scales must be 2D arrays")
+    if codes.shape[0] != scales.shape[0] or codes.shape[1] != scales.shape[1] * 8:
+        raise ValueError(
+            f"incompatible codes {codes.shape} and scales {scales.shape}")
     V = codes.shape[0]
     K = scales.shape[1] * 128
     W = np.empty((V, K), np.float64)
@@ -96,13 +130,14 @@ def main():
         print(__doc__.strip().splitlines()[0])
         print("usage: lmhead_q2_pack.py <in.npz> <out.npz> | --self-test")
         sys.exit(2)
-    src = np.load(sys.argv[1])
-    if "W" in src:
-        W = src["W"].astype(np.float32)
-    else:
-        W = dequant_affine(
-            src["weight"], src["scales"], src["biases"],
-            group=int(src["group_size"]) if "group_size" in src else 64)
+    with np.load(sys.argv[1]) as src:
+        if "W" in src:
+            W = src["W"].astype(np.float32)
+        else:
+            W = dequant_affine(
+                src["weight"], src["scales"], src["biases"],
+                group=int(src["group_size"]) if "group_size" in src else 64,
+                bits=int(src["bits"]) if "bits" in src else 4)
     codes, scales = pack2(W)
     np.savez(sys.argv[2], codes=codes, scales=scales)
     print(f"packed {W.shape} -> codes {codes.shape} scales {scales.shape} "
