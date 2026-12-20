@@ -176,6 +176,146 @@ class TestAlignedExpertPack(unittest.TestCase):
             bad.validate()
 
 
+class TestDraftExpertIO(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.expected = _make_ergo_mxfp4_checkpoint(root, n_layers=2, n_experts=4)
+        pack = lumi.AlignedExpertPack.build_from_safetensors(
+            root, root / "pack", lumi.discover_ergo_bindings(root, [0, 1])
+        )
+        self.cache = lumi.InclusiveExpertCache(
+            pack, gpu_slots=2, host_slots=4, h2d_upload=_host_copy_uploader, force_pread=True
+        )
+        self.addCleanup(self.cache.close)
+        self.row = pack.row_bytes
+        self.routes = {1: [(0, 1)], 2: [(0, 2)], 3: [(0, 1), (0, 1)], 4: [(1, 1)]}
+
+    def policy(self, budget=1):
+        return lumi.DraftExpertPlanner(
+            self.cache, self.routes, bytes_per_token=4 * self.row, max_bytes=budget * self.row
+        )
+
+    def test_tree_prices_only_marginal_cold_keys_and_keeps_ancestors(self):
+        self.cache.fetch_experts(0, [2])
+        policy = self.policy()
+        tree = {(1,): .55, (2,): .45, (1, 3): .2, (1, 4): .3}
+        # The cheaper sibling goes first. A shared expert is free, but
+        # the same expert ID in another layer would exceed the byte budget.
+        self.assertEqual(policy.plan_tree(tree, max_nodes=3), [(2,), (1,), (1, 3)])
+        self.assertEqual(policy.plan_tree({(1,): .9, (1, 3): .8}, max_nodes=1), [(1,)])
+        with self.assertRaises(ValueError):
+            policy.plan_tree({(1, 2): .4}, max_nodes=1)
+
+    def test_cold_threshold_learns_only_from_attempted_tokens(self):
+        policy = self.policy()
+        for _ in range(3):
+            policy.record(3, 0)
+        self.assertEqual(policy.prefix([1, 2]), 0)
+        self.cache.fetch_experts(0, [1])
+        self.assertEqual(policy.prefix([1, 2]), 1)
+        self.assertEqual(self.policy(0).prefix([1, 4]), 1)
+        self.assertEqual(self.policy().prefix([]), 0)
+
+    def test_equal_gain_stops_and_successful_probes_raise_the_cutoff(self):
+        policy = self.policy()
+        self.assertEqual(policy.plan_tree({(1,): .25}, max_nodes=1), [])
+        self.assertEqual(policy.plan_tree({(1,): 0.0}, max_nodes=1), [])
+        self.assertEqual(policy.plan_tree({(1,): 1.0}, max_nodes=0), [])
+        # A two-token prefix has probability .5 * .5 until we observe a hit.
+        self.assertEqual(policy.prefix([9, 1]), 1)
+        policy.record(1, 1)
+        self.assertEqual(policy.prefix([9, 1]), 2)
+        with self.assertRaises(ValueError):
+            policy.record(1, 2)
+
+    def test_wrong_hint_cannot_evict_a_pinned_unified_row(self):
+        cache = lumi.InclusiveExpertCache(
+            self.cache.source, gpu_slots=1, host_slots=1, unified_memory=True,
+            h2d_upload=_host_copy_uploader, force_pread=True,
+        )
+        self.addCleanup(cache.close)
+        cache.fetch_experts(0, [1], keep_pinned=True)
+        self.assertIsNone(cache.prefetch([(1, 1)]))
+        self.assertEqual(cache.resident_gpu_keys(), [(0, 1)])
+        cache.release_experts(0, [1])
+        job = cache.prefetch([(1, 1)])
+        assert job is not None
+        job.result(timeout=2)
+        self.assertEqual(cache.resident_host_keys(), [(1, 1)])
+        cache.assert_invariants()
+        reread = cache.fetch_experts(0, [1])[1]
+        for name, arr in self.expected[0, 1].items():
+            np.testing.assert_array_equal(reread[name], arr)
+
+    def test_bad_policy_or_probability_fails_before_io(self):
+        for p in (-1, float("nan"), 1.1):
+            with self.assertRaises(ValueError):
+                self.policy().plan_tree({(1,): p}, max_nodes=1)
+        with self.assertRaises(ValueError):
+            self.policy(-1)
+        with self.assertRaises(ValueError):
+            lumi.DraftExpertPlanner(self.cache, {}, bytes_per_token=0, max_bytes=0)
+        lumi.DraftExpertPlanner(self.cache, {}, bytes_per_token=1, max_bytes=0)
+        with self.assertRaises(ValueError):
+            self.policy().plan_tree({(1,): .1, (1, 3): .2}, max_nodes=2)
+        with self.assertRaises(ValueError):
+            self.policy().plan_tree({(): 1.0}, max_nodes=1)
+        with self.assertRaises(ValueError):
+            self.policy().plan_tree({(1,): 1.0}, max_nodes=-1)
+        self.assertFalse(self.cache.resident_host_keys())
+
+    def test_nonblocking_prefetch_joined_by_demand_exactly_once(self):
+        started, release = threading.Event(), threading.Event()
+        read = self.cache._reader.read_slices
+        calls = []
+
+        def gated(wants):
+            calls.append(wants)
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("prefetch blocked the draft thread")
+            return read(wants)
+
+        self.cache._reader.read_slices = gated
+        try:
+            self.assertEqual(self.policy().prefix([1, 3, 4]), 2)
+            self.assertTrue(started.wait(2))
+            self.assertIsNone(self.cache.prefetch([(0, 1)]))
+            self.assertEqual(self.cache.resident_gpu_keys(), [])
+        finally:
+            release.set()
+        banks = self.cache.fetch_experts(0, [1])[1]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 1)
+        for name, arr in self.expected[0, 1].items():
+            np.testing.assert_array_equal(banks[name], arr)
+        self.assertEqual(self.cache.stats.ssd_read_bytes, self.row)
+        self.cache.assert_invariants()
+
+    def test_hint_failure_retries_on_demand_without_poisoning_pins(self):
+        self.cache.fetch_experts(0, [0, 1], keep_pinned=True)
+        read = self.cache._reader.read_slices
+
+        def fail_read(wants):
+            raise OSError(f"read failed for {len(wants)} rows")
+
+        self.cache._reader.read_slices = fail_read
+        try:
+            job = self.cache.prefetch([(1, 2)])
+            assert job is not None
+            job.result(timeout=2)
+            with self.assertRaises(OSError):
+                self.cache.fetch_experts(1, [2])
+        finally:
+            self.cache._reader.read_slices = read
+            self.cache.release_experts(0, [0, 1])
+        self.assertEqual(self.cache.stats.prefetch_failures, 1)
+        self.assertIn(2, self.cache.fetch_experts(1, [2]))
+        self.cache.assert_invariants()
+
+
 class TestInclusiveCacheAndAnchors(unittest.TestCase):
     def test_inclusion_invariant_and_metadata_only_gpu_eviction(self):
         with tempfile.TemporaryDirectory() as tmp:

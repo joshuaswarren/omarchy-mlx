@@ -15,9 +15,7 @@ for out-of-RAM native FP8 and MXFP4/MXFP8 Mixture-of-Experts checkpoints:
 3. 1-anchor-slot-per-layer + LRU eviction:
    reserves one anchor slot per layer for that layer's hottest resident expert so a multi-layer
    token sweep cannot thrash hot experts across layers, while evicting remaining slots by LRU.
-   Speculative expert prefetch (-20% decode), LFU replacement (-78% decode), and CPU expert
-   compute fallback (memory-controller contention + omarchy-mlx no-CPU-tensor-fallback rule) are
-   intentionally omitted per Appendix H.
+   Draft-directed host reads are opt-in. No LFU replacement or CPU expert computation.
 4. Storage-aware overlapped decode and double-buffered wave prefill (`WavePrefillScheduler`):
    during decode, overlaps host-only hit H2D copies (`h2`) with SSD miss reads (`m`) per Eq. 2;
    during prefill, routes each chunk into waves sized to half the GPU pool and overlaps next-wave
@@ -273,6 +271,9 @@ class AlignedExpertPack:
     def entry_for(self, layer: int, expert: int) -> ExpertRowEntry:
         return self.entries[(layer, expert)]
 
+    def read_size(self, key: tuple[int, int]) -> int:
+        return self.entries[key].row_nbytes
+
     def read_slices_for(self, keys: Sequence[tuple[int, int]]) -> list[tuple[str, int, int]]:
         wants = []
         for layer, expert in keys:
@@ -443,7 +444,7 @@ class SafetensorsExpertSource:
         self.bindings = {k: tuple(v) for k, v in bindings_by_expert.items()}
         self._headers: dict[str, tuple[int, dict[str, Any]]] = {}
         self._lock = threading.Lock()
-        self.row_bytes = self._estimate_row_bytes()
+        self.row_bytes = self.read_size(next(iter(self.bindings))) if self.bindings else 0
         first_binds = next(iter(self.bindings.values()), ())
         self.bank_names: tuple[str, ...] = tuple(b.bank_name for b in first_binds)
 
@@ -469,11 +470,8 @@ class SafetensorsExpertSource:
             return str(self.root / shard_name), base + start + expert * slice_bytes, slice_bytes, dtype, shape[1:]
         return str(self.root / shard_name), base + start, end - start, dtype, shape
 
-    def _estimate_row_bytes(self) -> int:
-        if not self.bindings:
-            return 0
-        key, binds = next(iter(self.bindings.items()))
-        return sum(self._slice_spec(key[1], b)[2] for b in binds)
+    def read_size(self, key: tuple[int, int]) -> int:
+        return sum(self._slice_spec(key[1], b)[2] for b in self.bindings[key])
 
     def read_experts(self, keys: Sequence[tuple[int, int]], reader: mflashkv_io.ExpertReader) -> list[HostExpertPayload]:
         wants: list[tuple[str, int, int]] = []
@@ -634,6 +632,7 @@ class CacheStats:
     h2d_bytes: int = 0
     wave_count: int = 0
     wave_prefetches: int = 0
+    prefetch_failures: int = 0
 
 
 def _default_h2d_upload(payload: HostExpertPayload) -> dict[str, Any]:
@@ -656,7 +655,7 @@ class InclusiveExpertCache:
       against cross-layer LRU thrashing; all non-anchor slots evict strictly by LRU (no LFU).
     - Overlap (Eq. 2): host-only hits (`h2`) launch H2D transfers immediately while SSD misses
       (`m`) read in parallel via `mflashkv_io.ExpertReader`.
-    - Deliberately omits speculative expert prefetch and CPU expert execution fallback.
+    - Draft hints share the serialized SSD reader. Only demand can upload or pin an expert.
     """
 
     def __init__(
@@ -690,6 +689,7 @@ class InclusiveExpertCache:
         self._reader = reader or mflashkv_io.ExpertReader(direct=direct_io, force_pread=force_pread)
         self._h2d_pool = ThreadPoolExecutor(max_workers=max(1, int(h2d_workers)), thread_name_prefix="lumi-h2d")
         self._io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumi-ssd")
+        self._prefetch: Future[None] | None = None
 
         self._lock = threading.RLock()
         self._host: OrderedDict[tuple[int, int], _HostSlot] = OrderedDict()
@@ -808,14 +808,61 @@ class InclusiveExpertCache:
         self._host.pop(victim)
         self.stats.host_evictions += 1
 
+    def _prefetch_slots_locked(self) -> int:
+        # On unified memory an unpinned GPU eviction releases the same host row.
+        reserved = sum(
+            bool(s.step_pins or s.inflight_h2d_refs or (s.gpu_resident and not self.unified_memory))
+            for s in self._host.values()
+        )
+        return self.host_slots - reserved
+
+    def prefetch(self, keys: Sequence[tuple[int, int]]) -> Future[None] | None:
+        """Warm at most one host batch. Drop stale hints rather than queue them ahead of demand."""
+        with self._lock:
+            if self._prefetch is not None and not self._prefetch.done():
+                return None
+            cold = [k for k in dict.fromkeys(keys) if k not in self._host]
+            if not cold:
+                return None
+            slots = self._prefetch_slots_locked()
+            if not slots:
+                return None
+            self._prefetch = self._io_pool.submit(self._warm_host, cold[:slots])
+            return self._prefetch
+
+    def _warm_host(self, keys: Sequence[tuple[int, int]]) -> None:
+        try:
+            payloads = self._read_ssd_batch(keys)
+        except (OSError, ValueError, KeyError):
+            # A hint is optional. Demand retries through the normal, checked read path.
+            with self._lock:
+                self.stats.prefetch_failures += 1
+            return
+        with self._lock:
+            for payload in payloads[:self._prefetch_slots_locked()]:
+                self._insert_host_locked(payload, pin_step=False, pin_h2d=False)
+
+    def _read_demand(self, keys: Sequence[tuple[int, int]]) -> list[HostExpertPayload]:
+        if self._prefetch is None:
+            return self._read_ssd_batch(keys)
+        # A draft read may have finished between miss classification and this SSD queue turn.
+        with self._lock:
+            warm = [self._host[k].payload for k in keys if k in self._host]
+            missing = [k for k in keys if k not in self._host]
+        return warm + self._read_ssd_batch(missing)
+
     def _read_ssd_batch(self, keys: Sequence[tuple[int, int]]) -> list[HostExpertPayload]:
         if not keys:
             return []
         if isinstance(self.source, AlignedExpertPack):
             wants = self.source.read_slices_for(keys)
             raws = self._reader.read_slices(wants)
-            return [self.source.decode_row(k, raw, verify=self.verify_checksum) for k, raw in zip(keys, raws)]
-        return self.source.read_experts(keys, self._reader)
+            payloads = [self.source.decode_row(k, raw, verify=self.verify_checksum) for k, raw in zip(keys, raws)]
+        else:
+            payloads = self.source.read_experts(keys, self._reader)
+        # The serialized SSD worker accounts for each actual read, not demand joins.
+        self.stats.ssd_read_bytes += sum(p.nbytes for p in payloads)
+        return payloads
 
     def _insert_host_locked(self, payload: HostExpertPayload, *, pin_step: bool, pin_h2d: bool) -> _HostSlot:
         key = (payload.layer, payload.expert)
@@ -924,7 +971,7 @@ class InclusiveExpertCache:
 
             ssd_future: Future[list[HostExpertPayload]] | None = None
             if m_keys:
-                ssd_future = self._io_pool.submit(self._read_ssd_batch, m_keys)
+                ssd_future = self._io_pool.submit(self._read_demand, m_keys)
 
             # Collect SSD misses, insert into Host L2 with active DMA refcount, then issue their H2D copies.
             m_futures: dict[tuple[int, int], tuple[_HostSlot, Future[Mapping[str, Any]]]] = {}
@@ -932,7 +979,6 @@ class InclusiveExpertCache:
                 payloads = ssd_future.result()
                 with self._lock:
                     for payload in payloads:
-                        self.stats.ssd_read_bytes += payload.nbytes
                         hslot = self._insert_host_locked(payload, pin_step=True, pin_h2d=True)
                         pinned_host_keys.append(hslot.key)
                         h2d_ref_slots.append(hslot)
@@ -1015,6 +1061,101 @@ class InclusiveExpertCache:
                 assert hslot.inflight_h2d_refs >= 0 and hslot.step_pins >= 0
                 if hslot.gpu_resident:
                     assert key in self._gpu, f"stale gpu_resident flag on host slot {key}"
+
+
+class DraftExpertPlanner:
+    """Request-local policy for a partial-residency cache and predicted token -> expert routes.
+
+    bytes_per_token is the SSD transfer affordable in one saved target step.
+    max_bytes caps speculative reads per round. Neither hints nor scores decide acceptance.
+    Pass the planner as expert_io to the greedy generator. Use the target store's cache
+    and predicted (layer, expert) pairs, not IDs from a different draft model's router.
+    """
+
+    def __init__(
+        self,
+        cache: InclusiveExpertCache,
+        routes: Mapping[int, Sequence[tuple[int, int]]],
+        *,
+        bytes_per_token: int,
+        max_bytes: int,
+    ):
+        if bytes_per_token <= 0 or max_bytes < 0:
+            raise ValueError("bytes_per_token must be positive and max_bytes nonnegative")
+        self.cache = cache
+        self.routes = {token: frozenset(keys) for token, keys in routes.items()}
+        # Resolve shard metadata once at setup, never on the verifier thread between rounds.
+        keys = {key for route in self.routes.values() for key in route}
+        self._sizes = {key: cache.source.read_size(key) for key in keys}
+        self.bytes_per_token = bytes_per_token
+        self.max_bytes = max_bytes
+        self._tried: dict[int, int] = {}
+        self._hits: dict[int, int] = {}
+
+    def record(self, drafted: int, accepted: int) -> None:
+        """After a mismatch, later proposals were never tested."""
+        if not 0 <= accepted <= drafted:
+            raise ValueError("accepted must be between zero and drafted")
+        for i in range(min(drafted, accepted + 1)):
+            self._tried[i] = self._tried.get(i, 0) + 1
+            self._hits[i] = self._hits.get(i, 0) + int(i < accepted)
+
+    def prefix(self, tokens: Sequence[int]) -> int:
+        """DFlash2 and MTP verify a chain: multiply conditional hit rates along that path."""
+        path = tuple(tokens)
+        probabilities = {}
+        reach = 1.0
+        for i in range(len(path)):
+            reach *= (1 + self._hits.get(i, 0)) / (2 + self._tried.get(i, 0))
+            probabilities[path[:i + 1]] = reach
+        return len(self.plan_tree(probabilities, max_nodes=len(path)))
+
+    @staticmethod
+    def _children(probabilities: Mapping[tuple[int, ...], float]):
+        children: dict[tuple[int, ...], list[tuple[int, ...]]] = {}
+        for path, p in probabilities.items():
+            parent = path[:-1]
+            if not path or (parent and parent not in probabilities):
+                raise ValueError("expected nonempty prefixes with every ancestor present")
+            if not 0 <= p <= (probabilities[parent] if parent else 1.0):
+                raise ValueError("expected nonincreasing joint probabilities in [0, 1]")
+            children.setdefault(parent, []).append(path)
+        return children
+
+    def plan_tree(
+        self, probabilities: Mapping[tuple[int, ...], float], *, max_nodes: int
+    ) -> list[tuple[int, ...]]:
+        """Select a prefix-closed tree by joint acceptance probability minus marginal I/O."""
+        if max_nodes < 0:
+            raise ValueError("max_nodes must be nonnegative")
+        children = self._children(probabilities)
+        known = set(self.cache.resident_host_keys())
+        selected = []
+        reads = []
+        frontier = children.get((), [])
+        remaining = self.max_bytes
+        while frontier and len(selected) < max_nodes:
+            # Reprice siblings after every pick: shared reads are paid only once.
+            best = None
+            best_gain = 0.0
+            for path in frontier:
+                cold = self.routes.get(path[-1], frozenset()) - known
+                cost = sum(self._sizes[key] for key in cold)
+                gain = probabilities[path] - cost / self.bytes_per_token
+                if gain > best_gain and cost <= remaining:
+                    best_gain = gain
+                    best = path, cold, cost
+            if best is None:
+                break
+            path, cold, cost = best
+            selected.append(path)
+            frontier.remove(path)
+            frontier.extend(children.get(path, ()))
+            remaining -= cost
+            known.update(cold)
+            reads.extend(sorted(cold))
+        self.cache.prefetch(reads)
+        return selected
 
 
 class WavePrefillScheduler:

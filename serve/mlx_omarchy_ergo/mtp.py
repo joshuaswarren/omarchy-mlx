@@ -424,6 +424,7 @@ class ErgoMTPDraft(nn.Module):
         kv_bits=None,
         kv_group_size: int = 64,
         quantized_kv_start=None,
+        expert_io=None,
     ):
         """Ring-aware ``speculative_generate_step`` for pipeline worlds > 1.
 
@@ -439,11 +440,12 @@ class ErgoMTPDraft(nn.Module):
         token gather ever issues.
         """
         from mlx_lm.models.cache import (
+            RotatingKVCache,
             can_trim_prompt_cache,
             make_prompt_cache,
             trim_prompt_cache,
         )
-        from mlx_lm.sample_utils import greedy_sampler
+        from mlx_lm.sample_utils import make_sampler
 
         try:
             from mlx_lm.generate import (
@@ -485,7 +487,11 @@ class ErgoMTPDraft(nn.Module):
         accept_ema = 1.0
         spec_adapt = os.environ.get("MLX_OMARCHY_SPEC_ADAPT", "1") != "0"
 
+        greedy_sampler = make_sampler(temp=0.0)
         sampler = sampler or greedy_sampler
+        # Rank-local cache contents must never change collective shapes.
+        if self._world != 1 or sampler is not greedy_sampler or logits_processors:
+            expert_io = None
         quantize_cache_fn = functools.partial(
             maybe_quantize_kv_cache,
             quantized_kv_start=quantized_kv_start,
@@ -534,8 +540,20 @@ class ErgoMTPDraft(nn.Module):
             return y
 
         def _rewind_cache(num_draft, num_accept):
-            trim_prompt_cache(model_cache, num_draft - num_accept)
-            trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
+            rejected = num_draft - num_accept
+            if not rejected:
+                return
+            # Group trim skips every layer once a sliding window fills. A
+            # multi-row verify leaves its uncommitted tail in temporal order.
+            for kv in model_cache:
+                if isinstance(kv, RotatingKVCache) and kv.offset > kv.max_size:
+                    kv.keys = kv.keys[..., :-rejected, :]
+                    kv.values = kv.values[..., :-rejected, :]
+                    kv._idx = kv.keys.shape[2]
+                    kv.offset -= rejected
+                else:
+                    kv.trim(rejected)
+            trim_prompt_cache(draft_cache, rejected - 1)
 
         def _draft_generate(y, num_draft):
             if num_draft == 0:
@@ -568,6 +586,10 @@ class ErgoMTPDraft(nn.Module):
                             1, min(num_draft, math.ceil(num_draft_tokens * accept_ema))
                         )
                     draft_tokens = _draft_generate(draft_y, num_draft)
+                    if expert_io is not None:
+                        draft_tokens = draft_tokens[:expert_io.prefix(draft_tokens.tolist())]
+                        num_draft = draft_tokens.size
+                        del draft._served[num_draft:]
                     if prev_tokens is not None:
                         prev_tokens = prev_tokens[
                             : prev_tokens.size - y.size - num_draft + 1
@@ -606,6 +628,8 @@ class ErgoMTPDraft(nn.Module):
                         buf = mx.distributed.all_sum(buf)
                     vals = buf.tolist()
                     n, e = vals[0], vals[1]
+                    if expert_io is not None:
+                        expert_io.record(num_draft, n)
                     if spec_adapt and num_draft > 0:
                         accept_ema = 0.8 * accept_ema + 0.2 * (n / num_draft)
                     for i in range(e):
