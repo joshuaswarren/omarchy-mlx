@@ -10,13 +10,22 @@ token. Proposals are served to the stock mlx_lm speculative path as peaked
 logits, so every emitted token stays target-verified.
 
 Bookkeeping: the shim reconstructs the accept count from the target's own
-normed hidden states (``argmax(lm_head(out))`` equals greedy acceptance).
-That is exact under greedy sampling — and this mlx_lm's speculative loop
-accepts only on exact token match anyway — and degrades gracefully (lower
-acceptance, never wrong output) for samplers that stray from argmax.
+normed hidden states. The target forward already produces full-vocab logits,
+so ``Model.__call__`` stashes each row's greedy argmax into ``_mtp_preds``
+and the shim reads those instead of re-running ``lm_head`` — exact under
+greedy sampling (this mlx_lm's speculative loop accepts only on exact token
+match anyway) and degrading gracefully for samplers that stray from argmax.
+
+Proposal drafting uses a draft-only vocabulary shortlist (Workbook #187,
+ported from danveloper/frankenstein-engine, MIT): ``draft()`` argmaxes the
+lm_head over lead rows + special rows + a capped session tail of emitted
+ids instead of the full vocabulary. Verify stays full-vocab, so output is
+unchanged; only acceptance rate is affected. ``MLX_OMARCHY_DRAFT_SHORTLIST=0``
+restores the full-vocab draft head.
 """
 
 import functools
+import importlib.util
 import json
 import math
 import os
@@ -28,6 +37,23 @@ from typing import List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+_DraftShortlist = None
+
+
+def _draft_shortlist_cls():
+    """Load draft_shortlist.py by path — sibling package imports do not
+    resolve for this module (see ergo.py load_mtp)."""
+    global _DraftShortlist
+    if _DraftShortlist is None:
+        path = Path(__file__).with_name("draft_shortlist.py")
+        spec = importlib.util.spec_from_file_location(
+            "mlx_omarchy_ergo.draft_shortlist", path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _DraftShortlist = mod.DraftShortlist
+    return _DraftShortlist
 
 
 @dataclass
@@ -206,10 +232,15 @@ class DSparkDraft(nn.Module):
             self.confidence_head = None
         self._target = None
         self._mask_row = None
+        self._shortlist = None
 
     def attach(self, target):
         """Bind the target's embedding + lm_head; precompute the MASK row."""
         self._target = weakref.ref(target)
+        try:
+            self._shortlist = _draft_shortlist_cls()(target.lm_head, self.markov_head)
+        except Exception:
+            self._shortlist = None
         emb = target.model.embed_tokens
         if hasattr(emb, "slices"):  # _ChunkedEmbedding
             idx = self.mask_token_id
@@ -252,17 +283,20 @@ class DSparkDraft(nn.Module):
         for layer in self.layers:
             h = layer(h, pos0)
         hidden = self.norm(h)[0]
-        lm_head = self._target().lm_head
-        base = lm_head(hidden)
+        target = self._target()
+        sl = self._shortlist
+        use_sl = sl is not None and sl.enabled
+        base = sl.logits(hidden) if use_sl else target.lm_head(hidden)
         prev = anchor_id
         proposals = []
         for i in range(self.block_size):
             logits = base[i]
             if self.markov_head is not None:
-                logits = logits + self.markov_head.bias(prev)
-            t = int(mx.argmax(logits))
-            proposals.append(t)
-            prev = t
+                bias = sl.markov_bias(prev) if use_sl else None
+                logits = logits + (bias if bias is not None else self.markov_head.bias(prev))
+            j = int(mx.argmax(logits))
+            proposals.append(sl.decode(j) if use_sl else j)
+            prev = proposals[-1]
         return proposals
 
     def confidence(self, hidden: mx.array, prev_ids: mx.array) -> Optional[mx.array]:
@@ -329,6 +363,9 @@ class ErgoMTPDraft(nn.Module):
         sink = getattr(self._inner(), "_mtp_capture", None)
         if sink is not None:
             del sink[:]
+        pred_sink = getattr(self._inner(), "_mtp_preds", None)
+        if pred_sink is not None:
+            del pred_sink[:]
 
     def __call__(self, tokens, cache=None):
         sink = getattr(self._inner(), "_mtp_capture", None) or []
@@ -364,22 +401,35 @@ class ErgoMTPDraft(nn.Module):
         sink = self._inner()._mtp_capture
         entries = list(sink)
         del sink[:]
+        pred_sink = getattr(self._inner(), "_mtp_preds", None)
+        preds = list(pred_sink) if pred_sink is not None else []
+        if pred_sink is not None:
+            del pred_sink[:]
         ids = tokens.reshape(-1)
         self._anchor = int(ids[-1])
         if self.head is not None:
             lm_head = self._mtp_target().lm_head
-            for packed in entries:
+            sl = self.head._shortlist
+            if sl is not None and sl.enabled:
+                sl.record(ids.tolist())
+            for ei, packed in enumerate(entries):
                 rows = packed.shape[0]
                 # The pack may ride the wire in bf16 (negotiated _omarchy_wire_bf16
                 # or MLX_OMARCHY_MTP_TAP_BF16): restore f32 at the consume site so
                 # the draft head and lm_head see the same dtype as before.
                 taps = packed[:, :-1, :].astype(mx.float32)
-                out = packed[:, -1, :].astype(mx.float32)
                 if not self._prefilled:
                     self.head.observe(taps, self._pos)
                     self._pos += rows
                     continue
-                toks = mx.argmax(lm_head(out).astype(mx.float32), axis=-1).tolist()
+                p = preds[ei] if ei < len(preds) else None
+                if p is not None and p.shape[0] == rows:
+                    # Greedy argmax the target forward already computed —
+                    # identical to argmax(lm_head(out)) without the re-run.
+                    toks = p.tolist()
+                else:
+                    out = packed[:, -1, :].astype(mx.float32)
+                    toks = mx.argmax(lm_head(out).astype(mx.float32), axis=-1).tolist()
                 n = 0
                 while n < len(served) and n < rows and served[n] == toks[n]:
                     n += 1
@@ -713,6 +763,7 @@ def load_mtp(model, model_path):
     inner._mtp_tap_ids = tap_ids
     inner._mtp_tap_slots = {lid: i for i, lid in enumerate(tap_ids)}
     inner._mtp_capture = []
+    inner._mtp_preds = []
     if getattr(inner, "pipeline_rank", 0) != 0:
         draft = ErgoMTPDraft(None, model, args)
         model.mtp_draft = draft
