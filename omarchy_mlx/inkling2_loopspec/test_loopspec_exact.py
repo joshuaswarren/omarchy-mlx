@@ -97,7 +97,7 @@ def main() -> int:
     n = 24
 
     from mlx_lm.models.inkling2.loopahead import loopahead_generate_step
-    from mlx_lm.models.inkling2.loopspec import loopspec_generate_step
+    from omarchy_mlx.inkling2_loopspec.loopspec import loopspec_generate_step
 
     base = greedy(model, prompt, n)
     la = run_engine(loopahead_generate_step, model, prompt, n)

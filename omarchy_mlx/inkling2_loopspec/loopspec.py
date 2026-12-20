@@ -35,9 +35,9 @@ from __future__ import annotations
 from typing import Any, Generator, Optional, Tuple
 
 import mlx.core as mx
+from mlx_lm.models.inkling2.loopahead import _Engine, _Row
 
 from . import layers as _layers
-from .loopahead import _Row, _Engine
 
 
 class _BatchedEngine(_Engine):

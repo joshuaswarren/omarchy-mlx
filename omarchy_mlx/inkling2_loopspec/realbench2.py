@@ -21,7 +21,7 @@ def greedy(n):
         mx.eval([c.state for c in cache])
     return out, time.perf_counter() - t0
 
-from mlx_lm.models.inkling2.loopspec import loopspec_generate_step
+from omarchy_mlx.inkling2_loopspec.loopspec import loopspec_generate_step
 def loopspec(n):
     cache = model.make_cache()
     stats = {}

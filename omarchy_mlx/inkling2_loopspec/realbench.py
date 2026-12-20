@@ -32,7 +32,7 @@ def run(fn, label):
     return out, dt
 
 
-from mlx_lm.models.inkling2.loopspec import loopspec_generate_step
+from omarchy_mlx.inkling2_loopspec.loopspec import loopspec_generate_step
 try:
     from mlx_lm.models.inkling2.loopahead import loopahead_generate_step
     la_out, la_t = run(loopahead_generate_step, "loopahead")
