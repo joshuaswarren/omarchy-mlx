@@ -2039,6 +2039,13 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastAddRmsNormF32Sg:
     case ComputeKernel::FastAddRmsNormF16Sg:
     case ComputeKernel::FastAddRmsNormBF16Sg:
+    // fast_add_layer_norm_f32_sg.comp: 128 threads = four 32-lane
+    // subgroups, four rows per workgroup; the row select, the 32-lane
+    // shuffle reduce and the lane + 32*k element map all assume 32.
+    case ComputeKernel::FastAddLayerNormF32Sg:
+    // int8_matmul_f32coop.comp: 128 threads = four 32-lane subgroups,
+    // each owning a 32x32 quarter of the 64x64 tile.
+    case ComputeKernel::Int8MatmulF32CoopOp:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
