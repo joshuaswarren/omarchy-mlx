@@ -68,8 +68,8 @@
       "reason": "0.31.3 adds a module-level `import os` on purpose (9ae64f9e59, pinned by tests/test_server_alias_key_patch.py: insurance for later env-read defaults); 0.32 keeps the inline `import os as _os`"
     },
     "mlx-lm-speculative-verify.patch": {
-      "sha031": "ddc120403fc4abf7df21cb204841eb7afb7c6bc24f04baa2b07243281f28be17",
-      "sha032": "244ffda45682d103837947acb41c3235254f4acef3c52e877760d2abe43da88c",
+      "sha031": "0deee677c0ff7a0da8b9622645a9a0ab10f614da3d598d095700cdd9b1a5c504",
+      "sha032": "62d11b6542e532e0fdec2cb8d6ec3554a9dc30e2bbc03f611264a77cf4ccb08f",
       "reason": "0.32 generate.py API: unqualified cache helpers (make_prompt_cache, can_trim_prompt_cache, trim_prompt_cache), the `stream` parameter name, and the greedy_sampler default"
     }
   }
