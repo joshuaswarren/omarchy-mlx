@@ -127,6 +127,63 @@ def test_mtp_generate_identical_to_greedy():
     assert toks == greedy
 
 
+@pytest.mark.parametrize("kind", ["mtp", "dflash2"])
+def test_expert_io_prunes_before_target_and_preserves_greedy(kind, monkeypatch, tmp_path):
+    from mlx_lm.models.inkling2.mtp import mtp_generate_step
+    from omarchy_mlx.lumi_expert_cache import (
+        DraftExpertPlanner, InclusiveExpertCache, SafetensorsExpertSource, discover_ergo_bindings,
+    )
+    from tests.test_lumi_expert_cache import _make_ergo_mxfp4_checkpoint
+
+    model, args = _micro_model()
+    greedy = _greedy_ids(model, 8)
+    prompt = mx.array(PROMPT, dtype=mx.uint32)
+    if kind == "mtp":
+        _attach_micro_mtp(model, args)
+        monkeypatch.setenv("MLX_OMARCHY_MTP_ADAPT", "0")
+        generate = mtp_generate_step
+        extra = {}
+    else:
+        from mlx_lm.models.inkling2.dflash2 import Inkling2DFlash2, dflash2_generate_step
+
+        if mx.default_device() == mx.cpu:
+            monkeypatch.setenv("MLX_OMARCHY_DFLASH2_KERNELS", "0")
+        head = Inkling2DFlash2(dict(
+            hidden_size=64, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+            head_dim=16, intermediate_size=128, rms_norm_eps=1e-6, sliding_window=64,
+            vocab_size=128, rope_parameters={"rope_theta": 10000.0},
+            dflash_config=dict(block_size=4, target_layer_ids=[5, 23, 41, 48], mask_token_id=5,
+                               conv_kernel_size=2, conv_group_size=16, selector_rank=8, selector_top_k=4),
+        ))
+        generate = dflash2_generate_step
+        extra = dict(dflash=head, gate=False)
+
+    _make_ergo_mxfp4_checkpoint(tmp_path, n_layers=1)
+    source = SafetensorsExpertSource(tmp_path, discover_ergo_bindings(tmp_path, [0]))
+    cache = InclusiveExpertCache(source, gpu_slots=1, host_slots=2, force_pread=True)
+    widths = []
+    forward = type(model).__call__
+
+    def counted(self, inputs, *a, **k):
+        widths.append(inputs.shape[1])
+        return forward(self, inputs, *a, **k)
+
+    monkeypatch.setattr(type(model), "__call__", counted)
+    try:
+        for budget in (0, source.row_bytes):
+            widths.clear()
+            policy = DraftExpertPlanner(
+                cache, {tok: [(0, 1)] for tok in range(128)},
+                bytes_per_token=4 * source.row_bytes, max_bytes=budget,
+            )
+            ids = [int(y) for y, _, _ in generate(prompt, model, max_tokens=8, expert_io=policy, **extra)]
+            assert ids == greedy
+            assert any(w > 1 for w in widths[2:]) == bool(budget)
+    finally:
+        cache.close()
+    assert cache.resident_host_keys() == [(0, 1)]
+
+
 def test_mtp_prefill_splits_the_prompt_where_generate_step_does(monkeypatch):
     """With an automatic chunk size, MTP prefill takes generate_step's chunk schedule, so both caches carry the
     same bits; the CPU backend picks 2048 either way, so the test forces a small automatic chunk."""

@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1274 @@
+@@ -0,0 +1,1281 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -980,6 +980,7 @@ index 0000000..1111111 100644
 +    prompt_copy: bool = False,
 +    draft_vocab=None,
 +    draft_vocab_dynamic: int = 4096,
++    expert_io=None,
 +    kv_bits=None,
 +    kv_group_size: int = 64,
 +    quantized_kv_start: int = 0,
@@ -993,6 +994,7 @@ index 0000000..1111111 100644
 +    """
 +    sampler = sampler or _greedy_sampler
 +    is_greedy = sampler is _greedy_sampler
++    use_io = expert_io is not None and is_greedy and not logits_processors
 +    bs = min(
 +        MAX_VERIFY_ROWS,
 +        dflash.block_size if block_size is None else max(2, int(block_size)),
@@ -1202,6 +1204,9 @@ index 0000000..1111111 100644
 +                        anchor, ctx_h, draft_cache, model, b, dv, non_common
 +                    )
 +                mx.async_eval(da)
++                if use_io:
++                    da = da[:expert_io.prefix(da.tolist())]
++                    b = da.size + 1
 +                ver = mx.concatenate(
 +                    [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
 +                )
@@ -1269,6 +1274,8 @@ index 0000000..1111111 100644
 +                    anchor = t_bonus
 +
 +                keep = n_acc + 1
++                if use_io:
++                    expert_io.record(b - 1, n_acc)
 +                _rewind_kv_cache(model_cache, (b - 1) - n_acc)
 +                _rewind_conv_states(model_cache, keep)
 +                quantize()
