@@ -1586,7 +1586,7 @@ struct NormGatedFold {
 // to end: prepare() neither allocates it nor wires the insert marks,
 // and the role walk probes every table as it did before the index.
 const bool role_prefilter_on = [] {
-  const char* env = std::getenv("MLX_OMARCHY_ROLE_PREFILTER");
+  const char* env = omarchy::env_str("MLX_OMARCHY_ROLE_PREFILTER");
   return env == nullptr || std::string(env) != "0";
 }();
 
@@ -2741,9 +2741,9 @@ struct FoldKeyHasher {
 };
 
 bool fold_planner_trace_active() {
-  return std::getenv("MLX_OMARCHY_SWIGLU_TRACE") != nullptr ||
+  return omarchy::env_str("MLX_OMARCHY_SWIGLU_TRACE") != nullptr ||
       omarchy::env_str("MLX_OMARCHY_KV_TRACE") != nullptr ||
-      std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr ||
+      omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr ||
       omarchy::env_str("MLX_OMARCHY_ROPE_NORM_TRACE") != nullptr ||
       omarchy::env_str("MLX_OMARCHY_SDPA_ROPE_TRACE") != nullptr ||
       omarchy::env_str("MLX_OMARCHY_TRIO_TRACE") != nullptr;
@@ -2774,7 +2774,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_VEC_Q4_WORD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_KV_DIRECT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_RESIDUAL_NORM"));
-  mix_env(std::getenv("MLX_OMARCHY_ROPE_EPI"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_EPI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ADD_NORM_FUSE"));
@@ -2793,7 +2793,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_PAIR"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_PAIR128"));
   mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_FOLD"));
-  mix_env(std::getenv("MLX_OMARCHY_PROLOGUE_NORM"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_PROLOGUE_NORM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_WEIGHTED_SUM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION"));
@@ -6050,11 +6050,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // and not scalar fix-ups) with the primitive-name histogram. Measurement
   // only; off by default. A node with no primitive is a graph input.
   static const char* const census_path =
-      std::getenv("MLX_OMARCHY_EAGER_CENSUS");
+      omarchy::env_str("MLX_OMARCHY_EAGER_CENSUS");
   if (census_path != nullptr) {
     static FILE* census_out = std::fopen(census_path, "a");
     static const size_t census_min = []() {
-      const char* e = std::getenv("MLX_OMARCHY_EAGER_CENSUS_MIN");
+      const char* e = omarchy::env_str("MLX_OMARCHY_EAGER_CENSUS_MIN");
       return e ? static_cast<size_t>(std::strtoull(e, nullptr, 10))
                : size_t{500};
     }();
@@ -6078,7 +6078,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     }
   }
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   const auto plan_t0 = std::chrono::steady_clock::now();
 
   // Prescan gate: every pass below needs an anchor primitive
@@ -7069,7 +7069,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   };
   std::vector<SwigluPlan> swiglu_plans;
   const bool swiglu_scan_trace =
-      std::getenv("MLX_OMARCHY_SWIGLU_TRACE") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_SWIGLU_TRACE") != nullptr;
   for (const auto& tail : tape) {
     if (!is_op(&tail, typeid(Multiply)) || tail.inputs().size() != 2 ||
         claimed.count(tail.id())) {
@@ -7831,7 +7831,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // member's eval fires the one dispatch and the standalone swiglu
   // dispatch never exists. Any runtime contract failure un-plans the
   // whole group onto the per-node path.
-  if (std::getenv("MLX_OMARCHY_SWIGLU_TRACE") != nullptr) {
+  if (omarchy::env_str("MLX_OMARCHY_SWIGLU_TRACE") != nullptr) {
     std::fprintf(
         stderr,
         "[swiglu-attach] plans=%zu groups=%zu\n",
@@ -7931,7 +7931,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
     }
     const bool swiglu_trace =
-        std::getenv("MLX_OMARCHY_SWIGLU_TRACE") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_SWIGLU_TRACE") != nullptr;
     for (size_t gi = 0; gi < state->gemv_groups.size(); ++gi) {
       auto& group = state->gemv_groups[gi];
       if (swiglu_trace) {
@@ -8933,7 +8933,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     };
     std::unordered_map<size_t, std::vector<RopeCand>> cands;
     const bool epi_trace =
-        std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr;
     int tr_rope = 0, tr_shape = 0, tr_member = 0;
     for (const auto& node : tape) {
       if (!is_op(&node, typeid(fast::RoPE)) || claimed.count(node.id()) ||
@@ -10396,7 +10396,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       norm_nodes.push_back(&node);
     }
     static const bool nn_trace =
-        std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
     if (nn_trace && !norm_nodes.empty()) {
       std::fprintf(stderr, "[nn-pair] tape eligible=%zu\n", norm_nodes.size());
     }
@@ -10415,7 +10415,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           first_in.id() == second_in.id() || first.id() == second_in.id() ||
           second.id() == first_in.id()) {
         static const bool nn_trace =
-            std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+            omarchy::env_str("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
         if (nn_trace) {
           std::fprintf(
               stderr,
@@ -13570,7 +13570,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
 
 EagerFusionScope::~EagerFusionScope() {
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   if (fold_timing) {
     double* ph = eval_phase_slots();
     std::fprintf(
@@ -13799,7 +13799,7 @@ bool kv_direct_enabled() {
 
 bool rope_epi_enabled() {
   return fused_chain_enabled() &&
-      std::getenv("MLX_OMARCHY_ROPE_EPI") != nullptr &&
+      omarchy::env_str("MLX_OMARCHY_ROPE_EPI") != nullptr &&
       env_flag("MLX_OMARCHY_ROPE_EPI");
 }
 
@@ -16310,7 +16310,7 @@ bool fusion_claimed(std::uintptr_t node_id) {
 
 bool try_eval_eager_fusion(array& node, const Stream& stream) {
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   struct DispatchTimer {
     bool on;
     std::chrono::steady_clock::time_point t0;
@@ -17196,7 +17196,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     bool fired = dispatch_norm_norm_pair(pair.nodes, stream);
     pair.state = fired ? NormNormPair::State::done : NormNormPair::State::failed;
     static const bool nn_trace =
-        std::getenv("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_NORM_PAIR_TRACE") != nullptr;
     if (nn_trace) {
       std::fprintf(stderr, "[nn-pair] dispatch fired=%d\n", fired ? 1 : 0);
     }
@@ -17673,7 +17673,7 @@ constexpr size_t kMaxKeys = 64;
 
 bool enabled() {
   static const bool en = [] {
-    const char* v = std::getenv("MLX_OMARCHY_IMPORT_REPLAY");
+    const char* v = omarchy::env_str("MLX_OMARCHY_IMPORT_REPLAY");
     return v == nullptr || v[0] != '0';
   }();
   return en;
@@ -17682,7 +17682,7 @@ bool enabled() {
 // MLX_OMARCHY_CHAIN_KICK for chain_kick_due: -1 when unset.
 int chain_kick_every() {
   static const int every = [] {
-    const char* v = std::getenv("MLX_OMARCHY_CHAIN_KICK");
+    const char* v = omarchy::env_str("MLX_OMARCHY_CHAIN_KICK");
     return v == nullptr || v[0] == '\0' ? -1 : std::max(0, std::atoi(v));
   }();
   return every;
@@ -17749,7 +17749,7 @@ std::vector<array> call(
       return {};
     }
   }
-  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  static const bool replay_dbg = omarchy::env_str("MLX_OMARCHY_REPLAY_DEBUG");
   if (replay_dbg) {
     std::fprintf(
         stderr,
@@ -17774,7 +17774,7 @@ std::vector<array> call(
   // MLX_OMARCHY_IMPORT_REPLAY=2 force-opts in for debugging.
   // receipts/2026-12-13-w7x-bmg-replay-gate.md
   static const bool bmg_force = [] {
-    const char* v = std::getenv("MLX_OMARCHY_IMPORT_REPLAY");
+    const char* v = omarchy::env_str("MLX_OMARCHY_IMPORT_REPLAY");
     return v != nullptr && std::strcmp(v, "2") == 0;
   }();
   if (!bmg_force &&
@@ -17824,8 +17824,8 @@ std::vector<array> call(
 
 static int _chain_call_ctr = 0;
 static const bool _cdbg_nodes =
-    std::getenv("MLX_OMARCHY_CHAIN_DEBUG_NODES") != nullptr;
-static const char* _cdbg_dump = std::getenv("MLX_OMARCHY_CHAIN_DUMP");
+    omarchy::env_str("MLX_OMARCHY_CHAIN_DEBUG_NODES") != nullptr;
+static const char* _cdbg_dump = omarchy::env_str("MLX_OMARCHY_CHAIN_DUMP");
 
 static std::map<VkBuffer, std::vector<std::pair<VkDeviceSize, VkDeviceSize>>>
 chain_wr_cov(const CommandEncoder::Capture& cap) {
@@ -18053,7 +18053,7 @@ std::vector<array> call_chain(
             CopyType::Vector,
             entry->stream);
         inputs_k[k][entry->bounce_idx[b]] = entry->bounce_inputs[b];
-        if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
+        if (omarchy::env_str("MLX_OMARCHY_REPLAY_DEBUG")) {
           std::fprintf(
               stderr,
               "[chain_bounce] call=%d copy=%d input=%d carried_out=%d\n",
@@ -18106,7 +18106,7 @@ std::vector<array> call_chain(
                     encoder.batch_has_prefill(),
                     encoder.batch_has_moe_gather(),
                     encoder.batch_has_moe_gather_q4()))))) {
-      if (std::getenv("MLX_OMARCHY_REPLAY_DEBUG")) {
+      if (omarchy::env_str("MLX_OMARCHY_REPLAY_DEBUG")) {
         std::fprintf(
             stderr,
             "[chain_kick] call=%d copy=%d nodes=%d work=%llu\n",
@@ -18384,7 +18384,7 @@ void maybe_capture(
     throw;
   }
   auto cap = encoder.end_capture();
-  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  static const bool replay_dbg = omarchy::env_str("MLX_OMARCHY_REPLAY_DEBUG");
   if (replay_dbg) {
     std::fprintf(
         stderr,

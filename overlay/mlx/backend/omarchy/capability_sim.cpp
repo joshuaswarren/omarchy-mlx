@@ -437,7 +437,7 @@ const SimulationProfile* find(const std::string& name) {
 }
 
 std::string requested_profile() {
-  const char* v = std::getenv("MLX_OMARCHY_CAPS_SIM");
+  const char* v = omarchy::env_str("MLX_OMARCHY_CAPS_SIM");
   if (!v || !*v) {
     return {};
   }

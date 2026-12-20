@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/step_timeline.h"
 #include "mlx/backend/omarchy/vulkan.h"
 
@@ -6929,7 +6930,7 @@ ComputeRuntime::ComputeRuntime(
   // allocated from it and every dispatch pushes its descriptors inline.
   // MLX_OMARCHY_PUSH_DESCRIPTORS=0 stays on the classic pool-allocated
   // path; the bit is all-or-nothing for the layout.
-  const char* push_env = std::getenv("MLX_OMARCHY_PUSH_DESCRIPTORS");
+  const char* push_env = omarchy::env_str("MLX_OMARCHY_PUSH_DESCRIPTORS");
   push_descriptors_ = !(push_env != nullptr && push_env[0] == '0') &&
       dt.CmdPushDescriptorSetKHR != nullptr;
 
@@ -7213,7 +7214,7 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
 static ComputeRuntime::BindingAccess reflect_binding_access(
     std::span<const uint32_t> spirv) {
   ComputeRuntime::BindingAccess out;
-  if (const char* v = std::getenv("MLX_OMARCHY_DEP_RW");
+  if (const char* v = omarchy::env_str("MLX_OMARCHY_DEP_RW");
       v != nullptr && v[0] == '0') {
     return out;
   }

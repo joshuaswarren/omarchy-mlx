@@ -36,6 +36,8 @@
 #include <unistd.h>
 #endif
 
+#include "mlx/backend/omarchy/device.h"
+
 #if defined(__GNUC__) || defined(__clang__)
 #define MLX_OMARCHY_TIMELINE_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
@@ -634,12 +636,12 @@ inline void atexit_dump() {
 }
 
 inline GlobalState* init_global_state() noexcept {
-  const char* env_path = std::getenv("MLX_OMARCHY_STEP_TIMELINE");
+  const char* env_path = omarchy::env_str("MLX_OMARCHY_STEP_TIMELINE");
   if (env_path == nullptr || env_path[0] == '\0') {
     return nullptr;
   }
   const uint64_t cap =
-      parse_capacity(std::getenv("MLX_OMARCHY_STEP_TIMELINE_CAP"));
+      parse_capacity(omarchy::env_str("MLX_OMARCHY_STEP_TIMELINE_CAP"));
   auto* state = new GlobalState(env_path, cap);
   global_state_slot() = state;
   std::atexit(&atexit_dump);

@@ -3,6 +3,8 @@
 
 #include "mlx/backend/omarchy/ane/worker.h"
 
+#include "mlx/backend/omarchy/device.h"
+
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -879,7 +881,7 @@ AneWorkerReport AneWorker::open(
       // stderr next to the parent's seal-phase lines, so a slow open
       // can be attributed to seal, dlopen, or ane_init without guessing.
       const bool timing = [] {
-        const char* v = ::getenv("MLX_OMARCHY_OPEN_TIMING");
+        const char* v = omarchy::env_str("MLX_OMARCHY_OPEN_TIMING");
         return v != nullptr && v[0] != '\0';
       }();
       auto stall = [](std::chrono::steady_clock::time_point t0) {
@@ -940,7 +942,7 @@ AneWorkerReport AneWorker::open(
   resident_programs_ = base;
 
   const bool timing = [] {
-    const char* v = ::getenv("MLX_OMARCHY_OPEN_TIMING");
+    const char* v = omarchy::env_str("MLX_OMARCHY_OPEN_TIMING");
     return v != nullptr && v[0] != '\0';
   }();
   const auto handshake_started = now_ms();

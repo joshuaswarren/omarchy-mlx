@@ -61,7 +61,7 @@ constexpr uint32_t kVulkan13 = VK_API_VERSION_1_3;
 // "off"/"default"/"0" keeps the unchained queue. Anything else keeps the
 // default. Returns nullopt when no priority should be requested.
 std::optional<VkQueueGlobalPriorityEXT> requested_global_priority() {
-  const char* e = std::getenv("MLX_OMARCHY_QUEUE_PRIORITY");
+  const char* e = omarchy::env_str("MLX_OMARCHY_QUEUE_PRIORITY");
   if (e == nullptr) {
     return VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT;
   }
@@ -275,7 +275,7 @@ HoneykrispIcdSelection configure_honeykrisp_icd() {
   const std::vector<std::string> candidates = system_icd_candidates();
   const char* driver_files = std::getenv("VK_DRIVER_FILES");
   const char* icd_filenames = std::getenv("VK_ICD_FILENAMES");
-  const char* foreign_allowed = std::getenv("MLX_OMARCHY_FOREIGN_ICD");
+  const char* foreign_allowed = omarchy::env_str("MLX_OMARCHY_FOREIGN_ICD");
   HoneykrispIcdSelection selection;
   if (driver_files != nullptr && driver_files[0] != '\0') {
     selection =
@@ -309,7 +309,7 @@ void resolve_expected_sha_policy(
     const HoneykrispIcdSelection& selection,
     std::string& expected_sha,
     std::string& expected_sha_source) {
-  const char* env_sha = std::getenv("MLX_OMARCHY_EXPECTED_HK_SHA");
+  const char* env_sha = omarchy::env_str("MLX_OMARCHY_EXPECTED_HK_SHA");
   if (env_sha != nullptr && env_sha[0] != '\0') {
     expected_sha = env_sha;
     expected_sha_source = "env";
@@ -460,7 +460,7 @@ struct Runtime {
       }
       instance = VK_NULL_HANDLE;
     }
-    if (const char* out_path = std::getenv("MLX_OMARCHY_TEST_TEARDOWN_OUT");
+    if (const char* out_path = omarchy::env_str("MLX_OMARCHY_TEST_TEARDOWN_OUT");
         out_path != nullptr && out_path[0] != '\0') {
       if (FILE* f = std::fopen(out_path, "w")) {
         std::fprintf(
@@ -1904,7 +1904,7 @@ Device::Device(uint32_t physical_device_index) {
   std::vector<const char*> device_exts = device_extension_names(
       ext_in,
       qci.pNext != nullptr,
-      std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
+      omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
   if (!device_exts.empty()) {
     dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
     dci.ppEnabledExtensionNames = device_exts.data();
@@ -1922,7 +1922,7 @@ Device::Device(uint32_t physical_device_index) {
     device_exts = device_extension_names(
         ext_in,
         false,
-        std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
+        omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
     if (!device_exts.empty()) {
       dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
       dci.ppEnabledExtensionNames = device_exts.data();
@@ -2254,7 +2254,7 @@ Device::RecoveryResult Device::recover_stalled_submissions(
   // values above the original target, and they must not be stranded.
   const uint64_t reserved_through = completions.last_reserved();
   bool executing = completions.has_active_submission(reserved_through);
-  if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+  if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
     fprintf(stderr,
             "[rtmod] RECOVER-ENTER tid=%lu target=%llu through=%llu active=%d\n",
             (unsigned long)syscall(SYS_gettid),
@@ -2331,7 +2331,7 @@ Device::RecoveryResult Device::recover_stalled_submissions(
   std::vector<CompletionDispatcher::ResubmitBatch> batches =
       completions.take_resubmit_batches(reserved_through);
   if (batches.empty()) {
-    if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
       fprintf(stderr, "[rtmod] RECOVER-FALSE tid=%lu empty-batches\n", (unsigned long)syscall(SYS_gettid));
     }
     // Another waiter's recovery already took the batches (or the
@@ -2468,7 +2468,7 @@ uint64_t submit_max_wall_ns() {
 // 0 disables the warning; default 300 s.
 uint64_t submit_stuck_s() {
   static const uint64_t v = []() {
-    const char* e = std::getenv("MLX_OMARCHY_SUBMIT_STUCK_S");
+    const char* e = omarchy::env_str("MLX_OMARCHY_SUBMIT_STUCK_S");
     if (e == nullptr || *e == '\0') {
       return static_cast<uint64_t>(300);
     }
@@ -2616,7 +2616,7 @@ void wait_for_timeline_progress(
       // submits.
       if (progress && target_value > progress->last_reserved()) {
         if (!foreign_traced &&
-            std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+            omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
           foreign_traced = true;
           fprintf(stderr,
                   "[rtmod] STALL-FOREIGN tid=%lu target=%llu through=%llu (owner"
@@ -2635,7 +2635,7 @@ void wait_for_timeline_progress(
       // buffers whose started event never fires). A successful resubmit
       // restarts the no-progress clock; a refused or exhausted recovery
       // throws exactly as before.
-      if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+      if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
         fprintf(stderr,
                 "[rtmod] STALL tid=%lu target=%llu observed=%llu round=%u "
                 "recovery=%d\n",
