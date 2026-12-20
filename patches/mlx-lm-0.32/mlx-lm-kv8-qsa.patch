@@ -6,6 +6,7 @@
              raise ValueError("Quantized SDPA does not support attention sinks.")
 +        B, Hq, L, D = queries.shape
 +        Hkv = keys[0].shape[1]
++        S = keys[0].shape[2]
 +        # QSA boolean mask: route KV8 stage64 before plain L==1 q8 decode.
 +        if (
 +            cache.bits == 8 and cache.group_size == 64 and D == 256 and B == 1
@@ -25,7 +26,6 @@
 +        ):
 +            kq, ks, kb = keys
 +            vq, vs, vb = values
-+            S = kq.shape[2]
 +            ok_shapes = all(
 +                codes.dtype == mx.uint32 and codes.shape == (1, Hkv, S, 64)
 +                and scales.dtype == biases.dtype == mx.bfloat16
