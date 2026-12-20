@@ -330,6 +330,8 @@ void Device::upload_weights(
     throw std::runtime_error("[omarchy] previous weight upload did not complete");
   }
   const size_t slots = weight_staging_ring_slots();
+  size_t copies = 0;
+  try {
   if (weight_staging_ring_.size() != slots) {
     // (Re)allocate the ring: the first call, or an env change between calls
     // in tests. Every pending slot's copy must be covered by a synchronize
@@ -356,7 +358,6 @@ void Device::upload_weights(
     }
     weight_staging_ring_cursor_ = 0;
   }
-  size_t copies = 0;
   for (size_t offset = 0; offset < bytes;) {
     const auto chunk = weight_upload_chunk(bytes, offset);
     const size_t slot = weight_staging_ring_cursor_ % slots;
@@ -423,6 +424,11 @@ void Device::upload_weights(
               weight_staging_ring_pending_.end(), char{0});
     weight_staging_ring_pending_count_ = 0;
     weight_staging_in_flight_ = false;
+  }
+  } catch (...) {
+    // reader.read / flush / synchronize throws must reset in-flight state.
+    abandon_weight_staging_ring();
+    throw;
   }
   if (env_flag("MLX_OMARCHY_VRAM_WEIGHTS_LOG")) {
     std::fprintf(stderr, "[omarchy-weights] uploaded_bytes=%zu copies=%zu slots=%zu pending=%zu\n",
