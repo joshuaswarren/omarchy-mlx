@@ -213,6 +213,18 @@ A/B gating and qualification, not for normal operation.
   chat-style text without repeats runs as plain decode. Unset, empty or `0` keeps plain decode, and so does a set
   `max_kv_size`: the speculative route builds an unbounded cache, so a bounded run stays on plain decode and keeps its
   `RotatingKVCache`. The batched server route is not covered.
+  `MLX_OMARCHY_SPEC_BAND=up|down` (read per step, Workbook #179) snaps the draft count to a
+  verify-row count that does not pay a padded band's cost for fewer accepted tokens: the QMM
+  verify rows pad 9..255 to {16, 32, 64, 96, 128, 192, 256} (`MLX_OMARCHY_QMM_PAD_ROWS`, G16S
+  default) and the NAX verify window bands M in [min_m, 32] to 16-row tiles
+  (`MLX_OMARCHY_QMM_NAX_VERIFY` on G17C / RADV GFX1201 / RTX 5060 Ti,
+  `MLX_OMARCHY_QMM_NAX_BF16` overrides); rows 1..8 stay on the per-row GEMV unless NAX claims
+  them. `up` raises a mid-band count to the band's top within `num_draft_tokens` (never
+  lowers), `down` drops it to the largest efficient count below (never raises). Unset keeps
+  the count, and so does a part with no banded verify route. `MLX_OMARCHY_SPEC_BAND_ROWS`
+  ("m,...") replaces the model with an explicit efficient verify-row list for shapes it does
+  not cover. The same snap runs in the Ergo pipeline verify (`mtp.py`); it is opt-in pending
+  an ABBA receipt on the target part.
 - `mlx-lm-inkling2-kv-conv-norm.patch` (both series): for one bf16 decode token, an Inkling2
   sliding-attention layer calls `mx.fast.inkling_qkvr_conv_norm`, which runs the K and V short
   convolutions inside the Q/K/V/Rel head-norm kernel (`InklingQkvrNormSg32KvConvBF16`): one
