@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 
-#include "device.h"
+#include "env.h"
 
 namespace mlx::core::omarchy {
 

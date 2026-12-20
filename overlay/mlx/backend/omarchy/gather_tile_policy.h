@@ -11,7 +11,7 @@
 #include <cstring>
 #include <string>
 
-#include "mlx/backend/omarchy/device.h"
+#include "env.h"
 
 namespace mlx::core::omarchy {
 

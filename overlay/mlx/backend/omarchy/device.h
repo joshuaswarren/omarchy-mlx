@@ -24,6 +24,7 @@
 #include "mlx/api.h"
 #include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
+#include "mlx/backend/omarchy/env.h"
 
 namespace mlx::core::io {
 class Reader;
@@ -320,11 +321,9 @@ struct CapabilityReport {
   std::string simulated_driver_variant;
 };
 
-// Per-eval-cached environment reads (definitions at the env_flag block
-// below; declared here so early selectors can use them).
-bool env_flag(const char* name);
-bool env_set(const char* name);
-const char* env_str(const char* name);
+// Per-eval-cached environment reads are declared in env.h (included
+// above), so early selectors can use them without this header's
+// mlx/api.h dependency; definitions are at the env_flag block below.
 
 // Boards whose compute submits cannot carry a per-submission timestamp.
 // G18G (M6): the 7.1.12-aurora-m6usb-ARCH G18 compute admission check
@@ -750,32 +749,9 @@ MLX_API const CapabilityReport& capability_report(uint32_t index);
 // failed.
 MLX_API const CapabilityReport& hardware_capability_report(uint32_t index);
 
-// True when the named MLX_OMARCHY_* boolean environment variable is set
-// to 1/on/true/yes (case-insensitive). False when unset or any other
-// value. Values are cached for the duration of one graph eval
-// (env_note_eval() boundary below) — a setenv between evals applies at
-// the next eval; nothing inside a single eval can change an env flag's
-// value for that eval, which no caller could observe anyway.
-bool env_flag(const char* name);
-
-// True when the named variable is set to anything, including the empty
-// string — the existence check std::getenv(name) != nullptr performs,
-// with the same per-eval caching as env_flag.
-bool env_set(const char* name);
-
-// The cached value, or nullptr when unset — the string lives until the
-// next env_note_eval(), so callers must not hold it across an eval.
-const char* env_str(const char* name);
-
-// Current env-cache epoch on this thread: 0 before the first eval
-// boundary (all env reads fresh). Callers memoizing on env values key
-// their memo on this and recompute while it is 0.
-uint64_t env_epoch();
-
-// Marks one graph-eval boundary: cached env reads refresh lazily on the
-// next call. Runs once per eval_impl from EagerFusionScope's ctor. Calls
-// on threads that have never passed a boundary always read fresh.
-void env_note_eval();
+// Per-eval-cached environment reads (env_flag, env_set, env_str,
+// env_epoch, env_note_eval) are declared in env.h, included at the top
+// of this header; definitions live in device.cpp.
 
 // Scoped diagnostic switches for the compiled-tape defect hunt
 // (docs/install-omarchy.md, "Compiled-tape debug switches"). Between

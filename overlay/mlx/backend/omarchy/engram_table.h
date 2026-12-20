@@ -20,7 +20,7 @@
 
 #include "engram_hash.h"
 #include "trace.h"
-#include "device.h"
+#include "env.h"
 
 // Host-side zero-VRAM Engram N-gram table path (lane wG5, HINT8-PC). This is
 // a copy/load path, not a tensor primitive: CPU code may copy and serve, and

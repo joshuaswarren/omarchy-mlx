@@ -36,7 +36,7 @@
 #include <unistd.h>
 #endif
 
-#include "device.h"
+#include "env.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MLX_OMARCHY_TIMELINE_UNLIKELY(x) __builtin_expect(!!(x), 0)
