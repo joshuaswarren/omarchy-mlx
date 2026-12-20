@@ -294,26 +294,25 @@ void Device::abandon_weight_staging_ring() {
 }
 
 namespace {
-// Ring depth for coalesced weight uploads: read once per process.
-// Default is the legacy single-slot path (per-chunk synchronize):
-// on GFX1201 (RX 9070, RADV) a 64-deep ring measured SLOWER end-to-end than
-// legacy on Qwen3.8-9B-4Bit load (21.4s vs 14.8s wall, 4-token legs; the
-// load phase is per-tensor host-bound, not submission-bound), so coalescing
-// stays opt-in only (receipts/2026-12-16-vibe-rx9070-coalesce.md).
-// MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces legacy;
-// MLX_OMARCHY_WEIGHT_STAGING_RING=<n> sets the depth (<=1 = legacy).
+// Ring depth for coalesced weight uploads: frozen at first call in-process.
+// Default 2 matches main ping-pong staging (host fills one slot while the
+// device copies the other). Deeper rings are opt-in only; on GFX1201 a
+// 64-deep ring measured slower than legacy on Qwen3.8-9B-4Bit load
+// (receipts/2026-12-16-vibe-rx9070-coalesce.md).
+// MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE=0 forces the 2-slot legacy path.
+// MLX_OMARCHY_WEIGHT_STAGING_RING=<n> overrides depth (2 = legacy).
 size_t weight_staging_ring_slots() {
   static const size_t slots = [] {
     if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE")) {
       if (std::strcmp(e, "0") == 0) {
-        return size_t{1};
+        return size_t{2};
       }
     }
     if (const char* e = std::getenv("MLX_OMARCHY_WEIGHT_STAGING_RING")) {
       const long long n = std::atoll(e);
-      return n > 1 ? static_cast<size_t>(n) : size_t{1};
+      return n >= 1 ? static_cast<size_t>(n) : size_t{2};
     }
-    return size_t{1};
+    return size_t{2};
   }();
   return slots;
 }
@@ -326,7 +325,7 @@ void Device::upload_weights(
     io::Reader& reader,
     size_t file_offset) {
   std::lock_guard lk(weight_upload_mutex_);
-  if (weight_staging_in_flight_ && weight_staging_ring_slots() <= 1) {
+  if (weight_staging_in_flight_ && weight_staging_ring_slots() <= 2) {
     throw std::runtime_error("[omarchy] previous weight upload did not complete");
   }
   const size_t slots = weight_staging_ring_slots();
@@ -415,10 +414,8 @@ void Device::upload_weights(
     offset += chunk.read_bytes;
     ++copies;
   }
-  if (slots <= 1) {
-    // Legacy path: every chunk synchronized inside the loop above would
-    // double-wait; the single-slot ring synchronizes on the next wrap, so
-    // flush here to keep the old per-upload completion contract.
+  if (slots <= 2) {
+    // Legacy ping-pong (2 slots) and single-slot debug: one join at upload end.
     encoder.synchronize("inference weight upload");
     std::fill(weight_staging_ring_pending_.begin(),
               weight_staging_ring_pending_.end(), char{0});
