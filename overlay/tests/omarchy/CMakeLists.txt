@@ -1075,14 +1075,13 @@ target_include_directories(omarchy_sdpa_decode_mask_flag_tests PRIVATE
 add_test(NAME omarchy_sdpa_decode_mask_flag_tests
          COMMAND omarchy_sdpa_decode_mask_flag_tests)
 
-# Whole-step host timeline ring: header-only, pure C++, no GPU and no mlx
-# linkage. Covers disabled zero-clock cost, ring wrap-around, concurrency,
-# and env-gated atexit NDJSON dump.
+# Whole-step host timeline ring: pure C++ unit tests (no GPU), but timeline
+# gates read env_str() in device.cpp so this target links mlx for the symbol.
 find_package(Threads REQUIRED)
 add_executable(omarchy_step_timeline_tests test_step_timeline.cpp)
 target_include_directories(omarchy_step_timeline_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
-target_link_libraries(omarchy_step_timeline_tests PRIVATE Threads::Threads)
+target_link_libraries(omarchy_step_timeline_tests PRIVATE mlx Threads::Threads)
 target_compile_options(omarchy_step_timeline_tests
                        PRIVATE ${SANITIZER_COMPILE_FLAGS})
 target_link_options(omarchy_step_timeline_tests
