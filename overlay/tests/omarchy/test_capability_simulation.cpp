@@ -2453,6 +2453,71 @@ TEST_CASE("kvarn k4v2 decode sdpa admits workgroup variants per the device bound
   }
 }
 
+TEST_CASE("lmhead q2 screen matches the f64 host bound on every profile") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // The kernel takes no subgroup, shared-memory, or extension path, so
+  // EVERY simulated profile must produce the same correct scores. A
+  // profile that could break it would falsify the port claim directly.
+  constexpr int V = 4;
+  constexpr int K = 256; // two 128-code groups
+  std::mt19937 gen(20261216);
+  std::uniform_real_distribution<float> wdist(-1.5f, 1.5f);
+  std::uniform_real_distribution<float> sdist(0.01f, 0.5f);
+  std::uniform_real_distribution<float> xdist(-2.0f, 2.0f);
+  // Host-side Lloyd-Max-style 2-bit pack: nearest level of
+  // {-1.5,-0.5,0.5,1.5} * scale per 128-code group.
+  std::vector<uint32_t> words(V * (K / 16), 0u);
+  std::vector<float> scales(V * (K / 128));
+  std::vector<float> x_values(K);
+  std::vector<double> expected(V, 0.0);
+  for (int v = 0; v < V; ++v) {
+    for (int g = 0; g < K / 128; ++g) {
+      float s = sdist(gen);
+      scales[v * (K / 128) + g] = s;
+      for (int k = 0; k < 128; ++k) {
+        float w = wdist(gen);
+        float u = w / s + 1.5f;
+        uint32_t c = static_cast<uint32_t>(std::clamp(
+            static_cast<int>(std::lround(u)), 0, 3));
+        words[v * (K / 16) + (g * 128 + k) / 16] |=
+            c << (((g * 128 + k) % 16) * 2);
+      }
+    }
+  }
+  for (auto& v : x_values) {
+    v = xdist(gen);
+  }
+  // The reference scores use the packed codes, not the source w - the
+  // screen contract includes the quantization error.
+  for (int v = 0; v < V; ++v) {
+    for (int k = 0; k < K; ++k) {
+      uint32_t c =
+          (words[v * (K / 16) + k / 16] >> ((k % 16) * 2)) & 3u;
+      expected[v] += (static_cast<double>(c) - 1.5) *
+          scales[v * (K / 128) + k / 128] * x_values[k];
+    }
+  }
+  array x(x_values.begin(), Shape{1, K}, float32);
+  array w(words.begin(), Shape{V, K / 16}, uint32);
+  array sc(scales.begin(), Shape{V, K / 128}, float32);
+  array out = fast::lmhead_q2_screen(x, w, sc, stream);
+  std::string err = evaluation_error(out);
+  CHECK_MESSAGE(
+      err.empty(),
+      "lmhead_q2_screen refused under a caps-free kernel: " << err);
+  if (!err.empty()) {
+    return;
+  }
+  auto outv = readback_f32(stream, out);
+  REQUIRE_EQ(outv.size(), static_cast<size_t>(V));
+  for (int v = 0; v < V; ++v) {
+    CHECK(outv[v] == doctest::Approx(expected[v]).epsilon(1e-4));
+  }
+}
+
 int main(int argc, char** argv) {
   // --- Unit checks that need no device, run before any backend init.
   {

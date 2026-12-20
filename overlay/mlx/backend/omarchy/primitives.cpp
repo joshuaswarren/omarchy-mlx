@@ -32316,6 +32316,73 @@ omarchy::ComputeParams norm_params(
 }
 
 } // namespace
+
+// 2-bit Lloyd-Max LM-head screen GEMV, shaders/lmhead_q2_screen.comp.
+// Ported concept: ROCm/plasm k_head_screen_2bit - one lane per vocab row
+// streams its 2-bit codes once (lane-per-row, like int8_matmul_gemv_i8's
+// measured-fastest access shape). Opt-in only: nothing routes here by
+// default; callers compose screen -> top-K -> exact rescore themselves.
+// Outputs are approximate screening scores, not logits - see
+// receipts/2026-12-16-lmhead-q2-screen.md for containment data.
+bool LmHeadQ2Screen::use_fallback(Stream s) {
+  return s.device == Device::cpu;
+}
+
+void LmHeadQ2Screen::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& x = inputs.at(0);
+  const array& w = inputs.at(1);
+  const array& scales = inputs.at(2);
+  array& out = outputs.at(0);
+  std::optional<array> x_temp, w_temp, sc_temp;
+  // Shader reads x as vec4 and codes as uvec4; element offsets must be
+  // multiples of 4 or scores silently skew.
+  auto vec4_row_dense = [](const array& value) {
+    if (!value.flags().row_contiguous) {
+      return false;
+    }
+    return (value.offset() / value.itemsize()) % 4u == 0u;
+  };
+  const array& xd = ensure_dense(x, vec4_row_dense(x), x_temp, encoder, s);
+  const array& wd = ensure_dense(w, vec4_row_dense(w), w_temp, encoder, s);
+  const array& scd =
+      ensure_dense(scales, vec4_row_dense(scales), sc_temp, encoder, s);
+  const uint32_t V = static_cast<uint32_t>(wd.shape(0));
+  const uint32_t K = static_cast<uint32_t>(xd.shape(-1));
+  const uint32_t B = static_cast<uint32_t>(xd.size() / K);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  omarchy::ComputeParams params;
+  params.count = B;
+  params.reduce_size = checked_u32(K, tag, out);
+  params.matrix_n = checked_u32(V, tag, out);
+  params.matrix_k = checked_u32(K, tag, out);
+  params.lhs_offset = checked_item_offset(xd, xd.size(), tag, out);
+  params.rhs_offset = checked_item_offset(wd, wd.size(), tag, out);
+  params.aux_offset = checked_item_offset(scd, scd.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  // Strides ride in the shader's view units: x vec4s, codes uvec4s,
+  // scales f32s.
+  params.in_strides[0] = checked_u32(K / 4u, tag, out);
+  params.in_strides[1] = checked_u32(K / 64u, tag, out);
+  params.in_strides[2] = checked_u32(K / 128u, tag, out);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(xd), binding(wd), binding(scd), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::LmHeadQ2ScreenF32,
+      bindings,
+      params,
+      checked_u32((V + 127u) / 128u, tag, out),
+      B,
+      1u);
+}
+
 bool CrossEntropy::use_fallback(Stream s) {
   // Issue 1023: the fused Vulkan kernel is unreachable on a CPU stream,
   // so the old unconditional false left mlx core's bare NYI as the only

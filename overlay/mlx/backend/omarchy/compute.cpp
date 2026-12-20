@@ -1347,6 +1347,7 @@
 #include "sdpa_decode_single_ms_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128.h"
+#include "lmhead_q2_screen.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
 #include "gather_qmm_nvfp4_w2_r8s8_bf16.h"
 #include "gather_qmm_nvfp4_l8s8_bf16.h"
@@ -6068,6 +6069,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128,
           sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128_size};
+    case ComputeKernel::LmHeadQ2ScreenF32:
+      return {lmhead_q2_screen, lmhead_q2_screen_size};
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
       return {
           gather_qmm_nvfp4_w2_r2s8_bf16,
