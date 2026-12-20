@@ -87,6 +87,13 @@ uint16_t bf16_store(float value) {
 // SwiGLU (flags bit 25 == 0) or approximate GeGLU (flags bit 25 == 1,
 // c_cubic = params.alpha, c_sqrt2pi = params.beta), rounding every
 // intermediate through ROUND_STORAGE for 0-ULP parity with unfused ops.
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 #define QMM_GLU_STORE(G_VAL, U_VAL, DST_EXPR) \
   do { \
     float _g = (G_VAL); \
@@ -98,7 +105,7 @@ uint16_t bf16_store(float value) {
       float _ax3 = ROUND_STORAGE(_x3 * params.alpha); \
       float _inner = ROUND_STORAGE(_g + _ax3); \
       float _scaled = ROUND_STORAGE(_inner * params.beta); \
-      float _th = ROUND_STORAGE(tanh(_scaled)); \
+      float _th = ROUND_STORAGE(safe_tanh(_scaled)); \
       float _onep = ROUND_STORAGE(_th + 1.0); \
       float _ga = ROUND_STORAGE(_hx * _onep); \
       _out = ROUND_STORAGE(_ga * _u); \
