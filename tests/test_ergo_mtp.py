@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -22,7 +23,10 @@ pytest.importorskip("mlx_lm")
 from mlx_lm.sample_utils import make_sampler  # noqa: E402
 
 import mlx_omarchy_ergo  # noqa: E402
+from mlx_omarchy_ergo.draft_shortlist import DraftShortlist  # noqa: E402
 import weights  # noqa: E402
+
+import mlx.nn as nn  # noqa: E402
 
 greedy_sampler = make_sampler(temp=0.0)
 
@@ -701,6 +705,284 @@ class DSparkRingTests(unittest.TestCase):
         # Both runs still emit max_tokens target-verified ids.
         self.assertEqual(len(adapt_emitted), max_tokens)
         self.assertEqual(len(fixed_emitted), max_tokens)
+
+
+class DraftShortlistUnitTests(unittest.TestCase):
+    """Workbook #187: draft-only vocab shortlist row-gather parity."""
+
+    ENV = {
+        "MLX_OMARCHY_DRAFT_LEAD_ROWS": "16",
+        "MLX_OMARCHY_DRAFT_SPECIAL_ROWS": "8",
+        "MLX_OMARCHY_DRAFT_TAIL_MAX": "16",
+    }
+
+    def _sl(self, head, markov=None, **env):
+        with patch.dict(os.environ, self.ENV, MLX_OMARCHY_DRAFT_SHORTLIST="1"):
+            os.environ.update(env)
+            return DraftShortlist(head, markov)
+
+    def _parity(self, head, x, sl):
+        """Subset logits must equal the full head's rows at col_ids, exactly."""
+        full = head(x) if not hasattr(head, "slices") else mx.concatenate(
+            [x.astype(head.dtype) @ s.T for s in head.slices], axis=-1
+        )
+        sub = sl.logits(x)
+        ids = mx.array(sl._col_ids, dtype=mx.int32)
+        self.assertEqual(sub.shape[-1], sl.size)
+        self.assertTrue(bool(mx.all(sub == mx.take(full, ids, axis=-1))))
+
+    def test_dense_parity_and_record(self):
+        mx.random.seed(0)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        x = mx.random.normal((3, h))
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        self.assertEqual(sl.vocab, v)
+        self.assertLess(sl.size, v)
+        self._parity(head, x, sl)
+        # Tail ids append without disturbing existing columns.
+        sl.record([20, 21, 5, 20, 40])
+        self.assertEqual(sl.size, 24 + 3)  # 16 lead + 8 special + 3 fresh
+        self._parity(head, x, sl)
+        j = int(mx.argmax(sl.logits(x)[0]))
+        self.assertEqual(sl.decode(j), sl._col_ids[j])
+        self.assertIn(
+            sl.decode(j), list(range(16)) + list(range(56, 64)) + [20, 21, 40]
+        )
+
+    def test_dense_bias_parity(self):
+        mx.random.seed(1)
+        h, v = 8, 64
+        head = nn.Linear(h, v)
+        head.weight = mx.random.normal((v, h))
+        head.bias = mx.random.normal((v,))
+        x = mx.random.normal((3, h))
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        self._parity(head, x, sl)
+
+    def test_quantized_parity(self):
+        mx.random.seed(2)
+        h, v, gs = 64, 64, 32
+        wf = mx.random.normal((v, h))
+        wq, scales, biases = mx.quantize(wf, group_size=gs, bits=4)
+        head = nn.QuantizedLinear(h, v, bias=False, group_size=gs, bits=4)
+        head["weight"] = wq
+        head["scales"] = scales
+        head["biases"] = biases
+        x = mx.random.normal((3, h)).astype(scales.dtype)
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        full = head(x)
+        sub = sl.logits(x)
+        ids = mx.array(sl._col_ids, dtype=mx.int32)
+        self.assertTrue(bool(mx.all(sub == mx.take(full, ids, axis=-1))))
+
+    def test_tied_embedding_parity(self):
+        mx.random.seed(3)
+        h, v = 8, 64
+        emb = nn.Embedding(v, h)
+        emb.weight = mx.random.normal((v, h))
+        head = emb.as_linear
+        x = mx.random.normal((3, h))
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        self._parity(head, x, sl)
+
+    def test_tied_quantized_embedding_parity(self):
+        mx.random.seed(7)
+        emb = nn.QuantizedEmbedding(64, 128, group_size=32, bits=4)
+        head = emb.as_linear
+        x = mx.random.normal((3, 128)).astype(emb.scales.dtype)
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        self._parity(head, x, sl)
+        sl.record([20, 40])
+        self.assertEqual(sl.size, 26)
+        self._parity(head, x, sl)
+        sl.reset()
+        self.assertEqual(sl.size, 24)
+        self._parity(head, x, sl)
+
+    def test_chunked_parity(self):
+        mx.random.seed(4)
+        h, v = 8, 64
+        w = mx.random.normal((v, h)).astype(mx.bfloat16)
+
+        class Chunked:
+            dtype = mx.bfloat16
+            slices = [w[:32], w[32:]]
+
+            def __call__(self, x):
+                xb = x.astype(self.dtype)
+                return mx.concatenate([xb @ s.T for s in self.slices], axis=-1)
+
+        head = Chunked()
+        x = mx.random.normal((3, h))
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        self.assertEqual(len(sl._banks), 2)
+        self._parity(head, x, sl)
+        # A tail id landing in the second slice gathers into that bank only.
+        sl.record([40])
+        self.assertEqual(sl._banks[1].members[-1], 40)
+        self._parity(head, x, sl)
+
+    def test_markov_bias_parity(self):
+        mx.random.seed(5)
+        h, v, r = 8, 64, 4
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        w1 = nn.Embedding(v, r)
+        w1.weight = mx.random.normal((v, r))
+        w2 = nn.Linear(r, v, bias=False)
+        w2.weight = mx.random.normal((v, r))
+
+        class Markov:
+            markov_w1 = w1
+            markov_w2 = w2
+
+            def bias(self, prev):
+                return self.markov_w2(self.markov_w1(mx.array([prev], dtype=mx.int32)))[0]
+
+        markov = Markov()
+        sl = self._sl(head, markov)
+        self.assertTrue(sl.enabled)
+        ids = mx.array(sl._col_ids, dtype=mx.int32)
+        for prev in (0, 7, 33):
+            want = markov.bias(prev)[ids]
+            got = sl.markov_bias(prev)
+            self.assertTrue(bool(mx.all(got == want)))
+
+    def test_shortlist_requires_opt_in(self):
+        head = nn.Linear(8, 64, bias=False)
+        with patch.dict(os.environ, self.ENV):
+            os.environ.pop("MLX_OMARCHY_DRAFT_SHORTLIST", None)
+            self.assertFalse(DraftShortlist(head).enabled)
+        self.assertFalse(self._sl(head, MLX_OMARCHY_DRAFT_SHORTLIST="0").enabled)
+        self.assertFalse(self._sl(head, MLX_OMARCHY_DRAFT_SHORTLIST="typo").enabled)
+        self.assertTrue(self._sl(head).enabled)
+
+    def test_disabled_for_tiny_vocab_and_unsupported_heads(self):
+        mx.random.seed(6)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        # Base covering the whole vocab disables the shortlist.
+        self.assertFalse(
+            self._sl(
+                head,
+                **{
+                    "MLX_OMARCHY_DRAFT_LEAD_ROWS": "64",
+                    "MLX_OMARCHY_DRAFT_SPECIAL_ROWS": "64",
+                },
+            ).enabled
+        )
+        # Unsupported head types disable cleanly.
+        self.assertFalse(self._sl(lambda x: x).enabled)
+
+    def test_reset_drops_tail(self):
+        mx.random.seed(7)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        x = mx.random.normal((2, h))
+        sl = self._sl(head)
+        base_size = sl.size
+        sl.record([20, 21, 22])
+        self.assertEqual(sl.size, base_size + 3)
+        sl.reset()
+        self.assertEqual(sl.size, base_size)
+        self._parity(head, x, sl)
+
+
+class DraftShortlistShimTests(unittest.TestCase):
+    """End-to-end: shortlist drafting + _mtp_preds accept accounting."""
+
+    SHORTLIST_ENV = {
+        "MLX_OMARCHY_DRAFT_SHORTLIST": "1",
+        "MLX_OMARCHY_DRAFT_LEAD_ROWS": "32",
+        "MLX_OMARCHY_DRAFT_SPECIAL_ROWS": "16",
+        "MLX_OMARCHY_DRAFT_TAIL_MAX": "8",
+    }
+
+    def _model_with_draft(self, td):
+        model = _dense_model()
+        draft = model.load_mtp(_stage(td))
+        return model, draft
+
+    def test_shortlist_enabled_and_preds_align(self):
+        old = {k: os.environ.get(k) for k in self.SHORTLIST_ENV}
+        os.environ.update(self.SHORTLIST_ENV)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                model, draft = self._model_with_draft(td)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        sl = draft.head._shortlist
+        self.assertIsNotNone(sl)
+        self.assertTrue(sl.enabled)
+        self.assertLess(sl.size, DSPARK_CFG["vocab_size"])
+        ids = mx.array([[3, 4, 5, 6]])
+        draft.make_cache()
+        logits = model(ids, cache=model.make_cache())
+        caps = model.model._mtp_capture
+        preds = model.model._mtp_preds
+        self.assertEqual(len(preds), len(caps))
+        self.assertEqual(preds[-1].shape[0], caps[-1].shape[0])
+        # Captured preds equal the argmax of the logits this forward returned.
+        want = mx.argmax(logits[0], axis=-1)
+        np.testing.assert_array_equal(np.array(preds[-1]), np.array(want))
+        # A draft round syncs both sinks and records emitted ids into the tail.
+        draft(ids[:, -1:])
+        self.assertEqual(len(model.model._mtp_capture), 0)
+        self.assertEqual(len(model.model._mtp_preds), 0)
+        self.assertGreaterEqual(sl.size, 48)
+
+    def test_spec_decode_output_identical_with_shortlist(self):
+        from mlx_lm.generate import generation_stream
+
+        def run(env):
+            old = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    model, draft = self._model_with_draft(td)
+                    emitted = []
+                    gen = draft.pipeline_spec_step(
+                        mx.array([3, 4, 5, 6, 7]),
+                        model,
+                        draft,
+                        generation_stream,
+                        num_draft_tokens=draft.num_draft_tokens,
+                        max_tokens=16,
+                        sampler=greedy_sampler,
+                        prefill_step_size=4,
+                    )
+                    for tok, _lp, _fd in gen:
+                        emitted.append(int(tok))
+                    return emitted, draft.head._shortlist
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        off_env = {"MLX_OMARCHY_DRAFT_SHORTLIST": "0"}
+        emitted_off, sl_off = run(off_env)
+        emitted_on, sl_on = run(self.SHORTLIST_ENV)
+        self.assertFalse(sl_off.enabled)
+        self.assertTrue(sl_on.enabled)
+        # Verify is authoritative: emitted tokens are identical either way.
+        self.assertEqual(emitted_off, emitted_on)
+        self.assertEqual(len(emitted_on), 16)
 
 
 if __name__ == "__main__":
