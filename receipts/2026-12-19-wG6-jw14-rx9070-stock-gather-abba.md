@@ -62,7 +62,7 @@ d81e566d25843d99) with ids identical within each wheel.
 Decode ABBA: NOT CLAIMED. The rerun again carried a foreign GPU user
 (FOREIGN-GPU-USED count=1, pid 3336561, comm test-backend-op, 59.6 s on
 our own device) and the leg spread shows it: 2B legs 36-125 tok/s (pr2642)
-against 126-143 tok/s (stock, FOREIGN count=0). The pr2642 medians
+against 121-146 tok/s (stock, FOREIGN count=0). The pr2642 medians
 (2B A 77.61 / B 75.36 tok/s = 0.971x; MoE A 56.17 / B 38.86 = 0.692x)
 therefore measure contention, not the wheel. Source of the contention:
 lane wEM's ~/scratch/wEM-m2-apple-sustain.sh runs llama.cpp
@@ -91,9 +91,9 @@ over-state the gather microbench delta. The clean numbers:
 | MoE decode tok/s | stock 0.32.4.dev202612151101 | 55.24 | 52.33 | 0.947 | yes (d81e566d25843d99) |
 | MoE decode tok/s | pr2642 0.33.0.dev...+diag.4a47a3b | 74.18 | 76.22 | 1.028 | yes (d81e566d25843d99) |
 
-- MoE decode end to end on Qwen1.5-MoE-A2.7B-Chat-4bit: +46% on the
-  scalar arm (52.33 -> 76.22 tok/s) and +34% on the COOP arm (55.24 ->
-  74.18 tok/s) with the #2642 kernel. The digest is unchanged
+- MoE decode end to end on Qwen1.5-MoE-A2.7B-Chat-4bit: +34% on the
+  scalar arm (55.24 -> 74.18 tok/s) and +46% on the COOP arm (52.33 ->
+  76.22 tok/s) with the #2642 kernel. The digest is unchanged
   (d81e566d25843d99), so the speedup is numerics-preserving.
 - 2B dense decode: -3% (134-139 -> 129-135 tok/s), within run-to-run
   noise; the dense path is untouched by #2642.
@@ -108,7 +108,7 @@ over-state the gather microbench delta. The clean numbers:
   wheels.
 
 Final verdict: #2642 is numerics-preserving (0-ULP on every leg) and
-worth +34% MoE decode on the RX 9070; dense decode is unchanged. These
-independent solo numbers corroborate the merged receipt
+worth +34% to +46% MoE decode on the RX 9070; dense decode is unchanged.
+These independent solo numbers corroborate the merged receipt
 (receipts/2026-12-19-rx9070-r5-gather-qmm-v2-radv.md), whose own claims
 use clean DEV_RELEASE wheels.
