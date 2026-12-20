@@ -3274,7 +3274,19 @@ enum class ComputeKernel : uint16_t {
   // GatherQmmQ4W2R4S8{BF16,F16}). Appended before Count.
   GatherQmmQ4W2Group4BF16,
   GatherQmmQ4W2Group4F16,
-
+  // RADV GFX1201 (RDNA4) expert-aligned Q4 16x16x16 coopmat16 affine MoE
+  // prefill kernels (shaders/gather_qmm_tile_affine_coopmat16_v2_radv.comp):
+  // WIN = TILE_M / 2 expert-aligned chunk partitioning (eliminates fixed-tile boundary
+  // splits across experts), 15,872 B LDS (TM=64) / 20,480 B LDS (TM=128),
+  // 2-way bank-conflict-free stride 36, packed uint32 sX/sW staging, 1x8
+  // (TM=64) / interleaved 2x4 (TM=128) subgroup layouts, and branchless
+  // clamped-X 64-K scale/bias reuse. 0-ULP bit-exact to
+  // GatherQmmTileAffineQ4Coopmat16V2M{64,128}K32{F16,BF16}. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16,
+  GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16,
+  GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16,
+  GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16,
   Count,
 };
 

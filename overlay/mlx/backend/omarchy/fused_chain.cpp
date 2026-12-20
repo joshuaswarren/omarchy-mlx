@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
 #include "mlx/primitives.h"
@@ -8215,7 +8216,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           const bool cm16_rows = cm16_forced
               ? (index_count >= 16)
               : (index_count >= 64 &&
-                 static_cast<size_t>(index_count) >= 8u * tile_experts);
+                 static_cast<size_t>(index_count) >=
+                     omarchy::gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+                         caps.device_name) *
+                         tile_experts);
           constexpr uint32_t kTileCm16SharedBytes =
               (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u + 64u * 4u;
           bool cm16_dtype_ok = false;

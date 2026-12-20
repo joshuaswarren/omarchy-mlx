@@ -142,6 +142,33 @@ inline bool qmm_prefill_q4_nax_v2_radv_default_part(
   return device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// RADV GFX1201 (RDNA4, RX 9070, Mesa 26.3.1) specialized expert-aligned Q4
+// 16x16x16 cooperative-matrix affine MoE prefill kernels
+// (GatherQmmTileAffineQ4Coopmat16V2M{64,128}K32Radv{F16,BF16}):
+// expert-aligned chunk partitioning (WIN = TILE_M / 2 windows, eliminating
+// fixed-tile boundary splits across experts), 15,872 B LDS for TM=64 and 20,480 B LDS for
+// TM=128 with 2-way bank-conflict-free stride 36, packed uint32 sX/sW staging,
+// ubyte0..3 Q4 extraction, 1x8 (TM=64) / interleaved 2x4 (TM=128) subgroup
+// layouts, and branchless clamped-X 64-K scale/bias reuse. Default ON for RADV
+// GFX1201 with zero opt-in flags; 0-ULP bit-exact to
+// GatherQmmTileAffineQ4Coopmat16V2M{64,128}K32{F16,BF16}. Pure.
+inline bool gather_qmm_tile_affine_q4_v2_radv_default_part(
+    const std::string& device_name) {
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// Minimum average rows per expert (index_count / tile_experts) for unforced
+// affine 16x16x16 cooperative-matrix MoE prefill (used identically in both
+// GatherQMM dispatch and fused GatherQMM+SwiGLU prefill yield). RADV GFX1201's
+// expert-aligned 1x8 TM=64 RADV tile activates all 8 subgroups even at
+// run_len <= 16 and eliminates fixed-tile boundary splits, beating the
+// per-row decode GEMV fallback down to 6 rows/expert (+20% at 6 r/e, +235%
+// on real 115-token 7.7 r/e MoE tail chunks). Every other part keeps 8. Pure.
+inline size_t gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+    const std::string& device_name) {
+  return device_name.find("RADV GFX1201") != std::string::npos ? 6u : 8u;
+}
+
 // Largest average rows per expert (index_count over the leading weight batch)
 // at which sorted nvfp4 prefill gathers run the grouped W2 route instead of the
 // per-row W2R4S8 route or a tile: groups of up to 4 rows of one expert read and
