@@ -1049,6 +1049,49 @@ TEST_CASE("f16 q4 g64 prefill routes per the profile") {
   array out = quantized_matmul(
       x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
   std::string error = evaluation_error(out);
+  // Capability-gated NAX f16 admission: qmm_prefill_nax_f16_default_part
+  // returns true for every device name when the env is unset, so profiles
+  // outside the historical {G17C, RADV GFX1201} allowlist newly reach
+  // use_qmm_nax_f16 and hit its require_backed refusal on software
+  // Vulkan. Historically-admitted profiles keep the expectations below
+  // because their dispatch is unchanged. Mirrors the arm's
+  // capability-variable clauses; the fixed-input clauses (f16 affine
+  // q4 g64, m=64, k=128, transposed, rb on) hold for every profile in
+  // this case, as does the binding-limit floor.
+  const auto& c = caps();
+  const bool nax_f16_newly_admitted =
+      c.device_name.find("G17C") == std::string::npos &&
+      c.device_name.find("RADV GFX1201") == std::string::npos;
+  const auto& nax_f16_hw = hw();
+  const bool nax_f16_backed =
+      nax_f16_hw.storage_buffer_16bit_access &&
+      nax_f16_hw.shader_float16 && nax_f16_hw.vulkan_memory_model &&
+      omarchy::cooperative_matrix_advertises(
+          nax_f16_hw.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+      (nax_f16_hw.subgroup_size == 32u ||
+       nax_f16_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+      nax_f16_hw.max_compute_work_group_invocations >= 128u &&
+      nax_f16_hw.max_compute_work_group_size[0] >= 128u &&
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u <=
+          nax_f16_hw.max_compute_shared_memory_size;
+  if (nax_f16_newly_admitted && c.storage_buffer_16bit_access &&
+      c.shader_float16 && c.vulkan_memory_model &&
+      omarchy::cooperative_matrix_advertises(
+          c.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+      (c.subgroup_size == 32u ||
+       c.subgroup_size_32_admitted_max_wg >= 128u) &&
+      c.max_compute_work_group_invocations >= 128u &&
+      c.max_compute_work_group_size[0] >= 128u &&
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u <=
+          c.max_compute_shared_memory_size &&
+      !nax_f16_backed) {
+    expect_simulated_refusal(
+        error, "QmmPrefillCoopmat16NaxF16",
+        "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128");
+    return;
+  }
   if (f16_coopmat_claim && !coopmat_backed()) {
     std::cout << "[capsim q4-prefill] profile=" << g_profile
               << " -> named refusal\n";
@@ -3937,15 +3980,17 @@ TEST_CASE("capsim cmat16 min_m per-device floors") {
 // RTX 5060 Ti NAX prefill admissions (receipts/
 // 2026-12-11-rtx-5060ti-nax-prefill.md): the fused bf16 16x16x16
 // coopmat qmm and GDN prefill arms, measured +31.7%/+43% e2e prefill
-// bit-exact vs the CMAT16 arm at pp=1024/1537. Other NVIDIA parts stay
-// unadmitted (unmeasured).
+// bit-exact vs the CMAT16 arm at pp=1024/1537. The qmm default is now
+// capability-gated (Main directive 2026-12-20): unset returns true for
+// every device name and the dispatch caps decide; the GDN arm keeps its
+// measured-parts name list.
 TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
   using namespace omarchy;
   const std::string nv = "NVIDIA GeForce RTX 5060 Ti";
   const std::string nv_other = "NVIDIA GeForce RTX 4090";
 
   CHECK(qmm_prefill_nax_bf16_default_part(nv));
-  CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
+  CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
   CHECK(gdn_prefill_coopmat16_nax_default_part(nv));
   CHECK(!gdn_prefill_coopmat16_nax_default_part(nv_other));
 
@@ -3955,6 +4000,7 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
     omarchy::env_note_eval();
     CHECK(!qmm_prefill_nax_bf16_default_part(nv));
+    CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
     omarchy::env_note_eval();
     CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
