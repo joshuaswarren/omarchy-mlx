@@ -1,0 +1,9 @@
+uclamp: perf_placement not found, no clamp
+provenance: mlx-omarchy 0.32.4.dev202612170200+diag.fe957bca4c mx=0.32.4.dev202612170200+diag.fe957bca4c verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe libmlx.so=sha256:4d968c84585388ea
+decode 61.87 tok/s over 95 tokens (96 requested, EOS suppressed)
+defer_tokens 0
+prefill 0.215s (reported separately, excluded from decode)
+prompt_tokens 10
+decode mean per-token 16.2 ms
+generated_ids sha256:fd93bd676dcc51ec n=96 first=271,248068,198 last=72,13,198
+{"decode_tps": 61.87, "defer_tokens": "0", "device": "AMD Radeon RX 9070 (RADV GFX1201)", "engine": "bench_decode", "generated": 96, "ids_first": [271, 248068, 198], "ids_last": [72, 13, 198], "ids_sha256_16": "fd93bd676dcc51ec", "mtp_from_draft": null, "prefill_s": 0.214724, "prefill_tps": 46.5715, "prompt_tokens": 10}
