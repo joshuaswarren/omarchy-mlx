@@ -157,6 +157,19 @@ def exercise_dflash(root):
     (root / 'config.json').write_text(json.dumps(cfg))
     draft = load_dflash2(target, root)
     assert draft.sample_from_anchor and not draft.input_embed_norm
+    context = mx.random.normal((1, 3, len(draft.target_layer_ids) * target.args.text.hidden_size))
+    for from_anchor in (True, False):
+        draft.sample_from_anchor = from_anchor
+        full = draft.draft_block(1, context, draft.make_cache(), target, 8).tolist()
+        assert len(full) == 7
+        for count in (1, 3, 6):
+            prefix = draft.draft_block(1, context, draft.make_cache(), target, 8, proposal_count=count)
+            assert prefix.tolist() == full[:count]
+    draft.sample_from_anchor = True
+    for count in (0, 8):
+        with pytest.raises(ValueError, match='proposal_count'):
+            draft.draft_block(1, context, draft.make_cache(), target, 8, proposal_count=count)
+
     vocab = root / 'draft.bin'
     vocab.write_bytes(struct.pack('<32i', *range(32)))
 
@@ -197,13 +210,14 @@ def exercise_dflash(root):
                 assert cache[0][0].offset == prompt.size + positions[-1] - 1
             return target(x, cache=cache, capture=capture)
 
-    def propose(anchor, ctx, cache, model, block_size, *args):
+    def propose(anchor, ctx, cache, model, block_size, *args, proposal_count):
         draft.observe(ctx, cache)
         pos = cache[0].offset - prompt.size + 1
         positions.append(pos)
         assert anchor == reference[pos - 1]
-        proposal = reference[pos:pos + block_size - 1]
-        if pos < 9:
+        assert 1 <= proposal_count < block_size
+        proposal = reference[pos:pos + proposal_count]
+        if pos < 9 and proposal_count > 1:
             proposal[1] = (proposal[1] + 1) % 128
         return mx.array(proposal, mx.int32)
 
