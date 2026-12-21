@@ -1207,6 +1207,11 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 2305u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8448u, 128));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8449u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1024u, 256));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1025u, 256));
   // BMG G21 (Intel Arc Pro B60 eGPU): online replaces the native decode
   // route below 512 keys and wins the Split-K band through the measured
   // 3071-key cap (receipt 2026-12-08-b60-sdpa-online). HD=256 measured
@@ -1265,6 +1270,9 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
            ShapeCase{32, 8, 128, 513, false},
            ShapeCase{32, 8, 128, 544, false},
            ShapeCase{32, 8, 128, 2048, false},
+           ShapeCase{32, 8, 128, 2305, false},
+           ShapeCase{32, 8, 128, 4097, false},
+           ShapeCase{32, 8, 128, 8448, false},
            ShapeCase{8, 2, 256, 1, false},
            ShapeCase{8, 2, 256, 15, false},
            ShapeCase{8, 2, 256, 16, false},
