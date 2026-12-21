@@ -2104,8 +2104,14 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
 // 99.82/100.00 tok/s, 2/2 pairs), Qwen3.5-9B ctx=2048 +1.15%
 // (52.88 -> 53.49 med, 6/6 legs), Qwen3-4B ctx=512 +0.5% within
 // noise (no regression).
-// Default on G14C, G13G, G13C, G16G, G16S, G17C, and G18G;
-// MLX_OMARCHY_G14C_FAST_ONLY=0/1 overrides. Pure.
+// RADV GFX1201 (AMD Radeon RX 9070 eGPU, Borealis/Asahi host):
+// receipts/2026-12-21-rx9070-g14c-fast-only — matched ABBA
+// (A=env veto, B=env arm, order A B B A B A A B) on Qwen3.8-9B-4Bit
+// ctx=2048, 128 decode tokens/leg: B median 15.33 ms/tok vs A 16.85
+// (-1.52 ms/tok, ~9% decode), all four B legs below all four A legs,
+// greedy toksha ff9d5199fe03c001 identical on every leg.
+// Default on G14C, G13G, G13C, G16G, G16S, G17C, G18G, RTX 5060 Ti,
+// and RADV GFX1201; MLX_OMARCHY_G14C_FAST_ONLY=0/1 overrides. Pure.
 inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_G14C_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
@@ -2117,6 +2123,7 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos ||
       device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
