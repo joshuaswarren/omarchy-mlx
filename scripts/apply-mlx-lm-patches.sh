@@ -129,6 +129,7 @@ SERIES_PATCHES=(
   mlx-lm-trackk-kv.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-inkling2-looptopk.patch
 )
 series_already_applied() {
   local name="$1"
@@ -861,7 +862,7 @@ apply mlx-lm-inkling2-parameter-views.patch
 # draft is a proposal only - committed tokens always come from full-k
 # passes, so greedy decode stays lossless. Applies after parameter-views:
 # its anchors sit on the final layers.py.
-python3 "$ROOT/scripts/patch-mlx-lm-inkling2-looptopk.py" "$VENV"
+apply mlx-lm-inkling2-looptopk.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
