@@ -1,0 +1,123 @@
+{
+  "scope": "Standalone Vulkan GDN exact scan. Not MLX runtime, model throughput, or a change to T=1 decode, recur32 or Metal.",
+  "date": "2026-12-21",
+  "hardware": {
+    "gpu": "Apple M1 (G13G B1), 10005:8103",
+    "firmware": "13.5.0 (GPU device-tree apple,firmware-version)",
+    "kernel": "7.3.0-6-1-ARCH",
+    "icd": "aurora_icd.aarch64.json",
+    "mesa": "vulkan-aurora 1:27.0.0_devel.20261216.243640.bd50f401232-1",
+    "shaderc": "2026.4-1",
+    "cc": "GCC 16.1.1",
+    "thermal": "No serving workload; exclusive benchmark lock, normal power management. macsmc-battery 33.9 C before and after timing; not a die sensor.",
+    "reopen": "renderD128 present before and after. Fresh Vulkan process passed T=4 bit comparison after timing."
+  },
+  "build": {
+    "before": "cda336ab5119295883db7692e8d68d9e77d764be",
+    "after_and_harness": "24a9bcec9f4e56b28af525c222e018f47a150b8a",
+    "sha256": {
+      "before.comp": "0d757f9a9ffe311c4daced0092b4eb000611a92d927be2263bf925b3e44b42a1",
+      "after.comp": "5d469cd2f48a08ffe2e4ac155dd0b1bd4f006454a95959641c08ef5329a7efa3",
+      "bench.c": "4bead05a96cc40cb829edb612c924ecddedc076f5ea5ebe517ea47b0591c0b83",
+      "before.spv": "fcaeaed2d2ed2a7ba6d74231ed3e1c6748b2c09e9bfcdb8274b451b4b096d94d",
+      "after.spv": "7fa3a7a9d2ddd3f9c585dccb3f30fce67b159b4980c0f37c393025e8191cc387",
+      "ref.spv": "0f2c40cb706eac3bd5289aa2a43f68b439dbb4f3d5c597d1b7d8f895671c187d",
+      "decode.spv": "7d17a8c0ee9ec77cf9c33bec02677bb4f1be6312a12b4476addac539b8818530"
+    }
+  },
+  "inputs": "No model or quantization. Harness xorshift seed 0x9E3779B97F4A7C15; identical device buffers within each pair. B=1, Hk=Hv=32, Dk=Dv=128, BF16 q/k/v/beta/y, FP32 state and scalar g (flags=4).",
+  "dispatch": "GDN_C=T. Pass 1 only, flags=12, vkCmdDispatch(128,1,1), 128 threads per group; no subgroup override. No CPU tensor operations.",
+  "commands_from_repo_root": [
+    "export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
+    "s=overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp; b=overlay/tests/omarchy/gdn_prefill_bench",
+    "git show cda336ab5119295883db7692e8d68d9e77d764be:$s > before.comp; git show 24a9bcec9f4e56b28af525c222e018f47a150b8a:$s > after.comp",
+    "git show 24a9bcec9f4e56b28af525c222e018f47a150b8a:$b/gdn_prefill_bench.c > bench.c; cc -O2 bench.c -lvulkan -o bench",
+    "for k in before after; do glslc -O --target-env=vulkan1.3 $k.comp -o $k.spv; spirv-val --target-env vulkan1.3 $k.spv; done; sha256sum before.spv after.spv; if cmp -s before.spv after.spv; then exit 1; fi",
+    "for i in 0 1 2 3 4 5 6; do for T in 2 4 32 63; do GDN_C=$T ./bench $T 32 4 before.spv after.spv; GDN_C=$T ./bench $T 32 4 after.spv before.spv; done; done",
+    "sh $b/test_parity.sh; glslc -O --target-env=vulkan1.3 -DLEGACY_PRODUCTS=1 before.comp -o ref.spv",
+    "for F in 0 1 2 3 4 5 6 7; do for T in 3 17 65 128 129; do GDN_C=64 ./bench $T 32 $F before.spv after.spv ref.spv; done; done"
+  ],
+  "method": "Bounded by 120 s per batch. Discard i=0. Six AB/BA blocks; each invocation checks bits then alternates A and B in argument order over three rounds. Each sample is the harness minimum of three CLOCK_MONOTONIC submit-through-fence times divided by three dispatches. Report medians over 12 paired samples per T. T=4 has high wall-time variance. Repeated after review with identical SPIR-V and a harness that stops at the first supported device. Main results use that final harness. The initial run and the 40-case comparison use the preceding harness on the same single-adapter system.",
+  "wall_us_by_T": {
+    "2": {
+      "before": [178.5, 223.6, 185.2, 187.5, 203.2, 187.3, 185.9, 192.5, 188.4, 215.5, 200.4, 228.1],
+      "after": [145.5, 182.0, 147.2, 160.6, 146.7, 153.9, 143.5, 156.7, 148.1, 183.2, 165.6, 176.1],
+      "median_before_us": 190.45,
+      "median_after_us": 155.3,
+      "latency_reduction_pct": 18.5,
+      "wins": 12
+    },
+    "4": {
+      "before": [428.1, 589.5, 274.7, 365.2, 351.8, 359.4, 289.8, 420.4, 590.3, 582.6, 485.9, 588.2],
+      "after": [287.2, 409.5, 231.9, 288.3, 252.1, 342.7, 223.5, 264.4, 413.8, 396.7, 329.1, 419.8],
+      "median_before_us": 424.25,
+      "median_after_us": 308.7,
+      "latency_reduction_pct": 27.2,
+      "wins": 12
+    },
+    "32": {
+      "before": [1055.9, 1059.0, 1105.6, 1120.2, 1061.8, 1134.6, 1021.9, 1099.1, 1088.1, 1060.9, 1132.1, 1141.5],
+      "after": [732.1, 728.5, 685.6, 765.1, 736.2, 723.5, 762.0, 758.7, 713.8, 703.8, 710.1, 726.0],
+      "median_before_us": 1093.6,
+      "median_after_us": 727.25,
+      "latency_reduction_pct": 33.5,
+      "wins": 12
+    },
+    "63": {
+      "before": [1956.6, 1966.5, 2079.1, 1968.1, 2062.4, 1979.3, 2006.2, 2022.1, 1964.8, 2059.3, 2014.1, 1940.0],
+      "after": [1177.0, 1261.0, 1252.8, 1238.1, 1284.2, 1216.9, 1228.3, 1220.9, 1258.7, 1261.4, 1231.8, 1271.2],
+      "median_before_us": 1992.75,
+      "median_after_us": 1245.45,
+      "latency_reduction_pct": 37.5,
+      "wins": 12
+    }
+  },
+  "parity": "Zero mismatching BF16 outputs or FP32 final-state words in all 48 measured pairs and 8 warm-ups per run. Zero output, final-state or intermediate snapshot mismatches vs both baseline and legacy in the 40-case flags/chunk matrix. The 12-case test_parity.sh also passed.",
+  "coreglass": {
+    "replay": "coreglass xray receipts/2026-12-21-m1-gdn-scan/baseline.json receipts/2026-12-21-m1-gdn-scan/shaderdb.log --summary",
+    "baseline.json": "Separate baseline profile, CPU submit + fence spans rebased to first start; GPU timestamp queries returned equal values. Ten spans of three dispatches per shape. Same scan inputs as above. T=1 uses gated_delta_decode.comp -DQKV_BF16=1, BF16 g/beta, flags=0, dispatch(32,8,1), not the scan.",
+    "shaderdb.log": "MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaderdb. In order: scan before (1183 instructions / 201 GPRs), scan after (981 / 183), tiled T=1 decode (574 / 55). No spills or fills.",
+    "metal": "Offline AIR only, no Metal timing. MLX e3bfb83227c593f289824ee011d1e13e1f44ceb7 gated_delta_update.h; materialized BF16 template Dk=Dv=128, Hk=Hv=32, all four function constants false. metal-xray analyze --offline --chip m1_mini_8c --family gdn, Metal 3.1, threads [32,4,1], then coreglass xray --summary.",
+    "metal_seq": "T=1 gated_delta_seq, Ckpt=1, groups [1,32,32]: 2 SIMD collectives; modeled launch dominates.",
+    "metal_prefill": "T=32 gated_delta_fused_chunk, C=8, groups [1,4,32]: 41 MMA ops, 2 SIMD collectives; memory and compute estimates close."
+  },
+  "initial_run": {
+    "after_and_harness": "9b20eabc25cfc07a0075d61aaa13f47f12c2aaa7",
+    "bench.c_sha256": "9f122f8c9881fd2d5013cf5bd6501b74fcb91247efee9c6b80bac2df7d4eaeb8",
+    "battery_before_after_C": [33.7, 33.7],
+    "wall_us_by_T": {
+      "2": {
+        "before": [190.5, 189.4, 190.5, 184.1, 183.7, 172.0, 177.7, 215.6, 200.5, 230.0, 180.9, 260.1],
+        "after": [154.8, 156.5, 150.3, 156.4, 140.5, 155.1, 140.0, 170.6, 150.5, 215.9, 144.2, 203.5],
+        "median_before_us": 189.95,
+        "median_after_us": 154.95,
+        "latency_reduction_pct": 18.4,
+        "wins": 12
+      },
+      "4": {
+        "before": [351.5, 466.8, 262.1, 290.1, 350.9, 580.3, 467.4, 584.4, 568.6, 599.8, 564.4, 584.6],
+        "after": [219.7, 357.6, 194.5, 215.2, 251.3, 401.5, 332.7, 393.2, 409.6, 411.2, 398.9, 390.2],
+        "median_before_us": 515.9,
+        "median_after_us": 373.9,
+        "latency_reduction_pct": 27.5,
+        "wins": 12
+      },
+      "32": {
+        "before": [1121.1, 1069.1, 1081.7, 964.0, 1059.3, 1072.6, 1119.6, 1147.3, 1069.5, 1024.5, 976.7, 1042.2],
+        "after": [717.0, 730.8, 682.5, 738.6, 688.7, 702.9, 727.6, 762.4, 704.1, 806.2, 717.8, 751.5],
+        "median_before_us": 1069.3,
+        "median_after_us": 722.7,
+        "latency_reduction_pct": 32.4,
+        "wins": 12
+      },
+      "63": {
+        "before": [2095.5, 1954.7, 2066.3, 2126.7, 1875.0, 1923.8, 2018.4, 1922.4, 1813.9, 2023.2, 2039.2, 1963.1],
+        "after": [1346.3, 1259.1, 1288.2, 1379.1, 1238.7, 1303.2, 1351.5, 1217.9, 1277.8, 1252.0, 1238.4, 1205.8],
+        "median_before_us": 1990.75,
+        "median_after_us": 1268.45,
+        "latency_reduction_pct": 36.3,
+        "wins": 12
+      }
+    }
+  }
+}
