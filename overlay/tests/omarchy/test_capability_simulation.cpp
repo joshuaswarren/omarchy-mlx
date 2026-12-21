@@ -3968,6 +3968,7 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
     omarchy::env_note_eval();
     CHECK(gdn_prefill_coopmat16_nax_default_part(nv_other));
   }
+}
 
 // G17C (M5 Max) hybrid NAX selector floor (Workbook #136 / Joshua
 // #14830, live op-level ABBA 2026-12-21): simdgroup batch kernels win
@@ -3997,7 +3998,6 @@ TEST_CASE("capsim qmm nax min_m per-device floors") {
               "Apple M1 Max (G13C B1)") == 4);
   }
   omarchy::env_note_eval();
-}
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
