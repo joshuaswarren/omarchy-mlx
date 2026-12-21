@@ -110,6 +110,7 @@ int main(int argc, char **argv) {
     if (strstr(pr.deviceName, "Intel") || strstr(pr.deviceName, "Apple M")) {
       pd = pds[i];
       printf("device: %s\n", pr.deviceName);
+      break;
     }
   }
   if (!pd) { fprintf(stderr, "No Intel or Apple M Vulkan device found\n"); return 1; }
