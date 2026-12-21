@@ -37,7 +37,7 @@ from typing import Any, Generator, Optional, Tuple
 import mlx.core as mx
 from mlx_lm.models.inkling2.loopahead import _Engine, _Row
 
-from . import layers as _layers
+from mlx_lm.models.inkling2 import layers as _layers
 
 
 class _BatchedEngine(_Engine):
@@ -147,30 +147,46 @@ def loopspec_generate_step(
 ) -> Generator[Tuple[int, Any, bool], None, None]:
     """Greedy decode with LoopSpec batching; yields (token, logprobs, hit).
 
-    Token for token identical to ``generate_step`` on the same arguments. The
-    prompt is prefilled the way ``generate_step`` prefills it and afterwards
-    the cache holds the prompt and every yielded token. ``stats`` receives
-    steps, exits, hits, dropped, d2_redirects and batched_steps counts.
+    Token for token identical to whole-prompt plain greedy decode (one
+    ``model()`` call over the full prompt, then one call per token) on the
+    same arguments. Afterwards the cache holds the prompt and every yielded
+    token. ``stats`` receives steps, exits, hits, dropped, d2_redirects and
+    batched_steps counts.
     """
-    from ... import generate
+    from mlx_lm import generate
 
     greedy = getattr(generate, "_greedy_head", lambda model: None)(model)
     cache = prompt_cache if prompt_cache is not None else model.make_cache()
     total = prompt.size
     start = cache[0][0].offset
-    while prompt.size > 1:
-        n = min(2048, prompt.size - 1)
-        model(prompt[None, :n], cache=cache)
-        mx.eval([c.state for c in cache])
+    UNPAD = int(getattr(model.args.text, "unpadded_vocab_size", 0) or 0)
+    # Whole-prompt prefill: the cache carries every prompt token before the
+    # first step, so one-token steps match ``model()`` numerics bit-for-bit.
+    # Splitting the last prompt token out as a separate step (generate_step's
+    # convention) shifts the seq-dim tiling and flips near-tie argmaxes vs
+    # whole-prompt greedy. Chunked so the prefill workspace stays bounded.
+    logits = None
+    while prompt.size:
+        n = min(2048, prompt.size)
+        out = model(prompt[None, :n], cache=cache)
+        if n == prompt.size:
+            logits = out
+        mx.eval(*(([out] if n == prompt.size else []) + [c.state for c in cache]))
         prompt = prompt[n:]
+    if UNPAD:
+        first = int(mx.argmax(logits[0, -1, :UNPAD]).item())
+    else:
+        first = int(mx.argmax(logits[0, -1]).item())
+    lp0 = logits[0, -1] - mx.logsumexp(logits[0, -1], keepdims=True)
 
     engine = _BatchedEngine(
         model, cache, greedy, {} if stats is None else stats, gate_d2=gate_d2
     )
-    seed = _Row(int(prompt[-1].item()), start + total - 1, True)
+    seed = _Row(first, start + total, True)
     engine.advance_serial_prelude(seed)
     rows = [seed]
-    emitted = 0
+    emitted = 1
+    yield first, lp0, False
     try:
         while max_tokens < 0 or emitted < max_tokens:
             engine.stats["steps"] += 1

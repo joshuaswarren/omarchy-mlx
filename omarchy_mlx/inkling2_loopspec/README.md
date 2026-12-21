@@ -120,14 +120,57 @@ The paper's 3.4x comes from a CUDA-graph-compiled step.
   standalone `unweighted_rms_norm`, so the memo is a numerics-changing
   shortcut, not a cache. Leave the memo row-local as shipped.
 
+**Measured since (2026-12-21, jw16, same harness):**
+
+- **Token-54 fork root-caused and fixed.** The divergence was NOT cache-window
+  contamination: it was a prefill-convention artifact. `generate_step` and
+  the old `loopspec_generate_step` prefill `prompt[:-1]` then step the last
+  token alone; the bench's raw-greedy reference prefills the whole prompt in
+  one `model()` call. The different seq-dim tiling flips a near-tie argmax at
+  token 54 (both candidates < `unpadded_vocab_size`; verified that the fused
+  `qmm_q4_top1` head, the padded-vocab argmax, and `next_normed` were all
+  ruled out). `loopspec_generate_step` now prefills the whole prompt
+  (chunked at 2048) and seeds the first token from the prefill head:
+  **drafts-on arm 256/256 exact, no-draft (pure serial) arm 128/128 exact**
+  vs the raw-greedy reference — both arms now share the gate's convention.
+- No-draft arm (`_pick_draft` disabled): **0.99x, exact** — the batch
+  machinery itself is net-zero overhead at B=1 occupancy; the entire
+  remaining deficit is draft cost vs hit savings.
+- Draft economics measured: each non-emit guess costs a serial 6-layer
+  coda+head (~10-17 ms) plus a serial 6-layer prelude per spawned child.
+  Break-even hit rate ~0.63 vs observed ~0.55-0.83 depending on schedule.
+- Multi-draft ride-along (every eligible mid-core row rides the emit's
+  `coda_batched`, guesses reconciled shallow-to-deep): hit rate rose to 83%
+  but 0.66x — deeper chains lose more per miss than the extra hits recover.
+  Rejected.
+- Seed-only drafting (`_readouts` only when no chain exists): 0.85x — even
+  near-free guesses lose to per-row visit cost on this host.
+- Shallow-coda drafts (K<6 coda layers): hit rate collapses (32 vs 69) —
+  the full coda is what makes guesses good. Rejected.
+- B=1 fast path (singleton batches run the plain `_run_layers` visits
+  without spec/generator scaffolding): 0.987x — wash; MLX lazy eval already
+  overlaps the Python dispatch with GPU work. Not shipped.
+- Native `Inkling2MTP` head (`mtp_generate_step` standalone, gamma=7,
+  taps at target_layer_ids [5,23,41,48]): **0.96x** — even the purpose-built
+  trained speculator is unprofitable here; the weight stream, not draft
+  quality, is the bottleneck.
+- `qmm_q4_top1` fused head vs full-vocab logits+argmax: ~0.02 ms — dead end
+  (lm_head is 8-bit; the stream is bandwidth-bound anyway).
+- Structural accounting (256-token run): ~72 row-visits/token vs plain's
+  48; MoE streams cut to ~38.6 vs 48, but ~50% of row-visits are dropped
+  draft rows, and every in-flight row still pays serial non-MoE work per
+  visit.
+- `from . import layers`/`from ... import generate` could not resolve under
+  `omarchy_mlx.` (no sibling layers.py, no omarchy_mlx.generate): imports
+  now point at `mlx_lm` so the in-tree copy runs its own bench.
+
 Named follow-ups:
 
 1. A fused/compiled step kernel with explicit cache-state passing — the
    lever the paper's 3.4x rests on, and the only remaining path that cuts
    per-row work rather than MoE streams.
-2. Root-cause the schedule-fragile contamination above before any
-   draft-policy change ships (it bounds which scheduling wins are even
-   admissible).
+2. ~~Root-cause the schedule-fragile contamination~~ DONE (2026-12-21):
+   prefill-convention artifact, fixed by whole-prompt prefill — see above.
 3. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4
    KV residual) — attacks attention/KV, complementary.
 4. LoopCache cyclic KV — the long-context leg.
