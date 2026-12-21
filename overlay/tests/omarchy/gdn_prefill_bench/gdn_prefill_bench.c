@@ -104,8 +104,15 @@ int main(int argc, char **argv) {
   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app};
   VkInstance inst; CK(vkCreateInstance(&ii, 0, &inst));
   uint32_t np = 0; vkEnumeratePhysicalDevices(inst, &np, 0); VkPhysicalDevice pds[8]; vkEnumeratePhysicalDevices(inst, &np, pds);
-  for (uint32_t i = 0; i < np; i++) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr); if (strstr(pr.deviceName, "Intel")) { pd = pds[i]; printf("device: %s\n", pr.deviceName); } }
-  if (!pd) return 1;
+  for (uint32_t i = 0; i < np; i++) {
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(pds[i], &pr);
+    if (strstr(pr.deviceName, "Intel") || strstr(pr.deviceName, "Apple M")) {
+      pd = pds[i];
+      printf("device: %s\n", pr.deviceName);
+    }
+  }
+  if (!pd) { fprintf(stderr, "No Intel or Apple M Vulkan device found\n"); return 1; }
   uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
   uint32_t qf = 99; for (uint32_t i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
   float prio = 1.f; VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, qf, 1, &prio};
