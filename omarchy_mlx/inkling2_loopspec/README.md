@@ -89,9 +89,8 @@ venv `~/.venvs/w98-b60`):**
   (5 model seeds x 4 prompt/gen lengths) — `test_loopspec_exact.py`.
 - Real model, 256-token greedy decode: **token stream bit-identical to plain
   greedy** (`exact=True`); coherent text ("the movement of the Earth's crust…").
-- LoopAhead (the serial prior art) is NOT exact on the real checkpoint under
-  the same harness — LoopSpec is the first exact pipelined looped decode on
-  this stack.
+  The exactness claim here is limited to the LoopSpec runs above; this receipt
+  does not establish LoopAhead's behavior on the same checkpoint.
 
 **Speed: 21.3 vs 25.3 tok/s plain (0.84x) after the one-exit readout tuning** (the first pass measured 20.0/25.9 = 0.77x with two exits per step; a single deepest-exit draft per step is exact and ~11% faster — each draft costs a 6-layer coda pass, and the second draft bought a lower hit rate than it cost). The mechanism
 works (346 batched steps for 256 tokens = 2.2x fewer core weight streams than
