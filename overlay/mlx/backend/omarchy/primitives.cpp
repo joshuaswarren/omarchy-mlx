@@ -29399,11 +29399,13 @@ void GatedDeltaUpdate::eval_gpu(
         (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
     // 2-row-per-group vectorized 8-lane recurrence (uvec4 K/Q, uint V/Y,
     // 64 threads = 16 rows/WG, bit-identical to GatedDeltaPrefillRecur8BF16).
-    // Default ON on G16S; MLX_OMARCHY_GDN_RECUR8_R2=1/0 overrides anywhere.
+    // MLX_OMARCHY_GDN_RECUR8_R2=1/0 overrides the part default.
+    const bool staged_requested =
+        omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED");
     const char* recur8_r2_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_R2");
     const bool gdn_recur8_r2_req = recur8_r2_env != nullptr
         ? omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_R2")
-        : (gdn_caps.device_name.find("G16S") != std::string::npos);
+        : omarchy::gdn_recur8_r2_default(gdn_caps.device_name, staged_requested);
     const bool gdn_recur8_r2 = gdn_recur8 && gdn_recur8_r2_req && Dk == 128 &&
         (params.lhs_offset % 8u) == 0u && (params.rhs_offset % 8u) == 0u &&
         (params.aux_size % 2u) == 0u && (params.output_offset % 2u) == 0u;
@@ -29412,13 +29414,9 @@ void GatedDeltaUpdate::eval_gpu(
     // K/Q/V/g/beta enter shared memory once per block via coalesced u32
     // pairs instead of sixteen scalar loads per token per row. Needs
     // even K/Q/V element offsets and Dv == 128; bit-identical output.
-    // Opt-in only: staged is 0-ULP to recur8 but not to recur32; unset keeps
-    // recur8 (or recur32 when RECUR8=0). MLX_OMARCHY_GDN_RECUR8_STAGED=1
-    // selects the shared-memory block path.
+    // Opt-in only: staged is 0-ULP to recur8 but not to recur32.
     const bool gdn_recur8_staged = gdn_recur8 && !gdn_recur8_r2 &&
-        Dv == 128u &&
-        omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_STAGED") != nullptr &&
-        omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED") &&
+        Dv == 128u && staged_requested &&
         (params.lhs_offset % 2u) == 0u && (params.rhs_offset % 2u) == 0u &&
         (params.aux_size % 2u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
