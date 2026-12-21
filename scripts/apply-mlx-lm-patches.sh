@@ -128,6 +128,7 @@ SERIES_PATCHES=(
   mlx-lm-maya.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-sealkv-prokv.patch
 )
 series_already_applied() {
   local name="$1"
@@ -833,6 +834,19 @@ apply mlx-lm-trackk-kv.patch
 # dropped outside training: two graph nodes per MoE visit. Outputs are
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
+
+# PRO-KV (arXiv:2603.11090) pre-RoPE mean removal on the SealKV cache,
+# opt-in via MLX_OMARCHY_SEALKV_PROKV=1: the cache removes one per-channel
+# mean c as the rotated offset o_j = R_j c before quantizing keys (values
+# keep block-mean subtraction) and adds it back at decode -- the fused
+# Split-K kernel takes the score correction q . o through its existing
+# mask bias slot, so no new kernel or shader is needed. Applies last:
+# its hunks anchor on the post-SealKV cache.py and final rope_utils.py.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-sealkv-prokv.patch
+else
+  echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
+fi
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the

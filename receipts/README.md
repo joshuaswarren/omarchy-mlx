@@ -370,3 +370,4 @@ receipt standard.
 - [2026-12-12-inkling2-mtp-m5-abba](2026-12-12-inkling2-mtp-m5-abba/) — Inkling-2-Mini MTP draft+verify on M5 Max (G17C): greedy-exact verify, ABBA decode 0.7698x
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
+- [2026-12-21-w7w-rx9070-sealkv-prokv](2026-12-21-w7w-rx9070-sealkv-prokv.md) — w7w: SealKV PRO-KV (pre-RoPE mean removal) on RX 9070 — 0-ULP default path, -21.6% K recon error @4-bit, ABBA decode parity (w7w)

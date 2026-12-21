@@ -1,0 +1,224 @@
+# mlx-omarchy original, not an upstream backport: nothing to drop at an mlx-lm pin.
+# mlx-lm is MIT licensed; this patch changes no upstream license or notice.
+diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
+index 1208798..9555b94 100644
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -364,6 +364,15 @@ class SealedQuantizedKVCache(_BaseCache):
+         self.k_bits = bits
+         self.v_bits = v_bits if v_bits is not None else bits
+         self.sealed = True
++        # PRO-KV (arXiv:2603.11090): remove the pre-RoPE per-channel mean
++        # c from keys as the rotated offset o_j = R_j c. k_c is the
++        # encoding marker: non-None means sealed K blocks store
++        # quant(x - o) and reconstruction adds o back.
++        import os
++
++        self.prokv = os.environ.get("MLX_OMARCHY_SEALKV_PROKV", "0") == "1"
++        self.k_c = None
++        self._rope = None
+ 
+     @staticmethod
+     def _quant_offset(mu):
+@@ -371,6 +380,39 @@ class SealedQuantizedKVCache(_BaseCache):
+         u = mx.clip(mx.round(mu / mx.maximum(m, 1e-30)) + 8, 0, 15)
+         return (m * (u - 8)).astype(mu.dtype)
+ 
++    def _prokv_rope(self):
++        if self._rope is None:
++            from .rope_utils import _sealkv_prokv_rope
++
++            rope = _sealkv_prokv_rope()
++            if type(rope).__name__ in ("RoPE", "Llama3RoPE"):
++                self._rope = rope
++            else:
++                self.prokv = False
++        return self._rope
++
++    def _prokv_estimate(self, full, pos0):
++        rope = self._prokv_rope()
++        dims = getattr(rope, "dims", 0) if rope is not None else 0
++        if not dims:
++            self.prokv = False
++            return
++        i = mx.arange(full.shape[-1])
++        if getattr(rope, "traditional", False):
++            neg = (i < dims) & (i % 2 == 0)
++        else:
++            neg = i < dims // 2
++        s = mx.where(neg, -1.0, 1.0).astype(full.dtype)
++        # k_j = S * R_j * S * k_hat_j: S negates each pair's first member
++        self.k_c = (rope(full * s, offset=pos0) * s).mean(axis=-2)
++
++    def _prokv_o(self, n, pos0):
++        c = mx.broadcast_to(
++            self.k_c[..., None, :],
++            (*self.k_c.shape[:-1], n, self.k_c.shape[-1]),
++        )
++        return self._rope(c, offset=pos0)
++
+     def _seal_pending(self):
+         t = self.k_tail.shape[-2]
+         n_full = t // self.block * self.block
+@@ -385,8 +427,27 @@ class SealedQuantizedKVCache(_BaseCache):
+             os.environ.get("MLX_OMARCHY_SEALKV_SEAL_FUSED", "1") != "0"
+             and hasattr(mx.fast, "sealkv_seal_blocks")
+         )
+-        for x, bits in ((self.k_tail, self.k_bits), (self.v_tail, self.v_bits)):
++        for ti, (x, bits) in enumerate(
++            ((self.k_tail, self.k_bits), (self.v_tail, self.v_bits))
++        ):
+             full, tail = x[..., :n_full, :], x[..., n_full:, :]
++            if ti == 0 and self.prokv and self.k_c is None and self.sealed_len == 0:
++                self._prokv_estimate(full, 0)
++            if ti == 0 and self.k_c is not None:
++                o = self._prokv_o(n_full, self.sealed_len).astype(full.dtype)
++                res = full - o
++                blocks.append(
++                    (
++                        mx.quantize(
++                            res, group_size=self.group_size, bits=bits
++                        ),
++                        mx.zeros(
++                            (B, H, nb, full.shape[-1]), dtype=full.dtype
++                        ),
++                    )
++                )
++                tails.append(tail)
++                continue
+             if use_fused_seal and full.dtype == mx.bfloat16:
+                 q, sc, bi, mu = mx.fast.sealkv_seal_blocks(
+                     full,
+@@ -465,7 +526,7 @@ class SealedQuantizedKVCache(_BaseCache):
+         self._seal_pending()
+         return self.keys_and_values()
+ 
+-    def _dense(self, q, mean, tail, bits):
++    def _dense(self, q, mean, tail, bits, poffset=None):
+         # callers slice q/mean to the intended token count; nb follows
+         # the dequantized row count so block slices work for trim.
+         if q is None:
+@@ -474,12 +535,15 @@ class SealedQuantizedKVCache(_BaseCache):
+         n = x.shape[-2]
+         if n == 0:
+             return tail
+-        nb = n // self.block
+-        x = (
+-            x.reshape(*x.shape[:2], nb, self.block, -1)
+-            + mean[..., :nb, :][..., :, None, :]
+-        )
+-        x = x.reshape(*x.shape[:2], n, x.shape[-1])
++        if poffset is not None:
++            x = x + poffset[..., :n, :].astype(x.dtype)
++        else:
++            nb = n // self.block
++            x = (
++                x.reshape(*x.shape[:2], nb, self.block, -1)
++                + mean[..., :nb, :][..., :, None, :]
++            )
++            x = x.reshape(*x.shape[:2], n, x.shape[-1])
+         if tail is None or tail.shape[-2] == 0:
+             return x
+         return mx.concatenate([x, tail], axis=-2)
+@@ -495,6 +559,9 @@ class SealedQuantizedKVCache(_BaseCache):
+                 self.k_mean[..., :nb, :] if self.k_mean is not None else None,
+                 self.k_tail,
+                 self.k_bits,
++                poffset=(
++                    self._prokv_o(n, 0) if self.k_c is not None else None
++                ),
+             ),
+             self._dense(
+                 tree_map(lambda a: a[..., :n, :], self.values)
+@@ -522,6 +589,11 @@ class SealedQuantizedKVCache(_BaseCache):
+                 self.k_mean[..., nb - 1 : nb, :],
+                 self.k_tail,
+                 self.k_bits,
++                poffset=(
++                    self._prokv_o(self.block, prev)
++                    if self.k_c is not None
++                    else None
++                ),
+             )
+             self.v_tail = self._dense(
+                 tree_map(
+@@ -598,6 +670,27 @@ class SealedQuantizedKVCache(_BaseCache):
+             if (self.v_tail is not None and self.v_tail.shape[-2] > 0)
+             else None
+         )
++        if self.k_c is not None:
++            # PRO-KV score add-back: q_j . o_key enters through the
++            # kernel's additive per-(head, token) mask bias slot, so the
++            # score path stays (residual . q) + q . (R_key c).
++            o = mx.repeat(
++                self._prokv_o(n, 0), Hq // self.k_c.shape[1], axis=1
++            ).astype(queries.dtype)
++            corr = mx.matmul(queries, o.swapaxes(-1, -2)) * scale
++            total_k = n + (0 if kt is None else kt.shape[-2])
++            if total_k > n:
++                corr = mx.concatenate(
++                    [
++                        corr,
++                        mx.zeros(
++                            (*corr.shape[:-1], total_k - n),
++                            dtype=corr.dtype,
++                        ),
++                    ],
++                    axis=-1,
++                )
++            mask = corr if mask is None else mask + corr
+         return mx.fast.sealkv_sdpa_decode(
+             queries,
+             kq,
+@@ -650,6 +743,7 @@ class SealedQuantizedKVCache(_BaseCache):
+             self.group_size,
+             self.k_bits,
+             self.v_bits,
++            self.k_c,
+         )
+ 
+     @state.setter
+@@ -666,7 +760,9 @@ class SealedQuantizedKVCache(_BaseCache):
+             self.group_size,
+             self.k_bits,
+             self.v_bits,
++            *rest,
+         ) = v
++        self.k_c = rest[0] if rest else None
+ 
+ 
+ class KVCache(_BaseCache):
+diff --git a/mlx_lm/models/rope_utils.py b/mlx_lm/models/rope_utils.py
+index ed7de6d..99ca92b 100644
+--- a/mlx_lm/models/rope_utils.py
++++ b/mlx_lm/models/rope_utils.py
+@@ -288,7 +288,17 @@ def apply_yarn_mscale(scale: float, scaling_config: Optional[dict]) -> float:
+     return scale * s * s
+ 
+ 
+-def initialize_rope(
++_SEALKV_PROKV_ROPE = None
++
++
++def _sealkv_prokv_rope():
++    """mlx-omarchy PRO-KV (arXiv:2603.11090): the model's rope module,
++    stashed when MLX_OMARCHY_SEALKV_PROKV=1 so a SealedQuantizedKVCache
++    can undo/re-apply per-position rotation for mean removal."""
++    return _SEALKV_PROKV_ROPE
++
++
++def _initialize_rope(
+     dims,
+     base,
+     traditional,
+@@ -371,3 +381,10 @@ def initialize_rope(
+         return nn.RoPE(dims, traditional=traditional, base=base)
+     else:
+         raise ValueError(f"Unsupported RoPE type {rope_type}")
++
++
++def initialize_rope(*args, **kwargs):
++    rope = _initialize_rope(*args, **kwargs)
++    global _SEALKV_PROKV_ROPE
++    _SEALKV_PROKV_ROPE = rope
++    return rope
