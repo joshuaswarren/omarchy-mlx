@@ -3553,7 +3553,9 @@ inline bool sdpa_online_default(
 // G13C (Apple M1 Max, 32 GPU cores): Qwen3-4B 4-bit decode 5-pair ABBA atop
 // #997 + #984 wins +1.42% (ctx 256, 5/5), +1.36% (ctx 512, 5/5, 104.68 tok/s),
 // +1.63% (ctx 1024, 4/5), and +1.71% (ctx 2048, 5/5) with bit-identical greedy
-// token IDs; capped at 2304 keys to match sdpa_online_max_keys().
+// token IDs; capped at 2304 keys to match sdpa_online_max_keys(). HD=256 with
+// the fused outgate epilogue (Qwen3.8-9B 4-bit, 4-arm ABBA on jw16) never
+// loses to Split-K through k_len ~6184; capped at 6144 keys.
 //
 // G14C (Apple M2 Max, 38 GPU cores): 5-pair ABBA (MLX_OMARCHY_DEFER_TOKENS=0,
 // bit-identical greedy token IDs):
@@ -3577,7 +3579,12 @@ inline uint32_t sdpa_online_rope_max_keys(
   }
   if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) {
     if (head_dim == 128) return 2304u;
-    if (head_dim == 256 && has_outgate) return 4096u;
+    // G13C/G13D head width 256 with fused outgate: 4-arm ABBA on Qwen3.8-9B-4Bit
+    // (jw16, Apple M1 Max, receipts/2026-12-21-g13c-sdpa-hd256-online-rope)
+    // shows the fused route never loses to Split-K through k_len ~6184
+    // (prompt 6144 + 40 decode): +2.1% at ~530 keys, +1.5% at ~2068,
+    // ~parity from ~4116 up. Cap at the deepest measured prompt depth.
+    if (head_dim == 256 && has_outgate) return 6144u;
     return 0u;
   }
   // G13G (13-inch M1) is excluded: the fused kernel's direct k_cache
