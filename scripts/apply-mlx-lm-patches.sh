@@ -127,6 +127,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-maya.patch
   mlx-lm-trackk-kv.patch
+  mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
@@ -825,6 +826,19 @@ apply mlx-lm-maya.patch
 # layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
 # Both 0.31.3 and 0.32 series.
 apply mlx-lm-trackk-kv.patch
+# PRO-KV (arXiv:2603.11090) pre-RoPE mean removal on the SealKV cache,
+# opt-in via MLX_OMARCHY_SEALKV_PROKV=1: the cache removes one per-channel
+# mean c as the rotated offset o_j = R_j c before quantizing keys (values
+# keep block-mean subtraction) and adds it back at decode -- the fused
+# Split-K kernel takes the score correction q . o through its existing
+# mask bias slot, so no new kernel or shader is needed. Its hunks anchor
+# on the post-SealKV cache.py and rope_utils.py -- neither file is touched
+# by parameter-views, which must stay the last apply.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-sealkv-prokv.patch
+else
+  echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
+fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
