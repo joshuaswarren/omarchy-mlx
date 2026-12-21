@@ -14942,7 +14942,11 @@ void dispatch_qmm_tile(
 #ifdef MLX_OMARCHY_BF16_DIRECT
 // Small-M / MTP verify NAX 16x32x32 BF16 cooperative-matrix gate
 // (MLX_OMARCHY_QMM_NAX_VERIFY, read live):
-//   unset or "0" -> disabled (0) until M5 Max live ABBA locks crossover
+//   unset or "0" -> disabled (0): the M5 Max live op-level ABBA
+//     (2026-12-21, palindromic legs, q4 g64 bf16, Inkling-2 shapes)
+//     locked the crossover AGAINST this tile — the simdgroup batch-8
+//     kernels beat it +21..104% at M=5..8 and the NaxBF16 64x64 tile
+//     beats it +46..83% at M=16..32, so it stays opt-in for bisection
 //   "1"          -> minimum M = 5 (covers L=5..8 MTP verify and M=9..32)
 //   "2".."32"    -> explicit minimum M for crossover sweeps in one build
 // The kernel strides 16-row tiles over gl_WorkGroupID.y, so M in 17..32
@@ -16619,7 +16623,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const char* nax_bf16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16");
     const bool nax_bf16_forced = nax_bf16_env != nullptr &&
         nax_bf16_env[0] != '\0' && nax_bf16_env[0] != '0';
-    const int nax_min_m = nax_bf16_forced ? 8 : 16;
+    const int nax_min_m = nax_bf16_forced ? 8
+        : omarchy::qmm_prefill_nax_min_m_requested(coopmat_caps.device_name);
     const char* nax_v2_pre_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
     const bool nax_v2_pre_ok =
         (nax_v2_pre_env == nullptr || std::strcmp(nax_v2_pre_env, "0") != 0) &&
@@ -18164,7 +18169,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const char* nax_f16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_F16");
       const bool nax_f16_forced = nax_f16_env != nullptr &&
           nax_f16_env[0] != '\0' && nax_f16_env[0] != '0';
-      const int nax_min_m = nax_f16_forced ? 8 : 16;
+      const int nax_min_m = nax_f16_forced ? 8
+          : omarchy::qmm_prefill_nax_min_m_requested(coopmat_caps.device_name);
       const char* nax_v2_f16_pre_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
       const bool nax_v2_f16_pre_ok =
           (nax_v2_f16_pre_env == nullptr ||
