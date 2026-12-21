@@ -6,7 +6,10 @@ The GFX1201 entry in sdpa_online_max_keys is the measured window from
 receipts/2026-12-20-rx9070-sdpa-online: kernel-level ABBA wins through
 ctx 8192 (+10.8% min-delta), first crossover at ctx 16384, so the
 HD=128 cap sits at 8448 (8K context + 256-token generation headroom).
-HD=256 stays at 0 - unmeasured on this part.
+HD=256 is the narrow window measured in
+receipts/2026-12-21-rx9070-sdpa-online-hd256: the outgate online kernel
+wins only below the early crossover, so its cap sits at the last
+measured-positive boundary 648 keys.
 """
 
 import pathlib
@@ -26,15 +29,16 @@ def _fn_body(name: str) -> str:
 
 
 class TestGfx1201SdpaOnlineDefaults(unittest.TestCase):
-    def test_online_max_keys_gfx1201_hd128_only(self):
+    def test_online_max_keys_gfx1201_caps(self):
         body = _fn_body("sdpa_online_max_keys")
         m = re.search(r'find\("GFX1201"\).*?\{(.*?)\}', body, re.S)
         self.assertIsNotNone(
             m, "GFX1201 branch missing from sdpa_online_max_keys")
         gfx = m.group(1)
         self.assertIn("head_dim == 128) return 8448u", gfx)
-        # HD=256 must stay unadmitted until measured on this part.
-        self.assertNotIn("head_dim == 256", gfx)
+        # HD=256 admits only the measured-positive window (receipt
+        # 2026-12-21-rx9070-sdpa-online-hd256).
+        self.assertIn("head_dim == 256) return 648u", gfx)
         self.assertIn("return 0u", gfx)
 
 

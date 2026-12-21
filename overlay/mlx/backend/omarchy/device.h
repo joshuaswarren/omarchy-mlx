@@ -3502,11 +3502,25 @@ inline uint32_t sdpa_online_max_keys(
   // +17.3% at 1024, +30.3% at 2048, +16.3% at 4096, +19.2% at 8192
   // (min-deltas +13.8%/+10.8% still positive); ctx 16384 is the first
   // crossover (min -15.6%) so the cap covers 8K context plus
-  // 256-token generation headroom. HD=256 stays 0 - unmeasured here.
+  // 256-token generation headroom.
+  // HD=256 (Qwen3.8-9B-mlx-4Bit outgate decode on the same part,
+  // Mesa 26.3.1; receipts/2026-12-21-rx9070-sdpa-online-hd256):
+  // with the rope fold forced off in both arms
+  // (MLX_OMARCHY_SDPA_ONLINE_ROPE=0), ONLINE_MAX_KEYS=0 vs 65536
+  // switches SdpaDecodeNativeOutgateBF16Hd256 vs
+  // SdpaDecodeOnlineOutgateSg32BF16Hd256 (dispatch-census verified).
+  // Online wins +5.4% median ms/tok at ctx 512 (20.59 vs 21.76, 9
+  // legs, ranges non-overlapping) then crosses over early: parity at
+  // ctx 1024 (-0.3%), -1.4% at ctx 2048, -7.3% at ctx 8192; all legs
+  // greedy token-identical (digests 79735d0c05b600fe /
+  // e5b8437117152c2e / ff9d5199fe03c001 / 3adfa88bb0500305). The cap
+  // sits at the last measured-positive boundary: ptok 512 + 8 warmup
+  // + 128 decode = k_len 648.
   // ctx 512 end-to-end is noise-level (-1.3% med) but never negative
   // kernel-level; receipts/2026-12-20-rx9070-sdpa-online.
   if (device_name.find("GFX1201") != std::string::npos) {
     if (head_dim == 128) return 8448u;
+    if (head_dim == 256) return 648u;
     return 0u;
   }
   return 0u;
