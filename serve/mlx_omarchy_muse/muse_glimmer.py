@@ -243,7 +243,16 @@ class Attention(nn.Module):
                 queries = queries.astype(mx.bfloat16)
                 keys = keys.astype(mx.bfloat16)
                 values = values.astype(mx.bfloat16)
-            keys, values = cache.update_and_fetch(keys, values)
+                keys, values = cache.update_and_fetch(keys, values)
+            elif getattr(cache, "kvqsa", None) is not None:
+                # KVQSA sparse-global-attention prototype (#15733): store the
+                # packed K/V, maintain the r=4 block index, and gather only
+                # the routed+pinned rows for decode-shaped calls.
+                keys, values, mask = cache.store_and_select(
+                    keys, values, queries, self.scale, mask
+                )
+            else:
+                keys, values = cache.update_and_fetch(keys, values)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -481,11 +490,23 @@ class Model(nn.Module):
     def make_cache(self):
         # Hybrid: fractional Q4 (gs=32) KV on the NoPE globals, BF16 rotating
         # cache on the sliding layers. This is the trained runtime setup.
+        # MLX_OMARCHY_KVQSA=1 swaps the global caches for the KVQSA sparse
+        # prototype (#15733); unset/0 keeps the dense fractional-Q4 path.
+        kvqsa_cfg = None
+        try:
+            from .kvqsa import KVQSAConfig, KVQSACache
+            kvqsa_cfg = KVQSAConfig.from_env()
+        except ImportError:
+            KVQSACache = None
         return [
             (
                 RotatingKVCache(max_size=self.args.sliding_window, keep=0)
                 if layer.self_attn.is_sliding
-                else FractionalQ4KVCache()
+                else (
+                    KVQSACache(kvqsa_cfg)
+                    if kvqsa_cfg is not None
+                    else FractionalQ4KVCache()
+                )
             )
             for layer in self.layers
         ]
