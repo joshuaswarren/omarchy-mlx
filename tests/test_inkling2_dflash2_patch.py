@@ -289,6 +289,16 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("NAME=REPO@REVISION", proc.stderr)
 
+    def test_last_tap_prefers_out_raw_and_falls_back_to_out(self) -> None:
+        spec = importlib.util.spec_from_file_location("dflash2_bench", BENCH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        raw, out = object(), object()
+        self.assertIs(mod._last_tap({"out_raw": raw, "out": out}), raw)
+        self.assertIs(mod._last_tap({"out": out}), out)
+        with self.assertRaises(KeyError):
+            mod._last_tap({"taps": []})
+
 
 if __name__ == "__main__":
     unittest.main()

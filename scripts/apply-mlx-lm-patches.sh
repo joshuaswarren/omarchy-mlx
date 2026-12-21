@@ -90,6 +90,7 @@ SERIES_PATCHES=(
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
   mlx-lm-speculative-verify.patch
+  mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
   mlx-lm-spec-split-rows.patch
   mlx-lm-kv-host-offset.patch
@@ -125,6 +126,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-prefill-tiling.patch
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-maya.patch
+  mlx-lm-trackk-kv.patch
   mlx-lm-inkling2-parameter-views.patch
 )
 series_already_applied() {
@@ -553,6 +555,13 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen3-eager-swiglu.py" "$VENV"
 # stream_generate). Both series; the 0.32 file carries the same change on the
 # newer generate.py API (direct cache imports, the stream parameter).
 apply mlx-lm-speculative-verify.patch
+# DSpark draft shim (serve/mlx_omarchy_ergo/mtp.py): its peaked vocab-wide
+# logits are a -1e9 fill whose argmax is the id the shim already served, and
+# the speculative loop discards draft logprobs. _prefill and _draft_generate
+# take serve_token_id/serve_token_ids from the shim when present and no
+# logits_processors are installed, skipping the fill and the full-vocab
+# logsumexp per drafted token. Both series.
+apply mlx-lm-dspark-serve-ids.patch
 # Qwen3.5 GDN layers in a verify pass: the S > 1 route (conv1d over the window and the
 # multi-token gated delta) does not give the S == 1 route's bits, so prompt lookup
 # changed the greedy ids of a hybrid model (Qwen3.8-2B code prompt). Verify and replay
@@ -810,6 +819,12 @@ apply mlx-lm-inkling2-dflash2.patch
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
    "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
 apply mlx-lm-maya.patch
+# Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
+# per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
+# per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
+# layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
+# Both 0.31.3 and 0.32 series.
+apply mlx-lm-trackk-kv.patch
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept

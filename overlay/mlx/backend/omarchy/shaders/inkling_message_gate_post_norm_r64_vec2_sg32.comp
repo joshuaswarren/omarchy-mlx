@@ -42,6 +42,13 @@
 #define BATCH_MODE 0
 #endif
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer StatesBuf {
@@ -184,8 +191,8 @@ void main() {
     float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
     if (lane == 0u) {
       y_scratch.values[params.aux_size + d] =
-          (1.0 - tanh(df0)) * h_data.values[params.shape[0] + d] +
-          tanh(dm0) * msg_data.values[params.shape[1] + d];
+          (1.0 - safe_tanh(df0)) * h_data.values[params.shape[0] + d] +
+          safe_tanh(dm0) * msg_data.values[params.shape[1] + d];
     }
 #else
     uint h_stride = params.in_strides[0] != 0u ? params.in_strides[0] : D;
@@ -199,8 +206,8 @@ void main() {
     float dm0 = subgroupAdd(fma(sv0.x, wm_v.x, sv0.y * wm_v.y));
     if (lane == 0u) {
       y_scratch.values[y_base + d] =
-          (1.0 - tanh(df0)) * h_data.values[h_base + d] +
-          tanh(dm0) * msg_data.values[m_base + d];
+          (1.0 - safe_tanh(df0)) * h_data.values[h_base + d] +
+          safe_tanh(dm0) * msg_data.values[m_base + d];
     }
 
     if (cnt >= 2u) {
@@ -209,8 +216,8 @@ void main() {
       float dm1 = subgroupAdd(fma(sv1.x, wm_v.x, sv1.y * wm_v.y));
       if (lane == 0u) {
         y_scratch.values[y_base + D + d] =
-            (1.0 - tanh(df1)) * h_data.values[h_base + h_stride + d] +
-            tanh(dm1) * msg_data.values[m_base + m_stride + d];
+            (1.0 - safe_tanh(df1)) * h_data.values[h_base + h_stride + d] +
+            safe_tanh(dm1) * msg_data.values[m_base + m_stride + d];
       }
     }
 
@@ -220,8 +227,8 @@ void main() {
       float dm2 = subgroupAdd(fma(sv2.x, wm_v.x, sv2.y * wm_v.y));
       if (lane == 0u) {
         y_scratch.values[y_base + 2u * D + d] =
-            (1.0 - tanh(df2)) * h_data.values[h_base + 2u * h_stride + d] +
-            tanh(dm2) * msg_data.values[m_base + 2u * m_stride + d];
+            (1.0 - safe_tanh(df2)) * h_data.values[h_base + 2u * h_stride + d] +
+            safe_tanh(dm2) * msg_data.values[m_base + 2u * m_stride + d];
       }
     }
 
@@ -231,8 +238,8 @@ void main() {
       float dm3 = subgroupAdd(fma(sv3.x, wm_v.x, sv3.y * wm_v.y));
       if (lane == 0u) {
         y_scratch.values[y_base + 3u * D + d] =
-            (1.0 - tanh(df3)) * h_data.values[h_base + 3u * h_stride + d] +
-            tanh(dm3) * msg_data.values[m_base + 3u * m_stride + d];
+            (1.0 - safe_tanh(df3)) * h_data.values[h_base + 3u * h_stride + d] +
+            safe_tanh(dm3) * msg_data.values[m_base + 3u * m_stride + d];
       }
     }
 #endif

@@ -30161,6 +30161,12 @@ void Int8Matmul::eval_gpu(
   const bool coop_s8_16_base = !int8_imad_forced() &&
       !int8_f32fma_forced() && !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      // int8_matmul_s8coop16.comp stages through four 32-lane
+      // subgroups; the kernel_subgroup32_workgroup pin supplies them,
+      // so the route needs the pin admitted for its 128-lane workgroup
+      // (or a native 32-lane subgroup) and falls back otherwise.
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
       params.reduce_size >= 64u && params.reduce_size <= 131072u &&
       params.matrix_m >= 16u && params.matrix_n >= 32u;
@@ -30302,6 +30308,9 @@ void Int8Matmul::eval_gpu(
       !int8_f32fma_forced() && !int8_coopf32_disabled() &&
       !int8_coopf32_direct_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      (encoder.device().capabilities().subgroup_size == 32u ||
+       encoder.device().capabilities().subgroup_size_32_admitted_max_wg >=
+           128u) &&
       (params.matrix_k % 32u) == 0u && (params.reduce_size % 32u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
       params.matrix_m >= 16u && params.matrix_n >= 32u &&
@@ -30318,13 +30327,20 @@ void Int8Matmul::eval_gpu(
         1u);
     return;
   }
+  const auto& int8_f32coop_caps = encoder.device().capabilities();
   const bool coop_f32_base = !int8_imad_forced() && !int8_f32fma_forced() &&
       !int8_coopf32_disabled() &&
-      encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      int8_f32coop_caps.cooperative_matrix_f32_8 &&
+      // int8_matmul_f32coop.comp stages through four 32-lane subgroups;
+      // the kernel_subgroup32_workgroup pin supplies them, so the route
+      // needs the pin admitted for its 128-lane workgroup (or a native
+      // 32-lane subgroup) and falls back otherwise.
+      (int8_f32coop_caps.subgroup_size == 32u ||
+       int8_f32coop_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (params.matrix_k % 8u) == 0u && (params.reduce_size % 8u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
       params.matrix_m >= 32u && params.matrix_n >= 32u &&
-      encoder.device().capabilities().max_compute_shared_memory_size >= 32768u;
+      int8_f32coop_caps.max_compute_shared_memory_size >= 32768u;
   const bool coop_f32_ready = coop_f32_base && !fused;
   const bool coop_f32_swiglu = coop_f32_base && fused;
   if (coop_f32_ready || coop_f32_swiglu) {
@@ -30862,11 +30878,15 @@ void GatherInt8Matmul::eval_gpu(
   const uint32_t m_tiles = (rows + 31u) / 32u;
   const bool use_nax_s8 = !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      (gcaps0.subgroup_size == 32u ||
+       gcaps0.subgroup_size_32_admitted_max_wg >= 128u) &&
       (k_dim % 64u) == 0u && (grp % 64u) == 0u &&
       grp >= 64u && grp <= 131072u &&
       encoder.device().capabilities().max_compute_shared_memory_size >= 18560u;
   const bool use_coop = !gather_int8_coopf32_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      (gcaps0.subgroup_size == 32u ||
+       gcaps0.subgroup_size_32_admitted_max_wg >= 128u) &&
       (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
       grp >= 32u && grp <= 131072u &&
       encoder.device().capabilities().max_compute_shared_memory_size >= 31360u;

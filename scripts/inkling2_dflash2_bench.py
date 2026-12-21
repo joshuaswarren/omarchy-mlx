@@ -280,6 +280,12 @@ def run(args, trepo, trev, specs, out):
     return rows
 
 
+def _last_tap(capture):
+    """The block-readout last tap: the pre-norm out_raw readout when the
+    capture armed it (loopahead builds), else the normed out."""
+    return capture.get("out_raw", capture["out"])
+
+
 def probe(args, mx, model, pid, plain, drafts, make_prompt_cache, record):
     lm = model.model.language_model
     vocab = int(getattr(model.args.text, "unpadded_vocab_size", model.lm_head.weight.shape[0]))
@@ -288,7 +294,7 @@ def probe(args, mx, model, pid, plain, drafts, make_prompt_cache, record):
     for name, d in drafts.items():
         capture = {"tap_visits": set(d.target_layer_ids[:-1]), "taps": []}
         model(mx.array([seq]), cache=make_prompt_cache(model), capture=capture)
-        taps = mx.concatenate(capture["taps"] + [capture["out"]], axis=-1)
+        taps = mx.concatenate(capture["taps"] + [_last_tap(capture)], axis=-1)
         bs = d.block_size
         anchors = list(range(len(pid), len(seq) - bs - max(OFFSETS), 3))
         for raw in (False, True):
