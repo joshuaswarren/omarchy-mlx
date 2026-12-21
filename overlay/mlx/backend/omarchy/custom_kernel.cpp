@@ -40,6 +40,7 @@
 #include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/ane/bundle.h"
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/m2v_route.h"
 #include "mlx/backend/omarchy/unsupported.h"
@@ -105,7 +106,7 @@ struct TemporaryFile {
     // instead of unlinking it — shader-debugging sessions diff the emitted
     // text; default stays delete-on-exit.
     static const bool keep_shader =
-        std::getenv("MLX_OMARCHY_KEEP_SHADER") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_KEEP_SHADER") != nullptr;
     if (!path.empty() && !keep_shader) {
       unlink(path.c_str());
     }
@@ -4607,7 +4608,7 @@ Translation translate_msl(
       body.find("memory_order") != std::string::npos ||
       body.find("atomic_fetch") != std::string::npos ||
       body.find("[[") != std::string::npos) {
-    if (std::getenv("MLX_OMARCHY_TRANSLATE_DEBUG")) {
+    if (omarchy::env_str("MLX_OMARCHY_TRANSLATE_DEBUG")) {
       for (const char* tok : {"threadgroup", "memory_order", "atomic_fetch", "[["}) {
         auto pos = body.find(tok);
         if (pos != std::string::npos) {
@@ -4824,7 +4825,7 @@ constexpr char kSpirvCacheMagic[] = "MLXOSPV1";
 constexpr size_t kSpirvCacheMagicSize = 8;
 
 std::string spirv_cache_root() {
-  if (const char* configured = std::getenv("MLX_OMARCHY_SPIRV_CACHE")) {
+  if (const char* configured = omarchy::env_str("MLX_OMARCHY_SPIRV_CACHE")) {
     // Empty or "0" turns the disk layer off; any other value relocates it.
     const std::string value = configured;
     return (value.empty() || value == "0") ? std::string{} : value;

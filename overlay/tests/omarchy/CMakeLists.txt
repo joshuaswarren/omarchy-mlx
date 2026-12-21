@@ -441,6 +441,17 @@ doctest_discover_tests(omarchy_dep_tracker_tests)
 add_test(NAME omarchy_dep_tracker_tests
          COMMAND omarchy_dep_tracker_tests)
 
+# Per-eval env cache: pure host logic inside libmlx (device.cpp), no GPU.
+add_executable(omarchy_env_cache_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_env_cache.cpp)
+target_link_libraries(omarchy_env_cache_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_env_cache_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_env_cache_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_env_cache_tests)
+add_test(NAME omarchy_env_cache_tests COMMAND omarchy_env_cache_tests)
+
 # KernelRecheck debug entry: translate one generated-MSL file from argv.
 add_executable(omarchy_custom_kernel_translate_dump
                ${CMAKE_CURRENT_SOURCE_DIR}/translate_dump_main.cpp
@@ -1064,14 +1075,13 @@ target_include_directories(omarchy_sdpa_decode_mask_flag_tests PRIVATE
 add_test(NAME omarchy_sdpa_decode_mask_flag_tests
          COMMAND omarchy_sdpa_decode_mask_flag_tests)
 
-# Whole-step host timeline ring: header-only, pure C++, no GPU and no mlx
-# linkage. Covers disabled zero-clock cost, ring wrap-around, concurrency,
-# and env-gated atexit NDJSON dump.
+# Whole-step host timeline ring: pure C++ unit tests (no GPU), but timeline
+# gates read env_str() in device.cpp so this target links mlx for the symbol.
 find_package(Threads REQUIRED)
 add_executable(omarchy_step_timeline_tests test_step_timeline.cpp)
 target_include_directories(omarchy_step_timeline_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
-target_link_libraries(omarchy_step_timeline_tests PRIVATE Threads::Threads)
+target_link_libraries(omarchy_step_timeline_tests PRIVATE mlx Threads::Threads)
 target_compile_options(omarchy_step_timeline_tests
                        PRIVATE ${SANITIZER_COMPILE_FLAGS})
 target_link_options(omarchy_step_timeline_tests

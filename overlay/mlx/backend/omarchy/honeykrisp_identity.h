@@ -16,6 +16,8 @@
 #include <sstream>
 #include <vector>
 
+#include "env.h"
+
 namespace mlx::core::omarchy {
 
 // Packaged Vulkan identity files (v0.7.7 recipe contract, names fixed).
@@ -766,7 +768,7 @@ inline MlxLmPatchCheck mlx_lm_patch_warning(const std::string& lib_dir) {
 inline void note_mlx_lm_patches(const std::string& lib_dir) {
   static std::once_flag once;
   std::call_once(once, [&] {
-    const char* off = std::getenv("MLX_OMARCHY_NO_MLXLM_WARNING");
+    const char* off = omarchy::env_str("MLX_OMARCHY_NO_MLXLM_WARNING");
     if (off != nullptr && off[0] != '\0' && off[0] != '0') {
       return;
     }

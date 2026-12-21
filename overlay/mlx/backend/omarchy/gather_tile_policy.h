@@ -11,6 +11,8 @@
 #include <cstring>
 #include <string>
 
+#include "env.h"
+
 namespace mlx::core::omarchy {
 
 // Experimental direct W2 gather geometry for the measured single-token down projection.
@@ -20,7 +22,7 @@ inline bool gather_nvfp4_direct_r8(
       device_name.find("G17C") == std::string::npos) {
     return false;
   }
-  const char* env = std::getenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
   return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
@@ -48,7 +50,7 @@ inline size_t gather_qmm_tile_coopmat16_fp_min_rows_per_expert(
 // on for G17C only; MLX_OMARCHY_INKLING_PREDOWN_PREFILL=gemm restores
 // pre + GEMM and =token forces the fused op on any part. Pure.
 inline bool inkling_predown_prefill_fused_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_PREDOWN_PREFILL");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_PREDOWN_PREFILL");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "gemm") != 0;
   }
@@ -66,7 +68,7 @@ inline bool inkling_predown_prefill_fused_part(const std::string& device_name) {
 // unchanged. Default on for G17C only; MLX_OMARCHY_GATHER_QMM_FP_TILE_M=64
 // forces it on and =128 off on any part. Pure.
 inline bool gather_qmm_fp_tile_m64_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP_TILE_M");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP_TILE_M");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "64") == 0;
   }
@@ -82,7 +84,7 @@ inline bool gather_qmm_fp_tile_m64_part(const std::string& device_name) {
 // or off on any part. The caller still requires K % 64 == 0 and 32 KiB of
 // shared memory. Pure.
 inline bool gather_qmm_fp_tile_k64_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP_TILE_K");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP_TILE_K");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "64") == 0;
   }
@@ -96,7 +98,7 @@ inline bool gather_qmm_fp_tile_k64_part(const std::string& device_name) {
 // GEMM route at step 128 costs about 0.13 ms per dispatch. Other parts keep
 // 128. MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS=<n> pins it on any part. Pure.
 inline size_t inkling_router_coopmat_min_rows(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS");
       env != nullptr && env[0] != '\0') {
     char* end = nullptr;
     const unsigned long long v = std::strtoull(env, &end, 10);
@@ -122,7 +124,7 @@ inline constexpr size_t kQmmPrefillM64MaxRows = 128u;
 inline bool qmm_prefill_q4_tile_m64_part(
     const std::string& device_name,
     size_t rows) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PREFILL_TILE_M");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_PREFILL_TILE_M");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "64") == 0;
   }
@@ -186,7 +188,7 @@ inline size_t gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
 // any part. Pure.
 inline size_t gather_qmm_fp4_group4_prefill_max_rows_per_expert(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4_PREFILL_RPE");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4_PREFILL_RPE");
       env != nullptr && env[0] != '\0') {
     char* end = nullptr;
     const unsigned long long v = std::strtoull(env, &end, 10);
@@ -230,7 +232,7 @@ inline bool norm_apple_shape_selected(
 inline bool norm_apple_all_rows_part(
     const std::string& device_name,
     size_t row_length) {
-  if (const char* env = std::getenv("MLX_OMARCHY_NORM_APPLE_ALL_ROWS");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_NORM_APPLE_ALL_ROWS");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "0") != 0;
   }

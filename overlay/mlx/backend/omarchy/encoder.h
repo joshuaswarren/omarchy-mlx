@@ -132,7 +132,7 @@ inline int batch_first_budget() {
 }
 inline int batch_node_budget() {
   static const int v = []() {
-    const char* e = std::getenv("MLX_OMARCHY_BATCH_NODES");
+    const char* e = omarchy::env_str("MLX_OMARCHY_BATCH_NODES");
     int n = e ? std::atoi(e) : 0;
     return n > 0 ? n : kBatchNodeBudget;
   }();
@@ -364,9 +364,9 @@ inline uint64_t batch_work_budget(
   // non-positive value disables the cap, so "set" and its value stay
   // separate statics (issue 207).
   static const bool have_env =
-      std::getenv("MLX_OMARCHY_BATCH_WORK") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_BATCH_WORK") != nullptr;
   static const long long env_value =
-      have_env ? std::atoll(std::getenv("MLX_OMARCHY_BATCH_WORK")) : 0;
+      have_env ? std::atoll(omarchy::env_str("MLX_OMARCHY_BATCH_WORK")) : 0;
   if (have_env) {
     return env_value > 0 ? static_cast<uint64_t>(env_value) : 0;
   }
@@ -487,10 +487,10 @@ inline bool defer_commits_enabled(std::string_view device_name) {
     return forced != 0;
   }
   static const bool have_env =
-      std::getenv("MLX_OMARCHY_DEFER_COMMIT") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_DEFER_COMMIT") != nullptr;
   if (have_env) {
     static const long long env_value =
-        std::atoll(std::getenv("MLX_OMARCHY_DEFER_COMMIT"));
+        std::atoll(omarchy::env_str("MLX_OMARCHY_DEFER_COMMIT"));
     return env_value != 0;
   }
   // GFX1201 (RX 9070, RDNA4, RADV on aarch64) was measured here:

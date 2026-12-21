@@ -125,7 +125,7 @@ constexpr auto kOomRetrySettle = std::chrono::seconds(3);
 
 // Test-only hook: simulate one or more vkAllocateMemory OOM results.
 bool consume_test_oom() {
-  const char* env = std::getenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  const char* env = omarchy::env_str("MLX_OMARCHY_TEST_OOM_REMAINING");
   if (env == nullptr || *env == '\0') {
     return false;
   }
@@ -147,7 +147,7 @@ bool consume_test_oom() {
 // so runtime tests can verify timeout handling, in-flight lifetime
 // preservation, and late-completion recovery on real Vulkan drivers.
 bool consume_test_staging_timeout() {
-  const char* env = std::getenv("MLX_OMARCHY_TEST_STAGING_TIMEOUT");
+  const char* env = omarchy::env_str("MLX_OMARCHY_TEST_STAGING_TIMEOUT");
   if (env == nullptr || *env == '\0') {
     return false;
   }
@@ -712,7 +712,7 @@ uint32_t VulkanAllocator::find_memory_type(
 // Returns SIZE_MAX when unset or malformed so the caller keeps the
 // heap-derived default.
 size_t env_cache_limit_bytes() {
-  const char* v = std::getenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+  const char* v = omarchy::env_str("MLX_OMARCHY_CACHE_LIMIT_MB");
   if (v == nullptr || *v == '\0') {
     return SIZE_MAX;
   }
@@ -770,7 +770,7 @@ VulkanAllocator::VulkanAllocator()
 // ioctls on a 17 GB model, ~0.43 tok/s on an RTX 5060 Ti).
 size_t cache_floor_bytes() {
   static const size_t floor = [] {
-    const char* env = std::getenv("MLX_OMARCHY_CACHE_FLOOR_MB");
+    const char* env = omarchy::env_str("MLX_OMARCHY_CACHE_FLOOR_MB");
     if (env == nullptr || *env == '\0') {
       return size_t{512} << 20;
     }

@@ -815,7 +815,7 @@ array materialize_batched_matrix(
 // Env kill switch: MLX_OMARCHY_INKLING_STRIDED=0 restores the old
 // materialize-always behavior (also the ABBA B arm).
 bool inkling_strided_ok() {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_STRIDED");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_STRIDED");
   return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -13067,7 +13067,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   // stride) rides the vec4 row gather directly - the shader takes the real
   // row stride in in_strides[0] and the densify copy disappears.
   {
-    const char* sv4_env = std::getenv("MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED");
+    const char* sv4_env = omarchy::env_str("MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED");
     const bool sv4_enabled =
         (sv4_env == nullptr || std::strcmp(sv4_env, "0") != 0);
     bool strided_ok = sv4_enabled && !bool_table && !byte_table &&
@@ -13368,7 +13368,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Vectorized 16-byte row-gather fast path (TakeRowVec4) for axis-0 contiguous
   // row takes (embeddings, MoE token sort/unsort): 1 index decode per row,
   // zero integer divisions, 16-byte uvec4 bitwise copy (0-ULP bit-exact).
-  const char* take_v4_env = std::getenv("MLX_OMARCHY_TAKE_ROW_VEC4");
+  const char* take_v4_env = omarchy::env_str("MLX_OMARCHY_TAKE_ROW_VEC4");
   const bool take_v4_enabled =
       (take_v4_env == nullptr || std::strcmp(take_v4_env, "0") != 0);
   bool full_trailing_slice =
@@ -13513,7 +13513,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   // genuinely exotic layouts densify. The read element sequence is the
   // flat output walk, so results stay bit-exact.
   const char* idx_stride_env =
-      std::getenv("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
+      omarchy::env_str("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
   bool idx_strided = idx_stride_env == nullptr ||
       std::strcmp(idx_stride_env, "0") != 0;
   idx_strided = idx_strided && indices.ndim() == out.ndim() &&
@@ -17617,7 +17617,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // 0-ULP), so no part takes it by default; it stays compiled for
         // parts where paired weight loads win. =0 vetoes.
         const char* r2s16w2_env =
-            std::getenv("MLX_OMARCHY_WORD_R2S16W2");
+            omarchy::env_str("MLX_OMARCHY_WORD_R2S16W2");
         if (vec_kernel ==
                 omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16 &&
             (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
@@ -19115,7 +19115,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // first coopmat dispatch instead of each paying the boundary.
         // MLX_OMARCHY_QMM_XF32_DEDUP=0 restores one widen per call.
         static const bool dedup_widen = [] {
-          const char* e = std::getenv("MLX_OMARCHY_QMM_XF32_DEDUP");
+          const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XF32_DEDUP");
           return e == nullptr || e[0] != '0';
         }();
         const uint32_t x_elem_off =
@@ -19763,7 +19763,7 @@ bool dispatch_quantized_gemv_group(
     *rope_epi_done = false;
   }
   if (rope_epi != nullptr &&
-      std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+      omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
     static int tre = 0;
     if (tre++ < 4) {
       std::fprintf(
@@ -20008,7 +20008,7 @@ bool dispatch_quantized_gemv_group(
           kQmmVecMultiBindings + 1u) {
     rope_epi_active = true;
     const bool epi_ctrace =
-        std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr;
     const RopeEpiSide* epi_sides[2] = {&rope_epi->q, &rope_epi->k};
     for (size_t s = 0; s < 2u && rope_epi_active; ++s) {
       const auto& side = *epi_sides[s];
@@ -20164,7 +20164,7 @@ bool dispatch_quantized_gemv_group(
           win.base.offset() % win.base.itemsize() != 0 ||
           (win.offset & 1u) != 0u ||
           !input_ready(win.base, stream)) {
-        if (std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+        if (omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
           static int trv = 0;
           if (trv++ < 4) {
             std::fprintf(
@@ -20195,7 +20195,7 @@ bool dispatch_quantized_gemv_group(
       // the A/B knob is toggled per eval in tests. rows/lhs_offset
       // constraints match the member kernels' PACKED_ROPE_TOKEN
       // dispatch table; lhs_offset is x.offset()/x.itemsize().
-      const char* epi_member_env = std::getenv("MLX_OMARCHY_ROPE_EPI_MEMBER");
+      const char* epi_member_env = omarchy::env_str("MLX_OMARCHY_ROPE_EPI_MEMBER");
       const bool epi_member_route = epi_member_env == nullptr ||
           epi_member_env[0] == '\0' || std::strcmp(epi_member_env, "0") != 0;
       member_route = epi_member_route && rows <= 4u &&
@@ -20226,7 +20226,7 @@ bool dispatch_quantized_gemv_group(
     }
   } else if (
       rope_epi != nullptr &&
-      std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+      omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
     static int trg = 0;
     if (trg++ < 4) {
       std::fprintf(
@@ -20247,7 +20247,7 @@ bool dispatch_quantized_gemv_group(
   }
   {
     static const bool epi_dispatch_off = []() {
-      const char* env = std::getenv("MLX_OMARCHY_ROPE_EPI_DISPATCH");
+      const char* env = omarchy::env_str("MLX_OMARCHY_ROPE_EPI_DISPATCH");
       return env != nullptr && env[0] == '0';
     }();
     if (epi_dispatch_off) {
@@ -20255,7 +20255,7 @@ bool dispatch_quantized_gemv_group(
     }
   }
   if (rope_epi != nullptr && !rope_epi_active) {
-    if (std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
       static int trr = 0;
       if (trr++ < 4) {
         std::fprintf(stderr, "[epi-ctr] refuse: contract dead\n");
@@ -20987,12 +20987,12 @@ bool dispatch_quantized_gemv_group(
             (static_cast<uint32_t>(epi_pattern[route_side]) << 1u);
         {
           static const bool epi_no_tail =
-              std::getenv("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
+              omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
           if (epi_no_tail) {
             mp.flags |= 4u;
           }
           static const bool epi_no_rows =
-              std::getenv("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
+              omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
           if (epi_no_rows) {
             mp.flags |= 8u;
           }
@@ -21063,12 +21063,12 @@ bool dispatch_quantized_gemv_group(
         (epi_pattern[1] != 0 ? 2u : 0u);
     {
       static const bool epi_no_tail =
-          std::getenv("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
+          omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
       if (epi_no_tail) {
         params.flags |= 4u;
       }
       static const bool epi_no_rows =
-          std::getenv("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
+          omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
       if (epi_no_rows) {
         params.flags |= 8u;
       }
@@ -21109,7 +21109,7 @@ bool dispatch_quantized_gemv_group(
     epi_bindings[24] = binding(window.node);
     epi_bindings[kQmmVecMultiBindings] =
         encoder.resnorm_ticket_binding();
-    if (std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
       static int trd = 0;
       if (trd++ < 4) {
         std::fprintf(
@@ -21771,7 +21771,7 @@ bool dispatch_quantized_gemv_group(
     // member-specialized group naming the member kernels that ran.
     // Measurement instrument for the DEC-05 dispatch selection; off by
     // default (same shape as MLX_OMARCHY_TAPE_CENSUS).
-    if (const char* census_path = std::getenv("MLX_OMARCHY_QMM_DISPATCH_CENSUS")) {
+    if (const char* census_path = omarchy::env_str("MLX_OMARCHY_QMM_DISPATCH_CENSUS")) {
       static FILE* qmm_census_out = std::fopen(census_path, "a");
       if (qmm_census_out) {
         std::fprintf(qmm_census_out, "MEMBER rows=%u members=%zu kernels=",
@@ -27752,7 +27752,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
   // full-cache copy per member per token. Same donation rule as
   // kv_window_in_place; MLX_OMARCHY_KV_INPLACE=0 forces the copy.
   if (reduce_type_ == SliceUpdate::None && inputs.size() == 2 &&
-      (std::getenv("MLX_OMARCHY_KV_INPLACE") == nullptr ||
+      (omarchy::env_str("MLX_OMARCHY_KV_INPLACE") == nullptr ||
        omarchy::env_flag("MLX_OMARCHY_KV_INPLACE")) &&
       in.is_donatable() && in.flags().row_contiguous &&
       in.size() == in.data_size() && in.offset() % in.itemsize() == 0 &&
@@ -27902,7 +27902,7 @@ void DynamicSliceUpdate::eval_gpu(
     if (in.is_donatable() && in.flags().row_contiguous &&
         in.size() == in.data_size() && in.offset() % in.itemsize() == 0 &&
         upd.data_shared_ptr() != in.data_shared_ptr() &&
-        (std::getenv("MLX_OMARCHY_KV_INPLACE") == nullptr ||
+        (omarchy::env_str("MLX_OMARCHY_KV_INPLACE") == nullptr ||
          omarchy::env_flag("MLX_OMARCHY_KV_INPLACE"))) {
       out.copy_shared_buffer(in);
     } else {
@@ -37184,7 +37184,7 @@ void ScaledDotProductAttention::eval_gpu(
         // Coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128,
         // otherwise omarchy::sdpa_split_p1kv_default).
         const int p1kv_bk = [&]() -> int {
-          const char* raw = std::getenv("MLX_OMARCHY_SDPA_SPLIT_P1KV");
+          const char* raw = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_P1KV");
           if (raw == nullptr || raw[0] == '\0') {
             return static_cast<int>(omarchy::sdpa_split_p1kv_default(
                 decode_caps.device_name,
@@ -40422,7 +40422,7 @@ void Quantize::eval_gpu(
 namespace {
 
 bool inkling_fuse_disabled() {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_FUSE");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_FUSE");
   return env != nullptr && std::strcmp(env, "0") == 0;
 }
 
@@ -40443,7 +40443,7 @@ bool inkling_caps_ok(
 }
 
 bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_SG32");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return false;
   }
@@ -40460,7 +40460,7 @@ bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
 // one full sweep over every row per query. Byte-identical to the (N, Q, 1)
 // grid, which "0" pins. 65535 is the spec-minimum maxComputeWorkGroupCount[0].
 bool depth_vec4_q_major(size_t N, int Q) {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return false;
   }
@@ -40566,7 +40566,7 @@ static array dispatch_split_sumsq(
 }
 
 bool DepthAttention::use_fallback(Stream s) {
-  const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
+  const char* env = omarchy::env_str("MLX_OMARCHY_DEPTH_ATTENTION");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return true;
   }
@@ -40632,10 +40632,10 @@ static void depth_attention(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_forced =
       split_env != nullptr && std::strcmp(split_env, "1") == 0;
-  const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+  const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_VEC4");
   const bool vec4_on =
       !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
   const bool vec4 = use_sg32 && vec4_on && !split_forced && D <= 3072 &&
@@ -41017,7 +41017,7 @@ void InklingMessageGatePost::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(out)};
-  const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const char* prefill_env = omarchy::env_str("MLX_OMARCHY_INKLING_PREFILL_TILE");
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
   const auto& post_caps = encoder.device().capabilities();
@@ -41394,9 +41394,9 @@ void InklingMoeRouter::eval_gpu(
   params.output_offset = checked_item_offset(idx_out, idx_out.size(), tag, idx_out);
   params.aux_size = checked_item_offset(wt_out, wt_out.size(), tag, idx_out);
 
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
   const bool split_enabled = (split_env == nullptr || split_env[0] != '0');
-  const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const char* prefill_env = omarchy::env_str("MLX_OMARCHY_INKLING_PREFILL_TILE");
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
   const auto& router_caps = encoder.device().capabilities();
@@ -42125,7 +42125,7 @@ bool InklingMessageGatePostNorm::use_fallback(Stream s) {
   // InklingMessageGatePostSg32F32 + InklingRmsNormCastBF16): on Apple M1 Max,
   // 1-WG MessageGatePostNorm serializes 113.2 MB/tok onto 1 GPU core (+14.5 ms/tok
   // slower). Set MLX_OMARCHY_INKLING_FUSE_MGNORM=1 to opt into 1-dispatch fusion.
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_FUSE_MGNORM");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_FUSE_MGNORM");
   if (env == nullptr || std::strcmp(env, "1") != 0) {
     return true;
   }
@@ -42766,7 +42766,7 @@ static void post_attn_conv_norm(
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>(
       (C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && nch > 1u &&
       inkling_caps_ok(s, 8u, 256u, 64u)) {
@@ -42884,7 +42884,7 @@ static bool post_attn_conv_norm_qmm(
   }
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>((C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   const auto& caps = encoder.device().capabilities();
   const bool subgroup_ready =
@@ -42993,7 +42993,7 @@ static bool post_mlp_conv_res(
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>(
       (C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   const bool split = use_sg32 && !split_off && nch > 1u &&
       inkling_caps_ok(s, 8u, 256u, 64u);
@@ -43249,7 +43249,7 @@ static bool gather_post_mlp_conv_res(
   // post_mlp_conv_res's split route.
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>((C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (split_off || nch <= 1u || !inkling_sg32_ok(encoder.device(), 256u) ||
       !inkling_caps_ok(s, 8u, 256u, 64u)) {
@@ -43878,7 +43878,7 @@ void InklingMessageGatePreDown::eval_gpu(
 
 
 bool DepthAttentionNorm::use_fallback(Stream s) {
-  const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
+  const char* env = omarchy::env_str("MLX_OMARCHY_DEPTH_ATTENTION");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return true;
   }
@@ -43943,10 +43943,10 @@ static void depth_attention_norm(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_forced =
       split_env != nullptr && std::strcmp(split_env, "1") == 0;
-  const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+  const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_VEC4");
   const bool vec4_on =
       !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
   const bool vec4 = use_sg32 && vec4_on && !split_forced && D <= 3072 &&
@@ -44458,7 +44458,7 @@ uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
   auto fits = [&caps](uint32_t sg) {
     return omarchy::kvarn_sdpa_sg_fit_part(caps, sg) != 0u;
   };
-  const char* env = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
+  const char* env = omarchy::env_str("MLX_OMARCHY_KVARN_SDPA_SG");
   const uint32_t want =
       env != nullptr && std::strcmp(env, "32") == 0
           ? 32u
@@ -44959,7 +44959,7 @@ bool ergo_fusion_caps_ok(Stream s, uint32_t min_bindings) {
   if (s.device == Device::cpu) {
     return false;
   }
-  const char* env = std::getenv("MLX_OMARCHY_ERGO_FUSE");
+  const char* env = omarchy::env_str("MLX_OMARCHY_ERGO_FUSE");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return false;
   }
