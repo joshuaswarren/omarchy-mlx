@@ -17,7 +17,10 @@ real series + this patch applied, in a child process):
      carry a shared channel offset,
   3. the fused decode path agrees with dense reconstruction,
   4. with the env off the cache is the SealKV BMS cache (``k_c`` unset),
-  5. the patch is registered last in the 0.32 series.
+  5. a ``state`` save/restore under ``MLX_OMARCHY_SEALKV_PROKV=0`` still
+     reconstructs through the lazily rebound rope (no ``_rope`` crash),
+  6. the patch is registered in the 0.32 series directly before
+     parameter-views, which stays the last apply.
 """
 
 import json
@@ -85,6 +88,17 @@ out["k_err_bms"] = float(
     mx.abs(k_bms[..., :n, :] - k_hat[..., :n, :]).mean().item()
 )
 out["k_c_off"] = bms.k_c is None
+
+# state save/restore under PROKV=0: the restored cache carries k_c but
+# never ran _prokv_estimate here (_rope is None). keys_and_values must
+# lazily rebind the registered rope, not crash on self._rope(None).
+saved = cache.state
+restored = SealedQuantizedKVCache(group_size=64, bits=4)
+restored.state = saved
+kr2, vr2 = restored.keys_and_values()
+mx.eval(kr2)
+out["restored_ok"] = True
+out["restored_equal"] = bool(mx.array_equal(kr2, k_rec).item())
 print(json.dumps(out))
 """
 
@@ -103,13 +117,16 @@ def _patched_venv(tmp_path):
 
 
 class SealKVProkvWiring(unittest.TestCase):
-    def test_patch_registered_last_in_series(self):
+    def test_patch_registered_before_parameter_views_in_series(self):
         txt = SCRIPT.read_text(encoding="utf-8")
         self.assertIn("mlx-lm-sealkv-prokv.patch", txt)
         self.assertIn("apply mlx-lm-sealkv-prokv.patch", txt)
-        series = txt.split("SERIES_PATCHES=(")[1].split(")")[0]
-        self.assertTrue(
-            series.rstrip().endswith("mlx-lm-sealkv-prokv.patch")
+        series = txt.split("SERIES_PATCHES=(")[1].split(")")[0].split()
+        # parameter-views stays the last series apply (its hunks anchor on
+        # the final layers.py); prokv sits directly before it.
+        self.assertEqual(
+            series.index("mlx-lm-sealkv-prokv.patch"),
+            series.index("mlx-lm-inkling2-parameter-views.patch") - 1,
         )
 
     def test_patch_has_license_header(self):
@@ -161,6 +178,10 @@ class SealKVProkvBehavior(unittest.TestCase):
             self.assertLess(out["fused_err"], 0.03)
         # env off -> SealKV BMS path, k_c never set
         self.assertTrue(out["k_c_off"])
+        # state restore under PROKV=0: k_c is persisted, _rope lazily
+        # rebinds the registered rope, reconstruction is bit-equal
+        self.assertTrue(out["restored_ok"])
+        self.assertTrue(out["restored_equal"])
 
 
 if __name__ == "__main__":

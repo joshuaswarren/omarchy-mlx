@@ -20,7 +20,7 @@ index 1208798..9555b94 100644
  
      @staticmethod
      def _quant_offset(mu):
-@@ -371,6 +380,39 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -371,6 +380,46 @@ class SealedQuantizedKVCache(_BaseCache):
          u = mx.clip(mx.round(mu / mx.maximum(m, 1e-30)) + 8, 0, 15)
          return (m * (u - 8)).astype(mu.dtype)
  
@@ -55,12 +55,19 @@ index 1208798..9555b94 100644
 +            self.k_c[..., None, :],
 +            (*self.k_c.shape[:-1], n, self.k_c.shape[-1]),
 +        )
-+        return self._rope(c, offset=pos0)
++        # Lazily rebind the rope: a state-restored cache carries k_c but
++        # never ran _prokv_estimate in this process. When no rope is
++        # registered at all the correction cannot be recomputed -- drop
++        # the add-back instead of crashing on None.
++        rope = self._prokv_rope()
++        if rope is None:
++            return mx.zeros_like(c)
++        return rope(c, offset=pos0)
 +
      def _seal_pending(self):
          t = self.k_tail.shape[-2]
          n_full = t // self.block * self.block
-@@ -385,8 +427,27 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -385,8 +434,27 @@ class SealedQuantizedKVCache(_BaseCache):
              os.environ.get("MLX_OMARCHY_SEALKV_SEAL_FUSED", "1") != "0"
              and hasattr(mx.fast, "sealkv_seal_blocks")
          )
@@ -89,7 +96,7 @@ index 1208798..9555b94 100644
              if use_fused_seal and full.dtype == mx.bfloat16:
                  q, sc, bi, mu = mx.fast.sealkv_seal_blocks(
                      full,
-@@ -465,7 +526,7 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -465,7 +533,7 @@ class SealedQuantizedKVCache(_BaseCache):
          self._seal_pending()
          return self.keys_and_values()
  
@@ -98,7 +105,7 @@ index 1208798..9555b94 100644
          # callers slice q/mean to the intended token count; nb follows
          # the dequantized row count so block slices work for trim.
          if q is None:
-@@ -474,12 +535,15 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -474,12 +542,15 @@ class SealedQuantizedKVCache(_BaseCache):
          n = x.shape[-2]
          if n == 0:
              return tail
@@ -120,7 +127,7 @@ index 1208798..9555b94 100644
          if tail is None or tail.shape[-2] == 0:
              return x
          return mx.concatenate([x, tail], axis=-2)
-@@ -495,6 +559,9 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -495,6 +566,9 @@ class SealedQuantizedKVCache(_BaseCache):
                  self.k_mean[..., :nb, :] if self.k_mean is not None else None,
                  self.k_tail,
                  self.k_bits,
@@ -130,7 +137,7 @@ index 1208798..9555b94 100644
              ),
              self._dense(
                  tree_map(lambda a: a[..., :n, :], self.values)
-@@ -522,6 +589,11 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -522,6 +596,11 @@ class SealedQuantizedKVCache(_BaseCache):
                  self.k_mean[..., nb - 1 : nb, :],
                  self.k_tail,
                  self.k_bits,
@@ -142,7 +149,7 @@ index 1208798..9555b94 100644
              )
              self.v_tail = self._dense(
                  tree_map(
-@@ -598,6 +670,27 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -598,6 +677,27 @@ class SealedQuantizedKVCache(_BaseCache):
              if (self.v_tail is not None and self.v_tail.shape[-2] > 0)
              else None
          )
@@ -170,7 +177,7 @@ index 1208798..9555b94 100644
          return mx.fast.sealkv_sdpa_decode(
              queries,
              kq,
-@@ -650,6 +743,7 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -650,6 +750,7 @@ class SealedQuantizedKVCache(_BaseCache):
              self.group_size,
              self.k_bits,
              self.v_bits,
@@ -178,7 +185,7 @@ index 1208798..9555b94 100644
          )
  
      @state.setter
-@@ -666,7 +760,9 @@ class SealedQuantizedKVCache(_BaseCache):
+@@ -666,7 +767,9 @@ class SealedQuantizedKVCache(_BaseCache):
              self.group_size,
              self.k_bits,
              self.v_bits,

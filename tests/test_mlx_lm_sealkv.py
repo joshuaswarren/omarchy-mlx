@@ -108,12 +108,18 @@ def _patched_tree(tmp_path):
 
 
 class SealKVPatchWiring(unittest.TestCase):
-    def test_patch_registered_last_in_series(self):
+    def test_patch_registered_in_series(self):
         txt = SCRIPT.read_text(encoding="utf-8")
         self.assertIn("mlx-lm-sealkv.patch", txt)
         self.assertIn("apply mlx-lm-sealkv.patch", txt)
-        series = txt.split("SERIES_PATCHES=(")[1].split(")")[0]
-        self.assertTrue(series.rstrip().endswith("mlx-lm-sealkv.patch"))
+        series = txt.split("SERIES_PATCHES=(")[1].split(")")[0].split()
+        self.assertIn("mlx-lm-sealkv.patch", series)
+        # parameter-views must stay the last series apply (its hunks anchor
+        # on the final layers.py); sealkv sits earlier in the series.
+        self.assertLess(
+            series.index("mlx-lm-sealkv.patch"),
+            series.index("mlx-lm-inkling2-parameter-views.patch"),
+        )
 
     def test_patch_has_license_header_and_class(self):
         txt = PATCH.read_text(encoding="utf-8")
