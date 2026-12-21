@@ -848,6 +848,21 @@ fi
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
 
+# LoopSpec draft/verify expert scheduling for the looped inkling2 (layers.py,
+# config.py, model.py): a loop pass named in loop_config["loopspec"]
+# ["draft_passes"] (default: pass 0, the LoopSpec Pass-1 draft) routes
+# draft_top_k experts instead of num_experts_per_tok while the verification
+# passes keep the full k. The L1 renormalization still scales to route_scale
+# (8.0 on Inkling-2), so the draft keeps the verify path's expert mass. The
+# pass index comes from the visit a _run_layers call serves (_LOOP_PASS),
+# never from a cached routing result: every router call recomputes under the
+# serving pass's own top_k, the anti-freeze guard against a loop-1 draft
+# selection carried into loops 2-3. Off without a loopspec section; the
+# draft is a proposal only - committed tokens always come from full-k
+# passes, so greedy decode stays lossless. Applies after parameter-views:
+# its anchors sit on the final layers.py.
+python3 "$ROOT/scripts/patch-mlx-lm-inkling2-looptopk.py" "$VENV"
+
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
