@@ -217,11 +217,17 @@ void token_step(
   // stages below only add.
   precise float dec[SLICE];
   precise float pr[SLICE];
-  for (uint i = 0u; i < SLICE; ++i) {
-    precise float gi = (params.flags & 1u) != 0u ? sg[buf][k0 + i] : g;
-    precise float d = st[i] * gi;
-    dec[i] = d;
-    pr[i] = d * sk[buf][k0 + i];
+  // Branch once per slice so scalar decay never loads or selects per-key g.
+  if ((params.flags & 1u) != 0u) {
+    for (uint i = 0u; i < SLICE; ++i) {
+      dec[i] = st[i] * sg[buf][k0 + i];
+      pr[i] = dec[i] * sk[buf][k0 + i];
+    }
+  } else {
+    for (uint i = 0u; i < SLICE; ++i) {
+      dec[i] = st[i] * g;
+      pr[i] = dec[i] * sk[buf][k0 + i];
+    }
   }
   precise float acc = 0.0f;
   for (uint j = 0u; j < LANES; ++j) {
@@ -259,7 +265,8 @@ void token_step(
         }
       }
     }
-    o_acc = row_total(acc, sub);
+    // Unlike kv, only the writer needs the completed output dot.
+    o_acc = acc;
   }
 }
 #endif
@@ -334,7 +341,12 @@ void main() {
     token_step(st, sub, tok, beta, g, v_row, out_pass, buf, o_acc);
 
     if (out_pass) {
-      if (sub == 0u) {
+#ifdef LEGACY_PRODUCTS
+      const uint output_lane = 0u;
+#else
+      const uint output_lane = LANES - 1u;
+#endif
+      if (sub == output_lane) {
         y_buf.v[params.output_offset + t_head * dv + row] =
             tok ? bf16_store(o_acc) : bf16_store(0.0f);
       }
