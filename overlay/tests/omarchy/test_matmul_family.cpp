@@ -4944,6 +4944,58 @@ TEST_CASE("batched quantized_matmul matches host on every batch row") {
   }
 }
 
+TEST_CASE("Q2 decode reads narrow affine constants like explicit FP32 casts") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (caps.device_name.find("G13G") == std::string::npos) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr int n = 4099, k = 512;
+  std::mt19937 gen(242);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> values(n * k);
+  for (auto& v : values) {
+    v = dist(gen);
+  }
+  auto host = host_affine_quantize(values, n, k, 64, 2);
+  array w(host.words.begin(), Shape{n, k / 16}, uint32);
+  array x(values.begin(), Shape{1, k}, float32);
+  EnvGuard word("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+  for (Dtype dtype : {float16, bfloat16}) {
+    unsetenv(word.name);
+    omarchy::env_note_eval();
+    array s(host.scales.begin(), Shape{n, k / 64}, dtype);
+    array b(host.biases.begin(), Shape{n, k / 64}, dtype);
+    auto qmv = [&](const array& scales, const array& biases) {
+      return quantized_matmul(
+          x, w, scales, biases, true, 64, 2, "affine", std::nullopt, stream);
+    };
+    auto expected = qmv(astype(s, float32, stream), astype(b, float32, stream));
+    auto got = qmv(s, b);
+    REQUIRE_EQ(got.dtype(), float32);
+    CHECK_EQ(got.inputs()[2].dtype(), dtype);
+    CHECK_EQ(got.inputs()[3].dtype(), dtype);
+    array rows(values.begin(), Shape{2, k}, float32);
+    auto prefill = quantized_matmul(
+        rows, w, s, b, true, 64, 2, "affine", std::nullopt, stream);
+    CHECK_EQ(prefill.inputs()[2].dtype(), float32);
+    CHECK_EQ(prefill.inputs()[3].dtype(), float32);
+    CHECK(bits_identical(
+        readback_f32(stream, expected), readback_f32(stream, got)));
+
+    auto pending = qmv(s, b);
+    setenv(word.name, "0", 1);
+    omarchy::env_note_eval();
+    auto disabled = qmv(s, b);
+    CHECK_EQ(disabled.inputs()[2].dtype(), float32);
+    CHECK(bits_identical(
+        readback_f32(stream, disabled), readback_f32(stream, pending)));
+  }
+}
+
 // Batch independence on the coopmat route: every output row's k chain
 // is independent of which batch (and of how many sibling batches) run
 // beside it, so [batch, m, k] must be bit-identical to each [1, m, k]

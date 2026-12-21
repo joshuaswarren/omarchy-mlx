@@ -12,12 +12,12 @@ PINS = {
     "overlay/mlx/backend/omarchy/fused_chain.cpp": "eb4505454f08ed6bb89ebfb80bf0e527357079441bbf04eb3e5af12cc89c2d30",
     "overlay/mlx/backend/omarchy/fused_chain.h": "58eb49bf4be87b54356bf8d8490083a8f1c0f9d15b29a9f25656e05546e2b6ef",
     "overlay/mlx/backend/omarchy/allocator.cpp": "1598aa79e36295d7df06a4c5daecd06149b15a6c457a4675329236038f9bfc99",
-    "overlay/mlx/backend/omarchy/primitives.cpp": "c955b7b28c41e9f509a064d33fe7d852c64aba0e9d2ecc139fce6e3391d2bfe4",
+    "overlay/mlx/backend/omarchy/primitives.cpp": "31981825edebc7e8b8a554d37fb73638cc0dc5b37ec4fd522254ffcac63989d5",
     "overlay/mlx/backend/omarchy/device.h": "3b405524b92d3afe72caac9356f4c9371c513238cfb54710bf222352ad2dec95",
     "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "12a4081a5a1894250ddad335b15a67a388627b7faecaa60bb1bae4c1194d33df",
     "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_native_rope.comp": "d13ab4730022bfa9d8993a049c74f2bd282db4b53f927a0bbb6d57e919044290",
-    "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "79140e616c5852626e602de7604f55f11c4ea43ac3976c0244ee2b18d17d6e1e"
+    "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "95f5293b2c77998c72751677923c60d082877262a245330e44c9c93803b52a52"
 }
 
 if __name__ == "__main__":
