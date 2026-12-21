@@ -36236,7 +36236,11 @@ void ScaledDotProductAttention::eval_gpu(
   // non-empty value other than "0" selects it ahead of the routes below, "0" or unset keeps them unchanged. Needs 8-byte K
   // and V loads (element offsets, head strides and key strides multiples of 4), a 32-lane subgroup with arithmetic ops,
   // and 16-bit storage plus shaderInt16 (the kernel's SPIR-V declares Int16 and StorageBuffer16BitAccess).
-  // Shapes or alignment outside the gate keep the old path unchanged.
+  // Shapes or alignment outside the gate keep the old path unchanged. Cost note (omarchy-mlx#985,
+  // measured 2026-12-21 on G13C): opting in also defers the online_rope fold, so each routed call
+  // stands alone while rope falls back to two standalone dispatches - three dispatches per
+  // layer-token against the fused default's one. Keep opt-in for measurement; it is not a speedup
+  // on hosts whose default route carries the rope fold.
   {
     const int onedisp_env = decode_path_override("MLX_OMARCHY_SDPA_ONEDISP");
     constexpr VkSubgroupFeatureFlags kOnedispSubgroupFeatures =
@@ -36299,6 +36303,20 @@ void ScaledDotProductAttention::eval_gpu(
         std::array<omarchy::ComputeBinding, 4> onedisp_bindings{binding(q), binding(k), binding(v), binding(out)};
         encoder.dispatch_compute(
             omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128, onedisp_bindings, onedisp_params, onedisp_params.matrix_m);
+        // Debug symmetry: refusals print per call, engagement printed once
+        // per process (omarchy-mlx#985 - a "no refuse lines" log is otherwise
+        // ambiguous between "kernel fired" and "gate never evaluated").
+        if (onedisp_debug()) {
+          static std::atomic<bool> engaged_reported{false};
+          if (!engaged_reported.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(
+                stderr,
+                "SDPA-ONEDISP engaged k_len=%d heads=%d kv=%d\n",
+                int(k_len),
+                heads,
+                kv_heads);
+          }
+        }
         return;
       }
       onedisp_refused = "kv_offsets4";
