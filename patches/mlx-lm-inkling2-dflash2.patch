@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1311 @@
+@@ -0,0 +1,1314 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -733,8 +733,13 @@ index 0000000..1111111 100644
 +        block_size: int,
 +        draft_vocab: Optional[DraftVocabulary] = None,
 +        non_common: bool = False,
++        *,
++        proposal_count: Optional[int] = None,
 +    ) -> mx.array:
 +        prop_len = int(block_size) - 1
++        count = prop_len if proposal_count is None else proposal_count
++        if not 1 <= count <= prop_len:
++            raise ValueError("Expected 1 <= proposal_count < block_size")
 +        inp = mx.array(
 +            [[int(anchor_id)] + [self.mask_token_id] * prop_len], dtype=mx.int32
 +        )
@@ -755,8 +760,9 @@ index 0000000..1111111 100644
 +        else:
 +            for layer, c in zip(self.layers, cache):
 +                h = layer(h, None, None, self.rope, c)
-+        # Both slot layouts yield the drafts for p+1..p+bs-1, so the verify geometry is unchanged.
-+        h = self.norm(h)[:, :-1] if self.sample_from_anchor else self.norm(h)[:, 1:]
++        # Noncausal attention needs every slot. Only the verified prefix needs logits.
++        first = 0 if self.sample_from_anchor else 1
++        h = self.norm(h)[:, first : first + count]
 +        dv = draft_vocab if draft_vocab is not None else self.draft_vocab
 +        if dv is not None:
 +            logits, id_map = dv.logits_and_ids(h, full=non_common)
@@ -1220,15 +1226,12 @@ index 0000000..1111111 100644
 +                    da = mx.array(copied, mx.int32)
 +                    b = len(copied) + 1
 +                else:
++                    if width is not None and width.plain_ms is not None:
++                        b = 1 + width.choose(b - 1)
 +                    da = dflash.draft_block(
-+                        anchor, ctx_h, draft_cache, model, bs if width else b, dv, non_common
++                        anchor, ctx_h, draft_cache, model, bs if width else b, dv, non_common,
++                        proposal_count=b - 1,
 +                    )
-+                    if width is not None:
-+                        # Start with a full round for the gate's plain-time estimate.
-+                        if width.plain_ms is not None:
-+                            b = 1 + width.choose(b - 1)
-+                        if b < bs:
-+                            da = da[: b - 1]
 +                mx.async_eval(da)
 +                if use_io:
 +                    da = da[:expert_io.prefix(da.tolist())]
