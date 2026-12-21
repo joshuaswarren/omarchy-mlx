@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1291 @@
+@@ -0,0 +1,1311 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -35,6 +35,9 @@ index 0000000..1111111 100644
 +  ON) that keeps ``block_size`` fixed during drafting (preventing shader and
 +  fold-plan cache thrashing) and switches to pipelined plain decode on
 +  low-acceptance stretches.
++- Sizes the greedy verify prefix from past acceptance and measured cost.
++  The drafter still sees the full noncausal block. An explicit ``block_size``
++  keeps fixed-width verification.
 +"""
 +
 +from __future__ import annotations
@@ -852,6 +855,16 @@ index 0000000..1111111 100644
 +        raise ValueError(
 +            "unrecognized DFlash2 config: expected dflash_config or speculators_model_type=dflash2"
 +        )
++    required = (
++        "aux_hidden_state_layer_ids", "transformer_layer_config", "mask_token_id",
++        "block_size", "conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k",
++    )
++    missing = [key for key in required if key not in cfg]
++    if missing:
++        raise ValueError(f'DFlash2 config lacks {", ".join(missing)}')
++    taps = cfg["aux_hidden_state_layer_ids"]
++    if not taps or taps != sorted(set(taps)) or taps[0] < 0:
++        raise ValueError("Expected increasing DFlash2 tap positions")
 +    tl = cfg["transformer_layer_config"]
 +    if not cfg.get("sliding_window_non_causal", True):
 +        raise NotImplementedError("causal in-block DFlash2 draft masks are not implemented")
@@ -867,7 +880,7 @@ index 0000000..1111111 100644
 +        "mask_token_id": cfg["mask_token_id"],
 +        "selector_rank": cfg["selector_rank"],
 +        "selector_top_k": cfg["selector_top_k"],
-+        "target_layer_ids": cfg["aux_hidden_state_layer_ids"],
++        "target_layer_ids": taps,
 +        "sample_from_anchor": bool(cfg.get("sample_from_anchor", False)),
 +        "input_embed_norm": False,
 +    }
@@ -1006,6 +1019,12 @@ index 0000000..1111111 100644
 +        MAX_VERIFY_ROWS,
 +        dflash.block_size if block_size is None else max(2, int(block_size)),
 +    )
++    width = None
++    if is_greedy and not logits_processors and block_size is None and expert_io is None and bs > 2:
++        from .mtp import _DraftLength
++
++        # Only choose the prefix. The DFlash2 gate still owns plain stretches.
++        width = _DraftLength(bs - 1, gate=False)
 +    use_gate = (
 +        os.environ.get("MLX_OMARCHY_DFLASH2_GATE", "1") != "0"
 +        if gate is None
@@ -1191,15 +1210,6 @@ index 0000000..1111111 100644
 +                    continue
 +
 +                b = min(bs, rem + 1)
-+                if b <= 1:
-+                    if _bf_set:
-+                        os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
-+                    tok_a, lp_a, _ = _plain(mx.array([anchor], mx.uint32))
-+                    mx.eval(tok_a)
-+                    anchor = int(tok_a.item())
-+                    yield anchor, lp_a, False
-+                    ntoks += 1
-+                    break
 +
 +                if _bf_set:
 +                    os.environ["MLX_OMARCHY_BATCH_FIRST"] = "64"
@@ -1211,8 +1221,14 @@ index 0000000..1111111 100644
 +                    b = len(copied) + 1
 +                else:
 +                    da = dflash.draft_block(
-+                        anchor, ctx_h, draft_cache, model, b, dv, non_common
++                        anchor, ctx_h, draft_cache, model, bs if width else b, dv, non_common
 +                    )
++                    if width is not None:
++                        # Start with a full round for the gate's plain-time estimate.
++                        if width.plain_ms is not None:
++                            b = 1 + width.choose(b - 1)
++                        if b < bs:
++                            da = da[: b - 1]
 +                mx.async_eval(da)
 +                if use_io:
 +                    da = da[:expert_io.prefix(da.tolist())]
@@ -1291,6 +1307,10 @@ index 0000000..1111111 100644
 +                quantize()
 +                ctx_h = taps[:, :keep, :]
 +                gate_ctrl.record_round(keep, r_ms)
++                if width is not None and not copied:
++                    width.update(b - 1, n_acc)
++                    width.time_plain(gate_ctrl.plain_ms)
++                    width.time_round(b - 1, r_ms, keep)
 +        finally:
 +            if _bf_set:
 +                os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
