@@ -374,3 +374,4 @@ receipt standard.
 - [2026-12-21-w7w-rx9070-sealkv-prokv](2026-12-21-w7w-rx9070-sealkv-prokv.md) — w7w: SealKV PRO-KV (pre-RoPE mean removal) on RX 9070 — 0-ULP default path, -21.6% K recon error @4-bit, ABBA decode parity (w7w)
 - [2026-12-21-rx9070-sdpa-online-hd256](2026-12-21-rx9070-sdpa-online-hd256.md) — w7w: RX 9070 (RADV GFX1201) SdpaDecodeOnline HD=256 admission, cap 648 (early crossover measured on Qwen3.8-9B outgate)
 - [2026-12-21-w7w-rx9070-env-lever-sweep-2](2026-12-21-w7w-rx9070-env-lever-sweep-2.md) — w7w: RX 9070 env-lever sweep 2 — 44-lever probe census (12 fire), all firers falsified at ctx2048; SDPA_ONEDISP +7.1% is the worst regression (w7w)
+- [2026-12-21-g18g-sdpa-online-long-context](2026-12-21-g18g-sdpa-online-long-context/) — G18G (Apple M6): one-dispatch decode SDPA through 8448 keys, +5.4% to +8.6% decode past 2304 keys on Qwen3-4B and Qwen3-8B
