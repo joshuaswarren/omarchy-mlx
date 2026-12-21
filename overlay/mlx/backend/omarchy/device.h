@@ -2933,6 +2933,36 @@ inline bool qmm_prefill_nax_bf16_default_part(
   (void)device_name;
   return true;
 }
+// Phase-aware QMM row-count crossover for the NAX bf16/f16 prefill
+// tiles (qmm_prefill_coopmat16_nax_{bf16,f16}.comp): the minimum M at
+// which the 64x64 coopmat tile replaces the decode/verify kernels.
+// Apple G17C (M5 Max) live op-level palindromic ABBA at the Inkling-2
+// projection shapes (q4 g64, bf16 and f16 out, 4 shapes, 3 reps x
+// 40 iters, 2026-12-21): the simdgroup batch-8 kernels win M<=8
+// (+13..104% over the NAX-M16 verify tile — Joshua #14830 confirmed),
+// but the NAX 64x64 tile wins M=9..15 by 10..36% on every affine
+// projection tested, so the default floor on G17C is 9. Other parts
+// keep 16 until their own crossover ABBA lands; mxfp4 measured mixed
+// on G17C (NAX wins N=8600, loses N=2304) so the fp-mode gates stay
+// at 16. MLX_OMARCHY_QMM_NAX_{BF16,F16}=1 still forces floor 8 for
+// bisection, =0 keeps the tile off entirely. Pure.
+inline int qmm_prefill_nax_min_m_part(const std::string& device_name) {
+  return device_name.find("G17C") != std::string::npos ? 9 : 16;
+}
+// Per-device M floor override for the affine NAX QMM arms:
+// MLX_OMARCHY_QMM_NAX_MIN_M forces the crossover floor the sweep or
+// control arm needs (e.g. 16 reproduces the pre-selector G17C split);
+// anything else keeps the device's measured floor. The
+// MLX_OMARCHY_QMM_NAX_{BF16,F16}=1 forced arm still uses floor 8 and
+// =0 keeps the tile off entirely, so this variable only moves the
+// unset-env default.
+inline int qmm_prefill_nax_min_m_requested(const std::string& device_name) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_MIN_M");
+  if (env != nullptr && env[0] != '\0') {
+    return static_cast<int>(std::strtol(env, nullptr, 10));
+  }
+  return qmm_prefill_nax_min_m_part(device_name);
+}
 // 16x16x16 dense direct matmul (matmul_coopmat_direct.comp -DCMAT16) in
 // place of both fp32 8x8x8 routes (MatmulBF16Coopmat and the 8x8x8 direct
 // builds) for bf16/f16 operands. Default on only on Apple G17C (M5 Max),
