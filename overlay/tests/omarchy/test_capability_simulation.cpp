@@ -3968,6 +3968,36 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
     omarchy::env_note_eval();
     CHECK(gdn_prefill_coopmat16_nax_default_part(nv_other));
   }
+
+// G17C (M5 Max) hybrid NAX selector floor (Workbook #136 / Joshua
+// #14830, live op-level ABBA 2026-12-21): simdgroup batch kernels win
+// the decode/verify band M<=8 while the NAX 64x64 tile wins M=9..15 by
+// 10..36% on every affine projection tested, so the bf16/f16 QMM
+// prefill floor is 9 on G17C and 16 everywhere else.
+TEST_CASE("capsim qmm nax min_m per-device floors") {
+  using namespace omarchy;
+  CHECK(qmm_prefill_nax_min_m_part("Apple M5 Max (G17C B1)") == 9);
+  CHECK(qmm_prefill_nax_min_m_part("Apple M1 Max (G13C B1)") == 16);
+  CHECK(qmm_prefill_nax_min_m_part(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 16);
+  CHECK(qmm_prefill_nax_min_m_part(
+            "NVIDIA GeForce RTX 5060 Ti") == 16);
+  CHECK(qmm_prefill_nax_min_m_requested("Apple M5 Max (G17C B1)") == 9);
+  {
+    EnvScope scope("MLX_OMARCHY_QMM_NAX_MIN_M");
+    // Env reads are cached per eval boundary (see the cmat16 floor
+    // case above); cross the boundary after each change.
+    setenv("MLX_OMARCHY_QMM_NAX_MIN_M", "16", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_prefill_nax_min_m_requested("Apple M5 Max (G17C B1)") ==
+          16);
+    setenv("MLX_OMARCHY_QMM_NAX_MIN_M", "4", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_prefill_nax_min_m_requested(
+              "Apple M1 Max (G13C B1)") == 4);
+  }
+  omarchy::env_note_eval();
+}
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
