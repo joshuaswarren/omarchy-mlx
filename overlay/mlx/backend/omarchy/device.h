@@ -3432,6 +3432,22 @@ inline uint32_t sdpa_online_max_keys(
     if (head_dim == 256) return 7959u;
     return 0u;
   }
+  // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1): Qwen3-4B 4-bit
+  // model ABBA at ctx 2048 (16 legs, all greedy token-identical,
+  // digest 60b67d4bfa8b07e3, last-token logits bit-equal): online
+  // beats the split-K default +15.8% decode tok/s (49.54 vs 42.78
+  // medians). Kernel-level ABBA vs the part's own default route at
+  // each depth (4 pairs, 300 iters/leg): +41.6% med at ctx 512,
+  // +17.3% at 1024, +30.3% at 2048, +16.3% at 4096, +19.2% at 8192
+  // (min-deltas +13.8%/+10.8% still positive); ctx 16384 is the first
+  // crossover (min -15.6%) so the cap covers 8K context plus
+  // 256-token generation headroom. HD=256 stays 0 - unmeasured here.
+  // ctx 512 end-to-end is noise-level (-1.3% med) but never negative
+  // kernel-level; receipts/2026-12-20-rx9070-sdpa-online.
+  if (device_name.find("GFX1201") != std::string::npos) {
+    if (head_dim == 128) return 8448u;
+    return 0u;
+  }
   return 0u;
 }
 

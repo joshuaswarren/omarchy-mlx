@@ -121,10 +121,10 @@ print(json.dumps({
 """
 
 
-def target_kernel_id():
-    """Numeric ComputeKernel id of SdpaCausalFlashCoopmat16BF16, resolved
-    from this repo's compute.h so an enum reorder cannot silently retarget
-    the census guard. Fails loudly when the name is not found."""
+def kernel_id_by_name(kernel_name):
+    """Numeric ComputeKernel id of ``kernel_name``, resolved from this
+    repo's compute.h so an enum reorder cannot silently retarget the
+    census guard. Fails loudly when the name is not found."""
     header = (Path(__file__).resolve().parent.parent /
               "overlay/mlx/backend/omarchy/compute.h")
     text = header.read_text(encoding="utf-8")
@@ -142,10 +142,13 @@ def target_kernel_id():
             kid = int(num.strip().rstrip(","))
         else:
             kid += 1
-        if name == "SdpaCausalFlashCoopmat16BF16":
+        if name == kernel_name:
             return kid
-    raise SystemExit(
-        f"SdpaCausalFlashCoopmat16BF16 not found in {header}")
+    raise SystemExit(f"{kernel_name} not found in {header}")
+
+
+def target_kernel_id():
+    return kernel_id_by_name("SdpaCausalFlashCoopmat16BF16")
 
 
 def target_dispatch_counts(results, target_kid):
@@ -164,13 +167,14 @@ def target_dispatch_counts(results, target_kid):
     return a, b
 
 
-def run_leg(driver, env_extra, args, logits_path, trace):
+def run_leg(driver, env_extra, args, logits_path, trace,
+            toggle_env="MLX_OMARCHY_SDPA_CAUSAL_FLASH"):
     env = dict(os.environ)
-    # Arm A is "switch unset": an inherited MLX_OMARCHY_SDPA_CAUSAL_FLASH
-    # from the caller's shell would leak into the child and silently turn
-    # a fallback-vs-fallback run into a pass. Strip it before the per-arm
-    # override so each leg's env is exactly what the arm declares.
-    env.pop("MLX_OMARCHY_SDPA_CAUSAL_FLASH", None)
+    # An inherited toggle var from the caller's shell would leak into the
+    # child and silently turn an unset-vs-default run into a pass. Strip
+    # it before the per-arm override so each leg's env is exactly what
+    # the arm declares.
+    env.pop(toggle_env, None)
     env.update(env_extra)
     env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     if trace:
@@ -210,6 +214,15 @@ def main():
     ap.add_argument("--decode-tokens", type=int, default=64)
     ap.add_argument("--prompt-file", default="")
     ap.add_argument("--out", required=True)
+    # Toggle generalization: --env names the MLX_OMARCHY_* route var,
+    # --arm-a/--arm-b give each arm's value ("unset" leaves it absent).
+    # The defaults reproduce the original causal-flash screen.
+    ap.add_argument("--env", default="MLX_OMARCHY_SDPA_CAUSAL_FLASH")
+    ap.add_argument("--arm-a", default="unset")
+    ap.add_argument("--arm-b", default="0")
+    # The kernel the census guard expects, and which arm should carry it.
+    ap.add_argument("--kernel", default="SdpaCausalFlashCoopmat16BF16")
+    ap.add_argument("--kernel-arm", choices=["A", "B"], default="A")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -230,15 +243,19 @@ def main():
         f.write(DRIVER)
         driver = f.name
 
+    def arm_env(value):
+        return {} if value == "unset" else {args.env: value}
+
     results = []
     order = ["A", "B", "B", "A"]
-    target_kid = target_kernel_id()
+    target_kid = kernel_id_by_name(args.kernel)
     for pair in range(1, args.pairs + 1):
         for idx, arm in enumerate(order):
-            env_extra = {} if arm == "A" else {"MLX_OMARCHY_SDPA_CAUSAL_FLASH": "0"}
+            env_extra = arm_env(args.arm_a if arm == "A" else args.arm_b)
             logits_path = str(out / f"logits_{arm}_{pair}_{idx}.npy")
             trace = pair == 1  # census on the first pair's legs
-            row = run_leg(driver, env_extra, args, logits_path, trace)
+            row = run_leg(driver, env_extra, args, logits_path, trace,
+                          toggle_env=args.env)
             row["arm"] = arm
             row["pair"] = pair
             row["seq"] = f"{pair}{'ABBA'[idx]}"
@@ -295,14 +312,17 @@ def main():
     if not arg_same:
         raise SystemExit("FAIL: last-token argmax diverged across arms")
     a_count, b_count = target_dispatch_counts(results, target_kid)
-    if a_count == 0:
+    on_count = a_count if args.kernel_arm == "A" else b_count
+    off_count = b_count if args.kernel_arm == "A" else a_count
+    off_arm = "B" if args.kernel_arm == "A" else "A"
+    if on_count == 0:
         raise SystemExit(
-            f"FAIL: target kernel {target_kid} never dispatched on arm A "
-            "- the capture measured fallback vs fallback")
-    if b_count != 0:
+            f"FAIL: target kernel {target_kid} never dispatched on arm "
+            f"{args.kernel_arm} - the capture measured fallback vs fallback")
+    if off_count != 0:
         raise SystemExit(
-            f"FAIL: target kernel {target_kid} dispatched {b_count}x on "
-            "arm B - the kill switch did not isolate the arms")
+            f"FAIL: target kernel {target_kid} dispatched {off_count}x on "
+            f"arm {off_arm} - the kill switch did not isolate the arms")
 
 
 if __name__ == "__main__":
