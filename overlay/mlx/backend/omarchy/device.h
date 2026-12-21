@@ -3509,18 +3509,21 @@ inline uint32_t sdpa_online_max_keys(
   // (MLX_OMARCHY_SDPA_ONLINE_ROPE=0), ONLINE_MAX_KEYS=0 vs 65536
   // switches SdpaDecodeNativeOutgateBF16Hd256 vs
   // SdpaDecodeOnlineOutgateSg32BF16Hd256 (dispatch-census verified).
-  // Online wins +5.4% median ms/tok at ctx 512 (20.59 vs 21.76, 9
-  // legs, ranges non-overlapping) then crosses over early: parity at
-  // ctx 1024 (-0.3%), -1.4% at ctx 2048, -7.3% at ctx 8192; all legs
-  // greedy token-identical (digests 79735d0c05b600fe /
-  // e5b8437117152c2e / ff9d5199fe03c001 / 3adfa88bb0500305). The cap
-  // sits at the last measured-positive boundary: ptok 512 + 8 warmup
-  // + 128 decode = k_len 648.
+  // Online wins at every measured depth on real RADV: medians
+  // (native -> online ms/tok) 15.78 -> 14.33 at ctx 512 (12 legs),
+  // 15.46 -> 14.29 at 1024 (14), 15.64 -> 14.60 at 2048 (8),
+  // 15.95 -> 15.13 at 8192 (8) — all legs greedy token-identical
+  // (digests 79735d0c05b600fe / e5b8437117152c2e /
+  // ff9d5199fe03c001 / 3adfa88bb0500305). The cap sits at the last
+  // measured-positive boundary: ptok 8192 + 8 warmup + 128 decode =
+  // k_len 8328. (The earlier 648 cap was measured on the host's
+  // Apple iGPU through an unpinned Vulkan loader — see the receipt's
+  // correction note.)
   // ctx 512 end-to-end is noise-level (-1.3% med) but never negative
   // kernel-level; receipts/2026-12-20-rx9070-sdpa-online.
   if (device_name.find("GFX1201") != std::string::npos) {
     if (head_dim == 128) return 8448u;
-    if (head_dim == 256) return 648u;
+    if (head_dim == 256) return 8328u;
     return 0u;
   }
   return 0u;
