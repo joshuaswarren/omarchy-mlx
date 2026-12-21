@@ -3937,15 +3937,17 @@ TEST_CASE("capsim cmat16 min_m per-device floors") {
 // RTX 5060 Ti NAX prefill admissions (receipts/
 // 2026-12-11-rtx-5060ti-nax-prefill.md): the fused bf16 16x16x16
 // coopmat qmm and GDN prefill arms, measured +31.7%/+43% e2e prefill
-// bit-exact vs the CMAT16 arm at pp=1024/1537. Other NVIDIA parts stay
-// unadmitted (unmeasured).
+// bit-exact vs the CMAT16 arm at pp=1024/1537. The qmm default is now
+// capability-gated (Main directive 2026-12-20): unset returns true for
+// every device name and the dispatch caps decide; the GDN arm keeps its
+// measured-parts name list.
 TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
   using namespace omarchy;
   const std::string nv = "NVIDIA GeForce RTX 5060 Ti";
   const std::string nv_other = "NVIDIA GeForce RTX 4090";
 
   CHECK(qmm_prefill_nax_bf16_default_part(nv));
-  CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
+  CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
   CHECK(gdn_prefill_coopmat16_nax_default_part(nv));
   CHECK(!gdn_prefill_coopmat16_nax_default_part(nv_other));
 
@@ -3955,6 +3957,7 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
     omarchy::env_note_eval();
     CHECK(!qmm_prefill_nax_bf16_default_part(nv));
+    CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
     omarchy::env_note_eval();
     CHECK(qmm_prefill_nax_bf16_default_part(nv_other));

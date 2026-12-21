@@ -2798,14 +2798,22 @@ inline bool gather_qmm_tile_coopmat8_expert_part(
 // Mesa 26.3.1, pin32 wave64 WMMA: 9/9 4-pair ABBA wins 1.32x-5.96x across
 // M=64..2048, float64 max_abs<=0.000580; receipts/2026-12-13-wFW-radv-
 // gfx1201-fp-nax-gathermm.md).
-// MLX_OMARCHY_QMM_FP_NAX_BF16=1/0 overrides for tests and bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: the NAX prefill QMM path is capability-gated, not
+// name-listed — subgroup_size==32 or a legal 32-lane pin at the tile width,
+// the advertised <dtype> 16x16x16 coopmat shape, and the shared-memory
+// floor are all still enforced at the call site). Measured wins remain
+// G17C and RADV GFX1201; newly admitted capable parts ride the same shader
+// and shape contract and can opt out per part.
+// MLX_OMARCHY_QMM_FP_NAX_BF16=0 opts out; =1 is accepted for tests and
+// bisection (caps still apply). Pure.
 inline bool qmm_prefill_fp_nax_bf16_default_part(
     const std::string& device_name) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // Direct 16x16x16 cooperative-matrix sorted-expert dense GatherMM
 // (gather_mm_tile_coopmat16_{bf16,f16}.comp): default on Apple G17C (M5 Max
@@ -2908,15 +2916,22 @@ inline bool matmul_f16_nax_default_part(const std::string& device_name) {
 // 16x16x16 coopmat): Qwen3.8-9B-4bit pp=1024/1537 4-pair ABBA
 // +31.7%/+43% e2e prefill vs the CMAT16 arm, identical greedy ids in all
 // legs (receipts/2026-12-11-rtx-5060ti-nax-prefill.md).
-// MLX_OMARCHY_QMM_NAX_BF16=1/0 overrides for tests and A/B bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: capability-gated, not name-listed — the advertised
+// bf16 16x16x16 coopmat shape, subgroup_size==32 or a legal 32-lane pin at
+// the tile width, and the shared-memory floor are all still enforced at the
+// call site). Measured wins remain G17C, RADV GFX1201 and RTX 5060 Ti;
+// newly admitted capable parts ride the same shader and shape contract and
+// can opt out per part.
+// MLX_OMARCHY_QMM_NAX_BF16=0 opts out; =1 is accepted for tests and A/B
+// bisection (caps still apply). Pure.
 inline bool qmm_prefill_nax_bf16_default_part(
     const std::string& device_name) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos ||
-         device_name.find("RTX 5060 Ti") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // 16x16x16 dense direct matmul (matmul_coopmat_direct.comp -DCMAT16) in
 // place of both fp32 8x8x8 routes (MatmulBF16Coopmat and the 8x8x8 direct
@@ -2947,14 +2962,22 @@ inline bool sdpa_flash_coopmat16_nax_f16_default_part(
 // 26.3.1, pin32 wave64 WMMA: 9/9 4-pair ABBA wins 1.44x-6.28x across
 // M=64..2048, float64 max_abs<=0.000119; receipts/2026-12-13-wFW-radv-
 // gfx1201-fp-nax-gathermm.md).
-// MLX_OMARCHY_QMM_FP_NAX_F16=1/0 overrides for tests and bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: capability-gated, not name-listed — the advertised
+// f16 16x16x16 coopmat shape, subgroup_size==32 or a legal 32-lane pin at
+// the tile width, and the shared-memory floor are all still enforced at the
+// call site). Measured wins remain G17C and RADV GFX1201; newly admitted
+// capable parts ride the same shader and shape contract and can opt out
+// per part.
+// MLX_OMARCHY_QMM_FP_NAX_F16=0 opts out; =1 is accepted for tests and
+// bisection (caps still apply). Pure.
 inline bool qmm_prefill_fp_nax_f16_default_part(
     const std::string& device_name) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // Dense 16x16x16 bf16 cooperative-matrix GEMM (matmul_coopmat16_nax_bf16.comp):
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
@@ -2971,13 +2994,21 @@ inline bool matmul_bf16_nax_default_part(const std::string& device_name) {
 // 26.3.1, pin32 wave64 WMMA: 12/12 op-level q4/q8 g32/64/128 cells win
 // 1.58x-8.61x with float64 max_abs<=0.000097; receipts/2026-12-13-wFW-radv-
 // gfx1201-coopmat16-moe-f16.md).
-// MLX_OMARCHY_QMM_NAX_F16=1/0 overrides for tests and bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: capability-gated, not name-listed — the advertised
+// f16 16x16x16 coopmat shape, subgroup_size==32 or a legal 32-lane pin at
+// the tile width, and the shared-memory floor are all still enforced at the
+// call site). Measured wins remain G17C and RADV GFX1201; newly admitted
+// capable parts ride the same shader and shape contract and can opt out
+// per part.
+// MLX_OMARCHY_QMM_NAX_F16=0 opts out; =1 is accepted for tests and bisection
+// (caps still apply). Pure.
 inline bool qmm_prefill_nax_f16_default_part(const std::string& device_name) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):

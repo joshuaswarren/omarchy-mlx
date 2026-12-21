@@ -10854,24 +10854,28 @@ TEST_CASE("gather_qmm_tile_affine_coopmat16 5-bit equals the bf16 gather_mm tile
   check({4, 4, 4, 4, 4, 4, 4, 4, 15, 17}, 64);
 }
 
-TEST_CASE("qmm_prefill_fp_nax_bf16_default_part gates to G17C and RADV GFX1201") {
+TEST_CASE("qmm_prefill_fp_nax_bf16_default_part is capability-gated with env override") {
   unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
   omarchy::env_note_eval();
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 (G13G B1)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 (G18G A0)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  // Unset: default ON for every device name — admission is decided by the
+  // dispatch caps (32-lane subgroup + advertised 16x16x16 coopmat + shared
+  // memory), not by a per-part name list.
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 (G18G A0)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
   CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
-  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
-  omarchy::env_note_eval();
-  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "0", 1);
   omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(omarchy::qmm_prefill_fp_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
   omarchy::env_note_eval();
 }
@@ -14114,17 +14118,23 @@ TEST_CASE("GatedDeltaPrefillCoopmat16NaxBF16 default gate and numerical parity")
 
 TEST_CASE("QmmPrefillFpCoopmat16NaxF16 handles nvfp4 mxfp4 and mxfp8 prefill accurately") {
   unsetenv("MLX_OMARCHY_QMM_FP_NAX_F16");
+  omarchy::env_note_eval();
+  // Unset: default ON for every device name — admission is decided by the
+  // dispatch caps, not by a per-part name list.
   CHECK(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::qmm_prefill_fp_nax_f16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_f16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M1 Max (G13C)"));
-  CHECK_FALSE(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M2 Max (G14C)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_f16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M1 Max (G13C)"));
+  CHECK(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M2 Max (G14C)"));
   setenv("MLX_OMARCHY_QMM_FP_NAX_F16", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::qmm_prefill_fp_nax_f16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_QMM_FP_NAX_F16", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::qmm_prefill_fp_nax_f16_default_part("Apple M1 Max (G13C)"));
   unsetenv("MLX_OMARCHY_QMM_FP_NAX_F16");
+  omarchy::env_note_eval();
 
   if (!compute_available()) {
     return;
@@ -14432,21 +14442,28 @@ TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16Hd256 default gate and numerical parit
   run_sdpa_hd256(1, 8, 2, 73, 73);
   run_sdpa_hd256(2, 4, 2, 37, 89);
 }
-TEST_CASE("qmm_prefill_nax_bf16_default_part gates to G17C only") {
+TEST_CASE("qmm_prefill_nax_bf16_default_part is capability-gated with env override") {
   unsetenv("MLX_OMARCHY_QMM_NAX_BF16");
   omarchy::env_note_eval();
-  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 (G13G B1)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 (G18G A0)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
-  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
-  setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
-  omarchy::env_note_eval();
+  // Unset: default ON for every device name — admission is decided by the
+  // dispatch caps (32-lane subgroup + advertised 16x16x16 coopmat + shared
+  // memory), not by a per-part name list.
   CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 (G13G B1)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M2 Max (G14C C0)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 (G18G A0)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("llvmpipe (LLVM 19.1.7, 128 bits)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("NVIDIA GeForce RTX 5060 Ti"));
   setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
   omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M5 Max (G17C B1)"));
+  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
+  setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(omarchy::qmm_prefill_nax_bf16_default_part("Apple M1 Max (G13C C0)"));
   unsetenv("MLX_OMARCHY_QMM_NAX_BF16");
   omarchy::env_note_eval();
 }
@@ -14659,17 +14676,23 @@ TEST_CASE("MatmulF16Coopmat16Nax matches reference across NN NT TN TT and ragged
 
 TEST_CASE("QmmPrefillCoopmat16NaxF16 default gate and numerical parity") {
   unsetenv("MLX_OMARCHY_QMM_NAX_F16");
+  omarchy::env_note_eval();
+  // Unset: default ON for every device name — admission is decided by the
+  // dispatch caps, not by a per-part name list.
   CHECK(omarchy::qmm_prefill_nax_f16_default_part("Apple M5 Max (G17C B1)"));
   CHECK(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("Apple M1 Max (G13C)"));
-  CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("Apple M2 Max (G14C)"));
+  CHECK(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 7600 (RADV NAVI33)"));
+  CHECK(omarchy::qmm_prefill_nax_f16_default_part("Apple M1 Max (G13C)"));
+  CHECK(omarchy::qmm_prefill_nax_f16_default_part("Apple M2 Max (G14C)"));
   setenv("MLX_OMARCHY_QMM_NAX_F16", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::qmm_prefill_nax_f16_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_QMM_NAX_F16", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::qmm_prefill_nax_f16_default_part("Apple M1 Max (G13C)"));
   unsetenv("MLX_OMARCHY_QMM_NAX_F16");
+  omarchy::env_note_eval();
 
   if (!compute_available()) {
     return;
