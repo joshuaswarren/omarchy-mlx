@@ -65,18 +65,47 @@ magnitude below the per-call overhead.
    while `switch_mlp` cost grows with rows — relative overhead falls but
    never crosses zero even when every row is forced to the cheapest k=4.
 
+## Router-entropy distribution on the real checkpoint (follow-up, same day)
+
+The gap listed under "Not measured" below is now closed. `entropy_probe.py` (macstudio,
+`mlx-q38-venv`, mlx-lm 0.32.1.dev + the checkpoint's own qwen4_exp module —
+gate math identical to the vendored block) wrapped all 40
+`SparseMoeBlock.gate` Linears on `cos401-qwen4-35b-jwcore-r13-4bit`
+(256 experts, top-8, hidden 2048) and ran 46 diverse prompts (~725 token
+positions, prefill covers every routed position). Per-token Shannon
+entropy of the full softmax routing distribution — the exact quantity the
+gate thresholds on — was recorded per layer; one host sync at the end.
+
+Result at the shipped defaults t4=1.0 / t6=2.0 nats, n=29,000 row-samples
+(725 tokens × 40 layers):
+
+- k4 = 0, k6 = 0, k8 = 29,000 — **100% of routed rows stay at top-8**.
+- Mean entropy 5.371 nats vs the uniform maximum ln(256) = 5.545; the
+  histogram is a spike in the 5.0–5.5-nat bins with no low-entropy tail.
+
+The router on this checkpoint is near-uniform (consistent with
+aux-loss-free load balancing): there is no confident subpopulation for an
+entropy threshold to separate, so adaptive top-k buys ~0% expert savings
+at ANY threshold — the lever is dead at the algorithm level, independent
+of implementation cost. Caveat: measured on the jwcore-r13 fine-tune;
+decode positions were not sampled separately (same gate, same
+distribution expected).
+
+Script and raw per-layer JSON committed beside this receipt:
+`receipts/2026-12-21-wAX-adaptive-topk-falsified/{entropy_probe.py,
+entropy-results.json}` (run on macstudio `mlx-q38-venv`).
+
 ## Verdict
 
-**Falsified as a Python-level lever at every measured shape** — decode
-(rows 1, 8) and prefill/batch (rows 64, 256). A shipping version needs the
-routing decision and the tiered expert dispatch fused into one on-device
-path (Metal kernel or graph-level segmentation without host sync); the
-Python orchestration layer measured here cannot pay for its own sync.
+**Falsified at three levels**: (1) Python orchestration overhead exceeds
+the expert saving at every measured shape — decode (rows 1, 8) and
+prefill/batch (rows 64, 256); (2) the router entropy distribution on the
+real checkpoint is a spike at ~5.4/5.55 nats with zero rows under the
+shipped thresholds, so no implementation saves anything; (3) therefore no
+fused on-device version is worth building for this model.
 
 ## Not measured
 
-- Real router-entropy distributions on a live model (benches used uniform
-  random logits; thresholds were forced, so tier mix is untested — but the
-  overhead floor is independent of tier mix).
-- A fused implementation (no sync, single dispatch); that is the only
-  shape that could beat stock and is out of scope for this receipt.
+- A fused implementation (no sync, single dispatch); moot given the
+  entropy result above — even a zero-overhead fused version saves
+  nothing when every row routes at k=8.
