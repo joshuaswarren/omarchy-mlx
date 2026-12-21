@@ -1,6 +1,6 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Compare the production scan to the in-order reference on the same Vulkan device.
-set -eu
+set -euo pipefail
 unset GDN_CAP_DIR
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)

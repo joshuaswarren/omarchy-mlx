@@ -34,7 +34,7 @@
     "git show 24a9bcec9f4e56b28af525c222e018f47a150b8a:$b/gdn_prefill_bench.c > bench.c; cc -O2 bench.c -lvulkan -o bench",
     "for k in before after; do glslc -O --target-env=vulkan1.3 $k.comp -o $k.spv; spirv-val --target-env vulkan1.3 $k.spv; done; sha256sum before.spv after.spv; if cmp -s before.spv after.spv; then exit 1; fi",
     "for i in 0 1 2 3 4 5 6; do for T in 2 4 32 63; do GDN_C=$T ./bench $T 32 4 before.spv after.spv; GDN_C=$T ./bench $T 32 4 after.spv before.spv; done; done",
-    "sh $b/test_parity.sh; glslc -O --target-env=vulkan1.3 -DLEGACY_PRODUCTS=1 before.comp -o ref.spv",
+    "bash $b/test_parity.sh; glslc -O --target-env=vulkan1.3 -DLEGACY_PRODUCTS=1 before.comp -o ref.spv",
     "for F in 0 1 2 3 4 5 6 7; do for T in 3 17 65 128 129; do GDN_C=64 ./bench $T 32 $F before.spv after.spv ref.spv; done; done"
   ],
   "method": "Bounded by 120 s per batch. Discard i=0. Six AB/BA blocks; each invocation checks bits then alternates A and B in argument order over three rounds. Each sample is the harness minimum of three CLOCK_MONOTONIC submit-through-fence times divided by three dispatches. Report medians over 12 paired samples per T. T=4 has high wall-time variance. Repeated after review with identical SPIR-V and a harness that stops at the first supported device. Main results use that final harness. The initial run and the 40-case comparison use the preceding harness on the same single-adapter system.",
