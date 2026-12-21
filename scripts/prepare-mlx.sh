@@ -445,6 +445,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # intermediate_states, and the backend/gpu Metal include guard under omarchy.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-033-api-port.patch"
+# M2Optimizer (arXiv:2612.29715): export the overlay module from
+# mlx.optimizers; the module itself arrives via overlay/python/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-m2-optimizer.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
