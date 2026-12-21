@@ -33,8 +33,16 @@ class TestGfx1201FastOnlyDefault(unittest.TestCase):
             "RADV GFX1201 missing from qmm_g14c_fast_only_default_part "
             "(receipt 2026-12-21-rx9070-g14c-fast-only)",
         )
-        # The env override still takes precedence over device match.
-        self.assertIn("MLX_OMARCHY_G14C_FAST_ONLY", body)
+        # The env override still takes precedence over device match:
+        # the env branch must run before any device_name.find() check.
+        env_at = body.find('env_str("MLX_OMARCHY_G14C_FAST_ONLY")')
+        self.assertNotEqual(env_at, -1, "MLX_OMARCHY_G14C_FAST_ONLY env "
+                            "branch missing from qmm_g14c_fast_only_default_part")
+        first_match = body.find("device_name.find(")
+        self.assertTrue(
+            0 <= env_at < first_match,
+            "env override must be evaluated before the device-name matches",
+        )
 
 
 if __name__ == "__main__":
