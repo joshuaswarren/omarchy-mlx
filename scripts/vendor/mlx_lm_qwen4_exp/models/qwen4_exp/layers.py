@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -502,6 +503,26 @@ class MLP(nn.Module):
         return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def _adaptive_topk_thresholds() -> tuple[float, float] | None:
+    """Entropy cutoffs for adaptive MoE top-k, or None when disabled.
+
+    ``MLX_OMARCHY_MOE_ADAPTIVE_TOPK=1`` opts in; ``*_T4``/``*_T6`` are the
+    router-entropy cutoffs in nats over the full softmax routing
+    distribution (defaults 1.0 / 2.0, T4 clamped to <= T6). Unset or
+    malformed values keep the trained top-k path bit-exact.
+    """
+    if os.environ.get("MLX_OMARCHY_MOE_ADAPTIVE_TOPK") != "1":
+        return None
+    try:
+        t4 = float(os.environ.get("MLX_OMARCHY_MOE_ADAPTIVE_T4", "1.0"))
+        t6 = float(os.environ.get("MLX_OMARCHY_MOE_ADAPTIVE_T6", "2.0"))
+    except ValueError:
+        return None
+    if not (math.isfinite(t4) and math.isfinite(t6)):
+        return None
+    return min(t4, t6), max(t4, t6)
+
+
 class SparseMoeBlock(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -515,8 +536,74 @@ class SparseMoeBlock(nn.Module):
         self.shared_expert = MLP(args.hidden_size, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
 
+    def _adaptive_call(
+        self, x: mx.array, logits: mx.array, t4: float, t6: float
+    ) -> mx.array:
+        """Per-row top-k in {4, 6, 8} gated on router entropy.
+
+        Rows whose Shannon entropy over the full softmax routing
+        distribution falls under ``t4`` run k=4, under ``t6`` run k=6,
+        and the rest run the trained k=8. Rows are permuted into
+        contiguous tier segments so each tier is one dense experts call,
+        then the permutation is inverted on the way out; with every row
+        at k=8 the result is bit-identical to the stock path.
+        """
+        probs = mx.softmax(logits, axis=-1)
+        h = -(probs * mx.log(mx.maximum(probs, 1e-30))).sum(axis=-1)
+        k_row = mx.where(h <= t4, 4, mx.where(h <= t6, 6, 8))
+        hidden = x.shape[-1]
+        x2 = mx.reshape(x, (-1, hidden))
+        logits2 = mx.reshape(logits, (-1, logits.shape[-1]))
+        ks = mx.reshape(k_row, (-1,)).tolist()
+        rows = len(ks)
+        order = sorted(range(rows), key=ks.__getitem__)
+        inv = [0] * rows
+        counts = {4: 0, 6: 0, 8: 0}
+        for i, r in enumerate(order):
+            inv[r] = i
+            counts[ks[r]] += 1
+        order_mx = mx.array(order, dtype=mx.int32)
+        inv_mx = mx.array(inv, dtype=mx.int32)
+        outs = []
+        pos = 0
+        for k_t in (4, 6, 8):
+            n_t = counts[k_t]
+            if n_t == 0:
+                continue
+            r_mx = order_mx[pos : pos + n_t]
+            x_t = mx.take(x2, r_mx, axis=0)
+            lg_t = mx.take(logits2, r_mx, axis=0)
+            idx_t = mx.argpartition(-lg_t, k_t - 1, axis=-1)[..., :k_t]
+            idx_t = mx.stop_gradient(idx_t)
+            w_t = mx.softmax(mx.take_along_axis(lg_t, idx_t, axis=-1), axis=-1)
+            e_t = self.switch_mlp(x_t, idx_t)
+            if (
+                os.environ.get("MLX_OMARCHY_MOE_COMBINE", "1") != "0"
+                and hasattr(mx.fast, "inkling_moe_combine")
+                and e_t.dtype == mx.bfloat16
+                and w_t.dtype == mx.float32
+                and x.dtype == mx.bfloat16
+                and mx.default_device() == mx.gpu
+            ):
+                o_t = mx.fast.inkling_moe_combine(e_t, w_t)
+            else:
+                o_t = (e_t * w_t[..., None]).sum(axis=-2).astype(x.dtype)
+            outs.append(o_t)
+            pos += n_t
+        y_sorted = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
+        out = mx.reshape(mx.take(y_sorted, inv_mx, axis=0), x.shape)
+        return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+
     def __call__(self, x: mx.array) -> mx.array:
         logits = self.gate(x.astype(mx.float32))
+        thresholds = _adaptive_topk_thresholds()
+        if (
+            thresholds is not None
+            and self.top_k == 8
+            and logits.shape[-1] > 8
+            and x.size != 0
+        ):
+            return self._adaptive_call(x, logits, *thresholds)
         idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
         idx = mx.stop_gradient(idx)
         # The softmax of the top-k logits: the reference's renormalized top-k.
