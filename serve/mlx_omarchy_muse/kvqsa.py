@@ -95,6 +95,7 @@ class KVQSACache(FractionalQ4KVCache):
         self._blk_pend_fill = None   # [B,Hk,64] fp32 counts
         self._sealed_blocks = 0
         self._geom = None            # (B, Hk, D) once known
+        self._last_sel = None        # diagnostic: last sparse gather indices
 
     # -- geometry ------------------------------------------------------------
 
@@ -280,6 +281,13 @@ class KVQSACache(FractionalQ4KVCache):
                 and self._geom is not None):
             Hk = self.caches[0].keys.shape[1]
             pin_start = max(0, self.offset - cfg.pin_recent)
+            # Snap the pin boundary down to the block grid: with a
+            # floor-divided routed_blocks count the straddling block is
+            # excluded from routing, and its members below the raw
+            # pin_start would fall outside both the routed set and the
+            # pinned tail — unreachable positions. Pinning the whole
+            # straddling block costs at most r-1 extra tokens.
+            pin_start -= pin_start % cfg.block_ratio
             routed_blocks = pin_start // cfg.block_ratio
             routed_sel = None
             if routed_blocks > 0:
@@ -303,10 +311,6 @@ class KVQSACache(FractionalQ4KVCache):
                            + mx.arange(cfg.block_ratio, dtype=mx.int32)
                            [None, None, None, :])
                 members = members.reshape(B, L, -1)
-                # Members past pin_start can only come from the straddling
-                # last routed block; alias them to pin_start, which the
-                # pinned tail already contributes (unique() dedupes).
-                members = mx.where(members < pin_start, members, pin_start)
                 pieces.append(members.reshape(-1))
             if pin_start < self.offset:
                 pieces.append(mx.arange(pin_start, self.offset,
@@ -320,6 +324,7 @@ class KVQSACache(FractionalQ4KVCache):
                 idx = mx.array(idx_np, mx.int32)
                 if idx.shape[0] < self.offset:
                     sel = idx
+        self._last_sel = sel
 
         if sel is None:
             k, v = self._fetch(keys.dtype, values.dtype)
@@ -531,6 +536,10 @@ class KVQSACache(FractionalQ4KVCache):
         if self._blk_pend is not None:
             self._blk_pend = self._blk_pend[batch_indices]
             self._blk_pend_fill = self._blk_pend_fill[batch_indices]
+            # Batch dim changed; keep _geom in step or the next append
+            # raises a spurious geometry error.
+            self._geom = (self._blk_pend.shape[0], self._blk_pend.shape[1],
+                          self._blk_pend.shape[3])
 
     def extract(self, idx):
         c = KVQSACache(self.kvqsa)
@@ -545,9 +554,9 @@ class KVQSACache(FractionalQ4KVCache):
         c._sealed_blocks = self._sealed_blocks
         for cc, sc in zip(c.caches, self.caches):
             cc.offset = sc.offset
-        if self._blk_pend is not None:
-            c._geom = (self._blk_pend.shape[0], self._blk_pend.shape[1],
-                       self._blk_pend.shape[3])
+        if c._blk_pend is not None:
+            c._geom = (c._blk_pend.shape[0], c._blk_pend.shape[1],
+                       c._blk_pend.shape[3])
         return c
 
     @classmethod
@@ -565,11 +574,16 @@ class KVQSACache(FractionalQ4KVCache):
                 caches[0].caches[i].offset,
             ))
             for i in range(len(caches[0].caches)))
+        # Sealed and pending regions are allocated independently: below
+        # 64 blocks (256 tokens at r=4) the whole index lives in the
+        # pending window and _blk_sealed is still None. Merge each region
+        # on its own presence or short-context batches lose the index.
         if caches[0]._blk_sealed is not None:
             merged._blk_sealed = mx.concatenate(
                 [c._blk_sealed for c in caches], axis=0)
             merged._blk_sealed_fill = mx.concatenate(
                 [c._blk_sealed_fill for c in caches], axis=0)
+        if caches[0]._blk_pend is not None:
             merged._blk_pend = mx.concatenate(
                 [c._blk_pend for c in caches], axis=0)
             merged._blk_pend_fill = mx.concatenate(

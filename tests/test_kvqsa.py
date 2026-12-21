@@ -279,6 +279,83 @@ def test_filter_and_extract_slice_block_index():
     np.testing.assert_allclose(s2, s1[1:2], rtol=1e-5, atol=1e-4)
 
 
+def test_extract_and_filter_keep_geometry_for_next_append():
+    """Batch-56b: extract() took _geom from the parent and filter() never
+    updated it, so the next append after either raised a geometry error."""
+    rng = np.random.default_rng(51)
+    cache = KVQSACache(_cfg())
+    k = mx.concatenate([_keys(rng, T=30), _keys(rng, T=30)], axis=0)  # B=2
+    _feed(cache, k)
+
+    sub = cache.extract(1)
+    assert sub._geom is not None and sub._geom[0] == 1
+    _feed(sub, _keys(rng, T=1))  # must not raise; B=1 matches _geom
+    kd = _npf(sub._fetch(mx.float32, mx.float32)[0])
+    exp_sums, exp_fills = _ref_block_sums(kd, 4)
+    sums, fills = _index_sums(sub)
+    np.testing.assert_allclose(sums, exp_sums, rtol=1e-5, atol=1e-4)
+    np.testing.assert_array_equal(fills, exp_fills)
+
+    cache.filter([0])
+    assert cache._geom is not None and cache._geom[0] == 1
+    _feed(cache, _keys(rng, T=1))
+    kd = _npf(cache._fetch(mx.float32, mx.float32)[0])
+    exp_sums, exp_fills = _ref_block_sums(kd, 4)
+    sums, fills = _index_sums(cache)
+    np.testing.assert_allclose(sums, exp_sums, rtol=1e-5, atol=1e-4)
+    np.testing.assert_array_equal(fills, exp_fills)
+
+
+def test_merge_preserves_pending_block_index():
+    """Batch-56b: merge() gated the whole block index on _blk_sealed, so
+    batches under 256 tokens (index entirely in the pending window)
+    merged with no index at all."""
+    rng = np.random.default_rng(57)
+    a, b = KVQSACache(_cfg()), KVQSACache(_cfg())
+    _feed(a, _keys(rng, T=100))
+    _feed(b, _keys(rng, T=100))
+    assert a._blk_sealed is None and a.offset == 100  # all pending
+
+    merged = KVQSACache.merge([a, b])
+    assert merged.offset == 100 and merged._blk_pend is not None
+    kd = _npf(merged._fetch(mx.float32, mx.float32)[0])
+    exp_sums, exp_fills = _ref_block_sums(kd, 4)
+    sums, fills = _index_sums(merged)
+    np.testing.assert_allclose(sums, exp_sums, rtol=1e-5, atol=1e-4)
+    np.testing.assert_array_equal(fills, exp_fills)
+
+    # The merged index keeps accumulating correctly.
+    _feed(merged, _keys(rng, B=2, T=1))
+    kd = _npf(merged._fetch(mx.float32, mx.float32)[0])
+    exp_sums, exp_fills = _ref_block_sums(kd, 4)
+    sums, fills = _index_sums(merged)
+    np.testing.assert_allclose(sums, exp_sums, rtol=1e-5, atol=1e-4)
+    np.testing.assert_array_equal(fills, exp_fills)
+
+
+def test_pin_boundary_snaps_to_block_grid():
+    """Batch-56b: pin_start % block_ratio != 0 left the straddling block's
+    below-pin members outside both the routed set and the pinned tail."""
+    rng = np.random.default_rng(61)
+    # offset 40 after the decode store -> pin_start 27, mid-block (r=4).
+    cfg = _cfg(pin_recent=13, sparse_tokens=4, block_ratio=4,
+               max_sparse_prompt=8)
+    cache = KVQSACache(cfg)
+    _feed(cache, _keys(rng, T=39))
+    B, H, L, D = 1, 8, 1, 32
+    queries = mx.array(rng.normal(0, 1, (B, H, L, D)).astype(np.float32),
+                       mx.bfloat16)
+    k_sel, _, _ = cache.store_and_select(
+        _keys(rng, T=1), _keys(rng, T=1), queries, D**-0.5, None)
+    assert cache.offset == 40 and cache._last_sel is not None
+    sel = set(int(i) for i in np.asarray(cache._last_sel))
+    # The pin boundary snaps to the block grid: 27 -> 24, so positions
+    # 24..39 are always gathered. Before the fix, 24..26 were unreachable.
+    assert set(range(24, 40)) <= sel
+    assert max(sel) == 39 and min(sel) >= 0
+    assert k_sel.shape[2] == len(sel)
+
+
 def test_env_config(monkeypatch):
     monkeypatch.delenv("MLX_OMARCHY_KVQSA", raising=False)
     assert KVQSAConfig.from_env() is None
@@ -299,9 +376,12 @@ def test_prefill_shape_still_routes_on_decode():
     cfg = _cfg(max_sparse_prompt=8)
     cache = KVQSACache(cfg)
     dense = FractionalQ4KVCache()
-    k = _keys(rng, T=40)
-    v = _keys(rng, T=40)
-    queries = mx.zeros((1, 8, 40, 32), mx.bfloat16)
+    # T=200 keeps the routed region (pin_start..0) larger than the
+    # sparse_tokens budget after the block-aligned pin snap, so decode
+    # still takes the sparse path.
+    k = _keys(rng, T=200)
+    v = _keys(rng, T=200)
+    queries = mx.zeros((1, 8, 200, 32), mx.bfloat16)
     out = cache.store_and_select(k, v, queries, 32**-0.5, "causal")
     kd, vd = dense.update_and_fetch(k, v)
     np.testing.assert_array_equal(_npf(out[0]), _npf(kd))
