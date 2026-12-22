@@ -142,6 +142,7 @@ def test_gpu_runtime_times_every_selected_leg(monkeypatch, capsys):
 def test_available_metal_is_not_a_refusal(monkeypatch):
     rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=True,
                         system="Darwin")
+    assert rc == 0 and len(timed) == len(SELECTED)
 
 
 def test_linux_metal_false_is_not_a_refusal(monkeypatch):
@@ -150,7 +151,6 @@ def test_linux_metal_false_is_not_a_refusal(monkeypatch):
     # this must reach the timed legs.
     rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=False,
                         system="Linux")
-    assert rc == 0 and len(timed) == len(SELECTED)
     assert rc == 0 and len(timed) == len(SELECTED)
 
 
