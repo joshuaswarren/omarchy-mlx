@@ -593,10 +593,8 @@ class Attention(nn.Module):
         self,
         hidden_states: mx.array,
         query_states: mx.array,
-        key_states: mx.array,
-        value_states: mx.array,
+        rows_meta: list,
         relative_states: mx.array,
-        caches: list,
         *,
         rel_raw: mx.array | None = None,
         gate: mx.array | None = None,
@@ -608,7 +606,10 @@ class Attention(nn.Module):
         # kernels, MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1). The rel-logits mask
         # and the cache update stay per row and every stacked operand is
         # value-identical to the per-row path, so the result is
-        # bit-identical to running _attend row by row.
+        # bit-identical to running _attend row by row. rows_meta[i] holds
+        # (kk, vv, S, end, rot_idx, is_rot) captured when the caller ran
+        # update_and_fetch in-loop: later rows may advance a shared cache,
+        # so these must not be re-read from the cache object here.
         G = hidden_states.shape[0]
         if gate is None:
             gate = self.gate_proj(hidden_states)
@@ -626,25 +627,8 @@ class Attention(nn.Module):
         rows_kv: list = [None] * G
         masks: list = [None] * G
         for i in range(G):
-            ks_i = (
-                key_states[i : i + 1]
-                .reshape(1, 1, self.num_key_value_heads, -1)
-                .transpose(0, 2, 1, 3)
-            )
-            vs_i = (
-                value_states[i : i + 1]
-                .reshape(1, 1, self.num_key_value_heads, -1)
-                .transpose(0, 2, 1, 3)
-            )
-            cache = caches[i]
-            kk, vv = cache.update_and_fetch(ks_i, vs_i)
+            kk, vv, S, end, rot_idx, is_rot = rows_meta[i]
             rows_kv[i] = (kk, vv)
-            S = kk.shape[2]
-            end = int(cache.offset)
-            is_rot = isinstance(
-                cache, (RotatingKVCache, BatchRotatingKVCache)
-            )
-            rot_idx = int(cache._idx) if is_rot else 0
             if use_mask_norm:
                 masks[i] = mx.fast.inkling_rel_logits_mask_norm(
                     rel_in[i].reshape(1, self.num_heads, -1),
@@ -2264,6 +2248,7 @@ class DecoderLayer(nn.Module):
                     )
                 outs = [None] * B
                 deferred = []
+                deferred_meta = []
                 for k in range(B):
                     if on_next is not None:
                         on_next(k)
@@ -2296,8 +2281,25 @@ class DecoderLayer(nn.Module):
                             v_b[k : k + 1].transpose(0, 2, 1, 3),
                         )
                         outs[k] = attn.o_proj(attn_row)
-                    elif sdpa_rows_ok:
+                    elif sdpa_rows_ok and kvs[k] is not None:
+                        kk_k, vv_k = kvs[k].update_and_fetch(
+                            k_b[k : k + 1].transpose(0, 2, 1, 3),
+                            v_b[k : k + 1].transpose(0, 2, 1, 3),
+                        )
+                        is_rot_k = isinstance(
+                            kvs[k], (RotatingKVCache, BatchRotatingKVCache)
+                        )
                         deferred.append(k)
+                        deferred_meta.append(
+                            (
+                                kk_k,
+                                vv_k,
+                                kk_k.shape[2],
+                                int(kvs[k].offset),
+                                int(kvs[k]._idx) if is_rot_k else 0,
+                                is_rot_k,
+                            )
+                        )
                     else:
                         outs[k] = (
                             attn._attend(
@@ -2321,16 +2323,10 @@ class DecoderLayer(nn.Module):
                         mx.concatenate(
                             [q_b[k : k + 1] for k in deferred], axis=0
                         ),
-                        mx.concatenate(
-                            [k_b[k : k + 1] for k in deferred], axis=0
-                        ),
-                        mx.concatenate(
-                            [v_b[k : k + 1] for k in deferred], axis=0
-                        ),
+                        deferred_meta,
                         mx.concatenate(
                             [r_b[k : k + 1] for k in deferred], axis=0
                         ),
-                        [kvs[k] for k in deferred],
                         rel_raw=mx.concatenate(
                             [r4[k : k + 1] for k in deferred], axis=0
                         ),
