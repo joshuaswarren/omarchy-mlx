@@ -190,22 +190,35 @@ Named follow-ups:
      identical `k_state`/`v_state`/kv shapes, stack
      q4/k4/v4/r4 `[B,1,H,D]` + states `[B,3,C]`, un-gate
      `hidden_states.shape[0]==1` → N=B<=16.
-   - Same contract then extends to `inkling_conv_sdpa_decode` — concrete
-     scope measured 2026-12-22h: at the `_conv_sdpa_decode` call site
-     every operand except `past_keys`/`past_values` is already a stacked
-     `[B,...]` tensor (`q4/k4/v4/r4/kst/vst/kw/vw/sinks/gate`), so the
-     only per-row buffers are the two `RotatingKVCache` views. Design:
-     keep the push-constant `Params` unchanged (row 0 bases), add
-     binding 16 = readonly `RowMeta` buffer `{u32 nrows; u32
-     stride[N_OPERANDS]; struct {pk_off,pv_off,S} rows[]}` — `gy=B`,
-     each buffer read gains `row*stride[i]`, `matrix_k` reads
-     `rows[row].S`. The KV pool comes from `BatchRotatingKVCache`
-     ([B,Hkv,L,D] keys/values, one `update_and_fetch` per step) — the
-     row engine hands it a per-shape-group instance instead of per-row
-     `RotatingKVCache`s. Same-stage rows share `S` so `matrix_k` stays
-     uniform per group. bitwise-equal only if every per-row read picks
-     the same bytes — verify the same way (test_loopspec_exact CPU,
-     then realbench2 exact=True on a wheel build).
+   - ~~Same contract then extends to `inkling_conv_sdpa_decode`~~
+     corrected 2026-12-22i (instrumented on jw16): `_conv_sdpa_decode`
+     never fires in this workload — all ~665 calls/run return None on
+     `gate-none`/`sinks-none` because `packed` is false (no
+     `packed_qrgs`). The per-row floor is the generic
+     `mx.fast.scaled_dot_product_attention` single-ms outgate route
+     (kernel 1072) plus `inkling_rel_logits_mask_norm` (1439) inside
+     `Attention._attend`'s L==1 arm. Probed on jw16: B-stacked sdpa is
+     NOT bitwise-equal (max abs diff 9.5e-7 — different kernel route/
+     accumulation), and stacking decode rows on L is semantically wrong
+     (the mask kernel couples L rows causally). So pure-Python
+     batching of the sdpa pair is dead; the surviving design is a
+     shader variant of `SdpaDecodeSingleMsOutgateBF16Hd128` —
+     `...RowsBF16Hd128`: `gy=B`, push-constant Params carry row-0 bases
+     unchanged, new binding = readonly `RowMeta` buffer `{u32 nrows;
+     u32 stride[N_OPERANDS]; struct {pk_off,pv_off,S} rows[]}`, each
+     operand read gains `row*stride[i]`, `matrix_k` reads `rows[row].S`,
+     `mask`/`sinks`/`gate` gain per-row element offsets. Bitwise-equal
+     by construction (each row's serial reduction is unchanged — only
+     its buffer bases vary). The KV pool comes from
+     `BatchRotatingKVCache` ([B,Hkv,L,D] keys/values, one
+     `update_and_fetch` per step) — the row engine hands it a
+     per-shape-group instance instead of per-row `RotatingKVCache`s.
+     Same-stage rows share `S` so `matrix_k` stays uniform per group.
+     A sibling `InklingRelLogitsMaskRows` variant (per-row
+     `end`/`rot_idx`/`S` in the same RowMeta block, `gy=B*Hq`) batches
+     the 1439 half on the same plumbing. Verify the same way
+     (test_loopspec_exact CPU, then realbench2 exact=True on a wheel
+     build).
      Census 2026-12-22h (16 tokens, post-0b9c2151b): kernel ids are
      `ComputeKernel` enum ordinals — 934 QmmVecWordSubgroupBF16Q8G64R2S16W2
      (3482), 613 QmmVecWordSubgroupBF16Q8G64 (1825), 1128 CopyGeneralU128
@@ -214,11 +227,12 @@ Named follow-ups:
      SdpaDecodeSingleMsOutgateBF16Hd128 (1061 — the scoped target),
      1077 InklingMessageGatePreDownR2Vec4Sg32BF16 (1008), 1062
      InklingRmsNormCastVec4Sg32BF16 (1008). Note 1439 dispatches
-     gy=Hq*L and reads r by (row,head) strides — already row-aware;
-     its per-row calls may batch in pure Python where rows share the
-     (end, rot_idx, S) scalar tuple (same-stage rows share cache
-     offsets). SdpaDecodeRowsBF16Hd128 (enum 531) is a verify-row
-     kernel (gy=q_len, one shared KV), not a per-row-KV batch kernel.
+     gy=Hq*L and reads r by (row,head) strides — already row-aware —
+     but its L axis is causally coupled, so decode rows cannot stack
+     there (probed 2026-12-22i: stacked-L masks differ bitwise and are
+     semantically wrong). SdpaDecodeRowsBF16Hd128 (enum 531) is a
+     verify-row kernel (gy=q_len, one shared KV), not a per-row-KV
+     batch kernel.
      ~~`depth_attention*`~~ DONE 2026-12-22f: the kernel's
      `blocks` arg was already `(K,N,D)` per-row-bank aware — pure Python
      stacking. ~~fp32 message-gate Linears not bit-stable~~ corrected
@@ -345,8 +359,11 @@ boundary modes). Census: PostAttnConvNormSplit 1013 → 743 (remaining
 27209. `test_loopspec_exact` PASS; realbench2 128 **exact=True**,
 loopspec arm 22.19 → 23.03 tok/s (0.83x). `depth_attention` stays
 per-row: the kernel shares one blocks list across flattened N — batching
-it needs per-row block bases in the shader. `conv_sdpa_decode` needs
-pooled KV buffers (per-row `RotatingKVCache` objects today).
+it needs per-row block bases in the shader (superseded — see
+2026-12-22f). `conv_sdpa_decode` needs pooled KV buffers (per-row
+`RotatingKVCache` objects today) — superseded 2026-12-22i: that path is
+dead in this workload; the real target is the generic sdpa decode
+kernel, see the corrected scope above.
 
 **Status 2026-12-22f (lane w7Y, depth-attention row batching — pure
 Python):** the previous note was wrong — the `depth_attention` /
@@ -375,6 +392,20 @@ PASS; realbench2 128 **exact=True**, loopspec arm 23.28 → 23.88 tok/s
 (0.81x; plain arm swung 23.7–29.5 across runs — ratio noise band is
 ~±0.15, loopspec absolute is the stable signal: 20.36 → 23.88 across
 this session's five landings, +17%).
+
+**Status 2026-12-22i (lane w7Y, sdpa-pair instrumentation — scope
+correction):** instrumented `_conv_sdpa_decode` on jw16 — all ~665
+calls/run return None (`packed` false → `gate`/`sinks` kwargs empty),
+so the fused conv+sdpa path is dead in this workload and the earlier
+pooled-KV design was aimed at a cold path. The real per-row floor is
+`Attention._attend`'s L==1 arm: `inkling_rel_logits_mask_norm` (1439)
++ `mx.fast.scaled_dot_product_attention` single-ms outgate (1072).
+Probed both batch routes on jw16: B-stacked sdpa is not bitwise-equal
+(max abs 9.5e-7, different kernel route); L-stacked masks are
+semantically causal (wrong for decode rows). Pure-Python batching of
+the pair is disproved — the RowMeta shader-variant design above
+(retargeted at `SdpaDecodeSingleMsOutgateBF16Hd128` +
+`InklingRelLogitsMask*Rows`) is the remaining exact path.
 
 ## Files
 
