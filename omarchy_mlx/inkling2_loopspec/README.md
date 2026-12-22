@@ -651,3 +651,14 @@ the 58% hit rate is the only lever that shrinks BOTH terms (fewer
 dropped rows AND deeper chains -> bigger verify batches), and no
 available oracle (early-exit 58%, MTP 42% story/strong code, n-gram
 <=60% sparse) clears it on this model.
+
+**Status 2026-12-22s (lane w7Y, prompt sweep — direction closed):**
+loopspec vs plain greedy across 4 prompt classes on m2 (N=96): story
+0.75x (57% hits), code 0.74x (63%), facts 0.80x (70%), json 0.70x
+(61%). No prompt class rescues the ratio — even 70% hits leave 0.80x,
+consistent with the census ceiling (~0.88x fully-fused). The row-batch
+LoopSpec direction is closed on this model/backend: it needs both a
+materially better oracle than any measured candidate AND deeper verify
+batches; neither exists in the shipped machinery. The PR now carries
+the full negative-result ledger (2026-12-22o..s) plus the verified
+correctness machinery (SDPA_ROWS, fused arm, tau gate) as a receipt.
