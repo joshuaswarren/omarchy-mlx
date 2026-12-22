@@ -9,7 +9,11 @@ the seq kernel; T <= 8 and masks also route there).
 
 The flag is a per-dispatch config read: legs pin it with
 mx.config.scoped_update so env and thread caches cannot leak between
-arms. A companion parity contract lives in
+arms. mx.config accepts unknown keys, so the tool first checks that the
+loaded MLX library carries the flag's name and exits with a named message
+when it does not: against such a build both arms run one kernel and the
+"speedup" is noise. Every rep's result is evaluated, so a leg times reps
+kernel runs, not one. A companion parity contract lives in
 scripts/check-gdn-seq-slc-pf-exact.py (bit-identical outputs, run it first —
 a bench number against a divergent kernel is not evidence).
 
@@ -19,11 +23,19 @@ Usage: python3 tools/gdn-seq-pf-abba.py [--reps 64] [--legs 8] \
 
 import argparse
 import json
+import os
 import platform
 import subprocess
+import sys
 import time
 
 import mlx.core as mx
+
+# scripts/ holds the build check both gdn-seq-pf tools share.
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                    os.pardir, "scripts"))
+from gdn_seq_pf_build import require_flag  # noqa: E402
 
 
 def make_inputs(b, t, hk, hv, dk, dv, vecg, masked):
@@ -34,18 +46,24 @@ def make_inputs(b, t, hk, hv, dk, dv, vecg, masked):
         (b, t, hv, dk) if vecg else (b, t, hv)).astype(mx.float32)
     beta = mx.random.normal((b, t, hv)).astype(mx.bfloat16)
     state = mx.random.normal((b, hv, dv, dk)).astype(mx.float32)
-    mask = mx.random.uniform((b, t)) > 0.25 if masked else None
+    # uniform's first positional argument is `low`; the shape is a keyword.
+    mask = mx.random.uniform(shape=[b, t]) > 0.25 if masked else None
     mx.eval(q, k, v, g, beta, state, mask if mask is not None else mx.array(0))
     return q, k, v, g, beta, state, mask
 
 
 def leg(pf, args, reps):
+    outs = []
     t0 = time.perf_counter()
     with mx.config.scoped_update(MLX_OMARCHY_GDN_SEQ_PF=pf):
         for _ in range(reps):
             out, st = mx.fast.gated_delta_update(
                 *args[:5], initial_state=args[5], mask=args[6])
-        mx.eval(out, st)
+            outs += [out, st]
+        # Every rep's result, not the last one: a result nobody evaluates
+        # never runs, so keeping only the final pair would time one kernel
+        # and reps - 1 graph constructions.
+        mx.eval(*outs)
     return time.perf_counter() - t0
 
 
@@ -66,6 +84,7 @@ def main():
 
     if not hasattr(mx.fast, "gated_delta_update"):
         raise SystemExit("no gated_delta_update in this build")
+    require_flag()
 
     mx.random.seed(0)
     args = make_inputs(a.b, a.t, a.hk, a.hv, a.dk, a.dv, not a.scalar_g, a.masked)

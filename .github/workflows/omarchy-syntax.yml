@@ -87,6 +87,11 @@ jobs:
         # Every rule fails on the one drift it exists for, against a
         # synthetic Metal tree, so the controls need no prepared source.
         run: python3 -m unittest discover -s tests -p test_quant_dispatch_parity.py -v
+      - name: Test the gdn-seq-pf tools against a fake mlx
+        # The two MLX_OMARCHY_GDN_SEQ_PF scripts need a Metal build that
+        # carries the flag. This runs them as subprocesses against a fake mlx
+        # that records every call, so the runner needs no MLX.
+        run: python3 -m unittest discover -s tests -p test_gdn_seq_pf_tools.py -v
       - name: Prepare patched MLX tree
         run: bash scripts/prepare-mlx.sh
       - name: Configure (CPU-only, omarchy backend, tests on)

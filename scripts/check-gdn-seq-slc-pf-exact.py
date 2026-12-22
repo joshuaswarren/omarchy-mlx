@@ -11,17 +11,22 @@ Shapes target the sequential path (C == 1) that LFM3 decode/prefill uses:
   - a bool mask also forces it
   - T <= 8 always runs seq even with scalar gamma
 
-Run under a Metal build (macOS lane); on other backends the flag is inert and
-the comparison is trivially identical.
+Run under a Metal build that carries the flag (macOS lane). mx.config
+accepts unknown keys, so against a build without it both arms run the same
+kernel and the comparison is trivially identical; the script refuses to
+report that as a pass and exits with a named message instead.
 """
 import sys
 
 import mlx.core as mx
 
+from gdn_seq_pf_build import require_flag
+
 mx.random.seed(0)
 
 if not hasattr(mx.fast, "gated_delta_update"):
     sys.exit("no gated_delta_update in this build")
+require_flag()
 
 B, T, HK, HV, DK, DV = 2, 4, 16, 32, 128, 128
 
@@ -40,7 +45,8 @@ def make_inputs(vectorized_g, masked):
         g = mx.random.normal((B, T, HV)).astype(mx.float32)
     beta = mx.random.normal((B, T, HV)).astype(mx.bfloat16)
     state = mx.random.normal((B, HV, DV, DK)).astype(mx.float32)
-    mask = mx.random.uniform((B, T)) > 0.25 if masked else None
+    # uniform's first positional argument is `low`; the shape is a keyword.
+    mask = mx.random.uniform(shape=[B, T]) > 0.25 if masked else None
     return q, k, v, g, beta, state, mask
 
 
