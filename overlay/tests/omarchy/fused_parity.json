@@ -100,6 +100,20 @@
         "QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w"
       ]
     },
+    "gemv-3w-r1s8-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r1s8 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w"
+      ]
+    },
+    "gemv-3w-r2s4-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r2s4 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w"
+      ]
+    },
     "resnorm-r2s19-vec-sibling": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048",
