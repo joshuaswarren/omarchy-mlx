@@ -35163,6 +35163,24 @@ void IndexerScore::eval_gpu(
     ip.output_offset = checked_item_offset(out, out.size(), tag, out);
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(q), binding(bk), binding(out)};
+    // The bf16 row kernel reads two keys per word, so rows start on a word.
+    const bool whole_words = bk.dtype() != bfloat16 ||
+        ((ip.rhs_offset | ip.in_strides[0] | ip.in_strides[1]) & 1u) == 0u;
+    constexpr int kMaxGroups = 65535; // the least any Vulkan device allows
+    if (decode_path_override("MLX_OMARCHY_INDEXER_SCORE_ROW") == 1 &&
+        H % 4 == 0 && D % 8 == 0 && whole_words && S <= kMaxGroups &&
+        B <= kMaxGroups &&
+        omarchy::compute_dispatch_group_count(ip.matrix_n) <= kMaxGroups) {
+      encoder.dispatch_compute(
+          bk.dtype() == bfloat16 ? omarchy::ComputeKernel::IndexerScoreRowBF16
+                                 : omarchy::ComputeKernel::IndexerScoreRowF32,
+          bindings,
+          ip,
+          omarchy::compute_dispatch_group_count(ip.matrix_n),
+          ip.reduce_size,
+          checked_u32(B, tag, out));
+      return;
+    }
     encoder.dispatch_compute(
         bk.dtype() == bfloat16 ? omarchy::ComputeKernel::IndexerScoreBF16
                                : omarchy::ComputeKernel::IndexerScoreF32,
