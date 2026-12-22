@@ -1,0 +1,86 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+// G14C two-pass k-split reduce (QmmVecMulti3wKsplitReduceBF16): second
+// dispatch of the QMM_KSPLIT multi3w arm. Pass 1
+// (qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast_3w_ksplit) wrote
+// partials[split][column] f32 subgroupAdd column partials for every
+// member column (columns concatenated member 0..2). This kernel sums
+// the splits in ascending-k order — preserving the f32 accumulation
+// grouping a contiguous split order admits — applies the same
+// bf16_store rounding the single-pass ROUND_STORAGE + STORE_VALUE
+// path uses, and writes each member's Output row. Summation grouping
+// differs from the single-pass chain (per-lane subrange sums fold
+// before the cross-split adds), so the arm stays env-opt-in. One lane
+// per column.
+//   shape[0..2] = member column counts (n0, n1, n2)
+//   aux_size    = split count (grid.y of pass 1)
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Partials {
+  float values[];
+} partials;
+layout(set = 0, binding = 1, std430) writeonly buffer Out0 {
+  uint16_t values[];
+} out0;
+layout(set = 0, binding = 2, std430) writeonly buffer Out1 {
+  uint16_t values[];
+} out1;
+layout(set = 0, binding = 3, std430) writeonly buffer Out2 {
+  uint16_t values[];
+} out2;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16u) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint col = gl_GlobalInvocationID.x;
+  const uint n0 = params.shape[0];
+  const uint n1 = params.shape[1];
+  const uint n2 = params.shape[2];
+  const uint total = n0 + n1 + n2;
+  if (col >= total) {
+    return;
+  }
+  float acc = 0.0;
+  for (uint s = 0u; s < params.aux_size; ++s) {
+    acc += partials.values[s * total + col];
+  }
+  const uint16_t rounded = bf16_store(acc);
+  if (col < n0) {
+    out0.values[col] = rounded;
+  } else if (col < n0 + n1) {
+    out1.values[col - n0] = rounded;
+  } else {
+    out2.values[col - n0 - n1] = rounded;
+  }
+}

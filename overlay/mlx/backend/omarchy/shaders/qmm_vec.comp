@@ -429,6 +429,20 @@ QMM_VEC_MULTI_WEIGHT(1, 7)
 QMM_VEC_MULTI_WEIGHT(2, 13)
 QMM_VEC_MULTI_WEIGHT(3, 19)
 #endif
+#if defined(QMM_KSPLIT)
+// G14C two-pass k-split arm (Fast3wKsplit + KsplitReduceBF16): grid.y
+// partitions each lane's strided pair chain into params.aux_size
+// contiguous iteration ranges; every split workgroup writes its
+// subgroupAdd column partial here (f32, indexed
+// split * (n0 + n1 + n2) + member_base + column) instead of the
+// rounded output, and the reduce dispatch folds the splits in
+// ascending order before the store epilogue. Binding 25 rides the
+// free epilogue slot: the host pick refuses outgate/epilogue
+// groups, so the slot is always free in this build.
+layout(set = 0, binding = 25, std430) writeonly buffer KsplitPartials {
+  float values[];
+} ksplit_partials;
+#endif
 #if defined(QMM_VEC_TOKENS) && defined(QMM_VEC_RESNORM)
 // Token residual+norm epilogue: single-member groups only (weights 1..3
 // stay filler-bound), so the norm weight/output and the last-workgroup
@@ -1749,6 +1763,26 @@ shared vec2 s_fp4_lut[256];
   } \
 }
 #elif defined(QMM_W2_UPFIFO) && defined(QMM_FAST_ONLY)
+#ifdef QMM_KSPLIT
+// Two-pass arm: split s of params.aux_size covers the contiguous
+// iteration range [iters*s/splits, iters*(s+1)/splits) of each lane's
+// {lane + 32*wi} pair chain, so the splits tile every weight pair
+// exactly once. The FIFO pointers advance ks_lo steps before the loop;
+// the per-column dot then carries only this split's terms and the
+// subgroupAdd partial is what pass 1 stores.
+#define Q4_KSPLIT_RANGE(wp, sp, xp, iters) { \
+  const uint ks_lo = (iters) * gl_WorkGroupID.y / params.aux_size; \
+  const uint ks_hi = (iters) * (gl_WorkGroupID.y + 1u) / params.aux_size; \
+  for (uint r_ = 0u; r_ < uint(ROWS_PER_SLOT); ++r_) { \
+    (wp)[r_] += ks_lo * 32u; \
+    (sp)[r_] += ks_lo * 8u; \
+  } \
+  (xp) += ks_lo * 64u; \
+  (iters) = ks_hi - ks_lo; \
+}
+#else
+#define Q4_KSPLIT_RANGE(wp, sp, xp, iters)
+#endif
 // G13C-gated fast-tile-only FIFO-ordered upfront uvec2 loop (wv -> xa,xb ->
 // s,b -> 4 quads -> fma): issues DRAM weights first, L1-hot x second, and
 // late-use scale/bias last so single-slot FIFO waits overlap s/b with quad
@@ -1771,6 +1805,7 @@ shared vec2 s_fp4_lut[256];
   } \
   uint xp = (x_row >> 3u) + (lane_in_slot << 1u); \
   uint iters = pairs_per_row >> 5u; \
+  Q4_KSPLIT_RANGE(wp, sp, xp, iters) \
   for (uint wi_ = 0u; wi_ < iters; ++wi_) { \
     precise float dot[ROWS_PER_SLOT]; \
     precise float input_sum = 0.0; \
@@ -2900,6 +2935,16 @@ void main() {
     for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) {
       uint column = column_first + r;
       if (column < n) {
+#ifdef QMM_KSPLIT
+        // Pass 1: write this split's subgroupAdd column partial (f32)
+        // into partials[split][member_base + column]. The reduce
+        // kernel folds splits in ascending order and owns ROUND_STORAGE
+        // plus the store epilogue, so nothing rounds here.
+        ksplit_partials.values[
+            gl_WorkGroupID.y * (n0 + n1 + n2) +
+            (which == 0u ? 0u : (which == 1u ? n0 : n0 + n1)) + column] =
+            total[r];
+#else
         float rounded = ROUND_STORAGE(total[r]);
 #ifdef QMM_MULTI_MEMBER
         MB_STORE(rounded)
@@ -2918,6 +2963,7 @@ void main() {
         } else {
           Q4_MULTI_STORE(3, rounded)
         }
+#endif
 #endif
 #endif
       }

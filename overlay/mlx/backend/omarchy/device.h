@@ -1803,6 +1803,33 @@ inline bool qmm_multi_3w_r2s4_default_part(
   return false;
 }
 
+// Two-pass k-split arm of the qkv 3-member Fast3w multi decode
+// kernel (QmmVecQ4MultiSubgroupBF16R2S8W2Fast3wKsplit +
+// QmmVecMulti3wKsplitReduceBF16): grid.y partitions each lane's
+// strided pair chain into N contiguous iteration ranges, pass 1
+// writes f32 column partials, and the reduce dispatch folds the
+// splits in ascending order before the store epilogue. Summation
+// grouping differs from the single-pass chain, so the arm is not
+// bit-identical by construction.
+// G14C-stream probe: env MLX_OMARCHY_MULTI_3W_KSPLIT=<n> only, never
+// on by default; returns the requested split count clamped to
+// [0, 64] (0/1 = single-pass). Pure.
+inline uint32_t qmm_multi_3w_ksplit_part(
+    const std::string& /*device_name*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_KSPLIT")) {
+    if (env[0] != ' ') {
+      const int n = std::atoi(env);
+      if (n > 64) {
+        return 64u;
+      }
+      if (n > 0) {
+        return static_cast<uint32_t>(n);
+      }
+    }
+  }
+  return 0u;
+}
+
 // 608-thread (38 cols/WG) sibling of the resnorm mirror epilogue
 // decode kernel (QmmVecQ4ResNormBF16R2S19W2Vec): same RESNORM_VEC code
 // path as the 256-thread R2S8W2Vec base, same in-slot per-column

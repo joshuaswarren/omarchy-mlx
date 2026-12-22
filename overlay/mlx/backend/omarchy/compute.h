@@ -3311,6 +3311,21 @@ enum class ComputeKernel : uint16_t {
   // Env-gated probe (MLX_OMARCHY_MULTI_3W_R2S4).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w,
+  // Two-pass k-split arm of the 3-member Fast3w multi decode kernel:
+  // same UPFIFO+MULTI_3W partial-dot code path as R2S8W2Fast3w, but
+  // grid.y partitions each lane's strided pair chain into
+  // params.aux_size contiguous iteration ranges and pass 1 writes f32
+  // column partials to a scratch buffer instead of the rounded output;
+  // QmmVecMulti3wKsplitReduceBF16 then folds the splits in ascending
+  // order and owns the store epilogue. Summation grouping differs from
+  // the single-pass chain, so this is an opt-in probe
+  // (MLX_OMARCHY_MULTI_3W_KSPLIT), never bit-identical by
+  // construction. Appended before Count so earlier ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S8W2Fast3wKsplit,
+  // Reduce dispatch of the ksplit pair: 256 lanes, one output column
+  // per lane, ascending-split f32 fold + bf16 store.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecMulti3wKsplitReduceBF16,
   Count,
 };
 

@@ -21663,6 +21663,7 @@ bool dispatch_quantized_gemv_group(
     bindings[kQmmVecMultiBindings + 1] = binding(outgate->gate);
     bindings[kQmmVecMultiBindings + 2] = binding(outgate->x);
   }
+  uint32_t ksplit_splits = 0u;
   auto kernel = outgate != nullptr
       ? ComputeKernel::QmmVecQ4MultiOutgateBF16
       : token_route
@@ -21786,6 +21787,38 @@ bool dispatch_quantized_gemv_group(
         }
         params.count = static_cast<uint32_t>(total_groups);
       }
+      // G14C two-pass k-split arm of the 3-member Fast3w pick: grid.y
+      // partitions each lane's strided pair chain into
+      // MLX_OMARCHY_MULTI_3W_KSPLIT contiguous iteration ranges; pass 1
+      // writes f32 column partials to a scratch buffer and the
+      // KsplitReduceBF16 dispatch folds the splits in ascending order,
+      // then owns the store epilogue. Summation grouping differs from
+      // the single-pass chain, so this arm is opt-in only and never
+      // bit-identical by construction. Refuses members with addend /
+      // sum-window / out-view / epilogue stores — the reduce kernel
+      // implements only the plain store — and needs binding slot
+      // kQmmVecMultiBindings free for the partials buffer.
+      {
+        const uint32_t ksplit_want =
+            omarchy::qmm_multi_3w_ksplit_part(qmm_dev_name);
+        bool ksplit_plain =
+            !swiglu_out && (params.flags & (65536u | 262144u)) == 0u;
+        for (const auto& member : members) {
+          if (member.addend || member.sum_window || member.out_view ||
+              member.epilogue) {
+            ksplit_plain = false;
+            break;
+          }
+        }
+        if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w &&
+            ksplit_want >= 2u && members.size() <= 3u && ksplit_plain &&
+            encoder.device().compute().binding_limit() >
+                kQmmVecMultiBindings) {
+          kernel =
+              ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3wKsplit;
+          ksplit_splits = ksplit_want;
+        }
+      }
     }
   }
   if (token_route && rows > 8u) {
@@ -21877,6 +21910,39 @@ bool dispatch_quantized_gemv_group(
         std::fprintf(qmm_census_out, "\n");
       }
     }
+    return true;
+  }
+  if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3wKsplit) {
+    // Pass 1: total_groups x ksplit_splits workgroups write f32 column
+    // partials into the scratch bound at kQmmVecMultiBindings (the free
+    // epilogue slot). Pass 2 folds the splits in ascending order and
+    // owns the store epilogue. Sequential dispatches in one encoder
+    // carry the pair's hazard ordering — the same contract the EXL3
+    // ksplit arm relies on.
+    const uint32_t gcols =
+        params.shape[0] + params.shape[1] + params.shape[2];
+    array partials(
+        {static_cast<int>(ksplit_splits) * static_cast<int>(gcols)},
+        float32, nullptr, {});
+    partials.set_data(allocate_omarchy(partials.nbytes()));
+    encoder.add_temporary(partials);
+    params.aux_size = ksplit_splits;
+    bindings[kQmmVecMultiBindings] = binding(partials);
+    encoder.dispatch_compute(
+        kernel, bindings, params, total_groups, ksplit_splits, 1u);
+    ComputeParams rparams{};
+    rparams.shape[0] = params.shape[0];
+    rparams.shape[1] = params.shape[1];
+    rparams.shape[2] = params.shape[2];
+    rparams.aux_size = ksplit_splits;
+    std::array<ComputeBinding, 4> rbindings{
+        binding(partials),
+        binding(members[0].node),
+        binding(members.size() > 1u ? members[1].node : members[0].node),
+        binding(members.size() > 2u ? members[2].node : members[0].node)};
+    encoder.dispatch_compute(
+        ComputeKernel::QmmVecMulti3wKsplitReduceBF16, rbindings, rparams,
+        (gcols + 255u) / 256u, 1u, 1u);
     return true;
   }
   encoder.dispatch_compute(kernel, bindings, params, total_groups, 1u, 1u);
