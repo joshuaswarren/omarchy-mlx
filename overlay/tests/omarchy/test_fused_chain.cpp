@@ -3187,6 +3187,132 @@ TEST_CASE("eager q4 decode gemv group r2s19 fast3w sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("eager q4 decode gemv group r1s8 fast3w sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The 256-thread (8 cols/WG) R1 sibling of the 256-thread
+  // R2S8W2Fast3w pick shares the UPFIFO + MULTI_3W code path and each
+  // column's in-slot reduction tree, so the two row depths must
+  // produce identical bits. Env pins the 2x8w2 geometry, the
+  // non-upfront base and the fast-tile upgrade so both arms resolve
+  // deterministically on any subgroup-32 part.
+  const int k = 1024;
+  auto q = make_linear(512, k, bfloat16, stream);
+  auto kk = make_linear(128, k, bfloat16, stream);
+  auto v = make_linear(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_Q4_UPFRONT", "0", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_3W_R1S8", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MULTI_3W_R1S8", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t r1_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(r1_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_MULTI_3W_R1S8");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_Q4_UPFRONT");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 decode gemv group r2s4 fast3w sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The 128-thread (4 cols/WG) R2 sibling of the 256-thread
+  // R2S8W2Fast3w pick shares the UPFIFO + MULTI_3W code path and each
+  // column's in-slot reduction tree, so the two workgroup widths must
+  // produce identical bits. Env pins the 2x8w2 geometry, the
+  // non-upfront base and the fast-tile upgrade so both arms resolve
+  // deterministically on any subgroup-32 part.
+  const int k = 1024;
+  auto q = make_linear(512, k, bfloat16, stream);
+  auto kk = make_linear(128, k, bfloat16, stream);
+  auto v = make_linear(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_Q4_UPFRONT", "0", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_3W_R2S4", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MULTI_3W_R2S4", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t s4_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(s4_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_MULTI_3W_R2S4");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_Q4_UPFRONT");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact") {
   if (!compute_available()) {
     return;
