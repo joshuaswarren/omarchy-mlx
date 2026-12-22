@@ -35776,7 +35776,14 @@ void ScaledDotProductAttention::eval_gpu(
                 (rot_half & 1u) == 0u &&
                 omarchy::sdpa_g14c_hd256_fast_default_part(
                     encoder.device().capabilities().device_name);
-            const bool sdpa_native_rope = rdna_fast && is_hd256 &&
+            // Not gated on rdna_fast. sdpa_online_rope_max_keys() admits the
+            // HD=256 outgate fold up to kSdpaNativeRopeHd256MaxKeys wherever
+            // sdpa_native_rope_hd256_part() holds, and to 319 keys where it does
+            // not, because the arms below are the online-softmax kernels, which
+            // are not bit-exact past that bound. An RDNA GQA refusal here would
+            // select one of them inside a fold admitted to 7168 keys (RX 9070,
+            // 32 query heads, one KV head, HD 256, ctx 1024).
+            const bool sdpa_native_rope = is_hd256 &&
                 rp.matrix_k <= omarchy::kSdpaNativeRopeHd256MaxKeys &&
                 omarchy::sdpa_native_rope_hd256_part(
                     encoder.device().capabilities().device_name);
