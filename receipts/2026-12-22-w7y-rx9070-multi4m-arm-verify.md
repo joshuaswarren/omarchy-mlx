@@ -84,12 +84,12 @@ Per-dispatch GPU time:
 | OFF | `R2S16W2UpfrontFast` | 1176 | 181.3 ms | **154.2 us** | 78.1 | 94.8 | 129.1 | 175.8 | 3696.7 |
 
 Paired windows (adjacent OFF/ON tokens share the same band — the point of
-the design): 48 pairs, **45/48 show OFF slower**, median OFF/ON ratio
-**1.156** (min 0.20 — one banding spike on the ON arm — max 3.01 — the
-prefill-inflated window 0 pair). The distributions overlap because banding
-modulates both arms together; the pairing is what removes it. Excluding
-the two pathological pairs, per-window medians are OFF 3.35 ms vs ON
-2.90 ms per token window.
+the design): 48 pairs, **46/48 show OFF slower**, median OFF/ON ratio
+**1.201** (min 0.195 at the marked ON spike, window 15; max 3.009 at the
+prefill-inflated window 0 pair). The other pair at or below 1.0 is window
+27 (0.888). The distributions overlap because banding modulates both arms
+together; the pairing is what removes it. Excluding the marked pairs 0 and
+15, per-window medians are OFF 2.5505 ms vs ON 2.1155 ms.
 
 The R2S15-4M tile runs the same 4-weight group **~14% faster** per
 dispatch on matched work (~0.53 ms/token saved, ~1.7% of decode
