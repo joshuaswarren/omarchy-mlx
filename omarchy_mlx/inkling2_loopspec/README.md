@@ -168,7 +168,35 @@ Named follow-ups:
 
 1. A fused/compiled step kernel with explicit cache-state passing — the
    lever the paper's 3.4x rests on, and the only remaining path that cuts
-   per-row work rather than MoE streams.
+   per-row work rather than MoE streams. **Contract scoped 2026-12-22
+   (lane w7Y, source-read on `overlay/mlx/backend/omarchy/`):**
+
+   - `dispatch_qkvr_norm` computes `N = q_in.size()/(Hq*Dq)` — all
+     leading dims flatten to rows. `inkling_qkvr_conv_norm` (sg32
+     `QKVR_KV_CONV` path) requires `N<=16` and is NOT B-safe today:
+     `read_kv_tap` uses a fixed state base `sb` for every workgroup,
+     `pos>=3` reads raw rows `t-3+pos` (cross-row bleed when t is a row
+     index), and the new conv state is written only at `t==N-1`.
+   - B-decode variant (L=1 per row): row r's window is
+     `[state_r[0..2], x_r]` — no raw-row taps at all. Change is
+     `sb_r = sb + t*3*C4` / `nb_r = nb + t*3*C4` (stack states
+     `[B,3,C]`), taps read state rows 0..2 only, new state written for
+     every `t` (drop the `t+1==count` gate), plus a params flag bit for
+     the mode. Norms/q/k/v/r per-`t` reads already row-independent.
+     Host side: `kv_direct_eligible` single-window pairing must not
+     claim stacked `ko`/`vo` (check `claim_qkvr_kv_windows` returns
+     nullptr → falls back to allocate_kv).
+   - Python side: in `_iter_call_rows` group `attention_input` rows by
+     identical `k_state`/`v_state`/kv shapes, stack
+     q4/k4/v4/r4 `[B,1,H,D]` + states `[B,3,C]`, un-gate
+     `hidden_states.shape[0]==1` → N=B<=16.
+   - Same contract then extends to `inkling_conv_sdpa_decode` (per-row
+     `cache.keys/values` bases + per-row offsets — needs paged/row-offset
+     params) and `depth_attention*` (per-row `block_states` banks — new
+     signature). fp32 message-gate Linears are NOT bit-stable across
+     batch — they stay per-row by design.
+   - Verify each variant: tiny-model `test_loopspec_exact.py` (CPU,
+     bit-exact) then realbench2 `exact=True` before any ratio claim.
 2. ~~Root-cause the schedule-fragile contamination~~ DONE (2026-12-21):
    prefill-convention artifact, fixed by whole-prompt prefill — see above.
 3. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4
