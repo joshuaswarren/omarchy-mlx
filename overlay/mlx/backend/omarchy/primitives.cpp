@@ -39,6 +39,7 @@
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/inference_weights.h"
+#include "mlx/backend/omarchy/omarchy.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
 #include "mlx/backend/omarchy/slicing.h"
 // Per-operation i64/u64 elementwise blobs for the G18G packer
@@ -14987,6 +14988,39 @@ bool qmm_nax_m16_device_ready(
 #endif
 } // namespace
 
+bool omarchy::use_q2_mixed_constants(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    int bits,
+    int group_size,
+    bool transpose) {
+  if (bits != 2 || group_size != 64 || !transpose || x.dtype() != float32 ||
+      (scales.dtype() != float16 && scales.dtype() != bfloat16) ||
+      biases.dtype() != scales.dtype() || w.dtype() != uint32 ||
+      w.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2 ||
+      x.ndim() < 1 || x.ndim() > 3 || x.shape(-1) <= 0 ||
+      x.size() != static_cast<size_t>(x.shape(-1)) || x.shape(-1) % 64 ||
+      w.shape(0) <= 0 || w.shape(0) > 8 * kMaxComputeGroupCountX ||
+      !is_available()) {
+    return false;
+  }
+  const auto& caps = device().capabilities();
+  const char* word = env_str("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+  return (!word || std::strcmp(word, "1") == 0) &&
+      caps.device_name.find("G13G") != std::string::npos &&
+      caps.subgroup_size == 32 &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+      caps.storage_buffer_16bit_access &&
+      (scales.dtype() == float16 ? caps.shader_float16 : caps.shader_int16);
+}
+
+namespace fast {
+array cast_float_in_eval(
+    const array&, Dtype, omarchy::CommandEncoder&, const Stream&);
+}
+
 void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const std::string tag = name();
   // Non-affine modes pass three inputs, so the mode check must land
@@ -15737,8 +15771,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (w.dtype() != uint32) {
     omarchy::unsupported(tag + " weight layout", out);
   }
-  if (scales.dtype() != out.dtype() || biases.dtype() != out.dtype()) {
-    // ops.cpp promotes x, scales, and biases to one affine dtype.
+  const bool mixed = scales.dtype() != out.dtype();
+  if (mixed && out.dtype() == float32 && scales.dtype() == biases.dtype() &&
+      (scales.dtype() == float16 || scales.dtype() == bfloat16)) {
+    // A word-path override can change between graph construction and eval.
+    if (!omarchy::use_q2_mixed_constants(
+            x, w, scales, biases, bits_, group_size_, transpose_)) {
+      auto s = fast::cast_float_in_eval(scales, float32, encoder, stream());
+      auto b = fast::cast_float_in_eval(biases, float32, encoder, stream());
+      return eval_gpu({x, w, s, b}, out);
+    }
+  } else if (mixed || biases.dtype() != out.dtype()) {
     omarchy::unsupported(tag + " scales dtype", out);
   }
   // Rank >3 batched operands arrive from the GQA-expanded quantized
@@ -17151,7 +17194,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       omarchy::ComputeKernel w23_kernel = bits_ == 2
           ? select_float_kernel(
                 out.dtype(),
-                omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32,
+                select_float_kernel(
+                    scales.dtype(),
+                    omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32,
+                    omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32ConstF16,
+                    omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32ConstBF16),
                 omarchy::ComputeKernel::QmmVecQ2WordSubgroupF16,
                 omarchy::ComputeKernel::QmmVecQ2WordSubgroupBF16)
           : select_float_kernel(

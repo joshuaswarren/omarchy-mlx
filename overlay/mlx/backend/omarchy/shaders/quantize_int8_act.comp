@@ -65,7 +65,7 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-shared float s_max[128];
+shared uint s_max[128];
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
@@ -76,10 +76,13 @@ void main() {
 
   for (uint gid = gl_WorkGroupID.x; gid < total_groups; gid += gl_NumWorkGroups.x) {
     const uint elem_base = params.lhs_offset + gid * group;
-    float local_max = 0.0f;
+    // Magnitude reduce in the IEEE-754 uint domain: clearing the sign bit
+    // and comparing the integers is order-isomorphic for finite values and
+    // lets a NaN's magnitude (0x7f800001..0x7fffffff) win the reduce, so a
+    // NaN in the group surfaces in amax exactly like the CPU reduce.
+    uint local_max = 0u;
     for (uint i = tid; i < group; i += 128u) {
-      float v = LOAD_IN(in_x.values[elem_base + i]);
-      local_max = max(local_max, abs(v));
+      local_max = max(local_max, floatBitsToUint(LOAD_IN(in_x.values[elem_base + i])) & 0x7fffffffu);
     }
     s_max[tid] = local_max;
     barrier();
@@ -91,7 +94,11 @@ void main() {
       barrier();
     }
 
-    const float amax = max(s_max[0], 1e-12f);
+    // Comparison form, not max(): max(amax, 1e-12) would drop a NaN amax.
+    float amax = uintBitsToFloat(s_max[0]);
+    if (amax < 1e-12f) {
+      amax = 1e-12f;
+    }
     const float scale = amax / 127.0f;
     const float inv_scale = 127.0f / amax;
     if (tid == 0u) {

@@ -1151,6 +1151,8 @@
 #include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
 #include "qmm_vec_q2_word_subgroup_f32.h"
+#include "qmm_vec_q2_word_subgroup_f32_const_f16.h"
+#include "qmm_vec_q2_word_subgroup_f32_const_bf16.h"
 #include "qmm_vec_q2_word_subgroup_f16.h"
 #include "qmm_vec_q2_word_subgroup_bf16.h"
 #include "qmm_vec_q3_word_subgroup_f32.h"
@@ -2108,6 +2110,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecNvfp4Batch7F16:
     case ComputeKernel::QmmVecNvfp4Batch8F16:
     case ComputeKernel::QmmVecQ2WordSubgroupF32:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstBF16:
     case ComputeKernel::QmmVecQ2WordSubgroupF16:
     case ComputeKernel::QmmVecQ2WordSubgroupBF16:
     case ComputeKernel::QmmVecQ3WordSubgroupF32:
@@ -5618,6 +5622,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ2WordSubgroupF32:
       return {qmm_vec_q2_word_subgroup_f32,
               qmm_vec_q2_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstF16:
+      return {qmm_vec_q2_word_subgroup_f32_const_f16,
+              qmm_vec_q2_word_subgroup_f32_const_f16_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstBF16:
+      return {qmm_vec_q2_word_subgroup_f32_const_bf16,
+              qmm_vec_q2_word_subgroup_f32_const_bf16_size};
     case ComputeKernel::QmmVecQ2WordSubgroupF16:
       return {qmm_vec_q2_word_subgroup_f16,
               qmm_vec_q2_word_subgroup_f16_size};

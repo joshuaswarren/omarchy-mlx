@@ -260,6 +260,10 @@ target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
 add_test(NAME omarchy_fitq_container_lavapipe_tests COMMAND omarchy_fitq_container_lavapipe_tests)
 set_tests_properties(omarchy_fitq_container_lavapipe_tests PROPERTIES TIMEOUT 300)
 
+add_executable(omarchy_quant_amax_bits_tests test_quant_amax_bits.cpp)
+target_include_directories(omarchy_quant_amax_bits_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_quant_amax_bits_tests COMMAND omarchy_quant_amax_bits_tests)
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
@@ -618,6 +622,20 @@ target_link_options(omarchy_matmul_family_tests
 doctest_discover_tests(omarchy_matmul_family_tests)
 add_test(NAME omarchy_matmul_family_tests
          COMMAND omarchy_matmul_family_tests)
+# Metal/Vulkan quantization kernel dispatch parity (quant_dispatch_parity.json).
+# One TEST_CASE per table row; scripts/ci/quant_dispatch_parity.py run reads
+# each case's dispatch from its MLX_OMARCHY_STEP_TIMELINE file.
+add_executable(omarchy_quant_dispatch_parity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_quant_dispatch_parity.cpp)
+target_link_libraries(omarchy_quant_dispatch_parity_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_quant_dispatch_parity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_quant_dispatch_parity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_quant_dispatch_parity_tests)
+add_test(NAME omarchy_quant_dispatch_parity_tests
+         COMMAND omarchy_quant_dispatch_parity_tests)
 
 add_executable(omarchy_distributed_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp
