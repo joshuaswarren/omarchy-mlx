@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""GPU against CPU LAPACK timing for the native linalg kernels.
+
+For every op and shape in the matrix: build a well-conditioned float32 input,
+run the op on the default stream (the Omarchy Vulkan kernels) and on the CPU
+stream (the pinned LAPACK path in the same build), and report the medians.
+The matrix is the one upstream used for its Metal Cholesky (#5190), QR
+(#5195) and SVD (#5197) pull requests, so a receipt can quote the same rows.
+
+Rules this runner enforces:
+  - A leg is "measured" only when both sides evaluated without error. A GPU
+    refusal (a dtype or size gate) is "gpu-refused" with the named message;
+    it is never a timing.
+  - Timing is wall time around eval plus synchronize, warm-up excluded,
+    median of --repeats, GPU and CPU interleaved per repeat so a busy host
+    slows both sides alike.
+  - Output carries no hostname, user name, serial or absolute home paths.
+    Binary provenance comes from scripts/mlx_provenance.py.
+
+Exit codes: 0 ok (at least one measured leg), 1 bad invocation, 3 zero
+measured legs, 4 provenance mismatch under --require-provenance.
+
+Self-test (no GPU, no mlx): python3 scripts/bench_linalg.py --self-test
+"""
+
+import argparse
+import json
+import os
+import statistics
+import sys
+import time
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+# (op, shape). Batched rows carry the batch as the leading dimension.
+MATRIX = (
+    ("cholesky", (64, 64)),
+    ("cholesky", (128, 128)),
+    ("cholesky", (256, 256)),
+    ("cholesky", (512, 512)),
+    ("cholesky", (1024, 1024)),
+    ("cholesky", (4, 256, 256)),
+    ("qr", (64, 64)),
+    ("qr", (128, 128)),
+    ("qr", (512, 512)),
+    ("qr", (1024, 1024)),
+    ("qr", (2048, 512)),
+    ("qr", (16384, 512)),
+    ("qr", (512, 2048)),
+    ("qr", (4, 512, 512)),
+    ("svd", (3, 3)),
+    ("svd", (4096, 3, 3)),
+    ("svd", (256, 256)),
+    ("svd", (512, 512)),
+    ("svd", (8, 512, 512)),
+    ("svd", (1024, 1024)),
+    ("svd", (1024, 4096)),
+)
+WARMUP = 2
+
+
+def leg_id(op, shape):
+    return "%s:%s" % (op, "x".join(str(d) for d in shape))
+
+
+def select_legs(select, quick):
+    """The matrix rows a run covers: --select picks ops or op:shape ids,
+    --quick keeps every row whose largest dimension is at most 512."""
+    legs = []
+    for op, shape in MATRIX:
+        if select and not any(s in (op, leg_id(op, shape)) for s in select):
+            continue
+        if quick and max(shape) > 512:
+            continue
+        legs.append((op, shape))
+    return legs
+
+
+def build_input(mx, op, shape):
+    key = mx.random.key(0)
+    if op == "cholesky":
+        # Symmetric positive definite: G G^T + n I.
+        rows, cols = shape[-2], shape[-1]
+        g = mx.random.uniform(shape=shape, key=key, dtype=mx.float32)
+        gt = mx.swapaxes(g, -2, -1)
+        eye = mx.broadcast_to(mx.eye(cols, dtype=mx.float32), shape)
+        return g @ gt + cols * eye
+    return mx.random.uniform(shape=shape, key=key, dtype=mx.float32)
+
+
+def run_op(mx, op, a, stream):
+    linalg = mx.linalg
+    if op == "cholesky":
+        return linalg.cholesky(a, stream=stream)
+    if op == "qr":
+        return linalg.qr(a, stream=stream)
+    if op == "svd":
+        return linalg.svd(a, stream=stream)
+    raise ValueError(op)
+
+
+def timed(mx, op, a, stream, repeats, clock=time.perf_counter):
+    for _ in range(WARMUP):
+        run_op(mx, op, a, stream)
+    mx.synchronize(stream)
+    samples = []
+    for _ in range(repeats):
+        t0 = clock()
+        run_op(mx, op, a, stream)
+        mx.synchronize(stream)
+        samples.append(clock() - t0)
+    return statistics.median(samples)
+
+
+def measure_leg(mx, op, shape, repeats, cpu_stream):
+    record = {"id": leg_id(op, shape), "op": op, "shape": list(shape),
+              "dtype": "float32", "status": None, "gpu_ms": None,
+              "cpu_ms": None, "speedup": None, "gpu_error": None}
+    a = build_input(mx, op, shape)
+    a.eval()
+    try:
+        out = run_op(mx, op, a, None)
+        mx.eval(out)
+        mx.synchronize()
+    except Exception as caught:  # a named backend gate is a result, not a crash
+        record["status"] = "gpu-refused"
+        record["gpu_error"] = str(caught).split("\n")[0][:200]
+        return record
+    gpu, cpu = [], []
+    for _ in range(repeats):
+        gpu.append(timed(mx, op, a, None, 1))
+        cpu.append(timed(mx, op, a, cpu_stream, 1))
+    record["gpu_ms"] = round(1000 * statistics.median(gpu), 3)
+    record["cpu_ms"] = round(1000 * statistics.median(cpu), 3)
+    record["speedup"] = round(record["cpu_ms"] / record["gpu_ms"], 3)
+    record["status"] = "measured"
+    return record
+
+
+def emit(record):
+    sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def self_test():
+    """Shape matrix and record rules without mlx or a device."""
+    legs = select_legs(None, False)
+    assert legs == list(MATRIX), legs
+    ids = [leg_id(op, shape) for op, shape in legs]
+    assert len(ids) == len(set(ids)), "duplicate leg ids"
+    assert all(min(shape) > 0 for _, shape in legs), "non-positive dimension"
+    assert [s for op, s in select_legs(["qr"], False)] == [
+        s for op, s in MATRIX if op == "qr"], "op select"
+    assert select_legs(["qr:2048x512"], False) == [("qr", (2048, 512))], "id select"
+    assert all(max(shape) <= 512 for _, shape in select_legs(None, True)), "quick"
+    # A fake clock: warm-up runs are untimed, every repeat is one call.
+    calls = []
+    ticks = iter(range(1000))
+
+    class FakeArray:
+        pass
+
+    class FakeLinalg:
+        @staticmethod
+        def cholesky(a, stream=None):
+            calls.append(("cholesky", stream))
+            return FakeArray()
+
+    class FakeMx:
+        linalg = FakeLinalg
+        synchronize = staticmethod(lambda stream=None: calls.append(("sync", stream)))
+
+    seconds = timed(FakeMx, "cholesky", FakeArray(), None, 3,
+                    clock=lambda: next(ticks))
+    assert seconds == 1.0, seconds
+    # Two untimed warm-up runs, then one sync after the warm-up and one per
+    # timed repeat.
+    assert calls[:2] == [("cholesky", None)] * 2, calls
+    assert calls.count(("cholesky", None)) == WARMUP + 3, calls
+    assert calls.count(("sync", None)) == 1 + 3, calls
+    record = {"id": leg_id("cholesky", (64, 64)), "status": "measured"}
+    assert json.loads(json.dumps(record))["id"] == "cholesky:64x64"
+    # No path, user or host information may reach the output.
+    text = json.dumps({"id": leg_id("svd", (4096, 3, 3)), "gpu_ms": 1.5})
+    assert os.path.expanduser("~") not in text and os.getcwd() not in text
+    print("bench_linalg self-test ok: %d legs" % len(legs))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    ap.add_argument("--repeats", type=int, default=7)
+    ap.add_argument("--select", action="append", default=[],
+                    help="an op (cholesky, qr, svd) or an op:shape leg id; repeatable")
+    ap.add_argument("--quick", action="store_true",
+                    help="keep only rows whose largest dimension is at most 512")
+    ap.add_argument("--require-provenance", action="store_true",
+                    help="exit 4 when the loaded binaries do not match their wheel")
+    ap.add_argument("--out", default=None, help="also write the JSON lines here")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.repeats < 1:
+        ap.error("--repeats must be at least 1")
+
+    legs = select_legs(args.select, args.quick)
+    if not legs:
+        sys.stderr.write("bench_linalg: no legs selected\n")
+        return 1
+    import mlx.core as mx
+    import mlx_provenance
+
+    provenance = {"kind": "provenance", "mlx": getattr(mx, "__version__", None),
+                  "default_device": str(mx.default_device()),
+                  "repeats": args.repeats, "warmup": WARMUP,
+                  "native": mlx_provenance.native_provenance()}
+    emit(provenance)
+    if args.require_provenance and provenance["native"]["verified"] != "match":
+        sys.stderr.write("bench_linalg: provenance %s: %s\n" % (
+            provenance["native"]["verified"], provenance["native"]["mismatch"]))
+        return 4
+    cpu_stream = mx.cpu
+    measured = 0
+    records = []
+    for op, shape in legs:
+        record = measure_leg(mx, op, shape, args.repeats, cpu_stream)
+        records.append(record)
+        emit(record)
+        measured += record["status"] == "measured"
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as handle:
+            for record in [provenance] + records:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+    if not measured:
+        sys.stderr.write("bench_linalg: zero measured legs\n")
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

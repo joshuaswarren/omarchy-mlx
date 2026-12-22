@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/device.h"
@@ -906,31 +907,147 @@ TEST_CASE("qr reconstruction tall square and wide") {
   }
 }
 
-TEST_CASE("qr batched stays gated") {
+// Q^T Q = I, R upper trapezoid and Q R = A for one batch member.
+void check_qr_factors(
+    const HostMatrix& q_b,
+    const HostMatrix& r_b,
+    const HostMatrix& a_b,
+    int m,
+    int n,
+    const std::string& label) {
+  int k = std::min(m, n);
+  HostMatrix qt = host_transpose(q_b, m, k);
+  expect_close(
+      to_float(host_matmul(qt, q_b, k, m, k)),
+      host_identity(k),
+      1e-4,
+      "q^t q" + label);
+  for (int i = 0; i < k; ++i) {
+    for (int j = 0; j < std::min(i, n); ++j) {
+      CHECK_MESSAGE(
+          std::abs(r_b[i * n + j]) < 1e-5,
+          "R lower entry nonzero at ",
+          i,
+          ",",
+          j,
+          label);
+    }
+  }
+  expect_close(
+      to_float(host_matmul(q_b, r_b, m, k, n)),
+      a_b,
+      1e-4,
+      "qr reconstruction" + label);
+}
+
+TEST_CASE("qr batched factors verify per matrix") {
   if (!compute_available()) {
     return;
   }
   auto stream = gpu_stream();
   std::mt19937 gen(13);
-  int m = 3;
-  int n = 2;
-  std::uniform_real_distribution<double> dist(-1.0, 1.0);
-  HostMatrix a(2 * m * n);
-  for (auto& value : a) {
-    value = dist(gen);
+  struct Case {
+    int batch;
+    int m;
+    int n;
+  };
+  for (auto [batch, m, n] :
+       {Case{2, 3, 2}, Case{3, 4, 3}, Case{2, 3, 4}, Case{4, 5, 5}}) {
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    HostMatrix a(static_cast<size_t>(batch) * m * n);
+    for (auto& value : a) {
+      value = dist(gen);
+    }
+    array device = device_matrix(stream, a, Shape{batch, m, n});
+    auto [q, r] = linalg::qr(device, stream);
+    int k = std::min(m, n);
+    auto q_flat = readback_f32(stream, q);
+    auto r_flat = readback_f32(stream, r);
+    REQUIRE_EQ(q_flat.size(), static_cast<size_t>(batch) * m * k);
+    REQUIRE_EQ(r_flat.size(), static_cast<size_t>(batch) * k * n);
+    for (int b = 0; b < batch; ++b) {
+      std::string label = " batch " + std::to_string(b) + " of " +
+          std::to_string(batch) + " m=" + std::to_string(m) + " n=" +
+          std::to_string(n);
+      check_qr_factors(
+          HostMatrix(
+              q_flat.begin() + static_cast<ptrdiff_t>(b) * m * k,
+              q_flat.begin() + static_cast<ptrdiff_t>(b + 1) * m * k),
+          HostMatrix(
+              r_flat.begin() + static_cast<ptrdiff_t>(b) * k * n,
+              r_flat.begin() + static_cast<ptrdiff_t>(b + 1) * k * n),
+          HostMatrix(
+              a.begin() + static_cast<ptrdiff_t>(b) * m * n,
+              a.begin() + static_cast<ptrdiff_t>(b + 1) * m * n),
+          m,
+          n,
+          label);
+    }
   }
-  array device = device_matrix(stream, a, Shape{2, m, n});
-  std::string error;
-  try {
-    auto parts = linalg::qr(device, stream);
-    parts.first.eval();
-  } catch (const std::exception& caught) {
-    error = caught.what();
+}
+
+TEST_CASE("qr batch past the workgroup clamp reaches every matrix") {
+  if (!compute_available()) {
+    return;
   }
-  CHECK_MESSAGE(
-      contains_all(error, {"[QRF]", "gated"}),
-      "unexpected error: ",
-      error);
+  auto stream = gpu_stream();
+  // One workgroup per matrix; the host chunks the dispatch at the 65535
+  // workgroup clamp and the shader adds aux_offset, so the matrices on both
+  // sides of the chunk boundary must come out factored.
+  constexpr int kBatch = static_cast<int>(omarchy::kMaxComputeGroupCountX) +
+      4465;
+  constexpr int kM = 2;
+  constexpr int kN = 2;
+  HostMatrix a(static_cast<size_t>(kBatch) * kM * kN);
+  for (int b = 0; b < kBatch; ++b) {
+    // Upper triangular and well conditioned: Q is a signed identity and R
+    // the input itself, so a wrong matrix index shows as a wrong product.
+    const double off = (b % 7) * 0.125;
+    const double diag0 = 2.0 + (b % 5) * 0.25;
+    const double diag1 = 3.0 - (b % 3) * 0.5;
+    a[static_cast<size_t>(b) * 4 + 0] = diag0;
+    a[static_cast<size_t>(b) * 4 + 1] = off;
+    a[static_cast<size_t>(b) * 4 + 2] = 0.0;
+    a[static_cast<size_t>(b) * 4 + 3] = diag1;
+  }
+  array device = device_matrix(stream, a, Shape{kBatch, kM, kN});
+  auto [q, r] = linalg::qr(device, stream);
+  auto q_flat = readback_f32(stream, q);
+  auto r_flat = readback_f32(stream, r);
+  REQUIRE_EQ(q_flat.size(), a.size());
+  REQUIRE_EQ(r_flat.size(), a.size());
+  for (int b = 0; b < kBatch; ++b) {
+    std::string label = " matrix " + std::to_string(b);
+    HostMatrix q_b(
+        q_flat.begin() + static_cast<ptrdiff_t>(b) * 4,
+        q_flat.begin() + static_cast<ptrdiff_t>(b + 1) * 4);
+    HostMatrix r_b(
+        r_flat.begin() + static_cast<ptrdiff_t>(b) * 4,
+        r_flat.begin() + static_cast<ptrdiff_t>(b + 1) * 4);
+    HostMatrix a_b(
+        a.begin() + static_cast<ptrdiff_t>(b) * 4,
+        a.begin() + static_cast<ptrdiff_t>(b + 1) * 4);
+    expect_close(
+        to_float(host_matmul(q_b, r_b, kM, kM, kN)),
+        a_b,
+        1e-4,
+        "qr reconstruction" + label);
+  }
+  // Orthogonality on the matrices around the chunk boundary and at the end.
+  for (int b : {0,
+                static_cast<int>(omarchy::kMaxComputeGroupCountX) - 1,
+                static_cast<int>(omarchy::kMaxComputeGroupCountX),
+                kBatch - 1}) {
+    HostMatrix q_b(
+        q_flat.begin() + static_cast<ptrdiff_t>(b) * 4,
+        q_flat.begin() + static_cast<ptrdiff_t>(b + 1) * 4);
+    expect_close(
+        to_float(host_matmul(
+            host_transpose(q_b, kM, kM), q_b, kM, kM, kM)),
+        host_identity(kM),
+        1e-4,
+        "q^t q matrix " + std::to_string(b));
+  }
 }
 
 TEST_CASE("qr handles extreme uniform and mixed column scales") {
@@ -1219,6 +1336,99 @@ TEST_CASE("svd full factors reconstruct a random tall 4x3") {
   expect_close(to_float(utu), to_float(host_identity(m)), 1e-4, "Ut U = I");
   HostMatrix vvt = host_matmul(host_transpose(vt, n, n), vt, n, n, n);
   expect_close(to_float(vvt), to_float(host_identity(n)), 1e-4, "Vt^T Vt = I");
+}
+
+TEST_CASE("svd batched factors reconstruct per matrix") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // Upstream's Metal SVD (#5197) runs batched inputs (4096 x 3 x 3 in its
+  // table). The batch path here is one workgroup per matrix through
+  // dispatch_linalg_batch; the wide case takes the transposed work copy.
+  std::mt19937 gen(151);
+  struct Case {
+    int batch;
+    int m;
+    int n;
+  };
+  for (auto [batch, m, n] : {Case{3, 3, 3}, Case{2, 4, 3}, Case{2, 3, 4}}) {
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    int k = std::min(m, n);
+    HostMatrix a(static_cast<size_t>(batch) * m * n);
+    for (auto& value : a) {
+      value = dist(gen);
+    }
+    array device = device_matrix(stream, a, Shape{batch, m, n});
+    auto outs = linalg::svd(device, true, stream);
+    auto u_flat = readback_f32(stream, outs[0]);
+    auto s_flat = readback_f32(stream, outs[1]);
+    auto vt_flat = readback_f32(stream, outs[2]);
+    REQUIRE_EQ(u_flat.size(), static_cast<size_t>(batch) * m * m);
+    REQUIRE_EQ(s_flat.size(), static_cast<size_t>(batch) * k);
+    REQUIRE_EQ(vt_flat.size(), static_cast<size_t>(batch) * n * n);
+    for (int b = 0; b < batch; ++b) {
+      std::string label = " batch " + std::to_string(b) + " of " +
+          std::to_string(batch) + " m=" + std::to_string(m) + " n=" +
+          std::to_string(n);
+      HostMatrix a_b(
+          a.begin() + static_cast<ptrdiff_t>(b) * m * n,
+          a.begin() + static_cast<ptrdiff_t>(b + 1) * m * n);
+      // Singular values are the square roots of the eigenvalues of A^T A.
+      HostMatrix ata = host_matmul(host_transpose(a_b, m, n), a_b, n, m, n);
+      HostMatrix eig = host_sym_eigvals(ata, n);
+      HostMatrix us(static_cast<size_t>(m) * k, 0.0);
+      for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < k; ++j) {
+          us[static_cast<size_t>(i) * k + j] =
+              u_flat[static_cast<size_t>(b) * m * m + i * m + j] *
+              s_flat[static_cast<size_t>(b) * k + j];
+        }
+      }
+      for (int j = 0; j < k; ++j) {
+        double ref = std::sqrt(eig[n - 1 - j]);
+        CHECK_MESSAGE(
+            std::abs(s_flat[static_cast<size_t>(b) * k + j] -
+                     static_cast<float>(ref)) <= 1e-4 + 1e-4 * ref,
+            "singular value ",
+            j,
+            label,
+            ": device ",
+            s_flat[static_cast<size_t>(b) * k + j],
+            " vs host ",
+            ref);
+      }
+      // U diag(S) Vt == A on the first k rows of Vt.
+      HostMatrix vt_top(static_cast<size_t>(k) * n, 0.0);
+      for (int i = 0; i < k; ++i) {
+        for (int j = 0; j < n; ++j) {
+          vt_top[static_cast<size_t>(i) * n + j] =
+              vt_flat[static_cast<size_t>(b) * n * n + i * n + j];
+        }
+      }
+      expect_close(
+          to_float(host_matmul(us, vt_top, m, k, n)),
+          a_b,
+          1e-4,
+          "U diag(S) Vt = A" + label);
+      HostMatrix u(
+          u_flat.begin() + static_cast<ptrdiff_t>(b) * m * m,
+          u_flat.begin() + static_cast<ptrdiff_t>(b + 1) * m * m);
+      expect_close(
+          to_float(host_matmul(host_transpose(u, m, m), u, m, m, m)),
+          host_identity(m),
+          1e-4,
+          "Ut U = I" + label);
+      HostMatrix vt(
+          vt_flat.begin() + static_cast<ptrdiff_t>(b) * n * n,
+          vt_flat.begin() + static_cast<ptrdiff_t>(b + 1) * n * n);
+      expect_close(
+          to_float(host_matmul(host_transpose(vt, n, n), vt, n, n, n)),
+          host_identity(n),
+          1e-4,
+          "Vt^T Vt = I" + label);
+    }
+  }
 }
 
 TEST_CASE("svd values only matches the host singular values") {
