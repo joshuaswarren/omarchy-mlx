@@ -1900,10 +1900,10 @@ class DecoderLayer(nn.Module):
         # bitwise-equal to a per-row unweighted_rms_norm. Serial _iter_call's
         # reuse hits only the last-sent row via the _LAST_NORMED global and is
         # computed on [1,1,D]; reusing the batched value silently diverges.
-        normed_residual = mx.concatenate(
-            [unweighted_rms_norm(s["hidden"].astype(mx.float32)) for s in specs],
-            axis=0,
-        )
+        # The cast and rms_norm are row-local — one stacked call is
+        # bitwise-equal to the per-row calls (verified at B<=8 on jw16)
+        # and saves B-1 CastBF16F32 + B-1 norm dispatches per layer-step.
+        normed_residual = unweighted_rms_norm(block_residual.astype(mx.float32))
         convs = [s["cache"][1] for s in specs]
         conv_states_rows = [list(c.cache) for c in convs]
         kvs = [s["cache"][0] for s in specs]
