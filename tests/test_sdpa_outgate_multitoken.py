@@ -439,6 +439,34 @@ for name, h, kvh, seq_len, k_len, tok_major, strided_gate in cases:
 # Per-row (batch, heads) sinks on the composed softmax fallback: k_len=257
 # is beyond the Rows/single-ms limits, so this exercises dispatch_softmax
 # directly. The batched call must match running each batch row on its own.
+rows_required = os.environ.get("MLX_SDPA_ROWS_SINKS_REQUIRED") == "1"
+
+
+def rows_sinks_maxdiff(rq, rk, rv, rs):
+    rscale = 1.0 / math.sqrt(rq.shape[-1])
+    ratt = mx.fast.scaled_dot_product_attention(
+        rq, rk, rv, scale=rscale, sinks=rs
+    )
+    rows = [
+        mx.fast.scaled_dot_product_attention(
+            rq[b : b + 1],
+            rk[b : b + 1],
+            rv[b : b + 1],
+            scale=rscale,
+            sinks=rs[b : b + 1],
+        )
+        for b in range(rq.shape[0])
+    ]
+    mx.eval(ratt, *rows)
+    rbat = np.asarray(ratt.astype(mx.float32))
+    rref = np.concatenate(
+        [np.asarray(r.astype(mx.float32)) for r in rows], axis=0
+    )
+    if not np.all(np.isfinite(rbat)) or not np.all(np.isfinite(rref)):
+        raise RuntimeError("non-finite per-row sinks output")
+    return float(np.max(np.abs(rbat - rref)))
+
+
 try:
     rb, rh, rk_len, rd = 2, 4, 257, 128
     rq = mx.array(
@@ -454,30 +482,24 @@ try:
         mx.bfloat16
     )
     mx.eval(rq, rk, rv, rs)
-    rscale = 1.0 / math.sqrt(rd)
-    ratt = mx.fast.scaled_dot_product_attention(
-        rq, rk, rv, scale=rscale, sinks=rs
-    )
-    rows = [
-        mx.fast.scaled_dot_product_attention(
-            rq[b : b + 1],
-            rk[b : b + 1],
-            rv[b : b + 1],
-            scale=rscale,
-            sinks=rs[b : b + 1],
-        )
-        for b in range(rb)
-    ]
-    mx.eval(ratt, *rows)
+    rdiff = rows_sinks_maxdiff(rq, rk, rv, rs)
+    # Adversarial fixture: zero logits and V=1 collapse each (b, h) output
+    # to K/(K+exp(sink)), so a batch/head sink transpose moves the result by
+    # ~0.92 — far above the 0.02 gate — where random draws only reach ~4e-5.
+    aq = mx.zeros((rb, rh, 1, rd), dtype=mx.bfloat16)
+    ak = mx.zeros((rb, rh, rk_len, rd), dtype=mx.bfloat16)
+    av = mx.ones((rb, rh, rk_len, rd), dtype=mx.bfloat16)
+    asink = mx.array(
+        np.array([[0.0] * rh, [8.0] * rh], dtype=np.float32)
+    ).astype(mx.bfloat16)
+    mx.eval(aq, ak, av, asink)
+    rdiff = max(rdiff, rows_sinks_maxdiff(aq, ak, av, asink))
 except Exception as exc:
+    if rows_required:
+        raise
     print(f"ROWS_SINKS_SKIP {exc}", flush=True)
 else:
-    rbat = np.asarray(ratt.astype(mx.float32))
-    rref = np.concatenate(
-        [np.asarray(r.astype(mx.float32)) for r in rows], axis=0
-    )
-    rdiff = float(np.max(np.abs(rbat - rref)))
-    if not np.all(np.isfinite(rbat)) or rdiff > 0.02:
+    if rdiff > 0.02:
         raise RuntimeError(
             f"per-row sinks mismatch on composed path: max|diff|={rdiff}"
         )
@@ -505,6 +527,7 @@ def run_runtime_checks(require_runtime: bool = False, expected_rev: str = "") ->
     def _run(extra: dict[str, str]):
         env = os.environ.copy()
         env.update(extra)
+        env["MLX_SDPA_ROWS_SINKS_REQUIRED"] = "1" if require_runtime else "0"
         if exp_rev:
             env["MLX_EXPECTED_REV"] = exp_rev
         env["MLX_SCRIPTS_DIR"] = str(ROOT / "scripts")
