@@ -1807,7 +1807,7 @@ inline bool qmm_multi_3w_r2s4_default_part(
     const std::string& /*device_name*/,
     uint32_t /*total_n*/) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R2S4")) {
-    return env[0] != ' ' && std::strcmp(env, "0") != 0;
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return false;
 }
