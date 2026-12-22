@@ -116,8 +116,32 @@ class _BatchedEngine(_Engine):
             row.cur = row.prelude
         for i in range(width):
             layer = self.layers[core.start + i]
+            # Same-stage rows carry same-shaped banks, and the depth
+            # kernel's blocks arg is already (K, N, D) per-row-bank
+            # aware — one stacked call per shape group replaces the
+            # per-row calls (bitwise-verified on jw16).
+            _bank_groups = {}
+            for k, row in enumerate(rows):
+                if row.bank is not None:
+                    _bank_groups.setdefault(
+                        (row.bank[0].shape, row.bank[1].shape), []
+                    ).append(k)
+            _msgs = {}
+            for _shape, idxs in _bank_groups.items():
+                if len(idxs) == 1:
+                    _msgs[idxs[0]] = self.lm.message_input(
+                        rows[idxs[0]].bank, i
+                    )
+                else:
+                    for k, m in zip(
+                        idxs,
+                        self.lm.message_input.forward_stacked(
+                            [rows[k].bank for k in idxs], i
+                        ),
+                    ):
+                        _msgs[k] = m
             specs = []
-            for row in rows:
+            for k, row in enumerate(rows):
                 first = core.start + row.stage * width
                 visit = self.cache[first + i]
                 specs.append(
@@ -125,11 +149,7 @@ class _BatchedEngine(_Engine):
                         "hidden": row.cur[0],
                         "block_states": row.cur[1],
                         "cache": visit,
-                        "messages": (
-                            None
-                            if row.bank is None
-                            else self.lm.message_input(row.bank, i)
-                        ),
+                        "messages": _msgs.get(k),
                         "normed": getattr(row, "normed", None),
                     }
                 )

@@ -1380,17 +1380,87 @@ class BlockAttentionResidual(nn.Module):
         if norm_weight is not None:
             # The passed weight is a static RMSNorm parameter; cast it once
             # per identity instead of per call (~2304-elem CastBF16F32 each).
-            cache = self.__dict__.get("_nw_f32")
-            if cache is None or cache[0] is not norm_weight:
-                nw_c = norm_weight.astype(mx.float32)
-                mx.eval(nw_c)
-                cache = (norm_weight, nw_c)
-                self.__dict__["_nw_f32"] = cache
-            nw = cache[1]
+            nw = self._norm_weight_f32(norm_weight)
             if nw.ndim == 1:
                 return mx.fast.rms_norm(out, nw, norm_eps).astype(mx.bfloat16)
             return (unweighted_rms_norm(out, norm_eps) * nw).astype(mx.bfloat16)
         return out
+
+    def _norm_weight_f32(self, norm_weight: mx.array) -> mx.array:
+        cache = self.__dict__.get("_nw_f32")
+        if cache is None or cache[0] is not norm_weight:
+            nw_c = norm_weight.astype(mx.float32)
+            mx.eval(nw_c)
+            cache = (norm_weight, nw_c)
+            self.__dict__["_nw_f32"] = cache
+        return cache[1]
+
+    def forward_stacked(
+        self,
+        block_states_list: list,
+        partial_block_states: mx.array,
+        *,
+        norm_weight: mx.array | None = None,
+        norm_eps: float = 1e-6,
+    ) -> mx.array:
+        """One depth-attention call over same-shaped per-row banks.
+
+        The kernel's blocks arg is (K, N, D) — already per-row-bank
+        aware — so stacking banks along dim 1 with the already-stacked
+        partial rows is exactly equivalent to the per-row calls
+        (measured bitwise-equal on jw16)."""
+        blocks_all = mx.concatenate(block_states_list, axis=1)
+        dims = partial_block_states.shape[-1]
+        q = self.query.reshape(-1, dims)
+        if (
+            norm_weight is not None
+            and not self.training
+            and not _use_kernels()
+            and blocks_all.dtype == mx.float32
+            and partial_block_states.dtype == mx.float32
+            and q.dtype == mx.float32
+            and hasattr(mx.fast, "depth_attention_norm")
+        ):
+            return mx.fast.depth_attention_norm(
+                blocks_all,
+                partial_block_states,
+                q,
+                norm_weight,
+                dims**-0.5,
+                norm_eps,
+            )
+        out = _depth_attention(
+            blocks_all,
+            partial_block_states,
+            q,
+            use_kernel=not self.training,
+        )
+        if norm_weight is not None:
+            nw = self._norm_weight_f32(norm_weight)
+            if nw.ndim == 1:
+                return mx.fast.rms_norm(out, nw, norm_eps).astype(mx.bfloat16)
+            return (unweighted_rms_norm(out, norm_eps) * nw).astype(mx.bfloat16)
+        return out
+
+
+def _banks_stackable(bs_list: list, partial_block_states: mx.array) -> bool:
+    """Every row bank non-None, same shape, and its per-row row-dim multiplies
+    out to the stacked partial's row count — the condition for one
+    (K, N, D) blocks arg to equal the per-row calls."""
+    n = len(bs_list)
+    if n <= 1:
+        return False
+    first = bs_list[0]
+    return (
+        all(
+            bs is not None and bs.ndim >= 3 and bs.shape == first.shape
+            for bs in bs_list
+        )
+        and (first.size // (first.shape[0] * first.shape[-1]))
+        * n
+        * first.shape[-1]
+        == partial_block_states.size
+    )
 
 
 def _depth_attention(
@@ -1580,6 +1650,22 @@ class MessageInput(nn.Module):
     def __call__(self, bank: tuple, loop_layer_idx: int) -> mx.array:
         q = self.query[loop_layer_idx : loop_layer_idx + 1].squeeze(0)
         return _depth_attention(*bank, q, use_kernel=not self.training)
+
+    def forward_stacked(self, banks: list, loop_layer_idx: int) -> list:
+        """One depth_attention call over same-shaped per-row banks.
+
+        The kernel's blocks arg is (K, N, D) — already per-row-bank
+        aware — so stacking the banks along dim 1 is exactly equivalent
+        to the per-row calls (measured bitwise-equal on jw16). Returns
+        one message tensor per bank, in order."""
+        blocks_all = mx.concatenate([b[0] for b in banks], axis=1)
+        partial_all = mx.concatenate([b[1] for b in banks], axis=0)
+        q = self.query[loop_layer_idx : loop_layer_idx + 1].squeeze(0)
+        out = _depth_attention(
+            blocks_all, partial_all, q, use_kernel=not self.training
+        )
+        n = banks[0][1].shape[0]
+        return [out[k * n : (k + 1) * n] for k in range(len(banks))]
 
 
 class DecoderLayer(nn.Module):
@@ -1827,30 +1913,42 @@ class DecoderLayer(nn.Module):
         attention_inputs = None
         attention_pre_normed = False
         if self.attention_input is not None:
+            _bs = [s["block_states"] for s in specs]
+            _stacked_banks = _banks_stackable(_bs, normed_residual)
             if all(s["messages"] is None for s in specs) and dtype == mx.bfloat16:
                 nw, neps = self._attention_norm_params()
-                attention_inputs = mx.concatenate(
-                    [
-                        self.attention_input(
-                            s["block_states"],
-                            normed_residual[k : k + 1],
-                            norm_weight=nw,
-                            norm_eps=neps,
-                        )
-                        for k, s in enumerate(specs)
-                    ],
-                    axis=0,
+                attention_inputs = (
+                    self.attention_input.forward_stacked(
+                        _bs, normed_residual, norm_weight=nw, norm_eps=neps
+                    )
+                    if _stacked_banks
+                    else mx.concatenate(
+                        [
+                            self.attention_input(
+                                s["block_states"],
+                                normed_residual[k : k + 1],
+                                norm_weight=nw,
+                                norm_eps=neps,
+                            )
+                            for k, s in enumerate(specs)
+                        ],
+                        axis=0,
+                    )
                 )
                 attention_pre_normed = True
             else:
-                attention_inputs = mx.concatenate(
-                    [
-                        self.attention_input(
-                            s["block_states"], normed_residual[k : k + 1]
-                        )
-                        for k, s in enumerate(specs)
-                    ],
-                    axis=0,
+                attention_inputs = (
+                    self.attention_input.forward_stacked(_bs, normed_residual)
+                    if _stacked_banks
+                    else mx.concatenate(
+                        [
+                            self.attention_input(
+                                s["block_states"], normed_residual[k : k + 1]
+                            )
+                            for k, s in enumerate(specs)
+                        ],
+                        axis=0,
+                    )
                 )
 
         # --- stacked _self_attention: input-side projections batch, the
@@ -2320,42 +2418,64 @@ class DecoderLayer(nn.Module):
             normed_states = mx.concatenate(normed_rows_, axis=0)
 
         # --- mlp_in -------------------------------------------------------
+        _stacked_mlp = _banks_stackable(block_states, normed_states)
         if specs[0]["messages"] is None and dtype == mx.bfloat16:
-            mlp_in = mx.concatenate(
-                [
-                    self.mlp_input(
-                        block_states[k],
-                        normed_states[k : k + 1],
-                        norm_weight=self.post_attention_layernorm.weight,
-                        norm_eps=self.post_attention_layernorm.eps,
-                    )[..., 0, :]
-                    for k in range(B)
-                ],
-                axis=0,
+            mlp_in = (
+                self.mlp_input.forward_stacked(
+                    block_states,
+                    normed_states,
+                    norm_weight=self.post_attention_layernorm.weight,
+                    norm_eps=self.post_attention_layernorm.eps,
+                )[..., 0, :]
+                if _stacked_mlp
+                else mx.concatenate(
+                    [
+                        self.mlp_input(
+                            block_states[k],
+                            normed_states[k : k + 1],
+                            norm_weight=self.post_attention_layernorm.weight,
+                            norm_eps=self.post_attention_layernorm.eps,
+                        )[..., 0, :]
+                        for k in range(B)
+                    ],
+                    axis=0,
+                )
             )
         elif have_messages:
-            h_st = mx.concatenate(
-                [
-                    self.mlp_input(block_states[k], normed_states[k : k + 1])[
-                        ..., 0, :
-                    ]
-                    for k in range(B)
-                ],
-                axis=0,
+            h_st = (
+                self.mlp_input.forward_stacked(block_states, normed_states)[
+                    ..., 0, :
+                ]
+                if _stacked_mlp
+                else mx.concatenate(
+                    [
+                        self.mlp_input(
+                            block_states[k], normed_states[k : k + 1]
+                        )[..., 0, :]
+                        for k in range(B)
+                    ],
+                    axis=0,
+                )
             )
             m_st = mx.concatenate([s["messages"][..., 3, :] for s in specs], axis=0)
             mlp_in = self.mlp_message_gate.forward_norm_stacked(
                 h_st, m_st, self.post_attention_layernorm, dtype
             )
         else:
-            hidden_states = mx.concatenate(
-                [
-                    self.mlp_input(block_states[k], normed_states[k : k + 1])[
-                        ..., 0, :
-                    ]
-                    for k in range(B)
-                ],
-                axis=0,
+            hidden_states = (
+                self.mlp_input.forward_stacked(block_states, normed_states)[
+                    ..., 0, :
+                ]
+                if _stacked_mlp
+                else mx.concatenate(
+                    [
+                        self.mlp_input(
+                            block_states[k], normed_states[k : k + 1]
+                        )[..., 0, :]
+                        for k in range(B)
+                    ],
+                    axis=0,
+                )
             )
             mlp_in = _rms_norm_cast(
                 self.post_attention_layernorm, hidden_states, dtype
