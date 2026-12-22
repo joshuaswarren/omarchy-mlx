@@ -100,10 +100,11 @@ int main(int argc, char **argv) {
   const uint32_t HD = atoi(argv[1]), MH = atoi(argv[2]), FL = atoi(argv[3]);
   const uint32_t DK = 128, DV = 128, GY = DV / 16;
   const int ncand = argc - 5;
+  if (ncand > 7) { fprintf(stderr, "too many candidate shaders (max 7 + baseline)\n"); return 2; }
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "gdndec", 1, "x", 1, VK_API_VERSION_1_3};
   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app};
   VkInstance inst; CK(vkCreateInstance(&ii, 0, &inst));
-  uint32_t np = 0; vkEnumeratePhysicalDevices(inst, &np, 0); VkPhysicalDevice pds[8]; vkEnumeratePhysicalDevices(inst, &np, pds);
+  uint32_t np = 0; vkEnumeratePhysicalDevices(inst, &np, 0); if (np > 8) np = 8; VkPhysicalDevice pds[8]; vkEnumeratePhysicalDevices(inst, &np, pds);
   for (uint32_t i = 0; i < np; i++) {
     VkPhysicalDeviceProperties pr;
     vkGetPhysicalDeviceProperties(pds[i], &pr);
@@ -114,7 +115,7 @@ int main(int argc, char **argv) {
     }
   }
   if (!pd) { fprintf(stderr, "No Intel or Apple M Vulkan device found\n"); return 1; }
-  uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
+  uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); if (nq > 8) nq = 8; VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
   uint32_t qf = 99; for (uint32_t i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
   float prio = 1.f; VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, qf, 1, &prio};
   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; f13.synchronization2 = VK_TRUE; f13.subgroupSizeControl = VK_TRUE;
@@ -128,10 +129,12 @@ int main(int argc, char **argv) {
   const size_t n_qk = (size_t)HD * DK, n_v = (size_t)HD * DV, n_h = (size_t)HD * DV * DK;
   const int s16 = getenv("GDN_STATE16") != 0;   // STATE_BF16 builds: state rides u16
   const size_t n_sb = n_h * (s16 ? 2 : 4);
+  // Bit 9 (composed) selects an f32 A_log read as two u16 words per head.
+  const size_t alz = (size_t)MH * ((FL & 512u) ? 4 : 2);
   // inputs
   Buf s_q = mkbuf(n_qk * 2, 1), s_k = mkbuf(n_qk * 2, 1), s_v = mkbuf(n_v * 2, 1),
       s_ga = mkbuf((size_t)HD * 2, 1), s_bb = mkbuf((size_t)HD * 2, 1),
-      s_h0 = mkbuf(n_sb, 1), s_al = mkbuf((size_t)MH * 2, 1), s_dt = mkbuf((size_t)MH * 2, 1);
+      s_h0 = mkbuf(n_sb, 1), s_al = mkbuf(alz, 1), s_dt = mkbuf((size_t)MH * 2, 1);
   uint16_t *pq = s_q.p, *pk = s_k.p, *pv = s_v.p, *pga = s_ga.p, *pbb = s_bb.p, *pal = s_al.p, *pdt = s_dt.p;
   float *ph = s_h0.p; uint16_t *ph16 = s_h0.p;
   for (size_t i = 0; i < n_qk; i++) { pq[i] = f2bf(gauss() * 0.09f); pk[i] = f2bf(gauss() * 0.09f); }
@@ -141,7 +144,12 @@ int main(int argc, char **argv) {
     // Raw gates: a, b, A_log, dt_bias ride bf16 like the Qwen3.x checkpoints.
     for (uint32_t i = 0; i < HD; i++) pga[i] = f2bf(gauss() * 2.0f);
     for (uint32_t i = 0; i < HD; i++) pbb[i] = f2bf(gauss() * 0.7f);
-    for (uint32_t i = 0; i < MH; i++) pal[i] = f2bf(-4.0f - 3.0f * rndf());
+    for (uint32_t i = 0; i < MH; i++) {
+      if (FL & 512u) {
+        uint32_t bits; float v = -4.0f - 3.0f * rndf(); memcpy(&bits, &v, 4);
+        pal[2 * i] = (uint16_t)(bits & 0xffffu); pal[2 * i + 1] = (uint16_t)(bits >> 16);
+      } else pal[i] = f2bf(-4.0f - 3.0f * rndf());
+    }
     for (uint32_t i = 0; i < MH; i++) pdt[i] = f2bf(0.5f + rndf());
   } else {
     for (uint32_t i = 0; i < HD; i++) pga[i] = f2bf(0.9f + 0.0999f * rndf());  // g
@@ -149,7 +157,7 @@ int main(int argc, char **argv) {
   }
   Buf d_q = mkbuf(n_qk * 2, 0), d_k = mkbuf(n_qk * 2, 0), d_v = mkbuf(n_v * 2, 0),
       d_ga = mkbuf((size_t)HD * 2, 0), d_bb = mkbuf((size_t)HD * 2, 0),
-      d_h0 = mkbuf(n_sb, 0), d_al = mkbuf((size_t)MH * 2, 0), d_dt = mkbuf((size_t)MH * 2, 0);
+      d_h0 = mkbuf(n_sb, 0), d_al = mkbuf(alz, 0), d_dt = mkbuf((size_t)MH * 2, 0);
   copy_buf(d_q.b, s_q.b, s_q.n); copy_buf(d_k.b, s_k.b, s_k.n); copy_buf(d_v.b, s_v.b, s_v.n);
   copy_buf(d_ga.b, s_ga.b, s_ga.n); copy_buf(d_bb.b, s_bb.b, s_bb.n); copy_buf(d_h0.b, s_h0.b, s_h0.n);
   copy_buf(d_al.b, s_al.b, s_al.n); copy_buf(d_dt.b, s_dt.b, s_dt.n);

@@ -4,8 +4,8 @@
 # gdn_decode_bench.c in the current directory, then run this script on a
 # quiet Apple-M Linux host with glslc, spirv-val and cc -lvulkan.
 set -euo pipefail
-W="${W:-/tmp/gdn-dec-bench-out}"
-rm -rf "$W"; mkdir -p "$W"
+W="$(mktemp -d "${TMPDIR:-/tmp}/gdn-dec-bench.XXXXXX")"
+echo "workdir: $W"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json
 echo "kernel: $(uname -r)"
 echo "mesa: $(pacman -Q vulkan-aurora 2>/dev/null || true)"
@@ -43,5 +43,7 @@ echo "== statebf16: heads=16 flags=8 =="
 GDN_STATE16=1 "$W/bench" 16 16 8 "$W/stock-statebf16.spv" "$W/new-statebf16.spv"
 echo "== gqa: heads=64 model_hv=16 flags=8 =="
 "$W/bench" 64 16 8 "$W/stock-gqa.spv" "$W/new-gqa.spv"
+echo "== composed+raw: heads=16 flags=520 (raw | f32 A_log) =="
+"$W/bench" 16 16 520 "$W/stock-composed.spv" "$W/new-composed.spv"
 echo "battery-temp-after: $(cat /sys/class/power_supply/macsmc-battery/temp 2>/dev/null || echo n/a)"
 echo "DONE"

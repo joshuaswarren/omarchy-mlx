@@ -44,8 +44,10 @@ arm computes. No rounding site, no accumulation order, no buffer layout moves.
 - **Standalone parity**: `gdn_decode_bench` AB/BA, 6 blocks per config,
   argument order alternating, on Apple M6 (G18G B1): every leg reports
   `mismatches: y=0 hf=0` across bf16 (heads=16/64 x flags=0/8), statebf16,
-  gqa, and composed. stock-bf16 SPV sha256 `7d17a8c0` matches the decode.spv
-  recorded in `receipts/2026-12-21-m1-gdn-scan` (#2685).
+  and gqa. The composed build is verified by SPV byte-identity plus a
+  composed+raw dispatch leg (flags=8|512, exercises the f32 A_log path);
+  the timing table below is bf16 only. stock-bf16 SPV sha256 `7d17a8c0`
+  matches the decode.spv recorded in `receipts/2026-12-21-m1-gdn-scan` (#2685).
 - **Live fused route**: `mx.fast.gated_delta_update` (T=1) and
   `mx.fast.gated_delta_update_raw` digests under the installed wheels are
   bit-identical stock vs cand (`y=f0aeabe1f088d4f6`, `s=dda8dcd1b53816f5`;
