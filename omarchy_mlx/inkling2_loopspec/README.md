@@ -407,6 +407,23 @@ the pair is disproved — the RowMeta shader-variant design above
 (retargeted at `SdpaDecodeSingleMsOutgateBF16Hd128` +
 `InklingRelLogitsMask*Rows`) is the remaining exact path.
 
+**Status 2026-12-22j (lane w7Y, SdpaDecodeSingleMs*Rows shader landed —
+inert until dispatch):** `sdpa_decode_single_ms_bf16_hd128.comp`
+gained `-DSDPA_ROWS=1`: gy carries the row index (decode q_len==1),
+per-row operand bases come from `batch_strides[7]` appended to the
+non-selfnorm Params ([0]=q [1]=k [2]=v [3]=mask [4]=sinks [5]=gate
+[6]=out). The RowMeta-buffer design above was simplified to uniform
+per-row strides since same-stage rows share S — `matrix_k` stays a
+scalar. 4 kernels registered (Rows/OutgateRows + ShuffleP twins),
+`glslangValidator` clean on all define combos. Remaining for the
+vertical slice: (a) an `mx.fast.inkling_sdpa_decode_rows`-style
+primitive + eval_gpu that binds stacked q/mask/sinks/gate + pooled
+[B,Hkv,S,D] K/V, fills the 7 strides, dispatches grid (Hq,B,1);
+(b) `BatchRotatingKVCache` in the row engine's per-shape groups
+instead of per-row RotatingKVCache, with the grouped
+(end,rot_idx,S) rows calling it once; (c) sibling Rows variant of
+InklingRelLogitsMaskNorm; (d) wheel build + bitwise verify on jw16.
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).

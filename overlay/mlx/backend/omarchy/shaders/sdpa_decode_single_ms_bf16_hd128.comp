@@ -51,6 +51,9 @@
 #ifndef SDPA_SHUFFLE_P
 #define SDPA_SHUFFLE_P 0
 #endif
+#ifndef SDPA_ROWS
+#define SDPA_ROWS 0
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #if SDPA_SHUFFLE_P
@@ -164,6 +167,13 @@ layout(push_constant) uniform Params {
   uint shape[4];       // [0]=q_head_stride, [1]=k_head_stride, [2]=k_key_stride, [3]=mask_head_stride
   uint in_strides[4];  // [0]=mask_key_stride, [1]=v_head_stride, [2]=v_key_stride, [3]=q_row_stride
   uint out_strides[4]; // [0]=out_head_stride, [1]=mask_q_stride, [2]=out_q_stride, [3]=gqa_group
+#if SDPA_ROWS
+  // Per-row operand strides (elements). gy carries the row (batch) index;
+  // every operand's base is offset + row * batch_strides[i]. Rows in one
+  // dispatch share k_len (matrix_k) - the caller groups by (end, rot_idx, S).
+  // [0]=q, [1]=k, [2]=v, [3]=mask, [4]=sinks, [5]=gate, [6]=out
+  uint batch_strides[7];
+#endif
 } params;
 #endif
 
@@ -326,7 +336,16 @@ uint16_t rel_mask(uint key, uint k_len) {
 void main() {
   uint t = gl_LocalInvocationID.x;
   uint head = gl_WorkGroupID.x;
+#if SDPA_ROWS
+  // Decode rows: gy is the row index, q_len is 1. Each row's serial
+  // reduction is unchanged - only its operand bases vary - so the result
+  // is bit-identical to B single-row dispatches.
+  uint q_row = 0u;
+  uint row = gl_WorkGroupID.y;
+#else
   uint q_row = gl_WorkGroupID.y;
+  uint row = 0u;
+#endif
   uint k_len = params.matrix_k;
   uint gqa_group = max(params.out_strides[3], 1u);
   uint kv_head = head / gqa_group;
@@ -402,7 +421,11 @@ void main() {
 #else
   // 1. Load & scale Q[head, q_row, 0..127] into shared memory once.
   s_q[t] = params.alpha * bf16_load(
-      query_data.values[params.lhs_offset + head * params.shape[0] +
+      query_data.values[params.lhs_offset +
+#if SDPA_ROWS
+                        row * params.batch_strides[0] +
+#endif
+                        head * params.shape[0] +
                         q_row * params.in_strides[3] + t]);
 #endif
   barrier();
@@ -411,11 +434,23 @@ void main() {
   bool has_mask = (params.flags & 1u) != 0u;
 #endif
   bool has_sinks = (params.flags & 2u) != 0u;
-  uint k_head_off = params.rhs_offset + kv_head * params.shape[1];
-  uint v_head_off = params.aux_offset + kv_head * params.in_strides[1];
+  uint k_head_off = params.rhs_offset +
+#if SDPA_ROWS
+      row * params.batch_strides[1] +
+#endif
+      kv_head * params.shape[1];
+  uint v_head_off = params.aux_offset +
+#if SDPA_ROWS
+      row * params.batch_strides[2] +
+#endif
+      kv_head * params.in_strides[1];
   uint v_stride4 = params.in_strides[2] >> 2u;
 #ifndef SDPA_SELFNORM
-  uint mk_head_base = params.aux_size + q_row * params.out_strides[1] + head * params.shape[3];
+  uint mk_head_base = params.aux_size +
+#if SDPA_ROWS
+      row * params.batch_strides[3] +
+#endif
+      q_row * params.out_strides[1] + head * params.shape[3];
 #endif
 
   // Per-block max, exp-sum and this thread's dim of the warp-folded values:
@@ -596,7 +631,11 @@ void main() {
   float sink = NEGINF;
   if (has_sinks) {
     sink = bf16_load(
-        sinks_data.values[params.lhs_size + q_row * params.reduce_size + head * params.dims]);
+        sinks_data.values[params.lhs_size +
+#if SDPA_ROWS
+            row * params.batch_strides[4] +
+#endif
+            q_row * params.reduce_size + head * params.dims]);
   }
   float gmax = isnan(m0) ? POSINF : m0;
   if (nblocks > 1u) {
@@ -630,10 +669,22 @@ void main() {
 #ifdef SDPA_OUTGATE
   // rhs_size carries gate element offset; output_size gate head stride;
   // operation gate q_row stride (0 when q_len == 1).
-  output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
-      apply_outgate(out_val, params.rhs_size + head * params.output_size + q_row * params.operation + t);
+  output_data.values[params.output_offset +
+#if SDPA_ROWS
+      row * params.batch_strides[6] +
+#endif
+      head * out_head + q_row * out_q_stride + t] =
+      apply_outgate(out_val, params.rhs_size +
+#if SDPA_ROWS
+          row * params.batch_strides[5] +
+#endif
+          head * params.output_size + q_row * params.operation + t);
 #else
-  output_data.values[params.output_offset + head * out_head + q_row * out_q_stride + t] =
+  output_data.values[params.output_offset +
+#if SDPA_ROWS
+      row * params.batch_strides[6] +
+#endif
+      head * out_head + q_row * out_q_stride + t] =
       bf16_store(out_val);
 #endif
 }
