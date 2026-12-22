@@ -69,6 +69,7 @@ int main() {
 
   if (rdna_reusable_prefix(39, 100, 64, 4) != 39 ||
       rdna_reusable_prefix(38, 100, 64, 4) != 0 ||
+      rdna_reusable_prefix(20, 10, 0, 0) != 0 ||
       rdna_reusable_prefix(10, 16, 0, 4) != 10 ||
       rdna_prefill_chunk(4096, 4096, false) != 256 ||
       rdna_prefill_chunk(4096, 65537, false) != 32) {
@@ -78,6 +79,12 @@ int main() {
       !rdna3_fast_b_quant(RdnaFastQuant::kIq2S) ||
       rdna3_fast_b_quant(RdnaFastQuant::kOther)) {
     return fail(13, "IQ3_S and IQ2_S join the RDNA3 fast set");
+  }
+  if (!rdna_decode_fast_admitted("RADV GFX1201", 32, 4, 1, 1341, 128, 0) ||
+      rdna_decode_fast_admitted("RADV GFX1201", 34, 2, 1, 1341, 128, 0) ||
+      rdna_decode_fast_admitted("RADV GFX1201", 32, 4, 1, 1341, 128, 65537) ||
+      !rdna_decode_fast_admitted("Apple M4 Pro", 34, 2, 1, 1341, 128, 0)) {
+    return fail(14, "live decode gate keeps ctx=1341 and refuses group 17");
   }
   return 0;
 }

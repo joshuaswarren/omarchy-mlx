@@ -20,4 +20,8 @@ Those numbers are not reproduced here. The port is the admission policy that mad
 - IQ3_S and IQ2_S join the RDNA3 fast quant set. The AMD dequant kernels are not copied.
 - A ring cache reuses a prefix only while the cached tail still covers the window. A window of at most 65536 keeps the 256-token prefill chunk.
 
-Local check: `g++ -std=c++20 -Wall -Wextra -Werror` built `overlay/tests/omarchy/test_rdna_fa_select.cpp` and the binary returned 0. That is a schedule test, not a device benchmark.
+The live decode dispatch in `ScaledDotProductAttention::eval_gpu` now calls `rdna_decode_fast_admitted` before `sdpa_g13c_fast_default_part`, `sdpa_g14c_hd256_fast_default_part`, and `sdpa_native_rope_hd256_part`. Group 17 and a window above 65536 leave those kernels. ctx=1341 on RX 9070 stays admitted: the shipping kernel already serves that unaligned length, and the gate probes the next 64-wide length only for the route check.
+
+A prefix longer than the cached length is not reused.
+
+Local check: `g++ -std=c++20 -Wall -Wextra -Werror` built `overlay/tests/omarchy/test_rdna_fa_select.cpp` and the binary returned 0. That is a schedule test, not a device benchmark. No token-level GPU parity was measured on this lane.

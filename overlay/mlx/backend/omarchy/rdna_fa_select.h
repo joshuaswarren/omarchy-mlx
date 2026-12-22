@@ -83,7 +83,8 @@ inline bool rdna3_fast_b_quant(RdnaFastQuant quant) {
 }
 
 inline int rdna_reusable_prefix(int prefix_len, int cached_len, int ring, int window) {
-  if (prefix_len < 0 || cached_len < 0 || ring < 0 || window < 0) {
+  if (prefix_len < 0 || cached_len < 0 || prefix_len > cached_len || ring < 0 ||
+      window < 0) {
     return 0;
   }
   if (ring == 0 || cached_len <= ring ||
@@ -124,6 +125,39 @@ inline int rdna_gqa_waves(RdnaArch arch, const RdnaFaShape& shape) {
     return 4;
   }
   return group % 2 == 0 ? 2 : 1;
+}
+
+inline RdnaFaRoute rdna_flash_route(RdnaArch arch, const RdnaFaShape& shape);
+
+// Live decode admission for the shipping Vulkan kernels. Non-RDNA devices
+// are not gated. A GQA group outside 1..16, a head that is not a 64-wide
+// multiple in 1..512, or a window above 65536 leaves the fast kernel.
+// An unaligned live KV length (ctx=1341 on RX 9070) is probed at the next
+// 64-wide length so this gate does not undo that measured path.
+inline bool rdna_decode_fast_admitted(
+    const char* device_name,
+    int q_heads,
+    int kv_heads,
+    int q_len,
+    int kv_len,
+    int head_dim,
+    int sliding_window) {
+  if (rdna_arch_from_name(device_name) == RdnaArch::kUnknown) {
+    return true;
+  }
+  if (sliding_window > 65536 || q_len <= 0 || kv_len <= 0) {
+    return false;
+  }
+  RdnaFaShape shape;
+  shape.q_heads = q_heads;
+  shape.kv_heads = kv_heads;
+  shape.q_len = q_len;
+  shape.kv_len = kv_len % 64 == 0 ? kv_len : kv_len + (64 - kv_len % 64);
+  shape.head_dim = head_dim;
+  shape.sliding_window = sliding_window < 0 ? 0 : sliding_window;
+  shape.causal = true;
+  return rdna_flash_route(rdna_arch_from_name(device_name), shape) !=
+      RdnaFaRoute::kRefuse;
 }
 
 inline RdnaFaRoute rdna_flash_route(RdnaArch arch, const RdnaFaShape& shape) {
