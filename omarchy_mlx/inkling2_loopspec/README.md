@@ -480,6 +480,27 @@ env=1 emits a bit-identical token stream. Remaining: rebuild
 wheel (in flight), re-verify exact on the real Rows kernel, then
 ratio re-measure.
 
+**Status 2026-12-22m (lane w7Y, real-model measurement on m2):** wheel
+`+f64414c` (SDPA_ROWS kernel + [B,Hq] sinks + uniform-S padding)
+verified **EXACT: True on the real `Inkling-2-Mini-oQ4e-mtp`
+checkpoint** (loaded from the lab NAS, m2/Asahi, N=48, prompt
+"plate tectonics"): both env arms emit the identical token stream
+as plain greedy. Throughput: plain 21.55, loopspec env=0 19.16,
+env=1 18.88 tok/s — SDPA_ROWS reads ~-1.5% (noise-level) at the
+observed group sizes; concat+pad dispatches offset the launches
+saved. `parts[2]/parts[3]` (stacked gate/sink projections) now
+feed `_conv_sdpa_decode` unconditionally (ff10189f2): the fused
+arm was proven bit-identical (maxdiff 0.0) and fires on ~50% of
+real-model rows (1410 fused / 1425 deferred in one 48-token run);
+on the tiny bf16 model it reads -3% because the fused kernel
+costs more than the launches it saves at toy scale — kill switch
+`MLX_OMARCHY_INKLING_CONV_SDPA=0`. Honest reading: SDPA_ROWS +
+fused conv_sdpa are correctness-complete but do not move the
+ratio — the row-path profile on the real model shows draft+coda
+~24% and the remainder spread across per-row layer compute,
+matching the earlier conclusion that the >=1.0x gate needs a
+fused whole-visit/step kernel, not finer row batching.
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
