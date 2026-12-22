@@ -2279,14 +2279,14 @@ class DecoderLayer(nn.Module):
                 for k in range(B):
                     if on_next is not None:
                         on_next(k)
-                    kwargs = (
-                        {
-                            "gate": parts[2][k : k + 1],
-                            "sinks": parts[3][k : k + 1],
-                        }
-                        if packed
-                        else {}
-                    )
+                    # parts[2]/parts[3] are the stacked gate/sink
+                    # projections in every branch (packed or not), so the
+                    # fused conv_sdpa arm may use them unconditionally:
+                    # o_proj(fused) is bit-identical to _attend.
+                    kwargs = {
+                        "gate": parts[2][k : k + 1],
+                        "sinks": parts[3][k : k + 1],
+                    }
                     attn_row = attn._conv_sdpa_decode(
                         q4[k : k + 1],
                         k4[k : k + 1],
