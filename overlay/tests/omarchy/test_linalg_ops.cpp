@@ -2026,6 +2026,67 @@ TEST_CASE("eigh handles exactly rank-deficient symmetric matrices") {
   }
 }
 
+// A well-scaled block beside one entry many orders of magnitude larger
+// (Kilo / w7C on #2697). A sweep-level stop that compares the off-diagonals
+// with the largest entry of the matrix ends the sweeps while this block
+// still has off-diagonals of its own size: with a 1e6 entry the bound is
+// about 1.9 and the block's 2 - sqrt(2) and 2 + sqrt(2) came back as
+// 0.633974552 and 3.38644552. The block's eigenvalues are 2 - sqrt(2),
+// 2 and 2 + sqrt(2).
+TEST_CASE("eigh keeps a well-scaled block exact beside a large entry") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  const double rt2 = std::sqrt(2.0);
+  for (double big : {1.0e6, 1.0e20, 1.0e-20}) {
+    const int n = 4;
+    HostMatrix a(n * n, 0.0);
+    a[0] = big;
+    a[1 * n + 1] = 2.0;
+    a[1 * n + 2] = 1.0;
+    a[2 * n + 1] = 1.0;
+    a[2 * n + 2] = 2.0;
+    a[2 * n + 3] = 1.0;
+    a[3 * n + 2] = 1.0;
+    a[3 * n + 3] = 2.0;
+    std::string label = " big " + std::to_string(big);
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto [w, v] = linalg::eigh(device, "L", stream);
+    auto w_flat = readback_f32(stream, w);
+    auto v_flat = readback_f32(stream, v);
+    // The block's three eigenvalues to 1e-5 whatever the large entry is;
+    // the large one relative to itself (float32 holds 1e20 to 1e-7).
+    HostMatrix block_ref = {2.0 - rt2, 2.0, 2.0 + rt2};
+    int first = 0;
+    if (big > 1.0) {
+      // Ascending order puts the large entry last.
+      CHECK_MESSAGE(
+          std::abs(static_cast<double>(w_flat[3]) - big) <= 1e-5 * big,
+          "large eigenvalue" + label,
+          ": device ",
+          w_flat[3],
+          " vs host ",
+          big);
+    } else {
+      // Ascending order puts the small entry first.
+      CHECK_MESSAGE(
+          std::abs(static_cast<double>(w_flat[0]) - big) <= 1e-5 * big,
+          "small eigenvalue" + label,
+          ": device ",
+          w_flat[0],
+          " vs host ",
+          big);
+      first = 1;
+    }
+    HostMatrix block_vals(w_flat.begin() + first, w_flat.begin() + first + 3);
+    expect_close(block_vals, block_ref, 1e-5, "block spectrum" + label);
+    HostMatrix vm = reshape(v_flat, 0, n, n);
+    HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
+    expect_close(to_float(vtv), host_identity(n), 1e-4, "VtV=I" + label);
+  }
+}
+
 TEST_CASE("inverse pivot search holds past one workgroup stride") {
   if (!compute_available()) {
     return;
