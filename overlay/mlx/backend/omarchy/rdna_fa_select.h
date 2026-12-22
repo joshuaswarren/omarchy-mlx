@@ -6,8 +6,8 @@
 // that let GQA groups 1..16 and a sliding window of at most 65536 stay on
 // the fast causal kernel, and that keep an RDNA4 head-split available when
 // the only extra mask is a window. Relative/extent attention still leaves
-// that split. IQ3_S and IQ2_S join the RDNA3 fast quant set. Pure: no
-// device dispatch.
+// that split. Pure: no device dispatch. The online-rope decode site has no
+// sliding-window length, so rdna_decode_fast_admitted does not take one.
 
 #pragma once
 
@@ -27,14 +27,6 @@ enum class RdnaFaRoute : uint8_t {
   kPrefillRdna3Bn1,
   kPrefillRdna3Bn4,
   kPrefillRdna3Bn2,
-};
-
-enum class RdnaFastQuant : uint8_t {
-  kOther = 0,
-  kIq3Xxs,
-  kIq3S,
-  kIq2S,
-  kIq1S,
 };
 
 struct RdnaFaShape {
@@ -75,11 +67,6 @@ inline int rdna_gqa_group(const RdnaFaShape& shape) {
     return 0;
   }
   return shape.q_heads / shape.kv_heads;
-}
-
-inline bool rdna3_fast_b_quant(RdnaFastQuant quant) {
-  return quant == RdnaFastQuant::kIq3Xxs || quant == RdnaFastQuant::kIq3S ||
-      quant == RdnaFastQuant::kIq2S || quant == RdnaFastQuant::kIq1S;
 }
 
 inline int rdna_reusable_prefix(int prefix_len, int cached_len, int ring, int window) {
@@ -129,23 +116,24 @@ inline int rdna_gqa_waves(RdnaArch arch, const RdnaFaShape& shape) {
 
 inline RdnaFaRoute rdna_flash_route(RdnaArch arch, const RdnaFaShape& shape);
 
-// Live decode admission for the shipping Vulkan kernels. Non-RDNA devices
-// are not gated. A GQA group outside 1..16, a head that is not a 64-wide
-// multiple in 1..512, or a window above 65536 leaves the fast kernel.
-// An unaligned live KV length (ctx=1341 on RX 9070) is probed at the next
-// 64-wide length so this gate does not undo that measured path.
+// Live decode admission. The online-rope decode site has no sliding-window
+// length, so this gate does not pretend one was passed. Window admission
+// stays in rdna_flash_route for prefill shapes. Non-RDNA devices are not
+// gated. A GQA group outside 1..16 or a head that is not a 64-wide multiple
+// in 1..512 leaves the fast kernel. An unaligned live KV length (ctx=1341
+// on RX 9070) is probed at the next 64-wide length so this gate does not
+// undo that measured path.
 inline bool rdna_decode_fast_admitted(
     const char* device_name,
     int q_heads,
     int kv_heads,
     int q_len,
     int kv_len,
-    int head_dim,
-    int sliding_window) {
+    int head_dim) {
   if (rdna_arch_from_name(device_name) == RdnaArch::kUnknown) {
     return true;
   }
-  if (sliding_window > 65536 || q_len <= 0 || kv_len <= 0) {
+  if (q_len <= 0 || kv_len <= 0) {
     return false;
   }
   RdnaFaShape shape;
@@ -154,7 +142,7 @@ inline bool rdna_decode_fast_admitted(
   shape.q_len = q_len;
   shape.kv_len = kv_len % 64 == 0 ? kv_len : kv_len + (64 - kv_len % 64);
   shape.head_dim = head_dim;
-  shape.sliding_window = sliding_window < 0 ? 0 : sliding_window;
+  shape.sliding_window = 0;
   shape.causal = true;
   return rdna_flash_route(rdna_arch_from_name(device_name), shape) !=
       RdnaFaRoute::kRefuse;
