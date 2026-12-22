@@ -25,7 +25,6 @@
 #include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/env.h"
-#include "mlx/backend/omarchy/rdna_fa_select.h"
 
 namespace mlx::core::io {
 class Reader;

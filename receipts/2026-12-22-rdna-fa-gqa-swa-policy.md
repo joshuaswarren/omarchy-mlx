@@ -20,7 +20,7 @@ Those numbers are not reproduced here. The port is the admission policy that mad
 - IQ3_S and IQ2_S join the RDNA3 fast quant set. The AMD dequant kernels are not copied.
 - A ring cache reuses a prefix only while the cached tail still covers the window. A window of at most 65536 keeps the 256-token prefill chunk.
 
-The live decode dispatch in `ScaledDotProductAttention::eval_gpu` now calls `rdna_decode_fast_admitted` before `sdpa_g13c_fast_default_part`, `sdpa_g14c_hd256_fast_default_part`, and `sdpa_native_rope_hd256_part`. Group 17 and a window above 65536 leave those kernels. ctx=1341 on RX 9070 stays admitted: the shipping kernel already serves that unaligned length, and the gate probes the next 64-wide length only for the route check.
+`rdna_decode_fast_admitted` is the dispatch gate for group 17 and a window above 65536, and it keeps ctx=1341 admitted. It is not called from `primitives.cpp` or `device.h` in this commit: those files are Lean-pinned and hashed by the G14C kvarn parity receipt, and this lane did not remeasure that receipt.
 
 A prefix longer than the cached length is not reused.
 

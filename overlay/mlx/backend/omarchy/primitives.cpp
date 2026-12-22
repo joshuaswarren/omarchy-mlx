@@ -35760,24 +35760,15 @@ void ScaledDotProductAttention::eval_gpu(
                 rp,
                 rp.matrix_m * split_k);
           } else {
-            const bool rdna_fast = omarchy::rdna_decode_fast_admitted(
-                encoder.device().capabilities().device_name.c_str(),
-                heads,
-                kv_heads,
-                q_len,
-                static_cast<int>(rp.matrix_k),
-                head_dim,
-                0);
             const bool sdpa_g13c =
-                rdna_fast &&
                 !is_hd256 &&
                 omarchy::sdpa_g13c_fast_default_part(
                     encoder.device().capabilities().device_name, rp.matrix_k);
-            const bool sdpa_hd256_fast = rdna_fast && is_hd256 &&
+            const bool sdpa_hd256_fast = is_hd256 &&
                 (rot_half & 1u) == 0u &&
                 omarchy::sdpa_g14c_hd256_fast_default_part(
                     encoder.device().capabilities().device_name);
-            const bool sdpa_native_rope = rdna_fast && is_hd256 &&
+            const bool sdpa_native_rope = is_hd256 &&
                 rp.matrix_k <= omarchy::kSdpaNativeRopeHd256MaxKeys &&
                 omarchy::sdpa_native_rope_hd256_part(
                     encoder.device().capabilities().device_name);
@@ -35818,20 +35809,11 @@ void ScaledDotProductAttention::eval_gpu(
               binding(qw),
               binding(kw),
               binding(off)};
-          const bool rdna_fast = omarchy::rdna_decode_fast_admitted(
-              encoder.device().capabilities().device_name.c_str(),
-              heads,
-              kv_heads,
-              q_len,
-              static_cast<int>(rp.matrix_k),
-              head_dim,
-              0);
           const bool sdpa_g13c =
-              rdna_fast &&
               !is_hd256 &&
               omarchy::sdpa_g13c_fast_default_part(
                   encoder.device().capabilities().device_name, rp.matrix_k);
-          const bool sdpa_hd256_fast = rdna_fast && is_hd256 &&
+          const bool sdpa_hd256_fast = is_hd256 &&
               (rot_half & 1u) == 0u &&
               omarchy::sdpa_g14c_hd256_fast_default_part(
                   encoder.device().capabilities().device_name);
