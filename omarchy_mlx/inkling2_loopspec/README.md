@@ -480,6 +480,22 @@ env=1 emits a bit-identical token stream. Remaining: rebuild
 wheel (in flight), re-verify exact on the real Rows kernel, then
 ratio re-measure.
 
+**Status 2026-12-22n (lane w7Y, w7C review pass):** (a) the two
+SdpaDecodeSingleMs*OutgateRows variants are REMOVED — the fused-chain
+planner only yields batch==1 outgate plans (fused_chain.cpp rejects the
+batched InklingGatedMul tail and batched SDPA input), so the Rows fused
+kernels could never dispatch and failed fused_parity.json coverage;
+enums, blob cases, shader-variant lines and the dead resolver/dispatch
+arms are gone (plain Rows + ShuffleP twin remain live). (b)
+loopspec_generate_step no longer `setdefault`s
+MLX_OMARCHY_SDPA_SINGLE_MS_ROWS — the opt-in moved to the realbench
+launchers so an unrelated decode in the same process never inherits it.
+(c) test_sdpa_outgate_multitoken:146 now evaluates the two preprocessed
+shader layouts (legacy q_row stride vs batched batch_strides[5] gate)
+with a small #if evaluator — 4/4 pass. (d) merged origin/main
+(256c11003); only conflict was the primitives.cpp pin digest, re-pinned
+to the merged sha.
+
 **Status 2026-12-22m (lane w7Y, real-model measurement on m2):** wheel
 `+f64414c` (SDPA_ROWS kernel + [B,Hq] sinks + uniform-S padding)
 verified **EXACT: True on the real `Inkling-2-Mini-oQ4e-mtp`
