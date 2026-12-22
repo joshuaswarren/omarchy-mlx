@@ -496,6 +496,25 @@ with a small #if evaluator — 4/4 pass. (d) merged origin/main
 (256c11003); only conflict was the primitives.cpp pin digest, re-pinned
 to the merged sha.
 
+**Status 2026-12-22o (lane w7Y, draft economics + MTP baseline):**
+Re-measured at head c9feb94c9 on m2 (Inkling-2-Mini-oQ4e-mtp,
+w7y-realbench-m2.py): plain 20.92 tok/s; loopspec env=0 19.48
+(0.93x), env=1 18.76 (0.90x), exact=True both. Fused conv_sdpa A/B
+at real scale: 19.56 vs 19.60 tok/s (neutral — kill switch
+MLX_OMARCHY_INKLING_CONV_SDPA stays available). Draft economics on
+64 tokens: 97 steps, 81 guesses, 47 hits (58%), 32 drops, 0.66
+tok/step, d2_redirects 0. The guess oracle is the shared LM head on
+an early-exit hidden — guesses only affect speed (the real head
+verifies every emit), so a better oracle is exactness-safe by
+construction. **MTP baseline:** the shadow mlx_lm carries
+`inkling2/mtp.py` (DSpark Markov head + draft/verify, block_size 8,
+target_layer_ids [5,23,41,48]); `mtp_generate_step` on the same
+checkpoint measures **28.69-32.18 tok/s vs plain 24.32, exact=True
+(~1.2-1.3x)** — the checkpoint supports >1.0x speculation; the
+loopspec deficit is draft cost-vs-hit, not the mechanism ceiling.
+An MTP-oracle or MTP-draft+loopspec-batched-verify hybrid is the
+remaining unpriced lever before the fused-step kernel.
+
 **Status 2026-12-22m (lane w7Y, real-model measurement on m2):** wheel
 `+f64414c` (SDPA_ROWS kernel + [B,Hq] sinks + uniform-S padding)
 verified **EXACT: True on the real `Inkling-2-Mini-oQ4e-mtp`
