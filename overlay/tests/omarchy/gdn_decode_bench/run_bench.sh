@@ -4,7 +4,7 @@
 # gdn_decode_bench.c in the current directory, then run this script on a
 # quiet Apple-M Linux host with glslc, spirv-val and cc -lvulkan.
 set -euo pipefail
-W="${W:-/tmp/gdn-dec-bench-out}
+W="${W:-/tmp/gdn-dec-bench-out}"
 rm -rf "$W"; mkdir -p "$W"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json
 echo "kernel: $(uname -r)"
