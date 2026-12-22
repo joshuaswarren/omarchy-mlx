@@ -35239,6 +35239,14 @@ void ScaledDotProductAttention::eval_gpu(
   const bool qkv_nonneg_strides =
       nonneg_strides(q) && nonneg_strides(k) && nonneg_strides(v);
 
+  // Batched decode rows (batch > 1, q_len 1, bf16): the SDPA_ROWS single-ms
+  // twins run one workgroup per (head, row) with per-operand batch strides,
+  // each row bit-identical to the batch-1 single-ms call it replaces.
+  // Opt-in: MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1 (unset/0 keeps shipped routes).
+  const bool sdpa_ms_rows =
+      decode_path_override("MLX_OMARCHY_SDPA_SINGLE_MS_ROWS") > 0 &&
+      batch > 1 && q_len == 1;
+
   // Lazy bool -> additive mask converter used only when a call with a boolean
   // mask falls through to routes that consume floating-point additive masks.
   // Axes broadcast via stride 0 are collapsed to extent 1 during the Select
@@ -35387,6 +35395,7 @@ void ScaledDotProductAttention::eval_gpu(
     uint32_t gate_offset{0u};
     uint32_t gate_head_stride{0u};
     uint32_t gate_q_stride{0u};
+    uint32_t gate_batch_stride{0u};
     uint32_t out_head_stride{0u};
     uint32_t out_q_stride{0u};
     // The InklingGatedMul tail computes x*sigmoid(g) in f32 with a single
@@ -35396,7 +35405,8 @@ void ScaledDotProductAttention::eval_gpu(
   };
   auto resolve_sdpa_outgate =
       [&](bool allow_multitoken = false) -> std::optional<ResolvedSdpaOutgate> {
-    if (batch != 1 || q_len < 1 || (q_len > 1 && (!allow_multitoken || q_len > 8)) ||
+    if ((batch != 1 && !sdpa_ms_rows) || q_len < 1 ||
+        (q_len > 1 && (!allow_multitoken || q_len > 8)) ||
         out.dtype() != bfloat16) {
       return std::nullopt;
     }
@@ -35415,7 +35425,11 @@ void ScaledDotProductAttention::eval_gpu(
     const bool tail_flat_ok = q_len == 1
         ? (plan->tail.shape() == Shape{1, 1, heads * head_dim} ||
            plan->tail.shape() == Shape{1, heads, 1, head_dim} ||
-           plan->tail.shape() == Shape{1, 1, heads, head_dim})
+           plan->tail.shape() == Shape{1, 1, heads, head_dim} ||
+           (sdpa_ms_rows && plan->tail.strides()[0] >= 0 &&
+            (plan->tail.shape() == Shape{batch, 1, heads * head_dim} ||
+             plan->tail.shape() == Shape{batch, heads, 1, head_dim} ||
+             plan->tail.shape() == Shape{batch, 1, heads, head_dim})))
         : (tail_tok_major
                ? (plan->tail.shape() == Shape{1, q_len, heads, head_dim})
                : (plan->tail.shape() == Shape{1, heads, q_len, head_dim}));
@@ -35447,14 +35461,24 @@ void ScaledDotProductAttention::eval_gpu(
     }
     uint32_t g_head_stride = 0u;
     uint32_t g_q_stride = 0u;
+    uint32_t g_batch_stride = 0u;
     if (q_len == 1) {
       if (g.ndim() == 4 && g.shape() == Shape{1, 1, heads, head_dim} &&
           g.strides()[3] == 1 && g.strides()[2] >= 0) {
         g_head_stride = checked_u32(g.strides()[2], tag, out);
       } else if (
-          g.size() == static_cast<size_t>(heads * head_dim) &&
-          g.flags().row_contiguous) {
+          sdpa_ms_rows && g.ndim() == 4 &&
+          g.shape() == Shape{batch, 1, heads, head_dim} &&
+          g.strides()[3] == 1 && g.strides()[2] >= 0 &&
+          g.strides()[0] >= 0) {
+        g_head_stride = checked_u32(g.strides()[2], tag, out);
+        g_batch_stride = checked_u32(g.strides()[0], tag, out);
+      } else if (
+          g.size() == static_cast<size_t>(heads * head_dim) *
+                  static_cast<size_t>(batch) &&
+          (batch == 1 || sdpa_ms_rows) && g.flags().row_contiguous) {
         g_head_stride = checked_u32(head_dim, tag, out);
+        g_batch_stride = checked_u32(heads * head_dim, tag, out);
       } else {
         return std::nullopt;
       }
@@ -35483,6 +35507,7 @@ void ScaledDotProductAttention::eval_gpu(
     }
     const uint32_t g_offset = checked_item_offset(g, g.size(), tag, out);
     const uint64_t g_max_idx = static_cast<uint64_t>(g_offset) +
+        static_cast<uint64_t>(batch - 1) * g_batch_stride +
         static_cast<uint64_t>(heads - 1) * g_head_stride +
         static_cast<uint64_t>(q_len - 1) * g_q_stride +
         static_cast<uint64_t>(head_dim);
@@ -35495,6 +35520,7 @@ void ScaledDotProductAttention::eval_gpu(
     r.gate_offset = g_offset;
     r.gate_head_stride = g_head_stride;
     r.gate_q_stride = g_q_stride;
+    r.gate_batch_stride = g_batch_stride;
     r.out_head_stride = (q_len == 1 || tail_tok_major)
         ? checked_u32(head_dim, tag, out)
         : checked_u32(q_len * head_dim, tag, out);
@@ -36535,7 +36561,8 @@ void ScaledDotProductAttention::eval_gpu(
         encoder.device().compute().binding_limit() >= 6u &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        batch == 1 && q_len >= 1 && q_len <= 16 && head_dim == 128 && v_dim == 128 &&
+        (batch == 1 || sdpa_ms_rows) && q_len >= 1 && q_len <= 16 &&
+        head_dim == 128 && v_dim == 128 &&
         k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
         qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
@@ -36560,7 +36587,9 @@ void ScaledDotProductAttention::eval_gpu(
           has_sinks_ ? &inputs.at(inputs.size() - 1) : nullptr;
       const bool mask_ok = mask_arr == nullptr ||
           (mask_arr->dtype() == bfloat16 && mask_arr->ndim() == 4 &&
-           mask_arr->shape(0) == 1 &&
+           (mask_arr->shape(0) == 1 ||
+            (sdpa_ms_rows && mask_arr->shape(0) == batch &&
+             mask_arr->strides()[0] >= 0)) &&
            (mask_arr->shape(1) == 1 || mask_arr->shape(1) == heads) &&
            (mask_arr->shape(2) == 1 || mask_arr->shape(2) == q_len) &&
            mask_arr->shape(3) == k_len &&
@@ -36577,7 +36606,15 @@ void ScaledDotProductAttention::eval_gpu(
           sinks_arr->shape(0) == q_len && sinks_arr->shape(1) == heads &&
           sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
           sinks_arr->strides()[0] >= 0 && sinks_arr->strides()[1] >= 0;
-      const bool sinks_ok = sinks_arr == nullptr || sinks_1d || sinks_2d;
+      // SDPA_ROWS per-row sinks table [batch, heads] (shared [1, heads] /
+      // [heads] sinks stay covered by the broadcast arms above).
+      const bool sinks_rows = sdpa_ms_rows && sinks_arr != nullptr &&
+          sinks_arr->dtype() == bfloat16 && sinks_arr->ndim() == 2 &&
+          sinks_arr->shape(0) == batch && sinks_arr->shape(1) == heads &&
+          sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
+          sinks_arr->strides()[0] >= 0 && sinks_arr->strides()[1] >= 0;
+      const bool sinks_ok =
+          sinks_arr == nullptr || sinks_1d || sinks_2d || sinks_rows;
       if (ms_device_ready && mask_ok && sinks_ok) {
         omarchy::abort_sdpa_online_rope(out, s);
         omarchy::ComputeParams ms_params;
@@ -36610,6 +36647,8 @@ void ScaledDotProductAttention::eval_gpu(
             q_len >= 1 && q_len <= 8 &&
             kv_heads > 0 && (heads % kv_heads) == 0 &&
             out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
+            (!sdpa_ms_rows ||
+             ((k.strides()[0] % 8) == 0 && (v.strides()[0] % 4) == 0)) &&
             (ms_params.rhs_offset % 8u) == 0u &&
             (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
             (ms_params.aux_offset % 4u) == 0u &&
@@ -36691,12 +36730,29 @@ void ScaledDotProductAttention::eval_gpu(
               if (sinks_arr != nullptr) {
                 sp.lhs_size =
                     checked_u32(sinks_arr->offset() / 2, tag, out);
-                sp.dims = sinks_2d
+                sp.dims = (sinks_2d || sinks_rows)
                     ? checked_u32(sinks_arr->strides()[1], tag, out)
                     : checked_u32(sinks_arr->strides()[0], tag, out);
                 sp.reduce_size = sinks_2d
                     ? checked_u32(sinks_arr->strides()[0], tag, out)
                     : 0u;
+              }
+              if (sdpa_ms_rows) {
+                // SDPA_ROWS: batch_strides[0..6] = q, k, v, mask, sinks,
+                // gate, out — they ride the lhs_gap..q_headstride slots.
+                sp.lhs_gap = checked_u32(q.strides()[0], tag, out);
+                sp.rhs_gap = checked_u32(k.strides()[0], tag, out);
+                sp.q_rowstride = checked_u32(v.strides()[0], tag, out);
+                sp.k_rowstride = mask_arr != nullptr &&
+                        mask_arr->shape(0) == batch
+                    ? checked_u32(mask_arr->strides()[0], tag, out)
+                    : 0u;
+                sp.v_rowstride = sinks_rows
+                    ? checked_u32(sinks_arr->strides()[0], tag, out)
+                    : 0u;
+                sp.o_rowstride = og->gate_batch_stride;
+                sp.q_headstride =
+                    checked_u32(tail_out.strides()[0], tag, out);
               }
               std::array<omarchy::ComputeBinding, 7> sb{
                   binding(q),
@@ -36707,14 +36763,21 @@ void ScaledDotProductAttention::eval_gpu(
                   sinks_arr != nullptr ? binding(*sinks_arr) : binding(q),
                   binding(*og->gate)};
               encoder.dispatch_compute(
-                  shuffle_p
-                      ? omarchy::ComputeKernel::
-                            SdpaDecodeSingleMsOutgateShufflePBF16Hd128
-                      : omarchy::ComputeKernel::SdpaDecodeSingleMsOutgateBF16Hd128,
+                  sdpa_ms_rows
+                      ? (shuffle_p
+                             ? omarchy::ComputeKernel::
+                                   SdpaDecodeSingleMsOutgateRowsShufflePBF16Hd128
+                             : omarchy::ComputeKernel::
+                                   SdpaDecodeSingleMsOutgateRowsBF16Hd128)
+                      : (shuffle_p
+                             ? omarchy::ComputeKernel::
+                                   SdpaDecodeSingleMsOutgateShufflePBF16Hd128
+                             : omarchy::ComputeKernel::
+                                   SdpaDecodeSingleMsOutgateBF16Hd128),
                   sb,
                   sp,
                   checked_u32(heads, tag, out),
-                  checked_u32(q_len, tag, out),
+                  checked_u32(sdpa_ms_rows ? batch : q_len, tag, out),
                   1u);
               omarchy::commit_sdpa_outgate(out);
               return;
@@ -36754,12 +36817,29 @@ void ScaledDotProductAttention::eval_gpu(
           }
           if (sinks_arr != nullptr) {
             sp.lhs_size = checked_u32(sinks_arr->offset() / 2, tag, out);
-            sp.dims = sinks_2d
+            sp.dims = (sinks_2d || sinks_rows)
                 ? checked_u32(sinks_arr->strides()[1], tag, out)
                 : checked_u32(sinks_arr->strides()[0], tag, out);
             sp.reduce_size = sinks_2d
                 ? checked_u32(sinks_arr->strides()[0], tag, out)
                 : 0u;
+          }
+          if (sdpa_ms_rows) {
+            // SDPA_ROWS: batch_strides[0..6] = q, k, v, mask, sinks,
+            // (gate unused), out — they ride the lhs_gap..q_headstride
+            // slots. Shared sinks broadcast via a zero row stride.
+            sp.lhs_gap = checked_u32(q.strides()[0], tag, out);
+            sp.rhs_gap = checked_u32(k.strides()[0], tag, out);
+            sp.q_rowstride = checked_u32(v.strides()[0], tag, out);
+            sp.k_rowstride = mask_arr != nullptr &&
+                    mask_arr->shape(0) == batch
+                ? checked_u32(mask_arr->strides()[0], tag, out)
+                : 0u;
+            sp.v_rowstride = sinks_rows
+                ? checked_u32(sinks_arr->strides()[0], tag, out)
+                : 0u;
+            sp.o_rowstride = 0u;
+            sp.q_headstride = checked_u32(out.strides()[0], tag, out);
           }
           std::array<omarchy::ComputeBinding, 6> sb{
               binding(q),
@@ -36769,18 +36849,26 @@ void ScaledDotProductAttention::eval_gpu(
               mask_arr != nullptr ? binding(*mask_arr) : binding(q),
               sinks_arr != nullptr ? binding(*sinks_arr) : binding(q)};
           encoder.dispatch_compute(
-              shuffle_p
-                  ? omarchy::ComputeKernel::SdpaDecodeSingleMsShufflePBF16Hd128
-                  : omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128,
+              sdpa_ms_rows
+                  ? (shuffle_p
+                         ? omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsRowsShufflePBF16Hd128
+                         : omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsRowsBF16Hd128)
+                  : (shuffle_p
+                         ? omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsShufflePBF16Hd128
+                         : omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsBF16Hd128),
               sb,
               sp,
               checked_u32(heads, tag, out),
-              checked_u32(q_len, tag, out),
+              checked_u32(sdpa_ms_rows ? batch : q_len, tag, out),
               1u);
           return;
         }
-        if (split_ms_wanted && q_len >= 1 && q_len <= 64 && ms_group_ok &&
-            k_len > 0 && k_len < 1048577 &&
+        if (split_ms_wanted && batch == 1 && q_len >= 1 && q_len <= 64 &&
+            ms_group_ok && k_len > 0 && k_len < 1048577 &&
             out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
             (ms_params.rhs_offset % 8u) == 0u &&
             (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
@@ -36947,7 +37035,7 @@ void ScaledDotProductAttention::eval_gpu(
           }
           return;
         }
-        if ((ms_params.rhs_offset % 4u) == 0u &&
+        if (batch == 1 && (ms_params.rhs_offset % 4u) == 0u &&
             (ms_params.aux_offset % 4u) == 0u) {
           out.set_data(allocate_omarchy(out.nbytes()));
           ms_params.count = checked_u32(out.size(), tag, out);
