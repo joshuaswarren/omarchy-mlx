@@ -456,6 +456,30 @@ Remaining: (c) the 1439 mask Rows sibling; (d) wheel build +
 `test_loopspec_exact` + realbench2 exact=True on jw16 (build in
 flight on `wG1/loopspec-flashloop` head).
 
+**Status 2026-12-22l (lane w7Y, ordering fix + uniform-S batching —
+b5040d038/f64414c92):** the deferred `_attend_rows` was proven
+bitwise-exact in isolation but the engine diverged at token 6 —
+`on_next(k)` in loopspec.py snapshots the shared sibling cache's
+`entry[0].offset` mid-loop, and deferring `update_and_fetch` past it
+recorded the pre-update offset into `coda_saved`, so settle/drop
+trimmed one committed token too far and the cache rewound every
+call. Fix: `update_and_fetch` now runs in-loop at exactly the point
+`_attend` performs it, carrying (kk, vv, S, end, rot_idx, is_rot)
+captured at update time — post-loop re-reads would see later
+siblings' updates on a shared cache. With ordering fixed, S
+differed by 1 across every sibling pair so S-grouping never
+batched: `_attend_rows` now pads K/V to S_max and pads the
+additive rel-logits mask with -inf columns (exp(-inf)=0 → the
+padded keys contribute exactly zero — bitwise-safe), collapsing
+every deferred group into one B=G sdpa dispatch. The binding
+gained a third sinks case admitting (B, n_q_heads) per-row sinks
+on batched decode (B>1, L_q==1 -> (B, n_q_heads, 1, 1)) in
+patches/mlx-fast-inkling-wave3.patch. Verified on m2 (tiny bf16
+inkling2, 10 _attend_rows calls all G=2, serial-sdpa shim):
+env=1 emits a bit-identical token stream. Remaining: rebuild
+wheel (in flight), re-verify exact on the real Rows kernel, then
+ratio re-measure.
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
