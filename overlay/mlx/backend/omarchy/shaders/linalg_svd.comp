@@ -75,6 +75,13 @@ void main() {
   // unused by every linalg shader).
   uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint base = matrix * r * c;
+  // V' accumulates in u_out, the caller's U factor buffer, so it takes
+  // that buffer's per-matrix stride: U is M x M with M = C for a
+  // transposed (wide) input and M = R otherwise. At a C x C stride a
+  // tall batch put matrix i's accumulator inside matrix 0's U region,
+  // and the finalize pass overwrote it before matrix i read it.
+  uint us = ((params.flags & 1u) != 0u) ? c : r;
+  uint ubase = matrix * us * us;
   bool accumulate_v = params.operation == 0u;
 
   if (tid == 0u) {
@@ -90,7 +97,7 @@ void main() {
     for (uint idx = tid; idx < c * c; idx += 256u) {
       uint row = idx / c;
       uint col = idx % c;
-      u_out.values[matrix * c * c + idx] = (row == col) ? 1.0 : 0.0;
+      u_out.values[ubase + idx] = (row == col) ? 1.0 : 0.0;
     }
   }
   memoryBarrierBuffer();
@@ -231,10 +238,10 @@ void main() {
           memoryBarrierBuffer();
           barrier();
           for (uint t = tid; t < c; t += 256u) {
-            float x = u_out.values[matrix * c * c + t * c + i];
-            float y = u_out.values[matrix * c * c + t * c + j];
-            u_out.values[matrix * c * c + t * c + i] = cr * x - sr * y;
-            u_out.values[matrix * c * c + t * c + j] = sr * x + cr * y;
+            float x = u_out.values[ubase + t * c + i];
+            float y = u_out.values[ubase + t * c + j];
+            u_out.values[ubase + t * c + i] = cr * x - sr * y;
+            u_out.values[ubase + t * c + j] = sr * x + cr * y;
           }
         }
           memoryBarrierBuffer();

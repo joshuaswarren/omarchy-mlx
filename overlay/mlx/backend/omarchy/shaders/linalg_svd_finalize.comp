@@ -111,8 +111,12 @@ void main() {
   uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint base = matrix * r * c;
   uint ubase = matrix * r * r;
-  uint vbase = matrix * c * c;
   bool wide = (params.flags & 1u) != 0u;
+  // V' (the sweep's accumulator) sits in u_out at that buffer's per-matrix
+  // stride, the same rule as linalg_svd.comp: M x M with M = C for a wide
+  // input and M = R otherwise.
+  uint us = wide ? c : r;
+  uint vbase = matrix * us * us;
 
   for (uint j = tid; j < c; j += 256u) {
     float col_max = 0.0;
@@ -223,7 +227,7 @@ void main() {
       float sg = signs[jj];
       for (uint t = 0u; t < c; ++t) {
         float v = work.values[base + t * c + j];
-        u_out.values[matrix * c * c + t * c + jj] = v * sg;
+        u_out.values[vbase + t * c + jj] = v * sg;
       }
     }
   } else {
