@@ -507,15 +507,10 @@ class PreEvalTests(unittest.TestCase):
 
         fake_mx = types.SimpleNamespace(eval=lambda *a: evals.append(a))
         fake_pkg = types.ModuleType("mlx")
-        real_core = sys.modules.get("mlx.core")
-        real_pkg = sys.modules.get("mlx")
-        sys.modules["mlx"] = fake_pkg
-        sys.modules["mlx.core"] = fake_mx
-        self.addCleanup(sys.modules.pop, "mlx.core", None)
-        self.addCleanup(sys.modules.pop, "mlx", None)
-        for name, real in (("mlx.core", real_core), ("mlx", real_pkg)):
-            if real is not None:
-                self.addCleanup(sys.modules.__setitem__, name, real)
+        # puts the real modules back: importing mlx.core twice aborts Python
+        patcher = mock.patch.dict(sys.modules, {"mlx": fake_pkg, "mlx.core": fake_mx})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         class FakeGen:
             def __init__(self, script):
