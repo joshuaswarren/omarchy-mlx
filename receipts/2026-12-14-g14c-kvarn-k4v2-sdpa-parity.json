@@ -20,7 +20,7 @@
   "exit_status": 0,
   "kernel": "7.3.0-2-20261110.1-lab-ARCH",
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists.",
-  "production_source_commit": "bdb14b45 (#2671: device.h adds qmm_prefill_nax_min_m_part/_requested phase-aware NAX prefill M-floor helpers for the QMM selector; host-side predicate only, no shader/SDPA dispatch change); device.h digest restamped for #2692, which changes two return values inside the G18G branch only and was not rerun on G14C",
+  "production_source_commit": "bdb14b45 (#2671: device.h adds qmm_prefill_nax_min_m_part/_requested phase-aware NAX prefill M-floor helpers for the QMM selector; host-side predicate only, no shader/SDPA dispatch change); device.h digest restamped for #2692, which changes two return values inside the G18G branch only and was not rerun on G14C; device.h digest restamped again for #2699's qmm_multi_3w_ksplit_part env predicate (host-side pick helper only, no shader/SDPA dispatch change)",
   "shapes": [
     {
       "case": "mixed packed+residual",
@@ -63,7 +63,7 @@
     }
   ],
   "source_sha256": {
-    "overlay/mlx/backend/omarchy/device.h": "32cb637ead973719513754ca8cc64ce7e6bb9e87521120430e2da0e83782379e",
+    "overlay/mlx/backend/omarchy/device.h": "7af6a962fe0a906165ae06476c8396dacc345499b324e4fc30583380569b1d9b",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "470e9bad3ec2007d10556b78faa59049399446b1237e7ca41049fd0f6003d01a"
   },
