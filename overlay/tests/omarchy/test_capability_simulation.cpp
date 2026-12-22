@@ -3330,6 +3330,17 @@ TEST_CASE("G17S takes the equal-head GDN coalesced admission") {
   CHECK(!gdn_decode_coalesced_default(g17s, 8, 8));
 }
 
+TEST_CASE("G13G prefers two-row recur8 unless staged was requested") {
+  using omarchy::gdn_recur8_r2_default;
+  const std::string m1 = "Apple M1 (G13G B1)";
+  CHECK(gdn_recur8_r2_default(m1, false));
+  CHECK(!gdn_recur8_r2_default(m1, true));
+  CHECK(!gdn_recur8_r2_default("Apple M1 Max (G13C B1)", false));
+  CHECK(!gdn_recur8_r2_default("unknown", false));
+  CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", false));
+  CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", true));
+}
+
 // G16C (Apple M4 Max) admission: maskless GDN prefill takes recur32
 // mode 2 — Qwen3.8-2B-4bit pf512 1651.5 vs 1588.4 tok/s (+3.97%, 3-pair
 // interleaved ABBA, identical greedy ids), pf2048 +2.9%; masked prefill

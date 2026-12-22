@@ -949,6 +949,15 @@ inline int gdn_recur32_default_mode(
   return 0;
 }
 
+// Preserve G16S priority and the explicit staged path on G13G.
+// receipts/2026-12-21-g13g-recur8-r2/results.json
+inline bool gdn_recur8_r2_default(
+    const std::string& device_name,
+    bool staged_requested) {
+  return device_name.find("G16S") != std::string::npos ||
+      (!staged_requested && device_name.find("G13G") != std::string::npos);
+}
+
 // GatedDeltaUpdate decode on the f32 A_log raw route (Qwen3.5-9B) with Hk != Hv: the parts whose
 // default is the untiled prefetch kernel with native GQA (ComputeKernel::GatedDeltaDecodeBF16PfComposedGqa),
 // because that route was measured bit-equal to the tiled one and faster on them (G14C and G13C:
@@ -1798,7 +1807,7 @@ inline bool qmm_multi_3w_r2s4_default_part(
     const std::string& /*device_name*/,
     uint32_t /*total_n*/) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R2S4")) {
-    return env[0] != ' ' && std::strcmp(env, "0") != 0;
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return false;
 }

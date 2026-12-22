@@ -1,0 +1,81 @@
+{
+  "scope": "2026-12-21, raw Vulkan GDN prefill dispatch on M1, not model throughput or MLX host latency. Same two existing shaders; the policy selects B instead of A for eligible aligned G13G calls.",
+  "base": "d40ddec789a6b4c309eb59f1f200f2e371503043",
+  "candidate": "0582aad0a327dda0f5a380538cae9cdf723a8fc5",
+  "device": "Apple M1 (G13G B1), GPU firmware 13.5.0 (device tree), Linux 7.3.0-6-1-ARCH, vulkan-aurora 1:27.0.0_devel.20261216.243640.bd50f401232-1, glslc 2026.4, GCC 16.1.1",
+  "profile": {
+    "vulkan": "coreglass xray shaderdb.log --summary. MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaderdb GDN_C=512 ./bench 512 32 4 r8.spv r2.spv staged.spv. Lines in order: Recur8, Recur8R2, Recur8Staged. All bit-identical; initial screen only.",
+    "compiler": "A: 280 instructions / 121 GPRs per thread; B: 372 / 155, but half the threads and shared vector loads across both rows. Staged: 398 / 121, four loops. Zero spills and fills for all three.",
+    "screen_us": [4511.4, 3704.7, 4834.0],
+    "metal": "MLX e3bfb83227c593f289824ee011d1e13e1f44ceb7 gated_delta_fused_chunk, BF16 128/128/32/32 C=8, T=512, constants 200-203 false. metal-xray analyze --offline --chip m1_mini_8c --family gdn then coreglass xray --summary: AIR 41 MMA ops, 2 SIMD collectives; compute ranked first in the model. No Metal timings."
+  },
+  "dispatch": "Grid [Hv,8,1], 16 rows per group. A: GatedDeltaPrefillRecur8BF16 [128,1,1]. B: GatedDeltaPrefillRecur8R2BF16 [64,1,1]. Single pass, zero offsets. No CPU tensor work.",
+  "inputs": "No model or quantization. Seed 0x9E3779B97F4A7C15, B=1, Hk=Hv=32, Dk=Dv=128, BF16 q/k/v/beta and y, FP32 scalar g and nonzero FP32 state. Identical device inputs across A B B A with separate outputs.",
+  "method": "Discard block 0 at each T. Each block checks bits then times three ABBA rounds. Each slot is the minimum submit-through-fence wall time per dispatch over those rounds (3 dispatches per submit). Average the two A slots and the two B slots in each block; report the median of six block averages per arm in us.",
+  "thermal": "Exclusive GPU lock, no serving workload, normal power management. macsmc-battery 33.8 to 33.9 C, not die temperature. Fresh process reopened renderD128 and passed T=128 parity afterwards.",
+  "parity": "Zero BF16 output or FP32 terminal-state bit mismatches across 21 ABBA blocks including warmups, plus 36 cases: Hv=16/32/48, T=128/137/512 and flags=0/4/16/20 covering BF16 and FP32 g and beta independently.",
+  "cross_check": {
+    "method": "Also compared the Release CMake outputs (MLX_BUILD_OMARCHY=ON, MLX_BUILD_CPU=OFF, glslang 16.6.0) to both hardware-built shaders on this GPU. GDN_C=$T ./bench $T 32 4 cmakeA.spv cmakeB.spv r8.spv r2.spv for T=128,512,2048. All nine comparisons bit-identical.",
+    "cmakeA.spv": "16079a1a3c896c8704ca82555df3e54736167dd71089da24617b272fd1ce2249",
+    "cmakeB.spv": "5c7d2d017d24153dc5305b6cb44c36701c09075d97c98d871f497db93bd3fbeb"
+  },
+  "replay_from_repo_root": [
+    "set -euo pipefail; root=$PWD; evidence=$root/receipts/2026-12-21-g13g-recur8-r2; cd \"$(mktemp -d)\"",
+    "base=d40ddec789a6b4c309eb59f1f200f2e371503043; head=0582aad0a327dda0f5a380538cae9cdf723a8fc5; s=overlay/mlx/backend/omarchy/shaders/gated_delta_prefill_recur8",
+    "git -C \"$root\" show \"$base:overlay/tests/omarchy/gdn_prefill_bench/gdn_prefill_bench.c\" > original.c; patch -s -o bench.c original.c < \"$evidence/recur8.patch\"",
+    "git -C \"$root\" show \"$base:$s.comp\" > r8.comp; git -C \"$root\" show \"$head:${s}_r2.comp\" > r2.comp; git -C \"$root\" show \"$base:${s}_staged.comp\" > staged.comp",
+    "flock -w 20 /tmp/m1-gpu.lock timeout 120 bash \"$evidence/abba.sh\"",
+    "coreglass xray \"$evidence/shaderdb.log\" --summary"
+  ],
+  "sha256": {
+    "bench.c": "06199c43f20f8a190f4f968ddb39f6dfd8f47b6045c989ec1157091d160608bb",
+    "r8.comp": "e873edcdc5e8bef4c0d37f7a9900c92c27e52f0cef2b6e06abfe60a120f08565",
+    "r2.comp": "127d0c969fbab0dfe1e54c09427fd20346f791a836b9543e56829d479c5f47bf",
+    "r8.spv": "7fa7e7ffdef8bbf218f247fb1b4b05c3732126992175bcc3b75d8e706fcc68a4",
+    "r2.spv": "9819d8cb36ab8e805492941ac6b59b4b5caa85a18617dd9ac4ea2ca20deac67c"
+  },
+  "by_T": {
+    "128": {
+      "A_us": 1184.35,
+      "B_us": 974.73,
+      "latency_cut_pct": 17.7,
+      "blocks_won": 6,
+      "ABBA_us": [
+        [1192.0, 969.2, 975.2, 1164.8],
+        [1173.9, 989.7, 961.3, 1171.7],
+        [1166.6, 955.1, 972.2, 1198.0],
+        [1191.9, 973.2, 974.7, 1183.8],
+        [1189.5, 990.0, 971.4, 1183.3],
+        [1193.8, 974.1, 979.6, 1191.5]
+      ]
+    },
+    "512": {
+      "A_us": 4534.0,
+      "B_us": 3734.85,
+      "latency_cut_pct": 17.6,
+      "blocks_won": 6,
+      "ABBA_us": [
+        [4535.0, 3731.5, 3720.3, 4526.0],
+        [4551.6, 3714.1, 3716.8, 4519.4],
+        [4683.5, 3796.4, 3785.7, 4616.9],
+        [4524.4, 3703.5, 3707.9, 4540.6],
+        [4521.3, 3785.0, 3765.0, 4550.3],
+        [4518.8, 3766.9, 3720.7, 4512.5]
+      ]
+    },
+    "2048": {
+      "A_us": 18251.5,
+      "B_us": 14683.65,
+      "latency_cut_pct": 19.5,
+      "blocks_won": 6,
+      "ABBA_us": [
+        [18682.3, 14681.1, 14715.7, 18171.0],
+        [18242.0, 14704.4, 14676.6, 18162.0],
+        [18110.7, 14696.6, 14700.3, 18225.7],
+        [18364.7, 14690.9, 14660.0, 18271.8],
+        [18221.7, 14701.0, 14652.6, 18185.3],
+        [18435.9, 14678.0, 14669.5, 18163.1]
+      ]
+    }
+  }
+}
