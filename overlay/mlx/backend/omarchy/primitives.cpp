@@ -30051,8 +30051,9 @@ void Int8Matmul::eval_gpu(
   params.shape[3] = 0u;
   const auto& caps = encoder.device().capabilities();
   // 8x16x32 SINT8 cooperative-matrix route (shaders/int8_matmul_coop_i8.comp,
-  // Intel Battlemage DPAS): opt-in via MLX_OMARCHY_INT8_COOP_I8=1 while the
-  // hardware parity and perf rows run. Gates mirror the s8coop16 route:
+  // Intel Battlemage DPAS): default-on on the measured part (BMG), env
+  // MLX_OMARCHY_INT8_COOP_I8 overrides - "0" kills it, =1/=2 pick an arm on
+  // any part. Gates mirror the s8coop16 route:
   // the exact M8 N16 K32 s8->s32 subgroup shape, subgroup size 32 (the
   // 64-lane workgroup carries a requiredSubgroupSize pin), group and K
   // multiples of the 32-byte MMA step with whole 64-byte groups, the
@@ -30186,7 +30187,20 @@ void Int8Matmul::eval_gpu(
         1u);
     return;
   }
-  const bool coop_i8_ready = int8_coop_i8_env != 0u && int8_coop_i8_env <= 2u &&
+  // Default on the measured part (Intel Arc Pro B60 / BMG G21, matching
+  // upstream llama.cpp #35560's Xe2 int8 coopmat route): bit-exact to the
+  // scalar routes and 2.4x-61x the previous default at m >= 16
+  // (receipts/2026-12-22-b60-int8-coop-i8-default). "0" kills the route,
+  // =1/=2 pick an arm on any part advertising the shape. The automatic
+  // arm also stands down under the INT8_IMAD / INT8_F32FMA route pins.
+  const char* coop_i8_env_raw = omarchy::env_str("MLX_OMARCHY_INT8_COOP_I8");
+  const bool coop_i8_forced_off =
+      coop_i8_env_raw != nullptr && coop_i8_env_raw[0] == '0';
+  const bool coop_i8_arm = int8_coop_i8_env == 1u || int8_coop_i8_env == 2u ||
+      (!coop_i8_forced_off && !int8_imad_forced() &&
+       !int8_f32fma_forced() &&
+       caps.device_name.find("BMG") != std::string::npos);
+  const bool coop_i8_ready = coop_i8_arm &&
       !fused &&
       wsd.ndim() == 1 &&
       caps.cooperative_matrix_s8_m8n16k32 && caps.subgroup_size == 32u &&
@@ -35791,14 +35805,29 @@ void ScaledDotProductAttention::eval_gpu(
                 rp,
                 rp.matrix_m * split_k);
           } else {
+            const bool rdna_fast = omarchy::rdna_decode_fast_admitted(
+                encoder.device().capabilities().device_name.c_str(),
+                heads,
+                kv_heads,
+                q_len,
+                static_cast<int>(rp.matrix_k),
+                head_dim);
             const bool sdpa_g13c =
+                rdna_fast &&
                 !is_hd256 &&
                 omarchy::sdpa_g13c_fast_default_part(
                     encoder.device().capabilities().device_name, rp.matrix_k);
-            const bool sdpa_hd256_fast = is_hd256 &&
+            const bool sdpa_hd256_fast = rdna_fast && is_hd256 &&
                 (rot_half & 1u) == 0u &&
                 omarchy::sdpa_g14c_hd256_fast_default_part(
                     encoder.device().capabilities().device_name);
+            // Not gated on rdna_fast. sdpa_online_rope_max_keys() admits the
+            // HD=256 outgate fold up to kSdpaNativeRopeHd256MaxKeys wherever
+            // sdpa_native_rope_hd256_part() holds, and to 319 keys where it does
+            // not, because the arms below are the online-softmax kernels, which
+            // are not bit-exact past that bound. An RDNA GQA refusal here would
+            // select one of them inside a fold admitted to 7168 keys (RX 9070,
+            // 32 query heads, one KV head, HD 256, ctx 1024).
             const bool sdpa_native_rope = is_hd256 &&
                 rp.matrix_k <= omarchy::kSdpaNativeRopeHd256MaxKeys &&
                 omarchy::sdpa_native_rope_hd256_part(
@@ -35840,11 +35869,19 @@ void ScaledDotProductAttention::eval_gpu(
               binding(qw),
               binding(kw),
               binding(off)};
+          const bool rdna_fast = omarchy::rdna_decode_fast_admitted(
+              encoder.device().capabilities().device_name.c_str(),
+              heads,
+              kv_heads,
+              q_len,
+              static_cast<int>(rp.matrix_k),
+              head_dim);
           const bool sdpa_g13c =
+              rdna_fast &&
               !is_hd256 &&
               omarchy::sdpa_g13c_fast_default_part(
                   encoder.device().capabilities().device_name, rp.matrix_k);
-          const bool sdpa_hd256_fast = is_hd256 &&
+          const bool sdpa_hd256_fast = rdna_fast && is_hd256 &&
               (rot_half & 1u) == 0u &&
               omarchy::sdpa_g14c_hd256_fast_default_part(
                   encoder.device().capabilities().device_name);
