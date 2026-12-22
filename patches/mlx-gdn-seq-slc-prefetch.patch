@@ -61,7 +61,7 @@
    auto o_state = state_out + (n * Dv + dv_idx) * Dk;
 --- a/mlx/backend/metal/gated_delta_update.cpp
 +++ b/mlx/backend/metal/gated_delta_update.cpp
-@@ -151,14 +152,19 @@
+@@ -151,14 +152,18 @@
    // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
    // and turn the stores off with the function constant.
    bool save_state = false;
@@ -77,11 +77,10 @@
    };
  
    array dummy = scratch_alloc({1}, float32, s);
-+  array slc_sink = scratch_alloc({B * Hv * 128}, uint32, s);
  
    switch (C) {
      case 16: {
-@@ -226,6 +232,9 @@
+@@ -226,6 +231,9 @@
        if (has_mask) {
          hash_name += "_mask";
        }
@@ -91,11 +90,12 @@
  
        auto delta_kernel =
            get_gated_delta_kernel(d, base_name, hash_name, func_consts);
-@@ -251,8 +260,11 @@
+@@ -251,8 +259,12 @@
        if (has_mask) {
          compute_encoder.set_input_array(*mask, 12);
        }
 +      if (slc_pf) {
++        array slc_sink = scratch_alloc({B * Hv * 128}, uint32, s);
 +        compute_encoder.set_output_array(slc_sink, 13);
 +      }
  
@@ -104,3 +104,17 @@
        auto threads = MTL::Size(32, 4, 1);
        compute_encoder.dispatch_threads(grid, threads);
        break;
+@@ -382,11 +394,13 @@
+   bool save_state = true;
+   bool store_steps = false;
+   bool has_mask = false;
++  bool slc_pf = false;
+   metal::MTLFCList save_consts = {
+       {&save_state, MTL::DataType::DataTypeBool, 200},
+       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+       {&store_steps, MTL::DataType::DataTypeBool, 202},
+       {&has_mask, MTL::DataType::DataTypeBool, 203},
++      {&slc_pf, MTL::DataType::DataTypeBool, 204},
+   };
+   metal::MTLFCList vjp_consts = {
+       {&vectorized_g, MTL::DataType::DataTypeBool, 201},

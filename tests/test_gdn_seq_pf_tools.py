@@ -33,6 +33,7 @@ RECORD = os.environ["FAKE_RECORD"]
 MISMATCH = os.environ.get("FAKE_MISMATCH") == "1"
 state = {"uniform": [], "calls": [], "scoped": [], "evaluated": 0, "pf": 0}
 arrays = []
+scope_active = False
 
 
 class A:
@@ -76,13 +77,17 @@ def uniform(*args, **kwargs):
 
 @contextlib.contextmanager
 def scoped_update(**kwargs):
+    global scope_active
     state["scoped"].append(kwargs)
     saved = state["pf"]
+    saved_active = scope_active
+    scope_active = True
     state["pf"] = kwargs.get("MLX_OMARCHY_GDN_SEQ_PF", 0)
     try:
         yield
     finally:
         state["pf"] = saved
+        scope_active = saved_active
 
 
 class Fast:
@@ -96,6 +101,10 @@ class Fast:
 
 def eval(*xs):
     for x in xs:
+        if x.from_op:
+            state.setdefault("op_eval_flags", []).append(state["pf"])
+            state.setdefault("op_eval_scoped", []).append(scope_active)
+            x.pf = state["pf"]
         x.evaluated = True
         state["evaluated"] += 1
 
@@ -188,7 +197,53 @@ class BuildGuard(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
 
 
+class PatchWiring(unittest.TestCase):
+    def test_prefetch_scratch_is_guarded_and_save_pass_disables_fc204(self):
+        patch = (ROOT / "patches" / "mlx-gdn-seq-slc-prefetch.patch").read_text()
+        self.assertIn(
+            '+      if (slc_pf) {\n'
+            '+        array slc_sink = scratch_alloc({B * Hv * 128}, uint32, s);\n'
+            '+        compute_encoder.set_output_array(slc_sink, 13);\n'
+            '+      }', patch)
+        self.assertEqual(patch.count('scratch_alloc({B * Hv * 128}'), 1)
+        save = patch[patch.index('   bool save_state = true;'):]
+        self.assertIn('+  bool slc_pf = false;', save)
+        self.assertIn('+      {&slc_pf, MTL::DataType::DataTypeBool, 204},', save)
+        self.assertNotIn('scratch_alloc', save)
+        self.assertIn('function_constant(slc_prefetch)', patch)
+
+
+class ScopeMutations(unittest.TestCase):
+    def test_moving_eval_outside_scope_is_detected(self):
+        for script, inside, outside in (
+            (CHECK, "        mx.eval(out, state)", "    mx.eval(out, state)"),
+            (ABBA, "        mx.eval(*outs)", "    mx.eval(*outs)"),
+        ):
+            with self.subTest(script=script.name), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                write_fake(root, with_flag=True)
+                source = script.read_text()
+                self.assertEqual(source.count(inside), 1)
+                mutant = root / script.name
+                mutant.write_text(source.replace(inside, outside))
+                p, data = run(mutant, root, with_flag=True,
+                              env={"PYTHONPATH": os.pathsep.join(
+                                  (str(root / "fake"), str(ROOT / "scripts")))})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertFalse(all(data["op_eval_scoped"]))
+                self.assertNotIn(1, data["op_eval_flags"])
+
+
 class Check(unittest.TestCase):
+    def test_eval_runs_inside_each_arm_scope(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            write_fake(root, with_flag=True)
+            p, data = run(CHECK, root, with_flag=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(data["op_eval_flags"], [0, 0, 1, 1] * 4)
+            self.assertEqual(data["op_eval_scoped"], [True] * 16)
+
     def test_mask_shape_is_a_keyword_and_both_arms_run_per_shape(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -224,6 +279,9 @@ class Abba(unittest.TestCase):
             # each call returns two arrays, and every one of them ran
             self.assertEqual(data["op_arrays"], 2 * expected)
             self.assertEqual(data["op_evaluated"], 2 * expected)
+            self.assertEqual(data["op_eval_flags"],
+                             [0] * 4 + [1] * 4 + [0] * 10 + [1] * 20 + [0] * 10)
+            self.assertEqual(data["op_eval_scoped"], [True] * (2 * expected))
             self.assertTrue(all(c in (0, 1) for c in data["calls"]))
             # Every dispatch of an arm happened inside that arm's scope.
             self.assertEqual(len(data["scoped"]), 2 + 4)
