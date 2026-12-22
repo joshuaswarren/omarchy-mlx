@@ -21754,6 +21754,22 @@ bool dispatch_quantized_gemv_group(
         }
         params.count = static_cast<uint32_t>(total_groups);
       }
+      // G14C-probe 256-thread (8 cols/WG) R1 sibling of the 3-member
+      // Fast3w pick: identical UPFIFO+3W code path and in-slot
+      // per-column reduction tree, so the upgrade is 0-ULP
+      // bit-identical; only the per-WG column count changes (16 -> 8,
+      // halving per-lane register state and doubling the grid).
+      // Recomputes the joint grid (host ceil-per-member formula
+      // matches the shader's groups_i).
+      if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w &&
+          omarchy::qmm_multi_3w_r1s8_default_part(qmm_dev_name, 0u)) {
+        kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w;
+        total_groups = 0;
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+          total_groups += (params.shape[mi] + 7u) / 8u;
+        }
+        params.count = static_cast<uint32_t>(total_groups);
+      }
     }
   }
   if (token_route && rows > 8u) {

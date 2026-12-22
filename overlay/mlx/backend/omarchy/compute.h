@@ -3297,6 +3297,14 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256,
   QmmVecQ2WordSubgroupF32ConstF16,
   QmmVecQ2WordSubgroupF32ConstBF16,
+  // 256-thread (8 cols/WG) R1 sibling of the qkv 3-member Fast3w multi
+  // decode kernel: same UPFIFO+MULTI_3W code path and in-slot
+  // per-column reduction tree as R2S8W2Fast3w, so 0-ULP bit-identical;
+  // halves per-lane register state and doubles the WG grid (16 -> 8
+  // cols/WG). Env-gated probe (MLX_OMARCHY_MULTI_3W_R1S8).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w,
+>>>>>>> 31656f4c0 (omarchy: env-gated QMM multi R1S8W2Fast3w sibling — G14C R1 probe)
   Count,
 };
 
