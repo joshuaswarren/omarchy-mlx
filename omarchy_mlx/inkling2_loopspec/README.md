@@ -637,3 +637,17 @@ saturated below 1.0x on this model/backend** — the fused-step kernel
 from the earlier notes cannot pay; the remaining upside is
 prompt-conditional (MTP on code-class text) or a better guess oracle
 than either candidate.
+
+**Status 2026-12-22r (lane w7Y, oracle sweep — n-gram dead end):**
+offline replay of greedy streams (128 tokens, prompt included as
+history): k-gram oracle hits 51-60% on code/facts with 25-37%
+coverage, 38% on story with 10% coverage — worse than the early-exit
+oracle's 58% at 100% coverage on every axis. Combined with the census
+ceiling (~0.88x fully-fused) and the MTP prompt-conditional result,
+every cheap lever is now priced: the loopspec deficit decomposes as
+~8.8 ms/token dispatch overhead (252 extra dispatches) + ~5 ms/token
+real GPU work on the 47% of speculative rows that get dropped. Raising
+the 58% hit rate is the only lever that shrinks BOTH terms (fewer
+dropped rows AND deeper chains -> bigger verify batches), and no
+available oracle (early-exit 58%, MTP 42% story/strong code, n-gram
+<=60% sparse) clears it on this model.
