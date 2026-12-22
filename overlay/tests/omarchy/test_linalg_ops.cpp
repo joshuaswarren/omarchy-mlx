@@ -2081,14 +2081,14 @@ TEST_CASE("eigh keeps a well-scaled block exact beside a large entry") {
           big);
       first = 1;
     }
-    HostMatrix block_vals(w_flat.begin() + first, w_flat.begin() + first + 3);
+    std::vector<float> block_vals(w_flat.begin() + first, w_flat.begin() + first + 3);
     expect_close(block_vals, block_ref, 1e-5, "block spectrum" + label);
     HostMatrix vm = reshape(v_flat, 0, n, n);
     HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
     expect_close(to_float(vtv), host_identity(n), 1e-4, "VtV=I" + label);
-    // wBM on d6b7ee5005: the residual of every pair, the small one
-    // especially — a sweep that stops on a matrix-scale bound leaves the
-    // block's small eigenvalue with a residual of the block's own size.
+    // The residual of every pair, the small one especially — a sweep that
+    // stops on a matrix-scale bound leaves the block's small eigenvalue
+    // with a residual of the block's own size.
     // r_i = max_j |(A v_i)_j - lambda_i v_i_j| in double precision on the
     // host, against the pair's own scale (the large pair against itself,
     // the block pairs against the block).
