@@ -622,3 +622,18 @@ selection problem MTP's own gate solves crudely. Net: the oracle swap
 alone does not clear a uniform >=1.0x gate; the fused whole-visit kernel
 remains the load-bearing path, with MTP as a prompt-conditional
 accelerant where it already wins standalone.
+
+**Status 2026-12-22q (lane w7Y, dispatch census — ceiling proof):**
+`mlx_omarchy_trace_snapshot` (ctypes on libmlx.so) around 63 decode
+tokens on m2, same checkpoint/prompt: plain 74,687 dispatches
+(1,186/token, 36.2 ms/token, ~30.5 us/dispatch) vs loopspec 90,578
+(1,438/token, 50.2 ms/token, ~34.9 us/dispatch), barriers ~43.8k both.
+Arithmetic: fusing away ALL 252 extra dispatches/token (~8.8 ms) still
+leaves ~41 ms/token vs plain's 36.2 — a perfect whole-visit fused
+kernel caps the ratio at ~0.88x. The residual ~5 ms/token is real GPU
+work on dropped speculative rows (0.66 tok/step at 47% waste), which
+no kernel structure removes. **The row-batched LoopSpec direction is
+saturated below 1.0x on this model/backend** — the fused-step kernel
+from the earlier notes cannot pay; the remaining upside is
+prompt-conditional (MTP on code-class text) or a better guess oracle
+than either candidate.
