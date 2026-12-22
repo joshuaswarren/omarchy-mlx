@@ -451,6 +451,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-m2-optimizer.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-q2-mixed-constants.patch"
+# LFM3 gated-delta sequential path: extra-threadgroup SLC prefetch
+# (MLX_OMARCHY_GDN_SEQ_PF=1 adds one 128-thread threadgroup per (b,hv) that
+# streams the head's q/k/v/state/g/beta into the system cache ahead of the
+# compute threadgroups). Applies last in the series: its context is the
+# fully patched gated_delta_update.cpp.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gdn-seq-slc-prefetch.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
