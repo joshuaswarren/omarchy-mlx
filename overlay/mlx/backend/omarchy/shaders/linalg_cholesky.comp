@@ -1,18 +1,42 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Wave 7: Cholesky factorization. One workgroup per batch matrix; the
-// workgroup factors the matrix in place with the Cholesky-Banachiewicz
-// column recurrence, so cell (i, j) is read as A and later overwritten as L
-// only within the column step that owns it. The opposite triangle is zeroed
-// and, for the upper convention, the factor is transposed in place because
-// U = L^T exactly. A pivot d <= 0 (including NaN input) pins status 1 for
-// the host, which turns it into a named error; upstream LAPACK-backed CPU
-// swallows that case, and a silent wrong factor is worse than a refusal.
+// Wave 7 Cholesky, upgraded to the multi-workgroup blocked form (WB #299).
 //
-// Push-constant routing: matrix_n is N, output_size the batch matrix count,
-// and flags bit 0 the upper convention. Work starts as a row-major dense
-// copy of the input and ends as the factor.
+// The legacy kernel spent one workgroup per batch matrix on the
+// Cholesky-Banachiewicz column recurrence, so an n=1024 factorization
+// serialized 1024 column steps inside a single workgroup while the rest of
+// the GPU idled. The blocked form cuts the matrix into 32-wide tiles and
+// runs the classic three-phase left-looking algorithm, one dispatch per
+// phase per step, with every batch matrix factorized concurrently:
+//
+//   step t (tile column t):
+//     phase 0  diag:   one workgroup per matrix factors the 32x32 diagonal
+//                      tile in place (Banachiewicz recurrence, clipped).
+//     phase 1  panel:  one workgroup per (matrix, tile row i > t) solves
+//                      L[i,t] L_tt^T = A[i,t] by column forward
+//                      substitution against the staged L_tt.
+//     phase 2  update: one workgroup per (matrix, i, j) tile pair, i,j > t,
+//                      subtracts L[i,t] L[j,t]^T from the trailing tile
+//                      (SYRK shape on the diagonal, GEMM off it). Every
+//                      pair is updated, including i > j: the lower-left
+//                      tiles feed later panels.
+//   phase 3  tail:   zero the strict upper triangle and, for the upper
+//                    convention, transpose the factor in place (U = L^T).
+//
+// Dispatch boundaries are the grid-wide barriers: phase 1 reads the whole
+// L_tt phase 0 produced, phase 2 reads every panel tile of step t, and the
+// next step's phase 0 reads what phase 2 wrote. A pivot d <= 0 (including
+// NaN input) pins status 1 for the host, which turns it into a named
+// error; upstream LAPACK-backed CPU swallows that case, and a silent wrong
+// factor is worse than a refusal.
+//
+// Push-constant routing: matrix_n is N, matrix_k the phase (0..3), dims
+// the step index t, flags bit 0 the upper convention, and aux_offset this
+// dispatch's first matrix index (the host chunks the batch so no dispatch
+// exceeds the 65535-workgroup clamp, the same convention as every other
+// linalg shader). Work holds a row-major dense copy of the input and ends
+// as the factor.
 #version 460
 
 layout(local_size_x = 256) in;
@@ -48,73 +72,196 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+// Tile size: 256 threads cover a 32x32 tile cell-for-cell in the update
+// phase and stage two 32x32 panels (8 KiB) for it.
+#define TS 32u
+// 256 threads with one shared reduction slot each (legacy convention).
 shared float red[256];
+// Panel phase: the step's factored diagonal tile and the panel being
+// solved (forward substitution runs in shared, one write-back at the end).
+shared float sh_ltt[TS][TS];
+shared float sh_xp[TS][TS];
+shared float sh_ljj;
+// Update phase: the two panel tiles of this pair, staged once.
+shared float sh_ls[TS][TS];
+shared float sh_rs[TS][TS];
+
+uint tile_lo(uint t) {
+  return t * TS;
+}
+
+uint tile_span(uint t, uint n) {
+  uint lo = tile_lo(t);
+  return min(TS, n - lo);
+}
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  // The host chunks the batch so no dispatch exceeds 65535 workgroups;
-  // aux_offset carries this dispatch's first matrix index (the field is
-  // unused by every linalg shader).
-  uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint n = params.matrix_n;
+  uint ntile = (n + TS - 1u) / TS;
+  uint phase = params.matrix_k;
+  uint t = params.dims;
+  uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint base = matrix * n * n;
   bool upper = (params.flags & 1u) != 0u;
 
-  for (uint j = 0u; j < n; ++j) {
-    // Column j pivot: d = A[j][j] - sum_k L[j][k]^2, reduced cooperatively.
-    float part = 0.0;
-    for (uint k = tid; k < j; k += 256u) {
-      float l = work.values[base + j * n + k];
-      part += l * l;
-    }
-    red[tid] = part;
+  if (phase == 0u) {
+    // Diagonal tile: the legacy column recurrence, clipped to the tile.
+    uint lo = tile_lo(t);
+    uint tn = tile_span(t, n);
+    for (uint j = 0u; j < tn; ++j) {
+      float part = 0.0;
+      for (uint k = tid; k < j; k += 256u) {
+        float l = work.values[base + (lo + j) * n + (lo + k)];
+        part += l * l;
+      }
+      red[tid] = part;
       memoryBarrierBuffer();
-    barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-      if (tid < stride) {
-        red[tid] += red[tid + stride];
+      barrier();
+      for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+          red[tid] += red[tid + stride];
+        }
+        memoryBarrierBuffer();
+        barrier();
+      }
+      if (tid == 0u) {
+        float d = work.values[base + (lo + j) * n + (lo + j)] - red[0];
+        if (!(d > 0.0)) {
+          status.values[matrix] = 1u;
+          d = 0.0;
+        }
+        float ljj = sqrt(d);
+        work.values[base + (lo + j) * n + (lo + j)] = ljj;
+        sh_ljj = ljj;
+      }
+      memoryBarrierBuffer();
+      barrier();
+      float ljj = sh_ljj;
+      for (uint i = j + 1u + tid; i < tn; i += 256u) {
+        float s = work.values[base + (lo + i) * n + (lo + j)];
+        for (uint k = 0u; k < j; ++k) {
+          s -= work.values[base + (lo + i) * n + (lo + k)]
+              * work.values[base + (lo + j) * n + (lo + k)];
+        }
+        work.values[base + (lo + i) * n + (lo + j)] =
+            (ljj > 0.0) ? s / ljj : 0.0;
       }
       memoryBarrierBuffer();
       barrier();
     }
-    if (tid == 0u) {
-      float d = work.values[base + j * n + j] - red[0];
-      if (!(d > 0.0)) {
-        status.values[matrix] = 1u;
-        d = 0.0;
-      }
-      red[255] = sqrt(d);
-      work.values[base + j * n + j] = red[255];
-    }
-      memoryBarrierBuffer();
-    barrier();
-    float ljj = red[255];
-    for (uint i = j + 1u + tid; i < n; i += 256u) {
-      float s = work.values[base + i * n + j];
-      for (uint k = 0u; k < j; ++k) {
-        s -= work.values[base + i * n + k] * work.values[base + j * n + k];
-      }
-      work.values[base + i * n + j] = (ljj > 0.0) ? s / ljj : 0.0;
-    }
-      memoryBarrierBuffer();
-    barrier();
+    return;
   }
 
-  for (uint i = tid; i < n; i += 256u) {
-    for (uint c = i + 1u; c < n; ++c) {
-      work.values[base + i * n + c] = 0.0;
+  if (phase == 1u) {
+    // Panel tile (i, t): solve X L_tt^T = A[i,t] in shared memory.
+    uint i = t + 1u + gl_WorkGroupID.y;
+    uint lo_i = tile_lo(i);
+    uint lo_t = tile_lo(t);
+    uint rows_i = tile_span(i, n);
+    uint cols_t = tile_span(t, n);
+    // Stage the factored L_tt (zero-filled outside the tile) and the
+    // panel's current trailing-updated values.
+    for (uint idx = tid; idx < TS * TS; idx += 256u) {
+      uint r = idx / TS;
+      uint c = idx % TS;
+      bool in_r = (lo_t + r) < n && (lo_t + c) < n;
+      bool in_x = r < rows_i && c < cols_t;
+      sh_ltt[r][c] = in_r
+          ? work.values[base + (lo_t + r) * n + (lo_t + c)]
+          : 0.0;
+      sh_xp[r][c] = in_x
+          ? work.values[base + (lo_i + r) * n + (lo_t + c)]
+          : 0.0;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    // Column-by-column forward substitution: column c needs the solved
+    // columns < c, so every column step ends in a barrier.
+    for (uint c = 0u; c < cols_t; ++c) {
+      if (tid == 0u) {
+        sh_ljj = sh_ltt[c][c];
+      }
+      memoryBarrierBuffer();
+      barrier();
+      float ljj = sh_ljj;
+      for (uint r = tid; r < rows_i; r += 256u) {
+        float s = sh_xp[r][c];
+        for (uint k = 0u; k < c; ++k) {
+          s -= sh_xp[r][k] * sh_ltt[c][k];
+        }
+        sh_xp[r][c] = (ljj > 0.0) ? s / ljj : 0.0;
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    for (uint idx = tid; idx < TS * TS; idx += 256u) {
+      uint r = idx / TS;
+      uint c = idx % TS;
+      if (r < rows_i && c < cols_t) {
+        work.values[base + (lo_i + r) * n + (lo_t + c)] = sh_xp[r][c];
+      }
+    }
+    return;
+  }
+
+  if (phase == 2u) {
+    // Trailing tile pair (i, j): A[i,j] -= L[i,t] L[j,t]^T. One thread
+    // per output cell; the two panel tiles are staged once so the k loop
+    // runs out of shared memory.
+    uint i = t + 1u + gl_WorkGroupID.y;
+    uint j = t + 1u + gl_WorkGroupID.z;
+    uint lo_i = tile_lo(i);
+    uint lo_j = tile_lo(j);
+    uint lo_t = tile_lo(t);
+    uint rows_i = tile_span(i, n);
+    uint rows_j = tile_span(j, n);
+    uint cols_t = tile_span(t, n);
+    for (uint idx = tid; idx < TS * TS; idx += 256u) {
+      uint r = idx / TS;
+      uint c = idx % TS;
+      sh_ls[r][c] = (r < rows_i && c < cols_t && lo_t + c < n)
+          ? work.values[base + (lo_i + r) * n + (lo_t + c)]
+          : 0.0;
+      // rs holds L[j,t] untransposed; the product indexes it [c][k].
+      sh_rs[r][c] = (r < rows_j && c < cols_t && lo_t + c < n)
+          ? work.values[base + (lo_j + r) * n + (lo_t + c)]
+          : 0.0;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    uint r = tid / TS;
+    uint c = tid % TS;
+    if (r < rows_i && c < rows_j) {
+      float acc = 0.0;
+      for (uint k = 0u; k < cols_t; ++k) {
+        acc += sh_ls[r][k] * sh_rs[c][k];
+      }
+      work.values[base + (lo_i + r) * n + (lo_j + c)] -= acc;
+    }
+    return;
+  }
+
+  // Phase 3: tail. Zero the strict upper triangle first (the factor's
+  // upper cells carry input garbage; the upper convention's in-place
+  // transpose would otherwise move it into U's lower half).
+  for (uint idx = tid; idx < n * n; idx += 256u) {
+    uint row = idx / n;
+    uint col = idx % n;
+    if (row < col) {
+      work.values[base + idx] = 0.0;
     }
   }
   memoryBarrierBuffer();
   barrier();
   if (upper) {
     for (uint idx = tid; idx < n * n; idx += 256u) {
-      uint r = idx / n;
-      uint c = idx % n;
-      if (r < c) {
-        float t = work.values[base + idx];
-        work.values[base + idx] = work.values[base + c * n + r];
-        work.values[base + c * n + r] = t;
+      uint row = idx / n;
+      uint col = idx % n;
+      if (row < col) {
+        float v = work.values[base + idx];
+        work.values[base + idx] = work.values[base + col * n + row];
+        work.values[base + col * n + row] = v;
       }
     }
   }
