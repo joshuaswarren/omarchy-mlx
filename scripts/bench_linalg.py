@@ -257,6 +257,15 @@ def main(argv=None):
     import mlx.core as mx
     import mlx_provenance
 
+    device = mx.default_device()
+    if "cpu" in str(device).lower():
+        # CHANGES wBM: a CPU-only MLX would report GPU speedups from the CPU
+        # arm alone; the bench only means anything with a real GPU device.
+        sys.stderr.write(
+            "bench_linalg: refusing CPU-only runtime: default device %s has no "
+            "Vulkan GPU; gpu_ms/gpu speedup would be fictitious\n" % device)
+        return 2
+
     system = platform.system()
     provenance = {"kind": "provenance", "mlx": getattr(mx, "__version__", None),
                   "platform": system,
