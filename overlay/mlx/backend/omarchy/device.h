@@ -1786,6 +1786,23 @@ inline bool qmm_multi_3w_r1s8_default_part(
   return false;
 }
 
+// 128-thread (4 cols/WG) R2 sibling of the qkv 3-member Fast3w multi
+// decode kernel (QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w): same UPFIFO +
+// MULTI_3W code path and in-slot per-column reduction tree as the
+// R2S8W2Fast3w base, so results are 0-ULP bit-identical; keeps R2's
+// per-lane work and doubles the WG grid (8 -> 4 cols/WG) — the
+// grid-starvation probe.
+// G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R2S4=1 only, never on by
+// default. Pure.
+inline bool qmm_multi_3w_r2s4_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*total_n*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R2S4")) {
+    return env[0] != ' ' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
+
 // 608-thread (38 cols/WG) sibling of the resnorm mirror epilogue
 // decode kernel (QmmVecQ4ResNormBF16R2S19W2Vec): same RESNORM_VEC code
 // path as the 256-thread R2S8W2Vec base, same in-slot per-column
