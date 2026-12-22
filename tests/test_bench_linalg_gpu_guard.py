@@ -47,8 +47,10 @@ def _load_bench():
     return module
 
 
-def _run(monkeypatch, device, preloaded=None, metal_available=None):
+def _run(monkeypatch, device, preloaded=None, metal_available=None, system="Linux",
+         argv=None):
     """Run main() on the fake mlx; return (rc, timed_legs, stdout records)."""
+    monkeypatch.setattr("platform.system", lambda: system)
     if preloaded is not None:
         # An MLX some earlier import left in sys.modules, with the opposite
         # device from the one under test.
@@ -75,7 +77,7 @@ def _run(monkeypatch, device, preloaded=None, metal_available=None):
         return record
 
     monkeypatch.setattr(bench, "measure_leg", measure_leg)
-    rc = bench.main(list(ARGV))
+    rc = bench.main(list(argv if argv is not None else ARGV))
     return rc, timed, provenance.resolver_calls
 
 
@@ -99,8 +101,24 @@ def test_cpu_only_runtime_is_refused(monkeypatch, capsys):
     assert "no GPU device" in captured.err and "Device(cpu, 0)" in captured.err
 
 
+def test_cpu_refusal_overwrites_stale_out_file(monkeypatch, capsys, tmp_path):
+    # wBM: --out must be rewritten on the refusal path; a file left by an
+    # earlier successful run must not survive as if it were this run's data.
+    out = tmp_path / "stale.jsonl"
+    out.write_text('{"status": "measured", "gpu_ms": 1.0}\n', encoding="utf-8")
+    rc, timed, _ = _run(monkeypatch, "Device(cpu, 0)",
+                        argv=ARGV + ["--out", str(out)])
+    assert rc == 3 and timed == []
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert rows[0]["kind"] == "provenance"
+    assert [(r["op"], tuple(r["shape"])) for r in rows[1:]] == SELECTED
+    assert all(r["status"] == "gpu-refused" for r in rows[1:])
+    assert not any('"measured"' in line for line in out.read_text().splitlines())
+
+
 def test_unavailable_metal_is_refused(monkeypatch, capsys):
-    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=False)
+    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=False,
+                        system="Darwin")
     captured = capsys.readouterr()
     assert rc == 3
     assert timed == []
@@ -122,7 +140,17 @@ def test_gpu_runtime_times_every_selected_leg(monkeypatch, capsys):
 
 
 def test_available_metal_is_not_a_refusal(monkeypatch):
-    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=True)
+    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=True,
+                        system="Darwin")
+
+
+def test_linux_metal_false_is_not_a_refusal(monkeypatch):
+    # wBM regression: on Linux builds mx.metal exists and reports False even
+    # when the default Vulkan GPU works. The Metal probe is Darwin-only, so
+    # this must reach the timed legs.
+    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=False,
+                        system="Linux")
+    assert rc == 0 and len(timed) == len(SELECTED)
     assert rc == 0 and len(timed) == len(SELECTED)
 
 

@@ -149,9 +149,13 @@ def gpu_refusal(mx):
     device = str(mx.default_device())
     if "gpu" not in device.lower():
         return "no GPU device: the default device is %s" % device
-    metal = getattr(mx, "metal", None)
-    if metal is not None and not metal.is_available():
-        return "Metal reports no available device (default device %s)" % device
+    # wBM: mx.metal exists on Linux builds too and reports False even when
+    # the default GPU (Vulkan) works — Metal availability is only decisive
+    # on Darwin.
+    if platform.system() == "Darwin":
+        metal = getattr(mx, "metal", None)
+        if metal is not None and not metal.is_available():
+            return "Metal reports no available device (default device %s)" % device
     return None
 
 
@@ -308,8 +312,15 @@ def main(argv=None):
     reason = gpu_refusal(mx)
     if reason is not None:
         # No GPU arm, so no leg is a timing: each one reports the refusal.
-        for record in refusal_records(legs, reason):
+        # wBM: refusal rows go through the same --out path as measured runs
+        # so a stale file from an earlier run is never left in place.
+        refused = refusal_records(legs, reason)
+        for record in refused:
             emit(record)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as handle:
+                for record in [provenance] + refused:
+                    handle.write(json.dumps(record, sort_keys=True) + "\n")
         sys.stderr.write("bench_linalg: %s; refusing to time the CPU arm as the GPU\n" % reason)
         return 3
     cpu_stream = mx.cpu
