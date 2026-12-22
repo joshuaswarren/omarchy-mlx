@@ -1378,9 +1378,18 @@ class BlockAttentionResidual(nn.Module):
             use_kernel=not self.training,
         )
         if norm_weight is not None:
-            if norm_weight.ndim == 1:
-                return mx.fast.rms_norm(out, norm_weight.astype(mx.float32), norm_eps).astype(mx.bfloat16)
-            return (unweighted_rms_norm(out, norm_eps) * norm_weight.astype(mx.float32)).astype(mx.bfloat16)
+            # The passed weight is a static RMSNorm parameter; cast it once
+            # per identity instead of per call (~2304-elem CastBF16F32 each).
+            cache = self.__dict__.get("_nw_f32")
+            if cache is None or cache[0] is not norm_weight:
+                nw_c = norm_weight.astype(mx.float32)
+                mx.eval(nw_c)
+                cache = (norm_weight, nw_c)
+                self.__dict__["_nw_f32"] = cache
+            nw = cache[1]
+            if nw.ndim == 1:
+                return mx.fast.rms_norm(out, nw, norm_eps).astype(mx.bfloat16)
+            return (unweighted_rms_norm(out, norm_eps) * nw).astype(mx.bfloat16)
         return out
 
 
@@ -2223,27 +2232,58 @@ class DecoderLayer(nn.Module):
         )
         block_states = [s["block_states"] for s in specs]
         if fused_attn_out:
-            res_rows, ns_rows = [], []
-            for k in range(B):
-                prev_c2 = conv_states_rows[k][2]
-                r_k, ns_k, new_c2 = mx.fast.inkling_post_attn_conv_norm(
-                    prev_c2,
-                    hidden_states[k : k + 1],
-                    self.post_attention_convolution.conv1d.weight,
-                    block_residual[k : k + 1],
-                    1.0 / math.sqrt(self.post_attention_convolution.kernel_size + 1),
-                    1e-6,
-                    not self.is_block_boundary,
+            prev_c2s = [cs[2] for cs in conv_states_rows]
+            if (
+                B > 1
+                and not any(mtp_caps)
+                and all(
+                    c.ndim == 3 and c.shape == prev_c2s[0].shape
+                    for c in prev_c2s
                 )
-                conv_states_rows[k][2] = (
-                    (prev_c2, hidden_states[k : k + 1], new_c2)
-                    if mtp_caps[k]
-                    else new_c2
+            ):
+                # The kernel is B-native (batch/row strides in the host
+                # dispatch) and measured bitwise-equal to the per-row calls
+                # at B<=8 on jw16 — one stacked call replaces B dispatches
+                # plus the two output concats.
+                st_all = mx.concatenate(prev_c2s, axis=0)
+                residual, normed_states, nst = (
+                    mx.fast.inkling_post_attn_conv_norm(
+                        st_all,
+                        hidden_states,
+                        self.post_attention_convolution.conv1d.weight,
+                        block_residual,
+                        1.0
+                        / math.sqrt(
+                            self.post_attention_convolution.kernel_size + 1
+                        ),
+                        1e-6,
+                        not self.is_block_boundary,
+                    )
                 )
-                res_rows.append(r_k)
-                ns_rows.append(ns_k)
-            residual = mx.concatenate(res_rows, axis=0)
-            normed_states = mx.concatenate(ns_rows, axis=0)
+                for k in range(B):
+                    conv_states_rows[k][2] = nst[k : k + 1]
+            else:
+                res_rows, ns_rows = [], []
+                for k in range(B):
+                    prev_c2 = conv_states_rows[k][2]
+                    r_k, ns_k, new_c2 = mx.fast.inkling_post_attn_conv_norm(
+                        prev_c2,
+                        hidden_states[k : k + 1],
+                        self.post_attention_convolution.conv1d.weight,
+                        block_residual[k : k + 1],
+                        1.0 / math.sqrt(self.post_attention_convolution.kernel_size + 1),
+                        1e-6,
+                        not self.is_block_boundary,
+                    )
+                    conv_states_rows[k][2] = (
+                        (prev_c2, hidden_states[k : k + 1], new_c2)
+                        if mtp_caps[k]
+                        else new_c2
+                    )
+                    res_rows.append(r_k)
+                    ns_rows.append(ns_k)
+                residual = mx.concatenate(res_rows, axis=0)
+                normed_states = mx.concatenate(ns_rows, axis=0)
             if self.is_block_boundary:
                 for k in range(B):
                     block = normed_residual[k : k + 1][None]
@@ -2340,26 +2380,54 @@ class DecoderLayer(nn.Module):
         )
         next_normed = None
         if fused_mlp_out:
-            hs_rows, nn_rows = [], []
-            for k in range(B):
-                prev_c3 = conv_states_rows[k][3]
-                h_k, new_c3, nn_k = mx.fast.inkling_post_mlp_conv_res(
-                    prev_c3,
-                    hidden_states[k : k + 1],
-                    self.post_mlp_convolution.conv1d.weight,
-                    residual[k : k + 1],
-                    1.0 / math.sqrt(self.post_mlp_convolution.kernel_size + 1),
-                    1e-6,
+            prev_c3s = [cs[3] for cs in conv_states_rows]
+            if (
+                B > 1
+                and not any(mtp_caps)
+                and all(
+                    c.ndim == 3 and c.shape == prev_c3s[0].shape
+                    for c in prev_c3s
                 )
-                conv_states_rows[k][3] = (
-                    (prev_c3, hidden_states[k : k + 1], new_c3)
-                    if mtp_caps[k]
-                    else new_c3
+            ):
+                # Same B-native batching as post_attn_conv_norm — bitwise
+                # verified at B<=8 on jw16.
+                st_all = mx.concatenate(prev_c3s, axis=0)
+                hidden_states, nst, next_normed = (
+                    mx.fast.inkling_post_mlp_conv_res(
+                        st_all,
+                        hidden_states,
+                        self.post_mlp_convolution.conv1d.weight,
+                        residual,
+                        1.0
+                        / math.sqrt(
+                            self.post_mlp_convolution.kernel_size + 1
+                        ),
+                        1e-6,
+                    )
                 )
-                hs_rows.append(h_k)
-                nn_rows.append(nn_k)
-            hidden_states = mx.concatenate(hs_rows, axis=0)
-            next_normed = mx.concatenate(nn_rows, axis=0)
+                for k in range(B):
+                    conv_states_rows[k][3] = nst[k : k + 1]
+            else:
+                hs_rows, nn_rows = [], []
+                for k in range(B):
+                    prev_c3 = conv_states_rows[k][3]
+                    h_k, new_c3, nn_k = mx.fast.inkling_post_mlp_conv_res(
+                        prev_c3,
+                        hidden_states[k : k + 1],
+                        self.post_mlp_convolution.conv1d.weight,
+                        residual[k : k + 1],
+                        1.0 / math.sqrt(self.post_mlp_convolution.kernel_size + 1),
+                        1e-6,
+                    )
+                    conv_states_rows[k][3] = (
+                        (prev_c3, hidden_states[k : k + 1], new_c3)
+                        if mtp_caps[k]
+                        else new_c3
+                    )
+                    hs_rows.append(h_k)
+                    nn_rows.append(nn_k)
+                hidden_states = mx.concatenate(hs_rows, axis=0)
+                next_normed = mx.concatenate(nn_rows, axis=0)
         else:
             hs_rows = []
             for k in range(B):
