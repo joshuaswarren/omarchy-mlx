@@ -822,6 +822,38 @@ class ReadyWeightsTests(unittest.TestCase):
         self.assertEqual(seen, [(("model a", "draft"), False)])
         self.assertTrue(ready())
 
+    def test_real_mlx_loads_underscore_arrays_too(self):
+        try:
+            import mlx.core as mx
+            from mlx import nn
+            mx.eval(mx.zeros(1))
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"no working mlx: {exc}")
+        count = 1 << 20  # 4 MiB of float32
+
+        class Layer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = mx.ones((count,)) * 2
+                self._private = mx.ones((count,)) * 3
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = [Layer()]
+                self._hidden = Layer()
+
+        def load(self, path):
+            self.model = Model()
+            mx.eval(self.model.parameters())  # what upstream load() does
+
+        provider, ready = self._provider(load)
+        before = mx.get_active_memory()
+        provider._load("m")
+        mx.synchronize()
+        self.assertGreaterEqual(mx.get_active_memory() - before, 4 * 4 * count)
+        self.assertTrue(ready())
+
     def test_a_failed_reload_is_not_ready(self):
         def load(self, path):
             if path == "bad":
