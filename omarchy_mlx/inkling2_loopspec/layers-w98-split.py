@@ -1456,10 +1456,10 @@ class MessageGate(nn.Module):
         message_gate = mx.tanh(self.message_gate_proj(states))
         return (1 - forget_gate) * hidden_states + message_gate * message
 
-    def forward_norm(
+    def _fast_norm_ok(
         self, hidden_states: mx.array, message: mx.array, ln: nn.RMSNorm, dtype: mx.Dtype
-    ) -> mx.array:
-        if (
+    ) -> bool:
+        return (
             dtype == mx.bfloat16
             and hidden_states.dtype == mx.float32
             and message.dtype == mx.float32
@@ -1471,7 +1471,12 @@ class MessageGate(nn.Module):
             and self.message_gate_proj.weight.dtype == mx.float32
             and hasattr(mx.fast, "inkling_message_gate_pre")
             and hasattr(mx.fast, "inkling_message_gate_post_norm")
-        ):
+        )
+
+    def forward_norm(
+        self, hidden_states: mx.array, message: mx.array, ln: nn.RMSNorm, dtype: mx.Dtype
+    ) -> mx.array:
+        if self._fast_norm_ok(hidden_states, message, ln, dtype):
             if (
                 isinstance(self.down_proj, nn.Linear)
                 and self.down_proj.weight.dtype == mx.bfloat16
@@ -1494,6 +1499,40 @@ class MessageGate(nn.Module):
                     ln.eps,
                 )
         return _rms_norm_cast(ln, self(hidden_states, message, dtype), dtype)
+
+    def forward_norm_stacked(
+        self, hidden_states: mx.array, message: mx.array, ln: nn.RMSNorm, dtype: mx.Dtype
+    ) -> mx.array:
+        # The fused pre_down/post_norm kernels flatten leading dims into N
+        # and keep per-row workgroup semantics, so a stacked [B,...] call is
+        # bit-identical to B per-row calls (verified on GPU). The unfused
+        # fp32 Linear fallback is NOT bit-stable across batch, and rows with
+        # S > 1 pair h N=B*S against m N=B, so both stay per row.
+        B = hidden_states.shape[0]
+        if (
+            1 < B <= 8
+            # Batch4R64Vec2Sg32 / PostBatchSg32F32 only dispatch for N <= 8;
+            # larger N falls to the generic kernel whose per-row math is NOT
+            # bit-identical to the N == 1 vec2 kernel (measured B=9 fails).
+            and os.environ.get("MLX_OMARCHY_MG_POST_BATCH", "1") != "0"
+            and hidden_states.size == message.size
+            and self._fast_norm_ok(hidden_states, message, ln, dtype)
+            and isinstance(self.down_proj, nn.Linear)
+            and self.down_proj.weight.dtype == mx.bfloat16
+            and hasattr(mx.fast, "inkling_message_gate_pre_down")
+        ):
+            return self.forward_norm(hidden_states, message, ln, dtype)
+        if B == 1:
+            return self.forward_norm(hidden_states, message, ln, dtype)
+        return mx.concatenate(
+            [
+                self.forward_norm(
+                    hidden_states[k : k + 1], message[k : k + 1], ln, dtype
+                )
+                for k in range(B)
+            ],
+            axis=0,
+        )
 
 
 class MessageInput(nn.Module):
@@ -1794,32 +1833,21 @@ class DecoderLayer(nn.Module):
                     self.input_layernorm, hidden, dtype
                 )
             else:
-                # The fp32 gate Linears are not bit-stable across batch size,
-                # so the gates stay per row (dtype matches serial: the
-                # layer-input dtype, taken before the ai slice).
+                # The fused gate kernels are bit-stable across batch; the
+                # unfused fp32 fallback is not, so forward_norm_stacked
+                # decides per gate (dtype matches serial: the layer-input
+                # dtype, taken before the ai slice).
                 mdtype = dtype
-                q_rows, k_rows, v_rows = [], [], []
-                for k, s in enumerate(specs):
-                    h_k = hidden[k : k + 1]
-                    m_k = s["messages"]
-                    q_rows.append(
-                        self.q_message_gate.forward_norm(
-                            h_k, m_k[..., 0, :], self.input_layernorm, mdtype
-                        )
-                    )
-                    k_rows.append(
-                        self.k_message_gate.forward_norm(
-                            h_k, m_k[..., 1, :], self.input_layernorm, mdtype
-                        )
-                    )
-                    v_rows.append(
-                        self.v_message_gate.forward_norm(
-                            h_k, m_k[..., 2, :], self.input_layernorm, mdtype
-                        )
-                    )
-                q_in = mx.concatenate(q_rows, axis=0)
-                k_in = mx.concatenate(k_rows, axis=0)
-                v_in = mx.concatenate(v_rows, axis=0)
+                m_all = mx.concatenate([s["messages"] for s in specs], axis=0)
+                q_in = self.q_message_gate.forward_norm_stacked(
+                    hidden, m_all[..., 0, :], self.input_layernorm, mdtype
+                )
+                k_in = self.k_message_gate.forward_norm_stacked(
+                    hidden, m_all[..., 1, :], self.input_layernorm, mdtype
+                )
+                v_in = self.v_message_gate.forward_norm_stacked(
+                    hidden, m_all[..., 2, :], self.input_layernorm, mdtype
+                )
             attn = self.self_attn
             packed_all, packed_qrgs = attn._ensure_packed_qkvrg()
             packed = False
@@ -2048,30 +2076,19 @@ class DecoderLayer(nn.Module):
             if not attention_pre_normed:
                 if have_messages:
                     mdtype = dtype
-                    q_rows, k_rows, v_rows = [], [], []
-                    for k, s in enumerate(specs):
-                        m_k = s["messages"]
-                        q_rows.append(
-                            self.q_message_gate.forward_norm(
-                                q_in[k : k + 1], m_k[..., 0, :],
-                                self.q_input_layernorm, mdtype,
-                            )
-                        )
-                        k_rows.append(
-                            self.k_message_gate.forward_norm(
-                                k_in[k : k + 1], m_k[..., 1, :],
-                                self.k_input_layernorm, mdtype,
-                            )
-                        )
-                        v_rows.append(
-                            self.v_message_gate.forward_norm(
-                                v_in[k : k + 1], m_k[..., 2, :],
-                                self.v_input_layernorm, mdtype,
-                            )
-                        )
-                    q_in = mx.concatenate(q_rows, axis=0)
-                    k_in = mx.concatenate(k_rows, axis=0)
-                    v_in = mx.concatenate(v_rows, axis=0)
+                    m_all = mx.concatenate([s["messages"] for s in specs], axis=0)
+                    q_in = self.q_message_gate.forward_norm_stacked(
+                        q_in, m_all[..., 0, :],
+                        self.q_input_layernorm, mdtype,
+                    )
+                    k_in = self.k_message_gate.forward_norm_stacked(
+                        k_in, m_all[..., 1, :],
+                        self.k_input_layernorm, mdtype,
+                    )
+                    v_in = self.v_message_gate.forward_norm_stacked(
+                        v_in, m_all[..., 2, :],
+                        self.v_input_layernorm, mdtype,
+                    )
                 else:
                     q_in = _rms_norm_cast(self.q_input_layernorm, q_in, dtype)
                     k_in = _rms_norm_cast(self.k_input_layernorm, k_in, dtype)
@@ -2250,20 +2267,19 @@ class DecoderLayer(nn.Module):
                 axis=0,
             )
         elif have_messages:
-            mlp_rows = []
-            for k in range(B):
-                h_k = self.mlp_input(
-                    block_states[k], normed_states[k : k + 1]
-                )[..., 0, :]
-                mlp_rows.append(
-                    self.mlp_message_gate.forward_norm(
-                        h_k,
-                        specs[k]["messages"][..., 3, :],
-                        self.post_attention_layernorm,
-                        dtype,
-                    )
-                )
-            mlp_in = mx.concatenate(mlp_rows, axis=0)
+            h_st = mx.concatenate(
+                [
+                    self.mlp_input(block_states[k], normed_states[k : k + 1])[
+                        ..., 0, :
+                    ]
+                    for k in range(B)
+                ],
+                axis=0,
+            )
+            m_st = mx.concatenate([s["messages"][..., 3, :] for s in specs], axis=0)
+            mlp_in = self.mlp_message_gate.forward_norm_stacked(
+                h_st, m_st, self.post_attention_layernorm, dtype
+            )
         else:
             hidden_states = mx.concatenate(
                 [
