@@ -318,6 +318,23 @@ per-row: the kernel shares one blocks list across flattened N — batching
 it needs per-row block bases in the shader. `conv_sdpa_decode` needs
 pooled KV buffers (per-row `RotatingKVCache` objects today).
 
+**Status 2026-12-22f (lane w7Y, depth-attention row batching — pure
+Python):** the previous note was wrong — the `depth_attention` /
+`depth_attention_norm` `blocks` arg is already `(K, N, D)` and the
+shader indexes banks per row (`b4_stride = N * D4`), so stacking same-
+shaped banks along dim 1 is exactly the per-row calls. Added
+`BlockAttentionResidual.forward_stacked` + `MessageInput.forward_stacked`
+(gated by `_banks_stackable`: non-None, same shape, per-row row-dim × B
+== stacked partial rows); the spec loop groups rows by bank shape and
+`_iter_call` stacks `attention_input`/`mlp_input`. Bitwise-equal at B≤8
+on jw16. Census (16-token arm): DepthAttentionVec4Sg32F32 1238 → 698,
+DepthAttentionNormVec4Sg32BF16 halved, NormApplyFold halved; bank
+concats add ~1k CopyGeneralU128 but net GPU work falls.
+`test_loopspec_exact` PASS; realbench2 128 **exact=True**, loopspec arm
+23.03 → 23.28 tok/s (0.98x this run; ratio contention-noisy). Remaining
+per-row floor: `conv_sdpa_decode` (per-row `RotatingKVCache` — needs
+pooled KV buffers, the scoped shader work) and true B=1 groups.
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
