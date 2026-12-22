@@ -192,9 +192,12 @@ Named follow-ups:
      `hidden_states.shape[0]==1` → N=B<=16.
    - Same contract then extends to `inkling_conv_sdpa_decode` (per-row
      `cache.keys/values` bases + per-row offsets — needs paged/row-offset
-     params) and `depth_attention*` (per-row `block_states` banks — new
-     signature). fp32 message-gate Linears are NOT bit-stable across
-     batch — they stay per-row by design.
+     params). ~~`depth_attention*`~~ DONE 2026-12-22f: the kernel's
+     `blocks` arg was already `(K,N,D)` per-row-bank aware — pure Python
+     stacking. ~~fp32 message-gate Linears not bit-stable~~ corrected
+     same day: the fused `pre_down`/`post_norm` paths are bitwise-equal
+     batched; the unfused fallback isn't, and `forward_norm_stacked`
+     gates on it.
    - Verify each variant: tiny-model `test_loopspec_exact.py` (CPU,
      bit-exact) then realbench2 `exact=True` before any ratio claim.
    - **Implemented 2026-12-22 (lane w7Y, `inkling_qkvr_conv_norm` row
