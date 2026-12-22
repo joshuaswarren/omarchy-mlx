@@ -1,22 +1,26 @@
-"""Warm-cache eviction policy: scan, LRU plan, pins, execute."""
+"""Warm-cache eviction policy: scan, LRU plan, pins, execute, serve gate."""
 
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "serve"))
 
-from mlx_omarchy_serve import warm_cache  # noqa: E402
+from mlx_omarchy_serve import budget, warm_cache  # noqa: E402
+from mlx_omarchy_serve import __main__ as serve_main  # noqa: E402
+
+GiB = 1024**3
 
 
-def make_model(hub: Path, repo: str, gib: float, mtime: float) -> Path:
+def make_model(hub: Path, repo: str, size: int, mtime: float) -> Path:
     d = hub / ("models--" + repo.replace("/", "--"))
     d.mkdir(parents=True)
     f = d / "weights.safetensors"
-    f.write_bytes(b"\0" * int(gib * 1000))  # small stand-in; sizes are bytes
+    f.write_bytes(b"\0" * size)
     os.utime(f, (mtime, mtime))
     return d
 
@@ -25,8 +29,8 @@ class CacheScanTest(unittest.TestCase):
     def test_entries_scan_size_recency_and_ids(self):
         with tempfile.TemporaryDirectory() as td:
             hub = Path(td)
-            make_model(hub, "org/a", 2.0, 100.0)
-            make_model(hub, "org/b", 1.0, 300.0)
+            make_model(hub, "org/a", 2000, 100.0)
+            make_model(hub, "org/b", 1000, 300.0)
             (hub / "not-a-model").mkdir()
             es = {e.repo_id: e for e in warm_cache.cache_entries(hub)}
             self.assertEqual(set(es), {"org/a", "org/b"})
@@ -46,34 +50,58 @@ class PlanTest(unittest.TestCase):
         ]
 
     def test_lru_order_and_early_stop(self):
-        plan, freed = warm_cache.evict_plan(self.entries(), 7, set())
+        plan, freed, covers = warm_cache.evict_plan(self.entries(), 7, set())
         self.assertEqual([e.repo_id for e in plan], ["o/old", "o/mid"])
         self.assertEqual(freed, 10)
+        self.assertTrue(covers)
 
     def test_pinned_are_never_selected(self):
-        plan, freed = warm_cache.evict_plan(self.entries(), 7, {"o/old"})
+        plan, _f, covers = warm_cache.evict_plan(self.entries(), 7, {"o/old"})
         self.assertEqual([e.repo_id for e in plan], ["o/mid", "o/new"])
-        self.assertEqual(freed, 10)
+        self.assertTrue(covers)
 
-    def test_unsatisfiable_selects_all_evictable(self):
-        plan, freed = warm_cache.evict_plan(self.entries(), 99, {"o/old"})
+    def test_unsatisfiable_plan_does_not_cover(self):
+        plan, freed, covers = warm_cache.evict_plan(self.entries(), 99, {"o/old"})
         self.assertEqual([e.repo_id for e in plan], ["o/mid", "o/new"])
         self.assertEqual(freed, 10)
+        self.assertFalse(covers)
+
+    def test_pin_matches_by_id_and_dir_name(self):
+        e = warm_cache.CacheEntry("models--o--old", "o/old", 5, 100.0)
+        self.assertTrue(warm_cache.pin_matches(e, {"o/old"}))
+        self.assertTrue(warm_cache.pin_matches(e, {"models--o--old"}))
+        self.assertFalse(warm_cache.pin_matches(e, {"o/other"}))
 
 
 class ExecuteTest(unittest.TestCase):
-    def test_evict_lru_removes_only_selected_and_respects_pins(self):
+    def test_evict_lru_all_or_nothing_and_pins(self):
         with tempfile.TemporaryDirectory() as td:
             hub = Path(td, "hub")
             hub.mkdir()
-            d_old = make_model(hub, "org/old", 2.0, 100.0)
-            d_new = make_model(hub, "org/new", 2.0, 300.0)
+            d_old = make_model(hub, "org/old", 2, 100.0)
+            d_new = make_model(hub, "org/new", 2, 300.0)
             pins = Path(td, "pins")
             pins.write_text("# keep the daily driver\norg/old\n")
+            # need cannot be covered (old pinned): nothing deleted
+            self.assertEqual(warm_cache.evict_lru(hub, 99, pins), [])
+            self.assertTrue(d_old.exists() and d_new.exists())
+            # need coverable: only the unpinned LRU entry goes
             removed = warm_cache.evict_lru(hub, 1, pins)
             self.assertEqual(removed, ["org/new"])
             self.assertFalse(d_new.exists())
             self.assertTrue(d_old.exists())
+
+    def test_protected_repos_are_never_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td, "hub")
+            hub.mkdir()
+            d_old = make_model(hub, "org/old", 2, 100.0)
+            d_new = make_model(hub, "org/new", 2, 300.0)
+            removed = warm_cache.evict_lru(hub, 1, Path(td, "absent-pins"),
+                                           protected={"org/new"})
+            self.assertEqual(removed, ["org/old"])  # the protected one stays
+            self.assertFalse(d_old.exists())
+            self.assertTrue(d_new.exists())
 
     def test_pins_file_format(self):
         with tempfile.TemporaryDirectory() as td:
@@ -81,6 +109,96 @@ class ExecuteTest(unittest.TestCase):
             p.write_text("org/a\n\n  org/b  \n# comment\n\n")
             self.assertEqual(warm_cache.read_pins(p), {"org/a", "org/b"})
         self.assertEqual(warm_cache.read_pins(Path("/nonexistent-pins")), set())
+
+
+class GateTest(unittest.TestCase):
+    """The cmd_serve seam: what may trigger eviction, and what may not."""
+
+    def resolved_repo(self, repo="org/new"):
+        return serve_main.resolve_target(repo, {"models": []})
+
+    def gate(self, patches, resolved=None):
+        r = resolved if resolved is not None else self.resolved_repo()
+        return serve_main.warm_cache_gate(r, mock.Mock(fits=True), False, self.home)
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_memory_refusal_never_evicts(self):
+        admission = mock.Mock(fits=False)
+        with mock.patch.object(warm_cache, "evict_lru") as ev:
+            disk_ok, evicted = serve_main.warm_cache_gate(
+                self.resolved_repo(), admission, False, self.home)
+        self.assertEqual((disk_ok, evicted), (False, []))
+        ev.assert_not_called()
+
+    def test_local_path_never_evicts(self):
+        local = Path(self.home, "local-model")
+        local.mkdir()
+        r = serve_main.resolve_target(str(local), {"models": []})
+        with mock.patch.object(warm_cache, "evict_lru") as ev:
+            disk_ok, evicted = serve_main.warm_cache_gate(
+                r, mock.Mock(fits=True), False, self.home)
+        self.assertEqual((disk_ok, evicted), (False, []))
+        ev.assert_not_called()
+
+    def test_covering_eviction_rechecks_disk(self):
+        with mock.patch.object(serve_main, "hf_cache_dir",
+                               return_value=self.home / "hub"), \
+             mock.patch.object(serve_main, "disk_need_bytes", return_value=5), \
+             mock.patch.object(budget, "load_reservations", return_value={}), \
+             mock.patch.object(warm_cache, "evict_lru",
+                               return_value=["o/big"]) as ev, \
+             mock.patch.object(budget, "disk_check",
+                               return_value=(True, 2 * GiB, str(self.home))):
+            disk_ok, evicted = self.gate(None)
+        self.assertTrue(disk_ok)
+        self.assertEqual(evicted, ["o/big"])
+        self.assertEqual(ev.call_args.kwargs["protected"], {"org/new"})
+
+    def test_reservation_notes_become_protected(self):
+        res = {"cli-launch-x": {"note": "CLI launch: org/live", "bytes": 1,
+                                "state": "resident"}}
+        with mock.patch.object(serve_main, "hf_cache_dir",
+                               return_value=self.home / "hub"), \
+             mock.patch.object(serve_main, "disk_need_bytes", return_value=5), \
+             mock.patch.object(budget, "load_reservations", return_value=res), \
+             mock.patch.object(warm_cache, "evict_lru",
+                               return_value=["o/big"]) as ev, \
+             mock.patch.object(budget, "disk_check",
+                               return_value=(True, 2 * GiB, str(self.home))):
+            self.gate(None)
+        self.assertIn("org/live", ev.call_args.kwargs["protected"])
+
+    def test_uncovered_plan_deletes_nothing_and_stays_refused(self):
+        with mock.patch.object(serve_main, "hf_cache_dir",
+                               return_value=self.home / "hub"), \
+             mock.patch.object(serve_main, "disk_need_bytes", return_value=5), \
+             mock.patch.object(budget, "load_reservations", return_value={}), \
+             mock.patch.object(warm_cache, "evict_lru", return_value=[]) as ev, \
+             mock.patch.object(budget, "disk_check") as chk:
+            disk_ok, evicted = self.gate(None)
+        self.assertFalse(disk_ok)
+        self.assertEqual(evicted, [])
+        ev.assert_called_once()
+        chk.assert_not_called()  # nothing removed -> no recheck needed
+
+    def test_unreadable_reservations_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self.resolved_repo()
+            with mock.patch.object(serve_main, "hf_cache_dir",
+                                   return_value=Path(td, "hub")), \
+                 mock.patch.object(budget, "load_reservations",
+                                   side_effect=budget.BudgetError("unreadable")), \
+                 mock.patch.object(warm_cache, "evict_lru") as ev:
+                disk_ok, evicted = serve_main.warm_cache_gate(
+                    r, mock.Mock(fits=True), False, Path(td))
+            self.assertEqual((disk_ok, evicted), (False, []))
+            ev.assert_not_called()
 
 
 if __name__ == "__main__":

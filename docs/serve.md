@@ -567,10 +567,11 @@ The warm cache is the downloaded-weights cache under the Hugging Face hub direct
 Policy (implemented once, in `serve/mlx_omarchy_serve/warm_cache.py`):
 
 - Eviction runs only at a would-be DISK refusal for a new download, inside `cmd_serve` before the refusal is printed — never proactively, and never for memory admission. The memory gate stays conservative and refuses instead of evicting (a memory-driven eviction could kill a model another lane is about to use).
+- All-or-nothing: the plan must free at least the download's disk need, or NOTHING is deleted — a doomed download never destroys the cache for zero benefit. The refusal still names the pins file so the operator can see what was protected and either pin less or free space by hand.
 - Order: least-recently-used first, where recency is the newest file mtime inside the model's cache directory.
-- Protected: repo ids listed in the pins file are never selected. The pins file is `warm-cache-pins` under the data root (`$MLX_OMARCHY_HOME`, default `~/.local/share/mlx-omarchy/`), one repo id per line, `#` comments. Empty pins file (or none) means everything cached is evictable.
-- The plan stops as soon as freed bytes cover the download need. If the evictable set cannot cover it, everything evictable is removed anyway (partial eviction) and the serve attempt still refuses; the refusal names the pins file so the operator can see what was protected and either pin less or free space by hand.
+- Protected: (1) repo ids in the pins file — `warm-cache-pins` under the data root (`$MLX_OMARCHY_HOME`, default `~/.local/share/mlx-omarchy/`), one repo id per line, `#` comments; empty or absent means everything cached is evictable; (2) the repo being downloaded; (3) every repo any active serve reservation mentions (resident services' files are never removed underneath them). An unreadable reservation store fails closed: nothing is evicted.
 - Only `models--*` directories are candidates. Local-path models and anything outside the hub cache are never touched.
+- Pin encoding caveat: HF cache directory names encode `/` as `--`; a repo id that itself contains `--` decodes ambiguously — pin such a repo by its exact cache directory name (`models--…`).
 
 ## Offline operation
 

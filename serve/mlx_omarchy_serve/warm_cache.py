@@ -4,25 +4,29 @@
 
 The warm cache is the downloaded-weights cache under the HF hub dir
 (``models--*`` directories). Copies there are re-downloadable, so eviction
-is safe; RESIDENT services are never touched — this module only ever
-removes cache directories, never kills a serving child.
+is safe for the cache itself; RESIDENT services are protected two ways —
+this module only ever removes cache directories (never kills a child),
+and the caller must pass every repo a live reservation mentions as
+``protected`` so a serving model's files are never removed underneath it.
 
 Policy (one place, referenced by the serve CLI):
 
 - Eviction runs ONLY at a would-be disk refusal for a new download,
   never proactively and never for memory admission (the memory gate
   stays conservative and refuses instead).
+- All-or-nothing: the plan must be able to free at least ``need_bytes``
+  from evictable entries, or NOTHING is deleted — a doomed download
+  never destroys the cache for zero benefit. The caller re-checks the
+  disk and refuses with the pins path named when the plan cannot cover.
 - Order: least-recently-used first, where recency is the newest file
   mtime inside the model's cache directory (a refresh of any shard
   counts as use).
 - Protected: repo ids listed in the pins file (one per line, ``#``
-  comments) are never selected. Pins default to none — a host that
-  wants a model kept warm names it there.
-- The plan stops as soon as the freed total covers the need; if the
-  evictable set cannot cover the need, everything evictable is
-  selected (partial eviction) and the caller re-checks and refuses if
-  the disk is still short — the refusal message names the pins file so
-  the operator can see what was protected.
+  comments), every repo any active reservation mentions, and the target
+  repo of the download itself. A pin matches the repo id OR its exact
+  cache-directory encoding; a repo id containing ``--`` is ambiguous
+  under HF's encoding, so pin such a repo by its cache directory name
+  (``models--…``) — the docs say so.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ PREFIX = "models--"
 @dataclass(frozen=True)
 class CacheEntry:
     name: str  # directory name, e.g. models--org--repo
-    repo_id: str  # org/repo
+    repo_id: str  # best-effort decode; ambiguous when the id itself has "--"
     size_bytes: int
     mtime: float  # newest file mtime inside the directory
 
@@ -69,8 +73,9 @@ def cache_entries(hub: Path) -> list[CacheEntry]:
 
 
 def pins_path(home: Path | None = None) -> Path:
-    return mlx_omarchy_paths.default_data_home() / "warm-cache-pins" \
-        if home is None else home / "warm-cache-pins"
+    """The pins file under the SAME data home the serve command uses."""
+    base = mlx_omarchy_paths.default_data_home() if home is None else home
+    return Path(base) / "warm-cache-pins"
 
 
 def read_pins(path: Path) -> set[str]:
@@ -83,29 +88,49 @@ def read_pins(path: Path) -> set[str]:
             if ln.strip() and not ln.strip().startswith("#")}
 
 
+def pin_matches(entry: CacheEntry, pins: set[str]) -> bool:
+    """A pin protects an entry by repo id or by exact cache-directory name."""
+    for p in pins:
+        if entry.repo_id == p or entry.name == p:
+            return True
+        if entry.name == PREFIX + p.replace("/", "--"):
+            return True
+    return False
+
+
 def evict_plan(entries: list[CacheEntry], need_bytes: int,
-               pinned: set[str]) -> tuple[list[CacheEntry], int]:
-    """LRU order, pins protected, until freed >= need (or all evictable)."""
+               pinned: set[str]) -> tuple[list[CacheEntry], int, bool]:
+    """LRU order, protected entries skipped.
+
+    Returns (chosen, freed, covers) where covers says whether the plan
+    can free at least ``need_bytes``. The caller must treat covers=False
+    as "delete nothing".
+    """
     chosen: list[CacheEntry] = []
     freed = 0
     for e in sorted(entries, key=lambda e: (e.mtime, e.name)):
-        if e.repo_id in pinned:
+        if pin_matches(e, pinned):
             continue
         chosen.append(e)
         freed += e.size_bytes
         if freed >= need_bytes:
-            break
-    return chosen, freed
+            return chosen, freed, True
+    return chosen, freed, False
 
 
-def evict_lru(hub: Path, need_bytes: int, pins_path: Path) -> list[str]:
+def evict_lru(hub: Path, need_bytes: int, pins_path: Path,
+              protected: frozenset[str] | set[str] = frozenset()) -> list[str]:
     """Plan against the live cache and remove the selected directories.
 
-    Returns the repo ids actually removed; a directory that vanished
-    mid-plan (another process downloading/gc-ing) is skipped, not fatal.
+    All-or-nothing: when the evictable set cannot cover ``need_bytes``,
+    nothing is deleted and the empty list is returned. ``protected`` repo
+    ids (and any pin) are never candidates. Returns the repo ids actually
+    removed; a directory that vanished mid-plan is skipped, not fatal.
     """
-    pinned = read_pins(pins_path)
-    chosen, _ = evict_plan(cache_entries(hub), need_bytes, pinned)
+    pins = read_pins(pins_path) | set(protected)
+    chosen, _freed, covers = evict_plan(cache_entries(hub), need_bytes, pins)
+    if not covers:
+        return []
     removed: list[str] = []
     for e in chosen:
         d = hub / e.name
