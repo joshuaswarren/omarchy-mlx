@@ -925,6 +925,8 @@ omarchy_shader(sdpa_decode_online_sg32_bf16_hd256 shaders/sdpa_decode_online.com
 omarchy_shader(sdpa_decode_indexed_sg32_bf16_hd256 shaders/sdpa_decode_indexed.comp -DSUBGROUPS=32 -DHD=256)
 omarchy_shader(indexer_score_bf16 shaders/indexer_score.comp -DBK_BF16=1)
 omarchy_shader(indexer_score_f32 shaders/indexer_score.comp)
+omarchy_shader(indexer_score_row_bf16 shaders/indexer_score_row.comp -DBK_BF16=1)
+omarchy_shader(indexer_score_row_f32 shaders/indexer_score_row.comp)
 omarchy_shader(indexer_expand shaders/indexer_expand.comp)
 omarchy_shader(sdpa_decode_online_sg16_bf16_hd256 shaders/sdpa_decode_online.comp -DSUBGROUPS=16 -DHD=256)
 omarchy_shader(sdpa_decode_online_outgate_sg32_bf16_hd128 shaders/sdpa_decode_online.comp -DSUBGROUPS=32 -DHD=128 -DSDPA_OUTGATE=1)

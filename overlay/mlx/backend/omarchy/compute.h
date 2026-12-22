@@ -3311,6 +3311,12 @@ enum class ComputeKernel : uint16_t {
   // Env-gated probe (MLX_OMARCHY_MULTI_3W_R2S4).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w,
+  // Row-layout twins of IndexerScore{BF16,F32}: one query row per workgroup,
+  // each key read once for four heads. Opt-in
+  // (MLX_OMARCHY_INDEXER_SCORE_ROW=1). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  IndexerScoreRowBF16,
+  IndexerScoreRowF32,
   Count,
 };
 

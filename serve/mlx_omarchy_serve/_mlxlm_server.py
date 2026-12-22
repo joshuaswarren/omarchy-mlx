@@ -546,8 +546,36 @@ def loaded_models_payload(model_ref: str) -> dict:
 
 
 
+def install_ready_weights(server_module) -> None:
+    """Put every weight in memory before /health says ready.
+
+    Upstream loads on the generation thread while HTTP already answers, and
+    evaluates only model.parameters(). That leaves out underscore-named arrays,
+    so the first request paid for them. mx.eval on the module covers both."""
+    provider = getattr(server_module, "ModelProvider", None)
+    original = getattr(provider, "_load", None)
+    if not callable(original):
+        print("warning: no ModelProvider._load surface; /health cannot report "
+              "ready weights", file=sys.stderr)
+        return
+
+    @functools.wraps(original)
+    def load_all(self, *args, **kwargs):
+        self._omarchy_weights_ready = False
+        original(self, *args, **kwargs)
+        import mlx.core as mx
+        mx.eval(*(m for m in (self.model, getattr(self, "draft_model", None))
+                  if m is not None))
+        self._omarchy_weights_ready = True
+
+    provider._load = load_all
+
+
 def install_health_route(server_module) -> None:
     """GET /health with per-model queue depth and decode tok/s p50 (R71).
+
+    `ready` turns true when the model's weights are in memory
+    (install_ready_weights); `status` only says that HTTP answers.
 
     Wraps the handler like install_models_route. The decode tok/s window
     takes one sample per finished request: the sequential path's last
@@ -639,6 +667,9 @@ def install_health_route(server_module) -> None:
                     p50 = window[len(window) // 2] if window else 0.0
                     payload = {
                         "status": "ok",
+                        "ready": getattr(
+                            getattr(self.response_generator, "model_provider", None),
+                            "_omarchy_weights_ready", False),
                         "model": model_name,
                         "queue_depth": in_flight,
                         "decode_tok_s_p50": round(p50, 2),
@@ -1365,6 +1396,7 @@ def main() -> None:
     # The route installs LAST so the gate's _run_http_server signature
     # guard above still inspects the original upstream function.
     install_models_route(server_module)
+    install_ready_weights(server_module)
     install_health_route(server_module)
     probe_wanted = os.environ.get(PROBE_ENV) == "1"
     print(f"shim: PROBE_ENV={os.environ.get(PROBE_ENV)!r} "
