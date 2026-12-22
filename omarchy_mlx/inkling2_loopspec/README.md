@@ -304,6 +304,20 @@ weight repack is zero. Verified: `test_loopspec_exact.py` PASS,
 realbench2 128-token **exact=True**, loopspec arm 20.98→22.19 tok/s
 (+5.8%; ratio still contention-noisy at 0.77x — plain moved again).
 
+**Status 2026-12-22e (lane w7Y, fused conv+norm row batching — pure
+Python):** `inkling_post_attn_conv_norm` and `inkling_post_mlp_conv_res`
+are already B-native in the host dispatch (batch/row strides); the row
+engine called them once per row. When all conv states share a shape and
+no row needs `mtp_capture`, one stacked call replaces B dispatches plus
+two output concats — bitwise-equal at B≤8 on jw16 (both kernels, both
+boundary modes). Census: PostAttnConvNormSplit 1013 → 743 (remaining
+`count=1` are true B=1 groups), NormApply 1188 → 648, total 28378 →
+27209. `test_loopspec_exact` PASS; realbench2 128 **exact=True**,
+loopspec arm 22.19 → 23.03 tok/s (0.83x). `depth_attention` stays
+per-row: the kernel shares one blocks list across flattened N — batching
+it needs per-row block bases in the shader. `conv_sdpa_decode` needs
+pooled KV buffers (per-row `RotatingKVCache` objects today).
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
