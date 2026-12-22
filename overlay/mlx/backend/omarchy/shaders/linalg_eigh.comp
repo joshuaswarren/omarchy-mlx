@@ -7,9 +7,13 @@
 // uplo-mirrored dense A and converges to the diagonal; the vectors buffer
 // starts at identity and accumulates the rotations. Convergence criterion:
 // a sweep that performs no rotation, where |a_pq| below eps-scaled
-// thresholds is zeroed instead of rotated; the host raises a named error
-// through status 3 when the 60-sweep cap is hit, never a silently wrong
-// answer. Eigenvalues sort ascending through a shared permutation, applied
+// thresholds is zeroed instead of rotated, or whose largest pair-relative
+// defect is at most 1e-6. The rotated pair is written back as one value so
+// the work matrix stays exactly symmetric; without that a block of
+// rounding noise never settles (see the write below). The host raises a
+// named error through status 3 when the 60-sweep cap is hit, never a
+// silently wrong answer. Eigenvalues sort ascending through a shared
+// permutation, applied
 // to the values output and, when vectors are requested, staged through the
 // finished work buffer.
 //
@@ -141,8 +145,8 @@ void main() {
                   : abs(apq) / scale;
             }
           }
-          rot_defect = max(rot_defect, defect);
-          if (apq == 0.0f || defect <= 1.1920929e-7f) {
+            rot_defect = max(rot_defect, defect);
+            if (apq == 0.0f || defect <= 1.1920929e-7f) {
             // Off-diagonal already negligible: pin it to exact zero.
             work.values[base + p * n + q] = 0.0;
             work.values[base + q * n + p] = 0.0;
@@ -201,15 +205,32 @@ void main() {
               vectors.values[base + i * n + p] = c * x - s * y;
               vectors.values[base + i * n + q] = s * x + c * y;
             }
+              memoryBarrierBuffer();
+              barrier();
+            }
+            // The rotated pair gets one value. The two passes compute
+            // work[p][q] and work[q][p] through different float expressions;
+            // where terms of size S cancel they differ by ~eps * S, and the
+            // matrix is no longer symmetric. The next rotation of that pair
+            // reads only work[p][q] and cannot zero it, so a block whose
+            // entries are all rounding noise (an exactly rank-deficient
+            // matrix after its first sweep) keeps rotating to the 60-sweep
+            // cap. Every other entry stays symmetric by construction: the
+            // column and row passes apply the same expression to the same
+            // two inputs. An absolute test against the matrix scale is not
+            // the answer: beside one large entry it stops a sweep while a
+            // well-scaled block still has off-diagonals of its own size.
+            if (tid == 0u) {
+              work.values[base + q * n + p] = work.values[base + p * n + q];
+            }
             memoryBarrierBuffer();
             barrier();
           }
         }
       }
-    }
-    if (tid == 0u && (rot_count == 0u || rot_defect <= 1e-6f)) {
-      converged = 1u;
-    }
+      if (tid == 0u && (rot_count == 0u || rot_defect <= 1e-6f)) {
+        converged = 1u;
+      }
       memoryBarrierBuffer();
     barrier();
     if (converged == 1u) {

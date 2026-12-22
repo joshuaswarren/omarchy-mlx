@@ -61,7 +61,10 @@ shared uint sh_nonfinite;
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint matrix = gl_WorkGroupID.x;
+  // aux_offset carries this dispatch's first matrix index: the host chunks
+  // the batch at the 65535-workgroup clamp (dispatch_linalg_batch), the
+  // same convention as every other linalg shader.
+  uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint m = params.matrix_m;
   uint n = params.matrix_n;
   uint k = params.matrix_k;
