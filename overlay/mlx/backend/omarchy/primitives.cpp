@@ -14642,13 +14642,6 @@ void QRF::eval_gpu(
     std::vector<array>& outputs) {
   const array& in = inputs.at(0);
   auto& q = outputs.at(0);
-  // Batched inputs are gated: single-matrix factors verify against
-  // Q^T Q = I and QR = A, but the batch>1 path returns garbage whose
-  // root cause is not yet identified. Refuse by name instead.
-  if (linalg_batch_count(in.shape()) != 1) {
-    omarchy::unsupported(
-        "[QRF] batched input gated pending numeric verification", q);
-  }
   auto& r = outputs.at(1);
   auto& encoder = omarchy::get_command_encoder(q.primitive().stream());
   linalg_require_f32(name(), in, q);
@@ -14674,7 +14667,10 @@ void QRF::eval_gpu(
   params.output_size = batch;
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(work), binding(q), binding(r)};
-  encoder.dispatch_compute(
+  // One workgroup per batch matrix, chunked at the 65535-workgroup clamp
+  // like every other linalg kernel; the shader adds aux_offset.
+  dispatch_linalg_batch(
+      encoder,
       linalg_g18_kernel(encoder, omarchy::ComputeKernel::LinalgQrF32),
       bindings,
       params,
