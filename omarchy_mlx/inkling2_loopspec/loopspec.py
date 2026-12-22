@@ -534,6 +534,13 @@ def loopspec_generate_step(
     """
     from mlx_lm import generate
 
+    # Opt in to the row-batch single-ms decode sdpa (the SDPA_ROWS
+    # kernels): the batched path stacks only value-identical operands,
+    # so output stays bit-identical to the per-row calls while one
+    # dispatch serves a whole k_len group. An explicit 0 stays a kill
+    # switch.
+    os.environ.setdefault("MLX_OMARCHY_SDPA_SINGLE_MS_ROWS", "1")
+
     greedy = getattr(generate, "_greedy_head", lambda model: None)(model)
     cache = prompt_cache if prompt_cache is not None else model.make_cache()
     total = prompt.size

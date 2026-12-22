@@ -589,6 +589,116 @@ class Attention(nn.Module):
         attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
         return self.o_proj(attn_output.astype(gate.dtype))
 
+    def _attend_rows(
+        self,
+        hidden_states: mx.array,
+        query_states: mx.array,
+        key_states: mx.array,
+        value_states: mx.array,
+        relative_states: mx.array,
+        caches: list,
+        *,
+        rel_raw: mx.array | None = None,
+        gate: mx.array | None = None,
+        sinks: mx.array | None = None,
+    ) -> mx.array:
+        # Batched counterpart of the normed L == 1 _attend path: rows are
+        # grouped by post-update k_len so one batched
+        # scaled_dot_product_attention serves each group (the SDPA_ROWS
+        # kernels, MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1). The rel-logits mask
+        # and the cache update stay per row and every stacked operand is
+        # value-identical to the per-row path, so the result is
+        # bit-identical to running _attend row by row.
+        G = hidden_states.shape[0]
+        if gate is None:
+            gate = self.gate_proj(hidden_states)
+        if sinks is None:
+            sinks = self.sink_proj(hidden_states)
+        q = query_states.reshape(G, 1, self.num_heads, -1).transpose(
+            0, 2, 1, 3
+        )
+        rel_in = rel_raw if rel_raw is not None else relative_states
+        use_mask_norm = (
+            rel_raw is not None
+            and hasattr(mx.fast, "inkling_rel_logits_mask_norm")
+        )
+        groups: dict = {}
+        rows_kv: list = [None] * G
+        masks: list = [None] * G
+        for i in range(G):
+            ks_i = (
+                key_states[i : i + 1]
+                .reshape(1, 1, self.num_key_value_heads, -1)
+                .transpose(0, 2, 1, 3)
+            )
+            vs_i = (
+                value_states[i : i + 1]
+                .reshape(1, 1, self.num_key_value_heads, -1)
+                .transpose(0, 2, 1, 3)
+            )
+            cache = caches[i]
+            kk, vv = cache.update_and_fetch(ks_i, vs_i)
+            rows_kv[i] = (kk, vv)
+            S = kk.shape[2]
+            end = int(cache.offset)
+            is_rot = isinstance(
+                cache, (RotatingKVCache, BatchRotatingKVCache)
+            )
+            rot_idx = int(cache._idx) if is_rot else 0
+            if use_mask_norm:
+                masks[i] = mx.fast.inkling_rel_logits_mask_norm(
+                    rel_in[i].reshape(1, self.num_heads, -1),
+                    self.rel_l2_clip.scale,
+                    self.rel_logits_proj.proj,
+                    self.rel_l2_clip.threshold,
+                    1.0,
+                    end - 1,
+                    end,
+                    rot_idx,
+                    S,
+                    self.sliding_window,
+                    is_rot,
+                )
+            else:
+                masks[i] = mx.fast.inkling_rel_logits_mask(
+                    relative_states[i].reshape(1, self.num_heads, -1),
+                    self.rel_logits_proj.proj,
+                    end - 1,
+                    end,
+                    rot_idx,
+                    S,
+                    self.sliding_window,
+                    is_rot,
+                )
+            groups.setdefault(S, []).append(i)
+        attn_rows: list = [None] * G
+        for _, idxs in groups.items():
+            kk = mx.concatenate([rows_kv[i][0] for i in idxs], axis=0)
+            vv = mx.concatenate([rows_kv[i][1] for i in idxs], axis=0)
+            mm = mx.concatenate([masks[i] for i in idxs], axis=0)
+            qq = mx.concatenate([q[i : i + 1] for i in idxs], axis=0)
+            ss = mx.stack([sinks[i, 0] for i in idxs])
+            if ss.dtype != qq.dtype:
+                ss = ss.astype(qq.dtype)
+            o = mx.fast.scaled_dot_product_attention(
+                qq, kk, vv, scale=self.scaling, mask=mm, sinks=ss
+            ).transpose(0, 2, 1, 3)
+            for j, i in enumerate(idxs):
+                attn_rows[i] = o[j : j + 1]
+        attn_output = mx.concatenate(attn_rows, axis=0)
+        if (
+            attn_output.dtype == mx.bfloat16
+            and gate.dtype == mx.bfloat16
+            and hasattr(mx.fast, "inkling_gated_mul")
+        ):
+            attn_output = mx.fast.inkling_gated_mul(
+                attn_output, gate.reshape(attn_output.shape)
+            ).reshape(G, 1, -1)
+            return self.o_proj(attn_output)
+        attn_output = attn_output.reshape(G, 1, -1).astype(mx.float32)
+        attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
+        return self.o_proj(attn_output.astype(gate.dtype))
+
     def _attention(
         self, query, key, value, position_bias, sinks, cache, relative_states=None,
         rel_raw=None, rel_tau=1.0,
@@ -2087,6 +2197,16 @@ class DecoderLayer(nn.Module):
                     for cs in conv_states_rows
                 )
             )
+            # SDPA_ROWS: when the wheel's row-batch decode kernel is opted
+            # in (MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1), rows that fall out of
+            # the fused conv_sdpa fast path run one batched sdpa per k_len
+            # group instead of a per-row dispatch — bit-identical output.
+            sdpa_rows_ok = (
+                batched_conv
+                and hasattr(mx.fast, "inkling_rel_logits_mask")
+                and os.environ.get("MLX_OMARCHY_SDPA_SINGLE_MS_ROWS")
+                == "1"
+            )
             if batched_conv:
                 K = attn.k_sconv.kernel_size
                 k_weight = attn.k_sconv.conv1d.weight
@@ -2142,7 +2262,8 @@ class DecoderLayer(nn.Module):
                             attn.eps,
                         )
                     )
-                outs = []
+                outs = [None] * B
+                deferred = []
                 for k in range(B):
                     if on_next is not None:
                         on_next(k)
@@ -2174,9 +2295,11 @@ class DecoderLayer(nn.Module):
                             k_b[k : k + 1].transpose(0, 2, 1, 3),
                             v_b[k : k + 1].transpose(0, 2, 1, 3),
                         )
-                        outs.append(attn.o_proj(attn_row))
+                        outs[k] = attn.o_proj(attn_row)
+                    elif sdpa_rows_ok:
+                        deferred.append(k)
                     else:
-                        outs.append(
+                        outs[k] = (
                             attn._attend(
                                 q_in[k : k + 1],
                                 q_b[k : k + 1],
@@ -2190,6 +2313,36 @@ class DecoderLayer(nn.Module):
                                 **kwargs,
                             )
                         )
+                if deferred:
+                    out_b = attn._attend_rows(
+                        mx.concatenate(
+                            [q_in[k : k + 1] for k in deferred], axis=0
+                        ),
+                        mx.concatenate(
+                            [q_b[k : k + 1] for k in deferred], axis=0
+                        ),
+                        mx.concatenate(
+                            [k_b[k : k + 1] for k in deferred], axis=0
+                        ),
+                        mx.concatenate(
+                            [v_b[k : k + 1] for k in deferred], axis=0
+                        ),
+                        mx.concatenate(
+                            [r_b[k : k + 1] for k in deferred], axis=0
+                        ),
+                        [kvs[k] for k in deferred],
+                        rel_raw=mx.concatenate(
+                            [r4[k : k + 1] for k in deferred], axis=0
+                        ),
+                        gate=mx.concatenate(
+                            [parts[2][k : k + 1] for k in deferred], axis=0
+                        ),
+                        sinks=mx.concatenate(
+                            [parts[3][k : k + 1] for k in deferred], axis=0
+                        ),
+                    )
+                    for j, k in enumerate(deferred):
+                        outs[k] = out_b[j : j + 1]
             else:
                 outs = []
                 for k in range(B):

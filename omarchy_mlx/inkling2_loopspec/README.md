@@ -437,12 +437,24 @@ generic fallback were re-pinned to `batch == 1` so the relaxed
 outer gate cannot leak batched calls into non-rows arms. Sibling
 arm ordering verified: the batched decode_batch_ok native route
 (`!has_sinks_` only) and the online-rope arm (`inputs.size()==3`)
-sit before/behind without interception. Remaining: (b) Python-side
-row stacking in `_attend` (q/k/v [B,Hq,1,D] from a pooled
-BatchRotatingKVCache, mask [B,1,1,S] or broadcast, sinks [B,Hq] or
-shared, gate [B,1,H,D]) + env opt-in; (c) the 1439 mask Rows
-sibling; (d) wheel build + `test_loopspec_exact` + realbench2
-exact=True on jw16.
+sit before/behind without interception. (b) landed 2026-12-22k:
+`Attention._attend_rows` + the `batched_conv` row loop now defer
+rows that miss `_conv_sdpa_decode` into one batched sdpa per
+post-update `k_len` group (S uniform per group — the Rows kernel's
+`matrix_k` is shared). Design differs from the earlier sketch:
+per-row `update_and_fetch` keeps the independent RotatingKVCaches
+(no pooling needed — cache state stays per-row), per-row
+`inkling_rel_logits_mask_norm` on `rel_raw` (rot_idx/end/S per
+row), then stacked q/k/v/mask/sinks into one sdpa dispatch and a
+batched `inkling_gated_mul` + `o_proj`. `parts[2]`/`parts[3]`
+supply the already-stacked gate/sink projections so no per-row
+recompute. `loopspec_generate_step` sets
+`MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1` via setdefault (explicit 0
+stays a kill switch); without the host dispatch a B>1 sdpa call
+takes the generic batched route, so the env gates both ends.
+Remaining: (c) the 1439 mask Rows sibling; (d) wheel build +
+`test_loopspec_exact` + realbench2 exact=True on jw16 (build in
+flight on `wG1/loopspec-flashloop` head).
 
 ## Files
 
