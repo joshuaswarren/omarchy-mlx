@@ -599,3 +599,26 @@ mlx-lm series keeps LoopSpec (which needs no joins — its rows run whole
 visits on their own caches). The pass-3 positional KV merge + conv-window
 carry-through design sketched here moves with it. LoopCache likewise
 (cyclic KV is cache-layer work).
+
+**Status 2026-12-22p (lane w7Y, MTP acceptance measured):** priced the
+"MTP-oracle" lever named above — `mtp_stats2.py` on m2, same checkpoint,
+N=128, `_DraftLength.update` wrapped to log (drafted, accepted) per round.
+mtp_generate_step vs plain greedy, all exact=True:
+
+| prompt | plain tok/s | MTP adapt | MTP fixed7 | MTP nogate |
+|---|---|---|---|---|
+| code   | 24.70 | 1.66x | 1.64x | 1.70x |
+| facts  | 19.22 | 1.17x | 1.02x | 1.02x |
+| story  | 26.27 | 1.05x | 0.93x | 0.93x |
+
+story/adapt logged 42% per-position acceptance (14 rounds); loopspec's
+early-exit oracle hits 58% on the same text family. MTP's margin is
+prompt-predictability, matching the 2026-12-09 G13C receipt (code won,
+7/8 lost). **Consequence for the hybrid:** on story-class text an MTP
+oracle would draft WORSE than the current early-exit head — the two
+oracles are complementary per-prompt, not dominant. A dispatch on
+predictability (run whichever oracle is hitting) inherits the same
+selection problem MTP's own gate solves crudely. Net: the oracle swap
+alone does not clear a uniform >=1.0x gate; the fused whole-visit kernel
+remains the load-bearing path, with MTP as a prompt-conditional
+accelerant where it already wins standalone.
