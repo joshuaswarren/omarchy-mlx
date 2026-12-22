@@ -114,6 +114,14 @@
         "QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w"
       ]
     },
+    "gemv-3w-ksplit-two-pass": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group ksplit fast3w two-pass is within bf16 ulp",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S8W2Fast3wKsplit",
+        "QmmVecMulti3wKsplitReduceBF16"
+      ]
+    },
     "resnorm-r2s19-vec-sibling": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048",

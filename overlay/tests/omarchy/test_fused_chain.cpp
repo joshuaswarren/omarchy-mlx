@@ -3313,6 +3313,77 @@ TEST_CASE("eager q4 decode gemv group r2s4 fast3w sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("eager q4 decode gemv group ksplit fast3w two-pass is within bf16 ulp") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The two-pass k-split arm of the R2S8W2Fast3w pick (pass 1 writes
+  // f32 column partials on grid.y, pass 2 folds them in ascending
+  // order and owns the store epilogue) sums each column's f32
+  // accumulation in a different association order than the single-pass
+  // kernel, so outputs can differ by ~1 bf16 ULP - the check below is
+  // an allclose bound, not bit-exact. The arm costs one extra
+  // dispatch, so the count check pins 2 vs the baseline's 1. Env pins
+  // the 2x8w2 geometry, the non-upfront base and the fast-tile upgrade
+  // so both arms resolve deterministically on any subgroup-32 part
+  // whose binding limit admits the partials slot.
+  const int k = 1024;
+  auto q = make_linear(512, k, bfloat16, stream);
+  auto kk = make_linear(128, k, bfloat16, stream);
+  auto v = make_linear(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_Q4_UPFRONT", "0", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_3W_KSPLIT", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MULTI_3W_KSPLIT", "4", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t ksplit_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(ksplit_dispatches, 2);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    // The ascending-order split fold's different f32 reduction order
+    // allows ~1 bf16 ULP on a small fraction of columns; bf16
+    // granularity bound.
+    CHECK(allclose(baseline[i], candidate[i], 1e-2, 1e-2, false, stream)
+              .item<bool>());
+  }
+  unsetenv("MLX_OMARCHY_MULTI_3W_KSPLIT");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_Q4_UPFRONT");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact") {
   if (!compute_available()) {
     return;
