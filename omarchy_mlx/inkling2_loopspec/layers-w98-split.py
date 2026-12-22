@@ -1706,6 +1706,520 @@ class DecoderLayer(nn.Module):
         hidden_states = residual + hidden_states.astype(mx.float32)
         return hidden_states.astype(dtype), block_states
 
+    def _iter_call_rows(self, specs: list[dict], on_next=None, on_send=None):
+        """One suspended layer pass for several rows at once.
+
+        ``specs`` carries one dict per row: ``hidden`` (the row's
+        ``hidden_states``), ``block_states``, ``cache`` (the row's visit
+        entry), ``messages``, and ``normed`` (the row's saved
+        ``_LAST_NORMED`` pair, or ``None``). Callers must have filtered out
+        rows needing the serial path: ``conv_mask``, ``mtp_capture`` caches
+        and mixed ``messages`` presence go through :meth:`_iter_call`
+        instead. ``messages`` must be uniformly ``None`` or non-``None``
+        across specs.
+
+        Every row-independent projection, norm and fused conv runs once on
+        the stacked batch; cache-mutating pieces (KV append, conv window
+        writeback, the decode SDPA) stay per-row in row order, so the result
+        is bit-identical to calling :meth:`_iter_call` on each spec in turn.
+        ``on_next(k)`` / ``on_send(k)`` fire immediately before row ``k``'s
+        per-row attention and per-row conv writeback, for callers that
+        snapshot cache state between rows.
+
+        Yields the stacked ``mlp_in``; ``send`` the stacked ``mlp_out``. The
+        return value is a list of ``(hidden, block_states, normed)`` per row,
+        where ``normed`` is what a serial pass would leave in
+        ``_LAST_NORMED``.
+        """
+        B = len(specs)
+        dtype = specs[0]["hidden"].dtype
+        block_residual = mx.concatenate([s["hidden"] for s in specs], axis=0)
+        # NOTE: do not reuse s["normed"][1] here. It is the fused kernel's
+        # next_normed computed on the *stacked* [B,1,D] residual, which is not
+        # bitwise-equal to a per-row unweighted_rms_norm. Serial _iter_call's
+        # reuse hits only the last-sent row via the _LAST_NORMED global and is
+        # computed on [1,1,D]; reusing the batched value silently diverges.
+        normed_residual = mx.concatenate(
+            [unweighted_rms_norm(s["hidden"].astype(mx.float32)) for s in specs],
+            axis=0,
+        )
+        convs = [s["cache"][1] for s in specs]
+        conv_states_rows = [list(c.cache) for c in convs]
+        kvs = [s["cache"][0] for s in specs]
+        S = block_residual.shape[1]
+        mtp_caps = [getattr(c, "mtp_capture", False) for c in convs]
+
+        attention_inputs = None
+        attention_pre_normed = False
+        if self.attention_input is not None:
+            if all(s["messages"] is None for s in specs) and dtype == mx.bfloat16:
+                nw, neps = self._attention_norm_params()
+                attention_inputs = mx.concatenate(
+                    [
+                        self.attention_input(
+                            s["block_states"],
+                            normed_residual[k : k + 1],
+                            norm_weight=nw,
+                            norm_eps=neps,
+                        )
+                        for k, s in enumerate(specs)
+                    ],
+                    axis=0,
+                )
+                attention_pre_normed = True
+            else:
+                attention_inputs = mx.concatenate(
+                    [
+                        self.attention_input(
+                            s["block_states"], normed_residual[k : k + 1]
+                        )
+                        for k, s in enumerate(specs)
+                    ],
+                    axis=0,
+                )
+
+        # --- stacked _self_attention: input-side projections batch, the
+        # cache-bound halves stay per row ---------------------------------
+        have_messages = specs[0]["messages"] is not None
+        if isinstance(self, SlidingDecoderLayer):
+            hidden = (
+                block_residual
+                if attention_inputs is None
+                else attention_inputs[..., 0, :]
+            )
+            if attention_pre_normed:
+                q_in = k_in = v_in = hidden
+            elif not have_messages:
+                q_in = k_in = v_in = _rms_norm_cast(
+                    self.input_layernorm, hidden, dtype
+                )
+            else:
+                # The fp32 gate Linears are not bit-stable across batch size,
+                # so the gates stay per row (dtype matches serial: the
+                # layer-input dtype, taken before the ai slice).
+                mdtype = dtype
+                q_rows, k_rows, v_rows = [], [], []
+                for k, s in enumerate(specs):
+                    h_k = hidden[k : k + 1]
+                    m_k = s["messages"]
+                    q_rows.append(
+                        self.q_message_gate.forward_norm(
+                            h_k, m_k[..., 0, :], self.input_layernorm, mdtype
+                        )
+                    )
+                    k_rows.append(
+                        self.k_message_gate.forward_norm(
+                            h_k, m_k[..., 1, :], self.input_layernorm, mdtype
+                        )
+                    )
+                    v_rows.append(
+                        self.v_message_gate.forward_norm(
+                            h_k, m_k[..., 2, :], self.input_layernorm, mdtype
+                        )
+                    )
+                q_in = mx.concatenate(q_rows, axis=0)
+                k_in = mx.concatenate(k_rows, axis=0)
+                v_in = mx.concatenate(v_rows, axis=0)
+            attn = self.self_attn
+            packed_all, packed_qrgs = attn._ensure_packed_qkvrg()
+            packed = False
+            if (
+                packed_all is not None
+                and q_in is k_in
+                and k_in is v_in
+                and S <= 8
+            ):
+                packed = True
+                w, s_, b_, offs = packed_all
+                fused = mx.quantized_matmul(
+                    q_in,
+                    w,
+                    scales=s_,
+                    biases=b_,
+                    transpose=True,
+                    group_size=64,
+                    bits=4,
+                )
+                parts = [fused[..., offs[i] : offs[i + 1]] for i in range(6)]
+            elif packed_qrgs is not None and S <= 8:
+                packed = True
+                w, s_, b_, offs = packed_qrgs
+                qrgs = mx.quantized_matmul(
+                    q_in,
+                    w,
+                    scales=s_,
+                    biases=b_,
+                    transpose=True,
+                    group_size=64,
+                    bits=4,
+                )
+                parts = [
+                    qrgs[..., offs[0] : offs[1]],
+                    qrgs[..., offs[1] : offs[2]],
+                    qrgs[..., offs[2] : offs[3]],
+                    qrgs[..., offs[3] : offs[4]],
+                    attn.k_proj(k_in),
+                    attn.v_proj(v_in),
+                ]
+            else:
+                parts = [
+                    attn.q_proj(q_in),
+                    attn.r_proj(q_in),
+                    attn.gate_proj(q_in),
+                    attn.sink_proj(q_in),
+                    attn.k_proj(k_in),
+                    attn.v_proj(v_in),
+                ]
+            outs = []
+            for k in range(B):
+                if on_next is not None:
+                    on_next(k)
+                kwargs = (
+                    {
+                        "gate": parts[2][k : k + 1],
+                        "sinks": parts[3][k : k + 1],
+                    }
+                    if packed
+                    else {}
+                )
+                outs.append(
+                    attn._conv_attend(
+                        q_in[k : k + 1],
+                        parts[0][k : k + 1],
+                        parts[4][k : k + 1],
+                        parts[5][k : k + 1],
+                        parts[1][k : k + 1],
+                        kvs[k],
+                        conv_states_rows[k],
+                        None,
+                        mtp_caps[k],
+                        **kwargs,
+                    )
+                )
+            hidden_states = outs[0] if B == 1 else mx.concatenate(outs, axis=0)
+        else:
+            # FullDecoderLayer / FullAttention.
+            if attention_inputs is None:
+                q_in = k_in = v_in = block_residual
+            else:
+                q_in = attention_inputs[..., 0, :]
+                k_in = attention_inputs[..., 1, :]
+                v_in = attention_inputs[..., 2, :]
+            if not attention_pre_normed:
+                if have_messages:
+                    mdtype = dtype
+                    q_rows, k_rows, v_rows = [], [], []
+                    for k, s in enumerate(specs):
+                        m_k = s["messages"]
+                        q_rows.append(
+                            self.q_message_gate.forward_norm(
+                                q_in[k : k + 1], m_k[..., 0, :],
+                                self.q_input_layernorm, mdtype,
+                            )
+                        )
+                        k_rows.append(
+                            self.k_message_gate.forward_norm(
+                                k_in[k : k + 1], m_k[..., 1, :],
+                                self.k_input_layernorm, mdtype,
+                            )
+                        )
+                        v_rows.append(
+                            self.v_message_gate.forward_norm(
+                                v_in[k : k + 1], m_k[..., 2, :],
+                                self.v_input_layernorm, mdtype,
+                            )
+                        )
+                    q_in = mx.concatenate(q_rows, axis=0)
+                    k_in = mx.concatenate(k_rows, axis=0)
+                    v_in = mx.concatenate(v_rows, axis=0)
+                else:
+                    q_in = _rms_norm_cast(self.q_input_layernorm, q_in, dtype)
+                    k_in = _rms_norm_cast(self.k_input_layernorm, k_in, dtype)
+                    v_in = _rms_norm_cast(self.v_input_layernorm, v_in, dtype)
+            attn = self.self_attn
+            _, packed_qrgs = attn._ensure_packed_qkvrg()
+            packed = packed_qrgs is not None and S <= 8
+            outs = []
+            if packed:
+                w, s_, b_, offs = packed_qrgs
+                qrgs = mx.quantized_matmul(
+                    q_in,
+                    w,
+                    scales=s_,
+                    biases=b_,
+                    transpose=True,
+                    group_size=64,
+                    bits=4,
+                )
+                parts = [qrgs[..., offs[i] : offs[i + 1]] for i in range(4)]
+            else:
+                parts = [attn.q_proj(q_in), attn.r_proj(q_in)]
+            # k/v projections run once over the stacked rows (one weight
+            # stream); k_sconv/v_sconv stay per row for their conv windows.
+            k_raw = attn.k_proj(k_in)
+            v_raw = attn.v_proj(v_in)
+            for k in range(B):
+                if on_next is not None:
+                    on_next(k)
+                key_states, conv_states_rows[k][0] = attn.k_sconv(
+                    k_raw[k : k + 1],
+                    k_in[k : k + 1],
+                    conv_states_rows[k][0],
+                    None,
+                    mtp_capture=mtp_caps[k],
+                )
+                value_states, conv_states_rows[k][1] = attn.v_sconv(
+                    v_raw[k : k + 1],
+                    v_in[k : k + 1],
+                    conv_states_rows[k][1],
+                    None,
+                    mtp_capture=mtp_caps[k],
+                )
+                offset = kvs[k].offset if kvs[k] is not None else 0
+                if not isinstance(offset, mx.array) and (
+                    offset + S
+                ) <= attn.log_scaling_n_floor:
+                    tau = 1.0
+                elif S == 1 and not isinstance(offset, mx.array):
+                    tau = 1.0 + attn.log_scaling_alpha * math.log(
+                        max((offset + 1) / attn.log_scaling_n_floor, 1.0)
+                    )
+                else:
+                    position_ids = _positions(offset, S).astype(mx.float32)
+                    tau = (
+                        1.0
+                        + attn.log_scaling_alpha
+                        * mx.log(
+                            mx.maximum(
+                                (position_ids + 1) / attn.log_scaling_n_floor, 1.0
+                            )
+                        )
+                    )[..., None, None]
+                if packed:
+                    outs.append(
+                        attn._attend(
+                            q_in[k : k + 1],
+                            parts[0][k : k + 1],
+                            key_states,
+                            value_states,
+                            parts[1][k : k + 1],
+                            kvs[k],
+                            tau=tau,
+                            gate=parts[2][k : k + 1],
+                            sinks=parts[3][k : k + 1],
+                        )
+                    )
+                else:
+                    outs.append(
+                        attn._attend(
+                            q_in[k : k + 1],
+                            parts[0][k : k + 1],
+                            key_states,
+                            value_states,
+                            parts[1][k : k + 1],
+                            kvs[k],
+                            tau=tau,
+                        )
+                    )
+            hidden_states = outs[0] if B == 1 else mx.concatenate(outs, axis=0)
+
+        # --- post-attention conv + norm (stacked fused kernel when armed) --
+        fused_attn_out = (
+            all(cs[2] is not None for cs in conv_states_rows)
+            and hidden_states.ndim == 3
+            and conv_states_rows[0][2].ndim == 3
+            and 1 <= hidden_states.shape[1] <= 16
+            and conv_states_rows[0][2].shape[1]
+            == self.post_attention_convolution.kernel_size - 1
+            and hidden_states.dtype == mx.bfloat16
+            and all(cs[2].dtype == mx.bfloat16 for cs in conv_states_rows)
+            and block_residual.dtype == mx.bfloat16
+            and self.post_attention_convolution.conv1d.weight.dtype == mx.bfloat16
+            and hasattr(mx.fast, "inkling_post_attn_conv_norm")
+        )
+        block_states = [s["block_states"] for s in specs]
+        if fused_attn_out:
+            res_rows, ns_rows = [], []
+            for k in range(B):
+                prev_c2 = conv_states_rows[k][2]
+                r_k, ns_k, new_c2 = mx.fast.inkling_post_attn_conv_norm(
+                    prev_c2,
+                    hidden_states[k : k + 1],
+                    self.post_attention_convolution.conv1d.weight,
+                    block_residual[k : k + 1],
+                    1.0 / math.sqrt(self.post_attention_convolution.kernel_size + 1),
+                    1e-6,
+                    not self.is_block_boundary,
+                )
+                conv_states_rows[k][2] = (
+                    (prev_c2, hidden_states[k : k + 1], new_c2)
+                    if mtp_caps[k]
+                    else new_c2
+                )
+                res_rows.append(r_k)
+                ns_rows.append(ns_k)
+            residual = mx.concatenate(res_rows, axis=0)
+            normed_states = mx.concatenate(ns_rows, axis=0)
+            if self.is_block_boundary:
+                for k in range(B):
+                    block = normed_residual[k : k + 1][None]
+                    block_states[k] = (
+                        block
+                        if block_states[k] is None
+                        else mx.concatenate([block_states[k], block])
+                    )
+        else:
+            normed_rows_ = []
+            residual_rows = []
+            for k in range(B):
+                h_k, conv_states_rows[k][2] = self.post_attention_convolution(
+                    hidden_states[k : k + 1],
+                    conv_states_rows[k][2],
+                    None,
+                    mtp_capture=mtp_caps[k],
+                )
+                if self.is_block_boundary:
+                    block = normed_residual[k : k + 1][None]
+                    block_states[k] = (
+                        block
+                        if block_states[k] is None
+                        else mx.concatenate([block_states[k], block])
+                    )
+                    residual_rows.append(h_k.astype(mx.float32))
+                else:
+                    residual_rows.append(
+                        block_residual[k : k + 1].astype(mx.float32)
+                        + h_k.astype(mx.float32)
+                    )
+                normed_rows_.append(unweighted_rms_norm(residual_rows[-1]))
+            residual = mx.concatenate(residual_rows, axis=0)
+            normed_states = mx.concatenate(normed_rows_, axis=0)
+
+        # --- mlp_in -------------------------------------------------------
+        if specs[0]["messages"] is None and dtype == mx.bfloat16:
+            mlp_in = mx.concatenate(
+                [
+                    self.mlp_input(
+                        block_states[k],
+                        normed_states[k : k + 1],
+                        norm_weight=self.post_attention_layernorm.weight,
+                        norm_eps=self.post_attention_layernorm.eps,
+                    )[..., 0, :]
+                    for k in range(B)
+                ],
+                axis=0,
+            )
+        elif have_messages:
+            mlp_rows = []
+            for k in range(B):
+                h_k = self.mlp_input(
+                    block_states[k], normed_states[k : k + 1]
+                )[..., 0, :]
+                mlp_rows.append(
+                    self.mlp_message_gate.forward_norm(
+                        h_k,
+                        specs[k]["messages"][..., 3, :],
+                        self.post_attention_layernorm,
+                        dtype,
+                    )
+                )
+            mlp_in = mx.concatenate(mlp_rows, axis=0)
+        else:
+            hidden_states = mx.concatenate(
+                [
+                    self.mlp_input(block_states[k], normed_states[k : k + 1])[
+                        ..., 0, :
+                    ]
+                    for k in range(B)
+                ],
+                axis=0,
+            )
+            mlp_in = _rms_norm_cast(
+                self.post_attention_layernorm, hidden_states, dtype
+            )
+
+        mlp_out = yield mlp_in
+
+        # --- post-mlp -----------------------------------------------------
+        hidden_states = mlp_out
+        fused_mlp_out = (
+            all(cs[3] is not None for cs in conv_states_rows)
+            and hidden_states.ndim == 3
+            and conv_states_rows[0][3].ndim == 3
+            and 1 <= hidden_states.shape[1] <= 16
+            and conv_states_rows[0][3].shape[1]
+            == self.post_mlp_convolution.kernel_size - 1
+            and hidden_states.dtype == mx.bfloat16
+            and all(cs[3].dtype == mx.bfloat16 for cs in conv_states_rows)
+            and residual.dtype == mx.float32
+            and self.post_mlp_convolution.conv1d.weight.dtype == mx.bfloat16
+            and hasattr(mx.fast, "inkling_post_mlp_conv_res")
+        )
+        next_normed = None
+        if fused_mlp_out:
+            hs_rows, nn_rows = [], []
+            for k in range(B):
+                prev_c3 = conv_states_rows[k][3]
+                h_k, new_c3, nn_k = mx.fast.inkling_post_mlp_conv_res(
+                    prev_c3,
+                    hidden_states[k : k + 1],
+                    self.post_mlp_convolution.conv1d.weight,
+                    residual[k : k + 1],
+                    1.0 / math.sqrt(self.post_mlp_convolution.kernel_size + 1),
+                    1e-6,
+                )
+                conv_states_rows[k][3] = (
+                    (prev_c3, hidden_states[k : k + 1], new_c3)
+                    if mtp_caps[k]
+                    else new_c3
+                )
+                hs_rows.append(h_k)
+                nn_rows.append(nn_k)
+            hidden_states = mx.concatenate(hs_rows, axis=0)
+            next_normed = mx.concatenate(nn_rows, axis=0)
+        else:
+            hs_rows = []
+            for k in range(B):
+                h_k, conv_states_rows[k][3] = self.post_mlp_convolution(
+                    hidden_states[k : k + 1],
+                    conv_states_rows[k][3],
+                    None,
+                    mtp_capture=mtp_caps[k],
+                )
+                hs_rows.append(h_k)
+            hidden_states = mx.concatenate(hs_rows, axis=0)
+
+        n = self.post_mlp_convolution.kernel_size - 1
+        for k, conv in enumerate(convs):
+            if on_send is not None:
+                on_send(k)
+            if mtp_caps[k]:
+                conv.mtp_windows = [
+                    (w[0], w[1]) if isinstance(w, tuple) else w
+                    for w in conv_states_rows[k]
+                ]
+            for i, window in enumerate(conv_states_rows[k]):
+                if isinstance(window, tuple):
+                    conv[i] = window[2]
+                elif conv.lengths is None and window.shape[-2] == n:
+                    conv[i] = window
+                else:
+                    conv[i] = _conv_state(window, conv.lengths, n)
+            conv.advance(block_residual.shape[-2])
+
+        result = []
+        if fused_mlp_out:
+            hidden_out = hidden_states
+            for k in range(B):
+                h_k = hidden_out[k : k + 1]
+                normed_k = [h_k, next_normed[k : k + 1]]
+                result.append((h_k, block_states[k], normed_k))
+        else:
+            hidden_out = (residual + hidden_states.astype(mx.float32)).astype(dtype)
+            for k in range(B):
+                result.append((hidden_out[k : k + 1], block_states[k], [None, None]))
+        return result
+
     def __call__(
         self,
         hidden_states: mx.array,

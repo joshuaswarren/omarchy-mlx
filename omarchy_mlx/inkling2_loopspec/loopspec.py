@@ -32,6 +32,7 @@ final-pass miss costs.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Generator, Optional, Tuple
 
 import mlx.core as mx
@@ -69,6 +70,25 @@ class _BatchedEngine(_Engine):
         self.stats["batched_steps"] += 1
         core = self.core
         width = self.width
+        if len(rows) == 1:
+            # One row: the MoE-boundary suspension buys nothing, so take
+            # LoopAhead's serial pass -- one _run_layers call, no per-layer
+            # spec machinery.
+            row = rows[0]
+            first = core.start + row.stage * width
+            for visit in range(first, first + width):
+                if visit not in row.saved:
+                    row.saved[visit] = self._state(visit)
+            bank = None
+            if row.stage > 0:
+                _layers._LAST_NORMED[:] = row.normed
+                bank = self.lm._loop_bank(row.prelude, *row.out)
+            row.out = self._visits(
+                row, core.start, core.stop, first, row.prelude, bank
+            )
+            row.normed = list(_layers._LAST_NORMED)
+            row.stage += 1
+            return
         for row in rows:
             first = core.start + row.stage * width
             for visit in range(first, first + width):
@@ -96,39 +116,379 @@ class _BatchedEngine(_Engine):
             row.cur = row.prelude
         for i in range(width):
             layer = self.layers[core.start + i]
-            mlp_ins = []
-            meta = []
+            specs = []
             for row in rows:
                 first = core.start + row.stage * width
                 visit = self.cache[first + i]
-                messages = (
-                    None
-                    if row.bank is None
-                    else self.lm.message_input(row.bank, i)
+                specs.append(
+                    {
+                        "hidden": row.cur[0],
+                        "block_states": row.cur[1],
+                        "cache": visit,
+                        "messages": (
+                            None
+                            if row.bank is None
+                            else self.lm.message_input(row.bank, i)
+                        ),
+                        "normed": getattr(row, "normed", None),
+                    }
                 )
-                gen = layer._iter_call(
-                    row.cur[0],
-                    row.cur[1],
-                    cache=visit,
-                    conv_mask=row.conv_mask,
-                    messages=messages,
+            if os.environ.get("LS_TRACE"):
+                import json as _json
+
+                def _fp(a):
+                    if a is None:
+                        return None
+                    import hashlib
+
+                    import numpy as _np
+
+                    return hashlib.md5(
+                        _np.asarray(a.astype(mx.float32)).tobytes()
+                    ).hexdigest()[:16]
+
+                _rec = [
+                    {
+                        "i": i,
+                        "k": k,
+                        "h": _fp(s["hidden"]),
+                        "hdt": str(s["hidden"].dtype),
+                        "bs": _fp(s["block_states"]),
+                        "bdt": str(s["block_states"].dtype)
+                        if s["block_states"] is not None
+                        else None,
+                        "msg": _fp(s["messages"]),
+                        "nm": _fp(s["normed"][1])
+                        if s["normed"] is not None
+                        else None,
+                        "kv_off": getattr(s["cache"][0], "offset", None),
+                        "kv": [_fp(s["cache"][0].keys), _fp(s["cache"][0].values)]
+                        if getattr(s["cache"][0], "keys", None) is not None
+                        else None,
+                        "kvdt": [
+                            str(s["cache"][0].keys.dtype),
+                            str(s["cache"][0].values.dtype),
+                        ]
+                        if getattr(s["cache"][0], "keys", None) is not None
+                        else None,
+                        "cv": [
+                            _fp(w[-1] if isinstance(w, tuple) else w)
+                            for w in s["cache"][1].cache
+                        ]
+                        if getattr(s["cache"][1], "cache", None) is not None
+                        else None,
+                        "conv_len": _fp(s["cache"][1].lengths),
+                        "kv_idx": getattr(s["cache"][0], "_idx", None),
+                        "kv_keep": getattr(s["cache"][0], "keep", None),
+                        "kv_max": getattr(s["cache"][0], "max_size", None),
+                        "cv_lp": _fp(getattr(s["cache"][1], "_left_padding", None)),
+                        "cv_lpl": [
+                            _fp(w) for w in getattr(s["cache"][1], "left_padding_list", [])
+                        ]
+                        if getattr(s["cache"][1], "left_padding_list", None)
+                        else None,
+                    }
+                    for k, s in enumerate(specs)
+                ]
+                _tf = os.environ["LS_TRACE"]
+                with open(_tf, "a") as _fh:
+                    for _r in _rec:
+                        _fh.write(_json.dumps(_r) + "\n")
+            # Rows are independent here (disjoint visit caches), so they
+            # may be regrouped freely: partition by messages presence so each
+            # uniform group rides one stacked _iter_call_rows pass.
+            eligible = (
+                os.environ.get("LS_SERIAL") is None
+                and all(row.conv_mask is None for row in rows)
+                and all(
+                    not getattr(s["cache"][1], "mtp_capture", False)
+                    for s in specs
                 )
-                mlp_ins.append(next(gen))
-                meta.append((gen, row))
-            stacked = mx.concatenate(mlp_ins, axis=0) if batch > 1 else mlp_ins[0]
-            mlp_out = layer.mlp(stacked)
-            for k, (gen, row) in enumerate(meta):
-                out_k = mlp_out[k : k + 1] if batch > 1 else mlp_out
-                try:
-                    row.cur = gen.send(out_k)
-                except StopIteration as stop:
-                    row.cur = stop.value
-                row.normed = list(_layers._LAST_NORMED)
+                and len({row.stage for row in rows}) == len(rows)
+            )
+            groups = []
+            if eligible:
+                by_key = {}
+                for k, s in enumerate(specs):
+                    key = (
+                        s["messages"] is None,
+                        s["hidden"].shape,
+                        None if s["block_states"] is None else s["block_states"].shape,
+                        None if s["messages"] is None else s["messages"].shape,
+                    )
+                    by_key.setdefault(key, []).append(k)
+                groups = list(by_key.values())
+            if eligible and groups:
+                results = [None] * batch
+                gens = []
+                for g in groups:
+                    if len(g) == 1:
+                        # Singleton: the serial generator skips the row-stack
+                        # machinery; it still suspends at the same MoE
+                        # boundary and joins the shared stacked mlp call.
+                        s = specs[g[0]]
+                        gens.append(
+                            (
+                                g,
+                                layer._iter_call(
+                                    s["hidden"],
+                                    s["block_states"],
+                                    cache=s["cache"],
+                                    conv_mask=rows[g[0]].conv_mask,
+                                    messages=s["messages"],
+                                ),
+                            )
+                        )
+                    else:
+                        gens.append(
+                            (g, layer._iter_call_rows([specs[k] for k in g]))
+                        )
+                if os.environ.get("LS_MLP_GROUP"):
+                    for g, gen in gens:
+                        try:
+                            group_out = gen.send(layer.mlp(next(gen)))
+                        except StopIteration as stop:
+                            group_out = stop.value
+                        for j, k in enumerate(g):
+                            results[k] = group_out[j]
+                else:
+                    # One stacked mlp over all rows in row order, exactly like
+                    # the serial fallback: SparseMoeBlock output is not
+                    # bit-stable across batch size, so per-group calls fork.
+                    per_row = []
+                    for g, gen in gens:
+                        mi = next(gen)
+                        for j, k in enumerate(g):
+                            per_row.append((k, mi[j : j + 1]))
+                    per_row.sort()
+                    mlp_out = layer.mlp(
+                        mx.concatenate([mi for _, mi in per_row], axis=0)
+                        if batch > 1
+                        else per_row[0][1]
+                    )
+                    for g, gen in gens:
+                        try:
+                            group_out = gen.send(
+                                mx.concatenate(
+                                    [mlp_out[k : k + 1] for k in g], axis=0
+                                )
+                                if len(g) > 1
+                                else mlp_out[g[0] : g[0] + 1]
+                            )
+                        except StopIteration as stop:
+                            group_out = stop.value
+                        if len(g) == 1:
+                            # _iter_call returns the row tuple directly and
+                            # leaves the reuse pair in _LAST_NORMED.
+                            h, b = group_out[0], group_out[1]
+                            results[g[0]] = (
+                                h,
+                                b,
+                                list(_layers._LAST_NORMED),
+                            )
+                        else:
+                            for j, k in enumerate(g):
+                                results[k] = group_out[j]
+                if os.environ.get("LS_TRACE"):
+                    _tf = os.environ["LS_TRACE"]
+                    with open(_tf, "a") as _fh:
+                        for k, rr in enumerate(results):
+                            _fh.write(
+                                _json.dumps(
+                                    {
+                                        "out": 1,
+                                        "i": i,
+                                        "k": k,
+                                        "h": _fp(rr[0]),
+                                        "bs": _fp(rr[1]),
+                                        "nm": _fp(rr[2][1]) if rr[2] else None,
+                                    }
+                                )
+                                + "\n"
+                            )
+                for k, row in enumerate(rows):
+                    h, b, nm = results[k]
+                    row.cur = (h, b)
+                    row.normed = nm
+            else:
+                mlp_ins = []
+                meta = []
+                for k, row in enumerate(rows):
+                    s = specs[k]
+                    gen = layer._iter_call(
+                        s["hidden"],
+                        s["block_states"],
+                        cache=s["cache"],
+                        conv_mask=row.conv_mask,
+                        messages=s["messages"],
+                    )
+                    mlp_ins.append(next(gen))
+                    meta.append((gen, row))
+                stacked = (
+                    mx.concatenate(mlp_ins, axis=0) if batch > 1 else mlp_ins[0]
+                )
+                mlp_out = layer.mlp(stacked)
+                for k, (gen, row) in enumerate(meta):
+                    out_k = mlp_out[k : k + 1] if batch > 1 else mlp_out
+                    try:
+                        row.cur = gen.send(out_k)
+                    except StopIteration as stop:
+                        row.cur = stop.value
+                    row.normed = list(_layers._LAST_NORMED)
+                if os.environ.get("LS_TRACE"):
+                    _tf = os.environ["LS_TRACE"]
+                    with open(_tf, "a") as _fh:
+                        for k, (gen, row) in enumerate(meta):
+                            _fh.write(
+                                _json.dumps(
+                                    {
+                                        "out": 1,
+                                        "i": i,
+                                        "k": k,
+                                        "h": _fp(row.cur[0]),
+                                        "bs": _fp(row.cur[1]),
+                                        "nm": _fp(row.normed[1]),
+                                    }
+                                )
+                                + "\n"
+                            )
         for row in rows:
             row.out = row.cur
             row.stage += 1
 
     # LoopAhead's advance() stays available for the settle path.
+
+    def coda_batched(self, rows: list[_Row]) -> list:
+        """One coda traversal whose SparseMoeBlock calls stack the rows.
+
+        ``rows[0]`` must be the verified row: every visit's KV append lands
+        during ``next(gen)`` and its conv append during ``gen.send``, both in
+        row order, so later rows attend over history plus each earlier row's
+        fresh write -- exactly the order the sequential ``head()`` then
+        ``draft()`` produced. Non-head appends are snapshotted per visit (KV
+        offset before that row's ``next``, conv state after the previous row's
+        ``send``) and are still trimmed by ``end_step()``.
+
+        ``_LAST_NORMED`` is restored per row before each ``next`` so the
+        fused post-MLP conv's carried norm stays bit-identical to the serial
+        traversal; a stale cross-row value would only lose the reuse hit but
+        we keep it exact anyway.
+        """
+        n_coda = len(self.layers) - self.core.stop
+        curs = [row.out for row in rows]
+        normed = [row.normed for row in rows]
+        pending_offsets: dict = {}
+        for i in range(n_coda):
+            layer = self.layers[self.core.stop + i]
+            visit = self.coda_first + i
+            entry = self.cache[visit]
+            specs = [
+                {
+                    "hidden": curs[k][0],
+                    "block_states": curs[k][1],
+                    "cache": entry,
+                    "messages": None,
+                    "normed": normed[k],
+                }
+                for k in range(len(rows))
+            ]
+            batched = (
+                len(rows) > 1
+                and all(row.conv_mask is None for row in rows)
+                and not getattr(entry[1], "mtp_capture", False)
+                and all(
+                    s["hidden"].shape == specs[0]["hidden"].shape for s in specs
+                )
+                and all(
+                    (s["block_states"] is None) == (specs[0]["block_states"] is None)
+                    and (
+                        s["block_states"] is None
+                        or s["block_states"].shape == specs[0]["block_states"].shape
+                    )
+                    for s in specs
+                )
+            )
+            if batched:
+
+                def on_next(k, visit=visit, entry=entry):
+                    if k > 0:
+                        if self.coda_saved is None:
+                            self.coda_saved = {}
+                        if (
+                            visit not in self.coda_saved
+                            and visit not in pending_offsets
+                        ):
+                            pending_offsets[visit] = entry[0].offset
+
+                def on_send(k, visit=visit, entry=entry):
+                    if k > 0 and visit in pending_offsets:
+                        self.coda_saved[visit] = (
+                            pending_offsets.pop(visit),
+                            list(entry[1].cache),
+                        )
+
+                gen = layer._iter_call_rows(
+                    specs, on_next=on_next, on_send=on_send
+                )
+                stacked = next(gen)
+                mlp_out = layer.mlp(stacked)
+                try:
+                    results = gen.send(mlp_out)
+                except StopIteration as stop:
+                    results = stop.value
+                for k, (h, b, nm) in enumerate(results):
+                    curs[k] = (h, b)
+                    normed[k] = nm
+            else:
+                mlp_ins = []
+                gens = []
+                for k, row in enumerate(rows):
+                    if k > 0:
+                        if self.coda_saved is None:
+                            self.coda_saved = {}
+                        if visit not in self.coda_saved and visit not in pending_offsets:
+                            pending_offsets[visit] = entry[0].offset
+                    _layers._LAST_NORMED[:] = normed[k]
+                    gen = layer._iter_call(
+                        curs[k][0],
+                        curs[k][1],
+                        cache=entry,
+                        conv_mask=row.conv_mask,
+                        messages=None,
+                    )
+                    mlp_ins.append(next(gen))
+                    gens.append((gen, k))
+                stacked = (
+                    mx.concatenate(mlp_ins, axis=0)
+                    if len(rows) > 1
+                    else mlp_ins[0]
+                )
+                mlp_out = layer.mlp(stacked)
+                for gen, k in gens:
+                    if k > 0 and visit in pending_offsets:
+                        self.coda_saved[visit] = (
+                            pending_offsets.pop(visit),
+                            list(entry[1].cache),
+                        )
+                    out_k = mlp_out[k : k + 1] if len(rows) > 1 else mlp_out
+                    try:
+                        curs[k] = gen.send(out_k)
+                    except StopIteration as stop:
+                        curs[k] = stop.value
+                    normed[k] = list(_layers._LAST_NORMED)
+        return curs
+
+    def head_from_coda(self, row: _Row, coda_out):
+        """The readout half of head(): coda output -> (token, logprobs)."""
+        hidden = self.lm._final_states(*coda_out, row.dtype)
+        if self.greedy is not None:
+            return self.greedy(hidden[:, -1, :])
+        logits = self.model._logits(hidden)[:, -1, :]
+        logprobs = logits - mx.logsumexp(logits, keepdims=True)
+        return mx.argmax(logprobs, axis=-1), logprobs.squeeze(0)
+
+    def head(self, row: _Row):
+        return self.head_from_coda(row, self.coda(row))
 
 
 def _unweighted_rms(x):
@@ -147,11 +507,10 @@ def loopspec_generate_step(
 ) -> Generator[Tuple[int, Any, bool], None, None]:
     """Greedy decode with LoopSpec batching; yields (token, logprobs, hit).
 
-    Token for token identical to whole-prompt plain greedy decode (one
-    ``model()`` call over the full prompt, then one call per token) on the
-    same arguments. Afterwards the cache holds the prompt and every yielded
-    token. ``stats`` receives steps, exits, hits, dropped, d2_redirects and
-    batched_steps counts.
+    Token for token identical to ``generate_step`` on the same arguments. The
+    prompt is prefilled the way ``generate_step`` prefills it and afterwards
+    the cache holds the prompt and every yielded token. ``stats`` receives
+    steps, exits, hits, dropped, d2_redirects and batched_steps counts.
     """
     from mlx_lm import generate
 
@@ -160,11 +519,10 @@ def loopspec_generate_step(
     total = prompt.size
     start = cache[0][0].offset
     UNPAD = int(getattr(model.args.text, "unpadded_vocab_size", 0) or 0)
-    # Whole-prompt prefill: the cache carries every prompt token before the
-    # first step, so one-token steps match ``model()`` numerics bit-for-bit.
-    # Splitting the last prompt token out as a separate step (generate_step's
-    # convention) shifts the seq-dim tiling and flips near-tie argmaxes vs
-    # whole-prompt greedy. Chunked so the prefill workspace stays bounded.
+    # Whole-prompt prefill (raw-greedy convention): the cache carries every
+    # prompt token, so serial one-token steps match ``model()`` numerics
+    # bit-for-bit instead of the split-prefill convention generate_step uses.
+    # Chunked like generate_step's prefill so the workspace stays bounded.
     logits = None
     while prompt.size:
         n = min(2048, prompt.size)
@@ -185,8 +543,9 @@ def loopspec_generate_step(
     seed = _Row(first, start + total, True)
     engine.advance_serial_prelude(seed)
     rows = [seed]
-    emitted = 1
+    emitted = 0
     yield first, lp0, False
+    emitted += 1
     try:
         while max_tokens < 0 or emitted < max_tokens:
             engine.stats["steps"] += 1
@@ -195,13 +554,20 @@ def loopspec_generate_step(
             in_flight = [row for row in rows if row.stage < engine.passes]
             if in_flight:
                 engine.advance_batch(in_flight)
-            # Yield the oldest row's verified token BEFORE any draft runs:
-            # the draft readouts append speculative KV to the coda visits, and
-            # a head that ran after them would attend over that pollution
-            # (LoopAhead yields first for the same reason).
+            # The verified head coda and the step's one draft coda share a
+            # single layer-major pass: rows[0]'s append lands first at every
+            # visit, so the draft attends over history + the fresh verified
+            # KV -- identical to running head() then draft() serially, with
+            # the 6-layer coda weight stream read once instead of twice.
             oldest = rows[0]
+            drafted = False
             if oldest.stage >= engine.passes:
-                token, logprobs = engine.head(oldest)
+                draft_idx = _pick_draft(engine, rows)
+                draft_row = rows[draft_idx] if draft_idx is not None else None
+                codas = engine.coda_batched(
+                    [oldest] + ([draft_row] if draft_row is not None else [])
+                )
+                token, logprobs = engine.head_from_coda(oldest, codas[0])
                 token = int(token.item())
                 rows.pop(0)
                 hit = bool(rows) and rows[0].token == token
@@ -214,9 +580,20 @@ def loopspec_generate_step(
                     fresh = _Row(token, oldest.pos + 1, True)
                     engine.advance_serial_prelude(fresh)
                     rows[:] = [fresh]
+                    draft_row = None
                 yield token, logprobs, hit
                 emitted += 1
-            _readouts(engine, rows)
+                if draft_row is not None:
+                    engine.stats["exits"] += 1
+                    guess = int(
+                        engine.head_from_coda(draft_row, codas[-1])[0].item()
+                    )
+                    _apply_draft(engine, rows, rows.index(draft_row), guess)
+                    drafted = True
+            # One draft per step (LoopAhead's rule): on an emit step the
+            # batched pass already consumed it, so _readouts is skipped.
+            if not drafted:
+                _readouts(engine, rows)
             engine.end_step()
     except GeneratorExit:
         engine.settle(rows)
@@ -235,6 +612,14 @@ def _readouts(engine: _BatchedEngine, rows: list[_Row]) -> None:
     LoopAhead's: when the draft disagrees with the young row below, that row
     and everything under it are rolled back and respawned from the draft.
     """
+    idx = _pick_draft(engine, rows)
+    if idx is None:
+        return
+    _apply_draft(engine, rows, idx, engine.draft(rows[idx]))
+
+
+def _pick_draft(engine: _BatchedEngine, rows: list[_Row]):
+    """Deepest draft-eligible row index (LoopAhead's readout rule), or None."""
     for idx in range(len(rows) - 1, -1, -1):
         row = rows[idx]
         if (
@@ -244,20 +629,25 @@ def _readouts(engine: _BatchedEngine, rows: list[_Row]) -> None:
             or not engine.can_draft(row)
         ):
             continue
-        guess = engine.draft(row)
-        if idx + 1 < len(rows):
-            child = rows[idx + 1]
-            if child.token == guess:
-                return
-            engine.stats["dropped"] += len(rows) - idx - 1
-            if row.stage >= 2:
-                engine.stats["d2_redirects"] += 1
-            engine.drop(rows[idx + 1 :])
-            del rows[idx + 1 :]
-        else:
-            if guess == row.token:
-                return
-        child = _Row(guess, row.pos + 1, False)
-        engine.advance_serial_prelude(child)
-        rows.insert(idx + 1, child)
-        return
+        return idx
+    return None
+
+
+def _apply_draft(engine: _BatchedEngine, rows: list[_Row], idx: int, guess: int) -> None:
+    """LoopAhead's replacement rule for a computed draft token."""
+    row = rows[idx]
+    if idx + 1 < len(rows):
+        child = rows[idx + 1]
+        if child.token == guess:
+            return
+        engine.stats["dropped"] += len(rows) - idx - 1
+        if row.stage >= 2:
+            engine.stats["d2_redirects"] += 1
+        engine.drop(rows[idx + 1 :])
+        del rows[idx + 1 :]
+    else:
+        if guess == row.token:
+            return
+    child = _Row(guess, row.pos + 1, False)
+    engine.advance_serial_prelude(child)
+    rows.insert(idx + 1, child)

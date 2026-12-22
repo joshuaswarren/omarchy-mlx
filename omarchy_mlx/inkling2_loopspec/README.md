@@ -181,6 +181,24 @@ same harness shows `ratio >= 1.0x` with `exact=True`; the prototype is
 self-contained under `omarchy_mlx/inkling2_loopspec/` and touches none of
 main's decode path.
 
+**Status 2026-12-22 (lane w7Y, substrate catch-up):** the in-tree engine
+now carries the iterated batched-rows form that was parked in the lab
+deploy area — `_iter_call_rows` runs the row-independent projections,
+norms and fused conv passes once per uniform shape-group (rows partition
+by messages/hidden/block_states shape); `coda_batched` stacks the coda
+MoE calls the same way with per-visit KV/conv snapshots replayed in row
+order; `advance_batch` keeps a single-row serial fast path. The token-54
+fork fix ships inline: `_iter_call_rows` never reuses the fused kernel's
+stacked `next_normed` (it is not bitwise-equal to a per-row
+`unweighted_rms_norm`), and `loopspec.py` binds `_layers` to
+`mlx_lm.models.inkling2.layers` — the module the model executes — so the
+`_LAST_NORMED` memo cannot go dead. Re-verified after the in-tree copy:
+`test_loopspec_exact.py` PASS (24 tokens, plain == loopahead ==
+loopspec); prior receipts for this exact engine state: 256/256
+bit-identical real-checkpoint stream, realbench2 ~0.75x — the merge
+gate is still unmet; only the named fused/compiled step kernel cuts the
+remaining per-row work.
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
