@@ -496,6 +496,23 @@ with a small #if evaluator — 4/4 pass. (d) merged origin/main
 (256c11003); only conflict was the primitives.cpp pin digest, re-pinned
 to the merged sha.
 
+**Status 2026-12-22p (lane w7Y, confidence-gated drafts +
+m2 exactness caveat):** `MLX_OMARCHY_LOOPSPEC_DRAFT_TAU` (nats) gates
+each early-exit guess on the draft head's own logprob — guesses only
+choose which speculative rows exist (the emit head verifies), so
+gating is exactness-safe by construction. On m2/N=64: tau=-1.0 cuts
+dropped rows 32->10 while holding hits ~49 and reads +3-6% tok/s
+(inside the contention noise band); tau=-0.8/-0.5/-0.2 over-gate
+(hits 39/33/25) and net slower. Opt-in only — default off.
+**Verification caveat found this session:** on m2's Vulkan backend
+the stream diverges from plain greedy at index 54 — the README's
+known near-tie argmax — under EVERY arm (fused off, KV_CONV_NORM off,
+tau off): deterministic, same tokens each config. MoE, projections
+and norms probed bitwise row-independent; fused argmax not in play
+(_greedy_head returns None on this checkpoint). Reads as a
+platform-ulp near-tie flip, not a code regression — jw16 remains the
+exactness-verdict host (256/256 exact there); use m2 for speed only.
+
 **Status 2026-12-22o (lane w7Y, draft economics + MTP baseline):**
 Re-measured at head c9feb94c9 on m2 (Inkling-2-Mini-oQ4e-mtp,
 w7y-realbench-m2.py): plain 20.92 tok/s; loopspec env=0 19.48

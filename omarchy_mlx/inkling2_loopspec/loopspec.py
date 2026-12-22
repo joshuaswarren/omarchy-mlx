@@ -515,6 +515,26 @@ def _unweighted_rms(x):
     return _layers.unweighted_rms_norm(x)
 
 
+_DRAFT_TAU_ENV = os.environ.get("MLX_OMARCHY_LOOPSPEC_DRAFT_TAU")
+_DRAFT_TAU = None if _DRAFT_TAU_ENV is None else float(_DRAFT_TAU_ENV)
+
+
+def _draft_confident(logprobs: mx.array, guess: int) -> bool:
+    """Guess-confidence gate for the early-exit draft oracle.
+
+    Drafts only decide which speculative rows exist -- every emitted token is
+    verified by the oldest row's full-depth head, so skipping a guess is
+    exactness-safe by construction. ``logprobs`` is the draft head's lazy
+    logprob vector; reading ``logprobs[guess]`` materializes one lm_head
+    projection, which costs less than the child prelude + doomed batched
+    passes a low-confidence guess spawns. Tau is a natural-log threshold
+    (e.g. -0.5 gates at ~61% draft-head probability).
+    """
+    if _DRAFT_TAU is None:
+        return True
+    return float(logprobs.reshape(-1)[guess].item()) >= _DRAFT_TAU
+
+
 def loopspec_generate_step(
     prompt: mx.array,
     model,
@@ -605,10 +625,18 @@ def loopspec_generate_step(
                 emitted += 1
                 if draft_row is not None:
                     engine.stats["exits"] += 1
-                    guess = int(
-                        engine.head_from_coda(draft_row, codas[-1])[0].item()
+                    guess_tok, guess_lp = engine.head_from_coda(
+                        draft_row, codas[-1]
                     )
-                    _apply_draft(engine, rows, rows.index(draft_row), guess)
+                    guess = int(guess_tok.item())
+                    if _draft_confident(guess_lp, guess):
+                        _apply_draft(
+                            engine, rows, rows.index(draft_row), guess
+                        )
+                    else:
+                        engine.stats["draft_skipped"] = (
+                            engine.stats.get("draft_skipped", 0) + 1
+                        )
                     drafted = True
             # One draft per step (LoopAhead's rule): on an emit step the
             # batched pass already consumed it, so _readouts is skipped.
@@ -635,7 +663,22 @@ def _readouts(engine: _BatchedEngine, rows: list[_Row]) -> None:
     idx = _pick_draft(engine, rows)
     if idx is None:
         return
-    _apply_draft(engine, rows, idx, engine.draft(rows[idx]))
+    if _DRAFT_TAU is None:
+        _apply_draft(engine, rows, idx, engine.draft(rows[idx]))
+        return
+    # Same body as _Engine.draft() but keeps the logprobs for the
+    # confidence gate: snapshot the coda visits, run head(), gate on the
+    # guess token's own probability before spawning a speculative child.
+    if engine.coda_saved is None:
+        visits = range(engine.coda_first, len(engine.cache))
+        engine.coda_saved = {v: engine._state(v) for v in visits}
+    engine.stats["exits"] += 1
+    token, lp = engine.head(rows[idx])
+    guess = int(token.item())
+    if not _draft_confident(lp, guess):
+        engine.stats["draft_skipped"] = engine.stats.get("draft_skipped", 0) + 1
+        return
+    _apply_draft(engine, rows, idx, guess)
 
 
 def _pick_draft(engine: _BatchedEngine, rows: list[_Row]):
