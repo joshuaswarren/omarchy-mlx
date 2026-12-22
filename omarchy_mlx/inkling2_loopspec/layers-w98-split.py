@@ -1429,18 +1429,15 @@ class MessageGate(nn.Module):
                 and hasattr(mx.fast, "inkling_message_gate_pre_down")
             ):
                 states = mx.fast.inkling_message_gate_pre_down(
-                    hidden_states, message, self.down_proj.weight, 1e-6
+                    hidden_states, message, self._gate_pre_down_weight(), 1e-6
                 )
             else:
                 states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
                 states = self.down_proj(states)
             if states.dtype == mx.bfloat16:
+                wf, wm = self._gate_post_weights()
                 return mx.fast.inkling_message_gate_post(
-                    states,
-                    self.forget_gate_proj.weight,
-                    self.message_gate_proj.weight,
-                    hidden_states,
-                    message,
+                    states, wf, wm, hidden_states, message
                 )
             states = states.astype(mx.float32)
             forget_gate = mx.tanh(self.forget_gate_proj(states))
@@ -1473,6 +1470,35 @@ class MessageGate(nn.Module):
             and hasattr(mx.fast, "inkling_message_gate_post_norm")
         )
 
+    def _gate_pre_down_weight(self):
+        # Same per-call repack as _gate_post_weights for the fused
+        # pre_down weight arg (64,4608 bf16 -> ~295k-elem copies).
+        w = self.down_proj.weight
+        cache = self.__dict__.get("_gate_pre_down_wmat")
+        if cache is None or cache[0] is not w:
+            w_c = mx.contiguous(w)
+            mx.eval(w_c)
+            cache = (w, w_c)
+            self.__dict__["_gate_pre_down_wmat"] = cache
+        return cache[1]
+
+    def _gate_post_weights(self):
+        # The loaded checkpoint leaves these weights non-row-contiguous and
+        # the fused post kernels materialize a fresh copy on every call
+        # (~2x147k-elem CopyGeneralF32 dispatches each). Keep one contiguous
+        # materialization per module, keyed on weight identity so a swapped
+        # parameter invalidates it. Stored on __dict__ so the cache never
+        # registers as a parameter.
+        wf = self.forget_gate_proj.weight
+        wm = self.message_gate_proj.weight
+        cache = self.__dict__.get("_gate_post_wmat")
+        if cache is None or cache[0] is not wf or cache[1] is not wm:
+            wf_c, wm_c = mx.contiguous(wf), mx.contiguous(wm)
+            mx.eval(wf_c, wm_c)
+            cache = (wf, wm, wf_c, wm_c)
+            self.__dict__["_gate_post_wmat"] = cache
+        return cache[2], cache[3]
+
     def forward_norm(
         self, hidden_states: mx.array, message: mx.array, ln: nn.RMSNorm, dtype: mx.Dtype
     ) -> mx.array:
@@ -1483,16 +1509,17 @@ class MessageGate(nn.Module):
                 and hasattr(mx.fast, "inkling_message_gate_pre_down")
             ):
                 states = mx.fast.inkling_message_gate_pre_down(
-                    hidden_states, message, self.down_proj.weight, 1e-6
+                    hidden_states, message, self._gate_pre_down_weight(), 1e-6
                 )
             else:
                 states = mx.fast.inkling_message_gate_pre(hidden_states, message, 1e-6)
                 states = self.down_proj(states)
             if states.dtype == mx.bfloat16:
+                wf, wm = self._gate_post_weights()
                 return mx.fast.inkling_message_gate_post_norm(
                     states,
-                    self.forget_gate_proj.weight,
-                    self.message_gate_proj.weight,
+                    wf,
+                    wm,
                     hidden_states,
                     message,
                     ln.weight,
