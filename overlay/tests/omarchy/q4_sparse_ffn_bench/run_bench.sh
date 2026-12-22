@@ -5,8 +5,8 @@
 # is read from the repo tree).
 set -euo pipefail
 cd "$(dirname "$0")"
-W="${W:-/tmp/q4-sparse-ffn-out}"
-rm -rf "$W"; mkdir -p "$W"
+W="$(mktemp -d "${TMPDIR:-/tmp}/q4-sparse-ffn.XXXXXX")"
+echo "workdir: $W"
 export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/aurora_icd.aarch64.json}"
 echo "kernel: $(uname -r)"
 echo "mesa: $(pacman -Q vulkan-aurora 2>/dev/null || true)"

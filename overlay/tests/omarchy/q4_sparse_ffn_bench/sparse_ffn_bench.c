@@ -90,7 +90,7 @@ static double run_pass_gz(VkPipeline pipe, VkDescriptorSet set, Params *pp, uint
   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, &set, 0, 0);
   vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Params), pp);
-  for (int r = 0; r < reps; r++) { vkCmdDispatch(cb, gx, gz, 1); cbarrier(cb); }
+  for (int r = 0; r < reps; r++) { vkCmdDispatch(cb, gx, 1, gz); cbarrier(cb); }
   CK(vkEndCommandBuffer(cb));
   struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0); submit_wait(cb); clock_gettime(CLOCK_MONOTONIC, &t1);
   vkFreeCommandBuffers(dev, pool, 1, &cb);
@@ -100,6 +100,7 @@ static double run_pass_gz(VkPipeline pipe, VkDescriptorSet set, Params *pp, uint
 int main(int argc, char **argv) {
   if (argc < 7) { fprintf(stderr, "usage: index_count K N group_size sparsity_pct base.spv [cand.spv...]\n"); return 2; }
   const uint32_t IC = atoi(argv[1]), K = atoi(argv[2]), N = atoi(argv[3]), GS = atoi(argv[4]), SPARS = atoi(argv[5]);
+  if (GS != 32 && GS != 64 && GS != 128) { fprintf(stderr, "group_size must be 32, 64 or 128\n"); return 2; }
   if (K % 32 || K % GS) { fprintf(stderr, "K must be a multiple of 32 and group_size\n"); return 2; }
   const uint32_t E = 8, L = 8;
   const int ncand = argc - 7;
@@ -107,7 +108,7 @@ int main(int argc, char **argv) {
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "ffnsp", 1, "x", 1, VK_API_VERSION_1_3};
   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app};
   VkInstance inst; CK(vkCreateInstance(&ii, 0, &inst));
-  uint32_t np = 0; vkEnumeratePhysicalDevices(inst, &np, 0); VkPhysicalDevice pds[8]; vkEnumeratePhysicalDevices(inst, &np, pds);
+  uint32_t np = 0; vkEnumeratePhysicalDevices(inst, &np, 0); if (np > 8) np = 8; VkPhysicalDevice pds[8]; vkEnumeratePhysicalDevices(inst, &np, pds);
   for (uint32_t i = 0; i < np; i++) {
     VkPhysicalDeviceProperties pr;
     vkGetPhysicalDeviceProperties(pds[i], &pr);
@@ -118,7 +119,7 @@ int main(int argc, char **argv) {
     }
   }
   if (!pd) { fprintf(stderr, "No Intel or Apple M Vulkan device found\n"); return 1; }
-  uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
+  uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); if (nq > 8) nq = 8; VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
   uint32_t qf = 99; for (uint32_t i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
   float prio = 1.f; VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, qf, 1, &prio};
   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}; f13.synchronization2 = VK_TRUE; f13.subgroupSizeControl = VK_TRUE;
@@ -166,7 +167,7 @@ int main(int argc, char **argv) {
   VkDescriptorSetLayout dsl; CK(vkCreateDescriptorSetLayout(dev, &dli, 0, &dsl));
   VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Params)};
   VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &dsl, 1, &pcr}; CK(vkCreatePipelineLayout(dev, &li, 0, &lay));
-  VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * 8}; VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 0, 0, 8, 1, &ps};
+  VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9 * 8}; VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 0, 0, 9, 1, &ps};
   VkDescriptorPool dp; CK(vkCreateDescriptorPool(dev, &dpi, 0, &dp));
   VkDescriptorSet sets[9]; VkDescriptorSetLayout ls[9]; for (int i = 0; i < 9; i++) ls[i] = dsl;
   VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, dp, (uint32_t)ncand + 1, ls}; CK(vkAllocateDescriptorSets(dev, &dai, sets));
