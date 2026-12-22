@@ -618,6 +618,20 @@ target_link_options(omarchy_matmul_family_tests
 doctest_discover_tests(omarchy_matmul_family_tests)
 add_test(NAME omarchy_matmul_family_tests
          COMMAND omarchy_matmul_family_tests)
+# Metal/Vulkan quantization kernel dispatch parity (quant_dispatch_parity.json).
+# One TEST_CASE per table row; scripts/ci/quant_dispatch_parity.py run reads
+# each case's dispatch from its MLX_OMARCHY_STEP_TIMELINE file.
+add_executable(omarchy_quant_dispatch_parity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_quant_dispatch_parity.cpp)
+target_link_libraries(omarchy_quant_dispatch_parity_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_quant_dispatch_parity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_quant_dispatch_parity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_quant_dispatch_parity_tests)
+add_test(NAME omarchy_quant_dispatch_parity_tests
+         COMMAND omarchy_quant_dispatch_parity_tests)
 
 add_executable(omarchy_distributed_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp
