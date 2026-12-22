@@ -103,6 +103,7 @@ int main(int argc, char **argv) {
   if (K % 32 || K % GS) { fprintf(stderr, "K must be a multiple of 32 and group_size\n"); return 2; }
   const uint32_t E = 8, L = 8;
   const int ncand = argc - 7;
+  if (ncand > 8) { fprintf(stderr, "too many candidate shaders (max 8)\n"); return 2; }
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "ffnsp", 1, "x", 1, VK_API_VERSION_1_3};
   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app};
   VkInstance inst; CK(vkCreateInstance(&ii, 0, &inst));
