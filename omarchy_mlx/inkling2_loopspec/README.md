@@ -266,6 +266,28 @@ by stage); a fused depth_attention+conv mega-step (the multi-day kernel);
 or draft-schedule economics (the hit/cost math above, unchanged by this
 kernel).
 
+**Status 2026-12-22c (lane w7Y, message-gate batching — pure Python):**
+dispatch telemetry (`MLX_OMARCHY_TRACE_DISPATCH=1`, 32-token realbench2)
+puts the engine in the ~2000-dispatch/token class — Python-dispatch-bound.
+The "fp32 message gates are NOT bit-stable across batch" note is true only
+for the *unfused* path: the fused `inkling_message_gate_pre_down` /
+`post_norm` kernels flatten leading dims into N with per-row workgroups and
+measure **bitwise-equal** at B=2..8 on jw16 (bf16 model, strided message
+slices; B=9+ is NOT equal — past the Batch4R64Vec2Sg32/BatchSg32 N bound —
+and `MLX_OMARCHY_MG_POST_BATCH=0` forces the generic kernel, so
+`forward_norm_stacked` gates on all of it and falls back per row
+otherwise). `_iter_call_rows` now batches the q/k/v/mlp gate calls across
+rows in one dispatch each — 720/720 eligible calls batched on a 16-token
+run; gate dispatches drop ~33% (5136 vs ~7008 for the same work; the
+remaining `count=1` calls are serial exit/dropped-row handling, not
+batch-eligible groups). Verified: `test_loopspec_exact.py` PASS (fp32
+fallback), MessageGate unit bitwise test PASS at B=1..16 on GPU,
+realbench2 128-token **exact=True** (ratio read is contention-noisy —
+plain moved 24.99→27.20 between runs while the loopspec arm improved
+20.36→20.98 tok/s). Remaining named pieces: `depth_attention*` per-row
+`block_states` banks and `inkling_conv_sdpa_decode` per-row KV bases —
+both need new shader signatures (multi-day).
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
