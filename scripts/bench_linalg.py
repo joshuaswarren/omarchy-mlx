@@ -11,6 +11,10 @@ Rules this runner enforces:
   - A leg is "measured" only when both sides evaluated without error. A GPU
     refusal (a dtype or size gate) is "gpu-refused" with the named message;
     it is never a timing.
+  - The GPU arm needs a GPU. When the default device is not a GPU (a
+    CPU-only MLX: upstream mlx with mlx-cpu) or Metal reports no device,
+    every leg is "gpu-refused" with that message, no gpu_ms or speedup is
+    written, and the run exits 3.
   - Timing is wall time around the op, mx.eval of its result and
     mx.synchronize, warm-up excluded, median of --repeats, GPU and CPU
     interleaved per repeat so a busy host slows both sides alike. Linalg
@@ -127,10 +131,42 @@ def timed(mx, op, a, stream, repeats, clock=time.perf_counter):
     return statistics.median(samples)
 
 
+def leg_record(op, shape):
+    """The record every leg starts from; nothing is a timing until measured."""
+    return {"id": leg_id(op, shape), "op": op, "shape": list(shape),
+            "dtype": "float32", "status": None, "gpu_ms": None,
+            "cpu_ms": None, "speedup": None, "gpu_error": None}
+
+
+def gpu_refusal(mx):
+    """None when the GPU arm may run; else the message every leg reports.
+
+    The GPU arm is the default stream. On a CPU-only MLX (upstream mlx with
+    mlx-cpu on Linux) the default device is the CPU: both arms would run
+    the same CPU kernels and the "speedup" would be noise around 1. A
+    Metal build also reports availability through mx.metal.is_available().
+    """
+    device = str(mx.default_device())
+    if "gpu" not in device.lower():
+        return "no GPU device: the default device is %s" % device
+    metal = getattr(mx, "metal", None)
+    if metal is not None and not metal.is_available():
+        return "Metal reports no available device (default device %s)" % device
+    return None
+
+
+def refusal_records(legs, reason):
+    records = []
+    for op, shape in legs:
+        record = leg_record(op, shape)
+        record["status"] = "gpu-refused"
+        record["gpu_error"] = reason
+        records.append(record)
+    return records
+
+
 def measure_leg(mx, op, shape, repeats, cpu_stream):
-    record = {"id": leg_id(op, shape), "op": op, "shape": list(shape),
-              "dtype": "float32", "status": None, "gpu_ms": None,
-              "cpu_ms": None, "speedup": None, "gpu_error": None}
+    record = leg_record(op, shape)
     a = build_input(mx, op, shape)
     try:
         mx.eval(a)
@@ -257,15 +293,6 @@ def main(argv=None):
     import mlx.core as mx
     import mlx_provenance
 
-    device = mx.default_device()
-    if "cpu" in str(device).lower():
-        # CHANGES wBM: a CPU-only MLX would report GPU speedups from the CPU
-        # arm alone; the bench only means anything with a real GPU device.
-        sys.stderr.write(
-            "bench_linalg: refusing CPU-only runtime: default device %s has no "
-            "Vulkan GPU; gpu_ms/gpu speedup would be fictitious\n" % device)
-        return 2
-
     system = platform.system()
     provenance = {"kind": "provenance", "mlx": getattr(mx, "__version__", None),
                   "platform": system,
@@ -278,6 +305,13 @@ def main(argv=None):
         sys.stderr.write("bench_linalg: provenance %s: %s\n" % (
             provenance["binaries"]["verified"], provenance["binaries"]["mismatch"]))
         return 4
+    reason = gpu_refusal(mx)
+    if reason is not None:
+        # No GPU arm, so no leg is a timing: each one reports the refusal.
+        for record in refusal_records(legs, reason):
+            emit(record)
+        sys.stderr.write("bench_linalg: %s; refusing to time the CPU arm as the GPU\n" % reason)
+        return 3
     cpu_stream = mx.cpu
     measured = 0
     records = []

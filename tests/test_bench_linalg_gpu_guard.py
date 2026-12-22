@@ -1,9 +1,18 @@
-"""bench_linalg must refuse a CPU-only runtime (wBM CHANGES negative control).
+"""bench_linalg must not time the CPU arm as the GPU (wBM, #2697).
 
-On a host whose mlx has no Vulkan device, main() must exit 2 with an
-explanation instead of emitting gpu_ms/speedup rows measured on the CPU arm.
+On a CPU-only MLX (upstream mlx with mlx-cpu) the default device is the
+CPU, so both arms would run the same CPU kernels and the "speedup" would
+be noise around 1. main() must report every leg as gpu-refused, write no
+gpu_ms or speedup, and exit 3.
+
+main() imports mlx.core and mlx_provenance. Every test replaces both in
+sys.modules, with the same core module on the parent package, so the
+outcome is the same whether MLX is absent, installed, or already imported
+by something else. The GPU test asserts a specific call after the guard:
+measure_leg runs once per selected leg.
 """
 import importlib.util
+import json
 import pathlib
 import sys
 import types
@@ -11,59 +20,130 @@ import types
 import pytest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "bench_linalg.py"
+ARGV = ["--select", "cholesky:64x64", "--select", "svd:3x3", "--repeats", "1"]
+SELECTED = [("cholesky", (64, 64)), ("svd", (3, 3))]
+TIMING_FIELDS = ("gpu_ms", "cpu_ms", "speedup")
 
 
-def _stub_mlx(monkeypatch, device):
-    """Stub both `mlx` and `mlx.core` so the test runs with no real mlx.
-
-    `import mlx.core as mx` needs the parent package to exist and carry the
-    `core` attribute, or the import system falls back to searching for a real
-    submodule (ModuleNotFoundError on hosts without mlx).
-    """
-    fake_mx = types.ModuleType("mlx.core")
-    fake_mx.default_device = lambda: device
-    fake_mx.__version__ = "0.0-test"
-    fake_pkg = types.ModuleType("mlx")
-    fake_pkg.core = fake_mx
-    fake_pkg.__version__ = "0.0-test"
-    monkeypatch.setitem(sys.modules, "mlx", fake_pkg)
-    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
-    return fake_mx
+def _mlx_modules(device, metal_available=None):
+    """A fake mlx package pair: `mlx` carrying `mlx.core` as its attribute."""
+    core = types.ModuleType("mlx.core")
+    core.__version__ = "0.0-test"
+    core.default_device = lambda: device
+    core.cpu = "cpu-stream"
+    if metal_available is not None:
+        core.metal = types.SimpleNamespace(is_available=lambda: metal_available)
+    package = types.ModuleType("mlx")
+    package.__version__ = "0.0-test"
+    package.core = core
+    return package, core
 
 
 def _load_bench():
     spec = importlib.util.spec_from_file_location("bench_linalg_under_test", SCRIPT)
     assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def test_refuses_cpu_only_device(monkeypatch, capsys):
-    mod = _load_bench()
-    _stub_mlx(monkeypatch, "Device(cpu, 0)")
-    rc = mod.main(["--select", "cholesky:64x64", "--repeats", "1"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "CPU-only" in err and "Device(cpu, 0)" in err
+def _run(monkeypatch, device, preloaded=None, metal_available=None):
+    """Run main() on the fake mlx; return (rc, timed_legs, stdout records)."""
+    if preloaded is not None:
+        # An MLX some earlier import left in sys.modules, with the opposite
+        # device from the one under test.
+        package, core = _mlx_modules(*preloaded)
+        monkeypatch.setitem(sys.modules, "mlx", package)
+        monkeypatch.setitem(sys.modules, "mlx.core", core)
+        assert sys.modules["mlx"].core is sys.modules["mlx.core"]
+    package, core = _mlx_modules(device, metal_available)
+    monkeypatch.setitem(sys.modules, "mlx", package)
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
+    provenance = types.ModuleType("mlx_provenance")
+    provenance.resolver_calls = []
+    provenance.native_provenance = provenance.installed_provenance = (
+        lambda: provenance.resolver_calls.append("resolved")
+        or {"verified": "match", "mismatch": None})
+    monkeypatch.setitem(sys.modules, "mlx_provenance", provenance)
+    bench = _load_bench()
+    timed = []
+
+    def measure_leg(mx, op, shape, repeats, cpu_stream):
+        timed.append((op, shape, cpu_stream))
+        record = bench.leg_record(op, shape)
+        record["status"] = "measured"
+        return record
+
+    monkeypatch.setattr(bench, "measure_leg", measure_leg)
+    rc = bench.main(list(ARGV))
+    return rc, timed, provenance.resolver_calls
 
 
-def test_passes_gpu_device(monkeypatch):
-    mod = _load_bench()
-    mx = _stub_mlx(monkeypatch, "Device(gpu, 0)")
-    # Keep the guard chain deterministic on hosts without mlx_provenance:
-    # stub the import and the resolver so the only thing that can raise is
-    # the sentinel below.
-    fake_prov = types.ModuleType("mlx_provenance")
-    monkeypatch.setitem(sys.modules, "mlx_provenance", fake_prov)
-    monkeypatch.setattr(mod, "provenance_resolver",
-                        lambda mlxp, system: (lambda: {"verified": "match",
-                                                       "mismatch": None}))
-    # Sentinel: main() must get PAST the guard. The first line after the
-    # guard chain that needs more than the stub is `cpu_stream = mx.cpu`;
-    # the stub deliberately omits it, so AttributeError is the marker that
-    # the refusal did not fire. (No Exception-shaped shortcut: only this
-    # exact error counts.)
-    with pytest.raises(AttributeError):
-        mod.main(["--select", "cholesky:64x64", "--repeats", "1"])
-    assert not hasattr(mx, "cpu")
+def _records(captured):
+    return [json.loads(line) for line in captured.out.splitlines()]
+
+
+def test_cpu_only_runtime_is_refused(monkeypatch, capsys):
+    rc, timed, _ = _run(monkeypatch, "Device(cpu, 0)")
+    captured = capsys.readouterr()
+    assert rc == 3
+    assert timed == [], "no leg may be timed without a GPU"
+    records = _records(captured)
+    assert records[0]["kind"] == "provenance"
+    assert [(r["op"], tuple(r["shape"])) for r in records[1:]] == SELECTED
+    for record in records[1:]:
+        assert record["status"] == "gpu-refused"
+        assert "no GPU device" in record["gpu_error"]
+        assert "Device(cpu, 0)" in record["gpu_error"]
+        assert all(record[field] is None for field in TIMING_FIELDS), record
+    assert "no GPU device" in captured.err and "Device(cpu, 0)" in captured.err
+
+
+def test_unavailable_metal_is_refused(monkeypatch, capsys):
+    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=False)
+    captured = capsys.readouterr()
+    assert rc == 3
+    assert timed == []
+    records = _records(captured)[1:]
+    assert len(records) == len(SELECTED)
+    assert all(r["status"] == "gpu-refused" for r in records)
+    assert all("Metal" in r["gpu_error"] for r in records)
+    assert all(r["gpu_ms"] is None and r["speedup"] is None for r in records)
+
+
+def test_gpu_runtime_times_every_selected_leg(monkeypatch, capsys):
+    rc, timed, resolver_calls = _run(monkeypatch, "Device(gpu, 0)")
+    records = _records(capsys.readouterr())
+    assert rc == 0
+    assert timed == [(op, shape, "cpu-stream") for op, shape in SELECTED]
+    assert resolver_calls == ["resolved"]
+    assert [r["status"] for r in records[1:]] == ["measured"] * len(SELECTED)
+    assert records[0]["kind"] == "provenance"
+
+
+def test_available_metal_is_not_a_refusal(monkeypatch):
+    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", metal_available=True)
+    assert rc == 0 and len(timed) == len(SELECTED)
+
+
+@pytest.mark.parametrize(
+    "preloaded, device, refused",
+    [
+        (("Device(cpu, 0)", False), "Device(gpu, 0)", False),
+        (("Device(gpu, 0)", True), "Device(cpu, 0)", True),
+    ],
+    ids=["preloaded-cpu-run-gpu", "preloaded-gpu-run-cpu"],
+)
+def test_the_verdict_follows_the_device_under_test_not_a_preloaded_mlx(
+        monkeypatch, preloaded, device, refused):
+    rc, timed, _ = _run(monkeypatch, device, preloaded=preloaded)
+    assert (rc == 3 and timed == []) if refused else (rc == 0 and len(timed) == 2)
+
+
+def test_a_refusal_record_is_never_a_timing():
+    bench = _load_bench()
+    records = bench.refusal_records(SELECTED, "no GPU device: the default device is Device(cpu, 0)")
+    assert [(r["op"], tuple(r["shape"])) for r in records] == SELECTED
+    for record in records:
+        assert record["status"] == "gpu-refused"
+        assert all(record[field] is None for field in TIMING_FIELDS)
