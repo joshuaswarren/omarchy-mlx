@@ -3426,8 +3426,12 @@ inline uint32_t sdpa_online_max_keys(
       device_name.find("G13G") != std::string::npos) {
     return head_dim == 128 ? 2304u : 0u;
   }
+  // G18G (Apple M6): HD=128 (Qwen3-4B 4-bit) one-dispatch online-softmax
+  // beats split-K at every length measured from 1024 through 8192 keys;
+  // default cap 8448 covers 8K context plus 256-token generation headroom
+  // (receipts/2026-12-21-g18g-sdpa-online-long-context).
   if (device_name.find("G18G") != std::string::npos) {
-    if (head_dim == 128) return 2304u;
+    if (head_dim == 128) return 8448u;
     if (head_dim == 256) return 1024u;
     return 0u;
   }
@@ -3593,11 +3597,13 @@ inline uint32_t sdpa_online_rope_max_keys(
   // ~166 (issue omarchy-mlx#1365,
   // receipts/2026-12-01-g13g-sdpa-online-rope.md). An explicit
   // MLX_OMARCHY_SDPA_ONLINE_ROPE / _MAX_KEYS override still admits it.
+  // G18G (Apple M6): HD=128 capped at 8448 keys to match
+  // sdpa_online_max_keys().
   if (device_name.find("G18G") != std::string::npos) {
-    if (head_dim == 128) return 2304u;
+    if (head_dim == 128) return 8448u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
-  // G17C (Apple M5 Max): admitted at the G13C/G18G shape rule ahead of
+  // G17C (Apple M5 Max): admitted at the G13C shape rule ahead of
   // its ABBA for the w7C verification pass (G2 dispatch); sweep with
   // MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS.
   if (device_name.find("G17C") != std::string::npos) {

@@ -6059,6 +6059,11 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 256, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 2305u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 8448u, 128, false));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 8449u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 4096u, 256, true));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 4097u, 256, true));
   // G13G stays off on every row (#1365/#1379): an explicit
   // SDPA_ONLINE_ROPE / _MAX_KEYS override is the only way in.
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 128, false));
@@ -7959,7 +7964,7 @@ TEST_CASE(
   const int H = 8;
   const int KVH = 2;
   const int D = 128;
-  const int CAP = 2112;
+  const int CAP = 8448;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   array xq_4d = astype(
       random::normal(Shape{1, H, 1, D}, float32, std::nullopt, stream),
@@ -8023,12 +8028,15 @@ TEST_CASE(
   std::string saved_g13c = prev_g13c ? std::string(prev_g13c) : std::string();
   const bool had_g13c = (prev_g13c != nullptr);
 
-  auto run = [&](int pos, const char* g13c_flag, const char* blk_flag) {
+  auto run = [&](int pos,
+                 const char* g13c_flag,
+                 const char* blk_flag,
+                 const char* rope_flag = "1") {
     setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
     setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
     setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "0", 1);
     setenv("MLX_OMARCHY_SDPA_ONLINE", "1", 1);
-    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", "1", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", rope_flag, 1);
     setenv("MLX_OMARCHY_SDPA_G13C_FAST", g13c_flag, 1);
     if (blk_flag != nullptr) {
       setenv("MLX_OMARCHY_SDPA_G13C_BLK", blk_flag, 1);
@@ -8076,8 +8084,30 @@ TEST_CASE(
     return std::make_tuple(attn, keys_out, last_k);
   };
 
-  // Cover b2kv (<1024: 0 & 1 tail keys) and b4kf (>=1024: 0, 1, 2, 3 tail keys).
-  for (int pos : {135, 511, 1023, 1056, 1089, 1122, 1155}) {
+  // The fused kernel keeps the unfused online kernel's bits past 2304 keys,
+  // up to the 8448-key default cap on G14C and G18G.
+  for (int pos : {2304, 4098, 8447}) {
+    auto [a_unfused, k_unfused, lk_unfused] = run(pos, "0", nullptr, "0");
+    auto [a_fused, k_fused, lk_fused] = run(pos, "0", nullptr);
+    INFO("pos=" << pos);
+    if (ready) {
+      CHECK_EQ(
+          lk_unfused,
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128));
+      CHECK_EQ(
+          lk_fused,
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128));
+    }
+    expect_bit_exact(a_unfused, a_fused, stream);
+    expect_bit_exact(k_unfused, k_fused, stream);
+  }
+
+  // Cover b2kv (<1024: 0 & 1 tail keys) and b4kf (>=1024: 0, 1, 2, 3 tail
+  // keys, then the long lengths up to the 8448-key cap).
+  for (int pos :
+       {135, 511, 1023, 1056, 1089, 1122, 1155, 2304, 4098, 8447}) {
     auto [a_base, k_base, lk_base] = run(pos, "0", nullptr);
     auto [a_fast, k_fast, lk_fast] = run(pos, "1", nullptr);
     const int k_len = pos + 1;
