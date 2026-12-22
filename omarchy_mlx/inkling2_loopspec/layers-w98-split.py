@@ -623,7 +623,7 @@ class Attention(nn.Module):
             rel_raw is not None
             and hasattr(mx.fast, "inkling_rel_logits_mask_norm")
         )
-        groups: dict = {}
+        S_max = max(m[2] for m in rows_meta)
         rows_kv: list = [None] * G
         masks: list = [None] * G
         for i in range(G):
@@ -654,22 +654,49 @@ class Attention(nn.Module):
                     self.sliding_window,
                     is_rot,
                 )
-            groups.setdefault(S, []).append(i)
-        attn_rows: list = [None] * G
-        for _, idxs in groups.items():
-            kk = mx.concatenate([rows_kv[i][0] for i in idxs], axis=0)
-            vv = mx.concatenate([rows_kv[i][1] for i in idxs], axis=0)
-            mm = mx.concatenate([masks[i] for i in idxs], axis=0)
-            qq = mx.concatenate([q[i : i + 1] for i in idxs], axis=0)
-            ss = mx.stack([sinks[i, 0] for i in idxs])
-            if ss.dtype != qq.dtype:
-                ss = ss.astype(qq.dtype)
-            o = mx.fast.scaled_dot_product_attention(
-                qq, kk, vv, scale=self.scaling, mask=mm, sinks=ss
-            ).transpose(0, 2, 1, 3)
-            for j, i in enumerate(idxs):
-                attn_rows[i] = o[j : j + 1]
-        attn_output = mx.concatenate(attn_rows, axis=0)
+            if S < S_max:
+                pad = S_max - S
+                kk = mx.concatenate(
+                    [
+                        kk,
+                        mx.zeros(
+                            (1, kk.shape[1], pad, kk.shape[3]),
+                            dtype=kk.dtype,
+                        ),
+                    ],
+                    axis=2,
+                )
+                vv = mx.concatenate(
+                    [
+                        vv,
+                        mx.zeros(
+                            (1, vv.shape[1], pad, vv.shape[3]),
+                            dtype=vv.dtype,
+                        ),
+                    ],
+                    axis=2,
+                )
+                masks[i] = mx.concatenate(
+                    [
+                        masks[i],
+                        mx.full(
+                            masks[i].shape[:-1] + (pad,),
+                            float("-inf"),
+                            dtype=masks[i].dtype,
+                        ),
+                    ],
+                    axis=-1,
+                )
+                rows_kv[i] = (kk, vv)
+        kk = mx.concatenate([rows_kv[i][0] for i in range(G)], axis=0)
+        vv = mx.concatenate([rows_kv[i][1] for i in range(G)], axis=0)
+        mm = mx.concatenate(masks, axis=0)
+        ss = mx.stack([sinks[i, 0] for i in range(G)])
+        if ss.dtype != q.dtype:
+            ss = ss.astype(q.dtype)
+        attn_output = mx.fast.scaled_dot_product_attention(
+            q, kk, vv, scale=self.scaling, mask=mm, sinks=ss
+        ).transpose(0, 2, 1, 3)
         if (
             attn_output.dtype == mx.bfloat16
             and gate.dtype == mx.bfloat16
