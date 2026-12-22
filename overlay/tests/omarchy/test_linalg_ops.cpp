@@ -2063,7 +2063,8 @@ TEST_CASE("eigh keeps a well-scaled block exact beside a large entry") {
       // Ascending order puts the large entry last.
       CHECK_MESSAGE(
           std::abs(static_cast<double>(w_flat[3]) - big) <= 1e-5 * big,
-          "large eigenvalue" + label,
+          "large eigenvalue ",
+          label,
           ": device ",
           w_flat[3],
           " vs host ",
@@ -2072,7 +2073,8 @@ TEST_CASE("eigh keeps a well-scaled block exact beside a large entry") {
       // Ascending order puts the small entry first.
       CHECK_MESSAGE(
           std::abs(static_cast<double>(w_flat[0]) - big) <= 1e-5 * big,
-          "small eigenvalue" + label,
+          "small eigenvalue ",
+          label,
           ": device ",
           w_flat[0],
           " vs host ",
@@ -2084,6 +2086,34 @@ TEST_CASE("eigh keeps a well-scaled block exact beside a large entry") {
     HostMatrix vm = reshape(v_flat, 0, n, n);
     HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
     expect_close(to_float(vtv), host_identity(n), 1e-4, "VtV=I" + label);
+    // wBM on d6b7ee5005: the residual of every pair, the small one
+    // especially — a sweep that stops on a matrix-scale bound leaves the
+    // block's small eigenvalue with a residual of the block's own size.
+    // r_i = max_j |(A v_i)_j - lambda_i v_i_j| in double precision on the
+    // host, against the pair's own scale (the large pair against itself,
+    // the block pairs against the block).
+    for (int i = 0; i < n; ++i) {
+      double lambda_i = static_cast<double>(w_flat[i]);
+      double residual = 0.0;
+      for (int j = 0; j < n; ++j) {
+        double av_j = 0.0;
+        for (int k = 0; k < n; ++k) {
+          av_j += a[j * n + k] * static_cast<double>(v_flat[k * n + i]);
+        }
+        residual = std::max(residual,
+                            std::abs(av_j - lambda_i * static_cast<double>(v_flat[j * n + i])));
+      }
+      double bound = 1e-5 * std::max(1.0, std::abs(lambda_i));
+      CHECK_MESSAGE(
+          residual <= bound,
+          "residual pair ",
+          i,
+          label,
+          ": device ",
+          residual,
+          " vs bound ",
+          bound);
+    }
   }
 }
 
