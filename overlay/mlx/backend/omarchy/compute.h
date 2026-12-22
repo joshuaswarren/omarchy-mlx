@@ -3295,6 +3295,8 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   LmHeadQ2ScreenF32,
   SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256,
+  QmmVecQ2WordSubgroupF32ConstF16,
+  QmmVecQ2WordSubgroupF32ConstBF16,
   Count,
 };
 

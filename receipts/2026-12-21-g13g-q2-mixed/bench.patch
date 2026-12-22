@@ -1,0 +1,131 @@
+--- original.c
++++ bench.c
+@@ -1,10 +1 @@
+-// Raw-Vulkan bench and bit-exactness check for the Intel qmm prefill tiles.
+-// Runs a baseline SPIR-V (the 64-lane 32x32 kernel) and candidate SPIR-V files on the
+-// same random Q4 group-64 weights and bf16 activations in DEVICE-LOCAL memory, compares
+-// every output bit, and times back-to-back dispatches.
+-//
+-// QB_GRID_DIV=<d> launches the candidates on a grid shrunk by d in x and 2 in y, so every workgroup
+-// loops over several tiles (the persistent-loop path).
+-// usage: qmm_tile_bench M N K base.spv base_tile_m base_tile_n cand.spv cand_tile_m cand_tile_n [...]
+-//   (candidates repeat as spv / tile_m / tile_n triples; lanes per workgroup are taken from
+-//   the SPIR-V LocalSize)
++// G13G Q2/g64, argv: 1 N K base.spv 1 8 mixed{F16,BF16}.spv 1 8 ...
+@@ -64 +54,0 @@
+-  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ss = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, 0, 32};
+@@ -66 +56 @@
+-    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &ss, VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", 0}, lay, 0, 0};
++    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", 0}, lay, 0, 0};
+@@ -81 +71,4 @@
+-static double run(VkPipeline pipe, VkDescriptorSet set, Params *pp, uint32_t gx, uint32_t gy, int reps) {
++static VkPipeline widen;
++static VkDescriptorSet copies[2];
++static Params cp;
++static double run(int casts, VkPipeline pipe, VkDescriptorSet set, Params *pp, uint32_t gx, uint32_t gy, int reps) {
+@@ -84,0 +78,10 @@
++  for (int r = 0; r < reps; r++) {
++    if (casts) {
++      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, widen);
++      vkCmdPushConstants(cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof cp, &cp);
++      for (int i=0; i<2; i++) {
++        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, &copies[i], 0, 0);
++        vkCmdDispatch(cb, (cp.count+255)/256, 1, 1);
++      }
++      cbarrier(cb);
++    }
+@@ -88 +91,2 @@
+-  for (int r = 0; r < reps; r++) { vkCmdDispatch(cb, gx, gy, 1); cbarrier(cb); }
++  vkCmdDispatch(cb, gx, gy, 1); cbarrier(cb);
++  }
+@@ -96 +100 @@
+-  if (argc < 7) { fprintf(stderr, "usage: M N K base.spv tm tn [cand.spv tm tn]...\n"); return 2; }
++  if (argc < 10 || (argc-4)%3) { fprintf(stderr, "usage: M N K base.spv tm tn [cand.spv tm tn]...\n"); return 2; }
+@@ -102,2 +106,2 @@
+-  uint32_t np = 0; vkEnumeratePhysicalDevices(inst, &np, 0); VkPhysicalDevice pds[8]; vkEnumeratePhysicalDevices(inst, &np, pds);
+-  for (uint32_t i = 0; i < np; i++) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr); if (strstr(pr.deviceName, "Intel")) { pd = pds[i]; printf("device: %s (shared %u B, invocations %u)\n", pr.deviceName, pr.limits.maxComputeSharedMemorySize, pr.limits.maxComputeWorkGroupInvocations); } }
++  uint32_t np = 8; VkPhysicalDevice pds[8]; CK(vkEnumeratePhysicalDevices(inst, &np, pds));
++  for (uint32_t i = 0; i < np; i++) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr); if (strstr(pr.deviceName, "G13G")) { pd = pds[i]; printf("device: %s (shared %u B, invocations %u)\n", pr.deviceName, pr.limits.maxComputeSharedMemorySize, pr.limits.maxComputeWorkGroupInvocations); } }
+@@ -105 +109 @@
+-  uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
++  uint32_t nq = 8; VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
+@@ -108,4 +112 @@
+-  VkPhysicalDeviceShaderBfloat16FeaturesKHR bff = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
+-  bff.shaderBFloat16Type = VK_TRUE; bff.shaderBFloat16CooperativeMatrix = VK_TRUE;
+-  VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &bff}; cmf.cooperativeMatrix = VK_TRUE;
+-  VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &cmf}; f13.synchronization2 = VK_TRUE; f13.subgroupSizeControl = VK_TRUE; f13.computeFullSubgroups = VK_TRUE;
++  VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, 0}; f13.synchronization2 = VK_TRUE; f13.subgroupSizeControl = VK_TRUE; f13.computeFullSubgroups = VK_TRUE;
+@@ -115,2 +116 @@
+-  const char *exts[] = {"VK_KHR_cooperative_matrix", "VK_KHR_shader_bfloat16", "VK_KHR_vulkan_memory_model"};
+-  VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qi, 0, 0, 3, exts};
++  VkDeviceCreateInfo di = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &qi, 0, 0, 0, 0};
+@@ -120,7 +120,19 @@
+-  size_t xn = (size_t)M * K * 2, wn = (size_t)N * (K / 8) * 4, sn = (size_t)N * (K / 64) * 2, on = (size_t)M * N * 2;
+-  Buf sx = mkbuf(xn, 1), sw = mkbuf(wn, 1), ss_ = mkbuf(sn, 1), sb = mkbuf(sn, 1);
+-  uint16_t *x = sx.p; for (size_t i = 0; i < (size_t)M * K; i++) x[i] = f2bf(gauss());
+-  uint32_t *w = sw.p; for (size_t i = 0; i < wn / 4; i++) w[i] = rnd() ^ (rnd() << 16);
+-  uint16_t *s = ss_.p, *bb = sb.p; for (size_t i = 0; i < sn / 2; i++) { s[i] = f2bf(0.002f + 0.02f * rndf()); bb[i] = f2bf(-0.05f + 0.1f * rndf()); }
+-  Buf dx = mkbuf(xn, 0), dw = mkbuf(wn, 0), ds = mkbuf(sn, 0), db = mkbuf(sn, 0);
+-  copy_buf(dx.b, sx.b, xn); copy_buf(dw.b, sw.b, wn); copy_buf(ds.b, ss_.b, sn); copy_buf(db.b, sb.b, sn);
++  if (M!=1 || N==0 || N>65536 || K==0 || K>16384 || K%64 || ncand<0 || ncand>5 || getenv("QB_GRID_DIV")) return 2;
++  size_t xn=K*4, wn=(size_t)N*K/4, sn=(size_t)N*(K/64)*4, on=N*4;
++  Buf sx=mkbuf(xn,1),sw=mkbuf(wn,1),ss=mkbuf(sn,1),sb=mkbuf(sn,1),hs=mkbuf(sn/2,1),hb=mkbuf(sn/2,1);
++  for(size_t i=0;i<K;i++) ((float*)sx.p)[i]=gauss();
++  for(size_t i=0;i<wn/4;i++) ((uint32_t*)sw.p)[i]=rnd();
++  for(size_t i=0;i<sn/4;i++) {
++    float a=0.002f+0.02f*rndf(), b=-0.05f+0.1f*rndf();
++    if (getenv("BF")) {
++      uint16_t p=f2bf(a), q=f2bf(b);
++      ((uint16_t*)hs.p)[i]=p; ((uint16_t*)hb.p)[i]=q;
++      ((uint32_t*)ss.p)[i]=(uint32_t)p<<16; ((uint32_t*)sb.p)[i]=(uint32_t)q<<16;
++    } else {
++      ((_Float16*)hs.p)[i]=(_Float16)a; ((_Float16*)hb.p)[i]=(_Float16)b;
++      ((float*)ss.p)[i]=(float)((_Float16*)hs.p)[i]; ((float*)sb.p)[i]=(float)((_Float16*)hb.p)[i];
++    }
++  }
++  Buf dx=mkbuf(xn,0),dw=mkbuf(wn,0),ds=mkbuf(sn,0),db=mkbuf(sn,0),dh=mkbuf(sn/2,0),di_b=mkbuf(sn/2,0);
++  copy_buf(dx.b,sx.b,xn); copy_buf(dw.b,sw.b,wn); if(getenv("PRE")){copy_buf(ds.b,ss.b,sn); copy_buf(db.b,sb.b,sn);}
++  copy_buf(dh.b,hs.b,sn/2); copy_buf(di_b.b,hb.b,sn/2);
+@@ -138,3 +150,11 @@
+-  VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, dp, (uint32_t)ncand + 1, ls}; CK(vkAllocateDescriptorSets(dev, &dai, sets));
+-  for (int c = 0; c <= ncand; c++) {
+-    VkBuffer map[5] = {dx.b, dw.b, ds.b, db.b, dout[c].b};
++  VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, dp, (uint32_t)ncand + 3, ls}; CK(vkAllocateDescriptorSets(dev, &dai, sets));
++  widen=mkpipe(getenv("BF")?"castBF16.spv":"castF16.spv");
++  cp.count=sn/4;
++  for (int c = 0; c <= ncand+2; c++) {
++    int cast=c>ncand;
++    int narrow = !cast && strstr(argv[4+3*c], "mixed") != 0;
++    VkBuffer map[5] = {dx.b, dw.b, narrow ? dh.b : ds.b, narrow ? di_b.b : db.b, dout[cast?0:c].b};
++    if(cast){
++      int i=c-ncand-1;
++      copies[i]=sets[c]; map[0]=i?di_b.b:dh.b; map[2]=i?db.b:ds.b;
++    }
+@@ -146 +166 @@
+-  pp.count = M * N; pp.output_size = M * N;
++  pp.operation=2; pp.reduce_size=64; pp.count = M * N; pp.output_size = M * N;
+@@ -148 +168 @@
+-  uint16_t *ref = malloc(on);
++  uint32_t *ref = malloc(on);
+@@ -152,3 +172,2 @@
+-  // Interleave the candidates over several rounds and keep each one's best, so clock and
+-  // thermal state do not favour whichever ran last.
+-  for (int round = 0; round < 4; round++) {
++  // Emit every slot; timing uses the raw sequence, not per-pipeline minima.
++  for (int round = 0; round < 3; round++) {
+@@ -158,3 +177,5 @@
+-      if (c > 0 && getenv("QB_GRID_DIV") && atoi(getenv("QB_GRID_DIV")) > 0) { uint32_t d = atoi(getenv("QB_GRID_DIV")); gx = (gx + d - 1) / d; gy = (gy + 1) / 2; }  // persistent-loop check
+-      run(pipes[c], sets[c], &pp, gx, gy, 2);
+-      for (int rep = 0; rep < 3; rep++) { double us = run(pipes[c], sets[c], &pp, gx, gy, 20); if (us < best[c]) best[c] = us; }
++      int casts = !getenv("PRE") && !strstr(argv[4+3*c], "mixed");
++      run(casts, pipes[c], sets[c], &pp, gx, gy, 2);
++      double us = run(casts, pipes[c], sets[c], &pp, gx, gy, 8);
++      printf("slot %d %d %.3f\n",round,c,us);
++      if (us < best[c]) best[c] = us;
+@@ -167 +188,2 @@
+-    uint16_t *o = rb.p; long bad = 0;
++    uint32_t *o = rb.p; long bad = 0;
++    if (o[0]==0 || (o[0]&0x7f800000u)==0x7f800000u) return 4;
+@@ -171 +193 @@
+-    if (bad) printf("   mismatches: %ld of %zu\n", bad, (size_t)M * N);
++    if (bad) { printf("   mismatches: %ld of %zu\n", bad, (size_t)M * N); return 3; }

@@ -663,6 +663,8 @@ omarchy_shader(qmm_vec_word_subgroup_bf16_q8g32_r2s16w2 shaders/qmm_vec.comp -DU
 # per 32-element lane step replaces the scalar path's per-element word
 # reads and byte extracts.
 omarchy_shader(qmm_vec_q2_word_subgroup_f32 shaders/qmm_vec.comp -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1)
+omarchy_shader(qmm_vec_q2_word_subgroup_f32_const_f16 shaders/qmm_vec.comp -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1 -DQMM_CONST_F16=1)
+omarchy_shader(qmm_vec_q2_word_subgroup_f32_const_bf16 shaders/qmm_vec.comp -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1 -DQMM_CONST_BF16=1)
 omarchy_shader(qmm_vec_q2_word_subgroup_f16 shaders/qmm_vec.comp -DUSE_FP16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1)
 omarchy_shader(qmm_vec_q2_word_subgroup_bf16 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q2_WORD=1)
 omarchy_shader(qmm_vec_q3_word_subgroup_f32 shaders/qmm_vec.comp -DUSE_SUBGROUP=1 -DQMM_VEC_Q3_WORD=1)

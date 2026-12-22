@@ -449,6 +449,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # mlx.optimizers; the module itself arrives via overlay/python/.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-m2-optimizer.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-q2-mixed-constants.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
