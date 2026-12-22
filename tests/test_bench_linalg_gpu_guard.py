@@ -25,12 +25,14 @@ SELECTED = [("cholesky", (64, 64)), ("svd", (3, 3))]
 TIMING_FIELDS = ("gpu_ms", "cpu_ms", "speedup")
 
 
-def _mlx_modules(device, metal_available=None):
+def _mlx_modules(device, metal_available=None, gpu=None):
     """A fake mlx package pair: `mlx` carrying `mlx.core` as its attribute."""
     core = types.ModuleType("mlx.core")
     core.__version__ = "0.0-test"
     core.default_device = lambda: device
     core.cpu = "cpu-stream"
+    if gpu is not None:
+        core.gpu = gpu
     if metal_available is not None:
         core.metal = types.SimpleNamespace(is_available=lambda: metal_available)
     package = types.ModuleType("mlx")
@@ -48,7 +50,7 @@ def _load_bench():
 
 
 def _run(monkeypatch, device, preloaded=None, metal_available=None, system="Linux",
-         argv=None):
+         argv=None, gpu=None, verified="match"):
     """Run main() on the fake mlx; return (rc, timed_legs, stdout records)."""
     monkeypatch.setattr("platform.system", lambda: system)
     if preloaded is not None:
@@ -58,14 +60,14 @@ def _run(monkeypatch, device, preloaded=None, metal_available=None, system="Linu
         monkeypatch.setitem(sys.modules, "mlx", package)
         monkeypatch.setitem(sys.modules, "mlx.core", core)
         assert sys.modules["mlx"].core is sys.modules["mlx.core"]
-    package, core = _mlx_modules(device, metal_available)
+    package, core = _mlx_modules(device, metal_available, gpu)
     monkeypatch.setitem(sys.modules, "mlx", package)
     monkeypatch.setitem(sys.modules, "mlx.core", core)
     provenance = types.ModuleType("mlx_provenance")
     provenance.resolver_calls = []
     provenance.native_provenance = provenance.installed_provenance = (
         lambda: provenance.resolver_calls.append("resolved")
-        or {"verified": "match", "mismatch": None})
+        or {"verified": verified, "mismatch": None if verified == "match" else "stale build"})
     monkeypatch.setitem(sys.modules, "mlx_provenance", provenance)
     bench = _load_bench()
     timed = []
@@ -175,3 +177,34 @@ def test_a_refusal_record_is_never_a_timing():
     for record in records:
         assert record["status"] == "gpu-refused"
         assert all(record[field] is None for field in TIMING_FIELDS)
+
+
+class _OpaqueDevice:
+    """A device whose printed form does not name its type."""
+
+    def __init__(self, type_name):
+        self.type = type_name
+
+    def __repr__(self):
+        return "<device>"
+
+
+def test_device_type_decides_when_the_attributes_exist(monkeypatch):
+    # mx.default_device().type == mx.gpu's type is the comparison the
+    # printed device only stands in for.
+    gpu = types.SimpleNamespace(type="DeviceType.gpu")
+    rc, timed, _ = _run(monkeypatch, _OpaqueDevice("DeviceType.gpu"), gpu=gpu)
+    assert rc == 0 and len(timed) == len(SELECTED)
+    rc, timed, _ = _run(monkeypatch, _OpaqueDevice("DeviceType.cpu"), gpu=gpu)
+    assert rc == 3 and timed == []
+
+
+def test_provenance_mismatch_rewrites_a_stale_out_file(monkeypatch, tmp_path):
+    out = tmp_path / "stale.jsonl"
+    out.write_text('{"status": "measured", "gpu_ms": 1.0}\n', encoding="utf-8")
+    rc, timed, _ = _run(monkeypatch, "Device(gpu, 0)", verified="mismatch",
+                        argv=ARGV + ["--require-provenance", "--out", str(out)])
+    assert rc == 4 and timed == []
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [row["kind"] for row in rows] == ["provenance"]
+    assert rows[0]["binaries"]["verified"] == "mismatch"

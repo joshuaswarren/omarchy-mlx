@@ -146,8 +146,14 @@ def gpu_refusal(mx):
     the same CPU kernels and the "speedup" would be noise around 1. A
     Metal build also reports availability through mx.metal.is_available().
     """
-    device = str(mx.default_device())
-    if "gpu" not in device.lower():
+    device = mx.default_device()
+    # mx.default_device().type == mx.gpu's type when both expose it; the
+    # printed device ("Device(gpu, 0)") otherwise.
+    gpu_type = getattr(getattr(mx, "gpu", None), "type", None)
+    device_type = getattr(device, "type", None)
+    on_gpu = (device_type == gpu_type if gpu_type is not None and device_type is not None
+              else "gpu" in str(device).lower())
+    if not on_gpu:
         return "no GPU device: the default device is %s" % device
     # wBM: mx.metal exists on Linux builds too and reports False even when
     # the default GPU (Vulkan) works — Metal availability is only decisive
@@ -193,6 +199,16 @@ def measure_leg(mx, op, shape, repeats, cpu_stream):
 def emit(record):
     sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
     sys.stdout.flush()
+
+
+def write_out(path, records):
+    """Rewrite --out from scratch on every path that got past the header, so
+    a file from an earlier run never survives as if it were this run's."""
+    if not path:
+        return
+    with open(path, "w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def provenance_resolver(module, system):
@@ -308,6 +324,7 @@ def main(argv=None):
     if args.require_provenance and provenance["binaries"]["verified"] != "match":
         sys.stderr.write("bench_linalg: provenance %s: %s\n" % (
             provenance["binaries"]["verified"], provenance["binaries"]["mismatch"]))
+        write_out(args.out, [provenance])
         return 4
     reason = gpu_refusal(mx)
     if reason is not None:
@@ -317,10 +334,7 @@ def main(argv=None):
         refused = refusal_records(legs, reason)
         for record in refused:
             emit(record)
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as handle:
-                for record in [provenance] + refused:
-                    handle.write(json.dumps(record, sort_keys=True) + "\n")
+        write_out(args.out, [provenance] + refused)
         sys.stderr.write("bench_linalg: %s; refusing to time the CPU arm as the GPU\n" % reason)
         return 3
     cpu_stream = mx.cpu
@@ -331,10 +345,7 @@ def main(argv=None):
         records.append(record)
         emit(record)
         measured += record["status"] == "measured"
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as handle:
-            for record in [provenance] + records:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
+    write_out(args.out, [provenance] + records)
     if not measured:
         sys.stderr.write("bench_linalg: zero measured legs\n")
         return 3
