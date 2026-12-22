@@ -949,6 +949,15 @@ inline int gdn_recur32_default_mode(
   return 0;
 }
 
+// Preserve G16S priority and the explicit staged path on G13G.
+// receipts/2026-12-21-g13g-recur8-r2/results.json
+inline bool gdn_recur8_r2_default(
+    const std::string& device_name,
+    bool staged_requested) {
+  return device_name.find("G16S") != std::string::npos ||
+      (!staged_requested && device_name.find("G13G") != std::string::npos);
+}
+
 // GatedDeltaUpdate decode on the f32 A_log raw route (Qwen3.5-9B) with Hk != Hv: the parts whose
 // default is the untiled prefetch kernel with native GQA (ComputeKernel::GatedDeltaDecodeBF16PfComposedGqa),
 // because that route was measured bit-equal to the tiled one and faster on them (G14C and G13C:
@@ -1768,6 +1777,39 @@ inline bool qmm_multi_3w_r2s19_default_part(
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G18G") != std::string::npos;
+}
+
+// 256-thread (8 cols/WG) R1 sibling of the qkv 3-member Fast3w multi
+// decode kernel (QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w): same UPFIFO +
+// MULTI_3W code path and in-slot per-column reduction tree as the
+// R2S8W2Fast3w base, so results are 0-ULP bit-identical; halves
+// per-lane register state and doubles the WG grid (16 -> 8 cols/WG).
+// G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R1S8=1 only, never on by
+// default. Pure.
+inline bool qmm_multi_3w_r1s8_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*total_n*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R1S8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
+
+// 128-thread (4 cols/WG) R2 sibling of the qkv 3-member Fast3w multi
+// decode kernel (QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w): same UPFIFO +
+// MULTI_3W code path and in-slot per-column reduction tree as the
+// R2S8W2Fast3w base, so results are 0-ULP bit-identical; keeps R2's
+// per-lane work and doubles the WG grid (8 -> 4 cols/WG) — the
+// grid-starvation probe.
+// G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R2S4=1 only, never on by
+// default. Pure.
+inline bool qmm_multi_3w_r2s4_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*total_n*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R2S4")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
 }
 
 // 608-thread (38 cols/WG) sibling of the resnorm mirror epilogue

@@ -260,6 +260,10 @@ target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
 add_test(NAME omarchy_fitq_container_lavapipe_tests COMMAND omarchy_fitq_container_lavapipe_tests)
 set_tests_properties(omarchy_fitq_container_lavapipe_tests PROPERTIES TIMEOUT 300)
 
+add_executable(omarchy_quant_amax_bits_tests test_quant_amax_bits.cpp)
+target_include_directories(omarchy_quant_amax_bits_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_quant_amax_bits_tests COMMAND omarchy_quant_amax_bits_tests)
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
