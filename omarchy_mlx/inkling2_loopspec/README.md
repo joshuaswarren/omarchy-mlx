@@ -335,6 +335,17 @@ concats add ~1k CopyGeneralU128 but net GPU work falls.
 per-row floor: `conv_sdpa_decode` (per-row `RotatingKVCache` — needs
 pooled KV buffers, the scoped shader work) and true B=1 groups.
 
+**Status 2026-12-22g (lane w7Y, stacked normed_residual):** the per-row
+`unweighted_rms_norm(hidden.astype(f32))` loop ran B casts + B norms per
+layer-step; all row-local ops, so one stacked [B,1,D] call is bitwise-
+equal (verified at B≤8 on jw16). Census: CastBF16F32 849 → 607, total
+27450 → 26938. A stacked-`o_proj` variant was measured and reverted:
+dispatch-neutral (the raw path rarely fires). `test_loopspec_exact`
+PASS; realbench2 128 **exact=True**, loopspec arm 23.28 → 23.88 tok/s
+(0.81x; plain arm swung 23.7–29.5 across runs — ratio noise band is
+~±0.15, loopspec absolute is the stable signal: 20.36 → 23.88 across
+this session's five landings, +17%).
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
