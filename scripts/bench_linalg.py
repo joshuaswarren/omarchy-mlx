@@ -11,11 +11,16 @@ Rules this runner enforces:
   - A leg is "measured" only when both sides evaluated without error. A GPU
     refusal (a dtype or size gate) is "gpu-refused" with the named message;
     it is never a timing.
-  - Timing is wall time around eval plus synchronize, warm-up excluded,
-    median of --repeats, GPU and CPU interleaved per repeat so a busy host
-    slows both sides alike.
+  - Timing is wall time around the op, mx.eval of its result and
+    mx.synchronize, warm-up excluded, median of --repeats, GPU and CPU
+    interleaved per repeat so a busy host slows both sides alike. Linalg
+    results are lazy: a sample that only built the result would time
+    dispatch alone, with synchronize returning before any work ran.
   - Output carries no hostname, user name, serial or absolute home paths.
-    Binary provenance comes from scripts/mlx_provenance.py.
+    Binary provenance comes from scripts/mlx_provenance.py through the
+    resolver its prepare_probe step uses: native_provenance (the dyld image
+    list) on macOS, installed_provenance (/proc/self/maps against the
+    installed wheel's RECORD) elsewhere.
 
 Exit codes: 0 ok (at least one measured leg), 1 bad invocation, 3 zero
 measured legs, 4 provenance mismatch under --require-provenance.
@@ -26,6 +31,7 @@ Self-test (no GPU, no mlx): python3 scripts/bench_linalg.py --self-test
 import argparse
 import json
 import os
+import platform
 import statistics
 import sys
 import time
@@ -101,15 +107,22 @@ def run_op(mx, op, a, stream):
     raise ValueError(op)
 
 
+def evaluate(mx, op, a, stream):
+    """Run the op and make it happen: linalg results are lazy, so a sample
+    that only built the result measured dispatch alone, and synchronize
+    returned at once because nothing had been queued."""
+    out = run_op(mx, op, a, stream)
+    mx.eval(out)
+    mx.synchronize(stream)
+
+
 def timed(mx, op, a, stream, repeats, clock=time.perf_counter):
     for _ in range(WARMUP):
-        run_op(mx, op, a, stream)
-    mx.synchronize(stream)
+        evaluate(mx, op, a, stream)
     samples = []
     for _ in range(repeats):
         t0 = clock()
-        run_op(mx, op, a, stream)
-        mx.synchronize(stream)
+        evaluate(mx, op, a, stream)
         samples.append(clock() - t0)
     return statistics.median(samples)
 
@@ -119,11 +132,9 @@ def measure_leg(mx, op, shape, repeats, cpu_stream):
               "dtype": "float32", "status": None, "gpu_ms": None,
               "cpu_ms": None, "speedup": None, "gpu_error": None}
     a = build_input(mx, op, shape)
-    a.eval()
     try:
-        out = run_op(mx, op, a, None)
-        mx.eval(out)
-        mx.synchronize()
+        mx.eval(a)
+        evaluate(mx, op, a, None)
     except Exception as caught:  # a named backend gate is a result, not a crash
         record["status"] = "gpu-refused"
         record["gpu_error"] = str(caught).split("\n")[0][:200]
@@ -144,6 +155,18 @@ def emit(record):
     sys.stdout.flush()
 
 
+def provenance_resolver(module, system):
+    """The mlx_provenance resolver for this platform.
+
+    native_provenance() reads the dyld image list, which exists on macOS
+    only; on Linux it raises before resolving anything. installed_provenance()
+    resolves mlx.core and libmlx.so from /proc/self/maps against the
+    installed wheel's RECORD, the same choice mlx_provenance.prepare_probe
+    makes off macOS.
+    """
+    return module.native_provenance if system == "Darwin" else module.installed_provenance
+
+
 def self_test():
     """Shape matrix and record rules without mlx or a device."""
     legs = select_legs(None, False)
@@ -155,7 +178,9 @@ def self_test():
         s for op, s in MATRIX if op == "qr"], "op select"
     assert select_legs(["qr:2048x512"], False) == [("qr", (2048, 512))], "id select"
     assert all(max(shape) <= 512 for _, shape in select_legs(None, True)), "quick"
-    # A fake clock: warm-up runs are untimed, every repeat is one call.
+    # A fake clock: warm-up runs are untimed, every repeat is one run of the
+    # op followed by its evaluation. FakeArray has no eval() method, as in
+    # mlx since 0.32.4: a sample that relied on it would fail here.
     calls = []
     ticks = iter(range(1000))
 
@@ -170,16 +195,35 @@ def self_test():
 
     class FakeMx:
         linalg = FakeLinalg
-        synchronize = staticmethod(lambda stream=None: calls.append(("sync", stream)))
+
+        @staticmethod
+        def eval(*arrays):
+            assert all(isinstance(x, FakeArray) for x in arrays), arrays
+            calls.append(("eval", len(arrays)))
+
+        @staticmethod
+        def synchronize(stream=None):
+            calls.append(("sync", stream))
 
     seconds = timed(FakeMx, "cholesky", FakeArray(), None, 3,
                     clock=lambda: next(ticks))
     assert seconds == 1.0, seconds
-    # Two untimed warm-up runs, then one sync after the warm-up and one per
-    # timed repeat.
-    assert calls[:2] == [("cholesky", None)] * 2, calls
-    assert calls.count(("cholesky", None)) == WARMUP + 3, calls
-    assert calls.count(("sync", None)) == 1 + 3, calls
+    # Every run, warm-up or timed, is op -> eval(result) -> sync: the result
+    # is evaluated inside the timed region or the sample measured dispatch.
+    unit = [("cholesky", None), ("eval", 1), ("sync", None)]
+    assert calls == unit * (WARMUP + 3), calls
+    # The provenance resolver is per platform: dyld on macOS, /proc on Linux.
+    class FakeProvenance:
+        @staticmethod
+        def native_provenance():
+            return "dyld"
+
+        @staticmethod
+        def installed_provenance():
+            return "maps"
+
+    assert provenance_resolver(FakeProvenance, "Darwin")() == "dyld"
+    assert provenance_resolver(FakeProvenance, "Linux")() == "maps"
     record = {"id": leg_id("cholesky", (64, 64)), "status": "measured"}
     assert json.loads(json.dumps(record))["id"] == "cholesky:64x64"
     # No path, user or host information may reach the output.
@@ -213,14 +257,17 @@ def main(argv=None):
     import mlx.core as mx
     import mlx_provenance
 
+    system = platform.system()
     provenance = {"kind": "provenance", "mlx": getattr(mx, "__version__", None),
+                  "platform": system,
                   "default_device": str(mx.default_device()),
                   "repeats": args.repeats, "warmup": WARMUP,
-                  "native": mlx_provenance.native_provenance()}
+                  "timing": "mx.eval(result) + mx.synchronize(stream) per sample",
+                  "binaries": provenance_resolver(mlx_provenance, system)()}
     emit(provenance)
-    if args.require_provenance and provenance["native"]["verified"] != "match":
+    if args.require_provenance and provenance["binaries"]["verified"] != "match":
         sys.stderr.write("bench_linalg: provenance %s: %s\n" % (
-            provenance["native"]["verified"], provenance["native"]["mismatch"]))
+            provenance["binaries"]["verified"], provenance["binaries"]["mismatch"]))
         return 4
     cpu_stream = mx.cpu
     measured = 0
