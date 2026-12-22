@@ -1409,7 +1409,7 @@ class BlockAttentionResidual(nn.Module):
         aware — so stacking banks along dim 1 with the already-stacked
         partial rows is exactly equivalent to the per-row calls
         (measured bitwise-equal on jw16)."""
-        blocks_all = mx.concatenate(block_states_list, axis=1)
+        blocks_all = _concat_banks(block_states_list)
         dims = partial_block_states.shape[-1]
         q = self.query.reshape(-1, dims)
         if (
@@ -1441,6 +1441,25 @@ class BlockAttentionResidual(nn.Module):
                 return mx.fast.rms_norm(out, nw, norm_eps).astype(mx.bfloat16)
             return (unweighted_rms_norm(out, norm_eps) * nw).astype(mx.bfloat16)
         return out
+
+
+_BANK_STACK_CACHE: dict = {}
+
+
+def _concat_banks(bs_list: list, axis: int = 1) -> mx.array:
+    """Memoized bank concat. mx arrays are immutable, and the cache
+    entry keeps the source arrays alive so no id can recycle while
+    its key exists. Saves the per-call CopyGeneralU128 chain (~1
+    dispatch per input) on every layer-step where the row group is
+    unchanged."""
+    key = (axis, *map(id, bs_list))
+    ent = _BANK_STACK_CACHE.get(key)
+    if ent is None:
+        if len(_BANK_STACK_CACHE) >= 64:
+            _BANK_STACK_CACHE.pop(next(iter(_BANK_STACK_CACHE)))
+        ent = (mx.concatenate(bs_list, axis=axis), bs_list)
+        _BANK_STACK_CACHE[key] = ent
+    return ent[0]
 
 
 def _banks_stackable(bs_list: list, partial_block_states: mx.array) -> bool:
@@ -1658,8 +1677,8 @@ class MessageInput(nn.Module):
         aware — so stacking the banks along dim 1 is exactly equivalent
         to the per-row calls (measured bitwise-equal on jw16). Returns
         one message tensor per bank, in order."""
-        blocks_all = mx.concatenate([b[0] for b in banks], axis=1)
-        partial_all = mx.concatenate([b[1] for b in banks], axis=0)
+        blocks_all = _concat_banks([b[0] for b in banks])
+        partial_all = _concat_banks([b[1] for b in banks], axis=0)
         q = self.query[loop_layer_idx : loop_layer_idx + 1].squeeze(0)
         out = _depth_attention(
             blocks_all, partial_all, q, use_kernel=not self.training
