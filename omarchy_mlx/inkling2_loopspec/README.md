@@ -197,6 +197,24 @@ Named follow-ups:
      batch — they stay per-row by design.
    - Verify each variant: tiny-model `test_loopspec_exact.py` (CPU,
      bit-exact) then realbench2 `exact=True` before any ratio claim.
+   - **Implemented 2026-12-22 (lane w7Y, `inkling_qkvr_conv_norm` row
+     mode):** the sg32 kernel gained flags bit 3 — `sb += t*3*C4` /
+     `nb += t*3*C4`, taps read the row's own state block (positions
+     0..2 only, no raw-row taps), the shifted state stores per row
+     (not just `t+1==count`). `dispatch_qkvr_norm` detects row mode
+     (`conv != nullptr && q_in.shape(0) > 1`), sets the flag and keeps
+     `kv_direct_eligible` off stacked outputs. The `fast.cpp` gate
+     (in `patches/mlx-fast-inkling-kv-conv-norm.patch`) relaxes to
+     `B*L <= 16`, `B > 1 => L == 1 && !transpose_qkv`, states
+     `{B, 3, C}`. `_iter_call_rows` runs the fused call once per
+     uniform group on stacked `q4/k4/v4/r4 [B,1,H,D]` + states
+     `[B,3,C]`; sdpa/KV write-back/o_proj stay per-row in order.
+     CPU-fallback verification PASS: per-row `_iter_call` vs batched
+     `_iter_call_rows` bitwise-identical on hidden, conv states and
+     KV cache contents (the `(2,1,4,16)` batched dispatch fired).
+     GPU-kernel verification still open — needs a wheel built with
+     the patched shader/host code, then `test_loopspec_exact.py` and
+     realbench2 `exact=True`.
 2. ~~Root-cause the schedule-fragile contamination~~ DONE (2026-12-21):
    prefill-convention artifact, fixed by whole-prompt prefill — see above.
 3. FlashLoop (token-sparse pass-3 prefill + sparse global attention + INT4

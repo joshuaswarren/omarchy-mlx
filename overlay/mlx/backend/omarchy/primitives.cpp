@@ -42548,13 +42548,18 @@ void dispatch_qkvr_norm(
       (params.aux_size & 3u) == 0u &&
       inkling_sg32_ok(encoder.device(), 32u) &&
       decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
+  // Batched decode rows ([B, 1, H, D] inputs with stacked [B, 3, C] conv
+  // states, B = N > 1): the sg32 kv-conv kernel runs one workgroup per row
+  // in row mode (flags bit 3). Cache-window pairing maps a single
+  // sequence's [1, L, Hkv, D] outputs and never applies to stacked rows.
+  const bool row_mode = conv != nullptr && q_in.shape(0) > 1;
   // Producer-direct KV write (1 <= N tokens): when the planner paired k and v
   // with a SliceUpdate pair, the sg32 kernel stores token t of head h straight
   // into its cache window at offset + h * head_stride + t * Dq (flags bit 2,
   // head strides in operation and out_strides[3]) and k and v become strided
   // views of the windows, so the pair's paste dispatch goes away. The 4-elem
   // window alignment keeps the kernel on its uvec2 stores.
-  const bool kv_direct_eligible = N >= 1u &&
+  const bool kv_direct_eligible = !row_mode && N >= 1u &&
       N <= omarchy::kMaxComputeGroupCountX &&
       (conv == nullptr || N <= 16u) && sg32_inputs &&
       (checked_item_offset(qo, qo.size(), tag, qo) & 3u) == 0u;
@@ -42643,6 +42648,9 @@ void dispatch_qkvr_norm(
     require_sg32_backed("InklingQkvrNormSg32KvConvBF16");
     uint32_t conv_bits = 0u;
     std::memcpy(&conv_bits, &conv->inv_scale, sizeof(uint32_t));
+    if (row_mode) {
+      params.flags |= 8u;
+    }
     params.lhs_size = checked_item_offset(conv->k_state, conv->k_state.size(), tag, qo);
     params.rhs_size = checked_item_offset(conv->v_state, conv->v_state.size(), tag, qo);
     params.reduce_size = checked_item_offset(conv->k_weight, conv->k_weight.size(), tag, qo);

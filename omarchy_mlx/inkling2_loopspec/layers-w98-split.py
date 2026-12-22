@@ -1870,32 +1870,172 @@ class DecoderLayer(nn.Module):
                     attn.k_proj(k_in),
                     attn.v_proj(v_in),
                 ]
-            outs = []
-            for k in range(B):
-                if on_next is not None:
-                    on_next(k)
-                kwargs = (
-                    {
-                        "gate": parts[2][k : k + 1],
-                        "sinks": parts[3][k : k + 1],
-                    }
-                    if packed
-                    else {}
-                )
-                outs.append(
-                    attn._conv_attend(
-                        q_in[k : k + 1],
-                        parts[0][k : k + 1],
-                        parts[4][k : k + 1],
-                        parts[5][k : k + 1],
-                        parts[1][k : k + 1],
-                        kvs[k],
-                        conv_states_rows[k],
-                        None,
-                        mtp_caps[k],
-                        **kwargs,
+            # Decode rows (S == 1) with uniform [1, 3, C] conv windows run the
+            # fused qkvr+conv+norm kernel once on the stacked [B, 1, H, D]
+            # batch in row mode; the sdpa, KV write-back and o_proj stay per
+            # row in row order, so the result is bit-identical to the per-row
+            # loop below.
+            batched_conv = (
+                S == 1
+                and B > 1
+                and attn.k_sconv.kernel_size == 4
+                and not any(mtp_caps)
+                and hasattr(mx.fast, "inkling_qkvr_conv_norm")
+                and os.environ.get("MLX_OMARCHY_INKLING_KV_CONV_NORM", "1")
+                != "0"
+                and all(
+                    a.dtype == mx.bfloat16
+                    for a in (
+                        parts[0],
+                        parts[1],
+                        parts[4],
+                        parts[5],
+                        attn.k_sconv.conv1d.weight,
+                        attn.v_sconv.conv1d.weight,
+                        attn.q_l2_clip.scale,
+                        attn.rel_l2_clip.scale,
                     )
                 )
+                and all(
+                    cs[0] is not None
+                    and cs[1] is not None
+                    and cs[0].shape == (1, 3, parts[4].shape[-1])
+                    and cs[1].shape == cs[0].shape
+                    and cs[0].dtype == mx.bfloat16
+                    and cs[1].dtype == mx.bfloat16
+                    for cs in conv_states_rows
+                )
+            )
+            if batched_conv:
+                K = attn.k_sconv.kernel_size
+                k_weight = attn.k_sconv.conv1d.weight
+                v_weight = attn.v_sconv.conv1d.weight
+                q4 = parts[0].reshape(B, 1, attn.num_heads, -1)
+                k4 = parts[4].reshape(B, 1, attn.num_key_value_heads, -1)
+                v4 = parts[5].reshape(B, 1, attn.num_key_value_heads, -1)
+                r4 = parts[1].reshape(B, 1, attn.num_heads, -1)
+                k_st = mx.concatenate(
+                    [cs[0] for cs in conv_states_rows], axis=0
+                )
+                v_st = mx.concatenate(
+                    [cs[1] for cs in conv_states_rows], axis=0
+                )
+                try:
+                    q_b, k_b, v_b, r_b, k_new, v_new = (
+                        mx.fast.inkling_qkvr_conv_norm(
+                            q4,
+                            attn.q_l2_clip.scale,
+                            k4,
+                            v4,
+                            r4,
+                            attn.rel_l2_clip.scale,
+                            k_st,
+                            k_weight,
+                            v_st,
+                            v_weight,
+                            attn.q_l2_clip.threshold,
+                            attn.rel_l2_clip.threshold,
+                            1.0 / math.sqrt(K + 1),
+                            1.0,
+                            attn.eps,
+                            False,
+                        )
+                    )
+                except TypeError:
+                    q_b, k_b, v_b, r_b, k_new, v_new = (
+                        mx.fast.inkling_qkvr_conv_norm(
+                            q4,
+                            attn.q_l2_clip.scale,
+                            k4,
+                            v4,
+                            r4,
+                            attn.rel_l2_clip.scale,
+                            k_st,
+                            k_weight,
+                            v_st,
+                            v_weight,
+                            attn.q_l2_clip.threshold,
+                            attn.rel_l2_clip.threshold,
+                            1.0 / math.sqrt(K + 1),
+                            1.0,
+                            attn.eps,
+                        )
+                    )
+                outs = []
+                for k in range(B):
+                    if on_next is not None:
+                        on_next(k)
+                    kwargs = (
+                        {
+                            "gate": parts[2][k : k + 1],
+                            "sinks": parts[3][k : k + 1],
+                        }
+                        if packed
+                        else {}
+                    )
+                    attn_row = attn._conv_sdpa_decode(
+                        q4[k : k + 1],
+                        k4[k : k + 1],
+                        v4[k : k + 1],
+                        r4[k : k + 1],
+                        conv_states_rows[k][0],
+                        k_weight,
+                        conv_states_rows[k][1],
+                        v_weight,
+                        kvs[k],
+                        K,
+                        kwargs,
+                    )
+                    conv_states_rows[k][0] = k_new[k : k + 1]
+                    conv_states_rows[k][1] = v_new[k : k + 1]
+                    if attn_row is not None:
+                        kvs[k].update_and_fetch(
+                            k_b[k : k + 1].transpose(0, 2, 1, 3),
+                            v_b[k : k + 1].transpose(0, 2, 1, 3),
+                        )
+                        outs.append(attn.o_proj(attn_row))
+                    else:
+                        outs.append(
+                            attn._attend(
+                                q_in[k : k + 1],
+                                q_b[k : k + 1],
+                                k_b[k : k + 1],
+                                v_b[k : k + 1],
+                                r_b[k : k + 1],
+                                kvs[k],
+                                normed=True,
+                                qkv_transposed=False,
+                                rel_raw=r4[k : k + 1],
+                                **kwargs,
+                            )
+                        )
+            else:
+                outs = []
+                for k in range(B):
+                    if on_next is not None:
+                        on_next(k)
+                    kwargs = (
+                        {
+                            "gate": parts[2][k : k + 1],
+                            "sinks": parts[3][k : k + 1],
+                        }
+                        if packed
+                        else {}
+                    )
+                    outs.append(
+                        attn._conv_attend(
+                            q_in[k : k + 1],
+                            parts[0][k : k + 1],
+                            parts[4][k : k + 1],
+                            parts[5][k : k + 1],
+                            parts[1][k : k + 1],
+                            kvs[k],
+                            conv_states_rows[k],
+                            None,
+                            mtp_caps[k],
+                            **kwargs,
+                        )
+                    )
             hidden_states = outs[0] if B == 1 else mx.concatenate(outs, axis=0)
         else:
             # FullDecoderLayer / FullAttention.
