@@ -1,4 +1,8 @@
-import sys, time
+import sys, time, os
+
+# Opt in to the row-batch single-ms decode sdpa (SDPA_ROWS kernels) for
+# this benchmark process; an explicit 0 stays a kill switch.
+os.environ.setdefault("MLX_OMARCHY_SDPA_SINGLE_MS_ROWS", "1")
 sys.path.insert(0, "/tmp/wg1-ink")
 import mlx.core as mx
 from mlx_lm.utils import load

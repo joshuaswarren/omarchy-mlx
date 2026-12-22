@@ -3190,9 +3190,7 @@ enum class ComputeKernel : uint16_t {
   // groups by (end, rot_idx, S). Bit-exact per row vs B single dispatches.
   // Appended before Count so earlier ComputeKernel ids stay stable.
   SdpaDecodeSingleMsRowsBF16Hd128,
-  SdpaDecodeSingleMsOutgateRowsBF16Hd128,
   SdpaDecodeSingleMsRowsShufflePBF16Hd128,
-  SdpaDecodeSingleMsOutgateRowsShufflePBF16Hd128,
   // 64-row nvfp4 twin of the V2 gather tile: half the accumulators per subgroup
   // (fewer GPRs, more resident workgroups per core). Same K order per cell.
   // Appended before Count so earlier ComputeKernel ids stay stable.

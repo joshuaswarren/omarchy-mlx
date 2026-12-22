@@ -38,6 +38,38 @@ WIRING_SCRIPT = ROOT / "scripts" / "check_compute_kernel_wiring.py"
 PARITY_GATE = ROOT / "scripts" / "ci" / "fused_parity_gate.py"
 
 
+def _preprocess(src: str, defines: dict[str, int]) -> str:
+    """Minimal GLSL preprocessor: evaluates flat `#if NAME` / `#if !NAME` /
+    `#else` / `#endif` blocks. The omarchy shaders use no `#elif` and no
+    nested expressions."""
+    out: list[str] = []
+    stack: list[bool] = []  # True while the current branch emits
+    for line in src.splitlines():
+        m = re.match(r"\s*#if\s+(!)?(\w+)\s*$", line)
+        if m:
+            val = bool(defines.get(m.group(2), 0))
+            stack.append((not val) if m.group(1) else val)
+            continue
+        m = re.match(r"\s*#(ifdef|ifndef)\s+(\w+)\s*$", line)
+        if m:
+            val = m.group(2) in defines
+            stack.append(val if m.group(1) == "ifdef" else not val)
+            continue
+        if re.match(r"\s*#else\s*$", line):
+            stack[-1] = not stack[-1]
+            continue
+        if re.match(r"\s*#endif\s*$", line):
+            stack.pop()
+            continue
+        if not stack or all(stack):
+            out.append(line)
+    return "\n".join(out)
+
+
+def _squash(src: str) -> str:
+    return re.sub(r"\s+", "", src)
+
+
 def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     strides = [1] * len(shape)
     for ax in range(len(shape) - 2, -1, -1):
@@ -143,7 +175,24 @@ class SdpaOutgateMultiTokenContractTests(unittest.TestCase):
 
     def test_shaders_and_host_support_multitoken_outgate_with_strided_gate(self):
         s_single = SINGLE_MS_SHADER.read_text(encoding="utf-8")
-        self.assertIn("params.rhs_size + head * params.output_size + q_row * params.operation + t", s_single)
+        # The gate offset expression is split by `#if SDPA_ROWS` in the
+        # source; check the two preprocessed layouts instead: the legacy
+        # q_row-stride form and the batched per-row gate stride form.
+        legacy = _squash(_preprocess(s_single, {"SDPA_OUTGATE": 1, "SDPA_ROWS": 0}))
+        self.assertIn(
+            _squash("params.rhs_size + head * params.output_size + q_row * params.operation + t"),
+            legacy,
+        )
+        rows = _squash(
+            _preprocess(s_single, {"SDPA_OUTGATE": 1, "SDPA_ROWS": 1})
+        )
+        self.assertIn(
+            _squash(
+                "params.rhs_size + row * params.batch_strides[5] +"
+                "head * params.output_size + q_row * params.operation + t"
+            ),
+            rows,
+        )
 
         s_p2 = SPLIT_P2_SHADER.read_text(encoding="utf-8")
         self.assertIn("params.rhs_size + head * params.output_size + q_row * params.operation + t * 4u", s_p2)
