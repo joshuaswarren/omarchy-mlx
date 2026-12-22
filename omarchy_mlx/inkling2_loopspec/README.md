@@ -288,6 +288,22 @@ plain moved 24.99→27.20 between runs while the loopspec arm improved
 `block_states` banks and `inkling_conv_sdpa_decode` per-row KV bases —
 both need new shader signatures (multi-day).
 
+**Status 2026-12-22d (lane w7Y, gate-weight repack kill — pure Python):**
+the CopyGeneralF32 dispatch floor (2064 copies, ~65/token, dominant
+single shape `count=147456` = one `[2304,64]` f32 weight) traced to
+`eval_gpu` calling `materialize_batched_matrix` on `wf`/`wm` **per call**
+— the checkpoint's `.weight` tensors are non-row-contiguous (transposed
+layout), and the fused `post`/`post_norm`/`pre_down` primitives repack
+them every invocation. `MessageGate` now lazily caches one
+`mx.contiguous` materialization per weight, keyed on weight identity so
+a swapped parameter invalidates the entry (stored on `__dict__`, never
+registered as a param). Census after the change: `kernel=55` dispatches
+2064 → **144**, and the remaining 144 are exactly the one-time cache
+fills themselves (12 looped layers × 4 gates × 3 weights) — steady-state
+weight repack is zero. Verified: `test_loopspec_exact.py` PASS,
+realbench2 128-token **exact=True**, loopspec arm 20.98→22.19 tok/s
+(+5.8%; ratio still contention-noisy at 0.77x — plain moved again).
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
