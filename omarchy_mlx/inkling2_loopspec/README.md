@@ -190,9 +190,36 @@ Named follow-ups:
      identical `k_state`/`v_state`/kv shapes, stack
      q4/k4/v4/r4 `[B,1,H,D]` + states `[B,3,C]`, un-gate
      `hidden_states.shape[0]==1` → N=B<=16.
-   - Same contract then extends to `inkling_conv_sdpa_decode` (per-row
-     `cache.keys/values` bases + per-row offsets — needs paged/row-offset
-     params). ~~`depth_attention*`~~ DONE 2026-12-22f: the kernel's
+   - Same contract then extends to `inkling_conv_sdpa_decode` — concrete
+     scope measured 2026-12-22h: at the `_conv_sdpa_decode` call site
+     every operand except `past_keys`/`past_values` is already a stacked
+     `[B,...]` tensor (`q4/k4/v4/r4/kst/vst/kw/vw/sinks/gate`), so the
+     only per-row buffers are the two `RotatingKVCache` views. Design:
+     keep the push-constant `Params` unchanged (row 0 bases), add
+     binding 16 = readonly `RowMeta` buffer `{u32 nrows; u32
+     stride[N_OPERANDS]; struct {pk_off,pv_off,S} rows[]}` — `gy=B`,
+     each buffer read gains `row*stride[i]`, `matrix_k` reads
+     `rows[row].S`. The KV pool comes from `BatchRotatingKVCache`
+     ([B,Hkv,L,D] keys/values, one `update_and_fetch` per step) — the
+     row engine hands it a per-shape-group instance instead of per-row
+     `RotatingKVCache`s. Same-stage rows share `S` so `matrix_k` stays
+     uniform per group. bitwise-equal only if every per-row read picks
+     the same bytes — verify the same way (test_loopspec_exact CPU,
+     then realbench2 exact=True on a wheel build).
+     Census 2026-12-22h (16 tokens, post-0b9c2151b): kernel ids are
+     `ComputeKernel` enum ordinals — 934 QmmVecWordSubgroupBF16Q8G64R2S16W2
+     (3482), 613 QmmVecWordSubgroupBF16Q8G64 (1825), 1128 CopyGeneralU128
+     (1720), 1274 QmmVecQ8G64Batch2BF16 (1080), 1439
+     InklingRelLogitsMask2DNormBF16 (1061), 1072
+     SdpaDecodeSingleMsOutgateBF16Hd128 (1061 — the scoped target),
+     1077 InklingMessageGatePreDownR2Vec4Sg32BF16 (1008), 1062
+     InklingRmsNormCastVec4Sg32BF16 (1008). Note 1439 dispatches
+     gy=Hq*L and reads r by (row,head) strides — already row-aware;
+     its per-row calls may batch in pure Python where rows share the
+     (end, rot_idx, S) scalar tuple (same-stage rows share cache
+     offsets). SdpaDecodeRowsBF16Hd128 (enum 531) is a verify-row
+     kernel (gy=q_len, one shared KV), not a per-row-KV batch kernel.
+     ~~`depth_attention*`~~ DONE 2026-12-22f: the kernel's
      `blocks` arg was already `(K,N,D)` per-row-bank aware — pure Python
      stacking. ~~fp32 message-gate Linears not bit-stable~~ corrected
      same day: the fused `pre_down`/`post_norm` paths are bitwise-equal
