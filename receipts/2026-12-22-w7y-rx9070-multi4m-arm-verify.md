@@ -1,7 +1,7 @@
 # RX 9070 (RADV GFX1201) — Multi-4M R2S15 arm isolation: admission verified, no headroom — w7y
 
 RSI-1 sprint probe (Joshua #12799/#12812). Profile-first, one concrete
-hypothesis, 0-ULP token parity, matched interleaved timing. Receipts-only;
+hypothesis, token-id parity, matched interleaved timing. Receipts-only;
 no code changes.
 
 ## Environment
@@ -91,16 +91,21 @@ prefill-inflated window 0 pair). The other pair at or below 1.0 is window
 together; the pairing is what removes it. Excluding the marked pairs 0 and
 15, per-window medians are OFF 2.5505 ms vs ON 2.1155 ms.
 
-The R2S15-4M tile runs the same 4-weight group **~14% faster** per
-dispatch on matched work (~0.53 ms/token saved, ~1.7% of decode
-GPU-busy). Flip verified: the `4M` kernel is absent from every OFF-arm
+The table's means are not matched work: OFF includes the 24 prefill
+dispatches in window 0. Dropping pair 0 from both arms leaves 47 pairs,
+1128 dispatches each: OFF 149.07 us vs ON 131.04 us. On that matched work
+the R2S15-4M tile takes **12.1% less GPU time** per dispatch, 0.43 ms/token
+saved, ~1.4% of decode GPU-busy. The ON arm still carries the window-15
+spike there; dropping pair 15 as well gives 149.87 vs 121.36 us, 19.0% less,
+0.68 ms/token, ~2.2%. Flip verified: the `4M` kernel is absent from every OFF-arm
 window and vice versa — the delta is the named pair only.
 
-**0-ULP parity:** an 8-round process probe (4 ON / 4 OFF full rounds,
+**Token parity:** an 8-round process probe (4 ON / 4 OFF full rounds,
 ctx 512, 48 tokens each) produced greedy toksha `7e122cc5a5c00c51` on
-every round of both arms — token-identical streams, confirming the
-established rule that slot/column geometry changes are 0-ULP (the
-per-lane K accumulation order is unchanged).
+every round of both arms: the token ids are identical. Logits were not
+compared, so this is not a measured 0-ULP result. The expectation that
+the arms are 0-ULP rests on the per-lane K accumulation order being
+unchanged.
 
 ## Per-window data (auditable; raw NDJSON noted below)
 
@@ -133,10 +138,10 @@ Paired OFF/ON ratios, in order:
 ## Verdict
 
 Falsified dead-end for a speedup sprint: the shipped default is already
-the better arm on RADV; there is nothing to change. ~1.7% of decode GPU
-is already banked by the admission (independently measured as +4.16%
-e2e tok/s in the December-11 receipt — the two are consistent: 1.7% of
-GPU-busy plus reduced gap pressure under a serial chain).
+the better arm on RADV; there is nothing to change. ~1.4% of decode GPU
+time on matched work is already banked by the admission. The December-11
+receipt measured +4.16% e2e tok/s for the same arm; this probe does not
+measure where the rest of that gain comes from.
 
 ## Remaining open lever (for the next sprint)
 
