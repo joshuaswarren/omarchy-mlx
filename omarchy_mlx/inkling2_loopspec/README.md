@@ -416,13 +416,33 @@ non-selfnorm Params ([0]=q [1]=k [2]=v [3]=mask [4]=sinks [5]=gate
 per-row strides since same-stage rows share S — `matrix_k` stays a
 scalar. 4 kernels registered (Rows/OutgateRows + ShuffleP twins),
 `glslangValidator` clean on all define combos. Remaining for the
-vertical slice: (a) an `mx.fast.inkling_sdpa_decode_rows`-style
-primitive + eval_gpu that binds stacked q/mask/sinks/gate + pooled
-[B,Hkv,S,D] K/V, fills the 7 strides, dispatches grid (Hq,B,1);
-(b) `BatchRotatingKVCache` in the row engine's per-shape groups
-instead of per-row RotatingKVCache, with the grouped
-(end,rot_idx,S) rows calling it once; (c) sibling Rows variant of
-InklingRelLogitsMaskNorm; (d) wheel build + bitwise verify on jw16.
+vertical slice: (b) `BatchRotatingKVCache` in the row engine's
+per-shape groups instead of per-row RotatingKVCache, with the
+grouped (end,rot_idx,S) rows calling it once; (c) sibling Rows
+variant of InklingRelLogitsMaskNorm; (d) wheel build + bitwise
+verify on jw16.
+
+**Status 2026-12-22j (lane w7Y, SDPA_ROWS host dispatch — a404ed460):**
+step (a) landed inside the existing
+`ScaledDotProductAttention::eval_gpu` single-ms block instead of a
+new primitive — a `batch > 1 && q_len == 1` call now dispatches the
+Rows kernels when `MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1` (opt-in,
+default-off). The 7 batch strides ride `ComputeParams`
+lhs_gap..q_headstride (u32 30–36, exactly where the shader's
+`batch_strides[7]` sits in the pushed struct). The outgate resolver
+admits batched tail [B,*] + gate [B,1,H,D]/contiguous and returns a
+`gate_batch_stride`; `sinks_rows` admits a per-row [B,Hq] table
+(shared [1,Hq]/[Hq] broadcast via stride 0). Split-ms and the
+generic fallback were re-pinned to `batch == 1` so the relaxed
+outer gate cannot leak batched calls into non-rows arms. Sibling
+arm ordering verified: the batched decode_batch_ok native route
+(`!has_sinks_` only) and the online-rope arm (`inputs.size()==3`)
+sit before/behind without interception. Remaining: (b) Python-side
+row stacking in `_attend` (q/k/v [B,Hq,1,D] from a pooled
+BatchRotatingKVCache, mask [B,1,1,S] or broadcast, sinks [B,Hq] or
+shared, gate [B,1,H,D]) + env opt-in; (c) the 1439 mask Rows
+sibling; (d) wheel build + `test_loopspec_exact` + realbench2
+exact=True on jw16.
 
 ## Files
 
