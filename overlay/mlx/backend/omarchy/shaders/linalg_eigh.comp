@@ -7,9 +7,12 @@
 // uplo-mirrored dense A and converges to the diagonal; the vectors buffer
 // starts at identity and accumulates the rotations. Convergence criterion:
 // a sweep that performs no rotation, where |a_pq| below eps-scaled
-// thresholds is zeroed instead of rotated; the host raises a named error
-// through status 3 when the 60-sweep cap is hit, never a silently wrong
-// answer. Eigenvalues sort ascending through a shared permutation, applied
+// thresholds is zeroed instead of rotated, or whose largest |a_pq| is
+// negligible against the matrix scale (the case of an exactly
+// rank-deficient block, where the pair-relative test cannot converge); the
+// host raises a named error through status 3 when the 60-sweep cap is hit,
+// never a silently wrong answer. Eigenvalues sort ascending through a
+// shared permutation, applied
 // to the values output and, when vectors are requested, staged through the
 // finished work buffer.
 //
@@ -62,6 +65,8 @@ shared float rot_c;
 shared float rot_s;
 shared uint rot_count;
 shared float rot_defect;
+shared float rot_max_off;
+shared float matrix_scale;
 shared uint converged;
 shared uint perm[1024];
 
@@ -103,6 +108,25 @@ void main() {
     rot_count = 0u;
     converged = 0u;
   }
+  // Matrix scale for the sweep-level convergence test: the largest absolute
+  // entry of the mirrored matrix. Orthogonal rotations preserve it up to
+  // rounding, and a plain max overflows nowhere float32 inputs are finite.
+  {
+    float local_max = 0.0f;
+    for (uint idx = tid; idx < n * n; idx += 256u) {
+      local_max = max(local_max, abs(work.values[base + idx]));
+    }
+    red[tid] = local_max;
+  }
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    float scale = 0.0f;
+    for (uint i = 0u; i < 256u; ++i) {
+      scale = max(scale, red[i]);
+    }
+    matrix_scale = scale;
+  }
   memoryBarrierBuffer();
   barrier();
 
@@ -111,6 +135,7 @@ void main() {
     if (tid == 0u) {
       rot_count = 0u;
       rot_defect = 0.0;
+      rot_max_off = 0.0f;
     }
       memoryBarrierBuffer();
     barrier();
@@ -141,8 +166,9 @@ void main() {
                   : abs(apq) / scale;
             }
           }
-          rot_defect = max(rot_defect, defect);
-          if (apq == 0.0f || defect <= 1.1920929e-7f) {
+            rot_defect = max(rot_defect, defect);
+            rot_max_off = max(rot_max_off, abs(apq));
+            if (apq == 0.0f || defect <= 1.1920929e-7f) {
             // Off-diagonal already negligible: pin it to exact zero.
             work.values[base + p * n + q] = 0.0;
             work.values[base + q * n + p] = 0.0;
@@ -207,9 +233,19 @@ void main() {
         }
       }
     }
-    if (tid == 0u && (rot_count == 0u || rot_defect <= 1e-6f)) {
-      converged = 1u;
-    }
+      // Three ways a sweep counts as the last one. The first two are the
+      // pair-relative tests. Inside an exactly rank-deficient block the
+      // diagonals are rounding noise, so a noise-level off-diagonal has a
+      // pair-relative defect near 1: the pairs keep re-polluting each other
+      // and the first two tests never fire (a rank-1 4 x 4 hit the 60-sweep
+      // cap with every off-diagonal below 1e-8 of the matrix scale). The
+      // third test ends the sweep when every off-diagonal is negligible
+      // against the matrix scale, the backward-error bound Jacobi aims for.
+      if (tid == 0u &&
+          (rot_count == 0u || rot_defect <= 1e-6f ||
+           rot_max_off <= 16.0f * 1.1920929e-7f * matrix_scale)) {
+        converged = 1u;
+      }
       memoryBarrierBuffer();
     barrier();
     if (converged == 1u) {

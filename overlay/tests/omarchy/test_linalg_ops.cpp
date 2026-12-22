@@ -1847,7 +1847,7 @@ TEST_CASE("batched linalg writes every matrix past the one-dispatch clamp") {
   }
 }
 
-TEST_CASE("eigh and eigvalsh handle zero-diagonal and rank-deficient symmetric matrices") {
+TEST_CASE("eigh and eigvalsh handle zero-diagonal and large-magnitude symmetric matrices") {
   if (!compute_available()) {
     return;
   }
@@ -1935,6 +1935,18 @@ TEST_CASE("eigh and eigvalsh handle zero-diagonal and rank-deficient symmetric m
     HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
     expect_close(to_float(vtv), host_identity(n), 1e-4, "eigh 4x4 hollow VtV=I");
   }
+}
+
+// Exactly rank-deficient inputs. Inside the zero eigenspace every entry is
+// rounding noise, so the pair-relative Jacobi convergence test never fires
+// there; before the matrix-scale test in linalg_eigh.comp these hit the
+// 60-sweep cap ("[Eigh::eval_gpu] Jacobi sweep limit (60) exceeded without
+// convergence") although the matrix was diagonal to below 1e-8 of its scale.
+TEST_CASE("eigh handles exactly rank-deficient symmetric matrices") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
 
   // 4x4 rank-1 symmetric matrix v v^T (repeated zero eigenvalues: {0, 0, 0, 30}).
   {
@@ -1962,6 +1974,55 @@ TEST_CASE("eigh and eigvalsh handle zero-diagonal and rank-deficient symmetric m
     expect_close(to_float(av), to_float(vd), 1e-4, "eigh 4x4 rank-1 AV=VD");
     HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
     expect_close(to_float(vtv), host_identity(n), 1e-4, "eigh 4x4 rank-1 VtV=I");
+  }
+
+  // 6x6 rank-2: u1 u1^T + u2 u2^T with integer u (exact in float32), so the
+  // spectrum is {0, 0, 0, 0, |u1|^2 = 6, |u2|^2 = 14} exactly.
+  {
+    const int n = 6;
+    const double u1[6] = {1.0, 2.0, 0.0, 0.0, 1.0, 0.0};
+    const double u2[6] = {0.0, 0.0, 3.0, 1.0, 0.0, 2.0};
+    HostMatrix a(n * n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        a[i * n + j] = u1[i] * u1[j] + u2[i] * u2[j];
+      }
+    }
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto [w, v] = linalg::eigh(device, "L", stream);
+    auto w_flat = readback_f32(stream, w);
+    auto v_flat = readback_f32(stream, v);
+    expect_close(w_flat, HostMatrix{0.0, 0.0, 0.0, 0.0, 6.0, 14.0}, 1e-4, "eigh 6x6 rank-2 spectrum");
+    HostMatrix vm = reshape(v_flat, 0, n, n);
+    HostMatrix av = host_matmul(a, vm, n, n, n);
+    HostMatrix vd(n * n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        vd[i * n + j] = vm[i * n + j] * w_flat[j];
+      }
+    }
+    expect_close(to_float(av), to_float(vd), 1e-4, "eigh 6x6 rank-2 AV=VD");
+    HostMatrix vtv = host_matmul(host_transpose(vm, n, n), vm, n, n, n);
+    expect_close(to_float(vtv), host_identity(n), 1e-4, "eigh 6x6 rank-2 VtV=I");
+  }
+
+  // Values only takes the same path through the sweep.
+  {
+    const double vec[5] = {1.0, -2.0, 3.0, 0.5, 4.0};
+    const int n = 5;
+    double norm = 0.0;
+    for (double x : vec) {
+      norm += x * x;
+    }
+    HostMatrix a(n * n, 0.0);
+    for (int i = 0; i < n; ++i) {
+      for (int j = 0; j < n; ++j) {
+        a[i * n + j] = vec[i] * vec[j];
+      }
+    }
+    array device = device_matrix(stream, a, Shape{n, n});
+    auto vals = readback_f32(stream, linalg::eigvalsh(device, "L", stream));
+    expect_close(vals, HostMatrix{0.0, 0.0, 0.0, 0.0, norm}, 1e-4, "eigvalsh 5x5 rank-1 spectrum");
   }
 }
 
