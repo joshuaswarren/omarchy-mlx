@@ -40,6 +40,8 @@ on:
       - 'scripts/ci/fused_parity_gate.py'
       - 'tests/test_fused_parity_gate.py'
       - 'receipts/*-g14c-*-parity.json'
+      - 'scripts/ci/quant_dispatch_parity.py'
+      - 'tests/test_quant_dispatch_parity.py'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -81,6 +83,10 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
           python3 scripts/ci/fused_parity_gate.py check
+      - name: Test the quantization dispatch parity gate rules
+        # Every rule fails on the one drift it exists for, against a
+        # synthetic Metal tree, so the controls need no prepared source.
+        run: python3 -m unittest discover -s tests -p test_quant_dispatch_parity.py -v
       - name: Prepare patched MLX tree
         run: bash scripts/prepare-mlx.sh
       - name: Configure (CPU-only, omarchy backend, tests on)
@@ -96,6 +102,11 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
+      - name: Check the quantization dispatch parity table against the pinned Metal source
+        # The prepared tree is what lets the gate re-derive the Metal dispatch
+        # (route order, M >= 4 / K < 1024 ladder, gemv / steel_matmul split,
+        # ops.cpp admission sets) and hold the table to it.
+        run: python3 scripts/ci/quant_dispatch_parity.py check
       - name: Syntax-check omarchy translation units
         run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --require-tests
       - name: Syntax-check omarchy translation units (clang)
@@ -145,7 +156,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
-      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce, fused-parity and capability-simulation unit tests
+      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce, fused-parity, quantization-dispatch-parity and capability-simulation unit tests
         run: |
           cmake --build .work/build --target omarchy_custom_kernel_translate_tests \
             omarchy_vocab_tail_tests omarchy_sdpa_decode_mask_layout_tests \
@@ -156,7 +167,7 @@ jobs:
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
             omarchy_sdpa_causal_ragged_tests \
-            omarchy_conv_gemm_decomp_tests
+            omarchy_conv_gemm_decomp_tests omarchy_quant_dispatch_parity_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
         # The static check validates G14C-only records. This step runs every
         # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
@@ -165,6 +176,16 @@ jobs:
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
           python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
+      - name: Run the quantization dispatch parity gate (software Vulkan, 120 s budget)
+        # One doctest case per table row (affine Q4, affine Q8, dense BF16;
+        # both weight layouts; decode and prefill rows). Each case's
+        # MLX_OMARCHY_STEP_TIMELINE must show a dispatched ComputeKernel of
+        # the row's Metal dispatch class and none of its forbidden family.
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          python3 scripts/ci/quant_dispatch_parity.py run --build .work/build --budget 120
       - name: Run the capability-simulation unit tests (software Vulkan, every simulated profile)
         # test_capability_simulation.cpp pins which part takes which device.h
         # route (greedy word, qmm_*, sdpa_*, gdn_*) and asserts the gate-chosen

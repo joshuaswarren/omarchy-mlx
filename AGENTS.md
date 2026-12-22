@@ -180,6 +180,8 @@ Published docs, READMEs, model cards, release notes, and posts state what works 
   `omarchy_take_fill_tests`, `omarchy_conv_tests`,
   `omarchy_complex_ops_tests`, `omarchy_select_layout_tests`,
   `omarchy_fast_regression_tests`, `omarchy_scatter_determinism_tests`,
+  `omarchy_quant_dispatch_parity_tests` (Metal/Vulkan quantization
+  dispatch parity: Q4, Q8 and dense BF16 in both weight layouts),
   `omarchy_eq_math_tests`, `omarchy_fused_chain_tests`,
   `omarchy_error_contract_tests`, `omarchy_ane_bundle_tests`, plus the
   `omarchy_capability_sim_tests` profile matrix. Running a subset of the
