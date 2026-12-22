@@ -560,6 +560,18 @@ Started by the assistant manager, the shim claims its reservation before any wei
 The oMLX route has no verified server-side context cap and prints a warning.
 Module routes use an in-repository allowlist for Laya and Bonsai; arbitrary catalog-named Python modules never execute.
 
+## Model warm-cache eviction policy
+
+The warm cache is the downloaded-weights cache under the Hugging Face hub directory (`models--*` folders). Copies there are re-downloadable, so serve may free them; a RESIDENT service is never touched — eviction only ever removes cache directories, it never stops a running worker.
+
+Policy (implemented once, in `serve/mlx_omarchy_serve/warm_cache.py`):
+
+- Eviction runs only at a would-be DISK refusal for a new download, inside `cmd_serve` before the refusal is printed — never proactively, and never for memory admission. The memory gate stays conservative and refuses instead of evicting (a memory-driven eviction could kill a model another lane is about to use).
+- Order: least-recently-used first, where recency is the newest file mtime inside the model's cache directory.
+- Protected: repo ids listed in the pins file are never selected. The pins file is `warm-cache-pins` under the data root (`$MLX_OMARCHY_HOME`, default `~/.local/share/mlx-omarchy/`), one repo id per line, `#` comments. Empty pins file (or none) means everything cached is evictable.
+- The plan stops as soon as freed bytes cover the download need. If the evictable set cannot cover it, everything evictable is removed anyway (partial eviction) and the serve attempt still refuses; the refusal names the pins file so the operator can see what was protected and either pin less or free space by hand.
+- Only `models--*` directories are candidates. Local-path models and anything outside the hub cache are never touched.
+
 ## Offline operation
 
 After the runtime and model artifacts are prepared, `--offline` or `MLX_OMARCHY_OFFLINE=1` disables catalog refresh and model downloads.
