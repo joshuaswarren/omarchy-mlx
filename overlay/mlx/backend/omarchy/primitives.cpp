@@ -4096,25 +4096,41 @@ void dispatch_softmax(
   std::optional<array> dense_sinks;
   if (sinks != nullptr) {
     if (sinks->ndim() == 2) {
-      // Per-query sinks have shape (q_len, heads); softmax rows are ordered
-      // (batch, heads, q_len, k_len), so transpose to contiguous (heads, q_len)
-      // and index with (row / 1) % (heads * q_len) = h * q_len + qi.
       const array& s2d = ensure_dense(
           *sinks, sinks->flags().row_contiguous, dense_sinks_in, encoder, s);
       const int sq = s2d.shape(0);
       const int sh = s2d.shape(1);
-      array sinks_t(Shape{sh, sq}, s2d.dtype(), nullptr, {});
-      sinks_t.copy_shared_buffer(
-          s2d,
-          Strides{1, sh},
-          array::Flags{true, false, true},
-          s2d.data_size(),
-          0);
-      sinks = &ensure_dense(sinks_t, false, dense_sinks, encoder, s);
-      params.operation = 1u;
-      params.rhs_offset = checked_item_offset(*sinks, sinks->size(), name, out);
-      params.matrix_m = 1u;
-      params.matrix_n = checked_u32(sinks->size(), name, out);
+      if (q_len == 1 && sq > 1) {
+        // Per-row sinks of shape (batch, heads) for batched decode
+        // (q_len == 1, batch > 1): a per-query table would need
+        // shape(0) == q_len == 1, so sq > 1 can only be the per-row form.
+        // Softmax rows are ordered (batch, heads) here, so the contiguous
+        // table indexes directly: head = row % (batch * heads) = row.
+        sinks = &s2d;
+        params.operation = 1u;
+        params.rhs_offset =
+            checked_item_offset(s2d, s2d.size(), name, out);
+        params.matrix_m = 1u;
+        params.matrix_n = checked_u32(s2d.size(), name, out);
+      } else {
+        // Per-query sinks have shape (q_len, heads); softmax rows are
+        // ordered (batch, heads, q_len, k_len), so transpose to contiguous
+        // (heads, q_len) and index with
+        // (row / 1) % (heads * q_len) = h * q_len + qi.
+        array sinks_t(Shape{sh, sq}, s2d.dtype(), nullptr, {});
+        sinks_t.copy_shared_buffer(
+            s2d,
+            Strides{1, sh},
+            array::Flags{true, false, true},
+            s2d.data_size(),
+            0);
+        sinks = &ensure_dense(sinks_t, false, dense_sinks, encoder, s);
+        params.operation = 1u;
+        params.rhs_offset =
+            checked_item_offset(*sinks, sinks->size(), name, out);
+        params.matrix_m = 1u;
+        params.matrix_n = checked_u32(sinks->size(), name, out);
+      }
     } else {
       sinks = &ensure_dense(
           *sinks, sinks->flags().row_contiguous, dense_sinks, encoder, s);

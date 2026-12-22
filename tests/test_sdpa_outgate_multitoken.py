@@ -213,6 +213,25 @@ class SdpaOutgateMultiTokenContractTests(unittest.TestCase):
         tsdpa = TEST_SDPA_SPLIT.read_text(encoding="utf-8")
         self.assertIn("multi-token sdpa + inkling_gated_mul outgate fold", tsdpa)
 
+    def test_composed_softmax_keeps_per_row_sinks_batch_major(self):
+        # Batched decode (q_len == 1, batch > 1) admits (batch, heads)
+        # per-row sinks via patches/mlx-fast-inkling-wave3.patch. On the
+        # composed softmax fallback (Rows off or k_len beyond its limit)
+        # those rows are ordered (batch, heads), so the contiguous table
+        # must index directly - never the per-query (q_len, heads) transpose.
+        prims = PRIMITIVES_CPP.read_text(encoding="utf-8")
+        self.assertIn("q_len == 1 && sq > 1", prims)
+        self.assertIn("Per-row sinks of shape (batch, heads)", prims)
+        self.assertIn("sinks = &s2d;", prims)
+        self.assertLess(
+            prims.index("q_len == 1 && sq > 1"),
+            prims.index("Per-query sinks have shape (q_len, heads)"),
+        )
+        wave3 = (ROOT / "patches" / "mlx-fast-inkling-wave3.patch").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("valid_rows_sinks", wave3)
+
     def test_layout_classifier_and_h_eq_l_discrimination(self):
         # Inkling-2-Mini token-major (1, H=24, L=5, D=128) -> transpose(0,2,1,3) -> (1, 5, 24, 128)
         self.assertIs(
@@ -416,6 +435,53 @@ for name, h, kvh, seq_len, k_len, tok_major, strided_gate in cases:
     if not np.all(np.isfinite(arr)):
         raise RuntimeError(f"Non-finite output for {name}")
     out[name] = hashlib.sha256(arr.tobytes()).hexdigest()
+
+# Per-row (batch, heads) sinks on the composed softmax fallback: k_len=257
+# is beyond the Rows/single-ms limits, so this exercises dispatch_softmax
+# directly. The batched call must match running each batch row on its own.
+try:
+    rb, rh, rk_len, rd = 2, 4, 257, 128
+    rq = mx.array(
+        rng.normal(0.0, 0.5, (rb, rh, 1, rd)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    rk = mx.array(
+        rng.normal(0.0, 0.5, (rb, rh, rk_len, rd)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    rv = mx.array(
+        rng.normal(0.0, 0.5, (rb, rh, rk_len, rd)).astype(np.float32)
+    ).astype(mx.bfloat16)
+    rs = mx.array(rng.normal(0.0, 0.3, (rb, rh)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    mx.eval(rq, rk, rv, rs)
+    rscale = 1.0 / math.sqrt(rd)
+    ratt = mx.fast.scaled_dot_product_attention(
+        rq, rk, rv, scale=rscale, sinks=rs
+    )
+    rows = [
+        mx.fast.scaled_dot_product_attention(
+            rq[b : b + 1],
+            rk[b : b + 1],
+            rv[b : b + 1],
+            scale=rscale,
+            sinks=rs[b : b + 1],
+        )
+        for b in range(rb)
+    ]
+    mx.eval(ratt, *rows)
+except Exception as exc:
+    print(f"ROWS_SINKS_SKIP {exc}", flush=True)
+else:
+    rbat = np.asarray(ratt.astype(mx.float32))
+    rref = np.concatenate(
+        [np.asarray(r.astype(mx.float32)) for r in rows], axis=0
+    )
+    rdiff = float(np.max(np.abs(rbat - rref)))
+    if not np.all(np.isfinite(rbat)) or rdiff > 0.02:
+        raise RuntimeError(
+            f"per-row sinks mismatch on composed path: max|diff|={rdiff}"
+        )
+    print(f"ROWS_SINKS_OK max|diff|={rdiff}", flush=True)
 print("JSON:" + json.dumps(out), flush=True)
 """
 

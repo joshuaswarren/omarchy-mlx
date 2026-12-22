@@ -623,14 +623,18 @@ alone does not clear a uniform >=1.0x gate; the fused whole-visit kernel
 remains the load-bearing path, with MTP as a prompt-conditional
 accelerant where it already wins standalone.
 
-**Status 2026-12-22q (lane w7Y, dispatch census — ceiling proof):**
+**Status 2026-12-22q (lane w7Y, dispatch census — ceiling estimate):**
 `mlx_omarchy_trace_snapshot` (ctypes on libmlx.so) around 63 decode
 tokens on m2, same checkpoint/prompt: plain 74,687 dispatches
 (1,186/token, 36.2 ms/token, ~30.5 us/dispatch) vs loopspec 90,578
 (1,438/token, 50.2 ms/token, ~34.9 us/dispatch), barriers ~43.8k both.
 Arithmetic: fusing away ALL 252 extra dispatches/token (~8.8 ms) still
-leaves ~41 ms/token vs plain's 36.2 — a perfect whole-visit fused
-kernel caps the ratio at ~0.88x. The residual ~5 ms/token is real GPU
+leaves ~41 ms/token vs plain's 36.2 — if each removed dispatch saved
+the observed mean elapsed time and everything else stayed unchanged, a
+perfect whole-visit fused kernel would cap the ratio at ~0.88x. That
+is an estimate, not a bound: mean time per dispatch includes compute,
+and dispatch counts alone do not measure overhead or bound what fusion
+can save. The residual ~5 ms/token is real GPU
 work on dropped speculative rows (0.66 tok/step at 47% waste), which
 no kernel structure removes. **The row-batched LoopSpec direction is
 saturated below 1.0x on this model/backend** — the fused-step kernel
@@ -643,7 +647,7 @@ offline replay of greedy streams (128 tokens, prompt included as
 history): k-gram oracle hits 51-60% on code/facts with 25-37%
 coverage, 38% on story with 10% coverage — worse than the early-exit
 oracle's 58% at 100% coverage on every axis. Combined with the census
-ceiling (~0.88x fully-fused) and the MTP prompt-conditional result,
+estimate (~0.88x fully-fused) and the MTP prompt-conditional result,
 every cheap lever is now priced: the loopspec deficit decomposes as
 ~8.8 ms/token dispatch overhead (252 extra dispatches) + ~5 ms/token
 real GPU work on the 47% of speculative rows that get dropped. Raising
@@ -656,7 +660,7 @@ available oracle (early-exit 58%, MTP 42% story/strong code, n-gram
 loopspec vs plain greedy across 4 prompt classes on m2 (N=96): story
 0.75x (57% hits), code 0.74x (63%), facts 0.80x (70%), json 0.70x
 (61%). No prompt class rescues the ratio — even 70% hits leave 0.80x,
-consistent with the census ceiling (~0.88x fully-fused). The row-batch
+consistent with the census estimate (~0.88x fully-fused, unproven bound). The row-batch
 LoopSpec direction is closed on this model/backend: it needs both a
 materially better oracle than any measured candidate AND deeper verify
 batches; neither exists in the shipped machinery. The PR now carries
