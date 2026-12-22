@@ -8,7 +8,7 @@ gated-delta step on LFM3-shaped inputs (vectorized per-channel gamma forces
 the seq kernel; T <= 8 and masks also route there).
 
 The flag is a per-dispatch config read: legs pin it with
-mx.core.config.scoped_update so env and thread caches cannot leak between
+mx.config.scoped_update so env and thread caches cannot leak between
 arms. A companion parity contract lives in
 scripts/check-gdn-seq-slc-pf-exact.py (bit-identical outputs, run it first —
 a bench number against a divergent kernel is not evidence).
@@ -41,7 +41,7 @@ def make_inputs(b, t, hk, hv, dk, dv, vecg, masked):
 
 def leg(pf, args, reps):
     t0 = time.perf_counter()
-    with mx.core.config.scoped_update(MLX_OMARCHY_GDN_SEQ_PF=pf):
+    with mx.config.scoped_update(MLX_OMARCHY_GDN_SEQ_PF=pf):
         for _ in range(reps):
             out, st = mx.fast.gated_delta_update(
                 *args[:5], initial_state=args[5], mask=args[6])

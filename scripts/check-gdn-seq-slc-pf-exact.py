@@ -45,7 +45,7 @@ def make_inputs(vectorized_g, masked):
 
 
 def run(pf, args):
-    with mx.core.config.scoped_update(MLX_OMARCHY_GDN_SEQ_PF=pf):
+    with mx.config.scoped_update(MLX_OMARCHY_GDN_SEQ_PF=pf):
         out, state = mx.fast.gated_delta_update(*args[:5], initial_state=args[5], mask=args[6])
     mx.eval(out, state)
     return out, state
