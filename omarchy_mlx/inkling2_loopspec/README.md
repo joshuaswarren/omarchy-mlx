@@ -245,6 +245,27 @@ bit-identical real-checkpoint stream, realbench2 ~0.75x — the merge
 gate is still unmet; only the named fused/compiled step kernel cuts the
 remaining per-row work.
 
+**Status 2026-12-22b (lane w7Y, qkvr row-mode kernel on GPU):** the
+`inkling_qkvr_conv_norm` row-mode variant (shader flag bit 3; per-row
+conv-state bases `sb + t*3*C4`, state write per row, kv-direct pairing
+gated off under row mode) landed via `patches/mlx-fast-inkling-kv-conv-norm.patch`
++ `primitives.cpp` + `layers-w98-split.py::_iter_call_rows` batched branch.
+Verified on jw16 (16" M1 Max, honeykrisp Vulkan) inside wheel
+`mlx-omarchy-0.32.4.dev202612220612+diag.0ad001b`: `test_loopspec_exact.py`
+PASS; realbench2 128-token on `Inkling-2-Mini-oQ4e-mtp` — plain 24.99 tok/s,
+loopspec 20.36 tok/s, **ratio 0.81x, exact=True** (stats: steps=193,
+exits=161, hits=95, dropped=64, batched_steps=193 — the fused path fired
+every step). Up from ~0.75x on the un-fused batched engine but still under
+the 1.0x gate: the per-row dispatch floor that remains is `attention_input`
+/`mlp_input` (`depth_attention*` banks can't stack across different
+block_states shapes), `_conv_sdpa_decode` per row, and the fp32 message
+gates — plus the unchanged draft economics (~64 dropped draft rows of 193
+visits). Next lever candidates, cheapest first: batch `attention_input`
+within same-shape groups only where block_states shapes match (they don't,
+by stage); a fused depth_attention+conv mega-step (the multi-day kernel);
+or draft-schedule economics (the hit/cost math above, unchanged by this
+kernel).
+
 ## Files
 
 - `loopspec.py` — the verified batched engine (`loopspec_generate_step`).
