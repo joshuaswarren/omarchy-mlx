@@ -1,0 +1,482 @@
+[
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.3202025438658893,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.211299028247595,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 233.9537445222959,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.1890784953720868,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 239.64794696075842,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 0,
+  "load1": 2.2119140625
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.2565619652159512,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 2.009449992328882,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 5.906642531044781,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.2156034461222589,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 8.44134099315852,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 42.797680536750704,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 49.91217143833637,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 0,
+  "load1": 2.19482421875
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.22360350703820586,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 1.3022859347984195,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 5.929975945036858,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.20097848027944565,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 7.225866429507732,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 42.324139503762126,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 44.19048596173525,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 1,
+  "load1": 2.19482421875
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.4814099995419383,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.224214027635753,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 231.79550701752305,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.110182492993772,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 245.5734685063362,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 1,
+  "load1": 2.19482421875
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.2145994696766138,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.18133803177625,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 232.58193349465728,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.101099536754191,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 237.1855375240557,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 2,
+  "load1": 3.140625
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.33099850406870246,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 2.1567409858107567,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 7.152865990065038,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.21358300000429153,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 7.616259972564876,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 42.84819605527446,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 45.331457047723234,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 2,
+  "load1": 3.140625
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.3118529566563666,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 1.4524520374834538,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 5.952037521637976,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.21701998775824904,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 6.4024110324680805,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 42.41959343198687,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 45.79351597931236,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 3,
+  "load1": 3.048828125
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.3471609563566744,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.833082924596965,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 229.99519854784012,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.203202409669757,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 234.13101094774902,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 3,
+  "load1": 3.048828125
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.4187435153871775,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 28.7392110330984,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 232.96845046570525,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.1295369477011263,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 235.11310445610434,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 4,
+  "load1": 3.048828125
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.3425820032134652,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 2.3165320744737983,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 6.120724021457136,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.21643599029630423,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 7.054553483612835,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 44.211727974470705,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 55.344201042316854,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 4,
+  "load1": 3.125
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.2574574900791049,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 1.6732009826228023,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 5.939724505878985,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.21387398010119796,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 6.330639938823879,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 42.18731902074069,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 44.44495448842645,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 5,
+  "load1": 3.125
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.3074525049887598,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.38853995874524,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 233.17899298854172,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.1465994757600129,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 232.15287004131824,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 5,
+  "load1": 3.03466796875
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.5407019527629018,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.850663035176694,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 231.74028447829187,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.1346410028636456,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 234.71843550214544,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 6,
+  "load1": 3.03466796875
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.2725195372477174,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 2.2242399863898754,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 5.940599017776549,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.2165405312553048,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 7.378155016340315,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 44.486764003522694,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 45.48790445551276,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 6,
+  "load1": 3.03466796875
+ },
+ {
+  "arm": "fused",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 0.3218734636902809,
+   "sha": "7ff7ad84b8dcfbe7"
+  },
+  "nemochonk_t32": {
+   "ms": 2.072699018754065,
+   "sha": "9e0d7b558e582f87"
+  },
+  "nemochonk_t256": {
+   "ms": 6.278201995883137,
+   "sha": "0b2d9c904c7310bd"
+  },
+  "dory2_decode": {
+   "ms": 0.219686480704695,
+   "sha": "ed4b0b8d8ad4fb0f"
+  },
+  "dory2_t256": {
+   "ms": 6.381847022566944,
+   "sha": "22e8f4e0eeed0d1a"
+  },
+  "nemochonk_t2048": {
+   "ms": 42.77616593753919,
+   "sha": "d949c424adc9a8cb"
+  },
+  "dory2_t2048": {
+   "ms": 45.3745715203695,
+   "sha": "c69ef42f340bc28c"
+  },
+  "pair": 7,
+  "load1": 3.1923828125
+ },
+ {
+  "arm": "composed",
+  "device": "Apple M1 (G13G B1)",
+  "nemochonk_decode": {
+   "ms": 1.4116819947957993,
+   "sha": "6432caeaf5569d53"
+  },
+  "nemochonk_t32": {
+   "ms": 29.902325943112373,
+   "sha": "6da7e2df9b442021"
+  },
+  "nemochonk_t256": {
+   "ms": 240.3384594945237,
+   "sha": "5a8d3039a07b21a2"
+  },
+  "dory2_decode": {
+   "ms": 1.141098968219012,
+   "sha": "32a861816a75de0a"
+  },
+  "dory2_t256": {
+   "ms": 234.4273580238223,
+   "sha": "9651b0c25b2b3827"
+  },
+  "pair": 7,
+  "load1": 3.1923828125
+ }
+]

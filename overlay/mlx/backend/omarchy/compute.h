@@ -3346,6 +3346,12 @@ enum class ComputeKernel : uint16_t {
   // both walks (-DGDN_PF_WIDE -DGDN_NO_STATE_TILE), bit-identical. Appended
   // before Count so earlier ComputeKernel ids stay stable.
   GatedDeltaDecodeConvNormBF16PfGqaBurstWide,
+  // GatedDeltaPrefillBF16 with any number of (k, v, beta) steps per query
+  // token (Gated DeltaProduct) and a rectangular state, at Dk = 128 and 64
+  // (shaders/gated_delta_prefill.comp -DPRODUCT). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatedDeltaProductBF16,
+  GatedDeltaProductK64BF16,
   Count,
 };
 

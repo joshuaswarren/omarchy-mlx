@@ -28595,12 +28595,17 @@ bool GatedDeltaUpdate::use_fallback(
     const int Dv,
     const bool has_mask,
     Stream s,
-    const bool raw_gates) {
+    const bool raw_gates,
+    const int steps) {
   // The mask rides into the primitive (scalar per-token validity): the
   // fused kernels apply load+skip, so a mask no longer forces the
-  // composed fallback on its own.
-  (void)has_mask;
-  if (Dk != 128 || Dv != 128 || Hk <= 0 || Hv % Hk != 0) {
+  // composed fallback on its own. Any other step count or state shape needs
+  // the product kernel: no mask, no raw gates, Dk 64 or 128 and Dv in whole
+  // 32-row workgroups.
+  const bool one_step_square = steps == 1 && Dk == 128 && Dv == 128;
+  const bool product = !has_mask && !raw_gates && (Dk == 64 || Dk == 128) &&
+      Dv > 0 && Dv % 32 == 0;
+  if (!(one_step_square || product) || Hk <= 0 || Hv % Hk != 0) {
     return true;
   }
   // G18G (Apple M6): the fused forward miscomputes there
@@ -28949,6 +28954,11 @@ void GatedDeltaUpdate::eval_gpu(
   int Dk = q.shape(3);
   int Hv = v.shape(2);
   int Dv = v.shape(3);
+  // (k, v, beta) steps per query token. Several steps (Gated DeltaProduct) or
+  // a state other than 128 x 128 is served only by the scan at the end of this
+  // function; use_fallback admitted the shape.
+  const int steps = T > 0 ? k.shape(1) / T : 1;
+  const bool product = steps > 1 || Dk != 128 || Dv != 128;
 
   // Batched decode (T == 1, no padding mask) runs the fused decode kernel
   // over B * Hv heads; every per-sequence input is [B, 1, Hv, .]. Masked
@@ -28957,9 +28967,8 @@ void GatedDeltaUpdate::eval_gpu(
   static const bool gdn_decode_batch =
       decode_path_override("MLX_OMARCHY_GDN_DECODE_BATCH") != 0;
   bool fused_ready =
-      (B == 1 || (gdn_decode_batch && T == 1 && !has_mask)) && Hk > 0 &&
-      Hv % Hk == 0 &&
-      Dk == 128 && Dv == 128 &&
+      (B == 1 || (gdn_decode_batch && T == 1 && !product && !has_mask)) &&
+      Hk > 0 && Hv % Hk == 0 &&
       q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
       v.dtype() == bfloat16 &&
       ((h0.dtype() == float32 && outputs.at(1).dtype() == float32) ||
@@ -28982,7 +28991,7 @@ void GatedDeltaUpdate::eval_gpu(
     fused_ready = fused_ready &&
         (beta.dtype() == bfloat16 || beta.dtype() == float32);
   }
-  bool decode_shape = fused_ready && T == 1 &&
+  bool decode_shape = fused_ready && T == 1 && !product &&
       (raw_gates_mode ||
        (g.dtype() == bfloat16 && beta.dtype() == bfloat16));
   // compute_g produces float32 gates (exp of f32), so the fused path
@@ -28996,9 +29005,9 @@ void GatedDeltaUpdate::eval_gpu(
   // token axis (one workgroup per head, sequential scan; state rides hf).
   // g is [B,T,H] (scalar decay) or [B,T,H,Dk] (per-channel decay; the
   // kernel takes a push-constant flag).
-  bool prefill_shape = !raw_gates_mode && fused_ready && T > 1 &&
+  bool prefill_shape = !raw_gates_mode && fused_ready && (T > 1 || product) &&
       (g.ndim() == 3 || g.ndim() == 4) &&
-      outputs.at(0).shape() == v.shape();
+      (product || outputs.at(0).shape() == v.shape());
   if (decode_shape || prefill_shape) {
     // Strided inputs (in-model callers pass v sliced from a fused qkv
     // projection) are materialized below into dense temporaries recorded
@@ -29214,6 +29223,7 @@ void GatedDeltaUpdate::eval_gpu(
       ? (recur32_vec4_env[0] != '0')
       : recur32_vec4_default;
   const bool pre_will_recur32 = fused_ready && !decode_shape && prefill_shape &&
+      !product &&
       !has_mask && g.ndim() == 3 && B == 1 && Dk == 128 && Dv == 128 &&
       h0.dtype() == float32 && hf.dtype() == float32 &&
       pre_recur32_mode != 0 && static_cast<uint32_t>(T) >= pre_recur32_min_t &&
@@ -29246,12 +29256,12 @@ void GatedDeltaUpdate::eval_gpu(
       !use_gdn_dec_coal && !use_recur32_vec4) {
     const int rep = Hv / Hk;
     auto expand = [&](const array& x) {
-      array wide(Shape{B, T, Hv, Dk}, x.dtype(), nullptr, {});
+      array wide(Shape{B, x.shape(1), Hv, Dk}, x.dtype(), nullptr, {});
       wide.set_data(allocate_omarchy(wide.nbytes()));
       copy_gpu_inplace(
           x,
           wide,
-          Shape{B * T, Hk, rep, Dk},
+          Shape{B * x.shape(1), Hk, rep, Dk},
           Strides{static_cast<int64_t>(Hk) * Dk, Dk, 0, 1},
           Strides{static_cast<int64_t>(Hv) * Dk, static_cast<int64_t>(rep) * Dk, Dk, 1},
           /*i_offset=*/0,
@@ -29500,7 +29510,7 @@ void GatedDeltaUpdate::eval_gpu(
              ? 2
              : (omarchy::env_flag("MLX_OMARCHY_GDN_RECUR32") ? 1 : 0));
   const uint32_t gdn_recur32_min_t = gdn_recur32_mode == 2 ? 2u : 64u;
-  const bool gdn_recur32 = gdn_recur32_mode != 0 &&
+  const bool gdn_recur32 = gdn_recur32_mode != 0 && !product &&
       g.ndim() == 3 && static_cast<uint32_t>(T) >= gdn_recur32_min_t &&
       (gdn_caps.subgroup_size == 32u ||
        gdn_caps.subgroup_size_32_admitted_max_wg >= 128u);
@@ -29642,7 +29652,7 @@ void GatedDeltaUpdate::eval_gpu(
     const bool gdn_nax_sg32 = (gdn_caps.subgroup_size == 32u ||
                                gdn_caps.subgroup_size_32_admitted_max_wg >= 32u) &&
         (gdn_caps.subgroup_operations & kGdnNaxSgFeatures) == kGdnNaxSgFeatures;
-    if (fused_ready && T >= kGdnCoopmatMinTokens && !has_mask &&
+    if (fused_ready && T >= kGdnCoopmatMinTokens && !product && !has_mask &&
         g.ndim() == 3 && !coopmat_gdn_disabled &&
         h0.dtype() == float32 && hf.dtype() == float32 &&
         Dk == 128 && Dv == 128 && Hv > 0 &&
@@ -29717,7 +29727,7 @@ void GatedDeltaUpdate::eval_gpu(
   }
 #endif
   const bool gdn_coopmat = fused_ready && T >= kGdnCoopmatMinTokens &&
-      !has_mask && g.ndim() == 3 && !coopmat_gdn_disabled &&
+      !product && !has_mask && g.ndim() == 3 && !coopmat_gdn_disabled &&
       gdn_caps.cooperative_matrix_f32_8 && gdn_caps.subgroup_size == 32u;
   const bool gdn_batch = gdn_coopmat && gdn_batch_env &&
       kGdnCoopmatBatchSharedBytes <= gdn_caps.max_compute_shared_memory_size;
@@ -29868,6 +29878,8 @@ void GatedDeltaUpdate::eval_gpu(
   // about 1.3x pass 0 alone and beats pass 0 plus the chunk-parallel pass 1
   // (3.2 ms against 5.2 ms at T = 1024 on the Arc Pro B60).
   // MLX_OMARCHY_GDN_PREFILL_CHUNKED=1 restores the 64-token chunks.
+  // The scan walks recurrence steps, so T counts them from here on.
+  T *= steps;
   static const bool gdn_chunked =
       omarchy::env_flag("MLX_OMARCHY_GDN_PREFILL_CHUNKED");
   const uint32_t kGdnChunk =
@@ -29909,6 +29921,7 @@ void GatedDeltaUpdate::eval_gpu(
   params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
   params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
   params.dims = static_cast<uint32_t>(T);
+  params.reduce_size = static_cast<uint32_t>(steps);
   params.lhs_gap = kGdnChunk;
   params.rhs_gap = chunks;
   uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) |
@@ -29935,10 +29948,15 @@ void GatedDeltaUpdate::eval_gpu(
       snapshot_binding};
   // The hoisted-products build is bit-identical to the previous form (see the
   // shader header); MLX_OMARCHY_GDN_PREFILL_LEGACY=1 runs the previous build.
-  static const omarchy::ComputeKernel scan_kernel =
+  static const omarchy::ComputeKernel one_step_kernel =
       omarchy::env_flag("MLX_OMARCHY_GDN_PREFILL_LEGACY")
       ? omarchy::ComputeKernel::GatedDeltaPrefillLegacyBF16
       : omarchy::ComputeKernel::GatedDeltaPrefillBF16;
+  const omarchy::ComputeKernel scan_kernel = !product ? one_step_kernel
+      : Dk == 64 ? omarchy::ComputeKernel::GatedDeltaProductK64BF16
+                 : omarchy::ComputeKernel::GatedDeltaProductBF16;
+  const uint32_t scan_groups_x = static_cast<uint32_t>(Hv) *
+      (product ? static_cast<uint32_t>(Dv) / 32u : kGdnWorkgroupsPerHead);
   // Pass 0: prefix scan, snapshots at chunk boundaries. A single chunk
   // has no boundary to snapshot, so pass 1 restores from h0 directly and
   // pass 0 is skipped (it wrote nothing).
@@ -29948,7 +29966,7 @@ void GatedDeltaUpdate::eval_gpu(
         scan_kernel,
         bindings,
         params,
-        static_cast<uint32_t>(Hv) * kGdnWorkgroupsPerHead,
+        scan_groups_x,
         1,
         1);
   }
@@ -29958,7 +29976,7 @@ void GatedDeltaUpdate::eval_gpu(
       scan_kernel,
       bindings,
       params,
-      static_cast<uint32_t>(Hv) * kGdnWorkgroupsPerHead,
+      scan_groups_x,
       chunks,
       1);
 }

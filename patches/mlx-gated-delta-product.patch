@@ -1,0 +1,204 @@
+--- a/mlx/backend/cuda/primitives.cpp
++++ b/mlx/backend/cuda/primitives.cpp
+@@ -31,7 +31,8 @@
+     const int Dv,
+     const bool has_mask,
+     Stream s,
+-    const bool raw_gates) {
++    const bool raw_gates,
++    const int steps) {
+   return true;
+ }
+ 
+--- a/mlx/backend/metal/gated_delta_update.cpp
++++ b/mlx/backend/metal/gated_delta_update.cpp
+@@ -87,8 +87,9 @@
+     const int Dv,
+     const bool has_mask,
+     Stream s,
+-    const bool raw_gates) {
+-  if (s.device == Device::cpu) {
++    const bool raw_gates,
++    const int steps) {
++  if (s.device == Device::cpu || steps > 1) {
+     return true;
+   }
+   return !supported_gated_delta_shape(Hk, Dk, Hv, Dv);
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -61,7 +61,8 @@
+     const int Dv,
+     const bool has_mask,
+     Stream s,
+-    const bool raw_gates) {
++    const bool raw_gates,
++    const int steps) {
+   return true;
+ }
+ 
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2290,6 +2290,21 @@
+   int Hv = v.shape(2);
+   int Dv = v.shape(3);
+ 
++  // Gated DeltaProduct: k, v and beta may carry R steps per token of q and
++  // gates. The state decays once, before a token's first step, and is read
++  // out once, after its last.
++  const int R = T > 0 ? k.shape(1) / T : 1;
++  if (k.shape(1) != T &&
++      (R < 2 || k.shape(1) != R * T || v.shape(1) != k.shape(1) ||
++       beta.shape(1) != k.shape(1) || g.shape(1) != T)) {
++    std::ostringstream msg;
++    msg << "[gated_delta_update] k, v and beta must carry the same whole "
++        << "number of steps per token of q and gates but got q " << q.shape()
++        << ", k " << k.shape() << ", v " << v.shape() << ", gates "
++        << g.shape() << " and beta " << beta.shape() << ".";
++    throw std::invalid_argument(msg.str());
++  }
++
+   if (state_at && intermediate_states) {
+     throw std::invalid_argument(
+         "[gated_delta_update] Pass at most one of state_at and intermediate_states.");
+@@ -2313,9 +2328,16 @@
+   // dtypes the fused route accepts (bf16, Hk == Hv, Dk == Dv == 128, the
+   // primitive's fused_ready) are split: any other input keeps the single
+   // batched composed fallback instead of one synchronized fallback per row.
+-  if (B > 1 && T > 1 && state_step == 0 && out_dtype == bfloat16 &&
+-      Hk == Hv && Dk == 128 && Dv == 128 &&
+-      !GatedDeltaUpdate::use_fallback(Hk, Dk, Hv, Dv, mask_.has_value(), s)) {
++  // Several steps or a state other than 128 x 128 runs one kernel, at every T,
++  // that takes bf16, a scalar decay and no intermediate states.
++  const bool product = R > 1 || Dk != 128 || Dv != 128;
++  const bool composed =
++      GatedDeltaUpdate::use_fallback(
++          Hk, Dk, Hv, Dv, mask_.has_value(), s, /*raw_gates=*/false, R) ||
++      (product &&
++       (state_step > 0 || g.ndim() != 3 || out_dtype != bfloat16));
++  if (B > 1 && state_step == 0 && out_dtype == bfloat16 &&
++      (product || (T > 1 && Hk == Hv)) && !composed) {
+     auto row = [&](const array& a, int b) {
+       Shape start(a.ndim(), 0), stop = a.shape();
+       start[0] = b;
+@@ -2360,7 +2382,7 @@
+   bool has_mask = mask_.has_value();
+   auto mask = has_mask ? astype(*mask_, bool_, s) : array(false);
+ 
+-  auto fallback = [B, T, Hk, Dk, Hv, Dv, has_mask, state_step, s](
++  auto fallback = [B, T, R, Hk, Dk, Hv, Dv, has_mask, state_step, s](
+                       std::vector<array> inputs) {
+     auto out_dtype = inputs[0].dtype();
+     auto q = inputs[0];
+@@ -2389,10 +2411,7 @@
+         return squeeze(slice(a, start, stop, s), 1, s);
+       };
+       auto q_t = get_t(q, t);
+-      auto k_t = get_t(k, t);
+-      auto v_t = get_t(v, t);
+       auto g_t = get_t(g, t);
+-      auto beta_t = get_t(beta, t);
+       array mask_t = has_mask ? get_t(mask, t) : array(true);
+ 
+       auto state_prev = state;
+@@ -2403,19 +2422,24 @@
+ 
+       auto state_next = multiply(state_prev, decay, s);
+ 
+-      auto kv =
+-          sum(multiply(state_next, expand_dims(k_t, -2, s), s),
+-              -1,
+-              false,
+-              s); // [B,H,Dv]
+-
+-      auto delta = subtract(v_t, kv, s);
+-      delta = multiply(delta, expand_dims(beta_t, -1, s), s);
+-
+-      state_next =
+-          add(state_next,
+-              multiply(expand_dims(delta, -1, s), expand_dims(k_t, -2, s), s),
+-              s);
++      for (int step = t * R; step < (t + 1) * R; step++) {
++        auto k_t = get_t(k, step);
++        auto v_t = get_t(v, step);
++        auto beta_t = get_t(beta, step);
++        auto kv =
++            sum(multiply(state_next, expand_dims(k_t, -2, s), s),
++                -1,
++                false,
++                s); // [B,H,Dv]
++
++        auto delta = subtract(v_t, kv, s);
++        delta = multiply(delta, expand_dims(beta_t, -1, s), s);
++
++        state_next =
++            add(state_next,
++                multiply(expand_dims(delta, -1, s), expand_dims(k_t, -2, s), s),
++                s);
++      }
+ 
+       if (has_mask) {
+         auto state_mask = expand_dims(mask_t, {-1, -2, -3}, s);
+@@ -2453,8 +2477,7 @@
+     return std::vector<array>{out, stack(states, 0, s)};
+   };
+ 
+-  if (GatedDeltaUpdate::use_fallback(Hk, Dk, Hv, Dv, has_mask, s) ||
+-      config::get("MLX_GATED_DELTA_FALLBACK", 0)) {
++  if (composed || config::get("MLX_GATED_DELTA_FALLBACK", 0)) {
+     return fallback({q, k, v, g, beta, h0, mask});
+   }
+ 
+@@ -2488,7 +2511,7 @@
+   // kernel prologue. Larger T falls back to the composed gates + scan so
+   // prefill semantics (f32 gates, no bf16 rounding of the decay) hold.
+   auto s = to_stream(s_);
+-  if (queries.shape(1) != 1) {
++  if (queries.shape(1) != 1 || keys.shape(1) != 1) {
+     auto beta = sigmoid(b_in, s);
+     auto g = exp(
+         negative(
+@@ -3124,6 +3147,7 @@
+ 
+   // The fused vjp takes the cotangent of the final state only.
+   if (state_step_ > 0 || primals.size() != 6 ||
++      primals[1].shape(1) != primals[0].shape(1) ||
+       GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream()) ||
+       config::get("MLX_GATED_DELTA_VJP_FALLBACK", 0)) {
+     return Custom::vjp(primals, cotangents, argnums, outputs);
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -844,7 +844,9 @@
+       // decode kernels where its forward/prefill family still composes
+       // (G18G: decode verified on whitelisted driver builds, forward
+       // still miscomputes). Every other caller keeps the default.
+-      const bool raw_gates = false);
++      const bool raw_gates = false,
++      // (k, v, beta) steps per query token (Gated DeltaProduct above 1).
++      const int steps = 1);
+ 
+   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override {
+@@ -872,7 +874,10 @@
+         break;
+       }
+     }
+-    return {inputs[2].shape(), st};
++    // v may carry several steps per query token; the output has one row each.
++    Shape out = inputs[2].shape();
++    out[1] = inputs[0].shape(1);
++    return {std::move(out), st};
+   }
+   auto state() const {
+     return std::make_tuple(nullptr, raw_gates_);
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -677,6 +677,9 @@
+                 gamma (array): Decay rates in linear space with shape
+                     ``[B, T, Hv]`` or ``[B, T, Hv, Dk]``.
+                 beta (array): Delta update rates with shape ``[B, T, Hv]``.
++                    ``k``, ``v`` and ``beta`` may instead carry ``R * T``
++                    steps (Gated DeltaProduct): the state decays before a
++                    token's first step and is read out after its last.
+                 initial_state (array, optional): Initial state with shape
+                     ``[B, Hv, Dv, Dk]``. Default: zeros.
+                 mask (array, optional): Boolean mask with shape ``[B, T]``.
