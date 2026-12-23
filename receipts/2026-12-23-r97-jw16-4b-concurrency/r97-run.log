@@ -1,1 +1,4 @@
 == build: version: 1.2.0-dev (build 13409, commit e2dd959dea)
+n8 client_wall_8streams=5849.007094786
+RESULT n1: tokens=64 wall=0.00s agg=0.00 tok/s
+RESULT n8: tokens=512 wall=5849.01s agg=0.09 tok/s

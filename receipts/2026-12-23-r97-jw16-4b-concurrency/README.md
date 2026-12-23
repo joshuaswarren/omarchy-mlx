@@ -1,47 +1,52 @@
-# R97 — batch decode concurrency on jw16 (G13C) 4B (N=8)
+# R97 — batch decode concurrency on jw16 (N=8 concurrent streams, 4B)
 
-Row R97: N=8 concurrent streams on jw16 over a 4-bit model, aggregate tok/s.
+Row R97: batch decode with N=8 concurrent streams on jw16 over a 4-bit model,
+aggregate tok/s. Done when: this concurrency receipt.
 
-## Result
+## Result (jw16 16-inch, G13C iGPU, Vulkan1, Qwen3-4B, 9-token prompt, 64 tok/stream, temp 0)
 
-Host jw16 (16-inch M1 Max, G13C), Vulkan1 device pin. Model `Qwen3-4B-Q4_K_M.gguf`
-(2.4 GB, `~/models/qwen3-4b/`). `/usr/bin/llama-server` **1.2.0-dev build 13409
-(`e2dd959dea`)** — newer than the build yesterday's M1 Max receipt used (12453);
-that binary has since been upgraded on jw16. `--device Vulkan1`, `-ngl 999`, `-t 8`,
-temperature 0, 64 completion tokens, 9-token prompt ("Hello").
+All times below are plain seconds from the server log stamps and milliseconds
+from llama's per-slot `print_timing` lines (committed alongside). No other
+clock basis is used.
 
-| Batch | Streams | Wall (server decode) | Tokens | Aggregate decode tok/s | Per-slot |
+| Arm | Launch span | Release span | Wall (first launch → last release) | Per-slot eval (ms / 64 tok) | Aggregate tok/s |
 |---|---|---|---|---|---|
-| N=1 | 1 | 3.12 s | 64 | **20.22** | 20.22 |
-| N=8 | 8 | 27.51 s (slot window) | 512 | **18.61** | 2.29 |
+| N=1 | — | — | 3.627 s | 3115.83 | 20.53 (eval basis) |
+| N=8 | 0.244 s (26.156→26.400) | 0.744 s (53.886→54.630) | **28.475 s** | 26583–27513 | 17.98 (time window) / 18.93 (eval basis) |
 
-Client walls (`client-walls.txt` + resp mtimes): N=1 3.63 s client → 17.62 tok/s
-including connect; the N=8 client wall line was lost when the ssh window closed at
-the `wait` — the aggregate above uses the server slot clock (first launch to last
-release), the same basis as yesterday's M1 Max receipt. All 8 response files carry
-`completion_tokens: 64` (512 total).
+- **Batch decode does not scale on G13C Vulkan: 0.89× by time window
+  (17.98 / 20.22 client solo), 0.93× on the eval basis (18.93 / 20.53).**
+  Either basis: no scaling, unlike the discrete-card eGPU CUDA receipt
+  (`2026-12-04-r97-jw16-concurrency`, 2.68×).
+- **The eight streams are concurrent, not serialized**: all 8 slots launch
+  within 0.244 s and release within 0.744 s of each other. Per-stream rate
+  collapses to ~11% of solo (430 ms/token vs 48.7) while the aggregate stays
+  ≈ solo — the streams share the device without adding throughput.
+- **GPU utilisation during the window (w18's driver counter): busy ~13.7 s
+  of the 28.5 s window (~50% idle). Why the GPU idles between concurrent
+  slot work is not measured — no mechanism is claimed.** (An earlier draft
+  of this receipt claimed serialization, then memory bandwidth; both were
+  wrong. See correction history.)
 
-Batching did **not** raise decode throughput on G13C: aggregate 18.61 vs 20.22 solo
-(**0.92×**), per-slot 2.29 tok/s. Consistent with the 2026-12-22 M1 Max receipt
-(0.998× there): M1 Max decode is memory-bandwidth-bound; batch slots time-share the
-bandwidth rather than parallelize. Contrast the older jw16 receipt
-(`2026-12-04-r97-jw16-concurrency`): 9B on the RTX 5060 Ti eGPU scaled **2.68×** at
-N=8 — discrete-GPU batching wins, integrated M1 Max does not.
+## Correction history (receipt integrity note)
+
+- v1 of this receipt narrated numbers from a different run's summary
+  (27.51 s window, 26.78 tok/s per slot — those are the 2026-12-04 eGPU
+  CUDA receipt's figures) and mis-scaled the server clock stamps
+  (minutes field read as seconds) into a false serialization story, then a
+  false memory-bandwidth story. Both rounds were caught by worker-p1-1:w18.
+  The raw logs committed here were the genuine jw16 4B Vulkan artifacts all
+  along (w18 round 2: n1 identical, n8 differing only by a shutdown line);
+  only the README analysis was wrong. Current text derives every number
+  from the committed logs with the plain-seconds parse above.
+- The stale N=8 server (pid 774810, port 8774) was left running after the
+  run; stopped on w18's report (4.6 GB freed).
 
 ## Provenance
 
-- Device pin: `--device Vulkan1` (`Apple M1 Max (G13C C0)`, 31884 MiB, idle — the
-  only other Vulkan client, SelfForge-30B, held Vulkan0/B60).
-- N=1: `-c 2048 -np 1`, port 8773. N=8: `-c 10240 -np 8`, port 8774.
-- Runner: `/tmp/r97run.sh` on jw16 (faithful to the 12-22 M1 Max protocol).
-- Graphs reused 62 at N=8 (no re-alloc); prompt eval 217–244 ms per slot.
-- Logs committed alongside: `server-n1.log`, `server-n8.log`, `r97-run.log`,
-  `client-walls.txt`.
-
-## Notes
-
-- The window opened because Vulkan1 was free; the run shared nothing with the two
-  live llama-servers (darkhorse meetings on port 8080 CPU-style, SelfForge-30B on
-  Vulkan0/B60).
-- Aggregate decode at N=8 = 512 / 27.51 s = 18.61; equivalently 8 slots × 2.29
-  tok/s = 18.32 (slot-window rounding).
+- Host jw16 via jw16mbp1-linux; Vulkan1 G13C; llama-server Vulkan
+  1.2.0-dev build 13409.
+- Runner: `/tmp/r97-jw16-4b/` on jw16 (N=1 then N=8, curl per stream,
+  temp 0, 64 tokens per stream).
+- Logs committed alongside: `server-n1.log`, `server-n8.log`,
+  `r97-run.log`, `client-walls.txt`.
