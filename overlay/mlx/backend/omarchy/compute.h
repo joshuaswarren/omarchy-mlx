@@ -3346,6 +3346,10 @@ enum class ComputeKernel : uint16_t {
   // both walks (-DGDN_PF_WIDE -DGDN_NO_STATE_TILE), bit-identical. Appended
   // before Count so earlier ComputeKernel ids stay stable.
   GatedDeltaDecodeConvNormBF16PfGqaBurstWide,
+  // Fused hyper-connection combine for prompt rows (shaders/hc_combine.comp,
+  // 256 lanes): sigmoid(up) * normed averaged over the hc streams in one
+  // dispatch. Appended before Count so earlier ComputeKernel ids stay stable.
+  HcCombineBF16,
   Count,
 };
 

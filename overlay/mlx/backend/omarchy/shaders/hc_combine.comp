@@ -1,0 +1,81 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused hyper-connection combine (qwen4_exp GatedResidual, prompt rows):
+//   mixed[r*d + i] = (1/hc) * sum_c sigmoid(up[r*hc*d + c*d + i]) * normed[r*hc*d + c*d + i]
+// One dispatch for the composed Sigmoid -> Multiply -> Sum -> Multiply chain, bit-exact
+// to it: the sigmoid, the product, the sum and the scale each round to bf16 where the
+// composed kernels store. Same arithmetic as the epilogue of hc_mix_up_combine.comp.
+
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer UpIn {
+  uint16_t v[];
+} up_in;
+layout(set = 0, binding = 1, std430) readonly buffer Normed {
+  uint16_t v[];
+} normed;
+layout(set = 0, binding = 2, std430) writeonly buffer Mixed {
+  uint16_t v[];
+} mixed;
+
+layout(push_constant) uniform Params {
+  uint count;          // rows * d outputs
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // element offset of up
+  uint rhs_offset;     // element offset of normed
+  uint output_offset;  // element offset of mixed
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // hc, d
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_load(uint16_t v) {
+  return uintBitsToFloat(uint(v) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16u) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+void main() {
+  const uint hc = params.shape[0];
+  const uint d = params.shape[1];
+  const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  const float scale = bf16_load(bf16_store(1.0 / float(hc)));
+  for (uint index = gl_GlobalInvocationID.x; index < params.count; index += stride) {
+    const uint base = (index / d) * hc * d + index % d;
+    // From +0.0, so a sum of negative zeros is +0.0, as ReduceGeneral has it.
+    precise float mix = 0.0;
+    for (uint c = 0u; c < hc; ++c) {
+      const uint o = base + c * d;
+      const float u = bf16_load(up_in.v[params.lhs_offset + o]);
+      const float gate = bf16_load(bf16_store(1.0 / (1.0 + exp(-u))));
+      mix += bf16_load(bf16_store(gate * bf16_load(normed.v[params.rhs_offset + o])));
+    }
+    mixed.v[params.output_offset + index] =
+        bf16_store(bf16_load(bf16_store(mix)) * scale);
+  }
+}

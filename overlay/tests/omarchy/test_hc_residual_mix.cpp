@@ -11,6 +11,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/compute.h"
@@ -475,6 +476,108 @@ TEST_CASE("hc_inject is byte-exact against the composed broadcast chain") {
       omarchy::trace::counters().last_dispatched_kernel.load(),
       static_cast<int64_t>(omarchy::ComputeKernel::HcInjectBF16));
   CHECK_EQ(got0.size(), 0u);
+}
+
+TEST_CASE("hc_combine is byte-exact against sigmoid, multiply and mean") {
+  Stream s = gpu_stream();
+  // Rows past the 8 that hc_residual_mix takes.
+  for (int rows : {9, 128, 512}) {
+    CAPTURE(rows);
+    // The wide pattern reaches both saturated ends of the sigmoid.
+    for (float scale : {0.5f, 40.0f}) {
+      CAPTURE(scale);
+      auto up = bf16({1, rows, HD}, 7u + rows, scale, s);
+      auto normed = bf16({1, rows, HD}, 11u + rows, 3.0f, s);
+      eval(up, normed);
+      auto ref = mean(
+          multiply(
+              reshape(sigmoid(up, s), {1, rows, HC, D}, s),
+              reshape(normed, {1, rows, HC, D}, s),
+              s),
+          -2,
+          false,
+          s);
+      eval(ref);
+      const uint64_t before = compute_dispatches();
+      auto got = fast::hc_combine(up, normed, HC, s);
+      eval(got);
+      CHECK_EQ(compute_dispatches() - before, 1u);
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(omarchy::ComputeKernel::HcCombineBF16));
+      REQUIRE_EQ(got.shape(), ref.shape());
+      CHECK(array_equal(view(got, uint16, s), view(ref, uint16, s), s)
+                .item<bool>());
+    }
+  }
+}
+
+TEST_CASE("hc_combine reads lazily transposed rows in the right order") {
+  Stream s = gpu_stream();
+  auto up = transpose(bf16({HD, 16}, 3, 2.0f, s), {1, 0}, s);
+  auto normed = transpose(bf16({HD, 16}, 5, 2.0f, s), {1, 0}, s);
+  auto got = fast::hc_combine(up, normed, HC, s);
+  auto ref = mean(
+      multiply(
+          reshape(sigmoid(up, s), {16, HC, D}, s),
+          reshape(normed, {16, HC, D}, s),
+          s),
+      -2,
+      false,
+      s);
+  CHECK(array_equal(view(got, uint16, s), view(ref, uint16, s), s).item<bool>());
+}
+
+TEST_CASE("hc_combine keeps the composed signs, infinities and NaNs") {
+  Stream s = gpu_stream();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // Four streams of two columns a row, so every case meets every other one.
+  std::vector<float> u{-0.0f, -200.0f, 200.0f, inf, -inf, nan, 1e-30f, 0.0f};
+  std::vector<float> n{-0.0f, 5.0f, -5.0f, inf, 3e38f, 1.0f, -1e-38f, -0.0f};
+  std::vector<float> uv, nv;
+  for (float a : u) {
+    for (float b : n) {
+      for (int c = 0; c < 8; ++c) {
+        uv.push_back(c % 2 ? u[c] : a);
+        nv.push_back(c % 2 ? n[c] : b);
+      }
+    }
+  }
+  auto up = astype(array(uv.data(), {64, 8}, float32), bfloat16, s);
+  auto normed = astype(array(nv.data(), {64, 8}, float32), bfloat16, s);
+  auto got = fast::hc_combine(up, normed, 4, s);
+  auto ref = mean(
+      multiply(
+          reshape(sigmoid(up, s), {64, 4, 2}, s),
+          reshape(normed, {64, 4, 2}, s),
+          s),
+      -2,
+      false,
+      s);
+  // A NaN's payload is not part of the contract; where it lies is.
+  auto is_nan = isnan(ref, s);
+  CHECK(array_equal(isnan(got, s), is_nan, s).item<bool>());
+  auto zero = zeros_like(ref, s);
+  CHECK(array_equal(
+            view(where(is_nan, zero, got, s), uint16, s),
+            view(where(is_nan, zero, ref, s), uint16, s),
+            s)
+            .item<bool>());
+}
+
+TEST_CASE("hc_combine composes other dtypes and rejects bad shapes") {
+  Stream s = gpu_stream();
+  auto up = pattern({3, 8}, 3, 1.0f, 0.0f);
+  auto normed = pattern({3, 8}, 5, 1.0f, 0.0f);
+  auto got = fast::hc_combine(up, normed, 4, s);
+  CHECK_EQ(got.dtype(), float32);
+  CHECK_EQ(got.shape(), Shape{3, 2});
+  CHECK_THROWS_AS(fast::hc_combine(up, normed, 0, s), std::invalid_argument);
+  CHECK_THROWS_AS(fast::hc_combine(up, normed, 3, s), std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::hc_combine(up, pattern({3, 4}, 5, 1.0f, 0.0f), 4, s),
+      std::invalid_argument);
 }
 
 TEST_CASE("hc_inject rejects invalid stream counts and scalar hyper") {

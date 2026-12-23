@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Route qwen4_exp GatedResidual and _inject to mx.fast.hc_residual_mix and
-mx.fast.hc_inject (fused HcMixDownGate + HcMixUpCombine + HcInject).
+"""Route qwen4_exp GatedResidual and _inject to mx.fast.hc_residual_mix,
+mx.fast.hc_combine and mx.fast.hc_inject (fused HcMixDownGate +
+HcMixUpCombine, HcCombine and HcInject).
 
 Idempotent patch for mlx-lm builds that ship
 mlx_lm/models/qwen4_exp/layers.py; the patcher is a no-op where the
 file or the class is absent (older pins). Supports both Q4-g64 and
 Q8-g64 affine mixers on decode and multi-row verify geometry (1..8 rows,
-bf16, use_combine), and bf16 GPU _inject across all sequence lengths.
+bf16, use_combine), the bf16 GPU combine behind the up projection for
+every other row count (vendored layers only), and bf16 GPU _inject
+across all sequence lengths.
 Every other shape or dtype keeps the composed path, and a wheel without
 the ops composes the same ops, so applying it everywhere is safe.
 Kill switch MLX_OMARCHY_HC_MIX=0. Usage: python3
@@ -75,6 +78,29 @@ NEW_VENDORED = """    def __call__(self, hyper: mx.array) -> mx.array | tuple[mx
             return mixed
         inject = 2 * mx.sigmoid(down[..., self.lowrank :] / self.hc)
         return mixed, inject"""
+
+OLD_TAIL = """        w = mx.sigmoid(self.input_mix_weight_up(w))
+        w = w.reshape(*w.shape[:-1], self.hc, self.d)
+        mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
+"""
+
+NEW_TAIL = """        up = self.input_mix_weight_up(w)
+        if (
+            os.environ.get("MLX_OMARCHY_HC_MIX", "1") != "0"
+            and hasattr(mx.fast, "hc_combine")
+            and up.dtype == mx.bfloat16
+            and normed.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+        ):
+            mixed = mx.fast.hc_combine(up, normed, self.hc)
+        else:
+            w = mx.sigmoid(up).reshape(*up.shape[:-1], self.hc, self.d)
+            mixed = (w * normed.reshape(*normed.shape[:-1], self.hc, self.d)).mean(axis=-2)
+"""
+
+# A venv patched before mx.fast.hc_combine has the first form.
+NEW_VENDORED_PREV = NEW_VENDORED
+NEW_VENDORED = NEW_VENDORED_PREV.replace(OLD_TAIL, NEW_TAIL)
 
 OLD_UPSTREAM = """    def __call__(self, hyper: mx.array) -> mx.array | tuple[mx.array, mx.array]:
         normed = self.hc_norm(hyper)
@@ -241,6 +267,10 @@ def main() -> int:
         gr_status = "already"
     elif OLD_VENDORED in text:
         text = text.replace(OLD_VENDORED, NEW_VENDORED, 1)
+        changed = True
+        gr_status = "applied"
+    elif NEW_VENDORED_PREV in text:
+        text = text.replace(NEW_VENDORED_PREV, NEW_VENDORED, 1)
         changed = True
         gr_status = "applied"
     elif OLD_UPSTREAM in text:

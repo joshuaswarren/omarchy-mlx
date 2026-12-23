@@ -1,0 +1,136 @@
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2925,6 +2925,50 @@
+       /* inputs */ inputs)[0];
+ }
+ 
++array hc_combine(
++    const array& up,
++    const array& normed,
++    int hc,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (hc <= 0) {
++    throw std::invalid_argument(
++        "[fast::hc_combine] hc must be positive; got " + std::to_string(hc));
++  }
++  if (up.ndim() == 0 || up.shape() != normed.shape() ||
++      up.shape(-1) % hc != 0) {
++    throw std::invalid_argument(
++        "[fast::hc_combine] up and normed must share one shape whose last "
++        "dimension is a multiple of hc");
++  }
++  Shape out_shape = up.shape();
++  out_shape.back() /= hc;
++  // The composition the model runs today.
++  auto fallback = [s, hc](std::vector<array> in) {
++    Shape streams = in[0].shape();
++    streams.back() /= hc;
++    streams.insert(streams.end() - 1, hc);
++    return std::vector<array>{mean(
++        multiply(
++            reshape(sigmoid(in[0], s), streams, s),
++            reshape(in[1], streams, s),
++            s),
++        -2,
++        false,
++        s)};
++  };
++  if (HcCombine::use_fallback(up, normed, s)) {
++    return fallback({up, normed})[0];
++  }
++  // The kernel indexes rows directly. contiguous() shares the buffer of an
++  // input that is row contiguous already.
++  return array(
++      std::move(out_shape),
++      bfloat16,
++      std::make_shared<HcCombine>(s, fallback, hc),
++      {contiguous(up, false, s), contiguous(normed, false, s)});
++}
++
+ array indexed_attention(
+     const array& q,
+     const array& keys,
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -332,6 +332,16 @@
+     const array& gate,
+     StreamOrDevice s = {});
+ 
++// Fused hyper-connection combine (qwen4_exp GatedResidual, prompt rows):
++// the mean over the hc streams of sigmoid(up) * normed with the composed
++// Sigmoid -> Multiply -> Mean bf16 rounding in one dispatch. up and normed
++// are [*, hc*d]; returns [*, d].
++MLX_API array hc_combine(
++    const array& up,
++    const array& normed,
++    int hc,
++    StreamOrDevice s = {});
++
+ // Decode attention of each query over a selected list of K/V cache rows:
+ // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
+ // (Qwen4 sparse attention). Equivalent to gather + masked
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1306,6 +1306,39 @@
+   DEFINE_INPUT_OUTPUT_SHAPE()
+ };
+ 
++// Fused hyper-connection combine (qwen4_exp GatedResidual, prompt rows): one
++// dispatch for mean_hc(sigmoid(up) * normed). Inputs: up and normed
++// [*, hc*d] bf16, row contiguous. Output: [*, d] bf16.
++class HcCombine : public Custom {
++ public:
++  HcCombine(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int hc)
++      : Custom(stream, std::move(fallback)), hc_{hc} {}
++  static bool use_fallback(const array& up, const array& normed, Stream s) {
++    return s.device == Device::cpu || up.dtype() != bfloat16 ||
++        normed.dtype() != bfloat16 || up.size() == 0;
++  }
++  void eval_cpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
++    Shape out = inputs[0].shape();
++    out.back() /= hc_;
++    return {std::move(out)};
++  }
++  DEFINE_NAME(HcCombine)
++
++ private:
++  int hc_;
++};
++
+ // Decode attention over a selected K/V row list (Qwen4 sparse attention).
+ // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
+ // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1029,6 +1029,19 @@
+             dispatch.
+         )");
+   m.def(
++      "hc_combine",
++      &mlx::core::fast::hc_combine,
++      "up"_a,
++      "normed"_a,
++      "hc"_a,
++      "stream"_a = nb::none(), // optional, defaults to None
++      R"(
++            Fused hyper-connection combine (qwen4_exp GatedResidual, prompt
++            rows): the mean over the hc streams of sigmoid(up) * normed with
++            the composed rounding in one dispatch. up and normed are
++            [*, hc*d]; returns [*, d].
++        )");
++  m.def(
+       "indexed_attention",
+       &mlx::core::fast::indexed_attention,
+       "q"_a,

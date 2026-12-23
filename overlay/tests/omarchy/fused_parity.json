@@ -156,6 +156,13 @@
         "GatherQmmQ4W2R2S4MoeEpiBF16"
       ]
     },
+    "hc-combine-prompt-rows": {
+      "binary": "omarchy_hc_residual_mix_tests",
+      "case": "hc_combine is byte-exact against sigmoid, multiply and mean",
+      "kernels": [
+        "HcCombineBF16"
+      ]
+    },
     "qwen4-router-fused-topk": {
       "binary": "omarchy_fused_chain_tests",
       "case": "qwen4 fused bf16 router topk fold is bit-exact",

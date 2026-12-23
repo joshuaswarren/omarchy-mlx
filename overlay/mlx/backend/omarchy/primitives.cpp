@@ -33738,6 +33738,41 @@ void HcInject::eval_gpu(
       1);
 }
 
+// Fused hyper-connection combine (fast::hc_combine, qwen4_exp GatedResidual
+// on prompt rows): mean over the hc streams of sigmoid(up) * normed in one
+// dispatch. Bit-exact to the composed Sigmoid -> Multiply -> Mean: the
+// shader rounds to bf16 at each of the composed stores.
+void HcCombine::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& out = outputs.at(0);
+  const array& up = inputs.at(0);
+  const array& normed = inputs.at(1);
+  const uint32_t n = checked_u32(out.size(), tag, out);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  omarchy::ComputeParams p{};
+  p.count = n;
+  p.shape[0] = static_cast<uint32_t>(hc_);
+  p.shape[1] = checked_u32(out.shape(-1), tag, out);
+  p.lhs_offset = checked_item_offset(up, up.size(), tag, out);
+  p.rhs_offset = checked_item_offset(normed, normed.size(), tag, out);
+  p.output_offset = checked_item_offset(out, out.size(), tag, out);
+  std::array<omarchy::ComputeBinding, 3> bindings{
+      binding(up), binding(normed), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::HcCombineBF16,
+      bindings,
+      p,
+      std::min(
+          omarchy::compute_dispatch_group_count(n),
+          omarchy::kMaxComputeGroupCountX),
+      1,
+      1);
+}
+
 // Fused shared-expert gated residual (fast::moe_shared_residual, Qwen4
 // MoE decode): out = residual + expert * sigmoid(gate) in one dispatch.
 // Bit-exact to the composed Sigmoid -> Multiply -> Add: the shader

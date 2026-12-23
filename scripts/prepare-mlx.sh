@@ -458,6 +458,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # fully patched gated_delta_update.cpp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gdn-seq-slc-prefetch.patch"
+# Fused hyper-connection combine for prompt rows (fast::hc_combine). Last in
+# the series: its context is the fully patched fast.* files.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-hc-combine.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

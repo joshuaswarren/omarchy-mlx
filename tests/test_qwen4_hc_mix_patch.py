@@ -38,10 +38,32 @@ class Qwen4HcMixPatchContract(unittest.TestCase):
             self.assertIn("w_down.bits in (4, 8)", patched)
             self.assertIn("w_up.bits in (4, 8)", patched)
             self.assertIn("mx.fast.hc_inject(", patched)
+            self.assertIn("mx.fast.hc_combine(up, normed, self.hc)", patched)
+            compile(patched, str(target), "exec")
 
             r2 = subprocess.run([sys.executable, str(PATCH_HC), str(venv)], capture_output=True, text=True, check=True)
             self.assertIn("already applied", r2.stdout)
             self.assertEqual(target.read_text(), patched)
+        finally:
+            td.cleanup()
+
+    def test_hc_mix_upgrades_a_venv_patched_before_hc_combine(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("patch_hc", PATCH_HC)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertNotIn("hc_combine", mod.NEW_VENDORED_PREV)
+
+        stock = VENDOR_LAYERS.read_text()
+        td, venv, target = self._make_venv(stock)
+        try:
+            subprocess.run([sys.executable, str(PATCH_HC), str(venv)], capture_output=True, text=True, check=True)
+            fresh = target.read_text()
+            target.write_text(fresh.replace(mod.NEW_VENDORED, mod.NEW_VENDORED_PREV, 1))
+            self.assertNotIn("hc_combine", target.read_text())
+            subprocess.run([sys.executable, str(PATCH_HC), str(venv)], capture_output=True, text=True, check=True)
+            self.assertEqual(target.read_text(), fresh)
         finally:
             td.cleanup()
 
