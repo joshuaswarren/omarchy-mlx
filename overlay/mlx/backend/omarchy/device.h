@@ -2819,16 +2819,21 @@ inline bool gather_qmm_tile_coopmat8_f16_default_part(
   return device_name.find("G14C") != std::string::npos;
 }
 // Row-blocked sorted-expert affine Q4 gather prefill
-// (gather_qmm_q4_w2_rows.comp): default on the parts it was measured on
-// (Apple M2 Max, G14C). MLX_OMARCHY_GATHER_Q4_ROWS=0 turns it off, any
-// other non-empty value turns it on for any part.
-inline bool gather_qmm_q4_rows_enabled(const std::string& device_name) {
+// (gather_qmm_q4_w2_rows.comp): minimum average rows per expert that takes
+// the rows kernel, 0 = never. On only for measured parts: 4 on Apple M2 Max
+// (G14C), 8 on Apple M1 Max (G13C, 0.84x-1.12x at 4 rows, 1.18x-1.43x from 8).
+// MLX_OMARCHY_GATHER_Q4_ROWS=0 turns it off, any other non-empty value forces
+// floor 4 on any part.
+inline size_t gather_qmm_q4_rows_floor(const std::string& device_name) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_Q4_ROWS")) {
     if (env[0] != '\0') {
-      return std::strcmp(env, "0") != 0;
+      return std::strcmp(env, "0") != 0 ? 4u : 0u;
     }
   }
-  return device_name.find("G14C") != std::string::npos;
+  if (device_name.find("G14C") != std::string::npos) {
+    return 4u;
+  }
+  return device_name.find("G13C") != std::string::npos ? 8u : 0u;
 }
 // Expert-aligned blocks for the coopmat8 affine tile (bf16 and f16 builds,
 // -DEXPERT_ALIGNED=1): default on where measured, Apple M2 Max (G14C).

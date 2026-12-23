@@ -10510,20 +10510,21 @@ TEST_CASE("gather_qmm_tile_coopmat8_default_part gates to G16S and G14C with per
   omarchy::env_note_eval();
 }
 
-TEST_CASE("gather_qmm_q4_rows_enabled defaults on G14C only; env 0 kills, any other value forces") {
+TEST_CASE("gather_qmm_q4_rows_floor: 4 on G14C, 8 on G13C, off elsewhere; env 0 kills, any other value forces 4") {
   unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
-  CHECK(omarchy::gather_qmm_q4_rows_enabled("Apple M2 Max (G14C B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_q4_rows_enabled("Apple M1 Max (G13C C0)"));
-  CHECK_FALSE(omarchy::gather_qmm_q4_rows_enabled("Apple M4 Pro (G16S B0)"));
-  CHECK_FALSE(omarchy::gather_qmm_q4_rows_enabled("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M2 Max (G14C B1)") == 4);
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M1 Max (G13C C0)") == 8);
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M4 Pro (G16S B0)") == 0);
+  CHECK(omarchy::gather_qmm_q4_rows_floor("AMD Radeon RX 9070 (RADV GFX1201)") == 0);
   setenv("MLX_OMARCHY_GATHER_Q4_ROWS", "", 1);
-  CHECK(omarchy::gather_qmm_q4_rows_enabled("Apple M2 Max (G14C B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_q4_rows_enabled("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M2 Max (G14C B1)") == 4);
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M1 Max (G13C C0)") == 8);
   setenv("MLX_OMARCHY_GATHER_Q4_ROWS", "0", 1);
-  CHECK_FALSE(omarchy::gather_qmm_q4_rows_enabled("Apple M2 Max (G14C B1)"));
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M2 Max (G14C B1)") == 0);
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M1 Max (G13C C0)") == 0);
   setenv("MLX_OMARCHY_GATHER_Q4_ROWS", "1", 1);
-  CHECK(omarchy::gather_qmm_q4_rows_enabled("Apple M1 Max (G13C C0)"));
-  CHECK(omarchy::gather_qmm_q4_rows_enabled("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(omarchy::gather_qmm_q4_rows_floor("Apple M1 Max (G13C C0)") == 4);
+  CHECK(omarchy::gather_qmm_q4_rows_floor("AMD Radeon RX 9070 (RADV GFX1201)") == 4);
   unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
 }
 
