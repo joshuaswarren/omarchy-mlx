@@ -950,14 +950,16 @@ inline int gdn_recur32_default_mode(
   return 0;
 }
 
-// Preserve G16S priority and the explicit staged path on G13G and G14C.
-// receipts/2026-12-21-g13g-recur8-r2/results.json, receipts/2026-12-23-g14c-recur8-r2
+// Preserve G16S priority and the explicit staged path on G13G, G13C and G14C.
+// receipts/2026-12-21-g13g-recur8-r2/results.json, receipts/2026-12-23-g14c-recur8-r2,
+// receipts/2026-12-23-g13c-recur8-r2
 inline bool gdn_recur8_r2_default(
     const std::string& device_name,
     bool staged_requested) {
   return device_name.find("G16S") != std::string::npos ||
       (!staged_requested &&
        (device_name.find("G13G") != std::string::npos ||
+        device_name.find("G13C") != std::string::npos ||
         device_name.find("G14C") != std::string::npos));
 }
 

@@ -3341,7 +3341,6 @@ TEST_CASE("G13G prefers two-row recur8 unless staged was requested") {
   const std::string m1 = "Apple M1 (G13G B1)";
   CHECK(gdn_recur8_r2_default(m1, false));
   CHECK(!gdn_recur8_r2_default(m1, true));
-  CHECK(!gdn_recur8_r2_default("Apple M1 Max (G13C B1)", false));
   CHECK(!gdn_recur8_r2_default("unknown", false));
   CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", false));
   CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", true));
@@ -3355,6 +3354,16 @@ TEST_CASE("G14C prefers two-row recur8 unless staged was requested") {
   CHECK(!gdn_recur8_r2_default(m2_max, true));
   // Not measured: the base M2 keeps recur8.
   CHECK(!gdn_recur8_r2_default("Apple M2 (G14G B1)", false));
+}
+
+TEST_CASE("G13C prefers two-row recur8 unless staged was requested") {
+  using omarchy::gdn_recur8_r2_default;
+  const std::string m1_max = "Apple M1 Max (G13C C0)";
+  CHECK(gdn_recur8_r2_default(m1_max, false));
+  CHECK(!gdn_recur8_r2_default(m1_max, true));
+  // Not measured: M1 Pro and M1 Ultra keep recur8.
+  CHECK(!gdn_recur8_r2_default("Apple M1 Pro (G13S C0)", false));
+  CHECK(!gdn_recur8_r2_default("Apple M1 Ultra (G13D C0)", false));
 }
 
 // G16C (Apple M4 Max) admission: maskless GDN prefill takes recur32
