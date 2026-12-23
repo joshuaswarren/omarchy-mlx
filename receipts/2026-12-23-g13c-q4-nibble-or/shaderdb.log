@@ -1,0 +1,12 @@
+# sw8.stock sha256 979693d1ebd51eab574884acba31f644a498b5b0e464fd99f865336827cd9b0e
+CS shader: 713 instrs, 761 alu, 761 fscib, 112 ic, 4916 code size, 89 gprs, 100 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 48 preamble inst, 721 native, 10 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 8 loop uniform copies, 0 texture operations
+# sw8.or sha256 f0c8d73cbb95e5336fe4a515f04b8ac78b14bd27d5dd2a2d8bd9a2175089fe56
+CS shader: 665 instrs, 713 alu, 713 fscib, 112 ic, 4500 code size, 91 gprs, 98 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 48 preamble inst, 673 native, 10 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 8 loop uniform copies, 0 texture operations
+# sw19.stock sha256 3163d436f6244fdd1899e4e427cafbfed547333c20c03bc0a2015c5c3f7ae996
+CS shader: 712 instrs, 760 alu, 760 fscib, 116 ic, 4908 code size, 89 gprs, 100 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 48 preamble inst, 720 native, 10 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 8 loop uniform copies, 0 texture operations
+# sw19.or sha256 822bcba0004d65e72151aed38948c899b46f83ec0ebef8b16fab6ff535c00721
+CS shader: 664 instrs, 712 alu, 712 fscib, 116 ic, 4492 code size, 91 gprs, 98 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 48 preamble inst, 672 native, 10 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 8 loop uniform copies, 0 texture operations
+# lm.stock sha256 918d76c168cecea6278c5656492701849291ab0c9fbbc43958f2013eebb63c6d
+CS shader: 265 instrs, 286 alu, 286 fscib, 60 ic, 1934 code size, 65 gprs, 84 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 42 preamble inst, 273 native, 6 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 4 loop uniform copies, 0 texture operations
+# lm.or sha256 cd098c022d5d8246c10460f27a9e2a4552202ab3847b4504443e7cfdf4afeee2
+CS shader: 241 instrs, 262 alu, 262 fscib, 60 ic, 1726 code size, 67 gprs, 82 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 42 preamble inst, 249 native, 6 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 4 loop uniform copies, 0 texture operations
