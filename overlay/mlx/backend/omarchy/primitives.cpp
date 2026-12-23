@@ -9349,6 +9349,36 @@ static uint32_t chunked_row_chunks(size_t row_length, size_t rows) {
       : 0;
 }
 
+// Workgroups per row of the two wide logsumexp_lanes.comp passes: 256 lanes,
+// LANES_PER_SUBGROUP (8) per 32-lane subgroup, four subgroups each.
+static constexpr uint32_t kLseLaneGroups = 8;
+
+// Whether a LogSumExp row takes the lane-split route. MLX_OMARCHY_LSE_LANES
+// decides when it is set. Unset, the part default applies, but only where
+// the chunked route is off and MLX_OMARCHY_LSE_CHUNKED is unset, so
+// MLX_OMARCHY_LSE_CHUNKED=0 still restores the single-workgroup kernel.
+static bool lse_lanes_route(
+    omarchy::CommandEncoder& encoder,
+    size_t row_length,
+    size_t rows,
+    bool chunked) {
+  const auto& caps = encoder.device().capabilities();
+  if (!omarchy::lse_lanes_default(caps.device_name, row_length)) {
+    return false;
+  }
+  if (omarchy::env_str("MLX_OMARCHY_LSE_LANES") == nullptr &&
+      (chunked || omarchy::env_str("MLX_OMARCHY_LSE_CHUNKED") != nullptr)) {
+    return false;
+  }
+  constexpr VkSubgroupFeatureFlags kOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  return chunked_row_chunks(row_length, rows) != 0 &&
+      rows * kLseLaneGroups <= omarchy::kMaxComputeGroupCountX &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kOps) == kOps;
+}
+
 // softmax(x) = exp(x - m) / s over the chunked vocab-tail route: phase 1
 // is the logsumexp_chunk kernel (the per-chunk (max, sum-of-exp) pair),
 // phase 2 merges a row's pairs into its float32 (m, s) vec2 in
@@ -9476,7 +9506,8 @@ void dispatch_arg_reduce_suffix(
   uint32_t chunks = chunkable_row &&
           chunked_flag_enabled(
               "MLX_OMARCHY_ARGREDUCE_CHUNKED",
-              omarchy::vocab_tail_chunked_default(encoder.device().capabilities().device_name))
+              omarchy::argreduce_chunked_default(
+                  encoder.device().capabilities().device_name, row_length))
       ? chunked_row_chunks(row_length, rows)
       : 0;
   if (chunks != 0) {
@@ -14254,6 +14285,49 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
                         omarchy::vocab_tail_chunked_default(encoder.device().capabilities().device_name))
       ? chunked_row_chunks(row_length, rows)
       : 0;
+  if (lse_lanes_route(encoder, row_length, rows, chunks != 0)) {
+    // Lane maxima, lane sums (which need the row maximum), then the two
+    // 256-leaf trees: 2 * 256 float32 per row in between.
+    array lanes(Shape{static_cast<int>(rows * 512)}, float32, nullptr, {});
+    lanes.set_data(allocate_omarchy(lanes.nbytes()));
+    omarchy::ComputeParams lane_params = params;
+    lane_params.flags = 0;
+    std::array<omarchy::ComputeBinding, 2> wide_bindings{
+        binding(src), binding(lanes)};
+    const uint32_t wide_groups =
+        static_cast<uint32_t>(rows) * kLseLaneGroups;
+    encoder.dispatch_compute(
+        select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::LogSumExpLanesMaxF32,
+            omarchy::ComputeKernel::LogSumExpLanesMaxF16,
+            omarchy::ComputeKernel::LogSumExpLanesMaxBF16),
+        wide_bindings,
+        lane_params,
+        wide_groups);
+    encoder.dispatch_compute(
+        select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::LogSumExpLanesSumF32,
+            omarchy::ComputeKernel::LogSumExpLanesSumF16,
+            omarchy::ComputeKernel::LogSumExpLanesSumBF16),
+        wide_bindings,
+        lane_params,
+        wide_groups);
+    std::array<omarchy::ComputeBinding, 2> merge_bindings{
+        binding(lanes), binding(out)};
+    encoder.dispatch_compute(
+        select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::LogSumExpLanesMergeF32,
+            omarchy::ComputeKernel::LogSumExpLanesMergeF16,
+            omarchy::ComputeKernel::LogSumExpLanesMergeBF16),
+        merge_bindings,
+        lane_params,
+        output_size);
+    encoder.add_temporary(lanes);
+    return;
+  }
   if (chunks != 0) {
     // Phase 1: one (max, sum of exp) pair per (row, chunk); phase 2 merges
     // the pairs of each row.
