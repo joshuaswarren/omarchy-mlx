@@ -4280,7 +4280,7 @@ TEST_CASE("eager q4 decode gemv nibble-or twins are bit-exact") {
   // on every bit. Env pins force the geometry; where a runner does not admit
   // it the base id check skips the twin id check, never the bit compare.
   struct Tile {
-    const char* name;
+    std::string name;
     bool head;
     int n;
     int k;
