@@ -1877,6 +1877,9 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R8By4BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R8By2BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitP1R8By1BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1VR4BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256Qrope:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256QropeApple:
@@ -4498,6 +4501,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           sdpa_decode_split_p1_hd256_g4_qrope_apple_size};
     case ComputeKernel::SdpaDecodeSplitP1R8BF16Hd256:
       return {sdpa_decode_split_p1_hd256_g8, sdpa_decode_split_p1_hd256_g8_size};
+    case ComputeKernel::SdpaDecodeSplitP1R8By4BF16Hd256:
+      return {sdpa_decode_split_p1_hd256_g8_by4, sdpa_decode_split_p1_hd256_g8_by4_size};
+    case ComputeKernel::SdpaDecodeSplitP1R8By2BF16Hd256:
+      return {sdpa_decode_split_p1_hd256_g8_by2, sdpa_decode_split_p1_hd256_g8_by2_size};
+    case ComputeKernel::SdpaDecodeSplitP1R8By1BF16Hd256:
+      return {sdpa_decode_split_p1_hd256_g8_by1, sdpa_decode_split_p1_hd256_g8_by1_size};
     case ComputeKernel::SdpaDecodeSplitP2BF16Hd256:
       return {sdpa_decode_split_p2_hd256, sdpa_decode_split_p2_hd256_size};
     case ComputeKernel::SdpaDecodeSplitP1R1F16Hd128:

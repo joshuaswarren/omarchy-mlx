@@ -3981,6 +3981,14 @@ inline uint32_t sdpa_split_pv_wide_max_workgroups(const std::string& device_name
   return 68u;
 }
 
+// Workgroups per key-value head and block in the split-K pass 1 at head width 256 with 8 query heads per key-value head (Qwen4): 1, 2, 4 or 8, each
+// with 8, 4, 2 or 1 of the query heads. Same bits for every value. MLX_OMARCHY_SDPA_SPLIT_SHARE sets it; any other value means 1.
+inline uint32_t sdpa_split_head_share() {
+  const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_SHARE");
+  const uint32_t share = env == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+  return share == 2u || share == 4u || share == 8u ? share : 1u;
+}
+
 inline bool sdpa_split_pv_wide(int head_dim, uint32_t group, uint32_t kv_heads, int pv_env, uint32_t k_len, const std::string& device_name,
                                uint32_t v_offset, int64_t v_head_stride, int64_t v_key_stride) {
   if (!(head_dim == 256 && group == 4u && v_offset % 8u == 0u && v_head_stride % 8 == 0 && v_key_stride % 8 == 0)) {

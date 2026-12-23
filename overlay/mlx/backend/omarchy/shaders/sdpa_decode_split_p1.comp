@@ -34,6 +34,20 @@
 #define SPLIT_R 4
 #endif
 
+// Workgroups that share one key-value head, each with SPLIT_R of its query heads (heads / kv heads == SPLIT_R * SPLIT_SHARE). A head's
+// arithmetic does not depend on the others of its workgroup, so the output is the same for every split. The grid is (kv heads * SPLIT_SHARE, blocks).
+#ifndef SPLIT_SHARE
+#define SPLIT_SHARE 1
+#endif
+#if SPLIT_SHARE > 1
+#ifdef SDPA_QROPE
+#error "SDPA_QROPE has no SPLIT_SHARE build"
+#endif
+#define HEAD_GROUP gl_WorkGroupID.x
+#else
+#define HEAD_GROUP kv_head
+#endif
+
 // Head width: 128 (default) or 256 (-DHD=256, the Qwen3.5/3.8 full-attention layers). Each of the 128 threads owns D / 128 output
 // dimensions in the value phase and one key row in the score phase.
 #ifndef HD
@@ -142,7 +156,11 @@ float bf16_load(uint16_t bits) {
 
 void main() {
   uint t = gl_LocalInvocationID.x;
+#if SPLIT_SHARE > 1
+  uint kv_head = gl_WorkGroupID.x / SPLIT_SHARE;
+#else
   uint kv_head = gl_WorkGroupID.x;
+#endif
   uint block = gl_WorkGroupID.y;
   uint k_len = params.matrix_k;
 #ifdef SDPA_SEG
@@ -374,13 +392,13 @@ void main() {
 #else
 #if HD == 128
   for (uint r = 0u; r < SPLIT_R; ++r) {
-    uint head = kv_head * SPLIT_R + r;
+    uint head = HEAD_GROUP * SPLIT_R + r;
     s_q[r * D + t] = params.alpha * bf16_load(
         query_data.values[params.lhs_offset + head * params.shape[0] + t * params.shape[3]]);
   }
 #else
   for (uint r = 0u; r < SPLIT_R; ++r) {
-    uint head = kv_head * SPLIT_R + r;
+    uint head = HEAD_GROUP * SPLIT_R + r;
     for (uint d = 0u; d < DPT; ++d) {
       uint dim = d * 128u + t;
       s_q[r * D + dim] = params.alpha * bf16_load(
@@ -516,7 +534,7 @@ void main() {
 #endif
 
   for (uint r = 0u; r < SPLIT_R; ++r) {
-    uint head = kv_head * SPLIT_R + r;
+    uint head = HEAD_GROUP * SPLIT_R + r;
     uint base = (head * nblocks + sblock) * (D + 4u);
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
