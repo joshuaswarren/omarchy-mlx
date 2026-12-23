@@ -3347,6 +3347,16 @@ TEST_CASE("G13G prefers two-row recur8 unless staged was requested") {
   CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", true));
 }
 
+// receipts/2026-12-23-g14c-recur8-r2: bit-identical to recur8 and staged on three models.
+TEST_CASE("G14C prefers two-row recur8 unless staged was requested") {
+  using omarchy::gdn_recur8_r2_default;
+  const std::string m2_max = "Apple M2 Max (G14C B1)";
+  CHECK(gdn_recur8_r2_default(m2_max, false));
+  CHECK(!gdn_recur8_r2_default(m2_max, true));
+  // Not measured: the base M2 keeps recur8.
+  CHECK(!gdn_recur8_r2_default("Apple M2 (G14G B1)", false));
+}
+
 // G16C (Apple M4 Max) admission: maskless GDN prefill takes recur32
 // mode 2 — Qwen3.8-2B-4bit pf512 1651.5 vs 1588.4 tok/s (+3.97%, 3-pair
 // interleaved ABBA, identical greedy ids), pf2048 +2.9%; masked prefill
