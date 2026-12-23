@@ -14,14 +14,18 @@ diff --git a/mlx/fast.cpp b/mlx/fast.cpp
 index 4b10778..c63b19a 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -1972,8 +1972,13 @@ array scaled_dot_product_attention(
+@@ -1972,8 +1972,17 @@ array scaled_dot_product_attention(
      }
      if (has_sinks) {
        auto sinks = inputs.back();
 -      // scores has shape B N_q N_k L_q L_k
 -      sinks = expand_dims(sinks, {0, 2, 3}, s);
 +      // scores has shape B N_q N_k L_q L_k (or B N_q L_q L_k)
-+      if (sinks.ndim() == 2) {
++      if (sinks.ndim() == 2 && inputs[0].shape(0) > 1 &&
++          inputs[0].shape(-2) == 1) {
++        // Per-row sinks of shape (B, n_q_heads) -> (B, n_q_heads, 1, 1)
++        sinks = expand_dims(sinks, {2, 3}, s);
++      } else if (sinks.ndim() == 2) {
 +        // Per-query sinks of shape (L_q, n_q_heads) -> (1, n_q_heads, L_q, 1)
 +        sinks = expand_dims(transpose(sinks, {1, 0}, s), {0, 3}, s);
 +      } else {
@@ -30,7 +34,7 @@ index 4b10778..c63b19a 100644
        if (scores.ndim() == 5) {
          sinks = unflatten(sinks, 1, {n_kv_heads, n_repeats}, s);
        }
-@@ -2026,7 +2031,12 @@ array scaled_dot_product_attention(
+@@ -2026,7 +2035,16 @@ array scaled_dot_product_attention(
            << final_type << ".";
        throw std::invalid_argument(msg.str());
      }
@@ -40,7 +44,11 @@ index 4b10778..c63b19a 100644
 +    const bool valid_2d_sinks =
 +        (sinks->ndim() == 2 && sinks->shape(0) == queries.shape(-2) &&
 +         sinks->shape(1) == n_q_heads);
-+    if (!valid_1d_sinks && !valid_2d_sinks) {
++    const bool valid_rows_sinks =
++        (sinks->ndim() == 2 && queries.shape(0) > 1 &&
++         queries.shape(-2) == 1 && sinks->shape(0) == queries.shape(0) &&
++         sinks->shape(1) == n_q_heads);
++    if (!valid_1d_sinks && !valid_2d_sinks && !valid_rows_sinks) {
        std::ostringstream msg;
        msg << "[scaled_dot_product_attention] Received invalid shape for sinks "
            << sinks->shape() << ".";
