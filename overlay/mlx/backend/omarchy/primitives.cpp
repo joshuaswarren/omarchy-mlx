@@ -10302,17 +10302,44 @@ omarchy::ComputeKernel linalg_g18_kernel(
 // workgroup clamp, and each chunk carries its first matrix index in
 // aux_offset (the field is unused by every linalg shader). Batch <= 65535
 // stays a single dispatch with aux_offset == 0, identical to the old path.
+// `begin` runs only the matrices [begin, begin + batch).
 void dispatch_linalg_batch(
     omarchy::CommandEncoder& encoder,
     omarchy::ComputeKernel kernel,
     std::span<const omarchy::ComputeBinding> bindings,
     omarchy::ComputeParams& params,
-    uint32_t batch) {
-  for (uint32_t first = 0; first < batch;) {
+    uint32_t batch,
+    uint32_t begin = 0) {
+  const uint32_t end = begin + batch;
+  for (uint32_t first = begin; first < end;) {
     const uint32_t groups =
-        std::min(batch - first, omarchy::kMaxComputeGroupCountX);
+        std::min(end - first, omarchy::kMaxComputeGroupCountX);
     params.aux_offset = first;
     encoder.dispatch_compute(kernel, bindings, params, groups);
+    first += groups;
+  }
+}
+
+// dispatch_linalg_batch with fixed extra grid dimensions: the tile
+// dimensions of the blocked linalg phases ride WG.y/WG.z (both far below
+// the 65535 clamp for every supported tile size) while WG.x still chunks
+// the batch with aux_offset.
+void dispatch_linalg_batch_grid(
+    omarchy::CommandEncoder& encoder,
+    omarchy::ComputeKernel kernel,
+    std::span<const omarchy::ComputeBinding> bindings,
+    omarchy::ComputeParams& params,
+    uint32_t batch,
+    uint32_t groups_y,
+    uint32_t groups_z,
+    uint32_t begin = 0) {
+  const uint32_t end = begin + batch;
+  for (uint32_t first = begin; first < end;) {
+    const uint32_t groups =
+        std::min(end - first, omarchy::kMaxComputeGroupCountX);
+    params.aux_offset = first;
+    encoder.dispatch_compute(
+        kernel, bindings, params, groups, groups_y, groups_z);
     first += groups;
   }
 }
@@ -10358,6 +10385,70 @@ void linalg_check_status(
   }
 }
 
+// WB #299: scratch layout of the bidiagonal SVD path, in u32 words per
+// matrix: 4 header words, d, e, the rotation records, and the 32x32
+// blocked-WY T. linalg_svd.comp and linalg_svd_finalize.comp recompute the
+// same stride; a host value that differs corrupts neighbouring matrices.
+size_t svd_bidiag_record_words(size_t c) {
+  return std::max<size_t>(480u * c, 10u * c * c + 8u * c);
+}
+
+size_t svd_bidiag_scratch_words(size_t c) {
+  return 4u + 2u * c + svd_bidiag_record_words(c) + 1024u;
+}
+
+// Matrices per bidiagonal-SVD slice: the slice's scratch is one binding, so
+// it must fit maxStorageBufferRange, and 256 MiB bounds the allocation on
+// devices with a larger range. A single matrix past the range keeps the
+// encoder's named refusal.
+uint32_t svd_bidiag_slice(
+    omarchy::CommandEncoder& encoder,
+    size_t scratch_words,
+    uint32_t batch) {
+  constexpr uint64_t kMaxSliceBytes = 256ull << 20;
+  const uint64_t limit = std::min<uint64_t>(
+      kMaxSliceBytes, encoder.device().capabilities().max_storage_buffer_range);
+  const uint64_t fit = limit / (scratch_words * sizeof(uint32_t));
+  return static_cast<uint32_t>(std::clamp<uint64_t>(fit, 1u, batch));
+}
+
+// Only the first word of each per-matrix scratch region is a status.
+void linalg_check_status_strided(
+    array& scratch,
+    size_t ss,
+    uint32_t batch,
+    omarchy::CommandEncoder& encoder,
+    const char* message,
+    const array& out,
+    uint32_t chase_c) {
+  encoder.synchronize();
+  const uint32_t* words = scratch.data<uint32_t>();
+  for (uint32_t i = 0; i < batch; ++i) {
+    if (words[i * ss] != 0) {
+      std::string msg(message);
+      if (words[i * ss] == 3u && chase_c > 0u) {
+        // op 15 parks (en, e[en-1], d[en-1], d[en]) in the record
+        // region's tail when the chase stalls; surface it together
+        // with the accumulated record count either way.
+        const size_t dmp =
+            i * ss + 4u + 2u * chase_c + svd_bidiag_record_words(chase_c) - 4u;
+        auto f = [](uint32_t w) {
+          float v;
+          std::memcpy(&v, &w, sizeof(v));
+          return v;
+        };
+        msg += " [records=" + std::to_string(words[i * ss + 1u]) +
+            " saved_en=" + std::to_string(words[i * ss + 3u]) +
+            " en=" + std::to_string(words[dmp]) +
+            " e=" + std::to_string(f(words[dmp + 1u])) +
+            " d1=" + std::to_string(f(words[dmp + 2u])) +
+            " d2=" + std::to_string(f(words[dmp + 3u])) + "]";
+      }
+      throw std::runtime_error(msg);
+    }
+  }
+}
+
 } // namespace
 
 void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
@@ -10377,14 +10468,43 @@ void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
   linalg_copy_dense(in, out, out.primitive().stream());
   auto scratch = make_u32_scratch(std::max<size_t>(batch, 1u), encoder);
   dispatch_clear_u32(scratch, 0, encoder);
+  const uint32_t ntile = (n + 31u) / 32u;
   omarchy::ComputeParams params;
   params.matrix_n = n;
+  params.matrix_m = ntile;
   params.output_size = batch;
   params.flags = state() ? 1u : 0u;
   std::array<omarchy::ComputeBinding, 2> bindings{
       binding(out), binding(scratch)};
-  dispatch_linalg_batch(
-      encoder, omarchy::ComputeKernel::LinalgCholeskyF32, bindings, params, batch);
+  // Blocked left-looking factorization: per tile column t, phase 0
+  // factors the 32x32 diagonal tile, phase 1 solves the panels below it,
+  // and phase 2 subtracts L[i,t] L[j,t]^T from every trailing tile pair
+  // (including i > j). Dispatch boundaries are the grid-wide barriers;
+  // the batch rides WG.x under the same 65535 clamp as the legacy kernel.
+  auto kernel = omarchy::ComputeKernel::LinalgCholeskyF32;
+  for (uint32_t t = 0; t < ntile; ++t) {
+    params.matrix_k = 0u;  // diag tile POTRF, one WG per matrix
+    params.dims = t;
+    dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
+    if (t + 1u >= ntile) {
+      break;
+    }
+    params.matrix_k = 1u;  // panel TRSM, WG.y = tile row below the diag
+    dispatch_linalg_batch_grid(
+        encoder, kernel, bindings, params, batch, ntile - t - 1u, 1u);
+    params.matrix_k = 2u;  // trailing update, WG.yz = tile pair (i, j)
+    dispatch_linalg_batch_grid(
+        encoder,
+        kernel,
+        bindings,
+        params,
+        batch,
+        ntile - t - 1u,
+        ntile - t - 1u);
+  }
+  params.matrix_k = 3u;  // tail: zero the strict upper, transpose if upper
+  params.dims = 0u;
+  dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
   linalg_check_status(
       scratch,
       encoder,
@@ -14757,14 +14877,50 @@ void QRF::eval_gpu(
   params.output_size = batch;
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(work), binding(q), binding(r)};
-  // One workgroup per batch matrix, chunked at the 65535-workgroup clamp
-  // like every other linalg kernel; the shader adds aux_offset.
-  dispatch_linalg_batch(
-      encoder,
-      linalg_g18_kernel(encoder, omarchy::ComputeKernel::LinalgQrF32),
-      bindings,
-      params,
-      batch);
+  // Blocked WY QR: per 32-column panel, phase 0 runs the sequential
+  // Householder inside the panel and phase 1 applies Q^T = I - V T^T V^T
+  // to the trailing columns (WG.y = trailing column blocks). The Q
+  // accumulation (phase 2, WG.y = Q column blocks) then replays the
+  // panels in reverse orgqr order. Same batch chunking convention as the
+  // legacy single-workgroup kernel.
+  const auto kernel = linalg_g18_kernel(
+      encoder, omarchy::ComputeKernel::LinalgQrF32);
+  const uint32_t un = checked_u32(n, name(), q);
+  const uint32_t uk = checked_u32(k, name(), q);
+  params.operation = 4u;  // init Q to identity
+  params.dims = 0u;
+  dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
+  for (uint32_t b0 = 0; b0 < uk; b0 += 32u) {
+    const uint32_t b1 = std::min(b0 + 32u, uk);
+    params.operation = 0u;  // panel Householder, one WG per matrix
+    params.dims = b0;
+    dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
+    if (b1 < un) {
+      params.operation = 1u;  // trailing apply
+      params.dims = b0;
+      dispatch_linalg_batch_grid(
+          encoder,
+          kernel,
+          bindings,
+          params,
+          batch,
+          (un - b1 + 31u) / 32u,
+          1u);
+    }
+  }
+  for (uint32_t b0 = ((uk + 31u) / 32u - 1u) * 32u; b0 < uk;
+       b0 -= 32u) {
+    params.operation = 2u;  // Q accumulation, reverse panel order
+    params.dims = b0;
+    dispatch_linalg_batch_grid(
+        encoder, kernel, bindings, params, batch, (uk + 31u) / 32u, 1u);
+    if (b0 == 0u) {
+      break;
+    }
+  }
+  params.operation = 3u;  // R extraction
+  params.dims = 0u;
+  dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
 }
 namespace {
 
@@ -28232,13 +28388,18 @@ void SVD::eval_gpu(
   const int m = in.shape(-2);
   const int n = in.shape(-1);
   const int k = std::min(m, n);
-  if (k > 1024) {
-    omarchy::unsupported(std::string(name()) + " matrix size", outputs.at(0));
-  }
+  // WB #299 removed the legacy 1024 cap: C > 1024 runs the bidiagonal
+  // path, whose sort state lives in the u32 scratch instead of shared
+  // arrays (the finalize takes flags bit 1 for it below).
   const uint32_t batch =
       checked_u32(linalg_batch_count(in.shape()), name(), outputs.at(0));
   const bool wide = m < n;
   const bool compute_uv = state();
+  // Dual-path switch: small C stays on the single-workgroup Jacobi sweep
+  // (one status word per matrix, so large batches of small matrices need
+  // no per-matrix scratch); C > 64 takes the multi-workgroup
+  // Householder-bidiagonal + shifted-bidiagonal-QR path.
+  const bool bidiag = k > 64;
   // The sweeps always run on an R x C copy with R >= C: tall inputs use
   // A itself, wide inputs use a dense transposed copy.
   Shape work_shape = in.shape();
@@ -28286,11 +28447,276 @@ void SVD::eval_gpu(
     if (batch == 0) {
       return;
     }
+    if (bidiag) {
+      // Path B: multi-workgroup bidiagonalization + recorded-rotation
+      // sweeps + blocked-WY accumulation, then the shared finalize. The
+      // record region holds the WHOLE accumulated rotation stream so the
+      // U-side fold can replay it in one pass.
+      const size_t ss = svd_bidiag_scratch_words(static_cast<size_t>(k));
+      const uint32_t slice = svd_bidiag_slice(encoder, ss, batch);
+      auto scratch = make_u32_scratch(static_cast<size_t>(slice) * ss, encoder);
+      const auto kernel = omarchy::ComputeKernel::LinalgSvdF32;
+      std::array<omarchy::ComputeBinding, 5> core_bindings{
+          binding(work),
+          binding(work),
+          binding(work),
+          binding(scratch),
+          binding(scratch)};
+      const uint32_t ur = checked_u32(wide ? n : m, name(), u);
+      const uint32_t uc = checked_u32(k, name(), u);
+      // Dedicated V-accumulator temp (C x C per matrix): the chunk loop
+      // folds R records and V records in the same pass, and for tall
+      // inputs the V-accumulator's first C x C cells would otherwise
+      // collide with the U-side R x R accumulator living in u.
+      array v_acc(
+          {static_cast<int>(static_cast<size_t>(batch) * uc * uc)},
+          u.dtype(),
+          nullptr,
+          {});
+      v_acc.set_data(allocate_omarchy(v_acc.nbytes()));
+      encoder.add_temporary(v_acc);
+      for (uint32_t lo = 0u; lo < batch; lo += slice) {
+        const uint32_t count = std::min(slice, batch - lo);
+        params.aux_size = lo;
+        params.flags = wide ? 1u : 0u;
+        dispatch_clear_u32(scratch, 0, encoder);
+        params.operation = 10u;
+        params.dims = 0u;
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, count, lo);
+        for (uint32_t t = 0; t < uc; ++t) {
+          params.dims = t;
+          params.operation = 11u;
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+          if (t + 1u < uc) {
+            params.operation = 12u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (uc - t - 1u + 31u) / 32u,
+                1u,
+                lo);
+            params.operation = 13u;
+            dispatch_linalg_batch(
+                encoder, kernel, core_bindings, params, count, lo);
+            params.operation = 14u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (ur - t - 1u + 63u) / 64u,
+                1u,
+                lo);
+          }
+        }
+        // Chunked shifted-QR sweeps: the scalar chase needs O(C) sweeps
+        // (a deflation every 1-3 sweeps), and each dispatch APPENDS its
+        // recorded rotations to the persistent stream in scratch (word 1
+        // holds the running total). The folds below replay the complete
+        // stream exactly once each, in the composition order the two
+        // accumulator products require.
+        const uint32_t sweeps_per = 8u;
+        const uint32_t sweeps_total = std::max(64u, 3u * uc + 32u);
+        // U-side accumulator (R x R factor buffer: u for tall inputs, vt
+        // for wide ones): seed identity, then fold each chunk's recorded
+        // L stream (reversed, transposed pairs) into it.
+        auto& rside = wide ? vt : u;
+        std::array<omarchy::ComputeBinding, 5> rside_bindings{
+            binding(work),
+            binding(rside),
+            binding(work),
+            binding(scratch),
+            binding(scratch)};
+        params.operation = 16u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            rside_bindings,
+            params,
+            count,
+            (ur + 63u) / 64u,
+            1u,
+            lo);
+        std::array<omarchy::ComputeBinding, 5> vside_bindings{
+            binding(work),
+            binding(u),
+            binding(v_acc),
+            binding(scratch),
+            binding(scratch)};
+        // Seed the V accumulator to the identity now: the record count is
+        // still zero so op 23's replay is a no-op, and the Qr blocks can
+        // right-multiply onto this identity after the sweeps, producing
+        // V = V_bidiag . R' in the composition order the finalize reads.
+        params.flags = (wide ? 1u : 0u) | 2u;
+        params.operation = 23u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            count,
+            (uc + 63u) / 64u,
+            1u,
+            lo);
+        for (uint32_t done = 0u; done < sweeps_total; done += sweeps_per) {
+          // Flag bit 1 = V-acc stride is C x C (ops 23/20/21); bit 2 =
+          // final sweep chunk (op 15 may then report the sweep-limit
+          // status if the chase is still deflating).
+          params.operation = 15u;
+          params.dims = sweeps_per;
+          params.flags = (wide ? 1u : 0u) | 2u |
+              ((done + sweeps_per >= sweeps_total) ? 4u : 0u);
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+        }
+        linalg_check_status_strided(
+            scratch,
+            ss,
+            count,
+            encoder,
+            "[SVD::eval_gpu] bidiagonal sweep limit exceeded without"
+            " convergence.",
+            u,
+            uc);
+        // Right reflectors are built interleaved with the left chain and do
+        // not satisfy the nesting property the blocked WY identity needs
+        // (|w_i . w_j| up to 0.6 |w_i||w_j| in simulation), so compose
+        // V_bidiag = K_{c-1} ... K_0 with one right-multiply per reflector,
+        // descending (op 21, dims = t). The sweep stream replay (op 23,
+        // dims = 1 replays without reseeding) then right-multiplies R' on
+        // top, giving V = V_bidiag . R'. Op 25 moves V' home for the
+        // finalize afterwards.
+        for (uint32_t tb = 0u; tb < uc; ++tb) {
+          params.dims = tb;
+          params.operation = 21u;
+          dispatch_linalg_batch_grid(
+              encoder,
+              kernel,
+              vside_bindings,
+              params,
+              count,
+              (uc + 63u) / 64u,
+              1u,
+              lo);
+        }
+        params.flags = (wide ? 1u : 0u) | 2u;
+        params.operation = 23u;
+        params.dims = 1u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            count,
+            (uc + 63u) / 64u,
+            1u,
+            lo);
+        // Ql blocks in reverse order left-multiply the U accumulator.
+        for (uint32_t b0 = ((uc + 31u) / 32u - 1u) * 32u;; b0 -= 32u) {
+          params.dims = b0;
+          params.operation = 18u;
+          dispatch_linalg_batch(
+              encoder, kernel, rside_bindings, params, count, lo);
+          params.operation = 19u;
+          dispatch_linalg_batch_grid(
+              encoder,
+              kernel,
+              rside_bindings,
+              params,
+              count,
+              (ur + 31u) / 32u,
+              1u,
+              lo);
+          if (b0 == 0u) {
+            break;
+          }
+        }
+        // Fold the complete recorded L stream into the U accumulator as
+        // forward column mixes (U = Ql . L': the chase's B <- G_k B gives
+        // U a right factor G_k^T per record). The replay must see the WHOLE
+        // accumulated stream AND run after the WY fold above, so it happens
+        // exactly once here.
+        params.flags = (wide ? 1u : 0u) | 2u;
+        params.operation = 17u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            rside_bindings,
+            params,
+            count,
+            (ur + 63u) / 64u,
+            1u,
+            lo);
+        // Economy write-back: work columns = U_econ diag(d) 2^se so the
+        // finalize's column norms are the true singular values. Safe now:
+        // both reflector sets are consumed and the U accumulator (read
+        // here) was never clobbered - the V side parked in the dedicated
+        // C x C temp.
+        params.operation = 22u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            rside_bindings,
+            params,
+            count,
+            (ur + 63u) / 64u,
+            1u,
+            lo);
+        // Move V' home into u_out's first C x C cells (the finalize reads
+        // it there, packed at row stride C).
+        params.flags = wide ? 1u : 0u;
+        params.operation = 25u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            count,
+            (uc + 63u) / 64u,
+            1u,
+            lo);
+        params.operation = 2u;
+        params.dims = 0u;
+        params.flags = wide ? 1u : 0u;
+        if (k > 1024) {
+          params.flags |= 2u;
+        }
+        std::array<omarchy::ComputeBinding, 5> final_bindings{
+            binding(work),
+            binding(u),
+            binding(vt),
+            binding(s),
+            binding(scratch)};
+        dispatch_linalg_batch(
+            encoder,
+            omarchy::ComputeKernel::LinalgSvdFinalizeF32,
+            final_bindings,
+            params,
+            count,
+            lo);
+      }
+      return;
+    }
     auto scratch = make_u32_scratch(batch, encoder);
     dispatch_clear_u32(scratch, 0, encoder);
     params.operation = 0u;
-    std::array<omarchy::ComputeBinding, 4> sweep_bindings{
-        binding(work), binding(u), binding(work), binding(scratch)};
+    std::array<omarchy::ComputeBinding, 5> sweep_bindings{
+        binding(work),
+        binding(u),
+        binding(work),
+        binding(scratch),
+        binding(scratch)};
     dispatch_linalg_batch(
         encoder,
         omarchy::ComputeKernel::LinalgSvdF32,
@@ -28304,8 +28730,8 @@ void SVD::eval_gpu(
         " without convergence.",
         u);
     params.operation = 2u;
-    std::array<omarchy::ComputeBinding, 4> final_bindings{
-        binding(work), binding(u), binding(vt), binding(s)};
+    std::array<omarchy::ComputeBinding, 5> final_bindings{
+        binding(work), binding(u), binding(vt), binding(s), binding(scratch)};
     dispatch_linalg_batch(
         encoder,
         omarchy::ComputeKernel::LinalgSvdFinalizeF32,
@@ -28318,11 +28744,96 @@ void SVD::eval_gpu(
     if (batch == 0 || s.size() == 0) {
       return;
     }
+    if (bidiag) {
+      // Path B values-only: bidiagonalize + sweep, then sort |d| (op 24).
+      const size_t ss = svd_bidiag_scratch_words(static_cast<size_t>(k));
+      const uint32_t slice = svd_bidiag_slice(encoder, ss, batch);
+      auto scratch = make_u32_scratch(static_cast<size_t>(slice) * ss, encoder);
+      const auto kernel = omarchy::ComputeKernel::LinalgSvdF32;
+      std::array<omarchy::ComputeBinding, 5> core_bindings{
+          binding(work),
+          binding(work),
+          binding(s),
+          binding(scratch),
+          binding(scratch)};
+      for (uint32_t lo = 0u; lo < batch; lo += slice) {
+        const uint32_t count = std::min(slice, batch - lo);
+        params.aux_size = lo;
+        params.flags = wide ? 1u : 0u;
+        dispatch_clear_u32(scratch, 0, encoder);
+        params.operation = 10u;
+        params.dims = 0u;
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, count, lo);
+        for (uint32_t t = 0; t < checked_u32(k, name(), s); ++t) {
+          params.dims = t;
+          params.operation = 11u;
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+          if (static_cast<uint32_t>(t) + 1u < static_cast<uint32_t>(k)) {
+            params.operation = 12u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (static_cast<uint32_t>(k) - t - 1u + 31u) / 32u,
+                1u,
+                lo);
+            params.operation = 13u;
+            dispatch_linalg_batch(
+                encoder, kernel, core_bindings, params, count, lo);
+            params.operation = 14u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (checked_u32(wide ? n : m, name(), s) - t - 1u + 63u) / 64u,
+                1u,
+                lo);
+          }
+        }
+        // Chunked sweeps (no record folding: the values-only route only
+        // consumes the converged diagonal via op 24's sort).
+        const uint32_t sweeps_per = 8u;
+        const uint32_t sweeps_total =
+            std::max(64u, 3u * static_cast<uint32_t>(k) + 32u);
+        for (uint32_t done = 0u; done < sweeps_total; done += sweeps_per) {
+          params.operation = 15u;
+          params.dims = sweeps_per;
+          params.flags = (wide ? 1u : 0u) |
+              ((done + sweeps_per >= sweeps_total) ? 4u : 0u);
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+        }
+        linalg_check_status_strided(
+            scratch,
+            ss,
+            count,
+            encoder,
+            "[SVD::eval_gpu] bidiagonal sweep limit exceeded without"
+            " convergence.",
+            s,
+            checked_u32(k, name(), s));
+        params.operation = 24u;
+        params.dims = 0u;
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, count, lo);
+      }
+      return;
+    }
     auto scratch = make_u32_scratch(batch, encoder);
     dispatch_clear_u32(scratch, 0, encoder);
     params.operation = 1u;
-    std::array<omarchy::ComputeBinding, 4> bindings{
-        binding(work), binding(work), binding(s), binding(scratch)};
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(work),
+        binding(work),
+        binding(s),
+        binding(scratch),
+        binding(scratch)};
     dispatch_linalg_batch(
         encoder, omarchy::ComputeKernel::LinalgSvdF32, bindings, params, batch);
     linalg_check_status(
