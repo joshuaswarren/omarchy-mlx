@@ -1013,11 +1013,12 @@ inline bool gdn_pf_wide_default(const std::string& device_name, int hk, int hv) 
 // (GatedDeltaDecodeConvNormBF16PfGqa: Qwen3.8-9B, 27B) loads its conv taps in one burst
 // (GatedDeltaDecodeConvNormBF16PfGqaBurst). In the tap loop every value load sits behind the
 // `tap < km1` branch, so each load waits for the one before it. The burst build is bit-identical.
-// G13 only: no other part was measured. MLX_OMARCHY_GDN_CONV_BURST=0/1 overrides. Pure.
+// Measured on Apple M1 Max (G13C C0): kernel -20 percent at 16 and 32 heads, -15 percent at 16 and
+// 48; Qwen3.8-9B decode +1.4 percent, 24 of 24 pairs, identical tokens
+// (receipts/2026-12-23-g13c-gdn-gqa-conv-burst). Other parts are not measured and keep the loop.
+// MLX_OMARCHY_GDN_CONV_BURST=0/1 overrides. Pure.
 inline bool gdn_conv_burst_default(const std::string& device_name) {
-  return device_name.find("G13G") != std::string::npos ||
-      device_name.find("G13C") != std::string::npos ||
-      device_name.find("G13D") != std::string::npos;
+  return device_name.find("G13C") != std::string::npos;
 }
 
 

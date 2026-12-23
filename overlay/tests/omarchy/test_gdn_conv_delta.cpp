@@ -433,8 +433,8 @@ TEST_CASE("the fused conv + delta + gated norm is one dispatch at unequal head c
 }
 
 TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts") {
-  CHECK(omarchy::gdn_conv_burst_default("Apple M1 (G13G B1)"));
   CHECK(omarchy::gdn_conv_burst_default("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::gdn_conv_burst_default("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gdn_conv_burst_default("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::gdn_conv_burst_default("AMD Radeon RX 9070 (RADV GFX1201)"));
   if (!have_gpu()) return;
