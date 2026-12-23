@@ -269,7 +269,29 @@ Physical-device qualification requires physical-device execution records for eve
 - llvmpipe still executes compute at most 16 lanes wide (`cs_type.length = MIN2(lp_native_vector_width / 32, 16)` in `lp_state_cs.c`, Mesa 22.3.6 and the CI runner's Mesa 25.2.8). A 128-wide workgroup runs as eight 16-lane subgroups, so a 32-lane sum of 1..32 returns 392 (the sum of 17..32), not 528. A kernel that splits work by subgroup ID or lane, folds a fixed count of subgroup partials, or shuffles across 32 lanes computes wrong values there and stays on the `unverified` list. Examples are the online-softmax SDPA family and the subgroup Add+RMSNorm kernels. They leave the list when a device with full 32-lane subgroups runs their cases, or when they split work by invocation index and fold `gl_NumSubgroups` partials, as the single-ms and split-ms P1 decode SDPA kernels do. A gated case whose fused kernel and reference both reduce across subgroups still proves that the two agree, not that either is right.
 - A case passes only when it ran exactly one test case with assertions and skipped nothing. Its `MLX_OMARCHY_STEP_TIMELINE` must also show a dispatch of every kernel the gate credits it with.
 
-## 9. Quantization dispatch parity gate
+
+## 9a. Qwen4 and Llama-adjacent shaderstats regression anchors
+
+The focused regression gate pins the two model-level shader paths this
+program audits:
+
+- Qwen4: `qwen4-router-fused-topk` runs
+  `omarchy_fused_chain_tests` and must dispatch
+  `Qwen4RouterFusedTopkRenormBF16` against its composed reference.
+- Llama-adjacent attention projection path: `rope-norm-llama-projection`
+  runs `omarchy_fast_ops_tests` at the D=128/T=9 projection cell, requires
+  `FastRopeNormBF16W128`, and keeps fused `rope_rms_norm` bit-exact against
+  the composed `rms_norm -> rope` chain. The gate does not claim a
+  model-specific fixture.
+
+`scripts/ci/shaderstats.py` parses AGX/Honeykrisp `shaderdb.log`, RADV
+`RADV_DEBUG=shaderstats`, and Intel `INTEL_DEBUG=cs` captures. A required
+field absent from a truncated record, or unparseable, makes `summary()`
+refuse the record; there is no implicit zero. The unittest controls pin a
+truncated record and a malformed field, so a shortened dump cannot be
+summarized as a clean run.
+
+## 10. Quantization dispatch parity gate
 
 `overlay/tests/omarchy/quant_dispatch_parity.json` has one row per served weight format (affine Q4, affine Q8, dense BF16), weight layout and row class (decode: one row; prefill: many rows). Each row pairs the dispatch class the pinned Metal backend picks for that operand class with the `ComputeKernel` family the Omarchy backend must dispatch for the same operands. `scripts/ci/quant_dispatch_parity.py` enforces it.
 

@@ -42,6 +42,8 @@ on:
       - 'receipts/*-g14c-*-parity.json'
       - 'scripts/ci/quant_dispatch_parity.py'
       - 'tests/test_quant_dispatch_parity.py'
+      - 'scripts/ci/shaderstats.py'
+      - 'tests/test_shaderstats_parity.py'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -87,6 +89,10 @@ jobs:
         # Every rule fails on the one drift it exists for, against a
         # synthetic Metal tree, so the controls need no prepared source.
         run: python3 -m unittest discover -s tests -p test_quant_dispatch_parity.py -v
+      - name: Test the Qwen4/Llama parity anchors and shaderstats parser
+        # The parser controls run offline; the anchors run the static
+        # fused and quantization gates in subprocesses.
+        run: python3 -m unittest discover -s tests -p test_shaderstats_parity.py -v
       - name: Test the gdn-seq-pf tools against a fake mlx
         # The two MLX_OMARCHY_GDN_SEQ_PF scripts need a Metal build that
         # carries the flag. This runs them as subprocesses against a fake mlx
