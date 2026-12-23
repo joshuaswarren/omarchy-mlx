@@ -252,7 +252,7 @@ jobs:
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
-          ctest --test-dir .work/build -R '^omarchy_sdpa_vjp_window_tests$' --no-tests=error --output-on-failure --timeout 900
+          .work/build/tests/omarchy/omarchy_sdpa_vjp_window_tests
           .work/build/tests/omarchy/omarchy_fast_ops_tests --test-case="*sdpa vjp*"
       - name: Run standalone ICD selection unit tests
         run: ctest --test-dir .work/build -R '^omarchy_honeykrisp_identity_tests$' --no-tests=error --output-on-failure
