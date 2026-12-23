@@ -1,0 +1,201 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -250,6 +250,7 @@
+ NO_GPU_MULTI(KvarnSdpaDecode)
+ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
+ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
++NO_GPU_USE_FALLBACK(RMSNormSandwich)
+ NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
+ NO_GPU_USE_FALLBACK(QmmQ4Top1)
+ NO_GPU_MULTI(SealKvSdpaDecode)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -5712,4 +5712,67 @@
+       std::move(inputs));
+ }
+ 
++bool RMSNormSandwich::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const RMSNormSandwich&>(other);
++  return p.post_eps_ == post_eps_ && p.pre_eps_ == pre_eps_ &&
++      p.post_offset_ == post_offset_ && p.pre_offset_ == pre_offset_;
++}
++
++std::vector<array> rms_norm_sandwich(
++    const array& h,
++    const array& residual,
++    const array& post_weight,
++    float post_eps,
++    const array& pre_weight,
++    float pre_eps,
++    float post_offset /* = 0.0f */,
++    float pre_offset /* = 0.0f */,
++    StreamOrDevice s_ /* = {} */) {
++  if (h.ndim() < 1 || h.shape() != residual.shape()) {
++    throw std::invalid_argument(
++        "[rms_norm_sandwich] h and residual must have the same shape.");
++  }
++  const int dims = h.shape(-1);
++  if (post_weight.ndim() != 1 || post_weight.shape(0) != dims ||
++      pre_weight.ndim() != 1 || pre_weight.shape(0) != dims) {
++    throw std::invalid_argument(
++        "[rms_norm_sandwich] weights must be vectors as wide as h.");
++  }
++  if (!issubdtype(h.dtype(), floating) || residual.dtype() != h.dtype()) {
++    throw std::invalid_argument(
++        "[rms_norm_sandwich] h and residual must share a floating dtype.");
++  }
++  auto s = to_stream(s_);
++  auto fallback = [=](std::vector<array> in) {
++    auto norm = [&s](const array& x, const array& w, float eps, float offset) {
++      array x32 = astype(x, float32, s);
++      array w32 = astype(w, float32, s);
++      if (offset != 0.0f) {
++        w32 = add(array(offset, float32), w32, s);
++      }
++      array inv = rsqrt(
++          add(mean(square(x32, s), -1, true, s), array(eps, float32), s), s);
++      return astype(multiply(multiply(x32, inv, s), w32, s), x.dtype(), s);
++    };
++    array r = add(in[1], norm(in[0], in[2], post_eps, post_offset), s);
++    array out = norm(r, in[3], pre_eps, pre_offset);
++    return std::vector<array>{r, out};
++  };
++  std::vector<array> inputs{h, residual, post_weight, pre_weight};
++  // The fused kernel covers the bf16 widths where the composed mean is one
++  // fixed-order row reduction (reduce_row.comp).
++  const bool covered = h.dtype() == bfloat16 &&
++      post_weight.dtype() == bfloat16 && pre_weight.dtype() == bfloat16 &&
++      dims >= 256 && dims <= 16384 && h.size() > 0;
++  if (!covered || RMSNormSandwich::use_fallback(s)) {
++    return fallback(std::move(inputs));
++  }
++  return array::make_arrays(
++      {h.shape(), h.shape()},
++      {bfloat16, bfloat16},
++      std::make_shared<RMSNormSandwich>(
++          s, fallback, post_eps, pre_eps, post_offset, pre_offset),
++      std::move(inputs));
++}
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -969,4 +969,21 @@
+     float eps,
+     StreamOrDevice s = {});
+ 
++// Sandwich RMSNorm: the post-norm of one sub-layer, the residual add and the
++// pre-norm of the next sub-layer. Returns {r, out}:
++//   r   = residual + norm(h, post_offset + post_weight, post_eps)
++//   out = norm(r, pre_offset + pre_weight, pre_eps)
++// where norm(x, w, eps) = x * rsqrt(mean(x^2) + eps) * w runs in float32 and
++// rounds to the dtype of h once, after the scale.
++MLX_API std::vector<array> rms_norm_sandwich(
++    const array& h,
++    const array& residual,
++    const array& post_weight,
++    float post_eps,
++    const array& pre_weight,
++    float pre_eps,
++    float post_offset = 0.0f,
++    float pre_offset = 0.0f,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2455,4 +2455,41 @@
+   int block_size_;
+ };
+ 
++class RMSNormSandwich : public Custom {
++ public:
++  RMSNormSandwich(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float post_eps,
++      float pre_eps,
++      float post_offset,
++      float pre_offset)
++      : Custom(stream, std::move(fallback)),
++        post_eps_(post_eps),
++        pre_eps_(pre_eps),
++        post_offset_(post_offset),
++        pre_offset_(pre_offset) {}
++
++  static bool use_fallback(Stream s);
++
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("NYI");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(RMSNormSandwich);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(
++        nullptr, post_eps_, pre_eps_, post_offset_, pre_offset_);
++  }
++
++ private:
++  float post_eps_;
++  float pre_eps_;
++  float post_offset_;
++  float pre_offset_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1642,4 +1642,45 @@
+       "bits"_a = 4,
+       "block_size"_a = 16,
+       "stream"_a = nb::none());
++  m.def(
++      "rms_norm_sandwich",
++      [](const mx::array& h,
++         const mx::array& residual,
++         const mx::array& post_weight,
++         float post_eps,
++         const mx::array& pre_weight,
++         float pre_eps,
++         float post_offset,
++         float pre_offset,
++         mx::StreamOrDevice s) {
++        auto res = mx::fast::rms_norm_sandwich(
++            h,
++            residual,
++            post_weight,
++            post_eps,
++            pre_weight,
++            pre_eps,
++            post_offset,
++            pre_offset,
++            s);
++        return nb::make_tuple(res[0], res[1]);
++      },
++      "h"_a,
++      "residual"_a,
++      "post_weight"_a,
++      "post_eps"_a,
++      "pre_weight"_a,
++      "pre_eps"_a,
++      nb::kw_only(),
++      "post_offset"_a = 0.0f,
++      "pre_offset"_a = 0.0f,
++      "stream"_a = nb::none(),
++      R"(
++        Post-norm, residual add and next pre-norm in one call.
++
++        Returns ``(r, out)`` with ``r = residual + norm(h, post_offset +
++        post_weight, post_eps)`` and ``out = norm(r, pre_offset + pre_weight,
++        pre_eps)``. ``norm(x, w, eps)`` is ``x * rsqrt(mean(x**2) + eps) * w``
++        in float32, rounded to the dtype of ``h`` once, after the scale.
++      )");
+ }

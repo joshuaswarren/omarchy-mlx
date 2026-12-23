@@ -1,0 +1,212 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused sandwich RMSNorm: the boundary between two sub-layers of a model that
+// norms both the output of a sub-layer and the input of the next one.
+//
+//   r   = bf16(residual + bf16(norm(h, post_offset + w_post, post_eps)))
+//   out = bf16(norm(r, pre_offset + w_pre, pre_eps))
+//   norm(x, w, eps) = (f32(x) * inversesqrt(mean(f32(x)^2) + eps)) * w
+//
+// One dispatch replaces both norms, the residual add and every cast between
+// them. All tensors are bf16; all interior arithmetic is f32.
+//
+// Bit-exact against the composed graph (fast.cpp fallback). Each step rounds
+// where the composed graph rounds, `precise` keeps a square and its addition
+// from contracting into an fma, and the sum of squares uses the fixed
+// 256-lane order of reduce_row.comp: lane t owns elements t, t + 256, ...,
+// four accumulators, then a shared-memory tree with the lower index on the
+// left. The order does not depend on the subgroup size, so neither does the
+// kernel. Host gate: 256 <= row length <= 16384, the range where the composed
+// reduction is a single reduce_row.comp dispatch.
+//
+// Method: turboderp-org/exllamav3#835 (lazm0, MIT).
+//
+// Push constants (ComputeParams field reuse):
+//   reduce_size = row length      output_size = rows
+//   lhs_offset  = h               rhs_offset  = residual
+//   aux_offset  = w_post          matrix_k    = w_pre
+//   matrix_m    = r (output)      output_offset = out
+//   alpha = post_eps              beta = pre_eps
+//   shape[0..1] = post/pre weight offset (f32 bits)
+//   shape[2]    = 1 / row length (f32 bits)
+//   flags bit 0/1 = the post/pre weight offset is non-zero
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HBuf {
+  uint16_t values[];
+} h_data;
+layout(set = 0, binding = 1, std430) readonly buffer ResidualBuf {
+  uint16_t values[];
+} residual_data;
+layout(set = 0, binding = 2, std430) readonly buffer PostWeightBuf {
+  uint16_t values[];
+} w_post;
+layout(set = 0, binding = 3, std430) readonly buffer PreWeightBuf {
+  uint16_t values[];
+} w_pre;
+layout(set = 0, binding = 4, std430) buffer ROut {
+  uint16_t values[];
+} r_out;
+layout(set = 0, binding = 5, std430) writeonly buffer NormOut {
+  uint16_t values[];
+} norm_out;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared float partial[256];
+shared float s_inv_rms;
+
+float bf16_load(uint16_t v) {
+  return uintBitsToFloat(uint(v) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float square(float v) {
+  precise float s = v * v;
+  return s;
+}
+
+float add_exact(float a, float b) {
+  precise float s = a + b;
+  return s;
+}
+
+// Finish a row's sum of squares from each lane's partial and publish
+// inversesqrt(mean + eps) in s_inv_rms.
+void publish_inv_rms(uint tid, float acc, float eps) {
+  partial[tid] = acc;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      partial[tid] = add_exact(partial[tid], partial[tid + stride]);
+    }
+    barrier();
+  }
+  if (tid == 0u) {
+    precise float mean = partial[0] * uintBitsToFloat(params.shape[2]);
+    precise float shifted = mean + eps;
+    s_inv_rms = inversesqrt(shifted);
+  }
+  barrier();
+}
+
+float scale_value(float x, float inv_rms, float w, uint offset_bits, bool has_offset) {
+  precise float normed = x * inv_rms;
+  precise float weight = has_offset ? uintBitsToFloat(offset_bits) + w : w;
+  precise float scaled = normed * weight;
+  return scaled;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint n = params.reduce_size;
+  bool post_off = (params.flags & 1u) != 0u;
+  bool pre_off = (params.flags & 2u) != 0u;
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint h_base = params.lhs_offset + row * n;
+    uint res_base = params.rhs_offset + row * n;
+    uint r_base = params.matrix_m + row * n;
+    uint out_base = params.output_offset + row * n;
+
+    float a[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    uint i = tid;
+    for (; i + 768u < n; i += 1024u) {
+      a[0] = add_exact(a[0], square(bf16_load(h_data.values[h_base + i])));
+      a[1] = add_exact(a[1], square(bf16_load(h_data.values[h_base + i + 256u])));
+      a[2] = add_exact(a[2], square(bf16_load(h_data.values[h_base + i + 512u])));
+      a[3] = add_exact(a[3], square(bf16_load(h_data.values[h_base + i + 768u])));
+    }
+    for (; i < n; i += 256u) {
+      a[0] = add_exact(a[0], square(bf16_load(h_data.values[h_base + i])));
+    }
+    publish_inv_rms(
+        tid,
+        add_exact(add_exact(add_exact(a[0], a[1]), a[2]), a[3]),
+        params.alpha);
+
+    // Post-norm, residual add and the second sum of squares in one walk. The
+    // k-th element of a lane goes to accumulator k % 4 while a full group of
+    // four remains, then to accumulator 0: the same assignment as above.
+    float inv_post = s_inv_rms;
+    a = float[4](0.0, 0.0, 0.0, 0.0);
+    uint grouped_end = 0u;
+    if (n > tid + 768u) {
+      grouped_end = tid + ((n - tid - 769u) / 1024u + 1u) * 1024u;
+    }
+    for (uint k = tid; k < n; k += 256u) {
+      float y = scale_value(
+          bf16_load(h_data.values[h_base + k]),
+          inv_post,
+          bf16_load(w_post.values[params.aux_offset + k]),
+          params.shape[0],
+          post_off);
+      float sum = add_exact(
+          bf16_load(residual_data.values[res_base + k]),
+          bf16_load(bf16_store(y)));
+      uint16_t r = bf16_store(sum);
+      r_out.values[r_base + k] = r;
+      float sq = square(bf16_load(r));
+      uint slot = k < grouped_end ? ((k - tid) >> 8u) & 3u : 0u;
+      if (slot == 0u) {
+        a[0] = add_exact(a[0], sq);
+      } else if (slot == 1u) {
+        a[1] = add_exact(a[1], sq);
+      } else if (slot == 2u) {
+        a[2] = add_exact(a[2], sq);
+      } else {
+        a[3] = add_exact(a[3], sq);
+      }
+    }
+    publish_inv_rms(
+        tid,
+        add_exact(add_exact(add_exact(a[0], a[1]), a[2]), a[3]),
+        params.beta);
+
+    // Each lane reads back only the residual elements it wrote itself.
+    float inv_pre = s_inv_rms;
+    for (uint k = tid; k < n; k += 256u) {
+      norm_out.values[out_base + k] = bf16_store(scale_value(
+          bf16_load(r_out.values[r_base + k]),
+          inv_pre,
+          bf16_load(w_pre.values[params.matrix_k + k]),
+          params.shape[1],
+          pre_off));
+    }
+    barrier();
+  }
+}

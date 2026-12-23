@@ -38,6 +38,7 @@
 #include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/exl3_kslab.h"
 #include "mlx/backend/omarchy/inference_weights.h"
 #include "mlx/backend/omarchy/omarchy.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
@@ -32229,12 +32230,22 @@ void Exl3GemvMr::eval_gpu(
       rcaps.subgroup_size_32_admitted_max_wg >= 256u;
   const bool sg32_backed = rhw.subgroup_size == 32u ||
       rhw.subgroup_size_32_admitted_max_wg >= 256u;
+  // MLX_OMARCHY_EXL3_KSLAB_MB (default off, exl3_kslab.h): a chain of
+  // dispatches over contiguous input ranges, bit-identical to the single
+  // pass. An explicit K-split request keeps its own two-pass path.
+  omarchy::Exl3KslabPlan kslab{1, in_blocks};
+  if (in_split == 1) {
+    kslab = omarchy::exl3_kslab_plan_from_env(
+        omarchy::env_str("MLX_OMARCHY_EXL3_KSLAB_MB"),
+        td.nbytes(),
+        in_blocks);
+  }
   if (in_split == 1) {
     omarchy::capsim::require_backed(
         encoder.device(),
         rcaps,
         sg32,
-        "Exl3GemvMrF32",
+        kslab.slabs > 1 ? "Exl3GemvMrKslabF32" : "Exl3GemvMrF32",
         "subgroup_size==32||pin32_wg>=256",
         sg32_backed);
   } else {
@@ -32258,6 +32269,30 @@ void Exl3GemvMr::eval_gpu(
   if (!sg32) {
     omarchy::unsupported(
         tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
+  }
+  if (in_split == 1 && kslab.slabs > 1) {
+    // Two f32 accumulators per invocation and row, 256 invocations per
+    // 128-output block: 16 bytes per output element and row.
+    array acc(
+        {static_cast<int>(n_blocks), 256, rows, 2}, float32, nullptr, {});
+    acc.set_data(allocate_omarchy(acc.nbytes()));
+    encoder.add_temporary(acc);
+    std::array<omarchy::ComputeBinding, 6> sbindings{
+        binding(xd), binding(td), binding(shd),
+        binding(svd), binding(out), binding(acc)};
+    for (uint32_t slab = 0; slab < kslab.slabs; ++slab) {
+      params.shape[2] = slab * kslab.blocks_per_slab;
+      params.shape[3] =
+          std::min(in_blocks, params.shape[2] + kslab.blocks_per_slab);
+      params.flags = (slab > 0 ? 1u : 0u) |
+          (slab + 1 < kslab.slabs ? 2u : 0u);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::Exl3GemvMrKslabF32,
+          sbindings,
+          params,
+          n_blocks);
+    }
+    return;
   }
   if (in_split == 1) {
     std::array<omarchy::ComputeBinding, 5> bindings{
@@ -46076,6 +46111,107 @@ void ErgoPostResNorm::eval_gpu(
       1u,
       (wgs + omarchy::kMaxComputeGroupCountX - 1u) /
           omarchy::kMaxComputeGroupCountX);
+}
+
+bool RMSNormSandwich::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  // Opt-in: MLX_OMARCHY_SANDWICH_NORM=1. Otherwise the composed graph runs.
+  const char* env = omarchy::env_str("MLX_OMARCHY_SANDWICH_NORM");
+  if (env == nullptr || std::strcmp(env, "1") != 0) {
+    return true;
+  }
+  // The kernel reproduces the reduce_row.comp summation order, so it only
+  // stands in for the composed graph while that route is on.
+  if (!omarchy_row_reduce_enabled()) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  return !(
+      dev.compute().binding_limit() >= 6u && caps.storage_buffer_16bit_access &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 1028u);
+}
+
+void RMSNormSandwich::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& r = outputs.at(0);
+  array& out = outputs.at(1);
+  for (const auto& in : inputs) {
+    if (in.dtype() != bfloat16) {
+      omarchy::unsupported(tag + " dtype (bfloat16)", out);
+    }
+  }
+  const size_t dims = static_cast<size_t>(inputs.at(0).shape(-1));
+  if (dims < 256 || dims > 16384) {
+    omarchy::unsupported(tag + " row length (256..16384)", out);
+  }
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "RmsNormSandwichBF16",
+      "storage_buffer_16bit_access+max_wg>=256+shared>=1028",
+      hw.storage_buffer_16bit_access &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u &&
+          hw.max_compute_shared_memory_size >= 1028u);
+  std::array<std::optional<array>, 4> temps;
+  auto dense = [&](size_t i) -> const array& {
+    return ensure_dense(
+        inputs[i], inputs[i].flags().row_contiguous, temps[i], encoder, s);
+  };
+  const array& h = dense(0);
+  const array& residual = dense(1);
+  const array& post_w = dense(2);
+  const array& pre_w = dense(3);
+  r.set_data(allocate_omarchy(r.nbytes()));
+  out.set_data(allocate_omarchy(out.nbytes()));
+  for (const auto* a :
+       std::vector<const array*>{&h, &residual, &post_w, &pre_w, &r, &out}) {
+    encoder.add_temporary(*a);
+  }
+  auto float_bits = [](float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+  };
+  omarchy::ComputeParams params;
+  params.count = checked_u32(out.size(), tag, out);
+  params.reduce_size = checked_u32(dims, tag, out);
+  params.output_size = checked_u32(out.size() / dims, tag, out);
+  params.lhs_offset = checked_item_offset(h, h.size(), tag, out);
+  params.rhs_offset = checked_item_offset(residual, residual.size(), tag, out);
+  params.aux_offset = checked_item_offset(post_w, post_w.size(), tag, out);
+  params.matrix_k = checked_item_offset(pre_w, pre_w.size(), tag, out);
+  params.matrix_m = checked_item_offset(r, r.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.alpha = post_eps_;
+  params.beta = pre_eps_;
+  params.shape[0] = float_bits(post_offset_);
+  params.shape[1] = float_bits(pre_offset_);
+  // mean() multiplies by this same double-rounded reciprocal.
+  params.shape[2] =
+      float_bits(static_cast<float>(1.0 / static_cast<double>(dims)));
+  params.flags =
+      (post_offset_ != 0.0f ? 1u : 0u) | (pre_offset_ != 0.0f ? 2u : 0u);
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(h), binding(residual), binding(post_w),
+      binding(pre_w), binding(r), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::RmsNormSandwichBF16,
+      bindings,
+      params,
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
 }
 
 bool QmmQ4Top1::use_fallback(Stream s) {

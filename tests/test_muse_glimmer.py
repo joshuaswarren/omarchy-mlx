@@ -2,6 +2,7 @@
 # preservation, gs=256 -> 4x64 scale replication without re-quantization),
 # the hybrid KV cache, the layer-type layout, and a tiny end-to-end forward.
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -422,6 +423,49 @@ def test_tiny_end_to_end_forward(packed_checkpoint):
     logits = np.asarray(model(mx.array([[1, 2, 3, 4]])).astype(mx.float32))
     assert logits.shape == (1, 4, args.vocab_size)
     assert 0 < np.abs(logits).max() <= args.final_logit_softcapping
+
+
+@pytest.mark.parametrize("knob", ["0", "1"])
+def test_sandwich_norms_cover_every_pair_without_changing_a_bit(monkeypatch, packed_checkpoint, knob):
+    monkeypatch.setenv("MLX_OMARCHY_SANDWICH_NORM", knob)
+    config, weights = packed_checkpoint
+    args = ModelArgs.from_dict(config)
+    model, _ = build_fractional_q4_model(args, weights)
+    tokens = mx.array([[1, 2, 3, 4, 5]])
+
+    # Every post-norm has a pre-norm after it: two per layer, the last one
+    # feeding the model's final norm.
+    fused = getattr(mx.fast, "rms_norm_sandwich", None)
+    if fused is None:
+        pytest.skip("this mlx build has no mx.fast.rms_norm_sandwich")
+    calls = []
+
+    def counted(*a, **kw):
+        calls.append((kw["post_offset"], kw["pre_offset"]))
+        return fused(*a, **kw)
+
+    monkeypatch.setattr(mx.fast, "rms_norm_sandwich", counted)
+    mx.eval(mx.zeros(1) + 1)  # the backend rereads the knob after an eval
+    with_fusion = model(tokens)
+    pairs = 2 * args.num_hidden_layers
+    assert calls == [(1.0, 1.0)] * (pairs - 1) + [(1.0, 0.0)]
+    # Count the fused nodes: a silent fallback would compare the separate
+    # norms with themselves.
+    graph = io.StringIO()
+    mx.export_to_dot(graph, with_fusion)
+    fused_nodes = graph.getvalue().count("RMSNormSandwich")
+    if knob == "0":
+        assert fused_nodes == 0
+    elif mx.default_device() == mx.Device(mx.gpu):
+        assert fused_nodes == pairs
+    mx.eval(with_fusion)
+
+    # Without the primitive the model runs the separate norm modules.
+    monkeypatch.delattr(mx.fast, "rms_norm_sandwich")
+    separate = model(tokens)
+    np.testing.assert_array_equal(
+        np.asarray(with_fusion.astype(mx.float32)), np.asarray(separate.astype(mx.float32))
+    )
 
 
 def test_native_load_and_chunked_generation(tmp_path, packed_checkpoint):
