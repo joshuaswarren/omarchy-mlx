@@ -20271,11 +20271,14 @@ bool dispatch_quantized_gemv_group(
         n_cand == 2304 &&
         encoder.device().hardware_capabilities().device_name.find("G17C") !=
             std::string::npos;
+    const bool rn_5120 = n_cand == 5120 && outgate == nullptr &&
+        omarchy::qmm_resnorm_d5120_part(
+            encoder.device().hardware_capabilities().device_name);
     if (n_cand > 0 &&
         encoder.device().compute().binding_limit() >= min_bindings &&
         ((dtype == bfloat16 &&
           (rn_apple_shape || (!token_route && n_cand == 1024) ||
-           (!token_route && rn_2304_g17c))) ||
+           (!token_route && (rn_2304_g17c || rn_5120)))) ||
          (dtype == float16 && !token_route && outgate == nullptr &&
           n_cand == 3072)) &&
         res_norm->out.dtype() == dtype &&
@@ -21528,7 +21531,22 @@ bool dispatch_quantized_gemv_group(
           binding(*members[0].epilogue),
           binding(res_norm->weight),
           binding(res_norm->out)};
-      if ((resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2 ||
+      if (resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2 &&
+          params.shape[0] == 5120u && res_norm_fn_tree &&
+          params.matrix_k % 512u == 0u && params.lhs_size != 1u &&
+          (params.rhs_offset & 7u) == 0u &&
+          (members[0].node.offset() & 3u) == 0u &&
+          (members[0].addend->offset() & 3u) == 0u &&
+          (members[0].epilogue->offset() & 15u) == 0u &&
+          (res_norm->out.offset() & 15u) == 0u &&
+          (encoder.device().capabilities().subgroup_operations &
+           VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u) {
+        resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD5120;
+        if (res_norm->dead_qmm_out) {
+          params.flags |= 0x1000000u;
+        }
+      } else if (
+          (resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2 ||
            resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2) &&
           params.matrix_k % 512u == 0u &&
           (params.shape[0] == 2048u || params.shape[0] == 4096u) &&

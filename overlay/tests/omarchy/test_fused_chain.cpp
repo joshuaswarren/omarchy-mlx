@@ -24,6 +24,7 @@
 #include <tuple>
 #include <unordered_set>
 #include <typeinfo>
+#include <random>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
@@ -3803,6 +3804,101 @@ TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exac
   omarchy::env_note_eval();
 }
 
+
+TEST_CASE("eager q4 decode gemv residual+norm fold d5120 matches the separate steps with order-sensitive inputs") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // Width 5120 (Qwen3.8-27B). The standalone norm is fast_norm.comp: lane l of
+  // 256 sums the squares of elements l, l + 256, ..., then a halving tree adds
+  // the lanes. The fold must add in the same order. With ordinary values a
+  // changed order almost never reaches the bf16 output, so most rounds hold
+  // the energy in one value near 1 and some near 2^-12, whose squares count
+  // only when they are added to each other first. The other elements are near
+  // 2^-30 and show a changed norm. The planner folds this width on G13C only;
+  // elsewhere both arms run the separate steps, and the message says so.
+  const bool g13c =
+      omarchy::get_command_encoder(stream)
+          .device()
+          .capabilities()
+          .device_name.find("G13C") != std::string::npos;
+  const auto fold_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD5120);
+  int fused_rounds = 0;
+  const int k = 2048;
+  const int n = 5120;
+  auto down = make_linear(n, k, bfloat16, stream);
+  std::mt19937 rng(5120);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  for (int round = 0; round < 40; ++round) {
+    const bool ordered = round >= 8;
+    std::vector<float> hv(k), rv(n), wv(n);
+    for (auto& v : hv) {
+      v = ordered ? 0.0f : normal(rng);
+    }
+    for (int i = 0; i < n; ++i) {
+      rv[i] = ordered ? std::ldexp(1.0f + uniform(rng), -30) *
+              (uniform(rng) < 0.5f ? 1.0f : -1.0f)
+                      : 8.0f * normal(rng);
+      wv[i] = 2.0f * uniform(rng) + 0.1f;
+    }
+    if (ordered) {
+      const int lane = static_cast<int>(uniform(rng) * 255.0f);
+      const float large = 1.0f + 0.4f * uniform(rng);
+      if (round % 2 == 0) {
+        const int at = round % 20;
+        for (int j = 0; j < 20; ++j) {
+          rv[lane + 256 * j] = j == at
+              ? large
+              : std::ldexp(0.75f + 0.24f * uniform(rng), -12);
+        }
+      } else {
+        for (int t = 0; t < 256; ++t) {
+          rv[t] = std::ldexp(0.75f + 0.24f * uniform(rng), -12 - t % 3);
+        }
+        rv[lane] = large;
+      }
+    }
+    array h = astype(array(hv.data(), Shape{1, 1, k}, float32), bfloat16, stream);
+    array resid =
+        astype(array(rv.data(), Shape{1, 1, n}, float32), bfloat16, stream);
+    array nw = astype(array(wv.data(), Shape{n}, float32), bfloat16, stream);
+    eval({h, resid, nw});
+    sync_stream(stream);
+    auto arm = [&](const char* fold) {
+      setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", fold, 1);
+      omarchy::env_note_eval();
+      // A cached fold plan would re-run the other arm's kernels.
+      omarchy::clear_fold_plan_cache();
+      array sum = add(resid, project(h, down, stream), stream);
+      std::vector<array> out{sum, fast::rms_norm(sum, nw, 1e-6f, stream)};
+      eval({out[0], out[1]});
+      sync_stream(stream);
+      return std::make_pair(
+          out, omarchy::trace::counters().last_dispatched_kernel.load());
+    };
+    auto [separate, separate_kernel] = arm("0");
+    auto [folded, folded_kernel] = arm("1");
+    INFO("round ", round);
+    for (size_t i = 0; i < separate.size(); ++i) {
+      INFO("output ", i);
+      expect_bit_exact(separate[i], folded[i], stream);
+    }
+    CHECK_NE(separate_kernel, fold_id);
+    if (g13c) {
+      CHECK_EQ(folded_kernel, fold_id);
+    }
+    fused_rounds += folded_kernel == fold_id;
+  }
+  MESSAGE("rounds that ran the fused width-5120 kernel: ", fused_rounds,
+          " of 40");
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
 
 TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact") {
   if (!compute_available()) {

@@ -13689,6 +13689,10 @@ bool qmm_residual_norm_enabled(
     // first. NOTE: the 3072 epilogue is NOT bit-exact on G13G (wEM
     // instrumented repro, 2026-12-06) — root-cause before widening.
     admitted = caps.device_name.find("G13C") != std::string::npos;
+  } else if (norm_cols == 5120) {
+    // Halving-tree width like 1024; see qmm_resnorm_d5120_part. The out-gate
+    // kernel was not checked at this width.
+    admitted = !outgate && omarchy::qmm_resnorm_d5120_part(caps.device_name);
   } else if (norm_cols == 2304) {
     // 2304 (Inkling-2-Mini hidden) is admitted on G17C only, ahead of
     // the w7C bit-exactness + ABBA pass (G2 dispatch). The width is in

@@ -1314,6 +1314,14 @@ inline bool qmm_word_r2s4_default(const std::string& device_name) {
       device_name.find("RADV GFX1201") != std::string::npos;
 }
 
+// Parts that fold the residual Add + RMSNorm into the Q4 decode GEMV at width
+// 5120 (Qwen3.5-27B, Qwen3.8-27B). The Apple norm does not serve 5120, so the
+// epilogue mirrors fast_norm.comp (flag bit 26). Only the part where the bits
+// were checked against the standalone norm is listed. Pure.
+inline bool qmm_resnorm_d5120_part(const std::string& device_name) {
+  return device_name.find("G13C") != std::string::npos;
+}
+
 // Coalesced 128-bit uvec4 ResNorm epilogue with 512-thread workgroups
 // (QmmVecQ4ResNormVec4BF16R2S16W2: 32 cols/WG halving ticket.done atomic
 // contention + single-pass coherent sum0_v4 load held in registers across the
@@ -1349,6 +1357,7 @@ inline bool qmm_resnorm_vec4_default(
     return row_length == 2048u || row_length == 4096u;
   }
   return qmm_resnorm_vec4_default(device_name) ||
+      (row_length == 5120u && qmm_resnorm_d5120_part(device_name)) ||
       ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u) ||
       (device_name.find("G16S") != std::string::npos &&
        (row_length == 2048u || row_length == 4096u)) ||
@@ -1434,6 +1443,7 @@ inline bool qmm_resnorm_r2s32_default(
     return row_length == 2048u || row_length == 4096u;
   }
   return qmm_resnorm_r2s32_default(device_name) ||
+      (row_length == 5120u && qmm_resnorm_d5120_part(device_name)) ||
       ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) && row_length == 4096u) ||
       (device_name.find("G13G") != std::string::npos && row_length == 2560u) ||
       (device_name.find("RADV GFX1201") != std::string::npos && row_length == 4096u);

@@ -1619,6 +1619,7 @@
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2048.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096_midsb.h"
+#include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d5120.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p2.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p3.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s16w2_fast.h"
@@ -2603,6 +2604,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD5120:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast:
     // Decode-native f16 and two-pass P2 builds (1024-lane workgroups)
@@ -6941,6 +6943,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096,
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096_size};
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD5120:
+      return {
+          qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d5120,
+          qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d5120_size};
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb:
       return {
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096_midsb,
