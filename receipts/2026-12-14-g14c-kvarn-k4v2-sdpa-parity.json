@@ -20,7 +20,7 @@
   "exit_status": 0,
   "kernel": "7.3.0-2-20261110.1-lab-ARCH",
   "note": "llvmpipe cannot run this kernel class: it advertises subgroup_size=32 but subgroupAdd/subgroupMax/subgroupShuffleXor resolve over the aligned 16-lane half only (probed directly: subgroupAdd(lane)=120/376, max=15/31, xor16=0). The variant-fit gate refuses llvmpipe devices, so this case executes where a real subgroup exists. device.h source pin moved for an include of rdna_fa_select.h; the kvarn shader and fused test are unchanged.",
-  "production_source_commit": "bdb14b45 (#2671: device.h adds qmm_prefill_nax_min_m_part/_requested phase-aware NAX prefill M-floor helpers for the QMM selector; host-side predicate only, no shader/SDPA dispatch change); device.h digest restamped for #2692, which changes two return values inside the G18G branch only and was not rerun on G14C; device.h digest restamped for #2694, which adds one include of rdna_fa_select.h and does not change the hashed shader or fused test, and was not rerun on G14C",
+  "production_source_commit": "bdb14b45 (#2671: device.h adds qmm_prefill_nax_min_m_part/_requested phase-aware NAX prefill M-floor helpers for the QMM selector; host-side predicate only, no shader/SDPA dispatch change); device.h digest restamped for #2692, which changes two return values inside the G18G branch only and was not rerun on G14C; device.h digest restamped for #2694, which adds one include of rdna_fa_select.h and does not change the hashed shader or fused test, and was not rerun on G14C; device.h digest restamped for #2718, which adds falsification note comments to the swiglu P2 gate predicates only and was not rerun on G14C; device.h digest restamped for the G13C two-row GDN prefill default, a host-side predicate that is false-to-true on G13C only, and was not rerun on G14C",
   "shapes": [
     {
       "case": "mixed packed+residual",
@@ -63,7 +63,7 @@
     }
   ],
   "source_sha256": {
-    "overlay/mlx/backend/omarchy/device.h": "30fdfc46c4ef032d87300d5f964d5e7eca8f4d94beebbbfbdfcc85942ddd8607",
+    "overlay/mlx/backend/omarchy/device.h": "4bcc1341bff2cbcef0f8c5c2b25b87ae9ce80868478ab2d5d32ddfd5c2561dfe",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "470e9bad3ec2007d10556b78faa59049399446b1237e7ca41049fd0f6003d01a"
   },
